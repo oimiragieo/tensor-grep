@@ -553,3 +553,75 @@ fn test_ast_backend_matches_rust_functions_with_types() {
     let matched_lines: Vec<usize> = matches.iter().map(|m| m.line).collect();
     assert_eq!(matched_lines, vec![1, 2, 3]);
 }
+
+#[test]
+fn test_tg_run_swhforest_prefilter_parity_and_telemetry() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::write(root.join("match.py"), "def keep(x):\n    return x * 2\n").unwrap();
+    fs::write(root.join("data_a.py"), "CONFIG = {'a': 1, 'b': 2}\n").unwrap();
+    fs::write(root.join("data_b.py"), "VALUES = [1, 2, 3, 4]\n").unwrap();
+
+    let unpruned = Command::new(env!("CARGO_BIN_EXE_tg"))
+        .args([
+            "run",
+            "--lang",
+            "python",
+            "--json",
+            "def $F($$$ARGS): return $EXPR",
+        ])
+        .arg(root)
+        .env("TG_SWHFOREST", "0")
+        .output()
+        .unwrap();
+    assert!(unpruned.status.success());
+    let unpruned_json: Value = serde_json::from_slice(&unpruned.stdout).unwrap();
+
+    let pruned_cold = Command::new(env!("CARGO_BIN_EXE_tg"))
+        .args([
+            "run",
+            "--lang",
+            "python",
+            "--json",
+            "def $F($$$ARGS): return $EXPR",
+        ])
+        .arg(root)
+        .env("TG_SWHFOREST", "1")
+        .env("TG_SWHFOREST_TELEMETRY", "1")
+        .output()
+        .unwrap();
+    assert!(pruned_cold.status.success());
+    let pruned_cold_json: Value = serde_json::from_slice(&pruned_cold.stdout).unwrap();
+    assert_eq!(pruned_cold_json["matches"], unpruned_json["matches"]);
+    let stderr_cold = String::from_utf8_lossy(&pruned_cold.stderr);
+    assert!(
+        stderr_cold.contains("[swhforest] total=3"),
+        "stderr={stderr_cold}"
+    );
+    assert!(
+        stderr_cold.contains("cache_misses=3"),
+        "stderr={stderr_cold}"
+    );
+
+    let pruned_warm = Command::new(env!("CARGO_BIN_EXE_tg"))
+        .args([
+            "run",
+            "--lang",
+            "python",
+            "--json",
+            "def $F($$$ARGS): return $EXPR",
+        ])
+        .arg(root)
+        .env("TG_SWHFOREST", "1")
+        .env("TG_SWHFOREST_TELEMETRY", "1")
+        .output()
+        .unwrap();
+    assert!(pruned_warm.status.success());
+    let stderr_warm = String::from_utf8_lossy(&pruned_warm.stderr);
+    assert!(stderr_warm.contains("cache_hits=3"), "stderr={stderr_warm}");
+    assert!(
+        stderr_warm.contains("cache_misses=0"),
+        "stderr={stderr_warm}"
+    );
+}

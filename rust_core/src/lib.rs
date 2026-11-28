@@ -77,6 +77,7 @@ pub mod runtime_paths;
 pub mod safe_write;
 pub mod search_error;
 mod search_file_open;
+pub mod structural_index;
 pub mod win_job;
 
 use crate::backend_ast::AstBackend;

@@ -239,6 +239,33 @@ pub(super) fn collect_rust_function_signature_matches(
     matches
 }
 
+pub(super) fn common_ancestor_dir(files: &[PathBuf]) -> PathBuf {
+    let Some(first) = files.first() else {
+        return PathBuf::from(".");
+    };
+    let mut ancestor = first
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    for file in &files[1..] {
+        let parent = file
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        while !parent.starts_with(&ancestor) {
+            if !ancestor.pop() {
+                return PathBuf::from(".");
+            }
+        }
+    }
+    if ancestor.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        ancestor
+    }
+}
+
 pub(super) fn search_path_with_prefilter(
     pattern: &CompiledAstPattern,
     lang: SupportLang,
@@ -257,7 +284,17 @@ pub(super) fn search_path_with_prefilter(
         return AstBackend::search_file_static(pattern, lang, prefilter_literal.as_deref(), path);
     }
 
-    let files = collect_ast_search_files(path, lang)?;
+    let mut files = collect_ast_search_files(path, lang)?;
+    if prefilter_enabled {
+        let query_bits = crate::structural_index::extract_pattern_query_bits(
+            &pattern.pattern,
+            lang,
+            pattern.rust_function_signature_fallback.is_some(),
+        );
+        let (filtered, _stats) =
+            crate::structural_index::filter_candidates_with_stats(path, lang, &files, query_bits);
+        files = filtered;
+    }
     let per_file_matches: Result<Vec<Vec<AstMatch>>> = files
         .par_iter()
         .map(|file| {
@@ -302,7 +339,17 @@ pub(super) fn search_path_for_cli(
         }]);
     }
 
-    let files = collect_ast_search_files(path, lang)?;
+    let mut files = collect_ast_search_files(path, lang)?;
+    if prefilter_enabled {
+        let query_bits = crate::structural_index::extract_pattern_query_bits(
+            &pattern.pattern,
+            lang,
+            pattern.rust_function_signature_fallback.is_some(),
+        );
+        let (filtered, _stats) =
+            crate::structural_index::filter_candidates_with_stats(path, lang, &files, query_bits);
+        files = filtered;
+    }
     let per_file_matches: Result<Vec<Vec<AstCliMatch>>> = files
         .par_iter()
         .map(|file| {
@@ -420,8 +467,26 @@ pub(super) fn extract_prefilter_literal(pattern: &Pattern) -> Option<String> {
 }
 
 pub(super) fn load_search_source(file: &Path) -> Result<Option<String>> {
-    let bytes = std::fs::read(file)
+    use std::io::Read;
+
+    let mut handle = std::fs::File::open(file)
         .with_context(|| format!("failed to read source file {}", file.display()))?;
+    let mut bytes = if let Ok(meta) = handle.metadata() {
+        let len = meta.len();
+        if len > MAX_REWRITE_FILE_BYTES {
+            return Ok(None);
+        }
+        Vec::with_capacity(len as usize)
+    } else {
+        Vec::new()
+    };
+    (&mut handle)
+        .take(MAX_REWRITE_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("failed to read source file {}", file.display()))?;
+    if bytes.len() as u64 > MAX_REWRITE_FILE_BYTES {
+        return Ok(None);
+    }
     if bytes.is_empty() || has_binary_bytes(&bytes) {
         return Ok(None);
     }
@@ -613,6 +678,18 @@ mod tests {
         let target = crate::safe_write::AnchoredTarget::open(&file).unwrap();
 
         assert!(load_rewrite_source(&file, &target).unwrap().is_none());
+    }
+
+    #[test]
+    fn load_search_source_skips_files_over_size_limit() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("large_search.py");
+        fs::File::create(&file)
+            .unwrap()
+            .set_len(MAX_REWRITE_FILE_BYTES + 1)
+            .unwrap();
+
+        assert!(load_search_source(&file).unwrap().is_none());
     }
 
     #[test]

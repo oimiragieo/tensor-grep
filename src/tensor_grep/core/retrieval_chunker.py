@@ -37,11 +37,14 @@ from typing import Any
 from tensor_grep.core.lang_suffixes import JS_TS_SUFFIXES, TS_SUFFIXES
 
 MAX_CHUNKS: int = 100_000
+MAX_CHUNK_FILE_BYTES: int = 16 * 1024 * 1024
+MAX_CAST_DEPTH: int = 64
 
 # The env var that opts a caller into cAST structural chunking. Anything other than this exact
 # value (including unset) keeps today's line-window behavior byte-identical.
 CHUNKER_MODE_ENV_VAR = "TG_CHUNKER"
 _STRUCTURAL_MODE_VALUE = "structural"
+AUTO_CHUNKER_MODE = "auto"
 STRUCTURAL_CHUNKER_MODE = "structural"
 FIXED_WINDOW_CHUNKER_MODE = "fixed-window"
 
@@ -53,6 +56,25 @@ _STRUCTURAL_CHARS_PER_LINE = 40
 DEFAULT_STRUCTURAL_BUDGET = 30 * _STRUCTURAL_CHARS_PER_LINE  # 1200
 
 _STRUCTURAL_JS_SUFFIXES = JS_TS_SUFFIXES - TS_SUFFIXES
+_PYTHON_SUFFIXES = frozenset({".py", ".pyi", ".pyw"})
+_C_SUFFIXES = frozenset({".c", ".h"})
+_CPP_SUFFIXES = frozenset({".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx"})
+_SEQUENCE_CONTAINER_NODE_TYPES = frozenset({
+    "module",
+    "program",
+    "source_file",
+    "translation_unit",
+    "block",
+    "suite",
+    "statement_block",
+    "compound_statement",
+    "declaration_list",
+    "class_body",
+    "field_declaration_list",
+    "enum_variant_list",
+    "namespace_definition",
+    "block_statement",
+})
 
 
 @dataclass(frozen=True)
@@ -65,14 +87,18 @@ class Chunk:
     text: str
 
 
-def current_chunker_mode() -> str:
-    """The chunker mode :func:`chunk_file` will use right now, per ``TG_CHUNKER``.
+def current_chunker_mode(chunk_mode: str | None = None) -> str:
+    """The chunker mode :func:`chunk_file` will use right now.
 
     Exposed so ``semantic_index.py`` can fold the active mode into its persisted index's
     schema/version key -- a structural-chunked index and a fixed-window index must never silently
     fuse (the silent-mixed-chunker bug class), so the persisted meta records which mode built it
     and the loader refuses to reuse an index built under a different mode.
     """
+    if chunk_mode == STRUCTURAL_CHUNKER_MODE:
+        return STRUCTURAL_CHUNKER_MODE
+    if chunk_mode == FIXED_WINDOW_CHUNKER_MODE:
+        return FIXED_WINDOW_CHUNKER_MODE
     if os.environ.get(CHUNKER_MODE_ENV_VAR) == _STRUCTURAL_MODE_VALUE:
         return STRUCTURAL_CHUNKER_MODE
     return FIXED_WINDOW_CHUNKER_MODE
@@ -95,18 +121,19 @@ def chunk_file(
     *,
     chunk_size: int = 30,
     overlap: int = 5,
+    chunk_mode: str | None = None,
 ) -> list[Chunk]:
     """Split ``file_path`` into ``chunk_size``-ish windows, line-window by default.
 
     Returns an empty list for unreadable, binary, or empty files. Raises ``RuntimeError`` if the
     file would produce more than :data:`MAX_CHUNKS` chunks (a loud failure beats a silent OOM).
 
-    When ``TG_CHUNKER=structural`` is set in the environment, dispatches to
+    When ``chunk_mode="structural"`` or ``TG_CHUNKER=structural`` is active, dispatches to
     :func:`chunk_file_structural` instead (mapping ``chunk_size``/``overlap`` onto its
-    char-budget/overlap-context contract) -- see the module docstring. Unset (or any other value)
-    is byte-identical to the pre-cAST implementation.
+    char-budget/overlap-context contract) -- see the module docstring. ``chunk_mode="auto"``
+    or ``None`` with ``TG_CHUNKER`` unset stays byte-identical to pre-cAST line windows.
     """
-    if current_chunker_mode() == STRUCTURAL_CHUNKER_MODE:
+    if current_chunker_mode(chunk_mode) == STRUCTURAL_CHUNKER_MODE:
         if _looks_like_binary_file(Path(file_path)):
             return []
         budget = max(1, chunk_size) * _STRUCTURAL_CHARS_PER_LINE
@@ -136,8 +163,25 @@ def decode_text_with_bom(data: bytes) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
-def _read_text_with_bom(file_path: Path) -> str:
-    return decode_text_with_bom(file_path.read_bytes())
+def _read_bounded_file_bytes(file_path: Path, max_bytes: int | None = None) -> bytes | None:
+    limit = MAX_CHUNK_FILE_BYTES if max_bytes is None else max_bytes
+    try:
+        with file_path.open("rb") as handle:
+            if os.fstat(handle.fileno()).st_size > limit:
+                return None
+            data = handle.read(limit + 1)
+    except OSError:
+        return None
+    if len(data) > limit:
+        return None
+    return data
+
+
+def _read_text_with_bom(file_path: Path, max_bytes: int | None = None) -> str | None:
+    data = _read_bounded_file_bytes(file_path, max_bytes=max_bytes)
+    if data is None:
+        return None
+    return decode_text_with_bom(data)
 
 
 def _chunk_file_line_windows(
@@ -149,11 +193,11 @@ def _chunk_file_line_windows(
     """The original (pre-cAST) line-window chunker. Kept as a private helper so both
     :func:`chunk_file`'s default path and :func:`chunk_file_structural`'s fail-open fallback share
     one implementation."""
-    if _looks_like_binary_file(Path(file_path)):
+    path_obj = Path(file_path)
+    if _looks_like_binary_file(path_obj):
         return []
-    try:
-        raw = _read_text_with_bom(Path(file_path))
-    except OSError:
+    raw = _read_text_with_bom(path_obj)
+    if raw is None:
         return []
 
     lines = raw.splitlines(keepends=True)
@@ -191,84 +235,91 @@ def _chunk_file_line_windows(
 # ---------------------------------------------------------------------------
 
 
-@lru_cache(maxsize=1)
-def _structural_python_parser() -> Any | None:
+def _make_ts_parser(raw_language: Any) -> Any:
+    import tree_sitter
+
+    return tree_sitter.Parser(tree_sitter.Language(raw_language))
+
+
+@lru_cache(maxsize=16)
+def _load_structural_parser(lang_key: str) -> Any | None:
     try:
-        import tree_sitter
-        import tree_sitter_python
+        if lang_key == "python":
+            import tree_sitter_python
+
+            return _make_ts_parser(tree_sitter_python.language())
+        if lang_key == "javascript":
+            import tree_sitter_javascript
+
+            return _make_ts_parser(tree_sitter_javascript.language())
+        if lang_key == "typescript":
+            import tree_sitter_typescript
+
+            return _make_ts_parser(tree_sitter_typescript.language_typescript())
+        if lang_key == "tsx":
+            import tree_sitter_typescript
+
+            return _make_ts_parser(tree_sitter_typescript.language_tsx())
+        if lang_key == "rust":
+            import tree_sitter_rust
+
+            return _make_ts_parser(tree_sitter_rust.language())
+        if lang_key == "go":
+            import tree_sitter_go
+
+            return _make_ts_parser(tree_sitter_go.language())
+        if lang_key == "java":
+            import tree_sitter_java
+
+            return _make_ts_parser(tree_sitter_java.language())
+        if lang_key == "c":
+            import tree_sitter_c
+
+            return _make_ts_parser(tree_sitter_c.language())
+        if lang_key == "cpp":
+            import tree_sitter_cpp
+
+            return _make_ts_parser(tree_sitter_cpp.language())
+        if lang_key == "csharp":
+            import tree_sitter_c_sharp
+
+            return _make_ts_parser(tree_sitter_c_sharp.language())
+        if lang_key == "php":
+            import tree_sitter_php
+
+            return _make_ts_parser(tree_sitter_php.language_php())
     except ImportError:
         return None
-    language = tree_sitter.Language(tree_sitter_python.language())
-    return tree_sitter.Parser(language)
-
-
-@lru_cache(maxsize=1)
-def _structural_javascript_parser() -> Any | None:
-    try:
-        import tree_sitter
-        import tree_sitter_javascript
-    except ImportError:
-        return None
-    language = tree_sitter.Language(tree_sitter_javascript.language())
-    return tree_sitter.Parser(language)
-
-
-@lru_cache(maxsize=2)
-def _structural_typescript_parser(*, tsx: bool) -> Any | None:
-    try:
-        import tree_sitter
-        import tree_sitter_typescript
-    except ImportError:
-        return None
-    raw_language = (
-        tree_sitter_typescript.language_tsx()
-        if tsx
-        else tree_sitter_typescript.language_typescript()
-    )
-    language = tree_sitter.Language(raw_language)
-    return tree_sitter.Parser(language)
-
-
-@lru_cache(maxsize=1)
-def _structural_rust_parser() -> Any | None:
-    try:
-        import tree_sitter
-        import tree_sitter_rust
-    except ImportError:
-        return None
-    language = tree_sitter.Language(tree_sitter_rust.language())
-    return tree_sitter.Parser(language)
-
-
-@lru_cache(maxsize=1)
-def _structural_go_parser() -> Any | None:
-    try:
-        import tree_sitter
-        import tree_sitter_go
-    except ImportError:
-        return None
-    language = tree_sitter.Language(tree_sitter_go.language())
-    return tree_sitter.Parser(language)
+    return None
 
 
 def _structural_parser_for_path(file_path: str) -> Any | None:
     """Best-effort tree-sitter parser for ``file_path``'s suffix, or ``None`` when the language is
     unregistered here or its grammar package is not installed -- either way the caller falls open
-    to line windows. Mirrors ``repo_map.py``'s per-language ``_xxx_parser()`` factories (same
-    lru_cache-per-language shape) rather than importing them: ``repo_map.py`` (cli layer) already
-    imports from ``core``, so importing back would cycle, and its module is far heavier than this
-    self-contained lookup needs."""
+    to line windows. Mirrors ``repo_map.py``'s per-language parser factories rather than importing
+    them: ``repo_map.py`` (cli layer) already imports from ``core``, so importing back would cycle.
+    """
     suffix = Path(file_path).suffix.lower()
-    if suffix == ".py":
-        return _structural_python_parser()
+    if suffix in _PYTHON_SUFFIXES:
+        return _load_structural_parser("python")
     if suffix in _STRUCTURAL_JS_SUFFIXES:
-        return _structural_javascript_parser()
+        return _load_structural_parser("javascript")
     if suffix in TS_SUFFIXES:
-        return _structural_typescript_parser(tsx=suffix == ".tsx")
+        return _load_structural_parser("tsx" if suffix == ".tsx" else "typescript")
     if suffix == ".rs":
-        return _structural_rust_parser()
+        return _load_structural_parser("rust")
     if suffix == ".go":
-        return _structural_go_parser()
+        return _load_structural_parser("go")
+    if suffix == ".java":
+        return _load_structural_parser("java")
+    if suffix in _C_SUFFIXES:
+        return _load_structural_parser("c")
+    if suffix in _CPP_SUFFIXES:
+        return _load_structural_parser("cpp")
+    if suffix == ".cs":
+        return _load_structural_parser("csharp")
+    if suffix == ".php":
+        return _load_structural_parser("php")
     return None
 
 
@@ -278,69 +329,187 @@ def _non_ws_len(text: str) -> int:
     return sum(1 for ch in text if not ch.isspace())
 
 
-def _leaf_units(node: Any, budget: int) -> list[tuple[int, int]]:
-    """Ordered ``(start_line, end_line)`` (1-based, inclusive) spans covering *node*'s full
-    extent: *node* itself if its non-whitespace span already fits ``budget`` (or it has no
-    children left to descend into -- an atomic token that still exceeds budget has nothing smaller
-    to split it into and is returned as-is), otherwise the concatenation of its children's own
-    leaf units, recursively. This is the SPLIT half of split-then-merge."""
-    start_line = node.start_point[0] + 1
-    end_line = node.end_point[0] + 1
-    children = node.children
-    if not children or _non_ws_len(node.text.decode("utf-8", errors="replace")) <= budget:
+def _line_non_ws_prefix(lines: list[str]) -> list[int]:
+    prefix = [0]
+    running = 0
+    for line in lines:
+        running += _non_ws_len(line)
+        prefix.append(running)
+    return prefix
+
+
+class _MaxChunksExceeded(Exception):
+    """Internal sentinel raised when structural span emission exceeds MAX_CHUNKS."""
+
+
+def _span_non_ws_len(span: tuple[int, int], prefix: list[int]) -> int:
+    max_line = len(prefix) - 1
+    if max_line <= 0:
+        return 0
+    start = max(1, span[0])
+    end = min(max_line, span[1])
+    if end < start:
+        return 0
+    return prefix[end] - prefix[start - 1]
+
+
+def _node_line_span(node: Any, total_lines: int) -> tuple[int, int]:
+    start_row, _ = node.start_point
+    end_row, end_col = node.end_point
+    start_line = max(1, min(total_lines, start_row + 1))
+    raw_end = end_row if (end_col == 0 and end_row > start_row) else end_row + 1
+    end_line = max(start_line, min(total_lines, raw_end))
+    return (start_line, end_line)
+
+
+def _record_span_budget(emitted: list[int], max_chunks: int, count: int = 1) -> None:
+    emitted[0] += count
+    if emitted[0] > max_chunks:
+        raise _MaxChunksExceeded
+
+
+def _slice_lines_by_budget(
+    start_line: int,
+    end_line: int,
+    line_prefix: list[int],
+    budget: int,
+    emitted: list[int],
+    max_chunks: int,
+) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    cur = start_line
+    while cur <= end_line:
+        run_end = cur
+        while run_end < end_line and _span_non_ws_len((cur, run_end + 1), line_prefix) <= budget:
+            run_end += 1
+        _record_span_budget(emitted, max_chunks)
+        spans.append((cur, run_end))
+        cur = run_end + 1
+    return spans
+
+
+def _cast_chunk_spans(
+    node: Any,
+    total_lines: int,
+    line_prefix: list[int],
+    budget: int,
+    *,
+    depth: int = 0,
+    max_depth: int | None = None,
+    max_chunks: int | None = None,
+    emitted: list[int] | None = None,
+) -> list[tuple[int, int]]:
+    """cAST (arXiv:2506.15655) sibling-scoped recursive split-then-merge over AST nodes.
+
+    Fits an entire node into one span whenever its O(1) prefix-sum non-whitespace char count
+    <= ``budget`` (or it occupies a single line). Otherwise recursively splits oversized children
+    up to ``MAX_CAST_DEPTH`` (falling back to bounded line slicing deeper) and greedily merges
+    adjacent small siblings within the same scope up to ``budget``, enforcing ``MAX_CHUNKS``
+    incrementally.
+    """
+    depth_limit = MAX_CAST_DEPTH if max_depth is None else max_depth
+    chunk_limit = MAX_CHUNKS if max_chunks is None else max_chunks
+    counter = [0] if emitted is None else emitted
+
+    start_line, end_line = _node_line_span(node, total_lines)
+    if start_line == end_line or _span_non_ws_len((start_line, end_line), line_prefix) <= budget:
+        _record_span_budget(counter, chunk_limit)
         return [(start_line, end_line)]
-    units: list[tuple[int, int]] = []
+
+    children = node.children
+    if not children:
+        return _slice_lines_by_budget(
+            start_line, end_line, line_prefix, budget, counter, chunk_limit
+        )
+    if depth >= depth_limit:
+        return _slice_lines_by_budget(
+            start_line, end_line, line_prefix, budget, counter, chunk_limit
+        )
+
+    out: list[tuple[int, int]] = []
+    pending: tuple[int, int] | None = None
+    is_seq_container = node.type in _SEQUENCE_CONTAINER_NODE_TYPES
+
     for child in children:
-        units.extend(_leaf_units(child, budget))
-    return units
-
-
-def _collapse_same_line_units(units: list[tuple[int, int]]) -> list[tuple[int, int]]:
-    """Coalesce consecutive leaf units that land on the same (or an overlapping) source line.
-
-    ``Chunk`` is line-granularity, but ``_leaf_units`` walks the AST token-by-token -- several
-    sibling tokens (e.g. a ``def`` keyword, a function name, its ``()`` parameters, and the
-    trailing ``:``) routinely share a single source line. Left un-collapsed, each of those tokens
-    would materialize as its own line-identical duplicate unit, and (since the *combined* text of
-    two same-line units never shrinks below either one's own already-over-budget length) the merge
-    step below could never fold them back together. Collapsing same-line runs BEFORE merging
-    restores one unit per distinguishable line span."""
-    if not units:
-        return []
-    collapsed: list[tuple[int, int]] = [units[0]]
-    for start, end in units[1:]:
-        last_start, last_end = collapsed[-1]
-        if start <= last_end:
-            collapsed[-1] = (last_start, max(last_end, end))
+        c_span = _node_line_span(child, total_lines)
+        child_fits = (
+            c_span[0] == c_span[1]
+            or not child.children
+            or _span_non_ws_len(c_span, line_prefix) <= budget
+        )
+        if child_fits:
+            if pending is None:
+                pending = c_span
+            else:
+                candidate = (min(pending[0], c_span[0]), max(pending[1], c_span[1]))
+                if c_span[0] <= pending[1] or _span_non_ws_len(candidate, line_prefix) <= budget:
+                    pending = candidate
+                else:
+                    _record_span_budget(counter, chunk_limit)
+                    out.append(pending)
+                    pending = c_span
         else:
-            collapsed.append((start, end))
-    return collapsed
+            child_spans = _cast_chunk_spans(
+                child,
+                total_lines,
+                line_prefix,
+                budget,
+                depth=depth + 1,
+                max_depth=depth_limit,
+                max_chunks=chunk_limit,
+                emitted=counter,
+            )
+            if pending is not None:
+                if not is_seq_container and child_spans:
+                    merged_head = (
+                        min(pending[0], child_spans[0][0]),
+                        max(pending[1], child_spans[0][1]),
+                    )
+                    if _span_non_ws_len(merged_head, line_prefix) <= budget:
+                        child_spans[0] = merged_head
+                        pending = None
+                if pending is not None:
+                    _record_span_budget(counter, chunk_limit)
+                    out.append(pending)
+                    pending = None
+            out.extend(child_spans)
+
+    if pending is not None:
+        _record_span_budget(counter, chunk_limit)
+        out.append(pending)
+    return out
 
 
-def _merge_units(
-    units: list[tuple[int, int]],
-    lines: list[str],
+def _collapse_same_line_units(
+    spans: list[tuple[int, int]],
+    line_prefix: list[int],
     budget: int,
 ) -> list[tuple[int, int]]:
-    """Greedily coalesce adjacent spans (in document order) while their combined non-whitespace
-    text still fits ``budget`` -- the MERGE half of split-then-merge, healing the small fragments
-    ``_leaf_units`` produces (e.g. a ``def`` keyword token split from its own body) back into
-    denser chunks instead of leaving tiny leftover slivers."""
-    if not units:
-        return []
-    merged: list[tuple[int, int]] = []
-    cur_start, cur_end = units[0]
-    for start, end in units[1:]:
-        candidate_start = min(cur_start, start)
-        candidate_end = max(cur_end, end)
-        candidate_text = "".join(lines[candidate_start - 1 : candidate_end])
-        if _non_ws_len(candidate_text) <= budget:
-            cur_start, cur_end = candidate_start, candidate_end
+    """Normalize duplicate or overlapping line spans while preserving disjoint sibling boundaries."""
+    normalized: list[tuple[int, int]] = []
+    for start, end in spans:
+        if end < start:
+            continue
+        if not normalized:
+            normalized.append((start, end))
+            continue
+        prev_start, prev_end = normalized[-1]
+        if start > prev_end:
+            normalized.append((start, end))
+            continue
+        if end <= prev_end:
+            continue
+        if start <= prev_start:
+            normalized[-1] = (min(prev_start, start), end)
+            continue
+        merged = (prev_start, end)
+        if _span_non_ws_len(merged, line_prefix) <= budget:
+            normalized[-1] = merged
         else:
-            merged.append((cur_start, cur_end))
-            cur_start, cur_end = start, end
-    merged.append((cur_start, cur_end))
-    return merged
+            trimmed_start = prev_end + 1
+            if trimmed_start <= end:
+                normalized.append((trimmed_start, end))
+    return normalized
 
 
 def _materialize_structural_chunks(
@@ -380,19 +549,22 @@ def chunk_file_structural(
 
     FAIL-OPEN (never raises): falls back to :func:`chunk_file`'s plain line-window defaults
     (``chunk_size=30, overlap=5``) whenever the file's language has no tree-sitter grammar
-    registered/installed, the file can't be read or UTF-8-decoded, the parse contains a syntax
-    error (``tree.root_node.has_error``), the structural pass raises for any other reason, or the
-    resulting chunk count would itself exceed :data:`MAX_CHUNKS` (a budget pathology -- the
-    fallback's own loud MAX_CHUNKS guard still applies to a genuinely oversized file).
+    registered/installed, the file exceeds ``MAX_CHUNK_FILE_BYTES`` or can't be read, the parse
+    contains a syntax error (``tree.root_node.has_error``), the structural pass raises for any
+    other reason, or the resulting chunk count would itself exceed :data:`MAX_CHUNKS` (a budget
+    pathology -- the fallback's own loud MAX_CHUNKS guard still applies to a genuinely oversized
+    file).
     """
+    path_obj = Path(file_path)
+    if _looks_like_binary_file(path_obj):
+        return []
+
     parser = _structural_parser_for_path(file_path)
     if parser is None:
         return _chunk_file_line_windows(file_path)
 
-    try:
-        with open(file_path, "rb") as handle:
-            source_bytes = handle.read()
-    except OSError:
+    source_bytes = _read_bounded_file_bytes(path_obj)
+    if source_bytes is None:
         return _chunk_file_line_windows(file_path)
 
     if not source_bytes:
@@ -403,24 +575,20 @@ def chunk_file_structural(
         if tree.root_node.has_error:
             return _chunk_file_line_windows(file_path)
 
-        # Re-read in text mode (universal newlines) for the line list used to materialize chunk
-        # text -- matches `_chunk_file_line_windows`'s own read exactly (CRLF -> LF), so a chunk's
-        # `.text` is never byte-for-byte divergent from what the line-window chunker would have
-        # produced for the same lines. Row/column numbers from `tree`, parsed against the raw
-        # bytes above, still line up: both `str.splitlines()` and tree-sitter's own row counting
-        # treat a CRLF pair as a single line break.
         text = decode_text_with_bom(source_bytes)
         lines = text.splitlines(keepends=True)
         if not lines:
             return []
 
-        raw_units = _leaf_units(tree.root_node, budget)
-        if not raw_units:
+        line_prefix = _line_non_ws_prefix(lines)
+        merged_spans = _cast_chunk_spans(tree.root_node, len(lines), line_prefix, budget)
+        merged_spans = _collapse_same_line_units(merged_spans, line_prefix, budget)
+        if not merged_spans or len(merged_spans) > MAX_CHUNKS:
             return _chunk_file_line_windows(file_path)
 
-        line_units = _collapse_same_line_units(raw_units)
-        merged_spans = _merge_units(line_units, lines, budget)
         chunks = _materialize_structural_chunks(file_path, merged_spans, lines, overlap_context)
+    except _MaxChunksExceeded:
+        return _chunk_file_line_windows(file_path)
     except Exception:
         return _chunk_file_line_windows(file_path)
 

@@ -384,8 +384,17 @@ impl AstBackend {
         let compiled_pattern = compile_ast_pattern(pattern, language)?;
 
         let prefilter_literal = extract_prefilter_literal(&compiled_pattern.pattern);
+        let query_bits = crate::structural_index::extract_pattern_query_bits(
+            &compiled_pattern.pattern,
+            language,
+            compiled_pattern.rust_function_signature_fallback.is_some(),
+        );
+        let scope_dir = common_ancestor_dir(files);
+        let (candidate_files, _stats) = crate::structural_index::filter_candidates_with_stats(
+            &scope_dir, language, files, query_bits,
+        );
 
-        let per_file_matches: Result<Vec<Vec<AstCliMatch>>> = files
+        let per_file_matches: Result<Vec<Vec<AstCliMatch>>> = candidate_files
             .par_iter()
             .map(|file| {
                 AstBackend::search_file_for_cli_static(
@@ -397,14 +406,11 @@ impl AstBackend {
             })
             .collect();
 
-        Ok(files
-            .iter()
+        Ok(candidate_files
+            .into_iter()
             .zip(per_file_matches?)
             .filter_map(|(file, matches)| {
-                (!matches.is_empty()).then_some(AstCliFileMatches {
-                    file: file.clone(),
-                    matches,
-                })
+                (!matches.is_empty()).then_some(AstCliFileMatches { file, matches })
             })
             .collect())
     }

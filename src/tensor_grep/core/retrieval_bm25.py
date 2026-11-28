@@ -56,9 +56,9 @@ class Bm25Index:
         if not q_terms:
             return []
 
-        # Dedupe query terms: split_terms can repeat a token (camelCase "cacheCache" ->
-        # ["cache", "cache"]), which would double-count its BM25 contribution. IDF build uses
-        # set(terms), so scoring must sum once per unique query term (standard Okapi BM25).
+        # Dedupe query terms: split_terms emits full identifiers plus repeated sub-tokens
+        # (e.g. "cacheCache" -> ["cachecache", "cache", "cache"]), which would double-count
+        # BM25 contribution. IDF build uses set(terms), so scoring sums once per unique term.
         unique_terms = list(dict.fromkeys(q_terms))
         scored: dict[int, float] = {}
         for i, tf in enumerate(self._tf):

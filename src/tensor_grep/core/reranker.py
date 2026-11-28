@@ -137,6 +137,7 @@ def _chunk_corpus_with_total_cap(
     *,
     chunk_size: int,
     overlap: int,
+    chunk_mode: str | None = None,
 ) -> tuple[list[Chunk], str | None]:
     """Chunk every file in ``file_paths`` in order, STOPPING before the accumulated chunk count
     would exceed :func:`_rank_corpus_chunk_cap` -- the chokepoint fix for #128d (MED-1): plain
@@ -164,7 +165,12 @@ def _chunk_corpus_with_total_cap(
     fallback_reason: str | None = None
     chunked_file_count = 0
     for path in file_paths:
-        chunks.extend(chunk_file(path, chunk_size=chunk_size, overlap=overlap))
+        if chunk_mode is not None:
+            chunks.extend(
+                chunk_file(path, chunk_size=chunk_size, overlap=overlap, chunk_mode=chunk_mode)
+            )
+        else:
+            chunks.extend(chunk_file(path, chunk_size=chunk_size, overlap=overlap))
         chunked_file_count += 1
         if len(chunks) > cap:
             fallback_reason = (
@@ -184,6 +190,7 @@ def rerank_by_bm25(
     *,
     chunk_size: int = 30,
     overlap: int = 5,
+    chunk_mode: str | None = None,
     index: Bm25Index | None = None,
 ) -> SearchResult:
     """Return a copy of ``result`` with matches re-sorted by best BM25 chunk score (desc).
@@ -199,7 +206,7 @@ def rerank_by_bm25(
     corpus_cap_reason: str | None = None
     if index is None:
         chunks, corpus_cap_reason = _chunk_corpus_with_total_cap(
-            file_paths, chunk_size=chunk_size, overlap=overlap
+            file_paths, chunk_size=chunk_size, overlap=overlap, chunk_mode=chunk_mode
         )
         index = Bm25Index(chunks)
 
@@ -791,6 +798,7 @@ def rerank_hybrid(
     *,
     chunk_size: int = 30,
     overlap: int = 5,
+    chunk_mode: str | None = None,
     k: int = DEFAULT_K,
     bm25_index: Bm25Index | None = None,
     dense_index: DenseIndex | None = None,
@@ -836,7 +844,7 @@ def rerank_hybrid(
     corpus_cap_reason: str | None = None
     if bm25_index is None:
         chunks, corpus_cap_reason = _chunk_corpus_with_total_cap(
-            file_paths, chunk_size=chunk_size, overlap=overlap
+            file_paths, chunk_size=chunk_size, overlap=overlap, chunk_mode=chunk_mode
         )
         bm25_index = Bm25Index(chunks)
     chunks = bm25_index.chunks
