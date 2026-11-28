@@ -43,30 +43,18 @@ def _session_status(payload: dict[str, Any]) -> tuple[str, str | None]:
     return _STATUS_CURRENT, None
 
 
-def _collect_repo_merkle_candidates(cache_root: Path) -> tuple[list[Path], list[Path], bool]:
-    from tensor_grep.cli import lang_registry, repo_map
-
-    cap = repo_map.DEFAULT_AGENT_REPO_MAP_LIMIT
-    walked_all = repo_map._iter_repo_files(cache_root, max_files=cap + 1)
-    truncated = len(walked_all) > cap
-    walked = walked_all[:cap]
-    context_files = [p for p in walked if repo_map._is_repo_context_file(p, cache_root)]
-    code_files = [p for p in context_files if lang_registry.spec_for_path(p) is not None]
-    return code_files, context_files, truncated
-
-
 def _unified_cache_status(root: Path) -> tuple[dict[str, Any] | None, str | None, str | None]:
     from tensor_grep.cli.repo_map_fast_cache import resolve_canonical_cache_root
     from tensor_grep.cli.unified_cache import (
         MANIFEST_REL_PATH,
         check_view_freshness,
-        compute_generation_merkle_root,
+        compute_canonical_merkle_contract,
         load_unified_manifest,
     )
 
     cache_root = resolve_canonical_cache_root(root)
     manifest_path = cache_root / MANIFEST_REL_PATH
-    if not manifest_path.exists():
+    if not manifest_path.exists() and not manifest_path.is_symlink():
         return None, None, None
 
     manifest = load_unified_manifest(cache_root)
@@ -83,9 +71,12 @@ def _unified_cache_status(root: Path) -> tuple[dict[str, Any] | None, str | None
             unverified_detail,
         )
 
-    code_files, context_files, walked_truncated = _collect_repo_merkle_candidates(cache_root)
-    if walked_truncated:
-        trunc_detail = "repository file walk exceeded scan_limit"
+    contract = compute_canonical_merkle_contract(cache_root)
+    if contract is None:
+        trunc_detail = (
+            "repository file walk or source-address verification was incomplete "
+            "(scan_limit, deadline, confinement, or unreadable path)"
+        )
         return (
             {
                 "root": str(cache_root),
@@ -96,12 +87,10 @@ def _unified_cache_status(root: Path) -> tuple[dict[str, Any] | None, str | None
             _STATUS_UNKNOWN,
             trunc_detail,
         )
-    merkle_code = compute_generation_merkle_root(cache_root, code_files)
-    matched_merkle: str | None = merkle_code if merkle_code == manifest.get("merkle_root") else None
-    if matched_merkle is None:
-        merkle_context = compute_generation_merkle_root(cache_root, context_files)
-        if merkle_context == manifest.get("merkle_root"):
-            matched_merkle = merkle_context
+    merkle_context, _source_address = contract
+    matched_merkle: str | None = (
+        merkle_context if merkle_context == manifest.get("merkle_root") else None
+    )
 
     raw_views = manifest.get("views")
     views_dict = raw_views if isinstance(raw_views, dict) else {}
@@ -172,6 +161,7 @@ def check_freshness(root: Path) -> dict[str, Any]:
             f"could not read the session index for {root} ({type(exc).__name__}). "
             "Freshness is UNRESOLVED, not proven current."
         )
+        payload["status"] = _STATUS_UNKNOWN
         return payload
 
     for record in records:
@@ -230,6 +220,13 @@ def check_freshness(root: Path) -> dict[str, Any]:
             f"{payload['unknown_count']} session(s) could not be checked; their freshness is "
             "UNRESOLVED, not current."
         )
+
+    if payload["stale_count"] > 0:
+        payload["status"] = _STATUS_STALE
+    elif payload.get("result_incomplete") or payload["unknown_count"] > 0:
+        payload["status"] = _STATUS_UNKNOWN
+    else:
+        payload["status"] = "fresh"
 
     return payload
 

@@ -16,7 +16,7 @@ import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from tensor_grep.cli.repo_map_fast_cache import resolve_canonical_cache_root
 from tensor_grep.cli.symbols_cache_auth import load_machine_key
@@ -26,7 +26,13 @@ from tensor_grep.cli.symbols_cache_io import (
     publish_confined,
     read_confined,
 )
-from tensor_grep.io.confined import validate_confined_parent_prefix
+from tensor_grep.io.confined import (
+    _confined_relative_parts,
+    _pin_windows_parents,
+    _real_components,
+    _verify_open_directory,
+    _verify_parents,
+)
 
 MANIFEST_REL_PATH = Path(".tg_cache") / "manifest_v1.json"
 MANIFEST_SCHEMA_VERSION = 1
@@ -39,7 +45,8 @@ _VIEW_DEFAULT_PATHS: dict[str, str] = {
     "symbols_v1": ".tg_cache/symbols_v1/metadata.sqlite3",
     "graph_v1": ".tg_cache/graph_v1/incremental_edges.sqlite3",
     "hybrid_v1": ".tg_cache/hybrid_v1/index.sqlite3",
-    "index_v1": ".tg_cache/index_v1/trigram.idx",
+    "index_v1": ".tg_cache/index_v1",
+    "prepare_v1": ".tg_cache/prepare_v1/repo_map_cache.json",
 }
 
 
@@ -87,50 +94,234 @@ def _sign_manifest(secret: bytes, payload_json: str) -> str:
     ).hexdigest()
 
 
-def _lstat_regular(path: Path) -> tuple[int, int] | None:
+def _validate_stat_regular(
+    st: os.stat_result,
+    *,
+    max_bytes: int | None = None,
+    require_single_link: bool = False,
+) -> None:
+    if (
+        not stat.S_ISREG(st.st_mode)
+        or (getattr(st, "st_file_attributes", 0) & _REPARSE_ATTR)
+        or (require_single_link and st.st_nlink != 1)
+        or (max_bytes is not None and st.st_size > max_bytes)
+    ):
+        raise OSError("confined path is not an eligible regular file")
+
+
+def _open_posix_dir_chain(
+    root: Path,
+    rel_dir_parts: tuple[str, ...],
+    parents: list[tuple[Path, tuple[int, int]]],
+) -> int:
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    cur_fd = os.open(root, dir_flags)
     try:
-        st = path.lstat()
-    except OSError:
-        return None
-    if not stat.S_ISREG(st.st_mode) or (getattr(st, "st_file_attributes", 0) & 0x400):
-        return None
-    return int(st.st_mtime_ns), int(st.st_size)
+        _verify_open_directory(cur_fd, [parents[0]])
+        for idx, part in enumerate(rel_dir_parts, start=1):
+            next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = next_fd
+            _verify_open_directory(cur_fd, [parents[idx]])
+        return cur_fd
+    except BaseException:
+        try:
+            os.close(cur_fd)
+        except OSError:
+            pass
+        raise
+
+
+def _consume_opened_regular_fd(
+    fd: int,
+    initial: os.stat_result,
+    *,
+    mode: Literal["stat", "read", "hash"],
+    max_bytes: int | None = None,
+    require_single_link: bool = False,
+) -> tuple[Any, os.stat_result]:
+    try:
+        handle = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with handle:
+        opened = os.fstat(handle.fileno())
+        _validate_stat_regular(opened, max_bytes=max_bytes, require_single_link=require_single_link)
+        if (opened.st_dev, opened.st_ino) != (initial.st_dev, initial.st_ino):
+            raise OSError("confined opened object identity mismatch")
+        result: Any
+        if mode == "stat":
+            result = (int(opened.st_mtime_ns), int(opened.st_size))
+        elif mode == "read":
+            limit = max_bytes if max_bytes is not None else MANIFEST_MAX_BYTES
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = handle.read(min(64 * 1024, limit + 1 - total))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > limit:
+                    raise OSError("confined read exceeds byte limit")
+                chunks.append(chunk)
+            result = b"".join(chunks)
+        else:
+            limit = max_bytes if max_bytes is not None else _MAX_ARTIFACT_HASH_BYTES
+            hasher = hashlib.sha256()
+            total = 0
+            while True:
+                chunk = handle.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > limit:
+                    raise OSError("confined artifact exceeds byte limit")
+                hasher.update(chunk)
+            result = hasher.hexdigest()
+        after = os.fstat(handle.fileno())
+    _validate_stat_regular(after, max_bytes=max_bytes, require_single_link=require_single_link)
+    if (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns) != (
+        opened.st_dev,
+        opened.st_ino,
+        opened.st_size,
+        opened.st_mtime_ns,
+        opened.st_ctime_ns,
+    ):
+        raise OSError("confined source changed during read")
+    return result, opened
+
+
+def _confined_regular_at_posix_dir(
+    parent_fd: int,
+    name: str,
+    parents: list[tuple[Path, tuple[int, int]]],
+    *,
+    mode: Literal["stat", "read", "hash"],
+    max_bytes: int | None = None,
+    require_single_link: bool = False,
+) -> Any:
+    initial = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    _validate_stat_regular(initial, max_bytes=max_bytes, require_single_link=require_single_link)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    fd = os.open(name, flags, dir_fd=parent_fd)
+    try:
+        result, opened = _consume_opened_regular_fd(
+            fd,
+            initial,
+            mode=mode,
+            max_bytes=max_bytes,
+            require_single_link=require_single_link,
+        )
+    except BaseException:
+        # os.fdopen takes ownership once called; if os.open succeeded and fdopen wasn't reached,
+        # no exception can happen before os.fdopen except MemoryError, where close is safe to skip.
+        raise
+    current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    _validate_stat_regular(current, max_bytes=max_bytes, require_single_link=require_single_link)
+    if (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino):
+        raise OSError("confined source replaced during read")
+    _verify_parents(parents)
+    return result
+
+
+def _confined_regular_op(
+    root: Path,
+    path: Path,
+    *,
+    mode: Literal["stat", "read", "hash"],
+    max_bytes: int | None = None,
+    require_single_link: bool = False,
+) -> Any:
+    from tensor_grep.io.root_probe import open_regular_nontraversing_fd
+
+    rel_parts = _confined_relative_parts(root, path)
+    parents = _real_components(root, path)
+    if os.name == "posix":
+        parent_fd = _open_posix_dir_chain(root, rel_parts[:-1], parents)
+        try:
+            return _confined_regular_at_posix_dir(
+                parent_fd,
+                rel_parts[-1],
+                parents,
+                mode=mode,
+                max_bytes=max_bytes,
+                require_single_link=require_single_link,
+            )
+        finally:
+            os.close(parent_fd)
+    with _pin_windows_parents(parents):
+        initial = path.lstat()
+        _validate_stat_regular(
+            initial, max_bytes=max_bytes, require_single_link=require_single_link
+        )
+        fd = open_regular_nontraversing_fd(path)
+        if fd is None:
+            raise OSError("confined path cannot be opened non-traversing")
+        result, opened = _consume_opened_regular_fd(
+            fd,
+            initial,
+            mode=mode,
+            max_bytes=max_bytes,
+            require_single_link=require_single_link,
+        )
+        current = path.lstat()
+        _validate_stat_regular(
+            current, max_bytes=max_bytes, require_single_link=require_single_link
+        )
+        if (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino):
+            raise OSError("confined source replaced during read")
+        _verify_parents(parents)
+        return result
 
 
 def collect_source_address_entries(
     repo_root: Path,
     files: Iterable[str | Path],
+    *,
+    strict: bool = False,
+    deadline_monotonic: float | None = None,
 ) -> list[tuple[str, int, int]]:
     """Collect sorted ``(rel_posix_path, mtime_ns, size)`` entries for regular files."""
     input_root = Path(repo_root).expanduser().resolve()
     resolved_root = resolve_canonical_cache_root(input_root)
     entries_by_rel: dict[str, tuple[int, int]] = {}
     for raw in files:
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            if strict:
+                raise OSError("source address collection deadline exceeded")
+            break
         fp = Path(raw)
+        if ".." in fp.parts:
+            if strict:
+                raise ValueError(f"parent traversal not allowed in canonical source path: {raw}")
+            continue
         if fp.is_absolute():
             abs_fp = fp
         else:
             candidate_root = resolved_root / fp
             abs_fp = (
                 candidate_root
-                if candidate_root.exists() or input_root == resolved_root
+                if os.path.lexists(candidate_root) or input_root == resolved_root
                 else input_root / fp
             )
         try:
-            rel_posix = abs_fp.relative_to(resolved_root).as_posix()
-        except ValueError:
-            try:
-                rel_posix = abs_fp.resolve(strict=False).relative_to(resolved_root).as_posix()
-            except ValueError:
-                continue
-        if not rel_posix or rel_posix.startswith(".."):
+            rel_parts = _confined_relative_parts(resolved_root, abs_fp)
+        except (OSError, ValueError):
+            if strict:
+                raise
             continue
+        rel_posix = "/".join(rel_parts)
         try:
-            validate_confined_parent_prefix(resolved_root, abs_fp)
+            stat_pair = _confined_regular_op(resolved_root, abs_fp, mode="stat")
         except OSError:
-            continue
-        stat_pair = _lstat_regular(abs_fp)
-        if stat_pair is None:
+            if strict:
+                raise
             continue
         entries_by_rel[rel_posix] = stat_pair
     return [(rel, mtime_ns, size) for rel, (mtime_ns, size) in sorted(entries_by_rel.items())]
@@ -161,11 +352,19 @@ def compute_generation_merkle_root(
 def build_source_address_contract(
     repo_root: Path,
     files: Iterable[str | Path],
+    *,
+    strict: bool = False,
+    deadline_monotonic: float | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Build generation Merkle root and source-address contract dictionary."""
     scope_root = Path(repo_root).resolve()
     resolved_root = resolve_canonical_cache_root(scope_root)
-    entries = collect_source_address_entries(scope_root, files)
+    entries = collect_source_address_entries(
+        scope_root,
+        files,
+        strict=strict,
+        deadline_monotonic=deadline_monotonic,
+    )
     if not entries:
         merkle_root = hashlib.sha256(b"tg-merkle-empty-v1\0").hexdigest()
     else:
@@ -190,42 +389,77 @@ def build_source_address_contract(
     return merkle_root, contract
 
 
+def collect_canonical_repo_files(
+    repo_root: Path,
+    *,
+    deadline_monotonic: float | None = None,
+) -> tuple[Path, list[Path], list[Path], bool]:
+    """Collect canonical ``(cache_root, code_files, context_files, incomplete)``."""
+    from tensor_grep.cli import lang_registry, repo_map
+
+    cache_root = resolve_canonical_cache_root(repo_root)
+    cap = repo_map.DEFAULT_AGENT_REPO_MAP_LIMIT
+    deadline_flag = repo_map._DeadlineBreakFlag()
+    unreadable_flag = repo_map._UnreadablePathFlag()
+    walked_all = repo_map._iter_repo_files(
+        cache_root,
+        max_files=cap + 1,
+        deadline_monotonic=deadline_monotonic,
+        deadline_hit=deadline_flag,
+        unreadable_hit=unreadable_flag,
+    )
+    truncated = len(walked_all) > cap
+    incomplete = truncated or deadline_flag.hit or unreadable_flag.hit
+    walked = walked_all[:cap]
+    context_files = [p for p in walked if repo_map._is_repo_context_file(p, cache_root)]
+    code_files = [p for p in context_files if lang_registry.spec_for_path(p) is not None]
+    return cache_root, code_files, context_files, incomplete
+
+
+def compute_canonical_merkle_contract(
+    repo_root: Path,
+    *,
+    files: Iterable[str | Path] | None = None,
+    deadline_monotonic: float | None = None,
+) -> tuple[str, dict[str, Any]] | None:
+    """Compute canonical ``(merkle_root, source_address)`` over repo context files."""
+    try:
+        cache_root = resolve_canonical_cache_root(repo_root)
+        if files is None:
+            cache_root, _code_files, context_files, incomplete = collect_canonical_repo_files(
+                cache_root, deadline_monotonic=deadline_monotonic
+            )
+            if incomplete:
+                return None
+            target_files: Iterable[str | Path] = context_files
+        else:
+            target_files = files
+        return build_source_address_contract(
+            cache_root,
+            target_files,
+            strict=True,
+            deadline_monotonic=deadline_monotonic,
+        )
+    except (OSError, ValueError):
+        return None
+
+
 _MAX_ARTIFACT_HASH_BYTES = 512 * 1024 * 1024
 
 
 def _hash_confined_regular_artifact(repo_root: Path, path: Path) -> str | None:
-    from tensor_grep.io.root_probe import open_regular_nontraversing_fd
-
     try:
-        validate_confined_parent_prefix(repo_root, path)
-        fd = open_regular_nontraversing_fd(path)
+        return str(
+            _confined_regular_op(
+                repo_root,
+                path,
+                mode="hash",
+                max_bytes=_MAX_ARTIFACT_HASH_BYTES,
+                require_single_link=True,
+            )
+        )
     except OSError:
         return None
-    if fd is None:
-        return None
-    hasher = hashlib.sha256()
-    total = 0
-    try:
-        with os.fdopen(fd, "rb") as handle:
-            st = os.fstat(handle.fileno())
-            if (
-                not stat.S_ISREG(st.st_mode)
-                or st.st_nlink != 1
-                or st.st_size > _MAX_ARTIFACT_HASH_BYTES
-            ):
-                return None
-            validate_confined_parent_prefix(repo_root, path)
-            while True:
-                chunk = handle.read(1024 * 1024)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > _MAX_ARTIFACT_HASH_BYTES:
-                    return None
-                hasher.update(chunk)
-    except OSError:
-        return None
-    return hasher.hexdigest()
 
 
 def compute_view_artifact_fingerprint(repo_root: Path, view_name: str) -> str | None:
@@ -242,24 +476,70 @@ def compute_view_artifact_fingerprint(repo_root: Path, view_name: str) -> str | 
     if view_name == "index_v1":
         index_dir = resolved_root / ".tg_cache" / "index_v1"
         try:
-            validate_confined_parent_prefix(resolved_root, index_dir)
-            dir_st = index_dir.lstat()
+            dir_parents = _real_components(resolved_root, index_dir / "probe")
         except OSError:
             return None
-        if not stat.S_ISDIR(dir_st.st_mode) or (
-            getattr(dir_st, "st_file_attributes", 0) & _REPARSE_ATTR
-        ):
-            return None
-        candidates = sorted(index_dir.glob("*.tg_index"))
-        if not candidates:
-            return None
         digest = hashlib.sha256()
-        for candidate in candidates:
-            file_hash = _hash_confined_regular_artifact(resolved_root, candidate)
-            if file_hash is None:
+        if os.name == "posix":
+            try:
+                dir_fd = _open_posix_dir_chain(
+                    resolved_root, (".tg_cache", "index_v1"), dir_parents
+                )
+            except OSError:
                 return None
-            digest.update(f"{candidate.name}:{file_hash}\0".encode())
-        return digest.hexdigest()
+            try:
+                names = sorted(name for name in os.listdir(dir_fd) if name.endswith(".tg_index"))
+                if not names:
+                    return None
+                for name in names:
+                    try:
+                        file_hash = str(
+                            _confined_regular_at_posix_dir(
+                                dir_fd,
+                                name,
+                                dir_parents,
+                                mode="hash",
+                                max_bytes=_MAX_ARTIFACT_HASH_BYTES,
+                                require_single_link=True,
+                            )
+                        )
+                    except OSError:
+                        return None
+                    digest.update(f"{name}:{file_hash}\0".encode())
+                _verify_open_directory(dir_fd, [dir_parents[-1]])
+                _verify_parents(dir_parents)
+                return digest.hexdigest()
+            except OSError:
+                return None
+            finally:
+                os.close(dir_fd)
+        try:
+            with _pin_windows_parents(dir_parents):
+                _verify_parents(dir_parents)
+                names = []
+                with os.scandir(index_dir) as scan_entries:
+                    for entry in scan_entries:
+                        if not entry.name.endswith(".tg_index"):
+                            continue
+                        entry_st = entry.stat(follow_symlinks=False)
+                        _validate_stat_regular(
+                            entry_st,
+                            max_bytes=_MAX_ARTIFACT_HASH_BYTES,
+                            require_single_link=False,
+                        )
+                        names.append(entry.name)
+                names.sort()
+                if not names:
+                    return None
+                for name in names:
+                    win_file_hash = _hash_confined_regular_artifact(resolved_root, index_dir / name)
+                    if win_file_hash is None:
+                        return None
+                    digest.update(f"{name}:{win_file_hash}\0".encode())
+                _verify_parents(dir_parents)
+                return digest.hexdigest()
+        except OSError:
+            return None
     return None
 
 
@@ -277,47 +557,13 @@ def load_unified_manifest(
         return None
     manifest_path = resolved_root / MANIFEST_REL_PATH
     try:
-        validate_confined_parent_prefix(resolved_root, manifest_path)
-        initial = manifest_path.lstat()
-        if (
-            not stat.S_ISREG(initial.st_mode)
-            or (getattr(initial, "st_file_attributes", 0) & _REPARSE_ATTR)
-            or initial.st_nlink != 1
-            or initial.st_size > MANIFEST_MAX_BYTES
-        ):
-            return None
-        flags = (
-            os.O_RDONLY
-            | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_BINARY", 0)
-            | getattr(os, "O_NONBLOCK", 0)
+        raw_bytes = _confined_regular_op(
+            resolved_root,
+            manifest_path,
+            mode="read",
+            max_bytes=MANIFEST_MAX_BYTES,
+            require_single_link=True,
         )
-        descriptor = os.open(manifest_path, flags)
-        with os.fdopen(descriptor, "rb") as stream:
-            opened = os.fstat(stream.fileno())
-            if (
-                not stat.S_ISREG(opened.st_mode)
-                or opened.st_nlink != 1
-                or opened.st_size > MANIFEST_MAX_BYTES
-                or (opened.st_dev, opened.st_ino) != (initial.st_dev, initial.st_ino)
-            ):
-                return None
-            raw_bytes = stream.read(MANIFEST_MAX_BYTES + 1)
-            if len(raw_bytes) > MANIFEST_MAX_BYTES:
-                return None
-            after = os.fstat(stream.fileno())
-        current = manifest_path.lstat()
-        validate_confined_parent_prefix(resolved_root, manifest_path)
-        if (
-            not stat.S_ISREG(after.st_mode)
-            or after.st_nlink != 1
-            or (after.st_dev, after.st_ino) != (opened.st_dev, opened.st_ino)
-            or not stat.S_ISREG(current.st_mode)
-            or (getattr(current, "st_file_attributes", 0) & _REPARSE_ATTR)
-            or current.st_nlink != 1
-            or (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino)
-        ):
-            return None
         envelope = json.loads(raw_bytes.decode("utf-8"))
         if not isinstance(envelope, dict):
             return None
@@ -521,3 +767,152 @@ def update_view_states(
         views=views_payload,
         deadline_monotonic=deadline_monotonic,
     )
+
+
+def resolve_prepare_merkle_contract(
+    repo_root: Path,
+    repo_files: Iterable[str | Path] | None = None,
+    *,
+    deadline_monotonic: float | None = None,
+) -> tuple[str, dict[str, Any]] | None:
+    """Resolve canonical ``(merkle_root, source_address)`` for ``tg prepare``."""
+    del repo_files
+    resolved_root = Path(repo_root).expanduser().resolve()
+    return compute_canonical_merkle_contract(resolved_root, deadline_monotonic=deadline_monotonic)
+
+
+def sync_prepare_core_views(
+    repo_root: Path,
+    merkle_root: str,
+    source_address: Mapping[str, Any],
+    manifest: Mapping[str, Any] | None,
+    *,
+    symbols_ready: bool,
+    graph_ready: bool,
+    graph_view_ready: bool,
+    deadline_monotonic: float | None = None,
+) -> dict[str, Any] | None:
+    """Sync ``symbols_v1`` and ``graph_v1`` while preserving healthy ``hybrid_v1``/``index_v1``."""
+    view_updates: dict[str, tuple[bool, int]] = {
+        "symbols_v1": (symbols_ready, 1),
+        "graph_v1": (graph_ready, 1),
+    }
+    other_view_fresh = check_view_freshness(manifest, merkle_root, ("hybrid_v1", "index_v1"))
+    loaded_views = (
+        manifest.get("views")
+        if isinstance(manifest, Mapping)
+        and manifest.get("merkle_root") == merkle_root
+        and isinstance(manifest.get("views"), Mapping)
+        else None
+    )
+    artifact_fingerprints: dict[str, str | None] = {}
+    for vname in ("hybrid_v1", "index_v1"):
+        fp = compute_view_artifact_fingerprint(repo_root, vname)
+        prev_entry = loaded_views.get(vname) if loaded_views is not None else None
+        prev_fp = (
+            prev_entry.get("artifact_fingerprint") if isinstance(prev_entry, Mapping) else None
+        )
+        if bool(other_view_fresh.get(vname)) and fp is not None and prev_fp == fp:
+            continue
+        artifact_fingerprints[vname] = fp
+        raw_schema = prev_entry.get("schema_version") if isinstance(prev_entry, Mapping) else None
+        prev_schema = (
+            int(raw_schema)
+            if isinstance(raw_schema, int) and not isinstance(raw_schema, bool)
+            else 1
+        )
+        view_updates[vname] = (False, prev_schema)
+
+    views_changed = loaded_views is None or any(
+        not (
+            isinstance(loaded_views.get(vname), Mapping)
+            and loaded_views[vname].get("merkle_root") == merkle_root
+            and loaded_views[vname].get("ready") is vready
+            and loaded_views[vname].get("schema_version") == vschema
+            and (
+                vname not in artifact_fingerprints
+                or loaded_views[vname].get("artifact_fingerprint") == artifact_fingerprints[vname]
+            )
+        )
+        for vname, (vready, vschema) in view_updates.items()
+    )
+    if not graph_view_ready or not graph_ready or not symbols_ready or views_changed:
+        update_view_states(
+            repo_root,
+            merkle_root,
+            view_updates,
+            source_address=source_address,
+            deadline_monotonic=deadline_monotonic,
+            artifact_fingerprints=artifact_fingerprints,
+        )
+        return load_unified_manifest(repo_root, deadline_monotonic=deadline_monotonic)
+    return dict(manifest) if isinstance(manifest, Mapping) else None
+
+
+def sync_prepare_post_commit_views(
+    repo_root: Path,
+    rm: Mapping[str, Any],
+    manifest: Mapping[str, Any] | None,
+    merkle_root: str | None,
+    source_address: Mapping[str, Any] | None,
+    *,
+    prepare_schema_version: int,
+    has_primary_target: bool,
+    rm_truncated: bool,
+    deadline_monotonic: float | None = None,
+) -> None:
+    """Record ``prepare_v1`` (and ``symbols_v1`` when no graph target ran) after cache commit."""
+    if merkle_root is None or source_address is None:
+        contract = resolve_prepare_merkle_contract(repo_root, deadline_monotonic=deadline_monotonic)
+        if contract is None:
+            return
+        merkle_root, source_address = contract
+        manifest = load_unified_manifest(repo_root, deadline_monotonic=deadline_monotonic)
+    prepare_fp = compute_view_artifact_fingerprint(repo_root, "prepare_v1")
+    prepare_ready = (
+        not bool(rm.get("partial"))
+        and not bool(rm.get("unreadable_paths"))
+        and not rm_truncated
+        and prepare_fp is not None
+    )
+    post_updates: dict[str, tuple[bool, int]] = {}
+    post_fps: dict[str, str | None] = {}
+    prepare_fresh = (
+        check_view_freshness(manifest, merkle_root, ("prepare_v1",), repo_root=repo_root).get(
+            "prepare_v1"
+        )
+        if prepare_ready
+        else False
+    )
+    loaded_prepare = (
+        manifest.get("views", {}).get("prepare_v1")
+        if isinstance(manifest, Mapping)
+        and manifest.get("merkle_root") == merkle_root
+        and isinstance(manifest.get("views"), Mapping)
+        else None
+    )
+    if (
+        not isinstance(loaded_prepare, Mapping)
+        or loaded_prepare.get("ready") is not prepare_ready
+        or loaded_prepare.get("artifact_fingerprint") != prepare_fp
+        or (prepare_ready and not prepare_fresh)
+    ):
+        post_updates["prepare_v1"] = (prepare_ready, prepare_schema_version)
+        post_fps["prepare_v1"] = prepare_fp
+    if not has_primary_target:
+        sym_ready = (
+            not bool(rm.get("partial"))
+            and not bool(rm.get("lazy_larger"))
+            and not bool(rm.get("unreadable_paths"))
+            and not rm_truncated
+        )
+        post_updates["symbols_v1"] = (sym_ready, 1)
+    if post_updates:
+        update_view_states(
+            repo_root,
+            merkle_root,
+            post_updates,
+            source_address=source_address,
+            deadline_monotonic=deadline_monotonic,
+            artifact_fingerprints=post_fps or None,
+        )

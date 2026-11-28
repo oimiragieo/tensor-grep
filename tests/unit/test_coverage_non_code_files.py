@@ -97,7 +97,8 @@ def test_coverage_unified_cache_manifest_marks_repo_complete(tmp_path: Path) -> 
     (project / ".git").mkdir()
     main_py = project / "main.py"
     main_py.write_text("def run() -> int:\n    return 1\n", encoding="utf-8")
-    (project / "README.md").write_text("# Demo\n", encoding="utf-8")
+    readme_md = project / "README.md"
+    readme_md.write_text("# Demo\n", encoding="utf-8")
 
     import sqlite3
 
@@ -124,7 +125,22 @@ def test_coverage_unified_cache_manifest_marks_repo_complete(tmp_path: Path) -> 
         else:
             conn.execute("CREATE TABLE IF NOT EXISTS _seed(x INT)")
         conn.close()
-    merkle_root, source_address = build_source_address_contract(project, [main_py])
+
+    runner = CliRunner()
+    # Code-only manifest omitting context files (README.md) must fail closed.
+    code_merkle, code_addr = build_source_address_contract(project, [main_py])
+    assert update_view_states(
+        project,
+        code_merkle,
+        {"symbols_v1": (True, 1), "graph_v1": (True, 1)},
+        source_address=code_addr,
+    )
+    code_only_result = runner.invoke(app, ["coverage", str(project), "--json"])
+    assert code_only_result.exit_code == 2, code_only_result.output
+    assert json.loads(code_only_result.stdout)["complete"] is False
+
+    # Canonical context-file manifest marks the repo complete.
+    merkle_root, source_address = build_source_address_contract(project, [main_py, readme_md])
     assert update_view_states(
         project,
         merkle_root,
@@ -132,7 +148,6 @@ def test_coverage_unified_cache_manifest_marks_repo_complete(tmp_path: Path) -> 
         source_address=source_address,
     )
 
-    runner = CliRunner()
     result = runner.invoke(app, ["coverage", str(project), "--json"])
     assert result.exit_code == 0, result.output
     payload = json.loads(result.stdout)

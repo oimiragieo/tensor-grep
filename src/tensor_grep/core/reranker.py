@@ -374,6 +374,29 @@ def _validate_hybrid_sqlite_schema(work_db: Path) -> str | None:
         conn.close()
 
 
+def _sync_hybrid_view_manifest(resolved_root: Path, *, committed_write: bool) -> None:
+    if not committed_write:
+        return
+    try:
+        from tensor_grep.cli.unified_cache import (
+            compute_canonical_merkle_contract,
+            update_view_states,
+        )
+
+        contract = compute_canonical_merkle_contract(resolved_root)
+        if contract is None:
+            return
+        merkle_root, source_address = contract
+        update_view_states(
+            resolved_root,
+            merkle_root,
+            {"hybrid_v1": (True, HYBRID_SCHEMA_VERSION)},
+            source_address=source_address,
+        )
+    except (OSError, ValueError):
+        return
+
+
 def _run_cache_fts_query(
     index: HybridSQLiteIndex,
     query: str,
@@ -384,7 +407,7 @@ def _run_cache_fts_query(
     db_path: Path | None,
     needs_publish: bool,
     telemetry: dict[str, Any] | None,
-) -> dict[str, int]:
+) -> tuple[dict[str, int], bool]:
     doc_rows = [
         {
             "doc_id": str(i),
@@ -400,6 +423,7 @@ def _run_cache_fts_query(
     if cache_root is not None:
         index.remove_missing([str(doc["doc_id"]) for doc in doc_rows])
     fts_ranks = index._fts_rankings(query, limit=len(chunks))
+    committed_write = False
     if (
         cache_root is not None
         and resolved_root is not None
@@ -417,12 +441,13 @@ def _run_cache_fts_query(
             from tensor_grep.io.confined import publish_confined
 
             payload = index.db_path.read_bytes()
-            _with_hybrid_cache_lock(
+            published_identity = _with_hybrid_cache_lock(
                 resolved_root,
                 db_path,
                 lambda: publish_confined(resolved_root, db_path, payload),
             )
-    return fts_ranks
+            committed_write = isinstance(published_identity, tuple)
+    return fts_ranks, committed_write
 
 
 def hybrid_rerank(
@@ -445,7 +470,7 @@ def hybrid_rerank(
 
     if cache_root is None:
         with HybridSQLiteIndex(":memory:") as index:
-            fts_ranks = _run_cache_fts_query(
+            fts_ranks, _committed = _run_cache_fts_query(
                 index,
                 query,
                 chunks,
@@ -479,6 +504,7 @@ def hybrid_rerank(
                 raise
 
         raw_bytes, rebuilt_reason = _with_hybrid_cache_lock(resolved_root, db_path, _read_existing)
+        committed_write = False
         with tempfile.TemporaryDirectory(prefix="tg_hybrid_") as tmpdir:
             work_db = Path(tmpdir) / "hybrid.sqlite3"
             needs_publish = raw_bytes is None
@@ -496,7 +522,7 @@ def hybrid_rerank(
                 telemetry["hybrid_index_rebuilt_reason"] = rebuilt_reason
             try:
                 with HybridSQLiteIndex(work_db) as index:
-                    fts_ranks = _run_cache_fts_query(
+                    fts_ranks, committed_write = _run_cache_fts_query(
                         index,
                         query,
                         chunks,
@@ -512,7 +538,7 @@ def hybrid_rerank(
                 for suffix in ("", "-wal", "-shm"):
                     Path(f"{work_db}{suffix}").unlink(missing_ok=True)
                 with HybridSQLiteIndex(work_db) as fresh_index:
-                    fts_ranks = _run_cache_fts_query(
+                    fts_ranks, committed_write = _run_cache_fts_query(
                         fresh_index,
                         query,
                         chunks,
@@ -522,6 +548,8 @@ def hybrid_rerank(
                         needs_publish=True,
                         telemetry=telemetry,
                     )
+        if committed_write and db_path.is_file():
+            _sync_hybrid_view_manifest(resolved_root, committed_write=committed_write)
     dense_ranks = (
         {
             chunk_idx: rank

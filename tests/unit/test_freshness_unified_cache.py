@@ -25,7 +25,21 @@ def _seed_unified_cache(root: Path, files: list[Path]) -> str:
         target = root / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(target)
-        conn.execute("CREATE TABLE IF NOT EXISTS _seed(x INT)")
+        if rel.parts[1] == "symbols_v1":
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS entries (key TEXT PRIMARY KEY, payload TEXT NOT NULL,
+                    receipt TEXT NOT NULL, generation INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS generations (id INTEGER PRIMARY KEY, scope TEXT NOT NULL,
+                    merkle TEXT NOT NULL, complete INTEGER NOT NULL, created REAL NOT NULL);
+                CREATE TABLE IF NOT EXISTS files (scope TEXT NOT NULL, path TEXT NOT NULL,
+                    content TEXT NOT NULL, entry_key TEXT NOT NULL, generation INTEGER NOT NULL,
+                    PRIMARY KEY(scope,path));
+                PRAGMA user_version=1;
+                """
+            )
+        else:
+            conn.execute("CREATE TABLE IF NOT EXISTS _seed(x INT)")
         conn.close()
     merkle_root, source_address = build_source_address_contract(root, files)
     assert update_view_states(
@@ -124,3 +138,231 @@ def test_freshness_fails_closed_on_tampered_unified_manifest(tmp_path: Path) -> 
     runner = CliRunner()
     result = runner.invoke(app, ["freshness", str(repo), "--json"])
     assert result.exit_code == 2, result.output
+
+
+def test_prepare_then_freshness_and_coverage_exit_zero_with_ready_views(tmp_path: Path) -> None:
+    from tensor_grep.cli.unified_cache import load_unified_manifest
+    from tensor_grep.core.reranker import hybrid_rerank
+    from tensor_grep.core.retrieval_chunker import Chunk
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".git").mkdir()
+    mod_py = repo / "billing.py"
+    mod_py.write_text(
+        "def compute_invoice_total(amount: int) -> int:\n    return amount + 1\n",
+        encoding="utf-8",
+    )
+    (repo / "README.md").write_text("# Billing\n", encoding="utf-8")
+
+    runner = CliRunner()
+    prep = runner.invoke(app, ["prepare", str(repo), "compute_invoice_total", "--json"])
+    assert prep.exit_code == 0, prep.output
+
+    # Also build hybrid_v1 and check that prepare + hybrid_v1 coexist cleanly.
+    hybrid_rerank(
+        "compute_invoice_total",
+        [Chunk(file_path=str(mod_py), start_line=1, end_line=2, text=mod_py.read_text("utf-8"))],
+        cache_root=repo,
+    )
+
+    manifest = load_unified_manifest(repo)
+    assert manifest is not None
+    for view_name in ("prepare_v1", "symbols_v1", "graph_v1", "hybrid_v1"):
+        assert manifest["views"][view_name]["ready"] is True
+
+    fresh_res = runner.invoke(app, ["freshness", str(repo), "--json"])
+    assert fresh_res.exit_code == 0, fresh_res.output
+    fresh_payload = json.loads(fresh_res.stdout)
+    assert fresh_payload["status"] == "fresh"
+    assert fresh_payload["stale_count"] == 0
+    assert fresh_payload["unified_cache"]["status"] == "current"
+
+    cov_res = runner.invoke(app, ["coverage", str(repo), "--json"])
+    assert cov_res.exit_code == 0, cov_res.output
+    cov_payload = json.loads(cov_res.stdout)
+    assert cov_payload["unindexed"] == []
+    assert cov_payload["complete"] is True
+
+
+def test_hybrid_publication_skipped_with_telemetry_none_does_not_mark_hybrid_ready(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from tensor_grep.cli import prepare_service
+    from tensor_grep.cli.unified_cache import load_unified_manifest
+    from tensor_grep.core import reranker
+    from tensor_grep.core.retrieval_chunker import Chunk
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".git").mkdir()
+    mod_py = repo / "mod.py"
+    mod_py.write_text("def alpha() -> int:\n    return 1\n", encoding="utf-8")
+
+    # Build generation 1 hybrid_v1 so index.sqlite3 already exists on disk.
+    reranker.hybrid_rerank(
+        "alpha",
+        [Chunk(file_path=str(mod_py), start_line=1, end_line=2, text=mod_py.read_text("utf-8"))],
+        cache_root=repo,
+    )
+    m1 = load_unified_manifest(repo)
+    assert m1 is not None
+    assert m1["views"]["hybrid_v1"]["ready"] is True
+
+    # Advance to generation 2 and sync prepare/symbols/graph (leaving hybrid_v1 ready=False).
+    mod_py.write_text("def alpha() -> int:\n    return 99\n", encoding="utf-8")
+    st = mod_py.stat()
+    os.utime(mod_py, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+    prepare_service._build_prepare_payload(path=str(repo), query="alpha", claim=False)
+    m2 = load_unified_manifest(repo)
+    assert m2 is not None
+    assert m2["merkle_root"] != m1["merkle_root"]
+    assert m2["views"]["hybrid_v1"]["ready"] is False
+
+    # Force hybrid_rerank to skip publish_confined due to size cap with telemetry=None.
+    monkeypatch.setattr(reranker, "MAX_HYBRID_INDEX_BYTES", 10)
+    order = reranker.hybrid_rerank(
+        "alpha",
+        [Chunk(file_path=str(mod_py), start_line=1, end_line=2, text=mod_py.read_text("utf-8"))],
+        cache_root=repo,
+        telemetry=None,
+    )
+    assert order == [0]
+    after = load_unified_manifest(repo)
+    assert after is not None
+    assert after["merkle_root"] == m2["merkle_root"]
+    assert after["views"]["hybrid_v1"]["ready"] is False
+
+
+def test_incomplete_canonical_walk_deadline_or_unreadable_prevents_ready_true(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from tensor_grep.cli import prepare_service, repo_map
+    from tensor_grep.cli.unified_cache import (
+        collect_canonical_repo_files,
+        compute_canonical_merkle_contract,
+        load_unified_manifest,
+        resolve_prepare_merkle_contract,
+    )
+    from tensor_grep.core.reranker import hybrid_rerank
+    from tensor_grep.core.retrieval_chunker import Chunk
+
+    orig_iter = repo_map._iter_repo_files
+    for reason in ("deadline", "unreadable"):
+        repo = tmp_path / f"repo_{reason}"
+        repo.mkdir()
+        (repo / ".git").mkdir()
+        mod_py = repo / "mod.py"
+        mod_py.write_text("def alpha() -> int:\n    return 1\n", encoding="utf-8")
+
+        # Seed a healthy manifest first to verify freshness also goes UNKNOWN when incomplete.
+        _seed_unified_cache(repo, [mod_py])
+        manifest_path = repo / MANIFEST_REL_PATH
+        manifest_path.unlink()
+
+        def incomplete_iter(
+            *args,
+            _reason: str = reason,
+            **kwargs,
+        ):
+            deadline_hit = kwargs.get("deadline_hit")
+            unreadable_hit = kwargs.get("unreadable_hit")
+            if _reason == "deadline" and deadline_hit is not None:
+                deadline_hit.hit = True
+            if _reason == "unreadable" and unreadable_hit is not None:
+                unreadable_hit.record(PermissionError("denied"))
+            return orig_iter(*args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(repo_map, "_iter_repo_files", incomplete_iter)
+
+            _root, _code, _ctx, incomplete = collect_canonical_repo_files(repo)
+            assert incomplete is True
+            assert compute_canonical_merkle_contract(repo) is None
+            assert resolve_prepare_merkle_contract(repo, [mod_py]) is None
+
+            prepare_service._build_prepare_payload(path=str(repo), query="alpha", claim=False)
+            assert load_unified_manifest(repo) is None
+
+            hybrid_rerank(
+                "alpha",
+                [
+                    Chunk(
+                        file_path=str(mod_py),
+                        start_line=1,
+                        end_line=2,
+                        text=mod_py.read_text("utf-8"),
+                    )
+                ],
+                cache_root=repo,
+            )
+            assert load_unified_manifest(repo) is None
+
+        # With an existing manifest on disk, incomplete walk reports UNKNOWN in freshness.
+        _seed_unified_cache(repo, [mod_py])
+        with monkeypatch.context() as mp:
+            mp.setattr(repo_map, "_iter_repo_files", incomplete_iter)
+            fresh_payload = check_freshness(repo)
+            assert fresh_payload["unified_cache"]["status"] == "unknown"
+            assert fresh_payload["result_incomplete"] is True
+
+
+def test_post_walk_unreadable_source_fails_closed_across_merkle_and_freshness(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from tensor_grep.cli import coverage, prepare_service, unified_cache
+    from tensor_grep.cli.unified_cache import (
+        compute_canonical_merkle_contract,
+        load_unified_manifest,
+        resolve_prepare_merkle_contract,
+    )
+    from tensor_grep.core.reranker import hybrid_rerank
+    from tensor_grep.core.retrieval_chunker import Chunk
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".git").mkdir()
+    mod_py = repo / "mod.py"
+    other_py = repo / "other.py"
+    mod_py.write_text("def alpha() -> int:\n    return 1\n", encoding="utf-8")
+    other_py.write_text("def beta() -> int:\n    return 2\n", encoding="utf-8")
+
+    orig_confined = unified_cache._confined_regular_op
+
+    def fail_other_op(root: Path, path: Path, **kwargs):
+        if Path(path).name == "other.py":
+            raise PermissionError("simulated post-walk unreadable file")
+        return orig_confined(root, path, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(unified_cache, "_confined_regular_op", fail_other_op)
+        assert compute_canonical_merkle_contract(repo) is None
+        assert resolve_prepare_merkle_contract(repo) is None
+
+        prepare_service._build_prepare_payload(path=str(repo), query="alpha", claim=False)
+        assert load_unified_manifest(repo) is None
+
+        hybrid_rerank(
+            "alpha",
+            [
+                Chunk(
+                    file_path=str(mod_py),
+                    start_line=1,
+                    end_line=2,
+                    text=mod_py.read_text("utf-8"),
+                )
+            ],
+            cache_root=repo,
+        )
+        assert load_unified_manifest(repo) is None
+
+    # With an existing valid manifest on disk, post-walk OSError causes freshness -> unknown
+    # (result_incomplete=True) and coverage -> complete=False.
+    _seed_unified_cache(repo, [mod_py, other_py])
+    with monkeypatch.context() as mp:
+        mp.setattr(unified_cache, "_confined_regular_op", fail_other_op)
+        fresh_payload = check_freshness(repo)
+        assert fresh_payload["unified_cache"]["status"] == "unknown"
+        assert fresh_payload["result_incomplete"] is True
+        cov_payload = coverage.check_coverage(repo)
+        assert cov_payload["complete"] is False

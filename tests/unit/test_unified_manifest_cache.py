@@ -508,3 +508,268 @@ def test_save_and_check_view_freshness_fail_closed_on_missing_or_mismatched_arti
     loaded_stale = load_unified_manifest(tmp_path)
     assert loaded_stale is not None
     assert loaded_stale["views"]["hybrid_v1"]["ready"] is False
+
+
+def test_index_v1_uses_dir_path_and_writers_preserve_ready_true_across_merges(
+    tmp_path: Path,
+) -> None:
+    from tensor_grep.core.reranker import hybrid_rerank
+    from tensor_grep.core.retrieval_chunker import Chunk
+
+    files = list(_make_repo(tmp_path))
+    m1, addr1 = build_source_address_contract(tmp_path, files)
+
+    index_file = tmp_path / ".tg_cache" / "index_v1" / "trigram_scope.tg_index"
+    index_file.parent.mkdir(parents=True, exist_ok=True)
+    index_file.write_bytes(b"TGI3-valid-index-bytes")
+
+    assert update_view_states(
+        tmp_path,
+        m1,
+        {"index_v1": (True, 1)},
+        source_address=addr1,
+    )
+    after_index = load_unified_manifest(tmp_path)
+    assert after_index is not None
+    assert after_index["views"]["index_v1"]["artifact_path"] == ".tg_cache/index_v1"
+    assert after_index["views"]["index_v1"]["ready"] is True
+
+    chunks = [
+        Chunk(
+            file_path=str(files[0]),
+            start_line=1,
+            end_line=4,
+            text=files[0].read_text(encoding="utf-8"),
+        ),
+        Chunk(
+            file_path=str(files[1]),
+            start_line=1,
+            end_line=5,
+            text=files[1].read_text(encoding="utf-8"),
+        ),
+    ]
+    assert hybrid_rerank("compute_invoice_total", chunks, cache_root=tmp_path) == [0]
+    after_hybrid = load_unified_manifest(tmp_path)
+    assert after_hybrid is not None
+    assert after_hybrid["merkle_root"] == m1
+    assert after_hybrid["views"]["index_v1"]["ready"] is True
+    assert after_hybrid["views"]["hybrid_v1"]["ready"] is True
+
+    prepare_service._build_prepare_payload(
+        path=str(tmp_path),
+        query="invoice total calculation",
+        claim=False,
+    )
+    after_prepare = load_unified_manifest(tmp_path)
+    assert after_prepare is not None
+    assert after_prepare["merkle_root"] == m1
+    for view_name in ("prepare_v1", "symbols_v1", "graph_v1", "hybrid_v1", "index_v1"):
+        assert after_prepare["views"][view_name]["ready"] is True
+    assert after_prepare["views"]["index_v1"]["artifact_path"] == ".tg_cache/index_v1"
+    assert (
+        after_prepare["views"]["prepare_v1"]["artifact_path"]
+        == ".tg_cache/prepare_v1/repo_map_cache.json"
+    )
+
+    # Re-running hybrid_rerank after prepare preserves prepare_v1/symbols_v1/graph_v1/index_v1.
+    assert hybrid_rerank("compute_tax", chunks, cache_root=tmp_path)
+    after_second_hybrid = load_unified_manifest(tmp_path)
+    assert after_second_hybrid is not None
+    for view_name in ("prepare_v1", "symbols_v1", "graph_v1", "hybrid_v1", "index_v1"):
+        assert after_second_hybrid["views"][view_name]["ready"] is True
+
+
+def test_failed_save_warm_prepare_cache_does_not_mark_prepare_ready_for_new_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensor_grep.io import confined
+
+    files = list(_make_repo(tmp_path))
+    (tmp_path / ".git").mkdir()
+    prepare_service._build_prepare_payload(
+        path=str(tmp_path),
+        query="invoice total calculation",
+        claim=False,
+    )
+    gen1 = load_unified_manifest(tmp_path)
+    assert gen1 is not None
+    assert gen1["views"]["prepare_v1"]["ready"] is True
+    m1 = gen1["merkle_root"]
+
+    # Declined _save_warm_prepare_cache returns False.
+    assert (
+        prepare_service._save_warm_prepare_cache(
+            str(tmp_path), 2000, {"partial": True}, {}, {}, None
+        )
+        is False
+    )
+
+    # Modify a source file to advance to generation 2 while gen-1 repo_map_cache.json stays on disk.
+    files[0].write_text(
+        "from tax import compute_tax\n\ndef compute_invoice_total(amount):\n    return amount + compute_tax(amount) + 2\n",
+        encoding="utf-8",
+    )
+    st = files[0].stat()
+    os.utime(files[0], ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+
+    real_publish = confined.publish_confined
+
+    def fail_prepare_publish(root: Path, target_path: Path, data: bytes, **kwargs):
+        if target_path.name == "repo_map_cache.json":
+            raise OSError("simulated prepare cache write failure")
+        return real_publish(root, target_path, data, **kwargs)
+
+    monkeypatch.setattr(confined, "publish_confined", fail_prepare_publish)
+
+    prepare_service._build_prepare_payload(
+        path=str(tmp_path),
+        query="invoice total calculation",
+        claim=False,
+    )
+    gen2 = load_unified_manifest(tmp_path)
+    assert gen2 is not None
+    assert gen2["merkle_root"] != m1
+    assert gen2["views"].get("prepare_v1", {}).get("ready") is not True
+
+
+def test_root_and_subdirectory_prepare_produce_same_canonical_merkle_root(
+    tmp_path: Path,
+) -> None:
+    from tensor_grep.cli.unified_cache import compute_canonical_merkle_contract
+
+    repo = tmp_path / "repo"
+    src = repo / "src"
+    tests = repo / "tests"
+    src.mkdir(parents=True)
+    tests.mkdir(parents=True)
+    (repo / ".git").mkdir()
+    for idx in range(70):
+        (src / f"mod_{idx:03d}.py").write_text(
+            f"def compute_item_{idx:03d}(x: int) -> int:\n    return x + {idx}\n",
+            encoding="utf-8",
+        )
+    (src / "mod_010.py").write_text(
+        "def compute_invoice_total(amount: int) -> int:\n    return amount + 10\n",
+        encoding="utf-8",
+    )
+    (tests / "test_mod_010.py").write_text(
+        "from src.mod_010 import compute_invoice_total\n\ndef test_total() -> None:\n    assert compute_invoice_total(1) == 11\n",
+        encoding="utf-8",
+    )
+    (repo / "README.md").write_text("# Demo\n", encoding="utf-8")
+    (repo / "pyproject.toml").write_text("[project]\nname = 'demo'\n", encoding="utf-8")
+
+    expected = compute_canonical_merkle_contract(repo)
+    assert expected is not None
+    expected_root, expected_addr = expected
+
+    prepare_service._build_prepare_payload(
+        path=str(repo),
+        query="compute_invoice_total",
+        claim=False,
+    )
+    m_root_q1 = load_unified_manifest(repo)
+    assert m_root_q1 is not None
+    assert m_root_q1["merkle_root"] == expected_root
+    assert m_root_q1["source_address"]["file_count"] == expected_addr["file_count"]
+
+    prepare_service._build_prepare_payload(
+        path=str(repo),
+        query="compute_item_042",
+        claim=False,
+    )
+    m_root_q2 = load_unified_manifest(repo)
+    assert m_root_q2 is not None
+    assert m_root_q2["merkle_root"] == expected_root
+
+    prepare_service._build_prepare_payload(
+        path=str(src),
+        query="compute_invoice_total",
+        claim=False,
+    )
+    m_sub = load_unified_manifest(repo)
+    assert m_sub is not None
+    assert m_sub["merkle_root"] == expected_root
+    assert m_sub["source_address"]["file_count"] == expected_addr["file_count"]
+
+
+def test_source_and_artifact_hashing_refuse_symlink_or_junction_escape(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensor_grep.cli.unified_cache import collect_source_address_entries
+
+    repo = tmp_path / "repo"
+    outside = tmp_path / "outside"
+    repo.mkdir()
+    outside.mkdir()
+    (repo / ".git").mkdir()
+    real_py = repo / "real.py"
+    real_py.write_text("x = 1\n", encoding="utf-8")
+    outside_py = outside / "secret.py"
+    outside_py.write_text("secret = 42\n", encoding="utf-8")
+    outside_db = outside / "index.sqlite3"
+    outside_db.write_bytes(b"outside-sqlite")
+    outside_idx = outside / "ext.tg_index"
+    outside_idx.write_bytes(b"outside-tg-index")
+
+    def _link_dir(link: Path, target: Path) -> bool:
+        try:
+            os.symlink(target, link, target_is_directory=True)
+            return True
+        except OSError:
+            if os.name == "nt":
+                subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                    check=True,
+                    capture_output=True,
+                )
+                return True
+            return False
+
+    linked_src_dir = repo / "linked_src"
+    tg_cache_dir = repo / ".tg_cache"
+    tg_cache_dir.mkdir()
+    linked_hybrid = tg_cache_dir / "hybrid_v1"
+    linked_index = tg_cache_dir / "index_v1"
+
+    try:
+        if not _link_dir(linked_src_dir, outside):
+            pytest.skip("symlink/junction creation unavailable")
+        assert _link_dir(linked_hybrid, outside)
+        assert _link_dir(linked_index, outside)
+
+        entries = collect_source_address_entries(
+            repo, [real_py, linked_src_dir / "secret.py", outside_py]
+        )
+        assert [rel for rel, _, _ in entries] == ["real.py"]
+        assert compute_view_artifact_fingerprint(repo, "hybrid_v1") is None
+        assert compute_view_artifact_fingerprint(repo, "index_v1") is None
+    finally:
+        for link in (linked_src_dir, linked_hybrid, linked_index):
+            if link.is_symlink():
+                link.unlink()
+            elif os.name == "nt" and link.exists():
+                subprocess.run(["cmd", "/c", "rmdir", str(link)], check=False)
+
+    # Also verify opened-object (st_dev, st_ino) identity mismatch fails closed.
+    real_hybrid = tg_cache_dir / "hybrid_v1" / "index.sqlite3"
+    real_hybrid.parent.mkdir(parents=True, exist_ok=True)
+    real_hybrid.write_bytes(b"real-hybrid-bytes")
+    assert compute_view_artifact_fingerprint(repo, "hybrid_v1") is not None
+
+    from tensor_grep.io import root_probe
+
+    orig_open = os.open
+
+    def _mismatch_open(path, flags, *args, **kwargs):
+        if kwargs.get("dir_fd") is not None and path == real_hybrid.name:
+            return orig_open(outside_db, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+        return orig_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(
+        root_probe,
+        "open_regular_nontraversing_fd",
+        lambda _p: orig_open(outside_db, os.O_RDONLY | getattr(os, "O_BINARY", 0)),
+    )
+    monkeypatch.setattr(os, "open", _mismatch_open)
+    assert compute_view_artifact_fingerprint(repo, "hybrid_v1") is None
