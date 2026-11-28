@@ -31,6 +31,8 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib
+import importlib.util
 import os
 import shutil
 import sys
@@ -61,6 +63,18 @@ class DenseUnavailableError(RuntimeError):
     """
 
 
+def native_embeddings_ready() -> bool:
+    """Return True only when ``tensor_grep.rust_core`` is compiled with ``native-embeddings``."""
+    try:
+        if importlib.util.find_spec("tensor_grep.rust_core") is None:
+            return False
+        rust_core = importlib.import_module("tensor_grep.rust_core")
+        probe = getattr(rust_core, "native_embeddings_ready", None)
+        return bool(callable(probe) and probe())
+    except (ImportError, ModuleNotFoundError, OSError, AttributeError, RuntimeError, ValueError):
+        return False
+
+
 def dense_available() -> tuple[bool, str | None]:
     """Lazy-import probe: can the dense leg even attempt to run in this environment?
 
@@ -85,6 +99,160 @@ def dense_available() -> tuple[bool, str | None]:
     except ImportError as exc:
         return False, f"semantic ranking unavailable: numpy not installed ({exc})"
     return True, None
+
+
+_MAX_NATIVE_EMBED_DIM = 4096
+_MAX_NATIVE_EMBED_TEXTS = 4096
+_MAX_NATIVE_EMBED_TEXT_BYTES = 65_536
+_MAX_NATIVE_EMBED_OUTPUT_FLOATS = 4_194_304
+
+
+def _validate_native_embed_dim(dim: int) -> int:
+    if isinstance(dim, bool) or not isinstance(dim, int) or dim < 1 or dim > _MAX_NATIVE_EMBED_DIM:
+        raise ValueError(
+            f"embedding dimension must be an integer in 1..={_MAX_NATIVE_EMBED_DIM}, got {dim!r}"
+        )
+    return dim
+
+
+def dense_routing_status() -> dict[str, Any]:
+    """Return explicit, fail-closed dense embedding routing metadata."""
+    native_ready = native_embeddings_ready()
+    model2vec_ok, model2vec_reason = dense_available()
+    if model2vec_ok:
+        return {
+            "native_embeddings_ready": native_ready,
+            "model2vec_available": True,
+            "routing_backend": "Model2VecDense",
+            "embedding_kind": "model2vec_static_weights",
+            "trained_weights": True,
+            "fallback_reason": None,
+        }
+    if native_ready:
+        return {
+            "native_embeddings_ready": True,
+            "model2vec_available": False,
+            "routing_backend": "RustNativeEmbeddings",
+            "embedding_kind": "hashed_token_vectors",
+            "trained_weights": False,
+            "fallback_reason": (
+                f"{model2vec_reason}; using Rust hashed-token vectors "
+                "(embedding_kind=hashed_token_vectors, trained_weights=False)"
+            ),
+        }
+    return {
+        "native_embeddings_ready": False,
+        "model2vec_available": False,
+        "routing_backend": "Bm25Fallback",
+        "embedding_kind": None,
+        "trained_weights": False,
+        "fallback_reason": (
+            f"native-embeddings Rust feature is not compiled in rust_core; {model2vec_reason}"
+        ),
+    }
+
+
+class NativeEmbeddingsModel:
+    """Duck-typed static embedding encoder backed by compiled ``rust_core`` native embeddings."""
+
+    def __init__(self, *, dim: int = 256) -> None:
+        self.dim = _validate_native_embed_dim(dim)
+
+    def encode(self, texts: list[str]) -> np.ndarray:
+        import numpy as np
+
+        dim = _validate_native_embed_dim(self.dim)
+        text_list = list(texts)
+        if not text_list or len(text_list) > _MAX_NATIVE_EMBED_TEXTS:
+            raise ValueError(
+                f"texts count {len(text_list)} must be within 1..={_MAX_NATIVE_EMBED_TEXTS}"
+            )
+        if len(text_list) * dim > _MAX_NATIVE_EMBED_OUTPUT_FLOATS:
+            raise ValueError(
+                f"embedding output element count {len(text_list) * dim} exceeds maximum "
+                f"{_MAX_NATIVE_EMBED_OUTPUT_FLOATS}"
+            )
+        total_bytes = 0
+        max_total_bytes = 16 * 1024 * 1024
+        for idx, text in enumerate(text_list):
+            if len(text) > _MAX_NATIVE_EMBED_TEXT_BYTES:
+                raise ValueError(
+                    f"texts[{idx}] UTF-8 byte length exceeds maximum {_MAX_NATIVE_EMBED_TEXT_BYTES}"
+                )
+            encoded_len = len(text.encode("utf-8"))
+            if encoded_len > _MAX_NATIVE_EMBED_TEXT_BYTES:
+                raise ValueError(
+                    f"texts[{idx}] UTF-8 byte length exceeds maximum {_MAX_NATIVE_EMBED_TEXT_BYTES}"
+                )
+            total_bytes += encoded_len
+            if total_bytes > max_total_bytes:
+                raise ValueError(
+                    f"aggregate text byte length {total_bytes} exceeds maximum {max_total_bytes}"
+                )
+
+        if not native_embeddings_ready():
+            raise DenseUnavailableError(
+                "native-embeddings feature is not compiled in rust_core; "
+                "rebuild with `--features native-embeddings` or use Python model2vec"
+            )
+        try:
+            rust_core = importlib.import_module("tensor_grep.rust_core")
+            embed_fn = getattr(rust_core, "native_embed_texts", None)
+            if not callable(embed_fn):
+                raise DenseUnavailableError(
+                    "tensor_grep.rust_core is missing native_embed_texts symbol"
+                )
+            vectors = embed_fn(text_list, dim)
+            if not text_list:
+                arr = np.asarray(vectors, dtype=np.float32)
+                if arr.size == 0 and arr.shape in ((0,), (0, dim)):
+                    return np.zeros((0, dim), dtype=np.float32)
+            else:
+                arr = np.asarray(vectors, dtype=np.float32)
+        except DenseUnavailableError:
+            raise
+        except Exception as exc:
+            raise BackendExecutionError(f"native Rust embedding encode failed: {exc}") from exc
+
+        if arr.shape != (len(text_list), dim):
+            raise BackendExecutionError(
+                f"native Rust embedding shape mismatch: expected {(len(text_list), dim)}, "
+                f"got {arr.shape}"
+            )
+        if not bool(np.all(np.isfinite(arr))):
+            raise BackendExecutionError("native Rust embedding output contains non-finite values")
+        return arr
+
+
+def load_preferred_dense_model(
+    model_dir: str | Path | None = None,
+    *,
+    dim: int = 256,
+) -> tuple[Any, dict[str, Any]]:
+    """Load external model2vec when available, else Rust hashed-token fallback or fail visibly."""
+    status = dense_routing_status()
+    if status["model2vec_available"]:
+        resolved_dir = Path(model_dir) if model_dir is not None else default_model_dir()
+        try:
+            return load_dense_model(resolved_dir), status
+        except DenseUnavailableError as exc:
+            if status["native_embeddings_ready"]:
+                fallback_meta = {
+                    "native_embeddings_ready": True,
+                    "model2vec_available": True,
+                    "routing_backend": "RustNativeEmbeddings",
+                    "embedding_kind": "hashed_token_vectors",
+                    "trained_weights": False,
+                    "fallback_reason": (
+                        f"{exc}; using Rust hashed-token vectors "
+                        "(embedding_kind=hashed_token_vectors, trained_weights=False)"
+                    ),
+                }
+                return NativeEmbeddingsModel(dim=dim), fallback_meta
+            raise
+    if status["native_embeddings_ready"]:
+        return NativeEmbeddingsModel(dim=dim), status
+    raise DenseUnavailableError(str(status["fallback_reason"]))
 
 
 def default_model_dir() -> Path:
@@ -146,6 +314,8 @@ def _encode_matrix(model: Any, texts: list[str]) -> np.ndarray:
         raise BackendExecutionError(
             f"dense model encode failed for {len(texts)} input(s): {exc}"
         ) from exc
+    if not texts and matrix.size == 0:
+        return np.zeros((0, 0), dtype=np.float32)
     if matrix.ndim == 1:
         # Some encoders collapse a single-text batch to a 1-D vector; treat it as one row.
         matrix = matrix.reshape(1, -1)
@@ -153,6 +323,15 @@ def _encode_matrix(model: Any, texts: list[str]) -> np.ndarray:
         raise DenseUnavailableError(
             "semantic ranking unavailable: dense model produced a malformed embedding shape "
             f"{matrix.shape} for {len(texts)} input(s)"
+        )
+    if matrix.shape[1] < 1 or matrix.shape[1] > _MAX_NATIVE_EMBED_DIM:
+        raise BackendExecutionError(
+            f"dense model produced invalid embedding dimension {matrix.shape[1]} "
+            f"(expected 1..={_MAX_NATIVE_EMBED_DIM})"
+        )
+    if not bool(np.all(np.isfinite(matrix))):
+        raise BackendExecutionError(
+            f"dense model produced non-finite embeddings for {len(texts)} input(s)"
         )
     return matrix
 

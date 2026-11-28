@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from tensor_grep.cli import prepare_service, repo_map
+from tensor_grep.cli import prepare_larger, prepare_service, repo_map
 
 
 def _make_large_repo(root: Path, count: int = 96) -> None:
@@ -89,3 +89,40 @@ def test_larger_lazy_cold_and_warm_avoids_full_repo_parse(tmp_path: Path, monkey
     assert build_calls == 0
     assert 1 <= len(parse_calls) <= prepare_service._LARGER_EGO_MAX_FILES
     assert warm_other["primary_target"]["symbol"] == "reconcile_ledger_entries"
+
+
+def test_larger_query_terms_prioritizes_symbols_before_10_term_truncation() -> None:
+    prose_prompt = (
+        "please carefully investigate where across the entire repository codebase we validate "
+        "verify_jwt_signature and Bm25Index inside src/auth_gate.py"
+    )
+    terms = prepare_larger._larger_query_terms(prose_prompt)
+    assert len(terms) <= 10
+    assert "verify_jwt_signature" in terms
+    assert "bm25index" in terms
+    assert "auth_gate" in terms
+
+
+def test_larger_stem_path_score_short_stem_requires_token_boundary(tmp_path: Path) -> None:
+    api_file = tmp_path / "src" / "api.py"
+    rapid_file = tmp_path / "src" / "rapid.py"
+    api_file.parent.mkdir(parents=True)
+    api_file.write_text("def handle_request():\n    return 1\n", encoding="utf-8")
+    rapid_file.write_text("def handle_request():\n    return 2\n", encoding="utf-8")
+
+    seeded, _ok = prepare_larger._seed_larger_candidates(
+        tmp_path,
+        "api",
+        [rapid_file, api_file],
+    )
+    assert seeded[0] == api_file
+
+    # Directly verify 'api' does NOT score 'rapid.py' as a stem/path match via substring fallback.
+    api_routes = tmp_path / "src" / "api_routes.py"
+    api_routes.write_text("x = 1\n", encoding="utf-8")
+    seeded_two, _ = prepare_larger._seed_larger_candidates(
+        tmp_path,
+        "`api`",
+        [rapid_file, api_routes],
+    )
+    assert seeded_two[0] == api_routes

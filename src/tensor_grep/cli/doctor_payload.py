@@ -138,6 +138,12 @@ from tensor_grep.cli.version_info import (
 )
 
 
+def _doctor_dense_routing_status() -> dict[str, Any]:
+    from tensor_grep.core.retrieval_dense import dense_routing_status
+
+    return dense_routing_status()
+
+
 def _doctor_tg_foreign_remediation(
     *,
     foreign_path: str | None,
@@ -633,6 +639,7 @@ def _build_doctor_payload(
             else _doctor_session_daemon_status(str(root))
         ),
         "dense_model": _doctor_dense_model_status(),
+        "dense_routing": _doctor_dense_routing_status(),
         "native_embeddings_ready": _native_embeddings_ready(),
     }
 

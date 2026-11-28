@@ -60,7 +60,7 @@ class LSPTransportError(RuntimeError):
 _DEFAULT_LSP_REQUEST_TIMEOUT_SECONDS = 15.0
 _DEFAULT_LSP_INITIALIZE_TIMEOUT_SECONDS = 15.0
 _DEFAULT_LSP_STOP_TIMEOUT_SECONDS = 1.0
-_DEFAULT_LSP_PROVIDER_CLIENT_CACHE_MAX_ENTRIES = 8
+_DEFAULT_LSP_PROVIDER_CLIENT_CACHE_MAX_ENTRIES = 12
 _DEFAULT_LSP_PROVIDER_OPEN_DOCUMENT_MAX_ENTRIES = 64
 _LSP_REQUEST_TIMEOUT_ENV_VAR = "TENSOR_GREP_LSP_REQUEST_TIMEOUT_SECONDS"
 _LSP_INITIALIZE_TIMEOUT_ENV_VAR = "TENSOR_GREP_LSP_INITIALIZE_TIMEOUT_SECONDS"
@@ -1364,6 +1364,7 @@ class ExternalLSPProviderManager:
             else min(client.request_timeout_seconds, client.initialize_timeout_seconds)
         )
         probe = _health_probe_document(language, workspace_root)
+        started_monotonic = time.monotonic()
         phase = "initialize"
         original_request_timeout = client.request_timeout_seconds
         original_initialize_timeout = client.initialize_timeout_seconds
@@ -1418,6 +1419,9 @@ class ExternalLSPProviderManager:
             status["health_check"] = "semantic-document-symbol"
             status["health_phase"] = phase
             status["probe_timeout_seconds"] = timeout
+            status["probe_latency_ms"] = round(
+                max(0.0, (time.monotonic() - started_monotonic) * 1000.0), 3
+            )
             status["probe_document_uri"] = probe["uri"]
             status["probe_symbol"] = probe["symbol"]
             if stop_after_probe:  # finish teardown FIRST so its failures reach the report

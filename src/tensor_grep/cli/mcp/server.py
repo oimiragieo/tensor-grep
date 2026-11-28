@@ -92,8 +92,8 @@ def _mcp_server_version() -> str:
 # CLI version is exposed separately via `tg_mcp_capabilities` -> `cli_version`.
 # Earlier contracts added primary path confinement, tools, and task-shaped meta-tools.
 # Pass-through producers are public MCP wire surfaces; review their payload changes too.
-# compact outputSchema, tg_session preconditions & safety notes, verbatim-first MCP compaction & tg_impact compact=True, tg_scan matched_only=True & compact=True
-_TG_MCP_SERVER_CONTRACT_VERSION = "1.32.0"
+# compact outputSchema, tg_session preconditions & safety notes, verbatim-first MCP compaction & tg_impact compact=True, tg_scan matched_only=True & compact=True, tg_explore fast_context & batch deadline
+_TG_MCP_SERVER_CONTRACT_VERSION = "1.33.0"
 
 
 def _apply_mcp_server_metadata(server: MCPServer) -> None:
