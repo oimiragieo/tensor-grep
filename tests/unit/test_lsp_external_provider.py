@@ -1429,3 +1429,79 @@ def test_provider_manager_stop_all_stops_and_forgets_cached_clients(
 
     assert stopped == [True]
     assert manager.get_client(language="python", workspace_root=tmp_path) is not client
+
+
+def test_lsp_status_cli_text_and_json_output(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import json
+
+    from typer.testing import CliRunner
+
+    from tensor_grep.cli.main import app
+
+    monkeypatch.setattr(
+        ExternalLSPProviderManager,
+        "provider_status",
+        lambda self, *, language, workspace_root, verify_health=False, **_kw: {
+            "language": language,
+            "workspace_root": str(Path(workspace_root).resolve()),
+            "available": False,
+            "health_status": "missing",
+            "command": [],
+            "command_source": "missing",
+            "lsp_proof": False,
+        },
+    )
+
+    text_res = CliRunner().invoke(
+        app, ["lsp", "status", "--path", str(tmp_path), "--language", "python"]
+    )
+    assert text_res.exit_code == 0, text_res.output
+    assert "Workspace root:" in text_res.stdout
+    assert "python: missing [missing, missing]" in text_res.stdout
+
+    json_res = CliRunner().invoke(
+        app, ["lsp", "status", "--path", str(tmp_path), "--language", "python", "--json"]
+    )
+    assert json_res.exit_code == 0, json_res.output
+    payload = json.loads(json_res.stdout)
+    assert payload["schema_version"] == 1
+    assert payload["routing_reason"] == "lsp-status"
+    assert payload["workspace_root"] == str(tmp_path.resolve())
+    assert payload["verified"] is False
+    assert payload["providers"]["python"]["health_status"] == "missing"
+    assert payload["available_languages"] == []
+
+
+def test_lsp_status_json_reports_available_managed_provider(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import json
+
+    from typer.testing import CliRunner
+
+    from tensor_grep.cli.main import app
+
+    monkeypatch.setattr(
+        ExternalLSPProviderManager,
+        "provider_status",
+        lambda self, *, language, workspace_root, verify_health=False, **_kw: {
+            "language": language,
+            "workspace_root": str(Path(workspace_root).resolve()),
+            "available": language == "python",
+            "health_status": "available_unverified" if language == "python" else "missing",
+            "command": ["pyright-langserver", "--stdio"] if language == "python" else [],
+            "command_source": "managed" if language == "python" else "missing",
+            "lsp_proof": False,
+        },
+    )
+
+    result = CliRunner().invoke(
+        app, ["lsp", "status", "--path", str(tmp_path), "--language", "python", "--json"]
+    )
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["available_languages"] == ["python"]
+    assert payload["providers"]["python"]["available"] is True
+    assert payload["providers"]["python"]["command_source"] == "managed"

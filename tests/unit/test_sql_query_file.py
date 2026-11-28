@@ -193,3 +193,60 @@ def test_statement_validation_uses_linear_character_accesses() -> None:
             return BoundedAccessQuery(value) if isinstance(key, slice) else value
 
     assert not _has_multiple_sql_statements(BoundedAccessQuery(";" * length))
+
+
+def test_sql_path_option_supports_inline_and_query_file(tmp_path: Path) -> None:
+    src = tmp_path / "mod.py"
+    src.write_text("def compute_tax():\n    return 1\n", encoding="utf-8")
+
+    inline_res = CliRunner().invoke(
+        app,
+        ["sql", "--path", str(tmp_path), "SELECT symbol FROM symbols", "--json"],
+    )
+    assert inline_res.exit_code == 0, inline_res.output
+    assert json.loads(inline_res.stdout)["rows"] == [{"symbol": "compute_tax"}]
+
+    query = tmp_path / "query.sql"
+    query.write_text("SELECT symbol FROM symbols", encoding="utf-8")
+    file_res = CliRunner().invoke(
+        app,
+        ["sql", "--path", str(tmp_path), "--query-file", str(query), "--json"],
+    )
+    assert file_res.exit_code == 0, file_res.output
+    assert json.loads(file_res.stdout)["rows"] == [{"symbol": "compute_tax"}]
+
+
+def test_sql_path_option_rejects_conflicting_positional_path(tmp_path: Path) -> None:
+    res = CliRunner().invoke(
+        app,
+        ["sql", str(tmp_path), "SELECT 1", "--path", str(tmp_path), "--json"],
+    )
+    assert res.exit_code == 2
+    assert "cannot be combined" in res.stdout
+
+
+def test_sql_command_direct_call_defaults_path_option_to_none(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensor_grep.cli.mcp_server import tg_sql
+    from tensor_grep.cli.sql_query import sql_command
+
+    src = tmp_path / "mod.py"
+    src.write_text("def compute_tax():\n    return 1\n", encoding="utf-8")
+
+    sql_command(
+        arg1=str(tmp_path),
+        arg2="SELECT symbol FROM symbols",
+        query_file=None,
+        limit=100,
+        max_repo_files=2000,
+        deadline=2.0,
+        scan_deadline=30.0,
+        json_output=True,
+    )
+    direct_payload = json.loads(capsys.readouterr().out)
+    assert direct_payload["rows"] == [{"symbol": "compute_tax"}]
+
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    mcp_payload = json.loads(tg_sql(query="SELECT symbol FROM symbols", path=str(tmp_path)))
+    assert mcp_payload["rows"] == [{"symbol": "compute_tax"}]

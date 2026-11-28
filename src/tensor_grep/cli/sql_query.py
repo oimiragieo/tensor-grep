@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 import typer
 
@@ -474,6 +474,13 @@ def sql_command(
         help="Repository scan deadline in seconds.",
     ),
     json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON output."),
+    path_option: Annotated[
+        str | None,
+        typer.Option(
+            "--path",
+            help="Repository path to scan (alternative to positional PATH).",
+        ),
+    ] = None,
 ) -> None:
     """Query AST symbols and imports across a codebase using structured SQL in a read-only sandbox.
 
@@ -568,12 +575,30 @@ def sql_command(
         # bucket it belongs in.
         return "path_unreadable"
 
+    def _emit_sql_cli_error(message: str, *, exit_code: int = 2) -> None:
+        if json_output:
+            typer.echo(
+                json.dumps({
+                    "error": message,
+                    "rows": [],
+                    "count": 0,
+                    "truncated": False,
+                    "result_incomplete": True,
+                    "incomplete_reason": "query_error",
+                })
+            )
+        else:
+            typer.echo(message, err=True)
+        raise typer.Exit(code=exit_code)
+
     if query_file is not None:
         try:
             if arg2 is not None or (
                 arg1 is not None and _looks_like_sql(arg1) and not _safe_path_exists(arg1)
             ):
                 raise ValueError("--query-file cannot be combined with an inline SQL query")
+            if path_option is not None and arg1 is not None:
+                raise ValueError("--path cannot be combined with a positional PATH")
             query = read_query_file(query_file)
         except ValueError as exc:
             if json_output:
@@ -590,7 +615,14 @@ def sql_command(
             else:
                 typer.echo(str(exc), err=True)
             raise typer.Exit(code=2) from exc
-        path = arg1 or "."
+        path = path_option if path_option is not None else (arg1 or ".")
+    elif path_option is not None:
+        if arg2 is not None:
+            _emit_sql_cli_error("--path cannot be combined with a positional PATH")
+        if arg1 is None:
+            _emit_sql_cli_error("Provide an inline SQL query or --query-file")
+        assert arg1 is not None
+        path, query = path_option, arg1
     elif arg1 is None:
         typer.echo("Provide an inline SQL query or --query-file", err=True)
         raise typer.Exit(code=2)

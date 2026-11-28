@@ -302,37 +302,46 @@ const BROAD_GENERATED_SCAN_DIR_NAMES: &[&str] = &[
     "venv",
 ];
 
+fn is_broad_generated_scan_dir_name(name: &str) -> bool {
+    BROAD_GENERATED_SCAN_DIR_NAMES
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case(name))
+}
+
+fn collect_generated_dir_name(path: &Path, found: &mut std::collections::BTreeSet<String>) {
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        if is_broad_generated_scan_dir_name(name) {
+            found.insert(name.to_string());
+        }
+    }
+    if let Ok(resolved) = path.canonicalize() {
+        if let Some(name) = resolved.file_name().and_then(|n| n.to_str()) {
+            if is_broad_generated_scan_dir_name(name) {
+                found.insert(name.to_string());
+            }
+        }
+    }
+}
+
 pub fn generated_scan_dir_names(paths: &[String], include_child_dirs: bool) -> Vec<String> {
     let mut found = std::collections::BTreeSet::new();
     for raw_path in paths {
-        if raw_path.is_empty() || raw_path == "-" || raw_path.starts_with('-') {
+        if raw_path.is_empty() || raw_path == "-" {
             continue;
         }
         let path = Path::new(raw_path);
         if !path.is_dir() {
             continue;
         }
-        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-            if BROAD_GENERATED_SCAN_DIR_NAMES
-                .iter()
-                .any(|c| c.eq_ignore_ascii_case(name))
-            {
-                found.insert(name.to_string());
-            }
-        }
+        collect_generated_dir_name(path, &mut found);
         if !include_child_dirs {
             continue;
         }
         if let Ok(entries) = std::fs::read_dir(path) {
             for entry in entries.flatten() {
-                if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    if BROAD_GENERATED_SCAN_DIR_NAMES
-                        .iter()
-                        .any(|c| c.eq_ignore_ascii_case(&name))
-                    {
-                        found.insert(name);
-                    }
+                let entry_path = entry.path();
+                if entry_path.is_dir() {
+                    collect_generated_dir_name(&entry_path, &mut found);
                 }
             }
         }

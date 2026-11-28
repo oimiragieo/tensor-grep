@@ -430,9 +430,7 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
         require_ripgrep_or_exit(rg_available, "--pcre2");
     }
 
-    if search_args_need_broad_generated_guard(&args)
-        || !search_args_have_generated_scan_bound(&args)
-    {
+    if !args.allow_broad_generated_scan && !search_args_have_generated_scan_bound(&args) {
         let generated_dirs = generated_scan_dir_names(&request.paths, false);
         if !generated_dirs.is_empty() {
             let msg = format_broad_generated_scan_error(&generated_dirs);

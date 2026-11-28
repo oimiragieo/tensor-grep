@@ -1969,3 +1969,19 @@ def test_doctor_session_daemon_status_omits_autostart_hint_when_running(
 
     assert status["running"] is True
     assert "autostart" not in status
+
+
+def test_direct_generated_root_search_refuses_unless_bounded_or_allowed(tmp_path: Path) -> None:
+    node_modules = tmp_path / "node_modules"
+    node_modules.mkdir()
+    (node_modules / "pkg.js").write_text("function compute_tax() { return 1; }\n", encoding="utf-8")
+
+    refused = CliRunner().invoke(app, ["search", "compute_tax", str(node_modules)])
+    assert refused.exit_code == 2
+    assert "broad generated-root scan refused" in refused.output
+
+    allowed = CliRunner().invoke(
+        app,
+        ["search", "compute_tax", str(node_modules), "--allow-broad-generated-scan", "--no-ignore"],
+    )
+    assert allowed.exit_code == 0, allowed.output
