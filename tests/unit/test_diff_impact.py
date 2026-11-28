@@ -1408,6 +1408,74 @@ def test_cli_from_a_subdirectory_reports_changed_symbols(tmp_path: Path, monkeyp
     assert data["partial"] is False
 
 
+def test_cli_diff_impact_path_from_other_cwd(tmp_path: Path, monkeypatch: Any) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _make_subdir_repo(repo)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    _init_repo(elsewhere)
+    monkeypatch.chdir(elsewhere)
+
+    res = runner.invoke(app, ["diff-impact", "--path", str(repo), "--json"])
+    assert res.exit_code == 0
+    data = json.loads(res.stdout)
+    assert [s["name"] for s in data["changed_symbols"]] == ["helper"]
+    assert data["partial"] is False
+
+    file_res = runner.invoke(app, ["diff-impact", "--path", str(repo / "sub" / "lib.py"), "--json"])
+    assert file_res.exit_code == 0
+    file_data = json.loads(file_res.stdout)
+    assert [s["name"] for s in file_data["changed_symbols"]] == ["helper"]
+
+    missing_res = runner.invoke(app, ["diff-impact", "--path", str(tmp_path / "missing"), "--json"])
+    assert missing_res.exit_code == 2
+    missing_data = json.loads(missing_res.stdout)
+    assert missing_data["partial"] is True
+    assert missing_data["error"]
+
+
+def test_cli_diff_impact_persistent_path_resolve_oserror(tmp_path: Path, monkeypatch: Any) -> None:
+    def _boom(self: Path, strict: bool = False) -> Path:
+        raise OSError("unreadable mount")
+
+    monkeypatch.setattr(Path, "resolve", _boom)
+    res = runner.invoke(app, ["diff-impact", "--path", str(tmp_path), "--json"])
+    assert res.exit_code == 2
+    data = json.loads(res.stdout)
+    assert data["partial"] is True
+    assert "unreadable mount" in data["error"]
+
+
+def test_cli_diff_impact_path_with_staged_and_ref(tmp_path: Path, monkeypatch: Any) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_repo(repo)
+    f = repo / "app.py"
+    f.write_text("def alpha():\n    return 1\n", encoding="utf-8")
+    _git(repo, "add", "--", "app.py")
+    _git(repo, "commit", "-qm", "init")
+    f.write_text("def alpha():\n    return 2\n", encoding="utf-8")
+    _git(repo, "add", "--", "app.py")
+    _git(repo, "commit", "-qm", "second")
+
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+
+    ref_res = runner.invoke(app, ["diff-impact", "HEAD~1", "--path", str(repo), "--json"])
+    assert ref_res.exit_code == 0
+    ref_data = json.loads(ref_res.stdout)
+    assert [s["name"] for s in ref_data["changed_symbols"]] == ["alpha"]
+
+    f.write_text("def alpha():\n    return 3\n", encoding="utf-8")
+    _git(repo, "add", "--", "app.py")
+    staged_res = runner.invoke(app, ["diff-impact", "--staged", "--path", str(repo), "--json"])
+    assert staged_res.exit_code == 0
+    staged_data = json.loads(staged_res.stdout)
+    assert [s["name"] for s in staged_data["changed_symbols"]] == ["alpha"]
+
+
 def test_staged_pure_rename_is_not_a_change_even_with_renames_disabled(
     tmp_path: Path,
 ) -> None:

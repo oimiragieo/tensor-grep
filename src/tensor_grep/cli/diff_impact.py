@@ -1129,7 +1129,17 @@ def build_diff_blast_radius(
     and returns Section 0 completeness payload.
     """
     deadline_monotonic = _deadline_monotonic_from_seconds(deadline_seconds)
-    root = root.resolve()
+    try:
+        root = root.resolve()
+    except OSError as exc:
+        return _empty_payload(
+            root,
+            ref,
+            staged,
+            partial=True,
+            reason="invalid_path",
+            error=f"Failed to resolve path {root}: {exc}",
+        )
 
     downgrade_reasons: list[str] = []
     partial_reasons: list[str] = []
@@ -1426,6 +1436,7 @@ def diff_impact_command(
     json_output: bool = False,
     fail_threshold: float | None = None,
     fail_on_risk: str | None = None,
+    path: str | Path | None = None,
 ) -> None:
     """CLI implementation for diff-impact command."""
     import typer
@@ -1435,9 +1446,20 @@ def diff_impact_command(
         typer.echo("Error: --fail-on-risk must be one of low, medium, high, critical", err=True)
         raise typer.Exit(2)
 
+    resolved_root: Path | None = None
+    if path is not None:
+        raw_root = Path(path)
+        try:
+            resolved_root = raw_root.expanduser().resolve()
+            if resolved_root.is_file():
+                resolved_root = resolved_root.parent
+        except OSError:
+            resolved_root = raw_root
+
     payload = build_diff_blast_radius(
         ref=ref,
         staged=staged,
+        root=resolved_root if resolved_root is not None else Path("."),
         deadline_seconds=deadline,
     )
 
