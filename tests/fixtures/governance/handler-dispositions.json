@@ -361,7 +361,7 @@
   },
   {
     "module": "cli/mcp/server.py",
-    "lineno": 353,
+    "lineno": 347,
     "enclosing_symbol": "stdin_reader",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",

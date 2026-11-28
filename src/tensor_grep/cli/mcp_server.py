@@ -692,7 +692,7 @@ _LAZY_EXPORT_MODULES: dict[str, str] = {
     "serialize_workspace_citations": "tensor_grep.cli.citations",
     "_LARGE_ROOT_SCAN_FILE_CEILING": "tensor_grep.cli.main",
     "_apply_semantic_rerank": "tensor_grep.cli.main",
-    "_build_doctor_payload": "tensor_grep.cli.main",
+    "_build_doctor_payload": "tensor_grep.cli.doctor_payload",
     "_execute_find": "tensor_grep.cli.main",
     "_format_unbounded_large_root_scan_error": "tensor_grep.cli.main",
     "_format_unbounded_vendored_root_scan_error": "tensor_grep.cli.main",
@@ -789,6 +789,8 @@ def _load_lazy_module(module_name: str) -> Any:
         return importlib.import_module("tensor_grep.cli.checkpoint_store")
     if module_name == "tensor_grep.cli.citations":
         return importlib.import_module("tensor_grep.cli.citations")
+    if module_name == "tensor_grep.cli.doctor_payload":
+        return importlib.import_module("tensor_grep.cli.doctor_payload")
     if module_name == "tensor_grep.cli.main":
         return importlib.import_module("tensor_grep.cli.main")
     if module_name == "tensor_grep.cli.orient_capsule":

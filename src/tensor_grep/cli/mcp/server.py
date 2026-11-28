@@ -109,9 +109,6 @@ _WARMUP_MODULES: tuple[str, ...] = (
     "tensor_grep.cli.mcp_coverage_tool",
     "tensor_grep.cli.mcp_rewrite_tools",
     "tensor_grep.cli.mcp_symbol_tools",
-    "tensor_grep.cli.mcp_audit_tools",
-    "tensor_grep.cli.main",
-    "tensor_grep.core.pipeline",
 )
 
 
@@ -128,9 +125,6 @@ def _warm_heavy_modules() -> None:
         lambda: importlib.import_module("tensor_grep.cli.mcp_coverage_tool"),
         lambda: importlib.import_module("tensor_grep.cli.mcp_rewrite_tools"),
         lambda: importlib.import_module("tensor_grep.cli.mcp_symbol_tools"),
-        lambda: importlib.import_module("tensor_grep.cli.mcp_audit_tools"),
-        lambda: importlib.import_module("tensor_grep.cli.main"),
-        lambda: importlib.import_module("tensor_grep.core.pipeline"),
     )
     for loader in loaders:
         try:

@@ -395,7 +395,9 @@ def _detect_vendored_subtrees(
                 for k, v in cached.items()
             }
 
-    from tensor_grep.cli.main import _BROAD_WORKSPACE_PROJECT_MARKERS
+    from tensor_grep.io.scan_limits import (
+        BROAD_WORKSPACE_PROJECT_MARKERS as _BROAD_WORKSPACE_PROJECT_MARKERS,
+    )
 
     # Candidate directories: every ancestor (strictly below root) of every scanned file. Bounded by
     # the already-scanned file set -- never an independent filesystem walk.
@@ -718,7 +720,7 @@ def _detect_workspace_root(
     # Local import: avoids a module-level circular import with `cli.main` (which itself imports
     # this module to build `tg orient`/`tg agent`'s builders) -- same discipline already used just
     # above for `_BROAD_WORKSPACE_PROJECT_MARKERS` inside `_detect_vendored_subtrees`.
-    from tensor_grep.cli.main import _workspace_project_child_names
+    from tensor_grep.cli.scan_guardrails import _workspace_project_child_names
 
     return bool(_workspace_project_child_names([str(root)]))
 

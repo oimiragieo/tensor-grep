@@ -1161,7 +1161,7 @@ def _doctor_gpu_tier_usable() -> bool:
         return False
 
 
-def _doctor_gpu_status() -> dict[str, Any]:
+def _doctor_gpu_status(*, fast: bool = False) -> dict[str, Any]:
     status: dict[str, Any] = {"available": False, "devices": [], "error": None}
     try:
         from tensor_grep.core.hardware.device_detect import DeviceDetector
@@ -1182,7 +1182,9 @@ def _doctor_gpu_status() -> dict[str, Any]:
     # filled in by _build_doctor_payload() after the search_runtime_probe runs.
     status["tier"] = {
         "installed": _main_attr("_doctor_gpu_tier_installed", _doctor_gpu_tier_installed)(),
-        "usable": _main_attr("_doctor_gpu_tier_usable", _doctor_gpu_tier_usable)(),
+        "usable": (
+            False if fast else _main_attr("_doctor_gpu_tier_usable", _doctor_gpu_tier_usable)()
+        ),
         "promotion_proof": False,
     }
     return status

@@ -454,7 +454,7 @@ def _build_doctor_payload(
                 f"Run '{broken_managed} --version' to inspect stderr (such as selector ACL errors) "
                 "and reset ACLs or reinstall the managed launcher."
             )
-    gpu_status = _doctor_gpu_status()
+    gpu_status = _doctor_gpu_status(fast=fast)
     if fast and native_frontdoor_flavor == "cpu":
         gpu_status["search_runtime_probe"] = {
             "status": "skipped_fast_cpu_flavor",
