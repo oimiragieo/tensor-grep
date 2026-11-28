@@ -656,14 +656,28 @@ def _our_owners(user_sid: str) -> frozenset[str]:
     return frozenset({user_sid, default_owner} if default_owner else {user_sid})
 
 
-def _windows_handle_trusted(handle: Any, *, check_dacl: bool) -> bool:
+def _windows_managed_parent_ok(parent_handle: Any, user_sid: str) -> bool:
+    """Parent handle is owned by the user or Administrators and has no foreign write grants."""
+    queried = _win_dacl_entries(parent_handle)
+    if queried is None:
+        return False
+    parent_owner, parent_entries = queried
+    if parent_owner not in _our_owners(user_sid) and parent_owner != "S-1-5-32-544":
+        return False
+    return _windows_parent_dacl_ok(parent_entries, user_sid)
+
+
+def _windows_handle_trusted(handle: Any, *, check_dacl: bool, parent_handle: Any = None) -> bool:
     """Owner is this process token's user or its default owner, and (``check_dacl``) the DACL
     grants nobody else.
 
     An ELEVATED administrator token (e.g. a CI runner's ``runneradmin``) creates objects owned by the
     token's default owner, ``BUILTIN\\Administrators``, not by the user SID; that default owner is
     accepted too (anything an administrator could do anyway). A non-elevated token's default owner IS
-    the user, so nothing widens there.
+    the user, so nothing widens there. For managed runtime artifacts inside a verified
+    non-reparse ``parent_handle``, ``S-1-5-32-544`` is accepted only when ``check_dacl=True``
+    confirms no foreign SID access and the parent directory is owned by the user or
+    ``S-1-5-32-544`` with a safe DACL.
 
     Fails CLOSED: an API error, an unreadable token, a NULL DACL or any ACE for a SID outside
     {current user, SYSTEM, Administrators} makes the object untrusted. Platform-independent logic
@@ -675,7 +689,13 @@ def _windows_handle_trusted(handle: Any, *, check_dacl: bool) -> bool:
         return False
     owner_sid, granted = queried
     if owner_sid not in _our_owners(user_sid):
-        return False
+        if not (
+            check_dacl
+            and owner_sid == "S-1-5-32-544"
+            and parent_handle is not None
+            and _windows_managed_parent_ok(parent_handle, user_sid)
+        ):
+            return False
     if check_dacl:
         allowed = _WIN_ALLOWED_DACL_SIDS | {user_sid}
         if any(sid not in allowed for sid in granted):

@@ -1,9 +1,11 @@
 import ctypes
+import io
 import os
 import subprocess
 import sys
 from contextlib import ExitStack
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -52,12 +54,13 @@ def test_ActivationScheduler_WhenWorkerSignalsReady_ReturnsStatusPath(
     root, generation, _python = _paths(tmp_path)
     _pin_fixture(monkeypatch)
     parent = _parent_handle()
-    calls: list[tuple[list[str], dict[str, object]]] = []
+    calls: list[tuple[list[str], dict[str, Any]]] = []
     real_popen = subprocess.Popen
 
-    def popen(args: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
+    def popen(args: list[str], **kwargs: Any) -> subprocess.Popen[Any]:
         calls.append((args, kwargs))
-        return real_popen([sys.executable, *args[1:]], **kwargs)
+        proc: subprocess.Popen[Any] = real_popen([sys.executable, *args[1:]], **kwargs)
+        return proc
 
     monkeypatch.setattr(cli_main.subprocess, "Popen", popen)
     monkeypatch.setattr(
@@ -91,6 +94,60 @@ def test_ActivationScheduler_WhenWorkerSignalsReady_ReturnsStatusPath(
         parent,
         event_handles[0],
     ]
+
+
+def test_ActivationScheduler_PreservesWorkerStderrDiagnosticsInConfinedLog(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    root, generation, _python = _paths(tmp_path)
+    _pin_fixture(monkeypatch)
+    parent = _parent_handle()
+    spawned: list[subprocess.Popen[Any]] = []
+    stderr_streams: list[object] = []
+    real_popen = subprocess.Popen
+
+    def popen(args: list[str], **kwargs: Any) -> subprocess.Popen[Any]:
+        stderr_streams.append(kwargs.get("stderr"))
+        proc: subprocess.Popen[Any] = real_popen([sys.executable, *args[1:]], **kwargs)
+        spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr(cli_main.subprocess, "Popen", popen)
+    monkeypatch.setattr(
+        native_frontdoor,
+        "_ACTIVATION_WORKER_PROGRAM",
+        "import ctypes,sys; "
+        "sys.stderr.write('diagnostic: status log write failed\\n'); "
+        "sys.stderr.flush(); "
+        "k=ctypes.WinDLL('kernel32',use_last_error=True); "
+        "k.SetEvent.argtypes=[ctypes.c_void_p]; "
+        "raise SystemExit(0 if k.SetEvent(int(sys.argv[2])) else 2)",
+    )
+
+    with ExitStack() as held:
+        native_frontdoor._schedule_managed_activation(
+            Path(sys.executable), root, generation, "1.2.3", parent, held
+        )
+
+    assert len(spawned) == 1
+    assert spawned[0].wait(timeout=10) == 0
+    assert len(stderr_streams) == 1
+    assert stderr_streams[0] is not subprocess.DEVNULL
+    assert getattr(stderr_streams[0], "closed", False) is True
+
+    stderr_log = root / "logs" / f"activation-{generation}.stderr.log"
+    assert stderr_log.is_file()
+    assert "diagnostic: status log write failed" in stderr_log.read_text(encoding="utf-8")
+    sid = winsec.current_user_sid()
+    assert sid is not None
+    handle = winsec.open_no_follow(str(stderr_log))
+    assert handle is not None
+    try:
+        details = winsec.owner_and_dacl_entries(handle)
+        assert details is not None
+        assert all(entry_sid == sid for entry_sid, _mask in details[1])
+    finally:
+        winsec.close_handle(handle)
 
 
 def test_ActivationScheduler_WhenCandidatePathDoesNotMatch_RefusesBeforeSpawn(
@@ -173,6 +230,10 @@ def _fake_scheduler_runtime(
         child.terminate()
         return True
 
+    monkeypatch.setattr(winsec, "current_user_sid", lambda: "S-1-5-21-111-222-333-1001")
+    monkeypatch.setattr(winsec, "elevated_target_owner_sid", lambda _root: None)
+    monkeypatch.setattr(winsec, "ensure_managed_directory", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(winsec, "open_confined_log_file", lambda *_args, **_kwargs: io.BytesIO())
     monkeypatch.setattr(native_frontdoor, "_create_activation_ready_event", lambda: 456)
     monkeypatch.setattr(cli_main.subprocess, "Popen", lambda *_args, **_kwargs: child)
     monkeypatch.setattr(winsec, "open_process", lambda _pid: process_handle)

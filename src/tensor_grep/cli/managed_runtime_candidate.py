@@ -380,3 +380,33 @@ def _verify_managed_candidate_python(
             f"candidate Python CUDA profile mismatch: expected {expected_cuda}, "
             f"got {evidence.get('cuda') or 'no CUDA build'}"
         )
+
+
+def _create_managed_candidate_venv(source_python: Path, venv_path: Path) -> None:
+    """Create the staged candidate venv via uv with python -m venv fallback."""
+    try:
+        _self.subprocess.run(
+            [
+                "uv",
+                "venv",
+                "--python",
+                str(source_python),
+                "--link-mode",
+                "copy",
+                str(venv_path),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=True,
+        )
+    except (FileNotFoundError, _self.subprocess.CalledProcessError):
+        _self.subprocess.run(
+            [str(source_python), "-m", "venv", str(venv_path)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=True,
+        )
