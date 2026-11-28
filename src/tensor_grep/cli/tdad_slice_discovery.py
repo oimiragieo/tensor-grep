@@ -440,6 +440,60 @@ def _build_bounded_repo_map(
     return payload, meta
 
 
+def _filter_warm_repo_map_for_slice(
+    loaded_rm: dict[str, Any],
+    resolved_root: Path,
+    changed_files: list[str],
+    *,
+    max_files: int = 128,
+) -> dict[str, Any]:
+    raw_files = list(loaded_rm.get("files") or ())
+    if len(raw_files) <= max_files:
+        return loaded_rm
+    root_prefix = str(resolved_root).replace("\\", "/").rstrip("/") + "/"
+
+    def _rel(val: Any) -> str:
+        s = str(val).replace("\\", "/")
+        if s.startswith(root_prefix):
+            return _strip_dot_slash(s[len(root_prefix) :])
+        return _strip_dot_slash(s)
+
+    changed_rels = {_strip_dot_slash(f) for f in changed_files}
+    stems = {Path(f).stem.lower() for f in changed_rels if len(Path(f).stem) >= 3}
+    keep: set[str] = set(changed_rels)
+    raw_imports = loaded_rm.get("imports") or []
+    for imp in raw_imports:
+        if not isinstance(imp, Mapping):
+            continue
+        f_rel = _rel(imp.get("file", ""))
+        if not f_rel or f_rel in keep:
+            continue
+        imp_str = " ".join(str(x).lower() for x in (imp.get("imports") or ()))
+        if any(stem in imp_str for stem in stems):
+            keep.add(f_rel)
+            if len(keep) >= max_files:
+                break
+    if len(keep) < max_files:
+        for t in loaded_rm.get("tests") or ():
+            t_rel = _rel(t)
+            if t_rel and any(stem in t_rel.lower() for stem in stems):
+                keep.add(t_rel)
+                if len(keep) >= max_files:
+                    break
+    sliced = dict(loaded_rm)
+    sliced["files"] = [f for f in raw_files if _rel(f) in keep]
+    sliced["tests"] = [t for t in (loaded_rm.get("tests") or ()) if _rel(t) in keep]
+    sliced["symbols"] = [
+        s
+        for s in (loaded_rm.get("symbols") or ())
+        if isinstance(s, Mapping) and _rel(s.get("file", "")) in keep
+    ]
+    sliced["imports"] = [
+        i for i in raw_imports if isinstance(i, Mapping) and _rel(i.get("file", "")) in keep
+    ]
+    return sliced
+
+
 def load_or_build_slice_repo_map(
     resolved_root: Path,
     changed_files: list[str],
@@ -551,7 +605,7 @@ def load_or_build_slice_repo_map(
             if has_unparsed_or_oversized:
                 reasons.append("unparsed_or_oversized_files")
             deduped_reasons = list(dict.fromkeys(reasons))
-            return loaded_rm, {
+            return _filter_warm_repo_map_for_slice(loaded_rm, resolved_root, changed_files), {
                 "truncated_candidates": trunc,
                 "deadline_exceeded": dead,
                 "omission_reasons": deduped_reasons,
