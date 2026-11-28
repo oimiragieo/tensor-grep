@@ -530,6 +530,9 @@ def tg_classify_logs(
                 DEFAULT_CLASSIFY_MAX_LINES,
             )
             results, backend_metadata = _classify_lines_with_metadata(budgeted_lines)
+            from tensor_grep.cli.log_typicality import score_log_typicality
+
+            typicality = score_log_typicality(budgeted_lines)
             provider_used = backend_metadata.get("provider_used", "heuristic")
             provider_status = backend_metadata.get("provider_status", "local")
 
@@ -539,11 +542,25 @@ def tg_classify_logs(
                     line_text = budgeted_lines[i].strip()
                     if len(line_text) > _CLASSIFY_ANOMALY_LINE_MAX_CHARS:
                         line_text = line_text[: _CLASSIFY_ANOMALY_LINE_MAX_CHARS - 3] + "..."
+                    a_score = (
+                        typicality.scores[i].anomaly_score if i < len(typicality.scores) else 0.0
+                    )
                     warnings_or_errors.append((
                         line_text,
                         r["label"],
                         r["confidence"],
+                        a_score,
                     ))
+
+            typicality_entries = [
+                {
+                    **entry.to_dict(max_chars=_CLASSIFY_ANOMALY_LINE_MAX_CHARS),
+                    "label": results[entry.line - 1]["label"]
+                    if entry.line - 1 < len(results)
+                    else "info",
+                }
+                for entry in typicality.anomalies[:20]
+            ]
 
             if structured_json:
                 # M14: the success envelope crossed the wire un-stamped.
@@ -559,9 +576,16 @@ def tg_classify_logs(
                     "truncated": line_budget["emitted_lines"] < line_budget["total_lines"],
                     "anomaly_count": len(warnings_or_errors),
                     "anomalies": [
-                        {"label": label, "confidence": conf, "text": line_text}
-                        for line_text, label, conf in warnings_or_errors[:20]
+                        {
+                            "label": label,
+                            "confidence": conf,
+                            "anomaly_score": a_score,
+                            "text": line_text,
+                        }
+                        for line_text, label, conf, a_score in warnings_or_errors[:20]
                     ],
+                    "typicality_anomaly_count": len(typicality.anomalies),
+                    "typicality_anomalies": typicality_entries,
                 }
                 if file_path is not None:
                     payload["file_path"] = file_path
@@ -569,7 +593,7 @@ def tg_classify_logs(
                     payload["source"] = "text"
                 return _self._inject_mcp_contract_fields(json.dumps(payload, indent=2))
 
-            if not warnings_or_errors:
+            if not warnings_or_errors and not typicality.anomalies:
                 return f"No severe anomalies detected in {target_label}. All logs appear nominal."
 
             output = [
@@ -579,9 +603,21 @@ def tg_classify_logs(
                     f"sample={line_budget['emitted_lines']}/{line_budget['total_lines']} lines):"
                 )
             ]
-            output.append(f"\nDetected {len(warnings_or_errors)} High-Confidence Anomalies:")
-            for text, label, conf in warnings_or_errors[:20]:  # Limit output
-                output.append(f"[{label.upper()}] ({conf:.2f}) {text}")
+            if warnings_or_errors:
+                output.append(f"\nDetected {len(warnings_or_errors)} High-Confidence Anomalies:")
+                for line_text, label, conf, _a_score in warnings_or_errors[:20]:  # Limit output
+                    output.append(f"[{label.upper()}] ({conf:.2f}) {line_text}")
+            if typicality.anomalies:
+                output.append(
+                    f"\nDetected {len(typicality.anomalies)} Structural Typicality Anomalies (K^4):"
+                )
+                for entry in typicality.anomalies[:20]:
+                    clipped = entry.text
+                    if len(clipped) > _CLASSIFY_ANOMALY_LINE_MAX_CHARS:
+                        clipped = clipped[: _CLASSIFY_ANOMALY_LINE_MAX_CHARS - 3] + "..."
+                    output.append(
+                        f"[TYPICALITY] (score={entry.anomaly_score:.2f}) L{entry.line}: {clipped}"
+                    )
 
             return "\n".join(output)
 

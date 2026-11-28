@@ -1167,6 +1167,22 @@ _RULE_PACK_ALIASES: dict[str, str] = {
     "ssl": "tls-safe",
 }
 
+_PACK_TAINT_CATEGORIES: dict[str, frozenset[str]] = {
+    "auth-safe": frozenset({"code_execution", "sql_injection", "xss"}),
+    "deserialization-safe": frozenset({"deserialization"}),
+    "subprocess-safe": frozenset({"command_injection"}),
+    "crypto-safe": frozenset(),
+    "secrets-basic": frozenset(),
+    "tls-safe": frozenset(),
+}
+
+
+def get_taint_categories_for_pack(name: str) -> frozenset[str] | None:
+    """Return lightweight taint sink categories associated with a built-in rule pack."""
+    normalized = name.strip().lower()
+    normalized = _RULE_PACK_ALIASES.get(normalized, normalized)
+    return _PACK_TAINT_CATEGORIES.get(normalized)
+
 
 def _rule_pack_names_for_category(category: str) -> list[str]:
     """Built-in pack names sharing `category` (e.g. all 6 packs share category "security")."""

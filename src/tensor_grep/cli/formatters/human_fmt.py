@@ -35,19 +35,25 @@ def format_classify_human(
     results: list[dict[str, Any]],
     budgeted_lines: list[str],
     line_budget: dict[str, Any],
+    *,
+    typicality_report: Any = None,
 ) -> str:
     """Render log classification results in human-readable plain text."""
     out: list[str] = []
+    scores = typicality_report.scores if typicality_report is not None else ()
     for idx, (entry, raw_line) in enumerate(zip(results, budgeted_lines, strict=False), start=1):
         snippet = raw_line.strip()
         if len(snippet) > 120:
             snippet = snippet[:117] + "..."
         label = entry["label"]
         confidence = float(entry["confidence"])
+        score_tag = ""
+        if idx - 1 < len(scores) and scores[idx - 1].is_anomaly:
+            score_tag = f" [anomaly_score={scores[idx - 1].anomaly_score:.2f}]"
         if snippet:
-            out.append(f"L{idx}: {label} ({confidence:.2f})  {snippet}")
+            out.append(f"L{idx}: {label} ({confidence:.2f}){score_tag}  {snippet}")
         else:
-            out.append(f"L{idx}: {label} ({confidence:.2f})")
+            out.append(f"L{idx}: {label} ({confidence:.2f}){score_tag}")
     if line_budget.get("truncated"):
         omitted = line_budget.get("omitted_lines", 0)
         out.append(f"... ({omitted} more lines omitted; pass --max-lines 0 for all)")

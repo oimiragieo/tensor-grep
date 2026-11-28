@@ -132,3 +132,144 @@ def test_rule_pack_negative_controls_have_zero_false_positives(tmp_path: Path) -
         assert payload["total_matches"] == 0, (
             f"Unexpected false positives in {ruleset}: {payload['findings']}"
         )
+
+
+def test_taint_pass_recall_on_indirect_multilang_corpus_and_zero_fp_controls(
+    tmp_path: Path,
+) -> None:
+    from tensor_grep.cli.ast_taint import scan_files_taint
+
+    vuln_dir = tmp_path / "taint_vuln"
+    vuln_dir.mkdir(parents=True)
+
+    py_file = vuln_dir / "app.py"
+    py_file.write_text(
+        "\n".join([
+            "import os",
+            "import subprocess",
+            "from flask import request",
+            "@app.route('/a')",
+            "def route_a():",
+            "    user_input = request.args.get('cmd')",
+            "    cmd = user_input",
+            "    subprocess.run(cmd, shell=True)",
+            "    raw = input()",
+            "    shell_cmd = f'ls {raw}'",
+            "    os.system(shell_cmd)",
+            "    expr = os.environ.get('EXPR')",
+            "    eval(expr)",
+            "    q = f\"SELECT * FROM users WHERE name = '{raw}'\"",
+            "    cursor.execute(q)",
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+
+    js_file = vuln_dir / "app.js"
+    js_file.write_text(
+        "\n".join([
+            "const child_process = require('child_process');",
+            "app.get('/b', (req, res) => {",
+            "  const cmd = req.query.cmd;",
+            "  child_process.exec(cmd);",
+            "  const name = req.body.name;",
+            "  el.innerHTML = '<b>' + name + '</b>';",
+            "  const sql = `SELECT * FROM items WHERE id = ${req.params.id}`;",
+            "  db.query(sql);",
+            "});",
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+
+    ts_file = vuln_dir / "app.ts"
+    ts_file.write_text(
+        "\n".join([
+            "function handleReq(req: any, el: HTMLElement) {",
+            "  const code: string = req.body.code;",
+            "  eval(code);",
+            "  const html: string = `<div>${req.query.msg}</div>`;",
+            "  el.innerHTML = html;",
+            "}",
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+
+    rs_file = vuln_dir / "main.rs"
+    rs_file.write_text(
+        "\n".join([
+            "use std::process::Command;",
+            "fn main() {",
+            "    let arg = std::env::args().nth(1).unwrap();",
+            '    let cmd = format!("ls {}", arg);',
+            '    Command::new("sh").arg("-c").arg(cmd);',
+            '    let script = std::env::var("CODE").unwrap();',
+            "    engine.eval(script);",
+            "}",
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # 4 Python + 3 JS + 2 TS + 2 Rust = 11 indirect tainted flows
+    expected_tainted_flows = 11
+    vuln_result = scan_files_taint(
+        [py_file, js_file, ts_file, rs_file],
+        root_dir=vuln_dir,
+    )
+    recall = len(vuln_result.flows) / expected_tainted_flows
+    assert recall >= 0.90, (
+        f"Indirect taint recall {recall:.2%} ({len(vuln_result.flows)}/{expected_tainted_flows}) "
+        "below 90%"
+    )
+
+    clean_dir = tmp_path / "taint_clean"
+    clean_dir.mkdir(parents=True)
+    clean_py = clean_dir / "safe.py"
+    clean_py.write_text(
+        "\n".join([
+            "import html",
+            "import shlex",
+            "import subprocess",
+            "from flask import request",
+            "@app.route('/safe')",
+            "def safe():",
+            "    user_input = request.args.get('q')",
+            "    safe_q = shlex.quote(user_input)",
+            "    subprocess.run(f'echo {safe_q}', shell=True)",
+            "    subprocess.run(user_input, shell=False)",
+            "    cursor.execute('SELECT * FROM users WHERE id = %s', (user_input,))",
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    clean_js = clean_dir / "safe.js"
+    clean_js.write_text(
+        "\n".join([
+            "app.get('/safe', (req, res) => {",
+            "  el.innerHTML = escapeHtml(req.query.name);",
+            "  db.query('SELECT * FROM users WHERE id = $1', [req.params.id]);",
+            "});",
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    clean_rs = clean_dir / "safe.rs"
+    clean_rs.write_text(
+        "\n".join([
+            "use std::process::Command;",
+            "fn safe() {",
+            "    let arg = std::env::args().nth(1).unwrap();",
+            '    Command::new("ls").arg(arg);',
+            '    sqlx::query("SELECT * FROM users WHERE id = $1").bind(arg);',
+            "}",
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+
+    clean_result = scan_files_taint([clean_py, clean_js, clean_rs], root_dir=clean_dir)
+    assert clean_result.flows == (), (
+        f"Expected 0 false positives on sanitized negative controls, got: {clean_result.flows}"
+    )
