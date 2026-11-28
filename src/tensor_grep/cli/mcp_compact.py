@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 from typing import Any
 
+from tensor_grep.cli.compact_payloads import _update_context_consistency_after_render_trim
 from tensor_grep.cli.detail_tier import _COMPACT_OMITTED_KEYS, _COMPACT_TRIM_ORDER
 
 CAPABILITIES_SUMMARY_MAX_BYTES = 3072
@@ -71,8 +73,115 @@ _DEFAULT_DIAGNOSTIC_KEYS: frozenset[str] = frozenset({
     "gpu_acceleration",
 })
 
+_IMPACT_SHARED_PRIMARY_KEYS: frozenset[str] = frozenset({
+    "symbol",
+    "path",
+    "definitions",
+    "files",
+    "tests",
+    "callers",
+    "edit_order",
+    "changed_symbols",
+    "risk_tier",
+    "blast_radius_score",
+})
+
+_IMPACT_COMMON_OMIT_KEYS: frozenset[str] = _DEFAULT_DIAGNOSTIC_KEYS | frozenset({
+    "scan_remediation",
+    "file_summaries",
+    "imports",
+    "related_paths",
+    "file_matches",
+    "test_matches",
+    "import_graph_consumers",
+    "import_graph_consumer_files",
+    "rendered_caller_tree",
+    "graph_trust_summary",
+    "edit_plan_seed",
+    "navigation_pack",
+    "affected_files",
+    "candidate_edit_targets",
+    "plan",
+})
+
+_ESSENTIAL_CONTEXT_CONSISTENCY_KEYS: frozenset[str] = frozenset({
+    "primary_file",
+    "primary_symbol",
+    "truncated_by_compact",
+    "primary_file_present",
+    "primary_symbol_present",
+    "rendered_context_includes_primary",
+    "rendered_context_includes_primary_symbol",
+    "render_matches_primary_target",
+    "primary_symbol_truncated",
+    "omitted_primary_reason",
+    "confidence_downgraded",
+})
+
+_RENDER_SECONDARY_SHED_ORDER: tuple[str, ...] = (
+    "token_budget",
+    "source_budget",
+    "omitted_sections",
+    "sections",
+)
+
+_DELIVERABLE_LIST_TRIM_ORDER: tuple[str, ...] = (
+    "sources",
+    "sections",
+    "caller_tree",
+    "tests",
+    "symbols",
+    "changed_symbols",
+    "callers",
+    "files",
+    "definitions",
+    "edit_order",
+)
+
+_DELIVERABLE_MIN_KEEP: dict[str, int] = {
+    "changed_symbols": 1,
+    "callers": 1,
+    "files": 1,
+    "definitions": 1,
+    "edit_order": 1,
+}
+
 # Action-specific (primary_deliverable_keys, omitted_diagnostic_keys) profiles.
 _ACTION_COMPACT_PROFILES: dict[str, tuple[frozenset[str], frozenset[str]]] = {
+    "impact": (
+        _IMPACT_SHARED_PRIMARY_KEYS | frozenset({"preferred_command", "trust_level"}),
+        _IMPACT_COMMON_OMIT_KEYS | frozenset({"symbols", "preferred_command_reason"}),
+    ),
+    "blast_radius": (
+        _IMPACT_SHARED_PRIMARY_KEYS
+        | frozenset({"max_depth", "caller_tree", "import_graph_consumer_count"}),
+        _IMPACT_COMMON_OMIT_KEYS | frozenset({"symbols"}),
+    ),
+    "blast_radius_plan": (
+        _IMPACT_SHARED_PRIMARY_KEYS
+        | frozenset({"symbols", "validation_commands", "max_files", "max_symbols"}),
+        _IMPACT_COMMON_OMIT_KEYS,
+    ),
+    "blast_radius_render": (
+        _IMPACT_SHARED_PRIMARY_KEYS
+        | frozenset({
+            "rendered_context",
+            "sections",
+            "token_estimate",
+            "truncated",
+            "omitted_sections",
+            "context_consistency",
+            "source_budget",
+            "render_profile",
+        }),
+        _IMPACT_COMMON_OMIT_KEYS
+        | frozenset({
+            "symbols",
+            "sources",
+            "candidate_edit_targets",
+            "plan",
+        }),
+    ),
     "capsule": (
         frozenset({
             "primary_target",
@@ -236,6 +345,15 @@ def _infer_action_profile(
 ) -> tuple[frozenset[str], frozenset[str]]:
     if action and action in _ACTION_COMPACT_PROFILES:
         return _ACTION_COMPACT_PROFILES[action]
+    reason = str(payload.get("routing_reason", ""))
+    if reason == "symbol-blast-radius-render":
+        return _ACTION_COMPACT_PROFILES["blast_radius_render"]
+    if reason == "symbol-blast-radius-plan":
+        return _ACTION_COMPACT_PROFILES["blast_radius_plan"]
+    if reason == "symbol-blast-radius":
+        return _ACTION_COMPACT_PROFILES["blast_radius"]
+    if reason == "symbol-impact":
+        return _ACTION_COMPACT_PROFILES["impact"]
     if "rendered_context" in payload:
         return _ACTION_COMPACT_PROFILES["render"]
     if "plan" in payload or "candidate_edit_targets" in payload:
@@ -288,7 +406,7 @@ def _shrink_string_to_fit(
         return False
     size_of = measure_fn or (lambda p: len(_dump_compact_bytes(p)))
     lo, hi = 0, len(val)
-    best = ""
+    best: str | None = None
     while lo <= hi:
         mid = (lo + hi) // 2
         candidate = val[:mid] + ("..." if mid < len(val) else "")
@@ -298,8 +416,206 @@ def _shrink_string_to_fit(
             lo = mid + 1
         else:
             hi = mid - 1
+    if best is None:
+        payload[key] = val
+        return False
     payload[key] = best
-    return size_of(payload) <= max_bytes
+    if size_of(payload) > max_bytes:
+        payload[key] = val
+        return False
+    return True
+
+
+def _sync_render_consistency(bounded: dict[str, Any]) -> None:
+    _update_context_consistency_after_render_trim(bounded)
+
+
+def _aggregate_omitted_sections_into_omissions(
+    bounded: dict[str, Any], omitted_sections: list[Any]
+) -> None:
+    section_counts: dict[str, int] = {}
+    reason_counts: dict[str, int] = {}
+    total_count = 0
+    for entry in omitted_sections:
+        if isinstance(entry, dict):
+            raw_cnt = entry.get("omitted_count")
+            cnt = (
+                raw_cnt
+                if isinstance(raw_cnt, int) and not isinstance(raw_cnt, bool) and raw_cnt >= 0
+                else 1
+            )
+            sec_key = str(entry.get("section") or entry.get("kind") or "omitted_sections")
+            section_counts[sec_key] = section_counts.get(sec_key, 0) + cnt
+            reason = entry.get("reason")
+            if isinstance(reason, str) and reason:
+                reason_counts[reason] = reason_counts.get(reason, 0) + cnt
+            total_count += cnt
+        else:
+            section_counts["omitted_sections"] = section_counts.get("omitted_sections", 0) + 1
+            total_count += 1
+    if total_count == 0 and omitted_sections:
+        total_count = len(omitted_sections)
+    had_omissions = isinstance(bounded.get("omissions"), dict)
+    nonzero_sections = {k: v for k, v in section_counts.items() if v > 0}
+    if nonzero_sections:
+        _record_omissions(bounded, nonzero_sections)
+    elif total_count > 0:
+        _record_omissions(bounded, {"omitted_sections": total_count})
+    omissions = bounded.get("omissions")
+    if isinstance(omissions, dict):
+        if not had_omissions or "omitted_section_count" not in omissions:
+            omissions["omitted_section_count"] = max(len(nonzero_sections), len(omitted_sections))
+        if reason_counts:
+            existing_reasons = omissions.get("reasons")
+            merged_reasons = dict(existing_reasons) if isinstance(existing_reasons, dict) else {}
+            for reason_key, cnt in reason_counts.items():
+                prev_raw = merged_reasons.get(reason_key, 0)
+                prev = (
+                    prev_raw if isinstance(prev_raw, int) and not isinstance(prev_raw, bool) else 0
+                )
+                merged_reasons[reason_key] = prev + cnt
+            omissions["reasons"] = merged_reasons
+
+
+def _shed_bulky_render_context_fields(bounded: dict[str, Any], limit: int) -> bool:
+    for key in _RENDER_SECONDARY_SHED_ORDER:
+        if key in bounded:
+            val = bounded.pop(key)
+            bounded["compact_truncated"] = True
+            if key == "omitted_sections" and isinstance(val, list) and val:
+                _aggregate_omitted_sections_into_omissions(bounded, val)
+            if len(_dump_compact_bytes(bounded)) <= limit:
+                return True
+
+    cc = bounded.get("context_consistency")
+    if isinstance(cc, dict):
+        non_essential = sorted(
+            (k for k in cc if k not in _ESSENTIAL_CONTEXT_CONSISTENCY_KEYS),
+            key=lambda k: (
+                1 if isinstance(cc[k], list) else 0,
+                len(json.dumps(cc[k], ensure_ascii=True)),
+            ),
+            reverse=True,
+        )
+        for subkey in non_essential:
+            cc.pop(subkey, None)
+            bounded["compact_truncated"] = True
+            if len(_dump_compact_bytes(bounded)) <= limit:
+                return True
+    return False
+
+
+def _shrink_rendered_context_with_consistency(bounded: dict[str, Any], limit: int) -> bool:
+    orig_val = bounded.get("rendered_context")
+    if not (isinstance(orig_val, str) and orig_val):
+        return False
+
+    def _measure_with_consistency(candidate_payload: dict[str, Any]) -> int:
+        probe = dict(candidate_payload)
+        if "context_consistency" in candidate_payload:
+            probe["context_consistency"] = copy.deepcopy(candidate_payload["context_consistency"])
+        if "confidence" in candidate_payload:
+            probe["confidence"] = copy.deepcopy(candidate_payload["confidence"])
+        _sync_render_consistency(probe)
+        return len(_dump_compact_bytes(probe))
+
+    if _shrink_string_to_fit(
+        bounded, "rendered_context", limit, measure_fn=_measure_with_consistency
+    ):
+        if bounded.get("rendered_context") == "..." and orig_val != "...":
+            bounded["rendered_context"] = orig_val
+            return False
+        _sync_render_consistency(bounded)
+        return len(_dump_compact_bytes(bounded)) <= limit
+    return False
+
+
+def _reduce_secondary_fields_for_budget(
+    bounded: dict[str, Any],
+    limit: int,
+    *,
+    no_slice_keys: frozenset[str],
+    try_shrink_rendered: bool,
+) -> str | None:
+    tiers = (
+        (500, 8, 10),
+        (240, 4, 6),
+        (120, 3, 4),
+        (60, 2, 3),
+        (24, 1, 2),
+        (8, 1, 1),
+    )
+    for max_str, max_list, max_dict in tiers:
+        shrunk: dict[str, Any] = {}
+        for k, v in bounded.items():
+            if k in no_slice_keys:
+                shrunk[k] = v
+            else:
+                shrunk[k] = _truncate_value_for_budget(v, max_str, max_list, max_dict)
+        shrunk["compact_truncated"] = True
+        serialized = _dump_compact_bytes(shrunk)
+        if len(serialized) <= limit:
+            return serialized.decode("utf-8")
+
+    if try_shrink_rendered:
+        for max_str, max_list, max_dict in tiers:
+            shrunk = {}
+            for k, v in bounded.items():
+                if k in no_slice_keys:
+                    shrunk[k] = copy.deepcopy(v) if isinstance(v, (dict, list)) else v
+                else:
+                    shrunk[k] = _truncate_value_for_budget(v, max_str, max_list, max_dict)
+            shrunk["compact_truncated"] = True
+            if _shrink_rendered_context_with_consistency(shrunk, limit):
+                return _dump_compact_bytes(shrunk).decode("utf-8")
+    return None
+
+
+def _trim_lists_for_budget(
+    bounded: dict[str, Any],
+    limit: int,
+    *,
+    over_budget_fn: Any,
+    min_keep_map: dict[str, int],
+) -> bool:
+    deliverable_omitted: dict[str, int] = {}
+    for key in _DELIVERABLE_LIST_TRIM_ORDER:
+        val = bounded.get(key)
+        if isinstance(val, list) and val:
+            min_keep = min_keep_map.get(key, 0)
+            while len(val) > min_keep and over_budget_fn():
+                val.pop()
+                deliverable_omitted[key] = deliverable_omitted.get(key, 0) + 1
+    if deliverable_omitted:
+        _record_omissions(bounded, deliverable_omitted)
+        for key in _DELIVERABLE_LIST_TRIM_ORDER:
+            val = bounded.get(key)
+            if isinstance(val, list) and val:
+                min_keep = min_keep_map.get(key, 0)
+                while len(val) > min_keep and over_budget_fn():
+                    val.pop()
+                    _record_omissions(bounded, {key: 1})
+        if len(_dump_compact_bytes(bounded)) <= limit:
+            return True
+
+    omitted_counts: dict[str, int] = {}
+    for key in _EVIDENCE_OMIT_ORDER:
+        val = bounded.get(key)
+        if isinstance(val, list):
+            while val and over_budget_fn():
+                val.pop()
+                omitted_counts[key] = omitted_counts.get(key, 0) + 1
+    if omitted_counts:
+        _record_omissions(bounded, omitted_counts)
+        for key in _EVIDENCE_OMIT_ORDER:
+            val = bounded.get(key)
+            if isinstance(val, list):
+                while val and over_budget_fn():
+                    val.pop()
+                    _record_omissions(bounded, {key: 1})
+        if len(_dump_compact_bytes(bounded)) <= limit:
+            return True
+    return len(_dump_compact_bytes(bounded)) <= limit
 
 
 def _append_or_increment_omission_list(entries: list[Any], omitted_counts: dict[str, int]) -> None:
@@ -329,11 +645,30 @@ def _record_omissions(bounded: dict[str, Any], omitted_counts: dict[str, int]) -
     if isinstance(existing, dict):
         compact_omitted = existing.get("compact_omitted")
         merged = dict(compact_omitted) if isinstance(compact_omitted, dict) else {}
+        added_total = 0
+        added_sections = 0
         for section, count in omitted_counts.items():
-            merged[section] = int(merged.get(section, 0)) + count
+            if count <= 0:
+                continue
+            prev_raw = merged.get(section, 0)
+            prev = prev_raw if isinstance(prev_raw, int) and not isinstance(prev_raw, bool) else 0
+            if prev == 0:
+                added_sections += 1
+            merged[section] = prev + count
+            added_total += count
         existing["compact_omitted"] = merged
-        if isinstance(existing.get("omitted_section_count"), int):
-            existing["omitted_section_count"] += sum(omitted_counts.values())
+        if isinstance(existing.get("omitted_count"), int) and not isinstance(
+            existing.get("omitted_count"), bool
+        ):
+            existing["omitted_count"] += added_total
+        else:
+            existing["omitted_count"] = sum(
+                int(v) for v in merged.values() if isinstance(v, int) and not isinstance(v, bool)
+            )
+        if isinstance(existing.get("omitted_section_count"), int) and not isinstance(
+            existing.get("omitted_section_count"), bool
+        ):
+            existing["omitted_section_count"] += added_sections
         return
     if isinstance(existing, list):
         _append_or_increment_omission_list(existing, omitted_counts)
@@ -436,31 +771,39 @@ def compact_mcp_json_result(
         if len(serialized) <= limit:
             return serialized.decode("utf-8")
 
-    # Next, trim primary deliverables while keeping mandatory envelope fields intact.
+    # CQ2-CARE verbatim-first priority: reserve min(1024, len(rendered_context)) UTF-8 bytes
+    # measured by actual JSON-escaped byte cost (including truncation marker) and shed bulky
+    # secondary/diagnostic fields before shrinking rendered_context.
     bounded["compact_truncated"] = True
-    if isinstance(bounded.get("rendered_context"), str) and _shrink_string_to_fit(
-        bounded, "rendered_context", limit
-    ):
+    raw_rendered = bounded.get("rendered_context")
+    reserved_prefix = ""
+    if isinstance(raw_rendered, str) and raw_rendered:
+        encoded_rendered = raw_rendered.encode("utf-8")
+        if len(encoded_rendered) <= 1024:
+            reserved_prefix = raw_rendered
+        else:
+            reserved_prefix = encoded_rendered[:1021].decode("utf-8", errors="ignore") + "..."
+    has_rendered = bool(reserved_prefix)
+
+    def _over_budget_with_render_reserve() -> bool:
+        current_rendered = bounded.get("rendered_context")
+        if isinstance(current_rendered, str) and current_rendered and reserved_prefix:
+            probe = dict(bounded)
+            probe["rendered_context"] = reserved_prefix
+            return len(_dump_compact_bytes(probe)) > limit
+        return len(_dump_compact_bytes(bounded)) > limit
+
+    if has_rendered and _shed_bulky_render_context_fields(bounded, limit):
         return _dump_compact_bytes(bounded).decode("utf-8")
 
-    # Whole-entry omission for list-valued actionable evidence (never slice inside structured entries).
-    omitted_counts: dict[str, int] = {}
-    for key in _EVIDENCE_OMIT_ORDER:
-        val = bounded.get(key)
-        if isinstance(val, list):
-            while val and len(_dump_compact_bytes(bounded)) > limit:
-                val.pop()
-                omitted_counts[key] = omitted_counts.get(key, 0) + 1
-    if omitted_counts:
-        _record_omissions(bounded, omitted_counts)
-        for key in _EVIDENCE_OMIT_ORDER:
-            val = bounded.get(key)
-            if isinstance(val, list):
-                while val and len(_dump_compact_bytes(bounded)) > limit:
-                    val.pop()
-                    _record_omissions(bounded, {key: 1})
-        if len(_dump_compact_bytes(bounded)) <= limit:
-            return _dump_compact_bytes(bounded).decode("utf-8")
+    # Whole-entry tail omission for deliverable & evidence lists (preserve top items & edit_order).
+    if _trim_lists_for_budget(
+        bounded,
+        limit,
+        over_budget_fn=_over_budget_with_render_reserve,
+        min_keep_map=_DELIVERABLE_MIN_KEEP,
+    ):
+        return _dump_compact_bytes(bounded).decode("utf-8")
 
     no_slice_keys = (
         _MANDATORY_ENVELOPE_KEYS
@@ -468,26 +811,75 @@ def compact_mcp_json_result(
         | {
             "omissions",
             "omitted_sections",
+            "rendered_context",
         }
     )
-    for max_str, max_list, max_dict in (
-        (500, 8, 10),
-        (240, 4, 6),
-        (120, 3, 4),
-        (60, 2, 3),
-        (24, 1, 2),
-        (8, 1, 1),
+    if "rendered_context" in bounded:
+        reduced_verbatim = _reduce_secondary_fields_for_budget(
+            bounded,
+            limit,
+            no_slice_keys=no_slice_keys,
+            try_shrink_rendered=False,
+        )
+        if reduced_verbatim is not None:
+            return reduced_verbatim
+
+    if _shrink_rendered_context_with_consistency(bounded, limit):
+        return _dump_compact_bytes(bounded).decode("utf-8")
+
+    # Drop non-primary actionable evidence before emptying primary deliverables.
+    for key in _EVIDENCE_OMIT_ORDER:
+        if key in bounded and key not in protected_keys:
+            val = bounded.pop(key)
+            _record_omissions(bounded, {key: len(val) if isinstance(val, list) and val else 1})
+            if len(_dump_compact_bytes(bounded)) <= limit:
+                return _dump_compact_bytes(bounded).decode("utf-8")
+
+    if _trim_lists_for_budget(
+        bounded,
+        limit,
+        over_budget_fn=lambda: len(_dump_compact_bytes(bounded)) > limit,
+        min_keep_map={},
     ):
-        shrunk: dict[str, Any] = {}
-        for k, v in bounded.items():
-            if k in no_slice_keys:
-                shrunk[k] = v
-            else:
-                shrunk[k] = _truncate_value_for_budget(v, max_str, max_list, max_dict)
-        shrunk["compact_truncated"] = True
-        serialized = _dump_compact_bytes(shrunk)
-        if len(serialized) <= limit:
-            return serialized.decode("utf-8")
+        return _dump_compact_bytes(bounded).decode("utf-8")
+
+    if "rendered_context" in bounded:
+        reduced_verbatim = _reduce_secondary_fields_for_budget(
+            bounded,
+            limit,
+            no_slice_keys=no_slice_keys,
+            try_shrink_rendered=False,
+        )
+        if reduced_verbatim is not None:
+            return reduced_verbatim
+
+    if _shrink_rendered_context_with_consistency(bounded, limit):
+        return _dump_compact_bytes(bounded).decode("utf-8")
+
+    if "rendered_context" in bounded:
+        reduced_with_render = _reduce_secondary_fields_for_budget(
+            bounded,
+            limit,
+            no_slice_keys=no_slice_keys,
+            try_shrink_rendered=True,
+        )
+        if reduced_with_render is not None:
+            return reduced_with_render
+
+        bounded.pop("rendered_context", None)
+        _record_omissions(bounded, {"rendered_context": 1})
+        _sync_render_consistency(bounded)
+        if len(_dump_compact_bytes(bounded)) <= limit:
+            return _dump_compact_bytes(bounded).decode("utf-8")
+
+    reduced = _reduce_secondary_fields_for_budget(
+        bounded,
+        limit,
+        no_slice_keys=no_slice_keys,
+        try_shrink_rendered=False,
+    )
+    if reduced is not None:
+        return reduced
 
     # Whole-entry omission of entire actionable evidence objects rather than slicing inside them.
     for key in _EVIDENCE_OMIT_ORDER:
@@ -502,9 +894,25 @@ def compact_mcp_json_result(
     # alongside a bounded omission summary when omissions were recorded.
     minimal: dict[str, Any] = {k: bounded[k] for k in _MANDATORY_ENVELOPE_KEYS if k in bounded}
     if isinstance(bounded.get("omissions"), dict) and bounded["omissions"]:
-        minimal["omissions"] = _truncate_value_for_budget(
-            bounded["omissions"], max_str=64, max_list=5, max_dict=6
-        )
+        raw_omissions = bounded["omissions"]
+        if len(_dump_compact_bytes({**minimal, "omissions": raw_omissions})) <= limit:
+            minimal["omissions"] = copy.deepcopy(raw_omissions)
+        else:
+            truncated_omissions = _truncate_value_for_budget(
+                raw_omissions, max_str=64, max_list=5, max_dict=6
+            )
+            if isinstance(truncated_omissions, dict):
+                for count_key in ("omitted_count", "omitted_section_count"):
+                    if count_key in raw_omissions:
+                        truncated_omissions[count_key] = raw_omissions[count_key]
+                if len(truncated_omissions) < len(raw_omissions) or any(
+                    isinstance(raw_omissions.get(k), dict)
+                    and isinstance(truncated_omissions.get(k), dict)
+                    and len(truncated_omissions[k]) < len(raw_omissions[k])
+                    for k in raw_omissions
+                ):
+                    truncated_omissions["omission_details_truncated"] = True
+            minimal["omissions"] = truncated_omissions
     if isinstance(bounded.get("omitted_sections"), list) and bounded["omitted_sections"]:
         prioritized = [
             e
@@ -537,17 +945,40 @@ def compact_mcp_json_result(
                 shrunk_min[k] = True
             elif k in ("omissions", "omitted_sections"):
                 if max_dict > 0:
-                    shrunk_min[k] = _truncate_value_for_budget(
+                    shrunk_val = _truncate_value_for_budget(
                         v, max(max_str, 32), max(max_list, 2), max(max_dict, 3)
                     )
+                    if isinstance(v, dict) and isinstance(shrunk_val, dict):
+                        for count_key in (
+                            "omitted_count",
+                            "omitted_section_count",
+                            "omission_details_truncated",
+                        ):
+                            if count_key in v:
+                                shrunk_val[count_key] = v[count_key]
+                        if len(shrunk_val) < len(v) or any(
+                            isinstance(v.get(sub), dict)
+                            and isinstance(shrunk_val.get(sub), dict)
+                            and len(shrunk_val[sub]) < len(v[sub])
+                            for sub in v
+                        ):
+                            shrunk_val["omission_details_truncated"] = True
+                    shrunk_min[k] = shrunk_val
                 elif isinstance(v, list):
                     budget_entries = [
                         e for e in v if isinstance(e, dict) and e.get("reason") == "compact_budget"
                     ]
                     if budget_entries:
                         shrunk_min[k] = budget_entries[:2]
-                elif isinstance(v, dict) and "omitted_count" in v:
-                    shrunk_min[k] = {"omitted_count": v["omitted_count"]}
+                elif isinstance(v, dict):
+                    preserved: dict[str, Any] = {}
+                    for count_key in ("omitted_count", "omitted_section_count"):
+                        if count_key in v:
+                            preserved[count_key] = v[count_key]
+                    if len(preserved) < len(v) or v.get("omission_details_truncated"):
+                        preserved["omission_details_truncated"] = True
+                    if preserved:
+                        shrunk_min[k] = preserved
             else:
                 shrunk_min[k] = _truncate_value_for_budget(v, max_str, max_list, max_dict)
         serialized = _dump_compact_bytes(shrunk_min)
@@ -599,10 +1030,10 @@ def _bound_capabilities_summary_dict(
         for key in shrink_keys:
             val = payload.get(key)
             if isinstance(val, str) and val:
-                _shrink_string_to_fit(
+                if _shrink_string_to_fit(
                     payload, key, CAPABILITIES_SUMMARY_MAX_BYTES, measure_fn=_wire_bytes
-                )
-                progressed = True
+                ):
+                    progressed = True
                 if _wire_bytes(payload) <= CAPABILITIES_SUMMARY_MAX_BYTES:
                     break
         if _wire_bytes(payload) <= CAPABILITIES_SUMMARY_MAX_BYTES:
