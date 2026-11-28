@@ -363,7 +363,7 @@ def tg_explore(
     compact: bool = False,
     deadline: float | None = None,
 ) -> str:
-    """Repo orient/repo_map/doctor/devices/fast_context. compact=True bounds JSON <=4000B (requires json_output=True)."""
+    """Repo explore and diagnostics."""
     try:
         try:
             path = str(_confine_mcp_path(path, label="path"))
