@@ -292,17 +292,46 @@ fn passthrough_job_breakaway_policy(
     }
 }
 
+fn lsp_callback_option_takes_value(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--provider" | "--debug-trace" | "--path" | "--probe-timeout-seconds"
+    )
+}
+
+fn first_lsp_subcommand(args: &[String]) -> Option<&str> {
+    let mut skip_next = false;
+    for arg in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if arg == "--" {
+            break;
+        }
+        if arg.starts_with('-') {
+            if !arg.contains('=') && lsp_callback_option_takes_value(arg) {
+                skip_next = true;
+            }
+            continue;
+        }
+        return Some(arg.as_str());
+    }
+    None
+}
+
 fn is_long_running_passthrough_command(command: &str, args: &[String]) -> bool {
     match command {
         "mcp" => true,
         "session" => args.first().map(String::as_str) == Some("serve"),
-        // Both the space form (`--debug-trace python`) and Click's equals form
-        // (`--debug-trace=python`, a single trailing_var_arg token) turn `tg lsp` into a
-        // one-shot health probe that returns instead of starting the server -- both MUST stay
-        // bounded, so neither may count as a server launch.
-        "lsp" => !args
-            .iter()
-            .any(|arg| arg == "--debug-trace" || arg.starts_with("--debug-trace=")),
+        // Both `status` and `--debug-trace` (`--debug-trace python` or `--debug-trace=python`)
+        // turn `tg lsp` into a bounded one-shot command rather than a stdio LSP server launch.
+        "lsp" => {
+            first_lsp_subcommand(args) != Some("status")
+                && !args
+                    .iter()
+                    .any(|arg| arg == "--debug-trace" || arg.starts_with("--debug-trace="))
+        }
         _ => false,
     }
 }
@@ -1438,6 +1467,34 @@ mod tests {
             "--debug-trace=rust".to_string(),
         ];
         assert!(!is_long_running_passthrough_command("lsp", &args));
+    }
+
+    #[test]
+    fn lsp_status_is_not_exempt() {
+        let args = vec!["status".to_string(), "--json".to_string()];
+        assert!(!is_long_running_passthrough_command("lsp", &args));
+    }
+
+    #[test]
+    fn lsp_status_after_callback_options_is_not_exempt() {
+        let with_provider = vec![
+            "--provider".to_string(),
+            "native".to_string(),
+            "status".to_string(),
+            "--json".to_string(),
+        ];
+        assert!(!is_long_running_passthrough_command("lsp", &with_provider));
+
+        let with_equals_and_path = vec![
+            "--provider=native".to_string(),
+            "--path".to_string(),
+            ".".to_string(),
+            "status".to_string(),
+        ];
+        assert!(!is_long_running_passthrough_command(
+            "lsp",
+            &with_equals_and_path
+        ));
     }
 
     #[test]

@@ -329,7 +329,17 @@ pub(crate) fn handle_calibrate_command(args: CalibrateArgs) -> anyhow::Result<()
 }
 
 pub(crate) fn handle_audit_verify_command(args: AuditVerifyArgs) -> anyhow::Result<()> {
-    let payload = verify_audit_manifest_payload(&args)?;
+    let payload = match verify_audit_manifest_payload(&args) {
+        Ok(payload) => payload,
+        Err(err) => {
+            if args.json {
+                let error_payload = audit_verify_error_payload(&args.manifest_path, &err);
+                println!("{}", serde_json::to_string_pretty(&error_payload)?);
+                std::process::exit(1);
+            }
+            return Err(err);
+        }
+    };
     if args.json {
         println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {
@@ -369,6 +379,16 @@ pub(crate) fn run_positional_cli(cli: PositionalCli) -> anyhow::Result<()> {
     let primary_path = paths.first().map(String::as_str).unwrap_or(".");
 
     refuse_structured_pcre2(cli.pcre2, cli.json, cli.ndjson, false);
+    let generated_dirs = generated_scan_dir_names(&paths, false);
+    if !generated_dirs.is_empty() {
+        let msg = format_broad_generated_scan_error(&generated_dirs);
+        exit_structured_search_error_if_needed(
+            cli.json,
+            cli.ndjson,
+            "broad_generated_scan_refused",
+            &msg,
+        );
+    }
     let rg_available = ripgrep_is_available();
     if cli.pcre2 {
         require_ripgrep_or_exit(rg_available, "--pcre2");

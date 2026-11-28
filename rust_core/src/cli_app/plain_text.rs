@@ -412,10 +412,13 @@ pub(crate) fn search_args_allow_plain_text_native(args: &SearchArgs) -> bool {
         && !*version
 }
 
+pub(crate) fn ripgrep_args_have_generated_scan_bound(args: &RipgrepSearchArgs) -> bool {
+    args.max_depth.is_some() || !args.globs.is_empty() || !args.file_types.is_empty()
+}
+
 pub(crate) fn ripgrep_args_need_broad_generated_guard(args: &RipgrepSearchArgs) -> bool {
-    let has_scan_bound =
-        args.max_depth.is_some() || !args.globs.is_empty() || !args.file_types.is_empty();
-    !has_scan_bound && (args.no_ignore || args.no_ignore_files || args.no_ignore_vcs)
+    !ripgrep_args_have_generated_scan_bound(args)
+        && (args.no_ignore || args.no_ignore_files || args.no_ignore_vcs)
 }
 
 pub(crate) fn search_args_have_generated_scan_bound(args: &SearchArgs) -> bool {
@@ -804,7 +807,10 @@ pub(crate) fn parse_default_search_frontdoor_args_with_metadata(
     if args.json && !explicit_rg_format {
         return None;
     }
-    if ripgrep_args_need_broad_generated_guard(&args) {
+    if ripgrep_args_need_broad_generated_guard(&args)
+        || (!ripgrep_args_have_generated_scan_bound(&args)
+            && !generated_scan_dir_names(&args.paths, false).is_empty())
+    {
         return None;
     }
     // Perf: a provably-rg-identical plain-text search does NOT need the `rg` subprocess. Decline

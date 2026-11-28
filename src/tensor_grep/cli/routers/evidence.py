@@ -974,6 +974,7 @@ def evidence_pubkey(
     signing_key: str | None = typer.Option(
         None,
         "--signing-key",
+        "--key",
         help="Path to the private key file. Defaults to TG_EVIDENCE_SIGNING_KEY or "
         "~/.tensor-grep/keys/evidence_ed25519.key.",
     ),

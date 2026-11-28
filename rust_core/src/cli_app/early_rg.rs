@@ -258,6 +258,16 @@ pub(crate) fn try_early_positional_ripgrep_passthrough(
     let json = positional.as_ref().is_some_and(|cli| cli.json);
     let ndjson = positional.as_ref().is_some_and(|cli| cli.ndjson);
     refuse_structured_pcre2(rg_args.pcre2, json, ndjson, false);
+    let generated_dirs =
+        if !crate::cli_app::plain_text::ripgrep_args_have_generated_scan_bound(&rg_args) {
+            generated_scan_dir_names(&rg_args.paths, false)
+        } else {
+            Vec::new()
+        };
+    if !generated_dirs.is_empty() {
+        let msg = format_broad_generated_scan_error(&generated_dirs);
+        exit_structured_search_error_if_needed(json, ndjson, "broad_generated_scan_refused", &msg);
+    }
 
     let exit_code = match execute_ripgrep_search(&rg_args) {
         Ok(exit_code) => exit_code,

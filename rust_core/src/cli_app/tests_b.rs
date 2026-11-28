@@ -1206,3 +1206,125 @@ fn unknown_top_level_command_refusal_fires_on_reserved_flag_shapes() {
     assert!(!top_level_unknown_command_refusal(&reserved_positional));
     assert!(!top_level_unknown_command_refusal(&known));
 }
+
+#[test]
+fn audit_verify_error_payload_classifies_not_found_and_invalid_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing.json");
+    let err = verify_audit_manifest_payload(&AuditVerifyArgs {
+        manifest_path: missing.clone(),
+        signing_key: None,
+        previous_manifest: None,
+        json: true,
+    })
+    .unwrap_err();
+    let payload = audit_verify_error_payload(&missing, &err);
+    assert_eq!(payload["version"], 1);
+    assert_eq!(payload["schema_version"], 1);
+    assert_eq!(payload["routing_backend"], "AuditManifest");
+    assert_eq!(payload["routing_reason"], "audit-manifest-verify");
+    assert_eq!(payload["sidecar_used"], false);
+    assert_eq!(payload["valid"], false);
+    assert_eq!(payload["error"]["code"], "not_found");
+    assert!(!payload["errors"].as_array().unwrap().is_empty());
+
+    let bad_json = dir.path().join("bad.json");
+    std::fs::write(&bad_json, "{not-valid-json").unwrap();
+    let parse_err = verify_audit_manifest_payload(&AuditVerifyArgs {
+        manifest_path: bad_json.clone(),
+        signing_key: None,
+        previous_manifest: None,
+        json: true,
+    })
+    .unwrap_err();
+    let parse_payload = audit_verify_error_payload(&bad_json, &parse_err);
+    assert_eq!(parse_payload["routing_backend"], "AuditManifest");
+    assert_eq!(parse_payload["sidecar_used"], false);
+    assert_eq!(parse_payload["valid"], false);
+    assert_eq!(parse_payload["error"]["code"], "invalid_input");
+    let reported_manifest = parse_payload["manifest_path"].as_str().unwrap();
+    assert!(!reported_manifest.starts_with(r"\\?\"));
+    assert_eq!(
+        reported_manifest,
+        tensor_grep_rs::clean_windows_extended_path(&bad_json.canonicalize().unwrap())
+    );
+}
+
+#[test]
+fn broad_generated_scan_guard_refuses_direct_venv_unless_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let venv = dir.path().join(".venv");
+    let node_modules = dir.path().join("node_modules");
+    std::fs::create_dir_all(&venv).unwrap();
+    std::fs::create_dir_all(&node_modules).unwrap();
+    std::fs::write(venv.join("dep.py"), "def compute_tax(): return 1\n").unwrap();
+    std::fs::write(node_modules.join("pkg.js"), "function compute_tax() {}\n").unwrap();
+
+    let deps_alias = dir.path().join("deps");
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &deps_alias.to_string_lossy(),
+                &node_modules.to_string_lossy(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "failed to create directory junction");
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&node_modules, &deps_alias).unwrap();
+    }
+
+    let venv_str = venv.to_string_lossy().to_string();
+    let node_str = node_modules.to_string_lossy().to_string();
+    let alias_str = deps_alias.to_string_lossy().to_string();
+    let dir_str = dir.path().to_string_lossy().to_string();
+
+    assert_eq!(
+        generated_scan_dir_names(std::slice::from_ref(&venv_str), false),
+        vec![".venv".to_string()]
+    );
+    assert_eq!(
+        generated_scan_dir_names(std::slice::from_ref(&node_str), false),
+        vec!["node_modules".to_string()]
+    );
+    assert_eq!(
+        generated_scan_dir_names(std::slice::from_ref(&alias_str), false),
+        vec!["node_modules".to_string()]
+    );
+    assert!(generated_scan_dir_names(std::slice::from_ref(&dir_str), false).is_empty());
+    assert_eq!(
+        generated_scan_dir_names(std::slice::from_ref(&dir_str), true),
+        vec![".venv".to_string(), "node_modules".to_string()]
+    );
+
+    let frontdoor_venv = ["tg", "search", "compute_tax", venv_str.as_str()]
+        .iter()
+        .map(OsString::from)
+        .collect::<Vec<_>>();
+    assert!(parse_default_search_frontdoor_args(&frontdoor_venv).is_none());
+
+    let frontdoor_alias = ["tg", "search", "compute_tax", alias_str.as_str()]
+        .iter()
+        .map(OsString::from)
+        .collect::<Vec<_>>();
+    assert!(parse_default_search_frontdoor_args(&frontdoor_alias).is_none());
+
+    let frontdoor_bounded = [
+        "tg",
+        "search",
+        "compute_tax",
+        venv_str.as_str(),
+        "--max-depth",
+        "1",
+    ]
+    .iter()
+    .map(OsString::from)
+    .collect::<Vec<_>>();
+    assert!(parse_default_search_frontdoor_args(&frontdoor_bounded).is_some());
+}

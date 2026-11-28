@@ -1,79 +1,12 @@
 use crate::SearchArgs;
 use anyhow::{Context, Result};
 use ignore::{overrides::OverrideBuilder, WalkBuilder, WalkState};
-use std::collections::BTreeSet;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-const BROAD_GENERATED_SCAN_DIR_NAMES: &[&str] = &[
-    "__pycache__",
-    ".claude",
-    ".cache",
-    ".cargo",
-    ".git",
-    ".gradle",
-    ".mypy_cache",
-    ".npm",
-    ".nuget",
-    ".pytest_cache",
-    ".ruff_cache",
-    ".rustup",
-    ".tox",
-    ".venv",
-    "AppData",
-    "artifacts",
-    "build",
-    "coverage",
-    "dist",
-    "node_modules",
-    "target",
-    "venv",
-];
-
-pub(crate) fn is_broad_generated_scan_dir_name(name: &str) -> bool {
-    BROAD_GENERATED_SCAN_DIR_NAMES
-        .iter()
-        .any(|candidate| candidate.eq_ignore_ascii_case(name))
-}
-
 pub(crate) fn generated_scan_dir_names(paths: &[String], include_child_dirs: bool) -> Vec<String> {
-    let mut found = BTreeSet::new();
-    for raw_path in paths {
-        if raw_path.is_empty() || raw_path == "-" || raw_path.starts_with('-') {
-            continue;
-        }
-        let path = Path::new(raw_path);
-        if !path.is_dir() {
-            continue;
-        }
-        if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
-            if is_broad_generated_scan_dir_name(name) {
-                found.insert(name.to_string());
-            }
-        }
-        if !include_child_dirs {
-            continue;
-        }
-        let entries = match std::fs::read_dir(path) {
-            Ok(entries) => entries,
-            Err(_) => continue,
-        };
-        for entry in entries.flatten() {
-            let is_dir = entry
-                .file_type()
-                .map(|file_type| file_type.is_dir())
-                .unwrap_or(false);
-            if !is_dir {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().to_string();
-            if is_broad_generated_scan_dir_name(&name) {
-                found.insert(name);
-            }
-        }
-    }
-    found.into_iter().collect()
+    tensor_grep_rs::rg_passthrough::generated_scan_dir_names(paths, include_child_dirs)
 }
 
 pub(crate) fn format_broad_generated_scan_error(generated_dirs: &[String]) -> String {

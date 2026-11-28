@@ -258,6 +258,49 @@ pub(crate) fn write_audit_manifest_for_plan(
     })
 }
 
+pub(crate) fn classify_audit_verify_error_code(err: &anyhow::Error) -> &'static str {
+    for cause in err.chain() {
+        if let Some(io_err) = cause.downcast_ref::<io::Error>() {
+            if io_err.kind() == io::ErrorKind::NotFound {
+                return "not_found";
+            }
+        }
+        if cause.downcast_ref::<serde_json::Error>().is_some() {
+            return "invalid_input";
+        }
+    }
+    let message = err.to_string();
+    if message.contains("must be a JSON object") || message.contains("invalid audit signing key") {
+        "invalid_input"
+    } else {
+        "internal_error"
+    }
+}
+
+pub(crate) fn audit_verify_error_payload(
+    manifest_path: &Path,
+    err: &anyhow::Error,
+) -> serde_json::Value {
+    let message = err.to_string();
+    let code = classify_audit_verify_error_code(err);
+    let resolved_manifest =
+        std::fs::canonicalize(manifest_path).unwrap_or_else(|_| manifest_path.to_path_buf());
+    serde_json::json!({
+        "version": JSON_OUTPUT_VERSION,
+        "schema_version": JSON_OUTPUT_VERSION,
+        "routing_backend": "AuditManifest",
+        "routing_reason": "audit-manifest-verify",
+        "sidecar_used": false,
+        "manifest_path": tensor_grep_rs::clean_windows_extended_path(&resolved_manifest),
+        "valid": false,
+        "errors": [message],
+        "error": {
+            "code": code,
+            "message": message,
+        },
+    })
+}
+
 pub(crate) fn verify_audit_manifest_payload(
     args: &AuditVerifyArgs,
 ) -> anyhow::Result<AuditManifestVerifyJson> {

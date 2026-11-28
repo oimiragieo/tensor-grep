@@ -916,3 +916,18 @@ def test_cli_verify_no_warning_when_no_trusted_key_supplied(
 
     assert code == 0
     assert "warning:" not in err
+
+
+def test_cli_pubkey_accepts_key_alias(tmp_path: Path) -> None:
+    key_path = tmp_path / "signing.key"
+    keypair = evidence_signing.generate_keypair(key_path)
+
+    via_signing_key = runner.invoke(
+        app, ["evidence", "pubkey", "--signing-key", str(key_path), "--json"]
+    )
+    via_key_alias = runner.invoke(app, ["evidence", "pubkey", "--key", str(key_path), "--json"])
+
+    assert via_signing_key.exit_code == 0, via_signing_key.output
+    assert via_key_alias.exit_code == 0, via_key_alias.output
+    assert json.loads(via_key_alias.stdout) == json.loads(via_signing_key.stdout)
+    assert json.loads(via_key_alias.stdout)["key_id"] == keypair["key_id"]

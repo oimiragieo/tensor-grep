@@ -251,7 +251,14 @@ def devices(
         typer.echo(f"- gpu:{device.device_id} vram_mb={device.vram_capacity_mb}")
 
 
+lsp_app = typer.Typer(
+    no_args_is_help=False,
+)
+
+
+@lsp_app.callback(invoke_without_command=True)
 def lsp(
+    ctx: typer.Context,
     provider: str = typer.Option(
         "native",
         "--provider",
@@ -288,6 +295,7 @@ def lsp(
       tg lsp --provider lsp
       tg lsp --provider hybrid
       tg lsp --debug-trace python --path .
+      tg lsp status --json
 
     External LSP providers are experimental semantic evidence. Provider
     availability means the binary was found, not that initialization or
@@ -296,6 +304,8 @@ def lsp(
     The provider mode is also exposed to editor clients through the
     `TG_LSP_PROVIDER` environment variable.
     """
+    if ctx.invoked_subcommand is not None:
+        return
 
     normalized_provider = provider.strip().lower()
     if normalized_provider not in {"native", "lsp", "hybrid"}:
@@ -332,6 +342,91 @@ def lsp(
         raise typer.Exit(code=1) from exc
     os.environ["TG_LSP_PROVIDER"] = normalized_provider
     run_lsp()
+
+
+@lsp_app.command("status")
+def lsp_status(
+    path: Path = typer.Option(
+        Path("."),
+        "--path",
+        help="Workspace root to inspect.",
+    ),
+    language: list[str] | None = typer.Option(
+        None,
+        "--language",
+        "-l",
+        help="Filter status to specific language(s).",
+    ),
+    verify: bool = typer.Option(
+        False,
+        "--verify",
+        help="Run live health probes on available external LSP providers.",
+    ),
+    json_output: bool = typer.Option(
+        False,
+        "--json",
+        help="Emit structured JSON status output.",
+    ),
+) -> None:
+    """Report LSP server dependency and external provider status."""
+    import importlib.util
+
+    from tensor_grep.cli.lsp_external_provider import ExternalLSPProviderManager
+    from tensor_grep.cli.lsp_provider_setup import (
+        canonical_language,
+        managed_provider_root,
+        supported_lsp_languages,
+    )
+
+    workspace_root = path.expanduser().resolve()
+    target_languages = (
+        [canonical_language(item) for item in language] if language else supported_lsp_languages()
+    )
+    ast_extra_available = (
+        importlib.util.find_spec("pygls") is not None
+        and importlib.util.find_spec("lsprotocol") is not None
+    )
+    manager = ExternalLSPProviderManager()
+    providers: dict[str, dict[str, Any]] = {}
+    try:
+        for lang in target_languages:
+            providers[lang] = manager.provider_status(
+                language=lang,
+                workspace_root=workspace_root,
+                verify_health=verify,
+            )
+    finally:
+        manager.stop_all()
+
+    payload = _with_schema_version(
+        {
+            "version": 1,
+            "routing_backend": "ExternalLSP",
+            "routing_reason": "lsp-status",
+            "workspace_root": str(workspace_root),
+            "managed_provider_root": str(managed_provider_root()),
+            "ast_extra_available": ast_extra_available,
+            "verified": verify,
+            "available_languages": [
+                lang for lang, info in providers.items() if bool(info.get("available"))
+            ],
+            "providers": providers,
+        },
+        version=1,
+    )
+    if json_output:
+        typer.echo(json.dumps(payload, indent=2))
+        return
+
+    typer.echo(f"Workspace root: {payload['workspace_root']}")
+    typer.echo(f"Managed provider root: {payload['managed_provider_root']}")
+    typer.echo(f"LSP server extra (ast) available: {ast_extra_available}")
+    for lang, info in providers.items():
+        command = info.get("command") or []
+        command_text = " ".join(str(part) for part in command) if command else "missing"
+        source = info.get("command_source", "missing")
+        health_status = info.get("health_status", "unknown")
+        typer.echo(f"  {lang}: {command_text} [{source}, {health_status}]")
 
 
 def lsp_setup(
@@ -647,7 +742,7 @@ def worker(
 def register(app: typer.Typer) -> None:
     app.command()(calibrate)
     app.command()(devices)
-    app.command()(lsp)
+    app.add_typer(lsp_app, name="lsp")
     app.command(name="lsp-setup")(lsp_setup)
     app.command(name="mcp")(mcp_server)
     app.command(name="repair-launcher")(repair_launcher)
