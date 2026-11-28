@@ -106,8 +106,11 @@ def _confine_cochange_rel_path(resolved_root: Path, raw_rel: str) -> tuple[str, 
     if raw_rel.startswith(("/", "\\")):
         return None
     normalized = raw_rel.replace("\\", "/")
+    from pathlib import PureWindowsPath
+
     p = Path(normalized)
-    if p.is_absolute() or p.drive or p.root:
+    wp = PureWindowsPath(normalized)
+    if p.is_absolute() or p.drive or p.root or wp.is_absolute() or wp.drive or wp.root:
         return None
     raw_parts = normalized.split("/")
     if not raw_parts or any(part in ("", ".", "..") for part in raw_parts):

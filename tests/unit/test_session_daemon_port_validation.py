@@ -71,7 +71,7 @@ def _metadata_shape(value: object) -> dict[str, bool]:
     }
 
 
-_DAEMON_REQUEST_CALL_LINES = {641: "connect", 646: "send", 648: "read"}
+_DAEMON_REQUEST_CALL_LINES = {662: "connect", 667: "send", 669: "read"}
 
 
 def _request_failure_stage(error: BaseException, request_function: Callable[..., Any]) -> str:

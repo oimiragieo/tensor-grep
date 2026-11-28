@@ -98,7 +98,9 @@ class _SessionDaemonHandler(socketserver.StreamRequestHandler):
             handler_deadline = server._handler_deadlines.get(handler_request)
         if handler_deadline is None:
             handler_deadline = admitted_at + session_daemon._DAEMON_HANDLER_TIMEOUT_SECONDS
-        work_deadline = admitted_at + session_daemon.WARM_DAEMON_DEFAULT_DEADLINE_SECONDS
+        work_deadline = admitted_at + float(
+            getattr(session_daemon, "WARM_DAEMON_DEFAULT_DEADLINE_SECONDS", 30.0)
+        )
         line = session_daemon._read_bounded_request_line(
             self.rfile,
             max_bytes=session_daemon._MAX_DAEMON_REQUEST_BYTES,
@@ -139,9 +141,11 @@ class _SessionDaemonHandler(socketserver.StreamRequestHandler):
             )
             request = dict(request)
             request["path"] = request_path
-            request_session_id, request_path = session_daemon._resolve_request_session_target(
-                request, session_id, request_path
-            )
+            resolver = getattr(session_daemon, "_resolve_request_session_target", None)
+            if callable(resolver):
+                request_session_id, request_path = resolver(request, session_id, request_path)
+            else:
+                request_session_id = session_id
             command = str(request.get("command", "")).strip().lower()
             try:
                 server.demand_metrics.record(

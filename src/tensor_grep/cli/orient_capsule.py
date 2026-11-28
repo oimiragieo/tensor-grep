@@ -1199,7 +1199,11 @@ def build_orient_capsule(
         max_repo_files=effective_max_repo_files,
         rm=rm,
         cached_file_meta=file_meta,
-        can_use_warm_cache=not content_receipts_active() and deadline_monotonic is None,
+        can_use_warm_cache=(
+            not content_receipts_active()
+            and deadline_monotonic is None
+            and _detect_workspace_root is _DEFAULT_DETECT_WORKSPACE_ROOT
+        ),
         warm_hit=warm_hit,
         cache_dirty=cache_dirty,
         deadline_monotonic=deadline_monotonic,
@@ -1216,6 +1220,9 @@ def build_orient_capsule(
             auto_deweight=auto_deweight,
         ),
     )
+
+
+_DEFAULT_DETECT_WORKSPACE_ROOT = _detect_workspace_root
 
 
 def build_orient_capsule_from_map(

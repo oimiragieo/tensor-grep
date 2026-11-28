@@ -293,6 +293,10 @@ def _load_structural_parser(lang_key: str) -> Any | None:
     return None
 
 
+def _structural_typescript_parser(*, tsx: bool) -> Any | None:
+    return _load_structural_parser("tsx" if tsx else "typescript")
+
+
 def _structural_parser_for_path(file_path: str) -> Any | None:
     """Best-effort tree-sitter parser for ``file_path``'s suffix, or ``None`` when the language is
     unregistered here or its grammar package is not installed -- either way the caller falls open
@@ -305,7 +309,7 @@ def _structural_parser_for_path(file_path: str) -> Any | None:
     if suffix in _STRUCTURAL_JS_SUFFIXES:
         return _load_structural_parser("javascript")
     if suffix in TS_SUFFIXES:
-        return _load_structural_parser("tsx" if suffix == ".tsx" else "typescript")
+        return _structural_typescript_parser(tsx=suffix == ".tsx")
     if suffix == ".rs":
         return _load_structural_parser("rust")
     if suffix == ".go":

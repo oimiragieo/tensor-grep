@@ -1280,10 +1280,7 @@ def _doctor_gpu_search_runtime_probe(native_tg_binary: Path | None) -> dict[str,
         )
         return base
 
-    # GPU-P0-1 (#171): on WSL, native_tg_binary can be a Windows-target binary that cannot
-    # resolve a Linux TemporaryDirectory path. Detect that cross-domain mismatch and bridge the
-    # sentinel path via wslpath before it becomes argv; the shared helper also raises the probe
-    # timeout floor since a WSL -> Windows exec can legitimately take longer.
+    # GPU-P0-1 (#171): bridge WSL->Windows paths via wslpath and raise timeout floor.
     from tensor_grep.cli import runtime_paths
 
     _rp = _self if "tensor_grep.cli.main" in sys.modules else runtime_paths
@@ -1334,8 +1331,9 @@ def _doctor_gpu_search_runtime_probe(native_tg_binary: Path | None) -> dict[str,
             base["status"] = "failed"
             base["error"] = "front-door hop limit reached (TG_FRONTDOOR_HOPS); probe not run"
             return base
+        _sub = _self.subprocess if "tensor_grep.cli.main" in sys.modules else subprocess
         try:
-            result = _self.subprocess.run(
+            result = _sub.run(
                 command,
                 env=probe_env,
                 stdin=subprocess.DEVNULL,
@@ -1344,7 +1342,7 @@ def _doctor_gpu_search_runtime_probe(native_tg_binary: Path | None) -> dict[str,
                 text=False,
                 timeout=probe_timeout_s,
             )
-        except _self.subprocess.TimeoutExpired:
+        except _sub.TimeoutExpired:
             base["status"] = "failed"
             base["error"] = f"GPU runtime probe timed out after {probe_timeout_s:g} seconds"
             return base
