@@ -11,16 +11,10 @@ from tensor_grep.backends.base import BackendExecutionError
 from tensor_grep.backends.cpu_backend import (
     compute_native_walk_deadline,
 )
-from tensor_grep.backends.ripgrep_backend import RipgrepBackend
 from tensor_grep.cli import mcp_arg_validation as _av
 from tensor_grep.cli import mcp_search_bounds as _bounds
 from tensor_grep.cli import mcp_search_scope as _search_scope
 from tensor_grep.cli import mcp_tool_contract as _tool_contract
-from tensor_grep.cli.citations import (
-    result_citations_json,
-    serialize_mcp_find_result,
-    serialize_workspace_citations,
-)
 from tensor_grep.cli.incompleteness import (
     incomplete_class_fragment as _incomplete_class_fragment,
 )
@@ -48,9 +42,6 @@ from tensor_grep.cli.mcp.server import (
     _register_tool,
 )
 from tensor_grep.cli.mcp_path_errors import PathConfinementError
-from tensor_grep.cli.repo_map import (
-    _deadline_monotonic_from_seconds,
-)
 from tensor_grep.core.config import SearchConfig
 from tensor_grep.core.pipeline import ConfigurationError
 from tensor_grep.core.result import SearchResult, merge_runtime_routing
@@ -287,6 +278,8 @@ def tg_find(
         result.routing_backend = _FIND_ROUTING_BACKEND
         result.routing_reason = _FIND_ROUTING_REASON
 
+        from tensor_grep.cli.citations import serialize_mcp_find_result
+
         return serialize_mcp_find_result(
             result,
             path,
@@ -418,6 +411,8 @@ def tg_search(
         all_results.fallback_reason = getattr(pipeline, "fallback_reason", None)
         scan_limit_payload: dict[str, Any] | None = None
         try:
+            from tensor_grep.backends.ripgrep_backend import RipgrepBackend
+
             if isinstance(backend, RipgrepBackend):
                 all_results = backend.search(path, search_pattern, config=config)
                 all_results.routing_backend = all_results.routing_backend or selected_backend_name
@@ -580,6 +575,8 @@ def tg_search(
                 )
 
             if citations:
+                from tensor_grep.cli.citations import result_citations_json
+
                 return result_citations_json(
                     all_results,
                     path,
@@ -981,6 +978,8 @@ def tg_query(
                     rerank=rerank,
                 )
 
+            from tensor_grep.cli.repo_map import _deadline_monotonic_from_seconds
+
             results_by_root: dict[str, Any] = {}
             omitted_roots: list[str] = []
             # Share one absolute deadline across roots; later roots get only the remaining budget.
@@ -1035,6 +1034,8 @@ def tg_query(
                     results_by_root[root] = single_text
 
             if citations and action in {"text", "search", "find"}:
+                from tensor_grep.cli.citations import serialize_workspace_citations
+
                 return serialize_workspace_citations(results_by_root, omitted_roots, _mcp_root())
 
             extra: dict[str, Any] = {

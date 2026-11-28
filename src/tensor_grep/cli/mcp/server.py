@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from importlib.metadata import PackageNotFoundError
@@ -44,7 +45,19 @@ register_mcp_tool = _tool_contract.register_mcp_tool
 if TYPE_CHECKING:
     from tensor_grep.cli import mcp_server as _self
 else:
-    _self = sys.modules["tensor_grep.cli.mcp_server"]
+
+    class _McpServerModuleProxy:
+        """Late-bound reference to ``tensor_grep.cli.mcp_server`` so ``cli.mcp.server`` can be imported standalone."""
+
+        __slots__ = ()
+
+        def __getattr__(self, name: str) -> Any:
+            module = sys.modules.get("tensor_grep.cli.mcp_server")
+            if module is None:
+                import tensor_grep.cli.mcp_server as module
+            return getattr(module, name)
+
+    _self = _McpServerModuleProxy()
 
 # Raised 512 -> 2000  to match the post-cap-fix CLI default
 # (repo_map.DEFAULT_AGENT_REPO_MAP_LIMIT) so MCP routing-family tools (defs/context/etc.)
@@ -87,8 +100,53 @@ def _apply_mcp_server_metadata(server: MCPServer) -> None:
     server._lowlevel_server.version = _TG_MCP_SERVER_CONTRACT_VERSION
 
 
+_WARMUP_MODULES: tuple[str, ...] = (
+    "tensor_grep.cli.mcp_server",
+    "tensor_grep.cli.repo_map",
+    "tensor_grep.cli.orient_capsule",
+    "tensor_grep.cli.citations",
+    "tensor_grep.cli.checkpoint_store",
+    "tensor_grep.cli.mcp_coverage_tool",
+    "tensor_grep.cli.mcp_rewrite_tools",
+    "tensor_grep.cli.mcp_symbol_tools",
+    "tensor_grep.cli.mcp_audit_tools",
+    "tensor_grep.cli.main",
+    "tensor_grep.core.pipeline",
+)
+
+
+def _warm_heavy_modules() -> None:
+    """Preload deferred pure-Python tool modules in the background after initialize."""
+    import importlib
+
+    for module_name in _WARMUP_MODULES:
+        try:
+            importlib.import_module(module_name)
+        except Exception:
+            pass
+
+
+@asynccontextmanager
+async def _mcp_lifespan(_server: MCPServer) -> AsyncIterator[dict[str, Any]]:
+    stop_event = threading.Event()
+
+    async def _background_warmup() -> None:
+        await anyio.sleep(0.05)
+        if stop_event.is_set():
+            return
+        await anyio.to_thread.run_sync(_warm_heavy_modules, abandon_on_cancel=True)
+
+    async with anyio.create_task_group() as task_group:
+        task_group.start_soon(_background_warmup)
+        try:
+            yield {}
+        finally:
+            stop_event.set()
+            task_group.cancel_scope.cancel()
+
+
 # Initialize the MCPServer server
-mcp = MCPServer("tensor-grep")
+mcp = MCPServer("tensor-grep", lifespan=_mcp_lifespan)
 _apply_mcp_server_metadata(mcp)
 _register_tool = register_mcp_tool(mcp)
 

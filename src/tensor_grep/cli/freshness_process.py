@@ -90,11 +90,13 @@ def capture_probe(
     overflow = False
     cleanup_errors: list[str] = []
     try:
+        poll_sleep = 0.001
         while True:
             overflow = _drain(process.stdout, stdout) or _drain(process.stderr, stderr)
             if overflow or process.poll() is not None or time.monotonic() >= work_deadline:
                 break
-            time.sleep(min(0.01, max(work_deadline - time.monotonic(), 0)))
+            time.sleep(min(poll_sleep, max(work_deadline - time.monotonic(), 0)))
+            poll_sleep = min(0.01, poll_sleep * 2)
     finally:
         cleanup_errors.extend(containment.kill())
         try:

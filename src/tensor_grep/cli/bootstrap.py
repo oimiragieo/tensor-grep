@@ -1332,6 +1332,20 @@ def main_entry() -> None:
         _run_full_cli()
         return
 
+    if argv == ["mcp"]:
+        from tensor_grep.cli.mcp_server import run_mcp_server
+
+        run_mcp_server()
+        return
+
+    if argv and argv[0] == "doctor":
+        doctor_opts = argv[1 : argv.index("--")] if "--" in argv[1:] else argv[1:]
+        if "--fast" in doctor_opts:
+            from tensor_grep.cli.doctor_payload import _try_fast_doctor_cli
+
+            if _try_fast_doctor_cli(argv[1:]):
+                raise SystemExit(0)
+
     if argv and argv[0] in {"run", "scan", "test", "ast-info"}:
         if argv[0] == "run":
             # ast-grep semantic options (--selector/--strictness/--stdin/--globs) are

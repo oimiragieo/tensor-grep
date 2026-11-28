@@ -27,7 +27,6 @@ from tensor_grep.cli.mcp.server import (
     _register_legacy_tool,
     _register_tool,
 )
-from tensor_grep.cli.mcp_coverage_tool import coverage_tool
 from tensor_grep.cli.mcp_path_errors import PathConfinementError
 
 AuditAction = _tool_contract.AuditAction
@@ -126,6 +125,8 @@ def tg_repo_map(path: str = ".", max_repo_files: int | None = _DEFAULT_MCP_REPO_
 def tg_coverage(path: str = ".") -> str:
     """Report repo-map session and AST-cache coverage for PATH without writing state."""
     try:
+        from tensor_grep.cli.mcp_coverage_tool import coverage_tool
+
         return coverage_tool(path)
     except Exception as exc:
         _log_tool_exception("tg_coverage", exc)

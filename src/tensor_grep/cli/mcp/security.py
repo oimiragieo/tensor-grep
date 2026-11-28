@@ -16,18 +16,13 @@ from typing import TYPE_CHECKING, Any
 from tensor_grep.backends.base import BackendExecutionError
 from tensor_grep.cli import mcp_tool_contract as _tool_contract
 from tensor_grep.cli.checkpoint_store import CheckpointNotFoundError
-from tensor_grep.cli.main import (
-    _LARGE_ROOT_SCAN_FILE_CEILING,
-    _format_unbounded_large_root_scan_error,
-    _format_unbounded_vendored_root_scan_error,
-    _should_refuse_unbounded_large_root_scan,
-    _should_refuse_unbounded_vendored_root_scan,
-)
 from tensor_grep.cli.mcp.server import _TG_MCP_SERVER_CONTRACT_VERSION
 from tensor_grep.cli.mcp_path_errors import PathConfinementError
-from tensor_grep.core.config import SearchConfig
 from tensor_grep.core.pipeline import ConfigurationError
-from tensor_grep.io.directory_scanner import DirectoryScanner
+
+if TYPE_CHECKING:
+    from tensor_grep.core.config import SearchConfig
+    from tensor_grep.io.directory_scanner import DirectoryScanner
 
 AuditAction = _tool_contract.AuditAction
 CheckpointAction = _tool_contract.CheckpointAction
@@ -409,6 +404,14 @@ def _mcp_broad_root_scan_refusal(
     so no re-scan is needed. ``scanner`` is returned too so the caller can still read its
     post-walk ``scan_truncated`` bookkeeping attribute.
     """
+    from tensor_grep.cli.error_handling import (
+        _LARGE_ROOT_SCAN_FILE_CEILING,
+        _format_unbounded_large_root_scan_error,
+        _format_unbounded_vendored_root_scan_error,
+        _should_refuse_unbounded_large_root_scan,
+        _should_refuse_unbounded_vendored_root_scan,
+    )
+
     scanner = _self.DirectoryScanner(config)
     walker: Iterator[str] = iter(scanner.walk(path))
 

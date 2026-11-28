@@ -19,6 +19,9 @@ from tensor_grep.cli.doctor_launcher_probe import (
     strip_windows_extended_prefix as _strip_windows_extended_prefix,
 )
 from tensor_grep.cli.doctor_report import (
+    _FAST_CANDIDATE_VERSION_CACHE as _FAST_CANDIDATE_VERSION_CACHE,
+)
+from tensor_grep.cli.doctor_report import (
     _doctor_apply_lsp_missing_component_remediation as _doctor_apply_lsp_missing_component_remediation,
 )
 from tensor_grep.cli.doctor_report import (
@@ -28,7 +31,16 @@ from tensor_grep.cli.doctor_report import (
     _doctor_ast_cache_status as _doctor_ast_cache_status,
 )
 from tensor_grep.cli.doctor_report import (
+    _doctor_ast_grep_status as _doctor_ast_grep_status,
+)
+from tensor_grep.cli.doctor_report import (
     _doctor_dense_model_status as _doctor_dense_model_status,
+)
+from tensor_grep.cli.doctor_report import (
+    _doctor_fresh_shell_path_tg_candidates as _doctor_fresh_shell_path_tg_candidates,
+)
+from tensor_grep.cli.doctor_report import (
+    _doctor_gpu_search_runtime_probe as _doctor_gpu_search_runtime_probe,
 )
 from tensor_grep.cli.doctor_report import (
     _doctor_gpu_status as _doctor_gpu_status,
@@ -40,7 +52,13 @@ from tensor_grep.cli.doctor_report import (
     _doctor_installed_behind_pypi as _doctor_installed_behind_pypi,
 )
 from tensor_grep.cli.doctor_report import (
+    _doctor_installed_version as _doctor_installed_version,
+)
+from tensor_grep.cli.doctor_report import (
     _doctor_lsp_probe_timeout_seconds as _doctor_lsp_probe_timeout_seconds,
+)
+from tensor_grep.cli.doctor_report import (
+    _doctor_lsp_provider_statuses as _doctor_lsp_provider_statuses,
 )
 from tensor_grep.cli.doctor_report import (
     _doctor_lsp_providers_by_language as _doctor_lsp_providers_by_language,
@@ -55,7 +73,13 @@ from tensor_grep.cli.doctor_report import (
     _doctor_native_tg_binary_kind as _doctor_native_tg_binary_kind,
 )
 from tensor_grep.cli.doctor_report import (
+    _doctor_path_tg_candidates as _doctor_path_tg_candidates,
+)
+from tensor_grep.cli.doctor_report import (
     _doctor_path_tg_launcher_warning as _doctor_path_tg_launcher_warning,
+)
+from tensor_grep.cli.doctor_report import (
+    _doctor_python_subprocess_path_tg_candidate as _doctor_python_subprocess_path_tg_candidate,
 )
 from tensor_grep.cli.doctor_report import (
     _doctor_resident_worker_status as _doctor_resident_worker_status,
@@ -67,6 +91,9 @@ from tensor_grep.cli.doctor_report import (
     _doctor_rust_binary_remediation as _doctor_rust_binary_remediation,
 )
 from tensor_grep.cli.doctor_report import (
+    _doctor_rust_binary_version as _doctor_rust_binary_version,
+)
+from tensor_grep.cli.doctor_report import (
     _doctor_rust_binary_version_matches as _doctor_rust_binary_version_matches,
 )
 from tensor_grep.cli.doctor_report import (
@@ -76,10 +103,19 @@ from tensor_grep.cli.doctor_report import (
     _doctor_rust_binary_warning as _doctor_rust_binary_warning,
 )
 from tensor_grep.cli.doctor_report import (
+    _doctor_rust_core_extension_available as _doctor_rust_core_extension_available,
+)
+from tensor_grep.cli.doctor_report import (
+    _doctor_session_daemon_status as _doctor_session_daemon_status,
+)
+from tensor_grep.cli.doctor_report import (
     _doctor_shadow_launchers as _doctor_shadow_launchers,
 )
 from tensor_grep.cli.doctor_report import (
     _doctor_shell_escaping_guidance as _doctor_shell_escaping_guidance,
+)
+from tensor_grep.cli.doctor_report import (
+    _doctor_skipped_native_tg_binaries as _doctor_skipped_native_tg_binaries,
 )
 from tensor_grep.cli.doctor_report import (
     _doctor_tg_foreign_warning as _doctor_tg_foreign_warning,
@@ -145,7 +181,21 @@ def _build_doctor_payload(
     path: str, config: str | None = None, *, with_lsp: bool, fast: bool = False
 ) -> dict[str, Any]:
     root = Path(path).resolve()
+    from tensor_grep.cli import runtime_paths
     from tensor_grep.cli.checkout_environment import diagnose_checkout_environment
+    from tensor_grep.cli.repair_env import editable_install_points_at
+
+    # Preserve `_self` late-binding whenever `cli.main` is already loaded (e.g. unit tests
+    # patching `tensor_grep.cli.main.*` or full-CLI invocations), while avoiding a cold 500ms+
+    # import of `cli.main` and ML/AST routers during `tg doctor --fast`.
+    main_loaded = "tensor_grep.cli.main" in sys.modules
+    doctor_schema_version = _self._DOCTOR_SCHEMA_VERSION if main_loaded else 3
+    doctor_lsp_schema_version = _self._DOCTOR_LSP_SCHEMA_VERSION if main_loaded else 2
+    lsp_probe_timeout_env = (
+        _self._DOCTOR_LSP_PROBE_TIMEOUT_ENV
+        if main_loaded
+        else "TG_DOCTOR_LSP_PROBE_TIMEOUT_SECONDS"
+    )
 
     checkout_environment = diagnose_checkout_environment(root)
     if config:
@@ -154,7 +204,11 @@ def _build_doctor_payload(
         root = resolved_config.parent
     else:
         resolved_config = root / "sgconfig.yml"
-    native_tg_binary = _self.resolve_native_tg_binary()
+    native_tg_binary = (
+        _self.resolve_native_tg_binary()
+        if main_loaded
+        else runtime_paths.resolve_native_tg_binary()
+    )
     env_keys = [
         "TG_NATIVE_TG_BINARY",
         "TG_FORCE_CPU",
@@ -165,11 +219,11 @@ def _build_doctor_payload(
         "TENSOR_GREP_LSP_REQUEST_TIMEOUT_SECONDS",
         "TENSOR_GREP_LSP_INITIALIZE_TIMEOUT_SECONDS",
         "TENSOR_GREP_LSP_OPERATION_BUDGET_SECONDS",
-        _self._DOCTOR_LSP_PROBE_TIMEOUT_ENV,
+        lsp_probe_timeout_env,
     ]
-    installed_version = _self._doctor_installed_version()
-    from tensor_grep.cli import runtime_paths
-    from tensor_grep.cli.repair_env import editable_install_points_at
+    installed_version = (
+        _self._doctor_installed_version() if main_loaded else _doctor_installed_version()
+    )
 
     source_version = runtime_paths._read_project_version_fallback()
     if source_version == "0.0.0":
@@ -186,7 +240,11 @@ def _build_doctor_payload(
     # inspect_native_tg_binary's own internal _native_tg_version call would otherwise spawn a
     # SECOND `tg --version` subprocess against the identical native_tg_binary that this line
     # already spawned one for.
-    rust_binary_version = _self._doctor_rust_binary_version(native_tg_binary)
+    rust_binary_version = (
+        _self._doctor_rust_binary_version(native_tg_binary)
+        if main_loaded
+        else _doctor_rust_binary_version(native_tg_binary)
+    )
     # P0-2 (#171): surface the native-frontdoor flavor metadata that inspect_native_tg_binary
     # already computes (merging installed-vs-requested asset flavor) -- until now this was only
     # consumed by benchmarks/run_benchmarks.py and benchmarks/run_gpu_native_benchmarks.py, so
@@ -194,8 +252,11 @@ def _build_doctor_payload(
     # reaching for a benchmark script. Empty dict (no keys) for no binary / no metadata file (an
     # in-tree dev build never writes tg-native-metadata.json), so every lookup below is a safe
     # `.get(...)` returning None.
+    inspect_fn = (
+        _self.inspect_native_tg_binary if main_loaded else runtime_paths.inspect_native_tg_binary
+    )
     native_frontdoor_inspection = (
-        _self.inspect_native_tg_binary(
+        inspect_fn(
             native_tg_binary,
             expected_version=installed_version,
             version_text=rust_binary_version,
@@ -217,7 +278,11 @@ def _build_doctor_payload(
         rust_binary_version=rust_binary_version,
         rust_binary_version_matches=rust_binary_version_matches,
     )
-    skipped_native_tg_binaries = _self._doctor_skipped_native_tg_binaries(
+    skipped_native_tg_binaries = (
+        _self._doctor_skipped_native_tg_binaries
+        if main_loaded
+        else _doctor_skipped_native_tg_binaries
+    )(
         installed_version,
         native_tg_binary,
     )
@@ -225,36 +290,59 @@ def _build_doctor_payload(
         candidate.get("version_status") == "stale" for candidate in skipped_native_tg_binaries
     ):
         rust_binary_version_status = "stale-skipped"
-    rust_core_extension_available = _self._doctor_rust_core_extension_available()
-    path_tg_candidates = _self._doctor_path_tg_candidates()
-    path_tg_first_raw_version = path_tg_candidates[0].get("version") if path_tg_candidates else None
-    path_tg_first_version = (
-        str(path_tg_first_raw_version) if path_tg_first_raw_version is not None else None
+    rust_core_extension_available = (
+        _self._doctor_rust_core_extension_available()
+        if main_loaded
+        else _doctor_rust_core_extension_available()
     )
-    path_tg_first_path = str(path_tg_candidates[0].get("path")) if path_tg_candidates else None
-    path_tg_first_launcher_kind = _doctor_tg_launcher_kind(
-        path_tg_first_path,
-        path_tg_first_version,
-    )
-    fresh_shell_path_tg_candidates = _self._doctor_fresh_shell_path_tg_candidates()
-    fresh_shell_path_tg_first_raw_version = (
-        fresh_shell_path_tg_candidates[0].get("version") if fresh_shell_path_tg_candidates else None
-    )
-    fresh_shell_path_tg_first_version = (
-        str(fresh_shell_path_tg_first_raw_version)
-        if fresh_shell_path_tg_first_raw_version is not None
-        else None
-    )
-    fresh_shell_path_tg_first_path = (
-        str(fresh_shell_path_tg_candidates[0].get("path"))
-        if fresh_shell_path_tg_candidates
-        else None
-    )
-    fresh_shell_path_tg_first_launcher_kind = _doctor_tg_launcher_kind(
-        fresh_shell_path_tg_first_path,
-        fresh_shell_path_tg_first_version,
-    )
-    python_subprocess_path_tg_first = _self._doctor_python_subprocess_path_tg_candidate()
+    cache_token = _FAST_CANDIDATE_VERSION_CACHE.set({}) if fast else None
+    try:
+        path_tg_candidates = (
+            _self._doctor_path_tg_candidates() if main_loaded else _doctor_path_tg_candidates()
+        )
+        path_tg_first_raw_version = (
+            path_tg_candidates[0].get("version") if path_tg_candidates else None
+        )
+        path_tg_first_version = (
+            str(path_tg_first_raw_version) if path_tg_first_raw_version is not None else None
+        )
+        path_tg_first_path = str(path_tg_candidates[0].get("path")) if path_tg_candidates else None
+        path_tg_first_launcher_kind = _doctor_tg_launcher_kind(
+            path_tg_first_path,
+            path_tg_first_version,
+        )
+        fresh_shell_path_tg_candidates = (
+            _self._doctor_fresh_shell_path_tg_candidates()
+            if main_loaded
+            else _doctor_fresh_shell_path_tg_candidates()
+        )
+        fresh_shell_path_tg_first_raw_version = (
+            fresh_shell_path_tg_candidates[0].get("version")
+            if fresh_shell_path_tg_candidates
+            else None
+        )
+        fresh_shell_path_tg_first_version = (
+            str(fresh_shell_path_tg_first_raw_version)
+            if fresh_shell_path_tg_first_raw_version is not None
+            else None
+        )
+        fresh_shell_path_tg_first_path = (
+            str(fresh_shell_path_tg_candidates[0].get("path"))
+            if fresh_shell_path_tg_candidates
+            else None
+        )
+        fresh_shell_path_tg_first_launcher_kind = _doctor_tg_launcher_kind(
+            fresh_shell_path_tg_first_path,
+            fresh_shell_path_tg_first_version,
+        )
+        python_subprocess_path_tg_first = (
+            _self._doctor_python_subprocess_path_tg_candidate()
+            if main_loaded
+            else _doctor_python_subprocess_path_tg_candidate()
+        )
+    finally:
+        if cache_token is not None:
+            _FAST_CANDIDATE_VERSION_CACHE.reset(cache_token)
     python_subprocess_path_tg_first_raw_version = (
         python_subprocess_path_tg_first.get("version") if python_subprocess_path_tg_first else None
     )
@@ -380,7 +468,11 @@ def _build_doctor_payload(
             if native_tg_binary is not None
             else None
         )
-        gpu_status["search_runtime_probe"] = _self._doctor_gpu_search_runtime_probe(probed_bin)
+        gpu_status["search_runtime_probe"] = (
+            _self._doctor_gpu_search_runtime_probe(probed_bin)
+            if main_loaded
+            else _doctor_gpu_search_runtime_probe(probed_bin)
+        )
     # audit M10: gpu.available reflects whether a CUDA device is *present*, not whether the
     # GPU search runtime actually routes through NativeGpuBackend. Surface an honest
     # search_ready boolean derived from the runtime probe so callers don't read
@@ -405,8 +497,8 @@ def _build_doctor_payload(
     gpu_status["promotion_reason"] = promotion_reason
     cast(dict[str, Any], gpu_status["tier"])["promotion_proof"] = promotion_proof
     payload: dict[str, Any] = {
-        "schema_version": _self._DOCTOR_SCHEMA_VERSION,
-        "doctor_schema_version": _self._DOCTOR_SCHEMA_VERSION,
+        "schema_version": doctor_schema_version,
+        "doctor_schema_version": doctor_schema_version,
         "version": installed_version,
         "platform": sys.platform,
         "python_executable": sys.executable,
@@ -523,7 +615,7 @@ def _build_doctor_payload(
         ),
         "shell_escaping_guidance": _doctor_shell_escaping_guidance(),
         "gpu": gpu_status,
-        "ast_grep": _self._doctor_ast_grep_status(),
+        "ast_grep": _self._doctor_ast_grep_status() if main_loaded else _doctor_ast_grep_status(),
         "ast_cache": _doctor_ast_cache_status(str(root), str(resolved_config)),
         "resident_worker": _doctor_resident_worker_status(str(root)),
         "env": {
@@ -535,7 +627,11 @@ def _build_doctor_payload(
             for key in env_keys
             if os.environ.get(key)
         },
-        "session_daemon": _self._doctor_session_daemon_status(str(root)),
+        "session_daemon": (
+            _self._doctor_session_daemon_status(str(root))
+            if main_loaded
+            else _doctor_session_daemon_status(str(root))
+        ),
         "dense_model": _doctor_dense_model_status(),
         "native_embeddings_ready": _native_embeddings_ready(),
     }
@@ -543,7 +639,14 @@ def _build_doctor_payload(
     # A90 PATH-honesty (docs/plans/2026-08-11-doctor-path-honesty.md): surface the resolved
     # `tg`-vs-expected-wheel mismatch and the wheel-vs-PyPI drift as an aggregate health signal
     # so a foreign 0.32.0 shadow or a stale install is UNMISSABLE, not just scattered booleans.
-    pypi_latest = None if fast else _self._latest_pypi_tensor_grep_version()
+    if fast:
+        pypi_latest = None
+    elif main_loaded:
+        pypi_latest = _self._latest_pypi_tensor_grep_version()
+    else:
+        from tensor_grep.cli.native_frontdoor import _latest_pypi_tensor_grep_version
+
+        pypi_latest = _latest_pypi_tensor_grep_version()
     payload["pypi_latest"] = pypi_latest
     installed_behind_pypi = _doctor_installed_behind_pypi(installed_version, pypi_latest)
     payload["installed_behind_pypi"] = installed_behind_pypi
@@ -589,13 +692,18 @@ def _build_doctor_payload(
         pypi_latest=pypi_latest,
     )
     if with_lsp and not fast:
+        lsp_statuses = (
+            _self._doctor_lsp_provider_statuses(str(root))
+            if main_loaded
+            else _doctor_lsp_provider_statuses(str(root))
+        )
         lsp_providers = _doctor_apply_lsp_missing_component_remediation(
-            _doctor_apply_lsp_workspace_warnings(_self._doctor_lsp_provider_statuses(str(root)))
+            _doctor_apply_lsp_workspace_warnings(lsp_statuses)
         )
         lsp_providers_by_language = _doctor_lsp_providers_by_language(lsp_providers)
         lsp_pool_proof = _evaluate_lsp_warm_pool_proof(lsp_providers)
         payload["lsp"] = {
-            "schema_version": _self._DOCTOR_LSP_SCHEMA_VERSION,
+            "schema_version": doctor_lsp_schema_version,
             "enabled": True,
             "probe_timeout_seconds": _doctor_lsp_probe_timeout_seconds(),
             "lsp_proof": lsp_pool_proof["lsp_proof"],
@@ -608,7 +716,7 @@ def _build_doctor_payload(
         lsp_providers = []
         lsp_providers_by_language = {}
         payload["lsp"] = {
-            "schema_version": _self._DOCTOR_LSP_SCHEMA_VERSION,
+            "schema_version": doctor_lsp_schema_version,
             "enabled": False,
             "probe_timeout_seconds": None,
             "lsp_proof": False,
@@ -904,3 +1012,57 @@ def _render_doctor_payload(payload: dict[str, Any]) -> str:
     else:
         lines.append("lsp_providers: disabled")
     return "\n".join(lines)
+
+
+def _try_fast_doctor_cli(doctor_args: list[str]) -> bool:
+    path_arg: str | None = None
+    config_arg: str | None = "sgconfig.yml"
+    json_output = False
+    fast_seen = False
+    index = 0
+    while index < len(doctor_args):
+        token = doctor_args[index]
+        if token in {"--help", "-h", "--help-all"}:
+            return False
+        if token == "--fast":
+            fast_seen = True
+            index += 1
+        elif token in {"--with-lsp", "--no-lsp"}:
+            index += 1
+        elif token == "--json":
+            json_output = True
+            index += 1
+        elif token in {"--config", "-c"}:
+            if index + 1 >= len(doctor_args):
+                return False
+            config_arg = doctor_args[index + 1]
+            index += 2
+        elif token.startswith("--config="):
+            config_arg = token.split("=", 1)[1]
+            index += 1
+        elif token.startswith("-c="):
+            config_arg = token.split("=", 1)[1]
+            index += 1
+        elif token == "--":
+            if index + 2 != len(doctor_args) or path_arg is not None:
+                return False
+            path_arg = doctor_args[index + 1]
+            break
+        elif token.startswith("-") or path_arg is not None:
+            return False
+        else:
+            path_arg = token
+            index += 1
+    if not fast_seen:
+        return False
+
+    import json
+
+    payload = _build_doctor_payload(
+        path_arg or ".",
+        config=config_arg,
+        with_lsp=False,
+        fast=True,
+    )
+    print(json.dumps(payload, indent=2) if json_output else _render_doctor_payload(payload))
+    return True
