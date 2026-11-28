@@ -51,7 +51,11 @@ def test_sidecar_classify_defaults_to_fast_local_heuristics(monkeypatch):
     assert stderr == ""
     assert exit_code == 0
     payload = json.loads(stdout)
-    assert payload["classifications"] == [
+    stripped = [
+        {k: v for k, v in item.items() if k not in ("anomaly_score", "typicality")}
+        for item in payload["classifications"]
+    ]
+    assert stripped == [
         {
             "label": "info",
             "confidence": 0.8,
@@ -69,6 +73,10 @@ def test_sidecar_classify_defaults_to_fast_local_heuristics(monkeypatch):
             "snippet": "ERROR database failed",
         },
     ]
+    assert all(
+        0.0 <= item["anomaly_score"] <= 1.0 and 0.0 <= item["typicality"] <= 1.0
+        for item in payload["classifications"]
+    )
 
 
 def test_sidecar_classify_file_path_uses_fast_local_heuristics_by_default(monkeypatch, tmp_path):
@@ -95,7 +103,11 @@ def test_sidecar_classify_file_path_uses_fast_local_heuristics_by_default(monkey
     assert stderr == ""
     assert exit_code == 0
     payload = json.loads(stdout)
-    assert payload["classifications"] == [
+    stripped = [
+        {k: v for k, v in item.items() if k not in ("anomaly_score", "typicality")}
+        for item in payload["classifications"]
+    ]
+    assert stripped == [
         {
             "label": "warn",
             "confidence": 0.85,
@@ -154,7 +166,11 @@ def test_python_cli_classify_defaults_to_fast_local_heuristics(monkeypatch, tmp_
 
     assert result.exit_code == 0
     payload = json.loads(result.stdout)
-    assert payload["classifications"] == [
+    stripped = [
+        {k: v for k, v in item.items() if k not in ("anomaly_score", "typicality")}
+        for item in payload["classifications"]
+    ]
+    assert stripped == [
         {
             "label": "error",
             "confidence": 0.95,
@@ -324,7 +340,11 @@ def test_sidecar_classify_uses_cybert_only_when_provider_is_explicit(monkeypatch
     assert stderr == ""
     assert exit_code == 0
     payload = json.loads(stdout)
-    assert payload["classifications"] == [
+    stripped = [
+        {k: v for k, v in item.items() if k not in ("anomaly_score", "typicality")}
+        for item in payload["classifications"]
+    ]
+    assert stripped == [
         {
             "label": "warn",
             "confidence": 0.77,

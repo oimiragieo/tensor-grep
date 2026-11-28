@@ -718,5 +718,61 @@
     "scenario_id": "tests/unit/test_symbol_graph_coverage_gaps.py::test_diff_impact_grammar_missing_changed_file_is_unparsed#1",
     "risk_tier": "low",
     "blast_radius_score": 0.05
+  },
+  {
+    "scenario_id": "tests/unit/test_diff_impact.py::test_cli_diff_impact_path_from_other_cwd#1",
+    "risk_tier": "critical",
+    "blast_radius_score": 1.0,
+    "risk_reasons": [
+      "affected_files_ge_3",
+      "score_ge_0_15",
+      "score_ge_0_4",
+      "score_ge_0_7"
+    ]
+  },
+  {
+    "scenario_id": "tests/unit/test_diff_impact.py::test_cli_diff_impact_path_from_other_cwd#2",
+    "risk_tier": "critical",
+    "blast_radius_score": 1.0,
+    "risk_reasons": [
+      "affected_files_ge_3",
+      "score_ge_0_15",
+      "score_ge_0_4",
+      "score_ge_0_7"
+    ]
+  },
+  {
+    "scenario_id": "tests/unit/test_diff_impact.py::test_cli_diff_impact_path_from_other_cwd#3",
+    "risk_tier": "low",
+    "blast_radius_score": 0.0,
+    "risk_reasons": []
+  },
+  {
+    "scenario_id": "tests/unit/test_diff_impact.py::test_cli_diff_impact_persistent_path_resolve_oserror#1",
+    "risk_tier": "low",
+    "blast_radius_score": 0.0,
+    "risk_reasons": []
+  },
+  {
+    "scenario_id": "tests/unit/test_diff_impact.py::test_cli_diff_impact_path_with_staged_and_ref#1",
+    "risk_tier": "medium",
+    "blast_radius_score": 1.0,
+    "risk_reasons": [
+      "capped_uncalled_symbols",
+      "score_ge_0_15",
+      "score_ge_0_4",
+      "score_ge_0_7"
+    ]
+  },
+  {
+    "scenario_id": "tests/unit/test_diff_impact.py::test_cli_diff_impact_path_with_staged_and_ref#2",
+    "risk_tier": "medium",
+    "blast_radius_score": 1.0,
+    "risk_reasons": [
+      "capped_uncalled_symbols",
+      "score_ge_0_15",
+      "score_ge_0_4",
+      "score_ge_0_7"
+    ]
   }
 ]

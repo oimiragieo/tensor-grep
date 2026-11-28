@@ -453,6 +453,9 @@ from tensor_grep.cli.repo_map_ranking import (
     _promote_filename_phrase as _promote_filename_phrase,
 )
 from tensor_grep.cli.repo_map_ranking import (
+    _split_filename_tokens as _split_filename_tokens,
+)
+from tensor_grep.cli.repo_map_ranking import (
     _symbol_rank_key as _symbol_rank_key,
 )
 from tensor_grep.cli.repo_map_ranking import (
@@ -491,8 +494,14 @@ from tensor_grep.cli.symbols_cache import (
 )
 from tensor_grep.core.config import configured_positive_int as configured_positive_int
 from tensor_grep.core.python_parse import parse_python as parse_python
-from tensor_grep.core.retrieval_lexical import score_term_overlap as score_term_overlap
-from tensor_grep.core.retrieval_lexical import split_terms as split_terms
+
+split_terms = _split_filename_tokens
+
+
+def score_term_overlap(query_terms: list[str], text: str) -> int:
+    haystack_terms = set(_split_filename_tokens(text))
+    return sum(1 for term in query_terms if term in haystack_terms)
+
 
 _authenticated_scan_paths_under = _input_provenance.authenticated_scan_paths_under
 _file_size_with_receipt = _input_provenance.file_size_with_receipt

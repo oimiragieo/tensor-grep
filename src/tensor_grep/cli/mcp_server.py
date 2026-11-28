@@ -832,7 +832,10 @@ def __dir__() -> list[str]:
 
 if _legacy_tools_enabled():
     from tensor_grep.cli import mcp_audit_tools as _mcp_audit_tools  # noqa: F401
+    from tensor_grep.cli import mcp_checkpoint_label_args as _checkpoint_label_args
     from tensor_grep.cli import mcp_symbol_tools as _mcp_symbol_tools  # noqa: F401
+
+    _checkpoint_label_args.install_checkpoint_label_arguments(mcp)
 
 _annotate_legacy_tools()
 _serial_execution.install_serial_tool_execution(mcp)

@@ -554,14 +554,23 @@ fn rename_handle(
             file_name: [0],
         });
         std::ptr::copy_nonoverlapping(name.as_ptr(), (*info).file_name.as_mut_ptr(), name.len());
-        if SetFileInformationByHandle(
-            file.as_raw_handle().cast(),
-            rename_class,
-            info.cast(),
-            u32::try_from(size)?,
-        ) == 0
-        {
-            return Err(std::io::Error::last_os_error().into());
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        for attempt in 0..5 {
+            if SetFileInformationByHandle(
+                file.as_raw_handle().cast(),
+                rename_class,
+                info.cast(),
+                u32::try_from(size)?,
+            ) != 0
+            {
+                return Ok(());
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_SHARING_VIOLATION) && attempt < 4 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                continue;
+            }
+            return Err(err.into());
         }
     }
     Ok(())

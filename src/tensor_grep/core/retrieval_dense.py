@@ -252,7 +252,8 @@ def load_preferred_dense_model(
             raise
     if status["native_embeddings_ready"]:
         return NativeEmbeddingsModel(dim=dim), status
-    raise DenseUnavailableError(str(status["fallback_reason"]))
+    _, model2vec_reason = dense_available()
+    raise DenseUnavailableError(str(model2vec_reason or status["fallback_reason"]))
 
 
 def default_model_dir() -> Path:

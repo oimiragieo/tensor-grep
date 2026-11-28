@@ -118,7 +118,8 @@ def _get_win_file_api() -> tuple[Any, Any, Any, Any]:
         import ctypes
         from ctypes import wintypes
 
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        ctypes_mod: Any = ctypes
+        kernel32 = ctypes_mod.WinDLL("kernel32", use_last_error=True)
         create_file = kernel32.CreateFileW
         create_file.argtypes = [
             wintypes.LPCWSTR,
@@ -166,7 +167,8 @@ def _win_open_nontraversing_fd(path: Path, *, directory: bool) -> int:
         raise ctypes.WinError(ctypes.get_last_error())
     try:
         open_flags = os.O_RDONLY | (0 if directory else getattr(os, "O_BINARY", 0))
-        fd = msvcrt.open_osfhandle(handle, open_flags)
+        msvcrt_mod: Any = msvcrt
+        fd = int(msvcrt_mod.open_osfhandle(handle, open_flags))
         handle = None
         return fd
     finally:

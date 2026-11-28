@@ -1,9 +1,21 @@
 """Order-only production filename preferences shared by context and edit planning."""
 
+import re
 from pathlib import Path
 from typing import Any
 
-from tensor_grep.core.retrieval_lexical import split_terms
+_FILENAME_CAMEL_RE = re.compile(r"[A-Z]?[a-z0-9]+|[A-Z]+(?=[A-Z][a-z]|\b)")
+
+
+def _split_filename_tokens(text: str) -> list[str]:
+    tokens: list[str] = []
+    for raw in re.findall(r"[A-Za-z0-9]+", text):
+        parts = _FILENAME_CAMEL_RE.findall(raw)
+        if parts:
+            tokens.extend(part.lower() for part in parts)
+        else:
+            tokens.append(raw.lower())
+    return tokens
 
 
 def _symbol_span_length(symbol: dict[str, Any]) -> int:
@@ -35,8 +47,8 @@ def _symbol_rank_key(symbol: dict[str, Any]) -> tuple[int, int, int, int, int, s
 
 
 def _filename_phrase_matches(path: str, query: str) -> bool:
-    stem_terms = split_terms(Path(path).stem)
-    query_terms = split_terms(query)
+    stem_terms = _split_filename_tokens(Path(path).stem)
+    query_terms = _split_filename_tokens(query)
     count = len(stem_terms)
     return count >= 2 and any(
         query_terms[index : index + count] == stem_terms
