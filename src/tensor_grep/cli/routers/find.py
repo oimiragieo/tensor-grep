@@ -187,7 +187,10 @@ def _apply_semantic_rerank(all_results: SearchResult, pattern: str) -> SearchRes
     ``BackendExecutionError`` (e.g. a corrupt model directory) deliberately propagates, same as
     the dense leg's.
     """
+    from tensor_grep.cli.unified_cache import register_reranker_manifest_hook
     from tensor_grep.core.reranker import rerank_hybrid
+
+    register_reranker_manifest_hook()
     from tensor_grep.core.retrieval_bm25 import Bm25Index
     from tensor_grep.core.retrieval_chunker import chunk_file
     from tensor_grep.core.retrieval_dense import (

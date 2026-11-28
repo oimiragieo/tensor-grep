@@ -374,25 +374,23 @@ def _validate_hybrid_sqlite_schema(work_db: Path) -> str | None:
         conn.close()
 
 
+_HYBRID_VIEW_MANIFEST_SYNC_HOOK: Callable[[Path, int], None] | None = None
+
+
+def register_hybrid_view_manifest_sync(hook: Callable[[Path, int], None] | None) -> None:
+    """Register a CLI-layer callback to sync ``hybrid_v1`` into the unified manifest."""
+    global _HYBRID_VIEW_MANIFEST_SYNC_HOOK
+    _HYBRID_VIEW_MANIFEST_SYNC_HOOK = hook
+
+
 def _sync_hybrid_view_manifest(resolved_root: Path, *, committed_write: bool) -> None:
     if not committed_write:
         return
+    hook = _HYBRID_VIEW_MANIFEST_SYNC_HOOK
+    if hook is None:
+        return
     try:
-        from tensor_grep.cli.unified_cache import (
-            compute_canonical_merkle_contract,
-            update_view_states,
-        )
-
-        contract = compute_canonical_merkle_contract(resolved_root)
-        if contract is None:
-            return
-        merkle_root, source_address = contract
-        update_view_states(
-            resolved_root,
-            merkle_root,
-            {"hybrid_v1": (True, HYBRID_SCHEMA_VERSION)},
-            source_address=source_address,
-        )
+        hook(resolved_root, HYBRID_SCHEMA_VERSION)
     except (OSError, ValueError):
         return
 

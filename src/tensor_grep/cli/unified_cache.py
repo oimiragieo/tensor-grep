@@ -916,3 +916,25 @@ def sync_prepare_post_commit_views(
             deadline_monotonic=deadline_monotonic,
             artifact_fingerprints=post_fps or None,
         )
+
+
+def _sync_hybrid_view_manifest_from_cli(resolved_root: Path, schema_version: int) -> None:
+    contract = compute_canonical_merkle_contract(resolved_root)
+    if contract is None:
+        return
+    merkle_root, source_address = contract
+    update_view_states(
+        resolved_root,
+        merkle_root,
+        {"hybrid_v1": (True, schema_version)},
+        source_address=source_address,
+    )
+
+
+def register_reranker_manifest_hook() -> None:
+    from tensor_grep.core.reranker import register_hybrid_view_manifest_sync
+
+    register_hybrid_view_manifest_sync(_sync_hybrid_view_manifest_from_cli)
+
+
+register_reranker_manifest_hook()
