@@ -111,6 +111,7 @@ GOLDEN_SET: list[dict[str, Any]] = [
     {
         "task": "harden the ReDoS gate in the CPU backend",
         "expected_files": ["backends/cpu_backend.py"],
+        "expected_symbols": ["CPUBackend", "ReDoS"],
         "notes": (
             "cpu_backend.py's ReDoS-protection comment block routes complex Python-regex "
             "requests to the native Rust regex crate specifically to avoid catastrophic "
@@ -120,6 +121,7 @@ GOLDEN_SET: list[dict[str, Any]] = [
     {
         "task": "add a new governing-doc exemption to docs coverage checking",
         "expected_files": ["cli/docs_coverage.py"],
+        "expected_symbols": ["_is_governing_doc", "build_docs_coverage"],
         "notes": (
             "docs_coverage.py owns _is_governing_doc/_matches_ignore/build_docs_coverage -- the "
             "whole `tg docs-coverage` implementation lives in this one file."
@@ -128,6 +130,7 @@ GOLDEN_SET: list[dict[str, Any]] = [
     {
         "task": "bump the MCP server tool contract version",
         "expected_files": ["cli/mcp/server.py", "cli/mcp_server.py"],
+        "expected_symbols": ["_TG_MCP_SERVER_CONTRACT_VERSION"],
         "notes": (
             "cli/mcp/server.py defines _TG_MCP_SERVER_CONTRACT_VERSION (re-exported by "
             "cli/mcp_server.py) and every tool envelope reads it via _envelope_base."
@@ -136,6 +139,7 @@ GOLDEN_SET: list[dict[str, Any]] = [
     {
         "task": "change the session daemon idle shutdown timeout",
         "expected_files": ["cli/session_daemon.py"],
+        "expected_symbols": ["_DAEMON_IDLE_SHUTDOWN_SECONDS_ENV"],
         "notes": (
             "session_daemon.py defines _DAEMON_IDLE_SHUTDOWN_SECONDS_ENV and the idle-shutdown "
             "bound (audit I7); no other file owns daemon lifetime."
@@ -144,11 +148,13 @@ GOLDEN_SET: list[dict[str, Any]] = [
     {
         "task": "handle a corrupted checkpoint file gracefully",
         "expected_files": ["cli/checkpoint_store.py"],
+        "expected_symbols": ["CheckpointCorruptError"],
         "notes": "checkpoint_store.py defines CheckpointCorruptError and the checkpoint I/O path.",
     },
     {
         "task": "validate that a scan ruleset policy allows a given apply command",
         "expected_files": ["cli/apply_policy.py"],
+        "expected_symbols": ["RulesetScanPolicy", "ApplyPolicy"],
         "notes": (
             "apply_policy.py defines RulesetScanPolicy/ApplyPolicy and "
             "PolicyCommandsNotAllowedError -- the whole apply-policy validation surface."
@@ -157,6 +163,7 @@ GOLDEN_SET: list[dict[str, Any]] = [
     {
         "task": "parse git porcelain status for the evidence receipt repo revision",
         "expected_files": ["cli/evidence_receipt.py"],
+        "expected_symbols": ["_parse_porcelain_z", "_repo_revision_identity"],
         "notes": (
             "evidence_receipt.py defines _parse_porcelain_z and _repo_revision_identity; "
             "deliberately paired with the Ed25519-signing task below (evidence_signing.py) "
@@ -167,11 +174,16 @@ GOLDEN_SET: list[dict[str, Any]] = [
     {
         "task": "resolve the trusted Ed25519 public keys used to verify signed evidence",
         "expected_files": ["cli/evidence_signing.py"],
+        "expected_symbols": ["resolve_trusted_public_keys"],
         "notes": "evidence_signing.py defines resolve_trusted_public_keys and the Ed25519 signing helpers.",
     },
     {
         "task": "the ripgrep subprocess timeout configuration",
         "expected_files": ["cli/subprocess_policy.py"],
+        "expected_symbols": [
+            "configured_subprocess_timeout_seconds",
+            "configured_ripgrep_timeout_seconds",
+        ],
         "notes": (
             "subprocess_policy.py defines configured_ripgrep_timeout_seconds/run_subprocess -- "
             "the one file owning subprocess timeout policy for every backend that shells out."
@@ -180,6 +192,7 @@ GOLDEN_SET: list[dict[str, Any]] = [
     {
         "task": "prevent symlink-follow disclosure in the directory scanner",
         "expected_files": ["io/directory_scanner.py"],
+        "expected_symbols": ["DirectoryScanner"],
         "notes": (
             "directory_scanner.py's DirectoryScanner is the walker AGENTS.md's security-hardening "
             "section names for symlink-follow disclosure (no followlinks)."
@@ -188,26 +201,31 @@ GOLDEN_SET: list[dict[str, Any]] = [
     {
         "task": "extend the Bm25Index class to support per-field score boosting",
         "expected_files": ["core/retrieval_bm25.py"],
+        "expected_symbols": ["Bm25Index"],
         "notes": "retrieval_bm25.py is the sole definition site of the Bm25Index class.",
     },
     {
         "task": "fix a weighting bug in reciprocal_rank_fusion between BM25 and dense scores",
         "expected_files": ["core/retrieval_fusion.py"],
+        "expected_symbols": ["reciprocal_rank_fusion"],
         "notes": "retrieval_fusion.py is the sole definition site of reciprocal_rank_fusion.",
     },
     {
         "task": "speed up the maxsim_scores late-interaction rerank computation",
         "expected_files": ["core/retrieval_late.py"],
+        "expected_symbols": ["maxsim_scores", "LateReranker"],
         "notes": "retrieval_late.py defines maxsim_scores/rank_by_maxsim/LateReranker.",
     },
     {
         "task": "the RipgrepBackend class that shells out to rg and decodes its JSON fields",
         "expected_files": ["backends/ripgrep_backend.py"],
+        "expected_symbols": ["RipgrepBackend"],
         "notes": "ripgrep_backend.py is the sole definition site of the RipgrepBackend class.",
     },
     {
         "task": "add a new --flag to tg search",
         "expected_files": ["cli/bootstrap.py", "cli/main.py"],
+        "expected_symbols": ["_TG_ONLY_SEARCH_FLAGS"],
         "notes": (
             "Deliberately a 2-file legitimate case, not a cop-out: AGENTS.md's 'Adding a Command "
             "or Flag' section is explicit that a new search flag needs BOTH front doors -- "
@@ -220,6 +238,7 @@ GOLDEN_SET: list[dict[str, Any]] = [
     {
         "task": "fix the ledger claim TTL logic",
         "expected_files": ["cli/ledger_store.py", "cli/routers/ledger.py"],
+        "expected_symbols": ["ledger_claim"],
         "notes": (
             "cli/routers/ledger.py owns the ledger_claim CLI surface and --ttl parameter; "
             "cli/ledger_store.py owns the storage-level TTL logic."
@@ -361,4 +380,78 @@ def test_agent_accuracy_gate(golden_set_results: list[dict[str, Any]]) -> None:
         "every task must hit, no floor slack) -- failing task(s):\n"
         + "\n".join(f"  {m['task']!r}: {m['detail']}" for m in misses)
         + f"\n\nfull per-task detail:\n{report}"
+    )
+
+
+def test_fast_context_token_reduction_and_localization_on_golden_set() -> None:
+    """Verify FastContext parallel explorer achieves >=40% token reduction across held-out
+    localization tasks while retaining target file and symbol evidence in emitted spans."""
+    from tensor_grep.cli.fast_context import run_fast_context_explore
+
+    total_naive = 0
+    total_compacted = 0
+    hits = 0
+    retained_hits = 0
+    details: list[str] = []
+
+    for item in GOLDEN_SET:
+        task = item["task"]
+        expected_files = item["expected_files"]
+        expected_symbols = item["expected_symbols"]
+        fc = run_fast_context_explore(
+            query=task,
+            path=str(_SRC_TENSOR_GREP),
+            max_turns=2,
+            max_workers=4,
+            max_files=5,
+            max_tokens=4000,
+        )
+        assert fc["read_only"] is True
+        budget = fc["token_budget"]
+        assert int(budget["compacted_tokens"]) <= int(budget["max_tokens"])
+        total_naive += int(budget["naive_full_file_tokens"])
+        total_compacted += int(budget["compacted_tokens"])
+
+        localized = [entry["file"] for entry in fc.get("localized_files", [])]
+        matched = any(
+            _file_matches(candidate, expected)
+            for candidate in localized
+            for expected in expected_files
+        )
+        expected_spans = [
+            span
+            for span in fc.get("spans", [])
+            if any(_file_matches(span.get("file"), expected) for expected in expected_files)
+        ]
+        joined_span_text = "\n".join(str(span.get("text", "")) for span in expected_spans)
+        retained = bool(expected_spans) and any(
+            sym.lower() in joined_span_text.lower() for sym in expected_symbols
+        )
+        if matched:
+            hits += 1
+        if retained:
+            retained_hits += 1
+        details.append(
+            f"  [{'HIT ' if (matched and retained) else 'MISS'}] {task!r}: "
+            f"localized={matched} retained={retained} "
+            f"reduction={budget['token_reduction_pct']:.1f}% "
+            f"({budget['compacted_tokens']}/{budget['naive_full_file_tokens']} tok)"
+        )
+
+    overall_reduction = (
+        round((1.0 - (total_compacted / total_naive)) * 100.0, 2) if total_naive > 0 else 0.0
+    )
+    print(
+        f"\nFastContext golden-set localization: {hits}/{len(GOLDEN_SET)} localized, "
+        f"{retained_hits}/{len(GOLDEN_SET)} retained-context, "
+        f"overall token reduction={overall_reduction:.2f}% ({total_compacted}/{total_naive})\n"
+        + "\n".join(details)
+    )
+    assert hits == len(GOLDEN_SET), "FastContext missed localization tasks:\n" + "\n".join(details)
+    assert retained_hits == len(GOLDEN_SET), (
+        "FastContext missed retained-context target evidence in emitted spans:\n"
+        + "\n".join(details)
+    )
+    assert overall_reduction >= 40.0, (
+        f"Expected >= 40% token reduction across golden localization tasks, got {overall_reduction:.2f}%"
     )

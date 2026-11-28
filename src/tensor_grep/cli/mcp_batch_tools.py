@@ -39,8 +39,18 @@ _KIND_TO_TOOL = {
     "importers": "tg_file_importers",
     "scan": "tg_ruleset_scan",
     "sql": "tg_sql",
+    "fast_context": "tg_explore",
 }
-_DEADLINE_KINDS = {"find", "refs", "callers", "blast_radius", "importers", "capsule", "sql"}
+_DEADLINE_KINDS = {
+    "find",
+    "refs",
+    "callers",
+    "blast_radius",
+    "importers",
+    "capsule",
+    "sql",
+    "fast_context",
+}
 
 BatchQueriesWire = Annotated[
     object,
@@ -268,6 +278,8 @@ def _run_item(
     kind = str(item["kind"])
     tool_name = _KIND_TO_TOOL[kind]
     arguments = {key: value for key, value in item.items() if key not in {"id", "kind"}}
+    if kind == "fast_context":
+        arguments.setdefault("action", "fast_context")
     arguments.setdefault("path", common_path)
     if kind in _DEADLINE_KINDS and remaining is not None:
         caller_deadline = arguments.get("deadline")

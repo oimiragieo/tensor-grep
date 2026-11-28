@@ -36,6 +36,7 @@ _PREPARE_PROTECTED_KEYS: frozenset[str] = frozenset({
 })
 
 _PREPARE_TRIM_ORDER: tuple[str, ...] = (
+    "fast_context",
     "alternative_targets",
     "validation_plan",
     "coordination",

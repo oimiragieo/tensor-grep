@@ -1865,3 +1865,26 @@ def test_classify_json_flag_parity() -> None:
         "INFO ok",
     ])
     assert bad.returncode == 2
+
+
+def test_reserved_top_level_commands_disjoint_and_refuse_cleanly(parity_env: Path) -> None:
+    """Phase-2 roadmap evaluation (A90): RESERVED_TOP_LEVEL_COMMANDS must stay strictly disjoint
+    from KNOWN_COMMANDS and refuse cleanly across all launchers until promoted via all 4 sites."""
+    from tensor_grep.cli.commands import KNOWN_COMMANDS, RESERVED_TOP_LEVEL_COMMANDS
+
+    assert RESERVED_TOP_LEVEL_COMMANDS & KNOWN_COMMANDS == set()
+    assert RESERVED_TOP_LEVEL_COMMANDS == {"edit-ready", "verify-edit", "workspace"}
+
+    for reserved in sorted(RESERVED_TOP_LEVEL_COMMANDS):
+        for launcher in LAUNCHERS:
+            json_res = run_command(launcher, [reserved, "--json"], cwd=parity_env)
+            assert json_res.returncode == 2
+            assert json_res.stdout.strip() == ""
+            parsed = json.loads(json_res.stderr.strip().splitlines()[-1])
+            assert parsed["error"]["code"] == "unknown_command"
+            assert parsed["error"]["command"] == reserved
+
+            help_res = run_command(launcher, [reserved, "--help"], cwd=parity_env)
+            assert help_res.returncode == 2
+            assert help_res.stdout.strip() == ""
+            assert f"error: unknown command '{reserved}'" in help_res.stderr

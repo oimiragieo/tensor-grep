@@ -106,12 +106,82 @@ def build_file_meta(
     return meta
 
 
+_LARGER_STOPWORDS = frozenset({
+    "a",
+    "an",
+    "and",
+    "as",
+    "at",
+    "be",
+    "by",
+    "for",
+    "from",
+    "in",
+    "into",
+    "is",
+    "it",
+    "of",
+    "on",
+    "or",
+    "over",
+    "that",
+    "the",
+    "this",
+    "to",
+    "via",
+    "with",
+})
+
+
+_SYMBOL_TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_PATH_TOKEN_RE = re.compile(r"[A-Za-z0-9_.-]+(?:[/\\][A-Za-z0-9_.-]+)+|[A-Za-z0-9_]+\.[A-Za-z0-9]+")
+
+
+def _is_symbol_identifier(token: str) -> bool:
+    if "_" in token:
+        return True
+    has_lower = any(c.islower() for c in token)
+    has_upper = any(c.isupper() for c in token)
+    return has_lower and has_upper
+
+
 def _larger_query_terms(query: str) -> list[str]:
     from tensor_grep.cli import repo_map as _repo_map
 
-    raw = _repo_map._symbol_query_terms(query) or _repo_map._query_terms(query)
-    terms = [t for t in raw if len(t) >= 2] or re.findall(r"[A-Za-z0-9_]+", query.lower())
-    return list(dict.fromkeys(terms))[:8]
+    symbol_terms: list[str] = []
+    for backticked in re.findall(r"`([^`]+)`", query):
+        for tok in _SYMBOL_TOKEN_RE.findall(backticked):
+            low = tok.lower()
+            if len(low) >= 2 and low not in _LARGER_STOPWORDS:
+                symbol_terms.append(low)
+            for part in _repo_map._symbol_query_terms(tok):
+                if len(part) >= 3 and part not in _LARGER_STOPWORDS:
+                    symbol_terms.append(part)
+    for path_tok in _PATH_TOKEN_RE.findall(query):
+        for tok in _SYMBOL_TOKEN_RE.findall(path_tok):
+            low = tok.lower()
+            if len(low) >= 2 and low not in _LARGER_STOPWORDS:
+                symbol_terms.append(low)
+    for tok in _SYMBOL_TOKEN_RE.findall(query):
+        if _is_symbol_identifier(tok):
+            low = tok.lower()
+            if len(low) >= 2 and low not in _LARGER_STOPWORDS:
+                symbol_terms.append(low)
+            for part in _repo_map._symbol_query_terms(tok):
+                if len(part) >= 3 and part not in _LARGER_STOPWORDS:
+                    symbol_terms.append(part)
+
+    raw_words = [w.lower() for w in re.findall(r"[A-Za-z0-9_]+", query) if len(w) >= 2]
+    primary = [w for w in raw_words if w not in _LARGER_STOPWORDS]
+    expanded = [
+        t
+        for t in (_repo_map._symbol_query_terms(query) or _repo_map._query_terms(query))
+        if len(t) >= 3 and t not in _LARGER_STOPWORDS
+    ]
+    terms = list(dict.fromkeys([*symbol_terms, *primary, *expanded]))
+    if not terms:
+        terms = list(dict.fromkeys(raw_words))
+    return terms[:10]
 
 
 def _seed_larger_candidates(
@@ -239,15 +309,30 @@ def _seed_larger_candidates(
         if (lexical_hits or symbol_hits)
         else context_files
     )
+
+    def _stem_path_score(fp: Path) -> int:
+        from tensor_grep.core.retrieval_lexical import split_terms
+
+        stem_tokens = set(re.findall(r"[a-z0-9]+", fp.stem.lower())) | set(split_terms(fp.stem))
+        path_tokens = set(re.findall(r"[a-z0-9]+", str(fp).lower())) | set(split_terms(str(fp)))
+        score = 0
+        for t in terms:
+            if t in stem_tokens:
+                score += 4
+            elif len(t) > 4 and t in fp.stem.lower():
+                score += 2
+            if t in path_tokens:
+                score += 2
+            elif len(t) > 4 and t in str(fp).lower():
+                score += 1
+        return score
+
     scored = sorted(
         pool,
         key=lambda fp: (
             -(1 if os.path.normcase(os.path.abspath(str(fp))) in symbol_hits else 0),
             -(1 if os.path.normcase(os.path.abspath(str(fp))) in lexical_hits else 0),
-            -(
-                sum(1 for t in terms if t in fp.stem.lower()) * 2
-                + sum(1 for t in terms if t in str(fp).lower())
-            ),
+            -_stem_path_score(fp),
             0 if (wants_test or not _repo_map._is_test_file(fp)) else 1,
             str(fp),
         ),

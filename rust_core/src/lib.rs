@@ -484,12 +484,118 @@ fn rust_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_literal_pattern_hint, m)?)?;
     m.add_function(wrap_pyfunction!(cross_encoder_scores, m)?)?;
     m.add_function(wrap_pyfunction!(native_embeddings_ready, m)?)?;
+    m.add_function(wrap_pyfunction!(native_embed_texts, m)?)?;
+    m.add_function(wrap_pyfunction!(native_embed_cosine_similarity, m)?)?;
     Ok(())
 }
+
+const MAX_NATIVE_EMBED_DIM: usize = 4096;
+const MAX_NATIVE_EMBED_TEXTS: usize = 4096;
+const MAX_NATIVE_EMBED_TEXT_BYTES: usize = 65_536;
+const MAX_NATIVE_EMBED_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+const MAX_NATIVE_EMBED_OUTPUT_FLOATS: usize = 4_194_304;
 
 #[pyfunction]
 fn native_embeddings_ready() -> bool {
     cfg!(feature = "native-embeddings")
+}
+
+#[pyfunction]
+#[pyo3(signature = (texts, dim=256))]
+fn native_embed_texts(texts: &Bound<'_, PyAny>, dim: usize) -> PyResult<Vec<Vec<f32>>> {
+    if dim == 0 || dim > MAX_NATIVE_EMBED_DIM {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "embedding dimension must be in 1..={MAX_NATIVE_EMBED_DIM}, got {dim}"
+        )));
+    }
+    let max_texts_for_dim = MAX_NATIVE_EMBED_TEXTS.min(MAX_NATIVE_EMBED_OUTPUT_FLOATS / dim);
+    let iter = texts.try_iter()?;
+    let mut validated: Vec<pyo3::pybacked::PyBackedStr> = Vec::new();
+    let mut total_bytes: usize = 0;
+    for (idx, item) in iter.enumerate() {
+        if idx >= MAX_NATIVE_EMBED_TEXTS {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "texts count {} exceeds maximum {MAX_NATIVE_EMBED_TEXTS}",
+                idx + 1
+            )));
+        }
+        if idx >= max_texts_for_dim {
+            let total_floats = (idx + 1).saturating_mul(dim);
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "embedding output element count {total_floats} exceeds maximum {MAX_NATIVE_EMBED_OUTPUT_FLOATS}"
+            )));
+        }
+        let item = item?;
+        let text: pyo3::pybacked::PyBackedStr = item.extract()?;
+        if text.len() > MAX_NATIVE_EMBED_TEXT_BYTES {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "texts[{idx}] byte length {} exceeds maximum {MAX_NATIVE_EMBED_TEXT_BYTES}",
+                text.len()
+            )));
+        }
+        total_bytes = total_bytes.checked_add(text.len()).ok_or_else(|| {
+            pyo3::exceptions::PyValueError::new_err("aggregate text byte length overflow")
+        })?;
+        if total_bytes > MAX_NATIVE_EMBED_TOTAL_BYTES {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "aggregate text byte length {total_bytes} exceeds maximum {MAX_NATIVE_EMBED_TOTAL_BYTES}"
+            )));
+        }
+        validated.push(text);
+    }
+    if validated.is_empty() {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "texts count 0 must be within 1..={MAX_NATIVE_EMBED_TEXTS}"
+        )));
+    }
+    #[cfg(feature = "native-embeddings")]
+    {
+        let embedder = embeddings::StaticTokenEmbeddings::deterministic_default(dim);
+        Ok(validated
+            .iter()
+            .map(|text| embedder.embed_text(text.as_ref()))
+            .collect())
+    }
+    #[cfg(not(feature = "native-embeddings"))]
+    {
+        let _ = validated;
+        Err(pyo3::exceptions::PyRuntimeError::new_err(
+            "native-embeddings feature is not compiled in rust_core",
+        ))
+    }
+}
+
+#[pyfunction]
+fn native_embed_cosine_similarity(a: Vec<f32>, b: Vec<f32>) -> PyResult<f32> {
+    #[cfg(feature = "native-embeddings")]
+    {
+        if a.len() != b.len() {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "cosine dimension mismatch: {} vs {}",
+                a.len(),
+                b.len()
+            )));
+        }
+        if a.is_empty() || a.len() > MAX_NATIVE_EMBED_DIM {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "cosine vector length must be in 1..={MAX_NATIVE_EMBED_DIM}, got {}",
+                a.len()
+            )));
+        }
+        if a.iter().any(|x| !x.is_finite()) || b.iter().any(|y| !y.is_finite()) {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "cosine similarity vectors must contain only finite values",
+            ));
+        }
+        embeddings::cosine_similarity(&a, &b).map_err(pyo3::exceptions::PyValueError::new_err)
+    }
+    #[cfg(not(feature = "native-embeddings"))]
+    {
+        let _ = (a, b);
+        Err(pyo3::exceptions::PyRuntimeError::new_err(
+            "native-embeddings feature is not compiled in rust_core",
+        ))
+    }
 }
 
 #[pyfunction]

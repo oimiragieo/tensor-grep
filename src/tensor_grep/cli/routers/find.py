@@ -196,9 +196,7 @@ def _apply_semantic_rerank(all_results: SearchResult, pattern: str) -> SearchRes
     from tensor_grep.core.retrieval_dense import (
         DenseIndex,
         DenseUnavailableError,
-        default_model_dir,
-        dense_available,
-        load_dense_model,
+        load_preferred_dense_model,
     )
 
     late_rerank_requested = os.environ.get("TG_LATE_RERANK") == "1"
@@ -211,10 +209,6 @@ def _apply_semantic_rerank(all_results: SearchResult, pattern: str) -> SearchRes
         return f"{reason}; late rerank skipped" if late_rerank_requested else reason
 
     dense_index = None
-    available, unavailable_reason = dense_available()
-    if not available:
-        all_results.rank_fallback_reason = unavailable_reason
-        sys.stderr.write(f"tg: {unavailable_reason}\n")
 
     # F3 : build the chunk corpus ONCE and share it between the BM25 and dense
     # legs. Previously the dense leg's corpus was built here while the BM25 leg rebuilt its own
@@ -266,23 +260,26 @@ def _apply_semantic_rerank(all_results: SearchResult, pattern: str) -> SearchRes
 
     bm25_index = Bm25Index(chunks)
 
-    if available:
-        try:
-            model = load_dense_model(default_model_dir())
-            dense_index = DenseIndex(chunks, model)
-        except DenseUnavailableError as exc:
-            # v1.92.1 dogfood item 3: rewrite the raw module-CLI fetch hint into the friendly
-            # `tg install-dense` one-shot -- mirrors `tg find`'s identical treatment below
-            # (`_friendly_dense_unavailable_message`); previously only `tg find` got this, so
-            # `tg search --semantic`'s "model not fetched" degrade still showed the raw
-            # `python -m tensor_grep.core.retrieval_dense --fetch` command. A no-op for any
-            # DenseUnavailableError that doesn't carry the raw hint (e.g. a malformed-shape
-            # message never mentions fetch).
-            message = _friendly_dense_unavailable_message(exc)
+    try:
+        model, dense_meta = load_preferred_dense_model()
+        if dense_meta.get("fallback_reason"):
+            message = _friendly_dense_unavailable_message(str(dense_meta["fallback_reason"]))
             all_results.rank_fallback_reason = message
             sys.stderr.write(f"tg: {message}\n")
-        # BackendExecutionError (e.g. a corrupt model directory) deliberately propagates: that is
-        # an unrecoverable fault the CLI boundary must catch and exit on (F4), not degrade here.
+        dense_index = DenseIndex(chunks, model)
+    except DenseUnavailableError as exc:
+        # v1.92.1 dogfood item 3: rewrite the raw module-CLI fetch hint into the friendly
+        # `tg install-dense` one-shot -- mirrors `tg find`'s identical treatment below
+        # (`_friendly_dense_unavailable_message`); previously only `tg find` got this, so
+        # `tg search --semantic`'s "model not fetched" degrade still showed the raw
+        # `python -m tensor_grep.core.retrieval_dense --fetch` command. A no-op for any
+        # DenseUnavailableError that doesn't carry the raw hint (e.g. a malformed-shape
+        # message never mentions fetch).
+        message = _friendly_dense_unavailable_message(exc)
+        all_results.rank_fallback_reason = message
+        sys.stderr.write(f"tg: {message}\n")
+    # BackendExecutionError (e.g. a corrupt model directory) deliberately propagates: that is
+    # an unrecoverable fault the CLI boundary must catch and exit on (F4), not degrade here.
 
     late_reranker = None
     if late_rerank_requested:
@@ -339,7 +336,7 @@ _DENSE_FETCH_RAW_HINT = "python -m tensor_grep.core.retrieval_dense --fetch"
 _DENSE_FETCH_FRIENDLY_HINT = "tg install-dense"
 
 
-def _friendly_dense_unavailable_message(exc: BaseException) -> str:
+def _friendly_dense_unavailable_message(exc: BaseException | str) -> str:
     """CLI-boundary rewrite of the dense leg's raw fetch-command hint into the one-shot
     `tg install-dense` command  a real `tg find` user should run instead.
 
@@ -555,9 +552,7 @@ def _execute_find(
     from tensor_grep.core.retrieval_dense import (
         DenseIndex,
         DenseUnavailableError,
-        default_model_dir,
-        dense_available,
-        load_dense_model,
+        load_preferred_dense_model,
     )
     from tensor_grep.core.retrieval_lexical import split_terms
 
@@ -696,22 +691,21 @@ def _execute_find(
     bm25_index = Bm25Index(chunks)
 
     dense_index = None
-    available, unavailable_reason = dense_available()
-    if not available:
-        result.rank_fallback_reason = unavailable_reason
-        if verbose:
-            sys.stderr.write(f"tg: {unavailable_reason}\n")
-    else:
-        try:
-            model = load_dense_model(default_model_dir())
-            dense_index = DenseIndex(chunks, model)
-        except DenseUnavailableError as exc:
-            message = _friendly_dense_unavailable_message(exc)
+    try:
+        model, dense_meta = load_preferred_dense_model()
+        if dense_meta.get("fallback_reason"):
+            message = _friendly_dense_unavailable_message(str(dense_meta["fallback_reason"]))
             result.rank_fallback_reason = message
             if verbose:
                 sys.stderr.write(f"tg: {message}\n")
-        # BackendExecutionError (e.g. a corrupt model directory) deliberately propagates -- the
-        # command boundary (C1) must catch it and exit 2, never degrade here.
+        dense_index = DenseIndex(chunks, model)
+    except DenseUnavailableError as exc:
+        message = _friendly_dense_unavailable_message(exc)
+        result.rank_fallback_reason = message
+        if verbose:
+            sys.stderr.write(f"tg: {message}\n")
+    # BackendExecutionError (e.g. a corrupt model directory) deliberately propagates -- the
+    # command boundary (C1) must catch it and exit 2, never degrade here.
 
     late_reranker = None
     if os.environ.get("TG_LATE_RERANK") == "1":

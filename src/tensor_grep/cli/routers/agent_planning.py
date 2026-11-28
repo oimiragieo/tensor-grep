@@ -1015,6 +1015,11 @@ def prepare(
         "--no-deadline",
         help="Disable prepare's default 60s --deadline bound; let it run unbounded.",
     ),
+    fast_context: bool = typer.Option(
+        False,
+        "--fast-context",
+        help="Attach bounded multi-turn parallel FastContext verbatim span compaction.",
+    ),
     compact: bool = _detail_tier.compact_option(),
     json_output: bool = typer.Option(
         False, "--json/--text", help="Emit machine-readable JSON output."
@@ -1060,6 +1065,15 @@ def prepare(
             deadline_monotonic=deadline_monotonic,
             include_next_action=True,
         )
+        if fast_context:
+            from tensor_grep.cli.fast_context import enrich_prepare_payload_with_fast_context
+
+            enrich_prepare_payload_with_fast_context(
+                payload,
+                query=resolved_query,
+                path=resolved_path,
+                deadline_monotonic=deadline_monotonic,
+            )
     except (FileNotFoundError, ValueError) as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from exc

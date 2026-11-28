@@ -16,7 +16,7 @@ TG_NAVIGATE_ACTIONS = ("defs", "source", "refs", "callers", "imports", "importer
 TG_IMPACT_ACTIONS = ("impact", "blast_radius", "blast_radius_plan", "blast_radius_render")
 TG_QUERY_ACTIONS = ("text", "search", "ast", "find", "index")
 TG_CONTEXT_ACTIONS = ("pack", "edit_plan", "render", "capsule")
-TG_EXPLORE_ACTIONS = ("orient", "repo_map", "doctor", "devices")
+TG_EXPLORE_ACTIONS = ("orient", "repo_map", "doctor", "devices", "fast_context")
 TG_SESSION_ACTIONS = (
     "open",
     "list",

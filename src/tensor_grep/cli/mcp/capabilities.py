@@ -237,10 +237,15 @@ _META_MCP_TOOL_CAPABILITIES: dict[str, dict[str, object]] = {
             },
             "doctor": {"native_required": False, "mutation": False, "embedded_fallback": False},
             "devices": {"native_required": False, "mutation": False, "embedded_fallback": False},
+            "fast_context": {
+                "native_required": False,
+                "mutation": False,
+                "embedded_fallback": False,
+            },
         },
         "notes": (
-            "Task-shaped meta-tool: codebase orientation and diagnostics "
-            "(orient/repo_map/doctor/devices). Call action='orient' FIRST on an unfamiliar repo."
+            "Task-shaped meta-tool: codebase orientation, diagnostics, and parallel FastContext "
+            "exploration (orient/repo_map/doctor/devices/fast_context). Call action='orient' FIRST on an unfamiliar repo."
         ),
     },
     "tg_session": {
