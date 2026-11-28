@@ -140,8 +140,8 @@ _PATH_TOKEN_RE = re.compile(r"[A-Za-z0-9_.-]+(?:[/\\][A-Za-z0-9_.-]+)+|[A-Za-z0-
 def _is_symbol_identifier(token: str) -> bool:
     if "_" in token:
         return True
-    has_lower = any(c.islower() for c in token)
-    has_upper = any(c.isupper() for c in token)
+    has_lower = any("a" <= c <= "z" for c in token)
+    has_upper = any("A" <= c <= "Z" for c in token)
     return has_lower and has_upper
 
 

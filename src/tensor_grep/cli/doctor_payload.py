@@ -139,46 +139,9 @@ from tensor_grep.cli.version_info import (
 
 
 def _doctor_dense_routing_status() -> dict[str, Any]:
-    import importlib
-    import importlib.util
+    from tensor_grep.core.retrieval_dense import dense_routing_status
 
-    model2vec_available = importlib.util.find_spec("model2vec") is not None
-    native_ready = False
-    try:
-        rust_core = importlib.import_module("tensor_grep.rust_core")
-        fn = getattr(rust_core, "native_embeddings_ready", None)
-        native_ready = bool(fn()) if callable(fn) else False
-    except (ImportError, AttributeError, OSError):
-        native_ready = False
-    if model2vec_available:
-        return {
-            "native_embeddings_ready": native_ready,
-            "model2vec_available": True,
-            "routing_backend": "Model2VecDense",
-            "embedding_kind": "model2vec_static_weights",
-            "trained_weights": True,
-            "fallback_reason": None,
-        }
-    if native_ready:
-        return {
-            "native_embeddings_ready": True,
-            "model2vec_available": False,
-            "routing_backend": "RustNativeEmbeddings",
-            "embedding_kind": "hashed_token_vectors",
-            "trained_weights": False,
-            "fallback_reason": (
-                "model2vec not installed; using Rust hashed-token vectors "
-                "(embedding_kind=hashed_token_vectors, trained_weights=False)"
-            ),
-        }
-    return {
-        "native_embeddings_ready": False,
-        "model2vec_available": False,
-        "routing_backend": "Bm25Fallback",
-        "embedding_kind": None,
-        "trained_weights": False,
-        "fallback_reason": "native-embeddings Rust feature is not compiled in rust_core; model2vec not installed",
-    }
+    return dense_routing_status()
 
 
 def _doctor_tg_foreign_remediation(

@@ -700,7 +700,11 @@ def _execute_find(
                 sys.stderr.write(f"tg: {message}\n")
         dense_index = DenseIndex(chunks, model)
     except DenseUnavailableError as exc:
-        message = _friendly_dense_unavailable_message(exc)
+        raw_reason = str(exc)
+        prefix = "native-embeddings Rust feature is not compiled in rust_core; "
+        if raw_reason.startswith(prefix):
+            raw_reason = raw_reason[len(prefix) :]
+        message = _friendly_dense_unavailable_message(raw_reason)
         result.rank_fallback_reason = message
         if verbose:
             sys.stderr.write(f"tg: {message}\n")

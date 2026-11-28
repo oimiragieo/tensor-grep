@@ -299,9 +299,10 @@ def test_discover_tg_binary_ignores_path_and_confines_to_targets(
     monkeypatch.delenv("CARGO_TARGET_DIR", raising=False)
     target_dir = fake_repo / "rust_core" / "target"
     shutil.rmtree(target_dir)
-    if gate.os.name == "nt":
+    cmd_bin = shutil.which("cmd")
+    if gate.os.name == "nt" and cmd_bin is not None:
         proc = subprocess.run(
-            ["cmd", "/c", "mklink", "/J", str(target_dir), str(outside_target)],
+            [cmd_bin, "/c", "mklink", "/J", str(target_dir), str(outside_target)],
             capture_output=True,
             text=True,
         )

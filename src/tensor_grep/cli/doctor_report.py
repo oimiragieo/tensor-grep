@@ -1284,7 +1284,10 @@ def _doctor_gpu_search_runtime_probe(native_tg_binary: Path | None) -> dict[str,
     # resolve a Linux TemporaryDirectory path. Detect that cross-domain mismatch and bridge the
     # sentinel path via wslpath before it becomes argv; the shared helper also raises the probe
     # timeout floor since a WSL -> Windows exec can legitimately take longer.
-    cross_domain = _self.is_cross_domain_native_binary(native_tg_binary)
+    from tensor_grep.cli import runtime_paths
+
+    _rp = _self if "tensor_grep.cli.main" in sys.modules else runtime_paths
+    cross_domain = _rp.is_cross_domain_native_binary(native_tg_binary)
     probe_timeout_s = gpu_probe_timeout_s(cross_domain=cross_domain)
 
     sentinel = "tg doctor gpu runtime probe"
@@ -1293,7 +1296,7 @@ def _doctor_gpu_search_runtime_probe(native_tg_binary: Path | None) -> dict[str,
         probe_file.write_text(f"{sentinel}\n", encoding="utf-8")
         probe_target = str(probe_file)
         if cross_domain:
-            translated = _self.translate_path_for_windows_binary(probe_file)
+            translated = _rp.translate_path_for_windows_binary(probe_file)
             if translated is None:
                 base["status"] = "path_domain_mismatch"
                 base["error"] = (

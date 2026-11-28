@@ -82,22 +82,28 @@ def dense_available() -> tuple[bool, str | None]:
     ``(False, human_reason)``. This is a pure import check -- it does NOT check whether the model
     has been fetched to disk; see :func:`load_dense_model` for that.
     """
-    try:
-        import model2vec  # noqa: F401
-    except ImportError as exc:
-        # v1.92.1 dogfood item 3 (UX/honesty batch): lead with the one-shot `tg install-dense`
-        # command  -- the pip extra stays as a parenthetical alternative for a caller who
-        # wants to script the install directly. Keep both "model2vec not installed" and
-        # "tensor-grep[semantic]" verbatim in the message: pinned by
-        # test_retrieval_dense.py::test_false_when_model2vec_missing.
+    if "model2vec" in sys.modules:
+        if sys.modules["model2vec"] is None:
+            return False, (
+                "BM25 lexical ranking active (100% functional). For dense semantic vector reranking, "
+                "run `tg install-dense` (or pip install 'tensor-grep[semantic]'): "
+                "model2vec not installed (import of model2vec halted; None in sys.modules)"
+            )
+    elif importlib.util.find_spec("model2vec") is None:
         return False, (
             "BM25 lexical ranking active (100% functional). For dense semantic vector reranking, "
-            f"run `tg install-dense` (or pip install 'tensor-grep[semantic]'): model2vec not installed ({exc})"
+            "run `tg install-dense` (or pip install 'tensor-grep[semantic]'): "
+            "model2vec not installed (No module named 'model2vec')"
         )
-    try:
-        import numpy  # noqa: F401
-    except ImportError as exc:
-        return False, f"semantic ranking unavailable: numpy not installed ({exc})"
+    if "numpy" in sys.modules:
+        if sys.modules["numpy"] is None:
+            return (
+                False,
+                "semantic ranking unavailable: numpy not installed "
+                "(import of numpy halted; None in sys.modules)",
+            )
+    elif importlib.util.find_spec("numpy") is None:
+        return False, "semantic ranking unavailable: numpy not installed (No module named 'numpy')"
     return True, None
 
 
@@ -252,8 +258,7 @@ def load_preferred_dense_model(
             raise
     if status["native_embeddings_ready"]:
         return NativeEmbeddingsModel(dim=dim), status
-    _, model2vec_reason = dense_available()
-    raise DenseUnavailableError(str(model2vec_reason or status["fallback_reason"]))
+    raise DenseUnavailableError(str(status["fallback_reason"]))
 
 
 def default_model_dir() -> Path:

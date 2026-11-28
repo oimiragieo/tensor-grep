@@ -816,7 +816,25 @@ def _load_lazy_module(module_name: str) -> Any:
     raise AttributeError(module_name)
 
 
+_SUPPRESSED_LAZY_EXPORTS: set[str] = set()
+
+
+class _LazyExportModule(sys.modules[__name__].__class__):  # type: ignore[misc]
+    def __delattr__(self, name: str) -> None:
+        _SUPPRESSED_LAZY_EXPORTS.add(name)
+        super().__delattr__(name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        _SUPPRESSED_LAZY_EXPORTS.discard(name)
+        super().__setattr__(name, value)
+
+
+sys.modules[__name__].__class__ = _LazyExportModule
+
+
 def __getattr__(name: str) -> Any:
+    if name in _SUPPRESSED_LAZY_EXPORTS:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     module_name = _LAZY_EXPORT_MODULES.get(name)
     if module_name is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
