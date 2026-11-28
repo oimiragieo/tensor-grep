@@ -413,11 +413,13 @@ def _run_bounded_pool(
             if not acquired:
                 timed_out = True
                 break
+            submitted = False
             try:
                 future_to_idx[pool.submit(_guarded_worker, task)] = idx
-            except Exception:
-                _FAST_CONTEXT_WORKER_SEMAPHORE.release()
-                raise
+                submitted = True
+            finally:
+                if not submitted:
+                    _FAST_CONTEXT_WORKER_SEMAPHORE.release()
         pending = set(future_to_idx)
         while pending and not timed_out:
             timeout = (

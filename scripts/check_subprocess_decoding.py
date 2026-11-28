@@ -31,13 +31,6 @@ FORWARDER_ALLOWLIST: dict[tuple[str, str, str, str, str], str] = {
         "3890e2a9e09942d4c1f65eb02dae37e4485ca6c0b2f62ebe5a54702fa6b04286",
     ): "legacy subprocess compatibility call forwards only its constructed shim options",
     (
-        "cli/dogfood.py:run_dogfood_readiness:subprocess.Popen:e954fccb42ac247b758f13dff473f28117ca45dbbadbd5c3bcddf729a07ed643:0",
-        "subprocess.Popen",
-        "popen_kwargs",
-        "e954fccb42ac247b758f13dff473f28117ca45dbbadbd5c3bcddf729a07ed643",
-        "babba0ff9efe32801d2fcdbe16fe0bdfcfcdb73a42fbb856a14fc584886c7b90",
-    ): "readiness child receives the locally built bounded Popen options",
-    (
         "cli/process_containment.py:_spawn_posix:subprocess.Popen:e7084bed0981858e86d020949edb2393d9499e99e8a8678ee5c0dc35d3315292:0",
         "subprocess.Popen",
         "popen_kwargs",

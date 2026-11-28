@@ -25,11 +25,11 @@ def main_attr_or(name: str, fallback: _T) -> _T:
 
 
 def installed_version_without_main() -> str:
-    try:
-        from importlib.metadata import version
+    from importlib.metadata import PackageNotFoundError, version
 
+    try:
         return version("tensor-grep")
-    except Exception:
+    except (PackageNotFoundError, OSError, ValueError):
         from tensor_grep.cli.runtime_paths import _read_project_version_fallback
 
         return _read_project_version_fallback()

@@ -31,6 +31,7 @@ from tensor_grep.cli.ast_taint_flow import (
     _TaintState,
     _TaintTracker,
 )
+from tensor_grep.cli.lang_suffixes import TS_SUFFIXES
 
 __all__ = [
     "MAX_AST_DEPTH",
@@ -62,10 +63,7 @@ _LANGUAGE_BY_SUFFIX: dict[str, str] = {
     ".jsx": "javascript",
     ".mjs": "javascript",
     ".cjs": "javascript",
-    ".ts": "typescript",
-    ".tsx": "typescript",
-    ".mts": "typescript",
-    ".cts": "typescript",
+    **dict.fromkeys(TS_SUFFIXES, "typescript"),
     ".rs": "rust",
 }
 

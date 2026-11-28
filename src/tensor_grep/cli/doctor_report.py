@@ -876,7 +876,7 @@ def _doctor_tg_candidate_version(candidate: Path) -> str | None:
                     cwd=str(probe_candidate.parent),
                     pass_fds=pass_fds,
                 )
-            except Exception:
+            except (OSError, subprocess.SubprocessError):
                 stdout_bytes = None
             if stdout_bytes is not None and verify_unchanged():
                 try:
@@ -1025,12 +1025,9 @@ def _doctor_path_tg_candidates(path_value: str | None = None) -> list[dict[str, 
             item = entry_map.get(name.lower() if is_win else name)
             if item is None:
                 continue
-            try:
-                if not item.is_file():
-                    continue
-            except OSError:
-                continue
             candidate = directory / name
+            if not candidate.is_file():
+                continue
             try:
                 resolved = candidate.resolve()
             except OSError:

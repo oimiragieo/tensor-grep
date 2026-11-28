@@ -651,17 +651,7 @@
   },
   {
     "module": "cli/doctor_report.py",
-    "lineno": 869,
-    "enclosing_symbol": "_doctor_tg_candidate_version",
-    "handler_index_within_symbol": 0,
-    "category": "INTENTIONAL-BOUNDARY",
-    "evidence": "except Exception: return None -- identical shape to _doctor_rust_binary_version: a subprocess.run failure on a candidate binary's --version probe yields None.",
-    "reason": "Same 'version unknown on any probe failure' contract as _doctor_rust_binary_version; a None candidate version is handled explicitly by every caller (_doctor_tg_launcher_kind and the launcher-shadowing scan) as 'could not determine', never as a false success.",
-    "hardened_in": null
-  },
-  {
-    "module": "cli/doctor_report.py",
-    "lineno": 1147,
+    "lineno": 1144,
     "enclosing_symbol": "_doctor_gpu_tier_installed",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -671,7 +661,7 @@
   },
   {
     "module": "cli/doctor_report.py",
-    "lineno": 1163,
+    "lineno": 1160,
     "enclosing_symbol": "_doctor_gpu_tier_usable",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2727,36 +2717,6 @@
     "category": "INTENTIONAL-BOUNDARY",
     "evidence": "except Exception around model.encode(texts) and np.asarray(raw, dtype=float32); any raw RuntimeError or numpy ValueError (ragged nested sequence) is re-raised as BackendExecutionError('dense model encode failed for N input(s)') from the original. The recoverable malformed-shape case is a separate DenseUnavailableError raised after the try.",
     "reason": "Encode is a third-party call that can raise anything; the module contract classifies that as a genuine unrecoverable backend fault rather than the deliberately-degradable shape mismatch, so the handler narrows an open-ended failure set into one typed error. It never returns an empty or partial matrix, so the semantic leg cannot silently vanish from a ranking.",
-    "hardened_in": null
-  },
-  {
-    "module": "cli/doctor_launcher_probe.py",
-    "lineno": 32,
-    "enclosing_symbol": "installed_version_without_main",
-    "handler_index_within_symbol": 0,
-    "category": "INTENTIONAL-BOUNDARY",
-    "evidence": "except Exception around probing installed distribution metadata in installed_version_without_main; returns None when package metadata is unreadable or unavailable.",
-    "reason": "Best-effort version probe for doctor launcher diagnostics; callers treat None as unknown/not-installed without masking execution failures.",
-    "hardened_in": null
-  },
-  {
-    "module": "cli/fast_context.py",
-    "lineno": 418,
-    "enclosing_symbol": "_run_bounded_pool",
-    "handler_index_within_symbol": 0,
-    "category": "INTENTIONAL-BOUNDARY",
-    "evidence": "except Exception around pool.submit(_guarded_worker, task) releases _FAST_CONTEXT_WORKER_SEMAPHORE and immediately re-raises.",
-    "reason": "Resource-cleanup guard ensuring semaphore permit is never leaked if ThreadPoolExecutor.submit raises before scheduling the worker; exception always propagates.",
-    "hardened_in": null
-  },
-  {
-    "module": "cli/mcp/server.py",
-    "lineno": 138,
-    "enclosing_symbol": "_warm_heavy_modules",
-    "handler_index_within_symbol": 0,
-    "category": "INTENTIONAL-BOUNDARY",
-    "evidence": "except Exception around background pre-importing heavy CLI/core modules in _warm_heavy_modules daemon thread; best-effort warmup only.",
-    "reason": "Background pre-import optimization on a daemon thread; any import failure is re-encountered on the synchronous tool dispatch path where typed errors are raised.",
     "hardened_in": null
   },
   {

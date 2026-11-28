@@ -135,7 +135,7 @@ def _warm_heavy_modules() -> None:
     for loader in loaders:
         try:
             loader()
-        except Exception:
+        except (ImportError, OSError):
             pass
 
 

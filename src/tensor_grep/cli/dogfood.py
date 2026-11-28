@@ -641,17 +641,17 @@ def run_dogfood_readiness(
                 child_output.unlink()
             except FileNotFoundError:
                 pass
-            popen_kwargs: dict[str, Any] = {
-                "cwd": repo_root,
-                "env": env,
-                "stdout": subprocess.PIPE,
-                "stderr": subprocess.PIPE,
-            }
-            if os.name == "nt":
-                popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-            else:
-                popen_kwargs["start_new_session"] = True
-            process = subprocess.Popen(command, **popen_kwargs)
+            process = subprocess.Popen(
+                command,
+                cwd=repo_root,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                if os.name == "nt"
+                else 0,
+                start_new_session=os.name != "nt",
+            )
             try:
                 raw_stdout, raw_stderr = process.communicate(timeout=effective_timeout_s)
                 protocol_decode_error: UnicodeDecodeError | None = None
