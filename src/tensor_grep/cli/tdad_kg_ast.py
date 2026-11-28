@@ -1194,7 +1194,7 @@ def build_change_slice_from_manifest(
     deadline_monotonic: float | None = None,
 ) -> dict[str, Any]:
     """Build a change-directed graph slice from an audit manifest for review bundles."""
-    deadline = deadline_monotonic if deadline_monotonic is not None else (time.monotonic() + 2.2)
+    deadline = deadline_monotonic if deadline_monotonic is not None else (time.monotonic() + 5.0)
     deadline_exceeded = time.monotonic() >= deadline
     resolved_root = Path(root) if deadline_exceeded else Path(root).expanduser().resolve()
     raw_files = manifest.get("files")
@@ -1264,6 +1264,7 @@ def build_change_slice_from_manifest(
 
         changed_set = set(changed_files)
         symbols_by_file: dict[str, list[Mapping[str, Any]]] = {}
+        root_prefix = str(resolved_root).replace("\\", "/").rstrip("/") + "/"
         for sym in repo_map_payload.get("symbols", []):
             if time.monotonic() >= deadline:
                 deadline_exceeded = True
@@ -1271,8 +1272,15 @@ def build_change_slice_from_manifest(
                 break
             if not isinstance(sym, Mapping) or not sym.get("name"):
                 continue
-            sym_file = _norm_path(str(sym.get("file", "")), repo_root=resolved_root)
-            symbols_by_file.setdefault(sym_file, []).append(sym)
+            raw_sym_file = str(sym.get("file", "")).replace("\\", "/")
+            if raw_sym_file.startswith(root_prefix):
+                sym_file = _strip_dot_slash(raw_sym_file[len(root_prefix) :])
+            elif not Path(raw_sym_file).is_absolute():
+                sym_file = _strip_dot_slash(raw_sym_file)
+            else:
+                sym_file = _norm_path(raw_sym_file, repo_root=resolved_root)
+            if sym_file in changed_set:
+                symbols_by_file.setdefault(sym_file, []).append(sym)
             if sym_file in changed_set:
                 changed_symbols.append({
                     "file": sym_file,

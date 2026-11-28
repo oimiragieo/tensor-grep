@@ -280,7 +280,7 @@ def _unified_manifest_covers_scope(
         for name, entry in raw_views.items()
         if isinstance(entry, dict) and entry.get("ready") is True
     ]
-    if "symbols_v1" not in ready_views:
+    if not ({"symbols_v1", "prepare_v1"} & set(ready_views)):
         return True, False
 
     del files, is_directory
