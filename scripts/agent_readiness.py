@@ -25,6 +25,7 @@ IS_WINDOWS = os.name == "nt"
 ARTIFACT_TAIL_LINE_LIMIT = 20
 ARTIFACT_TAIL_LINE_CHAR_LIMIT = 4000
 
+from tensor_grep.cli.dogfood import _isolated_subprocess_env  # noqa: E402
 from tensor_grep.cli.progress import (  # noqa: E402
     PROGRESS_MODES,
     ProgressReporter,
@@ -78,11 +79,8 @@ _READINESS_SUBPROCESS_CASE_TIMEOUT_S = 30
 
 
 def _clean_probe_env() -> dict[str, str]:
-    """Copy os.environ for independent top-level probes without inherited hop counters."""
-    env = dict(os.environ)
-    env.pop("TG_FRONTDOOR_HOPS", None)
-    env.setdefault("PYTHONUTF8", "1")
-    return env
+    """Copy os.environ for independent top-level probes without inherited Python/hop env."""
+    return _isolated_subprocess_env()
 
 
 def effective_budget_s(check: Check) -> float:
