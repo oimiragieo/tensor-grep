@@ -1091,6 +1091,9 @@ def diff_impact(
     staged: bool = typer.Option(
         False, "--staged", help="Compare staged changes instead of working tree."
     ),
+    path: str | None = typer.Option(
+        None, "--path", help="Target repository path (defaults to current directory)."
+    ),
     deadline: float | None = _deadline_option(
         "Stop repo scan after N seconds and return partial:true JSON."
     ),
@@ -1114,6 +1117,7 @@ def diff_impact(
     diff_impact_command(
         ref=ref,
         staged=staged,
+        path=path,
         deadline=deadline,
         json_output=json_output,
         fail_threshold=fail_threshold,
