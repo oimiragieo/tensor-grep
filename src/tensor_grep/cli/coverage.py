@@ -259,16 +259,15 @@ def _unified_manifest_covers_scope(
 ) -> tuple[bool, bool]:
     if floor is not None and not _under_confinement(cache_root, floor):
         return False, False
-    from tensor_grep.cli import repo_map
     from tensor_grep.cli.unified_cache import (
         MANIFEST_REL_PATH,
         check_view_freshness,
-        compute_generation_merkle_root,
+        compute_canonical_merkle_contract,
         load_unified_manifest,
     )
 
     manifest_path = cache_root / MANIFEST_REL_PATH
-    if not manifest_path.is_file():
+    if not manifest_path.is_file() and not manifest_path.is_symlink():
         return False, False
     manifest = load_unified_manifest(cache_root)
     if manifest is None:
@@ -284,28 +283,14 @@ def _unified_manifest_covers_scope(
     if "symbols_v1" not in ready_views:
         return True, False
 
-    if scope == cache_root and is_directory:
-        scope_files = files
-    else:
-        cap = repo_map.DEFAULT_AGENT_REPO_MAP_LIMIT
-        walked_all = repo_map._iter_repo_files(cache_root, max_files=cap + 1)
-        if len(walked_all) > cap:
-            return True, False
-        walked = walked_all[:cap]
-        scope_files = [item for item in walked if repo_map._is_repo_context_file(item, cache_root)]
-        if floor is not None:
-            scope_files = [item for item in scope_files if _under_confinement(item, floor)]
-
-    code_files = [item for item in scope_files if not _is_non_code_file(item)]
-    merkle_code = compute_generation_merkle_root(cache_root, code_files)
-    matched_merkle: str | None = merkle_code if merkle_code == manifest.get("merkle_root") else None
-    if matched_merkle is None:
-        merkle_all = compute_generation_merkle_root(cache_root, scope_files)
-        if merkle_all == manifest.get("merkle_root"):
-            matched_merkle = merkle_all
-    if matched_merkle is None:
+    del files, is_directory
+    contract = compute_canonical_merkle_contract(cache_root)
+    if contract is None:
         return True, False
-    fresh_map = check_view_freshness(manifest, matched_merkle, ready_views, repo_root=cache_root)
+    merkle_root, _source_address = contract
+    if merkle_root != manifest.get("merkle_root"):
+        return True, False
+    fresh_map = check_view_freshness(manifest, merkle_root, ready_views, repo_root=cache_root)
     return True, all(fresh_map.values())
 
 

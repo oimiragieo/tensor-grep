@@ -480,7 +480,7 @@ def _save_warm_prepare_cache(
     pre_build_stats: (
         tuple[dict[str, tuple[int, int, int, str | None]], dict[str, dict[str, Any]]] | None
     ) = None,
-) -> None:
+) -> bool:
     from tensor_grep.cli import repo_map as _repo_map
     from tensor_grep.cli.symbols_cache_io import cache_lock
     from tensor_grep.io.confined import (
@@ -490,19 +490,19 @@ def _save_warm_prepare_cache(
     )
 
     if rm.get("partial") or rm.get("unreadable_paths"):
-        return
+        return False
     if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
-        return
+        return False
     ctx = _prepare_cache_context(path)
     if ctx is None:
-        return
+        return False
     root, cache_root, signing_key = ctx
     context_root = root if _repo_map._is_dir_with_receipt(root) else root.parent
     max_parse_bytes = _repo_map._max_parse_bytes()
     related_paths = list(rm.get("related_paths") or [])
     if file_meta is None:
         if pre_build_stats is None:
-            return
+            return False
         file_meta = _build_file_meta(
             related_paths,
             cache_root=cache_root,
@@ -510,17 +510,17 @@ def _save_warm_prepare_cache(
             deadline_monotonic=deadline_monotonic,
         )
         if file_meta is None:
-            return
+            return False
     config_meta = _build_config_meta(context_root, cache_root, max_parse_bytes)
     if pre_build_stats is not None:
         pre_file_stats, pre_config_meta = pre_build_stats
         if config_meta != pre_config_meta:
-            return
+            return False
         for p_str in related_paths:
             pre_stat = pre_file_stats.get(p_str)
             meta = file_meta.get(p_str)
             if pre_stat is None or meta is None:
-                return
+                return False
             meta_digest = (
                 None
                 if (meta.get("oversized") is True or meta.get("unparsed") is True)
@@ -529,7 +529,7 @@ def _save_warm_prepare_cache(
             if (meta.get("mtime_ns"), meta.get("ctime_ns"), meta.get("size"), meta_digest) != (
                 pre_stat
             ):
-                return
+                return False
     payload_obj = {
         "version": _PREPARE_CACHE_SCHEMA,
         "scope": str(root),
@@ -547,7 +547,7 @@ def _save_warm_prepare_cache(
         ensure_ascii=True,
     ).encode("utf-8")
     if len(envelope) > _PREPARE_CACHE_MAX_BYTES:
-        return
+        return False
     cache_path = cache_root / _PREPARE_CACHE_REL_PATH
     try:
         prepare_directory(cache_root, cache_path.parent)
@@ -558,10 +558,10 @@ def _save_warm_prepare_cache(
             read_confined(cache_root, ignore_path, 65536)
         with cache_lock(cache_root, cache_path, deadline_monotonic):
             if _build_config_meta(context_root, cache_root, max_parse_bytes) != config_meta:
-                return
+                return False
             for p_str, meta in file_meta.items():
                 if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
-                    return
+                    return False
                 fp = Path(p_str)
                 cur_stat = _lstat_regular_file(fp)
                 if cur_stat != (
@@ -569,19 +569,20 @@ def _save_warm_prepare_cache(
                     meta.get("ctime_ns"),
                     meta.get("size"),
                 ):
-                    return
+                    return False
                 if meta.get("oversized") is True:
                     if cur_stat[2] <= max_parse_bytes:
-                        return
+                        return False
                 elif meta.get("unparsed") is True:
                     pass
                 else:
                     cur_content = read_confined(cache_root, fp, max_parse_bytes)
                     if hashlib.sha256(cur_content).hexdigest() != meta.get("sha256"):
-                        return
+                        return False
             publish_confined(cache_root, cache_path, envelope)
+        return True
     except (OSError, ValueError):
-        return
+        return False
 
 
 def _build_prepare_blast_radius_floor(
@@ -861,6 +862,7 @@ def _build_prepare_payload(
         tuple[dict[str, tuple[int, int, int, str | None]], dict[str, dict[str, Any]]] | None
     ) = None
 
+    prepare_cache_published = False
     if repo_map is not None:
         # P9 (docs/plans/2026-09-07-agentic-quality-simplification.md Task 06): a caller that
         # already holds a freshness-checked map (session_prepare, via session_root's
@@ -910,7 +912,7 @@ def _build_prepare_payload(
             and not rm.get("partial")
             and not rm.get("unreadable_paths")
         ):
-            _save_warm_prepare_cache(
+            prepare_cache_published = _save_warm_prepare_cache(
                 path,
                 max_repo_files,
                 rm,
@@ -937,6 +939,9 @@ def _build_prepare_payload(
     ego_subgraph: dict[str, Any] | None = None
     manifest_fresh = False
     resolved_root_path = Path(resolved_path)
+    manifest_merkle_root: str | None = None
+    manifest_source_address: dict[str, Any] | None = None
+    manifest_loaded: dict[str, Any] | None = None
     if target.get("file") and resolved_root_path.is_dir():
         try:
             from tensor_grep.cli.incremental_graph_sync import extract_ego_subgraph
@@ -944,11 +949,10 @@ def _build_prepare_payload(
                 sync_incremental_ego_subgraph_from_paths,
             )
             from tensor_grep.cli.unified_cache import (
-                build_source_address_contract,
                 check_view_freshness,
-                compute_view_artifact_fingerprint,
                 load_unified_manifest,
-                update_view_states,
+                resolve_prepare_merkle_contract,
+                sync_prepare_core_views,
             )
 
             seed_files: list[str] = [str(target["file"])]
@@ -982,16 +986,27 @@ def _build_prepare_payload(
                         edges_by_file.setdefault(sf, []).append((tf_str, "test"))
                         break
 
-            repo_files = list(rm.get("related_paths") or rm.get("files") or seed_files)
-            merkle_root, source_address = build_source_address_contract(
-                resolved_root_path, repo_files
+            contract = resolve_prepare_merkle_contract(
+                resolved_root_path, deadline_monotonic=deadline_monotonic
             )
             manifest = (
                 load_unified_manifest(resolved_root_path, deadline_monotonic=deadline_monotonic)
                 if can_use_warm_cache
                 else None
             )
-            view_fresh = check_view_freshness(manifest, merkle_root, ("symbols_v1", "graph_v1"))
+            if contract is not None:
+                manifest_merkle_root, manifest_source_address = contract
+            manifest_loaded = manifest
+            view_fresh = (
+                check_view_freshness(
+                    manifest,
+                    manifest_merkle_root,
+                    ("symbols_v1", "graph_v1"),
+                    repo_root=resolved_root_path,
+                )
+                if manifest_merkle_root is not None
+                else {"symbols_v1": False, "graph_v1": False}
+            )
             manifest_fresh = all(view_fresh.values())
             graph_view_ready = bool(
                 manifest_fresh
@@ -1015,7 +1030,7 @@ def _build_prepare_payload(
                             src: sorted((dst, kind) for dst, kind in edges)
                             for src, edges in edges_by_file.items()
                         },
-                        "merkle_root": merkle_root,
+                        "merkle_root": manifest_merkle_root,
                     },
                     sort_keys=True,
                     separators=(",", ":"),
@@ -1081,62 +1096,21 @@ def _build_prepare_payload(
                 and not bool(rm.get("lazy_larger"))
                 and int((ego_subgraph.get("sync") or {}).get("complete", 0)) == 1
             )
-            if can_use_warm_cache:
-                view_updates: dict[str, tuple[bool, int]] = {
-                    "symbols_v1": (symbols_ready, 1),
-                    "graph_v1": (graph_ready, 1),
-                }
-                other_view_fresh = check_view_freshness(
-                    manifest, merkle_root, ("hybrid_v1", "index_v1")
+            if (
+                can_use_warm_cache
+                and manifest_merkle_root is not None
+                and manifest_source_address is not None
+            ):
+                manifest_loaded = sync_prepare_core_views(
+                    resolved_root_path,
+                    manifest_merkle_root,
+                    manifest_source_address,
+                    manifest,
+                    symbols_ready=symbols_ready,
+                    graph_ready=graph_ready,
+                    graph_view_ready=graph_view_ready,
+                    deadline_monotonic=deadline_monotonic,
                 )
-                loaded_views = (
-                    manifest.get("views")
-                    if isinstance(manifest, dict)
-                    and manifest.get("merkle_root") == merkle_root
-                    and isinstance(manifest.get("views"), dict)
-                    else None
-                )
-                artifact_fingerprints: dict[str, str | None] = {}
-                for vname in ("hybrid_v1", "index_v1"):
-                    fp = compute_view_artifact_fingerprint(resolved_root_path, vname)
-                    artifact_fingerprints[vname] = fp
-                    if fp is None:
-                        view_updates[vname] = (False, 1)
-                    else:
-                        prev_entry = loaded_views.get(vname) if loaded_views is not None else None
-                        prev_fp = (
-                            prev_entry.get("artifact_fingerprint")
-                            if isinstance(prev_entry, dict)
-                            else None
-                        )
-                        view_updates[vname] = (
-                            bool(other_view_fresh.get(vname)) and prev_fp == fp,
-                            1,
-                        )
-
-                views_changed = loaded_views is None or any(
-                    not (
-                        isinstance(loaded_views.get(vname), dict)
-                        and loaded_views[vname].get("merkle_root") == merkle_root
-                        and loaded_views[vname].get("ready") is vready
-                        and loaded_views[vname].get("schema_version") == vschema
-                        and (
-                            vname not in artifact_fingerprints
-                            or loaded_views[vname].get("artifact_fingerprint")
-                            == artifact_fingerprints[vname]
-                        )
-                    )
-                    for vname, (vready, vschema) in view_updates.items()
-                )
-                if not graph_view_ready or not graph_ready or not symbols_ready or views_changed:
-                    update_view_states(
-                        resolved_root_path,
-                        merkle_root,
-                        view_updates,
-                        source_address=source_address,
-                        deadline_monotonic=deadline_monotonic,
-                        artifact_fingerprints=artifact_fingerprints,
-                    )
         except (OSError, ValueError, sqlite3.Error):
             ego_subgraph = None
 
@@ -1187,15 +1161,35 @@ def _build_prepare_payload(
         floor["ego_edges"] = list(ego_subgraph.get("edges") or [])
 
     if can_use_warm_cache and cache_dirty:
-        _save_warm_prepare_cache(
-            path,
-            max_repo_files,
-            rm,
-            cached_floors,
-            cached_file_meta,
-            deadline_monotonic,
-            pre_build_stats=pre_build_stats,
+        prepare_cache_published = (
+            _save_warm_prepare_cache(
+                path,
+                max_repo_files,
+                rm,
+                cached_floors,
+                cached_file_meta,
+                deadline_monotonic,
+                pre_build_stats=pre_build_stats,
+            )
+            or prepare_cache_published
         )
+    if can_use_warm_cache and prepare_cache_published and resolved_root_path.is_dir():
+        try:
+            from tensor_grep.cli.unified_cache import sync_prepare_post_commit_views
+
+            sync_prepare_post_commit_views(
+                resolved_root_path,
+                rm,
+                manifest_loaded,
+                manifest_merkle_root,
+                manifest_source_address,
+                prepare_schema_version=_PREPARE_CACHE_SCHEMA,
+                has_primary_target=bool(target.get("file")),
+                rm_truncated=rm_truncated,
+                deadline_monotonic=deadline_monotonic,
+            )
+        except (OSError, ValueError):
+            pass
     if (
         Path(resolved_path).is_dir()
         and not rm_truncated
