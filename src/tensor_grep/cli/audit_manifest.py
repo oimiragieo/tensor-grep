@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
 import subprocess
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -204,7 +205,7 @@ def create_review_bundle(
 
     resolved_manifest = Path(manifest_path).expanduser().resolve()
     manifest = _read_manifest_object(resolved_manifest)
-    root = _resolve_manifest_root(resolved_manifest, manifest)
+    root = _resolve_manifest_root(resolved_manifest, manifest, allow_repo_fallback=True)
 
     scan_results = (
         _read_json_value(scan_path, description="Scan results") if scan_path is not None else None
@@ -747,24 +748,182 @@ def _resolve_history_root(path: str | Path) -> Path:
     return resolved
 
 
-def _resolve_manifest_root(manifest_path: Path, manifest: dict[str, Any]) -> Path:
+def _find_git_root(start: Path) -> Path | None:
+    try:
+        current = start.expanduser().resolve()
+    except OSError:
+        return None
+    current = current if current.is_dir() else current.parent
+    for candidate in (current, *current.parents):
+        git_entry = candidate / ".git"
+        try:
+            if git_entry.exists() and not git_entry.is_symlink():
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def _is_confined_under(root_resolved: Path, candidate: Path, *, must_exist: bool) -> bool:
+    try:
+        if ".." in candidate.parts:
+            return False
+        if candidate.is_symlink():
+            return False
+        if os.name == "nt":
+            try:
+                cand_lstat = candidate.lstat()
+            except OSError:
+                cand_lstat = None
+            if cand_lstat is not None and (getattr(cand_lstat, "st_file_attributes", 0) & 0x400):
+                return False
+        resolved = candidate.resolve()
+        if not resolved.is_relative_to(root_resolved) or (must_exist and not resolved.is_file()):
+            return False
+        cur = candidate.parent
+        while cur != root_resolved:
+            if cur.is_symlink():
+                return False
+            if os.name == "nt":
+                try:
+                    cur_lstat = cur.lstat()
+                except OSError:
+                    cur_lstat = None
+                if cur_lstat is not None and (getattr(cur_lstat, "st_file_attributes", 0) & 0x400):
+                    return False
+            cur_resolved = cur.resolve()
+            if not cur_resolved.is_relative_to(root_resolved):
+                return False
+            if cur_resolved == root_resolved:
+                break
+            if cur.parent == cur:
+                return False
+            cur = cur.parent
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _extract_manifest_targets(manifest: dict[str, Any]) -> tuple[list[Path], list[Path], bool]:
+    rel_files: list[Path] = []
+    abs_files: list[Path] = []
+    has_unconfined_target = False
+    raw_files = manifest.get("files")
+    if isinstance(raw_files, list):
+        for item in raw_files:
+            norm = _normalize_optional_str(item.get("path") if isinstance(item, dict) else item)
+            if not norm:
+                continue
+            p = Path(norm).expanduser()
+            if p.is_absolute():
+                abs_files.append(p)
+            elif not p.drive and not p.root and ".." not in p.parts and p.parts:
+                rel_files.append(p)
+            else:
+                has_unconfined_target = True
+    return abs_files, rel_files, has_unconfined_target
+
+
+def _all_targets_confined_and_present(
+    base: Path,
+    abs_files: list[Path],
+    rel_files: list[Path],
+    has_unconfined_target: bool,
+    *,
+    require_existing_if_empty: bool,
+) -> bool:
+    if has_unconfined_target:
+        return False
+    if not abs_files and not rel_files:
+        return not require_existing_if_empty
+    all_candidates = [*abs_files, *(base / rel_p for rel_p in rel_files)]
+    return all(_is_confined_under(base, c, must_exist=True) for c in all_candidates)
+
+
+def _resolve_outside_manifest_repo_root(manifest_resolved: Path, manifest: dict[str, Any]) -> Path:
+    abs_files, rel_files, has_unconfined_target = _extract_manifest_targets(manifest)
+    try:
+        cwd = Path.cwd().resolve()
+    except OSError:
+        return manifest_resolved.parent
+
+    cwd_git = _find_git_root(cwd)
+    if cwd_git is not None and _all_targets_confined_and_present(
+        cwd_git,
+        abs_files,
+        rel_files,
+        has_unconfined_target,
+        require_existing_if_empty=False,
+    ):
+        return cwd_git
+    if _all_targets_confined_and_present(
+        cwd,
+        abs_files,
+        rel_files,
+        has_unconfined_target,
+        require_existing_if_empty=True,
+    ):
+        return cwd
+
+    # Only when cwd is not already inside a git repo, there are no relative/unconfined targets,
+    # and all absolute targets exist and share a single verified git root, allow that root.
+    if cwd_git is None and abs_files and not rel_files and not has_unconfined_target:
+        roots = [_find_git_root(p) for p in abs_files]
+        distinct_roots = {r for r in roots if r is not None}
+        if len(distinct_roots) == 1 and all(r is not None for r in roots):
+            common_git = next(iter(distinct_roots))
+            if all(_is_confined_under(common_git, p, must_exist=True) for p in abs_files):
+                return common_git
+
+    return manifest_resolved.parent
+
+
+def _resolve_manifest_root(
+    manifest_path: Path,
+    manifest: dict[str, Any],
+    *,
+    allow_repo_fallback: bool = False,
+) -> Path:
     manifest_resolved = manifest_path.expanduser().resolve()
+    audit_root: Path | None = None
+    for ancestor in manifest_resolved.parents:
+        if ancestor.name == _AUDIT_SUBDIR and ancestor.parent.name == _TG_DIRNAME:
+            audit_root = ancestor.parent.parent
+            break
+
     manifest_root = _normalize_optional_str(manifest.get("path"))
     if manifest_root is not None:
         candidate = Path(manifest_root).expanduser().resolve()
         # Audit HIGH (path traversal): manifest["path"] is attacker-controlled JSON. Only honor it
         # when the manifest file actually lives under the declared root (or IS that root) — a
         # tampered manifest pointing `path` at any other existing directory must NOT redirect the
-        # audit-history writes / checkpoint reads there. Otherwise derive the root from the
-        # manifest file's own location.
+        # audit-history writes / checkpoint reads there. When allow_repo_fallback=True and the
+        # manifest is outside `<declared_root>/.tensor-grep/audit/`, also require all declared
+        # targets to be confined and present under the declared root so an arbitrary ancestor like
+        # `H:\tmp` cannot hijack root resolution.
         if candidate.exists() and (
             candidate == manifest_resolved or candidate in manifest_resolved.parents
         ):
-            return _resolve_root(candidate)
+            resolved_candidate = _resolve_root(candidate)
+            if not allow_repo_fallback or (
+                audit_root is not None and resolved_candidate == audit_root
+            ):
+                return resolved_candidate
+            abs_files, rel_files, has_unconfined_target = _extract_manifest_targets(manifest)
+            is_git_root = _find_git_root(resolved_candidate) == resolved_candidate
+            if _all_targets_confined_and_present(
+                resolved_candidate,
+                abs_files,
+                rel_files,
+                has_unconfined_target,
+                require_existing_if_empty=not is_git_root,
+            ):
+                return resolved_candidate
 
-    for ancestor in manifest_resolved.parents:
-        if ancestor.name == _AUDIT_SUBDIR and ancestor.parent.name == _TG_DIRNAME:
-            return ancestor.parent.parent
+    if audit_root is not None:
+        return audit_root
+    if allow_repo_fallback:
+        return _resolve_outside_manifest_repo_root(manifest_resolved, manifest)
     return manifest_resolved.parent
 
 
