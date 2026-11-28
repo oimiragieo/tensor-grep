@@ -142,6 +142,7 @@ def tg_impact(
     provider: str = "native",
     max_repo_files: int = _DEFAULT_MCP_REPO_SCAN_LIMIT,
     deadline: float | None = None,
+    compact: bool = False,
 ) -> str:
     """Symbol change-impact: impact, blast_radius, blast_radius_plan, blast_radius_render (symbol required)."""
     try:
@@ -154,16 +155,17 @@ def tg_impact(
             return _meta_missing_param_error("tg_impact", action, "symbol")
 
         try:
+            result_json: str
             if action == "impact":
-                return _self.tg_symbol_impact(
+                result_json = _self.tg_symbol_impact(
                     symbol=symbol,
                     path=path,
                     provider=provider,
                     max_repo_files=max_repo_files,
                     deadline=deadline,
                 )
-            if action == "blast_radius":
-                return _self.tg_symbol_blast_radius(
+            elif action == "blast_radius":
+                result_json = _self.tg_symbol_blast_radius(
                     symbol=symbol,
                     path=path,
                     max_depth=max_depth,
@@ -171,8 +173,8 @@ def tg_impact(
                     max_repo_files=max_repo_files,
                     deadline=deadline,
                 )
-            if action == "blast_radius_plan":
-                return _self.tg_symbol_blast_radius_plan(
+            elif action == "blast_radius_plan":
+                result_json = _self.tg_symbol_blast_radius_plan(
                     symbol=symbol,
                     path=path,
                     max_depth=max_depth,
@@ -181,8 +183,8 @@ def tg_impact(
                     provider=provider,
                     max_repo_files=max_repo_files,
                 )
-            if action == "blast_radius_render":
-                return _self.tg_symbol_blast_radius_render(
+            elif action == "blast_radius_render":
+                result_json = _self.tg_symbol_blast_radius_render(
                     symbol=symbol,
                     path=path,
                     max_depth=max_depth,
@@ -196,7 +198,13 @@ def tg_impact(
                     provider=provider,
                     max_repo_files=max_repo_files,
                 )
-            return _meta_unknown_action_error("tg_impact", action, _TG_IMPACT_ACTIONS)
+            else:
+                return _meta_unknown_action_error("tg_impact", action, _TG_IMPACT_ACTIONS)
+            if compact:
+                from tensor_grep.cli.mcp_compact import compact_mcp_json_result
+
+                return compact_mcp_json_result(result_json, max_bytes=4000, action=action)
+            return result_json
         except Exception as exc:
             payload = _meta_envelope(tool="tg_impact", action=action)
             payload["error"] = _sanitized_tool_error("tg_impact", exc)

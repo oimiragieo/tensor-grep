@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import math
+import re
 from typing import Any
 
 import typer
@@ -141,6 +142,11 @@ _CORE_CONSISTENCY_KEYS: frozenset[str] = frozenset({
     "truncated_by_compact",
     "primary_file_present",
     "primary_symbol_present",
+    "rendered_context_includes_primary",
+    "rendered_context_includes_primary_symbol",
+    "render_matches_primary_target",
+    "primary_symbol_truncated",
+    "omitted_primary_reason",
     "confidence_downgraded",
 })
 
@@ -301,32 +307,380 @@ def _downgrade_confidence_after_render_trim(
         bounded["confidence"] = round(min(float(conf), 0.55), 3)
 
 
+_HEADER_EQUALS_RE = re.compile(r"^===\s*(.+?)\s*===$")
+_HEADER_FILE_RE = re.compile(r"^(?:#{1,6}\s*)?File:\s*(.+)$")
+_HEADER_SOURCE_RE = re.compile(r"^(?:#{1,6}\s*)?Source:(?:\s*(.+))?$")
+_HEADER_SUMMARY_RE = re.compile(r"^(?:#{1,6}\s*)?Summary:\s*$")
+_HEADER_QUERY_RE = re.compile(r"^(?:#{1,6}\s*)?Query:\s*(.*)$")
+_HEADER_TESTS_RE = re.compile(r"^(?:#{1,6}\s*)?Tests:\s*$")
+_HEADER_CALLERS_RE = re.compile(r"^(?:#{1,6}\s*)?Callers(?:\s+for\b[^:]*)?:\s*$")
+_HEADER_MD_RE = re.compile(r"^#{2,6}\s+(.+)$")
+_HEADER_BRACKET_RE = re.compile(r"^\[([^\[\]\n]+)\]\s*$")
+_LINE_PREFIX_FILE_RE = re.compile(
+    r"^((?:[A-Za-z]:)?[^\s:|\[\]]+\.[A-Za-z0-9_]+):(\d+)(?:-\d+)?(?::|\s*\|\s*)(.*)$"
+)
+_LINES_OMITTED_RE = re.compile(r"#\s*\.\.\.\s*\d+\s+lines?\s+omitted\b", re.IGNORECASE)
+_NON_FILE_HEADINGS: tuple[str, ...] = (
+    "query",
+    "tests",
+    "callers",
+    "summary",
+    "overview",
+    "coverage",
+    "exclusions",
+    "folders",
+    "how to use",
+    "central files",
+    "entry points",
+    "symbol map",
+    "key snippets",
+    "de-weighted",
+)
+
+
+def _clean_section_path(raw: str) -> str:
+    cleaned = raw.strip().strip("`\"'")
+    cleaned = re.sub(r"\s+\([^)]*\)$", "", cleaned)
+    cleaned = re.sub(r":\d+(?:-\d+)?$", "", cleaned)
+    cleaned = cleaned.replace("\\", "/")
+    if cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned
+
+
+def _looks_like_file_header(text: str) -> bool:
+    cleaned = _clean_section_path(text)
+    if not cleaned:
+        return False
+    lowered = cleaned.lower()
+    if lowered.startswith(_NON_FILE_HEADINGS):
+        return False
+    return "/" in cleaned or "." in cleaned
+
+
+def _header_matches_file(section_file: str, target_file: str) -> bool:
+    norm_sec = _clean_section_path(section_file)
+    norm_tgt = _clean_section_path(target_file)
+    if not norm_sec or not norm_tgt:
+        return False
+    if norm_sec == norm_tgt or norm_sec.endswith("/" + norm_tgt):
+        return True
+    return "/" not in norm_sec and norm_tgt.endswith("/" + norm_sec)
+
+
+def _source_contains_symbol(source_text: str, symbol: str) -> bool:
+    if not source_text or not symbol:
+        return False
+    if re.match(r"^\w", symbol) and re.search(r"\w$", symbol):
+        return re.search(rf"(?<!\w){re.escape(symbol)}(?!\w)", source_text) is not None
+    return symbol in source_text
+
+
+def _symbol_pos_in_text(source_text: str, symbol: str) -> int:
+    if not source_text or not symbol:
+        return -1
+    if re.match(r"^\w", symbol) and re.search(r"\w$", symbol):
+        match = re.search(rf"(?<!\w){re.escape(symbol)}(?!\w)", source_text)
+        return match.start() if match is not None else -1
+    return source_text.find(symbol)
+
+
+def _parse_rendered_sections(rendered_str: str) -> list[dict[str, Any]]:
+    if not rendered_str:
+        return []
+    sections: list[dict[str, Any]] = []
+    active_file: str | None = None
+
+    def _start_section(kind: str, file_path: str | None) -> dict[str, Any]:
+        sec: dict[str, Any] = {
+            "kind": kind,
+            "file": file_path,
+            "body_lines": [],
+            "has_open_fence": False,
+            "has_closed_fence": False,
+            "in_fence": False,
+            "is_trailing_ellipsis": False,
+        }
+        sections.append(sec)
+        return sec
+
+    current: dict[str, Any] | None = None
+    lines = rendered_str.splitlines()
+    prev_blank = False
+
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        is_last = idx == len(lines) - 1
+
+        if current is not None and current["in_fence"]:
+            if stripped.startswith("```"):
+                current["in_fence"] = False
+                current["has_closed_fence"] = True
+            else:
+                current["body_lines"].append(line)
+            prev_blank = not stripped
+            continue
+
+        if stripped.startswith("```"):
+            if current is None or current["kind"] in {
+                "query",
+                "tests",
+                "callers",
+                "summary",
+                "meta",
+            }:
+                current = _start_section("source", active_file)
+            elif current["kind"] == "file":
+                current["kind"] = "source"
+            current["in_fence"] = True
+            current["has_open_fence"] = True
+            prev_blank = False
+            continue
+
+        if is_last and stripped in {"...", "[truncated]"} and current is not None:
+            if current["has_closed_fence"] or (prev_blank and current["body_lines"]):
+                _start_section("ellipsis", None)["is_trailing_ellipsis"] = True
+                break
+
+        if m := _HEADER_QUERY_RE.match(stripped):
+            active_file = None
+            current = _start_section("query", None)
+            if m.group(1):
+                current["body_lines"].append(m.group(1))
+            prev_blank = False
+            continue
+
+        if _HEADER_TESTS_RE.match(stripped):
+            active_file = None
+            current = _start_section("tests", None)
+            prev_blank = False
+            continue
+
+        if _HEADER_CALLERS_RE.match(stripped):
+            active_file = None
+            current = _start_section("callers", None)
+            prev_blank = False
+            continue
+
+        if m := _HEADER_EQUALS_RE.match(stripped):
+            hdr_file = _clean_section_path(m.group(1))
+            active_file = hdr_file or None
+            current = _start_section("source", active_file)
+            prev_blank = False
+            continue
+
+        if m := _HEADER_FILE_RE.match(stripped):
+            hdr_file = _clean_section_path(m.group(1))
+            active_file = hdr_file or None
+            current = _start_section("file", active_file)
+            prev_blank = False
+            continue
+
+        if _HEADER_SUMMARY_RE.match(stripped):
+            current = _start_section("summary", active_file)
+            prev_blank = False
+            continue
+
+        if m := _HEADER_SOURCE_RE.match(stripped):
+            raw_target = (m.group(1) or "").strip()
+            source_file: str | None = _clean_section_path(raw_target) if raw_target else active_file
+            if source_file:
+                active_file = source_file
+            current = _start_section("source", source_file)
+            prev_blank = False
+            continue
+
+        if m := _HEADER_MD_RE.match(stripped):
+            heading = m.group(1).strip()
+            if _looks_like_file_header(heading):
+                hdr_file = _clean_section_path(heading)
+                active_file = hdr_file
+                current = _start_section("source", active_file)
+            else:
+                active_file = None
+                current = _start_section("meta", None)
+            prev_blank = False
+            continue
+
+        if m := _HEADER_BRACKET_RE.match(stripped):
+            inner = m.group(1).strip()
+            if _looks_like_file_header(inner):
+                hdr_file = _clean_section_path(inner)
+                active_file = hdr_file
+                current = _start_section("source", active_file)
+                prev_blank = False
+                continue
+
+        if (
+            (current is None or current["kind"] not in {"query", "tests", "callers", "summary"})
+            and not stripped.startswith("-")
+            and (m := _LINE_PREFIX_FILE_RE.match(stripped))
+        ):
+            line_file = _clean_section_path(m.group(1))
+            code_part = m.group(3)
+            if (
+                current is None
+                or current["kind"] != "source"
+                or not current["file"]
+                or not _header_matches_file(current["file"], line_file)
+            ):
+                active_file = line_file
+                current = _start_section("source", line_file)
+            if code_part:
+                current["body_lines"].append(code_part)
+            prev_blank = False
+            continue
+
+        if not stripped:
+            prev_blank = True
+            if current is not None and current["body_lines"]:
+                current["body_lines"].append("")
+            continue
+
+        prev_blank = False
+        if current is None:
+            current = _start_section("source", None)
+        elif current["kind"] == "file":
+            current["kind"] = "source"
+        current["body_lines"].append(line)
+
+    return sections
+
+
+def _estimate_compact_tokens(text: str) -> int:
+    if not text:
+        return 0
+    return max(1, math.ceil(len(text) / 3.5))
+
+
 def _update_context_consistency_after_render_trim(bounded: dict[str, Any]) -> None:
+    rendered = bounded.get("rendered_context")
+    rendered_str = rendered if isinstance(rendered, str) else ""
+    if "truncated" in bounded:
+        bounded["truncated"] = True
+    if "token_estimate" in bounded:
+        bounded["token_estimate"] = _estimate_compact_tokens(rendered_str)
+
     cc = bounded.get("context_consistency")
     if not isinstance(cc, dict):
         return
     cc["truncated_by_compact"] = True
-    rendered = bounded.get("rendered_context")
-    rendered_str = rendered if isinstance(rendered, str) else ""
-    primary_file = cc.get("primary_file")
-    if isinstance(primary_file, str) and primary_file:
-        file_present = primary_file in rendered_str
+    sections = _parse_rendered_sections(rendered_str)
+    content_sections = [s for s in sections if not s["is_trailing_ellipsis"]]
+
+    raw_primary_file = cc.get("primary_file")
+    primary_file = (
+        raw_primary_file if isinstance(raw_primary_file, str) and raw_primary_file else ""
+    )
+    if primary_file:
+        file_present = any(
+            sec["kind"] in {"file", "summary", "source"}
+            and isinstance(sec["file"], str)
+            and _header_matches_file(sec["file"], primary_file)
+            for sec in content_sections
+        )
         cc["primary_file_present"] = file_present
         if "rendered_context_includes_primary" in cc:
             cc["rendered_context_includes_primary"] = file_present
-    primary_symbol = cc.get("primary_symbol")
-    if isinstance(primary_symbol, str) and primary_symbol:
-        symbol_present = primary_symbol in rendered_str
+    elif not rendered_str:
+        if "primary_file_present" in cc:
+            cc["primary_file_present"] = False
+        if "rendered_context_includes_primary" in cc:
+            cc["rendered_context_includes_primary"] = False
+
+    raw_primary_symbol = cc.get("primary_symbol")
+    primary_symbol = (
+        raw_primary_symbol if isinstance(raw_primary_symbol, str) and raw_primary_symbol else ""
+    )
+    matching_source_sections: list[dict[str, Any]] = []
+    if primary_symbol:
+        for sec in content_sections:
+            if sec["kind"] != "source":
+                continue
+            if primary_file and (
+                not isinstance(sec["file"], str)
+                or not _header_matches_file(sec["file"], primary_file)
+            ):
+                continue
+            body_text = "\n".join(sec["body_lines"])
+            if _source_contains_symbol(body_text, primary_symbol):
+                matching_source_sections.append(sec)
+        symbol_present = bool(matching_source_sections)
         cc["primary_symbol_present"] = symbol_present
         if "rendered_context_includes_primary_symbol" in cc:
             cc["rendered_context_includes_primary_symbol"] = symbol_present
-    if cc.get("primary_file_present") is False or cc.get("primary_symbol_present") is False:
+    elif not rendered_str:
+        if "primary_symbol_present" in cc:
+            cc["primary_symbol_present"] = False
+        if "rendered_context_includes_primary_symbol" in cc:
+            cc["rendered_context_includes_primary_symbol"] = False
+
+    if "render_matches_primary_target" in cc and (
+        not rendered_str
+        or (primary_file and cc.get("primary_file_present") is False)
+        or (primary_symbol and cc.get("primary_symbol_present") is False)
+    ):
+        cc["render_matches_primary_target"] = False
+
+    symbol_truncated_by_compact = False
+    if rendered_str and primary_symbol and matching_source_sections:
+        last_content = content_sections[-1] if content_sections else None
+        has_trailing_ellipsis = bool(sections and sections[-1]["is_trailing_ellipsis"])
+        for sec in matching_source_sections:
+            body_text = "\n".join(sec["body_lines"]).rstrip()
+            sym_idx = _symbol_pos_in_text(body_text, primary_symbol)
+            after_sym = body_text[sym_idx:] if sym_idx >= 0 else body_text
+            if "[truncated]" in after_sym.lower() or _LINES_OMITTED_RE.search(after_sym):
+                symbol_truncated_by_compact = True
+                break
+            if sec["has_open_fence"] and not sec["has_closed_fence"]:
+                if body_text.endswith(("...", "[truncated]")) or (
+                    sec is last_content and has_trailing_ellipsis
+                ):
+                    symbol_truncated_by_compact = True
+                    break
+            elif (
+                sec is last_content
+                and not sec["has_closed_fence"]
+                and not has_trailing_ellipsis
+                and body_text.endswith(("...", "[truncated]"))
+            ):
+                symbol_truncated_by_compact = True
+                break
+    if symbol_truncated_by_compact and "primary_symbol_truncated" in cc:
+        cc["primary_symbol_truncated"] = True
+
+    if "omitted_primary_reason" in cc:
+        if not rendered_str:
+            cc["omitted_primary_reason"] = (
+                cc.get("omitted_primary_reason") or "rendered_context omitted by compact"
+            )
+        elif primary_file and cc.get("primary_file_present") is False:
+            cc["omitted_primary_reason"] = (
+                "primary file metadata was selected but omitted from rendered_context by compact"
+            )
+        elif primary_symbol and cc.get("primary_symbol_present") is False:
+            cc["omitted_primary_reason"] = "primary_symbol_omitted_from_rendered_context"
+        elif cc.get("primary_symbol_truncated") is True:
+            cc["omitted_primary_reason"] = (
+                cc.get("omitted_primary_reason") or "primary_symbol_truncated_by_compact"
+            )
+
+    if (
+        not rendered_str
+        or cc.get("primary_file_present") is False
+        or cc.get("primary_symbol_present") is False
+        or cc.get("primary_symbol_truncated") is True
+    ):
         cc["confidence_downgraded"] = True
         _downgrade_confidence_after_render_trim(
             bounded,
             both_missing=(
-                cc.get("primary_file_present") is False
-                and cc.get("primary_symbol_present") is False
+                (not rendered_str)
+                or (
+                    cc.get("primary_file_present") is False
+                    and cc.get("primary_symbol_present") is False
+                )
             ),
         )
 
@@ -335,10 +689,26 @@ def _shrink_rendered_context(bounded: dict[str, Any], max_bytes: int) -> bool:
     val = bounded.get("rendered_context")
     if not isinstance(val, str) or not val:
         return False
+    orig_cc = copy.deepcopy(bounded.get("context_consistency"))
+    orig_conf = copy.deepcopy(bounded.get("confidence"))
+    orig_truncated = bounded.get("truncated")
+    orig_token_estimate = bounded.get("token_estimate")
+
+    def _restore_render_meta() -> None:
+        if orig_cc is not None:
+            bounded["context_consistency"] = copy.deepcopy(orig_cc)
+        if orig_conf is not None:
+            bounded["confidence"] = copy.deepcopy(orig_conf)
+        if "truncated" in bounded:
+            bounded["truncated"] = orig_truncated
+        if "token_estimate" in bounded:
+            bounded["token_estimate"] = orig_token_estimate
+
     target_str = val
     sections = val.split("\n\n")
     if len(sections) > 1:
         for keep in range(len(sections) - 1, 0, -1):
+            _restore_render_meta()
             bounded["rendered_context"] = "\n\n".join(sections[:keep]) + "\n\n..."
             _update_context_consistency_after_render_trim(bounded)
             if len(_json_bytes(bounded)) <= max_bytes:
@@ -349,6 +719,7 @@ def _shrink_rendered_context(bounded: dict[str, Any], max_bytes: int) -> bool:
     while lo <= hi:
         mid = (lo + hi) // 2
         candidate = target_str[:mid] + ("..." if mid < len(target_str) else "")
+        _restore_render_meta()
         bounded["rendered_context"] = candidate
         _update_context_consistency_after_render_trim(bounded)
         if len(_json_bytes(bounded)) <= max_bytes:
@@ -356,6 +727,7 @@ def _shrink_rendered_context(bounded: dict[str, Any], max_bytes: int) -> bool:
             lo = mid + 1
         else:
             hi = mid - 1
+    _restore_render_meta()
     bounded["rendered_context"] = best
     _update_context_consistency_after_render_trim(bounded)
     return len(_json_bytes(bounded)) <= max_bytes
