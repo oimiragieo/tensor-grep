@@ -161,22 +161,24 @@ fn scan_lines_memmem(
     results
 }
 
-/// Regex sibling of `scan_lines_memmem` -- identical per-line, first-line-number-offset
-/// contract, so the same "chunking cannot change which lines match" argument applies.
-fn scan_lines_regex(
+/// Shared line-by-line scanner for `CpuBackend` search paths.
+fn scan_lines_with_predicate<F>(
     contents: &[u8],
-    re: &regex::bytes::Regex,
+    predicate: F,
     invert_match: bool,
     first_line_number: usize,
     path: &Path,
-) -> Vec<CpuMatch> {
+) -> Vec<CpuMatch>
+where
+    F: Fn(&[u8]) -> bool,
+{
     let mut results = Vec::new();
     let mut line_num = first_line_number;
     let mut start = 0;
 
     for i in memchr_iter(b'\n', contents) {
         let line_bytes = &contents[start..i];
-        let is_match = re.is_match(line_bytes);
+        let is_match = predicate(line_bytes);
         let should_include = if invert_match { !is_match } else { is_match };
         if should_include {
             results.push(CpuMatch {
@@ -191,7 +193,7 @@ fn scan_lines_regex(
 
     if start < contents.len() {
         let line_bytes = &contents[start..];
-        let is_match = re.is_match(line_bytes);
+        let is_match = predicate(line_bytes);
         let should_include = if invert_match { !is_match } else { is_match };
         if should_include {
             results.push(CpuMatch {
@@ -203,6 +205,40 @@ fn scan_lines_regex(
     }
 
     results
+}
+
+/// Regex sibling of `scan_lines_memmem` -- identical per-line, first-line-number-offset
+/// contract, so the same "chunking cannot change which lines match" argument applies.
+fn scan_lines_regex(
+    contents: &[u8],
+    re: &regex::bytes::Regex,
+    invert_match: bool,
+    first_line_number: usize,
+    path: &Path,
+) -> Vec<CpuMatch> {
+    scan_lines_with_predicate(
+        contents,
+        |line_bytes| re.is_match(line_bytes),
+        invert_match,
+        first_line_number,
+        path,
+    )
+}
+
+fn scan_lines_hyperflex(
+    contents: &[u8],
+    matcher: &crate::hyperflex_dfa::HyperflexMatcher,
+    invert_match: bool,
+    first_line_number: usize,
+    path: &Path,
+) -> Vec<CpuMatch> {
+    scan_lines_with_predicate(
+        contents,
+        |line_bytes| matcher.is_match(line_bytes),
+        invert_match,
+        first_line_number,
+        path,
+    )
 }
 
 /// Search `contents` for a fixed-string `pattern`, transparently using the large-file
@@ -246,6 +282,7 @@ fn search_contents_memmem_maybe_parallel(
 
 /// Regex sibling of `search_contents_memmem_maybe_parallel` -- identical dispatch/ordering
 /// contract.
+#[cfg_attr(not(test), allow(dead_code))]
 fn search_contents_regex_maybe_parallel(
     contents: &[u8],
     re: &regex::bytes::Regex,
@@ -272,6 +309,34 @@ fn search_contents_regex_maybe_parallel(
     }
 
     scan_lines_regex(contents, re, invert_match, 1, path)
+}
+
+fn search_contents_hyperflex_maybe_parallel(
+    contents: &[u8],
+    matcher: &crate::hyperflex_dfa::HyperflexMatcher,
+    invert_match: bool,
+    path: &Path,
+) -> Vec<CpuMatch> {
+    if contents.len() >= LARGE_FILE_PARALLEL_THRESHOLD_BYTES {
+        let chunks = plan_line_aligned_chunks(contents, requested_parallel_chunk_count());
+        if chunks.len() > 1 {
+            let chunk_results: Vec<Vec<CpuMatch>> = chunks
+                .par_iter()
+                .map(|chunk| {
+                    scan_lines_hyperflex(
+                        &contents[chunk.start..chunk.end],
+                        matcher,
+                        invert_match,
+                        chunk.first_line,
+                        path,
+                    )
+                })
+                .collect();
+            return chunk_results.into_iter().flatten().collect();
+        }
+    }
+
+    scan_lines_hyperflex(contents, matcher, invert_match, 1, path)
 }
 
 /// Test-only fault-injection knobs for `replace_in_place`'s directory-mode fault tests (Task 5).
@@ -444,8 +509,14 @@ impl CpuBackend {
             return Ok(results);
         }
         let re = build_cpu_regex(pattern, ignore_case, fixed_strings)?;
+        let matcher = crate::hyperflex_dfa::HyperflexMatcher::from_regex(
+            pattern,
+            ignore_case,
+            fixed_strings,
+            re,
+        );
         for target in collect_search_targets(target_path, follow_explicit_leaf_link)? {
-            results.extend(self.search_file_regex(&re, &target, invert_match)?);
+            results.extend(self.search_file_hyperflex(&matcher, &target, invert_match)?);
         }
         Ok(results)
     }
@@ -482,18 +553,18 @@ impl CpuBackend {
         ))
     }
 
-    fn search_file_regex(
+    fn search_file_hyperflex(
         &self,
-        re: &regex::bytes::Regex,
+        matcher: &crate::hyperflex_dfa::HyperflexMatcher,
         path: &Path,
         invert_match: bool,
     ) -> anyhow::Result<Vec<CpuMatch>> {
         let file = crate::search_file_open::open_native_search_file(path)?;
         let mmap = unsafe { MmapOptions::new().map(&file)? };
 
-        Ok(search_contents_regex_maybe_parallel(
+        Ok(search_contents_hyperflex_maybe_parallel(
             &mmap[..],
-            re,
+            matcher,
             invert_match,
             path,
         ))
@@ -1003,8 +1074,14 @@ impl CpuBackend {
             return Ok(total_count);
         }
         let re = build_cpu_regex(pattern, ignore_case, fixed_strings)?;
+        let matcher = crate::hyperflex_dfa::HyperflexMatcher::from_regex(
+            pattern,
+            ignore_case,
+            fixed_strings,
+            re,
+        );
         for target in collect_search_targets(target_path, follow_explicit_leaf_link)? {
-            total_count += self.count_file_regex(&re, &target, invert_match)?;
+            total_count += self.count_file_hyperflex(&matcher, &target, invert_match)?;
         }
         Ok(total_count)
     }
@@ -1046,9 +1123,9 @@ impl CpuBackend {
         Ok(count)
     }
 
-    fn count_file_regex(
+    fn count_file_hyperflex(
         &self,
-        re: &regex::bytes::Regex,
+        matcher: &crate::hyperflex_dfa::HyperflexMatcher,
         path: &Path,
         invert_match: bool,
     ) -> anyhow::Result<usize> {
@@ -1068,7 +1145,7 @@ impl CpuBackend {
         let count = content
             .par_split(|&b| b == b'\n')
             .filter(|line_bytes| {
-                let is_match = re.is_match(line_bytes);
+                let is_match = matcher.is_match(line_bytes);
                 if invert_match {
                     !is_match
                 } else {

@@ -40,6 +40,7 @@ pub mod frontdoor_hops;
 pub mod gpu_bitparallel;
 #[cfg(feature = "cuda")]
 pub mod gpu_native;
+pub mod hyperflex_dfa;
 pub mod index;
 pub mod index_cache;
 pub mod index_lock;
