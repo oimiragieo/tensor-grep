@@ -240,6 +240,9 @@ def classify(
 
     budgeted_lines, line_budget = _apply_classify_line_budget(lines, max_lines)
     results, classification_backend = _classify_lines_with_metadata(budgeted_lines)
+    from tensor_grep.cli.log_typicality import score_log_typicality
+
+    typicality = score_log_typicality(budgeted_lines)
 
     if json_output or format_type == "json":
         data = {
@@ -251,13 +254,20 @@ def classify(
                 results,
                 budgeted_lines,
                 source_path=source_path,
+                typicality_report=typicality,
             ),
+            "typicality_anomaly_count": len(typicality.anomalies),
+            "typicality_anomalies": [entry.to_dict() for entry in typicality.anomalies[:20]],
         }
         print(json.dumps(data))
     else:
         from tensor_grep.cli.formatters.human_fmt import format_classify_human
 
-        typer.echo(format_classify_human(results, budgeted_lines, line_budget))
+        typer.echo(
+            format_classify_human(
+                results, budgeted_lines, line_budget, typicality_report=typicality
+            )
+        )
 
 
 def rulesets(

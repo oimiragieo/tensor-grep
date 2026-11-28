@@ -828,6 +828,7 @@ def _run_ast_scan_payload(
     include_evidence_snippets: bool = False,
     max_evidence_snippets_per_file: int = 1,
     max_evidence_snippet_chars: int = 120,
+    deadline_monotonic: float | None = None,
 ) -> dict[str, object]:
     from tensor_grep.backends.ast_backend import normalize_ast_language
     from tensor_grep.cli.ast_workflow_rules import _stamp_ast_scan_incompleteness
@@ -1421,6 +1422,19 @@ def _run_ast_scan_payload(
                 "with a regex rule."
             )
     _stamp_ast_scan_incompleteness(payload, scan_result)
+    from tensor_grep.cli.ast_taint import attach_taint_findings_to_scan_payload
+
+    attach_taint_findings_to_scan_payload(
+        payload,
+        candidate_files=resolved_candidate_files,
+        root_dir=root_dir,
+        ruleset_name=ruleset_name,
+        languages={rule["language"] for rule in rules},
+        deadline_monotonic=deadline_monotonic,
+        candidate_resolver=_candidate_files_for_filtered_scan,
+        scanner_getter=lambda: scanner,
+        fast_path_rules_present=bool(project_scan_fast_path and rules),
+    )
     _apply_ruleset_baseline(
         payload,
         baseline_path=baseline_path,

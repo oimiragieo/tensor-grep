@@ -201,8 +201,14 @@ def _enrich_classifications(
     lines: list[str],
     *,
     source_path: str | None = None,
+    typicality_report: Any = None,
 ) -> list[dict[str, Any]]:
     resolved_path = _resolved_source_path(source_path)
+    if typicality_report is None:
+        from tensor_grep.cli.log_typicality import score_log_typicality
+
+        typicality_report = score_log_typicality(lines)
+    scores = typicality_report.scores if typicality_report is not None else ()
     enriched: list[dict[str, Any]] = []
     for index, result in enumerate(results):
         snippet = lines[index] if index < len(lines) else ""
@@ -211,6 +217,9 @@ def _enrich_classifications(
         item["path"] = resolved_path
         item["line"] = index + 1
         item["snippet"] = snippet.rstrip("\r\n")
+        if index < len(scores):
+            item["anomaly_score"] = scores[index].anomaly_score
+            item["typicality"] = scores[index].typicality
         enriched.append(item)
     return enriched
 
@@ -280,6 +289,9 @@ def _classify_payload(args: Sequence[str], payload: dict[str, Any] | None) -> tu
 
     budgeted_lines, line_budget = _apply_classify_line_budget(lines, max_lines)
     results, classification_backend = _classify_lines_with_metadata(budgeted_lines)
+    from tensor_grep.cli.log_typicality import score_log_typicality
+
+    typicality = score_log_typicality(budgeted_lines)
     if format_type == "json":
         return (
             json.dumps({
@@ -291,7 +303,10 @@ def _classify_payload(args: Sequence[str], payload: dict[str, Any] | None) -> tu
                     results,
                     budgeted_lines,
                     source_path=source_path,
+                    typicality_report=typicality,
                 ),
+                "typicality_anomaly_count": len(typicality.anomalies),
+                "typicality_anomalies": [entry.to_dict() for entry in typicality.anomalies[:20]],
             })
             + "\n",
             "",
@@ -300,7 +315,12 @@ def _classify_payload(args: Sequence[str], payload: dict[str, Any] | None) -> tu
 
     from tensor_grep.cli.formatters.human_fmt import format_classify_human
 
-    return format_classify_human(results, budgeted_lines, line_budget) + "\n", "", 0
+    return (
+        format_classify_human(results, budgeted_lines, line_budget, typicality_report=typicality)
+        + "\n",
+        "",
+        0,
+    )
 
 
 def _dispatch_cli(command: str, args: list[str]) -> tuple[str, str, int]:
