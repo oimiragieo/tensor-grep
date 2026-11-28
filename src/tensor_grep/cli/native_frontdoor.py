@@ -1000,6 +1000,7 @@ def _publish_managed_generation(
         sid = winsec.current_user_sid()
         if sid is None:
             raise RuntimeError("managed selector owner could not be determined")
+        target_owner = winsec.elevated_target_owner_sid(install_root)
         descriptor = windows_publication.open_temporary(temporary_path, restrict_to_sid=sid)
         with os.fdopen(descriptor, "wb", closefd=False) as output:
             output.write(selector_bytes)
@@ -1012,6 +1013,7 @@ def _publish_managed_generation(
         windows_publication.replace_open(descriptor, selector_path)
         os.close(descriptor)
         descriptor = None
+        winsec.normalize_elevated_owner_checked(selector_path, target_owner)
         if selected_managed_windows_version(install_root) != version:
             raise RuntimeError("managed selector read-back failed")
         from tensor_grep.cli.managed_runtime_reader import read_managed_runtime
@@ -1047,40 +1049,15 @@ def _publish_managed_generation(
 
 
 def _create_activation_ready_event() -> int:
-    import ctypes
-    from ctypes import wintypes
+    from tensor_grep.cli import session_daemon_winsec as winsec
 
-    class SecurityAttributes(ctypes.Structure):
-        _fields_ = [
-            ("nLength", wintypes.DWORD),
-            ("lpSecurityDescriptor", ctypes.c_void_p),
-            ("bInheritHandle", wintypes.BOOL),
-        ]
-
-    attributes = SecurityAttributes(ctypes.sizeof(SecurityAttributes), None, True)
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
-    kernel.CreateEventW.argtypes = [
-        ctypes.POINTER(SecurityAttributes),
-        wintypes.BOOL,
-        wintypes.BOOL,
-        wintypes.LPCWSTR,
-    ]
-    kernel.CreateEventW.restype = wintypes.HANDLE
-    handle = kernel.CreateEventW(ctypes.byref(attributes), True, False, None)
-    if not handle:
-        raise ctypes.WinError(ctypes.get_last_error())  # type: ignore[attr-defined]
-    return int(handle)
+    return winsec.create_inheritable_event()
 
 
 def _signal_activation_ready(ready_handle: int) -> None:
-    import ctypes
-    from ctypes import wintypes
+    from tensor_grep.cli import session_daemon_winsec as winsec
 
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
-    kernel.SetEvent.argtypes = [wintypes.HANDLE]
-    kernel.SetEvent.restype = wintypes.BOOL
-    if not kernel.SetEvent(ready_handle):
-        raise ctypes.WinError(ctypes.get_last_error())  # type: ignore[attr-defined]
+    winsec.signal_event(ready_handle)
 
 
 class _ManagedActivationUnsettledError(RuntimeError):
@@ -1123,7 +1100,9 @@ def _schedule_managed_activation(
     process_handle = None
     child = None
     kernel = None
-    status_path = install_root / "logs" / f"activation-{generation}.log"
+    logs_path = install_root / "logs"
+    status_path = logs_path / f"activation-{generation}.log"
+    stderr_path = logs_path / f"activation-{generation}.stderr.log"
     try:
         encode_selection(ManagedRuntimeSelection(generation, expected_version))
         generation_root = install_root / "runtimes" / generation
@@ -1133,6 +1112,12 @@ def _schedule_managed_activation(
         _pin_managed_directory(install_root, held)
         _pin_managed_directory(install_root / "runtimes", held)
         _pin_managed_generation_executables(generation_root, held)
+        sid = winsec.current_user_sid()
+        if sid is None:
+            raise RuntimeError("activation stderr owner identity unavailable")
+        target_owner = winsec.elevated_target_owner_sid(install_root)
+        winsec.ensure_managed_directory(logs_path, sid, target_owner=target_owner)
+        _pin_managed_directory(logs_path, held)
 
         ready_handle = _create_activation_ready_event()
         startup = subprocess.STARTUPINFO()  # type: ignore[attr-defined]
@@ -1140,25 +1125,26 @@ def _schedule_managed_activation(
         flags = 0
         for flag in ("DETACHED_PROCESS", "CREATE_NEW_PROCESS_GROUP", "CREATE_NO_WINDOW"):
             flags |= int(getattr(subprocess, flag, 0))
-        child = _self.subprocess.Popen(
-            [
-                str(expected_python),
-                "-I",
-                "-c",
-                _ACTIVATION_WORKER_PROGRAM,
-                str(parent_handle),
-                str(ready_handle),
-                str(install_root),
-                generation,
-                expected_version,
-            ],
-            stdin=_self.subprocess.DEVNULL,
-            stdout=_self.subprocess.DEVNULL,
-            stderr=_self.subprocess.DEVNULL,
-            close_fds=True,
-            startupinfo=startup,
-            creationflags=flags,
-        )
+        with winsec.open_confined_log_file(stderr_path, sid, target_owner=target_owner) as err_log:
+            child = _self.subprocess.Popen(
+                [
+                    str(expected_python),
+                    "-I",
+                    "-c",
+                    _ACTIVATION_WORKER_PROGRAM,
+                    str(parent_handle),
+                    str(ready_handle),
+                    str(install_root),
+                    generation,
+                    expected_version,
+                ],
+                stdin=_self.subprocess.DEVNULL,
+                stdout=_self.subprocess.DEVNULL,
+                stderr=err_log,
+                close_fds=True,
+                startupinfo=startup,
+                creationflags=flags,
+            )
         kernel = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
         kernel.SetHandleInformation.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD]
         kernel.SetHandleInformation.restype = wintypes.BOOL
@@ -1245,6 +1231,18 @@ def _stable_dispatcher_matches_release(version: str, stable_path: Path) -> bool:
         )
 
 
+def _normalize_generation_owner(
+    generation_root: Path, stable_path: Path, target_owner: str | None
+) -> None:
+    from tensor_grep.cli import session_daemon_winsec as winsec
+
+    meta_path = native_frontdoor_metadata_path(stable_path)
+    if not winsec.normalize_elevated_generation(
+        generation_root, stable_path, meta_path, target_owner
+    ):
+        _LOGGER.warning("elevated owner normalization incomplete for %s", generation_root)
+
+
 def _activate_managed_generation_after_parent(
     parent_handle: int,
     ready_handle: int,
@@ -1253,9 +1251,6 @@ def _activate_managed_generation_after_parent(
     version: str,
 ) -> int:
     """Wait for the old launcher, repair its stable dispatcher, then publish selection."""
-    import ctypes
-    from ctypes import wintypes
-
     from tensor_grep.cli import session_daemon_winsec as winsec
     from tensor_grep.cli.managed_runtime_candidate import (
         _verify_managed_candidate_python,
@@ -1265,10 +1260,8 @@ def _activate_managed_generation_after_parent(
     with ExitStack() as resources:
         resources.callback(winsec.close_handle, parent_handle)
         resources.callback(winsec.close_handle, ready_handle)
-        kernel = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
-        kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
-        kernel.WaitForSingleObject.restype = wintypes.DWORD
         status_path: Path | None = None
+        target_owner: str | None = None
         selector_attempted = [False]
         with ExitStack() as held:
             try:
@@ -1279,19 +1272,17 @@ def _activate_managed_generation_after_parent(
                     )
                 if re.fullmatch(r"[0-9a-f]{32}", generation) is None:
                     raise RuntimeError("activation generation is not a valid UUID")
-                if (
-                    re.fullmatch(
-                        r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)",
-                        version,
-                    )
-                    is None
-                ):
+                _ver_re = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
+                if re.fullmatch(_ver_re, version) is None:
                     raise RuntimeError("activation version is not a stable x.y.z version")
 
                 install_root = expected_root
                 _pin_managed_directory(install_root, held)
+                target_owner = winsec.elevated_target_owner_sid(install_root)
                 logs_path = install_root / "logs"
-                logs_path.mkdir(exist_ok=True)
+                winsec.ensure_managed_directory(
+                    logs_path, winsec.current_user_sid(), target_owner=target_owner
+                )
                 _pin_managed_directory(logs_path, held)
                 status_path = logs_path / f"activation-{generation}.log"
 
@@ -1303,7 +1294,7 @@ def _activate_managed_generation_after_parent(
                 candidate_python = generation_root / ".venv" / "Scripts" / "python.exe"
                 _verify_managed_candidate_python(candidate_python, version)
                 _signal_activation_ready(ready_handle)
-                if kernel.WaitForSingleObject(parent_handle, 900_000) != 0:
+                if not winsec.wait_process(parent_handle, 900_000):
                     raise RuntimeError(
                         "native launcher did not exit before the activation deadline"
                     )
@@ -1317,26 +1308,42 @@ def _activate_managed_generation_after_parent(
                         _install_release_native_frontdoor(
                             version, stable_path, verify_destination=False, _managed_source=True
                         )
+                    _normalize_generation_owner(generation_root, stable_path, target_owner)
                     _publish_managed_generation(
                         install_root, generation, version, held, selector_attempted
                     )
                 atomic_write_bytes_anchored(
                     status_path, f"activated {version} generation {generation}\n".encode()
                 )
+                winsec.normalize_elevated_owner_checked(status_path, target_owner)
                 return 0
             except Exception as exc:
+                state = (
+                    "pending after selector publication attempt"
+                    if selector_attempted[0]
+                    else "failed"
+                )
                 if status_path is not None:
-                    state = (
-                        "pending after selector publication attempt"
-                        if selector_attempted[0]
-                        else "failed"
-                    )
                     try:
                         atomic_write_bytes_anchored(
                             status_path, f"activation {state}: {type(exc).__name__}\n".encode()
                         )
-                    except OSError:
-                        pass
+                        winsec.normalize_elevated_owner_checked(status_path, target_owner)
+                    except OSError as log_exc:
+                        if sys.stderr is not None:
+                            print(
+                                f"activation {state}: {type(exc).__name__}; failed to write "
+                                f"activation status log {status_path}: "
+                                f"{type(log_exc).__name__}: {log_exc}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                elif sys.stderr is not None:
+                    print(
+                        f"activation {state}: {type(exc).__name__}: {exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
                 return 1
 
 
@@ -1381,38 +1388,17 @@ def stage_managed_windows_runtime(
         if sid is None or not winsec.create_directory_restricted(str(runtimes_root), sid):
             raise RuntimeError("managed runtimes directory cannot be created")
         _pin_managed_directory(runtimes_root, held)
+        target_owner = winsec.elevated_target_owner_sid(install_root)
+        winsec.normalize_elevated_owner_checked(runtimes_root, target_owner, directory=True)
+        winsec.preflight_managed_activation_targets(
+            install_root, sid, held, _pin_managed_directory, create_missing=False
+        )
         # Failed generations stay unselected; recursive path cleanup races Windows swaps.
         if not winsec.create_directory_restricted(str(generation_root), sid, exist_ok=False):
             raise RuntimeError("generation already exists or cannot be created")
         _pin_managed_directory(generation_root, held)
 
-        venv_path = candidate_python.parent.parent
-        try:
-            _self.subprocess.run(
-                [
-                    "uv",
-                    "venv",
-                    "--python",
-                    str(source_python),
-                    "--link-mode",
-                    "copy",
-                    str(venv_path),
-                ],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                check=True,
-            )
-        except (FileNotFoundError, _self.subprocess.CalledProcessError):
-            _self.subprocess.run(
-                [str(source_python), "-m", "venv", str(venv_path)],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                check=True,
-            )
+        candidate._create_managed_candidate_venv(source_python, candidate_python.parent.parent)
 
         source_cuda = source_profile.cuda if "gpu-win" in normalized_spec else None
         source_torch_auxiliaries = (
@@ -1445,6 +1431,10 @@ def stage_managed_windows_runtime(
         )
         _pin_managed_generation_executables(generation_root, held)
         stable_path = _pin_stable_launcher_directory(install_root, held)
+        _normalize_generation_owner(generation_root, stable_path, target_owner)
+        winsec.preflight_managed_activation_targets(
+            install_root, sid, held, _pin_managed_directory, create_missing=True
+        )
         parent_handle = _open_native_parent_handle(stable_path)
         if parent_handle is not None:
             status_path = _schedule_managed_activation(
@@ -1465,6 +1455,7 @@ def stage_managed_windows_runtime(
                 _install_release_native_frontdoor(
                     expected_version, stable_path, verify_destination=False, _managed_source=True
                 )
+            _normalize_generation_owner(generation_root, stable_path, target_owner)
             _publish_managed_generation(
                 install_root, generation, expected_version, held, selector_attempted
             )
@@ -1483,10 +1474,15 @@ def stage_managed_windows_runtime(
 
 
 def _pin_stable_launcher_directory(install_root: Path, held: ExitStack) -> Path:
+    from tensor_grep.cli import session_daemon_winsec as winsec
+
     _pin_managed_directory(install_root, held)
     stable_bin = install_root / "bin"
-    stable_bin.mkdir(exist_ok=True)
+    winsec.ensure_managed_directory(stable_bin, winsec.current_user_sid())
     _pin_managed_directory(stable_bin, held)
+    winsec.normalize_elevated_owner_checked(
+        stable_bin, winsec.elevated_target_owner_sid(install_root), directory=True
+    )
     return stable_bin / "tg.exe"
 
 

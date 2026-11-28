@@ -70,6 +70,7 @@ def read_managed_runtime(*, trusted_root: Path) -> ManagedRuntimePaths | None:
             parent_final = winsec.final_path(handle)
             if _final_key(parent_final) != _final_key(str(current)):
                 raise OSError(_REFUSAL)
+            root_handle = None
             for component in root.parts[1:]:
                 current = current / component
                 child = winsec.open_no_follow(str(current), directory=True, share=3)
@@ -82,6 +83,7 @@ def read_managed_runtime(*, trusted_root: Path) -> ManagedRuntimePaths | None:
                 if current == root:
                     if not trust._windows_integrity_handle_trusted(child):
                         raise OSError(_REFUSAL)
+                    root_handle = child
                 else:
                     queried = winsec.owner_and_dacl_entries(child)
                     if queried is None or not trust._windows_owner_ok(queried[0], user_sid):
@@ -98,7 +100,7 @@ def read_managed_runtime(*, trusted_root: Path) -> ManagedRuntimePaths | None:
             if leaf is None:
                 raise OSError(_REFUSAL)
             held.callback(winsec.close_handle, leaf)
-            if not trust._windows_handle_trusted(leaf, check_dacl=True):
+            if not trust._windows_handle_trusted(leaf, check_dacl=True, parent_handle=root_handle):
                 raise OSError(_REFUSAL)
             if winsec.link_count(leaf) != 1:
                 raise OSError(_REFUSAL)
