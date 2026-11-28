@@ -52,6 +52,10 @@ DISPOSITIONS: dict[tuple[str, str], str] = {
     "that already carries the coverage disclosure",
     ("cli/prepare_service.py", "_load_warm_prepare_cache"): "incremental warm cache refresh; "
     "falls back to full build_repo_map on miss/error which computes universe gaps",
+    ("cli/tdad_slice_discovery.py", "_parse_confined_imports_and_symbols"): (
+        "bounded TDAD slice hydration; tracks unparsed_or_oversized and slice_complete=False "
+        "omission_reasons in _build_bounded_repo_map"
+    ),
 }
 
 

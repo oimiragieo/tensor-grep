@@ -119,7 +119,7 @@ def _warm_heavy_modules() -> None:
     """Preload deferred pure-Python tool modules in the background after initialize."""
     import importlib
 
-    for loader in (
+    loaders: tuple[Callable[[], Any], ...] = (
         lambda: importlib.import_module("tensor_grep.cli.mcp_server"),
         lambda: importlib.import_module("tensor_grep.cli.repo_map"),
         lambda: importlib.import_module("tensor_grep.cli.orient_capsule"),
@@ -131,7 +131,8 @@ def _warm_heavy_modules() -> None:
         lambda: importlib.import_module("tensor_grep.cli.mcp_audit_tools"),
         lambda: importlib.import_module("tensor_grep.cli.main"),
         lambda: importlib.import_module("tensor_grep.core.pipeline"),
-    ):
+    )
+    for loader in loaders:
         try:
             loader()
         except Exception:

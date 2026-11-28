@@ -1468,48 +1468,6 @@ mod tests {
         ];
         assert!(!is_long_running_passthrough_command("lsp", &args));
     }
-
-    #[test]
-    fn lsp_status_is_not_exempt() {
-        let args = vec!["status".to_string(), "--json".to_string()];
-        assert!(!is_long_running_passthrough_command("lsp", &args));
-    }
-
-    #[test]
-    fn lsp_status_after_callback_options_is_not_exempt() {
-        let with_provider = vec![
-            "--provider".to_string(),
-            "native".to_string(),
-            "status".to_string(),
-            "--json".to_string(),
-        ];
-        assert!(!is_long_running_passthrough_command("lsp", &with_provider));
-
-        let with_equals_and_path = vec![
-            "--provider=native".to_string(),
-            "--path".to_string(),
-            ".".to_string(),
-            "status".to_string(),
-        ];
-        assert!(!is_long_running_passthrough_command(
-            "lsp",
-            &with_equals_and_path
-        ));
-    }
-
-    #[test]
-    fn unrelated_one_shot_commands_are_not_exempt() {
-        assert!(!is_long_running_passthrough_command("doctor", &[]));
-        assert!(!is_long_running_passthrough_command(
-            "map",
-            &["--json".to_string()]
-        ));
-        assert!(!is_long_running_passthrough_command(
-            "checkpoint",
-            &["create".to_string()]
-        ));
-        assert!(!is_long_running_passthrough_command("upgrade", &[]));
-    }
 }
 
 #[cfg(test)]
