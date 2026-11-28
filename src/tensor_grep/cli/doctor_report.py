@@ -33,25 +33,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
+from tensor_grep.cli import doctor_launcher_probe as _dlp
+from tensor_grep.cli import doctor_proof_gates as _dpg
+from tensor_grep.cli import runtime_paths as _rt
 from tensor_grep.cli._main_binding import _self as _self
-from tensor_grep.cli.doctor_launcher_probe import (
-    build_mcp_stdio_launcher_warning as _build_mcp_stdio_launcher_warning,
-)
-from tensor_grep.cli.doctor_launcher_probe import (
-    powershell_shim_target as powershell_shim_target,
-)
-from tensor_grep.cli.doctor_launcher_probe import (
-    strip_windows_extended_prefix as _strip_windows_extended_prefix,
-)
-from tensor_grep.cli.doctor_proof_gates import (
-    _DOCTOR_LSP_PROOF_REQUIRED_LANGUAGES as _DOCTOR_LSP_PROOF_REQUIRED_LANGUAGES,
-)
-from tensor_grep.cli.doctor_proof_gates import (
-    evaluate_doctor_dyno_promotion_status as evaluate_doctor_dyno_promotion_status,
-)
-from tensor_grep.cli.doctor_proof_gates import (
-    evaluate_lsp_warm_pool_proof as evaluate_lsp_warm_pool_proof,
-)
 from tensor_grep.cli.doctor_shell_guidance import (
     _doctor_shell_escaping_guidance as _doctor_shell_escaping_guidance,
 )
@@ -59,9 +44,24 @@ from tensor_grep.cli.freshness_process import capture_probe
 from tensor_grep.cli.runtime_paths import gpu_probe_timeout_s, iter_in_tree_native_tg_binaries
 from tensor_grep.cli.subprocess_policy import decode_diagnostic_output, decode_protocol_output
 
+_FAST_CANDIDATE_VERSION_CACHE = _dlp._FAST_CANDIDATE_VERSION_CACHE
+_build_mcp_stdio_launcher_warning = _dlp.build_mcp_stdio_launcher_warning
+_installed_version_without_main = _dlp.installed_version_without_main
+_main_attr = _dlp.main_attr_or
+powershell_shim_target = _dlp.powershell_shim_target
+_session_daemon_autostart_without_main = _dlp.session_daemon_autostart_without_main
+_strip_windows_extended_prefix = _dlp.strip_windows_extended_prefix
+_DOCTOR_LSP_PROOF_REQUIRED_LANGUAGES = _dpg._DOCTOR_LSP_PROOF_REQUIRED_LANGUAGES
+evaluate_doctor_dyno_promotion_status = _dpg.evaluate_doctor_dyno_promotion_status
+evaluate_lsp_warm_pool_proof = _dpg.evaluate_lsp_warm_pool_proof
+
 
 def _doctor_installed_version() -> str:
-    return _self._cli_package_version()
+    return (
+        _self._cli_package_version()
+        if "tensor_grep.cli.main" in sys.modules
+        else _installed_version_without_main()
+    )
 
 
 def _doctor_session_daemon_autostart_status() -> str:
@@ -75,9 +75,16 @@ def _doctor_session_daemon_autostart_status() -> str:
     this string can never drift from the runtime behavior it describes into a new lie of its
     own (e.g. claiming "on-first-use" while an operator has explicitly disabled autostart).
     """
-    if _self._session_daemon_autostart_enabled():
-        return "on-first-use (not yet warmed)"
-    return "disabled (TG_SESSION_DAEMON_AUTOSTART is off, or CI was detected)"
+    enabled = (
+        _self._session_daemon_autostart_enabled()
+        if "tensor_grep.cli.main" in sys.modules
+        else _session_daemon_autostart_without_main()
+    )
+    return (
+        "on-first-use (not yet warmed)"
+        if enabled
+        else "disabled (TG_SESSION_DAEMON_AUTOSTART is off, or CI was detected)"
+    )
 
 
 def _doctor_session_daemon_status(path: str) -> dict[str, Any]:
@@ -534,7 +541,9 @@ def _doctor_rust_binary_version_matches(
 ) -> bool | None:
     if rust_binary_version is None:
         return None
-    return _self._native_tg_version_matches(expected_version, rust_binary_version)
+    return _main_attr("_native_tg_version_matches", _rt._native_tg_version_matches)(
+        expected_version, rust_binary_version
+    )
 
 
 def _doctor_tg_version_looks_like_tensor_grep(version_text: str | None) -> bool:
@@ -598,8 +607,10 @@ def _doctor_skipped_native_tg_binaries(
             resolved = candidate
         if selected_resolved is not None and resolved == selected_resolved:
             continue
-        version = _self._native_tg_version(resolved)
-        version_matches = _self._native_tg_version_matches(expected_version, version)
+        version = _main_attr("_native_tg_version", _rt._native_tg_version)(resolved)
+        version_matches = _main_attr("_native_tg_version_matches", _rt._native_tg_version_matches)(
+            expected_version, version
+        )
         if version_matches:
             continue
         skipped.append({
@@ -829,56 +840,57 @@ def _doctor_rust_binary_warning(
 
 
 def _doctor_tg_candidate_version(candidate: Path) -> str | None:
-    from tensor_grep.cli.doctor_launcher_probe import (
-        sanitized_probe_env,
-        verified_powershell_shim_probe,
-        verified_probe_target,
-    )
+    cache = _FAST_CANDIDATE_VERSION_CACHE.get()
+    cache_key = str(candidate).lower() if sys.platform.startswith("win") else str(candidate)
+    if cache is not None and cache_key in cache:
+        return cache[cache_key]
     from tensor_grep.cli.frontdoor_hops import probe_env
 
-    env = sanitized_probe_env(probe_env())
+    env = _dlp.sanitized_probe_env(probe_env())
     if env is None:  # TG_FRONTDOOR_HOPS limit/malformed: do not spawn native tg
         return None
 
     @contextlib.contextmanager
     def _lease() -> Iterator[tuple[Path, str, tuple[int, ...], Callable[[], bool]] | None]:
         if candidate.suffix.lower() == ".ps1":
-            with verified_powershell_shim_probe(candidate) as leased:
+            with _dlp.verified_powershell_shim_probe(candidate) as leased:
                 yield leased
         else:
-            with verified_probe_target(candidate) as leased_target:
+            with _dlp.verified_probe_target(candidate) as leased_target:
                 if leased_target is None:
                     yield None
                 else:
                     launch_arg, pass_fds, verify_unchanged = leased_target
                     yield (candidate, launch_arg, pass_fds, verify_unchanged)
 
+    result: str | None = None
     with _lease() as leased:
-        if leased is None:
-            return None
-        probe_candidate, launch_arg, pass_fds, verify_unchanged = leased
-        try:
-            stdout_bytes, _stderr_bytes = capture_probe(
-                [launch_arg, "--version"],
-                timeout_seconds=2,
-                env=env,
-                require_success=True,
-                cwd=str(probe_candidate.parent),
-                pass_fds=pass_fds,
-            )
-        except Exception:
-            return None
-        if not verify_unchanged():
-            return None
-    try:
-        stdout = decode_protocol_output(stdout_bytes)
-    except UnicodeDecodeError:
-        return None
-    for line in stdout.splitlines():
-        stripped = line.strip()
-        if stripped:
-            return stripped
-    return None
+        if leased is not None:
+            probe_candidate, launch_arg, pass_fds, verify_unchanged = leased
+            try:
+                stdout_bytes, _stderr_bytes = capture_probe(
+                    [launch_arg, "--version"],
+                    timeout_seconds=2,
+                    env=env,
+                    require_success=True,
+                    cwd=str(probe_candidate.parent),
+                    pass_fds=pass_fds,
+                )
+            except Exception:
+                stdout_bytes = None
+            if stdout_bytes is not None and verify_unchanged():
+                try:
+                    stdout = decode_protocol_output(stdout_bytes)
+                except UnicodeDecodeError:
+                    stdout = ""
+                for line in stdout.splitlines():
+                    stripped = line.strip()
+                    if stripped:
+                        result = stripped
+                        break
+    if cache is not None:
+        cache[cache_key] = result
+    return result
 
 
 _DOCTOR_VERSION_NOT_PROVIDED = object()
@@ -995,27 +1007,42 @@ def _doctor_path_tg_candidates(path_value: str | None = None) -> list[dict[str, 
 
     candidates: list[dict[str, str | None]] = []
     seen: set[str] = set()
+    version_fn = _main_attr("_doctor_tg_candidate_version", _doctor_tg_candidate_version)
     path_to_scan = os.environ.get("PATH", "") if path_value is None else path_value
+    is_win = sys.platform.startswith("win")
     for entry in path_to_scan.split(_doctor_path_list_separator(path_to_scan)):
         if not entry:
             continue
+        try:
+            with os.scandir(entry) as dir_iter:
+                entry_map = {
+                    (item.name.lower() if is_win else item.name): item for item in dir_iter
+                }
+        except OSError:
+            continue
         directory = Path(entry)
         for name in names:
-            candidate = directory / name
-            if not candidate.is_file():
+            item = entry_map.get(name.lower() if is_win else name)
+            if item is None:
                 continue
+            try:
+                if not item.is_file():
+                    continue
+            except OSError:
+                continue
+            candidate = directory / name
             try:
                 resolved = candidate.resolve()
             except OSError:
                 resolved = candidate
-            key = str(resolved).lower() if sys.platform.startswith("win") else str(resolved)
+            key = str(resolved).lower() if is_win else str(resolved)
             if key in seen:
                 continue
             seen.add(key)
             probe_input = candidate if candidate.suffix.lower() == ".ps1" else resolved
             candidates.append({
                 "path": str(resolved),
-                "version": _self._doctor_tg_candidate_version(probe_input),
+                "version": version_fn(probe_input),
             })
     return candidates
 
@@ -1024,40 +1051,35 @@ def _doctor_python_subprocess_path_tg_candidate(
     path_value: str | None = None,
 ) -> dict[str, str | None] | None:
     path_to_scan = os.environ.get("PATH", "") if path_value is None else path_value
-    if sys.platform.startswith("win"):
-        names = ["tg.exe"]
-    else:
-        names = ["tg"]
+    names = ["tg.exe"] if sys.platform.startswith("win") else ["tg"]
 
-    seen: set[str] = set()
+    version_fn = _main_attr("_doctor_tg_candidate_version", _doctor_tg_candidate_version)
     for entry in path_to_scan.split(_doctor_path_list_separator(path_to_scan)):
         if not entry:
             continue
-        directory = Path(entry)
         for name in names:
-            candidate = directory / name
-            if not candidate.is_file():
+            raw_candidate = os.path.join(entry, name)
+            if not os.path.isfile(raw_candidate):
                 continue
+            candidate = Path(raw_candidate)
             try:
                 resolved = candidate.resolve()
             except OSError:
                 resolved = candidate
-            key = str(resolved).lower() if sys.platform.startswith("win") else str(resolved)
-            if key in seen:
-                continue
-            seen.add(key)
             return {
                 "path": str(resolved),
-                "version": _self._doctor_tg_candidate_version(resolved),
+                "version": version_fn(resolved),
             }
     return None
 
 
 def _doctor_fresh_shell_path_tg_candidates() -> list[dict[str, str | None]]:
-    fresh_path_value = _self._doctor_fresh_shell_path_value()
+    fresh_path_value = _main_attr(
+        "_doctor_fresh_shell_path_value", _doctor_fresh_shell_path_value
+    )()
     if not fresh_path_value:
         return []
-    return _self._doctor_path_tg_candidates(fresh_path_value)
+    return _main_attr("_doctor_path_tg_candidates", _doctor_path_tg_candidates)(fresh_path_value)
 
 
 def _doctor_path_tg_launcher_warning(
@@ -1162,8 +1184,8 @@ def _doctor_gpu_status() -> dict[str, Any]:
     # Observability tiers — installed and usable are computed here; promotion_proof is
     # filled in by _build_doctor_payload() after the search_runtime_probe runs.
     status["tier"] = {
-        "installed": _self._doctor_gpu_tier_installed(),
-        "usable": _self._doctor_gpu_tier_usable(),
+        "installed": _main_attr("_doctor_gpu_tier_installed", _doctor_gpu_tier_installed)(),
+        "usable": _main_attr("_doctor_gpu_tier_usable", _doctor_gpu_tier_usable)(),
         "promotion_proof": False,
     }
     return status
@@ -1466,9 +1488,10 @@ def _doctor_native_frontdoor_flavor_mismatch_note(
         return None
     if installed_flavor == requested_flavor:
         return None
+    env_name = _main_attr("_NATIVE_FRONTDOOR_FLAVOR_ENV", "TENSOR_GREP_NATIVE_FRONTDOOR_FLAVOR")
     return (
         f"installed native-frontdoor flavor '{installed_flavor}' does not match the requested "
-        f"flavor '{requested_flavor}' ({_self._NATIVE_FRONTDOOR_FLAVOR_ENV}) -- the requested flavor "
+        f"flavor '{requested_flavor}' ({env_name}) -- the requested flavor "
         "may not have been published for this platform at install time; rerun `tg upgrade` or "
         "unset the flavor override to accept the installed build."
     )

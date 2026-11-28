@@ -365,6 +365,32 @@ def test_restrict_windows_file_is_noop_off_windows(tmp_path: Path, monkeypatch) 
     assert called == []  # no subprocess spawned on non-Windows
 
 
+def test_write_daemon_metadata_honors_monkeypatched_write_json_atomic(
+    tmp_path: Path, monkeypatch
+) -> None:
+    calls: list[tuple[Path, dict[str, Any], int | None]] = []
+
+    def _fake_write_json_atomic(
+        path: Path, payload: dict[str, Any], *, mode: int | None = None
+    ) -> None:
+        calls.append((path, payload, mode))
+
+    monkeypatch.setattr(session_daemon.sys, "platform", "linux")
+    monkeypatch.setattr(session_daemon, "_write_json_atomic", _fake_write_json_atomic)
+
+    root = tmp_path.resolve()
+    payload = {"token": "patched-token", "version": 1}
+    session_daemon._write_daemon_metadata(root, payload)
+
+    assert calls == [
+        (
+            session_daemon._daemon_metadata_path(root),
+            payload,
+            session_daemon._DAEMON_METADATA_MODE,
+        )
+    ]
+
+
 # ---------------------------------------------------------------- S3: path confinement
 
 

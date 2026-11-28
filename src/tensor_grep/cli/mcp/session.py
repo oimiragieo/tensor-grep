@@ -31,9 +31,6 @@ from tensor_grep.cli.mcp_path_errors import PathConfinementError
 from tensor_grep.cli.mcp_session_paths import (
     confine_mcp_session_path as _confine_mcp_session_path,
 )
-from tensor_grep.cli.repo_map import (
-    _apply_context_token_budget,
-)
 
 AuditAction = _tool_contract.AuditAction
 CheckpointAction = _tool_contract.CheckpointAction
@@ -981,6 +978,8 @@ def tg_session_context(
             # main.py's `_apply_context_token_budget` call). Port the same post-processing step
             # here (imported from repo_map.py, not reimplemented) since `session_store.py` is out
             # of scope for this fix.
+            from tensor_grep.cli.repo_map import _apply_context_token_budget
+
             payload = _apply_context_token_budget(payload, max_tokens)
         except SessionStaleError as exc:
             _log_tool_exception("tg_session_context", exc)

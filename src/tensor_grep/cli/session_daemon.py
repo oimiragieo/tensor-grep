@@ -13,7 +13,7 @@ if __name__ == "__main__":
 import time as time
 from pathlib import Path
 from time import monotonic as monotonic
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
 from tensor_grep.cli._index_lock import (
@@ -150,69 +150,86 @@ from tensor_grep.cli.session_daemon_trust import (
 from tensor_grep.cli.session_daemon_trust import (
     diagnose_user_secret as diagnose_user_secret,
 )
-from tensor_grep.cli.session_store import (
-    _DEFAULT_SESSION_AGENT_REPO_MAP_LIMIT as _DEFAULT_SESSION_AGENT_REPO_MAP_LIMIT,
-)
-from tensor_grep.cli.session_store import (
-    _DEFAULT_SESSION_CONTEXT_RENDER_REPO_MAP_LIMIT as _DEFAULT_SESSION_CONTEXT_RENDER_REPO_MAP_LIMIT,
-)
-from tensor_grep.cli.session_store import (
-    _DEFAULT_SESSION_EDIT_PLAN_REPO_MAP_LIMIT as _DEFAULT_SESSION_EDIT_PLAN_REPO_MAP_LIMIT,
-)
-from tensor_grep.cli.session_store import (
-    _DEFAULT_SESSION_ORIENT_REPO_MAP_LIMIT as _DEFAULT_SESSION_ORIENT_REPO_MAP_LIMIT,
-)
-from tensor_grep.cli.session_store import (
-    _DEFAULT_SESSION_SYMBOL_REPO_MAP_LIMIT as _DEFAULT_SESSION_SYMBOL_REPO_MAP_LIMIT,
-)
-from tensor_grep.cli.session_store import (
-    _SESSION_VERSION as _SESSION_VERSION,
-)
-from tensor_grep.cli.session_store import (
-    WARM_DAEMON_DEFAULT_DEADLINE_SECONDS as WARM_DAEMON_DEFAULT_DEADLINE_SECONDS,
-)
-from tensor_grep.cli.session_store import (
-    _ensure_session_not_stale as _ensure_session_not_stale,
-)
-from tensor_grep.cli.session_store import (
-    _index_path as _index_path,
-)
-from tensor_grep.cli.session_store import (
-    _load_index as _load_index,
-)
-from tensor_grep.cli.session_store import (
-    _resolve_request_session_target as _resolve_request_session_target,
-)
-from tensor_grep.cli.session_store import (
-    _resolve_root as _resolve_root,
-)
-from tensor_grep.cli.session_store import (
-    _session_health_payload as _session_health_payload,
-)
-from tensor_grep.cli.session_store import (
-    _session_payload_path as _session_payload_path,
-)
-from tensor_grep.cli.session_store import (
-    _sessions_dir as _sessions_dir,
-)
-from tensor_grep.cli.session_store import (
-    _SessionServeCache as _SessionServeCache,
-)
-from tensor_grep.cli.session_store import (
-    _write_index as _write_index,
-)
-from tensor_grep.cli.session_store import (
-    _write_json_atomic as _write_json_atomic,
-)
-from tensor_grep.cli.session_store import (
-    open_session as open_session,
-)
-from tensor_grep.cli.session_store import (
-    refresh_session as refresh_session,
-)
-from tensor_grep.cli.session_store import (
-    serve_session_request as serve_session_request,
-)
+from tensor_grep.cli.session_root import _resolve_root as _resolve_root
+from tensor_grep.cli.session_root import _sessions_dir as _sessions_dir
+
+_SESSION_VERSION = 1
+_LAZY_SESSION_STORE_EXPORTS = frozenset({
+    "_DEFAULT_SESSION_AGENT_REPO_MAP_LIMIT",
+    "_DEFAULT_SESSION_CONTEXT_RENDER_REPO_MAP_LIMIT",
+    "_DEFAULT_SESSION_EDIT_PLAN_REPO_MAP_LIMIT",
+    "_DEFAULT_SESSION_ORIENT_REPO_MAP_LIMIT",
+    "_DEFAULT_SESSION_SYMBOL_REPO_MAP_LIMIT",
+    "WARM_DAEMON_DEFAULT_DEADLINE_SECONDS",
+    "_ensure_session_not_stale",
+    "_index_path",
+    "_load_index",
+    "_resolve_request_session_target",
+    "_session_health_payload",
+    "_session_payload_path",
+    "_SessionServeCache",
+    "_write_index",
+    "_write_json_atomic",
+    "open_session",
+    "refresh_session",
+    "serve_session_request",
+})
+
+if TYPE_CHECKING:
+    from tensor_grep.cli.session_store import (
+        _DEFAULT_SESSION_AGENT_REPO_MAP_LIMIT as _DEFAULT_SESSION_AGENT_REPO_MAP_LIMIT,
+    )
+    from tensor_grep.cli.session_store import (
+        _DEFAULT_SESSION_CONTEXT_RENDER_REPO_MAP_LIMIT as _DEFAULT_SESSION_CONTEXT_RENDER_REPO_MAP_LIMIT,
+    )
+    from tensor_grep.cli.session_store import (
+        _DEFAULT_SESSION_EDIT_PLAN_REPO_MAP_LIMIT as _DEFAULT_SESSION_EDIT_PLAN_REPO_MAP_LIMIT,
+    )
+    from tensor_grep.cli.session_store import (
+        _DEFAULT_SESSION_ORIENT_REPO_MAP_LIMIT as _DEFAULT_SESSION_ORIENT_REPO_MAP_LIMIT,
+    )
+    from tensor_grep.cli.session_store import (
+        _DEFAULT_SESSION_SYMBOL_REPO_MAP_LIMIT as _DEFAULT_SESSION_SYMBOL_REPO_MAP_LIMIT,
+    )
+    from tensor_grep.cli.session_store import (
+        WARM_DAEMON_DEFAULT_DEADLINE_SECONDS as WARM_DAEMON_DEFAULT_DEADLINE_SECONDS,
+    )
+    from tensor_grep.cli.session_store import (
+        _ensure_session_not_stale as _ensure_session_not_stale,
+    )
+    from tensor_grep.cli.session_store import (
+        _index_path as _index_path,
+    )
+    from tensor_grep.cli.session_store import (
+        _load_index as _load_index,
+    )
+    from tensor_grep.cli.session_store import (
+        _resolve_request_session_target as _resolve_request_session_target,
+    )
+    from tensor_grep.cli.session_store import (
+        _session_health_payload as _session_health_payload,
+    )
+    from tensor_grep.cli.session_store import (
+        _session_payload_path as _session_payload_path,
+    )
+    from tensor_grep.cli.session_store import (
+        _SessionServeCache as _SessionServeCache,
+    )
+    from tensor_grep.cli.session_store import (
+        _write_index as _write_index,
+    )
+    from tensor_grep.cli.session_store import (
+        _write_json_atomic as _write_json_atomic,
+    )
+    from tensor_grep.cli.session_store import (
+        open_session as open_session,
+    )
+    from tensor_grep.cli.session_store import (
+        refresh_session as refresh_session,
+    )
+    from tensor_grep.cli.session_store import (
+        serve_session_request as serve_session_request,
+    )
 
 _DAEMON_METADATA_FILE = "daemon.json"
 _DAEMON_HOST = DAEMON_HOST
@@ -375,10 +392,14 @@ def _write_daemon_metadata(root: Path, payload: dict[str, Any]) -> None:
         # secret byte is written instead -- see _write_daemon_metadata_windows.
         _write_daemon_metadata_windows(metadata_path, payload)
     else:
+        write_json_atomic = globals().get("_write_json_atomic")
+        if write_json_atomic is None:
+            write_json_atomic = __getattr__("_write_json_atomic")
+
         # POSIX: _write_json_atomic already creates the temp file AT mode 0600 via
         # os.open(O_CREAT|O_EXCL, mode) -- the kernel applies the mode atomically at creation,
         # so the file is never briefly world-readable between creation and the rename.
-        _write_json_atomic(metadata_path, payload, mode=_DAEMON_METADATA_MODE)
+        write_json_atomic(metadata_path, payload, mode=_DAEMON_METADATA_MODE)
     # Defense-in-depth re-assertion on the *published* path. On the Windows path above this is
     # redundant with the temp-file lock (a same-directory rename carries the explicit DACL we
     # just set forward, it is not recomputed from the parent), but it is cheap insurance against
@@ -1187,6 +1208,20 @@ _run_daemon_lifecycle_monitor = _daemon_server._run_daemon_lifecycle_monitor
 run_session_daemon_server = _daemon_server.run_session_daemon_server
 _parse_args = _daemon_server._parse_args
 main = _daemon_server.main
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_SESSION_STORE_EXPORTS:
+        from tensor_grep.cli import session_store
+
+        value = getattr(session_store, name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted({*globals(), *_LAZY_SESSION_STORE_EXPORTS})
 
 
 if __name__ == "__main__":

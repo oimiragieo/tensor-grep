@@ -9,7 +9,39 @@ import re
 import stat
 import sys
 from collections.abc import Callable, Iterator
+from contextvars import ContextVar
 from pathlib import Path
+from typing import TypeVar, cast
+
+_T = TypeVar("_T")
+_FAST_CANDIDATE_VERSION_CACHE: ContextVar[dict[str, str | None] | None] = ContextVar(
+    "tg_doctor_fast_candidate_cache", default=None
+)
+
+
+def main_attr_or(name: str, fallback: _T) -> _T:
+    main_mod = sys.modules.get("tensor_grep.cli.main")
+    return cast(_T, getattr(main_mod, name)) if main_mod is not None else fallback
+
+
+def installed_version_without_main() -> str:
+    try:
+        from importlib.metadata import version
+
+        return version("tensor-grep")
+    except Exception:
+        from tensor_grep.cli.runtime_paths import _read_project_version_fallback
+
+        return _read_project_version_fallback()
+
+
+def session_daemon_autostart_without_main() -> bool:
+    from tensor_grep.cli.runtime_paths import env_flag_disabled, env_flag_enabled
+
+    return not (
+        env_flag_enabled("CI") or env_flag_enabled("GITHUB_ACTIONS")
+    ) and not env_flag_disabled("TG_SESSION_DAEMON_AUTOSTART")
+
 
 _MAX_SHIM_BYTES = 4096
 _MAX_MARKER_BYTES = 16 * 1024

@@ -9,10 +9,6 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from tensor_grep.cli import mcp_arg_validation as _av
 from tensor_grep.cli import mcp_tool_contract as _tool_contract
-from tensor_grep.cli.citations import (
-    mcp_agent_capsule_call,
-    mcp_context_render_call,
-)
 from tensor_grep.cli.mcp.security import (
     _confine_mcp_path,
     _envelope_base,
@@ -272,6 +268,8 @@ def tg_context_render(
             return json.dumps(payload, indent=2)
 
         try:
+            from tensor_grep.cli.citations import mcp_context_render_call
+
             return mcp_context_render_call(_self, locals(), path, citations)
         except FileNotFoundError as exc:
             _log_tool_exception("tg_context_render", exc)
@@ -365,6 +363,7 @@ def tg_agent_capsule(
 
         try:
             from tensor_grep.cli.agent_capsule import build_agent_capsule
+            from tensor_grep.cli.citations import mcp_agent_capsule_call
 
             return mcp_agent_capsule_call(build_agent_capsule, _self, locals(), path, citations)
         except FileNotFoundError as exc:
