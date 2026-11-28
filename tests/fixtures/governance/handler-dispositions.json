@@ -21,7 +21,7 @@
   },
   {
     "module": "cli/mcp/security.py",
-    "lineno": 390,
+    "lineno": 385,
     "enclosing_symbol": "_record_generated_audit_manifest",
     "handler_index_within_symbol": 0,
     "category": "SILENT-SWALLOW",
@@ -321,7 +321,7 @@
   },
   {
     "module": "cli/mcp/dispatch.py",
-    "lineno": 262,
+    "lineno": 293,
     "enclosing_symbol": "tg_scan",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -351,7 +351,7 @@
   },
   {
     "module": "cli/mcp/dispatch.py",
-    "lineno": 426,
+    "lineno": 463,
     "enclosing_symbol": "tg_rewrite",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -361,7 +361,7 @@
   },
   {
     "module": "cli/mcp/server.py",
-    "lineno": 277,
+    "lineno": 353,
     "enclosing_symbol": "stdin_reader",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -591,7 +591,7 @@
   },
   {
     "module": "cli/doctor_report.py",
-    "lineno": 113,
+    "lineno": 120,
     "enclosing_symbol": "_upgrade_running_session_daemon_snapshot",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -631,7 +631,7 @@
   },
   {
     "module": "cli/doctor_report.py",
-    "lineno": 501,
+    "lineno": 508,
     "enclosing_symbol": "_doctor_rust_core_extension_available",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -661,7 +661,7 @@
   },
   {
     "module": "cli/doctor_report.py",
-    "lineno": 1125,
+    "lineno": 1147,
     "enclosing_symbol": "_doctor_gpu_tier_installed",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -671,7 +671,7 @@
   },
   {
     "module": "cli/doctor_report.py",
-    "lineno": 1141,
+    "lineno": 1163,
     "enclosing_symbol": "_doctor_gpu_tier_usable",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -681,7 +681,7 @@
   },
   {
     "module": "cli/doctor_report.py",
-    "lineno": 1160,
+    "lineno": 1180,
     "enclosing_symbol": "_doctor_gpu_status",
     "handler_index_within_symbol": 0,
     "category": "LOGGED-DEGRADE",
@@ -701,7 +701,7 @@
   },
   {
     "module": "cli/doctor_report.py",
-    "lineno": 1451,
+    "lineno": 1473,
     "enclosing_symbol": "_doctor_resident_worker_status",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -931,7 +931,7 @@
   },
   {
     "module": "cli/routers/ops.py",
-    "lineno": 504,
+    "lineno": 580,
     "enclosing_symbol": "_run_install_dense",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1841,7 +1841,7 @@
   },
   {
     "module": "cli/mcp/context.py",
-    "lineno": 135,
+    "lineno": 107,
     "enclosing_symbol": "tg_context_pack",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1851,7 +1851,7 @@
   },
   {
     "module": "cli/mcp/context.py",
-    "lineno": 222,
+    "lineno": 194,
     "enclosing_symbol": "tg_edit_plan",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1881,7 +1881,7 @@
   },
   {
     "module": "cli/mcp/session.py",
-    "lineno": 208,
+    "lineno": 176,
     "enclosing_symbol": "tg_session_edit_plan",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1891,7 +1891,7 @@
   },
   {
     "module": "cli/mcp/session.py",
-    "lineno": 316,
+    "lineno": 284,
     "enclosing_symbol": "tg_session_context_render",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1901,7 +1901,7 @@
   },
   {
     "module": "cli/mcp/session.py",
-    "lineno": 403,
+    "lineno": 368,
     "enclosing_symbol": "tg_session_blast_radius",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1911,7 +1911,7 @@
   },
   {
     "module": "cli/mcp/session.py",
-    "lineno": 513,
+    "lineno": 457,
     "enclosing_symbol": "tg_session_file_importers",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1921,7 +1921,7 @@
   },
   {
     "module": "cli/mcp/session.py",
-    "lineno": 637,
+    "lineno": 590,
     "enclosing_symbol": "tg_session_blast_radius_render",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1931,7 +1931,7 @@
   },
   {
     "module": "cli/mcp/session.py",
-    "lineno": 750,
+    "lineno": 700,
     "enclosing_symbol": "tg_session_blast_radius_plan",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1941,7 +1941,7 @@
   },
   {
     "module": "cli/mcp/query.py",
-    "lineno": 297,
+    "lineno": 236,
     "enclosing_symbol": "tg_find",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1951,7 +1951,7 @@
   },
   {
     "module": "cli/mcp/query.py",
-    "lineno": 794,
+    "lineno": 460,
     "enclosing_symbol": "tg_search",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2001,7 +2001,7 @@
   },
   {
     "module": "cli/mcp/session.py",
-    "lineno": 812,
+    "lineno": 790,
     "enclosing_symbol": "tg_session_open",
     "handler_index_within_symbol": 2,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2011,7 +2011,7 @@
   },
   {
     "module": "cli/mcp/session.py",
-    "lineno": 852,
+    "lineno": 834,
     "enclosing_symbol": "tg_session_list",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2021,7 +2021,7 @@
   },
   {
     "module": "cli/mcp/session.py",
-    "lineno": 892,
+    "lineno": 880,
     "enclosing_symbol": "tg_session_show",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2031,7 +2031,7 @@
   },
   {
     "module": "cli/mcp/session.py",
-    "lineno": 933,
+    "lineno": 920,
     "enclosing_symbol": "tg_session_refresh",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2111,7 +2111,7 @@
   },
   {
     "module": "cli/mcp/dispatch.py",
-    "lineno": 266,
+    "lineno": 331,
     "enclosing_symbol": "tg_scan",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2131,7 +2131,7 @@
   },
   {
     "module": "cli/mcp/dispatch.py",
-    "lineno": 365,
+    "lineno": 434,
     "enclosing_symbol": "tg_checkpoint",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2141,7 +2141,7 @@
   },
   {
     "module": "cli/mcp/dispatch.py",
-    "lineno": 430,
+    "lineno": 495,
     "enclosing_symbol": "tg_rewrite",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2691,7 +2691,7 @@
   },
   {
     "module": "core/retrieval_chunker.py",
-    "lineno": 115,
+    "lineno": 142,
     "enclosing_symbol": "chunk_file",
     "handler_index_within_symbol": 0,
     "category": "SILENT-SWALLOW",
@@ -2701,7 +2701,7 @@
   },
   {
     "module": "core/retrieval_chunker.py",
-    "lineno": 424,
+    "lineno": 590,
     "enclosing_symbol": "chunk_file_structural",
     "handler_index_within_symbol": 0,
     "category": "SILENT-SWALLOW",
@@ -2711,7 +2711,7 @@
   },
   {
     "module": "core/retrieval_dense.py",
-    "lineno": 123,
+    "lineno": 291,
     "enclosing_symbol": "load_dense_model",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2721,7 +2721,7 @@
   },
   {
     "module": "core/retrieval_dense.py",
-    "lineno": 145,
+    "lineno": 313,
     "enclosing_symbol": "_encode_matrix",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2730,8 +2730,48 @@
     "hardened_in": null
   },
   {
+    "module": "cli/doctor_launcher_probe.py",
+    "lineno": 32,
+    "enclosing_symbol": "installed_version_without_main",
+    "handler_index_within_symbol": 0,
+    "category": "INTENTIONAL-BOUNDARY",
+    "evidence": "except Exception around probing installed distribution metadata in installed_version_without_main; returns None when package metadata is unreadable or unavailable.",
+    "reason": "Best-effort version probe for doctor launcher diagnostics; callers treat None as unknown/not-installed without masking execution failures.",
+    "hardened_in": null
+  },
+  {
+    "module": "cli/fast_context.py",
+    "lineno": 418,
+    "enclosing_symbol": "_run_bounded_pool",
+    "handler_index_within_symbol": 0,
+    "category": "INTENTIONAL-BOUNDARY",
+    "evidence": "except Exception around pool.submit(_guarded_worker, task) releases _FAST_CONTEXT_WORKER_SEMAPHORE and immediately re-raises.",
+    "reason": "Resource-cleanup guard ensuring semaphore permit is never leaked if ThreadPoolExecutor.submit raises before scheduling the worker; exception always propagates.",
+    "hardened_in": null
+  },
+  {
+    "module": "cli/mcp/server.py",
+    "lineno": 138,
+    "enclosing_symbol": "_warm_heavy_modules",
+    "handler_index_within_symbol": 0,
+    "category": "INTENTIONAL-BOUNDARY",
+    "evidence": "except Exception around background pre-importing heavy CLI/core modules in _warm_heavy_modules daemon thread; best-effort warmup only.",
+    "reason": "Background pre-import optimization on a daemon thread; any import failure is re-encountered on the synchronous tool dispatch path where typed errors are raised.",
+    "hardened_in": null
+  },
+  {
     "module": "core/retrieval_dense.py",
-    "lineno": 408,
+    "lineno": 214,
+    "enclosing_symbol": "encode",
+    "handler_index_within_symbol": 0,
+    "category": "INTENTIONAL-BOUNDARY",
+    "evidence": "except Exception around importing tensor_grep.rust_core and invoking native_embed_texts(text_list, dim) in NativeEmbeddingsModel.encode; DenseUnavailableError propagates and any native execution failure is re-raised as BackendExecutionError chained from the original.",
+    "reason": "Fail-closed native Rust embedding boundary: missing native-embeddings feature or missing symbol raises recoverable DenseUnavailableError, while unexpected runtime/FFI errors escalate loudly as BackendExecutionError rather than returning empty or corrupt vectors.",
+    "hardened_in": null
+  },
+  {
+    "module": "core/retrieval_dense.py",
+    "lineno": 587,
     "enclosing_symbol": "fetch_dense_model",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2741,7 +2781,7 @@
   },
   {
     "module": "core/retrieval_dense.py",
-    "lineno": 458,
+    "lineno": 637,
     "enclosing_symbol": "_fetch_cli",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2841,7 +2881,7 @@
   },
   {
     "module": "cli/prepare_service.py",
-    "lineno": 803,
+    "lineno": 779,
     "enclosing_symbol": "_build_prepare_blast_radius_floor",
     "handler_index_within_symbol": 1,
     "category": "LOGGED-DEGRADE",
@@ -2981,7 +3021,7 @@
   },
   {
     "module": "sidecar.py",
-    "lineno": 581,
+    "lineno": 601,
     "enclosing_symbol": "main",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -3071,7 +3111,7 @@
   },
   {
     "module": "cli/session_daemon.py",
-    "lineno": 467,
+    "lineno": 488,
     "enclosing_symbol": "_restrict_windows_file_to_current_user",
     "handler_index_within_symbol": 0,
     "category": "SILENT-SWALLOW",
@@ -3081,7 +3121,7 @@
   },
   {
     "module": "cli/session_daemon.py",
-    "lineno": 600,
+    "lineno": 621,
     "enclosing_symbol": "_pid_looks_like_tg_daemon",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -3121,7 +3161,7 @@
   },
   {
     "module": "cli/session_daemon.py",
-    "lineno": 691,
+    "lineno": 712,
     "enclosing_symbol": "_probe_daemon",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",

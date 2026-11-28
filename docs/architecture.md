@@ -50,11 +50,13 @@ phrase match.
 The selected results must fit an output budget. This makes them practical to read or
 send to an assistant, but it also means that relevant code may be omitted. `tg prepare`
 also uses bounded lazy graph expansion (reusing warm cached views under `.tg_cache/`
-when fresh and rebuilding degraded views automatically), while `tg diff-impact` combines
-a confined source-to-test map (`.tg_cache/graph_v1/tdad_tests.sqlite3`) with AST
-dependency edges to compute a change risk score and minimal change slice. Sessions
-reuse project snapshots for repeated requests; refreshing a session updates its view
-after files change. Ranking and caching do not establish that a proposed edit is correct.
+when fresh and rebuilding degraded views automatically) and optional `FastContext`
+multi-turn parallel span compaction (`tg_explore(..., mode="fast_context")`), while
+`tg diff-impact` combines a confined source-to-test map (`.tg_cache/graph_v1/tdad_tests.sqlite3`)
+with AST dependency edges to compute a change risk score and minimal change slice.
+Optional warm LSP enrichment uses a bounded 10-language client pool (`capacity=12`).
+Sessions reuse project snapshots for repeated requests; refreshing a session updates
+its view after files change. Ranking and caching do not establish that a proposed edit is correct.
 
 ## CLI and MCP access
 
