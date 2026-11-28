@@ -869,6 +869,16 @@ def _raw_validation_plan_for_tests(
             step["target"] = target
         plan.append(step)
 
+    cached_git_cochanges: set[str] | None = None
+    if primary_file_path and any(
+        _repo_map.Path(current).suffix.lower() == ".py" for current in tests
+    ):
+        src = _repo_map.Path(primary_file_path)
+        val_root = _repo_map._validation_repo_root(src.parent)
+        cached_git_cochanges = _predictive_test_selector._bounded_git_cochanges(
+            val_root, src, deadline_monotonic=deadline_monotonic
+        )
+
     for current in tests:
         path = _repo_map.Path(current)
         suffix = path.suffix.lower()
@@ -908,6 +918,7 @@ def _raw_validation_plan_for_tests(
                             primary_symbol_name=primary_symbol_name,
                             query=query,
                             repo_map_mod=_repo_map,
+                            git_cochanges=cached_git_cochanges,
                         ),
                         detection="detected",
                     )
@@ -923,6 +934,7 @@ def _raw_validation_plan_for_tests(
                     primary_symbol_name=primary_symbol_name,
                     query=query,
                     repo_map_mod=_repo_map,
+                    git_cochanges=cached_git_cochanges,
                 ),
                 detection="detected",
             )

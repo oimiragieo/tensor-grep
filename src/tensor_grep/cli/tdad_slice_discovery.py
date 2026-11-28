@@ -500,6 +500,9 @@ def load_or_build_slice_repo_map(
     *,
     deadline: float,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
+    from tensor_grep.cli import repo_map as _repo_map
+
+    _repo_map._resolved_path_str.cache_clear()
     if time.monotonic() >= deadline:
         return (
             {

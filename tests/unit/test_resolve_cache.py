@@ -33,6 +33,7 @@ from pathlib import Path
 import pytest
 
 from tensor_grep.cli import repo_map
+from tensor_grep.cli.repo_map_cache import request_graph_memo
 
 
 def _write(path: Path, content: str) -> Path:
@@ -150,33 +151,37 @@ def test_resolved_path_str_matches_path_resolve_including_symlink(tmp_path: Path
 def test_resolved_path_str_actually_caches(tmp_path: Path) -> None:
     target = tmp_path / "a" / "b.ts"
     _write(target, "export const y = 1;\n")
-    repo_map._resolved_path_str.cache_clear()
-
     path_str = str(target)
-    first = repo_map._resolved_path_str(path_str)
-    second = repo_map._resolved_path_str(path_str)
 
-    assert first == second
-    info = repo_map._resolved_path_str.cache_info()
-    assert info.hits > 0, "second call with the same path string must be served from cache"
+    # Outside request_graph_memo(), path resolution must NOT cache across requests.
+    assert repo_map._resolved_path_str(path_str) == str(target.resolve())
+    assert repo_map._resolved_path_str.cache_info().currsize == 0
+
+    with request_graph_memo():
+        repo_map._resolved_path_str.cache_clear()
+        first = repo_map._resolved_path_str(path_str)
+        second = repo_map._resolved_path_str(path_str)
+
+        assert first == second
+        info = repo_map._resolved_path_str.cache_info()
+        assert info.hits > 0, "second call with the same path string must be served from cache"
 
 
 def test_build_symbol_callers_ts_exercises_resolved_path_str_cache(tmp_path: Path) -> None:
     """caller_scan re-derives candidates for the SAME (importer, module) pair and re-resolves
-    the SAME definition_path across every candidate file it inspects -- prove the shared cache
-    actually absorbs those repeats on a real (small) run, not just in a synthetic direct-call
-    test."""
+    the SAME definition_path across every candidate file it inspects -- prove the per-request
+    memo actually absorbs those repeats on a real (small) run."""
     paths = _build_ts_repo(tmp_path)
     root = paths["root"]
-    repo_map._resolved_path_str.cache_clear()
 
-    result = repo_map.build_symbol_callers("QueryEngine", str(root))
-
-    assert len(_caller_files(result)) == 2
-    info = repo_map._resolved_path_str.cache_info()
-    assert info.hits > 0, (
-        "expected repeated resolve() calls across caller_a.ts/caller_b.ts to hit the cache"
-    )
+    with request_graph_memo():
+        repo_map._resolved_path_str.cache_clear()
+        result = repo_map.build_symbol_callers("QueryEngine", str(root))
+        assert len(_caller_files(result)) == 2
+        info = repo_map._resolved_path_str.cache_info()
+        assert info.hits > 0, (
+            "expected repeated resolve() calls across caller_a.ts/caller_b.ts to hit the cache"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -188,12 +193,13 @@ def test_clear_all_source_caches_empties_resolved_path_str(tmp_path: Path) -> No
     target = tmp_path / "c.ts"
     _write(target, "export const z = 1;\n")
 
-    repo_map._resolved_path_str(str(target))
-    assert repo_map._resolved_path_str.cache_info().currsize > 0
+    with request_graph_memo():
+        repo_map._resolved_path_str(str(target))
+        assert repo_map._resolved_path_str.cache_info().currsize > 0
 
-    repo_map._clear_all_source_caches()
+        repo_map._clear_all_source_caches()
 
-    assert repo_map._resolved_path_str.cache_info().currsize == 0
+        assert repo_map._resolved_path_str.cache_info().currsize == 0
 
 
 def test_clear_all_source_caches_also_clears_repo_contexts():

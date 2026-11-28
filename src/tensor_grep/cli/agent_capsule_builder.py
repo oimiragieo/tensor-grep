@@ -160,6 +160,54 @@ def build_agent_capsule_from_map(
     """Task #108 (Tier-2 daemon capability): the map-based core of ``build_agent_capsule``, taking an
     already-built ``rm`` (e.g. the warm session daemon's cached ``repo_map``) instead of scanning
     the filesystem itself. The RANKING (context-render) + suggested-scope sub-steps here read only
+    ``rm``, so they are byte-identical cold-vs-warm for the same map."""
+    from tensor_grep.cli.repo_map_cache import request_graph_memo
+
+    with request_graph_memo():
+        return _build_agent_capsule_from_map_impl(
+            rm,
+            query,
+            max_files=max_files,
+            max_sources=max_sources,
+            max_tokens=max_tokens,
+            max_repo_files=max_repo_files,
+            model=model,
+            include_blast_radius=include_blast_radius,
+            semantic_provider=semantic_provider,
+            gpu_device_ids=gpu_device_ids,
+            gpu_timeout_s=gpu_timeout_s,
+            ignore=ignore,
+            deadline_monotonic=deadline_monotonic,
+            _rescue_call_site_evidence=_rescue_call_site_evidence,
+            plan_hops=plan_hops,
+            grounding=grounding,
+            rerank=rerank,
+        )
+
+
+def _build_agent_capsule_from_map_impl(
+    rm: dict[str, Any],
+    query: str,
+    *,
+    max_files: int = 3,
+    max_sources: int = 5,
+    max_tokens: int | None = 1200,
+    max_repo_files: int | None = None,
+    model: str | None = None,
+    include_blast_radius: bool = True,
+    semantic_provider: str = "native",
+    gpu_device_ids: list[int] | None = None,
+    gpu_timeout_s: float = 5.0,
+    ignore: tuple[str, ...] = (),
+    deadline_monotonic: float | None = None,
+    _rescue_call_site_evidence: bool = False,
+    plan_hops: bool = False,
+    grounding: str = "local",
+    rerank: str = "off",
+) -> dict[str, Any]:
+    """Task #108 (Tier-2 daemon capability): the map-based core of ``build_agent_capsule``, taking an
+    already-built ``rm`` (e.g. the warm session daemon's cached ``repo_map``) instead of scanning
+    the filesystem itself. The RANKING (context-render) + suggested-scope sub-steps here read only
     ``rm``, so they are byte-identical cold-vs-warm for the same map.
 
     ``_rescue_call_site_evidence`` (the ONE sub-step that MUST differ cold-vs-warm, review

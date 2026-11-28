@@ -247,3 +247,145 @@ def test_ts_string_and_url_comment_do_not_trigger_tier1_confidence(tmp_path: Pat
         )
         >= 0.90
     )
+
+
+def test_git_head_token_resolves_packed_refs(tmp_path: Path) -> None:
+    """_git_head_token resolves symbolic refs stored in packed-refs when loose ref is absent."""
+    repo = tmp_path / "repo"
+    git_dir = repo / ".git"
+    git_dir.mkdir(parents=True)
+    (git_dir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    expected_sha = "0123456789abcdef" * 2 + "01234567"
+    (git_dir / "packed-refs").write_text(
+        "# pack-refs with: peeled fully-peeled sorted \n"
+        f"{expected_sha} refs/heads/main\n"
+        "^fedcba9876543210fedcba9876543210fedcba98\n"
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa refs/heads/other\n",
+        encoding="utf-8",
+    )
+
+    assert predictive_test_selector._git_head_token(repo) == expected_sha
+
+    # Unresolved symbolic ref (neither loose nor packed) fails closed to None, never returns raw ref text
+    (git_dir / "HEAD").write_text("ref: refs/heads/missing\n", encoding="utf-8")
+    assert predictive_test_selector._git_head_token(repo) is None
+
+
+def test_bounded_git_cochanges_never_caches_on_git_failure_or_timeout(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """git log timeout or non-zero exit must never write git_cochanges_v1.json or memo."""
+    import subprocess
+
+    repo = tmp_path / "repo"
+    git_dir = repo / ".git" / "refs" / "heads"
+    git_dir.mkdir(parents=True)
+    (repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (git_dir / "main").write_text("1" * 40 + "\n", encoding="utf-8")
+    src = repo / "src" / "mod.py"
+    src.parent.mkdir(parents=True)
+    src.write_text("x = 1\n", encoding="utf-8")
+
+    class _FailProc:
+        returncode = 128
+
+        def communicate(self, timeout=None):
+            del timeout
+            return (b"", b"")
+
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: _FailProc())
+    from tensor_grep.cli.repo_map_cache import request_graph_memo
+
+    with request_graph_memo() as memo:
+        assert predictive_test_selector._bounded_git_cochanges(repo, src) == set()
+        assert memo is not None
+        assert memo["git_cochanges"] == {}
+    assert not (repo / predictive_test_selector._GIT_COCHANGE_CACHE_REL_PATH).exists()
+
+    class _TimeoutProc:
+        returncode = None
+        stdout = None
+
+        def communicate(self, timeout=None):
+            del timeout
+            raise subprocess.TimeoutExpired(cmd=["git"], timeout=0.35)
+
+        def kill(self):
+            pass
+
+        def wait(self, timeout=None):
+            del timeout
+            return -9
+
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: _TimeoutProc())
+    with request_graph_memo() as memo2:
+        assert predictive_test_selector._bounded_git_cochanges(repo, src) == set()
+        assert memo2 is not None
+        assert memo2["git_cochanges"] == {}
+    assert not (repo / predictive_test_selector._GIT_COCHANGE_CACHE_REL_PATH).exists()
+
+
+def test_git_cochanges_disk_cache_authenticates_and_rejects_tamper_and_traversal(
+    tmp_path: Path,
+) -> None:
+    """git_cochanges_v1.json is HMAC-signed, rejects tampering, and refuses unconfinable paths."""
+    import json
+
+    from tensor_grep.cli.symbols_cache_auth import load_machine_key
+
+    repo = tmp_path / "repo"
+    git_dir = repo / ".git" / "refs" / "heads"
+    git_dir.mkdir(parents=True)
+    head_sha = "a" * 40
+    (repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (git_dir / "main").write_text(head_sha + "\n", encoding="utf-8")
+    (repo / "src").mkdir()
+    (repo / "tests").mkdir()
+    src = repo / "src" / "mod.py"
+    test_f = repo / "tests" / "test_mod.py"
+    src.write_text("def f(): return 1\n", encoding="utf-8")
+    test_f.write_text("def test_f(): assert True\n", encoding="utf-8")
+
+    predictive_test_selector._save_disk_git_cochanges(
+        repo, head_sha, "src/mod.py", ["tests/test_mod.py"]
+    )
+    loaded = predictive_test_selector._load_disk_git_cochanges(repo, head_sha, "src/mod.py")
+    assert loaded == {str(test_f.resolve())}
+
+    cache_path = repo / predictive_test_selector._GIT_COCHANGE_CACHE_REL_PATH
+    envelope = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert set(envelope.keys()) == {"payload", "mac"}
+
+    # Tampered MAC rejected
+    bad_mac_env = {**envelope, "mac": "0" * 64}
+    cache_path.write_text(json.dumps(bad_mac_env), encoding="utf-8")
+    assert predictive_test_selector._load_disk_git_cochanges(repo, head_sha, "src/mod.py") is None
+
+    # Unsigned plain payload rejected
+    cache_path.write_text(envelope["payload"], encoding="utf-8")
+    assert predictive_test_selector._load_disk_git_cochanges(repo, head_sha, "src/mod.py") is None
+
+    # Even with valid HMAC, unconfinable paths (../, absolute, control chars) are rejected
+    key = load_machine_key(repo.resolve())
+    assert key is not None
+    for bad_rel in ("../outside.py", "/etc/passwd", "tests/bad\x00.py", "C:/evil.py"):
+        assert predictive_test_selector._confine_cochange_rel_path(repo.resolve(), bad_rel) is None
+        bad_payload = json.dumps(
+            {
+                "version": 1,
+                "scope": str(repo.resolve()),
+                "head": head_sha,
+                "entries": {"src/mod.py": [bad_rel]},
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+        )
+        bad_env = {
+            "payload": bad_payload,
+            "mac": predictive_test_selector._sign_git_cochanges(key, bad_payload),
+        }
+        cache_path.write_text(json.dumps(bad_env), encoding="utf-8")
+        assert (
+            predictive_test_selector._load_disk_git_cochanges(repo, head_sha, "src/mod.py") is None
+        )

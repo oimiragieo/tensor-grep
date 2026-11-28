@@ -76,10 +76,11 @@ def _reverse_importer_extra_aliases(path: str) -> frozenset[str]:
     return frozenset({parent}) if parent else frozenset()
 
 
-def _import_alias_candidates(import_name: str) -> set[str]:
+@lru_cache(maxsize=8192)
+def _import_alias_candidates_cached(import_name: str) -> frozenset[str]:
     lowered = import_name.lower().strip()
     if not lowered:
-        return set()
+        return frozenset()
     normalized = re.sub(r"[^a-z0-9_]+", ".", lowered).strip(".")
     parts = [part for part in normalized.split(".") if part]
     candidates = {lowered, normalized}
@@ -87,7 +88,11 @@ def _import_alias_candidates(import_name: str) -> set[str]:
     for start in range(len(parts)):
         for end in range(start + 2, len(parts) + 1):
             candidates.add(".".join(parts[start:end]))
-    return {candidate for candidate in candidates if candidate}
+    return frozenset(candidate for candidate in candidates if candidate)
+
+
+def _import_alias_candidates(import_name: str) -> set[str]:
+    return set(_import_alias_candidates_cached(import_name))
 
 
 def _import_graph_bonus(

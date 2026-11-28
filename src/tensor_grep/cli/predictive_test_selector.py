@@ -1,13 +1,22 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
 import os
 import re
+import stat
 import subprocess
 import time
 from pathlib import Path
 from typing import Any
 
 from tensor_grep.cli.lang_suffixes import JS_TS_SUFFIXES as _JS_TS_SUFFIXES
+
+_GIT_COCHANGE_CACHE_REL_PATH = Path(".tg_cache") / "prepare_v1" / "git_cochanges_v1.json"
+_GIT_COCHANGE_CACHE_MAX_BYTES = 1024 * 1024
+_GIT_COCHANGE_CACHE_MAX_ENTRIES = 256
+_UNSET_COCHANGES: Any = object()
 
 _GENERIC_STEMS = frozenset({"__init__", "init", "main", "cli", "app", "index", "utils", "helpers"})
 _STOP_TOKENS = frozenset({
@@ -23,49 +32,359 @@ _STOP_TOKENS = frozenset({
 })
 
 
+def _lookup_packed_ref(packed_refs_path: Path, ref_rel: str) -> str | None:
+    if not packed_refs_path.is_file():
+        return None
+    for raw_line in packed_refs_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith("^"):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) == 2 and parts[1].strip() == ref_rel and parts[0]:
+            return parts[0]
+    return None
+
+
+def _git_head_token(validation_root: Path) -> str | None:
+    dot_git = validation_root / ".git"
+    try:
+        if dot_git.is_file():
+            text = dot_git.read_text(encoding="utf-8", errors="ignore").strip()
+            if not text.startswith("gitdir:"):
+                return None
+            raw_dir = text.split(":", 1)[1].strip()
+            git_dir = Path(raw_dir) if Path(raw_dir).is_absolute() else (validation_root / raw_dir)
+        elif dot_git.is_dir():
+            git_dir = dot_git
+        else:
+            return None
+        head_text = (git_dir / "HEAD").read_text(encoding="utf-8", errors="ignore").strip()
+        if head_text.startswith("ref:"):
+            ref_rel = head_text[4:].strip()
+            if not ref_rel or ".." in Path(ref_rel).parts:
+                return None
+            ref_file = git_dir / ref_rel
+            if ref_file.is_file():
+                return ref_file.read_text(encoding="utf-8", errors="ignore").strip() or None
+            common_dir = git_dir
+            commondir_file = git_dir / "commondir"
+            if commondir_file.is_file():
+                common_rel = commondir_file.read_text(encoding="utf-8", errors="ignore").strip()
+                if common_rel:
+                    common_dir = (git_dir / common_rel).resolve()
+                    common_ref = common_dir / ref_rel
+                    if common_ref.is_file():
+                        return (
+                            common_ref.read_text(encoding="utf-8", errors="ignore").strip() or None
+                        )
+            packed = _lookup_packed_ref(git_dir / "packed-refs", ref_rel)
+            if packed is not None:
+                return packed
+            if common_dir != git_dir:
+                return _lookup_packed_ref(common_dir / "packed-refs", ref_rel)
+            return None
+        return head_text or None
+    except OSError:
+        return None
+
+
+def _sign_git_cochanges(secret: bytes, payload_json: str) -> str:
+    return hmac.new(
+        secret,
+        b"tg-git-cochanges-v1\0" + payload_json.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def _confine_cochange_rel_path(resolved_root: Path, raw_rel: str) -> tuple[str, str] | None:
+    from tensor_grep.io.confined import validate_confined_parent_prefix
+
+    if not isinstance(raw_rel, str) or not raw_rel:
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_rel):
+        return None
+    if raw_rel.startswith(("/", "\\")):
+        return None
+    normalized = raw_rel.replace("\\", "/")
+    p = Path(normalized)
+    if p.is_absolute() or p.drive or p.root:
+        return None
+    raw_parts = normalized.split("/")
+    if not raw_parts or any(part in ("", ".", "..") for part in raw_parts):
+        return None
+    candidate = resolved_root.joinpath(*raw_parts)
+    try:
+        validate_confined_parent_prefix(resolved_root, candidate)
+        if os.path.lexists(candidate):
+            st = candidate.lstat()
+            if not stat.S_ISREG(st.st_mode) or (getattr(st, "st_file_attributes", 0) & 0x400):
+                return None
+            if not candidate.resolve().is_relative_to(resolved_root):
+                return None
+    except (OSError, ValueError):
+        return None
+    return "/".join(raw_parts), os.path.normpath(str(candidate))
+
+
+def _load_disk_git_cochanges(
+    validation_root: Path, head_token: str, rel_source: str
+) -> set[str] | None:
+    from tensor_grep.cli.repo_map_fast_cache import resolve_canonical_cache_root
+    from tensor_grep.cli.symbols_cache_auth import load_machine_key
+    from tensor_grep.io.confined import read_confined
+
+    resolved_root = validation_root.resolve()
+    confined_source = _confine_cochange_rel_path(resolved_root, rel_source)
+    if confined_source is None:
+        return None
+    norm_rel_source, _ = confined_source
+    cache_root = resolve_canonical_cache_root(resolved_root)
+    signing_key = load_machine_key(cache_root)
+    if signing_key is None:
+        return None
+    cache_path = cache_root / _GIT_COCHANGE_CACHE_REL_PATH
+    if not cache_path.is_file():
+        return None
+    try:
+        raw = read_confined(cache_root, cache_path, _GIT_COCHANGE_CACHE_MAX_BYTES)
+        envelope = json.loads(raw.decode("utf-8"))
+        if not isinstance(envelope, dict) or set(envelope.keys()) != {"payload", "mac"}:
+            return None
+        payload_json = envelope.get("payload")
+        mac = envelope.get("mac")
+        if (
+            not isinstance(payload_json, str)
+            or not isinstance(mac, str)
+            or not hmac.compare_digest(_sign_git_cochanges(signing_key, payload_json), mac)
+        ):
+            return None
+        data = json.loads(payload_json)
+        if (
+            not isinstance(data, dict)
+            or data.get("version") != 1
+            or data.get("scope") != str(resolved_root)
+            or data.get("head") != head_token
+        ):
+            return None
+        entries = data.get("entries")
+        if not isinstance(entries, dict):
+            return None
+        items = entries.get(norm_rel_source)
+        if not isinstance(items, list):
+            return None
+        cochanged: set[str] = set()
+        for item in items:
+            confined_item = _confine_cochange_rel_path(resolved_root, item)
+            if confined_item is None:
+                return None
+            cochanged.add(confined_item[1])
+        return cochanged
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _save_disk_git_cochanges(
+    validation_root: Path,
+    head_token: str,
+    rel_source: str,
+    rel_entries: list[str],
+    *,
+    deadline_monotonic: float | None = None,
+) -> None:
+    from tensor_grep.cli.repo_map_fast_cache import resolve_canonical_cache_root
+    from tensor_grep.cli.symbols_cache_auth import load_machine_key
+    from tensor_grep.cli.symbols_cache_io import cache_lock
+    from tensor_grep.io.confined import prepare_directory, publish_confined, read_confined
+
+    resolved_root = validation_root.resolve()
+    confined_source = _confine_cochange_rel_path(resolved_root, rel_source)
+    if confined_source is None:
+        return
+    norm_rel_source, _ = confined_source
+    confined_entries: list[str] = []
+    for item in rel_entries:
+        confined_item = _confine_cochange_rel_path(resolved_root, item)
+        if confined_item is not None and confined_item[0] not in confined_entries:
+            confined_entries.append(confined_item[0])
+
+    cache_root = resolve_canonical_cache_root(resolved_root)
+    signing_key = load_machine_key(cache_root)
+    if signing_key is None:
+        return
+    cache_path = cache_root / _GIT_COCHANGE_CACHE_REL_PATH
+    try:
+        prepare_directory(cache_root, cache_path.parent)
+        with cache_lock(cache_root, cache_path, deadline_monotonic):
+            entries: dict[str, list[str]] = {}
+            if cache_path.is_file():
+                try:
+                    raw = read_confined(cache_root, cache_path, _GIT_COCHANGE_CACHE_MAX_BYTES)
+                    envelope = json.loads(raw.decode("utf-8"))
+                    if (
+                        isinstance(envelope, dict)
+                        and set(envelope.keys()) == {"payload", "mac"}
+                        and isinstance(envelope.get("payload"), str)
+                        and isinstance(envelope.get("mac"), str)
+                        and hmac.compare_digest(
+                            _sign_git_cochanges(signing_key, envelope["payload"]),
+                            envelope["mac"],
+                        )
+                    ):
+                        prev = json.loads(envelope["payload"])
+                        if (
+                            isinstance(prev, dict)
+                            and prev.get("version") == 1
+                            and prev.get("scope") == str(resolved_root)
+                            and prev.get("head") == head_token
+                            and isinstance(prev.get("entries"), dict)
+                        ):
+                            for k, vals in prev["entries"].items():
+                                if (
+                                    isinstance(k, str)
+                                    and _confine_cochange_rel_path(resolved_root, k) is not None
+                                    and isinstance(vals, list)
+                                ):
+                                    clean_vals = []
+                                    for v in vals:
+                                        cv = _confine_cochange_rel_path(resolved_root, v)
+                                        if cv is not None:
+                                            clean_vals.append(cv[0])
+                                    if len(clean_vals) == len(vals):
+                                        entries[k] = clean_vals
+                except (OSError, ValueError, TypeError):
+                    entries = {}
+            entries[norm_rel_source] = confined_entries
+            if len(entries) > _GIT_COCHANGE_CACHE_MAX_ENTRIES:
+                for oldest in list(entries)[: len(entries) - _GIT_COCHANGE_CACHE_MAX_ENTRIES]:
+                    entries.pop(oldest, None)
+            payload_json = json.dumps(
+                {
+                    "version": 1,
+                    "scope": str(resolved_root),
+                    "head": head_token,
+                    "entries": entries,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=True,
+            )
+            envelope_bytes = json.dumps(
+                {
+                    "payload": payload_json,
+                    "mac": _sign_git_cochanges(signing_key, payload_json),
+                },
+                separators=(",", ":"),
+                ensure_ascii=True,
+            ).encode("utf-8")
+            if len(envelope_bytes) <= _GIT_COCHANGE_CACHE_MAX_BYTES:
+                publish_confined(cache_root, cache_path, envelope_bytes)
+    except (OSError, ValueError):
+        pass
+
+
 def _bounded_git_cochanges(
     validation_root: Path,
     source_path: Path,
     *,
     deadline_monotonic: float | None = None,
 ) -> set[str]:
+    from tensor_grep.cli.repo_map_cache import get_request_graph_memo
+    from tensor_grep.cli.symbols_cache import content_receipts_active
+
     if deadline_monotonic is not None and (deadline_monotonic - time.monotonic()) < 0.75:
         return set()
-    if not (validation_root / ".git").exists():
+    resolved_root = validation_root.resolve()
+    memo = get_request_graph_memo()
+    memo_key = (str(resolved_root), str(source_path))
+    if memo is not None and memo_key in memo["git_cochanges"]:
+        return set(memo["git_cochanges"][memo_key])
+    if not (resolved_root / ".git").exists():
         return set()
     try:
-        rel_source = os.path.relpath(source_path, validation_root)
+        rel_source = os.path.relpath(source_path, resolved_root)
+    except (OSError, ValueError):
+        return set()
+    confined_src = _confine_cochange_rel_path(resolved_root, rel_source)
+    if confined_src is None:
+        return set()
+    norm_rel_source = confined_src[0]
+    receipts_active = content_receipts_active()
+    head_token = None if receipts_active else _git_head_token(resolved_root)
+    if head_token is not None:
+        cached_disk = _load_disk_git_cochanges(resolved_root, head_token, norm_rel_source)
+        if cached_disk is not None:
+            if memo is not None:
+                memo["git_cochanges"][memo_key] = set(cached_disk)
+            return cached_disk
+
+    stdout_bytes = b""
+    returncode = 1
+    try:
         cmd = [
             "git",
             "-C",
-            str(validation_root),
+            str(resolved_root),
             "log",
+            "--relative",
             "-z",
             "--full-diff",
+            "--no-renames",
             "-n",
             "30",
             "--name-only",
             "--pretty=format:",
             "--",
-            rel_source,
+            norm_rel_source,
         ]
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             cmd,
             stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=0.5,
-            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
         )
+        try:
+            stdout_bytes, _ = proc.communicate(timeout=0.35)
+            returncode = proc.returncode if proc.returncode is not None else 1
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.wait(timeout=0.1)
+            except subprocess.SubprocessError:
+                pass
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+            returncode = 1
     except (OSError, ValueError, subprocess.SubprocessError):
         return set()
-    if proc.returncode != 0 or not proc.stdout:
+
+    if returncode != 0:
         return set()
+
+    rel_entries: list[str] = []
     cochanged: set[str] = set()
-    for raw_entry in proc.stdout.split(b"\x00"):
-        cleaned = os.fsdecode(raw_entry).strip()
-        if cleaned:
-            cochanged.add(os.path.normpath(os.path.join(validation_root, cleaned)))
+    if stdout_bytes:
+        for raw_entry in stdout_bytes.split(b"\x00"):
+            cleaned = os.fsdecode(raw_entry).strip()
+            confined_item = _confine_cochange_rel_path(resolved_root, cleaned) if cleaned else None
+            if confined_item is not None:
+                rel_posix, abs_norm = confined_item
+                if rel_posix not in rel_entries:
+                    rel_entries.append(rel_posix)
+                cochanged.add(abs_norm)
+    if head_token is not None and not receipts_active:
+        _save_disk_git_cochanges(
+            resolved_root,
+            head_token,
+            norm_rel_source,
+            rel_entries,
+            deadline_monotonic=deadline_monotonic,
+        )
+    if memo is not None:
+        memo["git_cochanges"][memo_key] = set(cochanged)
     return cochanged
 
 
@@ -345,23 +664,28 @@ def calibrate_test_step_confidence(
     primary_symbol_name: str | None = None,
     query: str | None = None,
     repo_map_mod: Any = None,
+    git_cochanges: set[str] | None = _UNSET_COCHANGES,
 ) -> float:
     """Calibrate validation step confidence from actual test-to-target evidence tier."""
-    git_cochanges: set[str] | None = None
-    if primary_file:
+    resolved_cochanges: set[str] | None
+    if git_cochanges is not _UNSET_COCHANGES:
+        resolved_cochanges = git_cochanges
+    elif primary_file:
         src = Path(primary_file)
         if repo_map_mod is not None and hasattr(repo_map_mod, "_validation_repo_root"):
             val_root = repo_map_mod._validation_repo_root(src.parent)
         else:
             val_root = src.parent
-        git_cochanges = _bounded_git_cochanges(val_root, src)
+        resolved_cochanges = _bounded_git_cochanges(val_root, src)
+    else:
+        resolved_cochanges = None
     tier, conf, _ = _classify_test_evidence(
         test_path=test_path,
         primary_file=primary_file,
         primary_symbol_name=primary_symbol_name,
         query=query,
         repo_map_mod=repo_map_mod,
-        git_cochanges=git_cochanges,
+        git_cochanges=resolved_cochanges,
     )
     if scope == "symbol":
         return conf

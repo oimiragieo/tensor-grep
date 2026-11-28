@@ -80,6 +80,26 @@ def confirm_edges(
     deadline_monotonic: float | None = None,
     deadline_hit: Any = None,
 ) -> list[dict[str, Any]]:
+    from tensor_grep.cli.repo_map_cache import get_request_graph_memo
+
+    memo = get_request_graph_memo()
+    cache_key: tuple[Any, ...] | None = None
+    if memo is not None:
+        raw_sig = (
+            tuple((str(e.get("module", "")), int(e.get("line", 0) or 0)) for e in raw_entries)
+            if raw_entries is not None
+            else None
+        )
+        cache_key = (
+            str(candidate_importer),
+            target_file,
+            str(repo_root) if repo_root is not None else None,
+            raw_sig,
+        )
+        cached = memo["confirm_edges"].get(cache_key)
+        if cached is not None:
+            return [dict(edge) for edge in cached]
+
     spec = owner.lang_registry.spec_for_path(candidate_importer)
     language_id = spec.language_id if spec is not None else None
     if language_id not in ("javascript", "typescript", "rust", "python"):
@@ -147,6 +167,13 @@ def confirm_edges(
             edge["dynamic"] = dynamic
             edge["dynamic_unresolved"] = dynamic_unresolved
         edges.append(edge)
+    if (
+        memo is not None
+        and cache_key is not None
+        and not (deadline_hit is not None and getattr(deadline_hit, "hit", False))
+        and not _expired(owner, deadline_monotonic, None)
+    ):
+        memo["confirm_edges"][cache_key] = [dict(edge) for edge in edges]
     return edges
 
 
@@ -160,6 +187,12 @@ def _candidate_evidence(
     deadline_hit: Any,
     evidence_cache: dict[tuple[Any, ...], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    from tensor_grep.cli.repo_map_cache import get_request_graph_memo
+
+    if evidence_cache is None:
+        memo = get_request_graph_memo()
+        if memo is not None:
+            evidence_cache = memo["candidate_evidence"]
     cache_key: tuple[Any, ...] | None = None
     if evidence_cache is not None:
         cache_key = (
@@ -170,7 +203,7 @@ def _candidate_evidence(
         )
         cached = evidence_cache.get(cache_key)
         if cached is not None:
-            return cached
+            return {**cached, "raw": [dict(entry) for entry in cached.get("raw", [])]}
     result = _compute_candidate_evidence(
         owner,
         candidate,
@@ -180,7 +213,10 @@ def _candidate_evidence(
         deadline_hit=deadline_hit,
     )
     if evidence_cache is not None and cache_key is not None and result.get("reason") != "deadline":
-        evidence_cache[cache_key] = result
+        evidence_cache[cache_key] = {
+            **result,
+            "raw": [dict(entry) for entry in result.get("raw", [])],
+        }
     return result
 
 
@@ -384,6 +420,38 @@ def scored_test_imports(
 
 
 def reverse_import_distances(
+    owner: ModuleType,
+    seed_files: list[str],
+    all_files: list[str],
+    imports_by_file: dict[str, list[str]],
+    *,
+    repo_root: Path | str | None = None,
+    trusted_seed_files: set[str] | None = None,
+    uncertain_candidates: dict[str, dict[str, Any]] | None = None,
+    candidate_statuses: dict[str, dict[str, Any]] | None = None,
+    deadline_monotonic: float | None = None,
+    deadline_hit: Any = None,
+    _profiling_collector: Any = None,
+) -> dict[str, int]:
+    from tensor_grep.cli.repo_map_cache import request_graph_memo
+
+    with request_graph_memo():
+        return _reverse_import_distances_impl(
+            owner,
+            seed_files,
+            all_files,
+            imports_by_file,
+            repo_root=repo_root,
+            trusted_seed_files=trusted_seed_files,
+            uncertain_candidates=uncertain_candidates,
+            candidate_statuses=candidate_statuses,
+            deadline_monotonic=deadline_monotonic,
+            deadline_hit=deadline_hit,
+            _profiling_collector=_profiling_collector,
+        )
+
+
+def _reverse_import_distances_impl(
     owner: ModuleType,
     seed_files: list[str],
     all_files: list[str],

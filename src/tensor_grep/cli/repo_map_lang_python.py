@@ -16,7 +16,7 @@ import importlib
 import sys
 from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from tensor_grep.cli import lang_registry
 from tensor_grep.cli.repo_map_cache import (
@@ -1014,6 +1014,31 @@ def _python_module_candidates(
     *,
     level: int = 0,
 ) -> dict[str, Any]:
+    from tensor_grep.cli.repo_map_cache import get_request_graph_memo
+
+    memo = get_request_graph_memo()
+    if memo is not None:
+        key = (
+            str(importer_path),
+            str(repo_root) if repo_root is not None else None,
+            module_name,
+            level,
+        )
+        py_cache = memo["py_candidates"]
+        cached = py_cache.get(key)
+        if cached is not None:
+            return {
+                k: (list(v) if isinstance(v, list) else dict(v) if isinstance(v, dict) else v)
+                for k, v in cast("dict[str, Any]", cached).items()
+            }
+        result = _compute_python_module_candidates(
+            importer_path, module_name, repo_root, level=level
+        )
+        py_cache[key] = {
+            k: (list(v) if isinstance(v, list) else dict(v) if isinstance(v, dict) else v)
+            for k, v in result.items()
+        }
+        return result
     return _compute_python_module_candidates(importer_path, module_name, repo_root, level=level)
 
 

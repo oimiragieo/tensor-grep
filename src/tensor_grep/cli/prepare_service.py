@@ -25,10 +25,11 @@ untyped dict shape by hand.
 import hashlib
 import hmac
 import json
+import os
 import sqlite3
 import stat
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -69,14 +70,20 @@ def _sign_prepare_cache(secret: bytes, payload_json: str) -> str:
     ).hexdigest()
 
 
-def _lstat_regular_file(path: Path) -> tuple[int, int, int] | None:
+def _lstat_regular_file(path: Path) -> tuple[int, int | None, int] | None:
+    from tensor_grep.cli.unified_cache import _windows_change_time_ns_for_path
+
     try:
         st = path.lstat()
     except OSError:
         return None
     if not stat.S_ISREG(st.st_mode) or (getattr(st, "st_file_attributes", 0) & 0x400):
         return None
-    return (int(st.st_mtime_ns), int(st.st_ctime_ns), int(st.st_size))
+    if os.name == "nt":
+        change_ns = _windows_change_time_ns_for_path(path)
+    else:
+        change_ns = int(st.st_ctime_ns)
+    return (int(st.st_mtime_ns), change_ns, int(st.st_size))
 
 
 def _prepare_cache_context(
@@ -98,52 +105,14 @@ def _prepare_cache_context(
 
 
 _build_config_meta = _prepare_larger.build_config_meta
-
-
-def _build_file_meta(
-    file_paths: Iterable[str],
-    *,
-    cache_root: Path,
-    max_bytes: int,
-    deadline_monotonic: float | None = None,
-) -> dict[str, dict[str, Any]] | None:
-    from tensor_grep.io.confined import read_confined
-
-    meta: dict[str, dict[str, Any]] = {}
-    for f_str in file_paths:
-        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
-            return None
-        fp = Path(f_str)
-        stat_key = _lstat_regular_file(fp)
-        if stat_key is None:
-            return None
-        if stat_key[2] > max_bytes:
-            meta[f_str] = {
-                "mtime_ns": stat_key[0],
-                "ctime_ns": stat_key[1],
-                "size": stat_key[2],
-                "oversized": True,
-            }
-            continue
-        try:
-            content = read_confined(cache_root, fp, max_bytes)
-            digest = hashlib.sha256(content).hexdigest()
-        except OSError:
-            return None
-        meta[f_str] = {
-            "mtime_ns": stat_key[0],
-            "ctime_ns": stat_key[1],
-            "size": stat_key[2],
-            "sha256": digest,
-        }
-    return meta
+_build_file_meta = _prepare_larger.build_file_meta
 
 
 def _capture_pre_build_stats(
     path: str,
     max_repo_files: int,
     deadline_monotonic: float | None,
-) -> tuple[dict[str, tuple[int, int, int, str | None]], dict[str, dict[str, Any]]] | None:
+) -> tuple[dict[str, tuple[int, int | None, int, str | None]], dict[str, dict[str, Any]]] | None:
     from tensor_grep.cli import repo_map as _repo_map
     from tensor_grep.io.confined import read_confined
 
@@ -169,7 +138,7 @@ def _capture_pre_build_stats(
     )
     if walk_deadline.hit or walk_unreadable.hit:
         return None
-    stats: dict[str, tuple[int, int, int, str | None]] = {}
+    stats: dict[str, tuple[int, int | None, int, str | None]] = {}
     for current in all_files:
         if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
             return None
@@ -194,6 +163,9 @@ def _load_warm_prepare_cache(
     path: str,
     max_repo_files: int,
     deadline_monotonic: float | None,
+    *,
+    cache_rel_path: Path = _PREPARE_CACHE_REL_PATH,
+    allow_lazy: bool = True,
 ) -> tuple[dict[str, Any] | None, dict[str, dict[str, Any]], dict[str, dict[str, Any]], bool]:
     """Load and ``(mtime_ns, ctime_ns, size)`` stat-first reconcile the signed warm repo-map cache.
 
@@ -217,7 +189,7 @@ def _load_warm_prepare_cache(
     if ctx is None:
         return None, {}, {}, False
     root, cache_root, signing_key = ctx
-    cache_path = cache_root / _PREPARE_CACHE_REL_PATH
+    cache_path = cache_root / cache_rel_path
     if not cache_path.exists():
         return None, {}, {}, False
     try:
@@ -251,6 +223,7 @@ def _load_warm_prepare_cache(
     cached_config_meta = data.get("config_meta")
     if (
         not isinstance(cached_rm, dict)
+        or (not allow_lazy and bool(cached_rm.get("lazy_larger")))
         or not isinstance(cached_meta, dict)
         or not isinstance(cached_config_meta, dict)
     ):
@@ -291,7 +264,7 @@ def _load_warm_prepare_cache(
 
     new_meta: dict[str, dict[str, Any]] = {}
     dirty_paths: set[str] = set()
-    dirty_expected: dict[str, tuple[tuple[int, int, int], str]] = {}
+    dirty_expected: dict[str, tuple[tuple[int, int | None, int], str]] = {}
     stat_only_updates = False
 
     for current in context_files:
@@ -303,7 +276,8 @@ def _load_warm_prepare_cache(
             return None, {}, {}, False
         prev = cached_meta.get(p_str)
         if (
-            isinstance(prev, dict)
+            stat_key[1] is not None
+            and isinstance(prev, dict)
             and prev.get("mtime_ns") == stat_key[0]
             and prev.get("ctime_ns") == stat_key[1]
             and prev.get("size") == stat_key[2]
@@ -478,8 +452,9 @@ def _save_warm_prepare_cache(
     deadline_monotonic: float | None,
     *,
     pre_build_stats: (
-        tuple[dict[str, tuple[int, int, int, str | None]], dict[str, dict[str, Any]]] | None
+        tuple[dict[str, tuple[int, int | None, int, str | None]], dict[str, dict[str, Any]]] | None
     ) = None,
+    cache_rel_path: Path = _PREPARE_CACHE_REL_PATH,
 ) -> bool:
     from tensor_grep.cli import repo_map as _repo_map
     from tensor_grep.cli.symbols_cache_io import cache_lock
@@ -548,7 +523,7 @@ def _save_warm_prepare_cache(
     ).encode("utf-8")
     if len(envelope) > _PREPARE_CACHE_MAX_BYTES:
         return False
-    cache_path = cache_root / _PREPARE_CACHE_REL_PATH
+    cache_path = cache_root / cache_rel_path
     try:
         prepare_directory(cache_root, cache_path.parent)
         ignore_path = cache_path.parent / ".gitignore"
@@ -849,8 +824,17 @@ def _build_prepare_payload(
     ``build_agent_capsule``'s own public contract/return is completely untouched by this --
     `tg agent` / MCP / its existing tests keep calling it directly, exactly as before."""
     from tensor_grep.cli import repo_map as _repo_map
-    from tensor_grep.cli.agent_capsule import _command_ref, build_agent_capsule_from_map
+    from tensor_grep.cli.agent_capsule import (
+        _capsule_inline_caller_annotation_enabled,
+        _capsule_lsp_confidence_boost_enabled,
+        _capsule_outbound_dependencies_enabled,
+        _command_ref,
+        build_agent_capsule_from_map,
+    )
     from tensor_grep.cli.symbols_cache import content_receipts_active
+
+    if repo_map is None:
+        _repo_map._resolved_path_str.cache_clear()
 
     max_repo_files = _repo_map.DEFAULT_AGENT_REPO_MAP_LIMIT
     cached_floors: dict[str, dict[str, Any]] = {}
@@ -859,7 +843,7 @@ def _build_prepare_payload(
     can_use_warm_cache = repo_map is None and not content_receipts_active()
     warm_rm: dict[str, Any] | None = None
     pre_build_stats: (
-        tuple[dict[str, tuple[int, int, int, str | None]], dict[str, dict[str, Any]]] | None
+        tuple[dict[str, tuple[int, int | None, int, str | None]], dict[str, dict[str, Any]]] | None
     ) = None
 
     prepare_cache_published = False
@@ -870,6 +854,7 @@ def _build_prepare_payload(
         # entirely. `repo_map` is trusted as-is -- freshness/identity is the CALLER's
         # responsibility, never re-derived here.
         rm = repo_map
+        capsule_cache_dirty = False
     else:
         if can_use_warm_cache:
             warm_rm, cached_floors, cached_file_meta, cache_dirty = _load_warm_prepare_cache(
@@ -877,7 +862,12 @@ def _build_prepare_payload(
             )
         if warm_rm is not None:
             hydrated = _hydrate_warm_larger_repo_map(
-                path, warm_rm, cached_file_meta, query, deadline_monotonic
+                path,
+                warm_rm,
+                cached_file_meta,
+                query,
+                deadline_monotonic,
+                cache_dirty=cache_dirty,
             )
             if hydrated is None:
                 warm_rm = None
@@ -906,6 +896,7 @@ def _build_prepare_payload(
                 )
                 cached_file_meta = None
                 cache_dirty = True
+        capsule_cache_dirty = cache_dirty
         if (
             can_use_warm_cache
             and cache_dirty
@@ -923,11 +914,33 @@ def _build_prepare_payload(
             )
             cache_dirty = False
     scoped_rm = _scope_lazy_rm(rm)
-    capsule = build_agent_capsule_from_map(
-        scoped_rm,
-        query,
+    rescue_call_site_evidence = not bool(rm.get("lazy_larger") or warm_rm is not None)
+    capsule_config = _prepare_larger.build_prepare_capsule_config(
+        max_repo_files=max_repo_files,
+        lazy_larger=bool(rm.get("lazy_larger")),
+        max_parse_bytes=_repo_map._max_parse_bytes(),
+        lsp_confidence_boost=_capsule_lsp_confidence_boost_enabled(),
+        outbound_deps=_capsule_outbound_dependencies_enabled(),
+        inline_callers=_capsule_inline_caller_annotation_enabled(),
+        rescue_call_site_evidence=rescue_call_site_evidence,
+    )
+    capsule = _prepare_larger.resolve_warm_prepare_capsule(
+        input_path=path,
+        query=query,
+        max_repo_files=max_repo_files,
+        rm=rm,
+        cached_file_meta=cached_file_meta,
+        can_use_warm_cache=can_use_warm_cache and repo_map is None,
+        warm_hit=warm_rm is not None,
+        cache_dirty=capsule_cache_dirty,
         deadline_monotonic=deadline_monotonic,
-        _rescue_call_site_evidence=not bool(rm.get("lazy_larger") or warm_rm is not None),
+        capsule_config=capsule_config,
+        build_capsule_fn=lambda: build_agent_capsule_from_map(
+            scoped_rm,
+            query,
+            deadline_monotonic=deadline_monotonic,
+            _rescue_call_site_evidence=rescue_call_site_evidence,
+        ),
     )
 
     target = dict(capsule.get("primary_target") or {})
@@ -986,13 +999,24 @@ def _build_prepare_payload(
                         edges_by_file.setdefault(sf, []).append((tf_str, "test"))
                         break
 
-            contract = resolve_prepare_merkle_contract(
-                resolved_root_path, deadline_monotonic=deadline_monotonic
-            )
             manifest = (
                 load_unified_manifest(resolved_root_path, deadline_monotonic=deadline_monotonic)
                 if can_use_warm_cache
                 else None
+            )
+            contract = (
+                _prepare_larger.resolve_warm_merkle_contract_fast(
+                    path,
+                    resolved_root_path,
+                    rm,
+                    cached_file_meta,
+                    manifest,
+                    deadline_monotonic=deadline_monotonic,
+                )
+                if warm_rm is not None and not cache_dirty
+                else resolve_prepare_merkle_contract(
+                    resolved_root_path, deadline_monotonic=deadline_monotonic
+                )
             )
             if contract is not None:
                 manifest_merkle_root, manifest_source_address = contract

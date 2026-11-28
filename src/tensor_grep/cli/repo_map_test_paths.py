@@ -47,7 +47,10 @@ def _classification_parts(path: Path) -> tuple[tuple[str, ...], frozenset[str]]:
         return path.parts, _LEGACY_TEST_DIR_NAMES
 
 
-def _is_test_file(path: Path) -> bool:
+@lru_cache(maxsize=16384)
+def _is_test_file_cached(path_str: str, auth_root_str: str | None) -> bool:
+    del auth_root_str
+    path = Path(path_str)
     stem, suffix = path.stem, path.suffix.lower()
     if path.name.startswith("test_") or stem.endswith("_test"):
         return True
@@ -57,3 +60,13 @@ def _is_test_file(path: Path) -> bool:
         return True
     parts, dir_names = _classification_parts(path)
     return any(part in dir_names for part in parts)
+
+
+def _is_test_file(path: Path) -> bool:
+    auth_root = authenticated_content_root()
+    return _is_test_file_cached(str(path), str(auth_root) if auth_root is not None else None)
+
+
+from tensor_grep.cli.repo_map_cache import _MTIME_CACHE_CLEAR_REGISTRY  # noqa: E402
+
+_MTIME_CACHE_CLEAR_REGISTRY.append(_is_test_file_cached.cache_clear)

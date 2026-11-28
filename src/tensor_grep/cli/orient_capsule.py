@@ -9,12 +9,15 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import os
 import time
 from pathlib import Path
 from typing import Any
 
 from tensor_grep.cli import repo_map as _repo_map
 from tensor_grep.cli.symbols_cache import content_receipts_active
+
+_ORIENT_CACHE_REL_PATH = Path(".tg_cache") / "orient_v1" / "repo_map_cache.json"
 
 _CHARS_PER_TOKEN = 3.5
 
@@ -378,17 +381,40 @@ def _detect_vendored_subtrees(
     if not all_files:
         return {}
 
+    from tensor_grep.cli.repo_map_cache import get_request_graph_memo
+
+    memo = get_request_graph_memo()
+    memo_key = (
+        (str(root), len(all_files), all_files[0], all_files[-1]) if memo is not None else None
+    )
+    if memo is not None and memo_key is not None:
+        cached = memo["vendored_subtrees"].get(memo_key)
+        if cached is not None:
+            return {
+                k: {"reasons": list(v["reasons"]), "ignore_glob": v["ignore_glob"]}
+                for k, v in cached.items()
+            }
+
     from tensor_grep.cli.main import _BROAD_WORKSPACE_PROJECT_MARKERS
 
     # Candidate directories: every ancestor (strictly below root) of every scanned file. Bounded by
     # the already-scanned file set -- never an independent filesystem walk.
+    root_prefix = str(root).rstrip("\\/") + os.sep
+    all_rel_parts_map: dict[str, tuple[str, ...]] = {}
     candidate_dirs: set[Path] = set()
     for file_str in all_files:
-        try:
-            rel = Path(file_str).relative_to(root)
-        except ValueError:
-            continue
-        parts = rel.parts[:-1]
+        if file_str.startswith(root_prefix):
+            rel_str = file_str[len(root_prefix) :]
+            raw_parts = tuple(p for p in rel_str.split(os.sep) if p)
+            if not raw_parts:
+                continue
+        else:
+            try:
+                raw_parts = Path(file_str).relative_to(root).parts
+            except ValueError:
+                continue
+        all_rel_parts_map[file_str] = raw_parts
+        parts = raw_parts[:-1]
         for i in range(1, len(parts) + 1):
             candidate_dirs.add(Path(*parts[:i]))
     if not candidate_dirs:
@@ -483,18 +509,12 @@ def _detect_vendored_subtrees(
     # pathological on WSL 9p mounts (profile 2026-07-11). A file not lexically under root never
     # contributed a candidate dir, so it cannot belong to any detected subtree -- skipping it here is
     # consistent with how the subtrees were found.
-    all_rel_parts: list[tuple[str, tuple[str, ...]]] = []
-    for f in all_files:
-        try:
-            all_rel_parts.append((f, Path(f).relative_to(root).parts))
-        except ValueError:
-            continue
-    code_rel_parts: list[tuple[str, tuple[str, ...]]] = []
-    for f in code_file_set:
-        try:
-            code_rel_parts.append((f, Path(f).relative_to(root).parts))
-        except ValueError:
-            continue
+    all_rel_parts: list[tuple[str, tuple[str, ...]]] = [
+        (f, rel_parts) for f in all_files if (rel_parts := all_rel_parts_map.get(f)) is not None
+    ]
+    code_rel_parts: list[tuple[str, tuple[str, ...]]] = [
+        (f, rel_parts) for f in code_file_set if (rel_parts := all_rel_parts_map.get(f)) is not None
+    ]
 
     skill_leaf_dirs: set[Path] = set()
     for rel_dir in skill_candidate_dirs:
@@ -635,6 +655,15 @@ def _detect_vendored_subtrees(
 
         result[str(abs_dir)] = {"reasons": reasons, "ignore_glob": f"{rel_dir.as_posix()}/**"}
 
+    if (
+        memo is not None
+        and memo_key is not None
+        and not (deadline_hit is not None and deadline_hit.hit)
+    ):
+        memo["vendored_subtrees"][memo_key] = {
+            k: {"reasons": list(v["reasons"]), "ignore_glob": v["ignore_glob"]}
+            for k, v in result.items()
+        }
     return result
 
 
@@ -771,15 +800,16 @@ def _central_files_from_map(
     if deweighted_trees is None:
         deweighted_trees = _detect_vendored_subtrees(rm) if auto_deweight else {}
     tree_roots = list(deweighted_trees.keys())
-    for source in list(centrality):
-        candidate = Path(source)
-        for tree_root in tree_roots:
-            try:
-                candidate.relative_to(tree_root)
-            except ValueError:
-                continue
-            centrality[source] *= _DEWEIGHT_FACTOR
-            break
+    if tree_roots:
+        for source in list(centrality):
+            candidate = Path(source)
+            for tree_root in tree_roots:
+                try:
+                    candidate.relative_to(tree_root)
+                except ValueError:
+                    continue
+                centrality[source] *= _DEWEIGHT_FACTOR
+                break
     ranked = sorted(code_files, key=lambda source: (-centrality[source], source))
     result: list[dict[str, Any]] = []
     for file_path in ranked[:max_central_files]:
@@ -959,6 +989,143 @@ def _apply_ignore_globs(rm: dict[str, Any], ignore: tuple[str, ...]) -> dict[str
     return filtered
 
 
+def _sync_orient_manifest_view(
+    path: str | Path,
+    rm: dict[str, Any],
+    file_meta: dict[str, dict[str, Any]] | None,
+    deadline_monotonic: float | None,
+) -> None:
+    from tensor_grep.cli import prepare_larger as _prepare_larger
+    from tensor_grep.cli import unified_cache as _unified_cache
+
+    root = _repo_map._resolved_input_path(path)
+    if not _repo_map._is_dir_with_receipt(root):
+        return
+    manifest = _unified_cache.load_unified_manifest(root, deadline_monotonic=deadline_monotonic)
+    contract = _prepare_larger.resolve_warm_merkle_contract_fast(
+        str(path),
+        root,
+        rm,
+        file_meta,
+        manifest,
+        view_name="orient_v1",
+        deadline_monotonic=deadline_monotonic,
+    )
+    if contract is None:
+        return
+    merkle_root, source_address = contract
+    scan_limit = rm.get("scan_limit")
+    rm_truncated = bool(
+        isinstance(scan_limit, dict) and scan_limit.get("possibly_truncated")
+    ) or bool(rm.get("possibly_truncated"))
+    orient_fp = _unified_cache.compute_view_artifact_fingerprint(root, "orient_v1")
+    ready = (
+        not bool(rm.get("partial"))
+        and not bool(rm.get("unreadable_paths"))
+        and not rm_truncated
+        and orient_fp is not None
+    )
+    updates: dict[str, tuple[bool, int]] = {"orient_v1": (ready, 1)}
+    fps: dict[str, str | None] = {"orient_v1": orient_fp}
+    if ready:
+        updates["symbols_v1"] = (True, 1)
+    _unified_cache.update_view_states(
+        root,
+        merkle_root,
+        updates,
+        source_address=source_address,
+        deadline_monotonic=deadline_monotonic,
+        artifact_fingerprints=fps,
+    )
+
+
+def _load_or_build_orient_repo_map(
+    path: str | Path,
+    *,
+    effective_max_repo_files: int,
+    deadline_monotonic: float | None,
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]] | None, bool, bool]:
+    from tensor_grep.cli import prepare_service as _prepare_service
+
+    can_use_cache = not content_receipts_active()
+    if can_use_cache:
+        for cache_rel in (_ORIENT_CACHE_REL_PATH, _prepare_service._PREPARE_CACHE_REL_PATH):
+            warm_rm, _floors, warm_meta, cache_dirty = _prepare_service._load_warm_prepare_cache(
+                str(path),
+                effective_max_repo_files,
+                deadline_monotonic,
+                cache_rel_path=cache_rel,
+                allow_lazy=False,
+            )
+            if warm_rm is not None:
+                if (
+                    (cache_dirty or cache_rel != _ORIENT_CACHE_REL_PATH)
+                    and not warm_rm.get("partial")
+                    and not warm_rm.get("unreadable_paths")
+                ):
+                    saved = _prepare_service._save_warm_prepare_cache(
+                        str(path),
+                        effective_max_repo_files,
+                        warm_rm,
+                        {},
+                        warm_meta,
+                        deadline_monotonic,
+                        cache_rel_path=_ORIENT_CACHE_REL_PATH,
+                    )
+                    if saved:
+                        _sync_orient_manifest_view(path, warm_rm, warm_meta, deadline_monotonic)
+                return warm_rm, warm_meta, True, cache_dirty
+
+    pre_build_stats = (
+        _prepare_service._capture_pre_build_stats(
+            str(path), effective_max_repo_files, deadline_monotonic
+        )
+        if can_use_cache and deadline_monotonic is None
+        else None
+    )
+    rm = _repo_map.build_repo_map(
+        path, max_repo_files=effective_max_repo_files, deadline_monotonic=deadline_monotonic
+    )
+    cold_meta: dict[str, dict[str, Any]] | None = None
+    if (
+        can_use_cache
+        and pre_build_stats is not None
+        and not rm.get("partial")
+        and not rm.get("unreadable_paths")
+    ):
+        cold_meta = {
+            p: (
+                {
+                    "mtime_ns": st[0],
+                    "ctime_ns": st[1],
+                    "size": st[2],
+                    "oversized": True,
+                }
+                if st[3] is None
+                else {
+                    "mtime_ns": st[0],
+                    "ctime_ns": st[1],
+                    "size": st[2],
+                    "sha256": st[3],
+                }
+            )
+            for p, st in pre_build_stats[0].items()
+        }
+        saved = _prepare_service._save_warm_prepare_cache(
+            str(path),
+            effective_max_repo_files,
+            rm,
+            {},
+            cold_meta,
+            deadline_monotonic,
+            pre_build_stats=pre_build_stats,
+            cache_rel_path=_ORIENT_CACHE_REL_PATH,
+        )
+        if saved:
+            _sync_orient_manifest_view(path, rm, cold_meta, deadline_monotonic)
+    return rm, cold_meta, False, True
+
+
 def build_orient_capsule(
     path: str | Path = ".",
     *,
@@ -997,6 +1164,7 @@ def build_orient_capsule(
     scan time already is. Existing ``deadline_seconds``-only callers are unaffected: the fallback
     computation below is byte-identical to the prior behavior.
     """
+    from tensor_grep.cli import prepare_larger as _prepare_larger
     from tensor_grep.cli.repo_map import (
         DEFAULT_AGENT_REPO_MAP_LIMIT,
         _deadline_monotonic_from_seconds,
@@ -1007,17 +1175,46 @@ def build_orient_capsule(
     )
     if deadline_monotonic is None:
         deadline_monotonic = _deadline_monotonic_from_seconds(deadline_seconds)
-    rm = _repo_map.build_repo_map(
-        path, max_repo_files=effective_max_repo_files, deadline_monotonic=deadline_monotonic
+    _repo_map._resolved_path_str.cache_clear()
+    rm, file_meta, warm_hit, cache_dirty = _load_or_build_orient_repo_map(
+        path,
+        effective_max_repo_files=effective_max_repo_files,
+        deadline_monotonic=deadline_monotonic,
     )
-    return build_orient_capsule_from_map(
-        rm,
-        max_central_files=max_central_files,
-        max_snippet_files=max_snippet_files,
-        max_tokens=max_tokens,
-        render_profile=render_profile,
-        ignore=ignore,
-        auto_deweight=auto_deweight,
+    orient_config = {
+        "tier": "orient_v1",
+        "max_central_files": max_central_files,
+        "max_snippet_files": max_snippet_files,
+        "max_tokens": max_tokens,
+        "token_budget": max_tokens,
+        "max_repo_files": effective_max_repo_files,
+        "render_profile": render_profile,
+        "ignore": list(ignore),
+        "auto_deweight": bool(auto_deweight),
+        "max_parse_bytes": _repo_map._max_parse_bytes(),
+    }
+    return _prepare_larger.resolve_warm_prepare_capsule(
+        input_path=str(path),
+        query="orient",
+        max_repo_files=effective_max_repo_files,
+        rm=rm,
+        cached_file_meta=file_meta,
+        can_use_warm_cache=not content_receipts_active() and deadline_monotonic is None,
+        warm_hit=warm_hit,
+        cache_dirty=cache_dirty,
+        deadline_monotonic=deadline_monotonic,
+        capsules_rel_path=_prepare_larger._ORIENT_CAPSULES_REL_PATH,
+        view_name="orient_v1",
+        capsule_config=orient_config,
+        build_capsule_fn=lambda: build_orient_capsule_from_map(
+            rm,
+            max_central_files=max_central_files,
+            max_snippet_files=max_snippet_files,
+            max_tokens=max_tokens,
+            render_profile=render_profile,
+            ignore=ignore,
+            auto_deweight=auto_deweight,
+        ),
     )
 
 

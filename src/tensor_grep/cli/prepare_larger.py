@@ -1,14 +1,17 @@
 """LARGER-style lazy lexical seeding and 1-2 hop ego-subgraph hydration for `tg prepare`."""
 
 import hashlib
+import hmac
+import json
 import os
 import re
 import subprocess
 import time
 from collections import deque
+from collections.abc import Callable, Iterable, Mapping
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 _LARGER_LAZY_MIN_FILES = 64
 _LARGER_SEED_CAP = 16
@@ -60,6 +63,46 @@ def build_config_meta(
                 "size": stat_key[2],
                 "sha256": digest,
             }
+    return meta
+
+
+def build_file_meta(
+    file_paths: Iterable[str],
+    *,
+    cache_root: Path,
+    max_bytes: int,
+    deadline_monotonic: float | None = None,
+) -> dict[str, dict[str, Any]] | None:
+    from tensor_grep.cli import prepare_service as _prepare_service
+    from tensor_grep.io.confined import read_confined
+
+    meta: dict[str, dict[str, Any]] = {}
+    for f_str in file_paths:
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            return None
+        fp = Path(f_str)
+        stat_key = _prepare_service._lstat_regular_file(fp)
+        if stat_key is None:
+            return None
+        if stat_key[2] > max_bytes:
+            meta[f_str] = {
+                "mtime_ns": stat_key[0],
+                "ctime_ns": stat_key[1],
+                "size": stat_key[2],
+                "oversized": True,
+            }
+            continue
+        try:
+            content = read_confined(cache_root, fp, max_bytes)
+            digest = hashlib.sha256(content).hexdigest()
+        except OSError:
+            return None
+        meta[f_str] = {
+            "mtime_ns": stat_key[0],
+            "ctime_ns": stat_key[1],
+            "size": stat_key[2],
+            "sha256": digest,
+        }
     return meta
 
 
@@ -227,7 +270,7 @@ def _expand_larger_ego_files(
     list[dict[str, Any]],
     list[dict[str, Any]],
     dict[str, dict[str, Any]],
-    dict[str, tuple[int, int, int, str | None]],
+    dict[str, tuple[int, int | None, int, str | None]],
 ]:
     from tensor_grep.cli import prepare_service as _prepare_service
     from tensor_grep.cli import repo_map as _repo_map
@@ -244,7 +287,7 @@ def _expand_larger_ego_files(
     seen_norm: set[str] = set()
     parsed_paths, symbols, imports = [], [], []
     parsed_meta: dict[str, dict[str, Any]] = {}
-    pre_stats: dict[str, tuple[int, int, int, str | None]] = {}
+    pre_stats: dict[str, tuple[int, int | None, int, str | None]] = {}
     skip_parsed = already_parsed or set()
 
     while queue and len(seen_norm) < _LARGER_EGO_MAX_FILES:
@@ -339,7 +382,7 @@ def build_larger_lazy_repo_map(
     tuple[
         dict[str, Any],
         dict[str, dict[str, Any]],
-        tuple[dict[str, tuple[int, int, int, str | None]], dict[str, dict[str, Any]]],
+        tuple[dict[str, tuple[int, int | None, int, str | None]], dict[str, dict[str, Any]]],
     ]
     | None
 ):
@@ -412,6 +455,7 @@ def build_larger_lazy_repo_map(
     )
     _truncated = _capped and _cause == "project-files"
     rm = _repo_map._envelope(root)
+    query_key = " ".join(_larger_query_terms(query))
     rm.update({
         "files": source_files,
         "symbols": symbols,
@@ -420,6 +464,7 @@ def build_larger_lazy_repo_map(
         "related_paths": sorted(dict.fromkeys([*source_files, *tests])),
         "lazy_larger": True,
         "parsed_files": sorted(dict.fromkeys(parsed_paths)),
+        "hydrated_queries": [query_key] if (query_key and parsed_paths) else [],
         "scan_limit": {
             "max_repo_files": max_repo_files,
             "scanned_files": capped_count,
@@ -439,6 +484,8 @@ def hydrate_warm_larger_repo_map(
     file_meta: dict[str, dict[str, Any]] | None,
     query: str,
     deadline_monotonic: float | None,
+    *,
+    cache_dirty: bool = False,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]] | None, bool] | None:
     from tensor_grep.cli import repo_map as _repo_map
 
@@ -446,6 +493,10 @@ def hydrate_warm_larger_repo_map(
         return rm, file_meta, False
     root = _repo_map._resolved_input_path(path)
     if not _repo_map._is_dir_with_receipt(root):
+        return rm, file_meta, False
+    query_key = " ".join(_larger_query_terms(query))
+    hydrated_queries = [str(q) for q in (rm.get("hydrated_queries") or []) if isinstance(q, str)]
+    if not cache_dirty and query_key and query_key in hydrated_queries:
         return rm, file_meta, False
     already_parsed = {str(p) for p in (rm.get("parsed_files") or [])}
     context_files = [Path(p) for p in (rm.get("related_paths") or [])]
@@ -458,6 +509,10 @@ def hydrate_warm_larger_repo_map(
         if generation.connection is not None:
             generation.connection.close()
         return None
+    if not seed_files:
+        if generation.connection is not None:
+            generation.connection.close()
+        return rm, file_meta, False
     if not any(str(sf) not in already_parsed for sf in seed_files):
         if generation.connection is not None:
             generation.connection.close()
@@ -476,15 +531,351 @@ def hydrate_warm_larger_repo_map(
         if generation.connection is not None:
             generation.connection.close()
         return rm, file_meta, False
+    updated_queries = (
+        [*hydrated_queries, query_key][-32:]
+        if query_key and query_key not in hydrated_queries
+        else hydrated_queries
+    )
     updated_rm = {
         **rm,
         "symbols": [*(rm.get("symbols") or []), *new_symbols],
         "imports": [*(rm.get("imports") or []), *new_imports],
         "parsed_files": sorted(already_parsed | set(parsed_paths)),
+        "hydrated_queries": updated_queries,
     }
     updated_meta = {**(file_meta or {}), **parsed_meta}
     generation.finish(updated_rm, complete=False)
     return updated_rm, updated_meta, True
+
+
+def resolve_warm_merkle_contract_fast(
+    input_path: str,
+    resolved_root_path: Path,
+    rm: dict[str, Any],
+    cached_file_meta: dict[str, dict[str, Any]] | None,
+    manifest: dict[str, Any] | None,
+    *,
+    view_name: str = "prepare_v1",
+    deadline_monotonic: float | None = None,
+) -> tuple[str, dict[str, Any]] | None:
+    """Resolve ``(merkle_root, source_address)`` without re-walking when warm meta matches."""
+    from tensor_grep.cli import repo_map as _repo_map
+    from tensor_grep.cli.repo_map_fast_cache import resolve_canonical_cache_root
+    from tensor_grep.cli.unified_cache import (
+        build_source_address_contract_from_meta,
+        resolve_prepare_merkle_contract,
+    )
+
+    scan_limit = rm.get("scan_limit")
+    rm_truncated = bool(
+        isinstance(scan_limit, dict) and scan_limit.get("possibly_truncated")
+    ) or bool(rm.get("possibly_truncated"))
+    if (
+        cached_file_meta is not None
+        and not rm.get("partial")
+        and not rm.get("unreadable_paths")
+        and not rm_truncated
+        and isinstance(manifest, dict)
+    ):
+        try:
+            input_root = _repo_map._resolved_input_path(input_path)
+            canonical_root = resolve_canonical_cache_root(resolved_root_path)
+        except OSError:
+            input_root = None
+            canonical_root = None
+        view_entry = (manifest.get("views") or {}).get(view_name)
+        if (
+            input_root is not None
+            and canonical_root is not None
+            and input_root == canonical_root
+            and isinstance(view_entry, dict)
+            and view_entry.get("ready") is True
+        ):
+            fast_contract = build_source_address_contract_from_meta(
+                resolved_root_path, cached_file_meta
+            )
+            if fast_contract is not None and manifest.get("merkle_root") == fast_contract[0]:
+                return fast_contract
+    return resolve_prepare_merkle_contract(
+        resolved_root_path, deadline_monotonic=deadline_monotonic
+    )
+
+
+_PREPARE_CAPSULES_REL_PATH = Path(".tg_cache") / "prepare_v1" / "capsules_v1.json"
+_ORIENT_CAPSULES_REL_PATH = Path(".tg_cache") / "orient_v1" / "capsules_v1.json"
+_PREPARE_CAPSULES_MAX_BYTES = 8 * 1024 * 1024
+_PREPARE_CAPSULES_MAX_ENTRIES = 16
+
+
+def _sign_capsules(
+    secret: bytes,
+    payload_json: str,
+    *,
+    view_name: str,
+    capsules_rel_path: Path,
+) -> str:
+    domain = f"tg-prepare-capsules-v1\0{view_name}\0{capsules_rel_path.as_posix()}\0".encode()
+    return hmac.new(
+        secret,
+        domain + payload_json.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def _normalize_capsule_config(
+    view_name: str,
+    query: str,
+    max_repo_files: int,
+    capsule_config: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    raw_cfg = dict(capsule_config or {})
+    raw_cfg.setdefault("tier", view_name)
+    raw_cfg.setdefault("query", query)
+    raw_cfg.setdefault("max_repo_files", max_repo_files)
+    return cast(
+        "dict[str, Any]",
+        json.loads(json.dumps(raw_cfg, sort_keys=True, separators=(",", ":"), ensure_ascii=True)),
+    )
+
+
+def _capsule_entry_key(normalized_config: Mapping[str, Any]) -> str:
+    return json.dumps(normalized_config, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def _is_valid_cached_capsule(view_name: str, capsule: Any, *, query: str) -> bool:
+    if not isinstance(capsule, dict) or capsule.get("partial"):
+        return False
+    if view_name == "orient_v1":
+        return (
+            capsule.get("routing_reason") == "orient"
+            and isinstance(capsule.get("path"), str)
+            and isinstance(capsule.get("central_files"), list)
+            and isinstance(capsule.get("entry_points"), list)
+            and isinstance(capsule.get("symbol_map"), dict)
+            and isinstance(capsule.get("snippets"), list)
+            and type(capsule.get("token_estimate")) is int
+            and isinstance(capsule.get("token_budget_label"), str)
+            and isinstance(capsule.get("truncated"), bool)
+            and isinstance(capsule.get("deweighted_trees"), list)
+            and isinstance(capsule.get("auto_deweight"), bool)
+        )
+    if view_name == "prepare_v1":
+        return (
+            type(capsule.get("schema_version")) is int
+            and capsule.get("schema_version") == 1
+            and type(capsule.get("version")) is int
+            and capsule.get("version") == 1
+            and capsule.get("routing_reason") == "agent-context-capsule"
+            and capsule.get("query") == query
+            and isinstance(capsule.get("path"), str)
+            and isinstance(capsule.get("primary_target"), dict)
+            and isinstance(capsule.get("confidence"), dict)
+            and isinstance(capsule.get("validation_plan"), list)
+        )
+    return False
+
+
+def build_prepare_capsule_config(
+    *,
+    max_repo_files: int,
+    lazy_larger: bool,
+    max_parse_bytes: int,
+    lsp_confidence_boost: bool,
+    outbound_deps: bool,
+    inline_callers: bool,
+    rescue_call_site_evidence: bool = True,
+) -> dict[str, Any]:
+    return {
+        "tier": "prepare_v1",
+        "max_files": 3,
+        "max_sources": 5,
+        "max_tokens": 1200,
+        "token_budget": 1200,
+        "max_repo_files": max_repo_files,
+        "model": None,
+        "include_blast_radius": True,
+        "semantic_provider": "native",
+        "gpu_device_ids": None,
+        "include_git_history": False,
+        "ignore": [],
+        "plan_hops": False,
+        "grounding": "local",
+        "rerank": "off",
+        "lazy_larger": lazy_larger,
+        "max_parse_bytes": max_parse_bytes,
+        "lsp_confidence_boost": lsp_confidence_boost,
+        "outbound_deps": outbound_deps,
+        "inline_callers": inline_callers,
+        "rescue_call_site_evidence": rescue_call_site_evidence,
+    }
+
+
+def resolve_warm_prepare_capsule(
+    *,
+    input_path: str,
+    query: str,
+    max_repo_files: int,
+    rm: dict[str, Any],
+    cached_file_meta: dict[str, dict[str, Any]] | None,
+    can_use_warm_cache: bool,
+    warm_hit: bool,
+    cache_dirty: bool,
+    deadline_monotonic: float | None,
+    build_capsule_fn: Callable[[], dict[str, Any]],
+    capsules_rel_path: Path = _PREPARE_CAPSULES_REL_PATH,
+    view_name: str = "prepare_v1",
+    capsule_config: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return a Merkle-verified cached prepare/orient capsule or build and persist one."""
+    from tensor_grep.cli import prepare_service as _prepare_service
+    from tensor_grep.cli.repo_map_fast_cache import resolve_canonical_cache_root
+    from tensor_grep.cli.symbols_cache_io import cache_lock
+    from tensor_grep.cli.unified_cache import (
+        build_source_address_contract_from_meta,
+        load_unified_manifest,
+    )
+    from tensor_grep.io.confined import prepare_directory, publish_confined, read_confined
+
+    scan_limit = rm.get("scan_limit")
+    rm_truncated = bool(
+        isinstance(scan_limit, dict) and scan_limit.get("possibly_truncated")
+    ) or bool(rm.get("possibly_truncated"))
+    if (
+        not can_use_warm_cache
+        or rm.get("partial")
+        or rm.get("unreadable_paths")
+        or rm_truncated
+        or cached_file_meta is None
+    ):
+        return build_capsule_fn()
+
+    ctx = _prepare_service._prepare_cache_context(input_path)
+    if ctx is None:
+        return build_capsule_fn()
+    root, cache_root, signing_key = ctx
+    if root != resolve_canonical_cache_root(root):
+        return build_capsule_fn()
+
+    contract = build_source_address_contract_from_meta(cache_root, cached_file_meta)
+    if contract is None:
+        return build_capsule_fn()
+    merkle_root = contract[0]
+    capsules_path = cache_root / capsules_rel_path
+    artifact_rel_posix = capsules_rel_path.as_posix()
+    normalized_config = _normalize_capsule_config(view_name, query, max_repo_files, capsule_config)
+    entry_key = _capsule_entry_key(normalized_config)
+
+    existing_entries: dict[str, dict[str, Any]] = {}
+    if capsules_path.is_file():
+        try:
+            raw_bytes = read_confined(cache_root, capsules_path, _PREPARE_CAPSULES_MAX_BYTES)
+            envelope = json.loads(raw_bytes.decode("utf-8"))
+            if isinstance(envelope, dict) and set(envelope.keys()) == {"payload", "mac"}:
+                payload_json = envelope.get("payload")
+                mac = envelope.get("mac")
+                expected_mac = (
+                    _sign_capsules(
+                        signing_key,
+                        payload_json,
+                        view_name=view_name,
+                        capsules_rel_path=capsules_rel_path,
+                    )
+                    if isinstance(payload_json, str)
+                    else ""
+                )
+                if (
+                    isinstance(payload_json, str)
+                    and isinstance(mac, str)
+                    and hmac.compare_digest(expected_mac, mac)
+                ):
+                    data = json.loads(payload_json)
+                    if (
+                        isinstance(data, dict)
+                        and data.get("version") == 1
+                        and data.get("view_name") == view_name
+                        and data.get("artifact_rel_path") == artifact_rel_posix
+                        and data.get("merkle_root") == merkle_root
+                        and data.get("scope") == str(root)
+                        and not isinstance(data.get("max_repo_files"), bool)
+                        and data.get("max_repo_files") == max_repo_files
+                        and isinstance(data.get("capsules"), dict)
+                    ):
+                        for k, item in data["capsules"].items():
+                            if (
+                                isinstance(k, str)
+                                and isinstance(item, dict)
+                                and set(item.keys()) == {"config", "capsule"}
+                                and isinstance(item.get("config"), dict)
+                                and _is_valid_cached_capsule(
+                                    view_name,
+                                    item.get("capsule"),
+                                    query=str(item["config"].get("query", "")),
+                                )
+                            ):
+                                existing_entries[k] = item
+        except (OSError, ValueError, TypeError):
+            existing_entries = {}
+
+    if warm_hit and not cache_dirty and entry_key in existing_entries:
+        manifest = load_unified_manifest(cache_root, deadline_monotonic=deadline_monotonic)
+        view_ready = (
+            isinstance(manifest, dict)
+            and manifest.get("merkle_root") == merkle_root
+            and (manifest.get("views") or {}).get(view_name, {}).get("ready") is True
+        )
+        if view_ready:
+            cached_entry = existing_entries[entry_key]
+            cached_capsule = cached_entry.get("capsule")
+            if (
+                isinstance(cached_capsule, dict)
+                and cached_entry.get("config") == normalized_config
+                and _is_valid_cached_capsule(view_name, cached_capsule, query=query)
+            ):
+                return dict(cached_capsule)
+
+    capsule = build_capsule_fn()
+    if not _is_valid_cached_capsule(view_name, capsule, query=query) or (
+        deadline_monotonic is not None and time.monotonic() >= deadline_monotonic
+    ):
+        return capsule
+
+    existing_entries[entry_key] = {"config": normalized_config, "capsule": capsule}
+    if len(existing_entries) > _PREPARE_CAPSULES_MAX_ENTRIES:
+        for oldest in list(existing_entries)[
+            : len(existing_entries) - _PREPARE_CAPSULES_MAX_ENTRIES
+        ]:
+            existing_entries.pop(oldest, None)
+    payload_obj = {
+        "version": 1,
+        "view_name": view_name,
+        "artifact_rel_path": artifact_rel_posix,
+        "merkle_root": merkle_root,
+        "scope": str(root),
+        "max_repo_files": max_repo_files,
+        "capsules": existing_entries,
+    }
+    payload_json = json.dumps(payload_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    envelope_bytes = json.dumps(
+        {
+            "payload": payload_json,
+            "mac": _sign_capsules(
+                signing_key,
+                payload_json,
+                view_name=view_name,
+                capsules_rel_path=capsules_rel_path,
+            ),
+        },
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("utf-8")
+    if len(envelope_bytes) <= _PREPARE_CAPSULES_MAX_BYTES:
+        try:
+            prepare_directory(cache_root, capsules_path.parent)
+            with cache_lock(cache_root, capsules_path, deadline_monotonic):
+                publish_confined(cache_root, capsules_path, envelope_bytes)
+        except (OSError, ValueError):
+            pass
+    return capsule
 
 
 def scope_lazy_rm(rm: dict[str, Any]) -> dict[str, Any]:
