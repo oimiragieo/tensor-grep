@@ -20,10 +20,12 @@ from __future__ import annotations
 import importlib
 import sys
 import threading
-from collections.abc import Callable
-from functools import lru_cache, wraps
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import wraps
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar, cast
 
 from tensor_grep.cli.lang_registry import source_snapshot_digest
 
@@ -85,9 +87,80 @@ def promote_verified_snapshot(path: str, digest: str) -> None:
 # reading), and a moved file / retargeted symlink mid-session could change what a given string
 # resolves to. Register its cache_clear in the same _MTIME_CACHE_CLEAR_REGISTRY sweep the parse
 # cache uses so a daemon session refresh/detected-staleness flushes it too.
-@lru_cache(maxsize=8192)
 def _resolved_path_str_live(path_str: str) -> str:
     return str(Path(path_str).resolve())
+
+
+def _current_memo_owner() -> tuple[int, int | None]:
+    task_id: int | None = None
+    asyncio_mod = sys.modules.get("asyncio")
+    if asyncio_mod is not None:
+        try:
+            task = asyncio_mod.current_task()
+        except RuntimeError:
+            task = None
+        if task is not None:
+            task_id = id(task)
+    return (threading.get_ident(), task_id)
+
+
+_REQUEST_GRAPH_MEMO: ContextVar[tuple[tuple[int, int | None], dict[str, dict[Any, Any]]] | None] = (
+    ContextVar("tg_request_graph_memo", default=None)
+)
+
+
+def get_request_graph_memo() -> dict[str, dict[Any, Any]] | None:
+    from tensor_grep.cli.symbols_cache import content_receipts_active
+
+    if content_receipts_active():
+        return None
+    entry = _REQUEST_GRAPH_MEMO.get()
+    if entry is None:
+        return None
+    owner, memo = entry
+    if owner != _current_memo_owner():
+        return None
+    return memo
+
+
+@contextmanager
+def request_graph_memo() -> Iterator[dict[str, dict[Any, Any]] | None]:
+    """Activate an isolated per-request graph/import-resolution memo when receipts are inactive."""
+    from tensor_grep.cli.symbols_cache import content_receipts_active
+
+    if content_receipts_active():
+        token = _REQUEST_GRAPH_MEMO.set(None)
+        try:
+            yield None
+        finally:
+            _REQUEST_GRAPH_MEMO.reset(token)
+        return
+    owner = _current_memo_owner()
+    existing = _REQUEST_GRAPH_MEMO.get()
+    if existing is not None and existing[0] == owner:
+        yield existing[1]
+        return
+    memo: dict[str, dict[Any, Any]] = {
+        "py_candidates": {},
+        "candidate_evidence": {},
+        "confirm_edges": {},
+        "git_cochanges": {},
+        "vendored_subtrees": {},
+        "resolved_raw_imports": {},
+        "resolved_paths": {},
+    }
+    token = _REQUEST_GRAPH_MEMO.set((owner, memo))
+    try:
+        yield memo
+    finally:
+        _REQUEST_GRAPH_MEMO.reset(token)
+
+
+class _ResolvedPathCacheInfo(NamedTuple):
+    hits: int
+    misses: int
+    maxsize: int | None
+    currsize: int
 
 
 class _ResolvedPathStr:
@@ -100,13 +173,37 @@ class _ResolvedPathStr:
 
         if authenticated_content_sizes_active() or authenticated_scan_paths() is not None:
             return str(resolved_input_path(path_str))
+        memo = get_request_graph_memo()
+        if memo is not None:
+            resolved_cache = memo["resolved_paths"]
+            stats = memo.setdefault("_resolved_path_stats", {"hits": 0, "misses": 0})
+            cached = resolved_cache.get(path_str)
+            if cached is None:
+                stats["misses"] = int(stats.get("misses", 0)) + 1
+                cached = _resolved_path_str_live(path_str)
+                resolved_cache[path_str] = cached
+            else:
+                stats["hits"] = int(stats.get("hits", 0)) + 1
+            return str(cached)
         return _resolved_path_str_live(path_str)
 
     def cache_clear(self) -> None:
-        _resolved_path_str_live.cache_clear()
+        memo = get_request_graph_memo()
+        if memo is not None:
+            memo["resolved_paths"].clear()
+            memo.pop("_resolved_path_stats", None)
 
-    def cache_info(self) -> Any:
-        return _resolved_path_str_live.cache_info()
+    def cache_info(self) -> _ResolvedPathCacheInfo:
+        memo = get_request_graph_memo()
+        if memo is None:
+            return _ResolvedPathCacheInfo(0, 0, 0, 0)
+        stats = memo.get("_resolved_path_stats") or {}
+        return _ResolvedPathCacheInfo(
+            int(stats.get("hits", 0)),
+            int(stats.get("misses", 0)),
+            None,
+            len(memo["resolved_paths"]),
+        )
 
 
 _resolved_path_str = _ResolvedPathStr()

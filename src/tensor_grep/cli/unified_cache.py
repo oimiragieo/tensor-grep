@@ -12,6 +12,7 @@ import hmac
 import json
 import os
 import stat
+import sys
 import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
@@ -47,6 +48,7 @@ _VIEW_DEFAULT_PATHS: dict[str, str] = {
     "hybrid_v1": ".tg_cache/hybrid_v1/index.sqlite3",
     "index_v1": ".tg_cache/index_v1",
     "prepare_v1": ".tg_cache/prepare_v1/repo_map_cache.json",
+    "orient_v1": ".tg_cache/orient_v1/repo_map_cache.json",
 }
 
 
@@ -92,6 +94,77 @@ def _sign_manifest(secret: bytes, payload_json: str) -> str:
         b"tg-unified-manifest-v1\0" + payload_json.encode("utf-8"),
         hashlib.sha256,
     ).hexdigest()
+
+
+_WIN_FILE_BASIC_INFO_READER: Any = None
+
+
+def _windows_change_time_ns_from_handle(os_handle: int) -> int | None:
+    if os.name != "nt" or sys.platform != "win32":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    global _WIN_FILE_BASIC_INFO_READER
+    if _WIN_FILE_BASIC_INFO_READER is None:
+
+        class _FileBasicInfo(ctypes.Structure):
+            _fields_ = [
+                ("CreationTime", ctypes.c_int64),
+                ("LastAccessTime", ctypes.c_int64),
+                ("LastWriteTime", ctypes.c_int64),
+                ("ChangeTime", ctypes.c_int64),
+                ("FileAttributes", wintypes.DWORD),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        get_info = kernel32.GetFileInformationByHandleEx
+        get_info.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+        get_info.restype = wintypes.BOOL
+        create_file = kernel32.CreateFileW
+        create_file.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.HANDLE,
+        ]
+        create_file.restype = wintypes.HANDLE
+        close_handle = kernel32.CloseHandle
+        close_handle.argtypes = [wintypes.HANDLE]
+        close_handle.restype = wintypes.BOOL
+        _WIN_FILE_BASIC_INFO_READER = (_FileBasicInfo, get_info, create_file, close_handle)
+
+    info_cls, get_info, _create_file, _close_handle = _WIN_FILE_BASIC_INFO_READER
+    info = info_cls()
+    if not get_info(os_handle, 0, ctypes.byref(info), ctypes.sizeof(info)):
+        return None
+    if info.FileAttributes & _REPARSE_ATTR or info.ChangeTime <= 0:
+        return None
+    return int((info.ChangeTime - 116444736000000000) * 100)
+
+
+def _windows_change_time_ns_for_path(path: Path) -> int | None:
+    if os.name != "nt" or sys.platform != "win32":
+        return None
+    import ctypes
+
+    _windows_change_time_ns_from_handle(0)
+    info_cls, get_info, create_file, close_handle = _WIN_FILE_BASIC_INFO_READER
+    handle = create_file(str(path), 0x80, 7, None, 3, 0x02200000, None)
+    if handle == ctypes.c_void_p(-1).value:
+        return None
+    try:
+        info = info_cls()
+        if not get_info(handle, 0, ctypes.byref(info), ctypes.sizeof(info)):
+            return None
+        if info.FileAttributes & _REPARSE_ATTR or info.ChangeTime <= 0:
+            return None
+        return int((info.ChangeTime - 116444736000000000) * 100)
+    finally:
+        close_handle(handle)
 
 
 def _validate_stat_regular(
@@ -152,7 +225,33 @@ def _consume_opened_regular_fd(
             raise OSError("confined opened object identity mismatch")
         result: Any
         if mode == "stat":
-            result = (int(opened.st_mtime_ns), int(opened.st_size))
+            change_token: int | str
+            if os.name == "nt" and sys.platform == "win32":
+                import msvcrt
+
+                win_change_ns = _windows_change_time_ns_from_handle(
+                    msvcrt.get_osfhandle(handle.fileno())
+                )
+                if win_change_ns is not None:
+                    change_token = win_change_ns
+                else:
+                    # Fail closed when NTFS ChangeTime is unavailable: never trust st_ctime_ns;
+                    # bind the leaf token to the opened file's actual SHA-256 bytes instead.
+                    limit = max_bytes if max_bytes is not None else _MAX_ARTIFACT_HASH_BYTES
+                    hasher = hashlib.sha256()
+                    total = 0
+                    while True:
+                        chunk = handle.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > limit:
+                            raise OSError("confined source exceeds byte limit")
+                        hasher.update(chunk)
+                    change_token = f"sha256:{hasher.hexdigest()}"
+            else:
+                change_token = int(opened.st_ctime_ns)
+            result = (int(opened.st_mtime_ns), change_token, int(opened.st_size))
         elif mode == "read":
             limit = max_bytes if max_bytes is not None else MANIFEST_MAX_BYTES
             chunks: list[bytes] = []
@@ -280,17 +379,17 @@ def _confined_regular_op(
         return result
 
 
-def collect_source_address_entries(
+def _collect_source_address_entries_with_change(
     repo_root: Path,
     files: Iterable[str | Path],
     *,
     strict: bool = False,
     deadline_monotonic: float | None = None,
-) -> list[tuple[str, int, int]]:
-    """Collect sorted ``(rel_posix_path, mtime_ns, size)`` entries for regular files."""
+) -> list[tuple[str, int, int | str, int]]:
+    """Collect sorted ``(rel_posix_path, mtime_ns, change_token, size)`` entries for regular files."""
     input_root = Path(repo_root).expanduser().resolve()
     resolved_root = resolve_canonical_cache_root(input_root)
-    entries_by_rel: dict[str, tuple[int, int]] = {}
+    entries_by_rel: dict[str, tuple[int, int | str, int]] = {}
     for raw in files:
         if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
             if strict:
@@ -318,26 +417,48 @@ def collect_source_address_entries(
             continue
         rel_posix = "/".join(rel_parts)
         try:
-            stat_pair = _confined_regular_op(resolved_root, abs_fp, mode="stat")
+            stat_tuple = _confined_regular_op(resolved_root, abs_fp, mode="stat")
         except OSError:
             if strict:
                 raise
             continue
-        entries_by_rel[rel_posix] = stat_pair
-    return [(rel, mtime_ns, size) for rel, (mtime_ns, size) in sorted(entries_by_rel.items())]
+        entries_by_rel[rel_posix] = stat_tuple
+    return [
+        (rel, mtime_ns, change_ns, size)
+        for rel, (mtime_ns, change_ns, size) in sorted(entries_by_rel.items())
+    ]
+
+
+def collect_source_address_entries(
+    repo_root: Path,
+    files: Iterable[str | Path],
+    *,
+    strict: bool = False,
+    deadline_monotonic: float | None = None,
+) -> list[tuple[str, int, int]]:
+    """Collect sorted ``(rel_posix_path, mtime_ns, size)`` entries for regular files."""
+    return [
+        (rel, mtime_ns, size)
+        for rel, mtime_ns, _change_ns, size in _collect_source_address_entries_with_change(
+            repo_root,
+            files,
+            strict=strict,
+            deadline_monotonic=deadline_monotonic,
+        )
+    ]
 
 
 def compute_generation_merkle_root(
     repo_root: Path,
     files: Iterable[str | Path],
 ) -> str:
-    """Compute a deterministic SHA-256 Merkle root from sorted relpaths, mtime_ns, and size."""
-    entries = collect_source_address_entries(repo_root, files)
+    """Compute a deterministic SHA-256 Merkle root from sorted relpaths, mtime_ns, change_ns, and size."""
+    entries = _collect_source_address_entries_with_change(repo_root, files)
     if not entries:
         return hashlib.sha256(b"tg-merkle-empty-v1\0").hexdigest()
     level: list[bytes] = [
-        hashlib.sha256(f"leaf\0{rel}\0{mtime_ns}\0{size}".encode()).digest()
-        for rel, mtime_ns, size in entries
+        hashlib.sha256(f"leaf\0{rel}\0{mtime_ns}\0{change_ns}\0{size}".encode()).digest()
+        for rel, mtime_ns, change_ns, size in entries
     ]
     while len(level) > 1:
         if len(level) % 2 == 1:
@@ -359,7 +480,7 @@ def build_source_address_contract(
     """Build generation Merkle root and source-address contract dictionary."""
     scope_root = Path(repo_root).resolve()
     resolved_root = resolve_canonical_cache_root(scope_root)
-    entries = collect_source_address_entries(
+    entries = _collect_source_address_entries_with_change(
         scope_root,
         files,
         strict=strict,
@@ -369,8 +490,67 @@ def build_source_address_contract(
         merkle_root = hashlib.sha256(b"tg-merkle-empty-v1\0").hexdigest()
     else:
         level: list[bytes] = [
-            hashlib.sha256(f"leaf\0{rel}\0{mtime_ns}\0{size}".encode()).digest()
-            for rel, mtime_ns, size in entries
+            hashlib.sha256(f"leaf\0{rel}\0{mtime_ns}\0{change_ns}\0{size}".encode()).digest()
+            for rel, mtime_ns, change_ns, size in entries
+        ]
+        while len(level) > 1:
+            if len(level) % 2 == 1:
+                level.append(level[-1])
+            level = [
+                hashlib.sha256(b"node\0" + level[i] + level[i + 1]).digest()
+                for i in range(0, len(level), 2)
+            ]
+        merkle_root = level[0].hex()
+    contract = {
+        "scheme": SOURCE_ADDRESS_SCHEME,
+        "root": str(resolved_root),
+        "file_count": len(entries),
+        "merkle_root": merkle_root,
+    }
+    return merkle_root, contract
+
+
+def build_source_address_contract_from_meta(
+    repo_root: Path,
+    file_meta: Mapping[str, Mapping[str, Any]],
+) -> tuple[str, dict[str, Any]] | None:
+    """Build canonical ``(merkle_root, source_address)`` from pre-stat'd ``file_meta`` entries."""
+    scope_root = Path(repo_root).resolve()
+    resolved_root = resolve_canonical_cache_root(scope_root)
+    entries_by_rel: dict[str, tuple[int, int, int]] = {}
+    for raw_path, meta in file_meta.items():
+        if not isinstance(meta, Mapping):
+            return None
+        mtime_ns = meta.get("mtime_ns")
+        ctime_ns = meta.get("ctime_ns")
+        size = meta.get("size")
+        if (
+            isinstance(mtime_ns, bool)
+            or not isinstance(mtime_ns, int)
+            or isinstance(ctime_ns, bool)
+            or not isinstance(ctime_ns, int)
+            or isinstance(size, bool)
+            or not isinstance(size, int)
+        ):
+            return None
+        fp = Path(raw_path)
+        if not fp.is_absolute() or ".." in fp.parts:
+            return None
+        try:
+            rel_parts = _confined_relative_parts(resolved_root, fp)
+        except (OSError, ValueError):
+            return None
+        entries_by_rel["/".join(rel_parts)] = (mtime_ns, ctime_ns, size)
+    entries = [
+        (rel, mtime_ns, change_ns, size)
+        for rel, (mtime_ns, change_ns, size) in sorted(entries_by_rel.items())
+    ]
+    if not entries:
+        merkle_root = hashlib.sha256(b"tg-merkle-empty-v1\0").hexdigest()
+    else:
+        level: list[bytes] = [
+            hashlib.sha256(f"leaf\0{rel}\0{mtime_ns}\0{change_ns}\0{size}".encode()).digest()
+            for rel, mtime_ns, change_ns, size in entries
         ]
         while len(level) > 1:
             if len(level) % 2 == 1:
@@ -470,6 +650,7 @@ def compute_view_artifact_fingerprint(repo_root: Path, view_name: str) -> str | 
         "symbols_v1": Path(".tg_cache") / "symbols_v1" / "metadata.sqlite3",
         "graph_v1": Path(".tg_cache") / "graph_v1" / "incremental_edges.sqlite3",
         "prepare_v1": Path(".tg_cache") / "prepare_v1" / "repo_map_cache.json",
+        "orient_v1": Path(".tg_cache") / "orient_v1" / "repo_map_cache.json",
     }
     if view_name in rel_map:
         return _hash_confined_regular_artifact(resolved_root, resolved_root / rel_map[view_name])
@@ -625,6 +806,7 @@ def check_view_freshness(
             "symbols_v1",
             "graph_v1",
             "prepare_v1",
+            "orient_v1",
         ):
             if resolved_root is None:
                 is_fresh = False
@@ -695,6 +877,7 @@ def save_unified_manifest(
                     "symbols_v1",
                     "graph_v1",
                     "prepare_v1",
+                    "orient_v1",
                 ):
                     fp = compute_view_artifact_fingerprint(resolved_root, view_name)
                     recorded_fp = entry.get("artifact_fingerprint")

@@ -45,10 +45,31 @@ def _resolve_raw_import_entry(
     repo_root: _repo_map.Path | str | None,
     language_id: str,
 ) -> dict[str, Any]:
+    from tensor_grep.cli.repo_map_cache import get_request_graph_memo
+
     module = str(entry.get("module", ""))
     line = int(entry.get("line", 0) or 0)
     dynamic = bool(entry.get("dynamic", False))
     dynamic_unresolved = bool(entry.get("dynamic_unresolved", False))
+    memo = get_request_graph_memo()
+    cache_key: tuple[Any, ...] | None = None
+    if memo is not None:
+        raw_names = entry.get("names")
+        names_key = tuple(str(n) for n in raw_names) if isinstance(raw_names, (list, tuple)) else ()
+        cache_key = (
+            str(importer_path),
+            module,
+            line,
+            dynamic,
+            dynamic_unresolved,
+            int(entry.get("level", 0) or 0),
+            names_key,
+            str(repo_root) if repo_root is not None else None,
+            language_id,
+        )
+        cached = memo["resolved_raw_imports"].get(cache_key)
+        if cached is not None:
+            return dict(cached)
 
     if dynamic_unresolved:
         # #93 SUB-1: the module argument isn't a static string literal (e.g.
@@ -182,6 +203,8 @@ def _resolve_raw_import_entry(
         # `.get("dynamic", False)`, not a hard subscript.
         result["dynamic"] = dynamic
         result["dynamic_unresolved"] = dynamic_unresolved
+    if memo is not None and cache_key is not None:
+        memo["resolved_raw_imports"][cache_key] = dict(result)
     return result
 
 

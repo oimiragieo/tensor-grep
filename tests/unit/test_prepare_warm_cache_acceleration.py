@@ -643,3 +643,600 @@ def test_cold_prepare_persists_complete_rm_even_if_floor_hits_deadline(
     )
     assert payload.get("partial") is True
     assert (tmp_path / prepare_service._PREPARE_CACHE_REL_PATH).exists()
+
+
+def _make_larger_ranked_repo(root: Path, count: int = 72) -> tuple[Path, Path]:
+    (root / ".git").mkdir()
+    src = root / "src"
+    tests = root / "tests"
+    src.mkdir()
+    tests.mkdir()
+    for idx in range(count):
+        (src / f"mod_{idx:03d}.py").write_text(
+            f"def item_fn_{idx:03d}(x: int) -> int:\n    return x + {idx}\n",
+            encoding="utf-8",
+        )
+    hub = src / "mod_010.py"
+    hub.write_text(
+        "def compute_invoice_total(items):\n    return sum(items)\n",
+        encoding="utf-8",
+    )
+    caller = src / "mod_011.py"
+    caller.write_text(
+        "from src.mod_010 import compute_invoice_total\n\n"
+        "def run_billing(items):\n"
+        "    return compute_invoice_total(items)\n",
+        encoding="utf-8",
+    )
+    (tests / "test_mod_010.py").write_text(
+        "from src.mod_010 import compute_invoice_total\n\n"
+        "def test_invoice():\n"
+        "    assert compute_invoice_total([1, 2]) == 3\n",
+        encoding="utf-8",
+    )
+    return hub, caller
+
+
+def test_warm_prepare_manifest_fastpath_skips_parse_and_preserves_ranking_parity(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Warm prepare with ready manifest skips AST parses + redundant Merkle walks with parity."""
+    from tensor_grep.cli import unified_cache
+
+    _make_larger_ranked_repo(tmp_path, count=72)
+
+    cold = prepare_service._build_prepare_payload(
+        path=str(tmp_path),
+        query="compute_invoice_total",
+        claim=False,
+    )
+    manifest = unified_cache.load_unified_manifest(tmp_path)
+    assert manifest is not None
+    assert manifest["views"]["prepare_v1"]["ready"] is True
+    assert (tmp_path / ".tg_cache" / "prepare_v1" / "capsules_v1.json").is_file()
+
+    parse_calls: list[str] = []
+    merkle_walk_calls = 0
+    orig_parse = repo_map._imports_and_symbols_for_path
+    orig_merkle = unified_cache.resolve_prepare_merkle_contract
+
+    def spy_parse(path: Path, *args, **kwargs):
+        parse_calls.append(str(path))
+        return orig_parse(path, *args, **kwargs)
+
+    def spy_merkle(*args, **kwargs):
+        nonlocal merkle_walk_calls
+        merkle_walk_calls += 1
+        return orig_merkle(*args, **kwargs)
+
+    monkeypatch.setattr(repo_map, "_imports_and_symbols_for_path", spy_parse)
+    monkeypatch.setattr(unified_cache, "resolve_prepare_merkle_contract", spy_merkle)
+
+    warm = prepare_service._build_prepare_payload(
+        path=str(tmp_path),
+        query="compute_invoice_total",
+        claim=False,
+    )
+    assert parse_calls == []
+    assert merkle_walk_calls == 0
+    assert warm["primary_target"] == cold["primary_target"]
+    assert warm["alternative_targets"] == cold["alternative_targets"]
+    assert warm["confidence"] == cold["confidence"]
+    assert warm["blast_radius_floor"]["top_callers"] == cold["blast_radius_floor"]["top_callers"]
+
+
+def test_warm_prepare_capsules_cache_invalidates_on_file_edit_and_tamper(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """File edits or tampered capsules_v1.json MAC invalidate warm capsule reuse cleanly."""
+    hub, _caller = _make_larger_ranked_repo(tmp_path, count=72)
+    cold = prepare_service._build_prepare_payload(
+        path=str(tmp_path),
+        query="compute_invoice_total",
+        claim=False,
+    )
+    assert cold["primary_target"]["symbol"] == "compute_invoice_total"
+
+    capsules_path = tmp_path / ".tg_cache" / "prepare_v1" / "capsules_v1.json"
+    envelope = json.loads(capsules_path.read_text(encoding="utf-8"))
+    envelope["mac"] = "0" * 64
+    capsules_path.write_text(json.dumps(envelope), encoding="utf-8")
+
+    rebuilt_calls = 0
+    from tensor_grep.cli import agent_capsule
+
+    orig_from_map = agent_capsule.build_agent_capsule_from_map
+
+    def spy_from_map(*args, **kwargs):
+        nonlocal rebuilt_calls
+        rebuilt_calls += 1
+        return orig_from_map(*args, **kwargs)
+
+    monkeypatch.setattr(agent_capsule, "build_agent_capsule_from_map", spy_from_map)
+
+    after_tamper = prepare_service._build_prepare_payload(
+        path=str(tmp_path),
+        query="compute_invoice_total",
+        claim=False,
+    )
+    assert rebuilt_calls == 1
+    assert after_tamper["primary_target"] == cold["primary_target"]
+
+    # Edit hub to rename the symbol -> Merkle root changes and invalidates cached capsule.
+    hub.write_text(
+        "def compute_invoice_total_v2(items):\n    return sum(items)\n",
+        encoding="utf-8",
+    )
+    st = hub.stat()
+    os.utime(hub, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+
+    rebuilt_calls = 0
+    after_edit = prepare_service._build_prepare_payload(
+        path=str(tmp_path),
+        query="compute_invoice_total_v2",
+        claim=False,
+    )
+    assert rebuilt_calls == 1
+    assert after_edit["primary_target"]["symbol"] == "compute_invoice_total_v2"
+
+
+def test_prepare_capsule_cache_keys_on_context_pack_config(tmp_path: Path) -> None:
+    """capsules_v1 hits on matching capsule_config and misses on any config mismatch."""
+    from tensor_grep.cli import prepare_larger
+
+    _make_larger_ranked_repo(tmp_path, count=72)
+    prepare_service._build_prepare_payload(
+        path=str(tmp_path),
+        query="compute_invoice_total",
+        claim=False,
+    )
+    warm_rm, _floors, warm_meta, dirty = prepare_service._load_warm_prepare_cache(
+        str(tmp_path), repo_map.DEFAULT_AGENT_REPO_MAP_LIMIT, None
+    )
+    assert warm_rm is not None and not dirty
+
+    builds = 0
+
+    def _build_stub(tag: str) -> dict:
+        nonlocal builds
+        builds += 1
+        return {
+            "version": 1,
+            "schema_version": 1,
+            "routing_reason": "agent-context-capsule",
+            "path": str(tmp_path),
+            "query": "compute_invoice_total",
+            "primary_target": {"symbol": tag},
+            "confidence": {"overall": 0.9},
+            "validation_plan": [],
+        }
+
+    cfg_a = prepare_larger.build_prepare_capsule_config(
+        max_repo_files=repo_map.DEFAULT_AGENT_REPO_MAP_LIMIT,
+        lazy_larger=False,
+        max_parse_bytes=repo_map._max_parse_bytes(),
+        lsp_confidence_boost=False,
+        outbound_deps=False,
+        inline_callers=False,
+        rescue_call_site_evidence=True,
+    )
+    r1 = prepare_larger.resolve_warm_prepare_capsule(
+        input_path=str(tmp_path),
+        query="compute_invoice_total",
+        max_repo_files=repo_map.DEFAULT_AGENT_REPO_MAP_LIMIT,
+        rm=warm_rm,
+        cached_file_meta=warm_meta,
+        can_use_warm_cache=True,
+        warm_hit=True,
+        cache_dirty=False,
+        deadline_monotonic=None,
+        capsule_config=cfg_a,
+        build_capsule_fn=lambda: _build_stub("cfg_a"),
+    )
+    assert builds == 1
+    assert r1["primary_target"]["symbol"] == "cfg_a"
+
+    # Matching config hits cache
+    r2 = prepare_larger.resolve_warm_prepare_capsule(
+        input_path=str(tmp_path),
+        query="compute_invoice_total",
+        max_repo_files=repo_map.DEFAULT_AGENT_REPO_MAP_LIMIT,
+        rm=warm_rm,
+        cached_file_meta=warm_meta,
+        can_use_warm_cache=True,
+        warm_hit=True,
+        cache_dirty=False,
+        deadline_monotonic=None,
+        capsule_config=cfg_a,
+        build_capsule_fn=lambda: _build_stub("should_not_run"),
+    )
+    assert builds == 1
+    assert r2["primary_target"]["symbol"] == "cfg_a"
+
+    # Changing max_files, token_budget, include_git_history, or rescue_call_site_evidence misses
+    for diff_cfg in (
+        {**cfg_a, "max_files": 5},
+        {**cfg_a, "token_budget": 2400},
+        {**cfg_a, "include_git_history": True},
+        {**cfg_a, "rescue_call_site_evidence": False},
+    ):
+        res = prepare_larger.resolve_warm_prepare_capsule(
+            input_path=str(tmp_path),
+            query="compute_invoice_total",
+            max_repo_files=repo_map.DEFAULT_AGENT_REPO_MAP_LIMIT,
+            rm=warm_rm,
+            cached_file_meta=warm_meta,
+            can_use_warm_cache=True,
+            warm_hit=True,
+            cache_dirty=False,
+            deadline_monotonic=None,
+            capsule_config=diff_cfg,
+            build_capsule_fn=lambda: _build_stub("diff"),
+        )
+        assert res["primary_target"]["symbol"] == "diff"
+    assert builds == 5
+
+
+def test_same_size_restored_mtime_edit_invalidates_prepare_and_capsules_without_monkeypatch(
+    tmp_path: Path,
+) -> None:
+    """Real same-size edit + restored mtime_ns is detected in prepare, merkle_root, and capsules."""
+    from tensor_grep.cli import unified_cache
+
+    _a_py, _b_py, c_py = _make_sample_repo(tmp_path)
+    orig_text = "def compute_alpha(items):\n    return len(items)\n"
+    new_text = "def compute_omega(items):\n    return sum(items)\n"
+    assert len(orig_text) == len(new_text)
+    c_py.write_text(orig_text, encoding="utf-8")
+    orig_st = c_py.stat()
+
+    cold = prepare_service._build_prepare_payload(
+        path=str(tmp_path),
+        query="compute_alpha",
+        claim=False,
+    )
+    assert cold["primary_target"]["symbol"] == "compute_alpha"
+    m1 = unified_cache.load_unified_manifest(tmp_path)
+    assert m1 is not None
+
+    # Same-size edit with restored mtime_ns (no monkeypatch!)
+    c_py.write_text(new_text, encoding="utf-8")
+    os.utime(c_py, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+
+    # Same query no longer finds compute_alpha in c_py, and new query finds compute_omega
+    after_same_query = prepare_service._build_prepare_payload(
+        path=str(tmp_path),
+        query="compute_alpha",
+        claim=False,
+    )
+    assert after_same_query["primary_target"]["symbol"] != "compute_alpha"
+    m2 = unified_cache.load_unified_manifest(tmp_path)
+    assert m2 is not None
+    assert m2["merkle_root"] != m1["merkle_root"]
+
+    after_new_query = prepare_service._build_prepare_payload(
+        path=str(tmp_path),
+        query="compute_omega",
+        claim=False,
+    )
+    assert after_new_query["primary_target"]["symbol"] == "compute_omega"
+
+
+def test_hydrated_queries_not_marked_when_zero_paths_parsed(tmp_path: Path, monkeypatch) -> None:
+    """hydrated_queries must not record a query if 0 paths were parsed."""
+    from tensor_grep.cli import prepare_larger
+
+    _make_larger_ranked_repo(tmp_path, count=72)
+    # Build initial lazy map cleanly
+    res = prepare_larger.build_larger_lazy_repo_map(
+        str(tmp_path), repo_map.DEFAULT_AGENT_REPO_MAP_LIMIT, "compute_invoice_total", None
+    )
+    assert res is not None
+    rm, file_meta, _pre = res
+    assert rm["hydrated_queries"] == ["compute_invoice_total"]
+
+    # Force _expand_larger_ego_files to parse 0 paths on a new query -> must NOT mark hydrated
+    monkeypatch.setattr(
+        prepare_larger,
+        "_expand_larger_ego_files",
+        lambda **_kw: ([], [], [], {}, {}),
+    )
+    hydrated = prepare_larger.hydrate_warm_larger_repo_map(
+        str(tmp_path), rm, file_meta, "mod_055", None
+    )
+    assert hydrated is not None
+    updated_rm, _updated_meta, dirty = hydrated
+    assert dirty is False
+    assert "mod_055" not in updated_rm["hydrated_queries"]
+
+    # Also test build_larger_lazy_repo_map with 0 parsed paths -> hydrated_queries is empty
+    res_empty = prepare_larger.build_larger_lazy_repo_map(
+        str(tmp_path), repo_map.DEFAULT_AGENT_REPO_MAP_LIMIT, "compute_invoice_total", None
+    )
+    assert res_empty is not None
+    assert res_empty[0]["hydrated_queries"] == []
+
+
+def test_request_graph_memo_isolated_across_async_tasks_and_receipts(tmp_path: Path) -> None:
+    """request_graph_memo isolates concurrent async tasks and disables memo when receipts active."""
+    import asyncio
+
+    from tensor_grep.cli.repo_map_cache import get_request_graph_memo, request_graph_memo
+    from tensor_grep.cli.symbols_cache import collect_content_receipts
+
+    async def _run_async() -> None:
+        with request_graph_memo() as parent_memo:
+            assert parent_memo is not None
+            parent_memo["git_cochanges"][("root", "a")] = {"from_parent"}
+
+            # Active receipts inside outer request_graph_memo must disable get_request_graph_memo
+            with collect_content_receipts():
+                assert get_request_graph_memo() is None
+                with request_graph_memo() as inner_memo:
+                    assert inner_memo is None
+            assert get_request_graph_memo() is parent_memo
+
+            async def _child(tag: str) -> set[str]:
+                # Inherited ContextVar from parent task must NOT leak parent's mutable dict
+                assert get_request_graph_memo() is None
+                with request_graph_memo() as child_memo:
+                    assert child_memo is not None
+                    assert child_memo is not parent_memo
+                    assert ("root", "a") not in child_memo["git_cochanges"]
+                    child_memo["git_cochanges"][("root", "a")] = {tag}
+                    await asyncio.sleep(0.01)
+                    return set(child_memo["git_cochanges"][("root", "a")])
+
+            r1, r2 = await asyncio.gather(_child("t1"), _child("t2"))
+            assert r1 == {"t1"}
+            assert r2 == {"t2"}
+            assert parent_memo["git_cochanges"][("root", "a")] == {"from_parent"}
+
+    asyncio.run(_run_async())
+
+
+def test_resolved_path_str_clears_across_prepare_when_symlink_retargeted(tmp_path: Path) -> None:
+    """Retargeting a symlink/junction between prepare requests never serves stale path resolution."""
+    import pytest
+
+    dir_a = tmp_path / "dir_a"
+    dir_b = tmp_path / "dir_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    (dir_a / "mod.py").write_text("def fn_a(): return 1\n", encoding="utf-8")
+    (dir_b / "mod.py").write_text("def fn_b(): return 2\n", encoding="utf-8")
+
+    link = tmp_path / "link_repo"
+    try:
+        link.symlink_to(dir_a, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation not permitted on this platform")
+
+    res_a = prepare_service._build_prepare_payload(path=str(link), query="fn_a", claim=False)
+    assert res_a["primary_target"]["symbol"] == "fn_a"
+    assert (
+        Path(repo_map._resolved_path_str(str(link / "mod.py"))).resolve()
+        == (dir_a / "mod.py").resolve()
+    )
+
+    # Retarget symlink to dir_b and run prepare on the SAME link_repo -> must see dir_b, NOT dir_a
+    link.unlink()
+    link.symlink_to(dir_b, target_is_directory=True)
+    res_b = prepare_service._build_prepare_payload(path=str(link), query="fn_b", claim=False)
+    assert res_b["primary_target"]["symbol"] == "fn_b"
+    res_b_for_a = prepare_service._build_prepare_payload(path=str(link), query="fn_a", claim=False)
+    assert res_b_for_a["primary_target"]["symbol"] != "fn_a"
+
+    assert (
+        Path(repo_map._resolved_path_str(str(link / "mod.py"))).resolve()
+        == (dir_b / "mod.py").resolve()
+    )
+
+
+def test_hydrate_warm_larger_does_not_mark_already_parsed_seed_query(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """When all seed_files are already in parsed_files, zero-parse hydration must not mark hydrated_queries."""
+    from tensor_grep.cli import prepare_larger
+
+    hub, _caller = _make_larger_ranked_repo(tmp_path, count=72)
+    res = prepare_larger.build_larger_lazy_repo_map(
+        str(tmp_path), repo_map.DEFAULT_AGENT_REPO_MAP_LIMIT, "compute_invoice_total", None
+    )
+    assert res is not None
+    rm, file_meta, _pre = res
+    assert str(hub) in rm["parsed_files"]
+
+    monkeypatch.setattr(
+        prepare_larger,
+        "_seed_larger_candidates",
+        lambda *_a, **_kw: ([hub], True),
+    )
+    hydrated = prepare_larger.hydrate_warm_larger_repo_map(
+        str(tmp_path), rm, file_meta, "brand_new_zero_parse_query", None
+    )
+    assert hydrated is not None
+    updated_rm, _updated_meta, dirty = hydrated
+    assert dirty is False
+    assert "brand new zero parse query" not in updated_rm["hydrated_queries"]
+    assert "brand_new_zero_parse_query" not in updated_rm["hydrated_queries"]
+
+
+def test_prepare_larger_rejects_unknown_view_and_malformed_capsules(tmp_path: Path) -> None:
+    """Unknown view_name or malformed prepare capsules are rejected on both save and load."""
+    from tensor_grep.cli import prepare_larger
+
+    _make_larger_ranked_repo(tmp_path, count=72)
+    prepare_service._build_prepare_payload(
+        path=str(tmp_path),
+        query="compute_invoice_total",
+        claim=False,
+    )
+    warm_rm, _floors, warm_meta, dirty = prepare_service._load_warm_prepare_cache(
+        str(tmp_path), repo_map.DEFAULT_AGENT_REPO_MAP_LIMIT, None
+    )
+    assert warm_rm is not None and not dirty
+
+    valid_prepare = {
+        "version": 1,
+        "schema_version": 1,
+        "routing_reason": "agent-context-capsule",
+        "path": str(tmp_path),
+        "query": "compute_invoice_total",
+        "primary_target": {"symbol": "compute_invoice_total"},
+        "confidence": {"overall": 0.9},
+        "validation_plan": [],
+    }
+    assert prepare_larger._is_valid_cached_capsule(
+        "prepare_v1", valid_prepare, query="compute_invoice_total"
+    )
+    assert not prepare_larger._is_valid_cached_capsule(
+        "unknown_view", valid_prepare, query="compute_invoice_total"
+    )
+    missing_schema = {k: v for k, v in valid_prepare.items() if k != "schema_version"}
+    missing_routing = {k: v for k, v in valid_prepare.items() if k != "routing_reason"}
+    assert not prepare_larger._is_valid_cached_capsule(
+        "prepare_v1", missing_schema, query="compute_invoice_total"
+    )
+    assert not prepare_larger._is_valid_cached_capsule(
+        "prepare_v1", missing_routing, query="compute_invoice_total"
+    )
+
+    unknown_rel = Path(".tg_cache") / "unknown_v1" / "capsules_v1.json"
+    out_unknown = prepare_larger.resolve_warm_prepare_capsule(
+        input_path=str(tmp_path),
+        query="compute_invoice_total",
+        max_repo_files=repo_map.DEFAULT_AGENT_REPO_MAP_LIMIT,
+        rm=warm_rm,
+        cached_file_meta=warm_meta,
+        can_use_warm_cache=True,
+        warm_hit=True,
+        cache_dirty=False,
+        deadline_monotonic=None,
+        view_name="unknown_v1",
+        capsules_rel_path=unknown_rel,
+        build_capsule_fn=lambda: dict(valid_prepare),
+    )
+    assert out_unknown == valid_prepare
+    assert not (tmp_path / unknown_rel).exists()
+
+    malformed_rel = Path(".tg_cache") / "prepare_v1" / "malformed_capsules_v1.json"
+    out_malformed = prepare_larger.resolve_warm_prepare_capsule(
+        input_path=str(tmp_path),
+        query="compute_invoice_total",
+        max_repo_files=repo_map.DEFAULT_AGENT_REPO_MAP_LIMIT,
+        rm=warm_rm,
+        cached_file_meta=warm_meta,
+        can_use_warm_cache=True,
+        warm_hit=True,
+        cache_dirty=False,
+        deadline_monotonic=None,
+        view_name="prepare_v1",
+        capsules_rel_path=malformed_rel,
+        build_capsule_fn=lambda: dict(missing_schema),
+    )
+    assert out_malformed == missing_schema
+    assert not (tmp_path / malformed_rel).exists()
+
+    # Even if a validly-signed capsules_v1.json contains a malformed entry, load rejects it.
+    ctx = prepare_service._prepare_cache_context(str(tmp_path))
+    assert ctx is not None
+    root, _cache_root, signing_key = ctx
+    from tensor_grep.cli.unified_cache import build_source_address_contract_from_meta
+
+    contract = build_source_address_contract_from_meta(root, warm_meta)
+    assert contract is not None
+    norm_cfg = prepare_larger._normalize_capsule_config(
+        "prepare_v1", "compute_invoice_total", repo_map.DEFAULT_AGENT_REPO_MAP_LIMIT, None
+    )
+    entry_key = prepare_larger._capsule_entry_key(norm_cfg)
+    payload_json = json.dumps(
+        {
+            "version": 1,
+            "view_name": "prepare_v1",
+            "artifact_rel_path": malformed_rel.as_posix(),
+            "merkle_root": contract[0],
+            "scope": str(root),
+            "max_repo_files": repo_map.DEFAULT_AGENT_REPO_MAP_LIMIT,
+            "capsules": {entry_key: {"config": norm_cfg, "capsule": missing_routing}},
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+    signed_env = json.dumps({
+        "payload": payload_json,
+        "mac": prepare_larger._sign_capsules(
+            signing_key,
+            payload_json,
+            view_name="prepare_v1",
+            capsules_rel_path=malformed_rel,
+        ),
+    })
+    (tmp_path / malformed_rel).parent.mkdir(parents=True, exist_ok=True)
+    (tmp_path / malformed_rel).write_text(signed_env, encoding="utf-8")
+    rebuilt = prepare_larger.resolve_warm_prepare_capsule(
+        input_path=str(tmp_path),
+        query="compute_invoice_total",
+        max_repo_files=repo_map.DEFAULT_AGENT_REPO_MAP_LIMIT,
+        rm=warm_rm,
+        cached_file_meta=warm_meta,
+        can_use_warm_cache=True,
+        warm_hit=True,
+        cache_dirty=False,
+        deadline_monotonic=None,
+        view_name="prepare_v1",
+        capsules_rel_path=malformed_rel,
+        build_capsule_fn=lambda: dict(valid_prepare),
+    )
+    assert rebuilt == valid_prepare
+
+
+def test_windows_missing_changetime_fails_closed_without_ctime_fallback(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """When Windows ChangeTime APIs return None, prepare re-hashes and Merkle hashes file bytes."""
+    import pytest
+
+    from tensor_grep.cli import unified_cache
+
+    if os.name != "nt":
+        pytest.skip("Windows ChangeTime fail-closed test requires os.name == 'nt'")
+
+    _a_py, _b_py, c_py = _make_sample_repo(tmp_path)
+    orig_text = "def compute_alpha(items):\n    return len(items)\n"
+    new_text = "def compute_omega(items):\n    return sum(items)\n"
+    assert len(orig_text) == len(new_text)
+    c_py.write_text(orig_text, encoding="utf-8")
+    orig_st = c_py.stat()
+
+    monkeypatch.setattr(unified_cache, "_windows_change_time_ns_from_handle", lambda _h: None)
+    monkeypatch.setattr(unified_cache, "_windows_change_time_ns_for_path", lambda _p: None)
+
+    cold = prepare_service._build_prepare_payload(
+        path=str(tmp_path),
+        query="compute_alpha",
+        claim=False,
+    )
+    assert cold["primary_target"]["symbol"] == "compute_alpha"
+    m1_root, _m1_addr = unified_cache.build_source_address_contract(tmp_path, [c_py], strict=True)
+
+    # Even with NO edit, unavailable ChangeTime must NOT trust warm stat metadata without re-hashing
+    _warm_rm, _floors, _meta, clean_dirty = prepare_service._load_warm_prepare_cache(
+        str(tmp_path), repo_map.DEFAULT_AGENT_REPO_MAP_LIMIT, None
+    )
+    assert clean_dirty is True
+
+    # Same-size edit with restored mtime_ns (ChangeTime API still returning None) -> must detect!
+    c_py.write_text(new_text, encoding="utf-8")
+    os.utime(c_py, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+
+    m2_root, _m2_addr = unified_cache.build_source_address_contract(tmp_path, [c_py], strict=True)
+    assert m2_root != m1_root
+
+    after_edit = prepare_service._build_prepare_payload(
+        path=str(tmp_path),
+        query="compute_omega",
+        claim=False,
+    )
+    assert after_edit["primary_target"]["symbol"] == "compute_omega"
