@@ -217,6 +217,53 @@ def tg_impact(
 # [SEC] Cap the NUMBER of workspace_roots tg_query fans out across in one call, and (below)
 
 
+def _is_clear_zero_match_rule(entry: object) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    matches = entry.get("matches")
+    return (
+        entry.get("status") == "clear"
+        and isinstance(matches, int)
+        and not isinstance(matches, bool)
+        and matches == 0
+    )
+
+
+def _filter_scan_matched_only(raw_json: str) -> str:
+    try:
+        payload = json.loads(raw_json)
+    except (json.JSONDecodeError, ValueError):
+        return raw_json
+    if not isinstance(payload, dict):
+        return raw_json
+    error_val = payload.get("error")
+    if isinstance(error_val, dict) and error_val:
+        return raw_json
+
+    list_keys = [
+        key for key in ("findings", "rules", "rule_results") if isinstance(payload.get(key), list)
+    ]
+    if not list_keys:
+        return raw_json
+
+    total_omitted = 0
+    for key in list_keys:
+        entries = payload[key]
+        kept = [entry for entry in entries if not _is_clear_zero_match_rule(entry)]
+        total_omitted += len(entries) - len(kept)
+        payload[key] = kept
+
+    rule_count = payload.get("rule_count")
+    if (
+        "total_rules" not in payload
+        and isinstance(rule_count, int)
+        and not isinstance(rule_count, bool)
+    ):
+        payload["total_rules"] = rule_count
+    payload["clear_rules_omitted"] = total_omitted
+    return json.dumps(payload, separators=(",", ":"))
+
+
 @_register_tool  # type: ignore
 def tg_scan(
     action: ScanAction,
@@ -236,6 +283,8 @@ def tg_scan(
     include_evidence_snippets: bool = False,
     max_evidence_snippets_per_file: int = 1,
     max_evidence_snippet_chars: int = 120,
+    matched_only: bool = True,
+    compact: bool = False,
 ) -> str:
     """AST ruleset scanning: scan (ruleset or inline_rules YAML), rulesets (list built-in)."""
     try:
@@ -246,7 +295,7 @@ def tg_scan(
 
         try:
             if action == "scan":
-                return _self.tg_ruleset_scan(
+                result_json = _self.tg_ruleset_scan(
                     ruleset=ruleset,
                     inline_rules=inline_rules,
                     path=path,
@@ -264,8 +313,20 @@ def tg_scan(
                     max_evidence_snippets_per_file=max_evidence_snippets_per_file,
                     max_evidence_snippet_chars=max_evidence_snippet_chars,
                 )
+                if matched_only:
+                    result_json = _filter_scan_matched_only(result_json)
+                if compact:
+                    from tensor_grep.cli.mcp_compact import compact_mcp_json_result
+
+                    return compact_mcp_json_result(result_json, max_bytes=4000, action="scan")
+                return result_json
             if action == "rulesets":
-                return _self.tg_rulesets()
+                result_json = _self.tg_rulesets()
+                if compact:
+                    from tensor_grep.cli.mcp_compact import compact_mcp_json_result
+
+                    return compact_mcp_json_result(result_json, max_bytes=4000, action="rulesets")
+                return result_json
             return _meta_unknown_action_error("tg_scan", action, _TG_SCAN_ACTIONS)
         except Exception as exc:
             payload = _meta_envelope(tool="tg_scan", action=action)

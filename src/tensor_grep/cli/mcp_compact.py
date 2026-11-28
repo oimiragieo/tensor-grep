@@ -60,6 +60,14 @@ _MANDATORY_ENVELOPE_KEYS: frozenset[str] = frozenset({
     "compact_truncated",
 })
 
+_SCAN_SUMMARY_KEYS: tuple[str, ...] = (
+    "total_rules",
+    "matched_rules",
+    "clear_rules_omitted",
+    "total_matches",
+    "rule_count",
+)
+
 _DEFAULT_DIAGNOSTIC_KEYS: frozenset[str] = frozenset({
     "coverage",
     "coverage_summary",
@@ -136,6 +144,9 @@ _DELIVERABLE_LIST_TRIM_ORDER: tuple[str, ...] = (
     "files",
     "definitions",
     "edit_order",
+    "findings",
+    "rules",
+    "rule_results",
 )
 
 _DELIVERABLE_MIN_KEEP: dict[str, int] = {
@@ -144,6 +155,9 @@ _DELIVERABLE_MIN_KEEP: dict[str, int] = {
     "files": 1,
     "definitions": 1,
     "edit_order": 1,
+    "findings": 1,
+    "rules": 1,
+    "rule_results": 1,
 }
 
 # Action-specific (primary_deliverable_keys, omitted_diagnostic_keys) profiles.
@@ -336,6 +350,36 @@ _ACTION_COMPACT_PROFILES: dict[str, tuple[frozenset[str], frozenset[str]]] = {
             "devices",
         }),
         frozenset(),
+    ),
+    "scan": (
+        frozenset({
+            "path",
+            "ruleset",
+            "language",
+            "languages",
+            "rule_count",
+            "applicable_rule_count",
+            "total_rules",
+            "matched_rules",
+            "total_matches",
+            "clear_rules_omitted",
+            "findings",
+            "rules",
+            "rule_results",
+            "baseline",
+            "suppressions",
+            "partial",
+            "partial_reason",
+        }),
+        _DEFAULT_DIAGNOSTIC_KEYS
+        | frozenset({
+            "scope",
+            "backends",
+            "config_path",
+            "language_selection",
+            "scan_paths",
+            "remediation",
+        }),
     ),
 }
 
@@ -891,8 +935,11 @@ def compact_mcp_json_result(
                 return serialized.decode("utf-8")
 
     # Last resort: retain ALL mandatory envelope fields (truncating oversized values if any)
-    # alongside a bounded omission summary when omissions were recorded.
+    # alongside scan summary counts and a bounded omission summary when omissions were recorded.
     minimal: dict[str, Any] = {k: bounded[k] for k in _MANDATORY_ENVELOPE_KEYS if k in bounded}
+    for key in _SCAN_SUMMARY_KEYS:
+        if key in bounded:
+            minimal[key] = bounded[key]
     if isinstance(bounded.get("omissions"), dict) and bounded["omissions"]:
         raw_omissions = bounded["omissions"]
         if len(_dump_compact_bytes({**minimal, "omissions": raw_omissions})) <= limit:
@@ -984,6 +1031,13 @@ def compact_mcp_json_result(
         serialized = _dump_compact_bytes(shrunk_min)
         if len(serialized) <= limit:
             return serialized.decode("utf-8")
+        if (max_str, max_list, max_dict) == (0, 0, 0):
+            envelope_only = {k: v for k, v in shrunk_min.items() if k not in _SCAN_SUMMARY_KEYS}
+            if len(envelope_only) < len(shrunk_min):
+                shrunk_min = envelope_only
+                serialized = _dump_compact_bytes(shrunk_min)
+                if len(serialized) <= limit:
+                    return serialized.decode("utf-8")
 
     return _dump_compact_bytes(shrunk_min).decode("utf-8")
 
