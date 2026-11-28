@@ -1348,19 +1348,24 @@ def build_change_slice_from_manifest(
                 break
             sym_name = str(sym["name"])
             if sym_name not in seen_names:
-                if len(seen_names) < 20:
-                    seen_names.append(sym_name)
-                elif sym_name not in omitted_symbols:
-                    omitted_symbols.append(sym_name)
+                seen_names.append(sym_name)
+        seen_names.sort(key=lambda n: (n.startswith("_"), n))
+        if len(seen_names) > 20:
+            omitted_symbols.extend(seen_names[20:])
+            seen_names = seen_names[:20]
         if omitted_symbols:
             omission_reasons.append("caller_symbol_cap_20")
+        loop_deadline = deadline - 0.4
         for sym_name in seen_names:
-            if deadline_exceeded or time.monotonic() >= deadline:
-                deadline_exceeded = True
-                omission_reasons.append("deadline_exceeded")
+            if deadline_exceeded or time.monotonic() >= loop_deadline:
+                if time.monotonic() >= deadline:
+                    deadline_exceeded = True
+                    omission_reasons.append("deadline_exceeded")
+                else:
+                    omission_reasons.append("caller_budget_reserved")
                 break
             radius = repo_map.build_symbol_blast_radius_from_map(
-                repo_map_payload, sym_name, deadline_monotonic=deadline
+                repo_map_payload, sym_name, deadline_monotonic=loop_deadline
             )
             if radius.get("partial") or radius.get("deadline_exceeded"):
                 deadline_exceeded = True
