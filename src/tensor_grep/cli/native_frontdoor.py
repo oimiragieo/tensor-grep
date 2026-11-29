@@ -1123,25 +1123,20 @@ def _schedule_managed_activation(
         startup = subprocess.STARTUPINFO()  # type: ignore[attr-defined]
         startup.lpAttributeList = {"handle_list": [parent_handle, ready_handle]}
         flag_candidates = winsec.detached_windows_creationflag_candidates()
-        # fmt: off
-        worker_argv = [
-            str(expected_python), "-I", "-c", _ACTIVATION_WORKER_PROGRAM,
-            str(parent_handle), str(ready_handle), str(install_root),
-            generation, expected_version,
-        ]
-        # fmt: on
         with winsec.open_confined_log_file(stderr_path, sid, target_owner=target_owner) as err_log:
             for index, flags in enumerate(flag_candidates):
                 try:
+                    # fmt: off
                     child = _self.subprocess.Popen(
-                        worker_argv,
-                        stdin=_self.subprocess.DEVNULL,
-                        stdout=_self.subprocess.DEVNULL,
-                        stderr=err_log,
-                        close_fds=True,
-                        startupinfo=startup,
-                        creationflags=flags,
+                        [
+                            str(expected_python), "-I", "-c", _ACTIVATION_WORKER_PROGRAM,
+                            str(parent_handle), str(ready_handle), str(install_root),
+                            generation, expected_version,
+                        ],
+                        stdin=_self.subprocess.DEVNULL, stdout=_self.subprocess.DEVNULL,
+                        stderr=err_log, close_fds=True, startupinfo=startup, creationflags=flags,
                     )
+                    # fmt: on
                     break
                 except OSError as exc:
                     if index + 1 < len(flag_candidates) and getattr(exc, "winerror", None) == 5:

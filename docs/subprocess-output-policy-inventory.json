@@ -1164,10 +1164,10 @@
     "producer_fingerprint": "6adc2e448ccadb3c1451686d662b292e729d022e454ca6d7aed35617673dcec9"
   },
   {
-    "identity": "cli/native_frontdoor.py:_schedule_managed_activation:injected.subprocess.Popen:8cc540927feb64ed9f16adfd686d3d3d15e21868c343a7a169a43a28aadbd4fa:0",
+    "identity": "cli/native_frontdoor.py:_schedule_managed_activation:injected.subprocess.Popen:bbac5e0c3a3bc40ab265140adb6f538b35f56001579721ea120c517e2004dc5d:0",
     "path": "cli/native_frontdoor.py",
     "function": "_schedule_managed_activation",
-    "line": 1136,
+    "line": 1130,
     "column": 28,
     "target": "injected.subprocess.Popen",
     "policy": "no-capture",
@@ -1180,8 +1180,8 @@
     "output_captured": false,
     "positional_options": false,
     "generated_from": null,
-    "call_fingerprint": "8cc540927feb64ed9f16adfd686d3d3d15e21868c343a7a169a43a28aadbd4fa",
-    "producer_fingerprint": "7a0db33dcf9d061e44ebe76a84a0b10c94a05606b803b552e99a7688ae94cef0"
+    "call_fingerprint": "bbac5e0c3a3bc40ab265140adb6f538b35f56001579721ea120c517e2004dc5d",
+    "producer_fingerprint": "f21f2d68f1178022376d3bd49331930ea37c94277e62eb9389eaa8c901772216"
   },
   {
     "identity": "cli/predictive_test_selector.py:_bounded_git_cochanges:subprocess.Popen:ae4d580a3ef342c492f60533e5fa90d822ed184f7de69cbaca532a6efb80fb2a:0",
