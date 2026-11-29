@@ -728,3 +728,9 @@ def test_install_sh_does_not_persist_bootstrap_uv_to_user_bin():
     assert 'cp "$UV_BIN_PATH" "$HOME/.local/bin/uv"' not in uv_setup
     assert "name uvx" not in uv_setup
     assert 'export PATH="$HOME/.local/bin:$PATH"' not in uv_setup
+
+
+def test_install_ps1_has_no_utf8_bom_for_iex_compatibility():
+    raw_bytes = (ROOT / "scripts" / "install.ps1").read_bytes()
+    assert not raw_bytes.startswith(b"\xef\xbb\xbf")
+    assert raw_bytes.startswith(b"<#")
