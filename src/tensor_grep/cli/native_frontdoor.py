@@ -429,8 +429,6 @@ def _managed_native_frontdoor_path() -> Path | None:
 def _download_native_frontdoor_asset(
     url: str, destination: Path, *, retain_guard: bool = False
 ) -> int | None:
-    import urllib.request
-
     from tensor_grep.cli.native_download_guard import (
         NativeDownloadCleanupError,
         acquire_guard,
@@ -455,7 +453,9 @@ def _download_native_frontdoor_asset(
     try:
         try:
             with os.fdopen(fd, "wb", closefd=False) as output:
-                with urllib.request.urlopen(url, timeout=60) as response:
+                from tensor_grep.cli.runtime_paths import urlopen_with_trusted_tls
+
+                with urlopen_with_trusted_tls(url, timeout=60) as response:
                     while True:
                         chunk = response.read(1024 * 1024)
                         if not chunk:
@@ -517,11 +517,11 @@ def _native_frontdoor_checksums_url(version: str) -> str:
 
 def _fetch_native_frontdoor_checksums(version: str) -> str | None:
     """Fetch the published CHECKSUMS.txt manifest for a release, or None if unavailable."""
-    import urllib.request
+    from tensor_grep.cli.runtime_paths import urlopen_with_trusted_tls
 
     url = _native_frontdoor_checksums_url(version)
     try:
-        with urllib.request.urlopen(url, timeout=30) as response:
+        with urlopen_with_trusted_tls(url, timeout=30) as response:
             raw: bytes = response.read()
             return raw.decode("utf-8")
     except Exception:

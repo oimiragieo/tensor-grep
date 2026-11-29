@@ -392,3 +392,42 @@ def test_ActivationScheduler_BreaksAwayFromJobAndFallsBackOnWinError5(
     assert len(seen_flags) == 2
     assert seen_flags[0] & breakaway == breakaway
     assert seen_flags[1] & breakaway == 0
+
+
+def test_fetch_native_frontdoor_checksums_retries_with_trusted_ssl_context_on_ssl_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ssl
+    import urllib.error
+
+    from tensor_grep.cli import runtime_paths
+
+    fake_ctx = object()
+    seen_contexts: list[object] = []
+
+    class _FakeResp:
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *_exc: object) -> bool:
+            return False
+
+        def read(self) -> bytes:
+            return b"deadbeef  tg-windows-amd64-cpu.exe\n"
+
+    def _fake_urlopen(
+        url: object, timeout: float | None = None, context: object = None
+    ) -> _FakeResp:
+        seen_contexts.append(context)
+        if context is None:
+            raise urllib.error.URLError(ssl.SSLCertVerificationError("unable to get issuer"))
+        assert context is fake_ctx
+        return _FakeResp()
+
+    monkeypatch.setattr(runtime_paths, "_trusted_ssl_context", lambda: fake_ctx)
+    monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen)
+
+    text = native_frontdoor._fetch_native_frontdoor_checksums("2.1.2")
+
+    assert text == "deadbeef  tg-windows-amd64-cpu.exe\n"
+    assert seen_contexts == [None, fake_ctx]
