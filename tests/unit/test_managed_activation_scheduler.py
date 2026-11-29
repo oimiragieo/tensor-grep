@@ -355,3 +355,40 @@ def test_ActivationScheduler_WhenWaitFails_PreservesTheReadinessFailure(
 
     with ExitStack() as held, pytest.raises(RuntimeError, match="readiness wait failed"):
         native_frontdoor._schedule_managed_activation(python, root, generation, "1.2.3", 123, held)
+
+
+def test_ActivationScheduler_BreaksAwayFromJobAndFallsBackOnWinError5(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    root, generation, python = _paths(tmp_path)
+    _pin_fixture(monkeypatch)
+    monkeypatch.delenv("TG_WIN_JOB_NO_BREAKAWAY", raising=False)
+    breakaway = int(getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000))
+    monkeypatch.setattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", breakaway, raising=False)
+
+    seen_flags: list[int] = []
+
+    class _FakeChild:
+        pid = 4321
+
+        def poll(self) -> None:
+            return None
+
+    def popen_with_fallback(_args: list[str], **kwargs: Any) -> _FakeChild:
+        flags = int(kwargs["creationflags"])
+        seen_flags.append(flags)
+        if len(seen_flags) == 1:
+            err = OSError("Access is denied")
+            err.winerror = 5  # type: ignore[attr-defined]
+            raise err
+        return _FakeChild()
+
+    _fake_scheduler_runtime(monkeypatch, 0)
+    monkeypatch.setattr(cli_main.subprocess, "Popen", popen_with_fallback)
+
+    with ExitStack() as held:
+        native_frontdoor._schedule_managed_activation(python, root, generation, "1.2.3", 123, held)
+
+    assert len(seen_flags) == 2
+    assert seen_flags[0] & breakaway == breakaway
+    assert seen_flags[1] & breakaway == 0

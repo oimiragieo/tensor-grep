@@ -968,28 +968,35 @@ def _schedule_windows_native_frontdoor_refresh(
         """
     ).strip()
 
+    from tensor_grep.cli import session_daemon_winsec as winsec
+
     log_path = Path.home() / ".tensor-grep" / "logs" / f"native-upgrade-{uuid4().hex}.log"
-    creationflags = 0
-    for flag_name in ("DETACHED_PROCESS", "CREATE_NEW_PROCESS_GROUP", "CREATE_NO_WINDOW"):
-        creationflags |= int(getattr(_self.subprocess, flag_name, 0))
-    _self.subprocess.Popen(
-        [
-            sys.executable,
-            "-c",
-            helper_code,
-            str(os.getpid()),
-            str(log_path),
-            str(native_path),
-            expected_version,
-            asset_payload,
-            bridge_payload,
-        ],
-        stdout=_self.subprocess.DEVNULL,
-        stderr=_self.subprocess.DEVNULL,
-        stdin=_self.subprocess.DEVNULL,
-        close_fds=True,
-        creationflags=creationflags,
-    )
+    flag_candidates = winsec.detached_windows_creationflag_candidates()
+    for index, creationflags in enumerate(flag_candidates):
+        try:
+            _self.subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    helper_code,
+                    str(os.getpid()),
+                    str(log_path),
+                    str(native_path),
+                    expected_version,
+                    asset_payload,
+                    bridge_payload,
+                ],
+                stdout=_self.subprocess.DEVNULL,
+                stderr=_self.subprocess.DEVNULL,
+                stdin=_self.subprocess.DEVNULL,
+                close_fds=True,
+                creationflags=creationflags,
+            )
+            break
+        except OSError as exc:
+            if index + 1 < len(flag_candidates) and getattr(exc, "winerror", None) == 5:
+                continue
+            raise
     return log_path
 
 

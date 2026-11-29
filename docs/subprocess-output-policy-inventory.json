@@ -1164,11 +1164,11 @@
     "producer_fingerprint": "6adc2e448ccadb3c1451686d662b292e729d022e454ca6d7aed35617673dcec9"
   },
   {
-    "identity": "cli/native_frontdoor.py:_schedule_managed_activation:injected.subprocess.Popen:bbac5e0c3a3bc40ab265140adb6f538b35f56001579721ea120c517e2004dc5d:0",
+    "identity": "cli/native_frontdoor.py:_schedule_managed_activation:injected.subprocess.Popen:8cc540927feb64ed9f16adfd686d3d3d15e21868c343a7a169a43a28aadbd4fa:0",
     "path": "cli/native_frontdoor.py",
     "function": "_schedule_managed_activation",
-    "line": 1129,
-    "column": 20,
+    "line": 1136,
+    "column": 28,
     "target": "injected.subprocess.Popen",
     "policy": "no-capture",
     "rationale": "The call does not capture stdout/stderr; no child output is decoded at this sink.",
@@ -1180,8 +1180,8 @@
     "output_captured": false,
     "positional_options": false,
     "generated_from": null,
-    "call_fingerprint": "bbac5e0c3a3bc40ab265140adb6f538b35f56001579721ea120c517e2004dc5d",
-    "producer_fingerprint": "14eb75321746fe4af3b211cf45d23ea17e6560c7b301264fb944ac3d3fc73a5e"
+    "call_fingerprint": "8cc540927feb64ed9f16adfd686d3d3d15e21868c343a7a169a43a28aadbd4fa",
+    "producer_fingerprint": "7a0db33dcf9d061e44ebe76a84a0b10c94a05606b803b552e99a7688ae94cef0"
   },
   {
     "identity": "cli/predictive_test_selector.py:_bounded_git_cochanges:subprocess.Popen:ae4d580a3ef342c492f60533e5fa90d822ed184f7de69cbaca532a6efb80fb2a:0",
@@ -1391,8 +1391,8 @@
     "identity": "cli/routers/upgrade.py:upgrade._schedule_windows_self_upgrade:subprocess.Popen:e862be6d1f3a7a1864a9301529bab495e504a2e5fcc02b2af0d6365187ee88cb:0",
     "path": "cli/routers/upgrade.py",
     "function": "upgrade._schedule_windows_self_upgrade",
-    "line": 785,
-    "column": 8,
+    "line": 787,
+    "column": 16,
     "target": "subprocess.Popen",
     "policy": "no-capture",
     "rationale": "The call does not capture stdout/stderr; no child output is decoded at this sink.",
@@ -1405,7 +1405,7 @@
     "positional_options": false,
     "generated_from": null,
     "call_fingerprint": "e862be6d1f3a7a1864a9301529bab495e504a2e5fcc02b2af0d6365187ee88cb",
-    "producer_fingerprint": "d79dc966881b05737b5471296279fcde49480362cd7d2647c1c607614d5ad612"
+    "producer_fingerprint": "6a609f5727d60952b012eb0249472ba03a42ce9e6492cb493084047744d7bb34"
   },
   {
     "identity": "cli/routers/upgrade.py::<-c:upgrade._schedule_windows_self_upgrade:subprocess.Popen:e862be6d1f3a7a1864a9301529bab495e504a2e5fcc02b2af0d6365187ee88cb:0>:<module>:subprocess.run:451dd09c33e6fb11e5a5a900130fda05f8baf7b70dde92fcf1c9e00b4070b53e:0",
@@ -1773,8 +1773,8 @@
     "identity": "cli/windows_launcher.py:_schedule_windows_native_frontdoor_refresh:injected.subprocess.Popen:753b3eac778785d01f80a2deca0cc1e31fec570e5610c86dd51061cea3637f28:0",
     "path": "cli/windows_launcher.py",
     "function": "_schedule_windows_native_frontdoor_refresh",
-    "line": 975,
-    "column": 4,
+    "line": 977,
+    "column": 12,
     "target": "injected.subprocess.Popen",
     "policy": "no-capture",
     "rationale": "The call does not capture stdout/stderr; no child output is decoded at this sink.",
@@ -1787,7 +1787,7 @@
     "positional_options": false,
     "generated_from": null,
     "call_fingerprint": "753b3eac778785d01f80a2deca0cc1e31fec570e5610c86dd51061cea3637f28",
-    "producer_fingerprint": "290ebed6d457f9ddc7149cc94b3f854bc770ac00313ba5ace19719d884cfdb91"
+    "producer_fingerprint": "3f57acdfec3d9aa788bf9eecf90848c7ee55f4945db12cf048572a7e9a5337e3"
   },
   {
     "identity": "cli/windows_launcher.py::<-c:_schedule_windows_native_frontdoor_refresh:injected.subprocess.Popen:753b3eac778785d01f80a2deca0cc1e31fec570e5610c86dd51061cea3637f28:0>:<module>:subprocess.run:451dd09c33e6fb11e5a5a900130fda05f8baf7b70dde92fcf1c9e00b4070b53e:0",

@@ -778,31 +778,38 @@ def upgrade() -> None:
             """
         ).strip()
 
+        from tensor_grep.cli import session_daemon_winsec as winsec
+
         log_path = Path.home() / ".tensor-grep" / "logs" / f"upgrade-{uuid4().hex}.log"
-        creationflags = 0
-        for flag_name in ("DETACHED_PROCESS", "CREATE_NEW_PROCESS_GROUP", "CREATE_NO_WINDOW"):
-            creationflags |= int(getattr(subprocess, flag_name, 0))
-        subprocess.Popen(
-            [
-                sys.executable,
-                "-c",
-                helper_code,
-                str(os.getpid()),
-                str(log_path),
-                json.dumps(attempts),
-                expected_version,
-                str(native_path) if native_path is not None else "",
-                native_asset_payload,
-                bridge_payload,
-                daemon_root or "",
-            ],
-            cwd=str(Path(sys.executable).parent),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            stdin=subprocess.DEVNULL,
-            close_fds=True,
-            creationflags=creationflags,
-        )
+        flag_candidates = winsec.detached_windows_creationflag_candidates()
+        for index, creationflags in enumerate(flag_candidates):
+            try:
+                subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-c",
+                        helper_code,
+                        str(os.getpid()),
+                        str(log_path),
+                        json.dumps(attempts),
+                        expected_version,
+                        str(native_path) if native_path is not None else "",
+                        native_asset_payload,
+                        bridge_payload,
+                        daemon_root or "",
+                    ],
+                    cwd=str(Path(sys.executable).parent),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL,
+                    close_fds=True,
+                    creationflags=creationflags,
+                )
+                break
+            except OSError as exc:
+                if index + 1 < len(flag_candidates) and getattr(exc, "winerror", None) == 5:
+                    continue
+                raise
         return log_path
 
     def _installed_version() -> str | None:

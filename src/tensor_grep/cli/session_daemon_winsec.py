@@ -9,6 +9,7 @@ so there is no path-spelling TOCTOU between the check and the read.
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 from typing import IO, Any
@@ -906,3 +907,15 @@ def signal_event(ready_handle: int) -> None:
     kernel.SetEvent.restype = wintypes.BOOL
     if not kernel.SetEvent(ready_handle):
         raise ctypes.WinError(ctypes.get_last_error())  # type: ignore[attr-defined]
+
+
+def detached_windows_creationflag_candidates() -> list[int]:
+    """Return Windows creationflags preferring CREATE_BREAKAWAY_FROM_JOB when allowed."""
+    import subprocess
+
+    base_flags = 0
+    for flag in ("DETACHED_PROCESS", "CREATE_NEW_PROCESS_GROUP", "CREATE_NO_WINDOW"):
+        base_flags |= int(getattr(subprocess, flag, 0))
+    breakaway_flag = int(getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0))
+    allow_breakaway = bool(breakaway_flag) and os.environ.get("TG_WIN_JOB_NO_BREAKAWAY") != "1"
+    return [base_flags | breakaway_flag, base_flags] if allow_breakaway else [base_flags]

@@ -1122,29 +1122,32 @@ def _schedule_managed_activation(
         ready_handle = _create_activation_ready_event()
         startup = subprocess.STARTUPINFO()  # type: ignore[attr-defined]
         startup.lpAttributeList = {"handle_list": [parent_handle, ready_handle]}
-        flags = 0
-        for flag in ("DETACHED_PROCESS", "CREATE_NEW_PROCESS_GROUP", "CREATE_NO_WINDOW"):
-            flags |= int(getattr(subprocess, flag, 0))
+        flag_candidates = winsec.detached_windows_creationflag_candidates()
+        # fmt: off
+        worker_argv = [
+            str(expected_python), "-I", "-c", _ACTIVATION_WORKER_PROGRAM,
+            str(parent_handle), str(ready_handle), str(install_root),
+            generation, expected_version,
+        ]
+        # fmt: on
         with winsec.open_confined_log_file(stderr_path, sid, target_owner=target_owner) as err_log:
-            child = _self.subprocess.Popen(
-                [
-                    str(expected_python),
-                    "-I",
-                    "-c",
-                    _ACTIVATION_WORKER_PROGRAM,
-                    str(parent_handle),
-                    str(ready_handle),
-                    str(install_root),
-                    generation,
-                    expected_version,
-                ],
-                stdin=_self.subprocess.DEVNULL,
-                stdout=_self.subprocess.DEVNULL,
-                stderr=err_log,
-                close_fds=True,
-                startupinfo=startup,
-                creationflags=flags,
-            )
+            for index, flags in enumerate(flag_candidates):
+                try:
+                    child = _self.subprocess.Popen(
+                        worker_argv,
+                        stdin=_self.subprocess.DEVNULL,
+                        stdout=_self.subprocess.DEVNULL,
+                        stderr=err_log,
+                        close_fds=True,
+                        startupinfo=startup,
+                        creationflags=flags,
+                    )
+                    break
+                except OSError as exc:
+                    if index + 1 < len(flag_candidates) and getattr(exc, "winerror", None) == 5:
+                        continue
+                    raise
+        assert child is not None
         kernel = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
         kernel.SetHandleInformation.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD]
         kernel.SetHandleInformation.restype = wintypes.BOOL
