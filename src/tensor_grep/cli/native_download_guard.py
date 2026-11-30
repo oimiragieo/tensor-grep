@@ -255,6 +255,23 @@ def discard_guarded(path: Path, guard: int) -> None:
                 ) from close_error
         return
 
+    if os.name == "posix":
+        from tensor_grep.io import confined
+
+        st = os.fstat(guard)
+        root = Path(path.anchor or "/")
+        try:
+            confined.unlink_confined(
+                root,
+                path,
+                expected_file_identity=(st.st_dev, st.st_ino),
+            )
+        except OSError as exc:
+            if "confined leaf identity changed" in str(exc):
+                raise OSError("downloaded native asset changed; cleanup refused") from exc
+            raise
+        return
+
     raise OSError("identity-bound native download cleanup is unavailable on this platform")
 
 

@@ -252,17 +252,12 @@ def test_pip_capture_has_a_hard_process_budget_and_keeps_completed_output(monkey
     started = time.monotonic()
     assert native_frontdoor._latest_pypi_tensor_grep_version(_CHILD_PROBE_BUDGET_S) == "1.0.0"
     assert time.monotonic() - started < _CHILD_PROBE_BUDGET_S + 1
-    assert len(calls) == 1 and calls[0][1:10] == [
-        "-I",
-        "-X",
-        "utf8",
-        "-m",
-        "pip",
-        "--isolated",
-        "--no-input",
-        "index",
-        "versions",
-    ]
+    from tensor_grep.cli.pip_isolation import is_config_blind_pip_command
+
+    assert len(calls) == 1 and is_config_blind_pip_command(calls[0])
+    assert "--isolated" in calls[0]
+    assert "--no-input" in calls[0]
+    assert "index" in calls[0] and "versions" in calls[0]
 
 
 def test_kill_failure_is_reported_and_survivors_verified_before_release(monkeypatch, caplog):

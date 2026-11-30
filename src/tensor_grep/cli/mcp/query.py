@@ -240,10 +240,10 @@ def tg_find(
         grounding: off, local (default), or registry (explicit bounded network requests).
         rerank: off (default), auto (disclosed unavailable fallback), or cross-encoder (refusal).
     """
-    snapshot_context = None
-    public_path = path
-    workspace_receipt: tuple[int, ...] | None = None
     try:
+        snapshot_context = None
+        public_path = path
+        workspace_receipt: tuple[int, ...] | None = None
         try:
             source_identity: tuple[int, ...]
             confined_path, source_identity = _confine_mcp_path(
@@ -485,14 +485,14 @@ def tg_search(
             `rank_fallback_reason`) when either is missing. Takes priority over `rank` when
             both are set.
     """
-    snapshot_context = None
-    snapshot_path_map: dict[str, str] = {}
-    scan_path = Path(path)
-    source_identity: tuple[int, ...] | None = None
-    workspace_receipt: tuple[int, ...] | None = None
-    source_is_directory = False
-    source_name: str | None = None
     try:
+        snapshot_context = None
+        snapshot_path_map: dict[str, str] = {}
+        scan_path = Path(path)
+        source_identity: tuple[int, ...] | None = None
+        workspace_receipt: tuple[int, ...] | None = None
+        source_is_directory = False
+        source_name: str | None = None
         search_pattern = pattern or query or ""
 
         # Meta dispatch carries original scope evidence alongside the confined absolute path.
@@ -656,7 +656,7 @@ def tg_search(
                 else:
                     refusal_message = None
                     scanner = _self.DirectoryScanner(config)
-                    walker = iter([str(scan_path)])
+                    walker = scanner.walk(str(scan_path))
                 if refusal_message is not None:
                     return _broad_root_scan_refusal_result(
                         refusal_message,

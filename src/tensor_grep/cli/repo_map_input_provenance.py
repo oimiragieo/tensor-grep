@@ -196,6 +196,12 @@ def _stat_under_authenticated_root(root: Path, path: Path) -> os.stat_result:
         raise OSError("authenticated input escapes its source root")
     from tensor_grep.io.confined import stat_confined
 
+    root_key = Path(os.path.normcase(os.path.abspath(root)))
+    path_key = Path(os.path.normcase(os.path.abspath(path)))
+    if path_key == root_key:
+        if root.parent == root:
+            return os.lstat(root)
+        return stat_confined(root.parent, root)
     return stat_confined(root, path)
 
 

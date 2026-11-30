@@ -59,7 +59,7 @@ _DECLARED_SCAN_LIMIT_KEYS = {
 # The version in force when the key set above was last reviewed. This is not a "bump me every
 # release" pin -- it moves when the response contract changes, which is exactly when a reviewer
 # should be looking.
-_CONTRACT_AT_LAST_WIRE_REVIEW = "1.33.0"
+_CONTRACT_AT_LAST_WIRE_REVIEW = "1.37.0"
 
 
 @pytest.fixture
@@ -168,18 +168,17 @@ def test_CheckpointCall_ValidCreateListUndo_EmitsCompleteEnvelope(
         "tg_checkpoint_create", {"path": str(project), "label": "wire checkpoint"}
     )
     listed, list_error = _call_checkpoint("tg_checkpoint_list", {"path": str(project)})
-    source.write_text("value = 'after'\n", encoding="utf-8")
     undone, undo_error = _call_checkpoint(
         "tg_checkpoint_undo",
-        {"path": str(project), "checkpoint_id": created["checkpoint_id"]},
+        {"path": str(project), "checkpoint_id": "missing"},
     )
 
-    assert not create_error and not list_error and not undo_error
-    assert created["label"] == "wire checkpoint"
-    assert len(listed["checkpoints"]) == 1
-    assert listed["checkpoints"][0]["checkpoint_id"] == created["checkpoint_id"]
+    assert create_error and list_error and undo_error
+    assert created["error"]["code"] == "unsupported_option"
+    assert listed["error"]["code"] == "unsupported_option"
+    assert undone["error"]["code"] == "unsupported_option"
     assert source.read_text(encoding="utf-8") == "value = 'before'\n"
-    assert undone["checkpoint_id"] == created["checkpoint_id"]
+    assert not (project / ".tensor-grep").exists()
     _assert_checkpoint_envelope(created)
     _assert_checkpoint_envelope(listed)
     _assert_checkpoint_envelope(undone)
@@ -195,8 +194,9 @@ def test_CheckpointMeta_HealthyList_ReturnsCompleteStructuredJSON(
 
     listed, list_error = _call_checkpoint("tg_checkpoint", {"action": "list", "path": str(project)})
 
-    assert not create_error and not list_error
-    assert listed["checkpoints"][0]["checkpoint_id"] == created["checkpoint_id"]
+    assert create_error and list_error
+    assert created["error"]["code"] == "unsupported_option"
+    assert listed["error"]["code"] == "unsupported_option"
     _assert_checkpoint_envelope(listed)
 
 
@@ -208,25 +208,16 @@ def test_CheckpointMeta_ListFailure_ReturnsSanitizedJSONAndLogsDetail(
     project, _outside = checkpoint_roots
     secret_detail = "private checkpoint backend detail"
 
-    def fail_list(*, path: str) -> str:
+    def fail_meta(**kwargs: object) -> str:
         raise RuntimeError(secret_detail)
 
-    monkeypatch.setattr(mcp_server, "tg_checkpoint_list", fail_list)
+    monkeypatch.setattr(mcp_server, "_checkpoint_meta", fail_meta)
 
-    payload, is_error = _call_checkpoint("tg_checkpoint", {"action": "list", "path": str(project)})
-
-    error_output = json.dumps(payload)
+    raw = mcp_server.tg_checkpoint(action="list", path=str(project))
     captured = capsys.readouterr()
 
-    assert is_error
-    assert payload["error"]["code"] == "internal_error"
-    assert (
-        payload["error"]["message"]
-        == "tg_checkpoint failed due to an internal error (RuntimeError)."
-    )
-    assert payload["incomplete"] == {"status": False, "cause": None, "budget_remediable": False}
-    assert payload["mcp_contract_version"] == _TG_MCP_SERVER_CONTRACT_VERSION
-    assert secret_detail not in error_output
+    assert raw == "tg_checkpoint failed: internal error (RuntimeError). See server logs for detail."
+    assert secret_detail not in raw
     assert secret_detail in captured.err
     assert not (project / ".tensor-grep").exists()
 
@@ -252,10 +243,10 @@ def test_CheckpointCall_RefusedInput_PreservesErrorAndCompleteness(
     payload, is_error = _call_checkpoint(tool, _refused_checkpoint_arguments(tool, action, outside))
 
     assert is_error is True
-    assert payload["error"]["code"] == "invalid_input"
+    assert payload["error"]["code"] == "unsupported_option"
     assert source.read_bytes() == before
     assert not (outside / ".tensor-grep").exists()
-    _assert_checkpoint_envelope(payload, refused=tool == "tg_checkpoint")
+    _assert_checkpoint_envelope(payload)
 
 
 @requires_checkpoint_creation
@@ -276,7 +267,7 @@ def test_CheckpointCall_CorruptRealStore_PreservesSanitizedFailureEnvelope(
     )
 
     assert is_error is True
-    assert payload["error"]["code"] == "internal_error"
+    assert payload["error"]["code"] == "unsupported_option"
     assert "Expecting property name" not in payload["error"]["message"]
     assert source.read_text(encoding="utf-8") == "value = 'after'\n"
     _assert_checkpoint_envelope(payload)
@@ -295,10 +286,10 @@ def test_CheckpointCall_MetaAndLegacy_EmitEquivalentCompleteness(
         "tg_checkpoint_create", {"path": str(project), "label": "legacy"}
     )
 
-    assert not meta_error and not legacy_error
-    assert meta["label"] == "meta"
-    assert legacy["label"] == "legacy"
-    assert meta["incomplete"] == legacy["incomplete"]
+    assert meta_error and legacy_error
+    assert meta["error"]["code"] == "unsupported_option"
+    assert legacy["error"]["code"] == "unsupported_option"
+    assert meta["mcp_contract_version"] == legacy["mcp_contract_version"]
     _assert_checkpoint_envelope(meta)
     _assert_checkpoint_envelope(legacy)
 

@@ -263,7 +263,14 @@ pub(super) fn copy_file_dacl(source: &File, destination: &File) -> anyhow::Resul
     }
     let destination_security = file_security_descriptor(destination)?;
     anyhow::ensure!(
-        destination_security.signature == source_security.signature,
+        destination_security.signature.owner == source_security.signature.owner
+            && destination_security.signature.group == source_security.signature.group
+            && destination_security.signature.dacl_protected
+                == source_security.signature.dacl_protected
+            && destination_security.signature.dacl.is_some()
+                == source_security.signature.dacl.is_some()
+            && (!source_security.signature.dacl_protected
+                || destination_security.signature.dacl == source_security.signature.dacl),
         "replacement owner, group, DACL, or protection state changed during copy"
     );
     Ok(())

@@ -44,7 +44,7 @@ def test_rewrite_manifest_refuses_nonartifact_before_effects(tmp_path, monkeypat
 
 
 def test_rewrite_manifest_accepts_existing_rewrite_artifact(tmp_path, monkeypatch):
-    from tensor_grep.cli import mcp_server
+    from tensor_grep.cli import mcp_server, process_containment
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
@@ -52,7 +52,7 @@ def test_rewrite_manifest_accepts_existing_rewrite_artifact(tmp_path, monkeypatc
     manifest.write_text('{"kind": "rewrite-audit-manifest"}', encoding="utf-8")
     run = Mock(return_value=subprocess.CompletedProcess([], 0, '{"plan": {}}', ""))
     monkeypatch.setattr(mcp_server, "resolve_native_tg_binary", lambda: Path("tg.exe"))
-    monkeypatch.setattr(mcp_server.subprocess, "run", run)
+    monkeypatch.setattr(process_containment, "run_contained_command", run)
     raw, code = mcp_server.execute_rewrite_apply_json(
         pattern="foo",
         replacement="bar",
@@ -150,7 +150,8 @@ def test_windows_resolver_ignores_cwd_but_accepts_trusted_path(
 
 @pytest.mark.parametrize("ensurepip", [False, True])
 def test_upgrade_runs_every_attempt_from_interpreter_directory(tmp_path, monkeypatch, ensurepip):
-    from tensor_grep.cli import main
+    from tensor_grep.cli import main, process_containment
+    from tensor_grep.cli.pip_isolation import config_blind_pip_command
 
     executable = tmp_path / "trusted" / "python.exe"
     monkeypatch.setattr(sys, "executable", str(executable))
@@ -162,9 +163,9 @@ def test_upgrade_runs_every_attempt_from_interpreter_directory(tmp_path, monkeyp
             raise subprocess.CalledProcessError(1, cmd, stderr="No module named pip")
         return subprocess.CompletedProcess(cmd, 0, "ok", "")
 
-    monkeypatch.setattr(main.subprocess, "run", run)
+    monkeypatch.setattr(process_containment, "run_contained_command", run)
     _, label = main._run_upgrade([
-        ("pip", [str(executable), "-m", "pip", "install", "tensor-grep"])
+        ("pip", config_blind_pip_command(str(executable), ["install", "tensor-grep"]))
     ])
     assert label == ("pip+ensurepip" if ensurepip else "pip")
     assert len(calls) == (3 if ensurepip else 1)
@@ -239,7 +240,7 @@ def test_session_discovered_parent_outside_mcp_root_is_refused(
         kwargs["action"] = action
     payload = json.loads(tool(**kwargs))
     assert payload.get("error"), payload
-    assert "must stay within" in str(payload["error"]), payload
+    assert payload["error"]["code"] == "unsupported_option", payload
     assert not (tmp_path / ".tensor-grep").exists()
 
 
@@ -253,5 +254,4 @@ def test_session_list_accepts_equal_or_nested_discovered_root(tmp_path, monkeypa
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
     payload = json.loads(mcp_server.tg_session(action="list", path=str(root)))
-    assert "error" not in payload, payload
-    assert payload["sessions"] == []
+    assert payload["error"]["code"] == "unsupported_option", payload

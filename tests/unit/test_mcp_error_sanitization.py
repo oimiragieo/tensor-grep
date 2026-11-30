@@ -64,9 +64,12 @@ def test_sanitized_tool_error_text_helper_strips_raw_exception_text(capsys):
     assert _SECRET_PATH in captured.err
 
 
-def test_tg_search_exception_path_does_not_leak_path_or_traceback(capsys):
+def test_tg_search_exception_path_does_not_leak_path_or_traceback(tmp_path, monkeypatch, capsys):
     from tensor_grep.cli import mcp_server
 
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "a.py").write_text("ERROR = 1\n", encoding="utf-8")
     fake_backend = MagicMock()
 
     with (
@@ -96,9 +99,14 @@ def test_tg_search_exception_path_does_not_leak_path_or_traceback(capsys):
     assert _SECRET_PATH in captured.err
 
 
-def test_tg_ast_search_exception_path_sanitizes_structured_json_error(capsys):
+def test_tg_ast_search_exception_path_sanitizes_structured_json_error(
+    tmp_path, monkeypatch, capsys
+):
     from tensor_grep.cli import mcp_server
 
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "a.py").write_text("def f(): pass\n", encoding="utf-8")
     fake_backend = type("AstGrepWrapperBackend", (), {"search": MagicMock()})()
     fake_backend.search.side_effect = _raise_leaky_error
 
@@ -128,9 +136,12 @@ def test_tg_ast_search_exception_path_sanitizes_structured_json_error(capsys):
     assert "Traceback" in captured.err
 
 
-def test_tg_ast_search_exception_path_sanitizes_plain_text(capsys):
+def test_tg_ast_search_exception_path_sanitizes_plain_text(tmp_path, monkeypatch, capsys):
     from tensor_grep.cli import mcp_server
 
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "a.py").write_text("def f(): pass\n", encoding="utf-8")
     fake_backend = type("AstGrepWrapperBackend", (), {"search": MagicMock()})()
     fake_backend.search.side_effect = _raise_leaky_error
 
@@ -704,6 +715,9 @@ def test_all_class_a_tool_errors_do_not_leak_poison_trace_or_path(tmp_path, monk
         assert "error" in payload, tool_name
         assert "secret_key_sk_12345" not in out, tool_name
         assert r"private\db.py" not in out and "private/db.py" not in out, tool_name
+        if tool_name.startswith("tg_session_"):
+            assert payload["error"]["code"] == "unsupported_option", tool_name
+            continue
         assert "RuntimeError" in out, tool_name
         captured = capsys.readouterr()
         assert "secret_key_sk_12345" in captured.err, tool_name
@@ -787,9 +801,17 @@ def test_meta_tool_errors_do_not_leak_poison_trace_or_path(tmp_path, monkeypatch
         payload = json.loads(out)
         assert isinstance(payload, dict), tool_name
         assert "error" in payload, tool_name
+        if tool_name in {"tg_session", "tg_checkpoint"}:
+            assert payload["error"]["code"] == "unsupported_option", tool_name
+            assert "secret_key_sk_12345" not in out, tool_name
+            assert r"private\db.py" not in out and "private/db.py" not in out, tool_name
+            continue
         assert payload["error"]["code"] == "internal_error", tool_name
         assert "secret_key_sk_12345" not in out, tool_name
         assert r"private\db.py" not in out and "private/db.py" not in out, tool_name
+        if tool_name.startswith("tg_session_"):
+            assert payload["error"]["code"] == "unsupported_option", tool_name
+            continue
         assert "RuntimeError" in out, tool_name
         captured = capsys.readouterr()
         assert "secret_key_sk_12345" in captured.err, tool_name
@@ -861,26 +883,22 @@ def test_mcp_wire_str_exc_closed_world_ast_ratchet():
             ("_meta_confinement_error", None): 1,
             ("tg_repo_map", "PathConfinementError"): 1,
             ("tg_orient", "PathConfinementError"): 1,
+            ("tg_coverage", "PathConfinementError"): 1,
             ("tg_doctor", "PathConfinementError"): 2,
+            ("tg_devices", "PathConfinementError"): 1,
+            ("tg_explore", "PathConfinementError"): 1,
             ("tg_context_pack", "PathConfinementError"): 1,
             ("tg_edit_plan", "PathConfinementError"): 1,
             ("tg_context_render", "PathConfinementError"): 1,
-            ("tg_agent_capsule", "PathConfinementError"): 1,
-            ("tg_session_edit_plan", "PathConfinementError"): 1,
-            ("tg_session_context_render", "PathConfinementError"): 1,
-            ("tg_session_blast_radius", "PathConfinementError"): 1,
-            ("tg_session_file_importers", "PathConfinementError"): 2,
-            ("tg_session_blast_radius_render", "PathConfinementError"): 1,
-            ("tg_session_blast_radius_plan", "PathConfinementError"): 1,
+            ("tg_agent_capsule", "PathConfinementError"): 2,
             ("tg_find", "PathConfinementError"): 1,
+            ("tg_find", "_RulesetSnapshotLimitError"): 3,
             ("tg_search", "PathConfinementError"): 1,
+            ("tg_search", "_RulesetSnapshotLimitError"): 3,
             ("tg_ast_search", "PathConfinementError"): 1,
+            ("tg_ast_search", "_RulesetSnapshotLimitError"): 3,
             ("tg_classify_logs", "PathConfinementError"): 1,
-            ("tg_session_open", "PathConfinementError"): 1,
-            ("tg_session_list", "PathConfinementError"): 1,
-            ("tg_session_show", "PathConfinementError"): 1,
-            ("tg_session_refresh", "PathConfinementError"): 1,
-            ("tg_session_context", "PathConfinementError"): 1,
+            ("tg_query", "PathConfinementError"): 1,
             ("tg_sql", "PathConfinementError"): 1,
         },
         "mcp_symbol_tools.py": {
@@ -896,22 +914,16 @@ def test_mcp_wire_str_exc_closed_world_ast_ratchet():
             ("tg_file_importers", "PathConfinementError"): 2,
         },
         "mcp_audit_tools.py": {
-            ("tg_ruleset_scan", "PathConfinementError"): 2,
-            ("tg_index_search", "PathConfinementError"): 1,
             ("tg_rewrite_plan", "PathConfinementError"): 1,
             ("tg_rewrite_apply", "PathConfinementError"): 1,
             ("tg_audit_manifest_verify", "PathConfinementError"): 1,
-            ("tg_audit_history", "PathConfinementError"): 1,
             ("tg_audit_diff", "PathConfinementError"): 1,
             ("tg_review_bundle_create", "PathConfinementError"): 2,
             ("tg_review_bundle_verify", "PathConfinementError"): 1,
-            ("tg_checkpoint_create", "PathConfinementError"): 1,
-            ("tg_checkpoint_list", "PathConfinementError"): 1,
-            ("tg_checkpoint_undo", "PathConfinementError"): 1,
             ("tg_rewrite_diff", "PathConfinementError"): 1,
         },
         "mcp_rewrite_tools.py": {
-            ("execute_rewrite_apply_json", "PathConfinementError"): 2,
+            ("execute_rewrite_apply_json", "PathConfinementError"): 3,
         },
     }
 
@@ -949,7 +961,15 @@ def test_mcp_wire_str_exc_closed_world_ast_ratchet():
             lineno = node.lineno
             line = source_lines[lineno - 1].strip() if source_lines else ""
             fn_name = func_def.name if func_def else "<module>"
-            h_type = handler.type.id if handler and isinstance(handler.type, ast.Name) else None
+            h_type = (
+                handler.type.id
+                if handler and isinstance(handler.type, ast.Name)
+                else (
+                    handler.type.attr
+                    if handler and isinstance(handler.type, ast.Attribute)
+                    else None
+                )
+            )
 
             key = (fn_name, h_type)
             sites.append((lineno, key, line))
@@ -987,8 +1007,8 @@ def test_mcp_wire_str_exc_closed_world_ast_ratchet():
         assert actual_counts == expected_sites, (
             f"Counts mismatch in {mod_name}: {actual_counts} vs {expected_sites}"
         )
-    assert total_sites_count == 54, (
-        f"Expected exactly 54 closed-world str(exc) sites across all 4 modules, found {total_sites_count}"
+    assert total_sites_count == 50, (
+        f"Expected exactly 50 closed-world str(exc) sites across all 4 modules, found {total_sites_count}"
     )
 
     # Negative control: assert that mutation with a different exception variable name (e.g. 'err') is caught
@@ -1019,30 +1039,24 @@ def test_class_b_narrow_handlers_do_not_leak_poison_trace_or_path(tmp_path, monk
     monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
     (tmp_path / "marker.py").write_text("x = 1\n", encoding="utf-8")
 
-    # 1. SessionStaleError across session tools
+    # 1. SessionStaleError across session tools (now intentionally refused as unsupported_option)
     with patch(
         "tensor_grep.cli.session_store.session_context", side_effect=SessionStaleError(poison)
     ):
         out = mcp_server.tg_session_context("s1", "query", path=str(tmp_path))
         assert poison not in out
-        assert "Session cache is stale" in out
         payload = json.loads(out)
-        assert payload["error"]["code"] == "invalid_input"
-        captured = capsys.readouterr()
-        assert poison in captured.err
+        assert payload["error"]["code"] == "unsupported_option"
 
-    # 2. FileNotFoundError in tg_session_file_importers
+    # 2. FileNotFoundError in tg_session_file_importers (now intentionally refused as unsupported_option)
     with patch(
         "tensor_grep.cli.session_store.session_file_importers",
         side_effect=FileNotFoundError(poison),
     ):
         out = mcp_server.tg_session_file_importers("s1", "marker.py", path=str(tmp_path))
         assert poison not in out
-        assert "File not found" in out
         payload = json.loads(out)
-        assert payload["error"]["code"] == "invalid_input"
-        captured = capsys.readouterr()
-        assert poison in captured.err
+        assert payload["error"]["code"] == "unsupported_option"
 
     # 3. ValueError in tg_orient
     with patch(
@@ -1297,22 +1311,23 @@ def test_confinement_refusal_envelope_never_contains_external_path(tmp_path, mon
         assert poison_token not in out, f"Poison token leaked in {name}: {out}"
         assert poison_file_token not in out, f"Poison file token leaked in {name}: {out}"
         payload = json.loads(out)
-        assert payload.get("error", {}).get("code") == "invalid_input", (
+        expected_code = (
+            "unsupported_option"
+            if name.startswith("tg_session") or name == "tg_checkpoint"
+            else "invalid_input"
+        )
+        assert payload.get("error", {}).get("code") == expected_code, (
             f"Wrong error code in {name}: {payload}"
         )
         if name == "tg_doctor_config":
             assert payload["config"] == "[refused]", f"Config not refused in {name}: {payload}"
         elif name in {
-            "tg_session_file_importers_file",
-            "tg_session_file_importers_both",
             "tg_file_importers_file",
             "tg_file_importers_both",
         }:
             assert payload["file"] == "[refused]", f"File not refused in {name}: {payload}"
-            if name in {"tg_session_file_importers_both", "tg_file_importers_both"}:
+            if name == "tg_file_importers_both":
                 assert payload["path"] == "[refused]", f"Path not refused in {name}: {payload}"
-                if name == "tg_session_file_importers_both":
-                    assert payload["error"]["detail"]["file"] == "[refused]"
         elif name == "tg_file_importers_path":
             assert payload["path"] == "[refused]", f"Path not refused in {name}: {payload}"
             assert payload["file"] == "[refused]", f"File not refused in {name}: {payload}"

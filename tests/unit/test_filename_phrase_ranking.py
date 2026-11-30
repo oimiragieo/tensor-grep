@@ -322,7 +322,5 @@ def test_cli_mcp_and_cached_session_share_filename_preference(tmp_path, monkeypa
     assert planned["edit_plan_seed"]["primary_symbol"]["file"] == str(target.resolve())
     opened = session_store.open_session(str(project))
     for _ in range(2):
-        payload = json.loads(
-            mcp_server.tg_session_context(opened.session_id, "repair env", str(project))
-        )
+        payload = session_store.session_context(opened.session_id, "repair env", str(project))
         assert payload["files"][0] == str(target.resolve())

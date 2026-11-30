@@ -1289,6 +1289,7 @@ def test_upgrade_fails_with_clear_error_message_when_isolated_pip_fails(monkeypa
     assert "network timeout while contacting package index" in result.output
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows scheduled-upgrade helper requires Windows")
 def test_upgrade_schedules_windows_helper_when_tg_exe_is_locked(monkeypatch, tmp_path):
     calls: list[list[str]] = []
     popen_calls: list[list[str]] = []
@@ -1359,6 +1360,7 @@ def test_upgrade_schedules_windows_helper_when_tg_exe_is_locked(monkeypatch, tmp
     assert "Upgrade log:" in result.output
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows scheduled-upgrade helper requires Windows")
 def test_upgrade_scheduled_windows_helper_restarts_preexisting_session_daemon(
     monkeypatch, tmp_path
 ):
@@ -1556,6 +1558,7 @@ def test_upgrade_scheduled_windows_helper_refreshes_stale_com_bridge(monkeypatch
     assert len(bridge_targets[0]["file_identity"]) == 2
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows scheduled-upgrade helper requires Windows")
 def test_schedule_windows_native_frontdoor_refresh_helper_verifies_checksum(monkeypatch, tmp_path):
     """Audit HIGH (2026-06-28): Path A deferred helper must contain sha256 verification
     and the injected payload entries must carry a sha256 field."""
@@ -1614,6 +1617,7 @@ def test_schedule_windows_native_frontdoor_refresh_helper_verifies_checksum(monk
     assert "PYTHONUSERBASE" not in popen_kwargs[0]["env"]
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows scheduled-upgrade helper requires Windows")
 def test_schedule_windows_self_upgrade_helper_verifies_checksum(monkeypatch, tmp_path):
     """Audit HIGH (2026-06-28): Path B deferred helper must contain sha256 verification
     and the injected native_asset payload entries must carry sha256 and asset_name."""
@@ -1798,6 +1802,7 @@ def test_native_frontdoor_download_helpers_use_timeouts(monkeypatch, tmp_path):
     assert seen_timeout == [60.0]
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows scheduled-upgrade helper requires Windows")
 def test_upgrade_schedules_windows_helper_for_realworld_uv_pip_ensurepip_lock(
     monkeypatch, tmp_path
 ):

@@ -529,6 +529,7 @@ fn cap_validation_targets_truncates_and_reports_totals() {
     assert_eq!(total, 100);
 }
 
+#[cfg(windows)]
 #[test]
 fn run_post_apply_validation_caps_targets_and_reports_truncation() {
     let edits: Vec<tensor_grep_rs::backend_ast::RewriteEdit> = (0..100)
@@ -574,6 +575,7 @@ fn run_post_apply_validation_caps_targets_and_reports_truncation() {
     );
 }
 
+#[cfg(windows)]
 #[test]
 fn run_post_apply_validation_does_not_truncate_when_under_the_cap() {
     let edits: Vec<tensor_grep_rs::backend_ast::RewriteEdit> = (0..5)

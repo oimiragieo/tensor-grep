@@ -277,7 +277,7 @@ def test_mcp_checkpoint_label_schema_and_legacy_tool_call(
         meta_result.content if isinstance(meta_result, types.CallToolResult) else meta_result[0]
     )
     meta_payload = json.loads(cast(Any, meta_content)[0].text)
-    assert meta_payload["label"] == "meta label"
+    assert meta_payload["error"]["code"] == "unsupported_option"
     assert meta_payload["mcp_contract_version"] == mcp_server._TG_MCP_SERVER_CONTRACT_VERSION
 
     repo_root = Path(__file__).resolve().parents[2]
@@ -309,7 +309,7 @@ def test_mcp_checkpoint_label_schema_and_legacy_tool_call(
         *(sub.get("type") for sub in legacy_label_schema.get("anyOf", ())),
     }
     assert "label" not in legacy["schema"].get("required", [])
-    assert legacy["payload"]["label"] == "mcp label"
+    assert legacy["payload"]["error"]["code"] == "unsupported_option"
     assert legacy["payload"]["mcp_contract_version"] == mcp_server._TG_MCP_SERVER_CONTRACT_VERSION
 
 
@@ -326,7 +326,7 @@ def test_mcp_label_bad_types_are_structured_invalid_input_for_direct_legacy_call
         mcp_server.tg_checkpoint_create(path=str(project), label=cast(Any, bad_label))
     )
 
-    assert payload["error"]["code"] == "invalid_input"
+    assert payload["error"]["code"] == "unsupported_option"
 
 
 @pytest.mark.parametrize("public_tool", ["legacy", "meta"])
@@ -371,28 +371,18 @@ def test_mcp_label_validation_error_does_not_disclose_exception_or_write_state(
         response = mcp_server.tg_checkpoint(action="create", path=str(project), label="bad")
 
     payload = json.loads(response)
-    assert payload == {
-        "version": mcp_server._json_output_version(),
-        "mcp_contract_version": mcp_server._TG_MCP_SERVER_CONTRACT_VERSION,
-        "schema_version": 1,
-        "incomplete": {"status": False, "cause": None, "budget_remediable": False},
-        "error": {
-            "code": "invalid_input",
-            "message": "Checkpoint label must contain 1 to 120 printable characters.",
-        },
-        "path": "[refused]",
-    }
+    assert payload["error"]["code"] == "unsupported_option"
     assert private_path not in response
     assert sentinel not in response
     assert _fixture_snapshot() == before
 
 
 @pytest.mark.parametrize(
-    ("action", "arguments"),
+    ("action", "arguments", "expected_code"),
     [
-        ("list", {"label": "meaningless here"}),
-        ("undo", {"checkpoint_id": "ckpt-missing", "label": "meaningless here"}),
-        ("create", {"label": 123}),
+        ("list", {"label": "meaningless here"}, "invalid_input"),
+        ("undo", {"checkpoint_id": "ckpt-missing", "label": "meaningless here"}, "invalid_input"),
+        ("create", {"label": 123}, "unsupported_option"),
     ],
 )
 def test_mcp_checkpoint_rejects_invalid_label_use_as_structured_input_error(
@@ -400,6 +390,7 @@ def test_mcp_checkpoint_rejects_invalid_label_use_as_structured_input_error(
     monkeypatch: pytest.MonkeyPatch,
     action: str,
     arguments: dict[str, object],
+    expected_code: str,
 ) -> None:
     from tensor_grep.cli import mcp_server
 
@@ -408,4 +399,4 @@ def test_mcp_checkpoint_rejects_invalid_label_use_as_structured_input_error(
 
     payload = json.loads(mcp_server.tg_checkpoint(action=action, path=str(project), **arguments))
 
-    assert payload["error"]["code"] == "invalid_input"
+    assert payload["error"]["code"] == expected_code

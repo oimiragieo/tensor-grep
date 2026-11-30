@@ -431,6 +431,8 @@ def tg_explore(
 
                 return compact_mcp_json_result(result_json, action=action)
             return result_json
+        except PathConfinementError as exc:
+            return _meta_invalid_input_error("tg_explore", action, str(exc))
         except Exception as exc:
             payload = _meta_envelope(tool="tg_explore", action=action)
             payload["error"] = _sanitized_tool_error("tg_explore", exc)

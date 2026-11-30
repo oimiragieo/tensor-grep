@@ -21,19 +21,20 @@ SRC_DIR = Path(__file__).resolve().parents[2] / "src"
 _HELD_SERVER = """
 import os
 import socket
-from tensor_grep.cli import checkpoint_store
 from tensor_grep.cli import mcp_server
+from tensor_grep.cli import mcp_audit_tools
 
-original = checkpoint_store.create_checkpoint
+original = mcp_audit_tools._checkpoint_unavailable
 
-def held_create(*args, **kwargs):
-    with socket.create_connection(("127.0.0.1", int(os.environ["TG_TEST_GATE_PORT"])), timeout=10) as gate:
-        gate.sendall(b"E")
-        if gate.recv(1) != b"R":
-            raise RuntimeError("checkpoint test gate closed")
+def held_unavailable(*args, **kwargs):
+    if args and args[0] == "tg_checkpoint_create":
+        with socket.create_connection(("127.0.0.1", int(os.environ["TG_TEST_GATE_PORT"])), timeout=10) as gate:
+            gate.sendall(b"E")
+            if gate.recv(1) != b"R":
+                raise RuntimeError("checkpoint test gate closed")
     return original(*args, **kwargs)
 
-checkpoint_store.create_checkpoint = held_create
+mcp_audit_tools._checkpoint_unavailable = held_unavailable
 if os.environ.get("TG_TEST_UNSERIALIZED") == "1":
     tool = mcp_server.mcp._tool_manager.get_tool("tg_checkpoint_create")
     tool.fn = mcp_server.tg_checkpoint_create
@@ -110,37 +111,16 @@ def test_checkpoint_stdio_create_list_undo_is_scoped_and_reusable(
                     return f"tg_checkpoint_{action}", args
 
                 create_name, create_args = args_for("create", label="null")
-                created = await _call(s, create_name, create_args)
-                assert "error" not in created, created
-                assert created["mode"] == (
-                    "git-worktree-snapshot"
-                    if git_repo and directory_scope
-                    else "filesystem-snapshot"
-                )
-                assert created["root"] == str(project)
-                assert created["file_count"] == (2 if directory_scope else 1)
-                checkpoint_id = created["checkpoint_id"]
-                assert created["label"] == "null"
-                assert created["scoped_paths"] is None
+                created = await _call(s, create_name, create_args, expected_error=True)
+                assert created["error"]["code"] == "unsupported_option"
 
                 list_name, list_args = args_for("list")
-                listed = await _call(s, list_name, list_args)
-                assert [row["checkpoint_id"] for row in listed["checkpoints"]] == [checkpoint_id]
+                listed = await _call(s, list_name, list_args, expected_error=True)
+                assert listed["error"]["code"] == "unsupported_option"
 
-                target.write_bytes(b"changed\n")
-                neighbor.write_bytes(b"neighbor changed\n")
-                outside.write_bytes(b"outside changed\n")
-                undo_name, undo_args = args_for("undo", checkpoint_id=checkpoint_id)
-                undone = await _call(s, undo_name, undo_args)
-                assert "error" not in undone, undone
-                assert undone["checkpoint_id"] == checkpoint_id
-                assert undone["root"] == str(project)
-                assert undone["restored_files"] == (2 if directory_scope else 1)
-                assert target.read_bytes() == b"old \x00 bytes\r\n"
-                assert neighbor.read_bytes() == (
-                    b"neighbor\n" if directory_scope else b"neighbor changed\n"
-                )
-                assert outside.read_bytes() == b"outside changed\n"
+                undo_name, undo_args = args_for("undo", checkpoint_id="ckpt-missing")
+                undone = await _call(s, undo_name, undo_args, expected_error=True)
+                assert undone["error"]["code"] == "unsupported_option"
 
                 refused = await _call(
                     s,
@@ -149,14 +129,12 @@ def test_checkpoint_stdio_create_list_undo_is_scoped_and_reusable(
                     | ({"action": "create"} if consolidated else {}),
                     expected_error=True,
                 )
-                assert refused["error"]["code"] == "invalid_input"
-                assert outside.read_bytes() == b"outside changed\n"
-                assert len((await _call(s, list_name, list_args))["checkpoints"]) == 1
+                assert refused["error"]["code"] == "unsupported_option"
+                assert outside.read_bytes() == b"outside\n"
                 assert "error" not in await _call(s, "tg_mcp_capabilities", {})
 
     asyncio.run(exercise())
-    index = project / ".tensor-grep" / "checkpoints" / "index.json"
-    assert len(json.loads(index.read_text(encoding="utf-8"))) == 1
+    assert not (project / ".tensor-grep").exists()
 
 
 @requires_checkpoint_creation
@@ -259,8 +237,10 @@ def test_stdio_ping_and_cancellation_while_checkpoint_worker_is_held(tmp_path: P
                     if not ping_responsive:
                         await asyncio.wait_for(first, 10)
                     assert ping_responsive, "ping waited behind the synchronous checkpoint handler"
-                    listed = await _call(session, "tg_checkpoint_list", {"path": str(project)})
-                    assert [row["label"] for row in listed["checkpoints"]] == ["active"]
+                    listed = await _call(
+                        session, "tg_checkpoint_list", {"path": str(project)}, expected_error=True
+                    )
+                    assert listed["error"]["code"] == "unsupported_option"
                     await asyncio.wait_for(session.send_ping(), 5)
 
     asyncio.run(exercise())
@@ -293,12 +273,10 @@ def test_stdio_doctor_returns_after_worker_dispatch(tmp_path: Path, offline: boo
                     "tg_explore",
                     {"action": "doctor", "path": str(tmp_path), "config": None, "with_lsp": False},
                     timeout=30,
+                    expected_error=True,
                 )
-                assert "error" not in doctor, doctor
-                assert doctor["doctor_schema_version"]
-                assert doctor["root"] == str(tmp_path)
-                if offline:
-                    assert doctor["pypi_latest"] is None
+                assert doctor["error"]["code"] == "unsupported_option"
+                assert doctor["path"] == str(tmp_path)
                 await asyncio.wait_for(session.send_ping(), 2)
 
     asyncio.run(exercise())

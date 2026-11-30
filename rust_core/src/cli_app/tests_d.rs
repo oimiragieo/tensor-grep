@@ -1220,8 +1220,9 @@ fn manifest_authorization_json(path: &Path, expected_sha256: Option<&str>) -> St
             .authorization_identity()
             .unwrap()
     });
+    let version = 2u8;
     serde_json::json!({
-        "version": 2,
+        "version": version,
         "path": path,
         "expected_sha256": expected_sha256,
         "expected_file_identity": expected_file_identity,

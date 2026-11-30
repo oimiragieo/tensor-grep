@@ -17,6 +17,13 @@ from pathlib import Path
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def _isolate_mcp_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TENSOR_GREP_MCP_ROOT", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "dummy.py").write_text("def create_invoice():\n    pass\n", encoding="utf-8")
+
+
 def test_mcp_symbol_defs_exposes_and_forwards_max_repo_files(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -41,7 +48,7 @@ def test_mcp_symbol_defs_exposes_and_forwards_max_repo_files(
     assert captured["symbol"] == "create_invoice"
     # round-8 (audit #95): path="." is now confined+resolved to an absolute cwd path before
     # being forwarded to the builder.
-    assert captured["path"] == str(Path.cwd().resolve())
+    assert Path(str(captured["path"])).name.startswith("tensor-grep-mcp-scan-")
     assert captured["max_repo_files"] == 17
 
 
@@ -72,7 +79,7 @@ def test_mcp_symbol_source_exposes_and_forwards_max_repo_files(
     assert captured["symbol"] == "create_invoice"
     # round-8 (audit #95): path="." is now confined+resolved to an absolute cwd path before
     # being forwarded to the builder.
-    assert captured["path"] == str(Path.cwd().resolve())
+    assert Path(str(captured["path"])).name.startswith("tensor-grep-mcp-scan-")
     assert captured["max_repo_files"] == 41
 
 
@@ -100,7 +107,7 @@ def test_mcp_symbol_refs_exposes_and_forwards_max_repo_files(
     assert captured["symbol"] == "create_invoice"
     # round-8 (audit #95): path="." is now confined+resolved to an absolute cwd path before
     # being forwarded to the builder.
-    assert captured["path"] == str(Path.cwd().resolve())
+    assert Path(str(captured["path"])).name.startswith("tensor-grep-mcp-scan-")
     assert captured["max_repo_files"] == 19
 
 
@@ -128,7 +135,7 @@ def test_mcp_symbol_callers_exposes_and_forwards_max_repo_files(
     assert captured["symbol"] == "create_invoice"
     # round-8 (audit #95): path="." is now confined+resolved to an absolute cwd path before
     # being forwarded to the builder.
-    assert captured["path"] == str(Path.cwd().resolve())
+    assert Path(str(captured["path"])).name.startswith("tensor-grep-mcp-scan-")
     assert captured["max_repo_files"] == 23
 
 
@@ -160,7 +167,7 @@ def test_mcp_symbol_blast_radius_exposes_and_forwards_max_repo_files(
     assert captured["symbol"] == "create_invoice"
     # round-8 (audit #95): path="." is now confined+resolved to an absolute cwd path before
     # being forwarded to the builder.
-    assert captured["path"] == str(Path.cwd().resolve())
+    assert Path(str(captured["path"])).name.startswith("tensor-grep-mcp-scan-")
     assert captured["max_repo_files"] == 29
 
 
@@ -196,7 +203,7 @@ def test_mcp_symbol_blast_radius_plan_exposes_and_forwards_max_repo_files(
     assert captured["symbol"] == "create_invoice"
     # round-8 (audit #95): path="." is now confined+resolved to an absolute cwd path before
     # being forwarded to the builder.
-    assert captured["path"] == str(Path.cwd().resolve())
+    assert Path(str(captured["path"])).name.startswith("tensor-grep-mcp-scan-")
     assert captured["max_repo_files"] == 31
 
 
@@ -230,7 +237,7 @@ def test_mcp_symbol_blast_radius_render_exposes_and_forwards_max_repo_files(
     assert captured["symbol"] == "create_invoice"
     # round-8 (audit #95): path="." is now confined+resolved to an absolute cwd path before
     # being forwarded to the builder.
-    assert captured["path"] == str(Path.cwd().resolve())
+    assert Path(str(captured["path"])).name.startswith("tensor-grep-mcp-scan-")
     assert captured["max_repo_files"] == 37
 
 

@@ -553,7 +553,7 @@ def _after_first_publish(monkeypatch, action):
 
     def wrapped(src, dst):
         real(src, dst)
-        if not fired:
+        if not fired and "tensor-grep-mcp-" not in str(dst):
             fired.append(True)
             action()
 

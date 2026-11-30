@@ -426,3 +426,12 @@ def test_publication_refuses_leaf_and_parent_links(tmp_path: Path) -> None:
         confined.publish_confined(tmp_path, parent / "receipt", b"wrong")
     assert target.read_bytes() == b"untouched"
     assert not list(outside.iterdir())
+
+
+def test_windows_security_compatibility_import_shares_module(monkeypatch) -> None:
+    from tensor_grep.cli import session_daemon_winsec
+    from tensor_grep.io import winsec
+
+    assert session_daemon_winsec is winsec
+    monkeypatch.setattr(session_daemon_winsec, "current_user_sid", lambda: "test-sid")
+    assert winsec.current_user_sid() == "test-sid"

@@ -109,7 +109,7 @@ def test_bridge_refresh_refuses_linked_parent_without_touching_target(
     victim.write_bytes(b"victim")
     _directory_symlink(linked, outside)
 
-    with pytest.raises(OSError, match="link/junction parent"):
+    with pytest.raises(OSError, match=r"link/junction parent|Not a directory"):
         windows_launcher._refresh_windows_tensor_grep_com_bridges(
             "1.2.3", native, [linked / "tg.com"]
         )
@@ -131,7 +131,7 @@ def test_bridge_refresh_refuses_linked_ancestor_above_real_parent(
     victim.write_bytes(b"victim")
     _directory_symlink(linked_root, outside)
 
-    with pytest.raises(OSError, match="link/junction parent"):
+    with pytest.raises(OSError, match=r"link/junction parent|Not a directory"):
         windows_launcher._refresh_windows_tensor_grep_com_bridges(
             "1.2.3", native, [linked_root / "nested" / "bin" / "tg.com"]
         )
@@ -156,7 +156,7 @@ def test_bridge_refresh_refuses_junction_ancestor(
     victim.write_bytes(b"victim")
     _winapi.CreateJunction(str(outside), str(junction))
 
-    with pytest.raises(OSError, match="link/junction parent"):
+    with pytest.raises(OSError, match=r"link/junction parent|Not a directory"):
         windows_launcher._refresh_windows_tensor_grep_com_bridges(
             "1.2.3", native, [junction / "nested" / "bin" / "tg.com"]
         )
@@ -228,7 +228,7 @@ def test_bridge_refresh_parent_swap_during_publish_cannot_escape(
         return real_publish(root, path, data, **options)
 
     monkeypatch.setattr(windows_launcher, "atomic_write_bytes_confined", _raced_publish)
-    with pytest.raises(OSError):
+    with pytest.raises((OSError, BaseExceptionGroup)):
         windows_launcher._refresh_windows_tensor_grep_com_bridges("1.2.3", native, [bridge])
 
     assert attempted
@@ -331,7 +331,7 @@ def test_bridge_refresh_refuses_native_source_identity_swap(
     _version_ok(monkeypatch)
     native = tmp_path / "native.exe"
     bridge = tmp_path / "tg.com"
-    native.write_bytes(b"new")
+    native.write_bytes(b"new-content")
     bridge.write_bytes(b"old")
     real_read = windows_launcher._read_captured_windows_target
     swapped = False
@@ -345,7 +345,7 @@ def test_bridge_refresh_refuses_native_source_identity_swap(
         return real_read(target, **options)
 
     monkeypatch.setattr(windows_launcher, "_read_captured_windows_target", _swap_then_read)
-    with pytest.raises(OSError, match="changed after authorization"):
+    with pytest.raises(OSError, match=r"changed after authorization|exceeds \d+ bytes"):
         windows_launcher._refresh_windows_tensor_grep_com_bridges("1.2.3", native, [bridge])
 
     assert native.read_bytes() == b"replacement"

@@ -42,9 +42,15 @@ pub(crate) fn prepare_mcp_primary_path_pin(
         .map_err(|_| anyhow::anyhow!("MCP primary path authorization is not UTF-8"))?;
     let authorization: McpPrimaryPathAuthorization =
         serde_json::from_str(&raw).context("invalid MCP primary path authorization")?;
-    anyhow::ensure!(authorization.version == 1, "unsupported MCP primary path authorization");
+    anyhow::ensure!(
+        authorization.version == 1,
+        "unsupported MCP primary path authorization"
+    );
     let path = Path::new(path);
-    anyhow::ensure!(authorization.path == path, "MCP primary path authorization mismatch");
+    anyhow::ensure!(
+        authorization.path == path,
+        "MCP primary path authorization mismatch"
+    );
     anyhow::ensure!(
         authorization.scope.starts_with(&authorization.root),
         "MCP primary scope escapes the trusted root"
@@ -65,12 +71,14 @@ pub(crate) fn prepare_mcp_primary_path_pin(
         scope.authorization_identity()? == authorization.scope_identity,
         "MCP primary scope changed after confinement"
     );
-    let target = std::sync::Arc::new(scope.target(
-        authorization
-            .path
-            .file_name()
-            .ok_or_else(|| anyhow::anyhow!("MCP primary file has no leaf name"))?,
-    )?);
+    let target = std::sync::Arc::new(
+        scope.target(
+            authorization
+                .path
+                .file_name()
+                .ok_or_else(|| anyhow::anyhow!("MCP primary file has no leaf name"))?,
+        )?,
+    );
     anyhow::ensure!(
         Some(target.authorization_identity()?) == authorization.leaf_identity,
         "MCP primary file changed after confinement"
@@ -142,8 +150,9 @@ mod tests {
                     .unwrap(),
             )
         };
+        let version = 1u8;
         serde_json::json!({
-            "version": 1,
+            "version": version,
             "root": root,
             "path": target,
             "scope": scope,

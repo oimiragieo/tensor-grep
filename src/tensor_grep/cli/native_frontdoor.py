@@ -1228,6 +1228,7 @@ def _install_release_native_frontdoor_impl(
                         "native download cleanup refused without parent and leaf identities"
                     )
                 root, parent_identity, file_identity = temp_cleanup_receipt
+                outer_error = sys.exception()
                 try:
                     confined.unlink_confined(
                         root,
@@ -1236,11 +1237,16 @@ def _install_release_native_frontdoor_impl(
                         expected_file_identity=file_identity,
                     )
                 except OSError as exc:
-                    active_error = sys.exception()
-                    prefix = f"{active_error}; " if active_error is not None else ""
-                    raise NativeDownloadCleanupError(
+                    prefix = f"{outer_error}; " if outer_error is not None else ""
+                    cleanup_error = NativeDownloadCleanupError(
                         prefix + f"native download cleanup failed for its captured temporary: {exc}"
-                    ) from exc
+                    )
+                    if isinstance(outer_error, BaseExceptionGroup):
+                        raise BaseExceptionGroup(
+                            outer_error.message,
+                            [*outer_error.exceptions, cleanup_error],
+                        ) from exc
+                    raise cleanup_error from exc
 
     raise RuntimeError(
         "release-native front-door asset install failed: " + "; ".join(download_errors)

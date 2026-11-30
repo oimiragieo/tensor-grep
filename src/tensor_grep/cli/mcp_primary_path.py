@@ -87,14 +87,45 @@ def _primary_path_authorization(
         # anchored descendant walker; refusing them here prevents name-based child reopen.
         raise PathConfinementError("path")
     scope = target.parent
+    if os.name == "nt":
+        from tensor_grep.cli import session_daemon_winsec as winsec
+
+        scope_handle = winsec.open_no_follow(str(scope), directory=True)
+        if scope_handle is None:
+            raise OSError("authorized audit manifest scope cannot be pinned")
+        try:
+            s_id = winsec.file_id_info(scope_handle)
+        finally:
+            winsec.close_handle(scope_handle)
+        if s_id is None or s_id != parent_identity:
+            raise OSError("authorized audit manifest scope changed before native execution")
+        scope_identity = (str(s_id[0]), str(s_id[1]))
+
+        leaf_handle = winsec.open_no_follow(str(target))
+        if leaf_handle is None:
+            raise OSError("authorized audit manifest leaf cannot be pinned")
+        try:
+            l_id = winsec.file_id_info(leaf_handle)
+        finally:
+            winsec.close_handle(leaf_handle)
+        if l_id is None or l_id != target_identity:
+            raise OSError("authorized audit manifest leaf changed before native execution")
+        leaf_identity = (str(l_id[0]), str(l_id[1]))
+    else:
+        scope_identity = _native_directory_identity(scope, parent_identity, label="scope")
+        leaf_identity = _native_file_identity(
+            target,
+            (target_identity[0], target_identity[1], target_kind, link_count),
+            label="leaf",
+        )
     return {
         "version": 1,
         "root": str(root),
         "path": str(target),
         "scope": str(scope),
         "is_directory": False,
-        "scope_identity": list(parent_identity),
-        "leaf_identity": list(target_identity),
+        "scope_identity": list(scope_identity),
+        "leaf_identity": list(leaf_identity),
     }
 
 

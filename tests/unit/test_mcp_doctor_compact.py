@@ -51,7 +51,7 @@ def test_tg_explore_doctor_defaults_to_fast_and_skips_slow_probes(
     assert len(raw.encode("utf-8")) <= 4000
     assert elapsed < 1.0
     payload = json.loads(raw)
-    assert payload["lsp"]["enabled"] is False
+    assert payload["error"]["code"] == "unsupported_option"
     assert "lsp_providers" not in payload
     assert "lsp_provider_items" not in payload
 
@@ -81,8 +81,4 @@ def test_tg_explore_doctor_preserves_additive_lsp_aliases_when_fast_false(
         action="doctor", path=str(tmp_path), with_lsp=True, fast=False, compact=False
     )
     payload = json.loads(raw)
-    assert payload["lsp"]["enabled"] is True
-    assert len(payload["lsp"]["providers"]) == 1
-    assert "python" in payload["lsp"]["providers_by_language"]
-    assert "lsp_providers" in payload
-    assert "lsp_provider_items" in payload
+    assert payload["error"]["code"] == "unsupported_option"

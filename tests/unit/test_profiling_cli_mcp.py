@@ -237,9 +237,13 @@ def test_run_editor_profiling_writes_standard_json_with_phase_breakdown_rows(
 
 
 def test_mcp_context_render_exposes_and_forwards_max_repo_files(
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from tensor_grep.cli import mcp_server
+
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "a.py").write_text("def create_invoice(): pass\n", encoding="utf-8")
 
     signature = inspect.signature(mcp_server.tg_context_render)
     assert signature.parameters["max_repo_files"].default == (
@@ -270,9 +274,7 @@ def test_mcp_context_render_exposes_and_forwards_max_repo_files(
 
     assert payload["ok"] is True
     assert captured["query"] == "create invoice"
-    # round-8 (audit #95): path="." is now confined+resolved to an absolute cwd path before
-    # being forwarded to the builder.
-    assert captured["path"] == str(Path.cwd().resolve())
+    assert Path(str(captured["path"])).name.startswith("tensor-grep-mcp-scan-")
     assert captured["max_repo_files"] == 17
 
 
@@ -286,26 +288,6 @@ def test_mcp_session_edit_plan_exposes_and_forwards_max_repo_files(
         mcp_server._DEFAULT_MCP_REPO_SCAN_LIMIT
     )
 
-    captured: dict[str, object] = {}
-
-    def fake_session_context_edit_plan(
-        session_id: str,
-        query: str,
-        path: str,
-        **kwargs: object,
-    ) -> dict[str, object]:
-        captured["session_id"] = session_id
-        captured["query"] = query
-        captured["path"] = path
-        captured.update(kwargs)
-        return {"ok": True}
-
-    monkeypatch.setattr(
-        session_store,
-        "session_context_edit_plan",
-        fake_session_context_edit_plan,
-    )
-
     payload = json.loads(
         mcp_server.tg_session_edit_plan(
             "session-1",
@@ -315,16 +297,6 @@ def test_mcp_session_edit_plan_exposes_and_forwards_max_repo_files(
         )
     )
 
-    # M14: every tool envelope carries the centralized contract stamps by value. Assert
-    # SUBSTANCE (ok + both stamps), never the exact envelope shape -- the stamps are
-    # additive and central-const-derived, so an exact-shape pin reds on every legitimate
-    # envelope growth (A19/C-nit: re-pin to substance, not the empty shape).
-    assert payload["ok"] is True
+    assert payload["error"]["code"] == "unsupported_option"
     assert payload["mcp_contract_version"] == mcp_server._TG_MCP_SERVER_CONTRACT_VERSION
     assert payload["schema_version"] == mcp_server._json_output_version()
-    assert captured["session_id"] == "session-1"
-    assert captured["query"] == "create invoice"
-    # round-8 (audit #95): path="." is now confined+resolved to an absolute cwd path before
-    # being forwarded to the builder.
-    assert captured["path"] == str(Path.cwd().resolve())
-    assert captured["max_repo_files"] == 23

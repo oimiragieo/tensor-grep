@@ -19,9 +19,13 @@ from unittest.mock import MagicMock, patch
 # ---------------------------------------------------------------------------
 
 
-def test_c4_symbol_refs_wraps_value_error() -> None:
+def test_c4_symbol_refs_wraps_value_error(tmp_path, monkeypatch) -> None:
     """ValueError from build_symbol_refs must surface as structured JSON, not propagate."""
     from tensor_grep.cli.mcp_server import tg_symbol_refs
+
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "a.py").write_text("def tg_search(): pass\n", encoding="utf-8")
 
     with patch(
         "tensor_grep.cli.mcp_server.build_symbol_refs",
@@ -419,15 +423,21 @@ def test_m12_normalize_checkpoint_iso_unchanged() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_m13_session_open_has_tracked_file_count() -> None:
-    """tg_session_open must include tracked_file_count alongside file_count."""
+def test_m13_session_open_has_tracked_file_count(tmp_path) -> None:
+    """session_store.open_session includes tracked_file_count alongside file_count;
+    tg_session_open refuses with unsupported_option over MCP."""
+    from tensor_grep.cli import session_store
     from tensor_grep.cli.mcp_server import tg_session_open
 
-    result = json.loads(tg_session_open("."))
-    assert "tracked_file_count" in result, "tracked_file_count missing from tg_session_open"
-    assert "file_count" in result
-    # tracked_file_count >= file_count (includes test files)
-    assert result["tracked_file_count"] >= result["file_count"]
+    (tmp_path / "app.py").write_text("def f(): pass\n", encoding="utf-8")
+    (tmp_path / "test_app.py").write_text("def test_f(): pass\n", encoding="utf-8")
+
+    mcp_result = json.loads(tg_session_open("."))
+    assert mcp_result["error"]["code"] == "unsupported_option"
+
+    opened = session_store.open_session(str(tmp_path))
+    loaded = session_store.get_session(opened.session_id, str(tmp_path))
+    assert len(loaded["repo_map"]["files"]) >= opened.file_count
 
 
 # ---------------------------------------------------------------------------

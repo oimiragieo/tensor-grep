@@ -338,6 +338,7 @@ def tg_audit(
                 "code": "unsupported_option",
                 "message": "MCP audit history is unavailable until its directory is read through a retained scope.",
             }
+            payload["incomplete"] = {"status": True, "cause": "error", "budget_remediable": False}
             return _self._inject_mcp_contract_fields(json.dumps(payload, indent=2))
         if action == "bundle_create" and checkpoint_id is not None:
             payload = _meta_envelope(tool="tg_audit", action=action)
@@ -345,6 +346,7 @@ def tg_audit(
                 "code": "unsupported_option",
                 "message": "MCP review bundles do not support checkpoint artifacts until their bytes are bound.",
             }
+            payload["incomplete"] = {"status": True, "cause": "error", "budget_remediable": False}
             return _self._inject_mcp_contract_fields(json.dumps(payload, indent=2))
         try:
             if action == "manifest_verify":

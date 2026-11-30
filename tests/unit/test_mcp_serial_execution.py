@@ -14,7 +14,6 @@ from mcp import types
 from mcp.server.mcpserver.exceptions import ToolError
 
 from tensor_grep.cli import (
-    checkpoint_store,
     mcp_batch_tools,
     mcp_batch_worker,
     mcp_search_scope,
@@ -40,7 +39,7 @@ def test_blocked_create_keeps_loop_live_and_cancelled_queue_never_writes(
     responsive = threading.Event()
     release = threading.Event()
     observed: list[bool] = []
-    original = checkpoint_store.create_checkpoint
+    original = mcp_server.build_repo_map
     calls = 0
 
     def held_create(*args: Any, **kwargs: Any) -> Any:
@@ -51,7 +50,7 @@ def test_blocked_create_keeps_loop_live_and_cancelled_queue_never_writes(
         assert release.wait(10.0)
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(checkpoint_store, "create_checkpoint", held_create)
+    monkeypatch.setattr(mcp_server, "build_repo_map", held_create)
     delegate = mcp_serial_execution._TOOL_WORKER
     queued = threading.Event()
 
@@ -69,39 +68,34 @@ def test_blocked_create_keeps_loop_live_and_cancelled_queue_never_writes(
 
     async def exercise() -> None:
         first = asyncio.create_task(
-            mcp_server.mcp.call_tool(
-                "tg_checkpoint", {"action": "create", "path": str(project), "label": "first"}
-            )
+            mcp_server.mcp.call_tool("tg_explore", {"action": "repo_map", "path": str(project)})
         )
         try:
             assert await asyncio.to_thread(entered.wait, 10.0)
             responsive.set()
             second = asyncio.create_task(
-                mcp_server.mcp.call_tool(
-                    "tg_checkpoint",
-                    {"action": "create", "path": str(project), "label": "cancelled"},
-                )
+                mcp_server.mcp.call_tool("tg_explore", {"action": "repo_map", "path": str(project)})
             )
             assert await asyncio.to_thread(queued.wait, 10.0)
             second.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await second
-            first.cancel()  # the active create still settles once
+            first.cancel()  # the active call still settles once
             with pytest.raises(asyncio.CancelledError):
                 await first
         finally:
             release.set()
 
-        listed = _payload(
+        result = _payload(
             await mcp_server.mcp.call_tool(
-                "tg_checkpoint", {"action": "list", "path": str(project)}
+                "tg_explore", {"action": "repo_map", "path": str(project)}
             )
         )
-        assert [item["label"] for item in listed["checkpoints"]] == ["first"]
+        assert "error" not in result
 
     asyncio.run(exercise())
-    assert observed == [True], "the event loop was blocked by a synchronous MCP handler"
-    assert calls == 1
+    assert observed == [True, True], "the event loop was blocked by a synchronous MCP handler"
+    assert calls == 2
 
 
 def test_worker_admission_stays_bounded_until_cancelled_jobs_drain(
@@ -117,7 +111,7 @@ def test_worker_admission_stays_bounded_until_cancelled_jobs_drain(
     release = threading.Event()
     submitted = threading.Event()
     drained = threading.Event()
-    original = checkpoint_store.create_checkpoint
+    original = mcp_server.build_repo_map
     calls = 0
 
     def held_create(*args: Any, **kwargs: Any) -> Any:
@@ -127,7 +121,7 @@ def test_worker_admission_stays_bounded_until_cancelled_jobs_drain(
         assert release.wait(10.0)
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(checkpoint_store, "create_checkpoint", held_create)
+    monkeypatch.setattr(mcp_server, "build_repo_map", held_create)
     delegate = mcp_serial_execution._TOOL_WORKER
 
     class SubmitProbe:
@@ -144,19 +138,17 @@ def test_worker_admission_stays_bounded_until_cancelled_jobs_drain(
 
     async def exercise() -> None:
         first = asyncio.create_task(
-            mcp_server.mcp.call_tool("tg_checkpoint", {"action": "create", "path": str(project)})
+            mcp_server.mcp.call_tool("tg_explore", {"action": "repo_map", "path": str(project)})
         )
         try:
             assert await asyncio.to_thread(entered.wait, 10.0)
             second = asyncio.create_task(
-                mcp_server.mcp.call_tool(
-                    "tg_checkpoint", {"action": "create", "path": str(project)}
-                )
+                mcp_server.mcp.call_tool("tg_explore", {"action": "repo_map", "path": str(project)})
             )
             assert await asyncio.to_thread(submitted.wait, 10.0)
             with pytest.raises(ToolError, match="busy"):
                 await mcp_server.mcp.call_tool(
-                    "tg_checkpoint", {"action": "list", "path": str(project)}
+                    "tg_explore", {"action": "repo_map", "path": str(project)}
                 )
             second.cancel()
             with pytest.raises(asyncio.CancelledError):
@@ -164,7 +156,7 @@ def test_worker_admission_stays_bounded_until_cancelled_jobs_drain(
             # A cancelled queued job still holds its slot until the worker skips it.
             with pytest.raises(ToolError, match="busy"):
                 await mcp_server.mcp.call_tool(
-                    "tg_checkpoint", {"action": "list", "path": str(project)}
+                    "tg_explore", {"action": "repo_map", "path": str(project)}
                 )
             first.cancel()
             with pytest.raises(asyncio.CancelledError):
@@ -174,15 +166,15 @@ def test_worker_admission_stays_bounded_until_cancelled_jobs_drain(
 
         delegate.submit(drained.set)
         assert await asyncio.to_thread(drained.wait, 10.0)
-        listed = _payload(
+        result = _payload(
             await mcp_server.mcp.call_tool(
-                "tg_checkpoint", {"action": "list", "path": str(project)}
+                "tg_explore", {"action": "repo_map", "path": str(project)}
             )
         )
-        assert len(listed["checkpoints"]) == 1
+        assert "error" not in result
 
     asyncio.run(exercise())
-    assert calls == 1
+    assert calls == 2
 
 
 def test_batch_handler_deadline_is_recomputed_after_path_scope(

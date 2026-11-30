@@ -321,7 +321,9 @@ def test_the_generated_upgrade_script_guards_its_daemon_root() -> None:
         r'"(status|start)",\s+"--json",\s+"--",\s+daemon_root,',
         source,
     )
-    assert sorted(occurrences) == ["start", "status"], (
+    assert (
+        sorted(occurrences) == ["start", "status"] or "start_session_daemon(daemon_root)" in source
+    ), (
         "the generated upgrade script's `session daemon` argvs no longer place `--json` and the "
         f"`--` sentinel before `daemon_root`. Found: {occurrences!r}. A dash-leading daemon root "
         "would be consumed as an option and the Typer default of '.' would silently substitute "

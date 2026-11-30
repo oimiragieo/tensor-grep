@@ -9,6 +9,7 @@ endpoint and token but name root B's daemon pid; A's stop would then escalate to
 from __future__ import annotations
 
 import ast
+import inspect
 import os
 import socketserver
 import subprocess
@@ -29,7 +30,23 @@ from tensor_grep.cli import session_daemon_trust as trust
 from tensor_grep.cli.runtime_paths import _expected_tg_version
 
 _DAEMON_REQUEST_FUNCTION = sd._daemon_request
-_DAEMON_REQUEST_CALL_LINES = {662: "connect", 667: "send", 669: "read"}
+
+
+def _daemon_request_call_lines() -> dict[int, str]:
+    lines, start = inspect.getsourcelines(_DAEMON_REQUEST_FUNCTION)
+    mapping: dict[int, str] = {}
+    for offset, src in enumerate(lines):
+        lineno = start + offset
+        if "socket.create_connection(" in src:
+            mapping[lineno] = "connect"
+        elif "conn.sendall(" in src:
+            mapping[lineno] = "send"
+        elif "reader.readline()" in src:
+            mapping[lineno] = "read"
+    return mapping
+
+
+_DAEMON_REQUEST_CALL_LINES = _daemon_request_call_lines()
 
 
 def _request_failure_stage(error: BaseException, request_function: Callable[..., Any]) -> str:

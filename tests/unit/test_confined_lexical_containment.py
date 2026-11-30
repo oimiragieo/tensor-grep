@@ -222,7 +222,7 @@ def test_ConfinedOperation_RegularFileRootWithChild_RefusesAndPreservesBytes(
     root.write_bytes(b"root bytes")
     target = root / "child"
 
-    with pytest.raises(OSError, match="link/junction parent"):
+    with pytest.raises(OSError, match=r"(?:linked|link/junction) parent"):
         _exercise(operation, root, target)
 
     assert root.read_bytes() == b"root bytes"

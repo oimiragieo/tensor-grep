@@ -1188,6 +1188,7 @@ def test_native_frontdoor_asset_candidates_prefer_nvidia_only_when_requested(mon
 
 
 @pytest.mark.usefixtures("simulated_windows_native_guard")
+@pytest.mark.skipif(os.name != "nt", reason="Windows managed native front-door requires Windows")
 def test_upgrade_falls_back_to_cpu_native_asset_when_nvidia_asset_is_unavailable(
     monkeypatch, trusted_base_dir
 ):
@@ -1287,6 +1288,7 @@ def test_upgrade_falls_back_to_cpu_native_asset_when_nvidia_asset_is_unavailable
 
 
 @pytest.mark.usefixtures("simulated_windows_native_guard")
+@pytest.mark.skipif(os.name != "nt", reason="Windows managed native front-door requires Windows")
 def test_upgrade_falls_back_to_cpu_native_asset_when_nvidia_asset_smoke_fails(
     monkeypatch, trusted_base_dir
 ):
@@ -1385,6 +1387,7 @@ def test_upgrade_falls_back_to_cpu_native_asset_when_nvidia_asset_smoke_fails(
 
 
 @pytest.mark.usefixtures("simulated_windows_native_guard")
+@pytest.mark.skipif(os.name != "nt", reason="Windows managed native front-door requires Windows")
 def test_upgrade_restores_previous_native_binary_when_install_verification_fails(
     monkeypatch, trusted_base_dir
 ):
@@ -1470,6 +1473,7 @@ def test_upgrade_restores_previous_native_binary_when_install_verification_fails
 
 
 @pytest.mark.usefixtures("simulated_windows_native_guard")
+@pytest.mark.skipif(os.name != "nt", reason="Windows managed native front-door requires Windows")
 def test_upgrade_refreshes_managed_native_frontdoor_after_package_upgrade(
     monkeypatch, trusted_base_dir
 ):

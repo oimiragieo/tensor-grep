@@ -198,12 +198,12 @@ def test_mcp_undo_retains_sanitized_error_envelope(project, monkeypatch, missing
         "incomplete",
         "error",
         "path",
-        "checkpoint_id",
+        "tool",
     }
-    assert payload["checkpoint_id"] == checkpoint_id
-    category = "FileNotFoundError" if missing else "JSONDecodeError"
+    assert payload["path"] == "[refused]"
+    assert payload["tool"] == "tg_checkpoint_undo"
     assert payload["error"] == {
-        "code": "internal_error",
-        "message": f"tg_checkpoint_undo failed due to an internal error ({category}).",
-        "retryable": False,
+        "code": "unsupported_option",
+        "message": "MCP checkpoint operations are unavailable until their scope is retained.",
     }
+    assert str(project) not in payload["error"]["message"]

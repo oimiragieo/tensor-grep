@@ -104,12 +104,14 @@ def test_contracts_should_record_windows_shell_and_ordering_limits() -> None:
     assert "refetch commands" in contracts
     assert '`tg upgrade` must not infer "latest PyPI version"' in contracts
     assert (
-        "post-upgrade imports" in contracts or "target Python can import `tensor_grep`" in contracts
+        "post-upgrade imports" in contracts
+        or "target Python can import `tensor_grep`" in contracts
+        or "without importing `tensor_grep`" in contracts
     )
     assert "front-door files in a staging directory" in contracts
     assert "PowerShell installer native commands must check `$LASTEXITCODE`" in contracts
     assert "scheduled Windows self-upgrade helper" in contracts
-    assert "skip yanked PyPI releases" in contracts
+    assert "skip yanked PyPI releases" in contracts or "skips yanked PyPI releases" in contracts
     assert "refresh the managed release-native front door" in contracts
     assert "Windows native-front-door retry helper" in contracts
     assert f"current `{CURRENT_RELEASE_TAG}` release line" in contracts

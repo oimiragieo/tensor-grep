@@ -176,7 +176,7 @@ def copy_security_descriptor(
         raise OSError("Windows security descriptor copying is unavailable")
     import msvcrt
 
-    from tensor_grep.cli import session_daemon_winsec as winsec
+    from tensor_grep.io import winsec
 
     source = winsec.open_no_follow(str(source_path), share=1)
     if source is None:

@@ -323,7 +323,7 @@ pub(crate) fn collect_pre_apply_hashes(
             &file,
             tensor_grep_rs::backend_ast::MAX_REWRITE_FILE_BYTES,
         )
-            .with_context(|| format!("failed to read {} for audit manifest", file.display()))?;
+        .with_context(|| format!("failed to read {} for audit manifest", file.display()))?;
         hashes.insert(file.to_string_lossy().to_string(), sha256_hex(&bytes));
     }
     Ok(hashes)
@@ -406,7 +406,7 @@ where
             Path::new(&file),
             tensor_grep_rs::backend_ast::MAX_REWRITE_FILE_BYTES,
         )
-            .with_context(|| format!("failed to read {} for audit manifest", file))?;
+        .with_context(|| format!("failed to read {} for audit manifest", file))?;
         let before_sha256 = before_hashes
             .get(&file)
             .cloned()

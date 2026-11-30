@@ -964,6 +964,7 @@ def test_session_open_fsyncs_payload_before_atomic_replace(tmp_path: Path, monke
     sites there, where the real work now happens, instead of on ``session_store`` directly.
     """
     from tensor_grep.cli import _index_lock, session_store
+    from tensor_grep.io import confined, windows_publication
 
     project = tmp_path / "project"
     project.mkdir()
@@ -972,6 +973,10 @@ def test_session_open_fsyncs_payload_before_atomic_replace(tmp_path: Path, monke
     call_order: list[str] = []
     real_fsync = _index_lock.os.fsync
     real_replace = _index_lock.replace_with_retry
+    real_rename_open = windows_publication.rename_open
+    real_replace_open = windows_publication.replace_open
+    real_link = confined.os.link
+    real_os_replace = confined.os.replace
 
     def spy_fsync(fd):
         call_order.append("fsync")
@@ -981,8 +986,28 @@ def test_session_open_fsyncs_payload_before_atomic_replace(tmp_path: Path, monke
         call_order.append("replace")
         return real_replace(src, dst, **kwargs)
 
+    def spy_rename_open(*args, **kwargs):
+        call_order.append("replace")
+        return real_rename_open(*args, **kwargs)
+
+    def spy_replace_open(*args, **kwargs):
+        call_order.append("replace")
+        return real_replace_open(*args, **kwargs)
+
+    def spy_link(*args, **kwargs):
+        call_order.append("replace")
+        return real_link(*args, **kwargs)
+
+    def spy_os_replace(*args, **kwargs):
+        call_order.append("replace")
+        return real_os_replace(*args, **kwargs)
+
     monkeypatch.setattr(_index_lock.os, "fsync", spy_fsync)
     monkeypatch.setattr(_index_lock, "replace_with_retry", spy_replace)
+    monkeypatch.setattr(windows_publication, "rename_open", spy_rename_open)
+    monkeypatch.setattr(windows_publication, "replace_open", spy_replace_open)
+    monkeypatch.setattr(confined.os, "link", spy_link)
+    monkeypatch.setattr(confined.os, "replace", spy_os_replace)
 
     session_store.open_session(str(project))
 

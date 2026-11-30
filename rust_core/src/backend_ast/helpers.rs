@@ -714,7 +714,12 @@ mod tests {
         assert_eq!(candidates, vec![source.clone()]);
         let backend = AstBackend::new();
         let plan = backend
-            .plan_rewrites("value = 1", "value = 2", "python", dir.path().to_str().unwrap())
+            .plan_rewrites(
+                "value = 1",
+                "value = 2",
+                "python",
+                dir.path().to_str().unwrap(),
+            )
             .unwrap();
         fs::rename(&source, &saved).unwrap();
         #[cfg(unix)]

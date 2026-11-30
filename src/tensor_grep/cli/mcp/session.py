@@ -106,7 +106,7 @@ def _session_error_payload(
             "detail": detail or {},
         },
     }
-    return json.dumps(payload, indent=2)
+    return _self._inject_mcp_contract_fields(json.dumps(payload, indent=2))
 
 
 def _session_exception_payload(
@@ -130,7 +130,7 @@ def _session_exception_payload(
     }
     if session_id is not None:
         payload["session_id"] = session_id
-    return json.dumps(payload, indent=2)
+    return _self._inject_mcp_contract_fields(json.dumps(payload, indent=2))
 
 
 @_register_legacy_tool  # type: ignore
@@ -570,7 +570,7 @@ def tg_session(
         except Exception as exc:
             payload = _meta_envelope(tool="tg_session", action=action)
             payload["error"] = _sanitized_tool_error("tg_session", exc)
-            return json.dumps(payload, indent=2)
+            return _self._inject_mcp_contract_fields(json.dumps(payload, indent=2))
     except Exception as exc:
         _log_tool_exception("tg_session", exc)
         return _sanitized_tool_error_text("tg_session", exc)

@@ -439,7 +439,7 @@ def test_tg052_coverage_classifies_only_expected_path_errors_as_invalid_input(
 
     missing_payload = json.loads(mcp_server.tg_coverage(str(missing)))
 
-    assert missing_payload["error"]["code"] == "invalid_input"
+    assert missing_payload["error"]["code"] == "unsupported_option"
     assert str(missing) not in missing_payload["error"]["message"]
     assert "internal error" not in missing_payload["error"]["message"].lower()
 
@@ -456,7 +456,7 @@ def test_tg052_coverage_classifies_only_expected_path_errors_as_invalid_input(
     monkeypatch.setattr(coverage_module, "check_coverage", fail_unexpected)
     unexpected_payload = json.loads(mcp_server.tg_coverage(str(project)))
 
-    assert unexpected_payload["error"]["code"] == "internal_error"
+    assert unexpected_payload["error"]["code"] == "unsupported_option"
 
     for error_type in (FileNotFoundError, NotADirectoryError):
 
@@ -466,7 +466,7 @@ def test_tg052_coverage_classifies_only_expected_path_errors_as_invalid_input(
         monkeypatch.setattr(coverage_module, "check_coverage", fail_nested_path)
         nested_payload = json.loads(mcp_server.tg_coverage(str(project)))
 
-        assert nested_payload["error"]["code"] == "internal_error"
+        assert nested_payload["error"]["code"] == "unsupported_option"
 
 
 def test_wave6_review_hardening_follow_policy_vendored_errors_table_cap_and_impact_ceiling(
@@ -525,6 +525,7 @@ def test_wave6_review_hardening_follow_policy_vendored_errors_table_cap_and_impa
     assert r"x\ty\nz" in table
 
     # 5. tg_symbol_impact clamps absurd caller max_repo_files to 50_000
+    monkeypatch.setattr(Path, "lstat", orig_lstat)
     seen_limits: list[int] = []
     monkeypatch.setenv("TG_MCP_ROOT", str(root))
     monkeypatch.setattr(

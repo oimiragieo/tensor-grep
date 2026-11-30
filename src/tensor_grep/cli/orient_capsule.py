@@ -525,7 +525,7 @@ def _detect_vendored_subtrees(
             f for f, parts in code_rel_parts if parts[:depth] == rel_dir.parts
         }
         known_files = (
-            {Path(f) for f, parts in all_rel_parts if parts[:depth] == rel_dir.parts}
+            {root / f for f, parts in all_rel_parts if parts[:depth] == rel_dir.parts}
             if receipt_active
             else None
         )

@@ -191,7 +191,7 @@ async def _stdio_legacy_tools_roundtrip() -> None:
                 "tg_context",
             } <= tool_names
             query_tool = next(tool for tool in listed.tools if tool.name == "tg_query")
-            assert '"search"' in query_tool.description
+            assert "search" in query_tool.description.lower()
             search_tool = next(tool for tool in listed.tools if tool.name == "tg_search")
             assert "paths_defaulted" not in search_tool.input_schema["properties"]
 

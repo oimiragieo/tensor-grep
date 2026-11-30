@@ -142,3 +142,11 @@ def test_backend_cache_persistence_refuses_linked_leaf(
         )
 
     assert victim.read_bytes() == b"DO NOT MODIFY"
+
+
+def test_persisted_search_cache_creates_and_replaces(tmp_path) -> None:
+    cache = tmp_path / "cache" / "entry.json"
+    assert write_persisted_search_cache(cache, b"first")
+    assert cache.read_bytes() == b"first"
+    assert write_persisted_search_cache(cache, b"second")
+    assert cache.read_bytes() == b"second"

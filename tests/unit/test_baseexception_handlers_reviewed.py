@@ -44,15 +44,6 @@ _REVIEWED_NON_RERAISING: dict[tuple[str, str, int], str] = {
         "caller thread unless it is the recoverable LateRerankUnavailableError (so a KeyboardInterrupt "
         "or SystemExit still propagates -- see the comment above the thread in the caller)"
     ),
-    ("cli/native_frontdoor.py", "_schedule_managed_activation", 1): (
-        "capture cleanup failure while settling the activation child, retry the bounded wait, and "
-        "re-raise either the original error or a cleanup interruption; KeyboardInterrupt and "
-        "SystemExit from the retry are not swallowed"
-    ),
-    ("cli/native_frontdoor.py", "_schedule_managed_activation", 2): (
-        "a second cleanup interruption is re-raised and marks the activation worker as possibly "
-        "live so callers retain the staged generation instead of treating cleanup as settled"
-    ),
     ("cli/mcp_batch_tools.py", "run", 0): (
         "the AnyIO worker thread stores KeyboardInterrupt/SystemExit and signals completion in "
         "finally; tg_batch re-raises the stored exception after the thread settles, while its "
@@ -62,6 +53,63 @@ _REVIEWED_NON_RERAISING: dict[tuple[str, str, int], str] = {
         "the isolated worker converts failures from request parsing, tool execution, or JSON "
         "writing into exit 1; the supervisor observes the nonzero code and returns the existing "
         "internal_error item instead of accepting a partial protocol response"
+    ),
+    ("cli/managed_runtime_activation.py", "publish_managed_generation", 0): (
+        "rollback collects exceptions during managed-generation publication and raises BaseExceptionGroup"
+    ),
+    ("cli/managed_runtime_activation.py", "publish_managed_generation", 1): (
+        "rollback restores the previous generation descriptor and records any rollback error into failures"
+    ),
+    ("cli/managed_runtime_activation.py", "publish_managed_generation", 2): (
+        "rollback records cleanup failure while removing temporary staged files and raises BaseExceptionGroup"
+    ),
+    ("cli/managed_runtime_activation.py", "publish_managed_generation", 3): (
+        "rollback records cleanup failure while closing/disposing handles and raises BaseExceptionGroup"
+    ),
+    ("cli/managed_runtime_activation.py", "schedule_managed_activation", 1): (
+        "cleanup captures failure while settling the activation child and re-raises via BaseExceptionGroup"
+    ),
+    ("cli/managed_runtime_activation.py", "schedule_managed_activation", 2): (
+        "second cleanup capture marks the worker possibly live and propagates the exception"
+    ),
+    ("cli/native_download_stream.py", "download_to_open_file", 1): (
+        "stream cleanup captures child/pipe teardown errors alongside the primary download error"
+    ),
+    ("cli/native_download_stream.py", "download_to_open_file", 2): (
+        "stream finalizer captures cleanup errors so partial temp cleanup still runs before re-raising"
+    ),
+    ("cli/native_frontdoor.py", "_publish_native_publication_target", 1): (
+        "publication rollback collects cleanup failures into BaseExceptionGroup alongside original error"
+    ),
+    ("cli/native_frontdoor.py", "_rollback_native_publication_transaction", 0): (
+        "transaction rollback iterates every target, appending each failure and raising BaseExceptionGroup"
+    ),
+    ("cli/process_containment.py", "_cleanup_command_after_error", 0): (
+        "containment cleanup captures drain/wait errors so process-tree termination completes before raising"
+    ),
+    ("cli/process_containment.py", "_run", 0): (
+        "containment runner captures cleanup errors alongside the primary command exception"
+    ),
+    ("cli/session_store.py", "open_session", 0): (
+        "session open cleanup captures handle/lock teardown errors before propagating the primary error"
+    ),
+    ("cli/windows_launcher.py", "_publish_windows_bridge_targets", 1): (
+        "bridge publication rollback iterates remaining targets and raises BaseExceptionGroup"
+    ),
+    ("cli/windows_launcher.py", "_publish_windows_native_state", 1): (
+        "native state publication rollback records target restore error before continuing rollback"
+    ),
+    ("cli/windows_launcher.py", "_publish_windows_native_state", 2): (
+        "native state publication rollback records cleanup error before raising BaseExceptionGroup"
+    ),
+    ("cli/windows_launcher.py", "_publish_windows_native_state", 3): (
+        "native state publication rollback records finalizer error before raising BaseExceptionGroup"
+    ),
+    ("cli/windows_launcher.py", "_restore_windows_bridge_target", 0): (
+        "bridge target restore collects restore errors for BaseExceptionGroup"
+    ),
+    ("cli/windows_launcher.py", "_restore_windows_bridge_target", 1): (
+        "bridge target restore collects marker restore errors for BaseExceptionGroup"
     ),
 }
 

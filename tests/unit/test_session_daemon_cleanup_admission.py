@@ -24,8 +24,8 @@ def test_implicit_cleanup_observes_deadline_before_filesystem_side_effects(
     payload.parent.mkdir(parents=True, exist_ok=True)
     payload.write_text("{}")
     writes = []
-    monkeypatch.setattr(sd, "_load_index", lambda root: [])
-    monkeypatch.setattr(sd, "_write_index", lambda *args: writes.append(args))
+    monkeypatch.setattr(sd, "_load_index", lambda root, **kwargs: [])
+    monkeypatch.setattr(sd, "_write_index", lambda *args, **kwargs: writes.append(args))
     now = time.monotonic()
     deadline = now - 1 if phase == "expired-before-lock" else now + 10
     clock = {"now": now}

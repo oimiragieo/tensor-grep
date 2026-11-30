@@ -73,6 +73,7 @@ def mcp_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """
 
     (tmp_path / "sample.py").write_text("def sample():\n    return 1\n", encoding="utf-8")
+    (tmp_path / "bundle.json").write_text("{}", encoding="utf-8")
     monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
     monkeypatch.chdir(tmp_path)
     return tmp_path
@@ -263,7 +264,7 @@ def _cases() -> list[tuple[str, Any, str, dict[str, Any]]]:
         (
             "tg_classify_logs",
             mcp_server.tg_classify_logs,
-            "tensor_grep.io.reader_fallback.FallbackReader",
+            "tensor_grep.sidecar._classify_lines_with_metadata",
             {"file_path": "sample.py"},
         ),
         ("tg_session_open", mcp_server.tg_session_open, f"{_SESS}.open_session", {}),
@@ -393,7 +394,7 @@ def _cases() -> list[tuple[str, Any, str, dict[str, Any]]]:
             "tg_audit_manifest_verify",
             mcp_audit_tools.tg_audit_manifest_verify,
             f"{_AUD}.verify_audit_manifest_json",
-            {"manifest_path": "sample.py"},
+            {"manifest_path": "bundle.json"},
         ),
         (
             "tg_audit_history",
@@ -405,19 +406,19 @@ def _cases() -> list[tuple[str, Any, str, dict[str, Any]]]:
             "tg_audit_diff",
             mcp_audit_tools.tg_audit_diff,
             f"{_AUD}.diff_audit_manifests_payload",
-            {"previous_manifest": "sample.py", "current_manifest": "sample.py"},
+            {"previous_manifest": "bundle.json", "current_manifest": "bundle.json"},
         ),
         (
             "tg_review_bundle_create",
             mcp_audit_tools.tg_review_bundle_create,
             f"{_AUD}.create_review_bundle_json",
-            {"manifest_path": "sample.py"},
+            {"manifest_path": "bundle.json"},
         ),
         (
             "tg_review_bundle_verify",
             mcp_audit_tools.tg_review_bundle_verify,
             f"{_AUD}.verify_review_bundle_json",
-            {"bundle_path": "sample.py"},
+            {"bundle_path": "bundle.json"},
         ),
         (
             "tg_checkpoint_create",
@@ -438,6 +439,30 @@ def _cases() -> list[tuple[str, Any, str, dict[str, Any]]]:
             {"checkpoint_id": "ckpt-0-0"},
         ),
     ]
+
+
+_UNSUPPORTED_MCP_TOOLS = frozenset({
+    "tg_coverage",
+    "tg_doctor",
+    "tg_session_open",
+    "tg_session_list",
+    "tg_session_show",
+    "tg_session_refresh",
+    "tg_session_context",
+    "tg_session_edit_plan",
+    "tg_session_context_render",
+    "tg_session_blast_radius",
+    "tg_session_blast_radius_plan",
+    "tg_session_blast_radius_render",
+    "tg_session_file_importers",
+    "tg_session",
+    "tg_audit",
+    "tg_checkpoint",
+    "tg_audit_history",
+    "tg_checkpoint_create",
+    "tg_checkpoint_list",
+    "tg_checkpoint_undo",
+})
 
 
 @pytest.mark.parametrize("case", _cases(), ids=lambda c: c[0])
@@ -469,6 +494,10 @@ def test_mcp_tool_boundary_is_fail_closed(
         f"{name}: the injection marker appears WITHOUT the injection -- the control arm is "
         "contaminated and this case proves nothing"
     )
+    if name in _UNSUPPORTED_MCP_TOOLS:
+        _discloses_error(natural, case=name)
+        assert json.loads(natural)["error"]["code"] == "unsupported_option"
+        return
 
     # ---- ARM B: INJECTED --------------------------------------------------------------
     monkeypatch.setattr(target, _boom, raising=True)
@@ -493,18 +522,18 @@ def test_control_injection_actually_reaches_the_tool(
 ) -> None:
     """POSITIVE CONTROL for the whole table above.
 
-    Without injection ``tg_session_list`` returns a clean payload with NO ``error`` key; with
+    Without injection ``tg_symbol_defs`` returns a clean payload with NO ``error`` key; with
     the injection it returns one. Same tool, same fixture, one variable moved -- so the
     ``error`` keys the table asserts are caused by the injected failure and not by the
     environment. If this test's first arm ever grows an ``error`` key, every case above is
     passing for the wrong reason and the table is measuring nothing.
     """
 
-    clean = json.loads(mcp_server.tg_session_list(path=str(mcp_root)))
+    clean = json.loads(mcp_server.tg_symbol_defs(symbol="sample", path=str(mcp_root)))
     assert "error" not in clean, f"control arm already errors, table proves nothing: {clean}"
 
-    monkeypatch.setattr(f"{_SESS}.list_sessions", _boom)
-    injected = json.loads(mcp_server.tg_session_list(path=str(mcp_root)))
+    monkeypatch.setattr(f"{_SRV}.build_symbol_defs", _boom)
+    injected = json.loads(mcp_server.tg_symbol_defs(symbol="sample", path=str(mcp_root)))
     assert injected.get("error"), f"injection did not reach the tool: {injected}"
 
 

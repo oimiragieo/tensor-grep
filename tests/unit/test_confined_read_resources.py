@@ -101,7 +101,22 @@ def test_ReadConfined_StableGrowthBeforeOpenedStat_ReturnsCompleteBytes(
     path = tmp_path / "state.json"
     path.touch()
     payload = b"growth before open"
-    monkeypatch.setattr(confined.os, "open", _grow_before_open(path, payload, os.open))
+    if os.name == "nt":
+        from tensor_grep.io import winsec
+
+        real_open_no_follow = winsec.open_no_follow
+        grew = False
+
+        def open_no_follow_with_growth(target: str, *args, **kwargs):
+            nonlocal grew
+            if Path(target) == path and not grew:
+                path.write_bytes(payload)
+                grew = True
+            return real_open_no_follow(target, *args, **kwargs)
+
+        monkeypatch.setattr(winsec, "open_no_follow", open_no_follow_with_growth)
+    else:
+        monkeypatch.setattr(confined.os, "open", _grow_before_open(path, payload, os.open))
 
     assert confined.read_confined(tmp_path, path, len(payload)) == payload
 
@@ -127,6 +142,17 @@ def test_ReadConfined_GrowsAfterOpenedStat_RaisesChangedSourceError(
 ) -> None:
     path = tmp_path / "state.json"
     path.write_bytes(b"initial")
+    if os.name == "nt":
+        from tensor_grep.io import winsec
+
+        real_open_no_follow = winsec.open_no_follow
+
+        def open_no_follow_shared(target: str, *args, **kwargs):
+            if Path(target) == path and not kwargs.get("directory"):
+                kwargs = {**kwargs, "share": 3}
+            return real_open_no_follow(target, *args, **kwargs)
+
+        monkeypatch.setattr(winsec, "open_no_follow", open_no_follow_shared)
     monkeypatch.setattr(
         confined,
         "_read_limited_stream",

@@ -36,8 +36,7 @@ def write_persisted_search_cache(path: Path, data: bytes) -> bool:
     """Atomically publish a bounded cache without following or truncating existing links."""
     if len(data) > _PERSISTED_SEARCH_CACHE_MAX_BYTES:
         return False
-    from tensor_grep.cli._index_lock import atomic_write_bytes_confined
-    from tensor_grep.io.confined import prepare_directory
+    from tensor_grep.io.confined import prepare_directory, publish_confined
 
     path = lexical_absolute_path(path)
     root = path.parent
@@ -50,7 +49,7 @@ def write_persisted_search_cache(path: Path, data: bytes) -> bool:
             replace = False
         except OSError:
             return False
-        atomic_write_bytes_confined(root, path, data, replace=replace)
+        publish_confined(root, path, data, only_if_missing=not replace)
     except OSError:
         return False
     return True

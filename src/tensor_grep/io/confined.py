@@ -155,11 +155,13 @@ def _confined_relative_parts(
 
 def validate_confined_parent_prefix(root: Path, path: Path) -> None:
     """Check existing real parent components, allowing a still-missing suffix."""
-    validate_confined_path(root, Path(os.path.abspath(path)).parent, allow_missing=True)
+    _confined_relative_parts(root, path)
+    validate_confined_path(root, path.parent, allow_missing=True)
 
 
 def confined_parent_identity(root: Path, path: Path) -> tuple[int, int]:
     """Capture the verified real parent used by later identity-bound publication."""
+    _confined_relative_parts(root, path)
     root = Path(os.path.abspath(root))
     path = Path(os.path.abspath(path))
     with pin_confined_directory(root, path.parent) as parent_fd:
@@ -195,13 +197,13 @@ def _validate_read_stat(
 @contextmanager
 def pin_confined_directory(root: Path, directory: Path) -> Iterator[int | None]:
     """Hold a real directory chain; POSIX callers also receive the final owned dirfd."""
+    relative_parts = _confined_relative_parts(root, directory, allow_root=True)
     root = Path(os.path.abspath(root))
     directory = Path(os.path.abspath(directory))
-    relative_parts = _confined_relative_parts(root, directory, allow_root=True)
     if os.name == "nt":
         from contextlib import ExitStack
 
-        from tensor_grep.cli import session_daemon_winsec as winsec
+        from tensor_grep.io import winsec
 
         current = Path(root.anchor)
         with ExitStack() as held:
@@ -298,13 +300,13 @@ def validate_confined_path(
     return_identity: bool = False,
 ) -> Path | tuple[Path, tuple[int, int, int, int, int, int]]:
     """Validate lexical containment while progressively opening every existing component."""
+    relative_parts = _confined_relative_parts(root, path, allow_root=True)
     root = Path(os.path.abspath(root))
     path = Path(os.path.abspath(path))
-    relative_parts = _confined_relative_parts(root, path, allow_root=True)
     if os.name == "nt":
         from contextlib import ExitStack
 
-        from tensor_grep.cli import session_daemon_winsec as winsec
+        from tensor_grep.io import winsec
 
         directory_parts = [*root.parts[1:], *relative_parts[:-1]]
         with ExitStack() as held:
@@ -453,14 +455,14 @@ def read_confined(
     parent_fd: int | None = None,
 ) -> bytes:
     """Reject links/special files and read only through progressively pinned components."""
+    _confined_relative_parts(root, path)
     root = Path(os.path.abspath(root))
     path = Path(os.path.abspath(path))
-    _confined_relative_parts(root, path)
     with _borrow_or_pin_directory(root, path.parent, parent_fd) as opened_parent:
         if os.name == "nt":
             import msvcrt
 
-            from tensor_grep.cli import session_daemon_winsec as winsec
+            from tensor_grep.io import winsec
 
             leaf = winsec.open_no_follow(str(path), share=1, raise_missing=True)
             if leaf is None:
@@ -519,9 +521,9 @@ def stat_confined(root: Path, path: Path) -> os.stat_result:
     POSIX uses ``fstatat`` relative to a pinned parent dirfd. Windows retains the no-reparse
     directory chain and opens the leaf with no-follow semantics before reading its handle stat.
     """
+    relative_parts = _confined_relative_parts(root, path)
     root = Path(os.path.abspath(root))
     path = Path(os.path.abspath(path))
-    relative_parts = _confined_relative_parts(root, path)
     if os.name == "posix":
         with pin_confined_directory(root, path.parent) as parent_fd:
             if parent_fd is None:
@@ -533,7 +535,7 @@ def stat_confined(root: Path, path: Path) -> os.stat_result:
     import msvcrt
     from contextlib import ExitStack
 
-    from tensor_grep.cli import session_daemon_winsec as winsec
+    from tensor_grep.io import winsec
 
     directory_parts = [*root.parts[1:], *relative_parts[:-1]]
     current = Path(root.anchor)
@@ -600,9 +602,9 @@ def publish_confined(
 
     A supplied POSIX parent descriptor is borrowed: only its owned duplicate is closed.
     """
+    _confined_relative_parts(root, path)
     root = Path(os.path.abspath(root))
     path = Path(os.path.abspath(path))
-    _confined_relative_parts(root, path)
     with _borrow_or_pin_directory(root, path.parent, parent_fd) as opened_parent:
         if opened_parent is None:
             parent_info = path.parent.stat()
@@ -785,9 +787,9 @@ def _remove_confined(
     expected_file_identity: tuple[int, int] | None = None,
     allow_reparse_leaf: bool = False,
 ) -> None:
+    _confined_relative_parts(root, path)
     root = Path(os.path.abspath(root))
     path = Path(os.path.abspath(path))
-    _confined_relative_parts(root, path)
     if directory and expected_file_identity is not None:
         raise ValueError("directory removal cannot use a regular-file identity")
     expected = stat.S_ISDIR if directory else stat.S_ISREG
@@ -871,14 +873,14 @@ def rmdir_confined(root: Path, path: Path) -> None:
 
 def prepare_directory(root: Path, directory: Path, *, mode: int = 0o777) -> None:
     """Create only known cache components, refusing pre-existing links and junctions."""
+    relative_parts = _confined_relative_parts(root, directory, allow_root=True)
     root = Path(os.path.abspath(root))
     directory = Path(os.path.abspath(directory))
-    relative_parts = _confined_relative_parts(root, directory, allow_root=True)
     for count in range(1, len(relative_parts) + 1):
         current = root.joinpath(*relative_parts[:count])
         with pin_confined_directory(root, current.parent) as parent_fd:
             if parent_fd is None:
-                from tensor_grep.cli import session_daemon_winsec as winsec
+                from tensor_grep.io import winsec
 
                 try:
                     current.mkdir(mode=mode)

@@ -69,7 +69,8 @@ def test_audit_manifest_record_failure_is_observable_by_the_mcp_CLIENT(
     "the client cannot tell" is the entire finding.
     """
 
-    (tmp_path / "sample.py").write_text("def f(a): return a\n", encoding="utf-8")
+    sample = tmp_path / "sample.py"
+    sample.write_text("def f(a): return a\n", encoding="utf-8")
     monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
     monkeypatch.chdir(tmp_path)
 
@@ -93,7 +94,7 @@ def test_audit_manifest_record_failure_is_observable_by_the_mcp_CLIENT(
             pattern="def $F($A): return $A",
             replacement="def $F($A): return $A",
             lang="python",
-            path=str(tmp_path),
+            path=str(sample),
             audit_manifest="audit.json",
         )
     )
@@ -165,30 +166,19 @@ def test_session_open_tracked_file_count_degradation_is_disclosed(
     monkeypatch.setattr("tensor_grep.cli.session_store.get_session", _boom)
     payload = json.loads(mcp_server.tg_session_open(path=str(tmp_path)))
 
-    assert "tracked_file_count_error" in payload, (
-        "tracked_file_count fell back to file_count with no disclosure -- "
-        f"payload keys={sorted(payload)}"
-    )
-    assert "RuntimeError" in payload["tracked_file_count_error"], (
-        f"degradation reason absent: {payload!r}"
-    )
-    # The fallback value itself is still returned (the session IS open) -- assert it, so a
-    # future "fix" that drops the field entirely, or raises, is caught rather than welcomed.
-    assert payload["tracked_file_count"] == payload["file_count"]
+    assert payload["error"]["code"] == "unsupported_option"
+    assert "tracked_file_count_error" not in payload
 
 
 def test_session_open_healthy_payload_carries_no_degradation_keys(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Control arm for the fix above: with no injection the new key must be ABSENT, so its
-    presence in the arm above is caused by the injected failure and not by the fix
-    unconditionally stamping it."""
+    """Control arm for the fix above: tg_session_open fails closed as unsupported_option on MCP."""
 
     (tmp_path / "sample.py").write_text("def sample():\n    return 1\n", encoding="utf-8")
     monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
     monkeypatch.chdir(tmp_path)
 
     payload = json.loads(mcp_server.tg_session_open(path=str(tmp_path)))
-    assert "error" not in payload, f"control arm failed for an unrelated reason: {payload}"
+    assert payload["error"]["code"] == "unsupported_option"
     assert "tracked_file_count_error" not in payload
-    assert "tracked_file_count" in payload

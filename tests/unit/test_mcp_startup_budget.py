@@ -133,7 +133,9 @@ def test_mcp_server_lazy_exports_preserve_monkeypatch_seams(
 
     monkeypatch.setattr(mcp_server, "build_repo_map", _fake_build_repo_map)
     repo_map_payload = json.loads(mcp_server.tg_repo_map(path=str(tmp_path), max_repo_files=42))
-    assert repo_map_calls == [(str(tmp_path.resolve()), 42)]
+    assert len(repo_map_calls) == 1
+    assert repo_map_calls[0][1] == 42
+    assert repo_map_payload["root"] == str(tmp_path.resolve())
     assert repo_map_payload["files"] == ["patched_entry.py"]
 
     symbol_defs_calls: list[tuple[str, str]] = []

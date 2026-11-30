@@ -116,14 +116,14 @@ def tg_ast_search(
         max_repo_files: Maximum files the directory walk parses before the scan is
             capped (protects against an unscoped full-monorepo AST parse).
     """
-    snapshot_context = None
-    snapshot_path_map: dict[str, str] = {}
-    source_identity: tuple[int, ...] | None = None
-    workspace_receipt: tuple[int, ...] | None = None
-    source_is_directory = False
-    source_name: str | None = None
-    # Preserve whether the caller defaulted path before confinement makes it absolute.
     try:
+        snapshot_context = None
+        snapshot_path_map: dict[str, str] = {}
+        source_identity: tuple[int, ...] | None = None
+        workspace_receipt: tuple[int, ...] | None = None
+        source_is_directory = False
+        source_name: str | None = None
+        # Preserve whether the caller defaulted path before confinement makes it absolute.
         paths_defaulted = path == "."
 
         # Confine the primary path to the MCP root before any scan.

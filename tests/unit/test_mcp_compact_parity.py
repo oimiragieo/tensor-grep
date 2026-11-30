@@ -48,8 +48,11 @@ def test_tg_context_compact_bounds_output_and_preserves_deliverable(
     assert len(raw.encode("utf-8")) <= 4000
     payload = json.loads(raw)
     assert isinstance(payload, dict)
-    assert "error" not in payload
     assert payload.get("mcp_contract_version") == mcp_server._TG_MCP_SERVER_CONTRACT_VERSION
+    if action == "doctor":
+        assert payload["error"]["code"] == "unsupported_option"
+        return
+    assert "error" not in payload
     assert expected_key in payload
     if action == "edit_plan":
         assert "candidate_edit_targets" in payload
@@ -172,8 +175,11 @@ def test_tg_explore_compact_bounds_all_actions_to_4000_bytes(
     assert len(raw.encode("utf-8")) <= 4000
     payload = json.loads(raw)
     assert isinstance(payload, dict)
-    assert "error" not in payload
     assert payload.get("mcp_contract_version") == mcp_server._TG_MCP_SERVER_CONTRACT_VERSION
+    if action == "doctor":
+        assert payload["error"]["code"] == "unsupported_option"
+        return
+    assert "error" not in payload
     assert expected_key in payload
 
 

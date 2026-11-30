@@ -174,13 +174,16 @@ def _rewrite_error_payload(
     if retryable is not None:
         error["retryable"] = retryable
     payload["error"] = error
+    payload["incomplete"] = {"status": True, "cause": "error", "budget_remediable": False}
     return payload
 
 
 def _rewrite_error(message: str, *, code: str, retryable: bool | None = None) -> str:
-    return json.dumps(
-        _rewrite_error_payload(message, code=code, retryable=retryable),
-        indent=2,
+    return _self._inject_mcp_contract_fields(
+        json.dumps(
+            _rewrite_error_payload(message, code=code, retryable=retryable),
+            indent=2,
+        )
     )
 
 

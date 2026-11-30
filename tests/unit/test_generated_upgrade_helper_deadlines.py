@@ -25,6 +25,11 @@ from tests.unit.test_cli_modes_shared import (
     _patch_doctor_capture_probe,
 )
 
+pytestmark = pytest.mark.skipif(
+    os.name != "nt",
+    reason="Windows scheduled-upgrade helper requires Windows",
+)
+
 
 def _isolated_helper_fixture(
     tmp_path: Path,

@@ -12,6 +12,12 @@ import pytest
 from tensor_grep.core.result import MatchLine, SearchResult
 
 
+@pytest.fixture(autouse=True)
+def _isolate_mcp_root(tmp_path, monkeypatch):
+    monkeypatch.setenv("TENSOR_GREP_MCP_ROOT", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+
 @contextlib.contextmanager
 def _stub_rg_search(matches):
     """Run ``tg_search`` over a stubbed ripgrep backend returning ``matches``."""

@@ -7,7 +7,7 @@ import pytest
 
 @pytest.fixture(scope="module")
 def authenticated_outer_session(tmp_path_factory):
-    from tensor_grep.cli import mcp_server
+    from tensor_grep.cli import session_store
 
     outer = tmp_path_factory.mktemp("session-nearby") / "outer"
     outer.mkdir()
@@ -15,15 +15,10 @@ def authenticated_outer_session(tmp_path_factory):
     (outer / "outer_only.py").write_text(
         "def outer_private_symbol():\n    return 1\n", encoding="utf-8"
     )
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setenv("TG_MCP_ROOT", str(outer))
-        patch.delenv("TG_SESSION_NEARBY_LOOKUP", raising=False)
-        opened = json.loads(mcp_server.tg_session_open(path=str(outer), max_repo_files=10))
-        assert not opened.get("error"), opened
-        session_id = opened["session_id"]
-        shown = json.loads(mcp_server.tg_session_show(session_id=session_id, path=str(outer)))
-        assert not shown.get("error"), shown
-        assert "outer_private_symbol" in json.dumps(shown)
+    opened = session_store.open_session(str(outer), max_repo_files=10)
+    session_id = opened.session_id
+    shown = session_store.get_session(session_id, str(outer))
+    assert "outer_private_symbol" in json.dumps(shown)
     nested = outer / "nested"
     nested.mkdir()
     (nested / ".git").mkdir()
@@ -70,7 +65,8 @@ def test_nearby_authenticated_session_outside_mcp_root_is_refused(
         kwargs["action"] = action
     payload = json.loads(tool(**kwargs))
     assert payload.get("error"), payload
-    assert "must stay within" in str(payload["error"]), payload
+    assert payload["error"]["code"] == "unsupported_option", payload
+    assert "outer_private_symbol" not in json.dumps(payload)
 
 
 def test_nearby_disabled_refuses_missing_nested_session(authenticated_outer_session, monkeypatch):
@@ -99,8 +95,8 @@ def test_authenticated_session_inside_mcp_root_remains_accessible(
             action="show", session_id=session_id, path=str(nested if nearby else outer)
         )
     )
-    assert not payload.get("error"), payload
-    assert "outer_private_symbol" in json.dumps(payload)
+    assert payload["error"]["code"] == "unsupported_option", payload
+    assert "outer_private_symbol" not in json.dumps(payload)
 
 
 def test_cli_nearby_lookup_remains_available_outside_mcp_root(

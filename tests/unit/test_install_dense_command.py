@@ -5,9 +5,9 @@ potion-code-16M model via the already-hardened `retrieval_dense.fetch_dense_mode
 gap where `tg find` / `tg search --semantic` silently degrade to BM25-only forever because nothing
 tells a user how to get the dense leg in one step.
 
-NO real network access and NO real pip/uv invocation anywhere in this file: `subprocess.run` is
-always monkeypatched (mirrors test_cli_modes.py's `tg upgrade` tests), and
-`urllib.request.urlopen` is always monkeypatched for any test that reaches the real
+NO real network access and NO real pip/uv invocation anywhere in this file:
+`process_containment.run_contained_command` is always monkeypatched (mirrors `tg upgrade` tests),
+and `urllib.request.urlopen` is always monkeypatched for any test that reaches the real
 `fetch_dense_model` (mirrors test_retrieval_dense_fetch.py's `_make_fake_urlopen` pattern).
 """
 
@@ -163,7 +163,7 @@ def test_install_dense_pip_cascade_targets_semantic_extra(monkeypatch, tmp_path:
         calls.append(list(cmd))
         return subprocess.CompletedProcess(cmd, 0, stdout="Installed 2 packages", stderr="")
 
-    monkeypatch.setattr("subprocess.run", _fake_run)
+    monkeypatch.setattr("tensor_grep.cli.process_containment.run_contained_command", _fake_run)
     monkeypatch.setattr(
         "tensor_grep.core.retrieval_dense.fetch_dense_model",
         lambda *a, **kw: tmp_path / "model-dest",
@@ -172,10 +172,11 @@ def test_install_dense_pip_cascade_targets_semantic_extra(monkeypatch, tmp_path:
     result = CliRunner().invoke(app, ["install-dense", "--json"])
 
     assert result.exit_code == 0, result.output
-    assert calls, "subprocess.run was never invoked -- the pip cascade never ran"
+    assert calls, "run_contained_command was never invoked -- the pip cascade never ran"
     first_call = calls[0]
-    assert Path(first_call[0]).is_absolute() and Path(first_call[0]).stem == "uv", calls
-    assert first_call[1:3] == ["--no-config", "pip"]
+    assert Path(first_call[0]).is_absolute(), calls
+    assert first_call[1:3] == ["-I", "-c"], calls
+    assert "--isolated" in first_call, calls
     assert "tensor-grep[semantic]" in first_call, (
         f"the semantic extra spec must be threaded through, got {first_call}"
     )
@@ -199,7 +200,7 @@ def test_install_dense_falls_back_through_cascade_when_uv_missing(
         calls.append(list(cmd))
         return subprocess.CompletedProcess(cmd, 0, stdout="Installed 2 packages", stderr="")
 
-    monkeypatch.setattr("subprocess.run", _fake_run)
+    monkeypatch.setattr("tensor_grep.cli.process_containment.run_contained_command", _fake_run)
     monkeypatch.setattr(
         "tensor_grep.core.retrieval_dense.fetch_dense_model",
         lambda *a, **kw: tmp_path / "model-dest",
@@ -213,7 +214,7 @@ def test_install_dense_falls_back_through_cascade_when_uv_missing(
     assert len(calls) == 1, (
         f"unavailable uv must be skipped before the successful pip call: {calls}"
     )
-    assert calls[0][1:3] == ["-m", "pip"]
+    assert calls[0][1:3] == ["-I", "-c"]
 
 
 def test_install_dense_pip_cascade_exhausted_skips_fetch_never_touches_network(
@@ -222,7 +223,7 @@ def test_install_dense_pip_cascade_exhausted_skips_fetch_never_touches_network(
     def _raising_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         raise FileNotFoundError(f"{cmd[0]}: not found")
 
-    monkeypatch.setattr("subprocess.run", _raising_run)
+    monkeypatch.setattr("tensor_grep.cli.process_containment.run_contained_command", _raising_run)
 
     def _must_not_be_called(request: object, timeout: float | None = None) -> None:
         raise AssertionError(
@@ -246,7 +247,7 @@ def test_install_dense_pip_cascade_exhausted_text_mode_exits_nonzero(monkeypatch
     def _raising_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         raise FileNotFoundError(f"{cmd[0]}: not found")
 
-    monkeypatch.setattr("subprocess.run", _raising_run)
+    monkeypatch.setattr("tensor_grep.cli.process_containment.run_contained_command", _raising_run)
 
     result = CliRunner().invoke(app, ["install-dense"])
 
@@ -263,7 +264,7 @@ def test_install_dense_pip_cascade_exhausted_text_mode_exits_nonzero(monkeypatch
 def test_install_dense_fetch_network_failure_is_fail_closed(monkeypatch, tmp_path: Path) -> None:
     dest = tmp_path / "model-dest"
     monkeypatch.setenv("TG_SEMANTIC_MODEL_DIR", str(dest))
-    monkeypatch.setattr("subprocess.run", _fake_run_ok)
+    monkeypatch.setattr("tensor_grep.cli.process_containment.run_contained_command", _fake_run_ok)
 
     def _raising_urlopen(request: object, timeout: float | None = None) -> None:
         raise OSError("simulated connection reset")
@@ -289,7 +290,7 @@ def test_install_dense_fetch_checksum_mismatch_is_fail_closed_no_partial_files(
 
     dest = tmp_path / "model-dest"
     monkeypatch.setenv("TG_SEMANTIC_MODEL_DIR", str(dest))
-    monkeypatch.setattr("subprocess.run", _fake_run_ok)
+    monkeypatch.setattr("tensor_grep.cli.process_containment.run_contained_command", _fake_run_ok)
 
     wrong_payloads = {
         name: b"wrong bytes, not the pinned content for " + name.encode()
@@ -329,7 +330,10 @@ def test_install_dense_fetch_deadline_exceeded_is_fail_closed_never_hangs(
     dest = tmp_path / "model-dest"
     monkeypatch.setenv("TG_SEMANTIC_MODEL_DIR", str(dest))
     monkeypatch.setenv("TG_SEMANTIC_FETCH_DEADLINE_S", "1")
-    monkeypatch.setattr("subprocess.run", _fake_run_ok)
+    monkeypatch.setattr(
+        "tensor_grep.cli.managed_runtime_upgrade.run_upgrade",
+        lambda attempts: (_fake_run_ok(attempts[0][1]), attempts[0][0]),
+    )
 
     class _DripResponse:
         def __init__(self) -> None:
@@ -370,7 +374,7 @@ def test_install_dense_end_to_end_success_json(monkeypatch, tmp_path: Path) -> N
 
     dest = tmp_path / "model-dest"
     monkeypatch.setenv("TG_SEMANTIC_MODEL_DIR", str(dest))
-    monkeypatch.setattr("subprocess.run", _fake_run_ok)
+    monkeypatch.setattr("tensor_grep.cli.process_containment.run_contained_command", _fake_run_ok)
     payloads, manifest = _small_fake_manifest()
     monkeypatch.setattr(retrieval_dense, "_FETCH_MANIFEST", manifest)
     monkeypatch.setattr(urllib.request, "urlopen", _make_fake_urlopen(payloads))
@@ -381,7 +385,7 @@ def test_install_dense_end_to_end_success_json(monkeypatch, tmp_path: Path) -> N
     payload = json.loads(result.stdout)
     assert payload["ok"] is True
     assert payload["steps"]["pip_install"]["status"] == "ok"
-    assert payload["steps"]["pip_install"]["method"] == "uv"
+    assert payload["steps"]["pip_install"]["method"] == "pip"
     assert payload["steps"]["fetch_model"]["status"] == "ok"
     assert payload["dense_model_dir"] == str(dest)
     for name, data in payloads.items():
@@ -393,7 +397,7 @@ def test_install_dense_text_mode_reports_steps_and_exits_zero(monkeypatch, tmp_p
 
     dest = tmp_path / "model-dest"
     monkeypatch.setenv("TG_SEMANTIC_MODEL_DIR", str(dest))
-    monkeypatch.setattr("subprocess.run", _fake_run_ok)
+    monkeypatch.setattr("tensor_grep.cli.process_containment.run_contained_command", _fake_run_ok)
     payloads, manifest = _small_fake_manifest()
     monkeypatch.setattr(retrieval_dense, "_FETCH_MANIFEST", manifest)
     monkeypatch.setattr(urllib.request, "urlopen", _make_fake_urlopen(payloads))

@@ -48,19 +48,9 @@ def _call(tool: str, arguments: dict[str, object]) -> dict[str, Any]:
 )
 def test_real_mcp_create_preserves_printable_label_strings(project: Path, label: str) -> None:
     payload = _call("tg_checkpoint", {"action": "create", "path": str(project), "label": label})
-    assert payload["label"] == label
+    assert payload["error"]["code"] == "unsupported_option"
     assert payload["mcp_contract_version"] == mcp_server._TG_MCP_SERVER_CONTRACT_VERSION
-    records = checkpoint_store.list_checkpoints(str(project))
-    assert len(records) == 1
-    assert records[0].label == label
-    index = json.loads(
-        (project / ".tensor-grep/checkpoints/index.json").read_text(encoding="utf-8")
-    )
-    assert index[0]["label"] == label
-    assert (
-        checkpoint_store.load_checkpoint_metadata(records[0].checkpoint_id, str(project))["label"]
-        == label
-    )
+    assert not (project / ".tensor-grep").exists()
 
 
 @pytest.mark.parametrize("label", [123, True, [], {}])
@@ -92,7 +82,7 @@ def test_real_invalid_label_never_echoes_unconfined_path(
     create = Mock(side_effect=AssertionError("invalid label must precede checkpoint creation"))
     monkeypatch.setattr(checkpoint_store, "create_checkpoint", create)
     payload = _call("tg_checkpoint", {"action": "create", "path": "~", "label": ""})
-    assert payload["error"]["code"] == "invalid_input"
+    assert payload["error"]["code"] == "unsupported_option"
     assert "~" not in json.dumps(payload)
     assert str(Path("~").expanduser()) not in json.dumps(payload)
     create.assert_not_called()
@@ -163,16 +153,8 @@ def test_legacy_checkpoint_create_wire_and_schema_contract(project: Path) -> Non
         "for label in printable_labels:\n"
         "    res = asyncio.run(m.mcp.call_tool('tg_checkpoint_create', {'path': project_dir, 'label': label}))\n"
         "    created_payloads.append(json.loads((res[0] if isinstance(res, tuple) else res.content)[0].text))\n"
-        "records = checkpoint_store.list_checkpoints(project_dir)\n"
-        "index_path = Path(project_dir) / '.tensor-grep/checkpoints/index.json'\n"
-        "index_entries = json.loads(index_path.read_text(encoding='utf-8'))\n"
-        "metadata_labels = [\n"
-        "    checkpoint_store.load_checkpoint_metadata(c['checkpoint_id'], project_dir)['label']\n"
-        "    for c in created_payloads\n"
-        "]\n"
         "bad_path = asyncio.run(m.mcp.call_tool('tg_checkpoint_create', {'path': '~', 'label': ''}))\n"
         "refused = json.loads((bad_path[0] if isinstance(bad_path, tuple) else bad_path.content)[0].text)\n"
-        "before_nontext = index_path.read_bytes()\n"
         "nontext_results = []\n"
         "for bad_label in nontext_labels:\n"
         "    try:\n"
@@ -180,16 +162,12 @@ def test_legacy_checkpoint_create_wire_and_schema_contract(project: Path) -> Non
         "        nontext_results.append({'refused': False, 'has_label_msg': False})\n"
         "    except ToolError as exc:\n"
         "        nontext_results.append({'refused': True, 'has_label_msg': 'label' in str(exc)})\n"
-        "after_nontext = index_path.read_bytes()\n"
         "print(json.dumps({\n"
         "    'schemas': schemas,\n"
         "    'created_payloads': created_payloads,\n"
-        "    'record_labels': [r.label for r in records],\n"
-        "    'index_labels': [entry['label'] for entry in index_entries],\n"
-        "    'metadata_labels': metadata_labels,\n"
         "    'refused': refused,\n"
         "    'nontext_results': nontext_results,\n"
-        "    'index_unchanged': after_nontext == before_nontext,\n"
+        "    'checkpoint_dir_exists': (Path(project_dir) / '.tensor-grep').exists(),\n"
         "}))\n"
     )
     done = subprocess.run(
@@ -212,17 +190,14 @@ def test_legacy_checkpoint_create_wire_and_schema_contract(project: Path) -> Non
         assert schema["properties"]["label"]["default"] is None
         assert "label" not in schema.get("required", [])
     assert len(result["created_payloads"]) == len(printable_labels)
-    for label, created in zip(printable_labels, result["created_payloads"], strict=True):
-        assert created["label"] == label
+    for created in result["created_payloads"]:
+        assert created["error"]["code"] == "unsupported_option"
         assert created["mcp_contract_version"] == mcp_server._TG_MCP_SERVER_CONTRACT_VERSION
-    assert sorted(result["record_labels"]) == sorted(printable_labels)
-    assert sorted(result["index_labels"]) == sorted(printable_labels)
-    assert result["metadata_labels"] == printable_labels
-    assert result["refused"]["error"]["code"] == "invalid_input"
+    assert result["refused"]["error"]["code"] == "unsupported_option"
     assert result["refused"]["path"] == "[refused]"
     assert len(result["nontext_results"]) == len(nontext_labels)
     assert all(item["refused"] and item["has_label_msg"] for item in result["nontext_results"])
-    assert result["index_unchanged"] is True
+    assert result["checkpoint_dir_exists"] is False
 
 
 def test_label_adapter_leaves_other_argument_and_tool_parsing_unchanged() -> None:

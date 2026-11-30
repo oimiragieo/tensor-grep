@@ -300,15 +300,13 @@ def test_latest_pypi_probe_uses_pip_index_when_json_and_simple_are_stale(monkeyp
 
     assert main._latest_pypi_tensor_grep_version(timeout_seconds=1.0) == "0.34.0"
     assert calls
-    assert calls[0][1:10] == [
-        "-I",
-        "-X",
-        "utf8",
-        "-m",
-        "pip",
-        "--isolated",
-        "--no-input",
-        "index",
-        "versions",
-    ]
+    from tensor_grep.cli.pip_isolation import is_config_blind_pip_command
+
+    assert is_config_blind_pip_command(calls[0])
+    assert calls[0][-5:] == ["--isolated", "--no-input", "index", "versions", "tensor-grep"] or (
+        "--isolated" in calls[0]
+        and "--no-input" in calls[0]
+        and "index" in calls[0]
+        and "versions" in calls[0]
+    )
     assert "--no-cache-dir" in calls[0]

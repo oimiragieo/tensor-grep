@@ -74,6 +74,10 @@ def _bound_json_object(raw: bytes, *, label: str) -> dict[str, Any]:
     return payload
 
 
+def _is_missing_path_value_error(exc: ValueError) -> bool:
+    return str(exc) == "path does not exist"
+
+
 @_register_legacy_tool  # type: ignore
 def tg_index_search(pattern: str, path: str = ".") -> str:
     """Fail closed until MCP index traversal retains its authorized root."""
@@ -113,14 +117,15 @@ def tg_rewrite_plan(pattern: str, replacement: str, lang: str, path: str = ".") 
             )
         except PathConfinementError as exc:
             return _rewrite_error(str(exc), code="invalid_input")
-        except FileNotFoundError:
+        except FileNotFoundError as exc:
+            _log_tool_exception("tg_rewrite_plan", exc)
             return _rewrite_error(f"Path not found: {path}", code="invalid_input")
         except OSError as exc:
             _log_tool_exception("tg_rewrite_plan", exc)
             return _rewrite_error("Invalid path", code="invalid_input")
         except ValueError as exc:
             _log_tool_exception("tg_rewrite_plan", exc)
-            if str(exc) == "path does not exist":
+            if _is_missing_path_value_error(exc):
                 return _rewrite_error(f"Path not found: {path}", code="invalid_input")
             return _rewrite_error("Invalid path", code="invalid_input")
 
@@ -231,14 +236,15 @@ def tg_rewrite_apply(
             )
         except PathConfinementError as exc:
             return _rewrite_error(str(exc), code="invalid_input")
-        except FileNotFoundError:
+        except FileNotFoundError as exc:
+            _log_tool_exception("tg_rewrite_apply", exc)
             return _rewrite_error(f"Path not found: {path}", code="invalid_input")
         except OSError as exc:
             _log_tool_exception("tg_rewrite_apply", exc)
             return _rewrite_error("Invalid path", code="invalid_input")
         except ValueError as exc:
             _log_tool_exception("tg_rewrite_apply", exc)
-            if str(exc) == "path does not exist":
+            if _is_missing_path_value_error(exc):
                 return _rewrite_error(f"Path not found: {path}", code="invalid_input")
             return _rewrite_error("Invalid path", code="invalid_input")
 
@@ -860,14 +866,15 @@ def tg_rewrite_diff(pattern: str, replacement: str, lang: str, path: str = ".") 
             )
         except PathConfinementError as exc:
             return _rewrite_error(str(exc), code="invalid_input")
-        except FileNotFoundError:
+        except FileNotFoundError as exc:
+            _log_tool_exception("tg_rewrite_diff", exc)
             return _rewrite_error(f"Path not found: {path}", code="invalid_input")
         except OSError as exc:
             _log_tool_exception("tg_rewrite_diff", exc)
             return _rewrite_error("Invalid path", code="invalid_input")
         except ValueError as exc:
             _log_tool_exception("tg_rewrite_diff", exc)
-            if str(exc) == "path does not exist":
+            if _is_missing_path_value_error(exc):
                 return _rewrite_error(f"Path not found: {path}", code="invalid_input")
             return _rewrite_error("Invalid path", code="invalid_input")
 

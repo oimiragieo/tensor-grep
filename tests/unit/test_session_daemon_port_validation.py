@@ -71,7 +71,21 @@ def _metadata_shape(value: object) -> dict[str, bool]:
     }
 
 
-_DAEMON_REQUEST_CALL_LINES = {662: "connect", 667: "send", 669: "read"}
+def _daemon_request_call_lines() -> dict[int, str]:
+    lines, start = inspect.getsourcelines(_DAEMON_REQUEST_FUNCTION)
+    mapping: dict[int, str] = {}
+    for offset, src in enumerate(lines):
+        lineno = start + offset
+        if "socket.create_connection(" in src:
+            mapping[lineno] = "connect"
+        elif "conn.sendall(" in src:
+            mapping[lineno] = "send"
+        elif "reader.readline()" in src:
+            mapping[lineno] = "read"
+    return mapping
+
+
+_DAEMON_REQUEST_CALL_LINES = _daemon_request_call_lines()
 
 
 def _request_failure_stage(error: BaseException, request_function: Callable[..., Any]) -> str:

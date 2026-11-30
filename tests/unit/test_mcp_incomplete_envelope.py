@@ -128,7 +128,8 @@ def test_refusal_envelope_carries_the_incomplete_object(
 
     payload = json.loads(getattr(mcp_server, tool_name)(path=str(outside), **kwargs))
 
-    assert payload["error"]["code"] == "invalid_input"
+    expected_code = "unsupported_option" if tool_name == "tg_audit" else "invalid_input"
+    assert payload["error"]["code"] == expected_code
     assert payload["incomplete"] == {
         "status": True,
         "cause": "error",
