@@ -340,7 +340,7 @@ def test_bridge_refresh_refuses_native_source_identity_swap(
         nonlocal swapped
         if not swapped:
             swapped = True
-            native.unlink()
+            native.rename(tmp_path / "native.displaced")
             native.write_bytes(b"replacement")
         return real_read(target, **options)
 

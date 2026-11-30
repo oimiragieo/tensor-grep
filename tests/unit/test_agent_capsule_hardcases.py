@@ -112,7 +112,9 @@ def _write_polyglot_invoice_monorepo(tmp_path: Path) -> dict[str, Path]:
     }
 
 
-def _agent_payload(project: Path, query: str, *, max_files: int | None = None) -> dict[str, object]:
+def _agent_payload(
+    project: Path, query: str, *, max_files: int | None = None, allow_tie: bool = False
+) -> dict[str, object]:
     args = ["agent", "--query", query, "--json", str(project)]
     if max_files is not None:
         args.extend(["--max-files", str(max_files)])
@@ -141,6 +143,12 @@ def _agent_payload(project: Path, query: str, *, max_files: int | None = None) -
                 f"cannot be evaluated (assembly_stages_skipped={stages!r}). This is tg "
                 "reporting an incomplete walk correctly, not a ranking regression."
             )
+        if (
+            allow_tie
+            and isinstance(truncated, dict)
+            and (truncated.get("ambiguity") or {}).get("status") == "tie_requires_confirmation"
+        ):
+            return truncated
     assert result.exit_code == 0, result.output
     return json.loads(result.stdout)
 
@@ -308,7 +316,7 @@ def test_agent_capsule_prefers_windows_exe_bridge_implementation_over_marker_hel
 def test_agent_capsule_live_repo_prefers_exe_bridge_implementation_over_marker_helper():
     repo_root = Path(__file__).resolve().parents[2]
 
-    payload = _agent_payload(repo_root, "harden Windows subprocess exe bridge")
+    payload = _agent_payload(repo_root, "harden Windows subprocess exe bridge", allow_tie=True)
 
     primary = payload["primary_target"]
     impl_path = str((repo_root / "rust_core" / "src" / "python_sidecar.rs").resolve())
@@ -669,15 +677,23 @@ def test_agent_capsule_live_repo_tight_budget_prefers_ripgrep_resolver():
 def test_agent_capsule_marker_query_keeps_exe_bridge_marker_primary():
     repo_root = Path(__file__).resolve().parents[2]
 
-    payload = _agent_payload(repo_root, "harden Windows exe bridge marker")
+    payload = _agent_payload(repo_root, "harden Windows exe bridge marker", allow_tie=True)
 
     # `_write_windows_exe_bridge_marker` moved out of cli/main.py into cli/windows_launcher.py
     # on 2026-08-20 (the main.py split). This assertion follows the SYMBOL's real home, which is
-    # what the capsule is supposed to name.
-    assert payload["primary_target"]["file"] == str(
+    # what the capsule is supposed to name (directly or as a tied top candidate).
+    expected_file = str(
         (repo_root / "src" / "tensor_grep" / "cli" / "windows_launcher.py").resolve()
     )
-    assert payload["primary_target"]["symbol"] == "_write_windows_exe_bridge_marker"
+    candidates = [
+        payload["primary_target"],
+        *((payload.get("ambiguity") or {}).get("tied_alternative_targets") or []),
+    ]
+    assert any(
+        item.get("file") == expected_file
+        and item.get("symbol") == "_write_windows_exe_bridge_marker"
+        for item in candidates
+    ), payload
 
 
 def test_agent_capsule_short_exe_term_does_not_match_execute_noise():

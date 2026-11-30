@@ -1067,7 +1067,6 @@ impl AnchoredDirectory {
 
     /// Rebase this process on the retained directory object, not its mutable pathname.
     pub fn change_current_dir(&self) -> anyhow::Result<()> {
-        use std::os::unix::io::AsRawFd;
         if unsafe { libc::fchdir(self.raw_fd()) } != 0 {
             return Err(std::io::Error::last_os_error().into());
         }

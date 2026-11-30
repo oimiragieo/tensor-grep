@@ -282,7 +282,6 @@ def _javascript_test_function_candidates(test_path: str) -> tuple[str, ...]:
         source = _repo_map.lang_registry.read_source_text(path)
     except OSError:
         return ()
-    describe_pattern = re.compile(r"""\bdescribe(?:\.(?:only|skip))?\s*\(\s*["']([^"']+)["']""")
     test_pattern = re.compile(
         r"""(?x)
         (?:
@@ -294,21 +293,11 @@ def _javascript_test_function_candidates(test_path: str) -> tuple[str, ...]:
         )
         """
     )
-    describe_candidates = [
-        (match.start(), match.group(1)) for match in describe_pattern.finditer(source)
-    ]
     candidates: list[str] = []
     for match in test_pattern.finditer(source):
         target_name = next((group for group in match.groups() if group), None)
         if not target_name:
             continue
-        suite_name = None
-        for position, candidate in describe_candidates:
-            if position >= match.start():
-                break
-            suite_name = candidate
-        if suite_name:
-            candidates.append(f"{suite_name} {target_name}".strip())
         candidates.append(target_name)
     return tuple(dict.fromkeys(candidates))
 

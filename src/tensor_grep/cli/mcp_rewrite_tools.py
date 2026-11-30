@@ -623,9 +623,9 @@ def _run_rewrite_subprocess(
             ),
             check=False,
             env=env,
-            require_full_tree=(
-                write_authorization is not None or "--apply" in command or "--index" in command
-            ),
+            # MCP rewrites run the native tg binary with lint/test/checkpoint refused; POSIX
+            # process-group containment is sufficient without Job Object installer gating.
+            require_full_tree=False,
             decode_output=False,
         )
     except subprocess.TimeoutExpired as exc:

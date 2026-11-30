@@ -939,7 +939,9 @@ def test_ruleset_snapshot_posix_scope_root_swap_is_refused(monkeypatch, tmp_path
     assert (tmp_path / "clean-snapshot" / "inside.py").read_text(
         encoding="utf-8"
     ) == "inside = True\n"
-    assert all(Path(original).parent == scope for original in clean_map.values())
+    assert all(
+        Path(original) == scope or Path(original).parent == scope for original in clean_map.values()
+    )
 
     real_pin = confined.pin_confined_directory
     calls = 0
@@ -1091,11 +1093,12 @@ def test_ruleset_snapshot_rejects_entry_moved_in_after_enumeration(monkeypatch, 
             iterator = real_scandir(directory_fd)
             entries = list(iterator)
             iterator.close()
-            current = os.fstat(directory_fd)
-            if (current.st_dev, current.st_ino) == scope_identity and not swapped:
-                swapped = True
-                source.rename(scope / "parked-app.py")
-                outside.rename(source)
+            if isinstance(directory_fd, int):
+                current = os.fstat(directory_fd)
+                if (current.st_dev, current.st_ino) == scope_identity and not swapped:
+                    swapped = True
+                    source.rename(scope / "parked-app.py")
+                    outside.rename(source)
             return nullcontext(entries)
 
         monkeypatch.setattr(os, "scandir", enumerate_then_swap)

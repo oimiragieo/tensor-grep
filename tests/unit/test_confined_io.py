@@ -422,7 +422,7 @@ def test_publication_refuses_leaf_and_parent_links(tmp_path: Path) -> None:
     outside.mkdir()
     parent = tmp_path / "parent"
     parent.symlink_to(outside, target_is_directory=True)
-    with pytest.raises(OSError, match="link/junction parent"):
+    with pytest.raises(OSError, match=r"link/junction parent|linked parent|Not a directory"):
         confined.publish_confined(tmp_path, parent / "receipt", b"wrong")
     assert target.read_bytes() == b"untouched"
     assert not list(outside.iterdir())

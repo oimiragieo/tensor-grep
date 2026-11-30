@@ -1,9 +1,7 @@
 import hashlib
 import io
 import os
-import sys
 import urllib.request
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -145,17 +143,7 @@ def test_NativeDownload_WhenPartialCleanupFails_ReportsAndLeavesFile(tmp_path, m
         attempts.append(path)
         raise PermissionError("fixture cleanup denied")
 
-    if sys.platform == "win32":
-        monkeypatch.setattr(native_download_guard, "discard_guarded", refuse_cleanup)
-    else:
-        unlink = Path.unlink
-
-        def refuse_unlink(path, *args, **kwargs):
-            if path == temporary:
-                refuse_cleanup(path, None)
-            return unlink(path, *args, **kwargs)
-
-        monkeypatch.setattr(Path, "unlink", refuse_unlink)
+    monkeypatch.setattr(native_download_guard, "discard_guarded", refuse_cleanup)
     with pytest.raises(RuntimeError, match="fixture cleanup denied"):
         cli_main._install_release_native_frontdoor("1.2.3", tmp_path / "tg.exe")
 

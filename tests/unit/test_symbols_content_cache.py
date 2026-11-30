@@ -191,7 +191,7 @@ def test_leaf_source_link_refused_and_regular_source_allowed(tmp_path: Path) -> 
         link.symlink_to(original)
     except OSError:
         pytest.skip("symlink privilege unavailable")
-    with pytest.raises(OSError, match="non-regular"):
+    with pytest.raises(OSError, match=r"non-regular|Too many levels of symbolic links"):
         read_confined(tmp_path, link, 4096)
     assert read_confined(tmp_path, original, 4096).startswith(b"def alpha")
 

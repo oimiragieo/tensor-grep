@@ -277,9 +277,12 @@ pub(super) fn copy_file_dacl(source: &File, destination: &File) -> anyhow::Resul
 }
 
 #[cfg(test)]
+pub(super) type SecuritySignatureTuple = (Vec<u8>, Vec<u8>, Option<Vec<u8>>, bool);
+
+#[cfg(test)]
 pub(super) fn file_security_signature_for_test(
     file: &File,
-) -> anyhow::Result<(Vec<u8>, Vec<u8>, Option<Vec<u8>>, bool)> {
+) -> anyhow::Result<SecuritySignatureTuple> {
     let signature = file_security_descriptor(file)?.signature.clone();
     Ok((
         signature.owner,

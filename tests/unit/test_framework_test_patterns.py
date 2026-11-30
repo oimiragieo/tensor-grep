@@ -104,7 +104,7 @@ def test_context_render_uses_jest_test_name_pattern_for_describe_it_targets(tmp_
 
     assert payload["edit_plan_seed"]["validation_tests"] == [str(test_path.resolve())]
     assert payload["edit_plan_seed"]["validation_commands"] == [
-        'npx jest tests/ui_flow.test.js --testNamePattern "create invoice creates receipt"',
+        'npx jest tests/ui_flow.test.js --testNamePattern "creates receipt"',
         "npx jest tests/ui_flow.test.js",
         "npx jest",
     ]

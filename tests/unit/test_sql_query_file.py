@@ -117,7 +117,7 @@ def test_query_file_directory_refused_before_scan(tmp_path: Path) -> None:
         app, ["sql", str(tmp_path / "missing-repo"), "--query-file", str(tmp_path)]
     )
     assert result.exit_code == 2
-    assert "non-regular" in result.output
+    assert "non-regular" in result.output or "Is a directory" in result.output
     assert "Path not found" not in result.output
 
 

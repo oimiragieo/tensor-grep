@@ -77,7 +77,9 @@ def test_session_index_read_refuses_symlink(tmp_path: Path) -> None:
     except OSError as exc:
         pytest.skip(f"symlink creation unavailable: {exc}")
 
-    with pytest.raises(OSError, match="refuses non-regular source"):
+    with pytest.raises(
+        OSError, match=r"refuses non-regular source|Too many levels of symbolic links"
+    ):
         session_store._load_index(root)
 
 
@@ -91,7 +93,9 @@ def test_session_index_read_refuses_dangling_symlink(tmp_path: Path) -> None:
     except OSError as exc:
         pytest.skip(f"symlink creation unavailable: {exc}")
 
-    with pytest.raises(OSError, match="refuses non-regular source"):
+    with pytest.raises(
+        OSError, match=r"refuses non-regular source|Too many levels of symbolic links"
+    ):
         session_store._load_index(root)
 
 

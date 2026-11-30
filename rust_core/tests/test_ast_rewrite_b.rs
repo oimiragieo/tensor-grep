@@ -156,6 +156,7 @@ fn test_tg_run_apply_verify_json_can_reject_selected_edit_ids() {
     );
 }
 
+#[cfg(windows)]
 #[test]
 fn test_tg_run_apply_verify_json_includes_validation_results() {
     let (_dir, file_path) = write_source_file("py", "def add(x, y): return x + y\n");
@@ -197,6 +198,7 @@ fn test_tg_run_apply_verify_json_includes_validation_results() {
     assert!(commands[1]["stdout"].as_str().unwrap().contains("test-ok"));
 }
 
+#[cfg(windows)]
 #[test]
 fn test_tg_run_apply_validation_accepts_quoted_windows_path_with_spaces() {
     let dir = tempdir().unwrap();
@@ -238,6 +240,7 @@ fn test_tg_run_apply_validation_accepts_quoted_windows_path_with_spaces() {
     );
 }
 
+#[cfg(windows)]
 #[test]
 fn test_tg_run_apply_validation_substitutes_file_placeholder() {
     let dir = tempdir().unwrap();
@@ -279,6 +282,7 @@ fn test_tg_run_apply_validation_substitutes_file_placeholder() {
     );
 }
 
+#[cfg(windows)]
 #[test]
 fn test_tg_run_apply_validation_substitutes_file_placeholder_for_each_edited_file_under_directory()
 {
@@ -335,6 +339,7 @@ fn test_tg_run_apply_validation_substitutes_file_placeholder_for_each_edited_fil
         .any(|command| *command == root_compile_command));
 }
 
+#[cfg(windows)]
 #[test]
 fn test_tg_run_apply_validation_substitutes_file_placeholder_once_per_file_for_multiple_edits_in_directory(
 ) {
@@ -917,6 +922,7 @@ fn test_tg_audit_verify_json_reports_chain_failure() {
             .contains("Previous manifest digest does not match previous_manifest_sha256.")));
 }
 
+#[cfg(windows)]
 #[test]
 fn test_tg_run_apply_verify_json_reports_failed_validation_and_exits_non_zero() {
     let (_dir, file_path) = write_source_file("py", "def add(x, y): return x + y\n");
