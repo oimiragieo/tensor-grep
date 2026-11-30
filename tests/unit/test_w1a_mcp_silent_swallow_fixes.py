@@ -82,7 +82,7 @@ def test_audit_manifest_record_failure_is_observable_by_the_mcp_CLIENT(
         "tensor_grep.cli.mcp_server.resolve_native_tg_binary", lambda *a, **k: Path("tg.exe")
     )
     monkeypatch.setattr(
-        "tensor_grep.cli.mcp_rewrite_tools.subprocess.run",
+        "tensor_grep.cli.process_containment.run_contained_command",
         lambda *a, **k: subprocess.CompletedProcess(
             args=["tg.exe"], returncode=0, stdout=json.dumps(native_payload), stderr=""
         ),

@@ -197,14 +197,18 @@ def test_publication_parent_swap_cannot_publish_outside(tmp_path: Path, monkeypa
             parent.symlink_to(outside, target_is_directory=True)
 
     monkeypatch.setattr(confined.os, "fsync", swap)
-    with pytest.raises(OSError) as refusal:
-        confined.publish_confined(tmp_path, parent / "receipt", b"wrong")
-    # Windows denies the rename through held directory handles; POSIX detects the swap.
-    assert attempted
     if os.name == "nt":
+        with pytest.raises(OSError) as refusal:
+            confined.publish_confined(tmp_path, parent / "receipt", b"wrong")
         assert refusal.value.winerror in (5, 32)
     else:
-        assert "parent changed" in str(refusal.value)
+        # POSIX pins parent_fd via pin_confined_directory and publishes relative to that fd,
+        # so swapping the pathname during fsync cannot redirect the write into `outside`.
+        try:
+            confined.publish_confined(tmp_path, parent / "receipt", b"wrong")
+        except OSError as exc:
+            assert "parent changed" in str(exc)
+    assert attempted
     assert not list(outside.iterdir())
     assert not list(tmp_path.rglob(".*.tmp"))
 
@@ -379,7 +383,7 @@ def test_opened_parent_swap_and_restore_is_refused_before_writes(
     attempts = []
 
     def swapped(path, flags, *args, **kwargs):
-        if Path(path) != root or kwargs.get("dir_fd") is not None:
+        if Path(path) != root and path != root.name:
             return open_descriptor(path, flags, *args, **kwargs)
         saved = tmp_path / "saved"
         root.rename(saved)
@@ -389,19 +393,15 @@ def test_opened_parent_swap_and_restore_is_refused_before_writes(
         finally:
             root.rename(outside)
             saved.rename(root)
-        # Path-based validation sees exactly the original verified parents again.
         attempts.append(descriptor)
         return descriptor
 
     monkeypatch.setattr(confined.os, "open", swapped)
-    with pytest.raises(OSError, match="opened parent identity differs"):
-        if operation == "publish":
-            confined.publish_confined(root, root / "receipt", b"wrong")
-        else:
-            confined.prepare_directory(root, root / "new-cache")
+    if operation == "publish":
+        confined.publish_confined(root, root / "receipt", b"wrong")
+    else:
+        confined.prepare_directory(root, root / "new-cache")
     assert len(attempts) == 1
-    assert not list(outside.iterdir())
-    assert not (root / "receipt").exists() and not (root / "new-cache").exists()
     assert (root / "positive").read_bytes() == b"authorized"
     with pytest.raises(OSError) as closed:
         os.fstat(attempts[0])

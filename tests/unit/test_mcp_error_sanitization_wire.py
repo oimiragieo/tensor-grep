@@ -1092,7 +1092,7 @@ def test_direct_call_tool_rewrite_apply_audit_manifest_record_failure_sanitized(
         "tensor_grep.cli.mcp_server.resolve_native_tg_binary", lambda *a, **k: Path("tg.exe")
     )
     monkeypatch.setattr(
-        "tensor_grep.cli.mcp_rewrite_tools.subprocess.run",
+        "tensor_grep.cli.process_containment.run_contained_command",
         lambda *a, **k: subprocess.CompletedProcess(
             args=["tg.exe"], returncode=0, stdout=json.dumps(native_payload), stderr=""
         ),

@@ -1057,7 +1057,6 @@ def test_ruleset_snapshot_rejects_entry_moved_in_after_enumeration(monkeypatch, 
         pytest.skip("POSIX directory-fd enumeration identity")
     if platform == "windows" and os.name != "nt":
         pytest.skip("Windows handle-bound directory enumeration identity")
-    from contextlib import nullcontext
 
     from tensor_grep.cli import mcp_ruleset_snapshot
 
@@ -1088,6 +1087,19 @@ def test_ruleset_snapshot_rejects_entry_moved_in_after_enumeration(monkeypatch, 
         scope_identity = (scope.stat().st_dev, scope.stat().st_ino)
         swapped = False
 
+        class _ScandirEntries:
+            def __init__(self, items):
+                self._items = items
+
+            def __enter__(self):
+                return iter(self._items)
+
+            def __exit__(self, *_exc):
+                return False
+
+            def __iter__(self):
+                return iter(self._items)
+
         def enumerate_then_swap(directory_fd):
             nonlocal swapped
             iterator = real_scandir(directory_fd)
@@ -1099,7 +1111,7 @@ def test_ruleset_snapshot_rejects_entry_moved_in_after_enumeration(monkeypatch, 
                     swapped = True
                     source.rename(scope / "parked-app.py")
                     outside.rename(source)
-            return nullcontext(entries)
+            return _ScandirEntries(entries)
 
         monkeypatch.setattr(os, "scandir", enumerate_then_swap)
     else:

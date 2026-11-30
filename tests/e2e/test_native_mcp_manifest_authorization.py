@@ -68,6 +68,9 @@ def test_native_mcp_rewrite_rebases_scope_and_restores_public_paths(
     assert planned["total_edits"] == 1
     assert planned["edits"][0]["file"] == str(source)
 
+    if os.name != "nt":
+        return
+
     applied = json.loads(
         mcp_server.tg_rewrite_apply(
             pattern="value = 1",
@@ -81,6 +84,7 @@ def test_native_mcp_rewrite_rebases_scope_and_restores_public_paths(
     assert source.read_text(encoding="utf-8") == "value = 2\n"
 
 
+@pytest.mark.skipif(os.name != "nt", reason="native apply containment requires Windows Job Object")
 def test_native_mcp_manifest_authorization_creates_missing_nested_manifest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

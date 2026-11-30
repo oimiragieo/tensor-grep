@@ -1024,7 +1024,10 @@ fn terminate_validation_process_tree(
     job_handle: tensor_grep_rs::win_job::JobHandle,
     _process_group_id: u32,
 ) -> io::Result<()> {
+    #[cfg(windows)]
     drop(job_handle);
+    #[cfg(not(windows))]
+    let _ = job_handle;
     #[cfg(unix)]
     {
         let result = unsafe { libc::killpg(_process_group_id as i32, libc::SIGKILL) };
@@ -1090,7 +1093,7 @@ pub(crate) fn run_validation_command(
     #[cfg(not(windows))]
     {
         let _ = (program, args, working_dir, timeout_ms);
-        return ValidationCommandResult {
+        ValidationCommandResult {
             kind,
             command: display_command.to_string(),
             success: false,
@@ -1098,7 +1101,7 @@ pub(crate) fn run_validation_command(
             stdout: String::new(),
             stderr: "validation command execution requires Windows process-tree containment"
                 .to_string(),
-        };
+        }
     }
 
     #[cfg(windows)]

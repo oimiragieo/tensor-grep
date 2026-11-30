@@ -172,6 +172,9 @@ def test_upgrade_runs_every_attempt_from_interpreter_directory(tmp_path, monkeyp
     assert all(kwargs.get("cwd") == str(executable.parent) for _, kwargs in calls)
 
 
+@pytest.mark.skipif(
+    os.name != "nt", reason="Windows detached helper requires Windows profile authority"
+)
 def test_upgrade_detached_helper_starts_from_interpreter_directory(tmp_path, monkeypatch):
     import importlib.metadata
 

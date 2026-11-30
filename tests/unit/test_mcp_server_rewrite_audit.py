@@ -296,7 +296,7 @@ def test_tg_rewrite_plan_returns_native_plan_json_shape(tmp_path, monkeypatch):
         "edits": [
             {
                 "id": "e0000:file.py:0-27",
-                "file": "C:/tmp/file.py",
+                "file": str(source),
                 "planned_mtime_ns": 1,
                 "line": 1,
                 "byte_range": {"start": 0, "end": 27},

@@ -29,7 +29,11 @@ def _grow_before_open(
 
     def open_file(target: str | os.PathLike[str], flags: int, *args, **kwargs) -> int:
         nonlocal grew
-        if Path(target) == path and not grew:
+        if (
+            Path(target).name == path.name
+            and (Path(target) == path or kwargs.get("dir_fd") is not None)
+            and not grew
+        ):
             path.write_bytes(payload)
             grew = True
         return real_open(target, flags, *args, **kwargs)
@@ -109,7 +113,11 @@ def test_ReadConfined_StableGrowthBeforeOpenedStat_ReturnsCompleteBytes(
 
         def open_no_follow_with_growth(target: str, *args, **kwargs):
             nonlocal grew
-            if Path(target) == path and not grew:
+            if (
+                Path(target).name == path.name
+                and (Path(target) == path or kwargs.get("dir_fd") is not None)
+                and not grew
+            ):
                 path.write_bytes(payload)
                 grew = True
             return real_open_no_follow(target, *args, **kwargs)
