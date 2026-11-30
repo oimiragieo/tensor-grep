@@ -109,6 +109,7 @@ def test_native_mcp_manifest_authorization_creates_missing_nested_manifest(
     assert json.loads(manifest.read_text(encoding="utf-8"))["kind"] == ("rewrite-audit-manifest")
 
 
+@pytest.mark.skipif(os.name != "nt", reason="native apply containment requires Windows Job Object")
 def test_native_mcp_manifest_authorization_refusal_precedes_source_mutation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -148,6 +149,7 @@ def test_native_mcp_manifest_authorization_refusal_precedes_source_mutation(
     assert not manifest.exists()
 
 
+@pytest.mark.skipif(os.name != "nt", reason="native apply containment requires Windows Job Object")
 def test_native_mcp_preexisting_manifest_hardlink_is_rejected_before_validation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -189,6 +191,7 @@ def test_native_mcp_preexisting_manifest_hardlink_is_rejected_before_validation(
 
 
 @pytest.mark.parametrize("race_kind", ["appeared", "changed", "hardlink"])
+@pytest.mark.skipif(os.name != "nt", reason="native apply containment requires Windows Job Object")
 def test_native_mcp_late_manifest_race_preserves_attacker_owned_objects(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -245,6 +248,7 @@ def test_native_mcp_late_manifest_race_preserves_attacker_owned_objects(
         assert manifest.read_bytes() == attacker
 
 
+@pytest.mark.skipif(os.name != "nt", reason="native apply containment requires Windows Job Object")
 def test_native_mcp_parent_swap_after_python_authorization_preserves_source_and_attacker(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -290,6 +294,7 @@ def test_native_mcp_parent_swap_after_python_authorization_preserves_source_and_
     assert manifest.read_bytes() == attacker
 
 
+@pytest.mark.skipif(os.name != "nt", reason="native apply containment requires Windows Job Object")
 def test_native_mcp_identical_manifest_replacement_is_refused_before_source_mutation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

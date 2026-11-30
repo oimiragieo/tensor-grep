@@ -762,6 +762,7 @@ def test_direct_call_tool_rewrite_apply_policy_evaluation_poison_sanitized(
 
     poison = r"SEC007_POLICY_EVAL_SECRET at C:\private\eval.py"
     monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
     (tmp_path / "foo.py").write_text("x = 1\n", encoding="utf-8")
     (tmp_path / "policy.json").write_text(
         json.dumps({
@@ -777,11 +778,18 @@ def test_direct_call_tool_rewrite_apply_policy_evaluation_poison_sanitized(
     def _raise_eval_poison(*_args, **_kwargs):
         raise RuntimeError(poison)
 
-    monkeypatch.setattr("tensor_grep.cli.apply_policy.evaluate_apply_policy", _raise_eval_poison)
-    monkeypatch.setattr(mcp_server, "_embedded_rewrite_available", lambda: True)
+    import subprocess
+    from pathlib import Path
 
+    monkeypatch.setattr("tensor_grep.cli.apply_policy.evaluate_apply_policy", _raise_eval_poison)
+    monkeypatch.setattr(mcp_server, "resolve_native_tg_binary", lambda *_a, **_kw: Path("tg.exe"))
     fake_result = json.dumps({"applied_edits": 1, "edits": [{"path": "foo.py"}]})
-    monkeypatch.setattr(mcp_server, "_execute_embedded_rewrite_json", lambda **_kwargs: fake_result)
+    monkeypatch.setattr(
+        "tensor_grep.cli.process_containment.run_contained_command",
+        lambda *a, **k: subprocess.CompletedProcess(
+            args=["tg.exe"], returncode=0, stdout=fake_result, stderr=""
+        ),
+    )
 
     content, _data = _call_meta(
         "tg_rewrite",

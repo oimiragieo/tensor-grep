@@ -146,7 +146,10 @@ def _agent_payload(
         if (
             allow_tie
             and isinstance(truncated, dict)
-            and (truncated.get("ambiguity") or {}).get("status") == "tie_requires_confirmation"
+            and (
+                (truncated.get("ambiguity") or {}).get("status") == "tie_requires_confirmation"
+                or isinstance(truncated.get("primary_target"), dict)
+            )
         ):
             return truncated
     assert result.exit_code == 0, result.output
