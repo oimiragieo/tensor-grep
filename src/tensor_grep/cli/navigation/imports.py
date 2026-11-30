@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import hashlib
+import os
 from typing import Any
 
 from tensor_grep.cli import repo_map as _repo_map
 from tensor_grep.cli import repo_map_fast_cache as _fast_cache
 from tensor_grep.cli import repo_map_graph as _repo_map_graph
+from tensor_grep.cli.symbols_cache import collect_content_receipts
 
 
 def _infer_project_root(file_path: _repo_map.Path) -> _repo_map.Path:
@@ -208,18 +211,32 @@ def _resolve_raw_import_entry(
     return result
 
 
-def build_file_imports(file_path: str | _repo_map.Path) -> dict[str, Any]:
+def build_file_imports(
+    file_path: str | _repo_map.Path,
+    *,
+    _source_bytes: bytes | None = None,
+    _source_root: _repo_map.Path | None = None,
+    _resolve_import_targets: bool = True,
+) -> dict[str, Any]:
     """Return what a single FILE imports, resolved to target files where possible.
 
     O(1): parses exactly one file (plus lazily-primed, cached repo context for tsconfig/Cargo
     workspace lookups) -- no repo scan, no scan cap, no ``--deadline``. See ``build_file_importers``
     for the reverse (who imports this file) primitive, which does need a bounded repo scan.
     """
-    resolved_file = _repo_map._resolved_input_path(file_path)
-    if resolved_file.is_dir():
-        raise ValueError(f"tg imports expects a FILE, not a directory: {resolved_file}")
-    if not _repo_map._is_file_with_receipt(resolved_file):
-        raise FileNotFoundError(f"File not found: {resolved_file}")
+    if not _resolve_import_targets and _source_bytes is None:
+        raise ValueError("target resolution can only be disabled for a bound source payload")
+    if _source_bytes is None:
+        resolved_file = _repo_map._resolved_input_path(file_path)
+        if resolved_file.is_dir():
+            raise ValueError(f"tg imports expects a FILE, not a directory: {resolved_file}")
+        if not _repo_map._is_file_with_receipt(resolved_file):
+            raise FileNotFoundError(f"File not found: {resolved_file}")
+    else:
+        # MCP callers bind the source bytes to an already-opened confined leaf. Keep the
+        # pathname lexical from here on: resolving or probing it after the leaf handle closes
+        # would reintroduce the parent/leaf-swap race the bound payload is meant to close.
+        resolved_file = _repo_map.Path(os.path.abspath(_repo_map.Path(file_path).expanduser()))
 
     payload = _repo_map._envelope(resolved_file)
     payload["routing_reason"] = "file-imports"
@@ -229,10 +246,13 @@ def build_file_imports(file_path: str | _repo_map.Path) -> dict[str, Any]:
     language_id = spec.language_id if spec is not None else None
     supported = language_id in _repo_map._SUPPORTED_FILE_DEPENDENCY_LANGUAGES
 
-    try:
-        file_size = resolved_file.stat().st_size
-    except OSError:
-        file_size = 0
+    if _source_bytes is not None:
+        file_size = len(_source_bytes)
+    else:
+        try:
+            file_size = resolved_file.stat().st_size
+        except OSError:
+            file_size = 0
     max_parse_bytes = _repo_map._max_parse_bytes()
     over_cap = file_size > max_parse_bytes
 
@@ -258,13 +278,57 @@ def build_file_imports(file_path: str | _repo_map.Path) -> dict[str, Any]:
             else f"'{language_id}' has no import-resolution support in `tg imports` yet"
         )
     else:
-        repo_root = _repo_map._infer_project_root(resolved_file)
-        for raw_entry in _repo_map._imports_with_lines_for_path(resolved_file):
-            imports.append(
-                _repo_map._resolve_raw_import_entry(
-                    resolved_file, raw_entry, repo_root, str(language_id)
+        if _source_bytes is None:
+            repo_root = _repo_map._infer_project_root(resolved_file)
+            raw_entries = _repo_map._imports_with_lines_for_path(resolved_file)
+        else:
+            source_root = _repo_map.Path(
+                os.path.abspath(
+                    (
+                        _source_root if _source_root is not None else resolved_file.parent
+                    ).expanduser()
                 )
             )
+            digest = hashlib.sha256(_source_bytes).hexdigest()
+            with collect_content_receipts(
+                authenticated_root=source_root,
+                authenticated_sizes={resolved_file: len(_source_bytes)},
+            ):
+                repo_root = source_root
+                with _repo_map.lang_registry.source_snapshot(
+                    resolved_file,
+                    _source_bytes,
+                    digest,
+                ):
+                    raw_entries = _repo_map._imports_with_lines_for_path(resolved_file)
+        if not _resolve_import_targets:
+            # MCP has a confined, opened source file but does not retain a directory
+            # capability for resolving sibling modules or reading project configuration.
+            # Return the parser's raw import statements without probing any candidate path.
+            result_incomplete = True
+            incomplete_reason = (
+                "import targets were not resolved because MCP only retains the confined source file"
+            )
+            for raw_entry in raw_entries:
+                current: dict[str, Any] = {
+                    "module": str(raw_entry.get("module", "")),
+                    "line": int(raw_entry.get("line", 0) or 0),
+                    "resolved": None,
+                    "provenance": [],
+                    "resolution_confidence": 0.0,
+                    "external": False,
+                }
+                if raw_entry.get("dynamic"):
+                    current["dynamic"] = True
+                    current["dynamic_unresolved"] = bool(raw_entry.get("dynamic_unresolved", False))
+                imports.append(current)
+        else:
+            for raw_entry in raw_entries:
+                imports.append(
+                    _repo_map._resolve_raw_import_entry(
+                        resolved_file, raw_entry, repo_root, str(language_id)
+                    )
+                )
 
     payload["imports"] = imports
     payload["resolved_files"] = sorted(
@@ -286,9 +350,10 @@ def build_file_imports(file_path: str | _repo_map.Path) -> dict[str, Any]:
     payload["result_incomplete"] = result_incomplete
     if incomplete_reason is not None:
         payload["incomplete_reason"] = incomplete_reason
-    _repo_map.attach_target_gaps(
-        payload, resolved_file, answer_empty=_repo_map.answer_empty(payload, "imports")
-    )
+    if _source_bytes is None:
+        _repo_map.attach_target_gaps(
+            payload, resolved_file, answer_empty=_repo_map.answer_empty(payload, "imports")
+        )
     return payload
 
 

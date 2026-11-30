@@ -29,27 +29,17 @@ _REVIEW_BUNDLE_COMPONENTS = (
     "scan_results",
     "checkpoint_metadata",
     "diff",
-    # enterprise close-the-loop: an OPTIONAL list of embedded EvidenceReceipt objects.
-    # Deliberately NOT added to _REVIEW_BUNDLE_REQUIRED_COMPONENTS below -- every existing
-    # receipt-less bundle (on disk from a prior tg version, or freshly created without --receipt)
-    # must stay byte-valid and verify green. Because this tuple drives BOTH create_review_bundle's
-    # checksum loop and verify_review_bundle's generic checks loop, adding it here alone is
-    # sufficient to fold evidence_receipts into checksums/bundle_sha256/tamper-detection with no
-    # other changes to either loop.
+    # Optional for backward compatibility, but covered by bundle integrity when present.
     "evidence_receipts",
     "change_slice",
     "slice_digest",
 )
 _REVIEW_BUNDLE_REQUIRED_COMPONENTS = frozenset({"audit_manifest"})
+_BOUND_INPUT_UNSET = object()
 
 
 def _json_output_version() -> int:
-    """Wire-schema version for the audit-manifest envelope.
-
-    Second of the two former scrape sites fixed under DC-001 -- see
-    ``tensor_grep.core.result.JSON_OUTPUT_VERSION`` for why a runtime scrape of
-    ``rust_core/src/main.rs`` can never work in a wheel install.
-    """
+    """Return the shared wire-schema version without scraping unavailable wheel sources."""
     return _json_version_contract.JSON_OUTPUT_VERSION
 
 
@@ -64,13 +54,7 @@ def _envelope(*, routing_reason: str = "audit-manifest-verify") -> dict[str, Any
 
 
 def _canonical_manifest_bytes(manifest: dict[str, Any]) -> bytes:
-    # Canonical form for manifest_sha256 AND the hmac-sha256 signature. This MUST be
-    # byte-for-byte identical to what the native Rust writer hashes in
-    # `canonical_manifest_bytes` (rust_core/src/main.rs), which serializes the manifest via
-    # `serde_json::to_value` (a key-sorted Map) + `to_vec_pretty`. That is equivalent to
-    # `json.dumps(canonical, indent=2, sort_keys=True)`; the missing `sort_keys=True` here is
-    # what made the writer's own digest fail verification (audit C1/C2). `sort_keys=True` also
-    # makes the digest independent of the on-disk key ordering of the manifest being verified.
+    # Keep byte-for-byte parity with the native writer's sorted pretty JSON.
     canonical = dict(manifest)
     canonical.pop("manifest_sha256", None)
     canonical.pop("signature", None)
@@ -78,13 +62,7 @@ def _canonical_manifest_bytes(manifest: dict[str, Any]) -> bytes:
 
 
 def _digests_equal(left: str, right: str) -> bool:
-    """Constant-time equality for two digest strings that NEVER raises.
-
-    `hmac.compare_digest` raises TypeError on a non-ASCII `str`; a manifest's `signature.value` is
-    attacker-controlled JSON that is EXCLUDED from the digest, so `{"signature": {"value": "é"}}`
-    used to crash the verifier whenever a signing key was supplied. Comparing UTF-8 bytes
-    (`surrogatepass`, so a lone surrogate cannot raise either) turns a hostile value into an
-    ordinary "not equal". (`evidence_signing._digests_equal` is the receipt-side twin.)"""
+    """Compare attacker-controlled digest strings without non-ASCII exceptions."""
     return hmac.compare_digest(
         left.encode("utf-8", "surrogatepass"), right.encode("utf-8", "surrogatepass")
     )
@@ -110,12 +88,7 @@ def _normalize_optional_str(value: Any) -> str | None:
 
 
 def _resolve_root(path: Path) -> Path:
-    # KNOWN DIVERGENT TWIN (2026-08-23, council finding, NOT fixed here).
-    #
-    # Audit storage remains scoped to the caller's directory: a manifest written from
-    # `<repo>/src` lands in `src/.tensor-grep/` and is not discovered from the repo root.
-    # This differs from project-root-scoped session storage. Changing it requires an
-    # explicit policy for existing manifests so a move does not silently orphan them.
+    # Keep legacy caller-directory scoping so existing manifests are not orphaned.
     resolved = path.expanduser().resolve()
     return resolved if resolved.is_dir() else resolved.parent
 
@@ -200,29 +173,52 @@ def create_review_bundle(
     output_path: str | Path | None = None,
     change_slice: dict[str, Any] | None = None,
     include_change_slice: bool = False,
+    _manifest_object: dict[str, Any] | None = None,
+    _scan_results_object: Any = _BOUND_INPUT_UNSET,
+    _previous_manifest_object: dict[str, Any] | None = None,
+    _trusted_root: Path | None = None,
 ) -> dict[str, Any]:
     from tensor_grep.cli.checkpoint_store import load_checkpoint_metadata
 
-    resolved_manifest = Path(manifest_path).expanduser().resolve()
-    manifest = _read_manifest_object(resolved_manifest)
-    root = _resolve_manifest_root(resolved_manifest, manifest, allow_repo_fallback=True)
+    resolved_manifest = (
+        Path(os.path.abspath(Path(manifest_path).expanduser()))
+        if _manifest_object is not None
+        else Path(manifest_path).expanduser().resolve()
+    )
+    manifest = (
+        _manifest_object
+        if _manifest_object is not None
+        else _read_manifest_object(resolved_manifest)
+    )
+    root = (
+        _trusted_root
+        if _trusted_root is not None
+        else _resolve_manifest_root(resolved_manifest, manifest, allow_repo_fallback=True)
+    )
 
     scan_results = (
-        _read_json_value(scan_path, description="Scan results") if scan_path is not None else None
+        _scan_results_object
+        if scan_path is not None and _scan_results_object is not _BOUND_INPUT_UNSET
+        else _read_json_value(scan_path, description="Scan results")
+        if scan_path is not None
+        else None
     )
     checkpoint_metadata = (
         load_checkpoint_metadata(checkpoint_id, str(root)) if checkpoint_id is not None else None
     )
     diff_payload = (
-        diff_audit_manifests(previous_manifest, resolved_manifest)
+        diff_manifest_objects(
+            _previous_manifest_object,
+            manifest,
+        )
+        if previous_manifest is not None and _previous_manifest_object is not None
+        else diff_audit_manifests(previous_manifest, resolved_manifest)
         if previous_manifest is not None
         else None
     )
     evidence_receipts: list[dict[str, Any]] | None = None
     if receipt_paths:
-        # Local import: evidence_signing imports FROM this module (_utc_now_iso), so a module-level
-        # import here would be circular. Reuse its bounded reader (5 MB pre-parse DoS guard, JSON-
-        # object validation) rather than hand-rolling a second receipt-file reader.
+        # Local import avoids evidence_signing's reverse import of _utc_now_iso.
         from tensor_grep.cli import evidence_signing
 
         evidence_receipts = [
@@ -277,12 +273,7 @@ def create_review_bundle(
     if output_path is not None:
         from tensor_grep.cli.session_store import _write_json_atomic
 
-        # audit C4 / CWE-59: check for a symlink BEFORE `.resolve()` -- resolving first would
-        # follow the symlink to its real target and make `is_symlink()` on the result always
-        # False, silently defeating `_write_json_atomic`'s own symlink guard (mirrors
-        # evidence_signing.generate_keypair's identical ordering fix). `_write_json_atomic` also
-        # makes this write atomic (temp file + fsync + os.replace) instead of the previous bare
-        # `write_text`, which could leave a truncated bundle on a crash mid-write.
+        # Check the leaf before resolve so a symlink cannot hide behind its target.
         expanded_output = Path(output_path).expanduser()
         if expanded_output.is_symlink():
             raise OSError(
@@ -304,6 +295,10 @@ def create_review_bundle_json(
     output_path: str | Path | None = None,
     change_slice: dict[str, Any] | None = None,
     include_change_slice: bool = False,
+    _manifest_object: dict[str, Any] | None = None,
+    _scan_results_object: Any = _BOUND_INPUT_UNSET,
+    _previous_manifest_object: dict[str, Any] | None = None,
+    _trusted_root: Path | None = None,
 ) -> str:
     return json.dumps(
         create_review_bundle(
@@ -315,6 +310,10 @@ def create_review_bundle_json(
             output_path=output_path,
             change_slice=change_slice,
             include_change_slice=include_change_slice,
+            _manifest_object=_manifest_object,
+            _scan_results_object=_scan_results_object,
+            _previous_manifest_object=_previous_manifest_object,
+            _trusted_root=_trusted_root,
         ),
         indent=2,
     )
@@ -323,33 +322,7 @@ def create_review_bundle_json(
 def _resolve_git_ref_commit_sha(
     ref: str, *, root: str | Path | None = None
 ) -> tuple[str | None, str | None]:
-    """Fail-closed resolver for `tg review-bundle verify --against <ref>`: resolves `ref` to a
-    full commit SHA via `git rev-parse --verify <ref>^{commit}`, run against `root` (defaults to
-    the CURRENT WORKING DIRECTORY -- e.g. the CI checkout -- NEVER a bundle-embedded path; a
-    tampered bundle must never be able to redirect which repository the ref is resolved against).
-    `root` is an explicit, backward-compatible keyword only -- `verify_review_bundle` never passes
-    it from the CLI layer, so real invocations always resolve against the process CWD exactly as
-    documented; it exists so tests can pin an explicit temp-repo root without relying solely on
-    `monkeypatch.chdir`.
-
-    Mirrors `evidence_receipt._repo_revision_identity`'s subprocess+timeout plumbing. Returns
-    `(commit_sha, None)` on success or `(None, error_message)` on ANY failure (not a repo, git
-    missing/timeout, or an unresolvable ref) -- there is no "unknown, so skip the check" outcome;
-    every failure mode is surfaced as an explicit error the caller folds into a fail-closed
-    `valid=False`. This mirrors `ledger_store._finding_is_fresh`'s fail-closed contract, NOT
-    claims' `_revision_matches` (audit_manifest.py's sibling module), which returns `None` for
-    "unknown" -- that tri-state is correct for an advisory overlap report, but wrong for a gate.
-
-    CWE-88 / native-argv flag-injection guard (AGENTS.md "Security Hardening Patterns"): a
-    `--against` value starting with `-` would otherwise be parsed by `git rev-parse` as an OPTION
-    rather than a revision. A `--` sentinel does NOT safely close this for this exact invocation
-    shape -- verified empirically: `git rev-parse --verify -- "HEAD^{commit}"` fails ("fatal:
-    Needed a single revision") even for a perfectly valid ref, so inserting one here would trade a
-    security nit for a functional regression. Reject the leading-`-` case up front instead: no
-    legitimate git ref/branch/tag short name can start with `-` (`git branch`/`git tag` themselves
-    refuse to create one), so this can only ever reject a malformed or malicious `--against`
-    value, never a real ref -- and it fails closed the same way every other error path here does.
-    """
+    """Resolve a commit ref against trusted caller context and fail closed on every error."""
     if ref.startswith("-"):
         return (
             None,
@@ -387,18 +360,7 @@ def _receipt_freshness_against(
     resolved_against_sha: str | None,
     against_error: str | None,
 ) -> dict[str, Any]:
-    """Fail-closed freshness check for ONE embedded EvidenceReceipt against a resolved `--against`
-    commit SHA. Mirrors `ledger_store._finding_is_fresh`'s fail-closed contract (status must be
-    "present"; an unresolvable side never reads as "skip") with two deliberate differences for the
-    CI-gate use case: (1) it compares against a caller-resolved git REF's commit SHA, not a second
-    live `_repo_revision_identity` snapshot; (2) it checks `dirty is False` rather than comparing
-    `dirty_tree_sha256` against a freshly recomputed CI working-tree hash -- the CI checkout may be
-    sitting on a MERGE commit whose tree legitimately differs from the PR-head tree the receipt was
-    captured against, so re-deriving and comparing a dirty-tree hash here would reintroduce the
-    exact $GITHUB_SHA-merge-commit trap this feature exists to close. A receipt captured against a
-    dirty working tree is never reproducible from a commit alone, so it fails regardless of
-    commit_sha match.
-    """
+    """Check receipt freshness against a resolved commit; dirty receipts fail closed."""
     if resolved_against_sha is None:
         return {
             "valid": False,
@@ -461,13 +423,21 @@ def verify_review_bundle(
     expected_slice_digest: str | None = None,
     require_change_slice: bool = False,
     root: str | Path | None = None,
+    _bundle_object: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    # Local import: evidence_signing imports FROM this module (_utc_now_iso); a module-level
-    # import here would be circular (mirrors the same local import in create_review_bundle above).
+    # Local import avoids evidence_signing's reverse import of _utc_now_iso.
     from tensor_grep.cli import evidence_signing
 
-    resolved_bundle = Path(bundle_path).expanduser().resolve()
-    bundle = _read_review_bundle_object(resolved_bundle)
+    resolved_bundle = (
+        Path(os.path.abspath(Path(bundle_path).expanduser()))
+        if _bundle_object is not None
+        else Path(bundle_path).expanduser().resolve()
+    )
+    bundle = (
+        _bundle_object
+        if _bundle_object is not None
+        else _read_review_bundle_object(resolved_bundle)
+    )
     raw_checksums = bundle.get("checksums")
     checksums = raw_checksums if isinstance(raw_checksums, dict) else {}
 
@@ -496,32 +466,24 @@ def verify_review_bundle(
         and expected_bundle_sha256 == actual_bundle_sha256,
     }
 
-    # Audit HIGH (integrity bypass): the SHA256 checks above are KEYLESS and cosmetic against a
-    # recomputing adversary (an attacker with write access to the bundle just recomputes them).
-    # Verify the embedded audit_manifest's HMAC signature with an out-of-band signing key: a
-    # SIGNED bundle then reports valid only when the correct key is supplied, and a signed bundle
-    # verified without the key fails closed. (Unsigned bundles have no signature to check.)
+    # Keyless checksums need the embedded manifest's out-of-band HMAC verification.
     manifest_signature_valid = True
     manifest_signature_error: str | None = None
     embedded_manifest = bundle.get("audit_manifest")
     if isinstance(embedded_manifest, dict):
-        import tempfile
-
-        with tempfile.TemporaryDirectory(prefix="tg_bundle_verify_") as tmp_dir:
-            tmp_manifest = Path(tmp_dir) / "manifest.json"
-            tmp_manifest.write_text(json.dumps(embedded_manifest), encoding="utf-8")
-            manifest_result = verify_audit_manifest(tmp_manifest, signing_key=signing_key)
+        manifest_result = verify_audit_manifest(
+            resolved_bundle.with_name("embedded-audit-manifest.json"),
+            signing_key=signing_key,
+            _manifest_object=embedded_manifest,
+            _record_history=False,
+        )
         manifest_checks = manifest_result.get("checks", {})
         manifest_signature_valid = bool(manifest_checks.get("signature_valid", False))
         if not manifest_signature_valid:
             errs = manifest_result.get("errors") or []
             manifest_signature_error = errs[0] if errs else "Embedded manifest signature invalid."
 
-    # enterprise close-the-loop (Change B): re-verify each embedded EvidenceReceipt's
-    # signature/trust via the SAME crypto `tg evidence verify` uses (never reimplemented here), and
-    # -- only when `against` is supplied -- its freshness against a resolved git ref. An
-    # unresolvable `--against` ref fails the WHOLE bundle closed regardless of whether any receipts
-    # are embedded (trap: "unknown ref, so skip the check" is never an acceptable outcome for a gate).
+    # Reuse evidence verification and fail the bundle when --against cannot resolve.
     trusted_keys_list = list(trusted_public_keys) if trusted_public_keys else None
     against_check: dict[str, Any] | None = None
     resolved_against_sha: str | None = None
@@ -573,18 +535,7 @@ def verify_review_bundle(
     against_resolution_valid = against_check is None or bool(against_check["valid"])
     receipts_valid = all(bool(entry["valid"]) for entry in receipt_checks)
 
-    # NIT-1 : close the empty-bundle bypass. Without an opt-in
-    # minimum, `evidence_receipts` null/absent/[] trivially passes (`all([]) == True`) and
-    # `bundle_sha256` is cosmetic against an author who controls review-bundle.json -- they can
-    # strip every receipt, recompute the KEYLESS checksums, and greenlight the gate with NO
-    # evidence at all. `--min-receipts`/`--expect-key` are the org's opt-in POLICY lever: default
-    # 0 / empty is a no-op (both conditions below are trivially satisfied), so this is
-    # byte-identical to the pre-hardening contract until a caller actively opts in. Both counts
-    # are computed over `receipt_checks[].valid`, which already folds in well-formedness
-    # (a non-dict entry is `valid=False`), signature/digest validity, trust (when
-    # `require_trusted`), and freshness (when `against`) -- so "valid receipt" here means exactly
-    # what an operator combining `--require-trusted --trusted-key ... --against ...` would expect,
-    # not merely "present in the list."
+    # Opt-in receipt counts prevent an empty-bundle pass without changing the default contract.
     expect_key_ids_list = list(expect_key_ids) if expect_key_ids else []
     policy_enabled = min_receipts > 0 or bool(expect_key_ids_list)
     valid_receipt_count = sum(1 for entry in receipt_checks if bool(entry.get("valid")))
@@ -714,6 +665,7 @@ def verify_review_bundle_json(
     expected_slice_digest: str | None = None,
     require_change_slice: bool = False,
     root: str | Path | None = None,
+    _bundle_object: dict[str, Any] | None = None,
 ) -> str:
     return json.dumps(
         verify_review_bundle(
@@ -727,6 +679,7 @@ def verify_review_bundle_json(
             expected_slice_digest=expected_slice_digest,
             require_change_slice=require_change_slice,
             root=root,
+            _bundle_object=_bundle_object,
         ),
         indent=2,
     )
@@ -1020,18 +973,39 @@ def diff_manifest_objects(
 def diff_audit_manifests(
     previous_manifest_path: str | Path,
     current_manifest_path: str | Path,
+    *,
+    _previous_manifest_object: dict[str, Any] | None = None,
+    _current_manifest_object: dict[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    previous_manifest = _read_manifest_object(Path(previous_manifest_path))
-    current_manifest = _read_manifest_object(Path(current_manifest_path))
+    previous_manifest = (
+        _previous_manifest_object
+        if _previous_manifest_object is not None
+        else _read_manifest_object(Path(previous_manifest_path))
+    )
+    current_manifest = (
+        _current_manifest_object
+        if _current_manifest_object is not None
+        else _read_manifest_object(Path(current_manifest_path))
+    )
     return diff_manifest_objects(previous_manifest, current_manifest)
 
 
 def diff_audit_manifests_payload(
     previous_manifest_path: str | Path,
     current_manifest_path: str | Path,
+    *,
+    _previous_manifest_object: dict[str, Any] | None = None,
+    _current_manifest_object: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     payload = _envelope(routing_reason="audit-manifest-diff")
-    payload.update(diff_audit_manifests(previous_manifest_path, current_manifest_path))
+    payload.update(
+        diff_audit_manifests(
+            previous_manifest_path,
+            current_manifest_path,
+            _previous_manifest_object=_previous_manifest_object,
+            _current_manifest_object=_current_manifest_object,
+        )
+    )
     return payload
 
 
@@ -1305,7 +1279,10 @@ def _previous_manifest_link(path: Path) -> tuple[str, bool]:
     a link that merely repeats the stored field would still verify after the body was edited, so
     the chain would not be tamper-evident for the record it links to.
     """
-    raw = path.read_bytes()
+    return _previous_manifest_link_bytes(path.read_bytes())
+
+
+def _previous_manifest_link_bytes(raw: bytes) -> tuple[str, bool]:
     try:
         payload = json.loads(raw.decode("utf-8"))
     except (ValueError, RecursionError):
@@ -1329,12 +1306,21 @@ def verify_audit_manifest(
     *,
     signing_key: str | Path | None = None,
     previous_manifest: str | Path | None = None,
+    _manifest_object: dict[str, Any] | None = None,
+    _previous_manifest_bytes: bytes | None = None,
+    _record_history: bool = True,
 ) -> dict[str, Any]:
-    resolved_manifest = Path(manifest_path).expanduser().resolve()
-    if not resolved_manifest.exists():
-        raise FileNotFoundError(f"Audit manifest not found: {resolved_manifest}")
-
-    manifest = json.loads(resolved_manifest.read_text(encoding="utf-8"))
+    resolved_manifest = (
+        Path(os.path.abspath(Path(manifest_path).expanduser()))
+        if _manifest_object is not None
+        else Path(manifest_path).expanduser().resolve()
+    )
+    if _manifest_object is None:
+        if not resolved_manifest.exists():
+            raise FileNotFoundError(f"Audit manifest not found: {resolved_manifest}")
+        manifest = json.loads(resolved_manifest.read_text(encoding="utf-8"))
+    else:
+        manifest = _manifest_object
     if not isinstance(manifest, dict):
         raise ValueError("Audit manifest must be a JSON object.")
 
@@ -1345,7 +1331,11 @@ def verify_audit_manifest(
 
     previous_manifest_sha256 = manifest.get("previous_manifest_sha256")
     previous_manifest_path = (
-        str(Path(previous_manifest).expanduser().resolve())
+        str(
+            Path(os.path.abspath(Path(previous_manifest).expanduser()))
+            if _previous_manifest_bytes is not None
+            else Path(previous_manifest).expanduser().resolve()
+        )
         if previous_manifest is not None
         else None
     )
@@ -1361,12 +1351,17 @@ def verify_audit_manifest(
             chain_valid = False
             chain_error = "Manifest chain digest is present but no previous manifest was provided."
         else:
-            previous_path = Path(previous_manifest).expanduser().resolve()
-            if not previous_path.exists():
+            assert previous_manifest_path is not None
+            previous_path = Path(previous_manifest_path)
+            if _previous_manifest_bytes is None and not previous_path.exists():
                 chain_valid = False
                 chain_error = f"Previous manifest not found: {previous_path}"
             else:
-                linked_digest, previous_body_intact = _previous_manifest_link(previous_path)
+                linked_digest, previous_body_intact = (
+                    _previous_manifest_link_bytes(_previous_manifest_bytes)
+                    if _previous_manifest_bytes is not None
+                    else _previous_manifest_link(previous_path)
+                )
                 chain_valid = previous_manifest_sha256 == linked_digest
                 if not chain_valid:
                     chain_error = (
@@ -1452,7 +1447,7 @@ def verify_audit_manifest(
     # verified. Recording a failed/tampered manifest would poison the chain (a forged link
     # would read as legitimate in `tg audit history`) and create the index as a write
     # side-effect of merely *verifying* an untrusted manifest.
-    if payload["valid"]:
+    if payload["valid"] and _record_history:
         try:
             record_audit_manifest(resolved_manifest, manifest=manifest)
         except OSError:
@@ -1465,12 +1460,18 @@ def verify_audit_manifest_json(
     *,
     signing_key: str | Path | None = None,
     previous_manifest: str | Path | None = None,
+    _manifest_object: dict[str, Any] | None = None,
+    _previous_manifest_bytes: bytes | None = None,
+    _record_history: bool = True,
 ) -> str:
     return json.dumps(
         verify_audit_manifest(
             manifest_path,
             signing_key=signing_key,
             previous_manifest=previous_manifest,
+            _manifest_object=_manifest_object,
+            _previous_manifest_bytes=_previous_manifest_bytes,
+            _record_history=_record_history,
         ),
         indent=2,
     )

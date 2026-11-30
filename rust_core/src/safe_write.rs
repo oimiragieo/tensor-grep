@@ -7,7 +7,7 @@ use std::fs::{File, Metadata};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 
 mod leaf_identity;
 #[path = "safe_write/leaf_removal.rs"]
@@ -15,6 +15,7 @@ mod leaf_removal;
 use leaf_identity::FileIdentity;
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+static MCP_PRIMARY_TARGET: OnceLock<Mutex<Option<Arc<AnchoredTarget>>>> = OnceLock::new();
 
 /// A validated target whose parent directory chain stays open through each operation.
 pub struct AnchoredTarget {
@@ -363,6 +364,35 @@ impl AnchoredTarget {
         Ok(bytes)
     }
 
+    /// Refuse an existing leaf that has another hard-link name before any caller side effect.
+    pub fn require_single_link(&self) -> anyhow::Result<()> {
+        let file = self.open_leaf_read()?;
+        leaf_identity::require_single_link(&file, &self.display_path)
+    }
+
+    /// Return the opened leaf identity in the cross-process authorization wire format.
+    pub fn authorization_identity(&self) -> anyhow::Result<[String; 2]> {
+        let file = self.open_leaf_read()?;
+        #[cfg(unix)]
+        {
+            let identity = leaf_identity::from_file(&file)?;
+            Ok([identity.device.to_string(), identity.inode.to_string()])
+        }
+        #[cfg(windows)]
+        {
+            let identity = leaf_identity::from_file(&file)?;
+            Ok([
+                identity.volume_serial.to_string(),
+                u128::from_le_bytes(identity.file_id).to_string(),
+            ])
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = file;
+            anyhow::bail!("anchored file identity checks are unsupported on this platform")
+        }
+    }
+
     /// Overwrites the opened regular leaf without following a leaf or parent reparse point.
     pub fn write_direct(&self, bytes: &[u8]) -> anyhow::Result<()> {
         let mut file = self.open_leaf_write()?;
@@ -698,7 +728,12 @@ impl AnchoredTarget {
         );
         let file = OpenOptions::new()
             .write(true)
-            .access_mode(windows::GENERIC_WRITE | windows::WRITE_DAC | windows::READ_CONTROL)
+            .access_mode(
+                windows::GENERIC_WRITE
+                    | windows::WRITE_DAC
+                    | windows::WRITE_OWNER
+                    | windows::READ_CONTROL,
+            )
             .create_new(true)
             .share_mode(windows::SHARE_READ | windows::SHARE_WRITE | windows::SHARE_DELETE)
             .custom_flags(windows::OPEN_REPARSE_POINT)
@@ -844,6 +879,63 @@ impl AnchoredTarget {
     }
 }
 
+/// Retains the exact file-root target authorized by the MCP wrapper for this child process.
+pub fn register_mcp_primary_target(target: Arc<AnchoredTarget>) -> anyhow::Result<()> {
+    let mut slot = MCP_PRIMARY_TARGET
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *slot = Some(target);
+    Ok(())
+}
+
+/// Clears the process-scoped MCP target after the authorized rewrite operation ends.
+pub fn clear_mcp_primary_target() {
+    if let Some(target) = MCP_PRIMARY_TARGET.get() {
+        if let Ok(mut target) = target.lock() {
+            *target = None;
+        }
+    }
+}
+
+/// Returns the retained MCP file target for its single relative basename, if present.
+pub fn mcp_primary_target_for(path: &Path) -> Option<Arc<AnchoredTarget>> {
+    let file_name = path.file_name()?;
+    if path.components().count() != 1 {
+        return None;
+    }
+    MCP_PRIMARY_TARGET
+        .get()?
+        .lock()
+        .ok()?
+        .as_ref()
+        .filter(|target| target.name == file_name)
+        .cloned()
+}
+
+/// Opens a normal anchored target, or reuses the pinned MCP file-root target.
+pub fn open_target_or_mcp_primary(path: &Path) -> anyhow::Result<Arc<AnchoredTarget>> {
+    if let Some(target) = mcp_primary_target_for(path) {
+        return Ok(target);
+    }
+    Ok(Arc::new(AnchoredTarget::open(path)?))
+}
+
+/// Reads bytes through the retained MCP file target when the path is its relative name.
+pub fn read_bytes_or_mcp_primary(path: &Path, max_bytes: u64) -> anyhow::Result<Vec<u8>> {
+    let target = open_target_or_mcp_primary(path)?;
+    target.require_single_link()?;
+    target.read_bounded(max_bytes)
+}
+
+/// Reads UTF-8 source through a retained no-follow parent and regular-file handle.
+pub fn read_utf8_regular_file(path: &Path, max_bytes: u64) -> anyhow::Result<String> {
+    let target = open_target_or_mcp_primary(path)?;
+    target.require_single_link()?;
+    let bytes = target.read_bounded(max_bytes)?;
+    String::from_utf8(bytes).map_err(|error| anyhow::anyhow!("invalid UTF-8: {error}"))
+}
+
 fn require_regular_file(metadata: &Metadata, path: &Path) -> anyhow::Result<()> {
     #[cfg(windows)]
     {
@@ -972,6 +1064,15 @@ impl AnchoredDirectory {
     pub fn sync(&self) -> std::io::Result<()> {
         self.handles.last().unwrap().sync_all()
     }
+
+    /// Rebase this process on the retained directory object, not its mutable pathname.
+    pub fn change_current_dir(&self) -> anyhow::Result<()> {
+        use std::os::unix::io::AsRawFd;
+        if unsafe { libc::fchdir(self.raw_fd()) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(windows)]
@@ -1011,6 +1112,12 @@ impl AnchoredDirectory {
         // Windows does not provide a portable directory-entry flush guarantee for ordinary filesystems.
         Ok(())
     }
+
+    /// Rebase while the no-delete-share directory handles remain alive.
+    pub fn change_current_dir(&self) -> anyhow::Result<()> {
+        std::env::set_current_dir(&self.path)?;
+        Ok(())
+    }
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -1030,6 +1137,10 @@ impl AnchoredDirectory {
             std::io::ErrorKind::Unsupported,
             "anchored writes are unsupported on this platform",
         ))
+    }
+
+    pub fn change_current_dir(&self) -> anyhow::Result<()> {
+        anyhow::bail!("anchored current-directory rebasing is unsupported on this platform")
     }
 }
 
@@ -1126,6 +1237,35 @@ impl AnchoredDirectory {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Returns the directory object identity in the same decimal `(st_dev, st_ino)` shape used
+    /// by Python's `os.stat`.  MCP uses this only to carry a parent authorization across `exec`;
+    /// callers still retain this directory handle for every subsequent mutation.
+    pub fn authorization_identity(&self) -> anyhow::Result<[String; 2]> {
+        #[cfg(unix)]
+        {
+            let identity =
+                leaf_identity::from_file(self.handles.last().ok_or_else(|| {
+                    anyhow::anyhow!("anchored directory has no retained handle")
+                })?)?;
+            Ok([identity.device.to_string(), identity.inode.to_string()])
+        }
+        #[cfg(windows)]
+        {
+            let identity =
+                leaf_identity::from_file(self.handles.last().ok_or_else(|| {
+                    anyhow::anyhow!("anchored directory has no retained handle")
+                })?)?;
+            Ok([
+                identity.volume_serial.to_string(),
+                u128::from_le_bytes(identity.file_id).to_string(),
+            ])
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            anyhow::bail!("anchored directory identity checks are unsupported on this platform")
+        }
     }
 
     /// Refuses if the path now resolves to a different directory or through a reparse point.

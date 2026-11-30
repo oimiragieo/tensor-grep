@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import gzip
 import itertools
 import json
 import re
+import stat
 import sys
+from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -14,6 +17,7 @@ from tensor_grep.backends.cpu_backend import (
     compute_native_walk_deadline,
 )
 from tensor_grep.cli import mcp_arg_validation as _av
+from tensor_grep.cli import mcp_ruleset_snapshot as _mcp_snapshot
 from tensor_grep.cli import mcp_search_bounds as _bounds
 from tensor_grep.cli import mcp_tool_contract as _tool_contract
 from tensor_grep.cli.incompleteness import (
@@ -22,18 +26,20 @@ from tensor_grep.cli.incompleteness import (
 from tensor_grep.cli.mcp.query import (
     _apply_selected_gpu_defaults,
     _finalize_aggregate_result,
+    _mark_workspace_root_receipt_failure,
     _merge_count_metadata,
     _merge_runtime_routing,
     _routing_payload,
     _routing_summary,
+    _workspace_root_receipt_for,
 )
 from tensor_grep.cli.mcp.security import (
     _broad_root_scan_refusal_result,
     _confine_mcp_path,
-    _confine_read_path,
     _log_tool_exception,
     _mcp_root,
     _meta_invalid_input_error,
+    _read_confined_mcp_path,
     _sanitized_tool_error,
     _sanitized_tool_error_text,
 )
@@ -42,7 +48,7 @@ from tensor_grep.cli.mcp.server import (
     _register_legacy_tool,
     _register_tool,
 )
-from tensor_grep.cli.mcp_path_errors import PathConfinementError
+from tensor_grep.cli.mcp_path_errors import PathConfinementError, SnapshotAdmissionError
 from tensor_grep.core.config import SearchConfig
 from tensor_grep.core.pipeline import ConfigurationError
 from tensor_grep.core.result import SearchResult
@@ -110,14 +116,39 @@ def tg_ast_search(
         max_repo_files: Maximum files the directory walk parses before the scan is
             capped (protects against an unscoped full-monorepo AST parse).
     """
+    snapshot_context = None
+    snapshot_path_map: dict[str, str] = {}
+    source_identity: tuple[int, ...] | None = None
+    workspace_receipt: tuple[int, ...] | None = None
+    source_is_directory = False
+    source_name: str | None = None
     # Preserve whether the caller defaulted path before confinement makes it absolute.
     try:
         paths_defaulted = path == "."
 
         # Confine the primary path to the MCP root before any scan.
         try:
-            path = str(_confine_mcp_path(path, label="path"))
+            confined_path, source_identity = _confine_mcp_path(
+                path, label="path", return_identity=True
+            )
+            path = str(confined_path)
+            workspace_receipt = _workspace_root_receipt_for(confined_path)
+            if workspace_receipt is not None:
+                if source_identity != workspace_receipt:
+                    _mark_workspace_root_receipt_failure(confined_path)
+                    return _ast_error_result(
+                        "invalid_input",
+                        "Workspace root changed after MCP confinement.",
+                        pattern,
+                        lang,
+                        path,
+                        structured_json,
+                    )
+                source_identity = workspace_receipt
+            source_is_directory = stat.S_ISDIR(source_identity[4])
+            source_name = confined_path.name
         except PathConfinementError as exc:
+            _mark_workspace_root_receipt_failure(path)
             if structured_json:
                 # M14: confinement-refusal envelope crossed the wire un-stamped.
                 return _self._inject_mcp_contract_fields(
@@ -132,17 +163,17 @@ def tg_ast_search(
                     )
                 )
             return f"AST search failed: {exc}"
+        except FileNotFoundError:
+            _mark_workspace_root_receipt_failure(path)
+            return _ast_error_result(
+                "invalid_input", "AST input path not found.", pattern, lang, path, structured_json
+            )
 
         lang_error = _av.unsupported_ast_language_message(lang)
         if lang_error is not None:
             return _ast_error_result(
                 "invalid_input", lang_error, pattern, lang, path, structured_json
             )
-        if not Path(path).exists():
-            return _ast_error_result(
-                "invalid_input", "AST input path not found.", pattern, lang, path, structured_json
-            )
-
         normalized_max_repo_files = max(1, int(max_repo_files))
         config = SearchConfig(ast=True, lang=lang, no_messages=True)
         try:
@@ -179,14 +210,40 @@ def tg_ast_search(
         )
         all_results.fallback_reason = getattr(pipeline, "fallback_reason", None)
         try:
-            # H3: apply tg_search's walk/deadline safeguards; AST always uses the large-root probe.
-            refusal_message, _scanner, walker = _self._mcp_broad_root_scan_refusal(
-                path,
-                config,
-                normalized_max_repo_files=normalized_max_repo_files,
-                check_large_root=True,
-                paths_defaulted=paths_defaulted,
+            # H3: apply tg_search's walk/deadline safeguards to the private copy; no
+            # path-based probe is allowed after confinement has released its handles.
+            snapshot_context = _mcp_snapshot.confined_mcp_snapshot(
+                _mcp_root(),
+                Path(path),
+                source_identity,
+                include_search_ignore_controls=True,
             )
+            try:
+                snapshot = snapshot_context.__enter__()
+            except _mcp_snapshot._RulesetSnapshotLimitError:
+                snapshot_context = None
+                raise
+            except SnapshotAdmissionError:
+                snapshot_context = None
+                raise
+            except Exception as exc:
+                snapshot_context = None
+                if workspace_receipt is not None:
+                    _mark_workspace_root_receipt_failure(confined_path)
+                raise PathConfinementError("path") from exc
+            snapshot_path_map = snapshot.path_map
+            if source_is_directory:
+                refusal_message, _scanner, walker = _self._mcp_broad_root_scan_refusal(
+                    str(snapshot.scan_path),
+                    config,
+                    normalized_max_repo_files=normalized_max_repo_files,
+                    check_large_root=True,
+                    paths_defaulted=paths_defaulted,
+                    source_name=source_name,
+                )
+            else:
+                walker = iter([str(snapshot.scan_path)])
+                refusal_message = None
             if refusal_message is not None:
                 return _broad_root_scan_refusal_result(
                     refusal_message,
@@ -271,6 +328,7 @@ def tg_ast_search(
                 ),
                 selected_backend_reason=getattr(pipeline, "selected_backend_reason", "unknown"),
             )
+            all_results = _mcp_snapshot.remap_search_result_paths(all_results, snapshot_path_map)
             _finalize_aggregate_result(all_results)
 
             if all_results.total_matches == 0:
@@ -399,6 +457,52 @@ def tg_ast_search(
 
             return "\n".join(_bounds._cap_output_lines(output))
 
+        except SnapshotAdmissionError as exc:
+            if structured_json:
+                return _self._inject_mcp_contract_fields(
+                    json.dumps(
+                        {
+                            "pattern": pattern,
+                            "lang": lang,
+                            "path": path,
+                            "error": _sanitized_tool_error("tg_ast_search", exc),
+                        },
+                        indent=2,
+                    )
+                )
+            return _sanitized_tool_error_text("tg_ast_search", exc)
+        except _mcp_snapshot._RulesetSnapshotLimitError as exc:
+            if structured_json:
+                return _self._inject_mcp_contract_fields(
+                    json.dumps(
+                        {
+                            "pattern": pattern,
+                            "lang": lang,
+                            "path": path,
+                            "truncated": True,
+                            "result_incomplete": True,
+                            "incomplete_reason": str(exc),
+                            "incomplete_reason_class": "scan_limit",
+                            "snapshot_limit": str(exc),
+                            "error": {
+                                "code": "scan_limit",
+                                "message": str(exc),
+                                "retryable": False,
+                            },
+                        },
+                        indent=2,
+                    )
+                )
+            return f"AST search stopped at snapshot limit: {exc}"
+        except PathConfinementError:
+            return _ast_error_result(
+                "invalid_input",
+                "AST source could not be safely snapshotted.",
+                pattern,
+                lang,
+                path,
+                structured_json,
+            )
         except Exception as e:
             if structured_json:
                 # M14: exception envelope crossed the wire un-stamped.
@@ -417,11 +521,26 @@ def tg_ast_search(
     except Exception as exc:
         _log_tool_exception("tg_ast_search", exc)
         return _sanitized_tool_error_text("tg_ast_search", exc)
+    finally:
+        if snapshot_context is not None:
+            snapshot_context.__exit__(None, None, None)
 
 
 _CLASSIFY_TEXT_MAX_BYTES = 2 * 1024 * 1024
 _CLASSIFY_ANOMALY_LINE_MAX_CHARS = 512
 _CLASSIFY_LINE_PATTERN = re.compile(r"[^\r\n]+(?:\r\n|\r|\n)?|(?:\r\n|\r|\n)")
+
+
+def _classify_text_from_bytes(path: Path, raw: bytes) -> str:
+    if path.suffix.casefold() == ".gz":
+        with gzip.GzipFile(fileobj=BytesIO(raw)) as stream:
+            raw = stream.read(_CLASSIFY_TEXT_MAX_BYTES + 1)
+        if len(raw) > _CLASSIFY_TEXT_MAX_BYTES:
+            raise OSError("decompressed log exceeds the classification input limit")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("latin-1")
 
 
 @_register_tool  # type: ignore
@@ -444,9 +563,31 @@ def tg_classify_logs(
             return f"Error: {message}"
 
         target_label = "inline text"
+        file_text: str | None = None
         if file_path is not None:
             try:
-                file_path = str(_confine_read_path(file_path, _mcp_root(), label="file_path"))
+                confined_path, raw = _read_confined_mcp_path(
+                    file_path,
+                    _mcp_root(),
+                    label="file_path",
+                    limit=_CLASSIFY_TEXT_MAX_BYTES,
+                )
+                file_path = str(confined_path)
+                file_text = _classify_text_from_bytes(confined_path, raw)
+            except FileNotFoundError:
+                file_path = str(Path(file_path).expanduser().absolute())
+                message = f"File {file_path} is empty or unreadable."
+                if structured_json:
+                    return _self._inject_mcp_contract_fields(
+                        json.dumps(
+                            {
+                                "file_path": file_path,
+                                "error": {"code": "invalid_input", "message": message},
+                            },
+                            indent=2,
+                        )
+                    )
+                return f"Error: {message}"
             except PathConfinementError as exc:
                 if structured_json:
                     # M14: confinement-refusal envelope crossed the wire un-stamped.
@@ -463,7 +604,6 @@ def tg_classify_logs(
             target_label = file_path
 
         try:
-            from tensor_grep.io.reader_fallback import FallbackReader
             from tensor_grep.sidecar import (
                 DEFAULT_CLASSIFY_MAX_LINES,
                 _apply_classify_line_budget,
@@ -498,15 +638,12 @@ def tg_classify_logs(
                     return f"Error: {message}"
             else:
                 assert file_path is not None
-                reader = FallbackReader()
-                # round-7 security (audit #81 #1): bound the read BEFORE materializing. read_lines()
-                # is a generator; previously `list(reader.read_lines(file_path))` fully materialized
-                # the entire file into memory before the DEFAULT_CLASSIFY_MAX_LINES budget was applied
-                # below -- an unbounded-memory DoS on a large (or attacker-influenceable) file. Cap the
-                # read one line past the budget via itertools.islice so `_apply_classify_line_budget`
-                # can still report `truncated=True` accurately without reading the rest of the file.
+                assert file_text is not None
                 lines = list(
-                    itertools.islice(reader.read_lines(file_path), DEFAULT_CLASSIFY_MAX_LINES + 1)
+                    itertools.islice(
+                        (m.group(0) for m in _CLASSIFY_LINE_PATTERN.finditer(file_text)),
+                        DEFAULT_CLASSIFY_MAX_LINES + 1,
+                    )
                 )
                 if not lines:
                     if structured_json:

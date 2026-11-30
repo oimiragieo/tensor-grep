@@ -139,6 +139,38 @@ def link_count(handle: Any) -> int | None:
     return int(info.nNumberOfLinks)
 
 
+def file_id_info(handle: Any) -> tuple[int, int] | None:
+    """Return Windows ``FILE_ID_INFO`` as ``(volume_serial, little_endian_file_id)``."""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    class _FileIdInfo(ctypes.Structure):
+        _fields_ = [
+            ("volume_serial", ctypes.c_ulonglong),
+            ("file_id", ctypes.c_ubyte * 16),
+        ]
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.GetFileInformationByHandleEx.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    ]
+    k32.GetFileInformationByHandleEx.restype = wintypes.BOOL
+    info = _FileIdInfo()
+    if not k32.GetFileInformationByHandleEx(
+        handle,
+        18,  # FileIdInfo
+        ctypes.byref(info),
+        ctypes.sizeof(info),
+    ):
+        return None
+    return int(info.volume_serial), int.from_bytes(bytes(info.file_id), "little")
+
+
 def final_path(handle: Any) -> str | None:
     """``GetFinalPathNameByHandleW`` of the OPEN ``handle`` (normalized DOS name), or ``None``."""
     if sys.platform != "win32":
@@ -655,6 +687,53 @@ def set_handle_owner(handle: Any, owner_sid: str) -> bool:
         k32.LocalFree(sid_ptr)
 
 
+def process_is_elevated() -> bool:
+    """Return Win32 ``TokenElevation``; API failure raises instead of granting authority."""
+    if sys.platform != "win32":
+        return False
+    import ctypes
+    from ctypes import wintypes
+
+    class _TokenElevation(ctypes.Structure):
+        _fields_ = [("TokenIsElevated", wintypes.DWORD)]
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    k32.GetCurrentProcess.restype = ctypes.c_void_p
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    adv.OpenProcessToken.argtypes = [
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    adv.OpenProcessToken.restype = wintypes.BOOL
+    adv.GetTokenInformation.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    adv.GetTokenInformation.restype = wintypes.BOOL
+    token = ctypes.c_void_p()
+    if not adv.OpenProcessToken(k32.GetCurrentProcess(), 0x0008, ctypes.byref(token)):
+        raise ctypes.WinError(ctypes.get_last_error())  # type: ignore[attr-defined]
+    try:
+        elevation = _TokenElevation()
+        returned = wintypes.DWORD()
+        if not adv.GetTokenInformation(
+            token,
+            20,  # TokenElevation
+            ctypes.byref(elevation),
+            ctypes.sizeof(elevation),
+            ctypes.byref(returned),
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())  # type: ignore[attr-defined]
+        return bool(elevation.TokenIsElevated)
+    finally:
+        k32.CloseHandle(token)
+
+
 def elevated_target_owner_sid(install_root: Path) -> str | None:
     """When elevated (``TokenOwner == S-1-5-32-544``), choose the non-Admin owner to preserve."""
     if sys.platform != "win32" or token_owner_sid() != _ADMIN_SID:
@@ -719,6 +798,21 @@ def normalize_elevated_owner_checked(
         return True
     report_owner_normalization_failure(path, target_owner_sid)
     return False
+
+
+def normalize_elevated_handle_owner_checked(handle: int, target_owner_sid: str | None) -> bool:
+    """Normalize and verify the owner on an already-open, identity-pinned object."""
+    if target_owner_sid is None:
+        return True
+    details = owner_and_dacl_entries(handle)
+    if details is None:
+        return False
+    if details[0] == target_owner_sid:
+        return True
+    if details[0] != _ADMIN_SID or not set_handle_owner(handle, target_owner_sid):
+        return False
+    verified = owner_and_dacl_entries(handle)
+    return verified is not None and verified[0] == target_owner_sid
 
 
 def ensure_managed_directory(

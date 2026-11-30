@@ -30,9 +30,9 @@ class SessionPayloadError(ValueError):
     """Untrusted persisted state cannot be safely decoded within its read budget."""
 
 
-def read_session_payload(root: Path, path: Path) -> dict[str, Any]:
+def read_session_payload(root: Path, path: Path, *, parent_fd: int | None = None) -> dict[str, Any]:
     try:
-        raw = read_confined(root, path, _PAYLOAD_LIMIT)
+        raw = read_confined(root, path, _PAYLOAD_LIMIT, parent_fd=parent_fd)
         payload = json.loads(raw.decode("utf-8"))
     except FileNotFoundError:
         raise

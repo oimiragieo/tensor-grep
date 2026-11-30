@@ -14,9 +14,14 @@ from tensor_grep.cli import main as cli_main
 from tensor_grep.cli import native_download_guard, native_frontdoor
 from tensor_grep.cli import session_daemon_trust as trust
 from tensor_grep.cli import session_daemon_winsec as winsec
-from tests.unit.test_native_download_collision import _configure
+from tests.unit.test_native_download_collision import _configure, _patch_worker_download
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows native asset pinning")
+
+
+@pytest.fixture(autouse=True)
+def _worker_download_fixture(monkeypatch):
+    _patch_worker_download(monkeypatch)
 
 
 def test_verified_read_refuses_overflow_and_wrong_digest(tmp_path):

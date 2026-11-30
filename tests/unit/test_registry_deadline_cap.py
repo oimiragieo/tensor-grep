@@ -54,3 +54,4 @@ def test_fetch_registry_metadata_FloatBoundaryOrCallerDeadline_ChildTimeoutRespe
 
     assert calls == [expected_timeout]
     assert result["receipts"][0]["status"] == "fetched"
+    assert len(list(cache_root.glob("*.json"))) == 1

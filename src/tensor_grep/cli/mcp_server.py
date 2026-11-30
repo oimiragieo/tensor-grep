@@ -267,6 +267,9 @@ from tensor_grep.cli.mcp.security import (  # noqa: E402
     _mcp_root as _mcp_root,
 )
 from tensor_grep.cli.mcp.security import (  # noqa: E402
+    _mcp_scoped_path as _mcp_scoped_path,
+)
+from tensor_grep.cli.mcp.security import (  # noqa: E402
     _meta_confinement_error as _meta_confinement_error,
 )
 from tensor_grep.cli.mcp.security import (  # noqa: E402
@@ -283,6 +286,9 @@ from tensor_grep.cli.mcp.security import (  # noqa: E402
 )
 from tensor_grep.cli.mcp.security import (  # noqa: E402
     _meta_workspace_roots_cap_error as _meta_workspace_roots_cap_error,
+)
+from tensor_grep.cli.mcp.security import (  # noqa: E402
+    _read_confined_mcp_path as _read_confined_mcp_path,
 )
 from tensor_grep.cli.mcp.security import (  # noqa: E402
     _record_generated_audit_manifest as _record_generated_audit_manifest,

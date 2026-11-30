@@ -1,5 +1,6 @@
 import hashlib
 import io
+import os
 import sys
 import urllib.request
 from pathlib import Path
@@ -8,10 +9,42 @@ from types import SimpleNamespace
 import pytest
 
 from tensor_grep.cli import main as cli_main
-from tensor_grep.cli import native_download_guard, native_frontdoor
+from tensor_grep.cli import native_download_guard, native_download_stream, native_frontdoor
+
+
+def _patch_worker_download(monkeypatch):
+    def download(url, descriptor, *, max_bytes, deadline, label, request_timeout):
+        with urllib.request.urlopen(url, timeout=request_timeout) as response:
+            for chunk in native_download_stream.bounded_response_chunks(
+                response,
+                max_bytes=max_bytes,
+                deadline=deadline,
+                label=label,
+                read_timeout=request_timeout,
+            ):
+                os.write(descriptor, chunk)
+
+    monkeypatch.setattr(native_frontdoor, "_download_to_open_file", download)
+
+
+def _patch_worker_bytes(monkeypatch):
+    def download(url, *, max_bytes, deadline, label, request_timeout):
+        with urllib.request.urlopen(url, timeout=request_timeout) as response:
+            return b"".join(
+                native_download_stream.bounded_response_chunks(
+                    response,
+                    max_bytes=max_bytes,
+                    deadline=deadline,
+                    label=label,
+                    read_timeout=request_timeout,
+                )
+            )
+
+    monkeypatch.setattr(native_frontdoor, "_download_bytes", download)
 
 
 def _configure(monkeypatch, payload):
+    _patch_worker_download(monkeypatch)
     candidate = cli_main._NativeFrontdoorAssetCandidate(flavor="cpu", asset_name="tg-test")
     monkeypatch.setattr(
         cli_main, "_native_frontdoor_download_candidates", lambda _: [(candidate, "fixture")]

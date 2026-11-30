@@ -23,6 +23,8 @@ from tensor_grep.cli.mcp_batch_supervisor import (
     WorkerRun,
     run_contained_worker,
 )
+from tensor_grep.cli.mcp_path_errors import SnapshotAdmissionError
+from tensor_grep.cli.mcp_ruleset_snapshot import snapshot_admission
 from tensor_grep.cli.mcp_search_bounds import mcp_plain_search_output_is_incomplete
 
 _KIND_TO_TOOL = {
@@ -79,8 +81,18 @@ class _BatchRejected(Exception):
     pass
 
 
-def _error_item(item_id: str, kind: str, code: str, message: str) -> dict[str, object]:
-    return {"id": item_id, "kind": kind, "error": {"code": code, "message": message}}
+def _error_item(
+    item_id: str,
+    kind: str,
+    code: str,
+    message: str,
+    *,
+    retryable: bool = False,
+) -> dict[str, object]:
+    error: dict[str, object] = {"code": code, "message": message}
+    if retryable:
+        error["retryable"] = True
+    return {"id": item_id, "kind": kind, "error": error}
 
 
 def _json_pretty_size(
@@ -296,6 +308,15 @@ def _run_item(
         if kind == "search" and arguments.get("structured_json") is False:
             if output.startswith("Search failed: semantic backend error"):
                 return _error_item(item_id, kind, "semantic_backend_error", output)
+            resource_prefix = "tg_search failed: resource_limit (retryable):"
+            if output.startswith(resource_prefix):
+                return _error_item(
+                    item_id,
+                    kind,
+                    "resource_limit",
+                    output[len(resource_prefix) :].strip(),
+                    retryable=True,
+                )
             if output.startswith("Search failed:"):
                 return _error_item(
                     item_id, kind, "invalid_input", output.removeprefix("Search failed: ")
@@ -325,6 +346,7 @@ def _run_item(
             kind,
             str(error.get("code", "internal_error")),
             str(error.get("message", "tool execution failed")),
+            retryable=error.get("retryable") is True,
         )
     result = {"id": item_id, "kind": kind, "result": payload}
     if _result_is_incomplete(result):
@@ -339,16 +361,48 @@ def _supervise_item(
     item_end: float,
     cancel_event: threading.Event | None = None,
 ) -> WorkerRun:
-    return run_contained_worker(
-        {
-            "item": item,
-            "path": common_path,
-            "paths_defaulted": paths_defaulted,
-            "deadline_end": item_end,
-        },
-        item_end,
-        cancel_event,
-    )
+    try:
+        with snapshot_admission() as retain_snapshot_slot:
+            try:
+                outcome = run_contained_worker(
+                    {
+                        "item": item,
+                        "path": common_path,
+                        "paths_defaulted": paths_defaulted,
+                        "deadline_end": item_end,
+                    },
+                    item_end,
+                    cancel_event,
+                )
+            except BaseException:
+                retain_snapshot_slot()
+                raise
+            if outcome.cleanup_failed or not outcome.tree_reaped:
+                retain_snapshot_slot()
+            return outcome
+    except SnapshotAdmissionError:
+        # This item never spawned a worker, so there is no child cleanup to fail.
+        result = {
+            "id": str(item["id"]),
+            "kind": str(item["kind"]),
+            "error": {
+                "code": "resource_limit",
+                "message": "MCP scan snapshot capacity is busy; retry after another scan completes.",
+                "retryable": True,
+            },
+        }
+        return WorkerRun(
+            exit_code=0,
+            output=json.dumps(result).encode("utf-8"),
+            diagnostics=b"",
+            diagnostics_truncated=False,
+            timed_out=False,
+            output_overflow=False,
+            input_too_large=False,
+            tree_reaped=True,
+            cleanup_failed=False,
+            finished_at=time.monotonic(),
+        )
 
 
 def _worker_outcome_item(

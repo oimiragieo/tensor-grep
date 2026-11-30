@@ -164,8 +164,24 @@ _SUCCESS_UNREACHABLE: dict[str, str] = {
     "tg_rewrite_apply": "same native-ext gate as tg_rewrite_plan.",
     "tg_rewrite_diff": "same native-ext gate as tg_rewrite_plan.",
     "tg_rewrite": "meta-composes the rewrite tools; same native-ext gate.",
-    "tg_index_search": "success requires a standalone native tg on PATH (resolution "
-    "varies by venue); envelope const pinned via _index_search_envelope tests.",
+    "tg_index_search": "MCP index search is explicitly unavailable until its root remains retained.",
+    "tg_checkpoint_create": "MCP checkpoint scope is explicitly unavailable until retained traversal exists.",
+    "tg_checkpoint_list": "MCP checkpoint scope is explicitly unavailable until retained traversal exists.",
+    "tg_checkpoint": "Every checkpoint meta action is explicitly unavailable on MCP.",
+    "tg_audit_history": "MCP audit history is explicitly unavailable until its directory remains retained.",
+    "tg_coverage": "MCP coverage is explicitly unavailable until cache reads use retained snapshots.",
+    "tg_session": "All MCP session actions are unavailable until stored state is read from retained snapshots.",
+    "tg_session_open": "MCP session open is unavailable until its source snapshot can be persisted.",
+    "tg_session_list": "MCP session listing is unavailable until its index is read from a retained snapshot.",
+    "tg_session_show": "MCP session show is unavailable until its payload is read from a retained snapshot.",
+    "tg_session_refresh": "MCP session refresh is unavailable until it captures a retained source snapshot.",
+    "tg_session_context": "MCP session context is unavailable until its sources use retained snapshots.",
+    "tg_session_blast_radius": "MCP session source actions are unavailable until retained snapshots are used.",
+    "tg_session_blast_radius_plan": "MCP session source actions are unavailable until retained snapshots are used.",
+    "tg_session_blast_radius_render": "MCP session source actions are unavailable until retained snapshots are used.",
+    "tg_session_context_render": "MCP session source actions are unavailable until retained snapshots are used.",
+    "tg_session_edit_plan": "MCP session source actions are unavailable until retained snapshots are used.",
+    "tg_session_file_importers": "MCP session source actions are unavailable until retained snapshots are used.",
 }
 
 # Tools whose SUCCESS family is gated on hermetic fixtures the census materializes
@@ -181,17 +197,6 @@ _SUCCESS_FIXTURE_KINDS: dict[str, str] = {
     "tg_audit_manifest_verify": "manifest",
     "tg_review_bundle_create": "bundle",
     "tg_review_bundle_verify": "bundle",
-    "tg_session": "session",
-    "tg_session_context": "session",
-    "tg_session_show": "session",
-    "tg_session_blast_radius": "session",
-    "tg_session_blast_radius_plan": "session",
-    "tg_session_blast_radius_render": "session",
-    "tg_session_context_render": "session",
-    "tg_session_edit_plan": "session",
-    "tg_session_file_importers": "session",
-    "tg_session_refresh": "session",
-    "tg_checkpoint_undo": "checkpoint",
 }
 
 
@@ -244,12 +249,9 @@ def _materialize_census_fixtures(root: Path) -> dict[str, object]:
     # probe exercises a genuine round trip rather than a hand-built fixture.
     bundle = json.loads(mcp_server.tg_review_bundle_create(manifest_path="manifest.json"))
     (root / "bundle.json").write_text(json.dumps(bundle), encoding="utf-8")
-    # a real session (usable by every session-family success probe)
-    session_payload = json.loads(mcp_server.tg_session_open(path="."))
     # a real checkpoint (usable by tg_checkpoint_undo)
     checkpoint_payload = json.loads(mcp_server.tg_checkpoint_create(path="."))
     return {
-        "session_id": session_payload.get("session_id"),
         "checkpoint_id": checkpoint_payload.get("checkpoint_id"),
     }
 
@@ -726,13 +728,6 @@ _F1_SUCCESS_TOOLS = [
     "tg_audit_manifest_verify",
     "tg_review_bundle_create",
     "tg_review_bundle_verify",
-    "tg_session_refresh",
-    "tg_session_blast_radius",
-    "tg_session_blast_radius_plan",
-    "tg_session_blast_radius_render",
-    "tg_session_context_render",
-    "tg_session_edit_plan",
-    "tg_session_file_importers",
     "tg_audit",
 ]
 
@@ -865,12 +860,10 @@ def test_contract_stamp_ratchet_fires_when_injector_is_neutered(
     assert result.violations, "census reported zero violations with the injector neutered"
 
 
-def test_contract_stamp_ratchet_fires_on_unstamped_success_path(
+def test_contract_stamp_ratchet_fires_on_unstamped_coverage_refusal_error(
     tmp_path, tmp_path_factory, monkeypatch
 ) -> None:
-    """Negative control (success route, F3): patch ONE tool's SUCCESS output to drop
-    the stamp and the census must report THAT tool -- proving the ratchet discriminates
-    an unstamped SUCCESS, not just an injector-wide failure."""
+    """Negative control: coverage is now fail-closed, so verify its refusal error is stamped."""
     monkeypatch.delenv("TG_MCP_ROOT", raising=False)
     monkeypatch.chdir(tmp_path)
     outside_dir = tmp_path_factory.mktemp("m14_ratchet_outside")
@@ -892,7 +885,7 @@ def test_contract_stamp_ratchet_fires_on_unstamped_success_path(
         outside_dir=outside_dir,
     )
     hit = [v for v in result.violations if "tg_coverage" in v]
-    assert hit, f"census did not report the unstamped tg_coverage success: {result.violations}"
+    assert hit, f"census did not report the unstamped tg_coverage refusal: {result.violations}"
 
 
 def test_contract_stamp_ratchet_fires_when_a_tool_raises(

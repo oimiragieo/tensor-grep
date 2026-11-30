@@ -69,6 +69,8 @@ class _ThreadedSessionDaemon(_HandlerAdmissionThreads, socketserver.TCPServer):
         provided = request.get(session_daemon._DAEMON_TOKEN_FIELD)
         if not isinstance(provided, str) or not provided:
             return False
+        if not provided.isascii() or not self.token.isascii():
+            return False
         return hmac.compare_digest(provided, self.token)
 
 

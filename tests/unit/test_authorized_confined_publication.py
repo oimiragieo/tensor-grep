@@ -180,26 +180,22 @@ def test_AtomicConfinedWrite_ApprovedAbsentTargetRaces_ExistingBytesSurvive(
 
 
 def test_AtomicConfinedWrite_ApprovedExistingTargetChanges_RefusesReplacement(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     root = tmp_path / "repo"
     root.mkdir()
     target = root / "state.json"
     target.write_bytes(b"approved")
     scope = _index_lock.write_authorizations([_authorization(root, target, "state")])
-    real_identity = confined._file_identity
-
-    def changed_after_probe(path: Path) -> tuple[int, int, int, int]:
-        identity = real_identity(path)
-        if path == target:
-            path.write_bytes(b"racing writer")
-        return identity
-
-    monkeypatch.setattr(confined, "_file_identity", changed_after_probe)
 
     with scope:
         with pytest.raises(OSError):
-            _index_lock.atomic_write_bytes_confined(root, target, b"authorized")
+            _index_lock.atomic_write_bytes_confined(
+                root,
+                target,
+                b"authorized",
+                before_publish=lambda: target.write_bytes(b"racing writer"),
+            )
 
     assert target.read_bytes() == b"racing writer"
     assert scope.written == []
@@ -226,25 +222,23 @@ def test_AtomicConfinedWrite_NormalAndInvalidationPublish_RecordAuthorizedLabels
     assert scope.written == ["cache write", "cache invalidation"]
 
 
-def test_AtomicConfinedWrite_PostPublishVerificationFails_ReportsWrittenLabel(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_AtomicConfinedWrite_PostPublishFailure_ReportsWrittenLabel(tmp_path: Path) -> None:
     root = tmp_path / "repo"
     root.mkdir()
     target = root / "cache.json"
     scope = _index_lock.write_authorizations([_authorization(root, target, "cache write")])
-    verify_parents = confined._verify_parents
 
-    def fail_after_publish(parents: list[tuple[Path, tuple[int, int]]]) -> None:
-        verify_parents(parents)
-        if target.exists():
-            raise OSError("post-publication verification failure")
-
-    monkeypatch.setattr(confined, "_verify_parents", fail_after_publish)
+    def fail_after_publish() -> None:
+        raise OSError("post-publication verification failure")
 
     with scope:
         with pytest.raises(OSError, match="post-publication verification failure") as refusal:
-            _index_lock.atomic_write_bytes_confined(root, target, b"published")
+            _index_lock.atomic_write_bytes_confined(
+                root,
+                target,
+                b"published",
+                after_publish=fail_after_publish,
+            )
 
     assert target.read_bytes() == b"published"
     assert scope.written == ["cache write"]

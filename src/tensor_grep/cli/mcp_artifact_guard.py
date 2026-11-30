@@ -13,6 +13,7 @@ from pathlib import Path
 
 from tensor_grep.cli._index_lock import WriteAuthorization, dir_identity, file_identity
 from tensor_grep.cli.mcp_path_errors import PathConfinementError
+from tensor_grep.io.confined import read_confined
 
 # Full-parse cap, far above any real baseline/bundle so reruns keep working while one probe's
 # memory stays bounded. An existing target larger than this is refused (fail closed).
@@ -82,7 +83,14 @@ def _authorize_artifact_write_path(
             identity = file_identity(resolved)
             if identity[2] > _MCP_ARTIFACT_PROBE_MAX_BYTES:
                 raise ArtifactWriteRefused(label)
-            doc = json.loads(resolved.read_text(encoding="utf-8"))
+            doc = json.loads(
+                read_confined(
+                    trusted_root,
+                    resolved,
+                    _MCP_ARTIFACT_PROBE_MAX_BYTES,
+                    require_single_link=True,
+                ).decode("utf-8")
+            )
             if file_identity(resolved) != identity:  # changed while being probed
                 raise ArtifactWriteRefused(label)
         except ArtifactWriteRefused:

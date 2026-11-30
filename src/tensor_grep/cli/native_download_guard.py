@@ -139,6 +139,36 @@ def acquire_guard(path: Path, writer: int) -> int:
 
 
 @contextmanager
+def hold_asset_identity(path: Path, guard: int) -> Iterator[int]:
+    """Hold the exact downloaded regular file against Windows name/content substitution."""
+    if sys.platform != "win32":
+        info = os.fstat(guard)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise NativeDownloadCleanupError("native asset is not a single-link regular file")
+        yield guard
+        return
+    import msvcrt
+
+    from tensor_grep.cli import session_daemon_winsec as winsec
+
+    handle = winsec.open_no_follow(str(path), share=1)
+    if handle is None:
+        raise NativeDownloadCleanupError("native asset cannot be pinned against mutation")
+    try:
+        pin = msvcrt.open_osfhandle(handle, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    except BaseException:
+        winsec.close_handle(handle)
+        raise
+    try:
+        info = os.fstat(pin)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not _same_file(guard, pin):
+            raise NativeDownloadCleanupError("native asset changed before its immutable read pin")
+        yield pin
+    finally:
+        os.close(pin)
+
+
+@contextmanager
 def hold_private_asset(path: Path, guard: int, parent_final: str) -> Iterator[int]:
     """Keep a validated Windows download read-only while it is checked and copied."""
     if sys.platform != "win32":

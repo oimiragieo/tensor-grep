@@ -566,7 +566,7 @@ fn new_checkpoint_directories_use_a_protected_owner_only_dacl() {
 
 #[cfg(windows)]
 #[test]
-fn opened_source_dacl_is_copied_with_its_protected_state_and_owner_rights_mask() {
+fn opened_source_security_is_copied_with_owner_group_and_owner_rights_mask() {
     use std::ffi::OsStr;
     use std::fs::{self, OpenOptions};
     use std::os::windows::fs::OpenOptionsExt;
@@ -600,6 +600,10 @@ fn opened_source_dacl_is_copied_with_its_protected_state_and_owner_rights_mask()
 
     let source_handle = fs::File::open(&source_path).unwrap();
     let destination_handle = fs::File::open(&destination_path).unwrap();
+    let source_security = super::windows::file_security_signature_for_test(&source_handle).unwrap();
+    let destination_security =
+        super::windows::file_security_signature_for_test(&destination_handle).unwrap();
+    assert_eq!(destination_security, source_security);
     let source_dacl = super::windows::dacl_signature(&source_handle).unwrap();
     let destination_dacl = super::windows::dacl_signature(&destination_handle).unwrap();
     assert_eq!(destination_dacl, source_dacl);
@@ -613,6 +617,78 @@ fn opened_source_dacl_is_copied_with_its_protected_state_and_owner_rights_mask()
         0
     )
     .unwrap());
+}
+
+#[cfg(windows)]
+#[test]
+fn atomic_security_preservation_survives_postpublication_failure_and_rollback() {
+    use std::fs::{self, OpenOptions};
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const FILE_GENERIC_READ: u32 = 0x0012_0089;
+    let dir = tempfile::tempdir().unwrap();
+    let target_path = dir.path().join("transactional-target");
+    fs::write(&target_path, b"old bytes").unwrap();
+    let security_handle = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .access_mode(
+            super::windows::GENERIC_WRITE
+                | super::windows::WRITE_DAC
+                | super::windows::READ_CONTROL,
+        )
+        .open(&target_path)
+        .unwrap();
+    super::windows::set_file_dacl_for_test(&security_handle, "D:P(A;;FR;;;OW)").unwrap();
+    let original_security =
+        super::windows::file_security_signature_for_test(&security_handle).unwrap();
+    drop(security_handle);
+
+    let target = AnchoredTarget::open(&target_path).unwrap();
+    target
+        .publish_atomic_preserving_permissions(b"forward bytes")
+        .unwrap();
+    let forward_handle = fs::File::open(&target_path).unwrap();
+    assert_eq!(
+        super::windows::file_security_signature_for_test(&forward_handle).unwrap(),
+        original_security
+    );
+    assert!(
+        super::windows::has_protected_owner_rights_ace(&forward_handle, FILE_GENERIC_READ, 0)
+            .unwrap()
+    );
+    drop(forward_handle);
+
+    let failure = target
+        .atomic_write_inner(
+            b"published before injected failure",
+            |_| Ok(()),
+            true,
+            true,
+            true,
+            |stage| {
+                if stage == AtomicPublishStage::ParentSync {
+                    anyhow::bail!("injected post-publication failure");
+                }
+                Ok(())
+            },
+        )
+        .expect_err("the injected post-publication failure must surface");
+    assert!(failure.published);
+    target
+        .publish_atomic_preserving_permissions(b"old bytes")
+        .unwrap();
+
+    let restored_handle = fs::File::open(&target_path).unwrap();
+    assert_eq!(fs::read(&target_path).unwrap(), b"old bytes");
+    assert_eq!(
+        super::windows::file_security_signature_for_test(&restored_handle).unwrap(),
+        original_security
+    );
+    assert!(
+        super::windows::has_protected_owner_rights_ace(&restored_handle, FILE_GENERIC_READ, 0)
+            .unwrap()
+    );
 }
 
 #[test]

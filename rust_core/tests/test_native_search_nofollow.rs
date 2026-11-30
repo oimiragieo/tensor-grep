@@ -186,7 +186,11 @@ fn fixed_multi_pattern_search_follows_explicit_leaf_and_refuses_parent_links() {
         )
         .unwrap()
         .expect("explicit leaf symlink root remains searchable");
-        assert_eq!(matches.len(), 2);
+        assert_eq!(
+            matches.len(),
+            1,
+            "overlapping patterns report the line once"
+        );
         assert_eq!(
             fs::read_to_string(&leaf_sentinel).unwrap(),
             "attacker one two\n"

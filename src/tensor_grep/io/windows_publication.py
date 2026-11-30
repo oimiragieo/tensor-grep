@@ -12,6 +12,14 @@ from ctypes import wintypes
 from pathlib import Path
 from typing import Any
 
+_SE_FILE_OBJECT = 1
+_OWNER_SECURITY_INFORMATION = 0x1
+_GROUP_SECURITY_INFORMATION = 0x2
+_DACL_SECURITY_INFORMATION = 0x4
+_PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
+_UNPROTECTED_DACL_SECURITY_INFORMATION = 0x20000000
+_SE_DACL_PROTECTED = 0x1000
+
 
 def _kernel() -> Any:
     if sys.platform != "win32":
@@ -79,8 +87,9 @@ def open_temporary(path: Path, *, restrict_to_sid: str | None = None) -> int:
                 ctypes.sizeof(SecurityAttributes), security_descriptor, False
             )
             attributes_pointer = ctypes.byref(attributes)
-        # GENERIC_READ | GENERIC_WRITE | DELETE, FILE_SHARE_READ, CREATE_NEW, OPEN_REPARSE_POINT.
-        handle = create(str(path), 0xC0010000, 1, attributes_pointer, 1, 0x00200080, None)
+        # GENERIC_READ | GENERIC_WRITE | DELETE | READ_CONTROL | WRITE_DAC | WRITE_OWNER.
+        # Descriptor writes are required to preserve metadata when replacing an existing leaf.
+        handle = create(str(path), 0xC00F0000, 1, attributes_pointer, 1, 0x00200080, None)
         create_error = ctypes.get_last_error()  # type: ignore[attr-defined]
     finally:
         if security_descriptor.value:
@@ -100,6 +109,170 @@ def open_temporary(path: Path, *, restrict_to_sid: str | None = None) -> int:
             kernel.CloseHandle.argtypes = [wintypes.HANDLE]
             kernel.CloseHandle(handle)
         raise
+
+
+def _security_descriptor_sddl(handle: Any) -> str:
+    """Return owner, group, DACL, and DACL-protection state for an open file handle."""
+    adv = ctypes.WinDLL("advapi32", use_last_error=True)  # type: ignore[attr-defined]
+    kernel = _kernel()
+    pointer = ctypes.POINTER(ctypes.c_void_p)
+    adv.GetSecurityInfo.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        pointer,
+        pointer,
+        pointer,
+        pointer,
+        pointer,
+    ]
+    adv.GetSecurityInfo.restype = wintypes.DWORD
+    adv.ConvertSecurityDescriptorToStringSecurityDescriptorW.argtypes = [
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_wchar_p),
+        ctypes.POINTER(wintypes.ULONG),
+    ]
+    adv.ConvertSecurityDescriptorToStringSecurityDescriptorW.restype = wintypes.BOOL
+    descriptor = ctypes.c_void_p()
+    result = adv.GetSecurityInfo(
+        handle,
+        _SE_FILE_OBJECT,
+        _OWNER_SECURITY_INFORMATION | _GROUP_SECURITY_INFORMATION | _DACL_SECURITY_INFORMATION,
+        None,
+        None,
+        None,
+        None,
+        ctypes.byref(descriptor),
+    )
+    if result != 0 or not descriptor.value:
+        raise OSError(f"GetSecurityInfo failed with Windows error {result}")
+    rendered = ctypes.c_wchar_p()
+    try:
+        if not adv.ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor,
+            1,
+            _OWNER_SECURITY_INFORMATION | _GROUP_SECURITY_INFORMATION | _DACL_SECURITY_INFORMATION,
+            ctypes.byref(rendered),
+            None,
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())  # type: ignore[attr-defined]
+        return rendered.value or ""
+    finally:
+        kernel.LocalFree.argtypes = [ctypes.c_void_p]
+        if rendered:
+            kernel.LocalFree(rendered)
+        kernel.LocalFree(descriptor)
+
+
+def copy_security_descriptor(
+    source_path: Path,
+    destination_descriptor: int,
+    expected_identity: tuple[int, int],
+) -> None:
+    """Copy and verify owner, group, and DACL from the exact existing leaf to held temp."""
+    if sys.platform != "win32":
+        raise OSError("Windows security descriptor copying is unavailable")
+    import msvcrt
+
+    from tensor_grep.cli import session_daemon_winsec as winsec
+
+    source = winsec.open_no_follow(str(source_path), share=1)
+    if source is None:
+        raise OSError(f"replacement source security descriptor is unavailable: {source_path}")
+    try:
+        opened_identity = winsec.file_id_info(source)
+        if opened_identity is None or opened_identity[1] != expected_identity[1]:
+            raise OSError(f"replacement source identity changed: {source_path}")
+        source_sddl = _security_descriptor_sddl(source)
+
+        adv = ctypes.WinDLL("advapi32", use_last_error=True)  # type: ignore[attr-defined]
+        pointer = ctypes.POINTER(ctypes.c_void_p)
+        adv.GetSecurityInfo.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            pointer,
+            pointer,
+            pointer,
+            pointer,
+            pointer,
+        ]
+        adv.GetSecurityInfo.restype = wintypes.DWORD
+        adv.GetSecurityDescriptorControl.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(wintypes.WORD),
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        adv.GetSecurityDescriptorControl.restype = wintypes.BOOL
+        adv.SetSecurityInfo.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        adv.SetSecurityInfo.restype = wintypes.DWORD
+        owner = ctypes.c_void_p()
+        group = ctypes.c_void_p()
+        dacl = ctypes.c_void_p()
+        descriptor = ctypes.c_void_p()
+        security_info = (
+            _OWNER_SECURITY_INFORMATION | _GROUP_SECURITY_INFORMATION | _DACL_SECURITY_INFORMATION
+        )
+        result = adv.GetSecurityInfo(
+            source,
+            _SE_FILE_OBJECT,
+            security_info,
+            ctypes.byref(owner),
+            ctypes.byref(group),
+            ctypes.byref(dacl),
+            None,
+            ctypes.byref(descriptor),
+        )
+        if result != 0 or not descriptor.value:
+            raise OSError(f"GetSecurityInfo failed with Windows error {result}")
+        kernel = _kernel()
+        try:
+            control = wintypes.WORD()
+            revision = wintypes.DWORD()
+            if not adv.GetSecurityDescriptorControl(
+                descriptor, ctypes.byref(control), ctypes.byref(revision)
+            ):
+                raise ctypes.WinError(ctypes.get_last_error())  # type: ignore[attr-defined]
+            security_info |= (
+                _PROTECTED_DACL_SECURITY_INFORMATION
+                if control.value & _SE_DACL_PROTECTED
+                else _UNPROTECTED_DACL_SECURITY_INFORMATION
+            )
+            destination_handle = msvcrt.get_osfhandle(destination_descriptor)
+            result = adv.SetSecurityInfo(
+                destination_handle,
+                _SE_FILE_OBJECT,
+                security_info,
+                owner,
+                group,
+                dacl,
+                None,
+            )
+            if result != 0:
+                raise OSError(f"SetSecurityInfo failed with Windows error {result}")
+        finally:
+            kernel.LocalFree.argtypes = [ctypes.c_void_p]
+            kernel.LocalFree(descriptor)
+        destination_sddl = _security_descriptor_sddl(msvcrt.get_osfhandle(destination_descriptor))
+        normalized_source = source_sddl.replace("D:PAI", "D:P").replace("D:AI", "D:")
+        normalized_destination = destination_sddl.replace("D:PAI", "D:P").replace("D:AI", "D:")
+        if normalized_destination != normalized_source:
+            raise OSError(
+                "replacement security descriptor verification failed: "
+                f"{source_sddl!r} != {destination_sddl!r}"
+            )
+    finally:
+        winsec.close_handle(source)
 
 
 def _set_handle_information(handle: int, kind: int, buffer: Any, size: int) -> None:

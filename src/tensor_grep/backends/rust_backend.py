@@ -103,27 +103,20 @@ class RustCoreBackend(ComputeBackend):
 
     @staticmethod
     def _parse_max_filesize_bytes(value: str) -> int | None:
-        match = re.fullmatch(r"\s*(\d+)\s*([kmgt]?b?)?\s*", value, flags=re.IGNORECASE)
+        match = re.fullmatch(r"(\d+)([KMG]?)", value)
         if not match:
             return None
         amount = int(match.group(1))
-        suffix = (match.group(2) or "").lower()
+        if amount == 0:
+            return None  # ripgrep defines --max-filesize 0 as unlimited
+        suffix = match.group(2)
         multiplier_by_suffix = {
             "": 1,
-            "b": 1,
-            "k": 1024,
-            "kb": 1024,
-            "m": 1024**2,
-            "mb": 1024**2,
-            "g": 1024**3,
-            "gb": 1024**3,
-            "t": 1024**4,
-            "tb": 1024**4,
+            "K": 1024,
+            "M": 1024**2,
+            "G": 1024**3,
         }
-        multiplier = multiplier_by_suffix.get(suffix)
-        if multiplier is None:
-            return None
-        return amount * multiplier
+        return amount * multiplier_by_suffix[suffix]
 
     def _file_exceeds_max_filesize(self, file_path: str, max_filesize: str) -> bool:
         limit_bytes = self._parse_max_filesize_bytes(max_filesize)
@@ -283,12 +276,14 @@ class RustCoreBackend(ComputeBackend):
                 count_only = True
             if config.pcre2:
                 pcre2 = True
-            if config.max_filesize:
+            if config.max_filesize is not None:
                 max_filesize = config.max_filesize
             if config.no_ignore_vcs:
                 no_ignore_vcs = True
 
-        if max_filesize and self._file_exceeds_max_filesize(str(file_path), max_filesize):
+        if max_filesize is not None and self._file_exceeds_max_filesize(
+            str(file_path), max_filesize
+        ):
             return SearchResult(
                 matches=[],
                 total_files=0,
@@ -324,7 +319,7 @@ class RustCoreBackend(ComputeBackend):
         follow_symlinks = bool(config and getattr(config, "follow", False))
         # PCRE2 or advanced limits always route to ripgrep passthrough via Rust
         bridge_fallback_reason: str | None = None
-        if pcre2 or max_filesize or no_ignore_vcs:
+        if pcre2 or max_filesize is not None or no_ignore_vcs:
             if not follow_symlinks:
                 from tensor_grep.backends.cpu_backend import _verify_no_link_ancestry
 
@@ -414,9 +409,13 @@ class RustCoreBackend(ComputeBackend):
                         f"({type(exc).__name__}: {exc}); refusing to fall back to an engine that "
                         f"does not implement PCRE2 semantics."
                     ) from exc
-                # max_filesize / no_ignore_vcs / null / sort_files: the Python-regex fallback cannot
-                # apply these, so record a VISIBLE fallback reason so routing metadata reflects the
-                # engine swap instead of a silent contract downgrade (audit #1).
+                if max_filesize is not None:
+                    raise BackendExecutionError(
+                        f"--max-filesize search could not run through the native ripgrep bridge "
+                        f"({type(exc).__name__}: {exc}); refusing an unchecked native fallback."
+                    ) from exc
+                # no_ignore_vcs / null / sort_files: record a VISIBLE fallback reason so routing
+                # metadata reflects the engine swap instead of a silent contract downgrade.
                 bridge_fallback_reason = (
                     f"native ripgrep passthrough failed ({type(exc).__name__}: {exc}); "
                     "limit/sort flags may not be honored by the Python fallback"

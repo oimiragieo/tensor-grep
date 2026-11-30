@@ -493,24 +493,6 @@ def _read_path_case_file_importers(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     return mcp_server.tg_file_importers(str(escape), path=str(proj))
 
 
-def _read_path_case_session_file_importers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
-    from tensor_grep.cli import mcp_server
-
-    # round-8 (audit #95): tg_session_open's `path` is now confined to the MCP root (cwd);
-    # chdir to tmp_path so `project` (a subdirectory) is in-root while `escape` (a SIBLING of
-    # project, still under tmp_path/cwd) stays correctly outside the session_root=project
-    # anchor this case is actually testing.
-    monkeypatch.chdir(tmp_path)
-    project = tmp_path / "project"
-    project.mkdir()
-    (project / "app.py").write_text("x = 1\n", encoding="utf-8")
-    opened = json.loads(mcp_server.tg_session_open(str(project)))
-    session_id = opened["session_id"]
-    escape = tmp_path / "secret.py"
-    escape.write_text(f"# {_AUDIT7_SECRET_MARKER}\n", encoding="utf-8")
-    return mcp_server.tg_session_file_importers(session_id, str(escape), str(project))
-
-
 def _read_path_case_rewrite_apply_policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
     from tensor_grep.cli import mcp_server
 
@@ -551,7 +533,6 @@ _READ_PATH_COVERAGE_CASES = [
     ),
     pytest.param(_read_path_case_file_imports, id="tg_file_imports.file"),
     pytest.param(_read_path_case_file_importers, id="tg_file_importers.file"),
-    pytest.param(_read_path_case_session_file_importers, id="tg_session_file_importers.file"),
     pytest.param(_read_path_case_rewrite_apply_policy, id="tg_rewrite_apply.policy"),
 ]
 
@@ -684,8 +665,18 @@ _RATCHET_BASE_KWARGS: dict[str, dict[str, object]] = {
     "tg_find": {"query": "x", "path": "."},
     "tg_classify_logs": {"file_path": "dummy.log"},
     "tg_index_search": {"pattern": "x", "path": "."},
-    "tg_rewrite_plan": {"pattern": "x", "replacement": "y", "lang": "python", "path": "."},
-    "tg_rewrite_apply": {"pattern": "x", "replacement": "y", "lang": "python", "path": "."},
+    "tg_rewrite_plan": {
+        "pattern": "x",
+        "replacement": "y",
+        "lang": "python",
+        "path": "rewrite_target.py",
+    },
+    "tg_rewrite_apply": {
+        "pattern": "x",
+        "replacement": "y",
+        "lang": "python",
+        "path": "rewrite_target.py",
+    },
     "tg_audit_manifest_verify": {"manifest_path": "manifest.json"},
     "tg_audit_history": {"path": "."},
     "tg_audit_diff": {
@@ -702,7 +693,12 @@ _RATCHET_BASE_KWARGS: dict[str, dict[str, object]] = {
     "tg_session_show": {"session_id": "nonexistent-session", "path": "."},
     "tg_session_refresh": {"session_id": "nonexistent-session", "path": "."},
     "tg_session_context": {"session_id": "nonexistent-session", "query": "x", "path": "."},
-    "tg_rewrite_diff": {"pattern": "x", "replacement": "y", "lang": "python", "path": "."},
+    "tg_rewrite_diff": {
+        "pattern": "x",
+        "replacement": "y",
+        "lang": "python",
+        "path": "rewrite_target.py",
+    },
     # #98 (MCP consolidation Phase-1): the 10 meta-tools. Every meta tool confines its PRIMARY
     # path/root param -- and most other declared path-shaped params -- UNCONDITIONALLY at the
     # top (before the action branch), so -- unlike the legacy tools above, where the chosen
@@ -733,7 +729,7 @@ _RATCHET_BASE_KWARGS: dict[str, dict[str, object]] = {
         "pattern": "x",
         "replacement": "y",
         "lang": "python",
-        "path": ".",
+        "path": "rewrite_target.py",
     },
 }
 
@@ -792,6 +788,10 @@ def _ratchet_positive_value(tool_name: str, param_name: str, root: Path) -> str:
     dispatches action="scan" straight to `tg_ruleset_scan`, so it inherits the identical
     need whenever its OWN baseline_path/suppressions_path ratchet case is exercised.
     """
+    if param_name == "path" and tool_name.startswith("tg_rewrite"):
+        target = root / "rewrite_target.py"
+        target.write_text("value = 1\n", encoding="utf-8")
+        return str(target)
     if param_name == "path":
         return "."
     if tool_name in {"tg_ruleset_scan", "tg_scan"} and param_name == "baseline_path":
@@ -829,7 +829,7 @@ _ANCHOR_SPLIT_CASES: list[tuple[str, str, dict[str, object]]] = [
     (
         "tg_rewrite_apply",
         "audit_manifest",
-        {"pattern": "x", "replacement": "y", "lang": "python", "path": "."},
+        {"pattern": "x", "replacement": "y", "lang": "python", "path": "rewrite_target.py"},
     ),
 ]
 

@@ -270,8 +270,11 @@ class TestBuildSymbolImpactPreferredCommandReason:
     def _reason_is_descriptive(self, reason: str) -> bool:
         # Must mention what impact provides AND what blast-radius adds
         lower = reason.lower()
-        return "blast-radius" in lower and (
-            "caller" in lower or "caller_tree" in lower or "blast_radius_score" in lower
+        return (
+            "—" in reason
+            and "â" not in reason
+            and "blast-radius" in lower
+            and ("caller" in lower or "caller_tree" in lower or "blast_radius_score" in lower)
         )
 
     def test_normal_symbol_has_descriptive_reason(self, simple_fixture: Path) -> None:

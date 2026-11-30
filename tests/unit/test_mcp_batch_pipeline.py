@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 
 import pytest
@@ -24,6 +25,160 @@ def _make_worker_run(payload: dict[str, object]) -> WorkerRun:
         cleanup_failed=False,
         finished_at=0.0,
     )
+
+
+def test_batch_preserves_retryable_resource_limit_from_child_json_error() -> None:
+    class SnapshotBusyServer:
+        def tg_find(self, **_kwargs: object) -> str:
+            return json.dumps({
+                "error": {
+                    "code": "resource_limit",
+                    "message": "MCP scan snapshot capacity is busy; retry.",
+                    "retryable": True,
+                }
+            })
+
+    result = mcp_batch_tools._run_item(
+        SnapshotBusyServer(),
+        {"id": "busy", "kind": "find", "query": "needle"},
+        ".",
+    )
+
+    assert result["error"] == {
+        "code": "resource_limit",
+        "message": "MCP scan snapshot capacity is busy; retry.",
+        "retryable": True,
+    }
+
+
+def test_batch_preserves_retryable_resource_limit_from_plain_search_error() -> None:
+    class SnapshotBusyServer:
+        def tg_search(self, **_kwargs: object) -> str:
+            return "tg_search failed: resource_limit (retryable): retry after another scan."
+
+    result = mcp_batch_tools._run_item(
+        SnapshotBusyServer(),
+        {
+            "id": "busy",
+            "kind": "search",
+            "pattern": "needle",
+            "structured_json": False,
+        },
+        ".",
+    )
+
+    assert result["error"] == {
+        "code": "resource_limit",
+        "message": "retry after another scan.",
+        "retryable": True,
+    }
+
+
+def test_batch_supervisor_parent_admission_blocks_worker_and_releases(monkeypatch) -> None:
+    from contextlib import ExitStack
+
+    from tensor_grep.cli.mcp_ruleset_snapshot import (
+        _MCP_SNAPSHOT_ADMISSION_SLOTS,
+        snapshot_admission,
+    )
+
+    worker_started = threading.Event()
+    completed = threading.Event()
+    worker_calls: list[str] = []
+    result_box: list[WorkerRun] = []
+
+    def fake_worker(request: dict[str, object], item_end: float, cancel_event=None) -> WorkerRun:
+        del item_end, cancel_event
+        item = request["item"]
+        assert isinstance(item, dict)
+        worker_calls.append(str(item["id"]))
+        worker_started.set()
+        return _make_worker_run({
+            "id": str(item["id"]),
+            "kind": str(item["kind"]),
+            "result": {"ok": True},
+        })
+
+    monkeypatch.setattr(mcp_batch_tools, "run_contained_worker", fake_worker)
+    blocked_item = {"id": "blocked", "kind": "find", "query": "needle"}
+
+    def supervise_while_held() -> None:
+        try:
+            result_box.append(mcp_batch_tools._supervise_item(blocked_item, ".", False, 10**9))
+        finally:
+            completed.set()
+
+    with ExitStack() as admission:
+        for _ in range(_MCP_SNAPSHOT_ADMISSION_SLOTS):
+            admission.enter_context(snapshot_admission())
+        supervisor = threading.Thread(target=supervise_while_held)
+        supervisor.start()
+        assert completed.wait(5), "admission refusal blocked instead of returning promptly"
+        supervisor.join(5)
+        assert not supervisor.is_alive(), "refused supervisor thread did not terminate"
+        assert worker_calls == [], (
+            "contained worker spawned while the parent snapshot slot was held"
+        )
+
+    refused = mcp_batch_tools._worker_outcome_item(result_box[0], "blocked", "find", 10**9)
+    assert refused["error"] == {
+        "code": "resource_limit",
+        "message": "MCP scan snapshot capacity is busy; retry after another scan completes.",
+        "retryable": True,
+    }
+
+    later_item = {"id": "later", "kind": "find", "query": "needle"}
+    later_payload = json.loads(
+        mcp_batch_tools.run_tg_batch(
+            mcp_server,
+            [later_item],
+            path=".",
+            item_deadline=5.0,
+            deadline=10.0,
+        )
+    )
+    assert worker_started.wait(5), "worker did not start after admission was released"
+    assert worker_calls == ["later"]
+    assert later_payload["results"][0]["result"] == {"ok": True}
+
+
+def test_batch_supervisor_retains_slot_when_worker_cleanup_is_unconfirmed(monkeypatch) -> None:
+    from contextlib import ExitStack
+
+    from tensor_grep.cli import mcp_ruleset_snapshot
+    from tensor_grep.cli.mcp_path_errors import SnapshotAdmissionError
+    from tensor_grep.cli.mcp_ruleset_snapshot import snapshot_admission
+
+    slots = mcp_ruleset_snapshot._MCP_SNAPSHOT_ADMISSION_SLOTS
+    monkeypatch.setattr(
+        mcp_ruleset_snapshot,
+        "_MCP_SNAPSHOT_ADMISSION",
+        threading.BoundedSemaphore(slots),
+    )
+    monkeypatch.setattr(
+        mcp_batch_tools,
+        "run_contained_worker",
+        lambda *_args, **_kwargs: WorkerRun(
+            output=None,
+            finished_at=0.0,
+            exit_code=None,
+            cleanup_failed=True,
+            tree_reaped=False,
+        ),
+    )
+
+    outcome = mcp_batch_tools._supervise_item(
+        {"id": "unreaped", "kind": "find", "query": "needle"}, ".", False, 10**9
+    )
+    result = mcp_batch_tools._worker_outcome_item(outcome, "unreaped", "find", 10**9)
+    assert result["error"]["code"] == "internal_error"  # type: ignore[index]
+    assert "capacity remains reserved" in result["error"]["message"]  # type: ignore[index]
+
+    with ExitStack() as admission:
+        for _ in range(slots - 1):
+            admission.enter_context(snapshot_admission())
+        with pytest.raises(SnapshotAdmissionError):
+            admission.enter_context(snapshot_admission())
 
 
 def test_pipeline_ref_chaining_prev_and_steps(

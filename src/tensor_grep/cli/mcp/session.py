@@ -9,11 +9,8 @@ from typing import TYPE_CHECKING, Any, cast
 
 from tensor_grep.cli import mcp_tool_contract as _tool_contract
 from tensor_grep.cli.mcp.security import (
-    _confine_mcp_path,
-    _confine_read_path,
     _json_output_version,
     _log_tool_exception,
-    _meta_confinement_error,
     _meta_envelope,
     _meta_missing_param_error,
     _meta_unknown_action_error,
@@ -26,10 +23,6 @@ from tensor_grep.cli.mcp.server import (
     _TG_MCP_SERVER_CONTRACT_VERSION,
     _register_legacy_tool,
     _register_tool,
-)
-from tensor_grep.cli.mcp_path_errors import PathConfinementError
-from tensor_grep.cli.mcp_session_paths import (
-    confine_mcp_session_path as _confine_mcp_session_path,
 )
 
 AuditAction = _tool_contract.AuditAction
@@ -62,6 +55,34 @@ else:
 
 def _effective_auto_refresh(refresh_on_stale: bool, auto_refresh: bool | None) -> bool:
     return bool(refresh_on_stale or auto_refresh)
+
+
+def _session_source_route_unavailable(
+    session_id: str, path: str, *, file: str | None = None
+) -> str:
+    """Refuse session operations that may reopen original source paths by name."""
+    return _session_error_payload(
+        session_id=session_id,
+        path="[refused]",
+        code="unsupported_option",
+        message=(
+            "MCP session reads and source actions are unavailable until session state is read from a "
+            "retained confined snapshot."
+        ),
+    )
+
+
+def _session_cached_read_unavailable(session_id: str, path: str) -> str:
+    """Refuse session index/payload reads before resolving the caller's path."""
+    return _session_error_payload(
+        session_id=session_id,
+        path="[refused]",
+        code="unsupported_option",
+        message=(
+            "MCP session reads are unavailable until session indexes and payloads are read from "
+            "a retained confined snapshot."
+        ),
+    )
 
 
 def _session_error_payload(
@@ -139,69 +160,7 @@ def tg_session_edit_plan(
         max_symbols: Maximum ranked symbols to retain.
     """
     try:
-        from tensor_grep.cli.session_store import SessionStaleError, session_context_edit_plan
-
-        # Confine the effective session state root before store access.
-        try:
-            path = str(_confine_mcp_session_path(path, session_id))
-        except PathConfinementError as exc:
-            return _session_error_payload(
-                session_id=session_id,
-                path="[refused]",
-                code="invalid_input",
-                message=str(exc),
-                detail={"query": query, "max_files": max_files, "max_symbols": max_symbols},
-                query=query,
-            )
-
-        effective_refresh = _effective_auto_refresh(refresh_on_stale, auto_refresh)
-        try:
-            # M14: session_store's helper dicts carry no MCP envelope -- stamp at the tool seam.
-            return _self._inject_mcp_contract_fields(
-                json.dumps(
-                    session_context_edit_plan(
-                        session_id,
-                        query,
-                        path,
-                        max_files=max_files,
-                        max_repo_files=max_repo_files,
-                        max_sources=max_sources,
-                        max_tokens=max_tokens,
-                        max_symbols=max_symbols,
-                        refresh_on_stale=effective_refresh,
-                    ),
-                    indent=2,
-                )
-            )
-        except SessionStaleError as exc:
-            _log_tool_exception("tg_session_edit_plan", exc)
-            return _session_error_payload(
-                session_id=session_id,
-                path=path,
-                code="invalid_input",
-                message=f"Session cache is stale (cached session files changed on disk) for session '{session_id}'. Refresh session with tg_session_refresh.",
-                detail={"query": query, "max_files": max_files, "max_symbols": max_symbols},
-                query=query,
-            )
-        except FileNotFoundError as exc:
-            _log_tool_exception("tg_session_edit_plan", exc)
-            return _session_error_payload(
-                session_id=session_id,
-                path=path,
-                code="invalid_input",
-                message=f"Path not found: {path}",
-                detail={"query": query, "max_files": max_files, "max_symbols": max_symbols},
-                query=query,
-            )
-        except Exception as exc:  # M11: propagate as structured error, never a raw exception
-            return _session_error_payload(
-                session_id=session_id,
-                path=path,
-                code="internal_error",
-                message=_sanitized_tool_error_text("tg_session_edit_plan", exc),
-                detail={"query": query, "max_files": max_files, "max_symbols": max_symbols},
-                query=query,
-            )
+        return _session_source_route_unavailable(session_id, path)
     except Exception as exc:
         _log_tool_exception("tg_session_edit_plan", exc)
         return _sanitized_tool_error_text("tg_session_edit_plan", exc)
@@ -242,74 +201,7 @@ def tg_session_context_render(
         max_tokens: Bundle bound (default ~16000; 0/None = unbounded).
     """
     try:
-        from tensor_grep.cli.session_store import SessionStaleError, session_context_render
-
-        # Confine the effective session state root before store access.
-        try:
-            path = str(_confine_mcp_session_path(path, session_id))
-        except PathConfinementError as exc:
-            return _session_error_payload(
-                session_id=session_id,
-                path="[refused]",
-                code="invalid_input",
-                message=str(exc),
-                detail={"query": query, "render_profile": render_profile},
-                query=query,
-            )
-
-        effective_refresh = _effective_auto_refresh(refresh_on_stale, auto_refresh)
-        try:
-            # M14: session_store's helper dicts carry no MCP envelope -- stamp at the tool seam.
-            return _self._inject_mcp_contract_fields(
-                json.dumps(
-                    session_context_render(
-                        session_id,
-                        query,
-                        path,
-                        max_files=max_files,
-                        max_repo_files=max_repo_files,
-                        max_sources=max_sources,
-                        max_symbols_per_file=max_symbols_per_file,
-                        max_render_chars=max_render_chars,
-                        max_tokens=max_tokens,
-                        model=model,
-                        optimize_context=optimize_context,
-                        render_profile=render_profile,
-                        profile=profile,
-                        refresh_on_stale=effective_refresh,
-                    ),
-                    indent=2,
-                )
-            )
-        except SessionStaleError as exc:
-            _log_tool_exception("tg_session_context_render", exc)
-            return _session_error_payload(
-                session_id=session_id,
-                path=path,
-                code="invalid_input",
-                message=f"Session cache is stale (cached session files changed on disk) for session '{session_id}'. Refresh session with tg_session_refresh.",
-                detail={"query": query, "render_profile": render_profile},
-                query=query,
-            )
-        except FileNotFoundError as exc:
-            _log_tool_exception("tg_session_context_render", exc)
-            return _session_error_payload(
-                session_id=session_id,
-                path=path,
-                code="invalid_input",
-                message=f"Path not found: {path}",
-                detail={"query": query, "render_profile": render_profile},
-                query=query,
-            )
-        except Exception as exc:  # M11: propagate as structured error, never a raw exception
-            return _session_error_payload(
-                session_id=session_id,
-                path=path,
-                code="internal_error",
-                message=_sanitized_tool_error_text("tg_session_context_render", exc),
-                detail={"query": query, "render_profile": render_profile},
-                query=query,
-            )
+        return _session_source_route_unavailable(session_id, path)
     except Exception as exc:
         _log_tool_exception("tg_session_context_render", exc)
         return _sanitized_tool_error_text("tg_session_context_render", exc)
@@ -334,69 +226,7 @@ def tg_session_blast_radius(
         max_depth: Maximum reverse-import depth to include.
     """
     try:
-        from tensor_grep.cli.session_store import SessionStaleError, session_blast_radius
-
-        # Confine the effective session state root before store access.
-        try:
-            path = str(_confine_mcp_session_path(path, session_id))
-        except PathConfinementError as exc:
-            return _session_error_payload(
-                session_id=session_id,
-                path="[refused]",
-                code="invalid_input",
-                message=str(exc),
-                detail={"symbol": symbol, "max_depth": max(0, int(max_depth))},
-                symbol=symbol,
-                max_depth=max(0, int(max_depth)),
-            )
-
-        effective_refresh = _effective_auto_refresh(refresh_on_stale, auto_refresh)
-        try:
-            # M14: session_store's helper dicts carry no MCP envelope -- stamp at the tool seam.
-            return _self._inject_mcp_contract_fields(
-                json.dumps(
-                    session_blast_radius(
-                        session_id,
-                        symbol,
-                        path,
-                        max_depth=max_depth,
-                        refresh_on_stale=effective_refresh,
-                    ),
-                    indent=2,
-                )
-            )
-        except SessionStaleError as exc:
-            _log_tool_exception("tg_session_blast_radius", exc)
-            return _session_error_payload(
-                session_id=session_id,
-                path=path,
-                code="invalid_input",
-                message=f"Session cache is stale (cached session files changed on disk) for session '{session_id}'. Refresh session with tg_session_refresh.",
-                detail={"symbol": symbol, "max_depth": max(0, int(max_depth))},
-                symbol=symbol,
-                max_depth=max(0, int(max_depth)),
-            )
-        except FileNotFoundError as exc:
-            _log_tool_exception("tg_session_blast_radius", exc)
-            return _session_error_payload(
-                session_id=session_id,
-                path=path,
-                code="invalid_input",
-                message=f"Path not found: {path}",
-                detail={"symbol": symbol, "max_depth": max(0, int(max_depth))},
-                symbol=symbol,
-                max_depth=max(0, int(max_depth)),
-            )
-        except Exception as exc:  # M11: propagate as structured error, never a raw exception
-            return _session_error_payload(
-                session_id=session_id,
-                path=path,
-                code="internal_error",
-                message=_sanitized_tool_error_text("tg_session_blast_radius", exc),
-                detail={"symbol": symbol, "max_depth": max(0, int(max_depth))},
-                symbol=symbol,
-                max_depth=max(0, int(max_depth)),
-            )
+        return _session_source_route_unavailable(session_id, path)
     except Exception as exc:
         _log_tool_exception("tg_session_blast_radius", exc)
         return _sanitized_tool_error_text("tg_session_blast_radius", exc)
@@ -421,92 +251,7 @@ def tg_session_file_importers(
         path: File or directory rooted at the session scope.
     """
     try:
-        from tensor_grep.cli.session_store import SessionStaleError, session_file_importers
-
-        # round-8 security (audit #95 gate must-fix #3, LIVE VULN): confine path to the MCP root
-        # BEFORE session_root below derives from it. Previously session_root = Path(path).resolve()
-        # used the RAW caller-supplied path with NO confinement at all, so path="/etc" made
-        # session_root="/etc" and the "confine file to session_root" check just below then let
-        # file="/etc/passwd" straight through -- an arbitrary-directory-read primitive reachable
-        # from any MCP client today. Confining path here (rather than re-anchoring file's
-        # confinement below to cwd) is deliberate: it keeps a legitimate relative `file` working
-        # when session_root != cwd -- see the comment on the file confinement immediately below.
-        try:
-            path = str(_confine_mcp_session_path(path, session_id))
-        except PathConfinementError as exc:
-            return _session_error_payload(
-                session_id=session_id,
-                path="[refused]",
-                code="invalid_input",
-                message=str(exc),
-                detail={"file": "[refused]"},
-                file="[refused]",
-            )
-
-        # round-7 security : confine file to the session root
-        # (path) before any read, same class/rationale as tg_file_imports/tg_file_importers above.
-        # Anchored to the session root rather than cwd because that is what session_file_importers
-        # itself resolves a relative `file` against (build_file_importers_from_map joins it onto
-        # the session's own repo_map root, not the MCP server process cwd) -- confining to cwd
-        # here would refuse a legitimate relative `file` whenever the session root differs from cwd.
-        session_root = Path(path).expanduser().resolve()
-        if not session_root.is_dir():
-            session_root = session_root.parent
-        try:
-            file = str(_confine_read_path(file, session_root, label="file"))
-        except PathConfinementError as exc:
-            return _session_error_payload(
-                session_id=session_id,
-                path=path,
-                code="invalid_input",
-                message=str(exc),
-                detail={"file": "[refused]"},
-                file="[refused]",
-            )
-
-        effective_refresh = _effective_auto_refresh(refresh_on_stale, auto_refresh)
-        try:
-            # M14: session_store's helper dicts carry no MCP envelope -- stamp at the tool seam.
-            return _self._inject_mcp_contract_fields(
-                json.dumps(
-                    session_file_importers(
-                        session_id,
-                        file,
-                        path,
-                        refresh_on_stale=effective_refresh,
-                    ),
-                    indent=2,
-                )
-            )
-        except SessionStaleError as exc:
-            _log_tool_exception("tg_session_file_importers", exc)
-            return _session_error_payload(
-                session_id=session_id,
-                path=path,
-                code="invalid_input",
-                message=f"Session cache is stale (cached session files changed on disk) for session '{session_id}'. Refresh session with tg_session_refresh.",
-                detail={"file": file},
-                file=file,
-            )
-        except FileNotFoundError as exc:
-            _log_tool_exception("tg_session_file_importers", exc)
-            return _session_error_payload(
-                session_id=session_id,
-                path=path,
-                code="invalid_input",
-                message=f"File not found: {file}",
-                detail={"file": file},
-                file=file,
-            )
-        except Exception as exc:  # propagate as structured error, never a raw exception
-            return _session_error_payload(
-                session_id=session_id,
-                path=path,
-                code="internal_error",
-                message=_sanitized_tool_error_text("tg_session_file_importers", exc),
-                detail={"file": file},
-                file=file,
-            )
+        return _session_source_route_unavailable(session_id, path, file=file)
     except Exception as exc:
         _log_tool_exception("tg_session_file_importers", exc)
         return _sanitized_tool_error_text("tg_session_file_importers", exc)
@@ -543,94 +288,7 @@ def tg_session_blast_radius_render(
         render_profile: Render profile to use: full, compact, llm, or focused.
     """
     try:
-        from tensor_grep.cli.session_store import (
-            SessionStaleError,
-            session_blast_radius_render,
-        )
-
-        # Confine the effective session state root before store access.
-        try:
-            path = str(_confine_mcp_session_path(path, session_id))
-        except PathConfinementError as exc:
-            return _session_error_payload(
-                session_id=session_id,
-                path="[refused]",
-                code="invalid_input",
-                message=str(exc),
-                detail={
-                    "symbol": symbol,
-                    "max_depth": max(0, int(max_depth)),
-                    "render_profile": render_profile,
-                },
-                symbol=symbol,
-                max_depth=max(0, int(max_depth)),
-            )
-
-        effective_refresh = _effective_auto_refresh(refresh_on_stale, auto_refresh)
-        try:
-            # M14: session_store's helper dicts carry no MCP envelope -- stamp at the tool seam.
-            return _self._inject_mcp_contract_fields(
-                json.dumps(
-                    session_blast_radius_render(
-                        session_id,
-                        symbol,
-                        path,
-                        max_depth=max_depth,
-                        max_files=max_files,
-                        max_sources=max_sources,
-                        max_symbols_per_file=max_symbols_per_file,
-                        max_render_chars=max_render_chars,
-                        optimize_context=optimize_context,
-                        render_profile=render_profile,
-                        refresh_on_stale=effective_refresh,
-                    ),
-                    indent=2,
-                )
-            )
-        except SessionStaleError as exc:
-            _log_tool_exception("tg_session_blast_radius_render", exc)
-            return _session_error_payload(
-                session_id=session_id,
-                path=path,
-                code="invalid_input",
-                message=f"Session cache is stale (cached session files changed on disk) for session '{session_id}'. Refresh session with tg_session_refresh.",
-                detail={
-                    "symbol": symbol,
-                    "max_depth": max(0, int(max_depth)),
-                    "render_profile": render_profile,
-                },
-                symbol=symbol,
-                max_depth=max(0, int(max_depth)),
-            )
-        except FileNotFoundError as exc:
-            _log_tool_exception("tg_session_blast_radius_render", exc)
-            return _session_error_payload(
-                session_id=session_id,
-                path=path,
-                code="invalid_input",
-                message=f"Path not found: {path}",
-                detail={
-                    "symbol": symbol,
-                    "max_depth": max(0, int(max_depth)),
-                    "render_profile": render_profile,
-                },
-                symbol=symbol,
-                max_depth=max(0, int(max_depth)),
-            )
-        except Exception as exc:  # M11: propagate as structured error, never a raw exception
-            return _session_error_payload(
-                session_id=session_id,
-                path=path,
-                code="internal_error",
-                message=_sanitized_tool_error_text("tg_session_blast_radius_render", exc),
-                detail={
-                    "symbol": symbol,
-                    "max_depth": max(0, int(max_depth)),
-                    "render_profile": render_profile,
-                },
-                symbol=symbol,
-                max_depth=max(0, int(max_depth)),
-            )
+        return _session_source_route_unavailable(session_id, path)
     except Exception as exc:
         _log_tool_exception("tg_session_blast_radius_render", exc)
         return _sanitized_tool_error_text("tg_session_blast_radius_render", exc)
@@ -659,91 +317,7 @@ def tg_session_blast_radius_plan(
         max_symbols: Maximum ranked symbols to retain.
     """
     try:
-        from tensor_grep.cli.session_store import SessionStaleError, session_blast_radius_plan
-
-        # Confine the effective session state root before store access.
-        try:
-            path = str(_confine_mcp_session_path(path, session_id))
-        except PathConfinementError as exc:
-            return _session_error_payload(
-                session_id=session_id,
-                path="[refused]",
-                code="invalid_input",
-                message=str(exc),
-                detail={
-                    "symbol": symbol,
-                    "max_depth": max(0, int(max_depth)),
-                    "max_files": max_files,
-                    "max_symbols": max_symbols,
-                },
-                symbol=symbol,
-                max_depth=max(0, int(max_depth)),
-            )
-
-        effective_refresh = _effective_auto_refresh(refresh_on_stale, auto_refresh)
-        try:
-            # M14: session_store's helper dicts carry no MCP envelope -- stamp at the tool seam.
-            return _self._inject_mcp_contract_fields(
-                json.dumps(
-                    session_blast_radius_plan(
-                        session_id,
-                        symbol,
-                        path,
-                        max_depth=max_depth,
-                        max_files=max_files,
-                        max_symbols=max_symbols,
-                        refresh_on_stale=effective_refresh,
-                    ),
-                    indent=2,
-                )
-            )
-        except SessionStaleError as exc:
-            _log_tool_exception("tg_session_blast_radius_plan", exc)
-            return _session_error_payload(
-                session_id=session_id,
-                path=path,
-                code="invalid_input",
-                message=f"Session cache is stale (cached session files changed on disk) for session '{session_id}'. Refresh session with tg_session_refresh.",
-                detail={
-                    "symbol": symbol,
-                    "max_depth": max(0, int(max_depth)),
-                    "max_files": max_files,
-                    "max_symbols": max_symbols,
-                },
-                symbol=symbol,
-                max_depth=max(0, int(max_depth)),
-            )
-        except FileNotFoundError as exc:
-            _log_tool_exception("tg_session_blast_radius_plan", exc)
-            return _session_error_payload(
-                session_id=session_id,
-                path=path,
-                code="invalid_input",
-                message=f"Path not found: {path}",
-                detail={
-                    "symbol": symbol,
-                    "max_depth": max(0, int(max_depth)),
-                    "max_files": max_files,
-                    "max_symbols": max_symbols,
-                },
-                symbol=symbol,
-                max_depth=max(0, int(max_depth)),
-            )
-        except Exception as exc:  # M11: propagate as structured error, never a raw exception
-            return _session_error_payload(
-                session_id=session_id,
-                path=path,
-                code="internal_error",
-                message=_sanitized_tool_error_text("tg_session_blast_radius_plan", exc),
-                detail={
-                    "symbol": symbol,
-                    "max_depth": max(0, int(max_depth)),
-                    "max_files": max_files,
-                    "max_symbols": max_symbols,
-                },
-                symbol=symbol,
-                max_depth=max(0, int(max_depth)),
-            )
+        return _session_source_route_unavailable(session_id, path)
     except Exception as exc:
         _log_tool_exception("tg_session_blast_radius_plan", exc)
         return _sanitized_tool_error_text("tg_session_blast_radius_plan", exc)
@@ -767,45 +341,7 @@ def tg_session_open(
     # also an arbitrary-directory-read primitive (the cached repo_map content is later
     # returned verbatim by tg_session_show/tg_session_context/etc.).
     try:
-        try:
-            path = str(_confine_mcp_session_path(path))
-        except PathConfinementError as exc:
-            return _session_exception_payload(path="[refused]", message=str(exc), detail={})
-
-        from tensor_grep.cli.session_store import get_session, open_session
-
-        try:
-            result = open_session(path, max_repo_files=max_repo_files)
-        except Exception as exc:
-            return _session_exception_payload(
-                path=path, message=_sanitized_tool_error_text("open_session", exc), detail={}
-            )
-
-        degraded: dict[str, object]  # M13: tracked_file_count counts source + TEST files
-        try:
-            session_payload = get_session(result.session_id, path)
-            repo_map = session_payload.get("repo_map") or {}
-            related_paths = repo_map.get("related_paths") or []
-            tracked_file_count, degraded = len(related_paths), {}
-        except Exception as exc:  # W1-a: was a SILENT-SWALLOW (see the disposition ledger)
-            tracked_file_count, degraded = (
-                result.file_count,
-                {"tracked_file_count_error": _sanitized_tool_error_text("get_session", exc)},
-            )
-
-        return _self._inject_mcp_contract_fields(
-            json.dumps(
-                {
-                    "version": _json_output_version(),
-                    "mcp_contract_version": _TG_MCP_SERVER_CONTRACT_VERSION,
-                    "schema_version": _json_output_version(),
-                    **result.__dict__,
-                    "tracked_file_count": tracked_file_count,
-                    **degraded,
-                },
-                indent=2,
-            )
-        )
+        return _session_source_route_unavailable("[new]", path)
     except Exception as exc:
         _log_tool_exception("tg_session_open", exc)
         return _sanitized_tool_error_text("tg_session_open", exc)
@@ -819,33 +355,8 @@ def tg_session_list(path: str = ".") -> str:
     Args:
         path: File or directory rooted at the session scope.
     """
-    # round-8 security (audit #95 gate): confine the primary path/root param to the MCP root
-    # before any read -- see tg_repo_map for the systemic-finding rationale.
     try:
-        try:
-            path = str(_confine_mcp_session_path(path))
-        except PathConfinementError as exc:
-            return _session_exception_payload(path="[refused]", message=str(exc), detail={})
-
-        from tensor_grep.cli.session_store import list_sessions
-
-        try:
-            sessions = [record.__dict__ for record in list_sessions(path)]
-        except Exception as exc:
-            return _session_exception_payload(
-                path=path, message=_sanitized_tool_error_text("list_sessions", exc), detail={}
-            )
-
-        return _self._inject_mcp_contract_fields(
-            json.dumps(
-                {
-                    "version": _json_output_version(),
-                    "mcp_contract_version": _TG_MCP_SERVER_CONTRACT_VERSION,
-                    "sessions": sessions,
-                },
-                indent=2,
-            )
-        )
+        return _session_cached_read_unavailable("[new]", path)
     except Exception as exc:
         _log_tool_exception("tg_session_list", exc)
         return _sanitized_tool_error_text("tg_session_list", exc)
@@ -860,32 +371,8 @@ def tg_session_show(session_id: str, path: str = ".") -> str:
         session_id: Session ID to inspect.
         path: File or directory rooted at the session scope.
     """
-    # round-8 security (audit #95 gate): confine the primary path/root param to the MCP root
-    # before any read -- see tg_repo_map for the systemic-finding rationale.
     try:
-        try:
-            path = str(_confine_mcp_session_path(path, session_id))
-        except PathConfinementError as exc:
-            return _session_exception_payload(
-                session_id=session_id,
-                path="[refused]",
-                message=str(exc),
-                detail={},
-            )
-
-        from tensor_grep.cli.session_store import get_session
-
-        try:
-            payload = get_session(session_id, path)
-        except Exception as exc:
-            return _session_exception_payload(
-                session_id=session_id,
-                path=path,
-                message=_sanitized_tool_error_text("get_session", exc),
-                detail={},
-            )
-
-        return _self._inject_mcp_contract_fields(json.dumps(payload, indent=2))
+        return _session_cached_read_unavailable(session_id, path)
     except Exception as exc:
         _log_tool_exception("tg_session_show", exc)
         return _sanitized_tool_error_text("tg_session_show", exc)
@@ -903,30 +390,7 @@ def tg_session_refresh(session_id: str, path: str = ".") -> str:
     # round-8 security (audit #95 gate): confine the primary path/root param to the MCP root
     # before any read -- see tg_repo_map for the systemic-finding rationale.
     try:
-        try:
-            path = str(_confine_mcp_session_path(path, session_id))
-        except PathConfinementError as exc:
-            return _session_exception_payload(
-                session_id=session_id,
-                path="[refused]",
-                message=str(exc),
-                detail={},
-            )
-
-        from tensor_grep.cli.session_store import refresh_session
-
-        try:
-            payload = refresh_session(session_id, path)
-        except Exception as exc:
-            return _session_exception_payload(
-                session_id=session_id,
-                path=path,
-                message=_sanitized_tool_error_text("refresh_session", exc),
-                detail={},
-            )
-
-        # M14: the refreshed-session payload crossed the wire un-stamped.
-        return _self._inject_mcp_contract_fields(json.dumps(payload.__dict__, indent=2))
+        return _session_source_route_unavailable(session_id, path)
     except Exception as exc:
         _log_tool_exception("tg_session_refresh", exc)
         return _sanitized_tool_error_text("tg_session_refresh", exc)
@@ -953,64 +417,7 @@ def tg_session_context(
     # round-8 security (audit #95 gate): confine the primary path/root param to the MCP root
     # before any read -- see tg_repo_map for the systemic-finding rationale.
     try:
-        try:
-            path = str(_confine_mcp_session_path(path, session_id))
-        except PathConfinementError as exc:
-            return _session_error_payload(
-                session_id=session_id,
-                path="[refused]",
-                code="invalid_input",
-                message=str(exc),
-                detail={"query": query},
-                query=query,
-            )
-
-        from tensor_grep.cli.session_store import SessionStaleError, session_context
-
-        effective_refresh = _effective_auto_refresh(refresh_on_stale, auto_refresh)
-        try:
-            payload = session_context(session_id, query, path, refresh_on_stale=effective_refresh)
-            # H4 : every sibling context tool (`tg_context_pack`,
-            # `tg_context_render`, `tg_agent_capsule`, the session render/edit-plan family) bounds
-            # its output by `max_tokens`; this tool called `session_context` ->
-            # `build_context_pack_from_map` with NO bound at all (dogfood 1.27.0: unbounded at
-            # ~557KB/384 files -- the exact regression `session context --daemon` hit on the CLI,
-            # main.py's `_apply_context_token_budget` call). Port the same post-processing step
-            # here (imported from repo_map.py, not reimplemented) since `session_store.py` is out
-            # of scope for this fix.
-            from tensor_grep.cli.repo_map import _apply_context_token_budget
-
-            payload = _apply_context_token_budget(payload, max_tokens)
-        except SessionStaleError as exc:
-            _log_tool_exception("tg_session_context", exc)
-            return _session_error_payload(
-                session_id=session_id,
-                path=path,
-                code="invalid_input",
-                message=f"Session cache is stale (cached session files changed on disk) for session '{session_id}'. Refresh session with tg_session_refresh.",
-                detail={"query": query},
-                query=query,
-            )
-        except FileNotFoundError as exc:
-            _log_tool_exception("tg_session_context", exc)
-            return _session_error_payload(
-                session_id=session_id,
-                path=path,
-                code="invalid_input",
-                message=f"Path not found: {path}",
-                detail={"query": query},
-                query=query,
-            )
-        except Exception as exc:
-            return _session_exception_payload(
-                session_id=session_id,
-                path=path,
-                message=_sanitized_tool_error_text("session_context", exc),
-                detail={"query": query},
-                query=query,
-            )
-
-        return _self._inject_mcp_contract_fields(json.dumps(payload, indent=2))
+        return _session_source_route_unavailable(session_id, path)
     except Exception as exc:
         _log_tool_exception("tg_session_context", exc)
         return _sanitized_tool_error_text("tg_session_context", exc)
@@ -1044,13 +451,8 @@ def tg_session(
 ) -> str:
     """Cached repo-map sessions: open, list; or with session_id: show, refresh, context, edit_plan, context_render, blast_radius*, file_importers."""
     try:
-        try:
-            path = str(_confine_mcp_session_path(path))
-            if file is not None:
-                file = str(_confine_mcp_path(file, label="file"))
-        except PathConfinementError as exc:
-            return _meta_confinement_error("tg_session", action, exc)
-
+        if action in {"list", "show"}:
+            return _session_cached_read_unavailable(session_id or "[new]", path)
         if action in _TG_SESSION_ACTIONS_NEEDING_ID and session_id is None:
             return _meta_missing_param_error("tg_session", action, "session_id")
 

@@ -41,7 +41,9 @@ def _is_direct_child(child: str | None, parent: str | None, name: str) -> bool:
     )
 
 
-def read_managed_runtime(*, trusted_root: Path) -> ManagedRuntimePaths | None:
+def read_managed_runtime(
+    *, trusted_root: Path, _selection_share: int = 5
+) -> ManagedRuntimePaths | None:
     if sys.platform != "win32":
         raise OSError("managed runtime selection is supported only on Windows")
     root = trusted_root
@@ -91,9 +93,13 @@ def read_managed_runtime(*, trusted_root: Path) -> ManagedRuntimePaths | None:
                     if not trust._windows_ancestor_dacl_ok(queried[1], user_sid):
                         raise OSError(_REFUSAL)
                 parent_final = child_final
+            if _selection_share not in (5, 7):
+                raise OSError(_REFUSAL)
             try:
                 leaf = winsec.open_no_follow(
-                    str(current / _SELECTION_FILE), share=5, raise_missing=True
+                    str(current / _SELECTION_FILE),
+                    share=_selection_share,
+                    raise_missing=True,
                 )
             except FileNotFoundError:
                 return None

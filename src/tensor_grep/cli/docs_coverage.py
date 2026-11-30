@@ -115,6 +115,11 @@ _SOURCE_SUFFIXES = frozenset({
 _MAX_DOC_BYTES = 2_000_000
 
 
+def _read_governing_doc(path: Path) -> str:
+    with path.open("rb") as handle:
+        return handle.read(_MAX_DOC_BYTES).decode("utf-8", errors="replace")
+
+
 def _relative_posix(path: Path, root: Path) -> str:
     try:
         return path.resolve().relative_to(root).as_posix()
@@ -256,9 +261,7 @@ def build_docs_coverage(
     doc_texts: list[str] = []
     for doc_path in doc_paths:
         try:
-            doc_texts.append(
-                doc_path.read_text(encoding="utf-8", errors="replace")[:_MAX_DOC_BYTES]
-            )
+            doc_texts.append(_read_governing_doc(doc_path))
         except OSError as exc:
             # #292 census. Dropping an unreadable governing doc does not merely shrink the
             # denominator -- it makes this command report the WRONG answer. Every source file
@@ -512,7 +515,7 @@ def build_docs_stale_references(
     references_checked = 0
     for doc_path in doc_paths:
         try:
-            text = doc_path.read_text(encoding="utf-8", errors="replace")[:_MAX_DOC_BYTES]
+            text = _read_governing_doc(doc_path)
         except OSError as exc:
             # #292 census. An unreadable doc has NONE of its references checked, so `stale` is
             # under-reported and `references_checked` understates the work done -- "no stale

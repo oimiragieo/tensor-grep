@@ -176,10 +176,8 @@ def _doctor_tg_foreign_remediation(
     return (
         f"Move {managed_dir} earlier in PATH than {foreign_dir}, or rename the foreign tg "
         "command outside tensor-grep. If the foreign directory comes from Machine PATH, "
-        "User PATH repair cannot outrank it. If you own the foreign command, run "
-        "tg repair-launcher --allow-foreign-rename to back it up before installing the "
-        "managed native tg.exe into that PATH slot. Do not remove unrelated launchers "
-        "unless you own them."
+        "User PATH repair cannot outrank it. Tensor-grep will not execute or change the "
+        "PATH-discovered launcher; rename it manually only when you own it."
     )
 
 

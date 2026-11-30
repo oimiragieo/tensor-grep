@@ -12,26 +12,42 @@ from typer.testing import CliRunner
 
 from tensor_grep.cli import main as cli_main
 from tensor_grep.cli import repo_map
-from tensor_grep.cli.main import (
-    _candidate_versions_from_pip_index_output,
-    _candidate_versions_from_pypi_json,
-    _candidate_versions_from_pypi_simple_index,
-    _highest_tensor_grep_version,
-    app,
-)
+from tensor_grep.cli.main import app
+from tensor_grep.cli.pip_isolation import is_config_blind_pip_command
 from tensor_grep.core.config import SearchConfig
 from tensor_grep.core.result import MatchLine, SearchResult
 from tests.unit.test_cli_modes_shared import *  # noqa: F403
+from tests.unit.test_native_download_collision import _patch_worker_download
 
 # ruff: noqa: F405  -- names come from the shared wildcard import above (W4-d split)
+
+_TEST_PYTHON = str(Path(Path(__file__).resolve().anchor) / "external-python" / "python.exe")
 
 
 @pytest.fixture(autouse=True)
 def _upgrade_test_uses_external_python_by_default(
     monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:
-    from tensor_grep.cli import runtime_paths
+    from tensor_grep.cli import process_containment, runtime_paths
 
+    def run_contained(
+        command, *, timeout, cwd=None, env=None, check=False, require_full_tree=False
+    ):
+        del require_full_tree
+        return subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            cwd=cwd,
+            env=env,
+            check=check,
+        )
+
+    _patch_worker_download(monkeypatch)
+    monkeypatch.setattr(process_containment, "run_contained_command", run_contained)
     monkeypatch.setattr(
         cli_main._native_frontdoor, "managed_windows_install_root", lambda _path: None
     )
@@ -935,23 +951,22 @@ def test_cli_keeps_non_ascii_replacement_tokens_literal(monkeypatch):
     assert result.stdout.strip() == f"123-$ébar-${arabic_digit_one}-$"
 
 
-def test_upgrade_uses_uv_when_available(monkeypatch):
+def test_upgrade_uses_verified_python_pip_without_path_uv(monkeypatch):
     calls: list[list[str]] = []
 
     def _fake_run(cmd, text=True, encoding=None, errors=None, **_kwargs):
         calls.append(list(cmd))
-        if Path(cmd[0]).stem == "uv":
-            assert Path(cmd[0]).is_absolute()
+        if is_config_blind_pip_command(cmd):
             assert text is True and encoding == "utf-8" and errors == "replace"
             return subprocess.CompletedProcess(cmd, 0, stdout="Installed 1 package", stderr="")
-        if cmd[:2] == ["python", "-c"]:
+        if cmd[1:3] == ["-I", "-c"]:
             assert text is False and encoding is None and errors is None
             return subprocess.CompletedProcess(cmd, 0, stdout=b"0.32.0\n", stderr=b"ignored\xff")
-        raise AssertionError("pip fallback should not be used when uv succeeds")
+        raise AssertionError(f"unexpected upgrade command: {cmd}")
 
     versions = iter(["0.31.0", "0.32.0"])
 
-    monkeypatch.setattr("sys.executable", "python")
+    monkeypatch.setattr("sys.executable", _TEST_PYTHON)
     monkeypatch.setattr("importlib.metadata.version", lambda _name: next(versions))
     monkeypatch.setattr("subprocess.run", _fake_run)
     monkeypatch.setattr(
@@ -964,9 +979,10 @@ def test_upgrade_uses_uv_when_available(monkeypatch):
     result = runner.invoke(app, ["upgrade"])
 
     assert result.exit_code == 0
-    assert Path(calls[0][0]).is_absolute()
-    assert Path(calls[0][0]).name == "uv.exe"
-    assert "Successfully upgraded tensor-grep via uv!" in result.stdout
+    pip_calls = [command for command in calls if is_config_blind_pip_command(command)]
+    assert pip_calls[0][4:6] == ["--isolated", "--no-input"]
+    assert all(Path(command[0]).stem != "uv" for command in calls)
+    assert "Successfully upgraded tensor-grep via pip!" in result.stdout
 
 
 def test_upgrade_restarts_preexisting_session_daemon_after_handoff_loss(monkeypatch):
@@ -989,14 +1005,13 @@ def test_upgrade_restarts_preexisting_session_daemon_after_handoff_loss(monkeypa
 
     def _fake_run(cmd, **_kwargs):
         calls.append(list(cmd))
-        if Path(cmd[0]).stem == "uv":
-            assert Path(cmd[0]).is_absolute()
+        if is_config_blind_pip_command(cmd):
             return subprocess.CompletedProcess(cmd, 0, stdout="Installed 1 package", stderr="")
-        if cmd[:2] == ["python", "-c"]:
+        if cmd[1:3] == ["-I", "-c"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="0.32.0\n", stderr="")
-        raise AssertionError("pip fallback should not be used when uv succeeds")
+        raise AssertionError(f"unexpected upgrade command: {cmd}")
 
-    monkeypatch.setattr("sys.executable", "python")
+    monkeypatch.setattr("sys.executable", _TEST_PYTHON)
     monkeypatch.setattr("importlib.metadata.version", lambda _name: "0.31.0")
     monkeypatch.setattr("subprocess.run", _fake_run)
     monkeypatch.setattr(
@@ -1019,8 +1034,8 @@ def test_upgrade_restarts_preexisting_session_daemon_after_handoff_loss(monkeypa
     result = runner.invoke(app, ["upgrade"])
 
     assert result.exit_code == 0
-    assert Path(calls[0][0]).is_absolute()
-    assert Path(calls[0][0]).name == "uv.exe"
+    assert any(is_config_blind_pip_command(command) for command in calls)
+    assert all(Path(command[0]).stem != "uv" for command in calls)
     assert restarted == [r"C:\example\project"]
     assert "Session daemon restarted after upgrade" in result.stdout
 
@@ -1030,14 +1045,13 @@ def test_upgrade_does_not_start_session_daemon_when_none_was_running(monkeypatch
 
     def _fake_run(cmd, **_kwargs):
         calls.append(list(cmd))
-        if Path(cmd[0]).stem == "uv":
-            assert Path(cmd[0]).is_absolute()
+        if is_config_blind_pip_command(cmd):
             return subprocess.CompletedProcess(cmd, 0, stdout="Installed 1 package", stderr="")
-        if cmd[:2] == ["python", "-c"]:
+        if cmd[1:3] == ["-I", "-c"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="0.32.0\n", stderr="")
-        raise AssertionError("pip fallback should not be used when uv succeeds")
+        raise AssertionError(f"unexpected upgrade command: {cmd}")
 
-    monkeypatch.setattr("sys.executable", "python")
+    monkeypatch.setattr("sys.executable", _TEST_PYTHON)
     monkeypatch.setattr("importlib.metadata.version", lambda _name: "0.31.0")
     monkeypatch.setattr("subprocess.run", _fake_run)
     monkeypatch.setattr(
@@ -1060,8 +1074,8 @@ def test_upgrade_does_not_start_session_daemon_when_none_was_running(monkeypatch
     result = runner.invoke(app, ["upgrade"])
 
     assert result.exit_code == 0
-    assert Path(calls[0][0]).is_absolute()
-    assert Path(calls[0][0]).name == "uv.exe"
+    assert any(is_config_blind_pip_command(command) for command in calls)
+    assert all(Path(command[0]).stem != "uv" for command in calls)
     assert "Session daemon restarted after upgrade" not in result.stdout
 
 
@@ -1070,14 +1084,13 @@ def test_upgrade_pins_exact_latest_pypi_version_when_local_metadata_is_stale(mon
 
     def _fake_run(cmd, **_kwargs):
         calls.append(list(cmd))
-        if Path(cmd[0]).stem == "uv":
-            assert Path(cmd[0]).is_absolute()
+        if is_config_blind_pip_command(cmd):
             return subprocess.CompletedProcess(cmd, 0, stdout="Installed 1 package", stderr="")
-        if cmd[:2] == ["python", "-c"]:
+        if cmd[1:3] == ["-I", "-c"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="0.33.0\n", stderr="")
-        raise AssertionError("pip fallback should not be used when uv succeeds")
+        raise AssertionError(f"unexpected upgrade command: {cmd}")
 
-    monkeypatch.setattr("sys.executable", "python")
+    monkeypatch.setattr("sys.executable", _TEST_PYTHON)
     monkeypatch.setattr("importlib.metadata.version", lambda _name: "0.32.0")
     monkeypatch.setattr("subprocess.run", _fake_run)
     monkeypatch.setattr(
@@ -1090,47 +1103,12 @@ def test_upgrade_pins_exact_latest_pypi_version_when_local_metadata_is_stale(mon
     result = runner.invoke(app, ["upgrade"])
 
     assert result.exit_code == 0
-    assert Path(calls[0][0]).is_absolute()
-    assert Path(calls[0][0]).name == "uv.exe"
+    pip_calls = [command for command in calls if is_config_blind_pip_command(command)]
+    assert pip_calls
+    assert all(Path(command[0]).stem != "uv" for command in calls)
     assert any("tensor-grep==0.33.0" in cmd for cmd in calls)
-    assert calls[0][-1] == "tensor-grep==0.33.0"
-    assert "Successfully upgraded tensor-grep via uv!" in result.stdout
-
-
-def test_upgrade_latest_version_candidates_skip_yanked_pypi_releases():
-    payload = {
-        "info": {"version": "0.34.0"},
-        "releases": {
-            "0.32.0": [{"yanked": False}],
-            "0.33.0": [{"yanked": False}],
-            "0.34.0": [{"yanked": True}],
-        },
-    }
-    simple_index = """
-    <a href="tensor_grep-0.33.0-py3-none-any.whl">tensor_grep-0.33.0-py3-none-any.whl</a>
-    <a href="tensor_grep-0.34.0-py3-none-any.whl" data-yanked="bad release">tensor_grep-0.34.0-py3-none-any.whl</a>
-    """
-
-    candidates = [
-        *_candidate_versions_from_pypi_json(payload),
-        *_candidate_versions_from_pypi_simple_index(simple_index),
-    ]
-
-    assert _highest_tensor_grep_version(candidates) == "0.33.0"
-
-
-def test_upgrade_latest_version_candidates_include_pip_index_output():
-    pip_output = """
-    tensor-grep (0.34.0)
-    Available versions: 0.34.0, 0.33.0, 0.32.0
-      INSTALLED: 0.32.0
-      LATEST:    0.34.0
-    """
-
-    assert (
-        _highest_tensor_grep_version(_candidate_versions_from_pip_index_output(pip_output))
-        == "0.34.0"
-    )
+    assert pip_calls[0][-1] == "tensor-grep==0.33.0"
+    assert "Successfully upgraded tensor-grep via pip!" in result.stdout
 
 
 def test_upgrade_reports_latest_pypi_version_when_verified_version_matches_latest(monkeypatch):
@@ -1138,14 +1116,13 @@ def test_upgrade_reports_latest_pypi_version_when_verified_version_matches_lates
 
     def _fake_run(cmd, **_kwargs):
         calls.append(list(cmd))
-        if Path(cmd[0]).stem == "uv":
-            assert Path(cmd[0]).is_absolute()
+        if is_config_blind_pip_command(cmd):
             return subprocess.CompletedProcess(cmd, 0, stdout="Installed 1 package", stderr="")
-        if cmd[:2] == ["python", "-c"]:
+        if cmd[1:3] == ["-I", "-c"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="0.32.0\n", stderr="")
-        raise AssertionError("pip fallback should not be used when uv succeeds")
+        raise AssertionError(f"unexpected upgrade command: {cmd}")
 
-    monkeypatch.setattr("sys.executable", "python")
+    monkeypatch.setattr("sys.executable", _TEST_PYTHON)
     monkeypatch.setattr("importlib.metadata.version", lambda _name: "0.32.0")
     monkeypatch.setattr("subprocess.run", _fake_run)
     monkeypatch.setattr(
@@ -1158,8 +1135,8 @@ def test_upgrade_reports_latest_pypi_version_when_verified_version_matches_lates
     result = runner.invoke(app, ["upgrade"])
 
     assert result.exit_code == 0
-    assert Path(calls[0][0]).is_absolute()
-    assert Path(calls[0][0]).name == "uv.exe"
+    assert any(is_config_blind_pip_command(command) for command in calls)
+    assert all(Path(command[0]).stem != "uv" for command in calls)
     assert any("tensor-grep==0.32.0" in cmd for cmd in calls)
     assert "tensor-grep is already at the latest PyPI version (0.32.0)." in result.stdout
 
@@ -1212,8 +1189,9 @@ def test_native_frontdoor_asset_candidates_prefer_nvidia_only_when_requested(mon
 
 @pytest.mark.usefixtures("simulated_windows_native_guard")
 def test_upgrade_falls_back_to_cpu_native_asset_when_nvidia_asset_is_unavailable(
-    monkeypatch, tmp_path
+    monkeypatch, trusted_base_dir
 ):
+    tmp_path = trusted_base_dir
     install_dir = tmp_path / ".tensor-grep"
     python_executable = install_dir / ".venv" / "Scripts" / "python.exe"
     native_binary = install_dir / "bin" / "tg.exe"
@@ -1236,10 +1214,9 @@ def test_upgrade_falls_back_to_cpu_native_asset_when_nvidia_asset_is_unavailable
         stdin=None,
     ):
         command = [str(part) for part in cmd]
-        if Path(command[0]).stem == "uv":
-            assert Path(command[0]).is_absolute()
+        if is_config_blind_pip_command(command):
             return subprocess.CompletedProcess(cmd, 0, stdout="Installed 1 package", stderr="")
-        if command[:2] == [str(python_executable), "-c"]:
+        if command[1:3] == ["-I", "-c"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="0.33.0\n", stderr="")
         if command[0] == str(native_binary):
             version = (
@@ -1258,12 +1235,25 @@ def test_upgrade_falls_back_to_cpu_native_asset_when_nvidia_asset_is_unavailable
 
     monkeypatch.setattr("sys.executable", str(python_executable))
     monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(
+        cli_main._windows_launcher, "_managed_native_frontdoor_path", lambda: native_binary
+    )
+    monkeypatch.setattr(
+        cli_main._native_frontdoor,
+        "_native_tg_version_from_verified_bytes",
+        lambda data, _path: "tg 0.33.0" if data == b"new native" else "tg 0.32.0",
+    )
     monkeypatch.setattr("platform.machine", lambda: "AMD64")
     monkeypatch.setenv("TENSOR_GREP_NATIVE_FRONTDOOR_FLAVOR", "nvidia")
     monkeypatch.setattr("importlib.metadata.version", lambda _name: "0.32.0")
     monkeypatch.setattr("subprocess.run", _fake_run)
     monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen)
     _allow_native_frontdoor_checksum(monkeypatch)
+    monkeypatch.setattr(
+        cli_main,
+        "_expected_asset_sha256",
+        lambda *_args: __import__("hashlib").sha256(b"new native").hexdigest(),
+    )
     monkeypatch.setattr(
         "tensor_grep.cli.main._latest_pypi_tensor_grep_version",
         lambda: "0.33.0",
@@ -1273,7 +1263,7 @@ def test_upgrade_falls_back_to_cpu_native_asset_when_nvidia_asset_is_unavailable
     runner = CliRunner()
     result = runner.invoke(app, ["upgrade"])
 
-    assert result.exit_code == 0
+    assert result.exit_code == 0, result.output
     assert downloads == [
         "https://github.com/oimiragieo/tensor-grep/releases/download/v0.33.0/"
         "tg-windows-amd64-nvidia.exe",
@@ -1298,8 +1288,9 @@ def test_upgrade_falls_back_to_cpu_native_asset_when_nvidia_asset_is_unavailable
 
 @pytest.mark.usefixtures("simulated_windows_native_guard")
 def test_upgrade_falls_back_to_cpu_native_asset_when_nvidia_asset_smoke_fails(
-    monkeypatch, tmp_path
+    monkeypatch, trusted_base_dir
 ):
+    tmp_path = trusted_base_dir
     install_dir = tmp_path / ".tensor-grep"
     python_executable = install_dir / ".venv" / "Scripts" / "python.exe"
     native_binary = install_dir / "bin" / "tg.exe"
@@ -1322,10 +1313,9 @@ def test_upgrade_falls_back_to_cpu_native_asset_when_nvidia_asset_smoke_fails(
         stdin=None,
     ):
         command = [str(part) for part in cmd]
-        if Path(command[0]).stem == "uv":
-            assert Path(command[0]).is_absolute()
+        if is_config_blind_pip_command(command):
             return subprocess.CompletedProcess(cmd, 0, stdout="Installed 1 package", stderr="")
-        if command[:2] == [str(python_executable), "-c"]:
+        if command[1:3] == ["-I", "-c"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="0.33.0\n", stderr="")
         if command[0] == str(native_binary):
             version = (
@@ -1350,12 +1340,29 @@ def test_upgrade_falls_back_to_cpu_native_asset_when_nvidia_asset_smoke_fails(
 
     monkeypatch.setattr("sys.executable", str(python_executable))
     monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(
+        cli_main._windows_launcher, "_managed_native_frontdoor_path", lambda: native_binary
+    )
+    monkeypatch.setattr(
+        cli_main._native_frontdoor,
+        "_native_tg_version_from_verified_bytes",
+        lambda data, _path: "tg 0.33.0" if data == b"new native" else "tg 0.32.0",
+    )
     monkeypatch.setattr("platform.machine", lambda: "AMD64")
     monkeypatch.setenv("TENSOR_GREP_NATIVE_FRONTDOOR_FLAVOR", "nvidia")
     monkeypatch.setattr("importlib.metadata.version", lambda _name: "0.32.0")
     monkeypatch.setattr("subprocess.run", _fake_run)
     monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen)
     _allow_native_frontdoor_checksum(monkeypatch)
+    monkeypatch.setattr(
+        cli_main,
+        "_expected_asset_sha256",
+        lambda _manifest, asset_name: (
+            __import__("hashlib")
+            .sha256(b"wrong native" if str(asset_name).endswith("nvidia.exe") else b"new native")
+            .hexdigest()
+        ),
+    )
     monkeypatch.setattr(
         "tensor_grep.cli.main._latest_pypi_tensor_grep_version",
         lambda: "0.33.0",
@@ -1379,8 +1386,9 @@ def test_upgrade_falls_back_to_cpu_native_asset_when_nvidia_asset_smoke_fails(
 
 @pytest.mark.usefixtures("simulated_windows_native_guard")
 def test_upgrade_restores_previous_native_binary_when_install_verification_fails(
-    monkeypatch, tmp_path
+    monkeypatch, trusted_base_dir
 ):
+    tmp_path = trusted_base_dir
     install_dir = tmp_path / ".tensor-grep"
     python_executable = install_dir / ".venv" / "Scripts" / "python.exe"
     native_binary = install_dir / "bin" / "tg.exe"
@@ -1403,10 +1411,9 @@ def test_upgrade_restores_previous_native_binary_when_install_verification_fails
         stdin=None,
     ):
         command = [str(part) for part in cmd]
-        if Path(command[0]).stem == "uv":
-            assert Path(command[0]).is_absolute()
+        if is_config_blind_pip_command(command):
             return subprocess.CompletedProcess(cmd, 0, stdout="Installed 1 package", stderr="")
-        if command[:2] == [str(python_executable), "-c"]:
+        if command[1:3] == ["-I", "-c"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="0.33.0\n", stderr="")
         if command[0] == str(native_binary):
             version = (
@@ -1425,12 +1432,25 @@ def test_upgrade_restores_previous_native_binary_when_install_verification_fails
 
     monkeypatch.setattr("sys.executable", str(python_executable))
     monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(
+        cli_main._windows_launcher, "_managed_native_frontdoor_path", lambda: native_binary
+    )
+    monkeypatch.setattr(
+        cli_main._native_frontdoor,
+        "_native_tg_version_from_verified_bytes",
+        lambda _data, path: "tg 0.32.0" if Path(path) == native_binary else "tg 0.33.0",
+    )
     monkeypatch.setattr("platform.machine", lambda: "AMD64")
     monkeypatch.setenv("TENSOR_GREP_NATIVE_FRONTDOOR_FLAVOR", "cpu")
     monkeypatch.setattr("importlib.metadata.version", lambda _name: "0.32.0")
     monkeypatch.setattr("subprocess.run", _fake_run)
     monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen)
     _allow_native_frontdoor_checksum(monkeypatch)
+    monkeypatch.setattr(
+        cli_main,
+        "_expected_asset_sha256",
+        lambda *_args: __import__("hashlib").sha256(b"bad installed native").hexdigest(),
+    )
     monkeypatch.setattr(
         "tensor_grep.cli.main._latest_pypi_tensor_grep_version",
         lambda: "0.33.0",
@@ -1450,7 +1470,10 @@ def test_upgrade_restores_previous_native_binary_when_install_verification_fails
 
 
 @pytest.mark.usefixtures("simulated_windows_native_guard")
-def test_upgrade_refreshes_managed_native_frontdoor_after_package_upgrade(monkeypatch, tmp_path):
+def test_upgrade_refreshes_managed_native_frontdoor_after_package_upgrade(
+    monkeypatch, trusted_base_dir
+):
+    tmp_path = trusted_base_dir
     install_dir = tmp_path / ".tensor-grep"
     python_executable = install_dir / ".venv" / "Scripts" / "python.exe"
     native_binary = install_dir / "bin" / "tg.exe"
@@ -1476,10 +1499,9 @@ def test_upgrade_refreshes_managed_native_frontdoor_after_package_upgrade(monkey
         stdin=None,
     ):
         command = [str(part) for part in cmd]
-        if Path(command[0]).stem == "uv":
-            assert Path(command[0]).is_absolute()
+        if is_config_blind_pip_command(command):
             return subprocess.CompletedProcess(cmd, 0, stdout="Installed 1 package", stderr="")
-        if command[:2] == [str(python_executable), "-c"]:
+        if command[1:3] == ["-I", "-c"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="0.33.0\n", stderr="")
         if command[0] == str(native_binary):
             version = (
@@ -1496,6 +1518,14 @@ def test_upgrade_refreshes_managed_native_frontdoor_after_package_upgrade(monkey
 
     monkeypatch.setattr("sys.executable", str(python_executable))
     monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(
+        cli_main._windows_launcher, "_managed_native_frontdoor_path", lambda: native_binary
+    )
+    monkeypatch.setattr(
+        cli_main._native_frontdoor,
+        "_native_tg_version_from_verified_bytes",
+        lambda data, _path: "tg 0.33.0" if data == b"new native" else "tg 0.32.0",
+    )
     monkeypatch.setattr("platform.machine", lambda: "AMD64")
     monkeypatch.setenv("TENSOR_GREP_NATIVE_FRONTDOOR_FLAVOR", "cpu")
     monkeypatch.setenv("TG_NATIVE_TG_BINARY", str(unrelated_native_env))
@@ -1503,6 +1533,11 @@ def test_upgrade_refreshes_managed_native_frontdoor_after_package_upgrade(monkey
     monkeypatch.setattr("subprocess.run", _fake_run)
     monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen)
     _allow_native_frontdoor_checksum(monkeypatch)
+    monkeypatch.setattr(
+        cli_main,
+        "_expected_asset_sha256",
+        lambda *_args: __import__("hashlib").sha256(b"new native").hexdigest(),
+    )
     monkeypatch.setattr(
         "tensor_grep.cli.main._latest_pypi_tensor_grep_version",
         lambda: "0.33.0",
@@ -1525,7 +1560,7 @@ def test_upgrade_refreshes_managed_native_frontdoor_after_package_upgrade(monkey
     assert metadata["requested_asset_flavor"] == "cpu"
     assert metadata["asset_name"] == "tg-windows-amd64-cpu.exe"
     assert metadata["version"] == "0.33.0"
-    assert "Successfully upgraded tensor-grep via uv!" in result.stdout
+    assert "Successfully upgraded tensor-grep via pip!" in result.stdout
     assert "Native tg front door refreshed to 0.33.0." in result.stdout
 
 
@@ -1589,10 +1624,9 @@ def test_upgrade_repairs_windows_path_order_for_python_subprocess_tg(monkeypatch
         stdin=None,
     ):
         command = [str(part) for part in cmd]
-        if Path(command[0]).stem == "uv":
-            assert Path(command[0]).is_absolute()
+        if is_config_blind_pip_command(command):
             return subprocess.CompletedProcess(cmd, 0, stdout="Audited 1 package", stderr="")
-        if command[:2] == [str(python_executable), "-c"]:
+        if command[1:3] == ["-I", "-c"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="0.33.0\n", stderr="")
         if command[0] == str(native_binary):
             return subprocess.CompletedProcess(cmd, 0, stdout="tg 0.33.0\n", stderr="")
@@ -1608,6 +1642,17 @@ def test_upgrade_repairs_windows_path_order_for_python_subprocess_tg(monkeypatch
 
     monkeypatch.setattr("sys.executable", str(python_executable))
     monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(
+        cli_main._windows_launcher, "_managed_native_frontdoor_path", lambda: native_binary
+    )
+    monkeypatch.setattr(
+        cli_main._windows_launcher, "_windows_managed_native_bin_dir", lambda: managed_dir
+    )
+    monkeypatch.setattr(
+        cli_main._native_frontdoor,
+        "_native_tg_version_from_verified_bytes",
+        lambda _data, _path: "tg 0.33.0",
+    )
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setenv("PATH", f"{foreign_dir};{managed_dir}")
     monkeypatch.setitem(sys.modules, "winreg", fake_winreg)
@@ -1697,6 +1742,11 @@ def test_windows_path_repair_reports_machine_path_python_subprocess_blocker(
     monkeypatch.setenv("PATH", f"{foreign_dir};{native_binary.parent}")
     monkeypatch.setitem(sys.modules, "winreg", fake_winreg)
     monkeypatch.setattr(cli_main, "_doctor_tg_candidate_version", _fake_candidate_version)
+    monkeypatch.setattr(
+        cli_main._windows_launcher,
+        "_windows_managed_native_bin_dir",
+        lambda: native_binary.parent,
+    )
 
     message = cli_main._ensure_windows_managed_native_first_on_path(native_binary)
 
@@ -1705,12 +1755,12 @@ def test_windows_path_repair_reports_machine_path_python_subprocess_blocker(
     assert "Machine PATH" in message
     assert str(foreign_dir) in message
     assert str(native_binary.parent) in message
-    assert "Do not remove unrelated launchers" in message
-    assert "repair-launcher --allow-foreign-rename" in message
+    assert "does not execute or modify PATH-discovered launchers" in message
+    assert "Remediation: move" in message
     assert "Windows PATH now prefers managed native tg.exe" not in message
 
 
-def test_upgrade_removes_stale_tensor_grep_python_scripts_launcher(
+def test_upgrade_reports_stale_tensor_grep_python_scripts_launcher_without_executing_it(
     monkeypatch,
     tmp_path,
 ):
@@ -1775,16 +1825,15 @@ def test_upgrade_removes_stale_tensor_grep_python_scripts_launcher(
     )
 
     assert message is not None
-    assert "Removed stale tensor-grep Python package launchers" in message
+    assert "PATH tg.exe candidates were left unchanged" in message
     assert str(stale_tg) in message
-    assert not stale_tg.exists()
+    assert stale_tg.exists()
     assert foreign_tg.exists()
     assert native_binary.exists()
-    assert [str(stale_python), "-m", "pip", "show", "-f", "tensor-grep"] in calls
-    assert [str(stale_python), "-m", "pip", "uninstall", "-y", "tensor-grep"] in calls
+    assert calls == []
 
 
-def test_upgrade_removes_shadowing_tensor_grep_python_scripts_launcher_even_when_current(
+def test_upgrade_reports_current_shadowing_python_launcher_without_executing_it(
     monkeypatch,
     tmp_path,
 ):
@@ -1846,13 +1895,12 @@ def test_upgrade_removes_shadowing_tensor_grep_python_scripts_launcher_even_when
     )
 
     assert message is not None
-    assert "Removed stale tensor-grep Python package launchers" in message
-    assert not stale_tg.exists()
-    assert [str(stale_python), "-m", "pip", "show", "-f", "tensor-grep"] in calls
-    assert [str(stale_python), "-m", "pip", "uninstall", "-y", "tensor-grep"] in calls
+    assert "PATH tg.exe candidates were left unchanged" in message
+    assert stale_tg.exists()
+    assert calls == []
 
 
-def test_upgrade_removes_broken_tensor_grep_python_scripts_launcher_by_package_owner(
+def test_upgrade_reports_broken_python_launcher_without_adjacent_python_probe(
     monkeypatch,
     tmp_path,
 ):
@@ -1910,65 +1958,6 @@ def test_upgrade_removes_broken_tensor_grep_python_scripts_launcher_by_package_o
     )
 
     assert message is not None
-    assert not stale_tg.exists()
-    assert [str(stale_python), "-m", "pip", "show", "-f", "tensor-grep"] in calls
-    assert [str(stale_python), "-m", "pip", "uninstall", "-y", "tensor-grep"] in calls
-
-
-def test_upgrade_detects_owned_python_scripts_launcher_without_python_named_root(
-    monkeypatch,
-    tmp_path,
-):
-    native_binary = tmp_path / ".tensor-grep" / "bin" / "tg.exe"
-    stale_dir = tmp_path / "miniconda3" / "Scripts"
-    native_binary.parent.mkdir(parents=True)
-    stale_dir.mkdir(parents=True)
-    native_binary.write_text("managed native", encoding="utf-8")
-    stale_tg = stale_dir / "tg.exe"
-    stale_tg.write_text("stale tensor-grep launcher", encoding="utf-8")
-    stale_python = stale_dir.parent / "python.exe"
-    stale_python.write_text("", encoding="utf-8")
-    package_location = stale_dir.parent / "Lib" / "site-packages"
-    package_launcher = os.path.relpath(stale_tg, package_location)
-
-    def _fake_candidate_version(path):
-        candidate = Path(path)
-        if candidate == native_binary:
-            return "tg 0.33.0"
-        if candidate == stale_tg:
-            return "tensor-grep 0.32.0"
-        return None
-
-    def _fake_run(cmd, capture_output=True, text=True, timeout=None, **_kwargs):
-        command = [str(part) for part in cmd]
-        if command[:5] == [str(stale_python), "-m", "pip", "show", "-f"]:
-            return subprocess.CompletedProcess(
-                cmd,
-                0,
-                stdout=(
-                    "Name: tensor-grep\n"
-                    "Version: 0.32.0\n"
-                    f"Location: {package_location}\n"
-                    "Files:\n"
-                    f"{package_launcher}\n"
-                ),
-                stderr="",
-            )
-        if command[:4] == [str(stale_python), "-m", "pip", "uninstall"]:
-            stale_tg.unlink(missing_ok=True)
-            return subprocess.CompletedProcess(cmd, 0, stdout="uninstalled\n", stderr="")
-        raise AssertionError(f"unexpected command: {command}")
-
-    monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setenv("PATH", f"{stale_dir};{native_binary.parent}")
-    monkeypatch.setattr(cli_main, "_doctor_fresh_shell_path_value", lambda: "")
-    monkeypatch.setattr(cli_main, "_doctor_tg_candidate_version", _fake_candidate_version)
-    monkeypatch.setattr("subprocess.run", _fake_run)
-
-    message = cli_main._remove_windows_stale_tensor_grep_python_launchers(
-        "0.33.0",
-        native_binary,
-    )
-
-    assert message is not None
-    assert not stale_tg.exists()
+    assert "PATH tg.exe candidates were left unchanged" in message
+    assert stale_tg.exists()
+    assert calls == []

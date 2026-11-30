@@ -25,6 +25,8 @@ from typing import Any
 
 import pytest
 
+from tests.unit.test_native_download_collision import _patch_worker_download
+
 
 class _FakeUrlopenResponse:
     """A response object compatible with BOTH consumers this test must run against unmodified:
@@ -37,6 +39,9 @@ class _FakeUrlopenResponse:
 
     def __init__(self, payload: bytes) -> None:
         self._payload: bytes | None = payload
+
+    def settimeout(self, _value: float) -> None:
+        pass
 
     def read(self, _size: int = -1) -> bytes:
         if self._payload is None:
@@ -92,6 +97,8 @@ def test_download_never_reopens_destination_by_name_after_the_claim(
     spelled.
     """
     from tensor_grep.cli import main as cli_main
+
+    _patch_worker_download(monkeypatch)
 
     destination = tmp_path / "asset.tmp"
     destination_str = str(destination)

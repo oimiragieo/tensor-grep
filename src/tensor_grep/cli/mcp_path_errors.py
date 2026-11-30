@@ -14,3 +14,10 @@ class PathConfinementError(ValueError):
 
     def __init__(self, label: str):
         super().__init__(f"{label} must stay within the MCP root (refused)")
+
+
+class SnapshotAdmissionError(RuntimeError):
+    """Raised when another MCP scan owns the process snapshot budget."""
+
+    def __init__(self) -> None:
+        super().__init__("MCP scan snapshot capacity is busy")

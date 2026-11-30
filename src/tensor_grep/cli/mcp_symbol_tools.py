@@ -7,10 +7,16 @@ the full rationale of the _self-points-at-mcp_server pattern used here.
 """
 
 import json
+import os
 import sys
+from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
+from tensor_grep.cli.mcp_snapshot_support import (
+    confined_mcp_scan_snapshot,
+    remap_mcp_snapshot_payload,
+)
 from tensor_grep.cli.repo_map import build_file_imports
 
 if TYPE_CHECKING:
@@ -40,6 +46,9 @@ from tensor_grep.cli.mcp_server import (
     _mcp_root as _mcp_root,
 )
 from tensor_grep.cli.mcp_server import (
+    _read_confined_mcp_path as _read_confined_mcp_path,
+)
+from tensor_grep.cli.mcp_server import (
     _register_legacy_tool as _register_legacy_tool,
 )
 from tensor_grep.cli.mcp_server import (
@@ -54,6 +63,66 @@ _PATH_REFUSAL_INCOMPLETE = {
     "cause": "error",
     "budget_remediable": False,
 }
+_MCP_SOURCE_INPUT_MAX_BYTES = 16 * 1024 * 1024
+
+
+def _snapshot_payload(
+    path: str,
+    build: Callable[[str], Any],
+    *,
+    expected_identity: tuple[int, ...] | None = None,
+) -> Any:
+    """Run a symbol payload builder against a bounded private source snapshot."""
+    with confined_mcp_scan_snapshot(path, label="path", expected_identity=expected_identity) as (
+        _,
+        snapshot,
+    ):
+        result = build(str(snapshot.scan_path))
+        if isinstance(result, str):
+            result = json.loads(result)
+        if isinstance(result, dict):
+            return remap_mcp_snapshot_payload(result, snapshot)
+        return result
+
+
+def _snapshot_file_target_payload(
+    path: str,
+    file: str,
+    build: Callable[[str, str], Any],
+    *,
+    expected_path_identity: tuple[int, ...] | None = None,
+    expected_file_identity: tuple[int, ...] | None = None,
+) -> Any:
+    """Resolve a caller target to its captured copy before reverse-import analysis."""
+    target_key = os.path.normcase(os.path.abspath(Path(file).expanduser()))
+    source_key = os.path.normcase(os.path.abspath(Path(path).expanduser()))
+    expected_entry = (
+        (Path(file).expanduser(), expected_file_identity)
+        if expected_file_identity is not None and target_key != source_key
+        else None
+    )
+    with confined_mcp_scan_snapshot(
+        path,
+        label="path",
+        expected_identity=expected_path_identity,
+        expected_entry=expected_entry,
+    ) as (_, snapshot):
+        private_file = next(
+            (
+                private
+                for private, public in snapshot.path_map.items()
+                if os.path.normcase(os.path.abspath(Path(public).expanduser())) == target_key
+            ),
+            None,
+        )
+        if private_file is None:
+            raise PathConfinementError("file target is not present in the captured scan root")
+        result = build(private_file, str(snapshot.scan_path))
+        if isinstance(result, str):
+            result = json.loads(result)
+        if isinstance(result, dict):
+            return remap_mcp_snapshot_payload(result, snapshot)
+        return result
 
 
 @_register_legacy_tool  # type: ignore
@@ -84,7 +153,10 @@ def tg_symbol_blast_radius_plan(
         # round-8 security (audit #95 gate): confine the primary path/root param to the MCP root
         # before any scan -- see tg_repo_map for the systemic-finding rationale.
         try:
-            path = str(_confine_mcp_path(path, label="path"))
+            confined_path, path_identity = _confine_mcp_path(
+                path, label="path", return_identity=True
+            )
+            path = str(confined_path)
         except PathConfinementError as exc:
             payload = _envelope_base(
                 routing_backend="RepoMap",
@@ -103,14 +175,18 @@ def tg_symbol_blast_radius_plan(
             # the injector stamps (and re-serializes) the final JSON like every tool envelope.
             return _self._inject_mcp_contract_fields(
                 json.dumps(
-                    build_symbol_blast_radius_plan(
-                        symbol,
+                    _snapshot_payload(
                         path,
-                        max_depth=max_depth,
-                        max_files=max_files,
-                        max_symbols=max_symbols,
-                        semantic_provider=provider,
-                        max_repo_files=max_repo_files,
+                        lambda scan_path: build_symbol_blast_radius_plan(
+                            symbol,
+                            scan_path,
+                            max_depth=max_depth,
+                            max_files=max_files,
+                            max_symbols=max_symbols,
+                            semantic_provider=provider,
+                            max_repo_files=max_repo_files,
+                        ),
+                        expected_identity=path_identity,
                     ),
                     indent=2,
                 )
@@ -166,7 +242,10 @@ def tg_symbol_defs(
     # before any scan -- see tg_repo_map for the systemic-finding rationale.
     try:
         try:
-            path = str(_confine_mcp_path(path, label="path"))
+            confined_path, path_identity = _confine_mcp_path(
+                path, label="path", return_identity=True
+            )
+            path = str(confined_path)
         except PathConfinementError as exc:
             payload = _envelope_base(
                 routing_backend="RepoMap",
@@ -182,8 +261,15 @@ def tg_symbol_defs(
         try:
             return _self._inject_mcp_contract_fields(
                 json.dumps(
-                    _self.build_symbol_defs(
-                        symbol, path, semantic_provider=provider, max_repo_files=max_repo_files
+                    _snapshot_payload(
+                        path,
+                        lambda scan_path: _self.build_symbol_defs(
+                            symbol,
+                            scan_path,
+                            semantic_provider=provider,
+                            max_repo_files=max_repo_files,
+                        ),
+                        expected_identity=path_identity,
                     ),
                     indent=2,
                 )
@@ -237,7 +323,10 @@ def tg_symbol_source(
     # before any scan -- see tg_repo_map for the systemic-finding rationale.
     try:
         try:
-            path = str(_confine_mcp_path(path, label="path"))
+            confined_path, path_identity = _confine_mcp_path(
+                path, label="path", return_identity=True
+            )
+            path = str(confined_path)
         except PathConfinementError as exc:
             payload = _envelope_base(
                 routing_backend="RepoMap",
@@ -253,8 +342,15 @@ def tg_symbol_source(
         try:
             return _self._inject_mcp_contract_fields(
                 json.dumps(
-                    _self.build_symbol_source(
-                        symbol, path, semantic_provider=provider, max_repo_files=max_repo_files
+                    _snapshot_payload(
+                        path,
+                        lambda scan_path: _self.build_symbol_source(
+                            symbol,
+                            scan_path,
+                            semantic_provider=provider,
+                            max_repo_files=max_repo_files,
+                        ),
+                        expected_identity=path_identity,
                     ),
                     indent=2,
                 )
@@ -312,7 +408,10 @@ def tg_symbol_impact(
     # before any scan -- see tg_repo_map for the systemic-finding rationale.
     try:
         try:
-            path = str(_confine_mcp_path(path, label="path"))
+            confined_path, path_identity = _confine_mcp_path(
+                path, label="path", return_identity=True
+            )
+            path = str(confined_path)
         except PathConfinementError as exc:
             payload = _envelope_base(
                 routing_backend="RepoMap",
@@ -329,12 +428,16 @@ def tg_symbol_impact(
         try:
             return _self._inject_mcp_contract_fields(
                 json.dumps(
-                    _self.build_symbol_impact(
-                        symbol,
+                    _snapshot_payload(
                         path,
-                        semantic_provider=provider,
-                        max_repo_files=bounded_repo_files,
-                        deadline_seconds=deadline,
+                        lambda scan_path: _self.build_symbol_impact(
+                            symbol,
+                            scan_path,
+                            semantic_provider=provider,
+                            max_repo_files=bounded_repo_files,
+                            deadline_seconds=deadline,
+                        ),
+                        expected_identity=path_identity,
                     ),
                     indent=2,
                 )
@@ -396,7 +499,10 @@ def tg_symbol_refs(
     # before any scan -- see tg_repo_map for the systemic-finding rationale.
     try:
         try:
-            path = str(_confine_mcp_path(path, label="path"))
+            confined_path, path_identity = _confine_mcp_path(
+                path, label="path", return_identity=True
+            )
+            path = str(confined_path)
         except PathConfinementError as exc:
             payload = _envelope_base(
                 routing_backend="RepoMap",
@@ -412,12 +518,16 @@ def tg_symbol_refs(
         try:
             return _self._inject_mcp_contract_fields(
                 json.dumps(
-                    _self.build_symbol_refs(
-                        symbol,
+                    _snapshot_payload(
                         path,
-                        semantic_provider=provider,
-                        max_repo_files=max_repo_files,
-                        deadline_seconds=deadline,
+                        lambda scan_path: _self.build_symbol_refs(
+                            symbol,
+                            scan_path,
+                            semantic_provider=provider,
+                            max_repo_files=max_repo_files,
+                            deadline_seconds=deadline,
+                        ),
+                        expected_identity=path_identity,
                     ),
                     indent=2,
                 )
@@ -479,7 +589,10 @@ def tg_symbol_callers(
     # before any scan -- see tg_repo_map for the systemic-finding rationale.
     try:
         try:
-            path = str(_confine_mcp_path(path, label="path"))
+            confined_path, path_identity = _confine_mcp_path(
+                path, label="path", return_identity=True
+            )
+            path = str(confined_path)
         except PathConfinementError as exc:
             payload = _envelope_base(
                 routing_backend="RepoMap",
@@ -495,12 +608,16 @@ def tg_symbol_callers(
         try:
             return _self._inject_mcp_contract_fields(
                 json.dumps(
-                    _self.build_symbol_callers(
-                        symbol,
+                    _snapshot_payload(
                         path,
-                        semantic_provider=provider,
-                        max_repo_files=max_repo_files,
-                        deadline_seconds=deadline,
+                        lambda scan_path: _self.build_symbol_callers(
+                            symbol,
+                            scan_path,
+                            semantic_provider=provider,
+                            max_repo_files=max_repo_files,
+                            deadline_seconds=deadline,
+                        ),
+                        expected_identity=path_identity,
                     ),
                     indent=2,
                 )
@@ -556,7 +673,27 @@ def tg_file_imports(file: str) -> str:
     # the same anchor-validated location this check validated.
     try:
         try:
-            file = str(_confine_read_path(file, _mcp_root(), label="file"))
+            mcp_root = _mcp_root()
+            confined_file, source_bytes = _read_confined_mcp_path(
+                file,
+                mcp_root,
+                label="file",
+                limit=_MCP_SOURCE_INPUT_MAX_BYTES,
+            )
+            file = str(confined_file)
+        except FileNotFoundError as exc:
+            _log_tool_exception("tg_file_imports", exc)
+            payload = _envelope_base(
+                routing_backend="RepoMap",
+                routing_reason="file-imports",
+                include_schema_version=False,
+            )
+            payload["file"] = str(Path(file).expanduser())
+            payload["error"] = {
+                "code": "invalid_input",
+                "message": f"File not found: {file}",
+            }
+            return json.dumps(payload, indent=2)
         except PathConfinementError as exc:
             payload = _envelope_base(
                 routing_backend="RepoMap",
@@ -567,7 +704,17 @@ def tg_file_imports(file: str) -> str:
             payload["error"] = {"code": "invalid_input", "message": str(exc)}
             return json.dumps(payload, indent=2)
         try:
-            return _self._inject_mcp_contract_fields(json.dumps(build_file_imports(file), indent=2))
+            return _self._inject_mcp_contract_fields(
+                json.dumps(
+                    build_file_imports(
+                        file,
+                        _source_bytes=source_bytes,
+                        _source_root=mcp_root,
+                        _resolve_import_targets=False,
+                    ),
+                    indent=2,
+                )
+            )
         except FileNotFoundError as exc:
             _log_tool_exception("tg_file_imports", exc)
             payload = _envelope_base(
@@ -623,7 +770,10 @@ def tg_file_importers(
     # design's proven example: `path` here resolved raw).
     try:
         try:
-            path = str(_confine_mcp_path(path, label="path"))
+            confined_path, path_identity = _confine_mcp_path(
+                path, label="path", return_identity=True
+            )
+            path = str(confined_path)
         except PathConfinementError as exc:
             payload = _envelope_base(
                 routing_backend="RepoMap",
@@ -638,7 +788,10 @@ def tg_file_importers(
         # round-7 security : confine file to the project root
         # (cwd) before any read, same class/rationale as tg_file_imports above.
         try:
-            file = str(_confine_read_path(file, _mcp_root(), label="file"))
+            confined_file, file_identity = _confine_mcp_path(
+                file, label="file", return_identity=True
+            )
+            file = str(confined_file)
         except PathConfinementError as exc:
             payload = _envelope_base(
                 routing_backend="RepoMap",
@@ -653,8 +806,17 @@ def tg_file_importers(
         try:
             return _self._inject_mcp_contract_fields(
                 json.dumps(
-                    _self.build_file_importers(
-                        file, path, max_repo_files=max_repo_files, deadline_seconds=deadline
+                    _snapshot_file_target_payload(
+                        path,
+                        file,
+                        lambda captured_file, scan_path: _self.build_file_importers(
+                            captured_file,
+                            scan_path,
+                            max_repo_files=max_repo_files,
+                            deadline_seconds=deadline,
+                        ),
+                        expected_path_identity=path_identity,
+                        expected_file_identity=file_identity,
                     ),
                     indent=2,
                 )
@@ -713,7 +875,10 @@ def tg_symbol_blast_radius(
     # before any scan -- see tg_repo_map for the systemic-finding rationale.
     try:
         try:
-            path = str(_confine_mcp_path(path, label="path"))
+            confined_path, path_identity = _confine_mcp_path(
+                path, label="path", return_identity=True
+            )
+            path = str(confined_path)
         except PathConfinementError as exc:
             payload = _envelope_base(
                 routing_backend="RepoMap",
@@ -730,13 +895,17 @@ def tg_symbol_blast_radius(
         try:
             return _self._inject_mcp_contract_fields(
                 json.dumps(
-                    _self.build_symbol_blast_radius(
-                        symbol,
+                    _snapshot_payload(
                         path,
-                        max_depth=max_depth,
-                        semantic_provider=provider,
-                        max_repo_files=max_repo_files,
-                        deadline_seconds=deadline,
+                        lambda scan_path: _self.build_symbol_blast_radius(
+                            symbol,
+                            scan_path,
+                            max_depth=max_depth,
+                            semantic_provider=provider,
+                            max_repo_files=max_repo_files,
+                            deadline_seconds=deadline,
+                        ),
+                        expected_identity=path_identity,
                     ),
                     indent=2,
                 )
@@ -806,7 +975,10 @@ def tg_symbol_blast_radius_render(
     # before any scan -- see tg_repo_map for the systemic-finding rationale.
     try:
         try:
-            path = str(_confine_mcp_path(path, label="path"))
+            confined_path, path_identity = _confine_mcp_path(
+                path, label="path", return_identity=True
+            )
+            path = str(confined_path)
         except PathConfinementError as exc:
             payload = _envelope_base(
                 routing_backend="RepoMap",
@@ -823,19 +995,23 @@ def tg_symbol_blast_radius_render(
         try:
             return _self._inject_mcp_contract_fields(
                 json.dumps(
-                    _self.build_symbol_blast_radius_render(
-                        symbol,
+                    _snapshot_payload(
                         path,
-                        max_depth=max_depth,
-                        max_files=max_files,
-                        max_sources=max_sources,
-                        max_symbols_per_file=max_symbols_per_file,
-                        max_render_chars=max_render_chars,
-                        optimize_context=optimize_context,
-                        render_profile=render_profile,
-                        profile=profile,
-                        semantic_provider=provider,
-                        max_repo_files=max_repo_files,
+                        lambda scan_path: _self.build_symbol_blast_radius_render(
+                            symbol,
+                            scan_path,
+                            max_depth=max_depth,
+                            max_files=max_files,
+                            max_sources=max_sources,
+                            max_symbols_per_file=max_symbols_per_file,
+                            max_render_chars=max_render_chars,
+                            optimize_context=optimize_context,
+                            render_profile=render_profile,
+                            profile=profile,
+                            semantic_provider=provider,
+                            max_repo_files=max_repo_files,
+                        ),
+                        expected_identity=path_identity,
                     ),
                     indent=2,
                 )

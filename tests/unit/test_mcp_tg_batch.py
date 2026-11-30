@@ -709,6 +709,13 @@ def test_four_blocked_workers_are_reaped_queue_expires_and_capacity_recovers(tmp
 
 def test_cleanup_failure_is_visible_and_keeps_the_global_slot(tmp_path, monkeypatch):
     monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    from tensor_grep.cli import mcp_ruleset_snapshot
+
+    monkeypatch.setattr(
+        mcp_ruleset_snapshot,
+        "_MCP_SNAPSHOT_ADMISSION",
+        threading.BoundedSemaphore(mcp_ruleset_snapshot._MCP_SNAPSHOT_ADMISSION_SLOTS),
+    )
     driver = _install_worker_driver(
         tmp_path,
         """

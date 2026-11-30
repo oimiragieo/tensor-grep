@@ -833,10 +833,8 @@ def test_should_reject_public_gpu_proof_workflow_without_dispatch_only_fixed_run
     assert "Public GPU proof workflow must run with --public-managed-proof" in joined_errors
 
 
-def test_validate_actions_sha_pinned_passes_and_exempts_rust_toolchain():
-    """Supply-chain hardening: every third-party action in the repo's workflows must be
-    pinned to a 40-hex commit SHA, and dtolnay/rust-toolchain@stable must stay exempt
-    (its @stable is a moving ref by design)."""
+def test_validate_actions_sha_pinned_passes_for_rust_toolchain():
+    """Supply-chain hardening includes the Rust toolchain installer action."""
     root = Path(__file__).resolve().parents[2]
     script_path = root / "scripts" / "validate_release_assets.py"
     spec = importlib.util.spec_from_file_location("validate_release_assets", script_path)
@@ -846,7 +844,8 @@ def test_validate_actions_sha_pinned_passes_and_exempts_rust_toolchain():
 
     assert module.validate_actions_sha_pinned() == []
     ci = (root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    assert "dtolnay/rust-toolchain@stable" in ci
+    assert "dtolnay/rust-toolchain@stable" not in ci
+    assert "dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca" in ci
 
 
 def test_validate_homebrew_formula_contract_validates_sha256_if_present():

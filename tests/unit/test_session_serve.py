@@ -165,6 +165,33 @@ def test_session_serve_cache_handles_concurrent_lru_and_stats_reads(tmp_path: Pa
     assert cache.refreshes == 800
 
 
+def test_session_serve_payload_cache_obeys_byte_cap(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    cache = session_store._SessionServeCache(max_entries=8, max_size_bytes=60)
+
+    cache.put("one", str(root), {"payload": "a" * 20})
+    cache.put("two", str(root), {"payload": "b" * 20})
+
+    assert cache.session_count == 1
+    assert cache.size_bytes <= cache.max_size_bytes
+    assert cache.get("one", str(root)) is None
+    assert cache.get("two", str(root)) == {"payload": "b" * 20}
+
+    cache.put("stable", str(root), {"payload": "ok"})
+    cache.put("stable", str(root), {"payload": "c" * 80})
+    assert cache.get("stable", str(root)) is None
+    assert cache.size_bytes <= cache.max_size_bytes
+
+
+def test_session_serve_payload_cache_invalid_byte_env_uses_default(monkeypatch) -> None:
+    monkeypatch.setenv("TENSOR_GREP_SESSION_PAYLOAD_CACHE_MAX_BYTES", "not-an-int")
+
+    cache = session_store._SessionServeCache()
+
+    assert cache.max_size_bytes == session_store._DEFAULT_SESSION_SERVE_CACHE_MAX_BYTES
+
+
 class _MutatingRequestStream:
     def __init__(self, lines: list[str], before_line_index: int, mutate) -> None:
         self._lines = lines

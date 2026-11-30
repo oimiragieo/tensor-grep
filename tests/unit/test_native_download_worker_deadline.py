@@ -1,0 +1,351 @@
+from __future__ import annotations
+
+import importlib.metadata
+import os
+import ssl
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from tensor_grep.cli import native_download_stream, native_download_worker, native_frontdoor
+
+
+def test_tls_open_ignores_forged_ca_and_proxy_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = [0.0]
+    timeouts: list[float] = []
+    trusted_context = ssl.create_default_context()
+    handlers: list[tuple[object, ...]] = []
+
+    class Opener:
+        def open(self, _url: str, *, timeout: float) -> object:
+            timeouts.append(timeout)
+            return object()
+
+    def build_opener(*configured: object) -> Opener:
+        handlers.append(configured)
+        return Opener()
+
+    monkeypatch.setattr(native_download_worker.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(native_download_worker.urllib.request, "build_opener", build_opener)
+    monkeypatch.setattr(native_download_worker, "_trusted_ssl_context", lambda: trusted_context)
+    monkeypatch.setenv("SSL_CERT_FILE", "C:/hostile/forged-ca.pem")
+    monkeypatch.setenv("SSL_CERT_DIR", "C:/hostile/certs")
+    monkeypatch.setenv("HTTPS_PROXY", "https://attacker.invalid:4443")
+
+    assert (
+        native_download_worker._open_with_trusted_tls(
+            "https://github.com/oimiragieo/tensor-grep/releases/download/v1/asset",
+            deadline=30.0,
+            request_timeout=30.0,
+            label="fixture",
+        )
+        is not None
+    )
+    assert timeouts == [pytest.approx(30.0)]
+    assert len(handlers) == 1
+    proxy, https = handlers[0]
+    assert isinstance(proxy, native_download_worker.urllib.request.ProxyHandler)
+    assert proxy.proxies == {}
+    assert isinstance(https, native_download_worker.urllib.request.HTTPSHandler)
+    assert https._context is trusted_context
+
+
+def test_parent_kills_worker_blocked_before_any_response(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sleeper = tmp_path / "blocked_worker.py"
+    sleeper.write_text("import time\ntime.sleep(10)\n", encoding="utf-8")
+    output = tmp_path / "download.tmp"
+    descriptor = os.open(output, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    monkeypatch.setattr(native_download_stream, "_worker_path", lambda: sleeper)
+    started = time.monotonic()
+    try:
+        with pytest.raises(TimeoutError, match="deadline"):
+            native_download_stream.download_to_open_file(
+                "https://example.invalid",
+                descriptor,
+                max_bytes=1024,
+                deadline=time.monotonic() + 1.0,
+                label="fixture",
+                request_timeout=30.0,
+            )
+    finally:
+        os.close(descriptor)
+    assert time.monotonic() - started < 2.0
+
+
+def test_parent_kills_and_reaps_worker_when_communicate_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class FailingProcess:
+        returncode = None
+
+        def __init__(self) -> None:
+            self.killed = False
+            self.communicate_calls = 0
+
+        def communicate(self, *, timeout: float) -> tuple[None, bytes]:
+            assert timeout > 0
+            self.communicate_calls += 1
+            if self.communicate_calls == 1:
+                raise RuntimeError("communicate failed")
+            assert self.killed
+            return None, b""
+
+        def kill(self) -> None:
+            self.killed = True
+
+    process = FailingProcess()
+    monkeypatch.setattr(native_download_stream.subprocess, "Popen", lambda *_a, **_kw: process)
+    output = tmp_path / "download.tmp"
+    descriptor = os.open(output, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        with pytest.raises(RuntimeError, match="communicate failed"):
+            native_download_stream.download_to_open_file(
+                "https://example.invalid",
+                descriptor,
+                max_bytes=1024,
+                deadline=time.monotonic() + 10.0,
+                label="fixture",
+                request_timeout=5.0,
+            )
+    finally:
+        os.close(descriptor)
+    assert process.killed
+    assert process.communicate_calls == 2
+
+
+def test_worker_cleanup_preserves_original_when_kill_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Process:
+        returncode = None
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def communicate(self, *, timeout: float) -> tuple[None, bytes]:
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("original communicate failure")
+            return None, b""
+
+        def kill(self) -> None:
+            raise OSError("injected kill failure")
+
+    process = Process()
+    monkeypatch.setattr(native_download_stream.subprocess, "Popen", lambda *_a, **_kw: process)
+    output = tmp_path / "kill-failure.tmp"
+    descriptor = os.open(output, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        with pytest.raises(BaseExceptionGroup) as caught:
+            native_download_stream.download_to_open_file(
+                "https://github.com/example/release",
+                descriptor,
+                max_bytes=1024,
+                deadline=time.monotonic() + 1.0,
+                label="fixture",
+                request_timeout=1.0,
+            )
+    finally:
+        os.close(descriptor)
+    rendered = " ".join(str(error) for error in caught.value.exceptions)
+    assert "original communicate failure" in rendered
+    assert "injected kill failure" in rendered
+    assert process.calls == 2
+
+
+def test_worker_cleanup_preserves_communicate_interruption(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Process:
+        returncode = None
+
+        def communicate(self, *, timeout: float) -> tuple[None, bytes]:
+            raise KeyboardInterrupt("injected communicate interruption")
+
+        def kill(self) -> None:
+            pass
+
+    monkeypatch.setattr(
+        native_download_stream.subprocess,
+        "Popen",
+        lambda *_a, **_kw: Process(),
+    )
+    output = tmp_path / "interrupt.tmp"
+    descriptor = os.open(output, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        with pytest.raises(BaseExceptionGroup) as caught:
+            native_download_stream.download_to_open_file(
+                "https://github.com/example/release",
+                descriptor,
+                max_bytes=1024,
+                deadline=time.monotonic() + 1.0,
+                label="fixture",
+                request_timeout=1.0,
+            )
+    finally:
+        os.close(descriptor)
+    assert any(
+        isinstance(error, KeyboardInterrupt) and "communicate interruption" in str(error)
+        for error in caught.value.exceptions
+    )
+
+
+def test_live_checksum_fetch_is_bounded_before_response(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sleeper = tmp_path / "blocked_checksum_worker.py"
+    sleeper.write_text("import time\ntime.sleep(10)\n", encoding="utf-8")
+    monkeypatch.setattr(native_download_stream, "_worker_path", lambda: sleeper)
+    monkeypatch.setattr(native_frontdoor, "_NATIVE_CHECKSUMS_DEADLINE_SECONDS", 1.0)
+    started = time.monotonic()
+    assert native_frontdoor._fetch_native_frontdoor_checksums("9.9.9") is None
+    assert time.monotonic() - started < 2.0
+
+
+def test_worker_rejects_non_github_network_authority() -> None:
+    with pytest.raises(ValueError, match=r"HTTPS github\.com"):
+        native_download_worker._open_with_trusted_tls(
+            "https://attacker.invalid/native-asset",
+            deadline=time.monotonic() + 10.0,
+            request_timeout=5.0,
+            label="fixture",
+        )
+
+
+def test_worker_launch_ignores_user_site_pth_and_shadow_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target_python = sys._base_executable
+    user_base = tmp_path / "worker-userbase"
+    probe_env = {
+        name: value
+        for name, value in os.environ.items()
+        if name.upper() not in {"PYTHONHOME", "PYTHONPATH"}
+    }
+    probe_env["PYTHONUSERBASE"] = str(user_base)
+    user_site = Path(
+        subprocess.run(
+            [target_python, "-P", "-c", "import site; print(site.getusersitepackages())"],
+            capture_output=True,
+            text=True,
+            check=True,
+            env=probe_env,
+        ).stdout.strip()
+    )
+    user_site.mkdir(parents=True)
+    marker = tmp_path / "worker-user-site-executed"
+    (user_site / "hostile.pth").write_text(
+        f"import pathlib; pathlib.Path({str(marker)!r}).write_text('executed')\n",
+        encoding="utf-8",
+    )
+    worker = tmp_path / "fixture_worker.py"
+    worker.write_text(
+        "import os,sys\n"
+        "blocked={'PYTHONHOME','PYTHONPATH','PYTHONUSERBASE','SSL_CERT_FILE','SSL_CERT_DIR',"
+        "'HTTPS_PROXY','HTTP_PROXY','ALL_PROXY','NO_PROXY','REQUESTS_CA_BUNDLE',"
+        "'CURL_CA_BUNDLE','OPENSSL_CONF','OPENSSL_CONF_INCLUDE','OPENSSL_ENGINES',"
+        "'OPENSSL_MODULES'}\n"
+        "assert blocked.isdisjoint({name.upper() for name in os.environ})\n"
+        "sys.stdout.buffer.write(b'isolated-worker')\n",
+        encoding="utf-8",
+    )
+    hostile = tmp_path / "hostile"
+    hostile.mkdir()
+    (hostile / "helper_dependency.py").write_text(
+        "raise RuntimeError('shadow dependency imported')\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("PYTHONUSERBASE", str(user_base))
+    monkeypatch.setenv("PYTHONPATH", str(hostile))
+    monkeypatch.setenv("PYTHONHOME", str(hostile))
+    monkeypatch.setenv("SSL_CERT_FILE", str(hostile / "forged-ca.pem"))
+    monkeypatch.setenv("SSL_CERT_DIR", str(hostile))
+    monkeypatch.setenv("HTTPS_PROXY", "https://attacker.invalid:4443")
+    monkeypatch.setenv("OPENSSL_CONF", str(hostile / "openssl.cnf"))
+    monkeypatch.setenv("OPENSSL_CONF_INCLUDE", str(hostile))
+    monkeypatch.setenv("OPENSSL_ENGINES", str(hostile))
+    monkeypatch.setenv("OPENSSL_MODULES", str(hostile))
+    monkeypatch.chdir(hostile)
+    monkeypatch.setattr(native_download_stream.sys, "executable", target_python)
+    monkeypatch.setattr(native_download_stream, "_worker_path", lambda: worker)
+    output = tmp_path / "worker-output"
+    descriptor = os.open(output, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        native_download_stream.download_to_open_file(
+            "unused",
+            descriptor,
+            max_bytes=1024,
+            deadline=time.monotonic() + 10.0,
+            label="fixture",
+            request_timeout=5.0,
+        )
+    finally:
+        os.close(descriptor)
+    assert output.read_bytes() == b"isolated-worker"
+    assert not marker.exists()
+
+
+def test_target_version_probe_ignores_user_site_pth_and_package(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    user_base = tmp_path / "userbase"
+    target_python = sys.executable
+    probe_env = {
+        name: value
+        for name, value in os.environ.items()
+        if name.upper() not in {"PYTHONHOME", "PYTHONPATH"}
+    }
+    probe_env["PYTHONUSERBASE"] = str(user_base)
+    user_site = Path(
+        subprocess.run(
+            [target_python, "-P", "-c", "import site; print(site.getusersitepackages())"],
+            capture_output=True,
+            text=True,
+            check=True,
+            env=probe_env,
+        ).stdout.strip()
+    )
+    package = user_site / "tensor_grep"
+    metadata = user_site / "tensor_grep-0.0.0-user.dist-info"
+    package.mkdir(parents=True)
+    metadata.mkdir()
+    (package / "__init__.py").write_text("SOURCE = 'trusted'\n", encoding="utf-8")
+    (metadata / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: tensor-grep\nVersion: 0.0.0-user\n",
+        encoding="utf-8",
+    )
+    marker = tmp_path / "version-user-site-executed"
+    (user_site / "hostile.pth").write_text(
+        f"import pathlib; pathlib.Path({str(marker)!r}).write_text('executed')\n",
+        encoding="utf-8",
+    )
+    hostile = tmp_path / "hostile"
+    hostile_package = hostile / "tensor_grep"
+    hostile_package.mkdir(parents=True)
+    (hostile_package / "__init__.py").write_text("raise RuntimeError('shadowed')\n")
+    monkeypatch.setenv("PYTHONUSERBASE", str(user_base))
+    monkeypatch.setenv("PYTHONPATH", str(hostile))
+    monkeypatch.setenv("PYTHONHOME", str(hostile))
+    monkeypatch.chdir(hostile)
+
+    assert native_frontdoor._verify_target_python_tensor_grep_version(
+        target_python
+    ) == importlib.metadata.version("tensor-grep")
+    assert not marker.exists()
+
+
+def test_target_version_probe_reports_its_subprocess_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def timeout(_command: object, **kwargs: object) -> object:
+        assert kwargs["timeout"] == native_frontdoor._TARGET_VERSION_PROBE_TIMEOUT_SECONDS
+        raise subprocess.TimeoutExpired("target-python", kwargs["timeout"])
+
+    monkeypatch.setattr(native_frontdoor._self.subprocess, "run", timeout)
+
+    with pytest.raises(RuntimeError, match="30s deadline"):
+        native_frontdoor._verify_target_python_tensor_grep_version(sys.executable)

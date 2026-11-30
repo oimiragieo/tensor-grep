@@ -145,12 +145,89 @@ def test_rust_backend_skips_file_over_max_filesize(monkeypatch, tmp_path: Path):
     backend = rb.RustCoreBackend()
     log_file = tmp_path / "large.log"
     log_file.write_text("match_me" + ("x" * 1024), encoding="utf-8")
-    result = backend.search(str(log_file), "match_me", config=SearchConfig(max_filesize="100B"))
+    result = backend.search(str(log_file), "match_me", config=SearchConfig(max_filesize="100"))
 
     assert result.total_matches == 0
     assert result.total_files == 0
     assert result.routing_backend == "RustCoreBackend"
     assert result.routing_reason == "rust_max_filesize_skipped"
+
+
+def test_rust_backend_max_filesize_bridge_failure_refuses_racy_native_fallback(
+    monkeypatch, tmp_path: Path
+):
+    from tensor_grep.backends import rust_backend as rb
+    from tensor_grep.backends.base import BackendExecutionError
+    from tensor_grep.core.config import SearchConfig
+
+    log_file = tmp_path / "growing.log"
+    log_file.write_text("x", encoding="utf-8")
+
+    class FailedBridge:
+        def execute_ripgrep(self, **kwargs):
+            log_file.write_text("match after size check\n", encoding="utf-8")
+            raise RuntimeError("rg unavailable")
+
+        def search(self, *args, **kwargs):
+            pytest.fail("unchecked native fallback must not run")
+
+        search_nofollow = search
+        count_matches = search
+
+    monkeypatch.setattr(rb, "HAVE_RUST", True)
+    monkeypatch.setattr(rb, "NativeRustBackend", FailedBridge)
+
+    with pytest.raises(BackendExecutionError, match=r"--max-filesize.*refusing"):
+        rb.RustCoreBackend().search(
+            str(log_file),
+            "match",
+            config=SearchConfig(max_filesize="1"),
+        )
+
+
+@pytest.mark.parametrize("max_filesize", ["", "100B", "1KB", "1T", "1k", " 1K "])
+def test_rust_backend_invalid_max_filesize_is_not_masked_by_early_skip(
+    monkeypatch, tmp_path: Path, max_filesize: str
+) -> None:
+    from tensor_grep.backends import rust_backend as rb
+    from tensor_grep.backends.base import BackendExecutionError
+    from tensor_grep.core.config import SearchConfig
+
+    class RejectingBridge:
+        def execute_ripgrep(self, **kwargs):
+            assert kwargs["max_filesize"] == max_filesize
+            return 2
+
+    monkeypatch.setattr(rb, "HAVE_RUST", True)
+    monkeypatch.setattr(rb, "NativeRustBackend", RejectingBridge)
+    source = tmp_path / "large.txt"
+    source.write_text("match\n" + "x" * 4096, encoding="utf-8")
+
+    with pytest.raises(BackendExecutionError, match="exit status 2"):
+        rb.RustCoreBackend().search(
+            str(source), "match", config=SearchConfig(max_filesize=max_filesize)
+        )
+
+
+def test_rust_backend_zero_max_filesize_is_unlimited(monkeypatch, tmp_path: Path) -> None:
+    from tensor_grep.backends import rust_backend as rb
+    from tensor_grep.core.config import SearchConfig
+
+    class SuccessfulBridge:
+        def execute_ripgrep(self, **kwargs):
+            assert kwargs["max_filesize"] == "0"
+            return 0
+
+    monkeypatch.setattr(rb, "HAVE_RUST", True)
+    monkeypatch.setattr(rb, "NativeRustBackend", SuccessfulBridge)
+    source = tmp_path / "nonempty.txt"
+    source.write_text("match\n", encoding="utf-8")
+
+    result = rb.RustCoreBackend().search(
+        str(source), "match", config=SearchConfig(max_filesize="0")
+    )
+    assert result.total_matches == 1
+    assert result.routing_reason == "rust_limit_passthrough"
 
 
 @pytest.mark.parametrize(

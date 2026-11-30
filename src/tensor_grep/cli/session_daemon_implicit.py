@@ -51,14 +51,24 @@ def remove_payload(
     if deadline_monotonic is not None and owner.monotonic() >= deadline_monotonic:
         return
     try:
-        with owner.index_lock(owner._index_path(root), deadline_monotonic=deadline_monotonic):
+        with owner.index_lock(
+            owner._index_path(root),
+            deadline_monotonic=deadline_monotonic,
+            root=root,
+        ) as parent_fd:
             if deadline_monotonic is not None and owner.monotonic() >= deadline_monotonic:
                 return
-            owner._session_payload_path(root, session_id).unlink(missing_ok=True)
             records = [
-                record for record in owner._load_index(root) if record.session_id != session_id
+                record
+                for record in owner._load_index(root, parent_fd=parent_fd)
+                if record.session_id != session_id
             ]
-            owner._write_index(root, records)
+            owner._write_index(root, records, parent_fd=parent_fd)
+            owner._unlink_session_payload(
+                root,
+                owner._session_payload_path(root, session_id),
+                parent_fd=parent_fd,
+            )
     except (OSError, ValueError, owner.IndexLockTimeoutError):
         # Cleanup is best-effort under this request's budget; session-store retention is the fallback.
         pass

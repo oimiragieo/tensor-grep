@@ -48,12 +48,12 @@ def test_CliEnvironment_SearchSemantics_PreservesLegacyRoutingDetails() -> None:
     assert "a requested switch changes unsupported semantics" in normalized_content
 
 
-def test_CliEnvironment_LauncherRepair_PreservesExplicitOptIn() -> None:
+def test_CliEnvironment_LauncherRepair_IsReportOnly() -> None:
     documentation = Path(__file__).resolve().parents[2] / "docs" / "cli_environment.md"
 
     content = documentation.read_text(encoding="utf-8")
     normalized_content = " ".join(content.split())
 
-    assert "`tg repair-launcher --allow-foreign-rename`" in content
-    assert "explicitly backs up a foreign Windows `tg.exe`" in normalized_content
-    assert "verified tensor-grep front door" in normalized_content
+    assert "`tg repair-launcher`" in content
+    assert "never executes, uninstalls, renames, backs up, or overwrites" in normalized_content
+    assert "`--allow-foreign-rename` flag is retained" in normalized_content

@@ -63,7 +63,9 @@ def test_detached_upgrader_serializes_absolute_trusted_attempts(tmp_path, monkey
     monkeypatch.setattr(main.subprocess, "Popen", popen)
     main.upgrade()
     popen.assert_called_once()
-    attempts = json.loads(popen.call_args.args[0][5])
-    assert attempts
-    assert all(Path(argv[0]).is_absolute() for _, argv in attempts), attempts
-    assert next(argv[0] for label, argv in attempts if label == "uv") == str(uv)
+    attempts = json.loads(popen.call_args.args[0][7])
+    assert len(attempts) == 1
+    assert attempts[0][0] == "pip"
+    assert Path(attempts[0][1][0]).is_absolute()
+    assert Path(attempts[0][1][0]).resolve() == Path(sys.executable).resolve()
+    assert str(uv) not in attempts[0][1]

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from tensor_grep.cli._main_binding import _self
+from tensor_grep.cli._main_binding import _self as _self
 
 _MANAGED_VERSION_PROBE = (
     "import importlib.metadata as m, importlib.util as u, json, pathlib, tensor_grep; "
@@ -47,6 +48,7 @@ _MANAGED_PROFILE_PROBE = (
     "'torch':torch_present,'cuda':cuda,"
     "'torch_path':torch_path,'torch_auxiliaries':aux,'extras':features}))"
 )
+_MANAGED_INSTALL_TIMEOUT_SECONDS = 900.0
 
 
 @dataclass(frozen=True)
@@ -55,6 +57,38 @@ class ManagedCandidateProfile:
     extras: tuple[str, ...]
     cuda: str | None
     torch_auxiliaries: tuple[str, ...]
+
+
+def _run_managed_command(command: list[str]) -> None:
+    """Run an installer command without consulting PATH or leaving descendants behind."""
+    from tensor_grep.cli.native_download_stream import isolated_subprocess_environment
+    from tensor_grep.cli.process_containment import run_contained_command
+
+    run_contained_command(
+        command,
+        timeout=_MANAGED_INSTALL_TIMEOUT_SECONDS,
+        check=True,
+        cwd=str(Path(command[0]).resolve(strict=False).parent),
+        env=isolated_subprocess_environment(command[0]),
+        require_full_tree=True,
+    )
+
+
+def _run_managed_probe(
+    command: list[str], *, timeout: float = 180
+) -> subprocess.CompletedProcess[str]:
+    """Run installed package imports under the same capped whole-tree boundary as installs."""
+    from tensor_grep.cli.native_download_stream import isolated_subprocess_environment
+    from tensor_grep.cli.process_containment import run_contained_command
+
+    return run_contained_command(
+        command,
+        timeout=timeout,
+        check=True,
+        cwd=str(Path(command[0]).resolve(strict=False).parent),
+        env=isolated_subprocess_environment(command[0]),
+        require_full_tree=True,
+    )
 
 
 def _windows_profile_directory() -> Path:
@@ -104,13 +138,8 @@ def _managed_candidate_package_spec(
 def _managed_candidate_profile(executable: Path | str) -> ManagedCandidateProfile:
     """Read the installed managed interpreter's package and torch profile in isolation."""
     try:
-        result = _self.subprocess.run(
+        result = _run_managed_probe(
             [str(executable), "-I", "-c", _MANAGED_PROFILE_PROBE],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=True,
             timeout=180,
         )
     except Exception as exc:
@@ -172,6 +201,8 @@ def _run_managed_candidate_install(
     source_torch_auxiliaries: tuple[str, ...] = (),
     source_extras: tuple[str, ...] | None = None,
 ) -> str:
+    from tensor_grep.cli.pip_isolation import config_blind_pip_command
+
     package_spec = (
         _managed_candidate_package_spec(package_spec)
         if source_extras is None
@@ -196,52 +227,22 @@ def _run_managed_candidate_install(
                 source_torch_auxiliaries,
                 pip_fallback=True,
             )
-    attempts = [
-        (
-            "uv",
-            [
-                "uv",
-                "pip",
-                "install",
-                "--python",
-                str(candidate_python),
-                "--link-mode",
-                "copy",
-                "--upgrade-package",
-                "tensor-grep",
-                package_spec,
-            ],
-        ),
-        (
-            "pip",
-            [
-                str(candidate_python),
-                "-m",
-                "pip",
-                "install",
-                "--no-cache-dir",
-                package_spec,
-            ],
-        ),
-    ]
-    errors: list[str] = []
-    for label, command in attempts:
-        try:
-            _self.subprocess.run(
-                command,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                check=True,
-            )
-            return label
-        except FileNotFoundError as exc:
-            errors.append(f"{label}: {exc}")
-        except _self.subprocess.CalledProcessError as exc:
-            detail = (exc.stderr or exc.stdout or str(exc)).strip()
-            errors.append(f"{label}: {detail}")
-    raise RuntimeError("managed candidate package install failed: " + "; ".join(errors))
+    command = config_blind_pip_command(
+        candidate_python,
+        [
+            "install",
+            "--no-cache-dir",
+            "--index-url",
+            "https://pypi.org/simple",
+            package_spec,
+        ],
+    )
+    try:
+        _run_managed_command(command)
+    except Exception as exc:
+        detail = (getattr(exc, "stderr", None) or getattr(exc, "stdout", None) or str(exc)).strip()
+        raise RuntimeError(f"managed candidate package install failed: pip: {detail}") from exc
+    return "pip"
 
 
 def _install_managed_torch(
@@ -251,54 +252,25 @@ def _install_managed_torch(
     *,
     pip_fallback: bool = False,
 ) -> None:
+    from tensor_grep.cli.pip_isolation import config_blind_pip_command
+
     packages = ["torch", *auxiliaries]
-    uv = [
-        "uv",
-        "pip",
-        "install",
-        "--python",
-        str(candidate_python),
-        *packages,
-        "--link-mode",
-        "copy",
-        "--index-url",
-        index_url,
-    ]
-    pip = [str(candidate_python), "-m", "pip", "install", *packages, "--index-url", index_url]
-    if not pip_fallback:
-        _self.subprocess.run(
-            uv, capture_output=True, text=True, encoding="utf-8", errors="replace", check=True
-        )
-        return
-    errors: list[str] = []
-    for label, command in (("uv", uv), ("pip", pip)):
-        try:
-            _self.subprocess.run(
-                command,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                check=True,
-            )
-            return
-        except FileNotFoundError as exc:
-            errors.append(f"{label}: {exc}")
-        except _self.subprocess.CalledProcessError as exc:
-            detail = (exc.stderr or exc.stdout or str(exc)).strip()
-            errors.append(f"{label}: {detail}")
-    raise RuntimeError("managed CPU torch install failed: " + "; ".join(errors))
+    del pip_fallback  # Kept for private-call compatibility; PATH fallbacks are forbidden.
+    command = config_blind_pip_command(
+        candidate_python,
+        ["install", "--no-cache-dir", *packages, "--index-url", index_url],
+    )
+    try:
+        _run_managed_command(command)
+    except Exception as exc:
+        detail = (getattr(exc, "stderr", None) or getattr(exc, "stdout", None) or str(exc)).strip()
+        raise RuntimeError(f"managed torch install failed: pip: {detail}") from exc
 
 
 def _managed_cuda_profile(executable: str) -> str | None:
     try:
-        result = _self.subprocess.run(
+        result = _run_managed_probe(
             [str(executable), "-I", "-c", "import torch; print(torch.version.cuda or '')"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=True,
             timeout=180,
         )
     except Exception as exc:
@@ -323,13 +295,8 @@ def _verify_managed_candidate_python(
     expected_torch_auxiliaries: tuple[str, ...] = (),
 ) -> None:
     try:
-        result = _self.subprocess.run(
+        result = _run_managed_probe(
             [str(candidate_python), "-I", "-c", _MANAGED_VERSION_PROBE],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=True,
             timeout=180,
         )
     except Exception as exc:
@@ -383,30 +350,8 @@ def _verify_managed_candidate_python(
 
 
 def _create_managed_candidate_venv(source_python: Path, venv_path: Path) -> None:
-    """Create the staged candidate venv via uv with python -m venv fallback."""
+    """Create the staged candidate venv with the verified source interpreter."""
     try:
-        _self.subprocess.run(
-            [
-                "uv",
-                "venv",
-                "--python",
-                str(source_python),
-                "--link-mode",
-                "copy",
-                str(venv_path),
-            ],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=True,
-        )
-    except (FileNotFoundError, _self.subprocess.CalledProcessError):
-        _self.subprocess.run(
-            [str(source_python), "-m", "venv", str(venv_path)],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=True,
-        )
+        _run_managed_command([str(source_python), "-I", "-m", "venv", str(venv_path)])
+    except Exception as exc:
+        raise RuntimeError(f"managed candidate venv creation failed: {exc}") from exc

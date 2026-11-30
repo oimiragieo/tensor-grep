@@ -1,5 +1,11 @@
+import os
+import sys
+from contextlib import contextmanager
+from types import ModuleType
+
 import pytest
 
+from tensor_grep.backends.base import BackendExecutionError
 from tensor_grep.backends.stringzilla_backend import StringZillaBackend
 from tensor_grep.core.config import SearchConfig
 
@@ -251,6 +257,73 @@ def test_stringzilla_invalidates_persistent_trigram_index_when_file_changes(tmp_
     assert build_calls["count"] == 1
 
 
+def test_stringzilla_invalidates_same_size_rewrite_with_restored_mtime(tmp_path, monkeypatch):
+    cache_dir = tmp_path / "sz-cache"
+    monkeypatch.setenv("TENSOR_GREP_STRING_INDEX_DIR", str(cache_dir))
+    monkeypatch.setenv("TENSOR_GREP_STRING_INDEX", "1")
+    StringZillaBackend._clear_shared_caches()
+
+    log_file = tmp_path / "identity.log"
+    log_file.write_text("alpha old\n", encoding="utf-8", newline="\n")
+    original_stat = log_file.stat()
+    # Freeze every metadata field consumed by the signature. The test can pass only if
+    # the content token detects the rewrite; ctime/inode cannot accidentally rescue it.
+    monkeypatch.setattr(
+        "tensor_grep.backends.stringzilla_backend.os.fstat", lambda _fd: original_stat
+    )
+    first_backend = StringZillaBackend()
+    signature_before = first_backend._build_file_signature(str(log_file))
+    first = first_backend.search(str(log_file), "alpha", config=SearchConfig(fixed_strings=True))
+    assert first.total_matches == 1
+
+    # Force the second lookup through the persisted cache while preserving the two
+    # freshness fields used before this regression fix.
+    StringZillaBackend._clear_shared_caches()
+    log_file.write_text("bravo new\n", encoding="utf-8", newline="\n")
+    os.utime(log_file, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+    current_stat = log_file.stat()
+    assert current_stat.st_dev == original_stat.st_dev
+    assert current_stat.st_ino == original_stat.st_ino
+    assert current_stat.st_mtime_ns == original_stat.st_mtime_ns
+    assert current_stat.st_size == original_stat.st_size
+    second_backend = StringZillaBackend()
+    signature_after = second_backend._build_file_signature(str(log_file))
+    assert signature_after != signature_before, "fixture did not change cache identity"
+
+    second = second_backend.search(str(log_file), "bravo", config=SearchConfig(fixed_strings=True))
+
+    assert second.total_matches == 1
+    assert second.matches[0].text == "bravo new"
+    assert second.routing_reason == "stringzilla_fixed_strings_index"
+
+
+def test_stringzilla_does_not_publish_old_lines_under_new_digest(tmp_path, monkeypatch):
+    cache_dir = tmp_path / "sz-cache"
+    monkeypatch.setenv("TENSOR_GREP_STRING_INDEX_DIR", str(cache_dir))
+    monkeypatch.setenv("TENSOR_GREP_STRING_INDEX", "1")
+    StringZillaBackend._clear_shared_caches()
+    backend = StringZillaBackend()
+    log_file = tmp_path / "raced.log"
+    log_file.write_text("alpha old\n", encoding="utf-8", newline="\n")
+    build_index = backend._build_line_trigram_index
+
+    def rewrite_after_build(lines):
+        result = build_index(lines)
+        log_file.write_text("bravo new\n", encoding="utf-8", newline="\n")
+        return result
+
+    monkeypatch.setattr(backend, "_build_line_trigram_index", rewrite_after_build)
+    first = backend.search(str(log_file), "alpha", config=SearchConfig(fixed_strings=True))
+    assert first.total_matches == 1
+
+    monkeypatch.setattr(backend, "_build_line_trigram_index", build_index)
+    second = backend.search(str(log_file), "bravo", config=SearchConfig(fixed_strings=True))
+
+    assert second.total_matches == 1
+    assert second.matches[0].text == "bravo new"
+    assert second.routing_reason == "stringzilla_fixed_strings_index"
+
+
 def test_stringzilla_cache_hit_search_uses_sorted_posting_intersection(tmp_path, monkeypatch):
     cache_dir = tmp_path / "sz-cache"
     monkeypatch.setenv("TENSOR_GREP_STRING_INDEX_DIR", str(cache_dir))
@@ -427,6 +500,7 @@ def test_stringzilla_in_memory_index_cache_obeys_entry_cap(tmp_path, monkeypatch
             False,
             [f"needle {index}"],
             {"nee": [0]},
+            backend._build_file_signature(str(path))[-1],
         )
 
     cache = StringZillaBackend._shared_index_cache
@@ -473,3 +547,76 @@ def test_stringzilla_undecodable_text_carries_an_incomplete_reason(tmp_path, mon
         r = StringZillaBackend().search(str(f), pattern, SearchConfig(fixed_strings=True))
         assert r.result_incomplete and r.incomplete_reason, pattern
         assert "lat.txt" in r.incomplete_reason
+
+
+def test_stringzilla_refuses_leaf_swapped_to_symlink_at_open(tmp_path, monkeypatch) -> None:
+    from tensor_grep.backends import stringzilla_backend as module
+
+    candidate = tmp_path / "candidate.log"
+    candidate.write_text("ordinary\n", encoding="utf-8")
+    outside = tmp_path / "outside.log"
+    outside.write_text("SECRET_BOUNDARY_MARKER\n", encoding="utf-8")
+    real_open = module._open_search_file
+    monkeypatch.setitem(sys.modules, "stringzilla", ModuleType("stringzilla"))
+
+    @contextmanager
+    def swap_then_open(path):
+        candidate.unlink()
+        try:
+            candidate.symlink_to(outside)
+        except OSError as exc:
+            pytest.skip(f"file symlink unavailable: {exc}")
+        with real_open(path) as stream:
+            yield stream
+
+    monkeypatch.setattr(module, "_open_search_file", swap_then_open)
+    with pytest.raises(BackendExecutionError, match="StringZillaBackend failed"):
+        StringZillaBackend().search(
+            str(candidate), "SECRET_BOUNDARY_MARKER", SearchConfig(fixed_strings=True)
+        )
+    assert outside.read_text(encoding="utf-8") == "SECRET_BOUNDARY_MARKER\n"
+
+
+def test_stringzilla_signature_and_search_share_one_open(tmp_path, monkeypatch) -> None:
+    from tensor_grep.backends import stringzilla_backend as module
+
+    source = tmp_path / "source.log"
+    source.write_text("needle here\n", encoding="utf-8")
+    monkeypatch.setenv("TENSOR_GREP_STRING_INDEX_DIR", str(tmp_path / "cache"))
+    real_open = module._open_search_file
+    monkeypatch.setitem(sys.modules, "stringzilla", ModuleType("stringzilla"))
+    opens = 0
+
+    @contextmanager
+    def counted_open(path):
+        nonlocal opens
+        opens += 1
+        with real_open(path) as stream:
+            yield stream
+
+    monkeypatch.setattr(module, "_open_search_file", counted_open)
+    result = StringZillaBackend().search(str(source), "needle", SearchConfig(fixed_strings=True))
+
+    assert result.total_matches == 1
+    assert opens == 1
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFO replacement requires POSIX")
+def test_stringzilla_refuses_leaf_swapped_to_fifo_at_open(tmp_path, monkeypatch) -> None:
+    from tensor_grep.backends import stringzilla_backend as module
+
+    candidate = tmp_path / "candidate.log"
+    candidate.write_text("ordinary\n", encoding="utf-8")
+    real_open = module._open_search_file
+    monkeypatch.setitem(sys.modules, "stringzilla", ModuleType("stringzilla"))
+
+    @contextmanager
+    def swap_then_open(path):
+        candidate.unlink()
+        os.mkfifo(candidate)
+        with real_open(path) as stream:
+            yield stream
+
+    monkeypatch.setattr(module, "_open_search_file", swap_then_open)
+    with pytest.raises(BackendExecutionError, match="StringZillaBackend failed"):
+        StringZillaBackend().search(str(candidate), "ordinary", SearchConfig(fixed_strings=True))

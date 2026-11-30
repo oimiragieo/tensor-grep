@@ -1,97 +1,156 @@
-"""Native AST rewrite (plan/apply/diff) and trigram index-search ENGINE: pure
-computation/subprocess helpers with no MCP tool decorators.
-
-Split out of mcp_server.py (late-bound module attribute reads) as a
-pure code move: no wire-surface change. Every relocated function keeps its original
-``_self.NAME(...)`` calls verbatim, but ``_self`` here is bound to the mcp_server module
-object (not this one) -- so a test that does
-``monkeypatch.setattr(mcp_server, "resolve_native_tg_binary", fake)`` keeps working
-exactly as it did before the split. The MCP tool wrappers that call into this engine
-(tg_rewrite_plan/apply/diff, tg_index_search, tg_ruleset_scan, tg_audit_*,
-tg_review_bundle_*, tg_checkpoint_*) live in the sibling module mcp_audit_tools.py,
-which imports the public/plain names below directly (none of them are monkeypatched in
-this repo's test suite -- scripts/bare_call_ratchet.py confirms 0 bare calls to a
-patched name repo-wide).
-
-Everything imported directly below (``_confine_mcp_path``, ``_mcp_root``,
-``_envelope_base``, ...) is NOT part of the bare-call locked set, for the same reason.
-"""
+"""Native AST rewrite and index-search subprocess helpers."""
 
 import hashlib
 import json
 import os
 import subprocess
 import sys
-from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from tensor_grep.cli._index_lock import WriteAuthorization, write_authorizations
+from tensor_grep.cli._index_lock import WriteAuthorization, file_identity
 from tensor_grep.cli.incompleteness import disclosed_incomplete
 from tensor_grep.cli.mcp_arg_validation import unsupported_ast_language_message
 from tensor_grep.cli.mcp_artifact_guard import (
     _authorize_artifact_write_path as _authorize_artifact_write_path,
 )
+from tensor_grep.cli.mcp_primary_path import (
+    _native_directory_identity as _native_directory_identity,
+)
+from tensor_grep.cli.mcp_primary_path import (
+    _native_file_identity as _native_file_identity,
+)
+from tensor_grep.cli.mcp_primary_path import (
+    _primary_apply_option_refusal as _primary_apply_option_refusal,
+)
+from tensor_grep.cli.mcp_primary_path import (
+    _primary_path_authorization as _primary_path_authorization,
+)
+from tensor_grep.cli.mcp_primary_path import (
+    _primary_path_authorization_json as _primary_path_authorization_json,
+)
+from tensor_grep.cli.mcp_primary_path import (
+    _restore_primary_diff_paths as _restore_primary_diff_paths,
+)
+from tensor_grep.cli.mcp_primary_path import (
+    _restore_primary_rewrite_paths as _restore_primary_rewrite_paths,
+)
+from tensor_grep.cli.mcp_rewrite_digest import (
+    _compute_plan_digest as _compute_plan_digest,
+)
+from tensor_grep.cli.mcp_rewrite_digest import (
+    _normalize_plan_digest_path as _normalize_plan_digest_path,
+)
+from tensor_grep.cli.mcp_rewrite_digest import (
+    _plan_edit_site_signatures as _plan_edit_site_signatures,
+)
+from tensor_grep.cli.mcp_rewrite_digest import (
+    _plan_match_count as _plan_match_count,
+)
+from tensor_grep.cli.mcp_rewrite_digest import (
+    _stamp_plan_digest as _stamp_plan_digest,
+)
+from tensor_grep.io.confined import read_confined
 
 if TYPE_CHECKING:
     from tensor_grep.cli import mcp_server as _self
 else:
     _self = sys.modules["tensor_grep.cli.mcp_server"]
 
-from tensor_grep.cli.mcp_server import (
+# Keep these late-bound re-exports compact so this split module stays reviewable.
+from tensor_grep.cli.mcp_server import (  # noqa: I001
     _INDEX_ROUTING_BACKEND as _INDEX_ROUTING_BACKEND,
-)
-from tensor_grep.cli.mcp_server import (
     _INDEX_ROUTING_REASON as _INDEX_ROUTING_REASON,
-)
-from tensor_grep.cli.mcp_server import (
     _NATIVE_TG_REMEDIATION as _NATIVE_TG_REMEDIATION,
-)
-from tensor_grep.cli.mcp_server import (
     _PLAN_DIGEST_VERSION as _PLAN_DIGEST_VERSION,
-)
-from tensor_grep.cli.mcp_server import (
     _REWRITE_INTERNAL_ERROR_SIGNATURES as _REWRITE_INTERNAL_ERROR_SIGNATURES,
-)
-from tensor_grep.cli.mcp_server import (
     _REWRITE_IO_ERROR_SIGNATURES as _REWRITE_IO_ERROR_SIGNATURES,
-)
-from tensor_grep.cli.mcp_server import (
     _REWRITE_PATTERN_ERROR_SIGNATURES as _REWRITE_PATTERN_ERROR_SIGNATURES,
-)
-from tensor_grep.cli.mcp_server import (
     _REWRITE_ROUTING_BACKEND as _REWRITE_ROUTING_BACKEND,
-)
-from tensor_grep.cli.mcp_server import (
     _REWRITE_ROUTING_REASON as _REWRITE_ROUTING_REASON,
-)
-from tensor_grep.cli.mcp_server import (
     _WINDOWS_VARIADIC_METAVAR_RE as _WINDOWS_VARIADIC_METAVAR_RE,
-)
-from tensor_grep.cli.mcp_server import (
     PathConfinementError as PathConfinementError,
-)
-from tensor_grep.cli.mcp_server import (
-    _confine_read_path as _confine_read_path,
-)
-from tensor_grep.cli.mcp_server import (
     _confine_write_path as _confine_write_path,
-)
-from tensor_grep.cli.mcp_server import (
     _envelope_base as _envelope_base,
-)
-from tensor_grep.cli.mcp_server import (
     _log_tool_exception as _log_tool_exception,
-)
-from tensor_grep.cli.mcp_server import (
     _mcp_root as _mcp_root,
-)
-from tensor_grep.cli.mcp_server import (
+    _mcp_scoped_path as _mcp_scoped_path,
+    _read_confined_mcp_path as _read_confined_mcp_path,
     _record_generated_audit_manifest as _record_generated_audit_manifest,
-)
-from tensor_grep.cli.mcp_server import (
     _safe_exception_class_name as _safe_exception_class_name,
 )
+
+_MCP_AUDIT_MANIFEST_AUTH_ENV = "TG_MCP_AUDIT_MANIFEST_AUTHORIZATION"
+_MCP_PRIMARY_PATH_AUTH_ENV = "TG_MCP_PRIMARY_PATH_AUTHORIZATION"
+_MCP_AUTHORIZED_MANIFEST_MAX_BYTES = 256 * 1024 * 1024
+
+
+def _manifest_authorization_json(authorization: WriteAuthorization) -> str:
+    """Serialize the checked manifest object/parent identity for the native child.
+
+    Existing manifests also carry a content digest.  Rust compares that digest through its
+    retained no-follow handle, so a replacement between the Python check and child startup is
+    refused even though OS file-identity representations differ across runtimes.
+    """
+    expected_sha256: str | None = None
+    expected_file_identity: tuple[str, str] | None = None
+    if authorization.identity is not None:
+        path = Path(authorization.path)
+        if file_identity(path) != authorization.identity:
+            raise OSError("authorized audit manifest changed before native execution")
+        if authorization.identity[2] > _MCP_AUTHORIZED_MANIFEST_MAX_BYTES:
+            raise OSError("authorized audit manifest exceeds the native authorization limit")
+        manifest_bytes = read_confined(
+            path.parent,
+            path,
+            _MCP_AUTHORIZED_MANIFEST_MAX_BYTES,
+            require_single_link=True,
+        )
+        if file_identity(path) != authorization.identity:
+            raise OSError("authorized audit manifest changed before native execution")
+        expected_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
+        expected_file_identity = _native_file_identity(
+            path,
+            authorization.identity,
+            label="file",
+        )
+
+    ancestor = None
+    if authorization.ancestor is not None:
+        ancestor_path = Path(authorization.ancestor[0])
+        ancestor = {
+            "path": str(ancestor_path),
+            "identity": list(
+                _native_directory_identity(
+                    ancestor_path,
+                    authorization.ancestor[1],
+                    label="ancestor",
+                )
+            ),
+        }
+    parent_identity = None
+    if authorization.parent_identity is not None:
+        parent_identity = list(
+            _native_directory_identity(
+                Path(authorization.path).parent,
+                authorization.parent_identity,
+                label="parent",
+            )
+        )
+    return json.dumps(
+        {
+            "version": 2,
+            "path": authorization.path,
+            "expected_sha256": expected_sha256,
+            "expected_file_identity": (
+                list(expected_file_identity) if expected_file_identity is not None else None
+            ),
+            "parent_identity": parent_identity,
+            "ancestor": ancestor,
+        },
+        separators=(",", ":"),
+        sort_keys=True,
+    )
 
 
 def _rewrite_envelope() -> dict[str, Any]:
@@ -304,7 +363,14 @@ def _review_bundle_error(message: str, *, code: str, routing_reason: str) -> str
     return json.dumps(payload, indent=2)
 
 
-def _ruleset_scan_error(message: str, *, code: str, ruleset: str | None, path: str) -> str:
+def _ruleset_scan_error(
+    message: str,
+    *,
+    code: str,
+    ruleset: str | None,
+    path: str,
+    retryable: bool = False,
+) -> str:
     payload = _envelope_base(
         routing_backend="AstBackend",
         routing_reason="builtin-ruleset-scan",
@@ -313,6 +379,8 @@ def _ruleset_scan_error(message: str, *, code: str, ruleset: str | None, path: s
     payload["ruleset"] = ruleset
     payload["path"] = str(Path(path).expanduser())
     payload["error"] = {"code": code, "message": message}
+    if retryable:
+        payload["error"]["retryable"] = True
     payload["incomplete"] = {
         "status": True,
         "cause": "error",
@@ -368,103 +436,6 @@ def _normalize_index_search_json_payload(payload: object, *, pattern: str, path:
     return json.dumps(normalized, indent=2)
 
 
-def _normalize_plan_digest_path(file_value: object) -> str:
-    if not isinstance(file_value, str) or not file_value.strip():
-        return ""
-    try:
-        return Path(file_value).expanduser().as_posix()
-    except (OSError, ValueError):
-        return file_value
-
-
-def _plan_edit_site_signatures(plan_payload: dict[str, Any]) -> list[str] | None:
-    """Return one stable signature per planned edit site, or None if unparseable.
-
-    Each signature binds the touched file path, the byte range, and a hash of the
-    site's current pre-image text (``original_text``). The native engine derives
-    ``original_text`` from the file as it exists right now, so any change to the
-    underlying bytes at that site changes the signature.
-    """
-    edits = plan_payload.get("edits")
-    if not isinstance(edits, list):
-        return None
-    signatures: list[str] = []
-    for edit in edits:
-        if not isinstance(edit, dict):
-            return None
-        file_token = _normalize_plan_digest_path(edit.get("file"))
-        byte_range = edit.get("byte_range")
-        if isinstance(byte_range, dict):
-            start = byte_range.get("start")
-            end = byte_range.get("end")
-        else:
-            start = None
-            end = None
-        original_text = edit.get("original_text")
-        original_token = original_text if isinstance(original_text, str) else ""
-        pre_image = hashlib.sha256(original_token.encode("utf-8")).hexdigest()
-        signatures.append(f"{file_token}\x1f{start}\x1f{end}\x1f{pre_image}")
-    signatures.sort()
-    return signatures
-
-
-def _compute_plan_digest(plan_payload: object) -> str | None:
-    """Compute a stable digest binding the request to the previewed pre-image.
-
-    Returns None when the payload is an error or does not carry a parseable edit
-    list (so callers can skip digest stamping/enforcement instead of guessing).
-    """
-    if not isinstance(plan_payload, dict) or plan_payload.get("error"):
-        return None
-    site_signatures = _plan_edit_site_signatures(plan_payload)
-    if site_signatures is None:
-        return None
-    pattern = str(plan_payload.get("pattern", "")).strip()
-    replacement = str(plan_payload.get("replacement", "")).strip()
-    lang = str(plan_payload.get("lang", "")).strip().casefold()
-    hasher = hashlib.sha256()
-    hasher.update(_PLAN_DIGEST_VERSION.encode("utf-8"))
-    for component in (pattern, replacement, lang):
-        hasher.update(b"\x1e")
-        hasher.update(component.encode("utf-8"))
-    hasher.update(b"\x1d")
-    hasher.update(str(len(site_signatures)).encode("utf-8"))
-    for signature in site_signatures:
-        hasher.update(b"\x1e")
-        hasher.update(signature.encode("utf-8"))
-    return hasher.hexdigest()
-
-
-def _plan_match_count(plan_payload: object) -> int | None:
-    if not isinstance(plan_payload, dict):
-        return None
-    total_edits = plan_payload.get("total_edits")
-    if isinstance(total_edits, int) and not isinstance(total_edits, bool):
-        return total_edits
-    edits = plan_payload.get("edits")
-    if isinstance(edits, list):
-        return len(edits)
-    return None
-
-
-def _stamp_plan_digest(plan_json: str) -> str:
-    """Stamp plan_digest/match_count onto a successful plan JSON string."""
-    try:
-        plan_payload = json.loads(plan_json)
-    except json.JSONDecodeError:
-        return plan_json
-    if not isinstance(plan_payload, dict) or plan_payload.get("error"):
-        return plan_json
-    digest = _compute_plan_digest(plan_payload)
-    if digest is None:
-        return plan_json
-    plan_payload["plan_digest"] = digest
-    match_count = _plan_match_count(plan_payload)
-    if match_count is not None:
-        plan_payload.setdefault("match_count", match_count)
-    return json.dumps(plan_payload, indent=2)
-
-
 def _plan_drift_detail(
     *,
     expected_plan_digest: str | None,
@@ -507,7 +478,13 @@ def _extract_rewrite_error_message(
     return fallback
 
 
-def _validate_rewrite_inputs(pattern: str, lang: str, path: str) -> str | None:
+def _validate_rewrite_inputs(
+    pattern: str,
+    lang: str,
+    path: str,
+    *,
+    primary_authorized: bool = False,
+) -> str | None:
     if not pattern.strip():
         return "Pattern must not be empty."
     if not lang.strip():
@@ -525,17 +502,7 @@ def _validate_rewrite_inputs(pattern: str, lang: str, path: str) -> str | None:
         return f"Unsupported language: {normalized}"
     if not path.strip():
         return "Path must not be empty."
-    if not Path(path).expanduser().exists():
-        return f"Path not found: {path}"
-    return None
-
-
-def _validate_index_search_inputs(pattern: str, path: str) -> str | None:
-    if not pattern.strip():
-        return "Pattern must not be empty."
-    if not path.strip():
-        return "Path must not be empty."
-    if not Path(path).expanduser().exists():
+    if not primary_authorized and not Path(path).expanduser().exists():
         return f"Path not found: {path}"
     return None
 
@@ -613,15 +580,20 @@ def _build_index_search_command(*, pattern: str, path: str, native_binary: str |
 
 
 def _run_rewrite_subprocess(
-    command: list[str], *, stdout_is_diagnostic: bool = False
+    command: list[str],
+    *,
+    stdout_is_diagnostic: bool = False,
+    write_authorization: WriteAuthorization | None = None,
+    primary_authorization: dict[str, Any] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     import sys
 
     from tensor_grep.cli.frontdoor_hops import FrontdoorHopLimitError, next_hop_env
+    from tensor_grep.cli.process_containment import run_contained_command
     from tensor_grep.cli.subprocess_policy import (
+        configured_subprocess_timeout_seconds,
         decode_diagnostic_output,
         decode_protocol_output,
-        run_subprocess,
     )
 
     try:
@@ -631,14 +603,30 @@ def _run_rewrite_subprocess(
         # OSError to a sanitized `execution_failed` envelope.
         raise OSError("TG_FRONTDOOR_HOPS limit reached; native tg not spawned") from exc
     env["TG_SIDECAR_PYTHON"] = sys.executable
-    completed = run_subprocess(
-        command,
-        capture_output=True,
-        stdin=subprocess.DEVNULL,
-        text=False,
-        check=False,
-        env=env,
-    )
+    # Never inherit a caller-forged authorization.  Only the guard result for this request may
+    # cross the process boundary.
+    env.pop(_MCP_AUDIT_MANIFEST_AUTH_ENV, None)
+    env.pop(_MCP_PRIMARY_PATH_AUTH_ENV, None)
+    if write_authorization is not None:
+        env[_MCP_AUDIT_MANIFEST_AUTH_ENV] = _manifest_authorization_json(write_authorization)
+    if primary_authorization is not None:
+        env[_MCP_PRIMARY_PATH_AUTH_ENV] = _primary_path_authorization_json(primary_authorization)
+    try:
+        completed = run_contained_command(
+            command,
+            timeout=configured_subprocess_timeout_seconds(
+                env_var="TG_MCP_REWRITE_TIMEOUT_SECONDS",
+                default=600.0,
+            ),
+            check=False,
+            env=env,
+            require_full_tree=(
+                write_authorization is not None or "--apply" in command or "--index" in command
+            ),
+            decode_output=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise OSError("MCP rewrite subprocess exceeded its deadline") from exc
     stderr = decode_diagnostic_output(completed.stderr)
     if stdout_is_diagnostic:
         stdout = decode_diagnostic_output(completed.stdout)
@@ -660,16 +648,16 @@ def _run_rewrite_subprocess(
 
 
 def _execute_rewrite_json_command(
-    command: list[str], write_authorization: WriteAuthorization | None = None
+    command: list[str],
+    write_authorization: WriteAuthorization | None = None,
+    primary_authorization: dict[str, Any] | None = None,
 ) -> str:
     try:
-        write_scope = (
-            write_authorizations([write_authorization])
-            if write_authorization is not None
-            else nullcontext()
+        completed = _self._run_rewrite_subprocess(
+            command,
+            write_authorization=write_authorization,
+            primary_authorization=primary_authorization,
         )
-        with write_scope:
-            completed = _self._run_rewrite_subprocess(command)
     except FileNotFoundError as exc:
         _log_tool_exception("rewrite_subprocess", exc)
         return _rewrite_error(
@@ -716,6 +704,10 @@ def _execute_rewrite_json_command(
             "Rewrite command produced invalid JSON output.", code="invalid_output"
         )
 
+    if primary_authorization is not None:
+        payload = json.loads(
+            _restore_primary_rewrite_paths(json.dumps(payload), primary_authorization)
+        )
     _record_generated_audit_manifest(payload)
     return _normalize_rewrite_json_payload(payload)
 
@@ -830,6 +822,7 @@ def _produce_rewrite_plan_json(
     replacement: str,
     lang: str,
     path: str,
+    primary_authorization: dict[str, Any] | None = None,
 ) -> str:
     """Run a rewrite plan and return its raw (un-stamped) JSON string.
 
@@ -839,6 +832,12 @@ def _produce_rewrite_plan_json(
     """
     native_tg, _native_error = _self._resolve_native_tg_binary_for_mcp()
     if native_tg is None:
+        if primary_authorization is not None:
+            return _native_unavailable_error(
+                tool="tg_rewrite_plan",
+                payload=_rewrite_envelope(),
+                message="tg_rewrite_plan requires native path authorization for MCP-scoped paths.",
+            )
         if not _self._embedded_rewrite_available():
             return _native_unavailable_error(
                 tool="tg_rewrite_plan",
@@ -863,7 +862,7 @@ def _produce_rewrite_plan_json(
         mode="plan",
         native_binary=native_tg,
     )
-    return _execute_rewrite_json_command(command)
+    return _execute_rewrite_json_command(command, primary_authorization=primary_authorization)
 
 
 def execute_rewrite_plan_json(
@@ -872,9 +871,15 @@ def execute_rewrite_plan_json(
     replacement: str,
     lang: str,
     path: str = ".",
+    primary_authorization: dict[str, Any] | None = None,
 ) -> tuple[str, int]:
     try:
-        validation_error = _self._validate_rewrite_inputs(pattern, lang, path)
+        validation_error = _self._validate_rewrite_inputs(
+            pattern,
+            lang,
+            path,
+            primary_authorized=primary_authorization is not None,
+        )
         if validation_error:
             exit_code = 2 if validation_error.startswith("Unsupported language:") else 1
             return _rewrite_error(validation_error, code="invalid_input"), exit_code
@@ -886,6 +891,7 @@ def execute_rewrite_plan_json(
             replacement=replacement,
             lang=lang,
             path=path,
+            primary_authorization=primary_authorization,
         )
 
         rewrite_payload = json.loads(rewrite_json)
@@ -914,6 +920,7 @@ def _check_apply_plan_drift(
     path: str,
     expected_plan_digest: str | None,
     expected_match_count: int | None,
+    primary_authorization: dict[str, Any] | None = None,
 ) -> str | None:
     """Return a ``plan_drift`` error JSON when the live plan diverges, else None.
 
@@ -926,6 +933,7 @@ def _check_apply_plan_drift(
         replacement=replacement,
         lang=lang,
         path=path,
+        primary_authorization=primary_authorization,
     )
     try:
         plan_payload = json.loads(plan_json)
@@ -1010,22 +1018,45 @@ def execute_rewrite_apply_json(
     expected_plan_digest: str | None = None,
     expected_match_count: int | None = None,
     allow_validation_commands: bool = False,
+    primary_authorization: dict[str, Any] | None = None,
 ) -> tuple[str, int]:
     from tensor_grep.cli.apply_policy import (
         PolicyCommandsNotAllowedError,
         PolicyValidationError,
+        _decode_json_object,
         evaluate_apply_policy,
         load_apply_policy,
     )
 
-    validation_error = _self._validate_rewrite_inputs(pattern, lang, path)
+    validation_error = _self._validate_rewrite_inputs(
+        pattern,
+        lang,
+        path,
+        primary_authorized=primary_authorization is not None,
+    )
     if validation_error:
         return _rewrite_error(validation_error, code="invalid_input"), 1
     pattern = _restore_variadic_metavar_escaping(pattern)
     replacement = _restore_variadic_metavar_escaping(replacement)
 
-    # Validate the named destination before checkpoint creation or native execution. The Rust
-    # writer does not consume Python WriteAuthorization, so a native symlink/no-clobber race remains.
+    primary_option_error = (
+        _primary_apply_option_refusal(checkpoint=checkpoint, lint_cmd=lint_cmd, test_cmd=test_cmd)
+        if primary_authorization is not None
+        else None
+    )
+    if primary_option_error is not None:
+        return (
+            _rewrite_error(
+                primary_option_error,
+                code="unsupported_option",
+                retryable=False,
+            ),
+            1,
+        )
+
+    # Validate the named destination before checkpoint creation or native execution.  The exact
+    # authorization is serialized into the native child's environment and consumed by its
+    # retained-handle writer; a Python-only write scope cannot bind a separate process.
     manifest_auth: WriteAuthorization | None = None
     if audit_manifest is not None:
         try:
@@ -1071,47 +1102,85 @@ def execute_rewrite_apply_json(
             path=path,
             expected_plan_digest=expected_plan_digest,
             expected_match_count=expected_match_count,
+            primary_authorization=primary_authorization,
         )
         if drift_error is not None:
             return drift_error, 1
 
     loaded_policy = None
     if policy is not None:
-        # round-7 security : policy is a caller-named
-        # JSON file path read by load_apply_policy below -- unconfined it is a file-existence +
-        # JSON-schema read-oracle over any path reachable from any MCP client
-        # (PolicyValidationError.details echoes back which required fields are missing/
-        # malformed, and a non-JSON file's json.JSONDecodeError message), same class as
-        # tg_classify_logs.file_path / tg_ruleset_scan's baseline_path/suppressions_path.
-        # Anchor to the REWRITE SCAN ROOT (path), not cwd: a policy file for THIS apply
-        # operation legitimately lives under the scanned tree (mirrors baseline_path/
-        # suppressions_path's scan_root anchor on tg_ruleset_scan, not audit_manifest's cwd
-        # anchor). Forward the RESOLVED path so load_apply_policy reads the same
-        # anchor-validated location this check validated.
-        policy_anchor = Path(path).expanduser().resolve()
-        # `path` may be a single FILE (a targeted rewrite), not a directory. A file has no
-        # descendants, so confining the policy under the file itself fail-closed-REJECTS a
-        # legitimately co-located policy (e.g. path=src/foo.py, policy=src/policy.json). Anchor
-        # to the target's parent directory when path is not a directory, so a co-located policy
-        # is allowed while a traversal escape (policy=../../etc/passwd) is still rejected -- the
-        # confinement scope is the apply target's own directory subtree, which the caller is
-        # already rewriting .
-        if not policy_anchor.is_dir():
-            policy_anchor = policy_anchor.parent
+        # Policy JSON is caller-named input; bind it beneath the rewrite scan root.
+        trusted_root = _mcp_root()
+        if primary_authorization is not None:
+            # MCP authorization already fixes a single regular file and its parent scope.
+            # Reclassifying the caller path with Path.is_dir() would reopen the name after
+            # confinement and could observe a replacement object.
+            policy_anchor_value = primary_authorization.get("scope")
+            if not isinstance(policy_anchor_value, str):
+                return _rewrite_error("Invalid primary path authorization", code="invalid_input"), 1
+            policy_anchor = Path(policy_anchor_value)
+        else:
+            policy_anchor = Path(os.path.abspath(Path(path).expanduser()))
+            # A file target uses its parent so a co-located policy remains valid.
+            if not policy_anchor.is_dir():
+                policy_anchor = policy_anchor.parent
         try:
-            policy = str(_confine_read_path(policy, policy_anchor, label="policy"))
+            policy = str(_mcp_scoped_path(policy, trusted_root, policy_anchor, label="policy"))
+            confined_policy, policy_bytes = _read_confined_mcp_path(
+                policy,
+                trusted_root,
+                label="policy",
+                limit=1024 * 1024,
+                scope=policy_anchor,
+            )
+            policy = str(confined_policy)
+        except FileNotFoundError as exc:
+            _log_tool_exception("load_apply_policy", exc)
+            return _rewrite_error("Policy file not found.", code="not_found"), 1
         except PathConfinementError as exc:
             return _rewrite_error(str(exc), code="invalid_input"), 1
         except ValueError as exc:
             _log_tool_exception("execute_rewrite_apply_json", exc)
             return _rewrite_error("Invalid policy path", code="invalid_input"), 1
         try:
+            policy_payload = _decode_json_object(policy_bytes.decode("utf-8"))
+            baseline_input: tuple[Path, dict[str, object]] | None = None
+            ruleset_scan = policy_payload.get("ruleset_scan")
+            if isinstance(ruleset_scan, dict):
+                baseline = ruleset_scan.get("baseline")
+                if isinstance(baseline, str) and baseline.strip():
+                    try:
+                        baseline_path, baseline_bytes = _read_confined_mcp_path(
+                            baseline,
+                            trusted_root,
+                            label="policy.ruleset_scan.baseline",
+                            limit=16 * 1024 * 1024,
+                            scope=confined_policy.parent,
+                        )
+                    except FileNotFoundError as exc:
+                        raise PolicyValidationError(
+                            "Invalid apply policy.",
+                            details=[
+                                {
+                                    "field": "ruleset_scan.baseline",
+                                    "message": f"baseline path does not exist: {baseline}",
+                                }
+                            ],
+                        ) from exc
+                    baseline_input = (
+                        baseline_path,
+                        _decode_json_object(baseline_bytes.decode("utf-8")),
+                    )
             loaded_policy = load_apply_policy(
                 policy,
                 legacy_lint_cmd=lint_cmd,
                 legacy_test_cmd=test_cmd,
                 allow_validation_commands=allow_validation_commands,
+                _payload=policy_payload,
+                _baseline_input=baseline_input,
             )
+        except PathConfinementError as exc:
+            return _rewrite_error(str(exc), code="invalid_input"), 1
         except PolicyCommandsNotAllowedError as exc:
             # Audit HIGH (RCE): a policy file that carries lint_cmd/test_cmd is refused
             # on the gate-off surface with the same code as the direct-param rejection,
@@ -1156,10 +1225,40 @@ def execute_rewrite_apply_json(
                 ),
                 1,
             )
+        primary_policy_error = (
+            _primary_apply_option_refusal(
+                checkpoint=checkpoint,
+                lint_cmd=loaded_policy.lint_cmd,
+                test_cmd=loaded_policy.test_cmd,
+            )
+            if primary_authorization is not None
+            else None
+        )
+        if primary_policy_error is not None:
+            return (
+                _rewrite_error(
+                    primary_policy_error,
+                    code="unsupported_option",
+                    retryable=False,
+                ),
+                1,
+            )
 
     native_tg, _native_error = _self._resolve_native_tg_binary_for_mcp()
     checkpoint_payload: dict[str, Any] | None = None
     if native_tg is None:
+        if primary_authorization is not None:
+            return (
+                _native_unavailable_error(
+                    tool="tg_rewrite_apply",
+                    payload=_rewrite_envelope(),
+                    message=(
+                        "tg_rewrite_apply requires a standalone native tg binary to enforce "
+                        "MCP path authorization for rewrite, verify, audit, lint, or test."
+                    ),
+                ),
+                1,
+            )
         if verify or audit_manifest or audit_signing_key or lint_cmd or test_cmd:
             return (
                 _native_unavailable_error(
@@ -1220,7 +1319,11 @@ def execute_rewrite_apply_json(
             test_cmd=None if loaded_policy is not None else test_cmd,
             native_binary=native_tg,
         )
-        rewrite_json = _execute_rewrite_json_command(command, write_authorization=manifest_auth)
+        rewrite_json = _execute_rewrite_json_command(
+            command,
+            write_authorization=manifest_auth,
+            primary_authorization=primary_authorization,
+        )
     rewrite_payload = json.loads(rewrite_json)
     if checkpoint_payload is not None:
         rewrite_payload["checkpoint"] = checkpoint_payload
@@ -1255,9 +1358,15 @@ def execute_rewrite_apply_json(
         return json.dumps(payload, indent=2), 1
 
 
-def _execute_rewrite_diff_command(command: list[str]) -> str:
+def _execute_rewrite_diff_command(
+    command: list[str], primary_authorization: dict[str, Any] | None = None
+) -> str:
     try:
-        completed = _self._run_rewrite_subprocess(command, stdout_is_diagnostic=True)
+        completed = _self._run_rewrite_subprocess(
+            command,
+            stdout_is_diagnostic=True,
+            primary_authorization=primary_authorization,
+        )
     except FileNotFoundError as exc:
         _log_tool_exception("rewrite_diff_subprocess", exc)
         return _rewrite_error(
@@ -1288,6 +1397,8 @@ def _execute_rewrite_diff_command(command: list[str]) -> str:
         )
 
     diff_preview = completed.stdout or ""
+    if primary_authorization is not None:
+        diff_preview = _restore_primary_diff_paths(diff_preview, primary_authorization)
     payload = _rewrite_envelope()
     if not diff_preview.strip():
         # M11: zero matches is a valid result — return normal shape, not an error.

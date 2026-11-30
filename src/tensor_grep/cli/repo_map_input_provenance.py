@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import stat
 import tempfile
 from collections.abc import Collection
 from pathlib import Path
@@ -67,6 +68,18 @@ def is_dir_with_receipt(path: Path) -> bool:
     """Derive directory existence from signed descendants during authenticated prepare."""
     signed_paths = authenticated_content_size_paths()
     if signed_paths is None:
+        authenticated_root = authenticated_content_root()
+        if authenticated_root is not None:
+            try:
+                info = _stat_under_authenticated_root(authenticated_root, path)
+            except (FileNotFoundError, NotADirectoryError, OSError):
+                record_content_absence(path)
+                return False
+            present = stat.S_ISDIR(info.st_mode) and not (
+                getattr(info, "st_file_attributes", 0) & 0x400
+            )
+            (record_content_presence if present else record_content_absence)(path)
+            return present
         return path.is_dir()
     key = os.path.normcase(os.path.abspath(path))
     authenticated_root = authenticated_content_root()
@@ -96,11 +109,18 @@ def resolved_input_path(path: str | Path) -> Path:
 
 def file_size_with_receipt(path: Path) -> int:
     """Use a signed snapshot size during prepare without reading an over-cap file."""
+    authenticated_root = authenticated_content_root()
+    if authenticated_root is not None and not _lexically_within_root(authenticated_root, path):
+        record_content_absence(path)
+        raise OSError("authenticated input escapes its source root")
     if authenticated_content_sizes_active():
         signed_size = authenticated_content_size(path)
         if signed_size is not None:
             return signed_size
         record_content_receipt_digest(path, "")
+    if authenticated_root is not None:
+        info = _stat_under_authenticated_root(authenticated_root, path)
+        return info.st_size
     return path.stat().st_size
 
 
@@ -133,6 +153,20 @@ def read_text_with_receipt(path: Path, *, encoding: str = "utf-8") -> str:
 
 def is_file_with_receipt(path: Path, *, raise_on_error: bool = False) -> bool:
     """Receipt file-presence decisions without turning optional probes into content reads."""
+    authenticated_root = authenticated_content_root()
+    if authenticated_root is not None:
+        try:
+            info = _stat_under_authenticated_root(authenticated_root, path)
+        except (FileNotFoundError, NotADirectoryError, OSError):
+            record_content_absence(path)
+            if raise_on_error:
+                raise
+            return False
+        present = stat.S_ISREG(info.st_mode) and not (
+            getattr(info, "st_file_attributes", 0) & 0x400
+        )
+        (record_content_presence if present else record_content_absence)(path)
+        return present
     try:
         present = path.is_file()
     except OSError:
@@ -145,6 +179,24 @@ def is_file_with_receipt(path: Path, *, raise_on_error: bool = False) -> bool:
     else:
         record_content_absence(path)
     return present
+
+
+def _lexically_within_root(root: Path, path: Path) -> bool:
+    root_key = Path(os.path.normcase(os.path.abspath(root)))
+    path_key = Path(os.path.normcase(os.path.abspath(path)))
+    try:
+        path_key.relative_to(root_key)
+    except ValueError:
+        return False
+    return True
+
+
+def _stat_under_authenticated_root(root: Path, path: Path) -> os.stat_result:
+    if not _lexically_within_root(root, path):
+        raise OSError("authenticated input escapes its source root")
+    from tensor_grep.io.confined import stat_confined
+
+    return stat_confined(root, path)
 
 
 def validation_repo_root(repo_root: str | Path) -> Path:

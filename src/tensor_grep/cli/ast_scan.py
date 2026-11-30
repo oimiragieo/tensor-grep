@@ -11,12 +11,14 @@ module's docstring before adding a bare cross-module reference.
 """
 
 import json
+import os
 import re
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+from tensor_grep.cli import _ast_scan_paths
 from tensor_grep.cli._index_lock import WriteAuthorizationError, atomic_write_bytes_anchored
 from tensor_grep.cli._main_binding import _self as _self
 
@@ -67,17 +69,10 @@ def _load_inline_rule_specs(
     from tensor_grep.cli.ast_workflows import _extract_rule_member_patterns
 
     class _NoAliasSafeLoader(yaml.SafeLoader):
-        """SafeLoader that REJECTS YAML aliases. Inline ast-grep rules never legitimately
-        need anchors/aliases, and an aliased node graph is a billion-laughs
-        memory-exhaustion vector: the downstream ``str()`` coercions on ``id``/``severity``/
-        ``message`` (below) deep-walk the SHARED alias graph and expand it ~9^depth. Audit
-        #95 Part-2 review BLOCK proved a 469-byte aliased payload hangs >15s -- the
-        ``_MAX_INLINE_RULES_CHARS`` length cap admits depth ~1000 while detonation is at
-        depth ~9, so the length cap alone is insufficient; reject at the loader level. This
-        shared helper guards BOTH the MCP ``tg_ruleset_scan(inline_rules=...)`` tool and the
-        CLI ``--inline-rules`` twin (identical mechanism). Uses the pure-Python SafeLoader
-        (not CSafeLoader) so ``compose_node`` is overridable -- inline payloads are small
-        (length-capped) so the perf cost is negligible."""
+        """Reject YAML aliases before downstream coercion can expand their shared graph.
+
+        The pure-Python loader is required because ``compose_node`` must be overridable.
+        """
 
         def compose_node(self, parent, index):  # type: ignore[override,no-untyped-def]
             if self.check_event(yaml.events.AliasEvent):  # type: ignore[no-untyped-call]
@@ -95,12 +90,7 @@ def _load_inline_rule_specs(
     try:
         documents = list(yaml.load_all(inline_rules_text, Loader=_NoAliasSafeLoader))
     except (yaml.YAMLError, RecursionError) as exc:
-        # RecursionError: a deeply-nested ALIAS-FREE payload (e.g. "["*20000) recurses the YAML
-        # parser/composer past the interpreter limit. The _NoAliasSafeLoader cannot reject it (no
-        # alias), but the pure-Python SafeLoader raises a *catchable* RecursionError where the C
-        # loader would hard-crash the process (native stack overflow). Catch it here so this path
-        # also fails closed as a structured invalid_input rather than escaping as a raw traceback
-        # -- the tool's fail-closed contract (audit #95 Part-2 re-gate).
+        # Deep alias-free payloads raise RecursionError; surface the same invalid-input contract.
         detail = str(exc).splitlines()[0] if str(exc).strip() else "input nesting too deep"
         raise ValueError(f"Invalid inline rules YAML: {detail}") from exc
 
@@ -260,7 +250,14 @@ def _truncate_evidence_snippet(text: str, max_chars: int) -> dict[str, object]:
     return {"text": normalized[:max_chars], "truncated": True}
 
 
-def _read_ruleset_json(path: str, label: str) -> tuple[Path, object]:
+def _read_ruleset_json(
+    path: str,
+    label: str,
+    *,
+    payload: object | None = None,
+) -> tuple[Path, object]:
+    if payload is not None:
+        return Path(os.path.abspath(Path(path).expanduser())), payload
     resolved = Path(path).expanduser().resolve()
     try:
         text = resolved.read_text(encoding="utf-8")
@@ -272,8 +269,8 @@ def _read_ruleset_json(path: str, label: str) -> tuple[Path, object]:
         raise ValueError(f"Ruleset {label} file '{resolved}' is not valid JSON: {exc}") from exc
 
 
-def _load_ruleset_baseline(path: str) -> dict[str, object]:
-    baseline_path, payload = _read_ruleset_json(path, "baseline")
+def _load_ruleset_baseline(path: str, *, payload: object | None = None) -> dict[str, object]:
+    baseline_path, payload = _read_ruleset_json(path, "baseline", payload=payload)
     if not isinstance(payload, dict):
         raise ValueError("Ruleset baseline must be a JSON object.")
     fingerprints = payload.get("fingerprints")
@@ -287,8 +284,8 @@ def _load_ruleset_baseline(path: str) -> dict[str, object]:
     }
 
 
-def _load_ruleset_suppressions(path: str) -> dict[str, object]:
-    suppressions_path, payload = _read_ruleset_json(path, "suppressions")
+def _load_ruleset_suppressions(path: str, *, payload: object | None = None) -> dict[str, object]:
+    suppressions_path, payload = _read_ruleset_json(path, "suppressions", payload=payload)
     if not isinstance(payload, dict):
         raise ValueError("Ruleset suppressions must be a JSON object.")
     entries_payload = payload.get("entries")
@@ -486,8 +483,10 @@ def _apply_ruleset_baseline(
     payload: dict[str, object],
     *,
     baseline_path: str | None = None,
+    baseline_payload: object | None = None,
     write_baseline_path: str | None = None,
     suppressions_path: str | None = None,
+    suppressions_payload: object | None = None,
     write_suppressions_path: str | None = None,
     suppression_justification: str | None = None,
 ) -> None:
@@ -498,7 +497,7 @@ def _apply_ruleset_baseline(
         if cast(int, finding["matches"]) > 0
     })
     if baseline_path is not None:
-        baseline = _load_ruleset_baseline(baseline_path)
+        baseline = _load_ruleset_baseline(baseline_path, payload=baseline_payload)
         baseline_fingerprints = set(cast(list[str], baseline["fingerprints"]))
         current_fingerprints = set(matched_fingerprints)
         for finding in findings:
@@ -543,13 +542,18 @@ def _apply_ruleset_baseline(
     suppression_entries: list[dict[str, object]] = []
     suppression_warnings: list[str] = []
     if suppressions_path is not None:
-        suppressions = _load_ruleset_suppressions(suppressions_path)
+        suppressions = _load_ruleset_suppressions(
+            suppressions_path,
+            payload=suppressions_payload,
+        )
         suppressions_summary = {"path": suppressions["path"]}
         suppression_entries = cast(list[dict[str, object]], suppressions["entries"])
         suppression_warnings = cast(list[str], suppressions["warnings"])
         if suppression_warnings:
             suppressions_summary["warnings"] = suppression_warnings
     root_dir = Path(str(payload["path"]))
+    source_path_map, public_root_dir = _ast_scan_paths.baseline_source_paths(payload, root_dir)
+
     source_cache: dict[str, list[str]] = {}
     suppressed_occurrences = 0
     inline_suppressed_occurrences = 0
@@ -568,15 +572,18 @@ def _apply_ruleset_baseline(
         for occurrence in raw_occurrences:
             occurrence_file = cast(str, occurrence["file"])
             occurrence_line = cast(int, occurrence["line"])
+            public_occurrence_file = _ast_scan_paths.public_source_path(
+                occurrence_file, source_path_map
+            )
             occurrence_status = base_status
             if any(
                 _suppression_entry_matches(
                     entry=entry,
                     fingerprint=cast(str, finding["fingerprint"]),
                     rule_id=cast(str, finding["rule_id"]),
-                    occurrence_file=occurrence_file,
+                    occurrence_file=public_occurrence_file,
                     occurrence_line=occurrence_line,
-                    root_dir=root_dir,
+                    root_dir=public_root_dir,
                 )
                 for entry in suppression_entries
             ):
@@ -595,7 +602,7 @@ def _apply_ruleset_baseline(
             else:
                 active_occurrences += 1
             occurrence_rows.append({
-                "file": occurrence_file,
+                "file": public_occurrence_file,
                 "line": occurrence_line,
                 "status": occurrence_status,
             })
@@ -811,6 +818,7 @@ def _run_ast_scan_payload(
     rules: list[dict[str, str]],
     *,
     routing_reason: str,
+    source_path_map: dict[str, str] | None = None,
     scan_paths: list[str] | None = None,
     candidate_files: list[str] | None = None,
     project_scan_fast_path: bool = False,
@@ -821,8 +829,10 @@ def _run_ast_scan_payload(
     allow_broad_generated_scan: bool = False,
     prepared_scope: tuple[list[str], "DirectoryScanner"] | None = None,
     baseline_path: str | None = None,
+    baseline_payload: object | None = None,
     write_baseline_path: str | None = None,
     suppressions_path: str | None = None,
+    suppressions_payload: object | None = None,
     write_suppressions_path: str | None = None,
     suppression_justification: str | None = None,
     include_evidence_snippets: bool = False,
@@ -841,6 +851,8 @@ def _run_ast_scan_payload(
     from tensor_grep.core.config import SearchConfig
     from tensor_grep.core.result import SearchResult, merge_runtime_routing
     from tensor_grep.io.directory_scanner import DirectoryScanner
+
+    source_path_map = _ast_scan_paths.normalize_source_path_map(source_path_map)
 
     project_language = normalize_ast_language(project_cfg.get("language"))
     normalized_rules: list[dict[str, str]] = []
@@ -980,7 +992,8 @@ def _run_ast_scan_payload(
         total_matches += rule_matches
         if rule_matches > 0:
             matched_rules += 1
-        sorted_files = sorted(matched_files)
+        sorted_source_files = sorted(matched_files)
+        sorted_files = _ast_scan_paths.public_file_paths(sorted_source_files, source_path_map)
         findings.append({
             "rule_id": rule["id"],
             "language": rule["language"],
@@ -993,18 +1006,13 @@ def _run_ast_scan_payload(
             ),
             "matches": rule_matches,
             "files": sorted_files,
-            "evidence": [
-                {
-                    "file": file_path,
-                    "match_count": match_counts_by_file.get(file_path, 0),
-                    **(
-                        {"snippets": snippets_by_file.get(file_path, [])}
-                        if include_evidence_snippets
-                        else {}
-                    ),
-                }
-                for file_path in sorted_files
-            ],
+            "evidence": _ast_scan_paths.public_file_evidence(
+                sorted_source_files,
+                match_counts_by_file,
+                snippets_by_file,
+                include_snippets=include_evidence_snippets,
+                source_path_map=source_path_map,
+            ),
             "_raw_occurrences": sorted({
                 (cast(str, occurrence["file"]), cast(int, occurrence["line"]))
                 for occurrence in rule_occurrences
@@ -1344,6 +1352,7 @@ def _run_ast_scan_payload(
         "backends": sorted(backend_names_used),
         "findings": findings,
     }
+    _ast_scan_paths.attach_source_path_map(payload, source_path_map)
     if prepared_scope is not None:
         payload["language"] = project_cfg.get("public_language", payload["language"])
         payload["languages"] = project_cfg.get("languages", [])
@@ -1373,25 +1382,7 @@ def _run_ast_scan_payload(
     if include_scan_paths_in_payload:
         payload["scan_paths"] = resolved_scan_paths
     if scan_unreadable.hit:
-        # Task #299. Same `{count, sample}` shape build_repo_map/codemap/inventory already emit
-        # (#276), so a consumer that understands one understands all of them. Emitted ONLY when
-        # something was actually skipped: a field that is always present teaches readers to
-        # ignore it, and `partial` must mean something when it appears.
-        # `count` counts failed READ ATTEMPTS, not distinct files. `_UnreadablePathFlag.record`
-        # increments per `OSError`, and `scan` runs two backends (the ast-grep wrapper and the
-        # regex leg) that each open the same file -- so ONE unreadable file reports 2. Dogfooded
-        # on an ACL-denied fixture holding exactly one blocked file: count=2, sample=[f, f].
-        #
-        # The event semantics are deliberately NOT changed: other `_UnreadablePathFlag` consumers
-        # count `os.scandir` failures, where per-event IS the right number, and task 320 already
-        # settled that question for the native `incomplete_paths_count` by DOCUMENTING it rather
-        # than deduplicating a hot-path counter. What was wrong is the PROSE, which rendered an
-        # event count as "N file(s) ... could not be read" -- a false statement about the world,
-        # and one the default text output now prints to stdout rather than burying in --json.
-        #
-        # The SAMPLE is de-duplicated because it is a list of PLACES, not a tally: two slots spent
-        # on one path is a sample that names fewer of them. It is already capped, so this is
-        # O(cap) and preserves first-seen order.
+        # Count failed read/discovery events, but deduplicate the bounded sample of places.
         scanner_samples = (
             list(getattr(scanner, "unreadable_path_sample", []))
             if prepared_scope is not None and scanner is not None
@@ -1438,11 +1429,14 @@ def _run_ast_scan_payload(
     _apply_ruleset_baseline(
         payload,
         baseline_path=baseline_path,
+        baseline_payload=baseline_payload,
         write_baseline_path=write_baseline_path,
         suppressions_path=suppressions_path,
+        suppressions_payload=suppressions_payload,
         write_suppressions_path=write_suppressions_path,
         suppression_justification=suppression_justification,
     )
+    payload = _ast_scan_paths.remap_payload_paths(payload, source_path_map)
     return payload
 
 

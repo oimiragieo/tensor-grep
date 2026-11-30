@@ -45,6 +45,8 @@ _CREATE_SUSPENDED = 0x00000004
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9
 _JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION_CLASS = 1
+_COMMAND_OUTPUT_LIMIT_BYTES = 8 * 1024 * 1024
+_COMMAND_OUTPUT_READ_BYTES = 64 * 1024
 
 
 ESCAPE_MESSAGE = "a descendant outside the provider's process group still holds its pipes"
@@ -252,6 +254,185 @@ def spawn_contained(
     if sys.platform != "win32":
         return _spawn_posix(argv, popen_kwargs)
     return _spawn_windows(argv, popen_kwargs)
+
+
+def _read_command_output_chunk(stream: Any, size: int) -> bytes | str:
+    """Test seam for a blocking pipe read used by the bounded drain threads."""
+    chunk = stream.read(size)
+    if not isinstance(chunk, (bytes, str)):
+        raise TypeError("command output stream returned a non-byte value")
+    return chunk
+
+
+class _BoundedCommandOutput:
+    """Drain a child pipe continuously while retaining only a fixed prefix."""
+
+    def __init__(self, stream: Any, label: str):
+        self._stream = stream
+        self._label = label
+        self._data = bytearray()
+        self._omitted = 0
+        self._error: BaseException | None = None
+        self._lock = threading.Lock()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def join(self, timeout: float) -> bool:
+        if self._thread.ident is None:
+            return True
+        self._thread.join(timeout=max(timeout, 0.0))
+        return not self._thread.is_alive()
+
+    def _run(self) -> None:
+        try:
+            while True:
+                chunk = _read_command_output_chunk(self._stream, _COMMAND_OUTPUT_READ_BYTES)
+                if not chunk:
+                    return
+                encoded = chunk.encode("utf-8", "replace") if isinstance(chunk, str) else chunk
+                with self._lock:
+                    keep = min(
+                        len(encoded),
+                        max(_COMMAND_OUTPUT_LIMIT_BYTES - len(self._data), 0),
+                    )
+                    if keep:
+                        self._data.extend(encoded[:keep])
+                    self._omitted += len(encoded) - keep
+        except BaseException as exc:
+            with self._lock:
+                self._error = exc
+
+    def result(self, *, decode_output: bool = True) -> tuple[str | bytes, str | None]:
+        with self._lock:
+            data = bytes(self._data)
+            omitted = self._omitted
+            error = self._error
+        if omitted:
+            data += f"\n...[{self._label} truncated; omitted {omitted} bytes]...\n".encode()
+        message = f"{self._label} drain failed: {error}" if error is not None else None
+        return (data.decode("utf-8", "replace") if decode_output else data), message
+
+
+def _finish_command_output(
+    drains: list[_BoundedCommandOutput], deadline: float, *, decode_output: bool = True
+) -> tuple[list[str | bytes], list[str]]:
+    errors: list[str] = []
+    results: list[str | bytes] = []
+    for drain in drains:
+        if not drain.join(max(deadline - time.monotonic(), 0.0)):
+            errors.append("command output drain did not finish before cleanup deadline")
+        output, error = drain.result(decode_output=decode_output)
+        results.append(output)
+        if error is not None:
+            errors.append(error)
+    return results, errors
+
+
+def _cleanup_command_after_error(
+    process: Any,
+    containment: Containment,
+    drains: list[_BoundedCommandOutput],
+    deadline: float,
+    *,
+    decode_output: bool = True,
+) -> tuple[list[str | bytes], list[str]]:
+    errors: list[str] = []
+    try:
+        errors.extend(teardown_provider(process, containment, deadline=deadline))
+    except BaseException as cleanup_error:
+        errors.append(f"process tree teardown raised: {cleanup_error}")
+    finally:
+        containment.release()
+    outputs, drain_errors = _finish_command_output(drains, deadline, decode_output=decode_output)
+    errors.extend(drain_errors)
+    return outputs, errors
+
+
+def run_contained_command(
+    argv: list[str],
+    *,
+    timeout: float,
+    cwd: str | None = None,
+    env: dict[str, str] | None = None,
+    check: bool = False,
+    require_full_tree: bool = False,
+    decode_output: bool = True,
+) -> subprocess.CompletedProcess[Any]:
+    """Run a bounded command with capped output and verified process-tree teardown."""
+    timeout = max(float(timeout), 0.001)
+    if require_full_tree and sys.platform != "win32":
+        raise ContainmentUnavailableError(
+            "durable whole-process-tree containment is unavailable on POSIX; "
+            "refusing to launch executable installer code"
+        )
+    deadline = time.monotonic() + timeout
+    cleanup_slice = min(2.0, max(timeout / 5, 0.05))
+    process, containment = spawn_contained(
+        argv,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=False,
+        cwd=cwd,
+        env=env,
+    )
+    if process.stdout is None or process.stderr is None:
+        cleanup_errors = teardown_provider(process, containment, deadline=deadline)
+        if cleanup_errors:
+            raise RuntimeError("process tree cleanup failed: " + "; ".join(cleanup_errors))
+        raise RuntimeError("contained command did not expose captured output pipes")
+    drains: list[_BoundedCommandOutput] = []
+    try:
+        drains = [
+            _BoundedCommandOutput(process.stdout, "stdout"),
+            _BoundedCommandOutput(process.stderr, "stderr"),
+        ]
+        for drain in drains:
+            drain.start()
+        process.wait(timeout=max((deadline - cleanup_slice) - time.monotonic(), 0.001))
+    except subprocess.TimeoutExpired as exc:
+        outputs, cleanup_errors = _cleanup_command_after_error(
+            process, containment, drains, deadline, decode_output=decode_output
+        )
+        if cleanup_errors:
+            raise RuntimeError("process tree cleanup failed: " + "; ".join(cleanup_errors)) from exc
+        raise subprocess.TimeoutExpired(
+            argv,
+            timeout,
+            output=outputs[0],
+            stderr=outputs[1],
+        ) from None
+    except BaseException as exc:
+        _outputs, cleanup_errors = _cleanup_command_after_error(
+            process, containment, drains, deadline, decode_output=decode_output
+        )
+        if cleanup_errors:
+            note = "process tree cleanup after command failure: " + "; ".join(cleanup_errors)
+            add_note = getattr(exc, "add_note", None)
+            if add_note is not None:
+                add_note(note)
+            else:
+                exc.args = (*exc.args, note)
+        raise
+
+    cleanup_errors = containment.kill()
+    cleanup_errors.extend(containment.survivors(deadline))
+    containment.release()
+    outputs, drain_errors = _finish_command_output(drains, deadline, decode_output=decode_output)
+    cleanup_errors.extend(drain_errors)
+    abandoned, close_errors = close_streams_bounded(
+        [process.stdin, process.stdout, process.stderr], max(deadline - time.monotonic(), 0.0)
+    )
+    cleanup_errors.extend(close_errors)
+    cleanup_errors.extend(f"pipe close abandoned ({name})" for name in abandoned)
+    if cleanup_errors:
+        raise RuntimeError("process tree cleanup failed: " + "; ".join(cleanup_errors))
+    result = subprocess.CompletedProcess(argv, process.returncode, outputs[0], outputs[1])
+    if check:
+        result.check_returncode()
+    return result
 
 
 def _spawn_posix(

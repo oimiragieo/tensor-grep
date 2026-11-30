@@ -619,6 +619,14 @@ pub struct RunArgs {
     #[arg(long = "files-with-matches")]
     pub files_with_matches: bool,
 
+    /// Filter matched AST nodes by text regular expression
+    #[arg(long = "filter")]
+    pub filter_regex: Option<String>,
+
+    /// Prompt before applying AST rewrites to each matched file
+    #[arg(short = 'i', long = "interactive")]
+    pub interactive: bool,
+
     /// ast-grep matcher selector for read-only structural search
     #[arg(long)]
     pub selector: Option<String>,

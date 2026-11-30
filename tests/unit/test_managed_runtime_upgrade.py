@@ -1,5 +1,6 @@
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -8,6 +9,76 @@ from typer.testing import CliRunner
 from tensor_grep.cli import main as cli_main
 from tensor_grep.cli import managed_runtime_upgrade as upgrade
 from tensor_grep.cli import session_daemon
+from tensor_grep.cli.pip_isolation import config_blind_pip_command
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="POSIX elevated installers fail closed")
+def test_run_upgrade_bounds_hung_installer_and_kills_descendant(monkeypatch, tmp_path) -> None:
+    marker = tmp_path / "installer-descendant-survived"
+    descendant = (
+        "import time; from pathlib import Path; time.sleep(1.0); "
+        f"Path({str(marker)!r}).write_text('survived')"
+    )
+    parent = (
+        "import subprocess,sys,time; "
+        f"subprocess.Popen([sys.executable,'-I','-c',{descendant!r}]); "
+        "time.sleep(10)"
+    )
+    monkeypatch.setattr(upgrade, "_UPGRADE_DEADLINE_SECONDS", 0.5)
+    started = time.monotonic()
+
+    with pytest.raises(RuntimeError, match="deadline"):
+        upgrade.run_upgrade([("hung", [sys.executable, "-I", "-c", parent])])
+
+    assert time.monotonic() - started < 2.0
+    time.sleep(1.1)
+    assert not marker.exists()
+
+
+def test_run_upgrade_refuses_posix_without_durable_tree_containment(monkeypatch) -> None:
+    monkeypatch.setattr(upgrade.process_containment.sys, "platform", "linux")
+
+    with pytest.raises(RuntimeError, match="externally supervised environment") as caught:
+        upgrade.run_upgrade([
+            ("pip", config_blind_pip_command(sys.executable, ["install", "fixture"]))
+        ])
+
+    assert "pip configuration files are disabled" in str(caught.value)
+    assert "https://pypi.org/simple" in str(caught.value)
+
+
+def test_run_upgrade_drops_caller_installer_and_network_authority(monkeypatch) -> None:
+    blocked = {
+        "PIP_INDEX_URL",
+        "PIP_EXTRA_INDEX_URL",
+        "PIP_CONFIG_FILE",
+        "UV_INDEX_URL",
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "ALL_PROXY",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "OPENSSL_CONF",
+        "OPENSSL_ENGINES",
+        "OPENSSL_MODULES",
+    }
+    for name in blocked:
+        monkeypatch.setenv(name, "hostile")
+    captured = {}
+
+    def run(command, **kwargs):
+        captured["command"] = command
+        captured.update(kwargs)
+        return subprocess.CompletedProcess(command, 0, "installed", "")
+
+    monkeypatch.setattr(upgrade.process_containment, "run_contained_command", run)
+    command = config_blind_pip_command(sys.executable, ["install", "fixture"])
+
+    result, method = upgrade.run_upgrade([("pip", command)])
+
+    assert result.returncode == 0 and method == "pip"
+    assert blocked.isdisjoint(captured["env"])
+    assert captured["require_full_tree"] is True
 
 
 def _patch_managed_upgrade(monkeypatch, tmp_path, previous_version, latest_version) -> Path:

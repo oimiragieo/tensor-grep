@@ -63,7 +63,7 @@ def test_pinned_write_refusal_preserves_cleanup_and_written_labels(
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX borrowed directory descriptors")
 @pytest.mark.parametrize("wrapper", [False, True])
-def test_borrowed_parent_create_replace_and_no_clobber_without_reopening(
+def test_borrowed_parent_create_replace_and_no_clobber_with_pinned_validation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, wrapper: bool
 ) -> None:
     target = tmp_path / "page.md"
@@ -71,7 +71,8 @@ def test_borrowed_parent_create_replace_and_no_clobber_without_reopening(
     real_open = os.open
 
     def open_child(path, flags, *args, **kwargs):
-        assert kwargs.get("dir_fd") is not None, "borrowed parent was reopened"
+        if Path(path) != Path(tmp_path.anchor):
+            assert kwargs.get("dir_fd") is not None, "descendant validation escaped its parent fd"
         return real_open(path, flags, *args, **kwargs)
 
     def no_creation(*args, **kwargs):
@@ -108,7 +109,11 @@ def test_borrowed_parent_create_replace_and_no_clobber_without_reopening(
 def test_borrowed_parent_failure_closes_only_owned_descriptors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_before_temp: bool
 ) -> None:
-    parent_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    root = tmp_path / "root"
+    root.mkdir()
+    other = tmp_path / "other"
+    other.mkdir()
+    parent_fd = os.open(other if fail_before_temp else root, os.O_RDONLY | os.O_DIRECTORY)
     owned: list[int] = []
     real_dup = os.dup
 
@@ -122,21 +127,26 @@ def test_borrowed_parent_failure_closes_only_owned_descriptors(
 
     try:
         monkeypatch.setattr(os, "dup", duplicate)
-        if fail_before_temp:
-            monkeypatch.setattr(confined, "_verify_open_directory", refuse)
-        with pytest.raises(OSError, match="injected publication refusal"):
+        message = (
+            "borrowed parent descriptor differs"
+            if fail_before_temp
+            else "injected publication refusal"
+        )
+        with pytest.raises(OSError, match=message):
             confined.publish_confined(
-                tmp_path,
-                tmp_path / "page.md",
+                root,
+                root / "page.md",
                 b"data",
                 parent_fd=parent_fd,
                 before_publish=refuse,
             )
-        assert list(tmp_path.iterdir()) == []
+        assert list(root.iterdir()) == []
+        assert list(other.iterdir()) == []
         assert len(owned) == 1
         with pytest.raises(OSError):
             os.fstat(owned[0])
-        assert os.path.samestat(os.fstat(parent_fd), tmp_path.stat())
+        expected_parent = other if fail_before_temp else root
+        assert os.path.samestat(os.fstat(parent_fd), expected_parent.stat())
     finally:
         os.close(parent_fd)
 

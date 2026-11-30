@@ -927,41 +927,58 @@ def test_search_file_option_without_conflicting_flag_still_works(monkeypatch, tm
     assert result.exit_code == 0, result.output
 
 
-def test_search_single_regexp_with_unused_file_option_and_only_matching_still_works(
-    monkeypatch, tmp_path
-):
-    # Guard-rail: `elif regexp_patterns:` takes priority over `elif file:`, so a single -e makes
-    # -f a dead flag and `pattern` a real single string -- -o must still work here, not be rejected
-    # as if -f were the active pattern source.
-    global _FAKE_WALK, _FAKE_BACKEND
-    _FAKE_WALK = {".": ["a.py"]}
-    _FAKE_BACKEND = _FakeBackend(
-        results_by_file={
-            "a.py": SearchResult(
-                matches=[
-                    MatchLine(
-                        line_number=1,
-                        text="ERROR",
-                        file="a.py",
-                        rg_kind="match",
-                    )
-                ],
-                total_files=1,
-                total_matches=1,
-            )
-        }
+def test_search_single_regexp_with_file_option_still_uses_rg_passthrough(monkeypatch, tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "app.log").write_text("ERROR failed\n", encoding="utf-8")
+    patterns_file = tmp_path / "patterns.txt"
+    patterns_file.write_text("WARN\n", encoding="utf-8")
+    seen: dict[str, object] = {}
+
+    monkeypatch.setattr(
+        "tensor_grep.backends.ripgrep_backend.RipgrepBackend.is_available",
+        lambda self: True,
     )
-    _patch_cli_dependencies(monkeypatch)
+
+    def _fake_passthrough(self, paths, pattern, config=None):
+        seen["paths"] = list(paths)
+        seen["pattern"] = pattern
+        seen["config"] = config
+        return 0
+
+    monkeypatch.setattr(
+        "tensor_grep.backends.ripgrep_backend.RipgrepBackend.search_passthrough",
+        _fake_passthrough,
+    )
+
+    result = CliRunner().invoke(
+        app,
+        ["search", "-e", "ERROR", "-f", str(patterns_file), str(project)],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert seen["paths"] == [str(project)]
+    assert seen["pattern"] == "ERROR"
+    config = seen["config"]
+    assert config.regexp == ["ERROR"]
+    assert config.file_patterns == [str(patterns_file)]
+
+
+def test_search_single_regexp_with_file_option_fails_closed_off_rg(tmp_path):
     patterns_file = tmp_path / "patterns.txt"
     patterns_file.write_text("WARN\n", encoding="utf-8")
 
     result = CliRunner().invoke(
         app,
-        ["search", "-e", "ERROR", "-f", str(patterns_file), "-o", "."],
+        ["search", "--cpu", "--json", "-e", "ERROR", "-f", str(patterns_file), "."],
     )
 
-    assert result.exit_code == 0, result.output
-    assert result.stdout.strip() == "ERROR"
+    assert result.exit_code == 2, result.output
+    payload = json.loads(result.stdout)
+    assert payload["ok"] is False
+    assert payload["error"] == "unsupported_flag"
+    assert "-e/--regexp" in payload["detail"]
+    assert "-f/--file" in payload["detail"]
 
 
 def test_search_version_should_run_from_python_search_entrypoint() -> None:

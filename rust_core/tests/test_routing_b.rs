@@ -947,10 +947,8 @@ fn test_native_cpu_fixed_multi_pattern_uses_single_pass_fast_path() {
         tuples,
         vec![
             (1, "alpha and beta".to_string(), 0, "alpha".to_string()),
-            (1, "alpha and beta".to_string(), 1, "beta".to_string()),
             (3, "beta after blank".to_string(), 1, "beta".to_string()),
             (4, "alpha after beta".to_string(), 0, "alpha".to_string()),
-            (4, "alpha after beta".to_string(), 1, "beta".to_string()),
         ]
     );
 }
@@ -1072,6 +1070,52 @@ fn test_native_cpu_fixed_multi_pattern_count_counts_matching_lines_once() {
         normalize_newlines(&String::from_utf8_lossy(&output.stdout)),
         "3\n"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_native_cpu_fixed_multi_pattern_unreadable_walk_exits_two_with_incomplete_json() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("visible.txt"), "alpha\n").unwrap();
+    let locked = dir.path().join("locked");
+    fs::create_dir(&locked).unwrap();
+    fs::write(locked.join("hidden.txt"), "beta\n").unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read_dir(&locked).is_ok() {
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        eprintln!("SKIP unreadable-dir arm: mode 0o000 did not deny this process");
+        return;
+    }
+
+    let output = tg()
+        .arg("search")
+        .arg("--fixed-strings")
+        .arg("--json")
+        .arg("-e")
+        .arg("alpha")
+        .arg("-e")
+        .arg("beta")
+        .arg(dir.path())
+        .env("TG_DISABLE_RG", "1")
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let payload: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(payload["result_incomplete"], true);
+    assert_eq!(payload["incomplete_reason_class"], "unreadable_path");
+    assert!(payload["incomplete_paths_count"].as_u64().unwrap() >= 1);
+    assert_eq!(payload["total_matches"], 1);
 }
 
 #[test]

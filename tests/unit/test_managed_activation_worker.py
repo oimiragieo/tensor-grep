@@ -69,6 +69,8 @@ def _release_gate(gate):
 
 
 def _prepare_worker(monkeypatch, profile, install_native):
+    monkeypatch.setattr(winsec, "elevated_target_owner_sid", lambda _root: None)
+    monkeypatch.setattr(winsec, "process_is_elevated", lambda: False)
     monkeypatch.setattr(managed_runtime_candidate, "_windows_profile_directory", lambda: profile)
     monkeypatch.setattr(
         managed_runtime_candidate,

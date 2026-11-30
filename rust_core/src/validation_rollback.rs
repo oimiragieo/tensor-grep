@@ -6,7 +6,7 @@ use std::sync::Arc;
 #[cfg(test)]
 use tensor_grep_rs::backend_ast::AstBackend;
 use tensor_grep_rs::backend_ast::MAX_REWRITE_FILE_BYTES;
-use tensor_grep_rs::safe_write::AnchoredTarget;
+use tensor_grep_rs::safe_write::{AnchoredTarget, AtomicPublishError};
 
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct ValidationRollbackSummary {
@@ -31,7 +31,7 @@ pub(super) fn collect_validation_rollback_snapshots(
         .map(|edit| edit.file.clone())
         .collect::<std::collections::BTreeSet<_>>()
     {
-        let target = Arc::new(AnchoredTarget::open(&file)?);
+        let target = tensor_grep_rs::safe_write::open_target_or_mcp_primary(&file)?;
         let bytes = target
             .read_bounded(MAX_REWRITE_FILE_BYTES)
             .with_context(|| {
@@ -61,34 +61,75 @@ pub(super) fn retained_validation_targets(
 pub(super) fn restore_validation_rollback_snapshots(
     snapshots: &BTreeMap<String, ValidationRollbackSnapshot>,
 ) -> ValidationRollbackSummary {
+    restore_rollback_snapshots(snapshots, "validation")
+}
+
+fn restore_rollback_snapshots(
+    snapshots: &BTreeMap<String, ValidationRollbackSnapshot>,
+    triggered_by: &'static str,
+) -> ValidationRollbackSummary {
+    restore_rollback_snapshots_with_publisher(snapshots, triggered_by, |target, bytes| {
+        target.publish_atomic_preserving_permissions(bytes)
+    })
+}
+
+fn restore_rollback_snapshots_with_publisher<P>(
+    snapshots: &BTreeMap<String, ValidationRollbackSnapshot>,
+    triggered_by: &'static str,
+    mut publish: P,
+) -> ValidationRollbackSummary
+where
+    P: FnMut(&AnchoredTarget, &[u8]) -> Result<(), AtomicPublishError>,
+{
     let mut files_restored = Vec::new();
     let mut errors = Vec::new();
 
     for (file, snapshot) in snapshots {
-        match snapshot.target.write_direct(&snapshot.bytes) {
+        match publish(snapshot.target.as_ref(), &snapshot.bytes) {
             Ok(()) => files_restored.push(file.clone()),
-            Err(error) => errors.push(format!("failed to restore {file}: {error}")),
+            Err(failure) if failure.published => {
+                eprintln!(
+                    "warning: rollback restored {file} but durability confirmation failed: {:#}",
+                    failure.error
+                );
+                files_restored.push(file.clone());
+            }
+            Err(failure) => errors.push(format!("failed to restore {file}: {}", failure.error)),
         }
     }
 
     ValidationRollbackSummary {
-        triggered_by: "validation",
+        triggered_by,
         success: errors.is_empty(),
         files_restored,
         errors,
     }
 }
 
+pub(super) fn restore_after_audit_manifest_failure(
+    snapshots: &BTreeMap<String, ValidationRollbackSnapshot>,
+) -> anyhow::Result<()> {
+    let summary = restore_rollback_snapshots(snapshots, "audit manifest failure");
+    emit_rollback_status(&summary);
+    if summary.success {
+        Ok(())
+    } else {
+        anyhow::bail!(summary.errors.join("; "))
+    }
+}
+
 pub(super) fn emit_rollback_status(summary: &ValidationRollbackSummary) {
     if summary.success {
         eprintln!(
-            "[rollback] restored {} file(s) after failed validation",
-            summary.files_restored.len()
+            "[rollback] restored {} file(s) after {}",
+            summary.files_restored.len(),
+            summary.triggered_by,
         );
     } else {
         eprintln!(
-            "[rollback] failed to restore {} file(s) after failed validation",
-            summary.errors.len()
+            "[rollback] failed to restore {} file(s) after {}",
+            summary.errors.len(),
+            summary.triggered_by,
         );
     }
 }

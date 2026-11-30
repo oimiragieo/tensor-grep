@@ -11,14 +11,15 @@ import sys
 from collections.abc import Iterator
 from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, overload
 
 from tensor_grep.backends.base import BackendExecutionError
 from tensor_grep.cli import mcp_tool_contract as _tool_contract
 from tensor_grep.cli.checkpoint_store import CheckpointNotFoundError
 from tensor_grep.cli.mcp.server import _TG_MCP_SERVER_CONTRACT_VERSION
-from tensor_grep.cli.mcp_path_errors import PathConfinementError
+from tensor_grep.cli.mcp_path_errors import PathConfinementError, SnapshotAdmissionError
 from tensor_grep.core.pipeline import ConfigurationError
+from tensor_grep.io.confined import read_confined, validate_confined_path
 
 if TYPE_CHECKING:
     from tensor_grep.core.config import SearchConfig
@@ -229,9 +230,15 @@ def _sanitized_tool_error(
     keeps the call's error/non-empty-result contract); this only strips the
     internals from what crosses the wire.
     """
-    _log_tool_exception(str(tool_name) if isinstance(tool_name, str) else "mcp_tool", exc)
-    cls_name = _safe_exception_class_name(exc)
     safe_name = tool_name if isinstance(tool_name, str) else "mcp_tool"
+    _log_tool_exception(safe_name, exc)
+    if type(exc) is SnapshotAdmissionError:
+        return {
+            "code": "resource_limit",
+            "message": "MCP scan snapshot capacity is busy; retry after another scan completes.",
+            "retryable": True,
+        }
+    cls_name = _safe_exception_class_name(exc)
     return {
         "code": code,
         "message": f"{safe_name} failed due to an internal error ({cls_name}).",
@@ -245,6 +252,10 @@ def _sanitized_tool_error_text(tool_name: str, exc: BaseException) -> str:
     """
     safe_name = tool_name if isinstance(tool_name, str) else "mcp_tool"
     _log_tool_exception(safe_name, exc)
+    if type(exc) is SnapshotAdmissionError:
+        return (
+            f"{safe_name} failed: resource_limit (retryable): MCP scan snapshot capacity is busy."
+        )
     cls_name = _safe_exception_class_name(exc)
     return f"{safe_name} failed: internal error ({cls_name}). See server logs for detail."
 
@@ -296,6 +307,7 @@ def _meta_invalid_input_error(tool: str, action: str, message: str) -> str:
 
 
 _TRUSTED_EXCEPTION_CLASSES[PathConfinementError] = "PathConfinementError"
+_TRUSTED_EXCEPTION_CLASSES[SnapshotAdmissionError] = "SnapshotAdmissionError"
 
 
 def _meta_confinement_error(tool: str, action: str, exc: PathConfinementError) -> str:
@@ -395,6 +407,7 @@ def _mcp_broad_root_scan_refusal(
     normalized_max_repo_files: int,
     check_large_root: bool,
     paths_defaulted: bool,
+    source_name: str | None = None,
 ) -> tuple[str | None, DirectoryScanner, Iterator[str]]:
     """Cheap pre-walk safety guard ported from the CLI `tg search` command.
 
@@ -405,15 +418,43 @@ def _mcp_broad_root_scan_refusal(
     post-walk ``scan_truncated`` bookkeeping attribute.
     """
     from tensor_grep.cli.error_handling import (
+        _BROAD_GENERATED_SCAN_DIR_NAMES,
         _LARGE_ROOT_SCAN_FILE_CEILING,
+        _UNBOUNDED_VENDORED_ROOT_DIR_NAMES,
+        _format_broad_generated_scan_error,
         _format_unbounded_large_root_scan_error,
         _format_unbounded_vendored_root_scan_error,
+        _has_walk_scope_bound,
         _should_refuse_unbounded_large_root_scan,
         _should_refuse_unbounded_vendored_root_scan,
     )
+    from tensor_grep.cli.scan_guardrails import _BROAD_SYSTEM_SCAN_DIR_NAMES
+    from tensor_grep.io.project_markers import path_has_project_marker as _path_has_project_marker
 
     scanner = _self.DirectoryScanner(config)
     walker: Iterator[str] = iter(scanner.walk(path))
+
+    # Preserve direct generated/vendor-root recognition from the confined path name without
+    # reopening that path after its receipt handles have been released. Content-backed project
+    # markers are checked only inside the private snapshot passed as ``path``.
+    if source_name and not _has_walk_scope_bound(config, paths_defaulted=paths_defaulted):
+        source_name_lower = source_name.lower()
+        if (
+            source_name_lower in {name.lower() for name in _BROAD_SYSTEM_SCAN_DIR_NAMES}
+            and config.max_depth is None
+        ):
+            return (
+                "Error: broad system-root scan refused as a safety guard, not a zero-match "
+                f"result: path is a system, temp, or user-wide root ({source_name}). "
+                "Scope the path, add --max-depth, or pass --allow-broad-generated-scan to opt in.",
+                scanner,
+                walker,
+            )
+        if not _path_has_project_marker(Path(path)):
+            if source_name_lower in {name.lower() for name in _BROAD_GENERATED_SCAN_DIR_NAMES}:
+                return _format_broad_generated_scan_error([source_name]), scanner, walker
+            if source_name_lower in {name.lower() for name in _UNBOUNDED_VENDORED_ROOT_DIR_NAMES}:
+                return _format_unbounded_vendored_root_scan_error([source_name]), scanner, walker
 
     refuse_vendored, vendored_dirs = _should_refuse_unbounded_vendored_root_scan(
         [path],
@@ -494,40 +535,87 @@ def _broad_root_scan_refusal_result(
     return f"tg: {message}"
 
 
-def _confine_write_path(candidate: str, anchor: Path, *, label: str) -> Path:
-    """Resolve an MCP-supplied path and refuse anything outside ``anchor`` (round-4, round-6).
+@overload
+def _confine_write_path(
+    candidate: str,
+    anchor: Path,
+    *,
+    label: str,
+    return_identity: Literal[False] = False,
+) -> Path: ...
 
-    Originally the write-path guard (ruleset baseline/suppressions, review-bundle output):
-    those tools take a path straight from the (LLM/attacker-influenceable) tool call, and
-    without confinement that is an arbitrary-file-write primitive. Round-6 reuses the same
-    mechanism to confine READ paths on the audit/review-bundle tools (audit #7): an
-    unconfined read is an arbitrary-file-read/exfil primitive -- the manifest/bundle/scan
-    contents are echoed back into the JSON tool result, so any path the caller can name gets
-    its bytes disclosed. Resolve the candidate (relative paths join the anchor), which also
-    follows symlinks -- correct for confinement, since a symlink planted inside the anchor
-    that points outside it must resolve to its real (outside) target to be caught -- and
-    require the result to be the anchor itself or a descendant; raise ``PathConfinementError``
-    otherwise (fail closed). Callers MUST forward the resolved ``Path`` this returns, not the
-    raw candidate string, so the downstream read/write sees the same anchor-validated
-    location this check validated (closes the discard/TOCTOU class).
+
+@overload
+def _confine_write_path(
+    candidate: str,
+    anchor: Path,
+    *,
+    label: str,
+    return_identity: Literal[True],
+) -> tuple[Path, tuple[int, int, int, int, int, int]]: ...
+
+
+def _confine_write_path(
+    candidate: str,
+    anchor: Path,
+    *,
+    label: str,
+    return_identity: bool = False,
+) -> Path | tuple[Path, tuple[int, int, int, int, int, int]]:
+    """Confine an MCP-supplied path under ``anchor`` without following caller links.
+
+    Write/read chokepoint (round-4/6): LLM-influenced tool paths must stay inside the
+    trusted anchor. Lexical containment runs before any filesystem observation so an
+    absolute UNC/outside spelling is refused without ``Path.resolve()`` (which would
+    follow an in-root junction to ``\\\\attacker\\share`` and trigger DNS/SMB before
+    escape refusal). Existing components are then opened progressively with
+    no-follow handles; symlink/reparse components are refused before descending.
+    A still-missing write suffix is allowed only beneath a pinned real ancestor.
+    Callers MUST forward the returned ``Path``, not the raw candidate.
 
     SEC-007: the client-facing message is a constant refusal (no absolute paths). The
-    resolved escape target is logged to stderr for server-side debugging only.
+    refused spelling is logged to stderr for server-side debugging only.
     """
     try:
-        anchor_resolved = anchor.expanduser().resolve()
+        # Trusted/operator anchor may resolve; attacker-controlled candidate must not.
+        anchor_resolved = Path(os.path.abspath(anchor.expanduser().resolve()))
         raw = Path(candidate).expanduser()
-        target = raw if raw.is_absolute() else (anchor_resolved / raw)
-        resolved = target.resolve()
-        if resolved != anchor_resolved and anchor_resolved not in resolved.parents:
+        joined = raw if raw.is_absolute() else (anchor_resolved / raw)
+        lexical = Path(os.path.abspath(joined))
+        try:
+            relative = lexical.relative_to(anchor_resolved)
+        except ValueError:
             print(
-                f"[tensor-grep-mcp] path confinement refusal: {label} {resolved} escapes {anchor_resolved}",
+                f"[tensor-grep-mcp] path confinement refusal: {label} {lexical} "
+                f"escapes {anchor_resolved}",
+                file=sys.stderr,
+            )
+            raise PathConfinementError(label) from None
+        if os.name == "nt" and lexical.parts[: len(anchor_resolved.parts)] != anchor_resolved.parts:
+            print(
+                f"[tensor-grep-mcp] path confinement refusal: {label} {lexical} "
+                f"escapes {anchor_resolved}",
                 file=sys.stderr,
             )
             raise PathConfinementError(label)
-        return resolved
+        if ".." in relative.parts:
+            print(
+                f"[tensor-grep-mcp] path confinement refusal: {label} {lexical} "
+                f"escapes {anchor_resolved}",
+                file=sys.stderr,
+            )
+            raise PathConfinementError(label)
+        if return_identity:
+            return validate_confined_path(
+                anchor_resolved, lexical, allow_missing=False, return_identity=True
+            )
+        return validate_confined_path(anchor_resolved, lexical, allow_missing=True)
     except PathConfinementError:
         raise
+    except FileNotFoundError:
+        if return_identity:
+            raise
+        raise PathConfinementError(label) from None
     except Exception as exc:
         print(
             f"[tensor-grep-mcp] path confinement resolution failure: {label} {candidate}: {exc}",
@@ -537,21 +625,76 @@ def _confine_write_path(candidate: str, anchor: Path, *, label: str) -> Path:
 
 
 def _confine_read_path(candidate: str, anchor: Path, *, label: str) -> Path:
-    """Resolve an MCP-supplied READ path and refuse anything outside ``anchor`` (round-7,
-    audit #81 #1/#2).
+    """Confine an MCP-supplied READ path under ``anchor`` (round-7, audit #81 #1/#2).
 
     Read-labeled chokepoint for read-path MCP tool params. Round-6 (audit #7) already
     generalized ``_confine_write_path`` to cover read confinement for the audit-manifest /
-    review-bundle family, because the confinement mechanism (resolve, then require the
-    result to be the anchor or a descendant) is identical for reads and writes; this wrapper
-    just gives the read side its own name so a NEW read-path param has an obvious, greppable
-    chokepoint to route through -- so this class (an unconfined read-path param forwarded raw
-    to a loader/reader = arbitrary-file-read/exfil primitive) can't recur one tool at a time.
-    See ``_confine_write_path``'s docstring for the confinement semantics (symlink-following
-    resolve, fail-closed PathConfinementError, callers MUST forward the resolved ``Path``
-    this returns).
+    review-bundle family; this wrapper gives the read side a greppable chokepoint so an
+    unconfined read-path param cannot recur one tool at a time. See ``_confine_write_path``
+    for lexical + progressive no-follow semantics (fail-closed ``PathConfinementError``;
+    callers MUST forward the returned ``Path``).
     """
     return _confine_write_path(candidate, anchor, label=label)
+
+
+def _read_confined_mcp_path(
+    candidate: str,
+    anchor: Path,
+    *,
+    label: str,
+    limit: int,
+    scope: Path | None = None,
+) -> tuple[Path, bytes]:
+    """Read one MCP-named regular file through the confined opened object."""
+    trusted_root = Path(os.path.abspath(anchor.expanduser().resolve()))
+    if scope is not None:
+        candidate = str(_mcp_scoped_path(candidate, trusted_root, scope, label=label))
+    path = _confine_read_path(candidate, trusted_root, label=label)
+    try:
+        return path, read_confined(
+            trusted_root,
+            path,
+            limit,
+            require_single_link=True,
+        )
+    except FileNotFoundError:
+        raise
+    except Exception as exc:
+        print(
+            f"[tensor-grep-mcp] confined read refusal: {label} {candidate}: {exc}",
+            file=sys.stderr,
+        )
+        raise PathConfinementError(label) from exc
+
+
+def _mcp_scoped_path(
+    candidate: str,
+    trusted_root: Path,
+    scope: Path,
+    *,
+    label: str,
+) -> Path:
+    """Interpret a secondary MCP path under a lexical scope without trusting that scope."""
+    root = Path(os.path.abspath(trusted_root.expanduser().resolve()))
+    base = Path(os.path.abspath(scope.expanduser()))
+    raw = Path(candidate).expanduser()
+    lexical = Path(os.path.abspath(raw if raw.is_absolute() else base / raw))
+    try:
+        base.relative_to(root)
+        lexical.relative_to(base)
+    except ValueError:
+        print(
+            f"[tensor-grep-mcp] path confinement refusal: {label} {lexical} "
+            f"escapes scoped path {base}",
+            file=sys.stderr,
+        )
+        raise PathConfinementError(label) from None
+    if os.name == "nt" and (
+        base.parts[: len(root.parts)] != root.parts
+        or lexical.parts[: len(base.parts)] != base.parts
+    ):
+        raise PathConfinementError(label)
+    return lexical
 
 
 def _mcp_root() -> Path:
@@ -572,10 +715,8 @@ def _mcp_root() -> Path:
       falls back to cwd, rather than letting ``Path("")`` resolve to the filesystem root
       (which would silently confine every tool call to "anywhere").
     - A configured override that does not resolve to a real, existing directory (typo,
-      not-yet-mounted path, a file instead of a directory) is refused and falls back to cwd
-      -- narrowing to the always-valid default is the safe failure mode; crashing the whole
-      MCP server over one bad env var (or worse, silently confining to a non-existent path,
-      which `_confine_read_path`'s `.resolve()` would still do without erroring) is not.
+      not-yet-mounted path, a file instead of a directory) is refused.  An explicit operator
+      boundary must never silently widen to cwd, which may expose a different repository.
     """
     raw = os.environ.get("TG_MCP_ROOT", "").strip()
     if raw:
@@ -585,15 +726,19 @@ def _mcp_root() -> Path:
                 return resolved
             print(
                 f"[tensor-grep-mcp] TG_MCP_ROOT={raw!r} is not an existing directory "
-                f"(resolved: {resolved}); falling back to the current working directory.",
+                f"(resolved: {resolved}); refusing the configured MCP root.",
                 file=sys.stderr,
             )
+            raise PathConfinementError("root")
+        except PathConfinementError:
+            raise
         except Exception as exc:
             print(
                 f"[tensor-grep-mcp] TG_MCP_ROOT={raw!r} could not be resolved: {exc}; "
-                "falling back to the current working directory.",
+                "refusing the configured MCP root.",
                 file=sys.stderr,
             )
+            raise PathConfinementError("root") from exc
     try:
         return Path.cwd().resolve()
     except Exception as exc:
@@ -601,7 +746,21 @@ def _mcp_root() -> Path:
         raise PathConfinementError("root") from exc
 
 
-def _confine_mcp_path(candidate: str, *, label: str) -> Path:
+@overload
+def _confine_mcp_path(
+    candidate: str, *, label: str, return_identity: Literal[False] = False
+) -> Path: ...
+
+
+@overload
+def _confine_mcp_path(
+    candidate: str, *, label: str, return_identity: Literal[True]
+) -> tuple[Path, tuple[int, int, int, int, int, int]]: ...
+
+
+def _confine_mcp_path(
+    candidate: str, *, label: str, return_identity: bool = False
+) -> Path | tuple[Path, tuple[int, int, int, int, int, int]]:
     """Confine an MCP tool's PRIMARY path/root parameter to `_mcp_root()` (round-8, audit
     #95 gate must-fix #1/#2/#3).
 
@@ -630,6 +789,8 @@ def _confine_mcp_path(candidate: str, *, label: str) -> Path:
     except Exception as exc:
         print(f"[tensor-grep-mcp] root resolution failure for {label}: {exc}", file=sys.stderr)
         raise PathConfinementError(label) from exc
+    if return_identity:
+        return _confine_write_path(candidate, root, label=label, return_identity=True)
     return _confine_read_path(candidate, root, label=label)
 
 

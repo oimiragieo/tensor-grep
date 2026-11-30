@@ -5,7 +5,6 @@ import json
 import os
 import subprocess
 import sys
-import urllib.request
 from pathlib import Path
 
 import pytest
@@ -52,7 +51,7 @@ def test_freshness_operations_share_remaining_budget(monkeypatch, clock) -> None
         timeouts.append(timeout_seconds)
         return ["1.2.0"]
 
-    monkeypatch.setattr(urllib.request, "urlopen", open_index)
+    monkeypatch.setattr(pypi_probe, "_open_pypi_request", open_index)
     monkeypatch.setattr(native_frontdoor, "_candidate_versions_from_pip_index", pip)
     assert native_frontdoor._latest_pypi_tensor_grep_version() == "1.2.0"
     assert timeouts == [15.0, 11.0, 7.0]
@@ -72,7 +71,7 @@ def test_exhausted_budget_preserves_observed_version_or_unknown(monkeypatch, clo
     def no_pip(_timeout):
         pytest.fail("pip must not start after the shared deadline")
 
-    monkeypatch.setattr(urllib.request, "urlopen", open_index)
+    monkeypatch.setattr(pypi_probe, "_open_pypi_request", open_index)
     monkeypatch.setattr(native_frontdoor, "_candidate_versions_from_pip_index", no_pip)
     assert native_frontdoor._latest_pypi_tensor_grep_version() == expected
     assert len(calls) == 1
@@ -80,7 +79,9 @@ def test_exhausted_budget_preserves_observed_version_or_unknown(monkeypatch, clo
 
 def test_offline_control_never_probes(monkeypatch) -> None:
     monkeypatch.setenv("TG_DOCTOR_OFFLINE", "1")
-    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: pytest.fail("offline network"))
+    monkeypatch.setattr(
+        pypi_probe, "_open_pypi_request", lambda *a, **k: pytest.fail("offline network")
+    )
     monkeypatch.setattr(main.subprocess, "run", lambda *a, **k: pytest.fail("offline child"))
     assert native_frontdoor._latest_pypi_tensor_grep_version() is None
 
@@ -274,7 +275,7 @@ def test_latest_pypi_probe_uses_pip_index_when_json_and_simple_are_stale(monkeyp
             stderr="",
         )
 
-    monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen)
+    monkeypatch.setattr(pypi_probe, "_open_pypi_request", _fake_urlopen)
 
     def direct_indices(timeout_seconds, headers):
         events = []
@@ -299,5 +300,15 @@ def test_latest_pypi_probe_uses_pip_index_when_json_and_simple_are_stale(monkeyp
 
     assert main._latest_pypi_tensor_grep_version(timeout_seconds=1.0) == "0.34.0"
     assert calls
-    assert calls[0][1:8] == ["-I", "-X", "utf8", "-m", "pip", "index", "versions"]
+    assert calls[0][1:10] == [
+        "-I",
+        "-X",
+        "utf8",
+        "-m",
+        "pip",
+        "--isolated",
+        "--no-input",
+        "index",
+        "versions",
+    ]
     assert "--no-cache-dir" in calls[0]

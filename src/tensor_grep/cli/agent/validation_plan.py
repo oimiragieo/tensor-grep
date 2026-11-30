@@ -255,15 +255,6 @@ def _relative_validation_path(path: _repo_map.Path, repo_root: _repo_map.Path) -
         return path.name
 
 
-def _shell_safe_arg(value: str) -> str:
-    if not value:
-        return '""'
-    if any(char.isspace() for char in value) or '"' in value:
-        escaped = value.replace('"', '\\"')
-        return f'"{escaped}"'
-    return value
-
-
 def _candidate_terms(value: str | None) -> list[str]:
     if not value:
         return []
@@ -291,7 +282,6 @@ def _javascript_test_function_candidates(test_path: str) -> tuple[str, ...]:
         source = _repo_map.lang_registry.read_source_text(path)
     except OSError:
         return ()
-    describe_pattern = re.compile(r"""\bdescribe(?:\.(?:only|skip))?\s*\(\s*["']([^"']+)["']""")
     test_pattern = re.compile(
         r"""(?x)
         (?:
@@ -303,21 +293,11 @@ def _javascript_test_function_candidates(test_path: str) -> tuple[str, ...]:
         )
         """
     )
-    describe_candidates = [
-        (match.start(), match.group(1)) for match in describe_pattern.finditer(source)
-    ]
     candidates: list[str] = []
     for match in test_pattern.finditer(source):
         target_name = next((group for group in match.groups() if group), None)
         if not target_name:
             continue
-        suite_name = None
-        for position, candidate in describe_candidates:
-            if position >= match.start():
-                break
-            suite_name = candidate
-        if suite_name:
-            candidates.append(f"{suite_name} {target_name}".strip())
         candidates.append(target_name)
     return tuple(dict.fromkeys(candidates))
 
@@ -353,17 +333,8 @@ def _framework_test_pattern_bonus(
     # ONCE and skip straight to the identical `return 0` outcome the expensive parse would have
     # produced when nothing in `expanded_terms` could possibly score.
     #
-    # BYTE-IDENTICAL: every string `_score_text_terms` is ever asked to score against is a literal
-    # substring of the raw file text -- EXCEPT the JS/TS `describe`+`test` name synthesized in
-    # `_javascript_test_function_candidates` (``f"{suite_name} {target_name}"``), which joins two
-    # literal-but-non-adjacent quoted-string substrings with an artificial single space. A term can
-    # only score against that synthesized string by being a literal substring of `suite_name` or of
-    # `target_name` alone (both real file substrings), OR by straddling exactly that one synthetic
-    # join space -- and in the straddle case each half is still individually a literal file
-    # substring. Checking each whitespace-split WORD of a term (not just the term as one contiguous
-    # run) against the raw file text closes that seam: it is a strictly safer over-approximation (a
-    # substring of a term that would have scored is still checked), so this short-circuit never
-    # produces a different answer than the un-short-circuited computation below.
+    # Every extracted test name is a literal source substring. Checking each term word is a safe
+    # over-approximation, so this short-circuit cannot hide a candidate that would score below.
     try:
         file_text = _repo_map._read_source_text_cached(test_path).lower()
     except (OSError, UnicodeDecodeError):
@@ -745,6 +716,53 @@ def _validation_commands_for_tests(
     ]
 
 
+def _scoped_javascript_program(
+    package_manager: str,
+    package_path: str,
+    executable: tuple[str, ...],
+) -> tuple[str, ...]:
+    derived_path = _inert.Derived(package_path)
+    if package_manager == "pnpm":
+        return ("pnpm", "--dir", derived_path, "exec", *executable)
+    if package_manager == "yarn":
+        return ("yarn", "--cwd", derived_path, *executable)
+    if package_manager == "bun":
+        return ("bun", "--cwd", derived_path, "x", *executable)
+    return ("npm", "--prefix", derived_path, "exec", "--", *executable)
+
+
+def _scoped_javascript_runner_command(
+    package_manager: str,
+    package_path: str,
+    runner: str,
+    relative_path: str | None = None,
+    test_filter: str | None = None,
+) -> str | _inert.Omission:
+    executable, flag = {
+        "vitest": (("vitest", "run"), "-t"),
+        "mocha": (("mocha",), "--grep"),
+    }.get(runner, (("jest",), "--testNamePattern"))
+    parts: list[str] = list(_scoped_javascript_program(package_manager, package_path, executable))
+    if relative_path is not None:
+        parts.append(_inert.Derived(relative_path))
+    if test_filter is not None:
+        parts.extend((flag, _inert.DerivedFilter(test_filter)))
+    return _inert.render_command(*parts)
+
+
+def _scoped_javascript_repo_command(
+    package_manager: str, package_path: str
+) -> str | _inert.Omission:
+    derived_path = _inert.Derived(package_path)
+    if package_manager == "pnpm":
+        return _inert.render_command("pnpm", "--dir", derived_path, "test")
+    if package_manager == "yarn":
+        return _inert.render_command("yarn", "--cwd", derived_path, "test")
+    if package_manager == "bun":
+        return _inert.render_command("bun", "--cwd", derived_path, "test")
+    return _inert.render_command("npm", "--prefix", derived_path, "test")
+
+
 @_inert.lists_omissions
 def _raw_validation_plan_for_tests(
     tests: list[str],
@@ -752,6 +770,7 @@ def _raw_validation_plan_for_tests(
     repo_root: str | _repo_map.Path,
     primary_test: str | None = None,
     primary_symbol: dict[str, Any] | None = None,
+    primary_file: str | _repo_map.Path | None = None,
     query: str | None = None,
     precomputed_file_paths: list[str | _repo_map.Path] | None = None,
     deadline_monotonic: float | None = None,
@@ -769,6 +788,55 @@ def _raw_validation_plan_for_tests(
         if tests_under_explicit_root
         else _repo_map._validation_repo_root(explicit_root)
     )
+    primary_file_path = (
+        str(primary_symbol.get("file"))
+        if isinstance(primary_symbol, dict) and primary_symbol.get("file")
+        else (str(primary_file) if primary_file is not None and str(primary_file) else None)
+    )
+    javascript_anchor = primary_file_path or primary_test or next(iter(tests), None)
+    if (
+        javascript_anchor
+        and _repo_map.Path(javascript_anchor).suffix.lower() in _repo_map._JS_TS_SUFFIXES
+    ):
+        anchor = _repo_map._resolved_input_path(javascript_anchor)
+        candidate_root = None
+        package_probe = anchor.parent
+        while _repo_map._path_is_relative_to(package_probe, explicit_root):
+            if _repo_map._is_file_with_receipt(package_probe / "package.json"):
+                candidate_root = package_probe
+                break
+            if package_probe == explicit_root:
+                break
+            package_probe = package_probe.parent
+        if candidate_root is not None and all(
+            _repo_map._path_is_relative_to(test_path, candidate_root)
+            for test_path in resolved_tests
+        ):
+            root = candidate_root
+    nested_package_path = None
+    nested_package_manager = None
+    if root != explicit_root and _repo_map._path_is_relative_to(root, explicit_root):
+        nested_package_path = root.relative_to(explicit_root).as_posix()
+        nested_package_json = _repo_map._read_package_json(root)
+        nested_package_manager = _repo_map._infer_js_package_manager(root, nested_package_json)
+        declared_manager = nested_package_json.get("packageManager")
+        if not (
+            isinstance(declared_manager, str)
+            and declared_manager.split("@", 1)[0].strip().lower() in {"npm", "pnpm", "yarn", "bun"}
+        ) and not any(
+            _repo_map._is_file_with_receipt(root / name)
+            for name in (
+                "package-lock.json",
+                "npm-shrinkwrap.json",
+                "pnpm-lock.yaml",
+                "pnpm-workspace.yaml",
+                "yarn.lock",
+                "bun.lockb",
+            )
+        ):
+            nested_package_manager = _repo_map._infer_js_package_manager(
+                explicit_root, _repo_map._read_package_json(explicit_root)
+            )
     if tests:
         detected = _repo_map._detect_validation_runners_from_root(
             root,
@@ -828,11 +896,6 @@ def _raw_validation_plan_for_tests(
         if isinstance(primary_symbol, dict) and primary_symbol.get("name")
         else None
     )
-    primary_file_path = (
-        str(primary_symbol.get("file"))
-        if isinstance(primary_symbol, dict) and primary_symbol.get("file")
-        else None
-    )
     plan: list[dict[str, Any]] = []
     seen: set[str] = set()
     requested_javascript_runners: list[str] = []
@@ -884,6 +947,11 @@ def _raw_validation_plan_for_tests(
         suffix = path.suffix.lower()
         absolute_path = str(_repo_map._resolved_input_path(path))
         relative_path = _repo_map._relative_validation_path(path, root)
+        target_path = (
+            _repo_map._relative_validation_path(path, explicit_root)
+            if nested_package_path is not None
+            else relative_path
+        )
         if not _inert.is_shell_inert_path(relative_path):
             _inert.record_omission(relative_path)  # disclosure only; commands gated per token
         is_primary_test = primary_test is not None and absolute_path == str(
@@ -955,20 +1023,35 @@ def _raw_validation_plan_for_tests(
                 remember_runner(runner)
                 if test_filter:
                     add_step(
-                        _repo_map._javascript_runner_specific_command(
+                        _scoped_javascript_runner_command(
+                            nested_package_manager,
+                            nested_package_path,
+                            runner,
+                            relative_path,
+                            test_filter,
+                        )
+                        if nested_package_path is not None and nested_package_manager is not None
+                        else _repo_map._javascript_runner_specific_command(
                             runner, relative_path, test_filter
                         ),
                         scope="symbol",
                         runner=runner,
-                        target=relative_path,
+                        target=target_path,
                         confidence=0.9,
                         detection="detected",
                     )
                 add_step(
-                    _repo_map._javascript_runner_file_command(runner, relative_path),
+                    _scoped_javascript_runner_command(
+                        nested_package_manager,
+                        nested_package_path,
+                        runner,
+                        relative_path,
+                    )
+                    if nested_package_path is not None and nested_package_manager is not None
+                    else _repo_map._javascript_runner_file_command(runner, relative_path),
                     scope="file",
                     runner=runner,
-                    target=relative_path,
+                    target=target_path,
                     confidence=0.78,
                     detection="detected",
                 )
@@ -995,10 +1078,10 @@ def _raw_validation_plan_for_tests(
             )
             if script_uses_node_test or primary_file_uses_node_test:
                 add_step(
-                    _repo_map._javascript_node_test_file_command(relative_path),
+                    _repo_map._javascript_node_test_file_command(target_path),
                     scope="file",
                     runner="node:test",
-                    target=relative_path,
+                    target=target_path,
                     confidence=0.84,
                     detection="detected",
                 )
@@ -1006,20 +1089,35 @@ def _raw_validation_plan_for_tests(
                 remember_runner(runner)
                 if test_filter:
                     add_step(
-                        _repo_map._javascript_runner_specific_command(
+                        _scoped_javascript_runner_command(
+                            nested_package_manager,
+                            nested_package_path,
+                            runner,
+                            relative_path,
+                            test_filter,
+                        )
+                        if nested_package_path is not None and nested_package_manager is not None
+                        else _repo_map._javascript_runner_specific_command(
                             runner, relative_path, test_filter
                         ),
                         scope="symbol",
                         runner=runner,
-                        target=relative_path,
+                        target=target_path,
                         confidence=0.9,
                         detection="detected",
                     )
                 add_step(
-                    _repo_map._javascript_runner_file_command(runner, relative_path),
+                    _scoped_javascript_runner_command(
+                        nested_package_manager,
+                        nested_package_path,
+                        runner,
+                        relative_path,
+                    )
+                    if nested_package_path is not None and nested_package_manager is not None
+                    else _repo_map._javascript_runner_file_command(runner, relative_path),
                     scope="file",
                     runner=runner,
-                    target=relative_path,
+                    target=target_path,
                     confidence=0.78,
                     detection="detected",
                 )
@@ -1098,7 +1196,9 @@ def _raw_validation_plan_for_tests(
         )
     if detected.js_script_command and (requested_javascript_runners or detected.has_javascript):
         add_step(
-            detected.js_script_command,
+            _scoped_javascript_repo_command(nested_package_manager, nested_package_path)
+            if nested_package_path is not None and nested_package_manager is not None
+            else detected.js_script_command,
             scope="repo",
             runner="javascript",
             confidence=0.65,
@@ -1107,7 +1207,11 @@ def _raw_validation_plan_for_tests(
     else:
         for runner in requested_javascript_runners:
             add_step(
-                _repo_map._javascript_runner_fallback_command(runner),
+                _scoped_javascript_runner_command(
+                    nested_package_manager, nested_package_path, runner
+                )
+                if nested_package_path is not None and nested_package_manager is not None
+                else _repo_map._javascript_runner_fallback_command(runner),
                 scope="repo",
                 runner=runner,
                 confidence=0.5,
@@ -1119,7 +1223,9 @@ def _raw_validation_plan_for_tests(
             and detected.js_fallback_command
         ):
             add_step(
-                detected.js_fallback_command,
+                _scoped_javascript_repo_command(nested_package_manager, nested_package_path)
+                if nested_package_path is not None and nested_package_manager is not None
+                else detected.js_fallback_command,
                 scope="repo",
                 runner="javascript",
                 confidence=0.45,
@@ -1229,6 +1335,7 @@ def _validation_plan_and_alignment_for_tests(
         repo_root=repo_root,
         primary_test=primary_test,
         primary_symbol=primary_symbol,
+        primary_file=primary_file,
         query=query,
         precomputed_file_paths=precomputed_file_paths,
         deadline_monotonic=deadline_monotonic,

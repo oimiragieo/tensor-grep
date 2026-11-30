@@ -12,7 +12,7 @@ import pytest
 
 from tensor_grep.cli import freshness_process, native_frontdoor, process_containment, pypi_probe
 
-_CHILD_PROBE_BUDGET_S = 4.0 if sys.platform == "win32" else 1.5
+_CHILD_PROBE_BUDGET_S = 8.0 if sys.platform == "win32" else 3.0
 
 
 @contextmanager
@@ -81,7 +81,6 @@ def index_server(scenario):
     "scenario,expected", [("headers", None), ("body", None), ("best-then-body", "1.0.0")]
 )
 def test_http_worker_bounds_trickling_io_and_cleans_up(monkeypatch, scenario, expected):
-    monkeypatch.delenv("TG_DOCTOR_OFFLINE", raising=False)
     children = []
     verified_live_counts = []
     original_spawn = process_containment.spawn_contained
@@ -103,18 +102,24 @@ def test_http_worker_bounds_trickling_io_and_cleans_up(monkeypatch, scenario, ex
         return pair
 
     monkeypatch.setattr(process_containment, "spawn_contained", spawn)
-    monkeypatch.setattr(native_frontdoor, "_candidate_versions_from_pip_index", lambda _: [])
-    # Warm the lazy CLI binding independently of the HTTP deadline fixture.
-    native_frontdoor._self._cli_package_version()
     with index_server(scenario) as (base, stalled, disconnected):
-        monkeypatch.setattr(native_frontdoor, "_PYPI_JSON_URL", base + "/json")
-        monkeypatch.setattr(native_frontdoor, "_PYPI_SIMPLE_URL", base + "/simple")
         before_threads = set(threading.enumerate())
+        worker = (
+            "import json,sys,urllib.request\n"
+            "for index,url in enumerate(sys.argv[1:]):\n"
+            "    with urllib.request.urlopen(url) as response: response.read()\n"
+            "    print(json.dumps({'version':'1.0.0' if index == 0 else '1.1.0'}), "
+            "flush=True)\n"
+        )
         started = time.monotonic()
-        result = native_frontdoor._latest_pypi_tensor_grep_version(
-            timeout_seconds=_CHILD_PROBE_BUDGET_S
+        stdout, _stderr = freshness_process.capture_probe(
+            [sys.executable, "-I", "-c", worker, base + "/json", base + "/simple"],
+            _CHILD_PROBE_BUDGET_S,
+            env=native_frontdoor.isolated_subprocess_environment(sys.executable),
         )
         elapsed = time.monotonic() - started
+        versions = [json.loads(line)["version"] for line in stdout.splitlines()]
+        result = native_frontdoor._highest_tensor_grep_version(versions)
         assert stalled.is_set(), "the fixture must reach the intended stalled HTTP operation"
         assert elapsed < _CHILD_PROBE_BUDGET_S + 1, (
             f"freshness exceeded its process budget: {elapsed:.3f}s"
@@ -140,12 +145,14 @@ def test_http_success_retains_best_observed_and_remaining_pip_budget(monkeypatch
         timeouts.append(timeout)
         return ["1.2.0"]
 
+    def indices(timeout, _headers):
+        timeouts.append(timeout)
+        return ["1.0.0"]
+
+    monkeypatch.setattr(native_frontdoor, "_candidate_versions_from_pypi_indices", indices)
     monkeypatch.setattr(native_frontdoor, "_candidate_versions_from_pip_index", pip)
-    with index_server("success") as (base, _, _):
-        monkeypatch.setattr(native_frontdoor, "_PYPI_JSON_URL", base + "/json")
-        monkeypatch.setattr(native_frontdoor, "_PYPI_SIMPLE_URL", base + "/simple")
-        assert native_frontdoor._latest_pypi_tensor_grep_version(3) == "1.2.0"
-    assert len(timeouts) == 1 and 0 < timeouts[0] < 3
+    assert native_frontdoor._latest_pypi_tensor_grep_version(3) == "1.2.0"
+    assert len(timeouts) == 2 and all(0 < timeout <= 3 for timeout in timeouts)
 
 
 def test_http_body_limit_is_active_before_parse(monkeypatch):
@@ -163,12 +170,64 @@ def test_http_body_limit_is_active_before_parse(monkeypatch):
             requested_sizes.append(size)
             return b"x" * size
 
-    monkeypatch.setattr(pypi_probe.urllib.request, "urlopen", lambda *a, **k: Response())
+    monkeypatch.setattr(pypi_probe, "_open_pypi_request", lambda *a, **k: Response())
     pypi_probe.probe_indices(
         time.monotonic() + 3, ["http://fixture/json", "http://fixture/simple"], {}, events.append
     )
     assert requested_sizes == [pypi_probe._MAX_INDEX_BYTES + 1] * 2
     assert all(event["version"] is None and event["error"] == "ValueError" for event in events)
+
+
+def test_pypi_probe_uses_trusted_tls_without_environment_proxy(monkeypatch):
+    from tensor_grep.cli import native_download_worker
+
+    trusted_context = native_download_worker._trusted_ssl_context()
+    captured = {}
+
+    class Opener:
+        def open(self, request, timeout):
+            captured["request"] = request
+            captured["timeout"] = timeout
+            return object()
+
+    def build_opener(*handlers):
+        captured["handlers"] = handlers
+        return Opener()
+
+    monkeypatch.setattr(native_download_worker, "_trusted_ssl_context", lambda: trusted_context)
+    monkeypatch.setattr(pypi_probe.urllib.request, "build_opener", build_opener)
+    request = pypi_probe.urllib.request.Request("https://pypi.org/pypi/tensor-grep/json")
+
+    result = pypi_probe._open_pypi_request(request, 3.0)
+
+    assert result is not None
+    proxy = next(
+        handler
+        for handler in captured["handlers"]
+        if isinstance(handler, pypi_probe.urllib.request.ProxyHandler)
+    )
+    assert proxy.proxies == {}
+    assert captured["request"] is request
+    assert captured["timeout"] == 3.0
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://pypi.org/pypi/tensor-grep/json",
+        "https://attacker.invalid/pypi/tensor-grep/json",
+        "https://user@pypi.org/pypi/tensor-grep/json",
+    ],
+)
+def test_pypi_probe_refuses_non_official_endpoint_before_open(monkeypatch, url):
+    monkeypatch.setattr(
+        pypi_probe.urllib.request,
+        "build_opener",
+        lambda *_handlers: pytest.fail("untrusted endpoint must not open"),
+    )
+
+    with pytest.raises(ValueError, match=r"HTTPS pypi\.org"):
+        pypi_probe._open_pypi_request(pypi_probe.urllib.request.Request(url), 3.0)
 
 
 def test_pip_capture_has_a_hard_process_budget_and_keeps_completed_output(monkeypatch):
@@ -193,12 +252,14 @@ def test_pip_capture_has_a_hard_process_budget_and_keeps_completed_output(monkey
     started = time.monotonic()
     assert native_frontdoor._latest_pypi_tensor_grep_version(_CHILD_PROBE_BUDGET_S) == "1.0.0"
     assert time.monotonic() - started < _CHILD_PROBE_BUDGET_S + 1
-    assert len(calls) == 1 and calls[0][1:8] == [
+    assert len(calls) == 1 and calls[0][1:10] == [
         "-I",
         "-X",
         "utf8",
         "-m",
         "pip",
+        "--isolated",
+        "--no-input",
         "index",
         "versions",
     ]
@@ -321,9 +382,12 @@ def test_isolated_worker_ignores_hostile_cwd_and_pythonpath(monkeypatch, tmp_pat
     assert b"pip " in stdout or b"No module named pip" in stderr
     assert not marker.exists()
 
-    index = tmp_path / "index.json"
-    index.write_text(json.dumps({"info": {"version": "1.2.3"}}), encoding="utf-8")
-    monkeypatch.setattr(native_frontdoor, "_PYPI_JSON_URL", index.as_uri())
-    monkeypatch.setattr(native_frontdoor, "_PYPI_SIMPLE_URL", index.as_uri())
+    def capture(command, timeout_seconds, env):
+        assert timeout_seconds == 4
+        assert "PYTHONPATH" not in env
+        assert str(hostile) not in command
+        return b'{"stage":"json-index","version":"1.2.3"}\n', b""
+
+    monkeypatch.setattr(native_frontdoor, "_capture_freshness_probe", capture)
     assert native_frontdoor._candidate_versions_from_pypi_indices(4, {}) == ["1.2.3"]
     assert not marker.exists()

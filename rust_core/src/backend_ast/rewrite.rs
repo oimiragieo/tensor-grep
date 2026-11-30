@@ -159,7 +159,7 @@ pub(super) fn verify_rewrite_edits(edits: &[RewriteEdit]) -> Result<VerifyResult
     let mut mismatches = Vec::new();
 
     for (file, file_edits) in group_edits_by_file(edits) {
-        let content = std::fs::read_to_string(file)
+        let content = crate::safe_write::read_utf8_regular_file(file, MAX_REWRITE_FILE_BYTES)
             .with_context(|| format!("verify: failed to read {}", file.display()))?;
 
         let mut byte_offset_delta: isize = 0;
@@ -210,7 +210,7 @@ pub(super) fn verify_rewrite_edits(edits: &[RewriteEdit]) -> Result<VerifyResult
 pub(super) fn generate_diff_for_edits(edits: &[RewriteEdit]) -> Result<String> {
     let mut output = String::new();
     for (file, file_edits) in group_edits_by_file(edits) {
-        let original = std::fs::read_to_string(file)
+        let original = crate::safe_write::read_utf8_regular_file(file, MAX_REWRITE_FILE_BYTES)
             .with_context(|| format!("failed to read {}", file.display()))?;
         let rewritten = rewrite_source_with_edits(file, &original, &file_edits)?;
 

@@ -64,7 +64,9 @@ def collect_content_receipts(
     receipts: dict[str, str] = {}
     token = _CONTENT_RECEIPTS.set(receipts)
     root_token = _CONTENT_AUTHENTICATED_ROOT.set(
-        content_receipt_key(authenticated_root) if authenticated_root is not None else None
+        os.path.abspath(os.path.expanduser(os.fspath(authenticated_root)))
+        if authenticated_root is not None
+        else None
     )
     normalized_sizes = None
     if authenticated_sizes is not None:
@@ -173,14 +175,25 @@ def read_content_bytes(path: str | Path) -> bytes:
     source = Path(path)
     try:
         if content_receipts_active():
-            from tensor_grep.io.root_probe import open_regular_nontraversing_fd
+            authenticated_root = authenticated_content_root()
+            if authenticated_root is not None:
+                from tensor_grep.io.confined import read_confined
 
-            fd = open_regular_nontraversing_fd(source)
-            if fd is None:
-                source.lstat()  # raises FileNotFoundError/NotADirectoryError if missing
-                raise OSError(f"untrusted or non-regular authenticated input: {source}")
-            with os.fdopen(fd, "rb") as handle:
-                content = handle.read(_MAX_AUTHENTICATED_INPUT_BYTES + 1)
+                content = read_confined(
+                    authenticated_root,
+                    source,
+                    _MAX_AUTHENTICATED_INPUT_BYTES,
+                    require_single_link=True,
+                )
+            else:
+                from tensor_grep.io.root_probe import open_regular_nontraversing_fd
+
+                fd = open_regular_nontraversing_fd(source)
+                if fd is None:
+                    source.lstat()  # raises FileNotFoundError/NotADirectoryError if missing
+                    raise OSError(f"untrusted or non-regular authenticated input: {source}")
+                with os.fdopen(fd, "rb") as handle:
+                    content = handle.read(_MAX_AUTHENTICATED_INPUT_BYTES + 1)
             if len(content) > _MAX_AUTHENTICATED_INPUT_BYTES:
                 raise OSError(
                     f"authenticated input exceeded {_MAX_AUTHENTICATED_INPUT_BYTES} bytes: {source}"

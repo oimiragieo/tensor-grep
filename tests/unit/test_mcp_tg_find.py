@@ -92,10 +92,8 @@ def test_tg_find_path_traversal_rejected(tmp_path, monkeypatch):
     assert "must stay within" in payload_symlink["error"]["message"]
 
 
-def test_tg_find_confines_root_before_walk(tmp_path, monkeypatch):
-    """S1: the repo walk must receive the CONFINED (absolute, resolved) path, not the raw
-    caller-supplied one -- proves confinement runs, and its result is forwarded, before
-    `_execute_find` derives its whole-repo walk root."""
+def test_tg_find_scans_private_snapshot_and_reports_original_paths(tmp_path, monkeypatch):
+    """The repo walk receives a private snapshot, while the MCP response keeps caller paths."""
     monkeypatch.chdir(tmp_path)
     _write_invoice_corpus(tmp_path)
     _stub_dense_unavailable(monkeypatch)
@@ -112,12 +110,13 @@ def test_tg_find_confines_root_before_walk(tmp_path, monkeypatch):
     out = mcp_server.tg_find("invoice", path=".")
 
     assert captured_roots, "the repo walk was never invoked"
-    assert captured_roots[0] == tmp_path.resolve(), (
-        "the walk root must be the CONFINED absolute path, not the raw '.' the caller passed"
-    )
+    assert captured_roots[0] != tmp_path.resolve()
+    assert captured_roots[0].name.startswith("tensor-grep-mcp-scan-")
     payload = json.loads(out)
     assert payload.get("error") is None
     assert payload["total_matches"] >= 1
+    assert payload["path"] == str(tmp_path.resolve())
+    assert all(str(tmp_path.resolve()) in item["file"] for item in payload["matches"])
 
 
 def test_tg_find_accepts_in_root_path(tmp_path, monkeypatch):

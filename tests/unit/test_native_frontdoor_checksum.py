@@ -153,7 +153,9 @@ def test_install_release_native_frontdoor_skips_destination_execution_with_check
     assert dest.read_bytes() == asset_bytes
     assert len(version_checks) == 1
     assert version_checks[0] != dest
-    assert checksum_checks == [version_checks[0], dest]
+    # Both source and installed verification are now bound to opened-object bytes, so the
+    # legacy pathname checksum helper is not used at either race boundary.
+    assert checksum_checks == []
 
 
 def test_install_release_native_frontdoor_restores_existing_candidate_on_checksum_refusal(
@@ -182,15 +184,10 @@ def test_install_release_native_frontdoor_restores_existing_candidate_on_checksu
     )
     monkeypatch.setattr(cli_main, "_native_tg_version", lambda _path: "1.2.3")
     monkeypatch.setattr(cli_main, "_native_tg_version_matches", lambda *a, **k: True)
-    real_checksum = cli_main._native_frontdoor_checksum_error
     monkeypatch.setattr(
-        cli_main,
-        "_native_frontdoor_checksum_error",
-        lambda path, asset_name, checksums: (
-            "checksum mismatch"
-            if Path(path) == dest
-            else real_checksum(path, asset_name, checksums)
-        ),
+        cli_main._native_frontdoor,
+        "_read_native_publication_target",
+        lambda *_args, **_kwargs: b"tampered after publication",
     )
 
     with pytest.raises(RuntimeError, match="install checksum verification"):

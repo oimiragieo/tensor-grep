@@ -1,6 +1,7 @@
 use super::{
-    collect_validation_rollback_snapshots, restore_validation_rollback_snapshots,
-    retained_validation_targets, AnchoredTarget, AstBackend, ValidationRollbackSnapshot,
+    collect_validation_rollback_snapshots, restore_rollback_snapshots_with_publisher,
+    restore_validation_rollback_snapshots, retained_validation_targets, AnchoredTarget, AstBackend,
+    AtomicPublishError, ValidationRollbackSnapshot,
 };
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -57,6 +58,73 @@ fn validation_rollback_refuses_leaf_symlink_and_restores_regular_file() {
     let summary = restore_validation_rollback_snapshots(&snapshots);
     assert!(!summary.success);
     assert_eq!(std::fs::read(&sentinel).unwrap(), b"OUTSIDE_SENTINEL");
+}
+
+#[test]
+fn unpublished_rollback_failure_leaves_the_complete_edited_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("fixture.py");
+    let original = b"print('before')\n".to_vec();
+    let edited = b"print('after')\n";
+    std::fs::write(&file, &original).unwrap();
+    let mut snapshots = BTreeMap::new();
+    snapshots.insert(
+        file.to_string_lossy().to_string(),
+        ValidationRollbackSnapshot {
+            path: file.clone(),
+            target: std::sync::Arc::new(AnchoredTarget::open(&file).unwrap()),
+            bytes: original,
+        },
+    );
+    std::fs::write(&file, edited).unwrap();
+
+    let summary = restore_rollback_snapshots_with_publisher(
+        &snapshots,
+        "injected unpublished failure",
+        |_, _| {
+            Err(AtomicPublishError {
+                published: false,
+                error: anyhow::anyhow!("injected failure before publication"),
+            })
+        },
+    );
+
+    assert!(!summary.success);
+    assert_eq!(std::fs::read(&file).unwrap(), edited);
+}
+
+#[test]
+fn postpublication_rollback_error_keeps_the_complete_original_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("fixture.py");
+    let original = b"print('before')\n".to_vec();
+    let edited = b"print('after')\n";
+    std::fs::write(&file, &original).unwrap();
+    let mut snapshots = BTreeMap::new();
+    snapshots.insert(
+        file.to_string_lossy().to_string(),
+        ValidationRollbackSnapshot {
+            path: file.clone(),
+            target: std::sync::Arc::new(AnchoredTarget::open(&file).unwrap()),
+            bytes: original.clone(),
+        },
+    );
+    std::fs::write(&file, edited).unwrap();
+
+    let summary = restore_rollback_snapshots_with_publisher(
+        &snapshots,
+        "injected postpublication failure",
+        |target, bytes| {
+            target.publish_atomic_preserving_permissions(bytes)?;
+            Err(AtomicPublishError {
+                published: true,
+                error: anyhow::anyhow!("injected durability failure after publication"),
+            })
+        },
+    );
+
+    assert!(summary.success, "rollback failed: {:?}", summary.errors);
+    assert_eq!(std::fs::read(&file).unwrap(), original);
 }
 
 #[test]

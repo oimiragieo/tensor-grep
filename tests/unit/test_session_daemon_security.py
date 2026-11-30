@@ -117,6 +117,16 @@ def test_daemon_rejects_missing_and_wrong_token(tmp_path: Path) -> None:
         wrong = _raw_request(host, port, {"command": "ping", "token": "nope"})
         assert wrong.get("error", {}).get("code") == "unauthorized"
 
+        non_ascii = _raw_request(host, port, {"command": "ping", "token": "é"})
+        assert non_ascii == {
+            "version": session_daemon._SESSION_VERSION,
+            "session_id": "",
+            "error": {
+                "code": "unauthorized",
+                "message": "invalid or missing daemon token",
+            },
+        }
+
         # Correct token -> served.
         ok = _raw_request(host, port, {"command": "ping", "token": token})
         assert ok.get("ok") is True

@@ -9,8 +9,13 @@ from typing import Any
 
 import pytest
 
-from tensor_grep.cli import main as cli_main
-from tensor_grep.cli import native_frontdoor
+from tensor_grep.cli import (
+    main as cli_main,
+)
+from tensor_grep.cli import (
+    managed_runtime_activation,
+    native_frontdoor,
+)
 from tensor_grep.cli import session_daemon_winsec as winsec
 
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="managed activation is Windows-only")
@@ -26,6 +31,8 @@ def _paths(tmp_path: Path) -> tuple[Path, str, Path]:
 
 
 def _pin_fixture(monkeypatch: pytest.MonkeyPatch, *, same_path: bool = True) -> None:
+    monkeypatch.setattr(winsec, "elevated_target_owner_sid", lambda _root: None)
+    monkeypatch.setattr(winsec, "process_is_elevated", lambda: False)
     monkeypatch.setattr(native_frontdoor, "_pin_managed_directory", lambda *_args: "pinned")
     monkeypatch.setattr(
         native_frontdoor, "_pin_managed_generation_executables", lambda *_args: None
@@ -64,7 +71,7 @@ def test_ActivationScheduler_WhenWorkerSignalsReady_ReturnsStatusPath(
 
     monkeypatch.setattr(cli_main.subprocess, "Popen", popen)
     monkeypatch.setattr(
-        native_frontdoor,
+        managed_runtime_activation,
         "_ACTIVATION_WORKER_PROGRAM",
         "import ctypes,sys; "
         "k=ctypes.WinDLL('kernel32',use_last_error=True); "
@@ -114,7 +121,7 @@ def test_ActivationScheduler_PreservesWorkerStderrDiagnosticsInConfinedLog(
 
     monkeypatch.setattr(cli_main.subprocess, "Popen", popen)
     monkeypatch.setattr(
-        native_frontdoor,
+        managed_runtime_activation,
         "_ACTIVATION_WORKER_PROGRAM",
         "import ctypes,sys; "
         "sys.stderr.write('diagnostic: status log write failed\\n'); "
@@ -394,40 +401,19 @@ def test_ActivationScheduler_BreaksAwayFromJobAndFallsBackOnWinError5(
     assert seen_flags[1] & breakaway == 0
 
 
-def test_fetch_native_frontdoor_checksums_retries_with_trusted_ssl_context_on_ssl_error(
+def test_fetch_native_frontdoor_checksums_uses_wall_clock_worker_deadline(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import ssl
-    import urllib.error
+    seen: list[dict[str, object]] = []
 
-    from tensor_grep.cli import runtime_paths
+    def fake_download(_url: str, **kwargs: object) -> bytes:
+        seen.append(kwargs)
+        return b"deadbeef  tg-windows-amd64-cpu.exe\n"
 
-    fake_ctx = object()
-    seen_contexts: list[object] = []
-
-    class _FakeResp:
-        def __enter__(self) -> "_FakeResp":
-            return self
-
-        def __exit__(self, *_exc: object) -> bool:
-            return False
-
-        def read(self) -> bytes:
-            return b"deadbeef  tg-windows-amd64-cpu.exe\n"
-
-    def _fake_urlopen(
-        url: object, timeout: float | None = None, context: object = None
-    ) -> _FakeResp:
-        seen_contexts.append(context)
-        if context is None:
-            raise urllib.error.URLError(ssl.SSLCertVerificationError("unable to get issuer"))
-        assert context is fake_ctx
-        return _FakeResp()
-
-    monkeypatch.setattr(runtime_paths, "_trusted_ssl_context", lambda: fake_ctx)
-    monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen)
+    monkeypatch.setattr(native_frontdoor, "_download_bytes", fake_download)
 
     text = native_frontdoor._fetch_native_frontdoor_checksums("2.1.2")
 
     assert text == "deadbeef  tg-windows-amd64-cpu.exe\n"
-    assert seen_contexts == [None, fake_ctx]
+    assert seen and seen[0]["request_timeout"] == 30.0
+    assert float(seen[0]["deadline"]) > 0

@@ -5,7 +5,22 @@ use super::{
 use std::collections::BTreeSet;
 use std::fs;
 use std::sync::{Arc, Mutex};
-use tensor_grep_rs::native_search::{run_native_fixed_multi_pattern_search, NativeOutputTarget};
+use tensor_grep_rs::native_search::{
+    run_native_fixed_multi_pattern_search_with_stats, NativeOutputTarget,
+};
+
+fn sort_and_deduplicate_line_matches(matches: &mut Vec<SearchMatchJson>) {
+    matches.sort_by(|left, right| {
+        left.file
+            .cmp(&right.file)
+            .then(left.line.cmp(&right.line))
+            .then(left.raw.cmp(&right.raw))
+            .then(left.pattern_id.cmp(&right.pattern_id))
+    });
+    matches.dedup_by(|left, right| {
+        left.file == right.file && left.line == right.line && left.raw == right.raw
+    });
+}
 
 pub(super) fn collect_native_multi_pattern_matches(
     patterns: &[String],
@@ -15,13 +30,14 @@ pub(super) fn collect_native_multi_pattern_matches(
     let json_output = base_config.json;
     let structured_output = json_output || base_config.ndjson;
     let refusal_path = native_search_config_path_display(&base_config.paths);
-    let fast_path_matches = run_native_fixed_multi_pattern_search(base_config.clone(), patterns)
+    let fast_path = run_native_fixed_multi_pattern_search_with_stats(base_config.clone(), patterns)
         .map_err(|err| {
             exit_on_native_multi_pattern_ceiling_refusal(err, json_output, &refusal_path)
         })?;
-    if let Some(matches) = fast_path_matches {
+    if let Some(result) = fast_path {
         return Ok((
-            matches
+            result
+                .matches
                 .into_iter()
                 .map(|matched| {
                     let (text, bytes) = native_json_text_fields(&matched.raw);
@@ -38,7 +54,7 @@ pub(super) fn collect_native_multi_pattern_matches(
                     }
                 })
                 .collect(),
-            None,
+            Some(result.walk_errors),
             0,
         ));
     }
@@ -81,6 +97,8 @@ pub(super) fn collect_native_multi_pattern_matches(
         }));
     }
 
+    sort_and_deduplicate_line_matches(&mut matches);
+
     Ok((matches, Some(walk_errors), binary_match_paths.len()))
 }
 
@@ -115,5 +133,108 @@ mod tests {
         assert_eq!(matches.len(), 1);
         assert_eq!(binary_match_files, 2);
         assert_eq!(incomplete_paths, Some(0));
+    }
+
+    #[test]
+    fn fixed_multi_pattern_reports_an_overlapping_line_once() {
+        let dir = tempfile::tempdir().expect("fixture directory must be created");
+        let text = dir.path().join("overlap.txt");
+        std::fs::write(&text, b"alpha beta\n").expect("text fixture must be written");
+        let config = NativeSearchConfig {
+            pattern: "alpha".to_string(),
+            paths: vec![text],
+            fixed_strings: true,
+            json: true,
+            ..NativeSearchConfig::default()
+        };
+
+        let (matches, incomplete_paths, binary_match_files) = collect_native_multi_pattern_matches(
+            &["alpha".to_string(), "beta".to_string()],
+            config,
+        )
+        .expect("multi-pattern search must complete");
+
+        assert_eq!(
+            matches.len(),
+            1,
+            "one matching line must produce one record"
+        );
+        assert_eq!(matches[0].pattern_id, Some(0));
+        assert_eq!(incomplete_paths, Some(0));
+        assert_eq!(binary_match_files, 0);
+    }
+
+    #[test]
+    fn fallback_multi_pattern_reports_an_overlapping_line_once() {
+        let dir = tempfile::tempdir().expect("fixture directory must be created");
+        let text = dir.path().join("overlap.txt");
+        std::fs::write(&text, b"ALPHA BETA\n").expect("text fixture must be written");
+        let config = NativeSearchConfig {
+            pattern: "alpha".to_string(),
+            paths: vec![text],
+            fixed_strings: true,
+            ignore_case: true,
+            json: true,
+            ..NativeSearchConfig::default()
+        };
+
+        let (matches, incomplete_paths, binary_match_files) = collect_native_multi_pattern_matches(
+            &["alpha".to_string(), "beta".to_string()],
+            config,
+        )
+        .expect("multi-pattern fallback search must complete");
+
+        assert_eq!(
+            matches.len(),
+            1,
+            "one matching line must produce one record"
+        );
+        assert_eq!(matches[0].pattern_id, Some(0));
+        assert_eq!(incomplete_paths, Some(0));
+        assert_eq!(binary_match_files, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fixed_multi_pattern_propagates_walk_errors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("fixture directory must be created");
+        std::fs::write(dir.path().join("visible.txt"), b"alpha\n")
+            .expect("visible fixture must be written");
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).expect("locked fixture directory must be created");
+        std::fs::write(locked.join("hidden.txt"), b"beta\n")
+            .expect("hidden fixture must be written");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))
+            .expect("locked fixture permissions must be set");
+
+        if std::fs::read_dir(&locked).is_ok() {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))
+                .expect("locked fixture permissions must be restored");
+            eprintln!("SKIP unreadable-dir arm: mode 0o000 did not deny this process");
+            return;
+        }
+
+        let config = NativeSearchConfig {
+            pattern: "alpha".to_string(),
+            paths: vec![dir.path().to_path_buf()],
+            fixed_strings: true,
+            json: true,
+            ..NativeSearchConfig::default()
+        };
+        let result = collect_native_multi_pattern_matches(
+            &["alpha".to_string(), "beta".to_string()],
+            config,
+        );
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))
+            .expect("locked fixture permissions must be restored");
+
+        let (matches, incomplete_paths, _) = result.expect("partial search must complete");
+        assert_eq!(matches.len(), 1, "readable sibling must still be searched");
+        assert!(
+            incomplete_paths.is_some_and(|count| count >= 1),
+            "unreadable subtree must propagate to the incomplete-path count"
+        );
     }
 }

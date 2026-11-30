@@ -1209,3 +1209,200 @@ fn walk_incompleteness_predicate_agrees_with_the_envelope_it_stamps() {
     assert!(!walk_was_incomplete(Some(0)));
     assert!(walk_was_incomplete(Some(1)));
 }
+
+fn manifest_authorization_json(path: &Path, expected_sha256: Option<&str>) -> String {
+    let parent = tensor_grep_rs::safe_write::AnchoredDirectory::open(path.parent().unwrap())
+        .expect("parent must be anchorable");
+    let expected_file_identity = expected_sha256.map(|_| {
+        parent
+            .target(path.file_name().unwrap())
+            .unwrap()
+            .authorization_identity()
+            .unwrap()
+    });
+    serde_json::json!({
+        "version": 2,
+        "path": path,
+        "expected_sha256": expected_sha256,
+        "expected_file_identity": expected_file_identity,
+        "parent_identity": parent.authorization_identity().unwrap(),
+        "ancestor": null,
+    })
+    .to_string()
+}
+
+#[test]
+fn mcp_manifest_authorization_accepts_unchanged_existing_target() {
+    let temp = tempfile::tempdir().unwrap();
+    let manifest = temp.path().join("manifest.json");
+    let original = br#"{"kind":"rewrite-audit-manifest"}"#;
+    std::fs::write(&manifest, original).unwrap();
+    let authorization = manifest_authorization_json(&manifest, Some(&sha256_hex(original)));
+
+    let (target, previous) =
+        prepare_authorized_audit_manifest_target(&manifest, &authorization).unwrap();
+    assert_eq!(previous.as_deref(), Some(original.as_slice()));
+    target
+        .publish_atomic_preserving_permissions(b"updated")
+        .unwrap();
+    assert_eq!(std::fs::read(&manifest).unwrap(), b"updated");
+}
+
+#[test]
+fn unpublished_manifest_failure_preserves_prior_manifest_and_rolls_back_source() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("sample.py");
+    let manifest = temp.path().join("manifest.json");
+    let original_source = b"print('before')\n";
+    let edited_source = b"print('after')\n";
+    let original_manifest = br#"{"kind":"prior-manifest"}"#;
+    std::fs::write(&source, original_source).unwrap();
+    std::fs::write(&manifest, original_manifest).unwrap();
+    let edits = vec![tensor_grep_rs::backend_ast::RewriteEdit {
+        id: "edit-1".to_string(),
+        file: source.clone(),
+        planned_mtime_ns: 0,
+        line: 1,
+        byte_range: 0..original_source.len(),
+        original_text: String::from_utf8(original_source.to_vec()).unwrap(),
+        replacement_text: String::from_utf8(edited_source.to_vec()).unwrap(),
+        metavar_env: HashMap::new(),
+    }];
+    let before_hashes = collect_pre_apply_hashes(&edits).unwrap();
+    let snapshots = collect_validation_rollback_snapshots(&edits).unwrap();
+    std::fs::write(&source, edited_source).unwrap();
+    let target = tensor_grep_rs::safe_write::AnchoredTarget::open(&manifest).unwrap();
+
+    let error = write_audit_manifest_for_plan_with_publisher(
+        AuditManifestWriteInput {
+            path: &manifest,
+            prepared_target: (target, Some(original_manifest.to_vec())),
+            lang: "python",
+            root_path: source.to_str().unwrap(),
+            edits: &edits,
+            plan_total_edits: 1,
+            checkpoint: None,
+            validation: None,
+            before_hashes: &before_hashes,
+            signing_key_path: None,
+        },
+        |_, _| {
+            Err(tensor_grep_rs::safe_write::AtomicPublishError {
+                published: false,
+                error: anyhow::anyhow!("injected unpublished manifest failure"),
+            })
+        },
+    )
+    .expect_err("an unpublished manifest failure must abort the apply");
+    assert!(format!("{error:#}").contains("injected unpublished manifest failure"));
+    crate::validation_rollback::restore_after_audit_manifest_failure(&snapshots).unwrap();
+
+    assert_eq!(std::fs::read(&source).unwrap(), original_source);
+    assert_eq!(std::fs::read(&manifest).unwrap(), original_manifest);
+}
+
+#[test]
+fn postpublication_manifest_error_keeps_the_visible_manifest_source_pair() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("sample.py");
+    let manifest = temp.path().join("manifest.json");
+    let source_bytes = b"print('after')\n";
+    let original_manifest = br#"{"kind":"prior-manifest"}"#;
+    std::fs::write(&source, source_bytes).unwrap();
+    std::fs::write(&manifest, original_manifest).unwrap();
+    let edits = vec![tensor_grep_rs::backend_ast::RewriteEdit {
+        id: "edit-1".to_string(),
+        file: source.clone(),
+        planned_mtime_ns: 0,
+        line: 1,
+        byte_range: 0..source_bytes.len(),
+        original_text: "print('before')\n".to_string(),
+        replacement_text: String::from_utf8(source_bytes.to_vec()).unwrap(),
+        metavar_env: HashMap::new(),
+    }];
+    let before_hashes = BTreeMap::from([(
+        source.to_string_lossy().to_string(),
+        sha256_hex(b"print('before')\n"),
+    )]);
+    let target = tensor_grep_rs::safe_write::AnchoredTarget::open(&manifest).unwrap();
+
+    let summary = write_audit_manifest_for_plan_with_publisher(
+        AuditManifestWriteInput {
+            path: &manifest,
+            prepared_target: (target, Some(original_manifest.to_vec())),
+            lang: "python",
+            root_path: source.to_str().unwrap(),
+            edits: &edits,
+            plan_total_edits: 1,
+            checkpoint: None,
+            validation: None,
+            before_hashes: &before_hashes,
+            signing_key_path: None,
+        },
+        |target, bytes| {
+            target.publish_atomic_preserving_permissions(bytes)?;
+            Err(tensor_grep_rs::safe_write::AtomicPublishError {
+                published: true,
+                error: anyhow::anyhow!("injected postpublication durability failure"),
+            })
+        },
+    )
+    .expect("a visible manifest must remain paired with the applied source");
+
+    assert_eq!(summary.applied_edit_count, 1);
+    assert_eq!(std::fs::read(&source).unwrap(), source_bytes);
+    let published: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    assert_eq!(published["kind"], "rewrite-audit-manifest");
+}
+
+#[test]
+fn mcp_manifest_authorization_refuses_replaced_existing_target() {
+    let temp = tempfile::tempdir().unwrap();
+    let manifest = temp.path().join("manifest.json");
+    let original = b"authorized";
+    std::fs::write(&manifest, original).unwrap();
+    let authorization = manifest_authorization_json(&manifest, Some(&sha256_hex(original)));
+    std::fs::write(&manifest, b"attacker").unwrap();
+
+    let error = prepare_authorized_audit_manifest_target(&manifest, &authorization)
+        .err()
+        .expect("replacement must be refused");
+    assert!(error.to_string().contains("changed after authorization"));
+    assert_eq!(std::fs::read(&manifest).unwrap(), b"attacker");
+}
+
+#[test]
+fn mcp_manifest_authorization_refuses_target_that_appeared() {
+    let temp = tempfile::tempdir().unwrap();
+    let manifest = temp.path().join("manifest.json");
+    let authorization = manifest_authorization_json(&manifest, None);
+    std::fs::write(&manifest, b"attacker").unwrap();
+
+    let error = prepare_authorized_audit_manifest_target(&manifest, &authorization)
+        .err()
+        .expect("late target must be refused");
+    assert!(error.to_string().contains("appeared after authorization"));
+    assert_eq!(std::fs::read(&manifest).unwrap(), b"attacker");
+}
+
+#[test]
+fn mcp_manifest_authorization_refuses_parent_replacement() {
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().join("audit");
+    std::fs::create_dir(&parent).unwrap();
+    let manifest = parent.join("manifest.json");
+    let authorization = manifest_authorization_json(&manifest, None);
+    let original_parent = temp.path().join("audit-original");
+    std::fs::rename(&parent, &original_parent).unwrap();
+    std::fs::create_dir(&parent).unwrap();
+    std::fs::write(&manifest, b"attacker").unwrap();
+
+    let error = prepare_authorized_audit_manifest_target(&manifest, &authorization)
+        .err()
+        .expect("parent replacement must be refused");
+    assert!(error
+        .to_string()
+        .contains("parent changed after authorization"));
+    assert_eq!(std::fs::read(&manifest).unwrap(), b"attacker");
+}

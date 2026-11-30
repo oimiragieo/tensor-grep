@@ -6,6 +6,12 @@ from pathlib import Path
 from typing import ClassVar
 
 from tensor_grep.backends.base import BackendExecutionError, ComputeBackend
+from tensor_grep.backends.cache_identity import (
+    lexical_absolute_path,
+    read_persisted_search_cache,
+    write_persisted_search_cache,
+)
+from tensor_grep.backends.cpu_backend import _open_search_file
 from tensor_grep.backends.unicode_fold import ascii_fold_exact, delegate_to_rg
 from tensor_grep.core.case_semantics import effective_ignore_case
 from tensor_grep.core.config import SearchConfig, configured_positive_int
@@ -18,8 +24,12 @@ _DEFAULT_STRING_INDEX_CACHE_MAX_ENTRIES = 512
 # changed (a CRLF file's trailing `\r` is now preserved instead of silently stripped by the
 # old `open(file_path, encoding="utf-8")` read + `str.splitlines()`). `(mtime_ns, size)`
 # cannot detect that change, so `_load_cached_index` rejects any payload whose
-# `format_version` does not match, forcing a transparent recompute on first use.
-_STRING_INDEX_CACHE_FORMAT_VERSION = 2
+# `format_version` does not match, forcing a transparent recompute on first use. Bumped
+# 2 -> 3 when the file signature gained object identity, ctime, and a content fingerprint:
+# `(mtime_ns, size)` alone aliases same-size rewrites whose mtime was preserved, and not every
+# filesystem exposes an unforgeable or sufficiently precise change time.
+_STRING_INDEX_CACHE_FORMAT_VERSION = 3
+_FileSignature = tuple[int, int, int, int, int, str]
 
 
 class _UndecodableText(RuntimeError):
@@ -47,7 +57,7 @@ class StringZillaBackend(ComputeBackend):
     _shared_index_cache: ClassVar[
         OrderedDict[
             tuple[str, bool, bool],
-            tuple[tuple[int, int], list[str], dict[str, list[int]]],
+            tuple[_FileSignature, list[str], dict[str, list[int]]],
         ]
     ] = OrderedDict()
 
@@ -70,7 +80,7 @@ class StringZillaBackend(ComputeBackend):
     def _remember_index(
         cls,
         cache_key: tuple[str, bool, bool],
-        cache_entry: tuple[tuple[int, int], list[str], dict[str, list[int]]],
+        cache_entry: tuple[_FileSignature, list[str], dict[str, list[int]]],
     ) -> None:
         cls._shared_index_cache.pop(cache_key, None)
         cls._shared_index_cache[cache_key] = cache_entry
@@ -93,14 +103,13 @@ class StringZillaBackend(ComputeBackend):
             "off",
         }
 
-    def _build_file_signature(self, file_path: str) -> tuple[int, int]:
-        stat_result = os.stat(file_path)
-        return stat_result.st_mtime_ns, stat_result.st_size
+    def _build_file_signature(self, file_path: str) -> _FileSignature:
+        return self._read_search_bytes(file_path)[1]
 
     def _get_index_cache_dir(self) -> Path:
         override = os.environ.get("TENSOR_GREP_STRING_INDEX_DIR")
         if override:
-            return Path(override).expanduser().resolve()
+            return lexical_absolute_path(Path(override).expanduser())
         if os.name == "nt":
             local_appdata = os.environ.get("LOCALAPPDATA")
             if local_appdata:
@@ -115,46 +124,67 @@ class StringZillaBackend(ComputeBackend):
         return bool(config and (config.text or config.binary))
 
     @staticmethod
-    def _load_searchable_text(file_path: str, *, treat_binary_as_text: bool) -> str | None:
-        if treat_binary_as_text:
-            raw = Path(file_path).read_bytes()
-            return raw.decode("utf-8", errors="replace")
+    def _read_search_bytes(file_path: str) -> tuple[bytes, _FileSignature]:
+        with _open_search_file(Path(file_path)) as file_obj:
+            opened = os.fstat(file_obj.fileno())
+            raw = file_obj.read()
+            after = os.fstat(file_obj.fileno())
+        opened_ctime = getattr(opened, "st_ctime_ns", int(opened.st_ctime * 1_000_000_000))
+        after_ctime = getattr(after, "st_ctime_ns", int(after.st_ctime * 1_000_000_000))
+        if (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns, opened_ctime) != (
+            after.st_dev,
+            after.st_ino,
+            after.st_size,
+            after.st_mtime_ns,
+            after_ctime,
+        ) or len(raw) != opened.st_size:
+            raise OSError(f"search target changed while reading: {file_path}")
+        signature: _FileSignature = (
+            opened.st_dev,
+            opened.st_ino,
+            opened.st_mtime_ns,
+            opened_ctime,
+            opened.st_size,
+            hashlib.sha256(raw).hexdigest(),
+        )
+        return raw, signature
 
-        with open(file_path, "rb") as binary_handle:
-            if b"\x00" in binary_handle.read(4096):
-                return None
-
-        # Raw bytes, decoded strictly -- never `open(file_path, encoding="utf-8")` (the old
-        # code here). Opening in Python's default TEXT mode performs universal-newlines
-        # translation ON READ, silently rewriting a genuine `\r\n` (or a bare `\r`) to `\n`
-        # before a single line is ever split out, independent of anything fixed in
-        # `strip_line_terminator` or the stdout-writing layer (task #262). `bytes.decode()`
-        # performs no such translation, so this preserves a CRLF file's own `\r` while
-        # keeping the exact same UnicodeDecodeError -> None fallback contract.
+    @classmethod
+    def _read_search_file(
+        cls, file_path: str, *, treat_binary_as_text: bool
+    ) -> tuple[str | None, _FileSignature]:
+        raw, signature = cls._read_search_bytes(file_path)
+        if not treat_binary_as_text and b"\x00" in raw[:4096]:
+            return None, signature
         try:
-            raw = Path(file_path).read_bytes()
-            return raw.decode("utf-8")
+            errors = "replace" if treat_binary_as_text else "strict"
+            return raw.decode("utf-8", errors=errors), signature
         except UnicodeDecodeError as exc:
-            # HUNT-2: this used to `return None`, the SAME value the NUL probe above returns --
-            # so both callers labelled the result `stringzilla_fixed_strings_skipped_binary`.
-            # One return value, two opposite meanings ("this is binary" vs "this is TEXT I could
-            # not decode"), and the caller got exit 0 with zero matches either way: a false
-            # complete indistinguishable from the pattern genuinely being absent.
-            # CPUBackend already draws this distinction with `_RustUtf8DecodeMismatch`
-            # (cpu_backend.py:70); StringZilla simply did not participate.
             raise _UndecodableText(str(exc)) from exc
 
+    @classmethod
+    def _load_searchable_text(cls, file_path: str, *, treat_binary_as_text: bool) -> str | None:
+        return cls._read_search_file(file_path, treat_binary_as_text=treat_binary_as_text)[0]
+
     def _get_index_cache_path(
-        self, file_path: str, ignore_case: bool, treat_binary_as_text: bool
+        self,
+        file_path: str,
+        ignore_case: bool,
+        treat_binary_as_text: bool,
+        file_signature: _FileSignature | None = None,
     ) -> Path:
+        signature = file_signature or self._build_file_signature(file_path)
         digest = hashlib.sha256(
-            f"{Path(file_path).resolve()}::{int(ignore_case)}::{int(treat_binary_as_text)}".encode()
+            (
+                f"{lexical_absolute_path(file_path)}::{signature[0]}::{signature[1]}::"
+                f"{int(ignore_case)}::{int(treat_binary_as_text)}"
+            ).encode()
         ).hexdigest()
         # The format version is baked into the FILENAME, not just the payload's own
         # "format_version" field -- see the identical comment on
         # CPUBackend._get_prefilter_cache_path for the forward-direction corruption this
         # closes (an OLDER install sharing this cache dir with a NEWER one would otherwise
-        # read a v2 payload verbatim, having no idea the schema field exists at all). A
+        # read a newer-version payload verbatim, having no idea the schema field exists at all). A
         # pre-#262 `{digest}.json` (no `-vN` suffix) is now permanently orphaned rather than
         # overwritten -- bounded by ordinary cache size, not a leak; reaping it would defeat
         # the point (an old reader still using it needs it to stay put).
@@ -224,27 +254,36 @@ class StringZillaBackend(ComputeBackend):
         return [pattern[i : i + 3] for i in range(len(pattern) - 2)]
 
     def _load_cached_index(
-        self, file_path: str, ignore_case: bool, treat_binary_as_text: bool
+        self,
+        file_path: str,
+        ignore_case: bool,
+        treat_binary_as_text: bool,
+        cache_signature: _FileSignature | None = None,
     ) -> tuple[list[str], dict[str, list[int]]] | None:
         cache_key = (file_path, ignore_case, treat_binary_as_text)
-        cache_signature = self._build_file_signature(file_path)
         cached = self._shared_index_cache.get(cache_key)
-        if cached and cached[0] == cache_signature:
-            self._shared_index_cache.move_to_end(cache_key)
-            return cached[1], cached[2]
         if cached:
+            cache_signature = cache_signature or self._build_file_signature(file_path)
+            if cached[0] == cache_signature:
+                self._shared_index_cache.move_to_end(cache_key)
+                return cached[1], cached[2]
             self._shared_index_cache.pop(cache_key, None)
 
         if not self._is_index_enabled():
             return None
 
-        cache_path = self._get_index_cache_path(file_path, ignore_case, treat_binary_as_text)
-        if not cache_path.exists():
-            return None
+        if cache_signature is None:
+            cache_signature = self._build_file_signature(file_path)
+        cache_path = self._get_index_cache_path(
+            file_path,
+            ignore_case,
+            treat_binary_as_text,
+            cache_signature,
+        )
 
         try:
-            payload = json.loads(cache_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            payload = json.loads(read_persisted_search_cache(cache_path).decode("utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             return None
 
         if payload.get("format_version") != _STRING_INDEX_CACHE_FORMAT_VERSION:
@@ -277,8 +316,12 @@ class StringZillaBackend(ComputeBackend):
         treat_binary_as_text: bool,
         lines: list[str],
         trigram_index: dict[str, list[int]],
+        content_digest: str,
+        cache_signature: _FileSignature | None = None,
     ) -> None:
-        cache_signature = self._build_file_signature(file_path)
+        cache_signature = cache_signature or self._build_file_signature(file_path)
+        if cache_signature[-1] != content_digest:
+            return
         self._remember_index(
             (file_path, ignore_case, treat_binary_as_text),
             (
@@ -290,18 +333,22 @@ class StringZillaBackend(ComputeBackend):
         if not self._is_index_enabled():
             return
 
-        cache_path = self._get_index_cache_path(file_path, ignore_case, treat_binary_as_text)
+        cache_path = self._get_index_cache_path(
+            file_path,
+            ignore_case,
+            treat_binary_as_text,
+            cache_signature,
+        )
         payload = {
             "format_version": _STRING_INDEX_CACHE_FORMAT_VERSION,
             "file_signature": list(cache_signature),
             "lines": lines,
             "trigram_index": trigram_index,
         }
-        try:
-            cache_path.parent.mkdir(parents=True, exist_ok=True)
-            cache_path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
-        except OSError:
-            return
+        write_persisted_search_cache(
+            cache_path,
+            json.dumps(payload, indent=2, sort_keys=True).encode("utf-8"),
+        )
 
     @staticmethod
     def _undecodable_result(file_path: str) -> SearchResult:
@@ -336,19 +383,20 @@ class StringZillaBackend(ComputeBackend):
             return None
 
         treat_binary_as_text = self._should_search_binary_as_text(config)
-        cached = self._load_cached_index(file_path, ignore_case, treat_binary_as_text)
+        try:
+            content, cache_signature = self._read_search_file(
+                file_path, treat_binary_as_text=treat_binary_as_text
+            )
+        except _UndecodableText:
+            return self._undecodable_result(file_path)
+        cached = self._load_cached_index(
+            file_path,
+            ignore_case,
+            treat_binary_as_text,
+            cache_signature,
+        )
         routing_reason = "stringzilla_fixed_strings_index_cache"
         if cached is None:
-            try:
-                content = self._load_searchable_text(
-                    file_path, treat_binary_as_text=treat_binary_as_text
-                )
-            except _UndecodableText:
-                # CALLER 1 (HUNT-2). Undecodable TEXT is NOT binary: disclose it rather than
-                # label it `skipped_binary` and return a trustworthy-looking zero.
-                # `unreadable_path` is the established class for this event
-                # (ripgrep_backend.py:150 sets exactly that string).
-                return self._undecodable_result(file_path)
             if content is None:
                 return SearchResult(
                     matches=[],
@@ -372,6 +420,8 @@ class StringZillaBackend(ComputeBackend):
                 treat_binary_as_text,
                 source_lines,
                 trigram_index,
+                cache_signature[-1],
+                cache_signature,
             )
             routing_reason = "stringzilla_fixed_strings_index"
         else:

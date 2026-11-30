@@ -566,15 +566,30 @@ def _lock_path_for(index_path: Path) -> Path:
     return index_path.with_name(f".{index_path.name}.lock")
 
 
-def _token_for_lock(lock_path: Path) -> str | None:
+def _token_for_lock(lock_path: Path, parent_fd: int | None = None) -> str | None:
     """Read back the ownership token written by ``index_lock`` on acquire (the second line
     of ``{pid}\\n{token}\\n``). Returns ``None`` if the file is gone, unreadable, or lacks a
     token line (e.g. a legacy/malformed lock content in an existing test fixture) -- callers
     treat ``None`` as "not mine", never as a match."""
+    descriptor = None
     try:
-        content = lock_path.read_text(encoding="utf-8")
-    except OSError:
+        descriptor = (
+            os.open(lock_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            if parent_fd is None
+            else os.open(
+                lock_path.name,
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+                dir_fd=parent_fd,
+            )
+        )
+        content = os.read(descriptor, 4097).decode("utf-8")
+        if len(content) > 4096:
+            return None
+    except (OSError, UnicodeDecodeError):
         return None
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
     lines = content.splitlines()
     if len(lines) < 2:
         return None
@@ -582,7 +597,7 @@ def _token_for_lock(lock_path: Path) -> str | None:
     return token or None
 
 
-def _release_lock(lock_path: Path, token: str) -> None:
+def _release_lock(lock_path: Path, token: str, parent_fd: int | None = None) -> None:
     """audit #14 ownership-token backstop: unlink ``lock_path`` ONLY if it still carries
     ``token`` (i.e. this instance still owns it). If a waiter reclaimed the lock as stale
     while this holder was still slow-but-alive, the token on disk no longer matches --
@@ -598,10 +613,13 @@ def _release_lock(lock_path: Path, token: str) -> None:
     threshold) right up until release -- so a waiter cannot observe staleness during the
     release window unless this process is actually dead. This is strictly smaller than the
     pre-fix unconditional ``unlink`` it replaces."""
-    if _token_for_lock(lock_path) != token:
+    if _token_for_lock(lock_path, parent_fd) != token:
         return
     try:
-        lock_path.unlink()
+        if parent_fd is None:
+            lock_path.unlink()
+        else:
+            os.unlink(lock_path.name, dir_fd=parent_fd)
     except OSError:
         pass
 
@@ -613,7 +631,13 @@ def _default_heartbeat_interval_s(stale_after_s: float, poll_interval_s: float) 
     return max(poll_interval_s, stale_after_s / 3.0)
 
 
-def _heartbeat_loop(lock_path: Path, token: str, stop: threading.Event, interval_s: float) -> None:
+def _heartbeat_loop(
+    lock_path: Path,
+    token: str,
+    stop: threading.Event,
+    interval_s: float,
+    parent_fd: int | None = None,
+) -> None:
     """audit #14 primary defense: while a section is long-held, periodically touch the
     lockfile's mtime so a concurrent waiter's staleness check never sees a live holder as
     dead (preventing the false-stale reclaim race before it starts -- the token guard in
@@ -622,10 +646,13 @@ def _heartbeat_loop(lock_path: Path, token: str, stop: threading.Event, interval
     release already ran, or -- defensively -- someone else reclaimed) never props up a
     DIFFERENT holder's lock."""
     while not stop.wait(interval_s):
-        if _token_for_lock(lock_path) != token:
+        if _token_for_lock(lock_path, parent_fd) != token:
             return  # no longer ours -- stop, do not touch whatever/whoever is there now
         try:
-            os.utime(lock_path, None)
+            if parent_fd is None:
+                os.utime(lock_path, None)
+            else:
+                os.utime(lock_path.name, None, dir_fd=parent_fd, follow_symlinks=False)
         except OSError:
             pass  # transient (e.g. Windows delete-pending); next beat retries
 
@@ -646,7 +673,7 @@ def _publish_tmp_name(lock_path: Path) -> Path:
     return lock_path.with_name(f".{lock_path.name}.{os.getpid()}.{uuid4().hex}.tmp")
 
 
-def publish_new_lock_file(lock_path: Path, content: bytes) -> None:
+def publish_new_lock_file(lock_path: Path, content: bytes, *, parent_fd: int | None = None) -> None:
     """Atomically create ``lock_path`` holding the COMPLETE ``content``, or raise.
 
     The lock file is never created at its public path and then written (which left an empty or
@@ -666,7 +693,11 @@ def publish_new_lock_file(lock_path: Path, content: bytes) -> None:
     """
     tmp = _publish_tmp_name(lock_path)
     flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)  # no \n translation
-    fd = os.open(str(tmp), flags, 0o600)
+    fd = (
+        os.open(str(tmp), flags, 0o600)
+        if parent_fd is None
+        else os.open(tmp.name, flags, 0o600, dir_fd=parent_fd)
+    )
     try:
         try:
             view = memoryview(content)
@@ -675,10 +706,22 @@ def publish_new_lock_file(lock_path: Path, content: bytes) -> None:
             os.fsync(fd)
         finally:
             os.close(fd)
-        os.link(str(tmp), str(lock_path))
+        if parent_fd is None:
+            os.link(str(tmp), str(lock_path))
+        else:
+            os.link(
+                tmp.name,
+                lock_path.name,
+                src_dir_fd=parent_fd,
+                dst_dir_fd=parent_fd,
+                follow_symlinks=False,
+            )
     finally:
         try:
-            os.unlink(str(tmp))
+            if parent_fd is None:
+                os.unlink(str(tmp))
+            else:
+                os.unlink(tmp.name, dir_fd=parent_fd)
         except OSError:
             pass
 
@@ -691,12 +734,14 @@ def _legacy_index_lock(
     timeout_s: float = _TIMEOUT_S,
     stale_after_s: float = _STALE_AFTER_S,
     heartbeat_interval_s: float | None = None,
+    parent_fd: int | None = None,
 ) -> Iterator[None]:
     """The original O_EXCL + token + heartbeat + stale-reclaim protocol, unchanged apart from the
     fork-child release guard. Old-version processes only ever see this file, so wrapping it in the
     OS sidecar lock (``index_lock``) keeps new-vs-old behaviour identical to the pre-sidecar one."""
     lock_path = _lock_path_for(index_path)
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    if parent_fd is None:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + timeout_s
     # audit #14: a uuid4 ownership token (not just the pid, which can collide across a
     # crash+relaunch) identifies THIS acquisition. Written alongside the pid so a stale
@@ -717,14 +762,22 @@ def _legacy_index_lock(
     try:
         while True:
             try:
-                publish_new_lock_file(lock_path, content)
+                publish_new_lock_file(lock_path, content, parent_fd=parent_fd)
                 break
             except FileExistsError:
                 # Lock is held. Reclaim it if stale (dead holder), else fall through to wait.
                 try:
-                    if time.time() - lock_path.stat().st_mtime > stale_after_s:
+                    info = (
+                        lock_path.stat()
+                        if parent_fd is None
+                        else os.stat(lock_path.name, dir_fd=parent_fd, follow_symlinks=False)
+                    )
+                    if time.time() - info.st_mtime > stale_after_s:
                         try:
-                            lock_path.unlink()  # GUARDED: two racing reclaimers must not crash the loser
+                            if parent_fd is None:
+                                lock_path.unlink()
+                            else:
+                                os.unlink(lock_path.name, dir_fd=parent_fd)
                         except OSError:
                             pass
                         continue
@@ -745,7 +798,7 @@ def _legacy_index_lock(
         stop_heartbeat = threading.Event()
         heartbeat = threading.Thread(
             target=_heartbeat_loop,
-            args=(lock_path, token, stop_heartbeat, hb_interval),
+            args=(lock_path, token, stop_heartbeat, hb_interval, parent_fd),
             daemon=True,
         )
         heartbeat.start()
@@ -757,7 +810,7 @@ def _legacy_index_lock(
                 heartbeat.join(timeout=1.0)  # bounded: never hang release on a wedged thread
     finally:
         if _legacy_release_allowed(owner_pid):
-            _release_lock(lock_path, token)
+            _release_lock(lock_path, token, parent_fd)
 
 
 # --- OS advisory sidecar lock (F-05 / F-10) ---------------------------------------------------
@@ -814,21 +867,83 @@ def _unlock_and_close(fd: int) -> None:
             pass
 
 
-def _lock_identity_matches(fd: int, lock_path: Path) -> bool:
+def _lock_identity_matches(fd: int, lock_path: Path, parent_fd: int | None = None) -> bool:
     try:
-        held, current = os.fstat(fd), os.stat(lock_path)
+        held = os.fstat(fd)
+        current = (
+            lock_path.lstat()
+            if parent_fd is None
+            else os.stat(lock_path.name, dir_fd=parent_fd, follow_symlinks=False)
+        )
     except OSError:
         return False
-    return (held.st_dev, held.st_ino) == (current.st_dev, current.st_ino)
+    return (
+        stat.S_ISREG(held.st_mode)
+        and stat.S_ISREG(current.st_mode)
+        and held.st_nlink == 1
+        and current.st_nlink == 1
+        and not getattr(current, "st_file_attributes", 0) & 0x400
+        and (held.st_dev, held.st_ino) == (current.st_dev, current.st_ino)
+    )
 
 
-def try_os_file_lock(lock_path: Path) -> int | None:
+def _open_os_lock_file(lock_path: Path, parent_fd: int | None) -> int:
+    if os.name != "nt":
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+        fd = (
+            os.open(str(lock_path), flags, 0o600)
+            if parent_fd is None
+            else os.open(lock_path.name, flags, 0o600, dir_fd=parent_fd)
+        )
+    else:
+        import msvcrt
+
+        from tensor_grep.cli import session_daemon_winsec as winsec
+
+        sid = winsec.current_user_sid()
+        if sid is None:
+            raise OSError("index lock owner identity unavailable")
+        handle = winsec.create_new_restricted(
+            str(lock_path),
+            sid,
+            share=7,
+            access=0xC0020000,  # GENERIC_READ | GENERIC_WRITE | READ_CONTROL
+        )
+        if handle is None:
+            handle = winsec.open_no_follow(
+                str(lock_path),
+                share=7,
+                access=0xC0020000,  # GENERIC_READ | GENERIC_WRITE | READ_CONTROL
+            )
+        if handle is None:
+            raise OSError(f"index lock refuses linked or non-regular sidecar: {lock_path}")
+        try:
+            msvcrt_mod: Any = msvcrt
+            fd = msvcrt_mod.open_osfhandle(
+                handle,
+                os.O_RDWR | getattr(os, "O_BINARY", 0),
+            )
+        except BaseException:
+            winsec.close_handle(handle)
+            raise
+    try:
+        opened = os.fstat(fd)
+    except BaseException:
+        os.close(fd)
+        raise
+    if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1:
+        os.close(fd)
+        raise OSError(f"index lock refuses linked or non-regular sidecar: {lock_path}")
+    return fd
+
+
+def try_os_file_lock(lock_path: Path, *, parent_fd: int | None = None) -> int | None:
     """Non-blocking exclusive OS lock on ``lock_path`` (created, never unlinked). Returns the
     held descriptor, or None when another handle/process holds it or the path no longer names the
     file that was locked (identity re-check)."""
     return _try_os_file_lock_with_opener(
-        lambda: os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600),
-        lambda fd: _lock_identity_matches(fd, lock_path),
+        lambda: _open_os_lock_file(lock_path, parent_fd),
+        lambda fd: _lock_identity_matches(fd, lock_path, parent_fd),
     )
 
 
@@ -912,10 +1027,19 @@ if hasattr(os, "register_at_fork"):  # absent on Windows
 
 
 def _acquire_sidecar(
-    index_path: Path, sidecar: Path, deadline: float, timeout_s: float, poll_interval_s: float
+    index_path: Path,
+    sidecar: Path,
+    deadline: float,
+    timeout_s: float,
+    poll_interval_s: float,
+    parent_fd: int | None = None,
 ) -> int:
     while True:
-        fd = try_os_file_lock(sidecar)
+        fd = (
+            try_os_file_lock(sidecar)
+            if parent_fd is None
+            else try_os_file_lock(sidecar, parent_fd=parent_fd)
+        )
         if fd is not None:
             return fd
         if time.monotonic() >= deadline:
@@ -930,7 +1054,7 @@ def _deadline_options(deadline_monotonic: float | None) -> dict[str, float]:
 
 
 @contextmanager
-def index_lock(
+def _held_index_lock(
     index_path: Path,
     *,
     poll_interval_s: float = _POLL_S,
@@ -938,14 +1062,17 @@ def index_lock(
     deadline_monotonic: float | None = None,
     stale_after_s: float = _STALE_AFTER_S,
     heartbeat_interval_s: float | None = None,
+    parent_fd: int | None = None,
+    parent_ready: bool = False,
 ) -> Iterator[None]:
     owner_pid = os.getpid()  # computed BEFORE anything is acquired
     sidecar = _os_lock_path_for(index_path)
-    sidecar.parent.mkdir(parents=True, exist_ok=True)
+    if not parent_ready:
+        sidecar.parent.mkdir(parents=True, exist_ok=True)
     if deadline_monotonic is not None:
         timeout_s = min(timeout_s, max(0.0, deadline_monotonic - time.monotonic()))
     deadline = time.monotonic() + timeout_s
-    fd = _acquire_sidecar(index_path, sidecar, deadline, timeout_s, poll_interval_s)
+    fd = _acquire_sidecar(index_path, sidecar, deadline, timeout_s, poll_interval_s, parent_fd)
     try:
         remaining = max(0.0, deadline - time.monotonic())
         with _legacy_index_lock(
@@ -954,8 +1081,49 @@ def index_lock(
             timeout_s=remaining,
             stale_after_s=stale_after_s,
             heartbeat_interval_s=heartbeat_interval_s,
+            parent_fd=parent_fd,
         ):
             yield
     finally:
         if _outer_release_allowed(owner_pid):
             release_os_file_lock(fd)
+
+
+@contextmanager
+def index_lock(
+    index_path: Path,
+    *,
+    poll_interval_s: float = _POLL_S,
+    timeout_s: float = _TIMEOUT_S,
+    deadline_monotonic: float | None = None,
+    stale_after_s: float = _STALE_AFTER_S,
+    heartbeat_interval_s: float | None = None,
+    root: Path | None = None,
+) -> Iterator[int | None]:
+    if root is None:
+        with _held_index_lock(
+            index_path,
+            poll_interval_s=poll_interval_s,
+            timeout_s=timeout_s,
+            deadline_monotonic=deadline_monotonic,
+            stale_after_s=stale_after_s,
+            heartbeat_interval_s=heartbeat_interval_s,
+        ):
+            yield None
+        return
+
+    from tensor_grep.io.confined import pin_confined_directory, prepare_directory
+
+    prepare_directory(root, index_path.parent)
+    with pin_confined_directory(root, index_path.parent) as parent_fd:
+        with _held_index_lock(
+            index_path,
+            poll_interval_s=poll_interval_s,
+            timeout_s=timeout_s,
+            deadline_monotonic=deadline_monotonic,
+            stale_after_s=stale_after_s,
+            heartbeat_interval_s=heartbeat_interval_s,
+            parent_fd=parent_fd,
+            parent_ready=True,
+        ):
+            yield parent_fd

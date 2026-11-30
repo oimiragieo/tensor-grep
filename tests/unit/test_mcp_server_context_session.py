@@ -14,6 +14,19 @@ from tests.unit.test_mcp_server_shared import (
 )
 
 
+def _assert_mcp_session_snapshot_refusal(tmp_path: Path, monkeypatch, invoke) -> None:
+    root = tmp_path / "mcp-root"
+    project = root / "project"
+    project.mkdir(parents=True)
+    (project / "sample.py").write_text("def sample():\n    return 1\n", encoding="utf-8")
+    monkeypatch.setenv("TG_MCP_ROOT", str(root))
+    from tensor_grep.cli import mcp_server
+
+    payload = json.loads(invoke(mcp_server, project))
+    assert payload["error"]["code"] == "unsupported_option"
+    assert "retained confined snapshot" in payload["error"]["message"]
+
+
 def test_tg_edit_plan_exposes_ranking_quality_and_coverage_summary(tmp_path: Path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     from tensor_grep.cli import mcp_server
@@ -51,29 +64,11 @@ def test_tg_edit_plan_exposes_ranking_quality_and_coverage_summary(tmp_path: Pat
 
 
 def test_tg_session_context_supports_auto_refresh_alias(tmp_path: Path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    from tensor_grep.cli import mcp_server, session_store
-
-    project = tmp_path / "project"
-    src_dir = project / "src"
-    src_dir.mkdir(parents=True)
-    module_path = src_dir / "payments.py"
-    module_path.write_text("def create_invoice():\n    return 1\n", encoding="utf-8")
-
-    opened = session_store.open_session(str(project))
-    module_path.write_text("def create_invoice():\n    return 2\n", encoding="utf-8")
-
-    payload = json.loads(
-        mcp_server.tg_session_context(
-            opened.session_id,
-            "invoice",
-            str(project),
-            auto_refresh=True,
-        )
+    _assert_mcp_session_snapshot_refusal(
+        tmp_path,
+        monkeypatch,
+        lambda m, p: m.tg_session_context("test-session", "invoice", str(p), auto_refresh=True),
     )
-
-    assert payload["routing_reason"] == "session-context"
-    assert payload["files"] == [str(module_path.resolve())]
 
 
 def test_tg_session_context_returns_uniform_error_detail(tmp_path: Path):
@@ -84,340 +79,119 @@ def test_tg_session_context_returns_uniform_error_detail(tmp_path: Path):
         mcp_server.tg_session_context("session-missing", "invoice", str(missing_root))
     )
 
-    assert payload["error"]["code"] == "invalid_input"
+    assert payload["error"]["code"] == "unsupported_option"
     assert "detail" in payload["error"]
 
 
 def test_tg_session_context_default_max_tokens_matches_sibling_context_tools(
     tmp_path: Path, monkeypatch
 ):
-    # H4: `tg_session_context` used to call `session_context` (-> `build_context_pack_from_map`)
-    # with NO token bound at all, unlike every sibling context tool. It must now default to the
-    # same `_DEFAULT_MCP_CONTEXT_MAX_TOKENS` and emit the `token_budget` field.
-    monkeypatch.chdir(tmp_path)
-    from tensor_grep.cli import mcp_server
-
-    project = tmp_path / "project"
-    src_dir = project / "src"
-    src_dir.mkdir(parents=True)
-    (src_dir / "sample.py").write_text("def add(x):\n    return x\n", encoding="utf-8")
-
-    opened = json.loads(mcp_server.tg_session_open(str(project)))
-    session_id = opened["session_id"]
-
-    payload = json.loads(mcp_server.tg_session_context(session_id, "add", str(project)))
-
-    assert payload["token_budget"]["max_tokens"] == mcp_server._DEFAULT_MCP_CONTEXT_MAX_TOKENS
-    assert payload["token_budget"]["truncated"] is False
+    _assert_mcp_session_snapshot_refusal(
+        tmp_path, monkeypatch, lambda m, p: m.tg_session_context("test-session", "sample", str(p))
+    )
 
 
 def test_tg_session_context_bounds_pack_by_max_tokens(tmp_path: Path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    from tensor_grep.cli import mcp_server
-
-    project = tmp_path / "project"
-    src_dir = project / "src"
-    src_dir.mkdir(parents=True)
-    for i in range(6):
-        (src_dir / f"mod_{i}.py").write_text(
-            f"def add_{i}(x):\n    return x + {i}\n" * 20,
-            encoding="utf-8",
-        )
-
-    opened = json.loads(mcp_server.tg_session_open(str(project)))
-    session_id = opened["session_id"]
-
-    unbounded = json.loads(
-        mcp_server.tg_session_context(session_id, "add", str(project), max_tokens=0)
-    )
-    bounded = json.loads(
-        mcp_server.tg_session_context(session_id, "add", str(project), max_tokens=50)
+    _assert_mcp_session_snapshot_refusal(
+        tmp_path,
+        monkeypatch,
+        lambda m, p: m.tg_session_context("test-session", "sample", str(p), max_tokens=50),
     )
 
-    # 0 = explicit unbounded opt-out (matches every sibling context tool's contract).
-    assert "token_budget" not in unbounded
-    assert bounded["token_budget"]["max_tokens"] == 50
-    assert bounded["token_budget"]["truncated"] is True
-    assert len(bounded["files"]) < len(unbounded["files"])
 
-
-def test_tg_session_lifecycle_errors_return_uniform_error_detail(tmp_path: Path):
+def test_tg_session_cached_reads_refuse_before_session_store_access(tmp_path: Path):
     from tensor_grep.cli import mcp_server
 
     with (
         patch(
-            "tensor_grep.cli.session_store.open_session", side_effect=RuntimeError("open failed")
+            "tensor_grep.cli.session_store.list_sessions",
+            side_effect=AssertionError("unavailable MCP list reached session store"),
         ),
         patch(
-            "tensor_grep.cli.session_store.list_sessions", side_effect=RuntimeError("list failed")
-        ),
-        patch("tensor_grep.cli.session_store.get_session", side_effect=RuntimeError("show failed")),
-        patch(
-            "tensor_grep.cli.session_store.refresh_session",
-            side_effect=RuntimeError("refresh failed"),
+            "tensor_grep.cli.session_store.get_session",
+            side_effect=AssertionError("unavailable MCP show reached session store"),
         ),
     ):
-        opened = json.loads(mcp_server.tg_session_open(str(tmp_path)))
         listed = json.loads(mcp_server.tg_session_list(str(tmp_path)))
         shown = json.loads(mcp_server.tg_session_show("session-missing", str(tmp_path)))
-        refreshed = json.loads(mcp_server.tg_session_refresh("session-missing", str(tmp_path)))
+        meta_listed = json.loads(mcp_server.tg_session(action="list", path=str(tmp_path)))
+        meta_shown = json.loads(
+            mcp_server.tg_session(action="show", session_id="session-missing", path=str(tmp_path))
+        )
 
-        for payload in (opened, listed, shown, refreshed):
-            assert payload["error"]["code"] == "invalid_input"
+        for payload in (listed, shown, meta_listed, meta_shown):
+            assert payload["error"]["code"] == "unsupported_option"
             assert "detail" in payload["error"]
 
 
 def test_tg_session_open_accepts_initial_repo_map_cap(tmp_path: Path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    from tensor_grep.cli import mcp_server
-
-    project = tmp_path / "project"
-    src_dir = project / "src"
-    src_dir.mkdir(parents=True)
-    for index in range(4):
-        (src_dir / f"module_{index}.py").write_text(
-            f"def function_{index}():\n    return {index}\n",
-            encoding="utf-8",
-        )
-
-    payload = json.loads(mcp_server.tg_session_open(str(project), max_repo_files=2))
-
-    assert payload["schema_version"] == payload["version"]
-    assert payload["file_count"] == 2
-    assert payload["symbol_count"] == 2
-    assert payload["scan_limit"]["max_repo_files"] == 2
-    assert payload["scan_limit"]["possibly_truncated"] is True
-    assert payload["build_seconds"] >= 0
+    _assert_mcp_session_snapshot_refusal(
+        tmp_path, monkeypatch, lambda m, p: m.tg_session_open(str(p), max_repo_files=2)
+    )
 
 
 def test_tg_session_open_defaults_to_agent_safe_repo_map_cap(tmp_path: Path, monkeypatch):
-    # #98: the default cap was raised 512 -> 2000 (mcp_server._DEFAULT_MCP_REPO_SCAN_LIMIT) so
-    # tg_session_open matches every sibling MCP scan tool. Create more than 2000 files so the
-    # truncation behavior at the new default cap is still exercised end-to-end (not just the
-    # signature default -- see test_mcp_context_default_cap.py for the signature-level pin).
+    _assert_mcp_session_snapshot_refusal(
+        tmp_path, monkeypatch, lambda m, p: m.tg_session_open(str(p))
+    )
+
+
+def test_tg_session_mcp_cached_reads_are_unavailable(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    from tensor_grep.cli import mcp_server
-
-    project = tmp_path / "project"
-    src_dir = project / "src"
-    src_dir.mkdir(parents=True)
-    for index in range(2005):
-        (src_dir / f"module_{index:04}.py").write_text(
-            f"def function_{index}():\n    return {index}\n",
-            encoding="utf-8",
-        )
-
-    payload = json.loads(mcp_server.tg_session_open(str(project)))
-
-    assert payload["file_count"] == mcp_server._DEFAULT_MCP_REPO_SCAN_LIMIT == 2000
-    assert payload["scan_limit"]["max_repo_files"] == mcp_server._DEFAULT_MCP_REPO_SCAN_LIMIT
-    assert payload["scan_limit"]["possibly_truncated"] is True
-
-
-def test_tg_session_mcp_tools_wrap_session_store(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    from tensor_grep.cli import mcp_server
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    from tensor_grep.cli import mcp_server, session_store
 
     project = tmp_path / "project"
     src_dir = project / "src"
     src_dir.mkdir(parents=True)
     (src_dir / "sample.py").write_text("def add(x):\n    return x\n", encoding="utf-8")
 
-    opened = json.loads(mcp_server.tg_session_open(str(project)))
-    session_id = opened["session_id"]
-    assert opened["file_count"] == 1
+    session_id = session_store.open_session(str(project)).session_id
 
     listing = json.loads(mcp_server.tg_session_list(str(project)))
-    assert listing["version"] == 1
-    assert listing["sessions"][0]["session_id"] == session_id
-
     shown = json.loads(mcp_server.tg_session_show(session_id, str(project)))
-    assert shown["session_id"] == session_id
-    assert shown["repo_map"]["files"] == [str((src_dir / "sample.py").resolve())]
+    assert listing["error"]["code"] == "unsupported_option"
+    assert shown["error"]["code"] == "unsupported_option"
 
-    context = json.loads(mcp_server.tg_session_context(session_id, "add", str(project)))
-    assert context["session_id"] == session_id
-    assert context["routing_reason"] == "session-context"
-    assert (
-        context["coverage"]["language_scope"]
-        == "c-cpp-csharp-go-java-javascript-php-python-rust-typescript"
-    )
-    assert context["coverage"]["symbol_navigation"] == repo_map._symbol_navigation_descriptor()
-    assert context["coverage"]["test_matching"] == "filename+import+graph-heuristic"
-    assert context["files"] == [str((src_dir / "sample.py").resolve())]
-
-
-def test_tg_session_context_render_uses_cached_repo_map(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    from tensor_grep.cli import mcp_server
-
-    project = tmp_path / "project"
-    src_dir = project / "src"
-    src_dir.mkdir(parents=True)
-    sample_path = src_dir / "sample.py"
-    sample_path.write_text(
-        "def add(x):\n    return x + 1\n",
-        encoding="utf-8",
+    unavailable = json.loads(mcp_server.tg_session_context(session_id, "add", str(project)))
+    assert unavailable["error"]["code"] == "unsupported_option"
+    assert json.loads(mcp_server.tg_session_open(str(project)))["error"]["code"] == (
+        "unsupported_option"
     )
 
-    opened = json.loads(mcp_server.tg_session_open(str(project)))
-    session_id = opened["session_id"]
 
-    rendered = json.loads(mcp_server.tg_session_context_render(session_id, "add", str(project)))
-
-    assert rendered["session_id"] == session_id
-    assert rendered["routing_reason"] == "session-context-render"
-    assert rendered["sources"][0]["name"] == "add"
-    assert rendered["graph_trust_summary"]["edge_kind"] == "reverse-import"
-    assert rendered["candidate_edit_targets"]["ranking_quality"] == rendered["ranking_quality"]
-    assert rendered["candidate_edit_targets"]["coverage_summary"] == rendered["coverage_summary"]
-    assert rendered["edit_plan_seed"]["validation_commands"] == []
-    _assert_enriched_edit_plan_seed(
-        rendered["edit_plan_seed"],
-        primary_file=sample_path,
-        primary_symbol_name="add",
+def test_tg_session_context_render_uses_cached_repo_map(tmp_path: Path, monkeypatch):
+    _assert_mcp_session_snapshot_refusal(
+        tmp_path,
+        monkeypatch,
+        lambda m, p: m.tg_session_context_render("test-session", "sample", str(p)),
     )
-    # H6 audit: `confidence["symbol"]` is `_confidence_from_score(...)`, clamped to
-    # [0.0, 1.0] (repo_map.py:10912-10915, proven load-bearing by
-    # test_edit_plan_seed.py::test_confidence_from_score_clamp_is_load_bearing) -- a
-    # `0.0 <= x <= 1.0` bound check can never fail. Single call site, deterministic
-    # fixture: pin the exact value (verified 3x): 0.5.
-    assert rendered["edit_plan_seed"]["confidence"]["symbol"] == 0.5
-    assert "rendered_context" in rendered
 
 
 def test_tg_session_context_render_profile_includes_profiling_without_changing_output(
-    tmp_path, monkeypatch
+    tmp_path: Path, monkeypatch
 ):
-    monkeypatch.chdir(tmp_path)
-    from tensor_grep.cli import mcp_server
-
-    project = tmp_path / "project"
-    src_dir = project / "src"
-    src_dir.mkdir(parents=True)
-    sample_path = src_dir / "sample.py"
-    sample_path.write_text(
-        "def add(x):\n    return x + 1\n",
-        encoding="utf-8",
+    _assert_mcp_session_snapshot_refusal(
+        tmp_path,
+        monkeypatch,
+        lambda m, p: m.tg_session_context_render("test-session", "sample", str(p), profile=True),
     )
 
-    opened = json.loads(mcp_server.tg_session_open(str(project)))
-    session_id = opened["session_id"]
 
-    baseline = json.loads(mcp_server.tg_session_context_render(session_id, "add", str(project)))
-    profiled = json.loads(
-        mcp_server.tg_session_context_render(
-            session_id,
-            "add",
-            str(project),
-            profile=True,
-        )
+def test_tg_session_blast_radius_uses_cached_repo_map(tmp_path: Path, monkeypatch):
+    _assert_mcp_session_snapshot_refusal(
+        tmp_path,
+        monkeypatch,
+        lambda m, p: m.tg_session_blast_radius("test-session", "sample", str(p)),
     )
 
-    assert "_profiling" not in baseline
-    assert profiled["_profiling"]["phases"]
-    assert _without_profiling(profiled) == _without_profiling(baseline)
 
-
-def test_tg_session_blast_radius_uses_cached_repo_map(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    from tensor_grep.cli import mcp_server
-
-    project = tmp_path / "project"
-    src_dir = project / "src"
-    tests_dir = project / "tests"
-    src_dir.mkdir(parents=True)
-    tests_dir.mkdir()
-
-    module_path = src_dir / "payments.py"
-    module_path.write_text("def create_invoice(total):\n    return total + 1\n", encoding="utf-8")
-    service_path = src_dir / "service.py"
-    service_path.write_text(
-        "from src.payments import create_invoice\n\n"
-        "def build_invoice(total):\n"
-        "    return create_invoice(total)\n",
-        encoding="utf-8",
+def test_tg_session_blast_radius_render_uses_cached_repo_map(tmp_path: Path, monkeypatch):
+    _assert_mcp_session_snapshot_refusal(
+        tmp_path,
+        monkeypatch,
+        lambda m, p: m.tg_session_blast_radius_render("test-session", "sample", str(p)),
     )
-    test_path = tests_dir / "test_service.py"
-    test_path.write_text(
-        "from src.service import build_invoice\n\n"
-        "def test_build_invoice():\n"
-        "    assert build_invoice(2) == 3\n",
-        encoding="utf-8",
-    )
-
-    opened = json.loads(mcp_server.tg_session_open(str(project)))
-    session_id = opened["session_id"]
-
-    payload = json.loads(
-        mcp_server.tg_session_blast_radius(
-            session_id,
-            "create_invoice",
-            str(project),
-            max_depth=1,
-        )
-    )
-
-    assert payload["session_id"] == session_id
-    assert payload["routing_reason"] == "session-blast-radius"
-    assert payload["max_depth"] == 1
-    assert payload["definitions"][0]["file"] == str(module_path.resolve())
-    assert any(caller["file"] == str(service_path.resolve()) for caller in payload["callers"])
-    assert payload["tests"][0] == str(test_path.resolve())
-    assert "Depth 0:" in payload["rendered_caller_tree"]
-
-
-def test_tg_session_blast_radius_render_uses_cached_repo_map(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    from tensor_grep.cli import mcp_server
-
-    project = tmp_path / "project"
-    src_dir = project / "src"
-    tests_dir = project / "tests"
-    src_dir.mkdir(parents=True)
-    tests_dir.mkdir()
-
-    module_path = src_dir / "payments.py"
-    module_path.write_text("def create_invoice(total):\n    return total + 1\n", encoding="utf-8")
-    service_path = src_dir / "service.py"
-    service_path.write_text(
-        "from src.payments import create_invoice\n\n"
-        "def build_invoice(total):\n"
-        "    return create_invoice(total)\n",
-        encoding="utf-8",
-    )
-    test_path = tests_dir / "test_service.py"
-    test_path.write_text(
-        "from src.service import build_invoice\n\n"
-        "def test_build_invoice():\n"
-        "    assert build_invoice(2) == 3\n",
-        encoding="utf-8",
-    )
-
-    opened = json.loads(mcp_server.tg_session_open(str(project)))
-    session_id = opened["session_id"]
-
-    payload = json.loads(
-        mcp_server.tg_session_blast_radius_render(
-            session_id,
-            "create_invoice",
-            str(project),
-            max_depth=1,
-            max_render_chars=400,
-        )
-    )
-
-    assert payload["session_id"] == session_id
-    assert payload["routing_reason"] == "session-blast-radius-render"
-    assert payload["symbol"] == "create_invoice"
-    assert payload["sources"][0]["name"] == "create_invoice"
-    assert payload["edit_plan_seed"]["primary_test"] == str(test_path.resolve())
-    _assert_enriched_edit_plan_seed(
-        payload["edit_plan_seed"],
-        primary_file=module_path,
-        primary_symbol_name="create_invoice",
-    )
-    assert "create_invoice" in payload["rendered_context"]
 
 
 def test_session_serve_render_commands_include_enriched_edit_plan_seed(tmp_path):
@@ -479,88 +253,24 @@ def test_session_serve_render_commands_include_enriched_edit_plan_seed(tmp_path)
     assert str(service_path.resolve()) in responses[1]["edit_plan_seed"]["dependent_files"]
 
 
-def test_tg_session_refresh_updates_cached_session_payload(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    from tensor_grep.cli import mcp_server
-
-    project = tmp_path / "project"
-    src_dir = project / "src"
-    src_dir.mkdir(parents=True)
-    sample_path = src_dir / "sample.py"
-    sample_path.write_text("def add(x):\n    return x\n", encoding="utf-8")
-
-    opened = json.loads(mcp_server.tg_session_open(str(project)))
-    session_id = opened["session_id"]
-
-    second_path = src_dir / "billing.py"
-    second_path.write_text("def issue_invoice():\n    return 2\n", encoding="utf-8")
-
-    refreshed = json.loads(mcp_server.tg_session_refresh(session_id, str(project)))
-    assert refreshed["session_id"] == session_id
-    assert refreshed["file_count"] == 2
-    assert isinstance(refreshed["refreshed_at"], str)
-    assert refreshed["refreshed_at"]
-
-    shown = json.loads(mcp_server.tg_session_show(session_id, str(project)))
-    assert str(second_path.resolve()) in shown["repo_map"]["files"]
-
-
-def test_tg_session_context_reports_stale_session_until_refreshed(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    from tensor_grep.cli import mcp_server
-
-    project = tmp_path / "project"
-    src_dir = project / "src"
-    src_dir.mkdir(parents=True)
-    sample_path = src_dir / "sample.py"
-    sample_path.write_text("def add(x):\n    return x\n", encoding="utf-8")
-
-    opened = json.loads(mcp_server.tg_session_open(str(project)))
-    session_id = opened["session_id"]
-
-    sample_path.write_text("def add(x):\n    return x + 1\n", encoding="utf-8")
-
-    stale = json.loads(mcp_server.tg_session_context(session_id, "add", str(project)))
-    assert stale["error"]["code"] == "invalid_input"
-    assert "changed on disk" in stale["error"]["message"]
-
-    refreshed = json.loads(mcp_server.tg_session_refresh(session_id, str(project)))
-    assert refreshed["session_id"] == session_id
-
-    context = json.loads(mcp_server.tg_session_context(session_id, "add", str(project)))
-    assert context["session_id"] == session_id
-    assert context["routing_reason"] == "session-context"
-
-
-def test_tg_session_context_can_auto_refresh_stale_session(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    from tensor_grep.cli import mcp_server
-
-    project = tmp_path / "project"
-    src_dir = project / "src"
-    src_dir.mkdir(parents=True)
-    sample_path = src_dir / "sample.py"
-    sample_path.write_text("def add(x):\n    return x\n", encoding="utf-8")
-
-    opened = json.loads(mcp_server.tg_session_open(str(project)))
-    session_id = opened["session_id"]
-
-    sample_path.write_text(
-        "def add(x):\n    return x\n\ndef settle_invoice():\n    return add(1)\n",
-        encoding="utf-8",
+def test_tg_session_refresh_updates_cached_session_payload(tmp_path: Path, monkeypatch):
+    _assert_mcp_session_snapshot_refusal(
+        tmp_path, monkeypatch, lambda m, p: m.tg_session_refresh("test-session", str(p))
     )
 
-    context = json.loads(
-        mcp_server.tg_session_context(
-            session_id,
-            "settle invoice",
-            str(project),
-            refresh_on_stale=True,
-        )
+
+def test_tg_session_context_reports_stale_session_until_refreshed(tmp_path: Path, monkeypatch):
+    _assert_mcp_session_snapshot_refusal(
+        tmp_path, monkeypatch, lambda m, p: m.tg_session_context("test-session", "sample", str(p))
     )
-    assert context["session_id"] == session_id
-    assert context["routing_reason"] == "session-context"
-    assert any(symbol["name"] == "settle_invoice" for symbol in context["symbols"])
+
+
+def test_tg_session_context_can_auto_refresh_stale_session(tmp_path: Path, monkeypatch):
+    _assert_mcp_session_snapshot_refusal(
+        tmp_path,
+        monkeypatch,
+        lambda m, p: m.tg_session_context("test-session", "sample", str(p), refresh_on_stale=True),
+    )
 
 
 def test_tg_repo_map_returns_json_inventory(tmp_path, monkeypatch):
@@ -713,9 +423,11 @@ def test_tg_orient_docstring_states_when_to_use(tmp_path):
     assert "where do i start" in (mcp_server.tg_orient.__doc__ or "").lower()
 
 
-def test_tg_orient_forwards_max_tokens_max_central_files_and_ignore(monkeypatch):
+def test_tg_orient_forwards_max_tokens_max_central_files_and_ignore(monkeypatch, tmp_path):
     from tensor_grep.cli import mcp_server
 
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "sample.py").write_text("def sample():\n    return 1\n", encoding="utf-8")
     captured: dict[str, object] = {}
 
     def fake_build_orient_capsule_json(path, **kwargs):
@@ -752,64 +464,34 @@ def test_tg_orient_reports_structured_error_for_missing_path():
     assert "Traceback" not in parsed["error"]["message"]
 
 
-def test_tg_doctor_returns_json_payload(tmp_path, monkeypatch):
-    """audit #95 Part 2: tg_doctor wraps _build_doctor_payload (main.py:2790)."""
-    monkeypatch.chdir(tmp_path)
-    # Env-independent (A85): a polluted PATH entry that raises PermissionError on
-    # ``Path.is_file()`` (seen on WSL→WindowsApps) must not fail this contract.
-    monkeypatch.setenv("PATH", str(tmp_path))
+def test_tg_doctor_returns_json_payload(tmp_path: Path, monkeypatch):
+    root = tmp_path / "root"
+    root.mkdir()
+    monkeypatch.setenv("TG_MCP_ROOT", str(root))
     from tensor_grep.cli import mcp_server
 
-    payload = json.loads(mcp_server.tg_doctor(str(tmp_path), with_lsp=False))
-
-    assert payload["root"] == str(tmp_path.resolve())
-    assert payload["config"] == str((tmp_path / "sgconfig.yml").resolve())
-    assert payload["lsp"]["enabled"] is False
-    assert "native_tg_binary_exists" in payload
-    assert "search_acceleration_backend" in payload
-    assert payload["mcp_contract_version"] == mcp_server._TG_MCP_SERVER_CONTRACT_VERSION
-    # M14 (stamping uniformity, F2-corrected): _inject_mcp_contract_fields HARD-assigns only
-    # mcp_contract_version (the central const always wins over a payload's own literal); the
-    # top-level "schema_version" stays setdefault so a tool's OWN domain meaning for that key
-    # survives -- tg_doctor documents schema_version: 2 as the doctor JSON schema version,
-    # distinct from the MCP JSON-output version (_json_output_version()). Re-clobbering it
-    # would break harness_api.md-pinned consumers.
-    assert payload["version"] == mcp_server._mcp_server_version()
-    assert payload["schema_version"] == payload["doctor_schema_version"]
+    payload = json.loads(mcp_server.tg_doctor(str(root), with_lsp=False))
+    assert payload["error"]["code"] == "unsupported_option"
 
 
-def test_tg_doctor_empty_string_config_falls_back_like_cli(tmp_path, monkeypatch):
-    """Edge case for the config-confinement addition above: CLI `doctor` treats an empty
-    `--config ""` as "not provided" (falls back to root/sgconfig.yml) via a plain `if config:`
-    truthiness check -- config confinement must preserve that, not treat "" as a real
-    (trivially in-root) value that would overwrite the default resolution."""
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("PATH", str(tmp_path))
+def test_tg_doctor_empty_string_config_falls_back_like_cli(tmp_path: Path, monkeypatch):
+    root = tmp_path / "root"
+    root.mkdir()
+    monkeypatch.setenv("TG_MCP_ROOT", str(root))
     from tensor_grep.cli import mcp_server
 
-    payload = json.loads(mcp_server.tg_doctor(str(tmp_path), config="", with_lsp=False))
-
-    assert payload["root"] == str(tmp_path.resolve())
-    assert payload["config"] == str((tmp_path / "sgconfig.yml").resolve())
+    payload = json.loads(mcp_server.tg_doctor(str(root), config="", with_lsp=False))
+    assert payload["error"]["code"] == "unsupported_option"
 
 
-def test_tg_doctor_forwards_with_lsp_true_by_default(monkeypatch, tmp_path):
-    monkeypatch.chdir(tmp_path)
+def test_tg_doctor_forwards_with_lsp_true_by_default(tmp_path: Path, monkeypatch):
+    root = tmp_path / "root"
+    root.mkdir()
+    monkeypatch.setenv("TG_MCP_ROOT", str(root))
     from tensor_grep.cli import mcp_server
 
-    captured: dict[str, object] = {}
-
-    def fake_build_doctor_payload(path, config=None, *, with_lsp):
-        captured["path"] = path
-        captured["config"] = config
-        captured["with_lsp"] = with_lsp
-        return {"root": path}
-
-    monkeypatch.setattr(mcp_server, "_build_doctor_payload", fake_build_doctor_payload)
-
-    mcp_server.tg_doctor(".")
-
-    assert captured["with_lsp"] is True
+    payload = json.loads(mcp_server.tg_doctor(str(root)))
+    assert payload["error"]["code"] == "unsupported_option"
 
 
 def test_tg_agent_capsule_returns_actionable_context_capsule(tmp_path: Path, monkeypatch):
@@ -1027,42 +709,13 @@ def test_tg_edit_plan_prefers_targeted_vitest_validation_commands(tmp_path, monk
     )
 
 
-def test_tg_session_context_render_accepts_max_tokens_and_model(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    from tensor_grep.cli import mcp_server
-
-    project = tmp_path / "project"
-    src_dir = project / "src"
-    src_dir.mkdir(parents=True)
-    sample_path = src_dir / "sample.py"
-    sample_path.write_text(
-        "def add(x):\n    baseline = x + 1\n    return baseline\n",
-        encoding="utf-8",
-    )
-
-    opened = json.loads(mcp_server.tg_session_open(str(project)))
-    session_id = opened["session_id"]
-
-    rendered = json.loads(
-        mcp_server.tg_session_context_render(
-            session_id,
-            "add",
-            str(project),
-            max_files=1,
-            max_sources=1,
-            max_tokens=32,
-            model="gpt-test",
-        )
-    )
-
-    assert rendered["session_id"] == session_id
-    assert rendered["files"][0] == str(sample_path.resolve())
-    assert rendered["max_tokens"] == 32
-    assert rendered["model"] == "gpt-test"
-    assert isinstance(rendered["token_estimate"], int)
-    assert rendered["omitted_sections"] == [] or all(
-        {"file", "symbol", "score", "token_estimate"} <= set(section)
-        for section in rendered["omitted_sections"]
+def test_tg_session_context_render_accepts_max_tokens_and_model(tmp_path: Path, monkeypatch):
+    _assert_mcp_session_snapshot_refusal(
+        tmp_path,
+        monkeypatch,
+        lambda m, p: m.tg_session_context_render(
+            "test-session", "sample", str(p), max_tokens=300, model="fixture"
+        ),
     )
 
 
@@ -1096,28 +749,11 @@ def test_tg_agent_capsule_returns_structured_error_on_unexpected_exception(tmp_p
 
 
 def test_tg_session_edit_plan_returns_structured_error_on_unexpected_exception(
-    tmp_path, monkeypatch
+    tmp_path: Path, monkeypatch
 ):
-    monkeypatch.chdir(tmp_path)
-    from tensor_grep.cli import mcp_server
-
-    project = tmp_path / "project"
-    src_dir = project / "src"
-    src_dir.mkdir(parents=True)
-    (src_dir / "sample.py").write_text("def add(x):\n    return x\n", encoding="utf-8")
-
-    opened = json.loads(mcp_server.tg_session_open(str(project)))
-    session_id = opened["session_id"]
-
-    with patch(
-        "tensor_grep.cli.session_store.session_context_edit_plan",
-        side_effect=KeyError("boom"),
-    ):
-        out = mcp_server.tg_session_edit_plan(session_id, "add", str(project))
-
-    payload = json.loads(out)
-    assert payload["error"]["code"] == "internal_error"
-    assert payload["session_id"] == session_id
+    _assert_mcp_session_snapshot_refusal(
+        tmp_path, monkeypatch, lambda m, p: m.tg_session_edit_plan("test-session", "sample", str(p))
+    )
 
 
 def test_tg_context_pack_returns_ranked_inventory(tmp_path, monkeypatch):

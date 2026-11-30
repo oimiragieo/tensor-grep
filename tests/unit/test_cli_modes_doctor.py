@@ -1295,7 +1295,11 @@ def test_doctor_json_reports_python_subprocess_foreign_tg_exe(monkeypatch, tmp_p
     assert str(managed_tg.parent) in payload["python_subprocess_path_tg_foreign_remediation"]
     assert "Machine PATH" in payload["python_subprocess_path_tg_foreign_remediation"]
     assert (
-        "repair-launcher --allow-foreign-rename"
+        "will not execute or change the PATH-discovered launcher"
+        in payload["python_subprocess_path_tg_foreign_remediation"]
+    )
+    assert (
+        "rename it manually only when you own it"
         in payload["python_subprocess_path_tg_foreign_remediation"]
     )
     assert "delete" not in payload["python_subprocess_path_tg_foreign_remediation"].lower()

@@ -1091,7 +1091,6 @@ from tensor_grep.cli.agent.validation_plan import (
 
 _detect_validation_runners = _agent_validation_plan._detect_validation_runners
 _relative_validation_path = _agent_validation_plan._relative_validation_path
-_shell_safe_arg = _agent_validation_plan._shell_safe_arg
 _candidate_terms = _agent_validation_plan._candidate_terms
 _best_test_function_candidate = _agent_validation_plan._best_test_function_candidate
 from tensor_grep.cli.agent.validation_plan import (

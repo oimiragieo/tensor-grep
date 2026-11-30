@@ -73,6 +73,31 @@ def test_tg_discover_tools_returns_relevant_tools_within_limit() -> None:
         assert isinstance(tool["parameters"], list)
 
 
+def test_rewrite_discovery_descriptions_state_single_file_scope() -> None:
+    from tensor_grep.cli.mcp_tool_discovery import _parse_catalog
+
+    entries = {entry.name: entry for entry in _parse_catalog()}
+    for name in ("tg_rewrite", "tg_rewrite_plan", "tg_rewrite_apply", "tg_rewrite_diff"):
+        summary = entries[name].summary.lower()
+        assert "single-link" in summary
+        assert "file" in summary
+        assert "directory roots are refused" in summary
+
+
+def test_unsafe_traversal_tools_are_advertised_as_unavailable() -> None:
+    from tensor_grep.cli.mcp_tool_discovery import _parse_catalog
+
+    entries = {entry.name: entry for entry in _parse_catalog()}
+    for name in (
+        "tg_audit_history",
+        "tg_index_search",
+        "tg_checkpoint_create",
+        "tg_checkpoint_list",
+        "tg_checkpoint_undo",
+    ):
+        assert "unavailable on mcp" in entries[name].summary.lower()
+
+
 def test_tg_discover_tools_bounds_oversized_intent_and_bool_limit() -> None:
     from tensor_grep.cli import mcp_server
 
@@ -160,7 +185,7 @@ def test_tg_discover_tools_includes_state_preconditions_and_next_steps() -> None
     assert {"open", "list"}.isdisjoint(session_actions)
     assert {"context", "blast_radius", "refresh", "show", "file_importers"} <= session_actions
     assert open_by_name["tg_session"]["next_steps"]
-    assert open_by_name["tg_session"]["next_steps"][0] == "tg_session(action='open')"
+    assert open_by_name["tg_session"]["next_steps"][0] == "tg_repo_map(path='.')"
 
     for tool in session_payload["tools"]:
         assert isinstance(tool["intent_schema_overlap"], float)
@@ -169,6 +194,20 @@ def test_tg_discover_tools_includes_state_preconditions_and_next_steps() -> None
         assert isinstance(tool["session_actions_requiring_session"], list)
         assert isinstance(tool["next_steps"], list)
         assert all(isinstance(step, str) for step in tool["next_steps"])
+
+    all_payload = json.loads(mcp_server.tg_discover_tools("session context repo map", limit=100))
+    refused_recommendations = (
+        "tg_session(action='open')",
+        "tg_session(action='refresh')",
+        "tg_session(action='context',",
+        "tg_session(action='blast_radius',",
+        "tg_checkpoint(action='create')",
+        "tg_explore(action='doctor')",
+        "tg_query(action='index')",
+    )
+    for tool in all_payload["tools"]:
+        for next_step in tool["next_steps"]:
+            assert not any(token in next_step for token in refused_recommendations)
 
 
 def test_tg_discover_tools_ranks_active_compact_tools_ahead_of_disabled_legacy(

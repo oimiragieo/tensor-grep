@@ -272,13 +272,18 @@ pub(super) fn search_path_with_prefilter(
     path: &Path,
     prefilter_enabled: bool,
 ) -> Result<Vec<AstMatch>> {
-    if !path.exists() {
-        anyhow::bail!("Path not found: {}", path.display());
-    }
-
     let prefilter_literal = prefilter_enabled
         .then(|| extract_prefilter_literal(&pattern.pattern))
         .flatten();
+    // MCP file-root rewrites use one retained target. Avoid path-based `exists`/`is_file`
+    // probes here: a replacement directory at the original spelling must never turn the
+    // single-file operation into an unanchored recursive walk.
+    if crate::safe_write::mcp_primary_target_for(path).is_some() {
+        return AstBackend::search_file_static(pattern, lang, prefilter_literal.as_deref(), path);
+    }
+    if !path.exists() {
+        anyhow::bail!("Path not found: {}", path.display());
+    }
 
     if path.is_file() {
         return AstBackend::search_file_static(pattern, lang, prefilter_literal.as_deref(), path);
@@ -467,26 +472,15 @@ pub(super) fn extract_prefilter_literal(pattern: &Pattern) -> Option<String> {
 }
 
 pub(super) fn load_search_source(file: &Path) -> Result<Option<String>> {
-    use std::io::Read;
-
-    let mut handle = std::fs::File::open(file)
-        .with_context(|| format!("failed to read source file {}", file.display()))?;
-    let mut bytes = if let Ok(meta) = handle.metadata() {
-        let len = meta.len();
-        if len > MAX_REWRITE_FILE_BYTES {
-            return Ok(None);
-        }
-        Vec::with_capacity(len as usize)
-    } else {
-        Vec::new()
-    };
-    (&mut handle)
-        .take(MAX_REWRITE_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("failed to read source file {}", file.display()))?;
-    if bytes.len() as u64 > MAX_REWRITE_FILE_BYTES {
+    let target = crate::safe_write::open_target_or_mcp_primary(file)
+        .with_context(|| format!("failed to anchor source file {}", file.display()))?;
+    target.require_single_link()?;
+    if target.metadata()?.len() > MAX_REWRITE_FILE_BYTES {
         return Ok(None);
     }
+    let bytes = target
+        .read_bounded(MAX_REWRITE_FILE_BYTES)
+        .with_context(|| format!("failed to read source file {}", file.display()))?;
     if bytes.is_empty() || has_binary_bytes(&bytes) {
         return Ok(None);
     }
@@ -514,6 +508,11 @@ pub fn resolve_language(lang: &str) -> Result<SupportLang> {
 }
 
 pub(super) fn collect_source_files(path: &Path, lang: SupportLang) -> Result<Vec<PathBuf>> {
+    // An MCP file-root rewrite has one retained AnchoredTarget. Never let a replacement
+    // directory at the same spelling fall through into a recursive WalkBuilder traversal.
+    if crate::safe_write::mcp_primary_target_for(path).is_some() {
+        return Ok(vec![path.to_path_buf()]);
+    }
     if !path.exists() {
         anyhow::bail!("Path not found: {}", path.display());
     }
@@ -536,6 +535,13 @@ pub(super) fn collect_source_files(path: &Path, lang: SupportLang) -> Result<Vec
 }
 
 pub(super) fn collect_batch_source_files(path: &Path, lang: SupportLang) -> Result<Vec<PathBuf>> {
+    if crate::safe_write::mcp_primary_target_for(path).is_some() {
+        return Ok(if file_matches_language(path, lang) {
+            vec![path.to_path_buf()]
+        } else {
+            Vec::new()
+        });
+    }
     if !path.exists() {
         anyhow::bail!("Path not found: {}", path.display());
     }
@@ -690,6 +696,40 @@ mod tests {
             .unwrap();
 
         assert!(load_search_source(&file).unwrap().is_none());
+    }
+
+    #[test]
+    fn mcp_rewrite_read_refuses_leaf_swap_after_enumeration() {
+        let dir = tempdir().unwrap();
+        let outside_dir = tempdir().unwrap();
+        let source = dir.path().join("source.py");
+        let outside = outside_dir.path().join("outside.py");
+        let saved = dir.path().join("source.validated.py");
+        let original = "value = 1\n";
+        let sentinel = "value = 1\noutside_secret_sentinel\n";
+        fs::write(&source, original).unwrap();
+        fs::write(&outside, sentinel).unwrap();
+
+        let candidates = collect_source_files(dir.path(), SupportLang::Python).unwrap();
+        assert_eq!(candidates, vec![source.clone()]);
+        let backend = AstBackend::new();
+        let plan = backend
+            .plan_rewrites("value = 1", "value = 2", "python", dir.path().to_str().unwrap())
+            .unwrap();
+        fs::rename(&source, &saved).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &source).unwrap();
+        #[cfg(windows)]
+        if std::os::windows::fs::symlink_file(&outside, &source).is_err() {
+            fs::hard_link(&outside, &source).unwrap();
+        }
+
+        let read_error = load_search_source(&source).unwrap_err();
+        assert!(!format!("{read_error:#}").contains("outside_secret_sentinel"));
+        assert!(plan.generate_diff().is_err());
+        assert!(AstBackend::apply_rewrites(&plan).is_err());
+        assert_eq!(fs::read_to_string(outside).unwrap(), sentinel);
+        assert_eq!(fs::read_to_string(saved).unwrap(), original);
     }
 
     #[test]

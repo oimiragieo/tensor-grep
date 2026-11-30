@@ -14,6 +14,7 @@ const GENERIC_READ: u32 = 0x8000_0000;
 pub(super) const GENERIC_WRITE: u32 = 0x4000_0000;
 const DELETE_ACCESS: u32 = 0x0001_0000;
 pub(super) const WRITE_DAC: u32 = 0x0004_0000;
+pub(super) const WRITE_OWNER: u32 = 0x0008_0000;
 pub(super) const READ_CONTROL: u32 = 0x0002_0000;
 const FILE_TRAVERSE: u32 = 0x0000_0020;
 const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
@@ -24,7 +25,11 @@ const FILE_RENAME_INFO: i32 = 3;
 const FILE_RENAME_INFO_EX: i32 = 22;
 const FILE_DISPOSITION_INFO: i32 = 4;
 const SE_FILE_OBJECT: u32 = 1;
+const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
+const GROUP_SECURITY_INFORMATION: u32 = 0x0000_0002;
 const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+const FILE_SECURITY_INFORMATION: u32 =
+    OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
 const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
 const UNPROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x2000_0000;
 const SE_DACL_PROTECTED: u16 = 0x1000;
@@ -35,6 +40,13 @@ struct RenameInfo {
     root_directory: *mut c_void,
     file_name_length: u32,
     file_name: [u16; 1],
+}
+
+#[repr(C)]
+struct AclSizeInformation {
+    ace_count: u32,
+    bytes_in_use: u32,
+    bytes_free: u32,
 }
 
 #[link(name = "Kernel32")]
@@ -74,15 +86,14 @@ extern "system" {
         control: *mut u16,
         revision: *mut u32,
     ) -> i32;
-    #[cfg(test)]
     fn GetSecurityDescriptorDacl(
         descriptor: *mut c_void,
         present: *mut i32,
         dacl: *mut *mut c_void,
         defaulted: *mut i32,
     ) -> i32;
-    #[cfg(test)]
     fn GetAclInformation(acl: *mut c_void, info: *mut c_void, size: u32, class: u32) -> i32;
+    fn GetLengthSid(sid: *mut c_void) -> u32;
     #[cfg(test)]
     fn GetAce(acl: *mut c_void, index: u32, ace: *mut *mut c_void) -> i32;
     #[cfg(test)]
@@ -107,38 +118,131 @@ pub(super) fn validate_directory(path: &Path) -> anyhow::Result<()> {
     open_directory_with_share(path, SHARE_READ | SHARE_WRITE | SHARE_DELETE).map(|_| ())
 }
 
-pub(super) fn copy_file_dacl(source: &File, destination: &File) -> anyhow::Result<()> {
-    use std::os::windows::io::AsRawHandle;
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct FileSecuritySignature {
+    owner: Vec<u8>,
+    group: Vec<u8>,
+    dacl: Option<Vec<u8>>,
+    dacl_protected: bool,
+}
+
+struct FileSecurityDescriptor {
+    _allocation: DescriptorAllocation,
+    owner: *mut c_void,
+    group: *mut c_void,
+    dacl: *mut c_void,
+    signature: FileSecuritySignature,
+}
+
+struct DescriptorAllocation(*mut c_void);
+
+impl Drop for DescriptorAllocation {
+    fn drop(&mut self) {
+        unsafe { LocalFree(self.0) };
+    }
+}
+
+fn sid_bytes(sid: *mut c_void) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(!sid.is_null(), "file security descriptor has no SID");
+    let length = unsafe { GetLengthSid(sid) };
+    if length == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(unsafe { std::slice::from_raw_parts(sid.cast::<u8>(), length as usize) }.to_vec())
+}
+
+fn acl_bytes(acl: *mut c_void) -> anyhow::Result<Vec<u8>> {
+    if acl.is_null() {
+        return Ok(Vec::new());
+    }
+    let mut info = AclSizeInformation {
+        ace_count: 0,
+        bytes_in_use: 0,
+        bytes_free: 0,
+    };
+    if unsafe {
+        GetAclInformation(
+            acl,
+            (&mut info as *mut AclSizeInformation).cast(),
+            std::mem::size_of::<AclSizeInformation>() as u32,
+            2,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(
+        unsafe { std::slice::from_raw_parts(acl.cast::<u8>(), info.bytes_in_use as usize) }
+            .to_vec(),
+    )
+}
+
+fn file_security_descriptor(file: &File) -> anyhow::Result<FileSecurityDescriptor> {
+    let mut owner = std::ptr::null_mut();
+    let mut group = std::ptr::null_mut();
     let mut dacl = std::ptr::null_mut();
-    let mut descriptor = std::ptr::null_mut();
+    let mut allocation = std::ptr::null_mut();
     let status = unsafe {
         GetSecurityInfo(
-            source.as_raw_handle().cast(),
+            file.as_raw_handle().cast(),
             SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
+            FILE_SECURITY_INFORMATION,
+            &mut owner,
+            &mut group,
             &mut dacl,
             std::ptr::null_mut(),
-            &mut descriptor,
+            &mut allocation,
         )
     };
     if status != 0 {
         return Err(std::io::Error::from_raw_os_error(status as i32).into());
     }
-    struct Descriptor(*mut c_void);
-    impl Drop for Descriptor {
-        fn drop(&mut self) {
-            unsafe { LocalFree(self.0) };
-        }
-    }
-    let descriptor = Descriptor(descriptor);
-    let mut control = 0u16;
-    let mut revision = 0u32;
-    if unsafe { GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) } == 0 {
+    anyhow::ensure!(
+        !allocation.is_null(),
+        "file security descriptor allocation is null"
+    );
+    let allocation = DescriptorAllocation(allocation);
+    let mut present = 0;
+    let mut defaulted = 0;
+    let mut descriptor_dacl = std::ptr::null_mut();
+    if unsafe {
+        GetSecurityDescriptorDacl(
+            allocation.0,
+            &mut present,
+            &mut descriptor_dacl,
+            &mut defaulted,
+        )
+    } == 0
+    {
         return Err(std::io::Error::last_os_error().into());
     }
-    let inheritance = if control & SE_DACL_PROTECTED != 0 {
+    let mut control = 0u16;
+    let mut revision = 0u32;
+    if unsafe { GetSecurityDescriptorControl(allocation.0, &mut control, &mut revision) } == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let signature = FileSecuritySignature {
+        owner: sid_bytes(owner)?,
+        group: sid_bytes(group)?,
+        dacl: if present == 0 {
+            None
+        } else {
+            Some(acl_bytes(descriptor_dacl)?)
+        },
+        dacl_protected: control & SE_DACL_PROTECTED != 0,
+    };
+    Ok(FileSecurityDescriptor {
+        _allocation: allocation,
+        owner,
+        group,
+        dacl,
+        signature,
+    })
+}
+
+pub(super) fn copy_file_dacl(source: &File, destination: &File) -> anyhow::Result<()> {
+    let source_security = file_security_descriptor(source)?;
+    let inheritance = if source_security.signature.dacl_protected {
         PROTECTED_DACL_SECURITY_INFORMATION
     } else {
         UNPROTECTED_DACL_SECURITY_INFORMATION
@@ -147,17 +251,35 @@ pub(super) fn copy_file_dacl(source: &File, destination: &File) -> anyhow::Resul
         SetSecurityInfo(
             destination.as_raw_handle().cast(),
             SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION | inheritance,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            dacl,
+            FILE_SECURITY_INFORMATION | inheritance,
+            source_security.owner,
+            source_security.group,
+            source_security.dacl,
             std::ptr::null_mut(),
         )
     };
     if status != 0 {
         return Err(std::io::Error::from_raw_os_error(status as i32).into());
     }
+    let destination_security = file_security_descriptor(destination)?;
+    anyhow::ensure!(
+        destination_security.signature == source_security.signature,
+        "replacement owner, group, DACL, or protection state changed during copy"
+    );
     Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn file_security_signature_for_test(
+    file: &File,
+) -> anyhow::Result<(Vec<u8>, Vec<u8>, Option<Vec<u8>>, bool)> {
+    let signature = file_security_descriptor(file)?.signature.clone();
+    Ok((
+        signature.owner,
+        signature.group,
+        signature.dacl,
+        signature.dacl_protected,
+    ))
 }
 
 #[cfg(test)]
@@ -331,7 +453,6 @@ pub(super) fn copy_existing_dacl(
     target: &AnchoredTarget,
     destination: &File,
 ) -> anyhow::Result<()> {
-    use std::os::windows::io::AsRawHandle;
     let source = match target.open_leaf_read() {
         Ok(file) => file,
         Err(error)
@@ -345,54 +466,7 @@ pub(super) fn copy_existing_dacl(
     };
     let source_metadata = source.metadata()?;
     super::require_regular_file(&source_metadata, &target.display_path)?;
-    let mut dacl = std::ptr::null_mut();
-    let mut descriptor = std::ptr::null_mut();
-    let status = unsafe {
-        GetSecurityInfo(
-            source.as_raw_handle().cast(),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut dacl,
-            std::ptr::null_mut(),
-            &mut descriptor,
-        )
-    };
-    if status != 0 {
-        return Err(std::io::Error::from_raw_os_error(status as i32).into());
-    }
-    struct Descriptor(*mut c_void);
-    impl Drop for Descriptor {
-        fn drop(&mut self) {
-            unsafe { LocalFree(self.0) };
-        }
-    }
-    let descriptor = Descriptor(descriptor);
-    let mut control = 0u16;
-    let mut revision = 0u32;
-    if unsafe { GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) } == 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    let inheritance = if control & SE_DACL_PROTECTED != 0 {
-        PROTECTED_DACL_SECURITY_INFORMATION
-    } else {
-        UNPROTECTED_DACL_SECURITY_INFORMATION
-    };
-    let status = unsafe {
-        SetSecurityInfo(
-            destination.as_raw_handle().cast(),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION | inheritance,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            dacl,
-            std::ptr::null_mut(),
-        )
-    };
-    if status != 0 {
-        return Err(std::io::Error::from_raw_os_error(status as i32).into());
-    }
+    copy_file_dacl(&source, destination)?;
     destination.set_permissions(source_metadata.permissions())?;
     Ok(())
 }
@@ -479,7 +553,11 @@ fn create_temp(
         let access = GENERIC_READ
             | GENERIC_WRITE
             | DELETE_ACCESS
-            | if preserve_permissions { WRITE_DAC } else { 0 };
+            | if preserve_permissions {
+                WRITE_DAC | WRITE_OWNER
+            } else {
+                0
+            };
         let file = OpenOptions::new()
             .write(true)
             .create_new(true)

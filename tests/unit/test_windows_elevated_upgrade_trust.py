@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
 import re
 import subprocess
@@ -33,6 +34,60 @@ _EVERYONE = "S-1-1-0"
 _FULL = 0x1F01FF
 _READ_EXEC = 0x1200A9
 _GEN = "0123456789abcdef0123456789abcdef"
+
+
+@pytest.mark.parametrize(("elevated", "expected"), [(0, False), (1, True)])
+def test_process_elevation_uses_token_elevation(
+    elevated: int, expected: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    closed: list[int | None] = []
+
+    class Api:
+        argtypes = None
+        restype = None
+
+        def __init__(self, callback):
+            self.callback = callback
+
+        def __call__(self, *args):
+            return self.callback(*args)
+
+    def open_token(_process, _access, token) -> int:
+        token._obj.value = 123
+        return 1
+
+    def get_token_information(_token, info_class, info, _size, returned) -> int:
+        assert info_class == 20
+        info._obj.TokenIsElevated = elevated
+        returned._obj.value = 4
+        return 1
+
+    kernel = type(
+        "Kernel",
+        (),
+        {
+            "GetCurrentProcess": Api(lambda: 7),
+            "CloseHandle": Api(lambda handle: closed.append(handle.value) or 1),
+        },
+    )()
+    advapi = type(
+        "Advapi",
+        (),
+        {
+            "OpenProcessToken": Api(open_token),
+            "GetTokenInformation": Api(get_token_information),
+        },
+    )()
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(
+        ctypes,
+        "WinDLL",
+        lambda name, **_kwargs: kernel if name == "kernel32" else advapi,
+        raising=False,
+    )
+
+    assert winsec.process_is_elevated() is expected
+    assert closed == [123]
 
 
 def _seams(

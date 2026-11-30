@@ -79,6 +79,12 @@ pub struct NativeMultiPatternMatch {
     pub pattern_text: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeMultiPatternSearchResult {
+    pub matches: Vec<NativeMultiPatternMatch>,
+    pub walk_errors: usize,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct SearchStats {
     pub searched_files: usize,
@@ -1017,20 +1023,29 @@ pub fn run_native_fixed_multi_pattern_search(
     config: NativeSearchConfig,
     patterns: &[String],
 ) -> Result<Option<Vec<NativeMultiPatternMatch>>> {
+    Ok(
+        run_native_fixed_multi_pattern_search_with_stats(config, patterns)?
+            .map(|result| result.matches),
+    )
+}
+
+/// Detailed variant used by the native CLI so a partial directory walk cannot look complete.
+/// The original match-only function remains as a compatibility wrapper for library callers.
+pub fn run_native_fixed_multi_pattern_search_with_stats(
+    config: NativeSearchConfig,
+    patterns: &[String],
+) -> Result<Option<NativeMultiPatternSearchResult>> {
     if !supports_native_fixed_multi_pattern_search(&config, patterns) {
         return Ok(None);
     }
 
     let inputs = split_search_inputs(&config)?;
     let mut files = inputs.files;
+    let mut walk_errors = 0;
     if !inputs.roots.is_empty() {
-        // TASK 317, deliberately NOT closed here: this route returns
-        // `Option<Vec<NativeMultiPatternMatch>>` and owns no `SearchStats`, so there is nowhere
-        // to fold the count. Discarding it is explicit rather than incidental -- `.files` names
-        // the drop at the call site so the next reader sees a decision, not an oversight.
-        // Closing 317 means giving this function a stats channel, which changes its public
-        // signature and every caller; that is its own slice.
-        files.extend(collect_walked_files(&config, &inputs.roots)?.files);
+        let walked = collect_walked_files(&config, &inputs.roots)?;
+        files.extend(walked.files);
+        walk_errors += walked.walk_errors;
     }
     files.sort_unstable();
     files.dedup();
@@ -1067,7 +1082,10 @@ pub fn run_native_fixed_multi_pattern_search(
             .then(left.pattern_id.cmp(&right.pattern_id))
             .then(left.raw.cmp(&right.raw))
     });
-    Ok(Some(matches))
+    Ok(Some(NativeMultiPatternSearchResult {
+        matches,
+        walk_errors,
+    }))
 }
 
 fn supports_native_fixed_multi_pattern_search(
@@ -1140,13 +1158,16 @@ fn collect_fixed_multi_pattern_line_matches(
     // unmodified for both matching and the reported text, matching how the main path's
     // `strip_native_line_terminator` never touches a `\r` either.
     let line = raw_line;
-    let mut pattern_ids = std::collections::BTreeSet::new();
-    for matched in matcher.find_overlapping_iter(line) {
-        pattern_ids.insert(matched.pattern().as_usize());
-    }
-    if pattern_ids.is_empty() {
+    // rg's multi-pattern contract is one record per matching line, not one record per
+    // (line, pattern) pair. Keep the lowest pattern id as deterministic metadata without
+    // allocating a set or cloning the line once per overlapping pattern.
+    let Some(pattern_id) = matcher
+        .find_overlapping_iter(line)
+        .map(|matched| matched.pattern().as_usize())
+        .min()
+    else {
         return;
-    }
+    };
 
     // Raw bytes, not `String::from_utf8_lossy` -- task #266's second defect applies here exactly
     // as much as it does to the single-pattern path (multi-pattern `--json`/`--ndjson` output is
@@ -1154,15 +1175,13 @@ fn collect_fixed_multi_pattern_line_matches(
     // matches` derives `SearchMatchJson.text`/`bytes` from this via `native_json_text_fields`,
     // the same helper the single-pattern emitter uses.
     let raw = line.to_vec();
-    for pattern_id in pattern_ids {
-        matches.push(NativeMultiPatternMatch {
-            path: path.to_path_buf(),
-            line_number,
-            raw: raw.clone(),
-            pattern_id,
-            pattern_text: patterns[pattern_id].clone(),
-        });
-    }
+    matches.push(NativeMultiPatternMatch {
+        path: path.to_path_buf(),
+        line_number,
+        raw,
+        pattern_id,
+        pattern_text: patterns[pattern_id].clone(),
+    });
 }
 
 fn run_native_search_files(

@@ -9,9 +9,7 @@ from typing import TYPE_CHECKING
 from tensor_grep.cli import mcp_checkpoint_label_args as _checkpoint_label_args
 from tensor_grep.cli import mcp_tool_contract as _tool_contract
 from tensor_grep.cli.mcp.security import (
-    _confine_mcp_path,
     _log_tool_exception,
-    _meta_confinement_error,
     _meta_envelope,
     _meta_missing_param_error,
     _meta_unknown_action_error,
@@ -23,7 +21,6 @@ from tensor_grep.cli.mcp.server import (
     _register_tool,
     mcp,
 )
-from tensor_grep.cli.mcp_path_errors import PathConfinementError
 
 AuditAction = _tool_contract.AuditAction
 CheckpointAction = _tool_contract.CheckpointAction
@@ -65,13 +62,6 @@ def tg_navigate(
 ) -> str:
     """Symbol/file navigation: defs, source, refs, callers (symbol); imports, importers (file). Confined to MCP root."""
     try:
-        try:
-            path = str(_confine_mcp_path(path, label="path"))
-            if file is not None:
-                file = str(_confine_mcp_path(file, label="file"))
-        except PathConfinementError as exc:
-            return _meta_confinement_error("tg_navigate", action, exc)
-
         try:
             if action == "defs":
                 if symbol is None:
@@ -146,11 +136,6 @@ def tg_impact(
 ) -> str:
     """Symbol change-impact: impact, blast_radius, blast_radius_plan, blast_radius_render (symbol required)."""
     try:
-        try:
-            path = str(_confine_mcp_path(path, label="path"))
-        except PathConfinementError as exc:
-            return _meta_confinement_error("tg_impact", action, exc)
-
         if symbol is None:
             return _meta_missing_param_error("tg_impact", action, "symbol")
 
@@ -289,11 +274,6 @@ def tg_scan(
     """AST ruleset scanning: scan (ruleset or inline_rules YAML), rulesets (list built-in)."""
     try:
         try:
-            path = str(_confine_mcp_path(path, label="path"))
-        except PathConfinementError as exc:
-            return _meta_confinement_error("tg_scan", action, exc)
-
-        try:
             if action == "scan":
                 result_json = _self.tg_ruleset_scan(
                     ruleset=ruleset,
@@ -350,29 +330,22 @@ def tg_audit(
     output_path: str | None = None,
     bundle_path: str | None = None,
 ) -> str:
-    """Rewrite audit & review bundles: manifest_verify (manifest_path), history, diff (previous_manifest, current_manifest), bundle_create (manifest_path), bundle_verify (bundle_path). signing_key requires TG_MCP_ALLOW_AUDIT_SIGNING_KEY_READ."""
+    """Audit manifests and review bundles; history and checkpoint bundle artifacts are unavailable on MCP."""
     try:
-        try:
-            path = str(_confine_mcp_path(path, label="path"))
-            if manifest_path is not None:
-                manifest_path = str(_confine_mcp_path(manifest_path, label="manifest_path"))
-            if previous_manifest is not None:
-                previous_manifest = str(
-                    _confine_mcp_path(previous_manifest, label="previous_manifest")
-                )
-            if current_manifest is not None:
-                current_manifest = str(
-                    _confine_mcp_path(current_manifest, label="current_manifest")
-                )
-            if scan_path is not None:
-                scan_path = str(_confine_mcp_path(scan_path, label="scan_path"))
-            if output_path is not None:
-                output_path = str(_confine_mcp_path(output_path, label="output_path"))
-            if bundle_path is not None:
-                bundle_path = str(_confine_mcp_path(bundle_path, label="bundle_path"))
-        except PathConfinementError as exc:
-            return _meta_confinement_error("tg_audit", action, exc)
-
+        if action == "history":
+            payload = _meta_envelope(tool="tg_audit", action=action)
+            payload["error"] = {
+                "code": "unsupported_option",
+                "message": "MCP audit history is unavailable until its directory is read through a retained scope.",
+            }
+            return _self._inject_mcp_contract_fields(json.dumps(payload, indent=2))
+        if action == "bundle_create" and checkpoint_id is not None:
+            payload = _meta_envelope(tool="tg_audit", action=action)
+            payload["error"] = {
+                "code": "unsupported_option",
+                "message": "MCP review bundles do not support checkpoint artifacts until their bytes are bound.",
+            }
+            return _self._inject_mcp_contract_fields(json.dumps(payload, indent=2))
         try:
             if action == "manifest_verify":
                 if manifest_path is None:
@@ -382,8 +355,6 @@ def tg_audit(
                     signing_key=signing_key,
                     previous_manifest=previous_manifest,
                 )
-            if action == "history":
-                return _self.tg_audit_history(path=path)
             if action == "diff":
                 if previous_manifest is None or current_manifest is None:
                     return _meta_missing_param_error(
@@ -423,7 +394,7 @@ def tg_checkpoint(
     path: str = ".",
     label: str | None = None,
 ) -> str:
-    """Workspace edit checkpoints: create (optional label), list, undo (checkpoint_id)."""
+    """Checkpoint actions are unavailable on MCP until their root remains retained through traversal."""
     try:
         return _self._checkpoint_meta(
             action=action,
@@ -456,13 +427,8 @@ def tg_rewrite(
     expected_plan_digest: str | None = None,
     expected_match_count: int | None = None,
 ) -> str:
-    """Native AST rewrites (pattern, replacement, lang required): plan, apply (mutates; checkpoint/verify/audit_manifest; audit_signing_key requires TG_MCP_ALLOW_AUDIT_SIGNING_KEY_READ; lint_cmd/test_cmd require TG_MCP_ALLOW_VALIDATION_COMMANDS=1), diff."""
+    """Native AST rewrites for one regular single-link file: plan, apply (mutates; checkpoint/verify/audit_manifest; audit_signing_key requires TG_MCP_ALLOW_AUDIT_SIGNING_KEY_READ; lint_cmd/test_cmd require TG_MCP_ALLOW_VALIDATION_COMMANDS=1), diff. Directory roots are refused; CLI directory rewrites remain available."""
     try:
-        try:
-            path = str(_confine_mcp_path(path, label="path"))
-        except PathConfinementError as exc:
-            return _meta_confinement_error("tg_rewrite", action, exc)
-
         if pattern is None or replacement is None or lang is None:
             return _meta_missing_param_error("tg_rewrite", action, "pattern, replacement, and lang")
 

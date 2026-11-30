@@ -640,6 +640,22 @@ def simulated_windows_native_guard(monkeypatch, tmp_path):
     import os
 
     if os.name == "nt":
+        from tensor_grep.cli import native_frontdoor
+
+        def pin_fixture_directory(path, _held):
+            return str(Path(path).resolve())
+
+        monkeypatch.setattr(native_frontdoor, "_pin_managed_directory", pin_fixture_directory)
+        monkeypatch.setattr(
+            native_frontdoor,
+            "_validate_managed_publication_descriptor",
+            lambda *_args, **_kwargs: None,
+        )
+        monkeypatch.setattr(
+            native_frontdoor,
+            "_validate_managed_leaf_handle",
+            lambda *_args, **_kwargs: None,
+        )
         return
     name = "tensor_grep.cli.native_download_guard"
     try:
@@ -688,6 +704,9 @@ class _FakeUrlopenResponse:
 
     def __init__(self, payload: bytes) -> None:
         self._payload: bytes | None = payload
+
+    def settimeout(self, _value: float) -> None:
+        pass
 
     def read(self, _size: int = -1) -> bytes:
         if self._payload is None:

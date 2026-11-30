@@ -797,6 +797,7 @@ Optional edit selection flags:
 When edit selection flags are present, the emitted `plan` object reflects the filtered subset that was actually applied and verified.
 When validation flags are present, the emitted payload also includes a structured `validation` object describing each post-apply command.
 Validation command templates may use `$file` or `{file}` for edited file paths. Commands with a file placeholder run once per edited file after apply; commands without a file placeholder run once in the original target working directory. Quote the placeholder in the command template when paths may contain spaces, for example `--lint-cmd 'python -m py_compile "$file"'` in PowerShell.
+Native post-apply `--lint-cmd` and `--test-cmd` execution currently requires Windows, where each command runs inside a deny-breakaway Job Object. Other platforms fail before apply because a process group cannot contain a descendant that starts a new session; run validation separately there rather than accepting a rollback that a surviving descendant could later invalidate.
 
 Example: [`examples/rewrite_apply_verify.json`](examples/rewrite_apply_verify.json)
 
@@ -1545,7 +1546,7 @@ The MCP server exposes stable tool contracts layered on top of the native CLI ou
 
 `serverInfo.name` is `tensor-grep` and `serverInfo.version` is the stable tg MCP
 server contract version (`_TG_MCP_SERVER_CONTRACT_VERSION` in `mcp_server.py`, currently
-`1.33.0`), which is distinct from the installed CLI/package version and
+`1.37.0`), which is distinct from the installed CLI/package version and
 the bundled MCP SDK protocol version. The initialize response top-level
 `protocolVersion` is the authoritative negotiated MCP protocol for that session.
 `tg_mcp_capabilities()` also exposes `mcp_protocol_version`,
@@ -1562,7 +1563,7 @@ whose JSON body contains a **non-empty** top-level `error` object now set MCP `i
 inspected `error` in the body keep working; `isError` is now true for those responses. A
 partial response with `result_incomplete: true` and no `error` remains a non-error result.
 
-PyPI wheel installs can serve simple `tg_rewrite_plan(...)` and `tg_rewrite_apply(...)` through the packaged PyO3 Rust extension even when a standalone native `tg` binary is unavailable. Rewrite diff, checkpoint, audit, validation, verify, and other native-only rewrite options still require a standalone native `tg` binary via `TG_NATIVE_TG_BINARY` or an in-tree/release build.
+Non-MCP callers in PyPI wheel installs can serve simple `tg_rewrite_plan(...)` and `tg_rewrite_apply(...)` through the packaged PyO3 Rust extension even when a standalone native `tg` binary is unavailable. MCP rewrite plan/apply/diff require a standalone native `tg` binary so the retained primary-file capability is enforced. Rewrite diff, checkpoint, audit, validation, verify, and other native-only rewrite options also require a standalone native `tg` binary via `TG_NATIVE_TG_BINARY` or an in-tree/release build.
 
 Call `tg_mcp_capabilities()` first when a client might be running in a PyPI wheel, sandbox, or other runtime where the standalone native binary is uncertain.
 
@@ -1570,13 +1571,14 @@ Current tool set (15 tools by default -- 10 additive task-shaped meta-tools + 4 
 
 - `tg_mcp_capabilities()`
 - `tg_discover_tools(intent, limit=5)` -- searches the full 61-tool MCP catalog by natural-language intent using lightweight BM25 scoring and returns the top matching tools with `{name, summary, parameters, legacy_opt_in_env}` and `total_catalog_tools`.
-- `tg_batch(queries, path=".", citations=False, item_deadline=10.0, deadline=30.0, return_final_only=False)` -- runs up to 16 `search`/`find`/`defs`/`refs`/`callers`/`source` items, with at most four concurrent items. Each item may override `path`; its path is confined independently to the MCP root. Results preserve input order and contain the exact standalone tool JSON on success. Item failures use an `error` entry and set `result_incomplete=true`; top-level validation rejects the whole tool call as an MCP error. `item_deadline` and overall `deadline` are capped at 120 seconds. `citations` is accepted for compatibility; existing tool payloads retain their source locations. Steps may chain outputs from earlier completed steps via `$prev.<field>` or `$steps[i].<field>` (dot-path and `[index]` traversal into earlier `result` payloads; private/dunder attributes, out-of-range/forward references, and missing/failed step fields fail closed as item `invalid_input` errors, and resolved `path`/`file` values are re-confined to the MCP root). Setting `return_final_only=True` returns only the final step in `results` (compacted to fit a compact capsule when needed) while `result_incomplete` still reflects any earlier step failures.
+- `tg_batch(queries, path=".", citations=False, item_deadline=10.0, deadline=30.0, return_final_only=False)` -- runs up to 16 `search`/`find`/`defs`/`refs`/`callers`/`source` items, with at most four concurrent items. Snapshot-backed items share the four-slot, 512 MiB process budget; a saturated slot returns retryable `resource_limit`, and a worker whose cleanup cannot be confirmed keeps its slot reserved. Each item may override `path`; its path is confined independently to the MCP root. Results preserve input order and contain the exact standalone tool JSON on success. Item failures use an `error` entry and set `result_incomplete=true`; top-level validation rejects the whole tool call as an MCP error. `item_deadline` and overall `deadline` are capped at 120 seconds. `citations` is accepted for compatibility; existing tool payloads retain their source locations. Steps may chain outputs from earlier completed steps via `$prev.<field>` or `$steps[i].<field>` (dot-path and `[index]` traversal into earlier `result` payloads; private/dunder attributes, out-of-range/forward references, and missing/failed step fields fail closed as item `invalid_input` errors, and resolved `path`/`file` values are re-confined to the MCP root). Setting `return_final_only=True` returns only the final step in `results` (compacted to fit a compact capsule when needed) while `result_incomplete` still reflects any earlier step failures.
+- `tg_batch` SQL items execute read-only SQL over AST symbols and imports using a bounded private snapshot; returned file paths are restored to their public source spellings.
 - `tg_rulesets()`
-- `tg_ruleset_scan(ruleset=None, inline_rules=None, path=".", language=None, glob=None, file_type=None, max_depth=None, allow_broad_generated_scan=False, baseline_path=None, write_baseline=None, suppressions_path=None, write_suppressions=None, justification=None, include_evidence_snippets=False, max_evidence_snippets_per_file=1, max_evidence_snippet_chars=120)` -- exactly one of `ruleset`/`inline_rules` is required; see "Inline Rules" below.
+- `tg_ruleset_scan(ruleset=None, inline_rules=None, path=".", language=None, glob=None, file_type=None, max_depth=None, allow_broad_generated_scan=False, baseline_path=None, write_baseline=None, suppressions_path=None, write_suppressions=None, justification=None, include_evidence_snippets=False, max_evidence_snippets_per_file=1, max_evidence_snippet_chars=120)` -- exactly one of `ruleset`/`inline_rules` is required; see "Inline Rules" below. MCP source scans use private snapshots, capped at 64 MiB per file, 128 MiB per scan, and 200,000 entries. Four concurrent scans share a 512 MiB process budget; a saturated slot returns a retryable `resource_limit` error. Results preserve original source paths. On Windows, directory snapshots require a local fixed NTFS volume; remote, unknown, and non-NTFS volumes fail closed. Single-file snapshots use opened-file identity and remain available on other supported filesystems.
 - `tg_repo_map(path=".")`
-- `tg_coverage(path=".")` -- read-only session and AST-cache coverage inventory; reports `files_total`, `stale` entries with `modified`/`added`/`deleted` reasons, `unindexed`, `unparsed` reasons, `complete`, and hit `caps`. MCP contract 1.19.0 adds this path-confined tool.
+- `tg_coverage(path=".")` -- registered but returns `unsupported_option` on MCP until cache probes consume a confined workspace snapshot. Native CLI coverage remains available.
 - `tg_orient(path=".", max_tokens=3000, max_central_files=10, ignore=None)` -- one-call orientation capsule for an unfamiliar repository (use it for "what is this codebase and where do I start"); see "Orient Capsule JSON" below.
-- `tg_doctor(path=".", config="sgconfig.yml", with_lsp=True)`
+- `tg_doctor(path=".", config="sgconfig.yml", with_lsp=True)` -- registered but returns `unsupported_option` on MCP until workspace probes consume a confined workspace snapshot. Native CLI diagnostics remain available.
 - `tg_context_pack(query, path=".")`
 - `tg_edit_plan(query, path=".", max_files=3, max_sources=5, max_tokens=None, max_symbols=5)`
 - `tg_context_render(query, path=".", max_files=3, max_sources=5, max_symbols_per_file=6, max_render_chars=None, optimize_context=False, render_profile="full", citations=False)`
@@ -1601,11 +1603,16 @@ workspace root order in one envelope.
 - `tg_symbol_blast_radius_render(symbol, path=".", max_depth=3, max_files=3, max_sources=5, max_symbols_per_file=6, max_render_chars=None, optimize_context=False, render_profile="full")`
 - `tg_file_imports(file)`
 - `tg_file_importers(file, path=".", max_repo_files=2000, deadline=None)`
-- `tg_checkpoint_create(path=".", label=None)`
-- `tg_checkpoint_list(path=".")`
-- `tg_checkpoint_undo(checkpoint_id, path=".")`
+- MCP `tg_file_imports` parses the confined, opened source bytes and reports raw import
+  statements only. Target paths stay unresolved because MCP does not inspect sibling files or
+  project configuration by caller path; the response marks this result incomplete.
+- `tg_checkpoint_create(path=".", label=None)` — registered but returns `unsupported_option` on MCP.
+- `tg_checkpoint_list(path=".")` — registered but returns `unsupported_option` on MCP.
+- `tg_checkpoint_undo(checkpoint_id, path=".")` — registered but returns `unsupported_option` on MCP.
 
-`tg_checkpoint_create` accepts an optional label; it is trimmed and must contain 1-120 printable
+The native CLI checkpoint commands remain available. MCP checkpoint tools are refused until the
+checkpoint root can remain pinned through enumeration, snapshot, and restore. For native CLI
+checkpoint commands, `tg_checkpoint_create` accepts an optional label; it is trimmed and must contain 1-120 printable
 Unicode characters. The trimmed label is included in create/list results and stored in both
 checkpoint metadata and the index. Omitted labels serialize as `null` for new records, while old
 records without the key or with malformed label data load as `null` without hiding the checkpoint.
@@ -1614,10 +1621,10 @@ uses the checkpoint ID. An older client that rewrites `index.json` may discard l
 understand. Contract 1.21.0 routes every checkpoint JSON response through the shared envelope
 injector, so successful and structured error responses include the standard `incomplete` object;
 checkpoint operations default to `{status: false, cause: null, budget_remediable: false}`.
-On Windows, Python MCP checkpoint creation requires Windows 11 24H2 or Windows Server 2025 with `CreateDirectory2W`. On POSIX, it requires descriptor-relative file operations, `O_NOFOLLOW`, and `O_DIRECTORY`; unsupported runtimes return a structured error before writing checkpoint state.
+MCP checkpoint tools currently return `unsupported_option` before reading or writing checkpoint state.
 - `tg_session_open(path=".", max_repo_files=2000)`
-- `tg_session_list(path=".")`
-- `tg_session_show(session_id, path=".")`
+- `tg_session_list(path=".")` — registered but returns `unsupported_option` on MCP until the session index is read from a retained confined snapshot.
+- `tg_session_show(session_id, path=".")` — registered but returns `unsupported_option` on MCP until the session payload is read from a retained confined snapshot.
 - `tg_session_refresh(session_id, path=".")`
 - `tg_session_context(session_id, query, path=".", refresh_on_stale=False, auto_refresh=None)`
 - `tg_session_edit_plan(session_id, query, path=".", max_files=3, max_sources=5, max_tokens=None, max_symbols=5, refresh_on_stale=False, auto_refresh=None)`
@@ -1626,18 +1633,25 @@ On Windows, Python MCP checkpoint creation requires Windows 11 24H2 or Windows S
 - `tg_session_blast_radius_plan(session_id, symbol, path=".", max_depth=3, max_files=3, max_symbols=5, refresh_on_stale=False, auto_refresh=None)`
 - `tg_session_blast_radius_render(session_id, symbol, path=".", max_depth=3, max_files=3, max_sources=5, max_symbols_per_file=6, max_render_chars=None, optimize_context=False, render_profile="full", refresh_on_stale=False, auto_refresh=None)`
 - `tg_session_file_importers(session_id, file, path=".", refresh_on_stale=False, auto_refresh=None)`
+
+MCP session source actions currently return `unsupported_option`: `open`, `refresh`, `context`,
+`edit_plan`, `context_render`, `blast_radius`, `blast_radius_plan`, `blast_radius_render`, and
+`file_importers` do not yet persist and consume a confined source snapshot. `list` and `show` remain
+available because they read session metadata or the already cached payload. The `refresh_on_stale`
+and `auto_refresh` flags cannot enable source refresh over MCP. Native CLI session commands remain
+available.
 - `tg_search(pattern=None, path=".", case_sensitive=False, ignore_case=False, fixed_strings=False, word_regexp=False, context=None, max_count=None, max_results=None, max_files=None, count_matches=False, glob=None, type_filter=None, query=None, structured_json=True, max_repo_files=2000, rank=False, semantic=False, citations=False)`
 - `tg_ast_search(pattern, lang, path=".", structured_json=True, max_repo_files=2000)`
 - `tg_find(query, path=".", limit=10, max_repo_files=2000, max_tokens=4000, deadline=None, grounding="local", rerank="off", citations=False)` -- whole-repo hybrid semantic search (BM25 [+ local CPU dense embedding]), the agent-callable form of `tg find`; walks and ranks the WHOLE repo (no pattern pre-filter). `path` is confined to the project root as the first operation. Returns the same `matches[]`/`rank_fallback_reason`/`result_incomplete`/`incomplete_reason` envelope shape as [`examples/search.json`](examples/search.json) (serialized via the same `JsonFormatter` the CLI's `tg find --json` uses), plus top-level `query`/`path`. A hard backend fault (e.g. a corrupt dense model) comes back as `error.code = "find_backend_error"`, never a raw traceback. MCP contract 1.16.0 adds dependency grounding and opt-in native candidate reranking; see [investigation evidence](investigation.md).
-- `tg_index_search(pattern, path=".")`
+- `tg_index_search(pattern, path=".")` — registered but returns `unsupported_option` on MCP until the index root is retained through traversal.
 - `tg_classify_logs(file_path=None, structured_json=True, text=None)`
 - `tg_devices(json_output=True)`
 - `tg_rewrite_plan(pattern, replacement, lang, path=".")`
 - `tg_rewrite_apply(pattern, replacement, lang, path=".", verify=False, checkpoint=False, audit_manifest=None, audit_signing_key=None, lint_cmd=None, test_cmd=None, policy=None, expected_plan_digest=None, expected_match_count=None)`
 - `tg_audit_manifest_verify(manifest_path, signing_key=None, previous_manifest=None)`
-- `tg_audit_history(path=".")`
+- `tg_audit_history(path=".")` — registered but returns `unsupported_option` on MCP until its history directory is retained through traversal.
 - `tg_audit_diff(previous_manifest, current_manifest)`
-- `tg_review_bundle_create(manifest_path, scan_path=None, checkpoint_id=None, previous_manifest=None, output_path=None)`
+- `tg_review_bundle_create(manifest_path, scan_path=None, checkpoint_id=None, previous_manifest=None, output_path=None)` — `checkpoint_id` is refused on MCP; manifest/scan bundle inputs remain supported.
 - `tg_review_bundle_verify(bundle_path)`
 - `tg_rewrite_diff(pattern, replacement, lang, path=".")`
 
@@ -1647,13 +1661,13 @@ Legacy vs meta surface: by default (`TG_MCP_LEGACY_TOOLS` unset), only the 15 co
 
 - `tg_navigate(action, symbol=None, file=None, path=".", provider="native", max_repo_files=2000, deadline=None)` -- actions: `defs`/`source`/`refs`/`callers` (= tg_symbol_defs/tg_symbol_source/tg_symbol_refs/tg_symbol_callers), `imports`/`importers` (= tg_file_imports/tg_file_importers).
 - `tg_impact(action, symbol=None, path=".", max_depth=3, max_files=3, max_symbols=5, max_sources=5, max_symbols_per_file=6, max_render_chars=None, optimize_context=False, render_profile="full", profile=False, provider="native", max_repo_files=2000, deadline=None, compact=False)` -- actions: `impact`/`blast_radius`/`blast_radius_plan`/`blast_radius_render` (= tg_symbol_impact/tg_symbol_blast_radius/tg_symbol_blast_radius_plan/tg_symbol_blast_radius_render). Contract `1.31.0` adds `compact=True` for action-aware `<= 4000`-byte JSON output preserving `edit_order` / `rendered_context` and reconciling `context_consistency`.
-- `tg_query(action, pattern=None, query=None, lang=None, path=".", ..., max_tokens=None, deadline=None, workspace_roots=None, grounding="local", rerank="off", citations=False)` -- actions: `text`/`ast`/`find` (= tg_search/tg_ast_search/tg_find), `index` (= tg_index_search, native-required, fails closed without a standalone native tg binary). `action="find"` forwards `grounding`, `rerank`, and `citations` to `tg_find`; `action="text"` forwards citations to `tg_search`. `workspace_roots` (optional `list[str]`) is a NEW capability: each element is independently confined and the WHOLE call is refused fail-closed if any element escapes the MCP root; when supplied, the same action runs once per confined root and results are aggregated under `results_by_root`.
+- `tg_query(action, pattern=None, query=None, lang=None, path=".", ..., max_tokens=None, deadline=None, workspace_roots=None, grounding="local", rerank="off", citations=False)` -- actions: `text`/`ast`/`find` (= tg_search/tg_ast_search/tg_find), `index` (= tg_index_search, registered but unavailable on MCP until the index root is retained through traversal). `action="find"` forwards `grounding`, `rerank`, and `citations` to `tg_find`; `action="text"` forwards citations to `tg_search`. `workspace_roots` (optional `list[str]`) is a NEW capability: each element is independently confined and the WHOLE call is refused fail-closed if any element escapes the MCP root; when supplied, the same action runs once per confined root and results are aggregated under `results_by_root`.
 - `tg_context(action, query=None, path=".", ..., max_tokens=None, deadline=None, plan_hops=False, grounding="local", rerank="off", citations=False)` -- actions: `pack`/`edit_plan`/`render`/`capsule` (= tg_context_pack/tg_edit_plan/tg_context_render/tg_agent_capsule). `action="capsule"` accepts the same `deadline`, Boolean `plan_hops`, and `grounding`/`rerank` modes as `tg_agent_capsule` above; their defaults remain `False`, `local`, and `off`. Citations apply to `render` and `capsule`.
-- `tg_explore(action, path=".", query=None, max_turns=2, max_tokens=3000, max_central_files=10, ignore=None, max_repo_files=2000, config="sgconfig.yml", with_lsp=True, fast=True, json_output=True, compact=False, deadline=None)` -- actions: `orient`/`repo_map`/`doctor`/`devices`/`fast_context` (= tg_orient/tg_repo_map/tg_doctor/tg_devices + bounded parallel FastContext span exploration; contract `1.33.0` adds `fast_context` and `deadline`).
+- `tg_explore(action, path=".", query=None, max_turns=2, max_tokens=3000, max_central_files=10, ignore=None, max_repo_files=2000, config="sgconfig.yml", with_lsp=True, fast=True, json_output=True, compact=False, deadline=None)` -- actions: `orient`/`repo_map`/`devices`/`fast_context` use confined source snapshots; `doctor` is registered but returns `unsupported_option` until its workspace probes consume a confined snapshot.
 - `tg_session(action, session_id=None, query=None, symbol=None, file=None, path=".", ...)` -- actions: `open`/`list`/`show`/`refresh`/`context`/`edit_plan`/`context_render`/`blast_radius`/`blast_radius_plan`/`blast_radius_render`/`file_importers` (= the 11 tg_session_* tools above). `open`/`refresh` write the session cache.
 - `tg_scan(action, ruleset=None, inline_rules=None, path=".", ..., matched_only=True, compact=False)` -- actions: `scan`/`rulesets` (= tg_ruleset_scan/tg_rulesets). `action="scan"` is read-only by default; `write_baseline`/`write_suppressions` write a file. Contract `1.32.0` defaults `matched_only=True` (omitting zero-match `status="clear"` rules with explicit `matches=0`, preserving summary counts and stamping `clear_rules_omitted`; pass `matched_only=False` for all rules) and adds `compact=True` for `<= 4000`-byte JSON output.
-- `tg_audit(action, manifest_path=None, signing_key=None, previous_manifest=None, current_manifest=None, path=".", scan_path=None, checkpoint_id=None, output_path=None, bundle_path=None)` -- actions: `manifest_verify`/`history`/`diff`/`bundle_create`/`bundle_verify` (= tg_audit_manifest_verify/tg_audit_history/tg_audit_diff/tg_review_bundle_create/tg_review_bundle_verify). `action="bundle_create"` writes `output_path` when supplied.
-- `tg_checkpoint(action, checkpoint_id=None, path=".", label=None)` -- actions: `create`/`list`/`undo` (= tg_checkpoint_create/tg_checkpoint_list/tg_checkpoint_undo). `label` is accepted only for `create`; `create`/`undo` write.
+- `tg_audit(action, manifest_path=None, signing_key=None, previous_manifest=None, current_manifest=None, path=".", scan_path=None, checkpoint_id=None, output_path=None, bundle_path=None)` -- actions: `manifest_verify`/`history`/`diff`/`bundle_create`/`bundle_verify` (= tg_audit_manifest_verify/tg_audit_history/tg_audit_diff/tg_review_bundle_create/tg_review_bundle_verify). `history` is unavailable on MCP until its directory is retained; `bundle_create` writes `output_path` when supplied and refuses `checkpoint_id`.
+- `tg_checkpoint(action, checkpoint_id=None, path=".", label=None)` -- actions: `create`/`list`/`undo` are registered but return `unsupported_option` on MCP until their scope is retained through traversal and restore.
 - `tg_rewrite(action, pattern=None, replacement=None, lang=None, path=".", verify=False, checkpoint=False, audit_manifest=None, audit_signing_key=None, lint_cmd=None, test_cmd=None, policy=None, expected_plan_digest=None, expected_match_count=None)` -- actions: `plan`/`apply`/`diff` (= tg_rewrite_plan/tg_rewrite_apply/tg_rewrite_diff). `action="apply"` is the mutation surface; `action="diff"` is native-required.
 
 An unrecognized `action` or a missing action-required param returns a structured `error.code = "invalid_input"` envelope (never a raw exception); every meta tool's primary `path` (and any secondary path-shaped param, e.g. `tg_audit`'s `manifest_path`/`bundle_path`) is confined to the MCP server root BEFORE the action branch runs, regardless of which action was requested.
@@ -1662,12 +1676,13 @@ Capability modes:
 
 | Mode | Meaning | Representative tools |
 | --- | --- | --- |
-| `python-local` | Runs without a standalone native `tg` binary. | `tg_mcp_capabilities`, `tg_repo_map`, `tg_context_pack`, `tg_agent_capsule`, `tg_search`, `tg_ast_search`, `tg_devices`, `tg_checkpoint_create`, `tg_session_context` |
-| `embedded-safe` | Simple requests can use packaged PyO3 rewrite fallback when standalone native `tg` is unavailable. | `tg_rewrite_plan`, `tg_rewrite_apply` |
-| `native-required` | Requires a standalone native `tg` binary via PATH, `TG_NATIVE_TG_BINARY`, in-tree build, or release asset. | `tg_index_search`, `tg_rewrite_diff` |
+| `python-local` | Runs without a standalone native `tg` binary. | `tg_mcp_capabilities`, `tg_repo_map`, `tg_context_pack`, `tg_agent_capsule`, `tg_search`, `tg_ast_search`, `tg_devices` |
+| `embedded-safe` | Simple requests can use packaged PyO3 rewrite fallback when standalone native `tg` is unavailable. | None of the MCP rewrite actions |
+| `native-required` | Requires a standalone native `tg` binary via PATH, `TG_NATIVE_TG_BINARY`, in-tree build, or release asset. | `tg_rewrite_plan`, `tg_rewrite_apply`, `tg_rewrite_diff` |
+| `unavailable` | Registered for compatibility but returns `unsupported_option` until its MCP path traversal is anchored or snapshotted. | `tg_coverage`, `tg_doctor`, all `tg_session_*` source and cached-read actions, `tg_index_search`, `tg_checkpoint_create`, `tg_checkpoint_list`, `tg_checkpoint_undo`, `tg_audit_history` |
 | `meta` | Task-shaped meta-tool composing several legacy tools by an `action` selector; the per-action `native_required`/`mutation`/`embedded_fallback` flags live under `tools[].actions` in the `tg_mcp_capabilities()` response, not the top-level `tools[].mode`/`native_required` fields those describe for the other 3 modes. | `tg_navigate`, `tg_impact`, `tg_query`, `tg_context`, `tg_explore`, `tg_session`, `tg_scan`, `tg_audit`, `tg_checkpoint`, `tg_rewrite` |
 
-The `python-local` mode lists `tg_checkpoint_create` as a registered tool; actual checkpoint creation still requires the Windows API described above. Other tools and the checkpoint list/undo operations remain available according to their own requirements.
+The native CLI checkpoint commands remain available independently of the MCP tool statuses.
 
 Since MCP contract 1.13.0, `tg_query(action="search")` is an exact alias for
 `action="text"`. It accepts the same arguments and returns the same search response,
@@ -1694,12 +1709,13 @@ remain confined to the MCP root.
 | `cli_version` | `string` | Installed `tensor-grep` package/server implementation version. |
 | `native_tg.available` | `boolean` | True when a standalone native `tg` binary was resolved. |
 | `native_tg.path` | `string \| null` | Resolved native binary path when available. |
-| `embedded_rewrite.available` | `boolean` | True when packaged rewrite plan/apply fallback is importable. |
+| `embedded_rewrite.available` | `boolean` | True when packaged rewrite plan/apply fallback is importable for non-MCP callers. |
+| `embedded_rewrite.mcp_fallback_available` | `boolean` | Always `false`: MCP rewrite requests require the standalone native binary to carry and enforce the retained primary-path capability. |
 | `tools[].name` | `string` | Public MCP tool name. |
 | `tools[].mode` | `string` | One of `python-local`, `embedded-safe`, `native-required`, or `meta`. |
 | `tools[].native_required` | `boolean` | True for tools that cannot run without standalone native `tg`. For `mode="meta"`, this is an AGGREGATE (true if ANY composed action requires native `tg`) -- see `tools[].actions` for the precise per-action flag. |
 | `tools[].embedded_fallback` | `boolean` | True for tools with simple embedded rewrite fallback. For `mode="meta"`, this is the same kind of aggregate as `native_required` above. |
-| `tools[].native_required_options` | `array<string>` | Options that make an otherwise embedded-safe tool require standalone native `tg`; for `tg_rewrite_apply`, this includes `verify`, `audit_manifest`, `audit_signing_key`, `lint_cmd`, and `test_cmd`. Checkpointed apply can use the embedded fallback. Always `[]` for `mode="meta"` (the equivalent per-action detail lives in `tools[].actions`). |
+| `tools[].native_required_options` | `array<string>` | Options that make an otherwise embedded-safe tool require standalone native `tg`; for `tg_rewrite_apply`, these include `verify`, `audit_manifest`, `audit_signing_key`, `lint_cmd`, and `test_cmd`. MCP plan/apply always require native `tg`; checkpointed apply does not use an embedded fallback. Always `[]` for `mode="meta"` (the equivalent per-action detail lives in `tools[].actions`). |
 | `tools[].composes` | `array<string>` | `mode="meta"` only: the legacy tool names this meta-tool dispatches to by `action`. |
 | `tools[].actions` | `object` | `mode="meta"` only: per-action `{native_required, mutation, embedded_fallback}` flags, keyed by the action name accepted in that meta-tool's `action` param. `mutation=true` marks an action that can write to disk (always, e.g. `tg_checkpoint`'s `create`/`undo`, or opt-in via a param the composed legacy tool already gates, e.g. `tg_scan`'s `write_baseline`). |
 | `tools[].notes` | `string` | Human-readable routing note. |
@@ -1712,8 +1728,9 @@ Response mapping:
 - `tg_rulesets()` returns the same v1 envelope and payload shape as [`examples/rulesets.json`](examples/rulesets.json)
 - `tg_ruleset_scan(...)` returns the same v1 envelope and payload shape as [`examples/ruleset_scan.json`](examples/ruleset_scan.json) for a built-in `ruleset`, or the same shape with `routing_reason = "ast-inline-rules-scan"` and `ruleset = null` for `inline_rules` -- see "Inline Rules" under Ruleset Scan JSON above
 - `tg_orient(...)` returns the same shape as `tg.exe orient --json` -- see "Orient Capsule JSON" above
-- `tg_doctor(...)` returns the same v2 doctor schema as `tg.exe doctor --json` -- see "Doctor JSON" above
-- `tg_index_search(...)` returns the same v1 envelope and payload shape as [`examples/index_search.json`](examples/index_search.json)
+- `tg_doctor(...)` returns `error.code="unsupported_option"` on MCP until its workspace probes consume a confined snapshot.
+- `tg_coverage(...)` returns `error.code="unsupported_option"` on MCP until its cache probes consume a confined snapshot.
+- `tg_index_search(...)` returns `error.code="unsupported_option"` on MCP until its index root can remain retained through traversal.
 - `tg_edit_plan(...)` returns the same v1 envelope and payload shape as [`examples/edit_plan.json`](examples/edit_plan.json)
 - `tg_context_render(...)` returns the same v1 envelope and payload shape as [`examples/context_render.json`](examples/context_render.json)
 - `tg_agent_capsule(...)` returns the same v1 capsule contract as `tg.exe agent <path> <query> --json`, with `routing_reason = "agent-context-capsule"`. Optional `gpu_device_ids` request native GPU evidence and populate `gpu_acceleration`; sidecar-routed GPU evidence is reported as unsupported.
@@ -1725,16 +1742,12 @@ Response mapping:
 - `tg_symbol_blast_radius(...)` returns the same v1 envelope and payload shape as [`examples/blast_radius.json`](examples/blast_radius.json)
 - `tg_symbol_blast_radius_plan(...)` returns the same v1 envelope and payload shape as [`examples/blast_radius_plan.json`](examples/blast_radius_plan.json)
 - `tg_symbol_blast_radius_render(...)` returns the same v1 envelope and payload shape as [`examples/blast_radius_render.json`](examples/blast_radius_render.json)
-- `tg_session_open(...)` returns the same payload shape as [`examples/session_open.json`](examples/session_open.json)
-- `tg_session_refresh(...)` returns the same payload shape as Session Refresh JSON
-- `tg_session_context(...)` returns the same payload shape as [`examples/session_context.json`](examples/session_context.json)
-- `tg_session_edit_plan(...)` returns the same payload shape as [`examples/edit_plan.json`](examples/edit_plan.json) plus `session_id` and `routing_reason = "session-context-edit-plan"`
-- `tg_session_context_render(...)` returns the same payload shape as [`examples/context_render.json`](examples/context_render.json) plus `session_id` and `routing_reason = "session-context-render"`
-- `tg_session_blast_radius(...)` returns the same payload shape as [`examples/blast_radius.json`](examples/blast_radius.json) plus `session_id` and `routing_reason = "session-blast-radius"`
-- `tg_session_blast_radius_plan(...)` returns the same payload shape as [`examples/blast_radius_plan.json`](examples/blast_radius_plan.json) plus `session_id` and `routing_reason = "session-blast-radius-plan"`
-- `tg_session_blast_radius_render(...)` returns the same payload shape as [`examples/blast_radius_render.json`](examples/blast_radius_render.json) plus `session_id` and `routing_reason = "session-blast-radius-render"`
+- All MCP session actions (`open`, `list`, `show`, `refresh`, and source-backed content queries) return `error.code="unsupported_option"` until session indexes and payloads are read from retained confined snapshots and session source bytes remain bound.
+- `tg_session_edit_plan(...)`, `tg_session_context_render(...)`, `tg_session_blast_radius(...)`, `tg_session_blast_radius_plan(...)`, `tg_session_blast_radius_render(...)`, and `tg_session_file_importers(...)` return `error.code="unsupported_option"` on MCP until session state retains and consumes a confined source snapshot.
+- MCP `tg_rewrite_plan`, `tg_rewrite_apply`, and `tg_rewrite_diff` require `path` to name one regular single-link file. The default `path="."` and other directory roots return `error.code="invalid_input"`; the CLI still supports directory rewrites. MCP directory roots remain refused until native discovery can retain and consume identities for every descendant. MCP `tg_rewrite_apply` also refuses `checkpoint`, `lint_cmd`, and `test_cmd` with `error.code="unsupported_option"`; those operations use path-based checkpoint discovery or run external commands after the retained source operation. CLI checkpoint and validation options remain available outside the MCP file-scoped path.
+- MCP `tg_checkpoint_create`, `tg_checkpoint_list`, `tg_checkpoint_undo`, `tg_index_search`, and `tg_audit_history` return `error.code="unsupported_option"` until their traversals retain the authorized scope. `tg_audit` manifest-only bundle creation remains available, while a `checkpoint_id` argument to `tg_review_bundle_create` or `tg_audit(action="bundle_create")` is refused with `unsupported_option`.
 - `tg_rewrite_plan(...)` returns the same v1 envelope and payload shape as [`examples/rewrite_plan.json`](examples/rewrite_plan.json)
-- `tg_rewrite_apply(..., verify=True, checkpoint=True, audit_manifest=..., audit_signing_key=..., lint_cmd=..., test_cmd=..., policy=...)` returns the same v1 envelope and payload shape as [`examples/rewrite_apply_verify.json`](examples/rewrite_apply_verify.json)
+- `tg_rewrite_apply(..., verify=True, audit_manifest=..., audit_signing_key=..., policy=...)` returns the same v1 envelope and payload shape as [`examples/rewrite_apply_verify.json`](examples/rewrite_apply_verify.json); MCP `checkpoint=True`, `lint_cmd`, and `test_cmd` are refused.
 - `tg_audit_manifest_verify(...)` returns the same v1 envelope and payload shape as [`examples/audit_manifest_verify.json`](examples/audit_manifest_verify.json)
 - `tg_rewrite_diff(...)` returns a diff wrapper JSON object instead of raw diff text
 

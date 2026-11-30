@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import stat
 from pathlib import Path
 from subprocess import CompletedProcess
 from unittest.mock import patch
@@ -495,14 +496,9 @@ def test_tg_classify_logs_accepts_relative_in_root_path(tmp_path, monkeypatch):
 
 
 def test_tg_classify_logs_bounds_read_before_materializing(tmp_path, monkeypatch):
-    """FAILS pre-fix (`list(reader.read_lines(file_path))` drains the whole generator before
-    the DEFAULT_CLASSIFY_MAX_LINES budget is applied -- unbounded-memory DoS on a large file);
-    PASSES post-fix (only DEFAULT_CLASSIFY_MAX_LINES + 1 lines are ever pulled from the
-    reader). The fake reader below yields a large-but-FINITE number of lines (not an
-    unbounded/infinite generator), so a still-broken implementation fails the assertion below
-    instead of hanging the test runner (anti-hang-test-protocol)."""
+    """Only one line past the classification budget is materialized from bound text."""
     from tensor_grep.cli import mcp_server
-    from tensor_grep.io.reader_fallback import FallbackReader
+    from tensor_grep.cli.mcp import ast_query
     from tensor_grep.sidecar import DEFAULT_CLASSIFY_MAX_LINES
 
     proj = tmp_path / "proj"
@@ -514,12 +510,17 @@ def test_tg_classify_logs_bounds_read_before_materializing(tmp_path, monkeypatch
     consumed = {"count": 0}
     fake_total_lines = DEFAULT_CLASSIFY_MAX_LINES * 50  # large but finite
 
-    def _fake_read_lines(self, file_path):
-        for _ in range(fake_total_lines):
-            consumed["count"] += 1
-            yield "INFO line\n"
+    class _Match:
+        def group(self, _index):
+            return "INFO line\n"
 
-    monkeypatch.setattr(FallbackReader, "read_lines", _fake_read_lines)
+    class _Pattern:
+        def finditer(self, _text):
+            for _ in range(fake_total_lines):
+                consumed["count"] += 1
+                yield _Match()
+
+    monkeypatch.setattr(ast_query, "_CLASSIFY_LINE_PATTERN", _Pattern())
 
     out = mcp_server.tg_classify_logs("huge.log")
 
@@ -662,7 +663,63 @@ def test_tg_file_imports_accepts_in_root_path(tmp_path, monkeypatch):
     parsed = json.loads(out)
     assert parsed.get("error") is None
     assert parsed["imports"][0]["module"] == "./util"
-    assert parsed["imports"][0]["resolved"] == str((tmp_path / "util.js").resolve())
+    assert parsed["imports"][0]["resolved"] is None
+    assert parsed["imports"][0]["external"] is False
+    assert parsed["imports"][0]["resolution_confidence"] == 0.0
+    assert parsed["result_incomplete"] is True
+    assert "not resolved" in parsed["incomplete_reason"]
+
+
+def test_tg_file_imports_does_not_probe_tsconfig_alias_outside_mcp_root(tmp_path, monkeypatch):
+    from tensor_grep.cli import mcp_server
+
+    root = tmp_path / "project"
+    source_dir = root / "src"
+    source_dir.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    source = source_dir / "app.ts"
+    source.write_text(
+        'import { secret } from "@escape";\nimport { safe } from "@inside";\n',
+        encoding="utf-8",
+    )
+    (root / "tsconfig.json").write_text(
+        json.dumps({
+            "compilerOptions": {
+                "baseUrl": ".",
+                "paths": {
+                    "@escape": ["../outside/secret"],
+                    "@inside": ["./src/safe"],
+                },
+            }
+        }),
+        encoding="utf-8",
+    )
+    outside_target = outside / "secret.ts"
+    outside_target.write_text("export const secret = true;\n", encoding="utf-8")
+    monkeypatch.setenv("TG_MCP_ROOT", str(root))
+
+    original_stat = Path.stat
+    outside_stat_paths: list[Path] = []
+
+    def deny_outside_target_stat(candidate, *args, **kwargs):
+        if os.path.normcase(os.path.abspath(candidate)) == os.path.normcase(
+            os.path.abspath(outside_target)
+        ):
+            outside_stat_paths.append(candidate)
+            raise AssertionError("MCP import resolution probed an outside target")
+        return original_stat(candidate, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", deny_outside_target_stat)
+    payload = json.loads(mcp_server.tg_file_imports(str(source)))
+
+    assert payload.get("error") is None
+    assert outside_stat_paths == []
+    entries = {entry["module"]: entry for entry in payload["imports"]}
+    assert entries["@escape"]["resolved"] is None
+    assert entries["@escape"]["external"] is False
+    assert entries["@inside"]["resolved"] is None
+    assert entries["@inside"]["external"] is False
 
 
 def test_tg_file_importers_accepts_in_root_path(tmp_path, monkeypatch):
@@ -683,7 +740,7 @@ def test_tg_file_importers_accepts_in_root_path(tmp_path, monkeypatch):
     assert parsed["importer_files"] == [str(consumer.resolve())]
 
 
-def test_tg_session_file_importers_accepts_in_root_path(tmp_path, monkeypatch):
+def test_tg_session_file_importers_refuses_until_session_snapshot_support(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     from tensor_grep.cli import mcp_server
 
@@ -691,30 +748,21 @@ def test_tg_session_file_importers_accepts_in_root_path(tmp_path, monkeypatch):
     project.mkdir()
     target = project / "util.js"
     target.write_text("export function foo() {}\n", encoding="utf-8")
-    consumer = project / "consumer.js"
-    consumer.write_text('import { foo } from "./util";\n', encoding="utf-8")
-
-    opened = json.loads(mcp_server.tg_session_open(str(project)))
-    session_id = opened["session_id"]
-
-    out = mcp_server.tg_session_file_importers(session_id, "util.js", str(project))
+    out = mcp_server.tg_session_file_importers("test-session", str(target), str(project))
 
     parsed = json.loads(out)
-    assert parsed.get("error") is None
-    assert parsed["importer_files"] == [str(consumer.resolve())]
+    assert parsed["error"]["code"] == "unsupported_option"
 
 
-def test_tg_rewrite_apply_accepts_policy_within_scan_root(tmp_path, monkeypatch):
-    """VERIFY confining `policy`  does not regress a
-    legitimate in-root policy: a policy file inside the scan root must reach
-    load_apply_policy's OWN schema validation (code="invalid_policy") rather than being
-    refused by the new confinement check (which would instead surface code="invalid_input"
-    with a "must stay within" message)."""
+def test_tg_rewrite_apply_accepts_policy_within_file_scope(tmp_path, monkeypatch):
+    """A co-located policy under a single-file target still reaches policy validation."""
     monkeypatch.chdir(tmp_path)
     from tensor_grep.cli import mcp_server
 
     proj = tmp_path / "proj"
     proj.mkdir()
+    source = proj / "sample.py"
+    source.write_text("def add(x, y): return x + y\n", encoding="utf-8")
     policy_path = proj / "apply-policy.json"
     policy_path.write_text(
         json.dumps({
@@ -732,7 +780,7 @@ def test_tg_rewrite_apply_accepts_policy_within_scan_root(tmp_path, monkeypatch)
         pattern="def $F($$$ARGS): return $EXPR",
         replacement="lambda $$$ARGS: $EXPR",
         lang="python",
-        path=str(proj),
+        path=str(source),
         policy=str(policy_path),
     )
 
@@ -778,6 +826,48 @@ def test_tg_rewrite_apply_accepts_co_located_policy_for_single_file_target(tmp_p
     parsed = json.loads(out)
     assert parsed["error"]["code"] == "invalid_policy"
     assert any(detail["field"] == "on_failure" for detail in parsed["error"]["details"])
+
+
+def test_tg_rewrite_apply_policy_does_not_reclassify_authorized_target(tmp_path, monkeypatch):
+    """Policy scope comes from the retained receipt, without a later target path probe."""
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    target = tmp_path / "sample.py"
+    target.write_text("def add(x, y): return x + y\n", encoding="utf-8")
+    policy = tmp_path / "apply-policy.json"
+    policy.write_text(
+        json.dumps({"version": 1, "lint_cmd": None, "test_cmd": None, "ruleset_scan": None}),
+        encoding="utf-8",
+    )
+
+    real_is_dir = Path.is_dir
+    real_exists = Path.exists
+
+    def reject_target_probe(path: Path) -> bool:
+        if path == target:
+            raise AssertionError("authorized target was re-probed by pathname")
+        return real_is_dir(path)
+
+    def reject_target_exists(path: Path) -> bool:
+        if path == target:
+            raise AssertionError("authorized target existence was re-probed by pathname")
+        return real_exists(path)
+
+    monkeypatch.setattr(Path, "is_dir", reject_target_probe)
+    monkeypatch.setattr(Path, "exists", reject_target_exists)
+    from tensor_grep.cli import mcp_server
+
+    payload = json.loads(
+        mcp_server.tg_rewrite_apply(
+            pattern="def $F($$$ARGS): return $EXPR",
+            replacement="lambda $$$ARGS: $EXPR",
+            lang="python",
+            path=str(target),
+            policy=str(policy),
+        )
+    )
+
+    assert payload["error"]["code"] == "invalid_policy"
+    assert any(detail["field"] == "on_failure" for detail in payload["error"]["details"])
 
 
 def test_tg_rewrite_apply_still_rejects_policy_outside_single_file_target_dir(tmp_path):
@@ -879,6 +969,99 @@ def test_confine_write_path_refuses_escape(tmp_path):
     assert ok == (anchor.resolve() / "baseline.json")
     ok2 = mcp_server._confine_write_path("sub/dir/base.json", anchor, label="x")
     assert ok2 == (anchor.resolve() / "sub" / "dir" / "base.json")
+
+
+def _norm_path_key(value: str | Path) -> str:
+    return os.path.normcase(os.path.abspath(str(value)))
+
+
+def test_confine_write_path_refuses_in_root_link_without_descendant_probe(tmp_path):
+    """In-root link to outside/UNC must refuse before any descendant open/stat/resolve.
+
+    Shape: root/local-link/child where local-link points outside. Progressive no-follow
+    handles may open the link itself; they must never touch the descendant (which is
+    what Path.resolve() would traverse into, including Windows junction→UNC network I/O).
+    """
+    from tensor_grep.cli import mcp_server
+
+    anchor = tmp_path / "proj"
+    anchor.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "child.txt").write_text("secret\n", encoding="utf-8")
+    local_link = anchor / "local-link"
+    try:
+        local_link.symlink_to(outside, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation not permitted in this environment")
+
+    descendant = local_link / "child.txt"
+    descendant_key = _norm_path_key(descendant)
+    probes: list[tuple[str, str]] = []
+
+    def _is_descendant_access(path_value: object) -> bool:
+        key = _norm_path_key(path_value)
+        return key == descendant_key or key.startswith(descendant_key + os.sep)
+
+    real_lstat = Path.lstat
+    real_stat = Path.stat
+    real_resolve = Path.resolve
+    real_os_stat = os.stat
+
+    def tracking_lstat(self: Path) -> os.stat_result:
+        probes.append(("lstat", str(self)))
+        return real_lstat(self)
+
+    def tracking_stat(self: Path, *args: object, **kwargs: object) -> os.stat_result:
+        probes.append(("stat", str(self)))
+        return real_stat(self, *args, **kwargs)
+
+    def tracking_resolve(self: Path, *args: object, **kwargs: object) -> Path:
+        probes.append(("resolve", str(self)))
+        return real_resolve(self, *args, **kwargs)
+
+    def tracking_os_stat(path: object, *args: object, **kwargs: object) -> os.stat_result:
+        probes.append(("os.stat", str(path)))
+        return real_os_stat(path, *args, **kwargs)
+
+    with (
+        patch.object(Path, "lstat", tracking_lstat),
+        patch.object(Path, "stat", tracking_stat),
+        patch.object(Path, "resolve", tracking_resolve),
+        patch.object(os, "stat", tracking_os_stat),
+    ):
+        with pytest.raises(mcp_server.PathConfinementError, match="path"):
+            mcp_server._confine_write_path("local-link/child.txt", anchor, label="path")
+
+    assert not any(_is_descendant_access(target) for _op, target in probes), probes
+
+    # Positive control: the probe harness would catch an unsafe descendant access.
+    probes.clear()
+    with (
+        patch.object(Path, "lstat", tracking_lstat),
+        patch.object(Path, "stat", tracking_stat),
+        patch.object(Path, "resolve", tracking_resolve),
+        patch.object(os, "stat", tracking_os_stat),
+    ):
+        descendant.stat()
+    assert any(_is_descendant_access(target) for _op, target in probes), probes
+
+
+def test_confine_path_allows_nested_existing_read_and_missing_write_suffix(tmp_path):
+    from tensor_grep.cli import mcp_server
+
+    anchor = tmp_path / "proj"
+    nested = anchor / "a" / "b"
+    nested.mkdir(parents=True)
+    existing = nested / "file.txt"
+    existing.write_text("ok\n", encoding="utf-8")
+
+    read_ok = mcp_server._confine_read_path("a/b/file.txt", anchor, label="path")
+    assert read_ok == existing.resolve()
+
+    write_ok = mcp_server._confine_write_path("a/b/new.txt", anchor, label="output_path")
+    assert write_ok == (anchor.resolve() / "a" / "b" / "new.txt")
+    assert not write_ok.exists()
 
 
 def test_ruleset_scan_refuses_write_baseline_escape(tmp_path):
@@ -1013,9 +1196,12 @@ def test_rewrite_apply_writes_confined_audit_manifest(tmp_path, monkeypatch):
     with (
         patch("tensor_grep.cli.mcp_server.resolve_native_tg_binary", return_value=Path("tg.exe")),
         patch(
-            "tensor_grep.cli.mcp_server.subprocess.run",
+            "tensor_grep.cli.process_containment.run_contained_command",
             return_value=CompletedProcess(
-                args=["tg.exe"], returncode=0, stdout=json.dumps(payload), stderr=""
+                args=["tg.exe"],
+                returncode=0,
+                stdout=json.dumps(payload).encode(),
+                stderr=b"",
             ),
         ) as mock_run,
     ):
@@ -1153,8 +1339,55 @@ def test_mcp_primary_path_confinement_ratchet(
         "is genuinely not a path."
     )
     base_kwargs = dict(_RATCHET_BASE_KWARGS[tool_name])
+    if tool_name == "tg_navigate" and param_name == "path":
+        base_kwargs["action"] = "importers"
+        base_kwargs["file"] = "dummy.py"
+    if tool_name == "tg_explore" and param_name == "config":
+        base_kwargs["action"] = "doctor"
+    if tool_name == "tg_audit":
+        if param_name == "path":
+            # History is the only audit action that consumes the root path; it is refused
+            # before resolving the caller path, so test the explicit refusal boundary below.
+            base_kwargs = {"action": "history", "path": "."}
+        elif param_name == "bundle_path":
+            base_kwargs["action"] = "bundle_verify"
+        elif param_name in {"previous_manifest", "current_manifest"}:
+            base_kwargs["action"] = "diff"
+            base_kwargs.setdefault("previous_manifest", "previous.json")
+            base_kwargs.setdefault("current_manifest", "current.json")
+        elif param_name in {"scan_path", "output_path"}:
+            base_kwargs["action"] = "bundle_create"
+            base_kwargs.setdefault("manifest_path", "manifest.json")
+    if tool_name in {"tg_rewrite_plan", "tg_rewrite_apply", "tg_rewrite_diff", "tg_rewrite"}:
+        (tmp_path / "rewrite_target.py").write_text("value = 1\n", encoding="utf-8")
+        if tool_name == "tg_rewrite_apply":
+            base_kwargs["path"] = "rewrite_target.py"
+
+    if tool_name in {
+        "tg_checkpoint_create",
+        "tg_checkpoint_list",
+        "tg_checkpoint_undo",
+        "tg_checkpoint",
+    }:
+        unavailable = json.loads(_call_mcp_tool_text(tool_name, base_kwargs))
+        assert unavailable["error"]["code"] == "unsupported_option"
+        return
 
     outside_dir = tmp_path_factory.mktemp("ratchet_outside")
+
+    if tool_name == "tg_audit" and param_name == "path":
+        refused = json.loads(
+            _call_mcp_tool_text(tool_name, {**base_kwargs, param_name: str(outside_dir)})
+        )
+        assert refused["error"]["code"] == "unsupported_option"
+        return
+
+    if tool_name == "tg_session" or tool_name.startswith("tg_session_"):
+        refused = json.loads(
+            _call_mcp_tool_text(tool_name, {**base_kwargs, param_name: str(outside_dir)})
+        )
+        assert refused["error"]["code"] == "unsupported_option"
+        return
 
     # --- negative: an out-of-root candidate must be refused, fail-closed, structured.
     rejected = _call_mcp_tool_text(tool_name, {**base_kwargs, param_name: str(outside_dir)})
@@ -1246,7 +1479,7 @@ def test_mcp_root_honors_valid_override(tmp_path, monkeypatch):
     assert mcp_server._mcp_root() == override.resolve()
 
 
-def test_mcp_root_falls_back_to_cwd_on_nonexistent_override(tmp_path, monkeypatch):
+def test_mcp_root_refuses_nonexistent_explicit_override(tmp_path, monkeypatch):
     from tensor_grep.cli import mcp_server
 
     missing = tmp_path / "does-not-exist"
@@ -1255,10 +1488,11 @@ def test_mcp_root_falls_back_to_cwd_on_nonexistent_override(tmp_path, monkeypatc
     cwd.mkdir()
     monkeypatch.chdir(cwd)
 
-    assert mcp_server._mcp_root() == cwd.resolve()
+    with pytest.raises(mcp_server.PathConfinementError, match="root"):
+        mcp_server._mcp_root()
 
 
-def test_mcp_root_falls_back_to_cwd_when_override_is_a_file(tmp_path, monkeypatch):
+def test_mcp_root_refuses_explicit_file_override(tmp_path, monkeypatch):
     from tensor_grep.cli import mcp_server
 
     a_file = tmp_path / "not-a-dir.txt"
@@ -1268,7 +1502,8 @@ def test_mcp_root_falls_back_to_cwd_when_override_is_a_file(tmp_path, monkeypatc
     cwd.mkdir()
     monkeypatch.chdir(cwd)
 
-    assert mcp_server._mcp_root() == cwd.resolve()
+    with pytest.raises(mcp_server.PathConfinementError, match="root"):
+        mcp_server._mcp_root()
 
 
 def test_confine_mcp_path_uses_mcp_root_override(tmp_path, monkeypatch):
@@ -1296,6 +1531,53 @@ def test_confine_mcp_path_uses_mcp_root_override(tmp_path, monkeypatch):
     refused_parsed = json.loads(refused)
     assert refused_parsed["error"]["code"] == "invalid_input"
     assert "must stay within" in refused_parsed["error"]["message"]
+
+
+def test_confine_mcp_path_can_return_target_and_parent_identity(tmp_path, monkeypatch):
+    import os
+
+    from tensor_grep.cli import mcp_server
+
+    root = tmp_path / "root"
+    parent = root / "project"
+    parent.mkdir(parents=True)
+    target = parent / "app.py"
+    target.write_text("inside = True\n", encoding="utf-8")
+    monkeypatch.setenv("TG_MCP_ROOT", str(root))
+
+    confined, identity = mcp_server._confine_mcp_path(
+        str(target), label="path", return_identity=True
+    )
+
+    assert confined == target
+    assert len(identity) == 6
+    if os.name == "posix":
+        target_info = target.stat()
+        parent_info = parent.stat()
+        assert identity == (
+            target_info.st_dev,
+            target_info.st_ino,
+            parent_info.st_dev,
+            parent_info.st_ino,
+            stat.S_IFMT(target_info.st_mode),
+            target_info.st_nlink,
+        )
+    else:
+        from tensor_grep.cli import session_daemon_winsec as winsec
+
+        target_handle = winsec.open_no_follow(str(target), raise_missing=True)
+        parent_handle = winsec.open_no_follow(str(parent), directory=True, share=3)
+        assert target_handle is not None and parent_handle is not None
+        try:
+            assert identity == (
+                *winsec.file_id_info(target_handle),
+                *winsec.file_id_info(parent_handle),
+                stat.S_IFREG,
+                winsec.link_count(target_handle),
+            )
+        finally:
+            winsec.close_handle(target_handle)
+            winsec.close_handle(parent_handle)
 
 
 @pytest.mark.parametrize(
@@ -1335,6 +1617,10 @@ def test_round8_residual_cwd_params_move_with_tg_mcp_root(
         return str(getattr(mcp_server, name)(**call_kwargs))
 
     kwargs = {**base_kwargs, param_name: str(in_root_target)}
+    if tool_name == "tg_rewrite_apply":
+        rewrite_target = real_root / "rewrite_target.py"
+        rewrite_target.write_text("value = 1\n", encoding="utf-8")
+        kwargs["path"] = str(rewrite_target)
     result = _invoke_residual(tool_name, kwargs)
 
     assert "must stay within" not in result, (

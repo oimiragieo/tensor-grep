@@ -241,7 +241,7 @@ Recommended consumer behavior:
 
 ## End-to-End MCP Flow
 
-By default (`TG_MCP_LEGACY_TOOLS=0`, contract `1.30.0`), `tg mcp` exposes **15 compact tools** (10 task-shaped meta-tools + 4 always-on tools + `tg_discover_tools`). Prefer the compact meta-tools and `tg_batch` chaining below; set `TG_MCP_LEGACY_TOOLS=1` only when an older client needs the 46 gated legacy tool names (61 tools total).
+By default (`TG_MCP_LEGACY_TOOLS=0`, contract `1.37.0`), `tg mcp` exposes **15 compact tools** (10 task-shaped meta-tools + 4 always-on tools + `tg_discover_tools`). Prefer the compact meta-tools and `tg_batch` chaining below; set `TG_MCP_LEGACY_TOOLS=1` only when an older client needs the 46 gated legacy tool names (61 tools total).
 
 Default compact MCP chain:
 

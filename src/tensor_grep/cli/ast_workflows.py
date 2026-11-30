@@ -255,6 +255,7 @@ def run_command(
     strictness: str | None = None,
     stdin: bool = False,
     globs: list[str] | None = None,
+    verbose: bool = False,
 ) -> int:
     # M4: ``--batch-rewrite`` is handled entirely by the native Rust binary
     # (``rust_core/src/main.rs`` → ``parse_batch_rewrite_config_value``).
@@ -279,8 +280,17 @@ def run_command(
     from tensor_grep.core.pipeline import ConfigurationError
     from tensor_grep.core.result import SearchResult, merge_runtime_routing
 
-    if apply and not interactive and filter_regex is not None:
-        print("--filter cannot be combined with --apply.", file=sys.stderr)
+    if filter_regex is not None and (apply or rewrite is not None):
+        print("--filter cannot be combined with rewrite or apply modes.", file=sys.stderr)
+        return 1
+
+    if verbose and (
+        filter_regex is not None or interactive or selector or strictness or stdin or globs
+    ):
+        print(
+            "--verbose is not supported with Python-passthrough tg run options.",
+            file=sys.stderr,
+        )
         return 1
 
     if policy is not None and not apply and not interactive:
@@ -341,6 +351,14 @@ def run_command(
     ):
         print("--files-with-matches is a read-only text output mode.", file=sys.stderr)
         return 1
+
+    compiled_filter: re.Pattern[str] | None = None
+    if filter_regex is not None:
+        try:
+            compiled_filter = re.compile(filter_regex)
+        except re.error as exc:
+            print(f"Invalid --filter regex: {exc}", file=sys.stderr)
+            return 2
 
     if rewrite is not None and not apply and not interactive:
         rewrite_json, exit_code = execute_rewrite_plan_json(
@@ -488,12 +506,13 @@ def run_command(
         )
 
     # Filter matches
-    if filter_regex:
-        import re
-
-        regex = re.compile(filter_regex)
-        all_results.matches = [m for m in all_results.matches if regex.search(m.text)]
+    if compiled_filter is not None:
+        all_results.matches = [m for m in all_results.matches if compiled_filter.search(m.text)]
         all_results.total_matches = len(all_results.matches)
+        all_results.matched_file_paths = list(
+            dict.fromkeys(match.file for match in all_results.matches if match.file)
+        )
+        all_results.total_files = len(all_results.matched_file_paths)
 
     if interactive and rewrite:
         # Perform interactive rewrites
@@ -508,6 +527,13 @@ def run_command(
         matches_by_file: dict[str, list[MatchLine]] = {}
         for match in all_results.matches:
             matches_by_file.setdefault(match.file, []).append(match)
+
+        if audit_manifest and len(matches_by_file) > 1:
+            print(
+                "--interactive with --audit-manifest requires matches from exactly one file.",
+                file=sys.stderr,
+            )
+            return 2
 
         applied_files: set[str] = set()
         for file_path, file_matches in matches_by_file.items():
@@ -1349,11 +1375,14 @@ def main_entry(argv: list[str] | None = None) -> None:
     run_parser.add_argument("--lint-cmd", default=None)
     run_parser.add_argument("--test-cmd", default=None)
     run_parser.add_argument("--policy", default=None)
+    run_parser.add_argument("--interactive", "-i", action="store_true")
+    run_parser.add_argument("--filter", dest="filter_regex", default=None)
     run_parser.add_argument("--files-with-matches", action="store_true")
     run_parser.add_argument("--selector", default=None)
     run_parser.add_argument("--strictness", default=None)
     run_parser.add_argument("--stdin", action="store_true")
     run_parser.add_argument("--globs", action="append", default=None)
+    run_parser.add_argument("--verbose", "-v", action="store_true")
 
     scan_parser = subparsers.add_parser("scan")
     scan_parser.add_argument("path", nargs="?", default=".")
@@ -1405,11 +1434,14 @@ def main_entry(argv: list[str] | None = None) -> None:
                 lint_cmd=args.lint_cmd,
                 test_cmd=args.test_cmd,
                 policy=args.policy,
+                interactive=args.interactive,
+                filter_regex=args.filter_regex,
                 files_with_matches=args.files_with_matches,
                 selector=args.selector,
                 strictness=args.strictness,
                 stdin=args.stdin,
                 globs=args.globs,
+                verbose=args.verbose,
             )
         )
     if args.command == "scan":

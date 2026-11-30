@@ -10,9 +10,38 @@ from contextlib import suppress
 from pathlib import Path
 from uuid import uuid4
 
+_DAEMON_MODULE = "tensor_grep.cli.session_daemon"
+_TRUSTED_MODULE_RUNNER = (
+    "import importlib,sys; "
+    "trusted_root=sys.argv.pop(1); "
+    "sys.path.insert(0,trusted_root); "
+    f"sys.argv[0]={_DAEMON_MODULE!r}; "
+    f"raise SystemExit(importlib.import_module({_DAEMON_MODULE!r}).main())"
+)
+
 
 def _is_windows() -> bool:
     return os.name == "nt"
+
+
+def _trusted_daemon_argv(root: Path) -> list[str]:
+    """Launch the packaged daemon without importing from the caller's repository or PYTHONPATH."""
+    # `session_daemon_start_capture.py` lives at <import-root>/tensor_grep/cli/.  Passing the
+    # already-imported module's physical import root lets source/editable and wheel installs share
+    # one isolated launch shape.  The fixed runner inserts only that trusted root after `-I` has
+    # removed cwd, user-site and PYTHON* influence.
+    import_root = Path(__file__).resolve().parents[2]
+    return [
+        sys.executable,
+        "-I",
+        "-X",
+        "utf8",
+        "-c",
+        _TRUSTED_MODULE_RUNNER,
+        str(import_root),
+        "--root",
+        str(root),
+    ]
 
 
 def spawn_daemon_subprocess(
@@ -33,15 +62,10 @@ def spawn_daemon_subprocess(
 
     ensure_git_info_exclude(root)
     env = os.environ.copy()
-    # audit B20: only inject the editable-checkout 'src' onto PYTHONPATH when it actually
-    # exists (an installed wheel has no sibling src/), and derive cwd from the session root
-    # rather than assuming a fixed Path(__file__).parents[3] repo layout.
-    repo_src = Path(__file__).resolve().parents[3] / "src"
-    if repo_src.exists():
-        python_path_parts = [str(repo_src)]
-        if env.get("PYTHONPATH"):
-            python_path_parts.append(env["PYTHONPATH"])
-        env["PYTHONPATH"] = os.pathsep.join(python_path_parts)
+    # `-I` ignores these, and removing them keeps the child contract explicit for alternate
+    # interpreters and diagnostics.  Other daemon configuration remains inherited.
+    env.pop("PYTHONPATH", None)
+    env.pop("PYTHONHOME", None)
     spawn_cwd = root if root.is_dir() else root.parent
     # audit I7: detach the daemon from the launching process group/console so it is not
     # killed by signals delivered to the parent and survives the CLI invocation.
@@ -72,13 +96,7 @@ def spawn_daemon_subprocess(
         for index, creationflags in enumerate(candidate_flags):
             try:
                 subprocess.Popen(
-                    [
-                        sys.executable,
-                        "-m",
-                        "tensor_grep.cli.session_daemon",
-                        "--root",
-                        str(root),
-                    ],
+                    _trusted_daemon_argv(root),
                     stdout=subprocess.DEVNULL,
                     stderr=capture_fd,
                     stdin=subprocess.DEVNULL,

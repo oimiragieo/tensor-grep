@@ -5,11 +5,10 @@ from __future__ import annotations
 import hashlib
 import os
 import stat
-import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import BinaryIO
+from typing import Any, BinaryIO, Literal, overload
 from uuid import uuid4
 
 _READ_CHUNK_BYTES = 64 * 1024
@@ -47,6 +46,7 @@ def _publish_windows(
 ) -> tuple[int, int]:
     """Publish under pinned directory handles, refusing new-destination races atomically."""
     from tensor_grep.io.windows_publication import (
+        copy_security_descriptor,
         discard_open,
         open_temporary,
         rename_open,
@@ -57,12 +57,15 @@ def _publish_windows(
         before_create()
     descriptor = open_temporary(temporary)
     published = False
+    callback_started = False
     try:
         opened = os.fstat(descriptor)
         owned_identity = (opened.st_dev, opened.st_ino)
         with os.fdopen(descriptor, "wb", closefd=False) as stream:
             stream.write(data)
             stream.flush()
+        if identity is not None:
+            copy_security_descriptor(path, descriptor, identity[:2])
         if temp_ready is not None:
             temp_ready(descriptor, temporary)
         os.fsync(descriptor)
@@ -80,6 +83,7 @@ def _publish_windows(
             rename_open(descriptor, path, replace=True)
         published = True
         if on_published is not None:
+            callback_started = True
             on_published()
         return owned_identity
     finally:
@@ -92,6 +96,9 @@ def _publish_windows(
                     pass
                 except OSError:
                     published = True
+            if published and not callback_started and on_published is not None:
+                callback_started = True
+                on_published()
             if not published:
                 discard_open(descriptor)
         finally:
@@ -146,128 +153,356 @@ def _confined_relative_parts(
     return parts
 
 
-def _real_components(root: Path, path: Path) -> list[tuple[Path, tuple[int, int]]]:
-    relative_parts = _confined_relative_parts(root, path)
-    components = [
-        root,
-        *(root.joinpath(*relative_parts[:i]) for i in range(1, len(relative_parts))),
-    ]
-    identities: list[tuple[Path, tuple[int, int]]] = []
-    for component in components:
-        try:
-            info = component.lstat()
-        except FileNotFoundError:
-            try:
-                _verify_parents(identities)
-            except FileNotFoundError as parent_exc:
-                raise OSError(
-                    "symbol cache parent changed while checking missing suffix"
-                ) from parent_exc
-            raise
-        if not stat.S_ISDIR(info.st_mode) or (getattr(info, "st_file_attributes", 0) & 0x400):
-            raise OSError(f"symbol cache refuses link/junction parent: {component}")
-        identities.append((component, (info.st_dev, info.st_ino)))
-    return identities
-
-
-def _verify_parents(parents: list[tuple[Path, tuple[int, int]]]) -> None:
-    for path, identity in parents:
-        info = path.lstat()
-        if (
-            not stat.S_ISDIR(info.st_mode)
-            or getattr(info, "st_file_attributes", 0) & 0x400
-            or (info.st_dev, info.st_ino) != identity
-        ):
-            raise OSError(f"symbol cache parent changed: {path}")
-
-
 def validate_confined_parent_prefix(root: Path, path: Path) -> None:
     """Check existing real parent components, allowing a still-missing suffix."""
-    try:
-        _real_components(root, path)
-    except FileNotFoundError:
-        return
+    validate_confined_path(root, Path(os.path.abspath(path)).parent, allow_missing=True)
 
 
-def _verify_open_directory(descriptor: int, parents: list[tuple[Path, tuple[int, int]]]) -> None:
-    opened = os.fstat(descriptor)
-    if not stat.S_ISDIR(opened.st_mode) or (opened.st_dev, opened.st_ino) != parents[-1][1]:
-        raise OSError("confined opened parent identity differs from verified directory")
+def confined_parent_identity(root: Path, path: Path) -> tuple[int, int]:
+    """Capture the verified real parent used by later identity-bound publication."""
+    root = Path(os.path.abspath(root))
+    path = Path(os.path.abspath(path))
+    with pin_confined_directory(root, path.parent) as parent_fd:
+        info = path.parent.stat() if parent_fd is None else os.fstat(parent_fd)
+        return info.st_dev, info.st_ino
+
+
+def _windows_path_key(value: str) -> str:
+    if value.startswith("\\\\?\\UNC\\"):
+        value = "\\\\" + value[8:]
+    elif value.startswith("\\\\?\\"):
+        value = value[4:]
+    return os.path.normcase(os.path.normpath(value))
+
+
+def _windows_direct_child(child: str | None, parent: str, name: str) -> bool:
+    return child is not None and _windows_path_key(child) == _windows_path_key(
+        str(Path(parent) / name)
+    )
+
+
+def _validate_read_stat(
+    info: os.stat_result, path: Path, limit: int, require_single_link: bool
+) -> None:
+    if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+        raise OSError(f"symbol cache refuses non-regular source: {path}")
+    if require_single_link and info.st_nlink != 1:
+        raise OSError(f"symbol cache refuses multiply linked source: {path}")
+    if info.st_size > limit:
+        raise OSError(f"symbol cache file exceeds {limit} bytes: {path}")
 
 
 @contextmanager
-def _pin_windows_parents(parents: list[tuple[Path, tuple[int, int]]]) -> Iterator[None]:
-    """Directory handles deny rename/delete while filename-based Windows I/O runs."""
-    if sys.platform != "win32":
-        yield
+def pin_confined_directory(root: Path, directory: Path) -> Iterator[int | None]:
+    """Hold a real directory chain; POSIX callers also receive the final owned dirfd."""
+    root = Path(os.path.abspath(root))
+    directory = Path(os.path.abspath(directory))
+    relative_parts = _confined_relative_parts(root, directory, allow_root=True)
+    if os.name == "nt":
+        from contextlib import ExitStack
+
+        from tensor_grep.cli import session_daemon_winsec as winsec
+
+        current = Path(root.anchor)
+        with ExitStack() as held:
+            parent_final: str | None = None
+            for index, name in enumerate((current.name, *root.parts[1:], *relative_parts)):
+                if index:
+                    current /= name
+                handle = winsec.open_no_follow(
+                    str(current), directory=True, share=3, raise_missing=True
+                )
+                if handle is None:
+                    raise OSError(f"confined directory refuses link/junction parent: {current}")
+                held.callback(winsec.close_handle, handle)
+                final = winsec.final_path(handle)
+                expected = str(
+                    current if parent_final is None else Path(parent_final) / current.name
+                )
+                if final is None or _windows_path_key(final) != _windows_path_key(expected):
+                    raise OSError(f"confined opened directory path changed: {current}")
+                parent_final = final
+            yield None
         return
-    import ctypes
-    from ctypes import wintypes
-
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    create = kernel.CreateFileW
-    create.argtypes = [
-        wintypes.LPCWSTR,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        ctypes.c_void_p,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.HANDLE,
-    ]
-    create.restype = wintypes.HANDLE
-    close = kernel.CloseHandle
-    close.argtypes = [wintypes.HANDLE]
-    handles = []
+    if os.name != "posix":
+        raise OSError("confined directory pins require Windows or POSIX no-follow file APIs")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    descriptors: list[int] = []
     try:
-        for path, _ in parents:
-            handle = create(str(path), 0, 3, None, 3, 0x02200000, None)
-            if handle == ctypes.c_void_p(-1).value:
-                raise ctypes.WinError(ctypes.get_last_error())
-            handles.append(handle)
-        _verify_parents(parents)
-        yield
+        descriptors.append(os.open(root.anchor, flags))
+        for name in (*root.parts[1:], *relative_parts):
+            descriptors.append(os.open(name, flags, dir_fd=descriptors[-1]))
+        yield descriptors[-1]
     finally:
-        for handle in reversed(handles):
-            close(handle)
+        for descriptor in reversed(descriptors):
+            os.close(descriptor)
 
 
-def read_confined(root: Path, path: Path, limit: int) -> bytes:
-    """Reject special files/links and bind bounded bytes to the opened object identity."""
-    parents = _real_components(root, path)
+@contextmanager
+def _borrow_or_pin_directory(
+    root: Path, directory: Path, parent_fd: int | None
+) -> Iterator[int | None]:
+    if parent_fd is None:
+        with pin_confined_directory(root, directory) as pinned:
+            yield pinned
+        return
+    if os.name != "posix":
+        raise OSError("borrowed parent descriptors require POSIX")
+    duplicate = os.dup(parent_fd)
     try:
-        initial = path.lstat()
-    except FileNotFoundError:
-        try:
-            _verify_parents(parents)
-        except FileNotFoundError as exc:
-            raise OSError(f"confined source changed during read: {path}") from exc
-        raise
-    if not stat.S_ISREG(initial.st_mode) or getattr(initial, "st_file_attributes", 0) & 0x400:
-        raise OSError(f"symbol cache refuses non-regular source: {path}")
-    if initial.st_size > limit:
-        raise OSError(f"symbol cache file exceeds {limit} bytes: {path}")
-    try:
-        descriptor = os.open(
-            path,
+        with pin_confined_directory(root, directory) as pinned:
+            if pinned is None:
+                raise OSError("confined parent descriptor validation requires POSIX")
+            opened = os.fstat(duplicate)
+            expected = os.fstat(pinned)
+            if not stat.S_ISDIR(opened.st_mode) or (opened.st_dev, opened.st_ino) != (
+                expected.st_dev,
+                expected.st_ino,
+            ):
+                raise OSError("borrowed parent descriptor differs from confined directory")
+            yield duplicate
+    finally:
+        os.close(duplicate)
+
+
+@overload
+def validate_confined_path(
+    root: Path,
+    path: Path,
+    *,
+    allow_missing: bool = False,
+    return_identity: Literal[False] = False,
+) -> Path: ...
+
+
+@overload
+def validate_confined_path(
+    root: Path,
+    path: Path,
+    *,
+    allow_missing: bool = False,
+    return_identity: Literal[True],
+) -> tuple[Path, tuple[int, int, int, int, int, int]]: ...
+
+
+def validate_confined_path(
+    root: Path,
+    path: Path,
+    *,
+    allow_missing: bool = False,
+    return_identity: bool = False,
+) -> Path | tuple[Path, tuple[int, int, int, int, int, int]]:
+    """Validate lexical containment while progressively opening every existing component."""
+    root = Path(os.path.abspath(root))
+    path = Path(os.path.abspath(path))
+    relative_parts = _confined_relative_parts(root, path, allow_root=True)
+    if os.name == "nt":
+        from contextlib import ExitStack
+
+        from tensor_grep.cli import session_daemon_winsec as winsec
+
+        directory_parts = [*root.parts[1:], *relative_parts[:-1]]
+        with ExitStack() as held:
+            current = Path(root.anchor)
+            parent_final: str | None = None
+            parent_handle = None
+            for index, name in enumerate((current.name, *directory_parts)):
+                if index:
+                    current /= name
+                try:
+                    handle = winsec.open_no_follow(
+                        str(current), directory=True, share=3, raise_missing=True
+                    )
+                except FileNotFoundError:
+                    if allow_missing and index >= len(root.parts):
+                        if return_identity:
+                            raise
+                        return path
+                    raise
+                if handle is None:
+                    raise OSError(f"confined path refuses linked parent: {current}")
+                held.callback(winsec.close_handle, handle)
+                final = winsec.final_path(handle)
+                expected = str(
+                    current if parent_final is None else Path(parent_final) / current.name
+                )
+                if final is None or _windows_path_key(final) != _windows_path_key(expected):
+                    raise OSError(f"confined opened parent path changed: {current}")
+                parent_final = final
+                parent_handle = handle
+            if not relative_parts:
+                if return_identity:
+                    identity = winsec.file_id_info(parent_handle)
+                    links = winsec.link_count(parent_handle)
+                    if identity is None or links is None:
+                        raise OSError("confined directory identity unavailable")
+                    return path, (*identity, *identity, stat.S_IFDIR, links)
+                return path
+            try:
+                leaf = winsec.open_no_follow(str(path), share=3, raise_missing=True)
+                is_directory = False
+            except FileNotFoundError:
+                if allow_missing:
+                    if return_identity:
+                        raise
+                    return path
+                raise
+            if leaf is None:
+                leaf = winsec.open_no_follow(str(path), directory=True, share=3, raise_missing=True)
+                is_directory = leaf is not None
+            if leaf is None:
+                raise OSError(f"confined path refuses linked leaf: {path}")
+            held.callback(winsec.close_handle, leaf)
+            if parent_final is None or not _windows_direct_child(
+                winsec.final_path(leaf), parent_final, path.name
+            ):
+                raise OSError(f"confined leaf changed during validation: {path}")
+            if return_identity:
+                leaf_identity = winsec.file_id_info(leaf)
+                parent_identity = winsec.file_id_info(parent_handle)
+                links = winsec.link_count(leaf)
+                if leaf_identity is None or parent_identity is None or links is None:
+                    raise OSError("confined file identity unavailable")
+                kind = stat.S_IFDIR if is_directory else stat.S_IFREG
+                return path, (*leaf_identity, *parent_identity, kind, links)
+    elif os.name == "posix":
+        flags = (
             os.O_RDONLY
+            | getattr(os, "O_DIRECTORY", 0)
             | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_BINARY", 0)
-            | getattr(os, "O_NONBLOCK", 0),
+            | getattr(os, "O_CLOEXEC", 0)
         )
+        descriptors: list[int] = []
+        try:
+            descriptors.append(os.open(root.anchor, flags))
+            for index, name in enumerate((*root.parts[1:], *relative_parts[:-1])):
+                try:
+                    descriptor = os.open(name, flags, dir_fd=descriptors[-1])
+                except FileNotFoundError:
+                    if allow_missing and index >= len(root.parts) - 1:
+                        if return_identity:
+                            raise
+                        return path
+                    raise
+                descriptors.append(descriptor)
+            if not relative_parts:
+                if return_identity:
+                    info = os.fstat(descriptors[-1])
+                    return path, (
+                        info.st_dev,
+                        info.st_ino,
+                        info.st_dev,
+                        info.st_ino,
+                        stat.S_IFMT(info.st_mode),
+                        info.st_nlink,
+                    )
+                return path
+            try:
+                leaf = os.stat(path.name, dir_fd=descriptors[-1], follow_symlinks=False)
+            except FileNotFoundError:
+                if allow_missing:
+                    if return_identity:
+                        raise
+                    return path
+                raise
+            if stat.S_ISLNK(leaf.st_mode):
+                raise OSError(f"confined path refuses linked leaf: {path}")
+            if return_identity:
+                descriptor = os.open(
+                    path.name,
+                    os.O_RDONLY
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_NONBLOCK", 0)
+                    | getattr(os, "O_CLOEXEC", 0),
+                    dir_fd=descriptors[-1],
+                )
+                try:
+                    opened = os.fstat(descriptor)
+                    if (opened.st_dev, opened.st_ino) != (leaf.st_dev, leaf.st_ino):
+                        raise OSError(f"confined leaf changed during validation: {path}")
+                    parent_info = os.fstat(descriptors[-1])
+                    return path, (
+                        opened.st_dev,
+                        opened.st_ino,
+                        parent_info.st_dev,
+                        parent_info.st_ino,
+                        stat.S_IFMT(opened.st_mode),
+                        opened.st_nlink,
+                    )
+                finally:
+                    os.close(descriptor)
+        finally:
+            for descriptor in reversed(descriptors):
+                os.close(descriptor)
+    else:
+        raise OSError("confined validation requires Windows or POSIX no-follow file APIs")
+    return path
+
+
+def read_confined(
+    root: Path,
+    path: Path,
+    limit: int,
+    *,
+    require_single_link: bool = False,
+    parent_fd: int | None = None,
+) -> bytes:
+    """Reject links/special files and read only through progressively pinned components."""
+    root = Path(os.path.abspath(root))
+    path = Path(os.path.abspath(path))
+    _confined_relative_parts(root, path)
+    with _borrow_or_pin_directory(root, path.parent, parent_fd) as opened_parent:
+        if os.name == "nt":
+            import msvcrt
+
+            from tensor_grep.cli import session_daemon_winsec as winsec
+
+            leaf = winsec.open_no_follow(str(path), share=1, raise_missing=True)
+            if leaf is None:
+                raise OSError(f"symbol cache refuses non-regular source: {path}")
+            try:
+                msvcrt_mod: Any = msvcrt
+                descriptor = msvcrt_mod.open_osfhandle(
+                    leaf, os.O_RDONLY | getattr(os, "O_BINARY", 0)
+                )
+            except BaseException:
+                winsec.close_handle(leaf)
+                raise
+        elif opened_parent is not None:
+            descriptor = os.open(
+                path.name,
+                os.O_RDONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+                | getattr(os, "O_CLOEXEC", 0),
+                dir_fd=opened_parent,
+            )
+        else:
+            raise OSError("confined directory pin did not provide a usable parent")
         with os.fdopen(descriptor, "rb") as stream:
             opened = os.fstat(stream.fileno())
-            if (opened.st_dev, opened.st_ino) != (initial.st_dev, initial.st_ino):
-                raise OSError(f"symbol cache source changed before read: {path}")
+            _validate_read_stat(opened, path, limit, require_single_link)
             data = _read_limited_stream(stream, limit)
             after = os.fstat(stream.fileno())
-        current = path.lstat()
-        _verify_parents(parents)
-    except FileNotFoundError as exc:
-        raise OSError(f"confined source changed during read: {path}") from exc
+        if os.name == "nt":
+            current = after
+        else:
+            try:
+                current = os.stat(path.name, dir_fd=opened_parent, follow_symlinks=False)
+            except FileNotFoundError as exc:
+                raise OSError(f"confined source changed during read: {path}") from exc
     observed = (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)
     if (
         len(data) > limit
+        or (
+            require_single_link
+            and (opened.st_nlink != 1 or after.st_nlink != 1 or current.st_nlink != 1)
+        )
         or observed
         != (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns)
         or (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino)
@@ -276,6 +511,68 @@ def read_confined(root: Path, path: Path, limit: int) -> bytes:
     ):
         raise OSError(f"symbol cache source changed during read: {path}")
     return data
+
+
+def stat_confined(root: Path, path: Path) -> os.stat_result:
+    """Inspect one confined leaf without following parent or leaf links.
+
+    POSIX uses ``fstatat`` relative to a pinned parent dirfd. Windows retains the no-reparse
+    directory chain and opens the leaf with no-follow semantics before reading its handle stat.
+    """
+    root = Path(os.path.abspath(root))
+    path = Path(os.path.abspath(path))
+    relative_parts = _confined_relative_parts(root, path)
+    if os.name == "posix":
+        with pin_confined_directory(root, path.parent) as parent_fd:
+            if parent_fd is None:
+                raise OSError("confined parent pin did not provide a usable directory descriptor")
+            return os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+    if os.name != "nt":
+        raise OSError("confined metadata inspection requires Windows or POSIX no-follow APIs")
+
+    import msvcrt
+    from contextlib import ExitStack
+
+    from tensor_grep.cli import session_daemon_winsec as winsec
+
+    directory_parts = [*root.parts[1:], *relative_parts[:-1]]
+    current = Path(root.anchor)
+    parent_final: str | None = None
+    with ExitStack() as held:
+        for index, name in enumerate((current.name, *directory_parts)):
+            if index:
+                current /= name
+            handle = winsec.open_no_follow(
+                str(current), directory=True, share=3, raise_missing=True
+            )
+            if handle is None:
+                raise OSError(f"confined metadata refuses linked parent: {current}")
+            held.callback(winsec.close_handle, handle)
+            final = winsec.final_path(handle)
+            expected = str(current if parent_final is None else Path(parent_final) / current.name)
+            if final is None or _windows_path_key(final) != _windows_path_key(expected):
+                raise OSError(f"confined metadata parent changed: {current}")
+            parent_final = final
+
+        handle = winsec.open_no_follow(str(path), share=1, raise_missing=True)
+        if handle is None:
+            handle = winsec.open_no_follow(str(path), directory=True, share=3, raise_missing=True)
+        if handle is None:
+            raise OSError(f"confined metadata refuses linked leaf: {path}")
+        descriptor = None
+        try:
+            final = winsec.final_path(handle)
+            if parent_final is None or not _windows_direct_child(final, parent_final, path.name):
+                raise OSError(f"confined metadata leaf changed: {path}")
+            msvcrt_mod: Any = msvcrt
+            descriptor = msvcrt_mod.open_osfhandle(handle, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+            handle = None
+            return os.fstat(descriptor)
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+            elif handle is not None:
+                winsec.close_handle(handle)
 
 
 def publish_confined(
@@ -303,25 +600,44 @@ def publish_confined(
 
     A supplied POSIX parent descriptor is borrowed: only its owned duplicate is closed.
     """
-    if parent_fd is not None and os.name != "posix":
-        raise OSError("borrowed parent descriptors require POSIX")
-    parents = _real_components(root, path)
-    if expected_parent_identity is not None and parents[-1][1] != expected_parent_identity:
-        raise OSError(f"confined parent identity changed: {path.parent}")
-    identity = _file_identity(path) if os.path.lexists(path) else None
-    if expected_file_identity is not None and (
-        identity is None or identity[:2] != expected_file_identity
-    ):
-        raise OSError(f"confined file identity changed before rollback: {path}")
-    if identity is not None:
-        info = path.lstat()
-        if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
-            raise OSError(f"symbol cache refuses linked cache: {path}")
-        if only_if_missing:
-            raise FileExistsError(f"symbol cache metadata already exists: {path}")
-    _verify_parents(parents)
-    with _pin_windows_parents(parents):
-        if os.name == "nt":
+    root = Path(os.path.abspath(root))
+    path = Path(os.path.abspath(path))
+    _confined_relative_parts(root, path)
+    with _borrow_or_pin_directory(root, path.parent, parent_fd) as opened_parent:
+        if opened_parent is None:
+            parent_info = path.parent.stat()
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                info = None
+        else:
+            parent_info = os.fstat(opened_parent)
+            try:
+                info = os.stat(path.name, dir_fd=opened_parent, follow_symlinks=False)
+            except FileNotFoundError:
+                info = None
+        if (
+            expected_parent_identity is not None
+            and (
+                parent_info.st_dev,
+                parent_info.st_ino,
+            )
+            != expected_parent_identity
+        ):
+            raise OSError(f"confined parent identity changed: {path.parent}")
+        identity = (
+            (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns) if info is not None else None
+        )
+        if expected_file_identity is not None and (
+            identity is None or identity[:2] != expected_file_identity
+        ):
+            raise OSError(f"confined file identity changed before rollback: {path}")
+        if info is not None:
+            if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+                raise OSError(f"symbol cache refuses linked cache: {path}")
+            if only_if_missing:
+                raise FileExistsError(f"symbol cache metadata already exists: {path}")
+        if opened_parent is None:
             owned_identity = _publish_windows(
                 path,
                 data,
@@ -335,28 +651,14 @@ def publish_confined(
         else:
             temporary = f".{path.name}.{uuid4().hex}.tmp"
             descriptor = None
-            parent_fd = (
-                os.open(
-                    path.parent,
-                    os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
-                )
-                if parent_fd is None
-                else os.dup(parent_fd)
-            )
             try:
-                _verify_open_directory(parent_fd, parents)
-                if expected_parent_identity is not None:
-                    opened_parent = os.fstat(parent_fd)
-                    if (opened_parent.st_dev, opened_parent.st_ino) != expected_parent_identity:
-                        raise OSError(f"confined opened parent identity changed: {path.parent}")
-                _verify_parents(parents)
                 if before_create is not None:
                     before_create()
                 descriptor = os.open(
                     temporary,
                     os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
                     0o600,
-                    dir_fd=parent_fd,
+                    dir_fd=opened_parent,
                 )
                 opened = os.fstat(descriptor)
                 owned_identity = (opened.st_dev, opened.st_ino)
@@ -366,36 +668,44 @@ def publish_confined(
                 if temp_ready is not None:
                     temp_ready(descriptor, path.parent / temporary)
                 os.fsync(descriptor)
-                _verify_parents(parents)
                 if identity is None:
                     if before_publish is not None:
                         before_publish()
                     os.link(
                         temporary,
                         path.name,
-                        src_dir_fd=parent_fd,
-                        dst_dir_fd=parent_fd,
+                        src_dir_fd=opened_parent,
+                        dst_dir_fd=opened_parent,
                         follow_symlinks=False,
                     )
                 else:
                     if before_publish is not None:
                         before_publish()
-                    if _file_identity(path) != identity:
+                    current = os.stat(path.name, dir_fd=opened_parent, follow_symlinks=False)
+                    if (
+                        current.st_dev,
+                        current.st_ino,
+                        current.st_size,
+                        current.st_mtime_ns,
+                    ) != identity:
                         raise OSError("symbol cache changed before publication")
-                    os.replace(temporary, path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                    os.replace(
+                        temporary,
+                        path.name,
+                        src_dir_fd=opened_parent,
+                        dst_dir_fd=opened_parent,
+                    )
                 if on_published is not None:
                     on_published()
-                _verify_published(parent_fd, path.name, descriptor, data)
-                os.fsync(parent_fd)
+                _verify_published(opened_parent, path.name, descriptor, data)
+                os.fsync(opened_parent)
             finally:
                 try:
                     if descriptor is not None:
-                        _cleanup_owned_temp(parent_fd, temporary, descriptor)
+                        _cleanup_owned_temp(opened_parent, temporary, descriptor)
                 finally:
                     if descriptor is not None:
                         os.close(descriptor)
-                    os.close(parent_fd)
-    _verify_parents(parents)
     return owned_identity
 
 
@@ -457,6 +767,15 @@ def _unlink_expected_file_at(
             os.close(descriptor)
 
 
+def unlink_confined_at(
+    parent_fd: int, name: str, path: Path, expected_identity: tuple[int, int]
+) -> None:
+    """Identity-bound POSIX unlink beneath a caller-held confined directory descriptor."""
+    if os.name != "posix" or Path(name).name != name or name in {"", ".", ".."}:
+        raise OSError("descriptor-relative confined unlink is unavailable")
+    _unlink_expected_file_at(parent_fd, name, path, expected_identity)
+
+
 def _remove_confined(
     root: Path,
     path: Path,
@@ -466,15 +785,25 @@ def _remove_confined(
     expected_file_identity: tuple[int, int] | None = None,
     allow_reparse_leaf: bool = False,
 ) -> None:
-    parents = _real_components(root, path)
-    if expected_parent_identity is not None and parents[-1][1] != expected_parent_identity:
-        raise OSError(f"confined parent identity changed: {path.parent}")
+    root = Path(os.path.abspath(root))
+    path = Path(os.path.abspath(path))
+    _confined_relative_parts(root, path)
     if directory and expected_file_identity is not None:
         raise ValueError("directory removal cannot use a regular-file identity")
     expected = stat.S_ISDIR if directory else stat.S_ISREG
     kind = "directory" if directory else "regular file"
-    with _pin_windows_parents(parents):
-        if os.name == "nt":
+    with pin_confined_directory(root, path.parent) as parent_fd:
+        parent_info = path.parent.stat() if parent_fd is None else os.fstat(parent_fd)
+        if (
+            expected_parent_identity is not None
+            and (
+                parent_info.st_dev,
+                parent_info.st_ino,
+            )
+            != expected_parent_identity
+        ):
+            raise OSError(f"confined parent identity changed: {path.parent}")
+        if parent_fd is None:
             if expected_file_identity is not None:
                 from tensor_grep.io.windows_publication import unlink_open
 
@@ -485,45 +814,35 @@ def _remove_confined(
                     raise OSError(f"confined removal refuses non-{kind}: {path}")
                 path.rmdir() if directory else path.unlink()
         else:
-            parent_fd = os.open(
-                path.parent,
-                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+            info = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+            is_reparse = stat.S_ISLNK(info.st_mode) or bool(
+                getattr(info, "st_file_attributes", 0) & 0x400
             )
-            try:
-                _verify_open_directory(parent_fd, parents)
-                _verify_parents(parents)
-                info = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
-                is_reparse = stat.S_ISLNK(info.st_mode) or bool(
-                    getattr(info, "st_file_attributes", 0) & 0x400
+            if not expected(info.st_mode) and not (
+                not directory and allow_reparse_leaf and is_reparse
+            ):
+                raise OSError(f"confined removal refuses non-{kind}: {path}")
+            if (
+                expected_file_identity is not None
+                and (
+                    info.st_dev,
+                    info.st_ino,
                 )
-                if not expected(info.st_mode) and not (
-                    not directory and allow_reparse_leaf and is_reparse
-                ):
-                    raise OSError(f"confined removal refuses non-{kind}: {path}")
-                if (
-                    expected_file_identity is not None
-                    and (
-                        info.st_dev,
-                        info.st_ino,
-                    )
-                    != expected_file_identity
-                ):
-                    raise OSError(f"confined leaf identity changed: {path}")
-                if directory:
-                    os.rmdir(path.name, dir_fd=parent_fd)
-                elif expected_file_identity is not None:
-                    _unlink_expected_file_at(
-                        parent_fd,
-                        path.name,
-                        path,
-                        expected_file_identity,
-                        allow_reparse=allow_reparse_leaf,
-                    )
-                else:
-                    os.unlink(path.name, dir_fd=parent_fd)
-            finally:
-                os.close(parent_fd)
-    _verify_parents(parents)
+                != expected_file_identity
+            ):
+                raise OSError(f"confined leaf identity changed: {path}")
+            if directory:
+                os.rmdir(path.name, dir_fd=parent_fd)
+            elif expected_file_identity is not None:
+                _unlink_expected_file_at(
+                    parent_fd,
+                    path.name,
+                    path,
+                    expected_file_identity,
+                    allow_reparse=allow_reparse_leaf,
+                )
+            else:
+                os.unlink(path.name, dir_fd=parent_fd)
 
 
 def unlink_confined(
@@ -550,27 +869,30 @@ def rmdir_confined(root: Path, path: Path) -> None:
     _remove_confined(root, path, directory=True)
 
 
-def prepare_directory(root: Path, directory: Path) -> None:
+def prepare_directory(root: Path, directory: Path, *, mode: int = 0o777) -> None:
     """Create only known cache components, refusing pre-existing links and junctions."""
+    root = Path(os.path.abspath(root))
+    directory = Path(os.path.abspath(directory))
     relative_parts = _confined_relative_parts(root, directory, allow_root=True)
     for count in range(1, len(relative_parts) + 1):
         current = root.joinpath(*relative_parts[:count])
-        parents = _real_components(root, current)
-        with _pin_windows_parents(parents):
-            if os.name == "nt":
-                current.mkdir(exist_ok=True)
-            else:
-                parent_fd = os.open(
-                    current.parent,
-                    os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
-                )
+        with pin_confined_directory(root, current.parent) as parent_fd:
+            if parent_fd is None:
+                from tensor_grep.cli import session_daemon_winsec as winsec
+
                 try:
-                    _verify_open_directory(parent_fd, parents)
-                    _verify_parents(parents)
-                    try:
-                        os.mkdir(current.name, dir_fd=parent_fd)
-                    except FileExistsError:
-                        pass
-                finally:
-                    os.close(parent_fd)
-        _real_components(root, current / "probe")
+                    current.mkdir(mode=mode)
+                except FileExistsError:
+                    pass
+                handle = winsec.open_no_follow(str(current), directory=True, share=3)
+                if handle is None:
+                    raise OSError(f"confined directory refuses link/junction parent: {current}")
+                winsec.close_handle(handle)
+            else:
+                try:
+                    os.mkdir(current.name, mode=mode, dir_fd=parent_fd)
+                except FileExistsError:
+                    pass
+                info = os.stat(current.name, dir_fd=parent_fd, follow_symlinks=False)
+                if not stat.S_ISDIR(info.st_mode):
+                    raise OSError(f"confined directory refuses link/junction parent: {current}")

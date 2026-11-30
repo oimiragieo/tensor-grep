@@ -14,6 +14,28 @@ _MAX_INDEX_BYTES = 4 * 1024 * 1024
 _VERSION = re.compile(r"[0-9]+(?:\.[0-9]+)*(?:(?:a|b|rc|dev|post)[0-9]+)?")
 
 
+def _open_pypi_request(request: urllib.request.Request, timeout: float) -> Any:
+    """Open an official PyPI request without caller proxy or CA authority."""
+    import urllib.parse
+
+    from tensor_grep.cli.native_download_worker import _trusted_ssl_context
+
+    parsed = urllib.parse.urlsplit(request.full_url)
+    if (
+        parsed.scheme != "https"
+        or parsed.hostname != "pypi.org"
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.port is not None
+    ):
+        raise ValueError("PyPI freshness probes require an HTTPS pypi.org URL")
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPSHandler(context=_trusted_ssl_context()),
+    )
+    return opener.open(request, timeout=timeout)
+
+
 def probe_indices(
     deadline: float,
     urls: Sequence[str],
@@ -34,7 +56,7 @@ def probe_indices(
         event: dict[str, Any] = {"stage": stage, "version": None}
         try:
             request = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(request, timeout=remaining) as response:
+            with _open_pypi_request(request, remaining) as response:
                 # The process deadline covers DNS, headers and trickling reads;
                 # this separate cap bounds memory even with an eager response.
                 raw = response.read(_MAX_INDEX_BYTES + 1)

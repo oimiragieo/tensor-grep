@@ -555,6 +555,54 @@ fn test_apply_audit_manifest_refuses_symlink_at_manifest_path() {
 }
 
 #[test]
+fn test_apply_audit_manifest_refuses_linked_parent_before_creating_children() {
+    let (_dir, file_path) = write_source_file("py", "def add(x, y): return x + y\n");
+    let workdir = file_path.parent().unwrap();
+    let outside_dir = tempdir().unwrap();
+    let linked_parent = workdir.join("linked-parent");
+
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(outside_dir.path(), &linked_parent).is_ok();
+    #[cfg(windows)]
+    let linked = std::os::windows::fs::symlink_dir(outside_dir.path(), &linked_parent).is_ok()
+        || Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&linked_parent)
+            .arg(outside_dir.path())
+            .output()
+            .is_ok_and(|output| output.status.success());
+    #[cfg(not(any(unix, windows)))]
+    let linked = false;
+    if !linked {
+        eprintln!("skipping linked-parent audit manifest test: directory links unavailable");
+        return;
+    }
+
+    let created_outside = outside_dir.path().join("must-not-exist");
+    let manifest_path = linked_parent.join("must-not-exist").join("audit.json");
+    let output = Command::new(env!("CARGO_BIN_EXE_tg"))
+        .arg("run")
+        .arg("--lang")
+        .arg("python")
+        .arg("--rewrite")
+        .arg("lambda $$$ARGS: $EXPR")
+        .arg("--apply")
+        .arg("--json")
+        .arg("--audit-manifest")
+        .arg(&manifest_path)
+        .arg("def $F($$$ARGS): return $EXPR")
+        .arg(&file_path)
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+    assert!(
+        !created_outside.exists(),
+        "refusal must happen before creating a directory through the linked parent"
+    );
+}
+
+#[test]
 fn test_apply_audit_manifest_overwrites_regular_file_on_rerun() {
     // Guard: the legit create-or-overwrite path (a rerun over an EXISTING, larger manifest
     // file) must still succeed and leave no stale trailing bytes -- a regression test for

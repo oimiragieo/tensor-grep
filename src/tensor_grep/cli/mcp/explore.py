@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 import json
 import sys
 from pathlib import Path
@@ -14,7 +13,6 @@ from tensor_grep.cli.mcp.security import (
     _confine_read_path,
     _envelope_base,
     _log_tool_exception,
-    _meta_confinement_error,
     _meta_envelope,
     _meta_invalid_input_error,
     _meta_missing_param_error,
@@ -29,6 +27,10 @@ from tensor_grep.cli.mcp.server import (
     _register_tool,
 )
 from tensor_grep.cli.mcp_path_errors import PathConfinementError
+from tensor_grep.cli.mcp_snapshot_support import (
+    confined_mcp_scan_snapshot,
+    remap_mcp_snapshot_payload,
+)
 
 AuditAction = _tool_contract.AuditAction
 CheckpointAction = _tool_contract.CheckpointAction
@@ -72,63 +74,79 @@ def tg_repo_map(path: str = ".", max_repo_files: int | None = _DEFAULT_MCP_REPO_
     # protocol (systemic finding: every path/root-taking tool except the file-scoped
     # tg_file_imports/tg_classify_logs lacked this).
     try:
-        try:
-            path = str(_confine_mcp_path(path, label="path"))
-        except PathConfinementError as exc:
-            payload = _envelope_base(
-                routing_backend="RepoMap",
-                routing_reason="repo-map",
-                include_schema_version=False,
-            )
-            payload["path"] = "[refused]"
-            payload["error"] = {"code": "invalid_input", "message": str(exc)}
-            payload["incomplete"] = {"status": True, "cause": "error", "budget_remediable": False}
-            return json.dumps(payload, indent=2)
+        from tensor_grep.cli.repo_map import DEFAULT_AGENT_REPO_MAP_LIMIT
 
-        try:
-            from tensor_grep.cli.repo_map import DEFAULT_AGENT_REPO_MAP_LIMIT
-
-            effective_max_repo_files = max_repo_files or DEFAULT_AGENT_REPO_MAP_LIMIT
-            return _self._inject_mcp_contract_fields(
-                json.dumps(
-                    _self.build_repo_map(path, max_repo_files=effective_max_repo_files),
-                    indent=2,
-                )
+        effective_max_repo_files = max_repo_files or DEFAULT_AGENT_REPO_MAP_LIMIT
+        with confined_mcp_scan_snapshot(path, label="path") as (_, snapshot):
+            payload = _self.build_repo_map(
+                str(snapshot.scan_path), max_repo_files=effective_max_repo_files
             )
-        except FileNotFoundError as exc:
-            _log_tool_exception("tg_repo_map", exc)
-            payload = _envelope_base(
-                routing_backend="RepoMap",
-                routing_reason="repo-map",
-                include_schema_version=False,
-            )
-            payload["path"] = str(Path(path).expanduser())
-            payload["error"] = {
-                "code": "invalid_input",
-                "message": f"Path not found: {path}",
-            }
-            return json.dumps(payload, indent=2)
-        except Exception as exc:  # M11: propagate as structured error, never a raw exception
-            payload = _envelope_base(
-                routing_backend="RepoMap",
-                routing_reason="repo-map",
-                include_schema_version=False,
-            )
-            payload["path"] = str(Path(path).expanduser())
-            payload["error"] = _sanitized_tool_error("tg_repo_map", exc)
-            return json.dumps(payload, indent=2)
-    except Exception as exc:
+            payload = remap_mcp_snapshot_payload(payload, snapshot)
+        return _self._inject_mcp_contract_fields(json.dumps(payload, indent=2))
+    except PathConfinementError as exc:
+        payload = _envelope_base(
+            routing_backend="RepoMap",
+            routing_reason="repo-map",
+            include_schema_version=False,
+        )
+        payload["path"] = "[refused]"
+        payload["error"] = {"code": "invalid_input", "message": str(exc)}
+        payload["incomplete"] = {"status": True, "cause": "error", "budget_remediable": False}
+        return _self._inject_mcp_contract_fields(json.dumps(payload, indent=2))
+    except FileNotFoundError as exc:
         _log_tool_exception("tg_repo_map", exc)
-        return _sanitized_tool_error_text("tg_repo_map", exc)
+        payload = _envelope_base(
+            routing_backend="RepoMap",
+            routing_reason="repo-map",
+            include_schema_version=False,
+        )
+        payload["path"] = str(Path(path).expanduser())
+        payload["error"] = {"code": "invalid_input", "message": f"Path not found: {path}"}
+        return _self._inject_mcp_contract_fields(json.dumps(payload, indent=2))
+    except Exception as exc:  # M11: propagate as structured error, never a raw exception
+        _log_tool_exception("tg_repo_map", exc)
+        return _self._inject_mcp_contract_fields(
+            json.dumps(
+                {
+                    **_envelope_base(
+                        routing_backend="RepoMap",
+                        routing_reason="repo-map",
+                        include_schema_version=False,
+                    ),
+                    "path": str(Path(path).expanduser()),
+                    "error": _sanitized_tool_error("tg_repo_map", exc),
+                },
+                indent=2,
+            )
+        )
 
 
 @_register_tool  # type: ignore
 def tg_coverage(path: str = ".") -> str:
     """Report repo-map session and AST-cache coverage for PATH without writing state."""
     try:
-        from tensor_grep.cli.mcp_coverage_tool import coverage_tool
-
-        return coverage_tool(path)
+        try:
+            confined_path = str(_confine_mcp_path(path, label="path"))
+        except PathConfinementError as exc:
+            payload = _envelope_base(
+                routing_backend="Coverage",
+                routing_reason="coverage",
+                include_schema_version=False,
+            )
+            payload["path"] = "[refused]"
+            payload["error"] = {"code": "invalid_input", "message": str(exc)}
+            return _self._inject_mcp_contract_fields(json.dumps(payload, indent=2))
+        payload = _envelope_base(
+            routing_backend="Coverage",
+            routing_reason="coverage",
+            include_schema_version=False,
+        )
+        payload["path"] = confined_path
+        payload["error"] = {
+            "code": "unsupported_option",
+            "message": "tg_coverage is unavailable over MCP until cache probes use a confined snapshot.",
+        }
+        return _self._inject_mcp_contract_fields(json.dumps(payload, indent=2))
     except Exception as exc:
         _log_tool_exception("tg_coverage", exc)
         return _sanitized_tool_error_text("tg_coverage", exc)
@@ -161,59 +179,62 @@ def tg_orient(
     # round-9 security (audit #95 Part 2): confine the primary path/root param to the MCP
     # root before any scan -- see tg_repo_map for the systemic-finding rationale.
     try:
-        try:
-            path = str(_confine_mcp_path(path, label="path"))
-        except PathConfinementError as exc:
-            payload = _envelope_base(
-                routing_backend="RepoMap",
-                routing_reason="orient",
-                include_schema_version=False,
-            )
-            payload["path"] = "[refused]"
-            payload["error"] = {"code": "invalid_input", "message": str(exc)}
-            return json.dumps(payload, indent=2)
-
-        try:
-            return _self._inject_mcp_contract_fields(
+        with confined_mcp_scan_snapshot(path, label="path") as (_, snapshot):
+            payload = json.loads(
                 _self.build_orient_capsule_json(
-                    path,
+                    str(snapshot.scan_path),
                     max_tokens=max_tokens,
                     max_central_files=max_central_files,
                     ignore=tuple(ignore or ()),
                 )
             )
-        except FileNotFoundError as exc:
-            _log_tool_exception("tg_orient", exc)
-            payload = _envelope_base(
-                routing_backend="RepoMap",
-                routing_reason="orient",
-                include_schema_version=False,
-            )
-            payload["path"] = str(Path(path).expanduser())
-            payload["error"] = {"code": "invalid_input", "message": f"Path not found: {path}"}
-            return json.dumps(payload, indent=2)
-        except ValueError as exc:
-            _log_tool_exception("tg_orient", exc)
-            payload = _envelope_base(
-                routing_backend="RepoMap",
-                routing_reason="orient",
-                include_schema_version=False,
-            )
-            payload["path"] = str(Path(path).expanduser())
-            payload["error"] = {"code": "invalid_input", "message": "Invalid orient parameter"}
-            return json.dumps(payload, indent=2)
-        except Exception as exc:  # propagate as structured error, never a raw exception
-            payload = _envelope_base(
-                routing_backend="RepoMap",
-                routing_reason="orient",
-                include_schema_version=False,
-            )
-            payload["path"] = str(Path(path).expanduser())
-            payload["error"] = _sanitized_tool_error("tg_orient", exc)
-            return json.dumps(payload, indent=2)
-    except Exception as exc:
+            payload = remap_mcp_snapshot_payload(payload, snapshot)
+        return _self._inject_mcp_contract_fields(json.dumps(payload, indent=2))
+    except PathConfinementError as exc:
+        payload = _envelope_base(
+            routing_backend="RepoMap",
+            routing_reason="orient",
+            include_schema_version=False,
+        )
+        payload["path"] = "[refused]"
+        payload["error"] = {"code": "invalid_input", "message": str(exc)}
+        return _self._inject_mcp_contract_fields(json.dumps(payload, indent=2))
+    except FileNotFoundError as exc:
         _log_tool_exception("tg_orient", exc)
-        return _sanitized_tool_error_text("tg_orient", exc)
+        payload = _envelope_base(
+            routing_backend="RepoMap",
+            routing_reason="orient",
+            include_schema_version=False,
+        )
+        payload["path"] = str(Path(path).expanduser())
+        payload["error"] = {"code": "invalid_input", "message": f"Path not found: {path}"}
+        return _self._inject_mcp_contract_fields(json.dumps(payload, indent=2))
+    except ValueError as exc:
+        _log_tool_exception("tg_orient", exc)
+        payload = _envelope_base(
+            routing_backend="RepoMap",
+            routing_reason="orient",
+            include_schema_version=False,
+        )
+        payload["path"] = str(Path(path).expanduser())
+        payload["error"] = {"code": "invalid_input", "message": "Invalid orient parameter"}
+        return _self._inject_mcp_contract_fields(json.dumps(payload, indent=2))
+    except Exception as exc:  # propagate as structured error, never a raw exception
+        _log_tool_exception("tg_orient", exc)
+        return _self._inject_mcp_contract_fields(
+            json.dumps(
+                {
+                    **_envelope_base(
+                        routing_backend="RepoMap",
+                        routing_reason="orient",
+                        include_schema_version=False,
+                    ),
+                    "path": str(Path(path).expanduser()),
+                    "error": _sanitized_tool_error("tg_orient", exc),
+                },
+                indent=2,
+            )
+        )
 
 
 @_register_legacy_tool  # type: ignore
@@ -280,30 +301,21 @@ def tg_doctor(
                 payload["error"] = {"code": "invalid_input", "message": str(exc)}
                 return json.dumps(payload, indent=2)
 
-        try:
-            builder = _self._build_doctor_payload
-            sig = inspect.signature(builder)
-            accepts_fast = "fast" in sig.parameters or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-            )
-            doctor_payload = (
-                builder(path, config=config, with_lsp=with_lsp, fast=fast)
-                if accepts_fast
-                else builder(path, config=config, with_lsp=with_lsp)
-            )
-            if fast and isinstance(doctor_payload, dict) and "lsp" in doctor_payload:
-                doctor_payload.pop("lsp_providers", None)
-                doctor_payload.pop("lsp_provider_items", None)
-            return _self._inject_mcp_contract_fields(json.dumps(doctor_payload, indent=2))
-        except Exception as exc:  # propagate as structured error, never a raw exception
-            payload = _envelope_base(
-                routing_backend="Doctor",
-                routing_reason="doctor",
-                include_schema_version=False,
-            )
-            payload["path"] = str(Path(path).expanduser())
-            payload["error"] = _sanitized_tool_error("tg_doctor", exc)
-            return json.dumps(payload, indent=2)
+        # Doctor runs project probes and external provider checks which operate on the original
+        # workspace by path. Until those probes accept the same pinned snapshot, refuse this
+        # MCP route rather than letting a path-only check authorize later reads.
+        payload = _envelope_base(
+            routing_backend="Doctor",
+            routing_reason="doctor",
+            include_schema_version=False,
+        )
+        payload["path"] = path
+        payload["error"] = {
+            "code": "unsupported_option",
+            "message": "tg_doctor is unavailable over MCP until its workspace probes use a confined snapshot.",
+        }
+        return _self._inject_mcp_contract_fields(json.dumps(payload, indent=2))
+
     except Exception as exc:
         _log_tool_exception("tg_doctor", exc)
         return _sanitized_tool_error_text("tg_doctor", exc)
@@ -365,13 +377,6 @@ def tg_explore(
 ) -> str:
     """Repo explore and diagnostics."""
     try:
-        try:
-            path = str(_confine_mcp_path(path, label="path"))
-            if config:
-                config = str(_confine_read_path(config, Path(path), label="config"))
-        except PathConfinementError as exc:
-            return _meta_confinement_error("tg_explore", action, exc)
-
         if compact and not json_output:
             return _meta_invalid_input_error(
                 "tg_explore", action, "compact=True cannot be combined with json_output=False."
@@ -408,14 +413,16 @@ def tg_explore(
                     return _meta_invalid_input_error(
                         "tg_explore", action, "deadline must be a positive number of seconds."
                     )
-                fast_payload = run_fast_context_explore(
-                    query=query,
-                    path=path,
-                    max_turns=max_turns,
-                    max_tokens=max_tokens,
-                    max_repo_files=max_repo_files,
-                    deadline_monotonic=_deadline_monotonic_from_seconds(deadline),
-                )
+                with confined_mcp_scan_snapshot(path, label="path") as (_, snapshot):
+                    fast_payload = run_fast_context_explore(
+                        query=query,
+                        path=str(snapshot.scan_path),
+                        max_turns=max_turns,
+                        max_tokens=max_tokens,
+                        max_repo_files=max_repo_files,
+                        deadline_monotonic=_deadline_monotonic_from_seconds(deadline),
+                    )
+                    fast_payload = remap_mcp_snapshot_payload(fast_payload, snapshot)
                 result_json = _self._inject_mcp_contract_fields(json.dumps(fast_payload, indent=2))
             else:
                 return _meta_unknown_action_error("tg_explore", action, _TG_EXPLORE_ACTIONS)

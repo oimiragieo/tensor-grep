@@ -6,7 +6,7 @@ import shlex
 import shutil
 import subprocess
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from tensor_grep.cli.checkpoint_store import undo_checkpoint
@@ -18,6 +18,7 @@ class RulesetScanPolicy:
     pack: str | None
     language: str | None
     baseline: str | None = None
+    _baseline_payload: object | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -91,9 +92,9 @@ def _coerce_positive_int(value: object, *, field: str) -> int:
     return value
 
 
-def _load_json_object(path: Path) -> dict[str, object]:
+def _decode_json_object(text: str) -> dict[str, object]:
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = json.loads(text)
     except json.JSONDecodeError as exc:
         raise _policy_validation_error({
             "field": "$",
@@ -104,10 +105,15 @@ def _load_json_object(path: Path) -> dict[str, object]:
     return payload
 
 
+def _load_json_object(path: Path) -> dict[str, object]:
+    return _decode_json_object(path.read_text(encoding="utf-8"))
+
+
 def _validate_ruleset_scan(
     value: object,
     *,
     policy_dir: Path,
+    baseline_input: tuple[Path, dict[str, object]] | None = None,
 ) -> RulesetScanPolicy | None:
     from tensor_grep.cli.rule_packs import resolve_rule_pack
 
@@ -142,18 +148,38 @@ def _validate_ruleset_scan(
         field="ruleset_scan.baseline",
         allow_empty=False,
     )
+    baseline_payload: object | None = None
     if baseline is not None:
-        baseline_path = Path(baseline)
-        if not baseline_path.is_absolute():
-            baseline_path = (policy_dir / baseline_path).resolve()
+        raw_baseline_path = Path(baseline).expanduser()
+        if baseline_input is not None:
+            policy_dir = Path(os.path.abspath(policy_dir))
+            expected_path = Path(
+                os.path.abspath(
+                    raw_baseline_path
+                    if raw_baseline_path.is_absolute()
+                    else policy_dir / raw_baseline_path
+                )
+            )
+            baseline_path, baseline_payload = baseline_input
+            if os.path.normcase(str(baseline_path)) != os.path.normcase(str(expected_path)):
+                raise _policy_validation_error({
+                    "field": "ruleset_scan.baseline",
+                    "message": "bound baseline path does not match the policy",
+                })
         else:
-            baseline_path = baseline_path.resolve()
+            baseline_path = (
+                (policy_dir / raw_baseline_path).resolve()
+                if not raw_baseline_path.is_absolute()
+                else raw_baseline_path.resolve()
+            )
         # Confine the baseline to the policy directory (round-7 fresh-eyes). Without this, an
         # absolute path, or a `..`-escaping relative path, bypasses the policy_dir anchor and
         # _load_json_object below reads an arbitrary JSON file -- a disclosure primitive when the
         # policy file itself is untrusted (e.g. committed in a cloned repo an agent applies).
         try:
-            baseline_path.relative_to(policy_dir.resolve())
+            baseline_path.relative_to(
+                policy_dir if baseline_input is not None else policy_dir.resolve()
+            )
         except ValueError:
             raise _policy_validation_error({
                 "field": "ruleset_scan.baseline",
@@ -162,12 +188,13 @@ def _validate_ruleset_scan(
                     f"({policy_dir}): {baseline_path}"
                 ),
             }) from None
-        if not baseline_path.exists():
+        if baseline_input is None and not baseline_path.exists():
             raise _policy_validation_error({
                 "field": "ruleset_scan.baseline",
                 "message": f"baseline path does not exist: {baseline_path}",
             })
-        _load_json_object(baseline_path)
+        if baseline_input is None:
+            _load_json_object(baseline_path)
         baseline = str(baseline_path)
 
     if enabled:
@@ -194,6 +221,7 @@ def _validate_ruleset_scan(
         pack=pack,
         language=language,
         baseline=baseline,
+        _baseline_payload=baseline_payload,
     )
 
 
@@ -203,6 +231,8 @@ def load_apply_policy(
     legacy_lint_cmd: str | None = None,
     legacy_test_cmd: str | None = None,
     allow_validation_commands: bool = True,
+    _payload: dict[str, object] | None = None,
+    _baseline_input: tuple[Path, dict[str, object]] | None = None,
 ) -> ApplyPolicy:
     """Load and validate an apply policy JSON file.
 
@@ -214,11 +244,17 @@ def load_apply_policy(
     (``_mcp_validation_commands_allowed()``); ``execute_rewrite_apply_json`` defaults
     this to False so a forgetful future caller also fails closed.
     """
-    path = _resolved_path(policy_path)
-    if not path.exists():
-        raise FileNotFoundError(f"Policy file not found: {path}")
-
-    payload = _load_json_object(path)
+    path = (
+        Path(os.path.abspath(Path(policy_path).expanduser()))
+        if _payload is not None
+        else _resolved_path(policy_path)
+    )
+    if _payload is None:
+        if not path.exists():
+            raise FileNotFoundError(f"Policy file not found: {path}")
+        payload = _load_json_object(path)
+    else:
+        payload = _payload
     required_fields = ["version", "lint_cmd", "test_cmd", "ruleset_scan", "on_failure"]
     missing_fields = [
         {"field": field, "message": "is required"}
@@ -258,7 +294,11 @@ def load_apply_policy(
         if "timeout" not in payload
         else _coerce_positive_int(payload.get("timeout"), field="timeout")
     )
-    ruleset_scan = _validate_ruleset_scan(payload.get("ruleset_scan"), policy_dir=path.parent)
+    ruleset_scan = _validate_ruleset_scan(
+        payload.get("ruleset_scan"),
+        policy_dir=path.parent,
+        baseline_input=_baseline_input,
+    )
 
     return ApplyPolicy(
         path=str(path),
@@ -792,6 +832,7 @@ def _run_ruleset_scan_policy(
         routing_reason="builtin-ruleset-scan",
         ruleset_name=ruleset_meta["name"],
         baseline_path=policy.baseline,
+        baseline_payload=policy._baseline_payload,
     )
     raw_backends = payload.get("backends")
     backend_items = raw_backends if isinstance(raw_backends, list) else []

@@ -547,6 +547,32 @@ def test_main_entry_should_fallback_to_full_cli_for_scan_rule_file(
     assert called["full_cli"] is True
 
 
+@pytest.mark.parametrize(
+    "run_args",
+    [
+        ["--pattern", "foo($A)", "--filter", "foo", "."],
+        ["--pattern", "foo($A)", "--filter=foo", "."],
+        ["--pattern", "foo($A)", "--rewrite", "bar($A)", "--interactive", "."],
+        ["--pattern", "foo($A)", "--rewrite", "bar($A)", "-i", "."],
+    ],
+)
+def test_main_entry_routes_filter_and_interactive_to_ast_workflow(
+    monkeypatch, run_args: list[str]
+) -> None:
+    calls: list[list[str]] = []
+    monkeypatch.setattr(sys, "argv", ["tg", "run", *run_args])
+    monkeypatch.setattr(bootstrap, "_run_ast_workflow_cli", lambda argv: calls.append(argv))
+    monkeypatch.setattr(
+        bootstrap,
+        "_run_full_cli",
+        lambda: pytest.fail("full CLI should not run"),
+    )
+
+    bootstrap.main_entry()
+
+    assert calls == [["run", *run_args]]
+
+
 def test_main_entry_preserves_files_mode_without_pattern(
     monkeypatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

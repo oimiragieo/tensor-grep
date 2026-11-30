@@ -169,9 +169,9 @@ def test_mcp_rewrite_subprocess_stamps_and_refuses(monkeypatch: pytest.MonkeyPat
 
     importlib.import_module("tensor_grep.cli.mcp_server")  # mcp_rewrite_tools needs it loaded first
     mcp_rewrite_tools = importlib.import_module("tensor_grep.cli.mcp_rewrite_tools")
-    subprocess_policy = importlib.import_module("tensor_grep.cli.subprocess_policy")
+    process_containment = importlib.import_module("tensor_grep.cli.process_containment")
 
-    recorder = _RunRecorder(monkeypatch, subprocess_policy, "run_subprocess")
+    recorder = _RunRecorder(monkeypatch, process_containment, "run_contained_command")
     mcp_rewrite_tools._run_rewrite_subprocess(["tg-fake", "run"])
     assert recorder.calls[0][1].get(FRONTDOOR_HOPS_ENV) == "1"
 

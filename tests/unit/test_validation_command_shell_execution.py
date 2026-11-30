@@ -201,6 +201,32 @@ def test_unsafe_javascript_test_title_falls_back_to_file_level_command(tmp_path:
     assert alignment["issues"], alignment
 
 
+def test_nested_javascript_package_prefix_refuses_unsafe_path(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    package = project / "unsafe package"
+    test_path = package / "tests" / "widget.test.js"
+    source_path = package / "src" / "widget.js"
+    test_path.parent.mkdir(parents=True)
+    source_path.parent.mkdir()
+    (package / "package.json").write_text(
+        json.dumps({"devDependencies": {"jest": "^29.0.0"}}), encoding="utf-8"
+    )
+    test_path.write_text("test('widget', () => {});\n", encoding="utf-8")
+    source_path.write_text("export const widget = 1;\n", encoding="utf-8")
+
+    plan, alignment = repo_map._validation_plan_and_alignment_for_tests(
+        [str(test_path)],
+        repo_root=project,
+        primary_test=str(test_path),
+        primary_file=source_path,
+        query="widget",
+    )
+
+    assert plan == []
+    assert alignment["omitted_unsafe_paths"] == ["unsafe package"]
+    assert alignment["omitted_note"] == "path requires manual quoting"
+
+
 def test_unsafe_cargo_manifest_omission_survives_the_primary_language_fallback(
     tmp_path: Path,
 ) -> None:

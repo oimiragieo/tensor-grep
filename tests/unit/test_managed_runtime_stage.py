@@ -1,9 +1,6 @@
 import logging
 import os
-import shutil
 import subprocess
-import sys
-import zipfile
 from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from tensor_grep.cli import main as cli_main
-from tensor_grep.cli import managed_runtime_candidate, native_frontdoor
+from tensor_grep.cli import managed_runtime_candidate, native_frontdoor, process_containment
 from tensor_grep.cli import session_daemon_trust as trust
 from tensor_grep.cli import session_daemon_winsec as winsec
 from tensor_grep.cli.managed_runtime_reader import read_managed_runtime
@@ -37,6 +34,8 @@ def _install_root(trusted_base_dir: Path, tmp_path: Path, monkeypatch: pytest.Mo
     assert trust._ensure_secret_dir(profile)
     assert trust._ensure_secret_dir(root)
     monkeypatch.setattr(managed_runtime_candidate, "_windows_profile_directory", lambda: profile)
+    monkeypatch.setattr(winsec, "elevated_target_owner_sid", lambda _root: None)
+    monkeypatch.setattr(winsec, "process_is_elevated", lambda: False)
     legacy_python = root / ".venv" / "Scripts" / "python.exe"
     legacy_python.parent.mkdir(parents=True)
     _restricted_file(legacy_python, b"legacy python")
@@ -60,7 +59,6 @@ def _seed_selected(root: Path, generation: str, version: str) -> None:
 def _stub_stage_dependencies(
     monkeypatch: pytest.MonkeyPatch,
     *,
-    fallback: bool = False,
     verify_error: BaseException | None = None,
     source_cuda: str | None = None,
 ):
@@ -71,8 +69,6 @@ def _stub_stage_dependencies(
 
     def run(args, **_kwargs):
         venv_calls.append(args)
-        if fallback and args[0] == "uv":
-            raise FileNotFoundError("uv unavailable")
         venv_path = Path(args[-1])
         python = venv_path / "Scripts" / "python.exe"
         python.parent.mkdir(parents=True)
@@ -107,6 +103,7 @@ def _stub_stage_dependencies(
         return native_frontdoor._NativeFrontdoorInstallResult("local", "cpu", "tg.exe")
 
     monkeypatch.setattr(cli_main.subprocess, "run", run)
+    monkeypatch.setattr(process_containment, "run_contained_command", run)
     monkeypatch.setattr(managed_runtime_candidate, "_run_managed_candidate_install", install)
     monkeypatch.setattr(
         managed_runtime_candidate,
@@ -130,33 +127,15 @@ def _stub_stage_dependencies(
     return venv_calls, installs, verification, candidate_installs
 
 
-def test_ManagedStage_WhenUvSeedsPackages_DoesNotShareCacheFiles(
+def test_ManagedStage_IgnoresCallerUvEnvironmentAndPath(
     trusted_base_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    uv = shutil.which("uv")
-    if uv is None:
-        pytest.skip("uv is not installed")
-    wheels = tmp_path / "wheels"
-    wheels.mkdir()
-    for name in ("pip", "setuptools", "wheel"):
-        wheel = wheels / f"{name}-99.0-py3-none-any.whl"
-        with zipfile.ZipFile(wheel, "x") as archive:
-            archive.writestr(f"{name}/__init__.py", b'PROBE = "before"\n')
-            archive.writestr(
-                f"{name}-99.0.dist-info/METADATA",
-                f"Metadata-Version: 2.1\nName: {name}\nVersion: 99.0\n\n",
-            )
-            archive.writestr(
-                f"{name}-99.0.dist-info/WHEEL",
-                "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n\n",
-            )
-            archive.writestr(f"{name}-99.0.dist-info/RECORD", "")
-
-    cache = tmp_path / "cache"
-    monkeypatch.delenv("UV_NO_CACHE", raising=False)
+    hostile_bin = tmp_path / "hostile-bin"
+    hostile_bin.mkdir()
+    (hostile_bin / "uv.exe").write_bytes(b"must not execute")
     for name, value in {
-        "UV_CACHE_DIR": str(cache),
-        "UV_FIND_LINKS": str(wheels),
+        "UV_CACHE_DIR": str(tmp_path / "cache"),
+        "UV_FIND_LINKS": str(tmp_path / "wheels"),
         "UV_NO_INDEX": "1",
         "UV_OFFLINE": "1",
         "UV_NO_CONFIG": "1",
@@ -164,48 +143,32 @@ def test_ManagedStage_WhenUvSeedsPackages_DoesNotShareCacheFiles(
         "UV_LINK_MODE": "hardlink",
     }.items():
         monkeypatch.setenv(name, value)
-    run_process = subprocess.run
-
-    def run(*args, **kwargs):
-        kwargs.setdefault("timeout", 60)
-        kwargs.setdefault("creationflags", getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        return run_process(*args, **kwargs)
-
-    control = tmp_path / "control"
-    run([uv, "venv", "--python", sys.executable, str(control)], check=True, capture_output=True)
+    monkeypatch.setenv("PATH", str(hostile_bin))
     root, executable = _install_root(trusted_base_dir, tmp_path, monkeypatch)
-    executable.write_bytes((control / "Scripts" / "python.exe").read_bytes())
-    shutil.copyfile(control / "pyvenv.cfg", root / ".venv" / "pyvenv.cfg")
-    _stub_stage_dependencies(monkeypatch)
-    monkeypatch.setattr(cli_main.subprocess, "run", run)
+    venv_calls, _installs, _verification, _candidate_installs = _stub_stage_dependencies(
+        monkeypatch
+    )
+    contained_calls: list[tuple[list[str], dict[str, object]]] = []
+    stub_run = process_containment.run_contained_command
+
+    def capture_run(args: list[str], **kwargs):
+        contained_calls.append((args, kwargs))
+        return stub_run(args, **kwargs)
+
+    monkeypatch.setattr(process_containment, "run_contained_command", capture_run)
     result = native_frontdoor.stage_managed_windows_runtime(
         str(executable), "tensor-grep==1.2.3", "1.2.3"
     )
 
-    control_file = control / "Lib" / "site-packages" / "pip" / "__init__.py"
-    selected_file = (
-        root
-        / "runtimes"
-        / result.generation
-        / ".venv"
-        / "Lib"
-        / "site-packages"
-        / "pip"
-        / "__init__.py"
-    )
-    assert control_file.read_bytes() == selected_file.read_bytes() == b'PROBE = "before"\n'
-    aliases = [path for path in cache.rglob("__init__.py") if os.path.samefile(path, control_file)]
-    assert len(aliases) == 1
-    control_alias = selected_file.with_name("fixture-control.py")
-    os.link(control_file, control_alias)
-    try:
-        assert os.path.samefile(control_file, control_alias)
-        aliases[0].write_bytes(b'PROBE = "changed"\n')
-        assert control_file.read_bytes() == b'PROBE = "changed"\n'
-        assert control_alias.read_bytes() == b'PROBE = "changed"\n'
-        assert selected_file.read_bytes() == b'PROBE = "before"\n'
-    finally:
-        control_alias.unlink()
+    candidate_root = root / "runtimes" / result.generation / ".venv"
+    assert venv_calls == [[str(executable), "-I", "-m", "venv", str(candidate_root)]]
+    assert len(contained_calls) == 1
+    _command, kwargs = contained_calls[0]
+    child_env = kwargs["env"]
+    assert isinstance(child_env, dict)
+    assert not any(name.startswith("UV_") for name in child_env)
+    assert str(hostile_bin) not in str(child_env["PATH"]).split(os.pathsep)
+    assert (candidate_root / "Scripts" / "python.exe").read_bytes() == b"candidate python"
 
 
 @pytest.mark.parametrize("existing_runtimes", [False, True], ids=["new", "existing"])
@@ -366,22 +329,67 @@ def test_ManagedStage_WhenHandleCleanupFails_LogsWarning(
     assert "fixture close failure" not in caplog.text
 
 
-@pytest.mark.parametrize(
-    ("fallback", "expected_venv_calls"),
-    [(False, 1), (True, 2)],
-    ids=["uv", "python-venv-fallback"],
-)
+def test_ManagedStage_WhenSystemOwnedTokenIsElevated_RefusesBeforeCandidateExecution(
+    trusted_base_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, executable = _install_root(trusted_base_dir, tmp_path, monkeypatch)
+    candidate_started = False
+
+    def candidate_profile(_executable):
+        nonlocal candidate_started
+        candidate_started = True
+        raise AssertionError("elevated staging executed candidate content")
+
+    monkeypatch.setattr(winsec, "elevated_target_owner_sid", lambda _root: None)
+    monkeypatch.setattr(winsec, "process_is_elevated", lambda: True)
+    monkeypatch.setattr(managed_runtime_candidate, "_managed_candidate_profile", candidate_profile)
+
+    with pytest.raises(RuntimeError, match="refuses an elevated token"):
+        native_frontdoor.stage_managed_windows_runtime(
+            str(executable), "tensor-grep==1.2.3", "1.2.3"
+        )
+
+    assert not candidate_started
+    assert not (root / "runtimes").exists()
+
+
+def test_ManagedStage_WhenElevationCannotBeRead_RefusesBeforeCandidateExecution(
+    trusted_base_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, executable = _install_root(trusted_base_dir, tmp_path, monkeypatch)
+    candidate_started = False
+
+    def candidate_profile(_executable):
+        nonlocal candidate_started
+        candidate_started = True
+        raise AssertionError("staging executed candidate content without token authority")
+
+    def fail_elevation_query() -> bool:
+        raise OSError("injected TokenElevation failure")
+
+    monkeypatch.setattr(winsec, "process_is_elevated", fail_elevation_query)
+    monkeypatch.setattr(managed_runtime_candidate, "_managed_candidate_profile", candidate_profile)
+
+    with pytest.raises(OSError, match="TokenElevation failure"):
+        native_frontdoor.stage_managed_windows_runtime(
+            str(executable), "tensor-grep==1.2.3", "1.2.3"
+        )
+
+    assert not candidate_started
+    assert not (root / "runtimes").exists()
+
+
 def test_ManagedStage_WhenCandidateVerified_RepairsLauncherThenPublishes(
     trusted_base_dir: Path,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    fallback: bool,
-    expected_venv_calls: int,
 ) -> None:
     root, executable = _install_root(trusted_base_dir, tmp_path, monkeypatch)
-    venv_calls, installs, verification, _candidate_installs = _stub_stage_dependencies(
-        monkeypatch, fallback=fallback
-    )
+    venv_calls, installs, verification, _candidate_installs = _stub_stage_dependencies(monkeypatch)
 
     result = native_frontdoor.stage_managed_windows_runtime(
         str(executable), "tensor-grep==1.2.3", "1.2.3"
@@ -394,10 +402,9 @@ def test_ManagedStage_WhenCandidateVerified_RepairsLauncherThenPublishes(
     assert result.install_method == "pip"
     assert result.native_flavor == "cpu"
     assert not result.activation_pending
-    assert len(venv_calls) == expected_venv_calls
-    assert venv_calls[0][0] == "uv"
-    assert venv_calls[0][4:6] == ["--link-mode", "copy"]
-    assert venv_calls[-1][0] == (str(executable) if fallback else "uv")
+    assert len(venv_calls) == 1
+    assert venv_calls[0][:4] == [str(executable), "-I", "-m", "venv"]
+    assert Path(venv_calls[0][-1]) == root / "runtimes" / result.generation / ".venv"
     assert isinstance(installs[0][1].pop("_managed_held"), ExitStack)
     assert installs[0][1] == {
         "verify_destination": False,

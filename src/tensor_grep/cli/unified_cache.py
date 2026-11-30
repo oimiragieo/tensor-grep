@@ -29,10 +29,7 @@ from tensor_grep.cli.symbols_cache_io import (
 )
 from tensor_grep.io.confined import (
     _confined_relative_parts,
-    _pin_windows_parents,
-    _real_components,
-    _verify_open_directory,
-    _verify_parents,
+    pin_confined_directory,
 )
 
 MANIFEST_REL_PATH = Path(".tg_cache") / "manifest_v1.json"
@@ -182,29 +179,6 @@ def _validate_stat_regular(
         raise OSError("confined path is not an eligible regular file")
 
 
-def _open_posix_dir_chain(
-    root: Path,
-    rel_dir_parts: tuple[str, ...],
-    parents: list[tuple[Path, tuple[int, int]]],
-) -> int:
-    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    cur_fd = os.open(root, dir_flags)
-    try:
-        _verify_open_directory(cur_fd, [parents[0]])
-        for idx, part in enumerate(rel_dir_parts, start=1):
-            next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
-            os.close(cur_fd)
-            cur_fd = next_fd
-            _verify_open_directory(cur_fd, [parents[idx]])
-        return cur_fd
-    except BaseException:
-        try:
-            os.close(cur_fd)
-        except OSError:
-            pass
-        raise
-
-
 def _consume_opened_regular_fd(
     fd: int,
     initial: os.stat_result,
@@ -294,7 +268,6 @@ def _consume_opened_regular_fd(
 def _confined_regular_at_posix_dir(
     parent_fd: int,
     name: str,
-    parents: list[tuple[Path, tuple[int, int]]],
     *,
     mode: Literal["stat", "read", "hash"],
     max_bytes: int | None = None,
@@ -325,7 +298,6 @@ def _confined_regular_at_posix_dir(
     _validate_stat_regular(current, max_bytes=max_bytes, require_single_link=require_single_link)
     if (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino):
         raise OSError("confined source replaced during read")
-    _verify_parents(parents)
     return result
 
 
@@ -339,22 +311,16 @@ def _confined_regular_op(
 ) -> Any:
     from tensor_grep.io.root_probe import open_regular_nontraversing_fd
 
-    rel_parts = _confined_relative_parts(root, path)
-    parents = _real_components(root, path)
-    if os.name == "posix":
-        parent_fd = _open_posix_dir_chain(root, rel_parts[:-1], parents)
-        try:
+    _confined_relative_parts(root, path)
+    with pin_confined_directory(root, path.parent) as parent_fd:
+        if parent_fd is not None:
             return _confined_regular_at_posix_dir(
                 parent_fd,
-                rel_parts[-1],
-                parents,
+                path.name,
                 mode=mode,
                 max_bytes=max_bytes,
                 require_single_link=require_single_link,
             )
-        finally:
-            os.close(parent_fd)
-    with _pin_windows_parents(parents):
         initial = path.lstat()
         _validate_stat_regular(
             initial, max_bytes=max_bytes, require_single_link=require_single_link
@@ -375,7 +341,6 @@ def _confined_regular_op(
         )
         if (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino):
             raise OSError("confined source replaced during read")
-        _verify_parents(parents)
         return result
 
 
@@ -656,68 +621,45 @@ def compute_view_artifact_fingerprint(repo_root: Path, view_name: str) -> str | 
         return _hash_confined_regular_artifact(resolved_root, resolved_root / rel_map[view_name])
     if view_name == "index_v1":
         index_dir = resolved_root / ".tg_cache" / "index_v1"
-        try:
-            dir_parents = _real_components(resolved_root, index_dir / "probe")
-        except OSError:
-            return None
         digest = hashlib.sha256()
-        if os.name == "posix":
-            try:
-                dir_fd = _open_posix_dir_chain(
-                    resolved_root, (".tg_cache", "index_v1"), dir_parents
-                )
-            except OSError:
-                return None
-            try:
+        try:
+            with pin_confined_directory(resolved_root, index_dir) as dir_fd:
+                if dir_fd is None:
+                    names = []
+                    with os.scandir(index_dir) as scan_entries:
+                        for entry in scan_entries:
+                            if not entry.name.endswith(".tg_index"):
+                                continue
+                            entry_st = entry.stat(follow_symlinks=False)
+                            _validate_stat_regular(
+                                entry_st,
+                                max_bytes=_MAX_ARTIFACT_HASH_BYTES,
+                                require_single_link=False,
+                            )
+                            names.append(entry.name)
+                    names.sort()
+                    if not names:
+                        return None
+                    for name in names:
+                        file_hash = _hash_confined_regular_artifact(resolved_root, index_dir / name)
+                        if file_hash is None:
+                            return None
+                        digest.update(f"{name}:{file_hash}\0".encode())
+                    return digest.hexdigest()
                 names = sorted(name for name in os.listdir(dir_fd) if name.endswith(".tg_index"))
                 if not names:
                     return None
                 for name in names:
-                    try:
-                        file_hash = str(
-                            _confined_regular_at_posix_dir(
-                                dir_fd,
-                                name,
-                                dir_parents,
-                                mode="hash",
-                                max_bytes=_MAX_ARTIFACT_HASH_BYTES,
-                                require_single_link=True,
-                            )
-                        )
-                    except OSError:
-                        return None
-                    digest.update(f"{name}:{file_hash}\0".encode())
-                _verify_open_directory(dir_fd, [dir_parents[-1]])
-                _verify_parents(dir_parents)
-                return digest.hexdigest()
-            except OSError:
-                return None
-            finally:
-                os.close(dir_fd)
-        try:
-            with _pin_windows_parents(dir_parents):
-                _verify_parents(dir_parents)
-                names = []
-                with os.scandir(index_dir) as scan_entries:
-                    for entry in scan_entries:
-                        if not entry.name.endswith(".tg_index"):
-                            continue
-                        entry_st = entry.stat(follow_symlinks=False)
-                        _validate_stat_regular(
-                            entry_st,
+                    file_hash = str(
+                        _confined_regular_at_posix_dir(
+                            dir_fd,
+                            name,
+                            mode="hash",
                             max_bytes=_MAX_ARTIFACT_HASH_BYTES,
-                            require_single_link=False,
+                            require_single_link=True,
                         )
-                        names.append(entry.name)
-                names.sort()
-                if not names:
-                    return None
-                for name in names:
-                    win_file_hash = _hash_confined_regular_artifact(resolved_root, index_dir / name)
-                    if win_file_hash is None:
-                        return None
-                    digest.update(f"{name}:{win_file_hash}\0".encode())
-                _verify_parents(dir_parents)
+                    )
+                    digest.update(f"{name}:{file_hash}\0".encode())
                 return digest.hexdigest()
         except OSError:
             return None

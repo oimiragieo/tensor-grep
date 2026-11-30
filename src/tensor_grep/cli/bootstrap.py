@@ -1242,15 +1242,12 @@ def _scan_requires_full_cli(scan_args: list[str]) -> bool:
     return False
 
 
-# ast-grep semantic options that the native `run` handler cannot serve itself and
-# bounces to the Python sidecar. These MUST be handled by the in-process Python AST
-# workflow rather than re-delegated to the native binary: the native binary spawns
-# `python -m tensor_grep run ...` for these options, and if bootstrap delegated that
-# spawn straight back to native we would ping-pong native<->python forever (the
-# `tg run --strictness/--selector/--stdin/--globs` hang). Keep this list in sync with
-# `ast_run_requires_python_passthrough` in rust_core/src/main.rs.
-_RUN_AST_WORKFLOW_FLAGS = ("--selector", "--strictness", "--stdin", "--globs")
-_RUN_AST_WORKFLOW_FLAG_PREFIXES = ("--selector=", "--strictness=", "--globs=")
+# These flags require the Python AST workflow; delegating its sidecar back to native would loop.
+# Keep them synchronized with `ast_run_requires_python_passthrough` in the Rust front door.
+_RUN_AST_WORKFLOW_FLAGS = (
+    "--selector --strictness --stdin --globs --filter --interactive -i".split()
+)
+_RUN_AST_WORKFLOW_FLAG_PREFIXES = tuple("--selector= --strictness= --globs= --filter=".split())
 
 
 def _run_requires_ast_workflow(run_args: list[str]) -> bool:

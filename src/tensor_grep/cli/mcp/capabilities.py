@@ -11,7 +11,6 @@ from mcp_types.version import SUPPORTED_PROTOCOL_VERSIONS
 
 from tensor_grep.cli import mcp_tool_contract as _tool_contract
 from tensor_grep.cli.mcp.security import (
-    _confine_mcp_path,
     _json_output_version,
     _log_tool_exception,
     _safe_exception_class_name,
@@ -25,6 +24,10 @@ from tensor_grep.cli.mcp.server import (
     _register_tool,
 )
 from tensor_grep.cli.mcp_path_errors import PathConfinementError
+from tensor_grep.cli.mcp_snapshot_support import (
+    confined_mcp_scan_snapshot,
+    remap_mcp_snapshot_payload,
+)
 from tensor_grep.core import completeness as _completeness
 
 AuditAction = _tool_contract.AuditAction
@@ -97,9 +100,55 @@ _PYTHON_LOCAL_MCP_TOOLS = (
     "tg_session_show",
     "tg_session_refresh",
     "tg_session_context",
+    "tg_index_search",
 )
-_EMBEDDED_SAFE_MCP_TOOLS = ("tg_rewrite_plan", "tg_rewrite_apply")
-_NATIVE_REQUIRED_MCP_TOOLS = ("tg_index_search", "tg_rewrite_diff")
+_EMBEDDED_SAFE_MCP_TOOLS: tuple[str, ...] = ()
+_NATIVE_REQUIRED_MCP_TOOLS = (
+    "tg_rewrite_plan",
+    "tg_rewrite_apply",
+    "tg_rewrite_diff",
+)
+_UNAVAILABLE_MCP_TOOLS = {
+    "tg_coverage": "MCP cache probes do not yet consume a confined workspace snapshot.",
+    "tg_doctor": "MCP workspace diagnostics do not yet consume a confined workspace snapshot.",
+    "tg_session_open": "MCP session creation does not yet persist a confined source snapshot.",
+    "tg_session_list": "MCP session listing does not read session state from a retained confined snapshot.",
+    "tg_session_show": "MCP session payload reads do not use a retained confined snapshot.",
+    "tg_session_refresh": "MCP session refresh does not yet capture a confined source snapshot.",
+    "tg_session_context": "MCP session content actions do not yet consume a confined source snapshot.",
+    "tg_session_edit_plan": "MCP session content actions do not yet consume a confined source snapshot.",
+    "tg_session_context_render": "MCP session content actions do not yet consume a confined source snapshot.",
+    "tg_session_blast_radius": "MCP session content actions do not yet consume a confined source snapshot.",
+    "tg_session_blast_radius_plan": "MCP session content actions do not yet consume a confined source snapshot.",
+    "tg_session_blast_radius_render": "MCP session content actions do not yet consume a confined source snapshot.",
+    "tg_session_file_importers": "MCP session content actions do not yet consume a confined source snapshot.",
+    "tg_audit_history": "MCP audit history directory reads are not retained through traversal.",
+    "tg_checkpoint_create": "MCP checkpoint roots are not retained through checkpoint traversal.",
+    "tg_checkpoint_list": "MCP checkpoint roots are not retained through checkpoint traversal.",
+    "tg_checkpoint_undo": "MCP checkpoint roots are not retained through restore.",
+    "tg_index_search": "MCP index roots are not retained through index traversal.",
+}
+_SNAPSHOT_MCP_TOOLS = frozenset({
+    "tg_ruleset_scan",
+    "tg_repo_map",
+    "tg_orient",
+    "tg_context_pack",
+    "tg_edit_plan",
+    "tg_context_render",
+    "tg_agent_capsule",
+    "tg_symbol_blast_radius_plan",
+    "tg_symbol_defs",
+    "tg_symbol_source",
+    "tg_symbol_impact",
+    "tg_symbol_refs",
+    "tg_symbol_callers",
+    "tg_file_importers",
+    "tg_symbol_blast_radius",
+    "tg_symbol_blast_radius_render",
+    "tg_search",
+    "tg_ast_search",
+    "tg_find",
+})
 # The always-on singletons (#98 build-precision must-fix #4): NEVER gated by
 # `TG_MCP_LEGACY_TOOLS` -- `tg_mcp_capabilities` is the discovery entrypoint an agent needs
 # even when every legacy name is de-advertised, and `tg_classify_logs` is a standalone-family
@@ -130,7 +179,7 @@ _META_MCP_TOOLS = (
 # Per-action 3-class signal (native_required / mutation / embedded_fallback) for each meta
 # tool's composed actions -- preserves the SAME signal `_MCP_TOOL_CAPABILITIES` already tracks
 # per legacy tool, just keyed one level deeper since a single meta tool's actions can span
-# more than one class (e.g. tg_query's "index" action is native-required while its "text"/
+# more than one class (e.g. tg_query's "index" action is unavailable while its "text"/
 # "ast"/"find" siblings are not). `mutation=True` marks an action that can write to disk
 # (either always, like tg_checkpoint's create/undo, or opt-in via an optional param the legacy
 # tool already gates, like tg_scan's write_baseline/write_suppressions or tg_rewrite's apply).
@@ -157,7 +206,10 @@ _META_MCP_TOOL_CAPABILITIES: dict[str, dict[str, object]] = {
                 "embedded_fallback": False,
             },
         },
-        "notes": "Task-shaped meta-tool: symbol/file navigation (defs/source/refs/callers/imports/importers).",
+        "notes": (
+            "Task-shaped meta-tool: symbol/file navigation (defs/source/refs/callers/imports/importers). "
+            "Root scans use bounded private snapshots; file imports parse bytes from the opened confined leaf."
+        ),
     },
     "tg_impact": {
         "mode": "meta",
@@ -185,7 +237,10 @@ _META_MCP_TOOL_CAPABILITIES: dict[str, dict[str, object]] = {
                 "embedded_fallback": False,
             },
         },
-        "notes": "Task-shaped meta-tool: symbol change-impact analysis (impact/blast_radius/blast_radius_plan/blast_radius_render).",
+        "notes": (
+            "Task-shaped meta-tool: symbol change-impact analysis (impact/blast_radius/"
+            "blast_radius_plan/blast_radius_render); source scans use bounded private snapshots."
+        ),
     },
     "tg_query": {
         "mode": "meta",
@@ -195,12 +250,17 @@ _META_MCP_TOOL_CAPABILITIES: dict[str, dict[str, object]] = {
             "search": {"native_required": False, "mutation": False, "embedded_fallback": False},
             "ast": {"native_required": False, "mutation": False, "embedded_fallback": False},
             "find": {"native_required": False, "mutation": False, "embedded_fallback": False},
-            "index": {"native_required": True, "mutation": False, "embedded_fallback": False},
+            "index": {
+                "native_required": False,
+                "mutation": False,
+                "embedded_fallback": False,
+                "available": False,
+            },
         },
         "notes": (
             "Task-shaped meta-tool: pattern/AST/whole-repo-semantic/trigram-index search "
-            "(text/search/ast/find/index). search aliases text; index requires a native tg binary "
-            "and fails closed (routing_reason='native-tg-unavailable') without one. Accepts "
+            "(text/search/ast/find/index). Source search uses bounded private snapshots; search "
+            "aliases text; the index action is unavailable on MCP until its root is retained. Accepts "
             "an optional workspace_roots (array of paths, each independently confined) to "
             "run the same action across multiple repo roots in one call, aggregated under "
             "results_by_root."
@@ -221,7 +281,7 @@ _META_MCP_TOOL_CAPABILITIES: dict[str, dict[str, object]] = {
         },
         "notes": (
             "Task-shaped meta-tool: repository context for edit planning "
-            "(pack/edit_plan/render/capsule). action='capsule' accepts the same optional "
+            "(pack/edit_plan/render/capsule), using bounded private source snapshots. action='capsule' accepts the same optional "
             "deadline (seconds) as `tg codemap --deadline`."
         ),
     },
@@ -235,7 +295,13 @@ _META_MCP_TOOL_CAPABILITIES: dict[str, dict[str, object]] = {
                 "mutation": False,
                 "embedded_fallback": False,
             },
-            "doctor": {"native_required": False, "mutation": False, "embedded_fallback": False},
+            "doctor": {
+                "native_required": False,
+                "mutation": False,
+                "embedded_fallback": False,
+                "available": False,
+                "unavailable_reason": "Workspace diagnostics do not yet consume a confined snapshot.",
+            },
             "devices": {"native_required": False, "mutation": False, "embedded_fallback": False},
             "fast_context": {
                 "native_required": False,
@@ -244,8 +310,10 @@ _META_MCP_TOOL_CAPABILITIES: dict[str, dict[str, object]] = {
             },
         },
         "notes": (
-            "Task-shaped meta-tool: codebase orientation, diagnostics, and parallel FastContext "
-            "exploration (orient/repo_map/doctor/devices/fast_context). Call action='orient' FIRST on an unfamiliar repo."
+            "Task-shaped meta-tool: codebase orientation and parallel FastContext exploration on "
+            "bounded private source snapshots. "
+            "The doctor action is currently unavailable until workspace probes consume a confined "
+            "snapshot. Call action='orient' FIRST on an unfamiliar repo."
         ),
     },
     "tg_session": {
@@ -264,47 +332,87 @@ _META_MCP_TOOL_CAPABILITIES: dict[str, dict[str, object]] = {
             "tg_session_file_importers",
         ],
         "actions": {
-            "open": {"native_required": False, "mutation": True, "embedded_fallback": False},
-            "list": {"native_required": False, "mutation": False, "embedded_fallback": False},
-            "show": {"native_required": False, "mutation": False, "embedded_fallback": False},
-            "refresh": {"native_required": False, "mutation": True, "embedded_fallback": False},
-            "context": {"native_required": False, "mutation": False, "embedded_fallback": False},
+            "open": {
+                "native_required": False,
+                "mutation": True,
+                "embedded_fallback": False,
+                "available": False,
+                "unavailable_reason": "Session creation does not yet persist a confined source snapshot.",
+            },
+            "list": {
+                "native_required": False,
+                "mutation": False,
+                "embedded_fallback": False,
+                "available": False,
+                "unavailable_reason": "Session indexes are not read from a retained confined snapshot.",
+            },
+            "show": {
+                "native_required": False,
+                "mutation": False,
+                "embedded_fallback": False,
+                "available": False,
+                "unavailable_reason": "Session payloads are not read from a retained confined snapshot.",
+            },
+            "refresh": {
+                "native_required": False,
+                "mutation": True,
+                "embedded_fallback": False,
+                "available": False,
+                "unavailable_reason": "Session refresh does not yet capture a confined source snapshot.",
+            },
+            "context": {
+                "native_required": False,
+                "mutation": False,
+                "embedded_fallback": False,
+                "available": False,
+                "unavailable_reason": "Session content actions do not yet consume a confined source snapshot.",
+            },
             "edit_plan": {
                 "native_required": False,
                 "mutation": False,
                 "embedded_fallback": False,
+                "available": False,
+                "unavailable_reason": "Session content actions do not yet consume a confined source snapshot.",
             },
             "context_render": {
                 "native_required": False,
                 "mutation": False,
                 "embedded_fallback": False,
+                "available": False,
+                "unavailable_reason": "Session content actions do not yet consume a confined source snapshot.",
             },
             "blast_radius": {
                 "native_required": False,
                 "mutation": False,
                 "embedded_fallback": False,
+                "available": False,
+                "unavailable_reason": "Session content actions do not yet consume a confined source snapshot.",
             },
             "blast_radius_plan": {
                 "native_required": False,
                 "mutation": False,
                 "embedded_fallback": False,
+                "available": False,
+                "unavailable_reason": "Session content actions do not yet consume a confined source snapshot.",
             },
             "blast_radius_render": {
                 "native_required": False,
                 "mutation": False,
                 "embedded_fallback": False,
+                "available": False,
+                "unavailable_reason": "Session content actions do not yet consume a confined source snapshot.",
             },
             "file_importers": {
                 "native_required": False,
                 "mutation": False,
                 "embedded_fallback": False,
+                "available": False,
+                "unavailable_reason": "Session content actions do not yet consume a confined source snapshot.",
             },
         },
         "notes": (
-            "Task-shaped meta-tool: cached repository-map session lifecycle and "
-            "session-scoped queries (open/list/show/refresh/context/edit_plan/"
-            "context_render/blast_radius/blast_radius_plan/blast_radius_render/"
-            "file_importers). action='open'/'refresh' write the session cache."
+            "Task-shaped meta-tool: list/show cached session data. Source-backed open, refresh, "
+            "and query actions are unavailable until sessions retain a confined source snapshot."
         ),
     },
     "tg_scan": {
@@ -339,7 +447,12 @@ _META_MCP_TOOL_CAPABILITIES: dict[str, dict[str, object]] = {
                 "mutation": False,
                 "embedded_fallback": False,
             },
-            "history": {"native_required": False, "mutation": False, "embedded_fallback": False},
+            "history": {
+                "native_required": False,
+                "mutation": False,
+                "embedded_fallback": False,
+                "available": False,
+            },
             "diff": {"native_required": False, "mutation": False, "embedded_fallback": False},
             "bundle_create": {
                 "native_required": False,
@@ -354,33 +467,59 @@ _META_MCP_TOOL_CAPABILITIES: dict[str, dict[str, object]] = {
         },
         "notes": (
             "Task-shaped meta-tool: rewrite audit manifest and review bundle operations "
-            "(manifest_verify/history/diff/bundle_create/bundle_verify). "
-            "action='bundle_create' writes a bundle file when output_path is supplied."
+            "(manifest_verify/diff/bundle_create/bundle_verify); history is unavailable on MCP "
+            "until its directory stays retained through traversal. "
+            "action='bundle_create' writes a bundle file when output_path is supplied; checkpoint_id "
+            "is refused until checkpoint bytes are bound."
         ),
     },
     "tg_checkpoint": {
         "mode": "meta",
         "composes": ["tg_checkpoint_create", "tg_checkpoint_list", "tg_checkpoint_undo"],
         "actions": {
-            "create": {"native_required": False, "mutation": True, "embedded_fallback": False},
-            "list": {"native_required": False, "mutation": False, "embedded_fallback": False},
-            "undo": {"native_required": False, "mutation": True, "embedded_fallback": False},
+            "create": {
+                "native_required": False,
+                "mutation": True,
+                "embedded_fallback": False,
+                "available": False,
+            },
+            "list": {
+                "native_required": False,
+                "mutation": False,
+                "embedded_fallback": False,
+                "available": False,
+            },
+            "undo": {
+                "native_required": False,
+                "mutation": True,
+                "embedded_fallback": False,
+                "available": False,
+            },
         },
-        "notes": "Task-shaped meta-tool: edit checkpoint lifecycle (create/list/undo). action='create'/'undo' write.",
+        "notes": "Checkpoint actions are unavailable until MCP can retain their scope through traversal and restore.",
     },
     "tg_rewrite": {
         "mode": "meta",
         "composes": ["tg_rewrite_plan", "tg_rewrite_apply", "tg_rewrite_diff"],
         "actions": {
-            "plan": {"native_required": False, "mutation": False, "embedded_fallback": True},
-            "apply": {"native_required": False, "mutation": True, "embedded_fallback": True},
+            "plan": {"native_required": True, "mutation": False, "embedded_fallback": False},
+            "apply": {
+                "native_required": True,
+                "mutation": True,
+                "embedded_fallback": False,
+                "unsupported_options": ["checkpoint", "lint_cmd", "test_cmd"],
+            },
             "diff": {"native_required": True, "mutation": False, "embedded_fallback": False},
         },
         "notes": (
             "Task-shaped meta-tool: native AST rewrite plan/apply/diff (plan/apply/diff). "
+            "All actions require standalone native tg because MCP primary-path capabilities "
+            "cannot be carried by the embedded fallback. Rewrite path must name one regular "
+            "single-link file; directory scans are refused until descendant identities are "
+            "retained through native discovery and rewrite. "
             "action='apply' is the mutation surface (writes files); action='diff' requires "
-            "a standalone native tg binary. lint_cmd/test_cmd stay gated by "
-            "TG_MCP_ALLOW_VALIDATION_COMMANDS exactly as on the legacy tg_rewrite_apply tool."
+            "a standalone native tg binary. Checkpoint and external lint/test options are "
+            "refused on the MCP file-scoped apply path."
         ),
     },
 }
@@ -416,8 +555,6 @@ def _build_mcp_tool_capabilities() -> dict[str, dict[str, object]]:
                         "verify",
                         "audit_manifest",
                         "audit_signing_key",
-                        "lint_cmd",
-                        "test_cmd",
                     ]
                     if name == "tg_rewrite_apply"
                     else []
@@ -439,6 +576,17 @@ def _build_mcp_tool_capabilities() -> dict[str, dict[str, object]]:
             }
             for name in _NATIVE_REQUIRED_MCP_TOOLS
         })
+        capabilities.update({
+            name: {
+                "mode": "unavailable",
+                "available": False,
+                "native_required": False,
+                "embedded_fallback": False,
+                "native_required_options": [],
+                "notes": reason,
+            }
+            for name, reason in _UNAVAILABLE_MCP_TOOLS.items()
+        })
         capabilities["tg_agent_capsule"]["notes"] = (
             "Runs without a standalone native tg binary for normal capsules; optional "
             "gpu_device_ids run a selected GPU evidence probe and report sidecar-routed "
@@ -454,6 +602,11 @@ def _build_mcp_tool_capabilities() -> dict[str, dict[str, object]]:
         }
         for name in _SINGLETON_MCP_TOOLS
     })
+    capabilities["tg_batch"]["notes"] = (
+        "Always-on tool: runs without a standalone native tg binary. Snapshot-backed batch items "
+        "share the four-slot, 512 MiB process budget; a saturated slot returns retryable "
+        "resource_limit."
+    )
     for name in _META_MCP_TOOLS:
         entry = dict(_META_MCP_TOOL_CAPABILITIES[name])
         actions = cast(dict[str, dict[str, object]], entry["actions"])
@@ -467,6 +620,33 @@ def _build_mcp_tool_capabilities() -> dict[str, dict[str, object]]:
         )
         entry["native_required_options"] = []
         capabilities[name] = entry
+    # Always-on singletons and legacy entries in _PYTHON_LOCAL_MCP_TOOLS must not overwrite
+    # a route's explicit fail-closed status.
+    for name, reason in _UNAVAILABLE_MCP_TOOLS.items():
+        if name in capabilities:
+            capabilities[name] = {
+                "mode": "unavailable",
+                "available": False,
+                "native_required": False,
+                "embedded_fallback": False,
+                "native_required_options": [],
+                "notes": reason,
+            }
+    snapshot_note = (
+        "Reads from a bounded private snapshot (64 MiB per file, 128 MiB per scan, 200,000 entries; four concurrent scans share a 512 MiB process budget). "
+        "Windows directory scopes require a local fixed NTFS volume; result paths map back to "
+        "the caller's source paths."
+    )
+    for name in _SNAPSHOT_MCP_TOOLS:
+        capability = capabilities.get(name)
+        if capability is not None and capability.get("mode") != "unavailable":
+            capability["notes"] = snapshot_note
+    if "tg_file_imports" in capabilities:
+        capabilities["tg_file_imports"]["notes"] = (
+            "Parses bytes read from the opened confined source file and reports raw imports only; "
+            "target resolution is marked incomplete because sibling modules and project config "
+            "are not read by caller path."
+        )
     return capabilities
 
 
@@ -501,6 +681,7 @@ def _mcp_capabilities_payload() -> dict[str, Any]:
         "native_tg": native_tg_payload,
         "embedded_rewrite": {
             "available": _self._embedded_rewrite_available(),
+            "mcp_fallback_available": False,
         },
         "tools": [
             {"name": name, **capability}
@@ -610,39 +791,42 @@ def tg_sql(
     from tensor_grep.cli.sql_query import sql_command
 
     try:
-        confined_path = str(_confine_mcp_path(path, label="path"))
+        with confined_mcp_scan_snapshot(path, label="path") as (_, snapshot):
+            buf = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(buf):
+                    sql_command(
+                        arg1=str(snapshot.scan_path),
+                        arg2=query,
+                        query_file=None,
+                        limit=limit,
+                        max_repo_files=max_repo_files,
+                        deadline=deadline,
+                        scan_deadline=scan_deadline,
+                        json_output=True,
+                    )
+            except (typer.Exit, SystemExit):
+                # sql_command emits its structured JSON before exiting on invalid SQL.
+                pass
+            raw = buf.getvalue().strip()
+            try:
+                parsed = json.loads(raw) if raw else {}
+            except json.JSONDecodeError:
+                parsed = {
+                    "error": {
+                        "code": "internal_error",
+                        "message": "sql_command returned invalid JSON",
+                    }
+                }
+            if isinstance(parsed, dict) and isinstance(parsed.get("error"), str):
+                parsed["error"] = {"code": "invalid_input", "message": parsed["error"]}
+            if isinstance(parsed, dict):
+                parsed = remap_mcp_snapshot_payload(parsed, snapshot)
     except PathConfinementError as exc:
-        return json.dumps(
-            {
-                "version": _json_output_version(),
-                "error": {"code": "invalid_input", "message": str(exc)},
-            },
-            indent=2,
-        )
-    buf = io.StringIO()
-    try:
-        with contextlib.redirect_stdout(buf):
-            sql_command(
-                arg1=confined_path,
-                arg2=query,
-                query_file=None,
-                limit=limit,
-                max_repo_files=max_repo_files,
-                deadline=deadline,
-                scan_deadline=scan_deadline,
-                json_output=True,
-            )
-    except (typer.Exit, SystemExit):
-        pass
-    raw = buf.getvalue().strip()
-    try:
-        parsed = json.loads(raw) if raw else {}
-    except json.JSONDecodeError:
-        parsed = {
-            "error": {"code": "internal_error", "message": "sql_command returned invalid JSON"}
-        }
-    if isinstance(parsed, dict) and isinstance(parsed.get("error"), str):
-        parsed["error"] = {"code": "invalid_input", "message": parsed["error"]}
+        parsed = {"error": {"code": "invalid_input", "message": str(exc)}}
+    except Exception as exc:
+        _log_tool_exception("tg_sql", exc)
+        parsed = _sanitized_tool_error("tg_sql", exc)
     return _self._inject_mcp_contract_fields(json.dumps(parsed, indent=2))
 
 

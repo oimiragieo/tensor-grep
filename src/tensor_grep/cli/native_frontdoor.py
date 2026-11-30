@@ -1,43 +1,50 @@
 """The managed native front door: PyPI version discovery, asset install, Windows launcher repair.
 
-Split out of `cli/main.py` (see `src/tensor_grep/cli/_main_binding.py`). Everything
-`tg upgrade` / `tg repair-launcher` need in order to put a verified native `tg` binary on PATH
-and keep a stale Python-Scripts launcher from shadowing it: PyPI candidate-version discovery,
-checksum-gated asset download, the managed metadata file, the Windows `tg.exe` COM-bridge and
-Scripts-launcher scans, the user-PATH reordering, and the scheduled background refresh.
-
-`_self` is `cli/main.py`'s module object, imported from `cli/_main_binding`. Every reference
-here to a symbol that still lives in `main.py` goes through it -- `_self.subprocess` (patched
-on `main` to stub external processes), `_self._MAX_NATIVE_ASSET_DOWNLOAD_BYTES` (patched to a
-small value to exercise the download cap), and the `_doctor_*` launcher helpers that now live
-in `cli/doctor_report.py` and are re-exported by `main`. Read `cli/_main_binding`'s docstring
-before adding a bare cross-module reference.
+Split out of `cli/main.py` (see `cli/_main_binding.py`). It owns verified asset installation,
+managed metadata, Windows launcher repair, PATH ordering, and scheduled background refresh.
+`_self` is `cli/main.py`'s module object; symbols remaining there go through it so tests can patch
+subprocesses, download limits, and re-exported doctor helpers consistently.
+Read `cli/_main_binding`'s docstring before adding a bare cross-module reference.
 """
 
+import hashlib
 import json
 import logging
 import os
 import re
+import stat
 import sys
+import tempfile
 import time
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
 import typer
 
-from tensor_grep.cli._index_lock import atomic_write_bytes_anchored
+from tensor_grep.cli._index_lock import atomic_write_bytes_anchored, atomic_write_bytes_confined
 from tensor_grep.cli._main_binding import _self as _self
 from tensor_grep.cli.freshness_process import capture_probe as _capture_freshness_probe
-from tensor_grep.cli.managed_runtime_selection import ManagedRuntimeSelection, encode_selection
+from tensor_grep.cli.managed_runtime_activation import (
+    _ACTIVATION_WORKER_PROGRAM as _ACTIVATION_WORKER_PROGRAM,
+)
+from tensor_grep.cli.managed_runtime_selection import (  # noqa: F401 - compatibility facade
+    ManagedRuntimeSelection,
+    encode_selection,
+)
+from tensor_grep.cli.native_download_stream import download_bytes as _download_bytes
+from tensor_grep.cli.native_download_stream import (
+    download_to_open_file as _download_to_open_file,
+)
+from tensor_grep.cli.native_download_stream import isolated_subprocess_environment
 from tensor_grep.cli.runtime_paths import native_frontdoor_metadata_path
 from tensor_grep.cli.subprocess_policy import decode_diagnostic_output, decode_protocol_output
 from tensor_grep.cli.windows_parent_process import (
-    _canonical_windows_path,
-    _open_native_parent_handle,
+    _canonical_windows_path,  # noqa: F401 - compatibility facade
+    _open_native_parent_handle,  # noqa: F401 - compatibility facade
 )
-from tensor_grep.io import windows_publication
+from tensor_grep.io import confined
 
 _PYPI_JSON_URL = "https://pypi.org/pypi/tensor-grep/json"
 _LOGGER = logging.getLogger(__name__)
@@ -52,6 +59,11 @@ _PYPI_SIMPLE_ANCHOR_RE = re.compile(
 )
 _NATIVE_FRONTDOOR_FLAVOR_ENV = "TENSOR_GREP_NATIVE_FRONTDOOR_FLAVOR"
 _NATIVE_FRONTDOOR_REQUESTED_FLAVOR_ENV = "TG_NATIVE_FRONTDOOR_REQUESTED_FLAVOR"
+_NATIVE_CHECKSUMS_MAX_BYTES = 1024 * 1024
+_NATIVE_CHECKSUMS_DEADLINE_SECONDS = 30.0
+_NATIVE_ASSET_DEADLINE_SECONDS = 120.0
+_TARGET_VERSION_PROBE_TIMEOUT_SECONDS = 30.0
+_NATIVE_METADATA_MAX_BYTES = 64 * 1024
 
 
 @dataclass(frozen=True)
@@ -67,6 +79,20 @@ class _NativeFrontdoorInstallResult:
     asset_name: str
     requested_flavor: str = "cpu"
     downgrade_reason: str | None = None
+
+
+@dataclass
+class _NativePublicationTarget:
+    """A bounded preimage plus the identities required for safe rollback."""
+
+    root: Path
+    path: Path
+    parent_identity: tuple[int, int]
+    previous_identity: tuple[int, int] | None
+    previous_bytes: bytes | None
+    previous_mode: int | None
+    managed_parent: str | None = None
+    published_identity: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -176,28 +202,24 @@ def _candidate_versions_from_pip_index_output(output: str) -> list[str]:
 
 
 def _candidate_versions_from_pip_index(timeout_seconds: float) -> list[str]:
+    from tensor_grep.cli.pip_isolation import config_blind_pip_command
     from tensor_grep.cli.subprocess_policy import decode_protocol_output
 
-    env = os.environ.copy()
-    env.setdefault("PIP_DISABLE_PIP_VERSION_CHECK", "1")
     try:
         stdout, stderr = _capture_freshness_probe(
-            [
+            config_blind_pip_command(
                 sys.executable,
-                "-I",
-                "-X",
-                "utf8",
-                "-m",
-                "pip",
-                "index",
-                "versions",
-                "tensor-grep",
-                "--no-cache-dir",
-                "--index-url",
-                "https://pypi.org/simple",
-            ],
+                [
+                    "index",
+                    "versions",
+                    "tensor-grep",
+                    "--no-cache-dir",
+                    "--index-url",
+                    "https://pypi.org/simple",
+                ],
+            ),
             timeout_seconds=timeout_seconds,
-            env=env,
+            env=isolated_subprocess_environment(sys.executable),
         )
         # Both streams are parsed for versions, so neither is merely diagnostic text.
         output = "\n".join(decode_protocol_output(part) for part in (stdout, stderr))
@@ -231,6 +253,7 @@ def _candidate_versions_from_pypi_indices(
                 json.dumps(request),
             ],
             timeout_seconds=timeout_seconds,
+            env=isolated_subprocess_environment(sys.executable),
         )
     except OSError:
         _LOGGER.debug("doctor freshness HTTP worker failed", exc_info=True)
@@ -286,15 +309,15 @@ def _latest_pypi_tensor_grep_version(timeout_seconds: float = 15.0) -> str | Non
 
 
 def _verify_target_python_tensor_grep_version(python_executable: str) -> str:
-    probe_code = (
-        "import importlib.metadata as m; import tensor_grep; print(m.version('tensor-grep'))"
-    )
+    probe_code = "import importlib.metadata as m; print(m.version('tensor-grep'))"
     try:
         result = _self.subprocess.run(
-            [python_executable, "-c", probe_code],
+            [python_executable, "-I", "-c", probe_code],
             capture_output=True,
             text=False,
             check=True,
+            env=isolated_subprocess_environment(python_executable),
+            timeout=_TARGET_VERSION_PROBE_TIMEOUT_SECONDS,
         )
     except FileNotFoundError as exc:
         raise RuntimeError(f"post-upgrade verification failed: {exc}") from exc
@@ -303,6 +326,8 @@ def _verify_target_python_tensor_grep_version(python_executable: str) -> str:
         stdout = decode_diagnostic_output(exc.stdout).strip()
         combined = stderr or stdout or str(exc)
         raise RuntimeError(f"post-upgrade verification failed: {combined}") from exc
+    except _self.subprocess.TimeoutExpired as exc:
+        raise RuntimeError("post-upgrade verification exceeded its 30s deadline") from exc
 
     try:
         version = decode_protocol_output(result.stdout).strip().splitlines()
@@ -381,49 +406,37 @@ def _native_frontdoor_download_candidates(
 
 
 def _managed_native_frontdoor_path_from_env() -> Path | None:
-    native_env = os.environ.get("TG_NATIVE_TG_BINARY")
-    sidecar_env = os.environ.get("TG_SIDECAR_PYTHON") or sys.executable
-    if not sidecar_env:
-        return None
+    """Resolve the writable front door from the verified running managed runtime.
 
-    sidecar_python = Path(sidecar_env).expanduser()
-    if sidecar_python.parent.name.lower() not in {"scripts", "bin"}:
-        return None
-    venv_root = sidecar_python.parent.parent
-    if venv_root.name != ".venv":
-        return None
-    install_root = venv_root.parent
-    if install_root.name != ".tensor-grep":
-        return None
-    binary_name = "tg.exe" if sys.platform.startswith("win") else "tg-native"
-    expected_native_path = install_root / "bin" / binary_name
-    native_path = Path(native_env).expanduser() if native_env else expected_native_path
+    The compatibility name remains private-call stable, but environment paths are read/execute
+    hints only and never grant installer write authority.
+    """
+    if not sys.platform.startswith("win"):
+        try:
+            executable = Path(sys.executable).expanduser().absolute()
+        except (AttributeError, OSError, RuntimeError):
+            return None
+        bin_dir = executable.parent
+        venv = bin_dir.parent
+        install_root = venv.parent
+        if (
+            bin_dir.name != "bin"
+            or venv.name != ".venv"
+            or install_root.name != ".tensor-grep"
+            or not executable.name.casefold().startswith("python")
+        ):
+            return None
+        return install_root / "bin" / "tg-native"
     try:
-        native_parent = native_path.parent.resolve()
-        expected_parent = expected_native_path.parent.resolve()
-    except OSError:
-        return expected_native_path
-    if native_parent != expected_parent:
-        return expected_native_path
-    return native_path
+        install_root = managed_windows_install_root(sys.executable)
+    except (AttributeError, OSError, RuntimeError):
+        return None
+    return install_root / "bin" / "tg.exe" if install_root is not None else None
 
 
 def _managed_native_frontdoor_path() -> Path | None:
     native_path = _managed_native_frontdoor_path_from_env()
-    if native_path is not None:
-        return native_path
-    if not sys.platform.startswith("win"):
-        return None
-    try:
-        if not Path(sys.executable).expanduser().is_absolute():
-            return None
-    except RuntimeError:
-        return None
-    managed_bin_dir = _windows_managed_native_bin_dir()
-    if managed_bin_dir is None:
-        return None
-    native_path = managed_bin_dir / "tg.exe"
-    return native_path if native_path.is_file() else None
+    return native_path if native_path is not None and native_path.is_file() else None
 
 
 def _download_native_frontdoor_asset(
@@ -448,26 +461,19 @@ def _download_native_frontdoor_asset(
         flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
         fd = os.open(destination, flags, 0o600)
     guard: int | None = None
-    total = 0
     transfer_error: BaseException | None = None
     try:
         try:
             with os.fdopen(fd, "wb", closefd=False) as output:
-                from tensor_grep.cli.runtime_paths import urlopen_with_trusted_tls
-
-                with urlopen_with_trusted_tls(url, timeout=60) as response:
-                    while True:
-                        chunk = response.read(1024 * 1024)
-                        if not chunk:
-                            break
-                        total += len(chunk)
-                        # Content-Length is untrusted; cap the bytes actually read.
-                        if total > _self._MAX_NATIVE_ASSET_DOWNLOAD_BYTES:
-                            raise RuntimeError(
-                                f"Native asset download exceeded {_self._MAX_NATIVE_ASSET_DOWNLOAD_BYTES} bytes "
-                                f"(possible oversized or malicious response): {url}"
-                            )
-                        output.write(chunk)
+                deadline = time.monotonic() + _NATIVE_ASSET_DEADLINE_SECONDS
+                _download_to_open_file(
+                    url,
+                    output.fileno(),
+                    max_bytes=_self._MAX_NATIVE_ASSET_DOWNLOAD_BYTES,
+                    deadline=deadline,
+                    label="Native asset",
+                    request_timeout=60.0,
+                )
         except BaseException as exc:
             transfer_error = exc
             raise
@@ -517,13 +523,17 @@ def _native_frontdoor_checksums_url(version: str) -> str:
 
 def _fetch_native_frontdoor_checksums(version: str) -> str | None:
     """Fetch the published CHECKSUMS.txt manifest for a release, or None if unavailable."""
-    from tensor_grep.cli.runtime_paths import urlopen_with_trusted_tls
-
     url = _native_frontdoor_checksums_url(version)
     try:
-        with urlopen_with_trusted_tls(url, timeout=30) as response:
-            raw: bytes = response.read()
-            return raw.decode("utf-8")
+        deadline = time.monotonic() + _NATIVE_CHECKSUMS_DEADLINE_SECONDS
+        raw = _download_bytes(
+            url,
+            max_bytes=_NATIVE_CHECKSUMS_MAX_BYTES,
+            deadline=deadline,
+            label="Native checksums",
+            request_timeout=30.0,
+        )
+        return raw.decode("utf-8")
     except Exception:
         return None
 
@@ -581,12 +591,334 @@ def _native_frontdoor_downgrade_reason(
     return f"no {requested_flavor.upper()} asset is published for this platform"
 
 
-def _write_native_frontdoor_metadata(
-    destination: Path,
+def _native_tg_version_from_verified_bytes(data: bytes, test_path: Path) -> str | None:
+    """Execute a privately pinned copy so a pathname swap cannot change the probe."""
+    from tensor_grep.cli import runtime_paths
+    from tensor_grep.cli.frontdoor_hops import probe_env
+
+    # Existing unit seams patch the public alias. Preserve that seam without weakening the
+    # production path, where the alias is the exact runtime_paths function object.
+    if _self._native_tg_version is not runtime_paths._native_tg_version:
+        return _self._native_tg_version(test_path)
+    if sys.platform == "win32" and os.name == "nt":
+        from tensor_grep.cli import session_daemon_winsec as winsec
+        from tensor_grep.io import windows_publication
+
+        sid = winsec.current_user_sid()
+        if sid is None:
+            return None
+        with tempfile.TemporaryDirectory(prefix="tensor-grep-native-probe-") as temporary:
+            parent = Path(temporary)
+            parent_handle = winsec.open_no_follow(str(parent), directory=True, share=1)
+            if parent_handle is None:
+                return None
+            descriptor: int | None = None
+            try:
+                candidate = parent / "tg-probe.exe"
+                descriptor = windows_publication.open_temporary(candidate, restrict_to_sid=sid)
+                with os.fdopen(descriptor, "wb", closefd=False) as output:
+                    output.write(data)
+                    output.flush()
+                    os.fsync(output.fileno())
+                return _self._native_tg_version(candidate)
+            finally:
+                if descriptor is not None:
+                    try:
+                        windows_publication.discard_open(descriptor)
+                    finally:
+                        os.close(descriptor)
+                winsec.close_handle(parent_handle)
+    child_env = probe_env()
+    if child_env is None:
+        return None
+    try:
+        with tempfile.TemporaryFile() as executable:
+            executable.write(data)
+            executable.flush()
+            fchmod = getattr(os, "fchmod", None)
+            if fchmod is None:
+                return None
+            fchmod(executable.fileno(), 0o700)
+            executable.seek(0)
+            descriptor_path = (
+                Path(f"/proc/self/fd/{executable.fileno()}")
+                if sys.platform.startswith("linux")
+                else Path(f"/dev/fd/{executable.fileno()}")
+            )
+            result = _self.subprocess.run(
+                [str(descriptor_path), "--version"],
+                env=child_env,
+                stdin=_self.subprocess.DEVNULL,
+                capture_output=True,
+                text=False,
+                timeout=2,
+                pass_fds=(executable.fileno(),),
+            )
+    except Exception:
+        return None
+    if result.returncode != 0:
+        return None
+    try:
+        stdout = decode_protocol_output(result.stdout)
+    except UnicodeDecodeError:
+        return None
+    return next((line.strip() for line in stdout.splitlines() if line.strip()), None)
+
+
+def _capture_native_publication_target(
+    path: Path,
     *,
-    version: str,
-    candidate: _NativeFrontdoorAssetCandidate,
+    max_bytes: int,
+    managed_parent: str | None = None,
+) -> _NativePublicationTarget:
+    """Snapshot one regular, single-link target without trusting a later path lookup."""
+    path = Path(os.path.abspath(path))
+    root = path.parent
+    parent_identity = confined.confined_parent_identity(root, path)
+    previous_identity: tuple[int, int] | None = None
+    previous_bytes: bytes | None = None
+    previous_mode: int | None = None
+    if os.path.lexists(path):
+        info = path.lstat()
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & 0x400
+            or info.st_nlink != 1
+        ):
+            raise OSError(f"native publication refuses linked target: {path}")
+        if info.st_size > max_bytes:
+            raise OSError(f"native publication target exceeds {max_bytes} bytes: {path}")
+        previous_identity = (info.st_dev, info.st_ino)
+        previous_mode = stat.S_IMODE(info.st_mode) if os.name != "nt" else None
+        previous_bytes = confined.read_confined(
+            root,
+            path,
+            max_bytes,
+            require_single_link=True,
+        )
+        current = path.lstat()
+        if (
+            (current.st_dev, current.st_ino) != previous_identity
+            or current.st_nlink != 1
+            or (previous_mode is not None and stat.S_IMODE(current.st_mode) != previous_mode)
+        ):
+            raise OSError(f"native publication target changed during snapshot: {path}")
+    if confined.confined_parent_identity(root, path) != parent_identity:
+        raise OSError(f"native publication parent changed during snapshot: {path.parent}")
+    return _NativePublicationTarget(
+        root=root,
+        path=path,
+        parent_identity=parent_identity,
+        previous_identity=previous_identity,
+        previous_bytes=previous_bytes,
+        previous_mode=previous_mode,
+        managed_parent=managed_parent,
+    )
+
+
+def _capture_owned_native_temporary(path: Path) -> tuple[Path, tuple[int, int], tuple[int, int]]:
+    """Bind later temporary cleanup to the parent and leaf created by this attempt."""
+    path = Path(os.path.abspath(path))
+    root = path.parent
+    parent_identity = confined.confined_parent_identity(root, path)
+    info = path.lstat()
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or getattr(info, "st_file_attributes", 0) & 0x400
+        or info.st_nlink != 1
+    ):
+        raise OSError(f"native download temporary is not a private regular file: {path}")
+    file_identity = (info.st_dev, info.st_ino)
+    if confined.confined_parent_identity(root, path) != parent_identity:
+        raise OSError(f"native download temporary parent changed: {path.parent}")
+    return root, parent_identity, file_identity
+
+
+def _verify_owned_native_temporary(
+    path: Path,
+    receipt: tuple[Path, tuple[int, int], tuple[int, int]],
 ) -> None:
+    root, parent_identity, file_identity = receipt
+    if confined.confined_parent_identity(root, path) != parent_identity:
+        raise OSError(f"native download temporary parent changed: {path.parent}")
+    info = path.lstat()
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or getattr(info, "st_file_attributes", 0) & 0x400
+        or info.st_nlink != 1
+        or (info.st_dev, info.st_ino) != file_identity
+    ):
+        raise OSError(f"native download temporary leaf changed: {path}")
+
+
+def _publish_native_publication_target(
+    target: _NativePublicationTarget,
+    data: bytes,
+    *,
+    mode: int | None = None,
+) -> tuple[int, int]:
+    """Publish one transaction member and retain the new leaf's identity receipt."""
+
+    def _prepare_temporary(descriptor: int, _temporary: Path) -> None:
+        if mode is not None:
+            fchmod = getattr(os, "fchmod", None)
+            if fchmod is None:
+                raise OSError("native publication cannot set executable mode on this platform")
+            fchmod(descriptor, mode)
+
+    def _record_publication() -> None:
+        # ``publish_confined`` invokes this immediately after the rename/link, before any
+        # post-publication verification can raise. The finally path therefore always knows
+        # which exact leaf it may roll back.
+        if target.published_identity is None:
+            raise OSError("native publication identity was not captured before publication")
+
+    published_identity: tuple[int, int] | None = None
+
+    def _capture_identity(descriptor: int, _temporary: Path) -> None:
+        nonlocal published_identity
+        info = os.fstat(descriptor)
+        published_identity = (info.st_dev, info.st_ino)
+        _prepare_temporary(descriptor, _temporary)
+        if target.managed_parent is not None:
+            _validate_managed_publication_descriptor(
+                descriptor,
+                target.managed_parent,
+                _temporary.name,
+            )
+
+    def _commit_identity() -> None:
+        target.published_identity = published_identity
+        _record_publication()
+
+    try:
+        identity = atomic_write_bytes_confined(
+            target.root,
+            target.path,
+            data,
+            replace=target.previous_identity is not None,
+            expected_parent_identity=target.parent_identity,
+            expected_file_identity=target.previous_identity,
+            temp_ready=_capture_identity,
+            after_publish=_commit_identity,
+        )
+    except BaseException as publication_error:
+        # An asynchronous exception can arrive after the rename/link but before
+        # ``after_publish`` records the receipt. Reconcile only the exact prepared inode under
+        # the pinned parent; rollback may then touch that object and no replacement.
+        if target.published_identity is None and published_identity is not None:
+            try:
+                info = target.path.lstat()
+                if (
+                    confined.confined_parent_identity(target.root, target.path)
+                    == target.parent_identity
+                    and stat.S_ISREG(info.st_mode)
+                    and not getattr(info, "st_file_attributes", 0) & 0x400
+                    and info.st_nlink == 1
+                    and (info.st_dev, info.st_ino) == published_identity
+                ):
+                    target.published_identity = published_identity
+            except BaseException as reconciliation_error:
+                publication_error.add_note(
+                    "native publication receipt reconciliation failed: "
+                    f"{type(reconciliation_error).__name__}: {reconciliation_error}"
+                )
+        raise
+    if target.published_identity != identity:
+        raise OSError("native publication returned a different identity receipt")
+    return identity
+
+
+def _rollback_native_publication_target(target: _NativePublicationTarget) -> None:
+    """Restore one transaction member only while its published identities still match."""
+    published_identity = target.published_identity
+    if published_identity is None:
+        return
+    if target.previous_bytes is None:
+        confined.unlink_confined(
+            target.root,
+            target.path,
+            expected_parent_identity=target.parent_identity,
+            expected_file_identity=published_identity,
+        )
+        target.published_identity = None
+        return
+    _publish_native_publication_target(
+        _NativePublicationTarget(
+            root=target.root,
+            path=target.path,
+            parent_identity=target.parent_identity,
+            previous_identity=published_identity,
+            previous_bytes=None,
+            previous_mode=None,
+            managed_parent=target.managed_parent,
+        ),
+        target.previous_bytes,
+        mode=target.previous_mode,
+    )
+    target.published_identity = None
+
+
+def _verify_native_publication_target(target: _NativePublicationTarget) -> None:
+    published_identity = target.published_identity
+    if published_identity is None:
+        raise OSError(f"native publication has no identity receipt: {target.path}")
+    if confined.confined_parent_identity(target.root, target.path) != target.parent_identity:
+        raise OSError(f"native publication parent changed: {target.path.parent}")
+    info = target.path.lstat()
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or getattr(info, "st_file_attributes", 0) & 0x400
+        or info.st_nlink != 1
+        or (info.st_dev, info.st_ino) != published_identity
+    ):
+        raise OSError(f"native publication leaf changed: {target.path}")
+    if target.managed_parent is not None:
+        from tensor_grep.cli import session_daemon_winsec as winsec
+
+        handle = winsec.open_no_follow(str(target.path), share=1)
+        if handle is None:
+            raise OSError(f"managed native publication cannot be pinned: {target.path}")
+        try:
+            _validate_managed_leaf_handle(
+                handle,
+                target.managed_parent,
+                target.path.name,
+            )
+        finally:
+            winsec.close_handle(handle)
+
+
+def _read_native_publication_target(target: _NativePublicationTarget, *, max_bytes: int) -> bytes:
+    _verify_native_publication_target(target)
+    data = confined.read_confined(
+        target.root,
+        target.path,
+        max_bytes,
+        require_single_link=True,
+    )
+    _verify_native_publication_target(target)
+    return data
+
+
+def _rollback_native_publication_transaction(
+    targets: list[_NativePublicationTarget],
+    original: BaseException,
+) -> None:
+    failures: list[BaseException] = []
+    for target in reversed(targets):
+        try:
+            _rollback_native_publication_target(target)
+        except BaseException as rollback_error:
+            rollback_error.add_note(f"while rolling back native publication target {target.path}")
+            failures.append(rollback_error)
+    if failures:
+        raise BaseExceptionGroup("native publication rollback failed", failures) from original
+
+
+def _native_frontdoor_metadata_bytes(
+    *, version: str, candidate: _NativeFrontdoorAssetCandidate
+) -> bytes:
     metadata = {
         "artifact": "tensor_grep_native_frontdoor_metadata",
         "asset_flavor": candidate.flavor,
@@ -594,11 +926,25 @@ def _write_native_frontdoor_metadata(
         "requested_asset_flavor": _requested_native_frontdoor_flavor(),
         "version": version,
     }
+    return (json.dumps(metadata, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
+def _write_native_frontdoor_metadata(
+    destination: Path,
+    *,
+    version: str,
+    candidate: _NativeFrontdoorAssetCandidate,
+    _transaction_target: _NativePublicationTarget | None = None,
+) -> tuple[int, int] | None:
+    payload = _native_frontdoor_metadata_bytes(version=version, candidate=candidate)
+    if _transaction_target is not None:
+        return _publish_native_publication_target(_transaction_target, payload)
     # The predictable sidecar path requires the shared symlink-refusing publisher.
     atomic_write_bytes_anchored(
         native_frontdoor_metadata_path(destination),
-        (json.dumps(metadata, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+        payload,
     )
+    return None
 
 
 def _install_release_native_frontdoor(
@@ -667,6 +1013,7 @@ def _install_release_native_frontdoor_impl(
     from tensor_grep.cli.native_download_guard import (
         NativeDownloadCleanupError,
         dispose_guarded,
+        hold_asset_identity,
         hold_private_asset,
         publish_fresh_asset,
         read_verified_asset,
@@ -678,106 +1025,159 @@ def _install_release_native_frontdoor_impl(
         temp_path = destination.with_name(f"{destination.name}.{uuid4().hex}.tmp")
         guard: int | None = None
         downloaded = False
+        temp_cleanup_receipt: tuple[Path, tuple[int, int], tuple[int, int]] | None = None
         publication_attempted = False
         try:
             try:
-                if sys.platform == "win32" and os.name == "nt":
-                    candidate_guard = _self._download_native_frontdoor_asset(
-                        url, temp_path, retain_guard=True
+                candidate_guard = _self._download_native_frontdoor_asset(
+                    url, temp_path, retain_guard=True
+                )
+                if type(candidate_guard) is not int:
+                    raise NativeDownloadCleanupError(
+                        "native download identity unavailable; temporary may remain"
                     )
-                    if type(candidate_guard) is not int:
-                        raise NativeDownloadCleanupError(
-                            "native download identity unavailable; temporary may remain"
-                        )
-                    try:
-                        os.fstat(candidate_guard)
-                    except OSError as exc:
-                        raise NativeDownloadCleanupError(
-                            "native download identity invalid; temporary may remain"
-                        ) from exc
-                    guard = candidate_guard
-                else:
-                    _self._download_native_frontdoor_asset(url, temp_path)
+                try:
+                    os.fstat(candidate_guard)
+                except OSError as exc:
+                    raise NativeDownloadCleanupError(
+                        "native download identity invalid; temporary may remain"
+                    ) from exc
+                guard = candidate_guard
+                if sys.platform != "win32" or os.name != "nt":
                     downloaded = True
+                    temp_cleanup_receipt = _capture_owned_native_temporary(temp_path)
             except NativeDownloadCleanupError:
                 raise
             except Exception as exc:
                 download_errors.append(f"{candidate.flavor} asset unavailable: {exc}")
                 continue
-            if _managed_parent is not None and guard is None:
-                raise NativeDownloadCleanupError("managed native asset identity is unavailable")
+            if guard is None:
+                raise NativeDownloadCleanupError("native asset identity is unavailable")
             source = (
                 hold_private_asset(temp_path, guard, _managed_parent)
                 if _managed_parent is not None and guard is not None
-                else nullcontext(None)
+                else hold_asset_identity(temp_path, guard)
             )
             with source as pin:
-                checksum_error = _self._native_frontdoor_checksum_error(
-                    temp_path, candidate.asset_name, checksums_text
-                )
-                if checksum_error is not None:
-                    download_errors.append(f"{candidate.flavor} asset {checksum_error}")
+                expected = _self._expected_asset_sha256(checksums_text, candidate.asset_name)
+                if expected is None:
+                    download_errors.append(
+                        f"{candidate.flavor} asset missing checksum for {candidate.asset_name}"
+                    )
                     continue
-                if not sys.platform.startswith("win"):
-                    temp_path.chmod(0o755)
-                temp_version = _self._native_tg_version(temp_path)
+                try:
+                    candidate_bytes = read_verified_asset(
+                        pin, _self._MAX_NATIVE_ASSET_DOWNLOAD_BYTES, expected
+                    )
+                except NativeDownloadCleanupError:
+                    download_errors.append(f"{candidate.flavor} asset checksum mismatch")
+                    continue
+                temp_version = _native_tg_version_from_verified_bytes(candidate_bytes, temp_path)
                 if not _self._native_tg_version_matches(version, temp_version):
                     download_errors.append(
                         f"{candidate.flavor} asset failed smoke test: downloaded native tg "
                         f"front door reported {temp_version or 'no version'} instead of {version}"
                     )
                     continue
-                if pin is not None:
-                    expected = _self._expected_asset_sha256(checksums_text, candidate.asset_name)
-                    candidate_bytes = read_verified_asset(
-                        pin, _self._MAX_NATIVE_ASSET_DOWNLOAD_BYTES, expected
-                    )
-                else:
-                    candidate_bytes = temp_path.read_bytes()
+                # Publish only a final read of the held object after its smoke probe.
+                candidate_bytes = read_verified_asset(
+                    pin, _self._MAX_NATIVE_ASSET_DOWNLOAD_BYTES, expected
+                )
+                if temp_cleanup_receipt is not None:
+                    _verify_owned_native_temporary(temp_path, temp_cleanup_receipt)
+            binary_target = _capture_native_publication_target(
+                destination,
+                max_bytes=_self._MAX_NATIVE_ASSET_DOWNLOAD_BYTES,
+                managed_parent=_managed_parent,
+            )
+            metadata_target = _capture_native_publication_target(
+                native_frontdoor_metadata_path(destination),
+                max_bytes=_NATIVE_METADATA_MAX_BYTES,
+                managed_parent=_managed_parent,
+            )
+            transaction_targets = [binary_target, metadata_target]
+            fresh_hold: ExitStack | None = None
+            verification_error: str | None = None
             publication_attempted = True
-            if _fresh_destination:
-                assert _managed_parent is not None and _managed_held is not None
-                publish_fresh_asset(destination, candidate_bytes, _managed_parent, _managed_held)
-            else:
-                previous_bytes = destination.read_bytes() if destination.exists() else None
-                install_mode = None if sys.platform.startswith("win") else 0o755
-                atomic_write_bytes_anchored(destination, candidate_bytes, mode=install_mode)
+            try:
+                if _fresh_destination:
+                    assert _managed_parent is not None and _managed_held is not None
+                    fresh_hold = ExitStack()
+                    publish_fresh_asset(destination, candidate_bytes, _managed_parent, fresh_hold)
+                    published = destination.lstat()
+                    binary_target.published_identity = (published.st_dev, published.st_ino)
+                    _verify_native_publication_target(binary_target)
+                else:
+                    install_mode = None if sys.platform.startswith("win") else 0o755
+                    _publish_native_publication_target(
+                        binary_target,
+                        candidate_bytes,
+                        mode=install_mode,
+                    )
+                _verify_native_publication_target(binary_target)
                 if verify_destination:
-                    installed_version = _self._native_tg_version(destination)
+                    installed_bytes = _read_native_publication_target(
+                        binary_target,
+                        max_bytes=_self._MAX_NATIVE_ASSET_DOWNLOAD_BYTES,
+                    )
+                    installed_version = _native_tg_version_from_verified_bytes(
+                        installed_bytes,
+                        destination,
+                    )
+                    _verify_native_publication_target(binary_target)
                     if not _self._native_tg_version_matches(version, installed_version):
-                        if previous_bytes is not None:
-                            atomic_write_bytes_anchored(
-                                destination, previous_bytes, mode=install_mode
-                            )
-                        else:
-                            destination.unlink(missing_ok=True)
-                        download_errors.append(
+                        verification_error = (
                             f"{candidate.flavor} asset failed install verification: installed native "
                             f"tg front door reported {installed_version or 'no version'} instead of "
                             f"{version}"
                         )
-                        continue
                 else:
-                    checksum_error = _self._native_frontdoor_checksum_error(
-                        destination, candidate.asset_name, checksums_text
+                    installed_bytes = _read_native_publication_target(
+                        binary_target,
+                        max_bytes=_self._MAX_NATIVE_ASSET_DOWNLOAD_BYTES,
                     )
-                    if checksum_error is not None:
-                        if previous_bytes is not None:
-                            atomic_write_bytes_anchored(
-                                destination, previous_bytes, mode=install_mode
-                            )
-                        else:
-                            destination.unlink(missing_ok=True)
-                        download_errors.append(
+                    installed_digest = hashlib.sha256(installed_bytes).hexdigest()
+                    if installed_digest != expected:
+                        verification_error = (
                             f"{candidate.flavor} asset failed install checksum verification: "
-                            f"{checksum_error}"
+                            f"checksum mismatch for {candidate.asset_name}"
                         )
-                        continue
-            _self._write_native_frontdoor_metadata(
-                destination,
-                version=version,
-                candidate=candidate,
-            )
+                if verification_error is not None:
+                    if fresh_hold is not None:
+                        fresh_hold.close()
+                        fresh_hold = None
+                    _rollback_native_publication_transaction(
+                        transaction_targets,
+                        RuntimeError(verification_error),
+                    )
+                    download_errors.append(verification_error)
+                    continue
+                _self._write_native_frontdoor_metadata(
+                    destination,
+                    version=version,
+                    candidate=candidate,
+                    _transaction_target=metadata_target,
+                )
+                _verify_native_publication_target(binary_target)
+                if metadata_target.published_identity is not None:
+                    _verify_native_publication_target(metadata_target)
+                if fresh_hold is not None:
+                    transferred = fresh_hold.pop_all()
+                    try:
+                        assert _managed_held is not None
+                        _managed_held.callback(transferred.close)
+                    except BaseException:
+                        transferred.close()
+                        raise
+            except BaseException as exc:
+                if fresh_hold is not None:
+                    fresh_hold.close()
+                    fresh_hold = None
+                _rollback_native_publication_transaction(transaction_targets, exc)
+                raise
+            finally:
+                if fresh_hold is not None:
+                    fresh_hold.close()
             requested_flavor = _requested_native_frontdoor_flavor()
             downgrade_reason = _native_frontdoor_downgrade_reason(
                 requested_flavor=requested_flavor,
@@ -811,9 +1211,36 @@ def _install_release_native_frontdoor_impl(
                     state += f"; preceding failure: {active_error}"
                 elif download_errors:
                     state += f"; preceding failure: {download_errors[-1]}"
-                dispose_guarded(temp_path, guard, state=state)
-            elif downloaded:
-                temp_path.unlink(missing_ok=True)
+                if sys.platform == "win32" and os.name == "nt":
+                    dispose_guarded(temp_path, guard, state=state)
+                    guard = None
+                else:
+                    try:
+                        os.close(guard)
+                    except OSError as exc:
+                        raise NativeDownloadCleanupError(
+                            f"native download identity close failed {state}: {exc}"
+                        ) from exc
+                    guard = None
+            if downloaded:
+                if temp_cleanup_receipt is None:
+                    raise NativeDownloadCleanupError(
+                        "native download cleanup refused without parent and leaf identities"
+                    )
+                root, parent_identity, file_identity = temp_cleanup_receipt
+                try:
+                    confined.unlink_confined(
+                        root,
+                        temp_path,
+                        expected_parent_identity=parent_identity,
+                        expected_file_identity=file_identity,
+                    )
+                except OSError as exc:
+                    active_error = sys.exception()
+                    prefix = f"{active_error}; " if active_error is not None else ""
+                    raise NativeDownloadCleanupError(
+                        prefix + f"native download cleanup failed for its captured temporary: {exc}"
+                    ) from exc
 
     raise RuntimeError(
         "release-native front-door asset install failed: " + "; ".join(download_errors)
@@ -822,41 +1249,9 @@ def _install_release_native_frontdoor_impl(
 
 def managed_windows_install_root(executable: str) -> Path | None:
     """Return the managed root after validating its profile, ancestry, and opened handles."""
-    if not sys.platform.startswith("win"):
-        return None
-    executable_path = Path(executable).expanduser().absolute()
-    scripts = executable_path.parent
-    venv = scripts.parent
-    if scripts.name.casefold() != "scripts" or venv.name.casefold() != ".venv":
-        return None
-    if executable_path.name.casefold() != "python.exe":
-        return None
-    parent = venv.parent
-    if parent.name.casefold() == ".tensor-grep":
-        root = parent
-    elif (
-        re.fullmatch(r"[0-9a-f]{32}", parent.name) is not None
-        and parent.parent.name.casefold() == "runtimes"
-        and parent.parent.parent.name.casefold() == ".tensor-grep"
-    ):
-        root = parent.parent.parent
-    else:
-        return None
-    from tensor_grep.cli import session_daemon_trust as trust
-    from tensor_grep.cli.managed_runtime_candidate import _windows_profile_directory
+    from tensor_grep.cli.managed_runtime_activation import managed_windows_install_root
 
-    authority = (_windows_profile_directory() / ".tensor-grep").absolute()
-
-    def path_key(value: Path) -> str:
-        return os.path.normcase(os.path.normpath(os.fspath(value)))
-
-    if path_key(root) != path_key(authority):
-        raise RuntimeError("managed Windows runtime is outside the OS-verified user profile")
-    if not trust._ancestors_trusted(authority):
-        raise RuntimeError("managed Windows runtime root or ancestry is not trusted")
-    with ExitStack() as held:
-        _pin_managed_directory(authority, held)
-    return authority
+    return managed_windows_install_root(executable)
 
 
 def selected_managed_windows_version(install_root: Path) -> str | None:
@@ -986,66 +1381,9 @@ def _publish_managed_generation(
     publication_attempted: list[bool] | None = None,
 ) -> None:
     """Publish one verified generation; the caller holds the selector lock and generation pins."""
-    selector_path = install_root / "runtime-selection.json"
-    selector_bytes = encode_selection(ManagedRuntimeSelection(generation, version))
-    _ensure_managed_generation_not_older(install_root, version)
+    from tensor_grep.cli.managed_runtime_activation import publish_managed_generation
 
-    parent_final = _pin_managed_directory(install_root, held)
-    temporary_path = selector_path.with_name(f"{selector_path.name}.{uuid4().hex}.tmp")
-    descriptor = None
-    replacement_attempted = False
-    try:
-        from tensor_grep.cli import session_daemon_winsec as winsec
-
-        sid = winsec.current_user_sid()
-        if sid is None:
-            raise RuntimeError("managed selector owner could not be determined")
-        target_owner = winsec.elevated_target_owner_sid(install_root)
-        descriptor = windows_publication.open_temporary(temporary_path, restrict_to_sid=sid)
-        with os.fdopen(descriptor, "wb", closefd=False) as output:
-            output.write(selector_bytes)
-            output.flush()
-            os.fsync(output.fileno())
-        _validate_managed_publication_descriptor(descriptor, parent_final, temporary_path.name)
-        replacement_attempted = True
-        if publication_attempted is not None:
-            publication_attempted[0] = True
-        windows_publication.replace_open(descriptor, selector_path)
-        os.close(descriptor)
-        descriptor = None
-        winsec.normalize_elevated_owner_checked(selector_path, target_owner)
-        if selected_managed_windows_version(install_root) != version:
-            raise RuntimeError("managed selector read-back failed")
-        from tensor_grep.cli.managed_runtime_reader import read_managed_runtime
-
-        resolved = read_managed_runtime(trusted_root=install_root)
-        if resolved is None or resolved.selection.generation != generation:
-            raise RuntimeError("stable dispatcher did not resolve the activated generation")
-    finally:
-        if descriptor is not None:
-            discard_temporary = not replacement_attempted
-            if replacement_attempted and sys.platform == "win32" and os.name == "nt":
-                try:
-                    import msvcrt
-
-                    from tensor_grep.cli import managed_runtime_reader as reader
-                    from tensor_grep.cli import session_daemon_winsec as winsec
-
-                    discard_temporary = reader._is_direct_child(
-                        winsec.final_path(
-                            msvcrt.get_osfhandle(descriptor)  # type: ignore[attr-defined]
-                        ),
-                        parent_final,
-                        temporary_path.name,
-                    )
-                except OSError:
-                    pass
-            if discard_temporary:
-                try:
-                    windows_publication.discard_open(descriptor)
-                except OSError:
-                    pass
-            os.close(descriptor)
+    publish_managed_generation(install_root, generation, version, held, publication_attempted)
 
 
 def _create_activation_ready_event() -> int:
@@ -1065,12 +1403,6 @@ class _ManagedActivationUnsettledError(RuntimeError):
 
 
 _MANAGED_ACTIVATION_WORKER_MAY_LIVE = "_managed_activation_worker_may_live"
-_ACTIVATION_WORKER_PROGRAM = (
-    "import sys; from pathlib import Path; "
-    "from tensor_grep.cli.native_frontdoor import _activate_managed_generation_after_parent; "
-    "raise SystemExit(_activate_managed_generation_after_parent("
-    "int(sys.argv[1]),int(sys.argv[2]),Path(sys.argv[3]),sys.argv[4],sys.argv[5]))"
-)
 
 
 _MANAGED_ACTIVATION_READY_TIMEOUT_MS = 90_000
@@ -1090,155 +1422,26 @@ def _schedule_managed_activation(
     held: ExitStack,
 ) -> Path:
     """Start an isolated helper and return only after its pinned preflight is ready."""
-    import ctypes
-    import subprocess
-    from ctypes import wintypes
+    from tensor_grep.cli.managed_runtime_activation import schedule_managed_activation
 
-    from tensor_grep.cli import session_daemon_winsec as winsec
-
-    ready_handle: int | None = None
-    process_handle = None
-    child = None
-    kernel = None
-    logs_path = install_root / "logs"
-    status_path = logs_path / f"activation-{generation}.log"
-    stderr_path = logs_path / f"activation-{generation}.stderr.log"
-    try:
-        encode_selection(ManagedRuntimeSelection(generation, expected_version))
-        generation_root = install_root / "runtimes" / generation
-        expected_python = generation_root / ".venv" / "Scripts" / "python.exe"
-        if _canonical_windows_path(candidate_python) != _canonical_windows_path(expected_python):
-            raise RuntimeError("activation Python does not match the selected generation")
-        _pin_managed_directory(install_root, held)
-        _pin_managed_directory(install_root / "runtimes", held)
-        _pin_managed_generation_executables(generation_root, held)
-        sid = winsec.current_user_sid()
-        if sid is None:
-            raise RuntimeError("activation stderr owner identity unavailable")
-        target_owner = winsec.elevated_target_owner_sid(install_root)
-        winsec.ensure_managed_directory(logs_path, sid, target_owner=target_owner)
-        _pin_managed_directory(logs_path, held)
-
-        ready_handle = _create_activation_ready_event()
-        startup = subprocess.STARTUPINFO()  # type: ignore[attr-defined]
-        startup.lpAttributeList = {"handle_list": [parent_handle, ready_handle]}
-        flag_candidates = winsec.detached_windows_creationflag_candidates()
-        with winsec.open_confined_log_file(stderr_path, sid, target_owner=target_owner) as err_log:
-            for index, flags in enumerate(flag_candidates):
-                try:
-                    # fmt: off
-                    child = _self.subprocess.Popen(
-                        [
-                            str(expected_python), "-I", "-c", _ACTIVATION_WORKER_PROGRAM,
-                            str(parent_handle), str(ready_handle), str(install_root),
-                            generation, expected_version,
-                        ],
-                        stdin=_self.subprocess.DEVNULL, stdout=_self.subprocess.DEVNULL,
-                        stderr=err_log, close_fds=True, startupinfo=startup, creationflags=flags,
-                    )
-                    # fmt: on
-                    break
-                except OSError as exc:
-                    if index + 1 < len(flag_candidates) and getattr(exc, "winerror", None) == 5:
-                        continue
-                    raise
-        assert child is not None
-        kernel = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
-        kernel.SetHandleInformation.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD]
-        kernel.SetHandleInformation.restype = wintypes.BOOL
-        for inherited in (parent_handle, ready_handle):
-            if not kernel.SetHandleInformation(inherited, 1, 0):
-                raise ctypes.WinError(ctypes.get_last_error())  # type: ignore[attr-defined]
-        process_handle = winsec.open_process(child.pid)
-        if process_handle is None:
-            raise RuntimeError("cannot open activation helper process for readiness wait")
-        handles = (wintypes.HANDLE * 2)(ready_handle, process_handle)
-        kernel.WaitForMultipleObjects.argtypes = [
-            wintypes.DWORD,
-            ctypes.POINTER(wintypes.HANDLE),
-            wintypes.BOOL,
-            wintypes.DWORD,
-        ]
-        kernel.WaitForMultipleObjects.restype = wintypes.DWORD
-        waited = _wait_for_managed_activation_ready(kernel, handles)
-        if waited == 1:
-            raise RuntimeError("activation helper exited before candidate preflight was ready")
-        if waited == 258:
-            raise TimeoutError("activation helper did not become ready within 90 seconds")
-        if waited != 0:
-            raise RuntimeError("activation helper readiness wait failed")
-        return status_path
-    except BaseException as exc:
-        settled = child is None
-        cleanup_interruption: BaseException | None = None
-        try:
-            if child is not None and process_handle is not None:
-                winsec.terminate_process(process_handle)
-                settled = winsec.wait_process(process_handle, 5_000)
-            elif child is not None:
-                child.terminate()
-                child.wait(timeout=5)
-                settled = True
-        except BaseException as cleanup_exc:
-            cleanup_interruption = cleanup_exc
-            try:
-                if process_handle is not None:
-                    settled = winsec.wait_process(process_handle, 5_000)
-                elif child is not None:
-                    child.wait(timeout=5)
-                    settled = True
-            except BaseException as retry_exc:
-                if not isinstance(retry_exc, Exception):
-                    setattr(retry_exc, _MANAGED_ACTIVATION_WORKER_MAY_LIVE, True)
-                    raise retry_exc from exc
-                settled = child is not None and child.poll() is not None
-        if not settled:
-            if cleanup_interruption is not None and not isinstance(cleanup_interruption, Exception):
-                setattr(cleanup_interruption, _MANAGED_ACTIVATION_WORKER_MAY_LIVE, True)
-                raise cleanup_interruption from exc
-            setattr(exc, _MANAGED_ACTIVATION_WORKER_MAY_LIVE, True)
-            if isinstance(exc, Exception):
-                raise _ManagedActivationUnsettledError(
-                    "activation helper may still be running; staged generation retained"
-                ) from exc
-        elif cleanup_interruption is not None and not isinstance(cleanup_interruption, Exception):
-            raise cleanup_interruption from exc
-        raise
-    finally:
-        winsec.close_handle(parent_handle)
-        if ready_handle is not None:
-            winsec.close_handle(ready_handle)
-        if process_handle is not None:
-            winsec.close_handle(process_handle)
+    return schedule_managed_activation(
+        candidate_python, install_root, generation, expected_version, parent_handle, held
+    )
 
 
 def _stable_dispatcher_matches_release(version: str, stable_path: Path) -> bool:
     """Keep a launcher only when its bytes match a checksum-listed release asset."""
-    with ExitStack() as held:
-        try:
-            _pin_managed_executable(stable_path, held)
-        except (OSError, RuntimeError):
-            return False
-        checksums = _self._fetch_native_frontdoor_checksums(version)
-        if checksums is None:
-            return False
-        return any(
-            _self._native_frontdoor_checksum_error(stable_path, candidate.asset_name, checksums)
-            is None
-            for candidate, _url in _self._native_frontdoor_download_candidates(version)
-        )
+    from tensor_grep.cli.managed_runtime_activation import stable_dispatcher_matches_release
+
+    return stable_dispatcher_matches_release(version, stable_path)
 
 
 def _normalize_generation_owner(
     generation_root: Path, stable_path: Path, target_owner: str | None
 ) -> None:
-    from tensor_grep.cli import session_daemon_winsec as winsec
+    from tensor_grep.cli.managed_runtime_activation import normalize_generation_owner
 
-    meta_path = native_frontdoor_metadata_path(stable_path)
-    if not winsec.normalize_elevated_generation(
-        generation_root, stable_path, meta_path, target_owner
-    ):
-        _LOGGER.warning("elevated owner normalization incomplete for %s", generation_root)
+    normalize_generation_owner(generation_root, stable_path, target_owner)
 
 
 def _activate_managed_generation_after_parent(
@@ -1249,100 +1452,13 @@ def _activate_managed_generation_after_parent(
     version: str,
 ) -> int:
     """Wait for the old launcher, repair its stable dispatcher, then publish selection."""
-    from tensor_grep.cli import session_daemon_winsec as winsec
-    from tensor_grep.cli.managed_runtime_candidate import (
-        _verify_managed_candidate_python,
-        _windows_profile_directory,
+    from tensor_grep.cli.managed_runtime_activation import (
+        activate_managed_generation_after_parent,
     )
 
-    with ExitStack() as resources:
-        resources.callback(winsec.close_handle, parent_handle)
-        resources.callback(winsec.close_handle, ready_handle)
-        status_path: Path | None = None
-        target_owner: str | None = None
-        selector_attempted = [False]
-        with ExitStack() as held:
-            try:
-                expected_root = (_windows_profile_directory() / ".tensor-grep").absolute()
-                if _canonical_windows_path(install_root) != _canonical_windows_path(expected_root):
-                    raise RuntimeError(
-                        "activation root does not match the OS-verified user profile"
-                    )
-                if re.fullmatch(r"[0-9a-f]{32}", generation) is None:
-                    raise RuntimeError("activation generation is not a valid UUID")
-                _ver_re = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
-                if re.fullmatch(_ver_re, version) is None:
-                    raise RuntimeError("activation version is not a stable x.y.z version")
-
-                install_root = expected_root
-                _pin_managed_directory(install_root, held)
-                target_owner = winsec.elevated_target_owner_sid(install_root)
-                logs_path = install_root / "logs"
-                winsec.ensure_managed_directory(
-                    logs_path, winsec.current_user_sid(), target_owner=target_owner
-                )
-                _pin_managed_directory(logs_path, held)
-                status_path = logs_path / f"activation-{generation}.log"
-
-                runtimes = install_root / "runtimes"
-                _pin_managed_directory(runtimes, held)
-                generation_root = runtimes / generation
-                _pin_managed_directory(generation_root, held)
-                _pin_managed_generation_executables(generation_root, held)
-                candidate_python = generation_root / ".venv" / "Scripts" / "python.exe"
-                _verify_managed_candidate_python(candidate_python, version)
-                _signal_activation_ready(ready_handle)
-                if not winsec.wait_process(parent_handle, 900_000):
-                    raise RuntimeError(
-                        "native launcher did not exit before the activation deadline"
-                    )
-
-                stable_path = _pin_stable_launcher_directory(install_root, held)
-                from tensor_grep.cli._index_lock import index_lock
-
-                with index_lock(install_root / "runtime-selection.json"):
-                    _ensure_managed_generation_not_older(install_root, version)
-                    if not _stable_dispatcher_matches_release(version, stable_path):
-                        _install_release_native_frontdoor(
-                            version, stable_path, verify_destination=False, _managed_source=True
-                        )
-                    _normalize_generation_owner(generation_root, stable_path, target_owner)
-                    _publish_managed_generation(
-                        install_root, generation, version, held, selector_attempted
-                    )
-                atomic_write_bytes_anchored(
-                    status_path, f"activated {version} generation {generation}\n".encode()
-                )
-                winsec.normalize_elevated_owner_checked(status_path, target_owner)
-                return 0
-            except Exception as exc:
-                state = (
-                    "pending after selector publication attempt"
-                    if selector_attempted[0]
-                    else "failed"
-                )
-                if status_path is not None:
-                    try:
-                        atomic_write_bytes_anchored(
-                            status_path, f"activation {state}: {type(exc).__name__}\n".encode()
-                        )
-                        winsec.normalize_elevated_owner_checked(status_path, target_owner)
-                    except OSError as log_exc:
-                        if sys.stderr is not None:
-                            print(
-                                f"activation {state}: {type(exc).__name__}; failed to write "
-                                f"activation status log {status_path}: "
-                                f"{type(log_exc).__name__}: {log_exc}",
-                                file=sys.stderr,
-                                flush=True,
-                            )
-                elif sys.stderr is not None:
-                    print(
-                        f"activation {state}: {type(exc).__name__}: {exc}",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-                return 1
+    return activate_managed_generation_after_parent(
+        parent_handle, ready_handle, install_root, generation, version
+    )
 
 
 def stage_managed_windows_runtime(
@@ -1353,142 +1469,25 @@ def stage_managed_windows_runtime(
     expected_source_version: str | None = None,
 ) -> ManagedWindowsRuntimeInstall:
     """Install a verified generation beside the active runtime, then select it."""
-    from tensor_grep.cli import managed_runtime_candidate as candidate
-    from tensor_grep.cli import session_daemon_winsec as winsec
-    from tensor_grep.cli._index_lock import index_lock
+    from tensor_grep.cli.managed_runtime_activation import stage_managed_windows_runtime as stage
 
-    install_root = managed_windows_install_root(executable)
-    if install_root is None:
-        raise RuntimeError("executable is not a Windows managed tensor-grep Python runtime")
-    generation = uuid4().hex
-    encode_selection(ManagedRuntimeSelection(generation, expected_version))
-    generation_root = install_root / "runtimes" / generation
-    candidate_python = generation_root / ".venv" / "Scripts" / "python.exe"
-    native_path = generation_root / "bin" / "tg.exe"
-    selector_path = install_root / "runtime-selection.json"
-    held = ExitStack()
-    selector_attempted = [False]
-    try:
-        _pin_managed_directory(install_root, held)
-        source_python = Path(executable).absolute()
-        _pin_managed_executable(source_python, held)
-        source_profile = candidate._managed_candidate_profile(source_python)
-        if (
-            expected_source_version is not None
-            and source_profile.version != expected_source_version
-        ):
-            raise RuntimeError("managed source runtime changed during recovery")
-        normalized_spec = candidate._managed_candidate_package_spec(
-            package_spec, detected_extras=source_profile.extras
-        )
-        runtimes_root = install_root / "runtimes"
-        sid = winsec.current_user_sid()
-        if sid is None or not winsec.create_directory_restricted(str(runtimes_root), sid):
-            raise RuntimeError("managed runtimes directory cannot be created")
-        _pin_managed_directory(runtimes_root, held)
-        target_owner = winsec.elevated_target_owner_sid(install_root)
-        winsec.normalize_elevated_owner_checked(runtimes_root, target_owner, directory=True)
-        winsec.preflight_managed_activation_targets(
-            install_root, sid, held, _pin_managed_directory, create_missing=False
-        )
-        # Failed generations stay unselected; recursive path cleanup races Windows swaps.
-        if not winsec.create_directory_restricted(str(generation_root), sid, exist_ok=False):
-            raise RuntimeError("generation already exists or cannot be created")
-        _pin_managed_directory(generation_root, held)
-
-        candidate._create_managed_candidate_venv(source_python, candidate_python.parent.parent)
-
-        source_cuda = source_profile.cuda if "gpu-win" in normalized_spec else None
-        source_torch_auxiliaries = (
-            source_profile.torch_auxiliaries if "gpu-win" in normalized_spec else ()
-        )
-        expected_cuda = (source_cuda or "cpu") if "gpu-win" in normalized_spec else None
-        install_method = candidate._run_managed_candidate_install(
-            candidate_python,
-            normalized_spec,
-            source_cuda=source_cuda,
-            source_torch_auxiliaries=source_torch_auxiliaries,
-            source_extras=source_profile.extras,
-        )
-        candidate._verify_managed_candidate_python(
-            candidate_python,
-            expected_version,
-            expected_cuda=expected_cuda,
-            expected_torch_auxiliaries=source_torch_auxiliaries,
-        )
-        if not winsec.create_directory_restricted(str(native_path.parent), sid, exist_ok=False):
-            raise RuntimeError("managed native directory already exists or cannot be created")
-        _pin_managed_directory(native_path.parent, held)
-        native_result = _install_release_native_frontdoor(
-            expected_version,
-            native_path,
-            verify_destination=False,
-            _managed_source=True,
-            _fresh_destination=True,
-            _managed_held=held,
-        )
-        _pin_managed_generation_executables(generation_root, held)
-        stable_path = _pin_stable_launcher_directory(install_root, held)
-        _normalize_generation_owner(generation_root, stable_path, target_owner)
-        winsec.preflight_managed_activation_targets(
-            install_root, sid, held, _pin_managed_directory, create_missing=True
-        )
-        parent_handle = _open_native_parent_handle(stable_path)
-        if parent_handle is not None:
-            status_path = _schedule_managed_activation(
-                candidate_python, install_root, generation, expected_version, parent_handle, held
-            )
-            return ManagedWindowsRuntimeInstall(
-                generation,
-                expected_version,
-                install_method,
-                native_result.flavor,
-                activation_pending=True,
-                activation_log=status_path,
-            )
-
-        with index_lock(selector_path):
-            _ensure_managed_generation_not_older(install_root, expected_version)
-            if not _stable_dispatcher_matches_release(expected_version, stable_path):
-                _install_release_native_frontdoor(
-                    expected_version, stable_path, verify_destination=False, _managed_source=True
-                )
-            _normalize_generation_owner(generation_root, stable_path, target_owner)
-            _publish_managed_generation(
-                install_root, generation, expected_version, held, selector_attempted
-            )
-        return ManagedWindowsRuntimeInstall(
-            generation, expected_version, install_method, native_result.flavor
-        )
-    except BaseException as exc:
-        if isinstance(exc, RuntimeError) or not isinstance(exc, Exception):
-            raise
-        raise RuntimeError(f"managed runtime staging failed: {exc}") from exc
-    finally:
-        try:
-            held.close()
-        except Exception as exc:
-            _LOGGER.warning("managed runtime staging cleanup failed (%s)", type(exc).__name__)
+    return stage(
+        executable,
+        package_spec,
+        expected_version,
+        expected_source_version=expected_source_version,
+    )
 
 
 def _pin_stable_launcher_directory(install_root: Path, held: ExitStack) -> Path:
-    from tensor_grep.cli import session_daemon_winsec as winsec
+    from tensor_grep.cli.managed_runtime_activation import pin_stable_launcher_directory
 
-    _pin_managed_directory(install_root, held)
-    stable_bin = install_root / "bin"
-    winsec.ensure_managed_directory(stable_bin, winsec.current_user_sid())
-    _pin_managed_directory(stable_bin, held)
-    winsec.normalize_elevated_owner_checked(
-        stable_bin, winsec.elevated_target_owner_sid(install_root), directory=True
-    )
-    return stable_bin / "tg.exe"
+    return pin_stable_launcher_directory(install_root, held)
 
 
 def _windows_managed_native_bin_dir() -> Path | None:
-    user_profile = os.environ.get("USERPROFILE")
-    if user_profile:
-        return Path(user_profile).expanduser() / ".tensor-grep" / "bin"
     try:
-        return Path.home() / ".tensor-grep" / "bin"
-    except RuntimeError:
+        install_root = managed_windows_install_root(sys.executable)
+    except (AttributeError, OSError, RuntimeError):
         return None
+    return install_root / "bin" if install_root is not None else None

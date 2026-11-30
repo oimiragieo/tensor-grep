@@ -74,6 +74,45 @@ def test_should_reject_unpinned_uv_bootstrap_in_ci():
     )
 
 
+def test_ActionsShaPin_RustToolchainMovingRef_IsRejected(tmp_path: Path) -> None:
+    root = Path(__file__).resolve().parents[2]
+    script_path = root / "scripts" / "validate_release_assets.py"
+    spec = importlib.util.spec_from_file_location("validate_release_assets", script_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    workflow = tmp_path / "ci.yml"
+    workflow.write_text(
+        "steps:\n  - uses: dtolnay/rust-toolchain@stable\n",
+        encoding="utf-8",
+    )
+
+    errors = module.validate_actions_sha_pinned(workflows_dir=tmp_path)
+
+    assert errors == [
+        "ci.yml: third-party action `dtolnay/rust-toolchain@stable` must be pinned to a "
+        "full 40-hex commit SHA (add `# vX` so Dependabot keeps it updated)"
+    ]
+
+
+def test_ActionsShaPin_RustToolchainCommit_IsAccepted(tmp_path: Path) -> None:
+    root = Path(__file__).resolve().parents[2]
+    script_path = root / "scripts" / "validate_release_assets.py"
+    spec = importlib.util.spec_from_file_location("validate_release_assets", script_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    workflow = tmp_path / "ci.yml"
+    workflow.write_text(
+        "steps:\n"
+        "  - uses: "
+        "dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable\n",
+        encoding="utf-8",
+    )
+
+    assert module.validate_actions_sha_pinned(workflows_dir=tmp_path) == []
+
+
 def test_should_reject_unpinned_uv_in_public_gpu_proof_workflow():
     root = Path(__file__).resolve().parents[2]
     script_path = root / "scripts" / "validate_release_assets.py"
@@ -207,6 +246,24 @@ def test_ReleaseBootstrap_NetworkInstall_UsesFixedPipBeforeTools() -> None:
         "pip @ https://files.pythonhosted.org/packages/3f/06/3e4420302363fbb71be3c7f35ce042f54bfca330e3e66b3a2e3c4cca579f/"
         "pip-26.2.2-py3-none-any.whl#sha256=fd7f4dfa8190e014013b9f08f3e973f4e4c26ffd179a204895533a7254813a70"
     )
+    assert "sh.rustup.rs" not in pyproject
+    assert (
+        "https://static.rust-lang.org/rustup/archive/1.28.2/x86_64-unknown-linux-gnu/rustup-init"
+        in build_tokens
+    )
+    assert "20a06e644b0d9bd2fbdbfd52d42540bdde820ea7df86e92e533c073da0cdd43c" in pyproject
+    assert "sha256sum --check --strict" in pyproject
+    build_command = tomllib.loads(pyproject)["tool"]["semantic_release"]["build_command"]
+    assert 'RUSTUP_TMP_DIR="$(mktemp -d)"' in build_command
+    assert 'RUSTUP_INIT="$RUSTUP_TMP_DIR/rustup-init"' in build_command
+    assert 'trap \'rm -f "$RUSTUP_INIT"; rmdir "$RUSTUP_TMP_DIR"\' 0' in build_command
+    assert "/tmp/tg-rustup-init" not in build_command
+    curl_index = build_command.index("curl --proto")
+    checksum_index = build_command.index("sha256sum --check --strict")
+    chmod_index = build_command.index('chmod +x "$RUSTUP_INIT"')
+    execute_index = build_command.index('"$RUSTUP_INIT" -y')
+    assert build_command.index("mktemp -d") < curl_index
+    assert curl_index < checksum_index < chmod_index < execute_index
     assert ci_workflow.count(fixed_pip) == 14
     assert ci_workflow.replace(native_e2e, "").count(fixed_pip) == 13
     assert native_e2e.index(fixed_pip) < native_e2e.index(

@@ -284,10 +284,14 @@ _write_native_frontdoor_metadata = _native_frontdoor._write_native_frontdoor_met
 # --- from cli/windows_launcher.py --------------------------------------------
 _WINDOWS_EXE_BRIDGE_MARKER = _windows_launcher._WINDOWS_EXE_BRIDGE_MARKER
 _WINDOWS_EXE_BRIDGE_MARKER_CONTENT = _windows_launcher._WINDOWS_EXE_BRIDGE_MARKER_CONTENT
+_capture_new_windows_write_target = _windows_launcher._capture_new_windows_write_target
+_capture_windows_bridge_target = _windows_launcher._capture_windows_bridge_target
+_capture_windows_write_target = _windows_launcher._capture_windows_write_target
 _ensure_windows_managed_native_first_on_path = (
     _windows_launcher._ensure_windows_managed_native_first_on_path
 )
 _looks_like_windows_file_lock_error = _windows_launcher._looks_like_windows_file_lock_error
+_publish_windows_bridge_target = _windows_launcher._publish_windows_bridge_target
 _refresh_managed_native_frontdoor = _windows_launcher._refresh_managed_native_frontdoor
 _refresh_windows_tensor_grep_com_bridges = (
     _windows_launcher._refresh_windows_tensor_grep_com_bridges
@@ -308,6 +312,7 @@ _windows_exe_bridge_marker_path = _windows_launcher._windows_exe_bridge_marker_p
 _windows_managed_compat_shim_dirs = _windows_launcher._windows_managed_compat_shim_dirs
 _windows_path_part_key = _windows_launcher._windows_path_part_key
 _windows_path_parts = _windows_launcher._windows_path_parts
+_windows_trusted_log_path = _windows_launcher._windows_trusted_log_path
 _windows_prepend_path_part = _windows_launcher._windows_prepend_path_part
 _windows_python_install_scripts_executable = (
     _windows_launcher._windows_python_install_scripts_executable

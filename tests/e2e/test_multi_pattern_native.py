@@ -314,21 +314,18 @@ def test_many_fixed_patterns_dedupe_overlapping_lines_at_scale(
     a REALISTIC pattern count  with TWO
     distinct overlap widths (one line hit by exactly 2 patterns, one line hit by exactly
     3), which a naive performance fix could regress if it swapped in the ALREADY-SHIPPED
-    but currently-buggy native AhoCorasick multi-pattern fast path
+    native AhoCorasick multi-pattern fast path
     (`native_search.rs::run_native_fixed_multi_pattern_search` /
     `collect_fixed_multi_pattern_line_matches`) as-is instead of via this Python
-    combine-into-one-alternation-regex path -- that native fast path emits ONE match
-    record per (line, matching-pattern) pair rather than per line, over-counting
-    `total_matches` whenever 2+ patterns hit the same line. Verified directly against the
-    published `tg` binary: a 2-line/2-pattern-overlap fixture
-    (`tg search -F --cpu --json -e A -e B overlap.txt`) reports `total_matches: 3`
-    instead of the rg-correct `2`. This is exactly why `bootstrap.py`'s
+    combine-into-one-alternation-regex path. The native fast path historically emitted ONE
+    match record per (line, matching-pattern) pair rather than per line, over-counting
+    `total_matches` whenever 2+ patterns hit the same line; its collector now deduplicates
+    to this same line-level contract. `bootstrap.py`'s
     `_can_delegate_to_native_tg_search` and `cli/main.py`'s
     `_NATIVE_TG_DELEGATION_DEFAULT_REQUIRED_FIELDS` both deliberately refuse to delegate
     ANY `-e`/`-f` search to the native binary (see the audit #69 comments at both sites)
     -- this test's own combine-in-Python path is the CORRECT side of that trade-off; any
-    future fix that reuses the native/AC engine (for speed) MUST fix its per-line dedup
-    first, and this test must stay green throughout.
+    future change that re-enables native delegation must keep this test green.
     """
     root = tmp_path / "many-pattern"
     root.mkdir()
@@ -425,13 +422,10 @@ def test_single_fixed_strings_e_byte_identical_to_positional(
     assert via_flag.stdout == via_positional.stdout
 
 
-# --- a single -e alongside an -f file stays a DEAD-flag / single-pattern search (pinned --
-# elsewhere too: test_search_single_regexp_with_unused_file_option_and_only_matching_still
-# _works in test_cli_modes.py). Deliberately NOT a union -- broadening this boundary would
-# regress that existing pinned test (confirmed by direct inspection, not assumption). -----
+# --- a single -e alongside -f must never silently drop the pattern file on CPU routes. ---
 
 
-def test_single_e_with_unused_f_still_dead_flag_on_cpu_path(
+def test_single_e_with_f_fails_closed_on_cpu_path(
     corpus: Path, env: dict[str, str], tmp_path: Path
 ) -> None:
     (tmp_path / "bar_only.txt").write_text("bar\n", encoding="utf-8", newline="\n")
@@ -440,11 +434,12 @@ def test_single_e_with_unused_f_still_dead_flag_on_cpu_path(
         cwd=corpus,
         env=env,
     )
-    assert result.returncode == 0, decode_for_display(result.stderr)
-    matched_files = _tg_json_files(result)
-    # Only "foo" is searched; -f's "bar" pattern is a dead flag here (single -e wins).
-    assert matched_files == ["both.txt", "foo.txt"]
-    assert "bar.txt" not in matched_files
+    assert result.returncode == 2, decode_for_display(result.stderr)
+    payload = json.loads(result.stdout)
+    assert payload["ok"] is False
+    assert payload["error"] == "unsupported_flag"
+    assert "-e/--regexp" in payload["detail"]
+    assert "-f/--file" in payload["detail"]
 
 
 # --- without --cpu, -e/-f still route through the untouched rg-passthrough path. --------

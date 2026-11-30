@@ -10,10 +10,8 @@ from typing import TYPE_CHECKING, Any, Literal
 from tensor_grep.cli import mcp_arg_validation as _av
 from tensor_grep.cli import mcp_tool_contract as _tool_contract
 from tensor_grep.cli.mcp.security import (
-    _confine_mcp_path,
     _envelope_base,
     _log_tool_exception,
-    _meta_confinement_error,
     _meta_envelope,
     _meta_invalid_input_error,
     _meta_missing_param_error,
@@ -27,7 +25,12 @@ from tensor_grep.cli.mcp.server import (
     _register_legacy_tool,
     _register_tool,
 )
-from tensor_grep.cli.mcp_path_errors import PathConfinementError
+from tensor_grep.cli.mcp_path_errors import PathConfinementError, SnapshotAdmissionError
+from tensor_grep.cli.mcp_snapshot_support import (
+    confined_mcp_scan_snapshot,
+    remap_mcp_snapshot_citations,
+    remap_mcp_snapshot_payload,
+)
 from tensor_grep.core.pipeline import ConfigurationError
 
 AuditAction = _tool_contract.AuditAction
@@ -60,7 +63,9 @@ else:
 _AGENT_ROUTING_REASON = "agent-context-capsule"
 
 
-def _agent_capsule_error(message: str, *, code: str, query: str, path: str) -> str:
+def _agent_capsule_error(
+    message: str, *, code: str, query: str, path: str, retryable: bool = False
+) -> str:
     payload = _envelope_base(
         routing_backend="RepoMap",
         routing_reason=_AGENT_ROUTING_REASON,
@@ -69,6 +74,8 @@ def _agent_capsule_error(message: str, *, code: str, query: str, path: str) -> s
     payload["query"] = query
     payload["path"] = str(Path(path).expanduser())
     payload["error"] = {"code": code, "message": message}
+    if retryable:
+        payload["error"]["retryable"] = True
     return json.dumps(payload, indent=2)
 
 
@@ -88,7 +95,12 @@ def tg_context_pack(
     # before any scan -- see tg_repo_map for the systemic-finding rationale.
     try:
         try:
-            path = str(_confine_mcp_path(path, label="path"))
+            with confined_mcp_scan_snapshot(path, label="path") as (_, snapshot):
+                payload = _self.build_context_pack(
+                    query, str(snapshot.scan_path), max_tokens=max_tokens
+                )
+                payload = remap_mcp_snapshot_payload(payload, snapshot)
+            return _self._inject_mcp_contract_fields(json.dumps(payload, indent=2))
         except PathConfinementError as exc:
             payload = _envelope_base(
                 routing_backend="RepoMap",
@@ -98,12 +110,7 @@ def tg_context_pack(
             payload["query"] = query
             payload["path"] = "[refused]"
             payload["error"] = {"code": "invalid_input", "message": str(exc)}
-            return json.dumps(payload, indent=2)
-
-        try:
-            return _self._inject_mcp_contract_fields(
-                json.dumps(_self.build_context_pack(query, path, max_tokens=max_tokens), indent=2)
-            )
+            return _self._inject_mcp_contract_fields(json.dumps(payload, indent=2))
         except FileNotFoundError as exc:
             _log_tool_exception("tg_context_pack", exc)
             payload = _envelope_base(
@@ -160,10 +167,20 @@ def tg_edit_plan(
     try:
         from tensor_grep.cli.repo_map import build_context_edit_plan
 
-        # round-8 security (audit #95 gate): confine the primary path/root param to the MCP root
-        # before any scan -- see tg_repo_map for the systemic-finding rationale.
         try:
-            path = str(_confine_mcp_path(path, label="path"))
+            with confined_mcp_scan_snapshot(path, label="path") as (_, snapshot):
+                result = build_context_edit_plan(
+                    query,
+                    str(snapshot.scan_path),
+                    max_files=max_files,
+                    max_repo_files=max_repo_files,
+                    max_sources=max_sources,
+                    max_tokens=max_tokens,
+                    max_symbols=max_symbols,
+                    semantic_provider=provider,
+                )
+                payload = remap_mcp_snapshot_payload(result, snapshot)
+            return _self._inject_mcp_contract_fields(json.dumps(payload, indent=2))
         except PathConfinementError as exc:
             payload = _envelope_base(
                 routing_backend="RepoMap",
@@ -174,23 +191,6 @@ def tg_edit_plan(
             payload["path"] = "[refused]"
             payload["error"] = {"code": "invalid_input", "message": str(exc)}
             return json.dumps(payload, indent=2)
-
-        try:
-            return _self._inject_mcp_contract_fields(
-                json.dumps(
-                    build_context_edit_plan(
-                        query,
-                        path,
-                        max_files=max_files,
-                        max_repo_files=max_repo_files,
-                        max_sources=max_sources,
-                        max_tokens=max_tokens,
-                        max_symbols=max_symbols,
-                        semantic_provider=provider,
-                    ),
-                    indent=2,
-                )
-            )
         except FileNotFoundError as exc:
             _log_tool_exception("tg_edit_plan", exc)
             payload = _envelope_base(
@@ -255,7 +255,19 @@ def tg_context_render(
     # before any scan -- see tg_repo_map for the systemic-finding rationale.
     try:
         try:
-            path = str(_confine_mcp_path(path, label="path"))
+            from tensor_grep.cli.citations import mcp_context_render_call
+
+            with confined_mcp_scan_snapshot(path, label="path") as (_, snapshot):
+                scan_path = str(snapshot.scan_path)
+                result = mcp_context_render_call(
+                    _self, {**locals(), "path": scan_path}, scan_path, citations
+                )
+                if citations:
+                    return json.dumps(
+                        remap_mcp_snapshot_citations(json.loads(result), snapshot), indent=2
+                    )
+                payload = remap_mcp_snapshot_payload(json.loads(result), snapshot)
+            return _self._inject_mcp_contract_fields(json.dumps(payload, indent=2))
         except PathConfinementError as exc:
             payload = _envelope_base(
                 routing_backend="RepoMap",
@@ -265,12 +277,7 @@ def tg_context_render(
             payload["query"] = query
             payload["path"] = "[refused]"
             payload["error"] = {"code": "invalid_input", "message": str(exc)}
-            return json.dumps(payload, indent=2)
-
-        try:
-            from tensor_grep.cli.citations import mcp_context_render_call
-
-            return mcp_context_render_call(_self, locals(), path, citations)
+            return _self._inject_mcp_contract_fields(json.dumps(payload, indent=2))
         except FileNotFoundError as exc:
             _log_tool_exception("tg_context_render", exc)
             payload = _envelope_base(
@@ -344,28 +351,34 @@ def tg_agent_capsule(
     # before any scan -- see tg_repo_map for the systemic-finding rationale.
     try:
         try:
-            path = str(_confine_mcp_path(path, label="path"))
+            snapshot_context = confined_mcp_scan_snapshot(path, label="path")
         except PathConfinementError as exc:
             return _agent_capsule_error(
                 str(exc), code="invalid_input", query=query, path="[refused]"
             )
-
         refusal = _av.investigation_options_refusal(grounding, rerank)
         if refusal is not None:
             return _agent_capsule_error(refusal, code="invalid_input", query=query, path=path)
-        if not Path(path).expanduser().exists():
-            return _agent_capsule_error(
-                f"Path not found: {path}",
-                code="invalid_input",
-                query=query,
-                path=path,
-            )
 
         try:
             from tensor_grep.cli.agent_capsule import build_agent_capsule
             from tensor_grep.cli.citations import mcp_agent_capsule_call
 
-            return mcp_agent_capsule_call(build_agent_capsule, _self, locals(), path, citations)
+            with snapshot_context as (_, snapshot):
+                scan_path = str(snapshot.scan_path)
+                result = mcp_agent_capsule_call(
+                    build_agent_capsule,
+                    _self,
+                    {**locals(), "path": scan_path},
+                    scan_path,
+                    citations,
+                )
+                if citations:
+                    return json.dumps(
+                        remap_mcp_snapshot_citations(json.loads(result), snapshot), indent=2
+                    )
+                payload = remap_mcp_snapshot_payload(json.loads(result), snapshot)
+            return _self._inject_mcp_contract_fields(json.dumps(payload, indent=2))
         except FileNotFoundError as exc:
             _log_tool_exception("tg_agent_capsule", exc)
             return _agent_capsule_error(
@@ -374,6 +387,10 @@ def tg_agent_capsule(
                 query=query,
                 path=path,
             )
+        except PathConfinementError as exc:
+            return _agent_capsule_error(
+                str(exc), code="invalid_input", query=query, path="[refused]"
+            )
         except (ValueError, ConfigurationError) as exc:
             _log_tool_exception("tg_agent_capsule", exc)
             return _agent_capsule_error(
@@ -381,6 +398,15 @@ def tg_agent_capsule(
                 code="invalid_input",
                 query=query,
                 path=path,
+            )
+        except SnapshotAdmissionError as exc:
+            error = _sanitized_tool_error("tg_agent_capsule", exc)
+            return _agent_capsule_error(
+                error["message"],
+                code=error["code"],
+                query=query,
+                path=path,
+                retryable=error.get("retryable") is True,
             )
         except Exception as exc:  # M11: propagate as structured error, never a raw exception
             return _agent_capsule_error(
@@ -422,11 +448,6 @@ def tg_context(
 ) -> str:
     """Edit-planning context (query required): capsule (1200 tok), edit_plan (targets), pack (~16k), render (pack+source)."""
     try:
-        try:
-            path = str(_confine_mcp_path(path, label="path"))
-        except PathConfinementError as exc:
-            return _meta_confinement_error("tg_context", action, exc)
-
         refusal = _av.investigation_options_refusal(grounding, rerank)
         if refusal is not None:
             return _meta_invalid_input_error("tg_context", action, refusal)

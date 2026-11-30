@@ -1133,7 +1133,7 @@ class RipgrepBackend(ComputeBackend):
                 cmd.append("--no-search-zip")
             if config.no_json:
                 cmd.append("--no-json")
-            if config.max_filesize:
+            if config.max_filesize is not None:
                 cmd.extend(["--max-filesize", config.max_filesize])
             if config.threads > 0:
                 cmd.extend(["-j", str(config.threads)])

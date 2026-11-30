@@ -20,6 +20,7 @@ from tensor_grep.cli.investigation_options import (
 from tensor_grep.cli.investigation_options import (
     _set_semantic_rank_fallback_reason as _set_semantic_rank_fallback_reason,
 )
+from tensor_grep.cli.native_download_stream import isolated_subprocess_environment
 from tensor_grep.cli.prepare_service import _build_prepare_payload as _build_prepare_payload
 from tensor_grep.cli.runtime_paths import _native_tg_version as _native_tg_version
 from tensor_grep.cli.runtime_paths import _native_tg_version_matches as _native_tg_version_matches
@@ -159,41 +160,20 @@ def _is_uv_tool_managed_python(executable: str) -> bool:
 
 
 def _upgrade_attempts(package_spec: str) -> list[tuple[str, list[str]]]:
-    from tensor_grep.cli import runtime_paths
+    from tensor_grep.cli.pip_isolation import config_blind_pip_command
 
-    uv = runtime_paths.resolve_executable_path("uv")
-    uv_prefix = [uv, "--no-config"] if uv else []
-    pip_cmd = [
+    pip_cmd = config_blind_pip_command(
         sys.executable,
-        "-m",
-        "pip",
-        "install",
-        "--upgrade",
-        "--no-cache-dir",
-        package_spec,
-    ]
-    attempts: list[tuple[str, list[str]]] = [("pip", pip_cmd)]
-    if uv:
-        attempts.insert(
-            0,
-            (
-                "uv",
-                [
-                    *uv_prefix,
-                    "pip",
-                    "install",
-                    "--python",
-                    sys.executable,
-                    "--upgrade",
-                    "--refresh-package",
-                    "tensor-grep",
-                    package_spec,
-                ],
-            ),
-        )
-    if uv and _is_uv_tool_managed_python(sys.executable):
-        attempts.insert(0, ("uv-tool", [*uv_prefix, "tool", "install", "--force", package_spec]))
-    return attempts
+        [
+            "install",
+            "--upgrade",
+            "--no-cache-dir",
+            "--index-url",
+            "https://pypi.org/simple",
+            package_spec,
+        ],
+    )
+    return [("pip", pip_cmd)]
 
 
 def _run_upgrade(
@@ -221,24 +201,47 @@ def upgrade() -> None:
         native_path: Path | None = None,
         native_assets: list[dict[str, str]] | None = None,
         bridge_paths: list[Path] | None = None,
+        bridge_targets: list[dict[str, object]] | None = None,
         daemon_root: str | None = None,
     ) -> Path:
         import textwrap
 
         native_asset_payload = json.dumps(native_assets or [])
-        bridge_payload = json.dumps([str(path) for path in bridge_paths or []])
+        targets = bridge_targets or [
+            _self._capture_windows_bridge_target(path) for path in bridge_paths or []
+        ]
+        bridge_payload = json.dumps(targets)
         helper_code = textwrap.dedent(
             """
+            import sys
+
+            trusted_import_root = sys.argv.pop(1)
+            sys.path.insert(0, trusted_import_root)
+
             import hashlib
             import json
+            import ntpath
             import os
-            import shutil
             import subprocess
-            import sys
             import time
-            import urllib.request
             from pathlib import Path
-            from uuid import uuid4
+
+            from tensor_grep.cli import session_daemon_winsec as winsec
+            from tensor_grep.cli.native_download_stream import (
+                download_bytes,
+                isolated_subprocess_environment,
+            )
+            from tensor_grep.cli.native_frontdoor import _native_tg_version_from_verified_bytes
+            from tensor_grep.cli.process_containment import run_contained_command
+            from tensor_grep.cli.session_daemon import start_session_daemon
+            from tensor_grep.cli.windows_launcher import (
+                _capture_windows_write_target,
+                _publish_windows_bridge_targets,
+                _publish_windows_native_state,
+                _publish_windows_write_target,
+                _read_captured_windows_target,
+                _unlink_captured_windows_target,
+            )
 
             def _decode_utf8(raw, errors="strict"): return raw.decode("utf-8", errors=errors) if isinstance(raw, bytes) else raw or ""
 
@@ -248,39 +251,48 @@ def upgrade() -> None:
             expected_version = sys.argv[4]
             native_path_arg = sys.argv[5]
             native_assets = json.loads(sys.argv[6])
-            bridge_paths = [Path(path) for path in json.loads(sys.argv[7])]
-            daemon_root = sys.argv[8] if len(sys.argv) > 8 else ""
+            bridge_targets = json.loads(sys.argv[7])
+            publication_targets = json.loads(sys.argv[8])
+            daemon_root = sys.argv[9] if len(sys.argv) > 9 else ""
             native_path = Path(native_path_arg) if native_path_arg else None
-            log_path.parent.mkdir(parents=True, exist_ok=True)
+            log_target = publication_targets["log"]
+            if str(log_path) != log_target["path"]:
+                raise RuntimeError("scheduled upgrade log path changed")
 
-            for _ in range(300):
+            helper_deadline = time.monotonic() + 120.0
+
+            def _remaining_timeout(max_seconds=None):
+                remaining = helper_deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("scheduled upgrade exceeded its 120s deadline")
+                return min(max_seconds, remaining) if max_seconds is not None else remaining
+
+            def _write_log(message: str) -> None:
+                _publish_windows_write_target(log_target, message.encode("utf-8"))
+
+            parent_handle = winsec.open_process(parent_pid)
+            if parent_handle is not None:
                 try:
-                    subprocess.run(
-                        [
-                            "powershell",
-                            "-NoProfile",
-                            "-Command",
-                            f"Get-Process -Id {parent_pid} -ErrorAction Stop | Out-Null",
-                        ],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        check=True,
-                    )
-                except subprocess.CalledProcessError:
-                    break
-                time.sleep(0.1)
+                    parent_wait_deadline = min(helper_deadline, time.monotonic() + 30.0)
+                    while time.monotonic() < parent_wait_deadline:
+                        remaining_ms = max(
+                            1, int((parent_wait_deadline - time.monotonic()) * 1000)
+                        )
+                        if winsec.wait_process(parent_handle, min(100, remaining_ms)):
+                            break
+                finally:
+                    winsec.close_handle(parent_handle)
 
             def _run_attempts() -> tuple[bool, str, str]:
                 errors: list[str] = []
                 for label, cmd in attempts:
                     try:
-                        result = subprocess.run(
+                        result = run_contained_command(
                             cmd,
-                            capture_output=True,
-                            text=True,
-                            encoding="utf-8",
-                            errors="replace",
                             check=True,
+                            env=isolated_subprocess_environment(cmd[0]),
+                            timeout=_remaining_timeout(),
+                            require_full_tree=True,
                         )
                         output = "\\n".join(
                             part
@@ -300,21 +312,19 @@ def upgrade() -> None:
                         errors.append(f"{label}: {combined}")
                         if label == "pip" and "No module named pip" in combined:
                             try:
-                                subprocess.run(
-                                    [sys.executable, "-m", "ensurepip", "--upgrade"],
-                                    capture_output=True,
-                                    text=True,
-                                    encoding="utf-8",
-                                    errors="replace",
+                                run_contained_command(
+                                    [sys.executable, "-I", "-m", "ensurepip", "--upgrade"],
                                     check=True,
+                                    env=isolated_subprocess_environment(sys.executable),
+                                    timeout=_remaining_timeout(),
+                                    require_full_tree=True,
                                 )
-                                result = subprocess.run(
+                                result = run_contained_command(
                                     cmd,
-                                    capture_output=True,
-                                    text=True,
-                                    encoding="utf-8",
-                                    errors="replace",
                                     check=True,
+                                    env=isolated_subprocess_environment(cmd[0]),
+                                    timeout=_remaining_timeout(),
+                                    require_full_tree=True,
                                 )
                                 output = "\\n".join(
                                     part
@@ -333,20 +343,28 @@ def upgrade() -> None:
                                 errors.append(
                                     f"ensurepip: {ensure_stderr or ensure_stdout or str(ensurepip_exc)}"
                                 )
+                            except (subprocess.TimeoutExpired, TimeoutError):
+                                errors.append(
+                                    "ensurepip: scheduled upgrade exceeded its 120s deadline"
+                                )
+                                return False, "", "; ".join(errors)
+                    except (subprocess.TimeoutExpired, TimeoutError):
+                        errors.append(f"{label}: scheduled upgrade exceeded its 120s deadline")
+                        return False, "", "; ".join(errors)
                 return False, "", "; ".join(errors)
 
             def _verify_installed_version(expected_version: str) -> tuple[bool, str]:
                 probe_code = (
-                    "import importlib.metadata as m; "
-                    "import tensor_grep; "
-                    "print(m.version('tensor-grep'))"
+                    "import importlib.metadata as m,sys; "
+                    "sys.path.insert(0,sys.argv[1]); print(m.version('tensor-grep'))"
                 )
                 try:
-                    result = subprocess.run(
-                        [sys.executable, "-c", probe_code],
-                        capture_output=True,
-                        text=False,
+                    result = run_contained_command(
+                        [sys.executable, "-I", "-c", probe_code, trusted_import_root],
                         check=True,
+                        env=isolated_subprocess_environment(sys.executable),
+                        timeout=_remaining_timeout(),
+                        require_full_tree=True,
                     )
                 except FileNotFoundError as exc:
                     return False, f"post-upgrade verification failed: {exc}"
@@ -355,6 +373,11 @@ def upgrade() -> None:
                     stdout = _decode_utf8(exc.stdout, "replace").strip()
                     combined = stderr or stdout or str(exc)
                     return False, f"post-upgrade verification failed: {combined}"
+                except (subprocess.TimeoutExpired, TimeoutError):
+                    return (
+                        False,
+                        "post-upgrade verification failed: scheduled upgrade exceeded its 120s deadline",
+                    )
                 try:
                     stdout = _decode_utf8(result.stdout)
                 except UnicodeDecodeError:
@@ -373,215 +396,112 @@ def upgrade() -> None:
                     )
                 return True, installed_version
 
-            def _version(path: Path) -> str:
-                result = subprocess.run(
-                    [str(path), "--version"],
-                    capture_output=True,
-                    text=False,
-                )
-                if result.returncode != 0:
-                    return ""
-                try:
-                    stdout = _decode_utf8(result.stdout)
-                except UnicodeDecodeError:
-                    return ""
-                for line in stdout.splitlines():
-                    line = line.strip()
-                    if line:
-                        return line
-                return ""
+            def _version_bytes(data: bytes, path: Path) -> str:
+                _remaining_timeout()
+                return _native_tg_version_from_verified_bytes(data, path) or ""
 
             def _version_matches(version_text: str) -> bool:
                 return bool(expected_version and expected_version in version_text)
 
-            def _same_path(left: Path, right: Path) -> bool:
-                try:
-                    return left.resolve() == right.resolve()
-                except OSError:
-                    return left == right
-
-            def _python_scripts_launcher_python(candidate: Path) -> Path | None:
-                if candidate.name.lower() != "tg.exe":
-                    return None
-                if candidate.parent.name.lower() != "scripts":
-                    return None
-                parts = tuple(part.lower() for part in candidate.parts)
-                if ".tensor-grep" in parts or ".venv" in parts or "venv" in parts:
-                    return None
-                python_executable = candidate.parent.parent / "python.exe"
-                if not python_executable.is_file():
-                    return None
-                return python_executable
-
-            def _package_owns_launcher(
-                python_executable: Path,
-                launcher_path: Path,
-            ) -> str:
-                try:
-                    result = subprocess.run(
-                        [
-                            str(python_executable),
-                            "-m",
-                            "pip",
-                            "show",
-                            "-f",
-                            "tensor-grep",
-                        ],
-                    capture_output=True,
-                    text=False,
-                    timeout=10,
-                    )
-                except Exception:
+            def _report_untrusted_path_launchers() -> str:
+                if native_path is None:
                     return ""
-                if result.returncode != 0:
-                    return ""
-                try:
-                    output = _decode_utf8(result.stdout)
-                except UnicodeDecodeError:
-                    return ""
-                location: Path | None = None
-                version = ""
-                files_started = False
-                files: list[str] = []
-                for raw_line in output.splitlines():
-                    line = raw_line.rstrip()
-                    if line.startswith("Location:"):
-                        value = line.split(":", 1)[1].strip()
-                        if value:
-                            location = Path(value)
-                    elif line.startswith("Version:"):
-                        version = line.split(":", 1)[1].strip()
-                    elif line.strip() == "Files:":
-                        files_started = True
-                    elif files_started:
-                        value = line.strip()
-                        if value:
-                            files.append(value)
-                if location is None:
-                    return ""
-                try:
-                    resolved_launcher = launcher_path.resolve()
-                except OSError:
-                    resolved_launcher = launcher_path
-                for relative_file in files:
-                    try:
-                        resolved_file = (location / relative_file).resolve()
-                    except OSError:
-                        resolved_file = location / relative_file
-                    if _same_path(resolved_file, resolved_launcher):
-                        return version or "installed"
-                return ""
-
-            def _cleanup_stale_python_launchers() -> str:
-                if not expected_version or native_path is None:
-                    return ""
-                removed: list[str] = []
-                failed: list[str] = []
+                reported: list[str] = []
                 seen: set[str] = set()
-                native_seen = False
                 for entry in os.environ.get("PATH", "").split(os.pathsep):
                     if not entry:
                         continue
-                    candidate = Path(entry.strip('"')) / "tg.exe"
-                    if _same_path(candidate, native_path):
-                        native_seen = True
+                    expanded = os.path.expandvars(entry.strip().strip('"'))
+                    windows_text = expanded.replace("/", "\\\\")
+                    drive, _tail = ntpath.splitdrive(expanded)
+                    if (
+                        windows_text.startswith("\\\\")
+                        or len(drive) != 2
+                        or drive[1] != ":"
+                        or not ntpath.isabs(expanded)
+                    ):
                         continue
-                    python_executable = _python_scripts_launcher_python(candidate)
-                    if python_executable is None:
-                        continue
-                    try:
-                        key = str(candidate.resolve()).lower()
-                    except OSError:
-                        key = str(candidate).lower()
-                    if key in seen:
+                    candidate = Path(os.path.abspath(Path(expanded) / "tg.exe"))
+                    key = os.path.normcase(str(candidate))
+                    native_key = os.path.normcase(os.path.abspath(native_path))
+                    if key == native_key or key in seen:
                         continue
                     seen.add(key)
-                    version = _version(candidate)
-                    if _version_matches(version) and native_seen:
-                        continue
-                    if version and not version.strip().lower().startswith("tensor-grep "):
-                        continue
-                    package_version = _package_owns_launcher(python_executable, candidate)
-                    if not package_version:
-                        continue
-                    reason = version or "tensor-grep package " + package_version
-                    try:
-                        result = subprocess.run(
-                            [
-                                str(python_executable),
-                                "-m",
-                                "pip",
-                                "uninstall",
-                                "-y",
-                                "tensor-grep",
-                            ],
-                            capture_output=True,
-                            text=True,
-                            encoding="utf-8",
-                            errors="replace",
-                            timeout=120,
-                        )
-                        if result.returncode != 0:
-                            error = (result.stderr or result.stdout or "").strip()
-                            raise RuntimeError(
-                                "pip uninstall tensor-grep failed"
-                                + (": " + error if error else "")
-                            )
-                        candidate.unlink(missing_ok=True)
-                        if candidate.exists():
-                            raise OSError("launcher still exists after cleanup")
-                        removed.append("- " + str(candidate) + " (" + reason + ")")
-                    except Exception as exc:
-                        failed.append("- " + str(candidate) + " (" + reason + "): " + str(exc))
-                sections: list[str] = []
-                if removed:
-                    sections.append(
-                        "Removed stale tensor-grep Python package launchers from PATH:\\n"
-                        + "\\n".join(removed)
-                    )
-                if failed:
-                    sections.append(
-                        "WARNING: stale tensor-grep Python package launchers remain "
-                        "ahead of managed native tg.exe:\\n"
-                        + "\\n".join(failed)
-                    )
-                return "\\n".join(sections)
+                    reported.append("- " + str(candidate))
+                if not reported:
+                    return ""
+                return (
+                    "WARNING: PATH tg.exe candidates were left unchanged and were not "
+                    "executed. Review them manually if they shadow managed native tg.exe:\\n"
+                    + "\\n".join(reported)
+                )
 
             def _refresh_native_frontdoor_and_bridges() -> str:
-                # refresh native front door, stale PATH copies, and stale Python launchers after locked self-upgrade
+                # publish the native front door and pre-authorized managed bridges after locked self-upgrade
                 if not expected_version or native_path is None:
                     return ""
 
                 messages: list[str] = []
-                native_path.parent.mkdir(parents=True, exist_ok=True)
-                current_native_version = _version(native_path) if native_path.is_file() else ""
+                scheduled_native_target = publication_targets.get("native")
+                metadata_target = publication_targets.get("metadata")
+                staging_target = publication_targets.get("staging")
+                if (
+                    not isinstance(scheduled_native_target, dict)
+                    or not isinstance(metadata_target, dict)
+                    or not isinstance(staging_target, dict)
+                ):
+                    raise RuntimeError("scheduled native publication authorization is missing")
+                if str(native_path) != scheduled_native_target["path"]:
+                    raise RuntimeError("scheduled native publication path changed")
+                current_native_target = _capture_windows_write_target(native_path)
+                if current_native_target != scheduled_native_target:
+                    raise RuntimeError("scheduled native publication target changed")
+                native_bytes = (
+                    _read_captured_windows_target(current_native_target)
+                    if current_native_target.get("file_identity") is not None
+                    else None
+                )
+                current_native_version = (
+                    _version_bytes(native_bytes, native_path) if native_bytes is not None else ""
+                )
+                def _verify_bridge(bridge_path: Path) -> None:
+                    if native_bytes is None:
+                        raise RuntimeError("verified native tg bytes are unavailable")
+                    bridge_version = _version_bytes(native_bytes, bridge_path)
+                    if not _version_matches(bridge_version):
+                        raise RuntimeError(
+                            "refreshed PATH tensor-grep front-door copy reported "
+                            + (bridge_version or "no version")
+                            + " for "
+                            + str(bridge_path)
+                        )
                 if not _version_matches(current_native_version):
                     if not native_assets:
                         raise RuntimeError(
                             "no release-native front-door asset is available for this platform"
                         )
                     errors: list[str] = []
+                    download_deadline = helper_deadline
                     for _ in range(120):
+                        if time.monotonic() >= download_deadline:
+                            raise RuntimeError(
+                                "native asset download exceeded its 120s deadline"
+                            )
                         refreshed = False
                         for asset in native_assets:
                             url = asset.get("url", "")
                             flavor = asset.get("flavor", "unknown")
-                            temp_path = native_path.with_name(
-                                native_path.name + ".download-" + uuid4().hex
-                            )
+                            asset_name = asset.get("asset_name", "")
+                            requested_flavor = asset.get("requested_flavor", "cpu")
                             try:
                                 try:
-
-                                    def _cap(block_num, block_size, total_size):
-                                        if block_num * block_size > 512 * 1024 * 1024:
-                                            raise RuntimeError("native asset download exceeded 512MB")
-
-                                    # O_EXCL claims the temp name as a regular file first; urlretrieve's 'wb'
-                                    # FOLLOWS a symlink and the payload is an executable. Full rationale in
-                                    # _download_native_frontdoor_asset (found by the #859 ratchet).
-                                    _fd = os.open(temp_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-                                    os.close(_fd)
-                                    urllib.request.urlretrieve(url, temp_path, reporthook=_cap)
+                                    native_bytes = download_bytes(
+                                        url,
+                                        max_bytes=512 * 1024 * 1024,
+                                        deadline=download_deadline,
+                                        label="Native asset",
+                                        request_timeout=30.0,
+                                    )
                                 except Exception as exc:
                                     errors.append(f"{flavor} asset unavailable: {exc}")
                                     continue
@@ -592,143 +512,154 @@ def upgrade() -> None:
                                         "refusing to install unverified binary"
                                     )
                                     continue
-                                actual_sha256 = hashlib.sha256(temp_path.read_bytes()).hexdigest().lower()
+                                actual_sha256 = hashlib.sha256(native_bytes).hexdigest().lower()
                                 if actual_sha256 != sha256.lower():
                                     errors.append(
                                         f"{flavor} asset checksum mismatch "
                                         f"(expected {sha256}, got {actual_sha256})"
                                     )
                                     continue
-                                temp_version = _version(temp_path)
+                                _publish_windows_write_target(
+                                    staging_target,
+                                    native_bytes,
+                                    refresh_authorization=True,
+                                )
+                                staging_path = Path(staging_target["path"])
+                                temp_version = _version_bytes(native_bytes, staging_path)
                                 if not _version_matches(temp_version):
                                     raise RuntimeError(
                                         "downloaded native tg front door reported "
                                         + (temp_version or "no version")
                                     )
-                                os.replace(temp_path, native_path)
-                                installed_native_version = _version(native_path)
-                                if not _version_matches(installed_native_version):
+                                current_native_target = _capture_windows_write_target(native_path)
+                                if current_native_target != scheduled_native_target:
                                     raise RuntimeError(
-                                        "installed native tg front door reported "
-                                        + (installed_native_version or "no version")
+                                        "scheduled native publication target changed"
                                     )
+                                installed_native_version = [""]
+                                metadata_bytes = (
+                                    json.dumps(
+                                        {
+                                            "artifact": "tensor_grep_native_frontdoor_metadata",
+                                            "asset_flavor": flavor,
+                                            "asset_name": asset_name,
+                                            "requested_asset_flavor": requested_flavor,
+                                            "version": expected_version,
+                                        },
+                                        indent=2,
+                                        sort_keys=True,
+                                    )
+                                    + "\\n"
+                                ).encode("utf-8")
+                                def _verify_native(path: Path) -> None:
+                                    if (
+                                        _capture_windows_write_target(path)
+                                        != scheduled_native_target
+                                    ):
+                                        raise RuntimeError(
+                                            "installed native publication target changed"
+                                        )
+                                    installed_native_version[0] = _version_bytes(
+                                        native_bytes, path
+                                    )
+                                    if (
+                                        _capture_windows_write_target(path)
+                                        != scheduled_native_target
+                                    ):
+                                        raise RuntimeError(
+                                            "installed native publication target changed"
+                                        )
+                                    if not _version_matches(installed_native_version[0]):
+                                        raise RuntimeError(
+                                            "installed native tg front door reported "
+                                            + (installed_native_version[0] or "no version")
+                                        )
+                                refreshed_bridges = [
+                                    str(path)
+                                    for path in _publish_windows_native_state(
+                                        scheduled_native_target,
+                                        native_bytes,
+                                        bridge_targets,
+                                        _verify_native,
+                                        _verify_bridge,
+                                        metadata_target=metadata_target,
+                                        metadata_bytes=metadata_bytes,
+                                    )
+                                ]
                                 messages.append(
                                     "Native tg front-door refresh completed.\\n"
                                     + "Verified "
-                                    + installed_native_version
+                                    + installed_native_version[0]
                                     + ".\\nNative asset flavor: "
                                     + flavor
                                     + "."
                                 )
+                                if refreshed_bridges:
+                                    messages.append(
+                                        "Refreshed PATH tensor-grep front-door copies:\\n"
+                                        + "\\n".join(refreshed_bridges)
+                                    )
                                 refreshed = True
                                 break
                             except Exception as exc:
                                 errors.append(str(exc))
                             finally:
-                                try:
-                                    temp_path.unlink()
-                                except FileNotFoundError:
-                                    pass
+                                if staging_target.get("file_identity") is not None:
+                                    _unlink_captured_windows_target(staging_target)
+                                    staging_target["file_identity"] = None
+                                    staging_target["size"] = None
                         if refreshed:
                             break
-                        time.sleep(0.5)
+                        remaining = download_deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise RuntimeError(
+                                "native asset download exceeded its 120s deadline"
+                            )
+                        time.sleep(min(0.5, remaining))
                     else:
                         raise RuntimeError(
                             "native tg front-door refresh failed: " + "; ".join(errors[-10:])
                         )
-
-                refreshed_bridges: list[str] = []
-                for bridge_path in bridge_paths:
-                    shutil.copy2(native_path, bridge_path)
-                    bridge_version = _version(bridge_path)
-                    if not _version_matches(bridge_version):
-                        raise RuntimeError(
-                            "refreshed PATH tensor-grep front-door copy reported "
-                            + (bridge_version or "no version")
-                            + " for "
-                            + str(bridge_path)
+                else:
+                    native_bytes = _read_captured_windows_target(current_native_target)
+                    refreshed_bridges = [
+                        str(path)
+                        for path in _publish_windows_bridge_targets(
+                            bridge_targets, native_bytes, _verify_bridge
                         )
-                    refreshed_bridges.append(str(bridge_path))
-                if refreshed_bridges:
-                    messages.append(
-                        "Refreshed PATH tensor-grep front-door copies:\\n"
-                        + "\\n".join(refreshed_bridges)
-                    )
-                cleanup_payload = _cleanup_stale_python_launchers()
-                if cleanup_payload:
-                    messages.append(cleanup_payload)
+                    ]
+                    if refreshed_bridges:
+                        messages.append(
+                            "Refreshed PATH tensor-grep front-door copies:\\n"
+                            + "\\n".join(refreshed_bridges)
+                        )
+                report_payload = _report_untrusted_path_launchers()
+                if report_payload:
+                    messages.append(report_payload)
                 return "\\n".join(messages)
 
             def _restart_session_daemon_after_upgrade() -> str:
                 if not daemon_root:
                     return ""
-                # End-of-options sentinel (CWE-88), INLINE and duplicated, deliberately.
-                #
-                # This block is inside `helper_code = textwrap.dedent(...)` -- a standalone script
-                # written to disk and run by the Windows scheduler. It cannot import tg, so a
-                # shared `_session_daemon_argv` helper would NameError at runtime. A first cut
-                # extracted one and was caught by
-                # `test_upgrade_scheduled_windows_helper_restarts_preexisting_session_daemon`,
-                # which pins the generated script's TEXT. Refactoring code that lives inside a
-                # generated string is not the same as refactoring code.
-                #
-                # `daemon_root` is caller-influenced: it is the PATH the user gave
-                # `tg session daemon start <PATH>`, persisted in daemon state and round-tripped
-                # back here. The callee is a real Typer/Click command whose `path` argument
-                # DEFAULTS TO "." -- so a dash-leading root consumed as an option does NOT error;
-                # the daemon is started or queried at the CWD instead. Silent wrong scope.
-                #
-                # `--json` sits BEFORE the sentinel: everything after `--` is a positional, so
-                # leaving the flag there would hand Click a second positional instead.
-                status_command = [
-                    sys.executable,
-                    "-m",
-                    "tensor_grep.cli.main",
-                    "session",
-                    "daemon",
-                    "status",
-                    "--json",
-                    "--",
-                    daemon_root,
-                ]
-                start_command = [
-                    sys.executable,
-                    "-m",
-                    "tensor_grep.cli.main",
-                    "session",
-                    "daemon",
-                    "start",
-                    "--json",
-                    "--",
-                    daemon_root,
-                ]
                 try:
-                    status = subprocess.run(
-                        status_command,
-                        capture_output=True,
-                        text=False,
-                        timeout=10,
-                    )
-                    if status.returncode == 0:
-                        try:
-                            if json.loads(_decode_utf8(status.stdout)).get("running") is True:
-                                return ""
-                        except (json.JSONDecodeError, UnicodeDecodeError):
-                            pass
-                    started = subprocess.run(
-                        start_command,
-                        capture_output=True,
-                        text=False,
-                        timeout=30,
-                    )
-                    if started.returncode == 0:
-                        return "Session daemon restarted after scheduled upgrade for " + daemon_root + "."
-                    error = _decode_utf8(started.stderr or started.stdout, "replace").strip()
+                    _remaining_timeout(30)
+                    started = start_session_daemon(daemon_root)
+                    _remaining_timeout()
+                    if (
+                        started.get("running") is not True
+                        or type(started.get("pid")) is not int
+                        or started["pid"] <= 0
+                        or not started.get("host")
+                        or type(started.get("port")) is not int
+                        or started["port"] <= 0
+                    ):
+                        raise RuntimeError("daemon start returned no live identity receipt")
                     return (
-                        "WARNING: session daemon was running before scheduled upgrade but "
-                        "restart failed for "
+                        "Session daemon restarted after scheduled upgrade for "
                         + daemon_root
-                        + (": " + error if error else ".")
+                        + " (pid "
+                        + str(started["pid"])
+                        + ")."
                     )
                 except Exception as exc:
                     return (
@@ -743,19 +674,15 @@ def upgrade() -> None:
             if ok:
                 verified, version = _verify_installed_version(expected_version)
                 if not verified:
-                    log_path.write_text(
-                        "Scheduled tensor-grep upgrade failed.\\n" + version,
-                        encoding="utf-8",
-                    )
+                    _write_log("Scheduled tensor-grep upgrade failed.\\n" + version)
                     raise SystemExit(1)
                 try:
                     native_payload = _refresh_native_frontdoor_and_bridges()
                 except Exception as exc:
-                    log_path.write_text(
+                    _write_log(
                         "Scheduled tensor-grep upgrade failed.\\n"
                         + "post-upgrade native front-door refresh failed: "
-                        + str(exc),
-                        encoding="utf-8",
+                        + str(exc)
                     )
                     raise SystemExit(1)
                 text = "Scheduled tensor-grep upgrade completed via " + method + "."
@@ -767,28 +694,43 @@ def upgrade() -> None:
                     text += "\\n" + daemon_payload
                 if payload:
                     text += "\\n" + payload
-                log_path.write_text(text, encoding="utf-8")
+                _write_log(text)
                 raise SystemExit(0)
 
-            log_path.write_text(
-                "Scheduled tensor-grep upgrade failed.\\n" + payload,
-                encoding="utf-8",
-            )
+            _write_log("Scheduled tensor-grep upgrade failed.\\n" + payload)
             raise SystemExit(1)
             """
         ).strip()
 
         from tensor_grep.cli import session_daemon_winsec as winsec
 
-        log_path = Path.home() / ".tensor-grep" / "logs" / f"upgrade-{uuid4().hex}.log"
+        log_path = _self._windows_trusted_log_path("upgrade")
+        publication_targets: dict[str, object] = {
+            "log": _self._capture_new_windows_write_target(log_path, create_parents=True)
+        }
+        if native_path is not None:
+            publication_targets.update({
+                "native": _self._capture_windows_write_target(native_path, create_parents=True),
+                "metadata": _self._capture_windows_write_target(
+                    native_path.with_name("tg-native-metadata.json"),
+                    create_parents=True,
+                ),
+                "staging": _self._capture_new_windows_write_target(
+                    native_path.with_name(f"{native_path.name}.download-{uuid4().hex}")
+                ),
+            })
+        publication_payload = json.dumps(publication_targets)
+        trusted_import_root = str(Path(__file__).resolve().parents[3])
         flag_candidates = winsec.detached_windows_creationflag_candidates()
         for index, creationflags in enumerate(flag_candidates):
             try:
                 subprocess.Popen(
                     [
                         sys.executable,
+                        "-I",
                         "-c",
                         helper_code,
+                        trusted_import_root,
                         str(os.getpid()),
                         str(log_path),
                         json.dumps(attempts),
@@ -796,6 +738,7 @@ def upgrade() -> None:
                         str(native_path) if native_path is not None else "",
                         native_asset_payload,
                         bridge_payload,
+                        publication_payload,
                         daemon_root or "",
                     ],
                     cwd=str(Path(sys.executable).parent),
@@ -804,6 +747,7 @@ def upgrade() -> None:
                     stdin=subprocess.DEVNULL,
                     close_fds=True,
                     creationflags=creationflags,
+                    env=isolated_subprocess_environment(sys.executable),
                 )
                 break
             except OSError as exc:
@@ -901,7 +845,7 @@ def upgrade() -> None:
                 expected_version = latest_version
             else:
                 package_spec = "tensor-grep"
-            native_path = _self._managed_native_frontdoor_path()
+            native_path = _self._managed_native_frontdoor_path_from_env()
             path_order_message = (
                 _self._ensure_windows_managed_native_first_on_path(native_path)
                 if native_path is not None
@@ -928,6 +872,7 @@ def upgrade() -> None:
                         "url": _url,
                         "flavor": _cand.flavor,
                         "asset_name": _cand.asset_name,
+                        "requested_flavor": _self._requested_native_frontdoor_flavor(),
                         "sha256": _sha256,
                     })
                 if not native_assets:
@@ -936,17 +881,21 @@ def upgrade() -> None:
                     ) from None
             else:
                 native_assets = []
-            bridge_paths = (
-                _self._windows_stale_tensor_grep_com_bridges(expected_version, native_path)
-                if expected_version and native_path is not None
-                else []
-            )
+            bridge_targets: list[dict[str, object]] = []
+            bridge_paths = []
+            if expected_version and native_path is not None:
+                bridge_paths = _self._windows_stale_tensor_grep_com_bridges(
+                    expected_version,
+                    native_path,
+                    bridge_targets=bridge_targets,
+                )
             log_path = _schedule_windows_self_upgrade(
                 _upgrade_attempts(package_spec),
                 expected_version,
                 native_path=native_path,
                 native_assets=native_assets,
                 bridge_paths=bridge_paths,
+                bridge_targets=bridge_targets,
                 daemon_root=(
                     str(daemon_snapshot.get("root"))
                     if isinstance(daemon_snapshot, dict) and daemon_snapshot.get("root")

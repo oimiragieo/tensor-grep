@@ -721,7 +721,7 @@ impl AstBackend {
         file: &Path,
         retain_target: bool,
     ) -> Result<Option<PreparedRewriteFile>> {
-        let target = Arc::new(crate::safe_write::AnchoredTarget::open(file)?);
+        let target = crate::safe_write::open_target_or_mcp_primary(file)?;
         let Some(rewrite_source) = load_rewrite_source(file, &target)? else {
             return Ok(None);
         };
@@ -782,7 +782,7 @@ impl AstBackend {
         file: &Path,
         retain_target: bool,
     ) -> Result<Option<PreparedRewriteFile>> {
-        let target = Arc::new(crate::safe_write::AnchoredTarget::open(file)?);
+        let target = crate::safe_write::open_target_or_mcp_primary(file)?;
         let Some(rewrite_source) = load_rewrite_source(file, &target)? else {
             return Ok(None);
         };

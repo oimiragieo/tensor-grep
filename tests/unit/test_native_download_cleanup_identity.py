@@ -7,37 +7,42 @@ from pathlib import Path
 import pytest
 
 from tensor_grep.cli import main as cli_main
-from tensor_grep.cli import native_download_guard
+from tensor_grep.cli import native_download_guard, native_frontdoor
 from tensor_grep.cli.native_download_guard import NativeDownloadCleanupError
 from tests.unit.test_native_download_collision import _configure
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows handle-bound cleanup")
 
 
-def test_NativeDownload_WhenTempNameIsReplaced_DoesNotDeleteReplacement(tmp_path, monkeypatch):
+def test_NativeDownload_WhenTempRenameIsAttemptedDuringSmoke_PinDeniesIt(tmp_path, monkeypatch):
     payload = b"verified fixture asset"
     _configure(monkeypatch, payload)
     monkeypatch.setattr(urllib.request, "urlopen", lambda *_args, **_kwargs: io.BytesIO(payload))
     temporary = tmp_path / "tg.exe.fixture.tmp"
     original = tmp_path / "original-download"
+    attempts = []
 
-    def replace_before_refusal(path, _asset, _manifest):
-        assert Path(path) == temporary
-        temporary.rename(original)
-        temporary.write_bytes(b"replacement user data")
-        return "checksum mismatch"
+    def replace_during_smoke(data, path):
+        assert data == payload
+        if Path(path) == temporary:
+            with pytest.raises(PermissionError):
+                temporary.rename(original)
+            attempts.append(path)
+        return "tg 1.2.3"
 
-    monkeypatch.setattr(cli_main, "_native_frontdoor_checksum_error", replace_before_refusal)
-    reason = r"before installation.*changed; cleanup refused"
-    with pytest.raises(RuntimeError, match=reason) as caught:
-        cli_main._install_release_native_frontdoor("1.2.3", tmp_path / "tg.exe")
-    assert "checksum mismatch" in str(caught.value)
-    assert original.read_bytes() == payload
-    assert temporary.read_bytes() == b"replacement user data"
-    assert not (tmp_path / "tg.exe").exists()
+    monkeypatch.setattr(
+        native_frontdoor, "_native_tg_version_from_verified_bytes", replace_during_smoke
+    )
+    cli_main._install_release_native_frontdoor("1.2.3", tmp_path / "tg.exe")
+    assert attempts == [temporary]
+    assert not original.exists()
+    assert not temporary.exists()
+    assert (tmp_path / "tg.exe").read_bytes() == payload
 
 
-def test_NativeDownload_WhenTempBecomesHardlink_DoesNotDeleteReplacement(tmp_path, monkeypatch):
+def test_NativeDownload_WhenTempHardlinkSwapIsAttemptedDuringSmoke_PinDeniesIt(
+    tmp_path, monkeypatch
+):
     payload = b"verified fixture asset"
     _configure(monkeypatch, payload)
     monkeypatch.setattr(urllib.request, "urlopen", lambda *_args, **_kwargs: io.BytesIO(payload))
@@ -45,17 +50,50 @@ def test_NativeDownload_WhenTempBecomesHardlink_DoesNotDeleteReplacement(tmp_pat
     target = tmp_path / "other-file"
     target.write_bytes(b"other user data")
 
-    def replace_before_refusal(path, _asset, _manifest):
-        assert Path(path) == temporary
-        temporary.unlink()
-        os.link(target, temporary)
-        return "checksum mismatch"
+    def replace_during_smoke(data, path):
+        assert data == payload
+        if Path(path) == temporary:
+            with pytest.raises(PermissionError):
+                temporary.unlink()
+        return "tg 1.2.3"
 
-    monkeypatch.setattr(cli_main, "_native_frontdoor_checksum_error", replace_before_refusal)
-    with pytest.raises(RuntimeError, match=r"before installation.*changed; cleanup refused"):
-        cli_main._install_release_native_frontdoor("1.2.3", tmp_path / "tg.exe")
-    assert target.read_bytes() == temporary.read_bytes() == b"other user data"
-    assert os.path.samefile(target, temporary)
+    monkeypatch.setattr(
+        native_frontdoor, "_native_tg_version_from_verified_bytes", replace_during_smoke
+    )
+    cli_main._install_release_native_frontdoor("1.2.3", tmp_path / "tg.exe")
+    assert target.read_bytes() == b"other user data"
+    assert not temporary.exists()
+    assert (tmp_path / "tg.exe").read_bytes() == payload
+
+
+def test_NativeDownload_WhenParentSwapIsAttemptedDuringSmoke_OpenLeafDeniesIt(
+    tmp_path, monkeypatch
+):
+    payload = b"verified fixture asset"
+    _configure(monkeypatch, payload)
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *_args, **_kwargs: io.BytesIO(payload))
+    parent = tmp_path / "candidate"
+    parent.mkdir()
+    destination = parent / "tg.exe"
+    moved = tmp_path / "moved-candidate"
+
+    def replace_parent_during_smoke(data, _path):
+        assert data == payload
+        if Path(_path).name.endswith(".tmp"):
+            with pytest.raises(PermissionError):
+                parent.rename(moved)
+        return "tg 1.2.3"
+
+    monkeypatch.setattr(
+        native_frontdoor,
+        "_native_tg_version_from_verified_bytes",
+        replace_parent_during_smoke,
+    )
+
+    cli_main._install_release_native_frontdoor("1.2.3", destination)
+
+    assert not moved.exists()
+    assert destination.read_bytes() == payload
 
 
 def test_NativeDownload_WhenGuardAcquisitionFails_ReportsPotentialOrphan(tmp_path, monkeypatch):

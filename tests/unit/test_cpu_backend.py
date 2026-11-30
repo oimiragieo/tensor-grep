@@ -1,3 +1,4 @@
+import os
 import subprocess
 import sys
 import time
@@ -434,6 +435,7 @@ class TestCPUBackend:
                 False,
                 [f"needle {index}"],
                 {"nee": [0]},
+                backend._build_file_signature(str(path))[-1],
             )
 
         cache = CPUBackend._shared_literal_index_cache
@@ -441,6 +443,74 @@ class TestCPUBackend:
         assert (str(files[0]), False) not in cache
         assert (str(files[1]), False) in cache
         assert (str(files[2]), False) in cache
+
+    def test_literal_index_invalidates_same_size_rewrite_with_restored_mtime(
+        self, tmp_path, monkeypatch
+    ):
+        cache_dir = tmp_path / "cpu-cache"
+        monkeypatch.setenv("TENSOR_GREP_CPU_REGEX_INDEX_DIR", str(cache_dir))
+        monkeypatch.setenv("TENSOR_GREP_CPU_REGEX_INDEX", "1")
+        CPUBackend._clear_shared_caches()
+        backend = CPUBackend()
+
+        log_file = tmp_path / "identity.log"
+        log_file.write_text("alpha old\n", encoding="utf-8", newline="\n")
+        original_stat = log_file.stat()
+        # Freeze every metadata field consumed by the signature. The test can pass only if
+        # the content token detects the rewrite; ctime/inode cannot accidentally rescue it.
+        monkeypatch.setattr("tensor_grep.backends.cpu_backend.os.fstat", lambda _fd: original_stat)
+        signature_before = backend._build_file_signature(str(log_file))
+        with patch.dict("sys.modules", {"tensor_grep.rust_core": None}):
+            first = backend.search(str(log_file), "alpha", config=SearchConfig())
+        assert first.total_matches == 1
+
+        # Force the second lookup through the persisted cache while preserving the two
+        # freshness fields used before this regression fix.
+        CPUBackend._clear_shared_caches()
+        log_file.write_text("bravo new\n", encoding="utf-8", newline="\n")
+        os.utime(log_file, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+        current_stat = log_file.stat()
+        assert current_stat.st_dev == original_stat.st_dev
+        assert current_stat.st_ino == original_stat.st_ino
+        assert current_stat.st_mtime_ns == original_stat.st_mtime_ns
+        assert current_stat.st_size == original_stat.st_size
+        signature_after = backend._build_file_signature(str(log_file))
+        assert signature_after != signature_before, "fixture did not change cache identity"
+
+        with patch.dict("sys.modules", {"tensor_grep.rust_core": None}):
+            second = backend.search(str(log_file), "bravo", config=SearchConfig())
+
+        assert second.total_matches == 1
+        assert second.matches[0].text == "bravo new"
+        assert second.routing_reason == "cpu_python_regex_prefilter"
+
+    def test_literal_index_does_not_publish_old_lines_under_new_digest(self, tmp_path, monkeypatch):
+        cache_dir = tmp_path / "cpu-cache"
+        monkeypatch.setenv("TENSOR_GREP_CPU_REGEX_INDEX_DIR", str(cache_dir))
+        monkeypatch.setenv("TENSOR_GREP_CPU_REGEX_INDEX", "1")
+        CPUBackend._clear_shared_caches()
+        backend = CPUBackend()
+        log_file = tmp_path / "raced.log"
+        log_file.write_text("alpha old\n", encoding="utf-8", newline="\n")
+        build_index = backend._build_line_trigram_index
+
+        def rewrite_after_build(lines):
+            result = build_index(lines)
+            log_file.write_text("bravo new\n", encoding="utf-8", newline="\n")
+            return result
+
+        monkeypatch.setattr(backend, "_build_line_trigram_index", rewrite_after_build)
+        with patch.dict("sys.modules", {"tensor_grep.rust_core": None}):
+            first = backend.search(str(log_file), "alpha", config=SearchConfig())
+        assert first.total_matches == 1
+
+        monkeypatch.setattr(backend, "_build_line_trigram_index", build_index)
+        with patch.dict("sys.modules", {"tensor_grep.rust_core": None}):
+            second = backend.search(str(log_file), "bravo", config=SearchConfig())
+
+        assert second.total_matches == 1
+        assert second.matches[0].text == "bravo new"
+        assert second.routing_reason == "cpu_python_regex_prefilter"
 
     def test_literal_prefilter_path_preserves_crlf_source_line(self, tmp_path, monkeypatch):
         """task #262 -- the LARGEST behavior change in this fix, previously uncovered by any

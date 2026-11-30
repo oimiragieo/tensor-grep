@@ -4,6 +4,7 @@ Dependabot-automation, and the security audit workflow."""
 from __future__ import annotations
 
 import re
+from pathlib import Path
 from typing import Any
 
 import yaml
@@ -12,20 +13,18 @@ from .constants import ROOT
 from .helpers import _normalize_pinned_actions, _validate_uv_security_pins
 
 
-def validate_actions_sha_pinned() -> list[str]:
+def validate_actions_sha_pinned(*, workflows_dir: Path | None = None) -> list[str]:
     """Every third-party GitHub Action ``uses:`` must be pinned to a full 40-hex commit SHA
-    (supply-chain hardening — tags/branches are mutable). Exempt: ``dtolnay/rust-toolchain``
-    (``@stable`` is a moving ref by design that resolves to the latest Rust toolchain) and local
-    reusable workflows (``./...``). The ``# vX`` version comment keeps Dependabot updating the pins.
+    (supply-chain hardening — tags/branches are mutable). Local reusable workflows (``./...``)
+    are not third-party actions. The ``# vX`` version comment keeps Dependabot updating the pins.
     """
     errors: list[str] = []
-    exempt_prefixes = ("dtolnay/rust-toolchain",)
-    workflows_dir = ROOT / ".github" / "workflows"
+    workflows_dir = workflows_dir or ROOT / ".github" / "workflows"
     for workflow in sorted(workflows_dir.glob("*.yml")):
         content = workflow.read_text(encoding="utf-8")
         for match in re.finditer(r"uses:\s*([^\s@]+)@([^\s#]+)", content):
             action, ref = match.group(1), match.group(2)
-            if action.startswith("./") or any(action.startswith(p) for p in exempt_prefixes):
+            if action.startswith("./"):
                 continue
             if not re.fullmatch(r"[0-9a-f]{40}", ref):
                 errors.append(

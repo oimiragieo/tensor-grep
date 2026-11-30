@@ -683,6 +683,98 @@ fn run_ast_grep_semantic_options_are_read_only_python_passthrough() {
 }
 
 #[test]
+fn run_filter_and_interactive_are_python_passthrough() {
+    let filtered = parse_run_args(&[
+        "tg",
+        "run",
+        "--pattern",
+        "foo($A)",
+        "--filter",
+        "foo",
+        "fixture.py",
+    ]);
+    assert!(ast_run_requires_python_passthrough(&filtered));
+    assert_eq!(filtered.filter_regex.as_deref(), Some("foo"));
+    let filtered_args = ast_run_python_passthrough_args(&filtered).unwrap();
+    assert!(filtered_args
+        .windows(2)
+        .any(|pair| pair == ["--filter", "foo"]));
+
+    let interactive = parse_run_args(&[
+        "tg",
+        "run",
+        "--pattern",
+        "foo($A)",
+        "--rewrite",
+        "bar($A)",
+        "--interactive",
+        "--checkpoint",
+        "--lint-cmd",
+        "lint-project",
+        "--test-cmd",
+        "test-project",
+        "fixture.py",
+    ]);
+    assert!(ast_run_requires_python_passthrough(&interactive));
+    assert!(interactive.interactive);
+    assert!(validate_run_args(&interactive).is_ok());
+    let interactive_args = ast_run_python_passthrough_args(&interactive).unwrap();
+    assert!(interactive_args.contains(&"--interactive".to_string()));
+    assert!(interactive_args.contains(&"--checkpoint".to_string()));
+    assert!(interactive_args
+        .windows(2)
+        .any(|pair| pair == ["--rewrite", "bar($A)"]));
+    assert!(interactive_args
+        .windows(2)
+        .any(|pair| pair == ["--lint-cmd", "lint-project"]));
+    assert!(interactive_args
+        .windows(2)
+        .any(|pair| pair == ["--test-cmd", "test-project"]));
+
+    let filtered_interactive = parse_run_args(&[
+        "tg",
+        "run",
+        "--pattern",
+        "foo($A)",
+        "--rewrite",
+        "bar($A)",
+        "--filter",
+        "foo",
+        "--interactive",
+        "fixture.py",
+    ]);
+    let error = validate_run_args(&filtered_interactive)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("--filter cannot be combined"));
+
+    let filtered_batch = parse_run_args(&[
+        "tg",
+        "run",
+        "--batch-rewrite",
+        "rules.json",
+        "--filter",
+        "foo",
+        "fixture.py",
+    ]);
+    let error = validate_run_args(&filtered_batch).unwrap_err().to_string();
+    assert!(error.contains("--filter cannot be combined"));
+
+    let verbose_filter = parse_run_args(&[
+        "tg",
+        "run",
+        "--pattern",
+        "foo($A)",
+        "--filter",
+        "foo",
+        "--verbose",
+        "fixture.py",
+    ]);
+    let error = validate_run_args(&verbose_filter).unwrap_err().to_string();
+    assert!(error.contains("--verbose is not supported"));
+}
+
+#[test]
 fn run_stdin_rejects_files_with_matches() {
     let args = parse_run_args(&[
         "tg",

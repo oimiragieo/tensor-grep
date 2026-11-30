@@ -23,7 +23,7 @@ used to be listed in root help. The setting takes effect only for the entry poin
 | `TG_RRF_SYMBOLS` | Defaults off. Set to `1` to fuse exact AST-backed symbol definitions with lexical (`tg search --rank`) and hybrid (`tg find`) rankings via Reciprocal Rank Fusion. |
 | `TENSOR_GREP_LSP_OPERATION_BUDGET_SECONDS` | Total per-command time budget for optional external LSP provider requests before native fallback. |
 | `TENSOR_GREP_CPU_LITERAL_INDEX_CACHE_MAX_ENTRIES`, `TENSOR_GREP_STRING_INDEX_CACHE_MAX_ENTRIES`, `TENSOR_GREP_AST_QUERY_CACHE_MAX_ENTRIES`, `TENSOR_GREP_AST_NODE_INDEX_CACHE_MAX_ENTRIES`, `TENSOR_GREP_REPO_CONTEXT_CACHE_MAX_ROOTS` | Bound long-lived in-process search and repository-context caches. |
-| `TENSOR_GREP_SESSION_RESPONSE_CACHE_MAX_BYTES`, `TENSOR_GREP_LSP_PROVIDER_CLIENT_CACHE_MAX_ENTRIES`, `TENSOR_GREP_LSP_PROVIDER_OPEN_DOCUMENT_MAX_ENTRIES` | Bound agent-loop response and LSP provider caches. |
+| `TENSOR_GREP_SESSION_PAYLOAD_CACHE_MAX_BYTES`, `TENSOR_GREP_SESSION_RESPONSE_CACHE_MAX_BYTES`, `TENSOR_GREP_LSP_PROVIDER_CLIENT_CACHE_MAX_ENTRIES`, `TENSOR_GREP_LSP_PROVIDER_OPEN_DOCUMENT_MAX_ENTRIES` | Bound agent-loop session payload, response, and LSP provider caches. The session payload cache defaults to 64 MiB. |
 | `TG_SESSION_DAEMON_AUTOSTART` | The warm-daemon path is on by default for `defs`, `impact`, `refs`, `callers`, and `blast-radius`. It probes for a running `tg session daemon`, then starts one without blocking on a miss. Set `0`, `false`, `no`, or `off` for the cold path. It is always off when `CI` or `GITHUB_ACTIONS` is set. Each daemon shuts down after `TG_SESSION_DAEMON_IDLE_SECONDS` of inactivity (900 seconds by default). |
 | `TG_SESSION_DAEMON_IDLE_SECONDS` | Idle lifetime in seconds before a session daemon shuts down; defaults to 900 seconds. |
 
@@ -33,8 +33,10 @@ CPU/sidecar routes honor `--smart-case`; native GPU falls back when case-insensi
 Structured CPU/sidecar search honors `--hidden`, `--max-depth N`, and `--text`; native GPU falls back when
 a requested switch changes unsupported semantics.
 
-`tg repair-launcher --allow-foreign-rename` explicitly backs up a foreign Windows `tg.exe` that blocks
-Python subprocess resolution and replaces it with the verified tensor-grep front door.
+`tg repair-launcher` reports a Windows `tg.exe` that blocks Python subprocess resolution but never
+executes, uninstalls, renames, backs up, or overwrites a PATH-discovered file. The legacy
+`--allow-foreign-rename` flag is retained for command-line compatibility but grants no write
+authority; reorder or rename a launcher manually only when you own it.
 
 For routing and installation context, see [installation](installation.md), [routing policy](routing_policy.md),
 [GPU troubleshooting](runbooks/gpu-troubleshooting.md), and [contracts](CONTRACTS.md).

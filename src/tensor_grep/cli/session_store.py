@@ -3,17 +3,29 @@ from __future__ import annotations
 import json
 import logging
 import os as os
+import re
+import stat
 import threading
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from time import monotonic as monotonic
+from time import time as wall_time
 from typing import Any, cast
 from uuid import uuid4
 
 from tensor_grep.cli import session_content_reconciliation as _reconcile
-from tensor_grep.cli._index_lock import atomic_write_json, index_lock, record_from_entry
+from tensor_grep.cli._index_lock import (
+    _TIMEOUT_S as _INDEX_LOCK_TIMEOUT_S,
+)
+from tensor_grep.cli._index_lock import (
+    atomic_write_bytes_confined,
+    atomic_write_json,
+    index_lock,
+    record_from_entry,
+)
 from tensor_grep.cli.agent_capsule import (
     build_agent_capsule_from_map as build_agent_capsule_from_map,
 )
@@ -160,7 +172,14 @@ from tensor_grep.cli.session_root import (
     _snapshot_generation as _snapshot_generation,
 )
 from tensor_grep.cli.symbols_cache import collect_content_receipts
+from tensor_grep.cli.symbols_cache_io import read_confined
 from tensor_grep.core.config import configured_positive_int
+from tensor_grep.io.confined import (
+    pin_confined_directory,
+    prepare_directory,
+    unlink_confined,
+    unlink_confined_at,
+)
 
 logger = logging.getLogger(__name__)
 _snapshot_input_paths = _reconcile.snapshot_input_paths
@@ -177,7 +196,10 @@ _SESSION_VERSION = 1
 _TG_DIRNAME = ".tensor-grep"
 _SESSIONS_SUBDIR = "sessions"
 _INDEX_FILE = "index.json"
+_SESSION_INDEX_MAX_BYTES = 4 * 1024 * 1024
 _SESSION_SERVE_CACHE_MAX_ENTRIES = 32
+_SESSION_SERVE_CACHE_MAX_BYTES_ENV = "TENSOR_GREP_SESSION_PAYLOAD_CACHE_MAX_BYTES"
+_DEFAULT_SESSION_SERVE_CACHE_MAX_BYTES = 64 * 1024 * 1024
 _DEFAULT_SESSION_EDIT_PLAN_REPO_MAP_LIMIT: int = DEFAULT_AGENT_REPO_MAP_LIMIT
 _DEFAULT_SESSION_CONTEXT_RENDER_REPO_MAP_LIMIT: int = DEFAULT_AGENT_REPO_MAP_LIMIT
 _DEFAULT_SESSION_BLAST_RADIUS_PLAN_REPO_MAP_LIMIT: int = DEFAULT_AGENT_REPO_MAP_LIMIT
@@ -199,6 +221,9 @@ WARM_DAEMON_DEFAULT_DEADLINE_SECONDS = 60.0
 # so per-open cost and disk usage stay bounded. Configurable via TG_SESSION_MAX.
 _SESSION_MAX_ENV = "TG_SESSION_MAX"
 _DEFAULT_SESSION_MAX = 64
+_SESSION_PAYLOAD_NAME = re.compile(r"session-\d{20}-.+-[0-9a-f]{8}\.json$", re.DOTALL)
+# shortcut: old writers have no crash marker; keep payloads past their 12s lock wait.
+_SESSION_ORPHAN_GRACE_S = max(60.0, _INDEX_LOCK_TIMEOUT_S * 2)
 # audit S9: nearby-root session discovery loads payloads from parent/sibling dirs. Confine
 # resolution to the explicit root by default; opt back in with TG_SESSION_NEARBY_LOOKUP=1.
 
@@ -257,8 +282,20 @@ def _configured_session_max() -> int:
 
 
 class _SessionServeCache:
-    def __init__(self, max_entries: int = _SESSION_SERVE_CACHE_MAX_ENTRIES) -> None:
+    def __init__(
+        self,
+        max_entries: int = _SESSION_SERVE_CACHE_MAX_ENTRIES,
+        max_size_bytes: int | None = None,
+    ) -> None:
         self._max_entries = max(1, max_entries)
+        self._max_size_bytes = (
+            _configured_positive_int(
+                _SESSION_SERVE_CACHE_MAX_BYTES_ENV,
+                _DEFAULT_SESSION_SERVE_CACHE_MAX_BYTES,
+            )
+            if max_size_bytes is None
+            else max(1, int(max_size_bytes))
+        )
         self._entries: OrderedDict[tuple[str, str], _SessionServeCacheEntry] = OrderedDict()
         self._size_bytes = 0
         self._hits = 0
@@ -291,10 +328,12 @@ class _SessionServeCache:
                 payload=payload,
                 size_bytes=_json_size_bytes(payload),
             )
+            if entry.size_bytes > self._max_size_bytes:
+                return payload
             self._entries[key] = entry
             self._size_bytes += entry.size_bytes
 
-            while len(self._entries) > self._max_entries:
+            while len(self._entries) > self._max_entries or self._size_bytes > self._max_size_bytes:
                 _, evicted = self._entries.popitem(last=False)
                 self._size_bytes -= evicted.size_bytes
 
@@ -325,6 +364,10 @@ class _SessionServeCache:
     def size_bytes(self) -> int:
         with self._lock:
             return self._size_bytes
+
+    @property
+    def max_size_bytes(self) -> int:
+        return self._max_size_bytes
 
     @property
     def hits(self) -> int:
@@ -359,11 +402,21 @@ class _SessionServeResponseCache(_SessionResponseCacheBase):
     pass
 
 
-def _load_index(root: Path) -> list[SessionRecord]:
+def _load_index(root: Path, *, parent_fd: int | None = None) -> list[SessionRecord]:
     index_path = _index_path(root)
-    if not index_path.exists():
+    try:
+        raw = read_confined(
+            _sessions_dir(root),
+            index_path,
+            _SESSION_INDEX_MAX_BYTES,
+            require_single_link=True,
+            parent_fd=parent_fd,
+        )
+    except FileNotFoundError:
         return []
-    payload = json.loads(index_path.read_text(encoding="utf-8"))
+    payload = json.loads(raw.decode("utf-8"))
+    if not isinstance(payload, list) or not all(isinstance(entry, dict) for entry in payload):
+        raise ValueError("session index must be a JSON array of objects")
     return [record_from_entry(SessionRecord, entry) for entry in payload]
 
 
@@ -381,8 +434,37 @@ def _write_json_atomic(path: Path, payload: Any, *, mode: int | None = None) -> 
     atomic_write_json(path, payload, mode=mode)
 
 
-def _write_index(root: Path, records: list[SessionRecord]) -> None:
-    _write_json_atomic(_index_path(root), [asdict(record) for record in records])
+def _write_session_json(
+    root: Path, path: Path, payload: Any, *, parent_fd: int | None = None
+) -> None:
+    atomic_write_bytes_confined(
+        root,
+        path,
+        json.dumps(payload, indent=2).encode("utf-8"),
+        parent_fd=parent_fd,
+    )
+
+
+def _write_index(
+    root: Path,
+    records: list[SessionRecord],
+    *,
+    after_publish: Callable[[], None] | None = None,
+    parent_fd: int | None = None,
+) -> None:
+    _write_session_json(
+        root,
+        _index_path(root),
+        [asdict(record) for record in records],
+        parent_fd=parent_fd,
+    )
+    if after_publish is not None:
+        after_publish()
+    _unlink_orphaned_session_payloads(
+        root,
+        {record.session_id for record in records},
+        parent_fd=parent_fd,
+    )
 
 
 def _prune_session_records(
@@ -391,6 +473,7 @@ def _prune_session_records(
     *,
     max_records: int | None = None,
     preserve_id: str | None = None,
+    unlink_dropped: bool = True,
 ) -> list[SessionRecord]:
     """Bound on-disk retention, prioritizing an optional current writer before newest records."""
     limit = _configured_session_max() if max_records is None else max(1, int(max_records))
@@ -407,14 +490,106 @@ def _prune_session_records(
     retained = ordered[:limit]
     if preserve_id is not None:
         retained.sort(key=lambda record: record.created_at, reverse=True)
-    for dropped in ordered[limit:]:
-        try:
-            _session_payload_path(root, dropped.session_id).unlink(missing_ok=True)
-        except (OSError, ValueError):
-            # ValueError: a locally-tampered index.json record with a traversal-shaped
-            # id is refused by _session_payload_path — skip it rather than break pruning.
-            pass
+    if unlink_dropped:
+        _unlink_session_records(root, ordered[limit:])
     return retained
+
+
+def _unlink_session_records(
+    root: Path, records: list[SessionRecord], *, parent_fd: int | None = None
+) -> None:
+    for dropped in records:
+        try:
+            _unlink_session_payload(
+                root,
+                _session_payload_path(root, dropped.session_id),
+                parent_fd=parent_fd,
+            )
+        except (OSError, ValueError):
+            # ValueError: a locally-tampered index record with a traversal-shaped id is refused.
+            pass
+
+
+def _unlink_session_payload(root: Path, path: Path, *, parent_fd: int | None = None) -> None:
+    if parent_fd is not None:
+        try:
+            info = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(f"session cleanup refuses non-regular payload: {path}")
+        unlink_confined_at(parent_fd, path.name, path, (info.st_dev, info.st_ino))
+        return
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+        raise OSError(f"session cleanup refuses non-regular payload: {path}")
+    parent = path.parent.stat()
+    unlink_confined(
+        root,
+        path,
+        expected_parent_identity=(parent.st_dev, parent.st_ino),
+        expected_file_identity=(info.st_dev, info.st_ino),
+    )
+
+
+def _session_orphan_sweep_after_pin() -> None:
+    """Test seam: runs after the sessions directory is pinned, before entry listing."""
+
+
+def _sweep_orphaned_session_payloads(
+    root: Path, sessions: Path, indexed_ids: set[str], sessions_fd: int | None
+) -> None:
+    _session_orphan_sweep_after_pin()
+    names = (
+        [entry.name for entry in os.scandir(sessions)]
+        if sessions_fd is None
+        else os.listdir(sessions_fd)
+    )
+    for name in names:
+        if Path(name).stem in indexed_ids or _SESSION_PAYLOAD_NAME.fullmatch(name) is None:
+            continue
+        candidate = sessions / name
+        try:
+            info = (
+                candidate.lstat()
+                if sessions_fd is None
+                else os.stat(name, dir_fd=sessions_fd, follow_symlinks=False)
+            )
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & 0x400
+                or wall_time() - info.st_mtime < _SESSION_ORPHAN_GRACE_S
+            ):
+                continue
+            if sessions_fd is None:
+                _unlink_session_payload(root, candidate)
+                continue
+            unlink_confined_at(
+                sessions_fd,
+                name,
+                candidate,
+                (info.st_dev, info.st_ino),
+            )
+        except OSError:
+            pass
+
+
+def _unlink_orphaned_session_payloads(
+    root: Path, indexed_ids: set[str], *, parent_fd: int | None = None
+) -> None:
+    root = Path(os.path.abspath(root))
+    sessions = _sessions_dir(root)
+    try:
+        if parent_fd is not None:
+            _sweep_orphaned_session_payloads(root, sessions, indexed_ids, parent_fd)
+            return
+        with pin_confined_directory(root, sessions) as sessions_fd:
+            _sweep_orphaned_session_payloads(root, sessions, indexed_ids, sessions_fd)
+    except OSError:
+        return
 
 
 def _capture_snapshot(
@@ -728,13 +903,12 @@ def open_session(
             "count": snapshot_unreadable.count,
             "sample": list(snapshot_unreadable.sample),
         }
-    _sessions_dir(root).mkdir(parents=True, exist_ok=True)  # stabilize sessions_dir.resolve()
+    prepare_directory(root, _sessions_dir(root))
     from tensor_grep.cli.git_exclude_hygiene import ensure_git_info_exclude
 
     ensure_git_info_exclude(root)
     session_path = _session_payload_path(root, session_id)
     seal_session(payload, root)
-    _write_json_atomic(session_path, payload)
 
     record = SessionRecord(
         version=_SESSION_VERSION,
@@ -747,14 +921,56 @@ def open_session(
     # q10 RMW race: load->mutate->write must be atomic w.r.t. every other writer of this
     # index.json, cross-process and cross-thread, or a concurrent insert can be lost (see
     # _index_lock.index_lock docstring / AGENTS.md Backend Fail-Closed Contract).
-    with index_lock(_index_path(root), deadline_monotonic=deadline_monotonic):
-        records = [existing for existing in _load_index(root) if existing.session_id != session_id]
-        records.insert(0, record)
-        # audit I2: bound retention so disk and index size do not grow without limit; unlink
-        # the payload files for any records dropped past the configured cap before rewriting
-        # the index.
-        records = _prune_session_records(root, records, preserve_id=session_id)
-        _write_index(root, records)
+    index_published = False
+    dropped_records: list[SessionRecord] = []
+
+    def mark_index_published() -> None:
+        nonlocal index_published
+        index_published = True
+
+    try:
+        with index_lock(
+            _index_path(root), deadline_monotonic=deadline_monotonic, root=root
+        ) as parent_fd:
+            records = _load_index(root, parent_fd=parent_fd)
+            _write_session_json(root, session_path, payload, parent_fd=parent_fd)
+            records = [existing for existing in records if existing.session_id != session_id]
+            records.insert(0, record)
+            candidates = list(records)
+            records = _prune_session_records(
+                root,
+                records,
+                preserve_id=session_id,
+                unlink_dropped=False,
+            )
+            retained_ids = {existing.session_id for existing in records}
+            dropped_records = [
+                existing for existing in candidates if existing.session_id not in retained_ids
+            ]
+            _write_index(
+                root,
+                records,
+                after_publish=mark_index_published,
+                parent_fd=parent_fd,
+            )
+            _unlink_session_records(root, dropped_records, parent_fd=parent_fd)
+    finally:
+        # Never remove an indexed payload before its replacement index is durable. Conversely,
+        # a failed lock/index publication must not leave the just-written payload orphaned. A
+        # signal can arrive after the atomic replace but before its receipt callback, so confirm
+        # absence under the write lock; uncertainty preserves the payload for the next sweep.
+        if not index_published:
+            try:
+                with index_lock(
+                    _index_path(root), deadline_monotonic=deadline_monotonic, root=root
+                ) as parent_fd:
+                    if not any(
+                        existing.session_id == session_id
+                        for existing in _load_index(root, parent_fd=parent_fd)
+                    ):
+                        _unlink_session_records(root, [record], parent_fd=parent_fd)
+            except BaseException:
+                pass
     return SessionOpenResult(
         session_id=session_id,
         root=str(root),
@@ -874,16 +1090,17 @@ def refresh_session(
     session_path = _session_payload_path(root, session_id)
 
     # Serialize payload and index publication with every other session writer under one lock.
-    with index_lock(_index_path(root), deadline_monotonic=deadline_monotonic):
+    with index_lock(
+        _index_path(root), deadline_monotonic=deadline_monotonic, root=root
+    ) as parent_fd:
         # Preserve a concurrent prepare only from a still-authenticated session payload.
         current_on_disk = existing
-        if session_path.exists():
-            try:
-                current_on_disk = read_session_payload(root, session_path)
-            except (OSError, SessionPayloadError):
-                # Payload unreadable at this instant (e.g. mid-write elsewhere); fall back to
-                # the pre-lock snapshot rather than failing the refresh outright.
-                current_on_disk = existing
+        try:
+            current_on_disk = read_session_payload(root, session_path, parent_fd=parent_fd)
+        except (OSError, SessionPayloadError):
+            # Payload unreadable at this instant (e.g. mid-write elsewhere); fall back to
+            # the pre-lock snapshot rather than failing the refresh outright.
+            current_on_disk = existing
         carried = current_on_disk.get("last_prepare")
         if (
             verified_existing
@@ -894,11 +1111,11 @@ def refresh_session(
         ):
             payload["last_prepare"] = _carry_last_prepare(carried, _snapshot_generation(snapshot))
         seal_session(payload, root)
-        _write_json_atomic(session_path, payload)
+        _write_session_json(root, session_path, payload, parent_fd=parent_fd)
         if payload_cache is not None:
             payload_cache.put(session_id, str(root), payload)
 
-        records = _load_index(root)
+        records = _load_index(root, parent_fd=parent_fd)
         for index, record in enumerate(records):
             if record.session_id == session_id:
                 records[index] = SessionRecord(
@@ -922,7 +1139,7 @@ def refresh_session(
                     symbol_count=len(repo_map["symbols"]),
                 ),
             )
-        _write_index(root, records)
+        _write_index(root, records, parent_fd=parent_fd)
 
     return SessionRefreshResult(
         session_id=session_id,

@@ -168,6 +168,7 @@ _LAZY_SESSION_STORE_EXPORTS = frozenset({
     "_session_health_payload",
     "_session_payload_path",
     "_SessionServeCache",
+    "_unlink_session_payload",
     "_write_index",
     "_write_json_atomic",
     "open_session",
@@ -214,6 +215,9 @@ if TYPE_CHECKING:
     )
     from tensor_grep.cli.session_store import (
         _SessionServeCache as _SessionServeCache,
+    )
+    from tensor_grep.cli.session_store import (
+        _unlink_session_payload as _unlink_session_payload,
     )
     from tensor_grep.cli.session_store import (
         _write_index as _write_index,
@@ -614,8 +618,10 @@ def _daemon_identity(metadata: dict[str, Any] | None) -> tuple[int | None, int |
 
 
 def _pid_looks_like_tg_daemon(pid: int) -> bool:
-    """Best-effort: ``pid`` is running a genuine ``python -m tensor_grep.cli.session_daemon`` launch
-    (kept for callers/tests; the kill path decides through ``_classify_daemon_pid``)."""
+    """Best-effort: ``pid`` is running a recognized tensor-grep daemon launch.
+
+    Kept for callers/tests; the kill path decides through ``_classify_daemon_pid``.
+    """
     try:
         return pid > 0 and _daemon_invocation_root(_process_info(pid)[0]) is not None
     except Exception:
@@ -625,9 +631,9 @@ def _pid_looks_like_tg_daemon(pid: int) -> bool:
 def _terminate_daemon_by_pid(metadata: dict[str, Any] | None, *, root: Path | None = None) -> bool:
     """Terminate the daemon process recorded in ``metadata`` (audit I7).
 
-    Only fires when the pid is provably the tensor-grep daemon serving ``root`` (a genuine
-    ``-m tensor_grep.cli.session_daemon --root <root>`` launch) and is still the same process
-    (create_time unchanged). Returns True if a terminate signal was delivered.
+    Only fires when the pid is provably the tensor-grep daemon serving ``root`` (a genuine module
+    launch or the exact isolated runner emitted by ``_trusted_daemon_argv``) and is still the same
+    process (create_time unchanged). Returns True if a terminate signal was delivered.
     """
     state, identity = _classify_daemon_pid(metadata, root)
     return state == "ours" and identity is not None and _terminate_identified(identity)

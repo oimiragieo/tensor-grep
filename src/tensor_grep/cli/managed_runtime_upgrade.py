@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import time
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
@@ -12,37 +13,61 @@ from typing import Any
 import typer
 
 from tensor_grep.cli import native_frontdoor as _native_frontdoor
+from tensor_grep.cli import process_containment
 from tensor_grep.cli._main_binding import _self as _self
+from tensor_grep.cli.native_download_stream import isolated_subprocess_environment
 
 
 class ManagedWindowsUpgradeError(RuntimeError):
     """A verified managed-runtime update failed and must not fall back in place."""
 
 
+_UPGRADE_DEADLINE_SECONDS = 120.0
+
+
 def run_upgrade(
     attempts: list[tuple[str, list[str]]],
 ) -> tuple[subprocess.CompletedProcess[str], str]:
-    from tensor_grep.cli.runtime_paths import resolve_executable_path
+    from tensor_grep.cli.pip_isolation import is_config_blind_pip_command
 
     errors: list[str] = []
     cwd = str(Path(sys.executable).parent)
+    deadline = time.monotonic() + _UPGRADE_DEADLINE_SECONDS
+
+    def run_bounded(command: list[str]) -> subprocess.CompletedProcess[str]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("managed runtime upgrade exceeded its 120s deadline")
+        return process_containment.run_contained_command(
+            command,
+            check=True,
+            cwd=cwd,
+            env=isolated_subprocess_environment(command[0]),
+            timeout=remaining,
+            require_full_tree=True,
+        )
+
     for label, cmd in attempts:
         try:
             if not Path(cmd[0]).is_absolute():
-                executable = resolve_executable_path(cmd[0])
-                if executable is None:
-                    raise FileNotFoundError(cmd[0])
-                cmd = [executable, *cmd[1:]]
-            result = _self.subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                check=True,
-                cwd=cwd,
-            )
+                raise RuntimeError("managed runtime upgrade refuses PATH-resolved executables")
+            if label == "pip" and (
+                not is_config_blind_pip_command(cmd)
+                or Path(cmd[0]).resolve() != Path(sys.executable).resolve()
+            ):
+                raise RuntimeError(
+                    "managed runtime upgrade refused a pip command that could load external "
+                    "configuration"
+                )
+            result = run_bounded(cmd)
             return result, label
+        except process_containment.ContainmentUnavailableError as exc:
+            raise RuntimeError(
+                "automatic tg upgrade is unavailable because this host cannot contain the "
+                "complete installer process tree; use an externally supervised environment "
+                "whose pip configuration files are disabled and whose only package index is "
+                "https://pypi.org/simple"
+            ) from exc
         except FileNotFoundError as exc:
             errors.append(f"{label}: {exc}")
         except subprocess.CalledProcessError as exc:
@@ -52,31 +77,28 @@ def run_upgrade(
             errors.append(f"{label}: {combined}")
             if label == "pip" and "No module named pip" in combined:
                 try:
-                    _self.subprocess.run(
-                        [sys.executable, "-m", "ensurepip", "--upgrade"],
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        check=True,
-                        cwd=cwd,
-                    )
-                    result = _self.subprocess.run(
-                        cmd,
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        check=True,
-                        cwd=cwd,
-                    )
+                    run_bounded([sys.executable, "-I", "-m", "ensurepip", "--upgrade"])
+                    result = run_bounded(cmd)
                     return result, "pip+ensurepip"
+                except process_containment.ContainmentUnavailableError as exc:
+                    raise RuntimeError(
+                        "automatic tg upgrade is unavailable because this host cannot contain "
+                        "the complete installer process tree; use an externally supervised "
+                        "environment whose pip configuration files are disabled and whose only "
+                        "package index is https://pypi.org/simple"
+                    ) from exc
                 except FileNotFoundError as ensurepip_error:
                     errors.append(f"ensurepip: {ensurepip_error}")
                 except subprocess.CalledProcessError as ensurepip_error:
                     stderr = (ensurepip_error.stderr or "").strip()
                     stdout = (ensurepip_error.stdout or "").strip()
                     errors.append(f"ensurepip: {stderr or stdout or str(ensurepip_error)}")
+                except (subprocess.TimeoutExpired, TimeoutError):
+                    errors.append("ensurepip: managed runtime upgrade exceeded its 120s deadline")
+                    break
+        except (subprocess.TimeoutExpired, TimeoutError):
+            errors.append(f"{label}: managed runtime upgrade exceeded its 120s deadline")
+            break
     raise RuntimeError("; ".join(errors))
 
 

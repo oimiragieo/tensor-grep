@@ -801,45 +801,15 @@ _SANCTIONED_SITES: dict[tuple[str, str, str], str] = {
         "Writes the complete pid(+ownership-token) content into the temp file created two "
         "statements above in the same function, before the atomic os.link publish."
     ),
-    ("_index_lock.py", "try_os_file_lock", "os.open"): (
-        "Sidecar lock-handle open on a fixed internal path (`_os_lock_path_for(index_path)` or "
-        "the daemon start-lock sidecar); O_CREAT without O_EXCL by design (the file is never "
-        "deleted and carries no content, only the OS advisory lock)."
-    ),
-    ("windows_launcher.py", "_write_windows_exe_bridge_marker", "Path.write_text"): (
-        "Fixed-content (`_WINDOWS_EXE_BRIDGE_MARKER_CONTENT`), no externally-sourced bytes; "
-        "part of the native PATH-bridge maintenance family (see _refresh_windows_tensor_grep_"
-        "com_bridges below), not a user-facing artifact publish."
+    ("_index_lock.py", "_open_os_lock_file", "os.open"): (
+        "POSIX sidecar open uses O_NOFOLLOW and validates a single-link regular inode before "
+        "advisory locking; Windows uses no-follow CreateFile handles instead of this os.open arm. "
+        "The fixed internal sidecar is never deleted and carries no content."
     ),
     ("doctor_report.py", "_doctor_gpu_search_runtime_probe", "Path.write_text"): (
         "`probe_file` is created from a `TemporaryDirectory()` opened in THIS SAME function "
         "(`with TemporaryDirectory(...) as temp_dir: probe_file = Path(temp_dir) / 'probe.log'`) "
         "-- a self-contained temp artifact, never published outside the function's own scope."
-    ),
-    ("windows_launcher.py", "_refresh_windows_tensor_grep_com_bridges", "shutil.copy2"): (
-        "Relocates the ALREADY-INSTALLED, already-verified `native_path` binary between two "
-        "PATH bridge locations during `tg doctor` -- a native-runtime swap of trusted on-disk "
-        "bytes, not a publish of new externally-sourced content (the plan's Task 3 Step 2 "
-        "explicitly separates this category: 'Classify artifact writers separately from "
-        "launcher/native-runtime/directory swaps... Do not force runtime swaps through "
-        "atomic_write_bytes')."
-    ),
-    ("windows_launcher.py", "_remove_windows_stale_tensor_grep_python_launchers", "os.replace"): (
-        "Moves an orphaned launcher aside to a uniquely-named `.bak` path (backup-only, no new "
-        "content written) during `tg doctor` cleanup -- a native-runtime swap, same exemption "
-        "as the bridge refresh above."
-    ),
-    ("windows_launcher.py", "_repair_windows_python_subprocess_launcher", "os.replace"): (
-        "Backup-aside (`candidate_path` -> `backup_path`) before repair, and rollback restore "
-        "(`backup_path` -> `candidate_path`) on failure -- both relocate already-on-disk bytes, "
-        "no new externally-sourced content; same native-runtime-swap exemption. Two call sites "
-        "share this one function-level fingerprint entry per the exact-fingerprint rule below "
-        "being keyed on (module, outer_function, operation), not a raw line number."
-    ),
-    ("windows_launcher.py", "_repair_windows_python_subprocess_launcher", "shutil.copy2"): (
-        "Copies the ALREADY-VERIFIED `native_tg_binary` into `candidate_path` to repair a "
-        "foreign launcher -- again relocating trusted on-disk bytes, not publishing new "
-        "externally-sourced content."
     ),
     # --- Added when the census widened from the original 3-file scope to the full _CLI_SRC walk
     # (task #859 class ratchet) -- each entry below was individually reviewed against the real
@@ -849,11 +819,6 @@ _SANCTIONED_SITES: dict[tuple[str, str, str], str] = {
         "in THIS SAME function -- the identical self-contained-temp-artifact shape as "
         "`main.py::_doctor_gpu_search_runtime_probe` above (same probe.log sentinel pattern), "
         "never published outside the function's own scope."
-    ),
-    ("audit_manifest.py", "verify_review_bundle", "Path.write_text"): (
-        "`tmp_manifest` is created from a `TemporaryDirectory(prefix='tg_bundle_verify_')` opened "
-        "in THIS SAME function to stage an embedded manifest for signature re-verification -- a "
-        "self-contained temp artifact, never published outside the function's own scope."
     ),
     ("mcp_batch_worker.py", "_write", "os.write"): (
         "Writes bounded JSON protocol chunks to the already-open result pipe duplicated from "
@@ -1487,14 +1452,15 @@ def test_generated_source_c_sites_are_surfaced() -> None:
     KNOWN GAP, stated plainly: `_schedule_windows_native_frontdoor_refresh` and
     `_schedule_windows_self_upgrade` each spawn a detached
     self-upgrade helper script (`helper_code = textwrap.dedent(<triple-quoted literal>)`) that embeds its OWN
-    `os.replace(temp_path, native_path)`, `metadata_path.write_text(...)`, and
-    `shutil.copy2(native_path, bridge_path)` calls for the SAME native-binary-install flow that
+    `os.replace(temp_path, native_path)` and `metadata_path.write_text(...)` calls for the SAME
+    native-binary-install flow that
     produced this task's pinned `violating` findings in `_install_release_native_frontdoor` /
     `_write_native_frontdoor_metadata` / `_download_native_frontdoor_asset`. Those two generated
     scripts are NOT recursively parsed by this first cut of the ratchet and their writers are
     therefore NOT yet counted in the `violating` total below -- they almost certainly carry the
-    identical defect. `_verify_target_python_tensor_grep_version`, `_managed_cuda_profile`, and
-    `_verify_managed_candidate_python` spawn read-only version/model probes. `_schedule_managed_activation`
+    identical defect. `_verify_target_python_tensor_grep_version` spawns a read-only version probe.
+    The managed-candidate profile/version probes now route through the bounded shared probe runner.
+    `_schedule_managed_activation`
     starts `_activate_managed_generation_after_parent`; its activation status log is written
     through `atomic_write_bytes_anchored`, recorded in the helper-backed census below. Selector
     publication uses handle-based `windows_publication.replace_open`.
@@ -1506,10 +1472,7 @@ def test_generated_source_c_sites_are_surfaced() -> None:
         sites.extend(_real_subprocess_dash_c_sites(_read(_source_path(fname)), fname))
     assert sorted(sites) == [
         ("dogfood_features.py", "_artifact_identity"),
-        ("managed_runtime_candidate.py", "_managed_candidate_profile"),
-        ("managed_runtime_candidate.py", "_managed_cuda_profile"),
-        ("managed_runtime_candidate.py", "_verify_managed_candidate_python"),
-        ("native_frontdoor.py", "_schedule_managed_activation"),
+        ("managed_runtime_activation.py", "schedule_managed_activation"),
         ("native_frontdoor.py", "_verify_target_python_tensor_grep_version"),
         ("routers/upgrade.py", "_schedule_windows_self_upgrade"),
         ("windows_launcher.py", "_schedule_windows_native_frontdoor_refresh"),
@@ -1658,6 +1621,21 @@ _EXPECTED_HELPER_BACKED = {
         "_write_json_refuse_symlink",
         "tensor_grep.cli._index_lock.atomic_write_bytes_anchored",
     ),
+    (
+        "mcp_ruleset_snapshot.py",
+        "_snapshot_ruleset_scope",
+        "tensor_grep.cli._index_lock.atomic_write_bytes_anchored",
+    ),
+    (
+        "mcp_ruleset_snapshot.py",
+        "_snapshot_ruleset_scope.copy_posix",
+        "tensor_grep.cli._index_lock.atomic_write_bytes_anchored",
+    ),
+    (
+        "mcp_ruleset_snapshot.py",
+        "_snapshot_ruleset_scope.copy_windows",
+        "tensor_grep.cli._index_lock.atomic_write_bytes_anchored",
+    ),
     # `_write_ast_project_scaffold` moved to `ast_scaffold.py` (main.py file-size ratchet).
     (
         "ast_scaffold.py",
@@ -1695,6 +1673,11 @@ _EXPECTED_HELPER_BACKED = {
     ("ledger_store.py", "_write_index", "tensor_grep.cli._index_lock.atomic_write_json"),
     ("ledger_store.py", "record_finding", "tensor_grep.cli._index_lock.atomic_write_json"),
     ("session_store.py", "_write_json_atomic", "tensor_grep.cli._index_lock.atomic_write_json"),
+    (
+        "session_store.py",
+        "_write_session_json",
+        "tensor_grep.cli._index_lock.atomic_write_bytes_confined",
+    ),
     # --- H2 (backlog closeout): routed through the shared helper family in this task ---
     # `_batch_search_snippets` moved to `ast_workflow_rules.py` in the enterprise
     # file-size campaign Wave 1 split (ast_workflows.py was 1996 lines).
@@ -1730,13 +1713,13 @@ _EXPECTED_HELPER_BACKED = {
     ),
     (
         "native_frontdoor.py",
-        "_install_release_native_frontdoor_impl",
-        "tensor_grep.cli._index_lock.atomic_write_bytes_anchored",
+        "_publish_native_publication_target",
+        "tensor_grep.cli._index_lock.atomic_write_bytes_confined",
     ),
     (
-        "native_frontdoor.py",
-        "_activate_managed_generation_after_parent",
-        "tensor_grep.cli._index_lock.atomic_write_bytes_anchored",
+        "windows_launcher.py",
+        "_publish_windows_write_target",
+        "tensor_grep.cli._index_lock.atomic_write_bytes_confined",
     ),
 }
 
@@ -1751,22 +1734,16 @@ _EXPECTED_SANCTIONED = {
     ("dogfood_features.py", "_build_fixture", "Path.write_text"),
     ("dogfood_features.py", "main", "Path.write_text"),
     ("dogfood_regressions.py", "run_regressions", "Path.write_text"),
-    # O_EXCL exclusivity claim guarding urlretrieve's symlink-following 'wb'; writes zero bytes.
+    # O_EXCL no-follow claim retained through the full streamed download via the held descriptor.
     ("native_frontdoor.py", "_download_native_frontdoor_asset", "os.open"),
     ("_index_lock.py", "replace_with_retry", "os.replace"),
     ("_index_lock.py", "atomic_write_bytes_anchored", "os.open"),
     ("_index_lock.py", "publish_new_lock_file", "os.open"),
     ("_index_lock.py", "publish_new_lock_file", "os.write"),
-    ("_index_lock.py", "try_os_file_lock", "os.open"),
-    ("windows_launcher.py", "_write_windows_exe_bridge_marker", "Path.write_text"),
+    ("_index_lock.py", "_open_os_lock_file", "os.open"),
     ("doctor_report.py", "_doctor_gpu_search_runtime_probe", "Path.write_text"),
-    ("windows_launcher.py", "_refresh_windows_tensor_grep_com_bridges", "shutil.copy2"),
-    ("windows_launcher.py", "_remove_windows_stale_tensor_grep_python_launchers", "os.replace"),
-    ("windows_launcher.py", "_repair_windows_python_subprocess_launcher", "os.replace"),
-    ("windows_launcher.py", "_repair_windows_python_subprocess_launcher", "shutil.copy2"),
     # --- Newly discovered once the census walked the full _CLI_SRC directory ---
     ("agent_capsule.py", "_agent_gpu_evidence", "Path.write_text"),
-    ("audit_manifest.py", "verify_review_bundle", "Path.write_text"),
     ("checkpoint_store.py", "undo_checkpoint", "shutil.copy2"),
     ("mcp_batch_worker.py", "_write", "os.write"),
     ("mcp_batch_worker.py", "main", "os.open"),

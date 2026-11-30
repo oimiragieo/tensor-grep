@@ -569,7 +569,7 @@ def test_natural_query_cites_parser_backed_symbol_range(tmp_path: Path, command:
 _ORIGIN_MAIN_NO_FLAG_GOLDEN: dict[str, dict[str, str]] = {
     "win32": {
         "search": "6d55c4304269f9658ffb85acc6074cebabf236524c1349817369590f97844c2c",
-        "find": "9676606f2982f1e886b4d3da5731e9a48e182bd799e2b1088004cbe0897cd997",
+        "find": "d12855375c72d9bddb0341dff053b5467637ba5924164909b0bbf71e34d264a3",
         "agent": "774d18b5674350c1289c573caa380438e87942e4ca08aa7fd496aa6bcaed6c1b",
     },
     "linux": {
@@ -662,6 +662,34 @@ def test_mcp_citation_tools_emit_envelope(tmp_path: Path, monkeypatch, tool: str
     )
     result = getattr(mcp_server, tool)(path=str(tmp_path), citations=True, **args)
     _assert_citation_envelope(result)
+
+
+def test_mcp_find_citations_enrich_only_from_private_snapshot(tmp_path: Path, monkeypatch) -> None:
+    from tensor_grep.cli import ast_enrichment, mcp_server
+
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    source = tmp_path / "sample.py"
+    source.write_text(
+        "def needle_function():\n    needle = True\n    return needle\n", encoding="utf-8"
+    )
+    enriched_paths: list[Path] = []
+
+    def record_private_source(path: str, _line: int, *, parser_backed_only: bool = True):
+        candidate = Path(path)
+        enriched_paths.append(candidate)
+        assert "tensor-grep-mcp-scan-" in str(candidate)
+        assert candidate.is_file()
+        return None
+
+    monkeypatch.setattr(ast_enrichment, "enrich_match_with_container", record_private_source)
+
+    payload = _assert_citation_envelope(
+        mcp_server.tg_find(query="needle", path=str(tmp_path), citations=True)
+    )
+
+    assert payload["citations"]
+    assert enriched_paths
+    assert all("tensor-grep-mcp-scan-" not in item["path"] for item in payload["citations"])
 
 
 def test_mcp_meta_tools_forward_citations(tmp_path: Path, monkeypatch) -> None:

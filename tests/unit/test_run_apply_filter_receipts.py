@@ -67,11 +67,10 @@ def test_apply_filter_refuses_before_backend_child_or_write(
         (False, False, "x", False, 1),
         (False, False, "nevermatch", False, 0),
         (False, False, "", False, 1),
-        (True, True, "x", True, None),
-        (True, True, "nevermatch", False, None),
+        (False, True, None, True, None),
     ],
 )
-def test_existing_apply_and_readonly_interactive_filters(
+def test_existing_apply_interactive_and_readonly_filter_modes(
     run_surface, monkeypatch, capsys, apply, interactive, filter_regex, changed, matches
 ):
     surface = run_surface
@@ -89,7 +88,7 @@ def test_existing_apply_and_readonly_interactive_filters(
     assert code == (1 if matches == 0 else 0)
     assert surface.source.read_bytes() == (b"bar(x)\n" if changed else b"foo(x)\n")
     assert surface.apply.call_count == int(changed)
-    assert surface.plan.call_count == int(not apply and filter_regex is None)
+    assert surface.plan.call_count == int(not apply and not interactive and filter_regex is None)
     if matches is not None:
         assert json.loads(capsys.readouterr().out)["total_matches"] == matches
 

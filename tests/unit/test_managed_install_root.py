@@ -65,6 +65,31 @@ def test_ManagedInstallRoot_WhenExecutableIsNotWindowsManagedPython_ReturnsNone(
     assert native_frontdoor.managed_windows_install_root(str(tmp_path / "python.exe")) is None
 
 
+def test_HostileHomeCannotAuthorizeManagedLauncherWrites(monkeypatch, tmp_path):
+    safe_profile = tmp_path / "os-known-profile"
+    hostile_home = tmp_path / "caller-home"
+    executable = hostile_home / ".tensor-grep" / ".venv" / "Scripts" / "python.exe"
+    planted = hostile_home / ".tensor-grep" / "bin" / "tg.exe"
+    executable.parent.mkdir(parents=True)
+    planted.parent.mkdir(parents=True)
+    executable.write_bytes(b"python")
+    planted.write_bytes(b"hostile-launcher")
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(sys, "executable", str(executable))
+    monkeypatch.setenv("HOME", str(hostile_home))
+    monkeypatch.setenv("USERPROFILE", str(hostile_home))
+    monkeypatch.setattr(
+        managed_runtime_candidate,
+        "_windows_profile_directory",
+        lambda: safe_profile,
+    )
+    monkeypatch.setattr(session_daemon_trust, "_ancestors_trusted", lambda _path: True)
+
+    assert native_frontdoor._managed_native_frontdoor_path_from_env() is None
+    assert native_frontdoor._windows_managed_native_bin_dir() is None
+    assert planted.read_bytes() == b"hostile-launcher"
+
+
 @pytest.mark.skipif(not sys.platform.startswith("win"), reason="Windows Known Folder API")
 def test_WindowsProfileDirectory_WhenKnownFolderIsAvailable_ReturnsAbsolutePath():
     profile = managed_runtime_candidate._windows_profile_directory()

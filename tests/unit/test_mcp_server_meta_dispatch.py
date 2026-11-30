@@ -34,15 +34,26 @@ def test_tg_mcp_capabilities_is_registered_and_reports_no_native_runtime(monkeyp
     assert mcp_server.types.LATEST_PROTOCOL_VERSION in payload["mcp_supported_protocol_versions"]
     assert payload["cli_version"] == mcp_server._mcp_server_version()
     assert payload["native_tg"] == {"available": False, "path": None}
-    assert payload["embedded_rewrite"] == {"available": True}
+    assert payload["embedded_rewrite"] == {
+        "available": True,
+        "mcp_fallback_available": False,
+    }
 
     tools = {tool["name"]: tool for tool in payload["tools"]}
     assert tools["tg_mcp_capabilities"]["mode"] == "python-local"
     assert tools["tg_discover_tools"]["mode"] == "python-local"
     assert tools["tg_rewrite"]["mode"] == "meta"
-    assert tools["tg_rewrite"]["actions"]["plan"]["embedded_fallback"] is True
+    assert tools["tg_rewrite"]["actions"]["plan"]["embedded_fallback"] is False
+    assert tools["tg_rewrite"]["actions"]["plan"]["native_required"] is True
+    assert tools["tg_rewrite"]["actions"]["apply"]["embedded_fallback"] is False
+    assert tools["tg_rewrite"]["actions"]["apply"]["native_required"] is True
     assert tools["tg_rewrite"]["actions"]["diff"]["native_required"] is True
-    assert tools["tg_query"]["actions"]["index"]["native_required"] is True
+    assert tools["tg_query"]["actions"]["index"]["available"] is False
+    if "tg_index_search" in tools:
+        assert tools["tg_index_search"]["available"] is False
+    if "tg_audit_history" in tools:
+        assert tools["tg_audit_history"]["available"] is False
+    assert tools["tg_checkpoint"]["actions"]["create"]["available"] is False
     assert tools["tg_query"]["actions"]["search"] == tools["tg_query"]["actions"]["text"]
 
 
@@ -72,7 +83,13 @@ def test_tg_mcp_capabilities_registry_covers_public_tools(monkeypatch):
     assert capability_names == set(mcp_server._MCP_TOOL_CAPABILITIES)
     assert capability_names == _mcp_tool_names()
     assert payload["native_tg"] == {"available": True, "path": "tg.exe"}
-    assert payload["embedded_rewrite"] == {"available": False}
+    assert payload["embedded_rewrite"] == {
+        "available": False,
+        "mcp_fallback_available": False,
+    }
+    batch_notes = next(tool["notes"] for tool in payload["tools"] if tool["name"] == "tg_batch")
+    assert "four-slot, 512 MiB process budget" in batch_notes
+    assert "retryable resource_limit" in batch_notes
 
 
 def test_tg_mcp_capabilities_reports_bad_native_override(monkeypatch, tmp_path):
@@ -237,9 +254,7 @@ def test_tg_navigate_dispatches_defs(monkeypatch, tmp_path):
     )
 
     assert result == "DEFS_SENTINEL"
-    spy.assert_called_once_with(
-        symbol="Foo", path=str(tmp_path.resolve()), provider="lsp", max_repo_files=42
-    )
+    spy.assert_called_once_with(symbol="Foo", path=".", provider="lsp", max_repo_files=42)
 
 
 def test_tg_navigate_dispatches_source(monkeypatch, tmp_path):
@@ -288,7 +303,7 @@ def test_tg_navigate_dispatches_imports_with_confined_file(monkeypatch, tmp_path
 
     result = mcp_server.tg_navigate(action="imports", file="src/foo.py")
     assert result == "IMPORTS_SENTINEL"
-    spy.assert_called_once_with(file=str((tmp_path / "src" / "foo.py").resolve()))
+    spy.assert_called_once_with(file="src/foo.py")
 
 
 def test_tg_navigate_dispatches_importers(monkeypatch, tmp_path):
@@ -301,7 +316,8 @@ def test_tg_navigate_dispatches_importers(monkeypatch, tmp_path):
     result = mcp_server.tg_navigate(action="importers", file="foo.py", deadline=5.0)
     assert result == "IMPORTERS_SENTINEL"
     kwargs = spy.call_args.kwargs
-    assert kwargs["file"] == str((tmp_path / "foo.py").resolve())
+    assert kwargs["file"] == "foo.py"
+    assert kwargs["path"] == "."
     assert kwargs["deadline"] == 5.0
 
 
@@ -484,9 +500,9 @@ def test_tg_query_dispatches_index(monkeypatch, tmp_path):
     spy = MagicMock(return_value="INDEX_SENTINEL")
     monkeypatch.setattr(mcp_server, "tg_index_search", spy)
 
-    result = mcp_server.tg_query(action="index", pattern="foo")
-    assert result == "INDEX_SENTINEL"
-    spy.assert_called_once()
+    payload = json.loads(mcp_server.tg_query(action="index", pattern="foo"))
+    assert payload["error"]["code"] == "unsupported_option"
+    spy.assert_not_called()
 
 
 def test_tg_query_index_missing_pattern():
@@ -515,10 +531,7 @@ def test_tg_query_workspace_roots_dispatches_once_per_root(monkeypatch, tmp_path
     called_paths = {call.kwargs["path"] for call in spy.call_args_list}
     assert called_paths == {str(root_a.resolve()), str(root_b.resolve())}
     assert set(payload["results_by_root"]) == called_paths
-    assert (
-        payload["workspace_roots"] == sorted(called_paths)
-        or set(payload["workspace_roots"]) == called_paths
-    )
+    assert payload["workspace_roots"] == [str(root_a.resolve()), str(root_b.resolve())]
 
 
 @pytest.mark.parametrize("action", ["text", "search"])
@@ -543,6 +556,71 @@ def test_tg_query_workspace_roots_one_bad_element_fails_whole_call(
     assert payload["error"]["message"] == "workspace_roots must stay within the MCP root (refused)"
     assert "results_by_root" not in payload
     spy.assert_not_called()  # fail-closed BEFORE any root is queried
+
+
+@pytest.mark.parametrize("action", ["text", "ast", "find"])
+def test_tg_query_workspace_root_move_in_after_receipt_refuses_whole_call(
+    monkeypatch, tmp_path, tmp_path_factory, action
+):
+    from tensor_grep.cli import mcp_server
+    from tensor_grep.cli.mcp import query as query_tools
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("TG_MCP_ROOT", raising=False)
+    root = tmp_path / "workspace"
+    root.mkdir()
+    (root / "inside.py").write_text("needle inside\n", encoding="utf-8")
+    outside = tmp_path_factory.mktemp("outside_workspace")
+    sentinel = "OUTSIDE_WORKSPACE_SENTINEL"
+    (outside / "secret.py").write_text(f"needle {sentinel}\n", encoding="utf-8")
+    displaced = tmp_path / "workspace-before-swap"
+    real_confine = query_tools._confine_mcp_path
+    real_pipeline = mcp_server.Pipeline
+    swapped = False
+    pipeline = MagicMock()
+    monkeypatch.setattr(mcp_server, "Pipeline", pipeline)
+
+    def confine_then_swap(candidate, *, label, return_identity=False):
+        nonlocal swapped
+        result = real_confine(candidate, label=label, return_identity=return_identity)
+        if label == "workspace_roots" and not swapped:
+            root.rename(displaced)
+            outside.rename(root)
+            swapped = True
+        return result
+
+    monkeypatch.setattr(query_tools, "_confine_mcp_path", confine_then_swap)
+
+    query_args = {"action": action, "workspace_roots": ["workspace"]}
+    if action == "ast":
+        query_args.update(pattern="needle", lang="python")
+    elif action == "find":
+        query_args.update(query="needle")
+    else:
+        query_args.update(pattern="needle")
+    output = mcp_server.tg_query(**query_args)
+    payload = json.loads(output)
+
+    assert swapped
+    assert payload["error"]["code"] == "invalid_input"
+    assert "changed after MCP confinement" in payload["error"]["message"]
+    assert "results_by_root" not in payload
+    assert sentinel not in output
+    assert (root / "secret.py").read_text(encoding="utf-8") == f"needle {sentinel}\n"
+    pipeline.assert_not_called()
+
+    # Positive control: the same route still scans an unchanged in-root directory.
+    monkeypatch.setattr(query_tools, "_confine_mcp_path", real_confine)
+    monkeypatch.setattr(mcp_server, "Pipeline", real_pipeline)
+    positive_root = tmp_path / "positive"
+    positive_root.mkdir()
+    (positive_root / "match.py").write_text("ordinary positive match\n", encoding="utf-8")
+    positive = json.loads(
+        mcp_server.tg_query(action="text", pattern="ordinary", workspace_roots=[str(positive_root)])
+    )
+    assert positive["workspace_roots"] == [str(positive_root.resolve())]
+    assert str(positive_root.resolve()) in positive["results_by_root"]
+    assert positive["results_by_root"][str(positive_root.resolve())]["total_matches"] == 1
 
 
 def test_tg_query_unknown_action():
@@ -705,15 +783,16 @@ def test_tg_session_dispatches_list(monkeypatch, tmp_path):
     spy = MagicMock(return_value="LIST_SENTINEL")
     monkeypatch.setattr(mcp_server, "tg_session_list", spy)
 
-    assert mcp_server.tg_session(action="list") == "LIST_SENTINEL"
+    payload = json.loads(mcp_server.tg_session(action="list"))
+    assert payload["error"]["code"] == "unsupported_option"
+    spy.assert_not_called()
 
 
-def test_tg_session_show_missing_session_id():
+def test_tg_session_show_is_unavailable_without_session_id():
     from tensor_grep.cli import mcp_server
 
     payload = json.loads(mcp_server.tg_session(action="show"))
-    assert payload["error"]["code"] == "invalid_input"
-    assert "session_id" in payload["error"]["message"]
+    assert payload["error"]["code"] == "unsupported_option"
 
 
 def test_tg_session_dispatches_show(monkeypatch, tmp_path):
@@ -723,9 +802,9 @@ def test_tg_session_dispatches_show(monkeypatch, tmp_path):
     spy = MagicMock(return_value="SHOW_SENTINEL")
     monkeypatch.setattr(mcp_server, "tg_session_show", spy)
 
-    result = mcp_server.tg_session(action="show", session_id="sess-1")
-    assert result == "SHOW_SENTINEL"
-    assert spy.call_args.kwargs["session_id"] == "sess-1"
+    payload = json.loads(mcp_server.tg_session(action="show", session_id="sess-1"))
+    assert payload["error"]["code"] == "unsupported_option"
+    spy.assert_not_called()
 
 
 def test_tg_session_dispatches_refresh(monkeypatch, tmp_path):
@@ -830,7 +909,7 @@ def test_tg_session_dispatches_blast_radius_render(monkeypatch, tmp_path):
     assert result == "BRR_SENTINEL"
 
 
-def test_tg_session_dispatches_file_importers(monkeypatch, tmp_path):
+def test_tg_session_dispatches_file_importers_with_raw_paths(monkeypatch, tmp_path):
     from tensor_grep.cli import mcp_server
 
     monkeypatch.chdir(tmp_path)
@@ -839,7 +918,8 @@ def test_tg_session_dispatches_file_importers(monkeypatch, tmp_path):
 
     result = mcp_server.tg_session(action="file_importers", session_id="sess-1", file="foo.py")
     assert result == "FILE_IMPORTERS_SENTINEL"
-    assert spy.call_args.kwargs["file"] == str((tmp_path / "foo.py").resolve())
+    assert spy.call_args.kwargs["file"] == "foo.py"
+    assert spy.call_args.kwargs["path"] == "."
 
 
 def test_tg_session_file_importers_missing_file():
@@ -895,7 +975,7 @@ def test_tg_audit_dispatches_manifest_verify(monkeypatch, tmp_path):
 
     result = mcp_server.tg_audit(action="manifest_verify", manifest_path="manifest.json")
     assert result == "MV_SENTINEL"
-    assert spy.call_args.kwargs["manifest_path"] == str((tmp_path / "manifest.json").resolve())
+    assert spy.call_args.kwargs["manifest_path"] == "manifest.json"
 
 
 def test_tg_audit_manifest_verify_missing_manifest_path():
@@ -905,14 +985,15 @@ def test_tg_audit_manifest_verify_missing_manifest_path():
     assert payload["error"]["code"] == "invalid_input"
 
 
-def test_tg_audit_dispatches_history(monkeypatch, tmp_path):
+def test_tg_audit_history_is_unavailable(monkeypatch, tmp_path):
     from tensor_grep.cli import mcp_server
 
     monkeypatch.chdir(tmp_path)
     spy = MagicMock(return_value="HISTORY_SENTINEL")
     monkeypatch.setattr(mcp_server, "tg_audit_history", spy)
-
-    assert mcp_server.tg_audit(action="history") == "HISTORY_SENTINEL"
+    payload = json.loads(mcp_server.tg_audit(action="history"))
+    assert payload["error"]["code"] == "unsupported_option"
+    spy.assert_not_called()
 
 
 def test_tg_audit_dispatches_diff(monkeypatch, tmp_path):
@@ -926,7 +1007,7 @@ def test_tg_audit_dispatches_diff(monkeypatch, tmp_path):
         action="diff", previous_manifest="prev.json", current_manifest="cur.json"
     )
     assert result == "DIFF_SENTINEL"
-    assert spy.call_args.kwargs["current_manifest"] == str((tmp_path / "cur.json").resolve())
+    assert spy.call_args.kwargs["current_manifest"] == "cur.json"
 
 
 def test_tg_audit_diff_missing_current_manifest():
@@ -936,18 +1017,20 @@ def test_tg_audit_diff_missing_current_manifest():
     assert payload["error"]["code"] == "invalid_input"
 
 
-def test_tg_audit_dispatches_bundle_create(monkeypatch, tmp_path):
+def test_tg_audit_refuses_unbound_checkpoint_bundle_artifact(monkeypatch, tmp_path):
     from tensor_grep.cli import mcp_server
 
     monkeypatch.chdir(tmp_path)
     spy = MagicMock(return_value="BUNDLE_CREATE_SENTINEL")
     monkeypatch.setattr(mcp_server, "tg_review_bundle_create", spy)
 
-    result = mcp_server.tg_audit(
-        action="bundle_create", manifest_path="manifest.json", checkpoint_id="cp-1"
+    payload = json.loads(
+        mcp_server.tg_audit(
+            action="bundle_create", manifest_path="manifest.json", checkpoint_id="cp-1"
+        )
     )
-    assert result == "BUNDLE_CREATE_SENTINEL"
-    assert spy.call_args.kwargs["checkpoint_id"] == "cp-1"
+    assert payload["error"]["code"] == "unsupported_option"
+    spy.assert_not_called()
 
 
 def test_tg_audit_bundle_create_missing_manifest_path():
@@ -978,18 +1061,18 @@ def test_tg_audit_bundle_verify_missing_bundle_path():
 def test_tg_audit_confines_every_secondary_param_regardless_of_action(
     tmp_path, monkeypatch, tmp_path_factory
 ):
-    """Dedicated regression test for the build-precision decision behind tg_audit: it
-    confines ALL of manifest_path/previous_manifest/current_manifest/scan_path/output_path/
-    bundle_path UNCONDITIONALLY, before the action branch -- not only within the action that
-    happens to use each one. Proven here with action="history" (which uses none of them) plus
-    an out-of-root manifest_path; a per-action-only confinement design would let this through."""
+    """The meta-tool forwards caller spellings; the leaf binds each consumed manifest before reading."""
     from tensor_grep.cli import mcp_server
 
     monkeypatch.chdir(tmp_path)
     outside = tmp_path_factory.mktemp("audit_outside")
 
     payload = json.loads(
-        mcp_server.tg_audit(action="history", path=".", manifest_path=str(outside / "x.json"))
+        mcp_server.tg_audit(
+            action="diff",
+            previous_manifest=str(outside / "previous.json"),
+            current_manifest=str(tmp_path / "current.json"),
+        )
     )
     assert payload["error"]["code"] == "invalid_input"
     assert "must stay within" in payload["error"]["message"]
@@ -1002,14 +1085,15 @@ def test_tg_audit_unknown_action():
     assert payload["error"]["code"] == "invalid_input"
 
 
-def test_tg_checkpoint_dispatches_create(monkeypatch, tmp_path):
+def test_tg_checkpoint_create_is_unavailable(monkeypatch, tmp_path):
     from tensor_grep.cli import mcp_server
 
     monkeypatch.chdir(tmp_path)
     spy = MagicMock(return_value="CREATE_SENTINEL")
     monkeypatch.setattr(mcp_server, "tg_checkpoint_create", spy)
-
-    assert mcp_server.tg_checkpoint(action="create") == "CREATE_SENTINEL"
+    payload = json.loads(mcp_server.tg_checkpoint(action="create"))
+    assert payload["error"]["code"] == "unsupported_option"
+    spy.assert_not_called()
 
 
 def test_tg_checkpoint_dispatches_list(monkeypatch, tmp_path):
@@ -1019,7 +1103,9 @@ def test_tg_checkpoint_dispatches_list(monkeypatch, tmp_path):
     spy = MagicMock(return_value="LIST_SENTINEL")
     monkeypatch.setattr(mcp_server, "tg_checkpoint_list", spy)
 
-    assert mcp_server.tg_checkpoint(action="list") == "LIST_SENTINEL"
+    payload = json.loads(mcp_server.tg_checkpoint(action="list"))
+    assert payload["error"]["code"] == "unsupported_option"
+    spy.assert_not_called()
 
 
 def test_tg_checkpoint_dispatches_undo(monkeypatch, tmp_path):
@@ -1029,9 +1115,9 @@ def test_tg_checkpoint_dispatches_undo(monkeypatch, tmp_path):
     spy = MagicMock(return_value="UNDO_SENTINEL")
     monkeypatch.setattr(mcp_server, "tg_checkpoint_undo", spy)
 
-    result = mcp_server.tg_checkpoint(action="undo", checkpoint_id="cp-1")
-    assert result == "UNDO_SENTINEL"
-    assert spy.call_args.kwargs["checkpoint_id"] == "cp-1"
+    payload = json.loads(mcp_server.tg_checkpoint(action="undo", checkpoint_id="cp-1"))
+    assert payload["error"]["code"] == "unsupported_option"
+    spy.assert_not_called()
 
 
 def test_tg_checkpoint_undo_missing_checkpoint_id():
@@ -1132,7 +1218,7 @@ def test_tg_rewrite_unknown_action():
 # ------------------------------------------------------------------------------------------
 
 
-def test_tg_query_index_native_unavailable_matches_tg_index_search(monkeypatch, tmp_path):
+def test_tg_query_index_unavailable_matches_tg_index_search(monkeypatch, tmp_path):
     from tensor_grep.cli import mcp_server
 
     monkeypatch.chdir(tmp_path)
@@ -1141,10 +1227,8 @@ def test_tg_query_index_native_unavailable_matches_tg_index_search(monkeypatch, 
     direct = json.loads(mcp_server.tg_index_search(pattern="foo", path="."))
     via_meta = json.loads(mcp_server.tg_query(action="index", pattern="foo", path="."))
 
-    assert via_meta["error"]["code"] == direct["error"]["code"] == "unavailable"
-    assert via_meta["routing_reason"] == direct["routing_reason"] == "native-tg-unavailable"
-    assert via_meta["error"]["remediation"] == direct["error"]["remediation"]
-    assert via_meta["tool"] == direct["tool"] == "tg_index_search"
+    assert via_meta["error"]["code"] == direct["error"]["code"] == "unsupported_option"
+    assert "index root is retained" in via_meta["error"]["message"]
 
 
 def test_tg_rewrite_diff_native_unavailable_matches_tg_rewrite_diff(monkeypatch, tmp_path):
@@ -1154,9 +1238,19 @@ def test_tg_rewrite_diff_native_unavailable_matches_tg_rewrite_diff(monkeypatch,
     (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
     monkeypatch.setattr(mcp_server, "resolve_native_tg_binary", lambda: None)
 
-    direct = json.loads(mcp_server.tg_rewrite_diff(pattern="$X", replacement="$X", lang="python"))
+    direct = json.loads(
+        mcp_server.tg_rewrite_diff(
+            pattern="$X", replacement="$X", lang="python", path=str(tmp_path / "a.py")
+        )
+    )
     via_meta = json.loads(
-        mcp_server.tg_rewrite(action="diff", pattern="$X", replacement="$X", lang="python")
+        mcp_server.tg_rewrite(
+            action="diff",
+            pattern="$X",
+            replacement="$X",
+            lang="python",
+            path=str(tmp_path / "a.py"),
+        )
     )
 
     assert via_meta["error"]["code"] == direct["error"]["code"] == "unavailable"
@@ -1231,21 +1325,17 @@ def test_meta_tool_capabilities_carry_composes_and_actions():
         assert isinstance(entry["composes"], list) and entry["composes"]
         assert isinstance(entry["actions"], dict) and entry["actions"]
         for action_flags in entry["actions"].values():
-            assert set(action_flags) == {"native_required", "mutation", "embedded_fallback"}
+            assert {"native_required", "mutation", "embedded_fallback"} <= set(action_flags)
 
 
-def test_meta_tool_capabilities_query_index_action_native_required():
+def test_meta_tool_capabilities_query_index_action_unavailable():
     from tensor_grep.cli import mcp_server
 
-    assert (
-        mcp_server._MCP_TOOL_CAPABILITIES["tg_query"]["actions"]["index"]["native_required"] is True
-    )
+    assert mcp_server._MCP_TOOL_CAPABILITIES["tg_query"]["actions"]["index"]["available"] is False
     assert (
         mcp_server._MCP_TOOL_CAPABILITIES["tg_query"]["actions"]["text"]["native_required"] is False
     )
-    # aggregate top-level flag reflects "ANY action requires native" for a client reading only
-    # the flat field.
-    assert mcp_server._MCP_TOOL_CAPABILITIES["tg_query"]["native_required"] is True
+    assert mcp_server._MCP_TOOL_CAPABILITIES["tg_query"]["native_required"] is False
 
 
 def test_meta_tool_capabilities_rewrite_apply_action_is_mutation():
@@ -1273,7 +1363,7 @@ def test_singleton_capabilities_never_gate():
 
 
 def test_meta_and_singleton_tool_names_partition_cleanly():
-    """The 10 meta names, the 4 always-on names, and the 46 legacy names (python-local +
+    """The 10 meta names, the 5 always-on names, and the 46 legacy names (python-local +
     embedded-safe + native-required) must be pairwise disjoint and together equal the full
     default-ON registry -- a name accidentally listed in two groups would double-count or
     silently shadow in `_build_mcp_tool_capabilities`."""

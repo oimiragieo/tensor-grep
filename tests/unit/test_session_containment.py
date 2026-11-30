@@ -53,6 +53,64 @@ def test_get_session_refuses_traversal_to_external_file(tmp_path: Path) -> None:
         session_store.get_session(evil_id, str(root))
 
 
+def test_session_index_read_is_bounded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    index_path = session_store._index_path(root)
+    index_path.parent.mkdir(parents=True)
+    index_path.write_text("[" + " " * 64 + "]", encoding="utf-8")
+    monkeypatch.setattr(session_store, "_SESSION_INDEX_MAX_BYTES", 16)
+
+    with pytest.raises(OSError, match="exceeds 16 bytes"):
+        session_store._load_index(root)
+
+
+def test_session_index_read_refuses_symlink(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    external = tmp_path / "external-index.json"
+    external.write_text("[]", encoding="utf-8")
+    index_path = session_store._index_path(root)
+    index_path.parent.mkdir(parents=True)
+    try:
+        os.symlink(external, index_path)
+    except OSError as exc:
+        pytest.skip(f"symlink creation unavailable: {exc}")
+
+    with pytest.raises(OSError, match="refuses non-regular source"):
+        session_store._load_index(root)
+
+
+def test_session_index_read_refuses_dangling_symlink(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    index_path = session_store._index_path(root)
+    index_path.parent.mkdir(parents=True)
+    try:
+        os.symlink(tmp_path / "missing-index.json", index_path)
+    except OSError as exc:
+        pytest.skip(f"symlink creation unavailable: {exc}")
+
+    with pytest.raises(OSError, match="refuses non-regular source"):
+        session_store._load_index(root)
+
+
+def test_session_index_read_refuses_hard_link(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    external = tmp_path / "external-index.json"
+    external.write_text("[]", encoding="utf-8")
+    index_path = session_store._index_path(root)
+    index_path.parent.mkdir(parents=True)
+    try:
+        os.link(external, index_path)
+    except OSError as exc:
+        pytest.skip(f"hard-link creation unavailable: {exc}")
+
+    with pytest.raises(OSError, match="multiply linked source"):
+        session_store._load_index(root)
+
+
 def test_session_payload_path_allows_legit_id(tmp_path: Path) -> None:
     root = tmp_path / "repo"
     root.mkdir()

@@ -15,10 +15,6 @@ import subprocess
 import sys
 from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from typing import Any
 
 from tensor_grep.io.executable_paths import resolve_executable_path as resolve_executable_path
 
@@ -643,37 +639,3 @@ def resolve_ripgrep_binary() -> Path | None:
         return dev_path.resolve()
 
     return None
-
-
-def _trusted_ssl_context() -> Any:
-    """Return an OS-backed or certifi-backed SSLContext when available."""
-    import ssl
-
-    try:
-        import truststore
-
-        return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    except ImportError:
-        pass
-    try:
-        import certifi
-
-        return ssl.create_default_context(cafile=certifi.where())
-    except ImportError:
-        return ssl.create_default_context()
-
-
-def urlopen_with_trusted_tls(url: Any, *, timeout: float) -> Any:
-    """Open URL via urllib, retrying once with OS/certifi TLS trust on cert verify failure."""
-    import ssl
-    import urllib.error
-    import urllib.request
-
-    try:
-        return urllib.request.urlopen(url, timeout=timeout)
-    except urllib.error.URLError as exc:
-        if not isinstance(exc.reason, ssl.SSLError):
-            raise
-        return urllib.request.urlopen(url, timeout=timeout, context=_trusted_ssl_context())
-    except ssl.SSLError:
-        return urllib.request.urlopen(url, timeout=timeout, context=_trusted_ssl_context())

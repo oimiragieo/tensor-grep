@@ -31,6 +31,8 @@ from typing import Any
 
 import pytest
 
+from tests.unit.test_native_download_collision import _patch_worker_download
+
 
 def _symlink_or_skip(link_path: Path, target: Path) -> None:
     try:
@@ -88,11 +90,16 @@ def test_download_still_succeeds_on_an_ordinary_fresh_temp_path(
     """
     from tensor_grep.cli import main as cli_main
 
+    _patch_worker_download(monkeypatch)
+
     temp_path = tmp_path / "fresh.tmp"
 
     class _FakeResponse:
         def __init__(self, payload: bytes) -> None:
             self._chunks = [payload]
+
+        def settimeout(self, _value: float) -> None:
+            pass
 
         def read(self, _size: int = -1) -> bytes:
             if not self._chunks:

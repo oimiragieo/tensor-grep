@@ -56,7 +56,12 @@ fn anchor_targets_for_edits(
     let files = group_edits_by_file(edits);
     let results: Vec<Result<(PathBuf, Arc<AnchoredTarget>)>> = files
         .par_iter()
-        .map(|(file, _)| Ok((file.to_path_buf(), Arc::new(AnchoredTarget::open(file)?))))
+        .map(|(file, _)| {
+            Ok((
+                file.to_path_buf(),
+                crate::safe_write::open_target_or_mcp_primary(file)?,
+            ))
+        })
         .collect();
     results.into_iter().collect()
 }

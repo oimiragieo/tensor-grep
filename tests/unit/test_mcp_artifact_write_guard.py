@@ -179,6 +179,30 @@ def test_existing_artifact_over_the_probe_cap_is_refused(tmp_path, monkeypatch):
     assert victim.read_bytes() == before
 
 
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFO replacement requires POSIX")
+def test_existing_artifact_swapped_to_fifo_before_open_is_refused(tmp_path, monkeypatch):
+    from tensor_grep.cli import mcp_artifact_guard
+
+    victim = tmp_path / "artifact.json"
+    victim.write_text('{"kind":"ruleset-scan-baseline"}', encoding="utf-8")
+    real_read = mcp_artifact_guard.read_confined
+
+    def swap_then_read(*args, **kwargs):
+        victim.unlink()
+        os.mkfifo(victim)
+        return real_read(*args, **kwargs)
+
+    monkeypatch.setattr(mcp_artifact_guard, "read_confined", swap_then_read)
+    with pytest.raises(mcp_artifact_guard.ArtifactWriteRefused):
+        mcp_artifact_guard._authorize_artifact_write_path(
+            str(victim),
+            tmp_path,
+            label="write_baseline",
+            allowed_kinds=frozenset({"ruleset-scan-baseline"}),
+            root=tmp_path,
+        )
+
+
 # --- Codex round 1, finding 1: artifact authorization must survive until the write (TOCTOU) ---
 
 

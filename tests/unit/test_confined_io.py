@@ -4,9 +4,6 @@ from __future__ import annotations
 
 import errno
 import os
-import threading
-from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -14,95 +11,23 @@ import pytest
 from tensor_grep.io import confined
 
 
-def _lstat_with_disappearance(
-    path: Path,
-    first_observed: threading.Event,
-    verification_started: threading.Event,
-    allow_unlink: threading.Event,
-    real_lstat: Callable[[Path], os.stat_result],
-) -> Callable[[Path], os.stat_result]:
-    def lstat(target: Path) -> os.stat_result:
-        if target != path:
-            return real_lstat(target)
-        if first_observed.is_set():
-            verification_started.set()
-            assert allow_unlink.wait(timeout=5)
-            target.unlink()
-            return real_lstat(target)
-        info = real_lstat(target)
-        first_observed.set()
-        return info
-
-    return lstat
-
-
-def _replace_parent_before_missing_component(
-    root: Path,
-    replacement: Path,
-    saved: Path,
-    missing_component: Path,
-    real_lstat: Callable[[Path], os.stat_result],
-) -> Callable[[Path], os.stat_result]:
-    def lstat(target: Path) -> os.stat_result:
-        if target == missing_component:
-            root.rename(saved)
-            replacement.rename(root)
-        return real_lstat(target)
-
-    return lstat
-
-
-def _lstat_with_parent_disappearance(
-    root: Path,
-    saved: Path,
-    path: Path,
-    real_lstat: Callable[[Path], os.stat_result],
-) -> Callable[[Path], os.stat_result]:
-    moved = False
-
-    def lstat(target: Path) -> os.stat_result:
-        nonlocal moved
-        if target == path and not moved:
-            root.rename(saved)
-            moved = True
-            return real_lstat(target)
-        if target == root and moved:
-            try:
-                return real_lstat(target)
-            except FileNotFoundError:
-                saved.rename(root)
-                moved = False
-                raise
-        return real_lstat(target)
-
-    return lstat
-
-
+@pytest.mark.skipif(os.name != "posix", reason="POSIX unlink-after-open control")
 def test_ReadConfined_ObservedLeafDisappearsAfterOpen_RaisesChangedSourceError(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     path = tmp_path / "state.json"
     path.write_bytes(b"{}")
-    first_observed = threading.Event()
-    verification_started = threading.Event()
-    allow_unlink = threading.Event()
-    real_lstat = Path.lstat
+    real_read = confined._read_limited_stream
 
-    monkeypatch.setattr(
-        Path,
-        "lstat",
-        _lstat_with_disappearance(
-            path, first_observed, verification_started, allow_unlink, real_lstat
-        ),
-    )
+    def read_then_unlink(stream, limit):
+        data = real_read(stream, limit)
+        path.unlink()
+        return data
 
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(confined.read_confined, tmp_path, path, 64)
-        assert verification_started.wait(timeout=2)
-        allow_unlink.set()
-        with pytest.raises(OSError, match="confined source changed during read") as refusal:
-            future.result(timeout=2)
-        assert not isinstance(refusal.value, FileNotFoundError)
+    monkeypatch.setattr(confined, "_read_limited_stream", read_then_unlink)
+    with pytest.raises(OSError, match="confined source changed during read") as refusal:
+        confined.read_confined(tmp_path, path, 64)
+    assert not isinstance(refusal.value, FileNotFoundError)
 
 
 def test_ReadConfined_GenuinelyAbsentLeaf_RemainsFileNotFound(tmp_path: Path) -> None:
@@ -110,47 +35,91 @@ def test_ReadConfined_GenuinelyAbsentLeaf_RemainsFileNotFound(tmp_path: Path) ->
         confined.read_confined(tmp_path, tmp_path / "absent.json", 64)
 
 
-def test_ReadConfined_ParentDisappearsBeforeLeafObservation_RaisesChangedSourceError(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_ReadConfined_AllowsHardLinkedSourceByDefault(tmp_path: Path) -> None:
+    original = tmp_path / "original.py"
+    linked = tmp_path / "linked.py"
+    original.write_bytes(b"value = 1\n")
+    try:
+        os.link(original, linked)
+    except OSError as exc:
+        pytest.skip(f"hard-link creation unavailable: {exc}")
+
+    assert confined.read_confined(tmp_path, linked, 64) == b"value = 1\n"
+
+
+@pytest.mark.parametrize("operation", ["read", "validate"])
+def test_ConfinedProgressiveWalk_ParentLinkSwapNeverOpensOutsideLeaf(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
 ) -> None:
     root = tmp_path / "trusted"
     root.mkdir()
-    path = root / "absent.json"
-    saved = tmp_path / "trusted-saved"
-    monkeypatch.setattr(
-        Path,
-        "lstat",
-        _lstat_with_parent_disappearance(root, saved, path, Path.lstat),
-    )
+    parent = root / "nested"
+    parent.mkdir()
+    path = parent / "state.json"
+    path.write_bytes(b"trusted")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / path.name).write_bytes(b"outside")
+    saved = root / "nested-saved"
+    outside_opened = False
+    swap_attempted = False
+    probe = root / "link-probe"
+    try:
+        probe.symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("directory symlink creation unavailable")
+    probe.unlink()
 
-    with pytest.raises(OSError, match="confined source changed during read") as refusal:
-        confined.read_confined(root, path, 64)
+    if os.name == "nt":
+        from tensor_grep.cli import session_daemon_winsec as winsec
 
-    assert not isinstance(refusal.value, FileNotFoundError)
-    assert root.is_dir()
+        real_open = winsec.open_no_follow
+
+        def swap_before_parent(target, **kwargs):
+            nonlocal outside_opened, swap_attempted
+            target_path = Path(target)
+            if target_path == parent and not swap_attempted:
+                swap_attempted = True
+                parent.rename(saved)
+                parent.symlink_to(outside, target_is_directory=True)
+            elif swap_attempted and target_path == path:
+                outside_opened = True
+            return real_open(target, **kwargs)
+
+        monkeypatch.setattr(winsec, "open_no_follow", swap_before_parent)
+    else:
+        real_open = os.open
+
+        def swap_before_parent(target, flags, *args, **kwargs):
+            nonlocal outside_opened, swap_attempted
+            if target == parent.name and not swap_attempted:
+                swap_attempted = True
+                parent.rename(saved)
+                parent.symlink_to(outside, target_is_directory=True)
+            elif swap_attempted and target == path.name:
+                outside_opened = True
+            return real_open(target, flags, *args, **kwargs)
+
+        monkeypatch.setattr(confined.os, "open", swap_before_parent)
+    with pytest.raises(OSError):
+        if operation == "read":
+            confined.read_confined(root, path, 64)
+        else:
+            confined.validate_confined_path(root, path)
+
+    assert swap_attempted
+    assert not outside_opened
+    assert (saved / path.name).read_bytes() == b"trusted"
+    assert (outside / path.name).read_bytes() == b"outside"
 
 
-def test_ValidateConfinedParentPrefix_MissingSuffixAfterParentSwap_Refuses(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_ValidateConfinedParentPrefix_AllowsMissingSuffixWithoutCreatingIt(tmp_path: Path) -> None:
     root = tmp_path / "trusted"
     root.mkdir()
-    replacement = tmp_path / "replacement"
-    replacement.mkdir()
-    saved = tmp_path / "trusted-saved"
     missing = root / "missing"
-    real_lstat = Path.lstat
-    monkeypatch.setattr(
-        Path,
-        "lstat",
-        _replace_parent_before_missing_component(root, replacement, saved, missing, real_lstat),
-    )
 
-    with pytest.raises(OSError, match="symbol cache parent changed"):
-        confined.validate_confined_parent_prefix(root, missing / "state.json")
-
-    root.rename(replacement)
-    saved.rename(root)
+    confined.validate_confined_parent_prefix(root, missing / "state.json")
+    assert not missing.exists()
 
 
 def test_publication_overwrite_and_no_clobber(tmp_path: Path) -> None:
@@ -165,22 +134,16 @@ def test_publication_overwrite_and_no_clobber(tmp_path: Path) -> None:
     assert not list(tmp_path.glob(".*.tmp"))
 
 
-def test_publication_refuses_changed_original_identity(tmp_path: Path, monkeypatch) -> None:
+def test_publication_refuses_changed_original_identity(tmp_path: Path) -> None:
     path = tmp_path / "receipt"
     confined.publish_confined(tmp_path, path, b"original")
-    identity = confined._file_identity
-    observations = 0
 
-    def changed(target: Path) -> tuple[int, int, int, int]:
-        nonlocal observations
-        actual = identity(target)
-        observations += 1
-        return actual if observations == 1 else (*actual[:3], actual[3] + 1)
+    def change_original() -> None:
+        path.write_bytes(b"racing writer")
 
-    monkeypatch.setattr(confined, "_file_identity", changed)
     with pytest.raises(OSError, match="changed before publication"):
-        confined.publish_confined(tmp_path, path, b"wrong")
-    assert path.read_bytes() == b"original"
+        confined.publish_confined(tmp_path, path, b"wrong", before_publish=change_original)
+    assert path.read_bytes() == b"racing writer"
     assert not list(tmp_path.glob(".*.tmp"))
 
 

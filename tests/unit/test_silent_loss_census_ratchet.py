@@ -148,7 +148,7 @@ KNOWN_SILENT_LOSS_SITES: dict[str, int] = {
     "error_handling.py": 3,
     "root_probe.py": 1,
     "doctor_report.py": 4,
-    "windows_launcher.py": 4,
+    "windows_launcher.py": 0,
     # 10 -> 6 by #297: three real fixes (the undo commit phase destroying a file whose bytes it
     # had failed to capture, so the revert could not restore it) plus one FALSE POSITIVE that the
     # detector no longer reports -- the undo pre-flight accumulates into `missing` and then raises

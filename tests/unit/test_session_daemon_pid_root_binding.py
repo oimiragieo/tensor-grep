@@ -32,6 +32,7 @@ import pytest
 from tensor_grep.cli import session_daemon as sd
 from tensor_grep.cli import session_daemon_trust as trust
 from tensor_grep.cli.runtime_paths import _expected_tg_version
+from tensor_grep.cli.session_daemon_start_capture import _trusted_daemon_argv
 from tensor_grep.cli.session_daemon_stop_cli import stop_exit_code
 
 _MODULE = "tensor_grep.cli.session_daemon"
@@ -166,6 +167,16 @@ def _fake_info(
 )
 def test_a_genuine_daemon_invocation_yields_its_root(argv: list[str]) -> None:
     assert trust._daemon_invocation_root(argv) == "R"
+
+
+def test_isolated_trusted_daemon_invocation_yields_its_root(tmp_path: Path) -> None:
+    assert trust._daemon_invocation_root(_trusted_daemon_argv(tmp_path)) == str(tmp_path)
+
+
+def test_isolated_daemon_runner_with_another_import_root_is_refused(tmp_path: Path) -> None:
+    argv = _trusted_daemon_argv(tmp_path)
+    argv[6] = str(tmp_path / "untrusted-import-root")
+    assert trust._daemon_invocation_root(argv) is None
 
 
 @pytest.mark.parametrize(

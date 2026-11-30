@@ -4,6 +4,8 @@ From v1.19.9 dogfood -- the reporter's "most valuable thing in this whole sweep.
 only (not semantic), lenient path-or-basename match so it under-reports gaps rather than flooding.
 """
 
+import io
+
 import pytest
 from typer.testing import CliRunner
 
@@ -15,6 +17,30 @@ from tensor_grep.cli.docs_coverage import (
     render_docs_stale_text,
 )
 from tensor_grep.cli.main import app
+
+
+def test_governing_doc_cap_is_applied_to_the_file_read(monkeypatch, tmp_path):
+    from pathlib import Path
+
+    from tensor_grep.cli import docs_coverage
+
+    reads: list[int] = []
+
+    class GuardedReader(io.BytesIO):
+        def read(self, size: int = -1) -> bytes:
+            reads.append(size)
+            assert size == 8, "the cap must be passed to read(), not sliced after an unbounded read"
+            return super().read(size)
+
+    monkeypatch.setattr(docs_coverage, "_MAX_DOC_BYTES", 8)
+    monkeypatch.setattr(
+        Path,
+        "open",
+        lambda self, *args, **kwargs: GuardedReader(b"abcdefgh-not-read"),
+    )
+
+    assert docs_coverage._read_governing_doc(tmp_path / "README.md") == "abcdefgh"
+    assert reads == [8]
 
 
 def test_stale_reference_flagged_when_cited_file_deleted(tmp_path):
@@ -401,7 +427,7 @@ def test_docs_coverage_text_render_does_not_give_wrong_knob_advice(tmp_path, mon
 
 
 def _deny_read_text_for(monkeypatch, denied_file):
-    """Make `Path.read_text(denied_file)` raise PermissionError; everything else untouched.
+    """Make the governing-doc reader raise PermissionError for one path.
 
     Same reasoning as `_deny_scandir_for` above: a monkeypatched raise cannot silently no-op the
     way a real chmod/ACL fixture can (#281). If it fails to fire, the assertions below fail loudly
@@ -409,15 +435,17 @@ def _deny_read_text_for(monkeypatch, denied_file):
     """
     from pathlib import Path as _Path
 
-    real_read_text = _Path.read_text
+    from tensor_grep.cli import docs_coverage
+
+    real_read_doc = docs_coverage._read_governing_doc
     target = str(_Path(denied_file).resolve())
 
-    def _fake_read_text(self, *args, **kwargs):
-        if str(self.resolve()) == target:
-            raise PermissionError(13, "Permission denied", str(self))
-        return real_read_text(self, *args, **kwargs)
+    def _fake_read_doc(path):
+        if str(path.resolve()) == target:
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_read_doc(path)
 
-    monkeypatch.setattr(_Path, "read_text", _fake_read_text)
+    monkeypatch.setattr(docs_coverage, "_read_governing_doc", _fake_read_doc)
 
 
 def _seed_two_docs(tmp_path):

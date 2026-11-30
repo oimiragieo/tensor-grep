@@ -38,6 +38,11 @@ def _make_project(tmp_path: Path, name: str = "project") -> Path:
     return root
 
 
+def _age_session_orphan(path: Path) -> None:
+    stale = time.time() - session_store._SESSION_ORPHAN_GRACE_S - 1
+    os.utime(path, (stale, stale))
+
+
 def _race_open_session(
     root: Path, *, threads: int
 ) -> tuple[list[BaseException], dict[int, session_store.SessionOpenResult]]:
@@ -125,9 +130,9 @@ def test_concurrent_open_session_no_lost_insert(
 
     orig_write_index = session_store._write_index
 
-    def slow_write_index(r: Path, recs: list) -> None:
+    def slow_write_index(r: Path, recs: list, **kwargs: object) -> None:
         time.sleep(0.05)  # widen the real RMW window deterministically
-        return orig_write_index(r, recs)
+        return orig_write_index(r, recs, **kwargs)
 
     monkeypatch.setattr(session_store, "_write_index", slow_write_index)
 
@@ -148,6 +153,237 @@ def test_concurrent_open_session_no_lost_insert(
     # TODAY (pre-fix): indexed is a strict subset of written (lost inserts under the race).
     # AFTER (fix): every writer's insert survives.
     assert written == indexed
+
+
+def test_open_session_failed_index_write_preserves_retained_payloads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _make_project(tmp_path)
+    monkeypatch.setenv(session_store._SESSION_MAX_ENV, "1")
+    retained = session_store.open_session(str(root))
+    retained_path = session_store._session_payload_path(root, retained.session_id)
+
+    def fail_write_index(_root: Path, _records: list, **_kwargs: object) -> None:
+        raise OSError("injected index publication failure")
+
+    monkeypatch.setattr(session_store, "_write_index", fail_write_index)
+    with pytest.raises(OSError, match="injected index publication failure"):
+        session_store.open_session(str(root))
+
+    assert retained_path.exists()
+    assert [record.session_id for record in session_store._load_index(root)] == [
+        retained.session_id
+    ]
+    assert {path.stem for path in session_store._sessions_dir(root).glob("session-*.json")} == {
+        retained.session_id
+    }
+
+
+def test_open_session_sweep_failure_preserves_published_payload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _make_project(tmp_path)
+
+    def fail_sweep(_root: Path, _indexed_ids: set[str], **_kwargs: object) -> None:
+        raise KeyboardInterrupt("injected post-publication sweep failure")
+
+    monkeypatch.setattr(session_store, "_unlink_orphaned_session_payloads", fail_sweep)
+    with pytest.raises(KeyboardInterrupt, match="post-publication sweep failure"):
+        session_store.open_session(str(root))
+
+    records = session_store._load_index(root)
+    assert len(records) == 1
+    assert session_store._session_payload_path(root, records[0].session_id).exists()
+
+
+def test_open_session_replace_interrupt_preserves_published_payload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _make_project(tmp_path)
+    if os.name == "nt":
+        from tensor_grep.io import windows_publication
+
+        real_rename = windows_publication.rename_open
+
+        def rename_then_interrupt(descriptor: int, destination: Path, **kwargs: object) -> None:
+            real_rename(descriptor, destination, **kwargs)
+            if Path(destination) == session_store._index_path(root):
+                raise KeyboardInterrupt("injected index publication interrupt")
+
+        monkeypatch.setattr(windows_publication, "rename_open", rename_then_interrupt)
+    else:
+        from tensor_grep.io import confined
+
+        real_link = confined.os.link
+
+        def link_then_interrupt(src: str, dst: str, **kwargs: object) -> None:
+            real_link(src, dst, **kwargs)
+            if dst == session_store._index_path(root).name:
+                raise KeyboardInterrupt("injected index publication interrupt")
+
+        monkeypatch.setattr(confined.os, "link", link_then_interrupt)
+    with pytest.raises(KeyboardInterrupt, match="index publication interrupt"):
+        session_store.open_session(str(root))
+
+    records = session_store._load_index(root)
+    assert len(records) == 1
+    assert session_store._session_payload_path(root, records[0].session_id).exists()
+
+
+def test_open_session_lock_failure_removes_unindexed_payload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _make_project(tmp_path)
+
+    @contextlib.contextmanager
+    def fail_index_lock(*_args: object, **_kwargs: object):
+        raise RuntimeError("injected lock failure")
+        yield
+
+    monkeypatch.setattr(session_store, "index_lock", fail_index_lock)
+    with pytest.raises(RuntimeError, match="injected lock failure"):
+        session_store.open_session(str(root))
+
+    assert not list(session_store._sessions_dir(root).glob("session-*.json"))
+    assert not session_store._index_path(root).exists()
+
+
+def test_next_open_removes_crash_orphan_without_touching_indexed_payload(tmp_path: Path) -> None:
+    root = _make_project(tmp_path)
+    indexed = session_store.open_session(str(root))
+    indexed_path = session_store._session_payload_path(root, indexed.session_id)
+    orphan_id = "session-20260101000000000000-repo-deadbeef"
+    orphan_path = session_store._session_payload_path(root, orphan_id)
+    orphan_path.write_text('{"crash_residue":true}', encoding="utf-8")
+    _age_session_orphan(orphan_path)
+    unrelated = session_store._sessions_dir(root) / "session-not-owned.json"
+    unrelated.write_text("keep", encoding="utf-8")
+
+    opened = session_store.open_session(str(root))
+
+    assert not orphan_path.exists()
+    assert indexed_path.exists()
+    assert session_store._session_payload_path(root, opened.session_id).exists()
+    assert unrelated.read_text(encoding="utf-8") == "keep"
+
+
+def test_orphan_sweep_parent_swap_never_enumerates_outside(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _make_project(tmp_path)
+    indexed = session_store.open_session(str(root))
+    sessions = session_store._sessions_dir(root)
+    indexed_path = session_store._session_payload_path(root, indexed.session_id)
+    orphan_id = "session-20260101000000000000-repo-deadbeef"
+    orphan = session_store._session_payload_path(root, orphan_id)
+    orphan.write_text('{"crash_residue":true}', encoding="utf-8")
+    _age_session_orphan(orphan)
+    outside = tmp_path / "outside-sessions"
+    outside.mkdir()
+    outside_orphan = outside / orphan.name
+    outside_orphan.write_text("outside", encoding="utf-8")
+    saved = sessions.with_name("sessions-saved")
+    probe = tmp_path / "session-link-probe"
+    try:
+        probe.symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("directory symlink creation unavailable")
+    probe.unlink()
+
+    swapped = False
+
+    def attack_after_pin() -> None:
+        nonlocal swapped
+        try:
+            sessions.rename(saved)
+            sessions.symlink_to(outside, target_is_directory=True)
+            swapped = True
+        except OSError:
+            pass  # Windows held handles deny the rename; enumeration stays on the original.
+
+    outside_enumerated = False
+    real_scandir = os.scandir
+
+    def tracking_scandir(target):
+        nonlocal outside_enumerated
+        target_path = Path(target)
+        if target_path == outside or (swapped and target_path == sessions):
+            outside_enumerated = True
+        return real_scandir(target)
+
+    monkeypatch.setattr(session_store, "_session_orphan_sweep_after_pin", attack_after_pin)
+    monkeypatch.setattr(session_store.os, "scandir", tracking_scandir)
+    session_store._unlink_orphaned_session_payloads(root, {indexed.session_id})
+
+    assert not outside_enumerated
+    assert outside_orphan.read_text(encoding="utf-8") == "outside"
+    original_sessions = saved if swapped else sessions
+    assert not (original_sessions / orphan.name).exists()
+    assert (original_sessions / indexed_path.name).exists()
+
+    list(tracking_scandir(outside))
+    assert outside_enumerated, "positive control: unsafe name-based enumeration was not observed"
+
+
+def test_refresh_as_next_writer_removes_crash_orphan(tmp_path: Path) -> None:
+    root = _make_project(tmp_path)
+    indexed = session_store.open_session(str(root))
+    orphan_path = session_store._session_payload_path(
+        root, "session-20260101000000000000-repo-feedface"
+    )
+    orphan_path.write_text('{"crash_residue":true}', encoding="utf-8")
+    _age_session_orphan(orphan_path)
+
+    session_store.refresh_session(indexed.session_id, str(root))
+
+    assert not orphan_path.exists()
+    assert session_store._session_payload_path(root, indexed.session_id).exists()
+
+
+def test_new_writer_preserves_fresh_payload_from_legacy_waiter(tmp_path: Path) -> None:
+    root = _make_project(tmp_path)
+    sessions = session_store._sessions_dir(root)
+    sessions.mkdir(parents=True)
+    legacy_id = "session-20260101000000000000-repo-cafebabe"
+    legacy_path = session_store._session_payload_path(root, legacy_id)
+    legacy_path.write_text('{"legacy_waiter":true}', encoding="utf-8")
+
+    with _index_lock.index_lock(session_store._index_path(root), root=root) as parent_fd:
+        session_store._write_index(root, [], parent_fd=parent_fd)
+
+    assert legacy_path.exists()
+    legacy_record = session_store.SessionRecord(
+        version=1,
+        session_id=legacy_id,
+        root=str(root),
+        created_at="2026-01-01T00:00:00+00:00",
+        file_count=0,
+        symbol_count=0,
+    )
+    with _index_lock.index_lock(session_store._index_path(root), root=root) as parent_fd:
+        session_store._write_index(root, [legacy_record], parent_fd=parent_fd)
+
+    assert legacy_path.exists()
+    assert [record.session_id for record in session_store._load_index(root)] == [legacy_id]
+
+
+def test_implicit_removal_index_failure_preserves_indexed_payload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensor_grep.cli import session_daemon
+
+    root = _make_project(tmp_path)
+    indexed = session_store.open_session(str(root))
+    indexed_path = session_store._session_payload_path(root, indexed.session_id)
+
+    def fail_write_index(_root: Path, _records: list, **_kwargs: object) -> None:
+        raise OSError("injected implicit index publication failure")
+
+    monkeypatch.setattr(session_daemon, "_write_index", fail_write_index)
+    session_daemon._remove_implicit_session_payload(str(root), indexed.session_id)
+
+    assert indexed_path.exists()
+    assert [record.session_id for record in session_store._load_index(root)] == [indexed.session_id]
 
 
 @requires_checkpoint_creation
@@ -196,9 +432,9 @@ def test_concurrent_refresh_session_no_lost_insert(
 
     orig_write_index = session_store._write_index
 
-    def slow_write_index(r: Path, recs: list) -> None:
+    def slow_write_index(r: Path, recs: list, **kwargs: object) -> None:
         time.sleep(0.05)
-        return orig_write_index(r, recs)
+        return orig_write_index(r, recs, **kwargs)
 
     monkeypatch.setattr(session_store, "_write_index", slow_write_index)
 
@@ -236,9 +472,9 @@ def test_concurrent_open_and_implicit_removal_no_lost_insert(
 
     orig_write_index = session_store._write_index
 
-    def slow_write_index(r: Path, recs: list) -> None:
+    def slow_write_index(r: Path, recs: list, **kwargs: object) -> None:
         time.sleep(0.05)  # widen the RMW window so the opener holds the lock across the race
-        return orig_write_index(r, recs)
+        return orig_write_index(r, recs, **kwargs)
 
     monkeypatch.setattr(session_store, "_write_index", slow_write_index)
 

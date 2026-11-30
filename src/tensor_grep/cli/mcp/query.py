@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import contextvars
 import json
+import os
+import stat
 import sys
 import time
-from typing import TYPE_CHECKING, Any, Literal
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from tensor_grep.backends.base import BackendExecutionError
 from tensor_grep.backends.cpu_backend import (
     compute_native_walk_deadline,
 )
 from tensor_grep.cli import mcp_arg_validation as _av
+from tensor_grep.cli import mcp_ruleset_snapshot as _mcp_snapshot
 from tensor_grep.cli import mcp_search_bounds as _bounds
 from tensor_grep.cli import mcp_search_scope as _search_scope
 from tensor_grep.cli import mcp_tool_contract as _tool_contract
@@ -25,7 +30,6 @@ from tensor_grep.cli.mcp.security import (
     _log_tool_exception,
     _mcp_broad_root_scan_refusal,
     _mcp_root,
-    _meta_confinement_error,
     _meta_envelope,
     _meta_invalid_input_error,
     _meta_missing_param_error,
@@ -41,7 +45,7 @@ from tensor_grep.cli.mcp.server import (
     _register_legacy_tool,
     _register_tool,
 )
-from tensor_grep.cli.mcp_path_errors import PathConfinementError
+from tensor_grep.cli.mcp_path_errors import PathConfinementError, SnapshotAdmissionError
 from tensor_grep.core.config import SearchConfig
 from tensor_grep.core.pipeline import ConfigurationError
 from tensor_grep.core.result import SearchResult, merge_runtime_routing
@@ -67,6 +71,33 @@ _TG_REWRITE_ACTIONS = _tool_contract.TG_REWRITE_ACTIONS
 _TG_SCAN_ACTIONS = _tool_contract.TG_SCAN_ACTIONS
 _TG_SESSION_ACTIONS = _tool_contract.TG_SESSION_ACTIONS
 register_mcp_tool = _tool_contract.register_mcp_tool
+
+
+_WORKSPACE_ROOT_RECEIPT: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    "mcp_workspace_root_receipt", default=None
+)
+
+
+def _workspace_root_receipt_for(path: str | Path) -> tuple[int, ...] | None:
+    """Return the meta tool's receipt only for the exact delegated lexical path."""
+    state = _WORKSPACE_ROOT_RECEIPT.get()
+    if state is None:
+        return None
+    path_key = os.path.normcase(os.path.abspath(os.fspath(path)))
+    if path_key != state["path_key"]:
+        return None
+    receipt = state["identity"]
+    return receipt if isinstance(receipt, tuple) else None
+
+
+def _mark_workspace_root_receipt_failure(path: str | Path) -> None:
+    state = _WORKSPACE_ROOT_RECEIPT.get()
+    if (
+        state is not None
+        and os.path.normcase(os.path.abspath(os.fspath(path))) == state["path_key"]
+    ):
+        state["failed"] = True
+
 
 if TYPE_CHECKING:
     from tensor_grep.cli import mcp_server as _self
@@ -209,23 +240,59 @@ def tg_find(
         grounding: off, local (default), or registry (explicit bounded network requests).
         rerank: off (default), auto (disclosed unavailable fallback), or cross-encoder (refusal).
     """
-    # Confine the scan root before deriving or walking secondary paths.
+    snapshot_context = None
+    public_path = path
+    workspace_receipt: tuple[int, ...] | None = None
     try:
         try:
-            path = str(_confine_mcp_path(path, label="path"))
+            source_identity: tuple[int, ...]
+            confined_path, source_identity = _confine_mcp_path(
+                path, label="path", return_identity=True
+            )
+            public_path = str(confined_path)
+            workspace_receipt = _workspace_root_receipt_for(confined_path)
+            if workspace_receipt is not None:
+                if source_identity != workspace_receipt:
+                    _mark_workspace_root_receipt_failure(confined_path)
+                    return _find_invalid_input(
+                        query, public_path, "Workspace root changed after MCP confinement."
+                    )
+                source_identity = workspace_receipt
         except PathConfinementError as exc:
+            _mark_workspace_root_receipt_failure(path)
             return _find_invalid_input(query, "[refused]", str(exc))
+        except FileNotFoundError:
+            _mark_workspace_root_receipt_failure(path)
+            absolute_path = str(Path(path).expanduser().absolute())
+            return _find_invalid_input(query, absolute_path, f"Path not found: {absolute_path}")
 
         refusal = _av.investigation_options_refusal(grounding, rerank) or _av.tg_find_refusal(
             query, limit
         )
         if refusal is not None:
-            return _find_invalid_input(query, path, refusal)
+            return _find_invalid_input(query, public_path, refusal)
 
         try:
+            snapshot_context = _mcp_snapshot.confined_mcp_snapshot(
+                _mcp_root(), confined_path, source_identity, include_search_ignore_controls=True
+            )
+            try:
+                snapshot = snapshot_context.__enter__()
+            except _mcp_snapshot._RulesetSnapshotLimitError:
+                snapshot_context = None
+                raise
+            except SnapshotAdmissionError:
+                snapshot_context = None
+                raise
+            except Exception as exc:
+                snapshot_context = None
+                if workspace_receipt is not None:
+                    _mark_workspace_root_receipt_failure(confined_path)
+                raise PathConfinementError("path") from exc
+            scan_path = str(snapshot.scan_path)
             result = _self._execute_find(
                 query,
-                path,
+                scan_path,
                 limit=limit,
                 max_repo_files=max_repo_files,
                 max_tokens=max_tokens,
@@ -235,9 +302,12 @@ def tg_find(
             )
         except ConfigurationError as exc:
             return _find_invalid_input(
-                query, path, _sanitized_tool_error("tg_find", exc, code="invalid_input")["message"]
+                query,
+                public_path,
+                _sanitized_tool_error("tg_find", exc, code="invalid_input")["message"],
             )
         except FileNotFoundError as exc:
+            _mark_workspace_root_receipt_failure(public_path)
             _log_tool_exception("tg_find", exc)
             payload = _envelope_base(
                 routing_backend=_FIND_ROUTING_BACKEND,
@@ -245,8 +315,11 @@ def tg_find(
                 include_schema_version=False,
             )
             payload["query"] = query
-            payload["path"] = path
-            payload["error"] = {"code": "invalid_input", "message": f"Path not found: {path}"}
+            payload["path"] = public_path
+            payload["error"] = {
+                "code": "invalid_input",
+                "message": f"Path not found: {public_path}",
+            }
             return json.dumps(payload, indent=2)
         except BackendExecutionError as exc:
             # Preserve execution failures and sanitize private diagnostic paths on the wire.
@@ -256,7 +329,7 @@ def tg_find(
                 include_schema_version=False,
             )
             payload["query"] = query
-            payload["path"] = path
+            payload["path"] = public_path
             payload["error"] = _sanitized_tool_error(
                 "tg_find",
                 exc,
@@ -270,7 +343,7 @@ def tg_find(
                 include_schema_version=False,
             )
             payload["query"] = query
-            payload["path"] = path
+            payload["path"] = public_path
             payload["error"] = _sanitized_tool_error("tg_find", exc)
             return json.dumps(payload, indent=2)
 
@@ -280,16 +353,75 @@ def tg_find(
 
         from tensor_grep.cli.citations import serialize_mcp_find_result
 
-        return serialize_mcp_find_result(
+        if citations:
+            # Citation enrichment must read only the private snapshot, never reopen public paths.
+            serialized = serialize_mcp_find_result(
+                result,
+                scan_path,
+                query,
+                citations=True,
+                inject_contract_fields=_self._inject_mcp_contract_fields,
+            )
+            from tensor_grep.cli.mcp_snapshot_support import remap_mcp_snapshot_citations
+
+            return json.dumps(
+                remap_mcp_snapshot_citations(json.loads(serialized), snapshot), indent=2
+            )
+
+        result = _mcp_snapshot.remap_search_result_paths(result, snapshot.path_map)
+        serialized = serialize_mcp_find_result(
             result,
-            path,
+            scan_path,
             query,
-            citations=citations,
+            citations=False,
             inject_contract_fields=_self._inject_mcp_contract_fields,
+        )
+        from tensor_grep.cli._ast_scan_paths import (
+            normalize_source_path_map,
+            remap_public_paths,
+        )
+
+        remapped_payload = cast(
+            dict[str, Any],
+            remap_public_paths(
+                json.loads(serialized), normalize_source_path_map(snapshot.path_map)
+            ),
+        )
+        return json.dumps(remapped_payload, indent=2)
+    except SnapshotAdmissionError as exc:
+        payload = _envelope_base(
+            routing_backend=_FIND_ROUTING_BACKEND,
+            routing_reason=_FIND_ROUTING_REASON,
+            include_schema_version=False,
+        )
+        payload.update(query=query, path=public_path, error=_sanitized_tool_error("tg_find", exc))
+        return _self._inject_mcp_contract_fields(json.dumps(payload, indent=2))
+    except _mcp_snapshot._RulesetSnapshotLimitError as exc:
+        payload = _envelope_base(
+            routing_backend=_FIND_ROUTING_BACKEND,
+            routing_reason=_FIND_ROUTING_REASON,
+            include_schema_version=False,
+        )
+        payload.update(
+            query=query,
+            path=public_path,
+            result_incomplete=True,
+            incomplete_reason=str(exc),
+            incomplete_reason_class="scan_limit",
+            snapshot_limit=str(exc),
+            error={"code": "scan_limit", "message": str(exc), "retryable": False},
+        )
+        return _self._inject_mcp_contract_fields(json.dumps(payload, indent=2))
+    except PathConfinementError:
+        return _find_invalid_input(
+            query, public_path, "Find source could not be safely snapshotted."
         )
     except Exception as exc:
         _log_tool_exception("tg_find", exc)
         return _sanitized_tool_error_text("tg_find", exc)
+    finally:
+        if snapshot_context is not None:
+            snapshot_context.__exit__(None, None, None)
 
 
 _search_invalid_input_response = _av.search_invalid_input_response
@@ -353,6 +485,13 @@ def tg_search(
             `rank_fallback_reason`) when either is missing. Takes priority over `rank` when
             both are set.
     """
+    snapshot_context = None
+    snapshot_path_map: dict[str, str] = {}
+    scan_path = Path(path)
+    source_identity: tuple[int, ...] | None = None
+    workspace_receipt: tuple[int, ...] | None = None
+    source_is_directory = False
+    source_name: str | None = None
     try:
         search_pattern = pattern or query or ""
 
@@ -362,10 +501,33 @@ def tg_search(
         # round-8 security (audit #95 gate): confine the primary path/root param to the MCP root
         # before any scan -- see tg_repo_map for the systemic-finding rationale.
         try:
-            path = str(_confine_mcp_path(path, label="path"))
+            confined_path, source_identity = _confine_mcp_path(
+                path, label="path", return_identity=True
+            )
+            path = str(confined_path)
+            scan_path = confined_path
+            workspace_receipt = _workspace_root_receipt_for(confined_path)
+            if workspace_receipt is not None:
+                if source_identity != workspace_receipt:
+                    _mark_workspace_root_receipt_failure(confined_path)
+                    return _search_invalid_input_response(
+                        search_pattern,
+                        "Workspace root changed after MCP confinement.",
+                        path=path,
+                        structured_json=structured_json,
+                    )
+                source_identity = workspace_receipt
+            source_is_directory = stat.S_ISDIR(source_identity[4])
+            source_name = confined_path.name
         except PathConfinementError as exc:
+            _mark_workspace_root_receipt_failure(path)
             return _search_invalid_input_response(
                 search_pattern, str(exc), path="[refused]", structured_json=structured_json
+            )
+        except FileNotFoundError:
+            _mark_workspace_root_receipt_failure(path)
+            return _search_invalid_input_response(
+                search_pattern, "Search path not found.", path=path, structured_json=structured_json
             )
 
         invalid_arg = _av.search_arg_error(search_pattern, context, max_count, type_filter)
@@ -414,7 +576,44 @@ def tg_search(
             from tensor_grep.backends.ripgrep_backend import RipgrepBackend
 
             if isinstance(backend, RipgrepBackend):
-                all_results = backend.search(path, search_pattern, config=config)
+                snapshot_context = _mcp_snapshot.confined_mcp_snapshot(
+                    _mcp_root(),
+                    Path(path),
+                    source_identity,
+                    include_search_ignore_controls=True,
+                )
+                try:
+                    snapshot = snapshot_context.__enter__()
+                except _mcp_snapshot._RulesetSnapshotLimitError:
+                    snapshot_context = None
+                    raise
+                except SnapshotAdmissionError:
+                    snapshot_context = None
+                    raise
+                except Exception as exc:
+                    snapshot_context = None
+                    if workspace_receipt is not None:
+                        _mark_workspace_root_receipt_failure(confined_path)
+                    raise PathConfinementError("path") from exc
+                scan_path = snapshot.scan_path
+                snapshot_path_map = snapshot.path_map
+                if source_is_directory:
+                    refusal_message, _scanner, _walker = _mcp_broad_root_scan_refusal(
+                        str(scan_path),
+                        config,
+                        normalized_max_repo_files=normalized_max_repo_files,
+                        check_large_root=True,
+                        paths_defaulted=paths_defaulted,
+                        source_name=source_name,
+                    )
+                    if refusal_message is not None:
+                        return _broad_root_scan_refusal_result(
+                            refusal_message,
+                            pattern=search_pattern,
+                            path=path,
+                            structured_json=structured_json,
+                        )
+                all_results = backend.search(str(scan_path), search_pattern, config=config)
                 all_results.routing_backend = all_results.routing_backend or selected_backend_name
                 all_results.routing_reason = all_results.routing_reason or selected_backend_reason
             else:
@@ -424,13 +623,40 @@ def tg_search(
                 # backend fault fell through to the outer `except Exception` below and discarded
                 # every match already collected. All three are now ported from the CLI (imported,
                 # not reimplemented) so the two surfaces can't drift again.
-                refusal_message, scanner, walker = _mcp_broad_root_scan_refusal(
-                    path,
-                    config,
-                    normalized_max_repo_files=normalized_max_repo_files,
-                    check_large_root=True,
-                    paths_defaulted=paths_defaulted,
+                snapshot_context = _mcp_snapshot.confined_mcp_snapshot(
+                    _mcp_root(),
+                    Path(path),
+                    source_identity,
+                    include_search_ignore_controls=True,
                 )
+                try:
+                    snapshot = snapshot_context.__enter__()
+                except _mcp_snapshot._RulesetSnapshotLimitError:
+                    snapshot_context = None
+                    raise
+                except SnapshotAdmissionError:
+                    snapshot_context = None
+                    raise
+                except Exception as exc:
+                    snapshot_context = None
+                    if workspace_receipt is not None:
+                        _mark_workspace_root_receipt_failure(confined_path)
+                    raise PathConfinementError("path") from exc
+                scan_path = snapshot.scan_path
+                snapshot_path_map = snapshot.path_map
+                if source_is_directory:
+                    refusal_message, scanner, walker = _mcp_broad_root_scan_refusal(
+                        str(scan_path),
+                        config,
+                        normalized_max_repo_files=normalized_max_repo_files,
+                        check_large_root=True,
+                        paths_defaulted=paths_defaulted,
+                        source_name=source_name,
+                    )
+                else:
+                    refusal_message = None
+                    scanner = _self.DirectoryScanner(config)
+                    walker = iter([str(scan_path)])
                 if refusal_message is not None:
                     return _broad_root_scan_refusal_result(
                         refusal_message,
@@ -577,13 +803,21 @@ def tg_search(
             if citations:
                 from tensor_grep.cli.citations import result_citations_json
 
-                return result_citations_json(
+                citation_result = result_citations_json(
                     all_results,
-                    path,
+                    str(scan_path),
                     scan_limit=scan_limit_payload,
                     max_results=rendered_result_limit,
                     max_files=rendered_file_limit,
                 )
+                from tensor_grep.cli.mcp_snapshot_support import remap_mcp_snapshot_citations
+
+                return json.dumps(
+                    remap_mcp_snapshot_citations(json.loads(citation_result), snapshot),
+                    indent=2,
+                )
+
+            all_results = _mcp_snapshot.remap_search_result_paths(all_results, snapshot_path_map)
 
             empty_scan_capped = bool(
                 scan_limit_payload and scan_limit_payload["possibly_truncated"]
@@ -779,6 +1013,45 @@ def tg_search(
                 incomplete_reason=all_results.incomplete_reason,
             )
 
+        except SnapshotAdmissionError as exc:
+            if structured_json:
+                payload = {
+                    "pattern": search_pattern,
+                    "path": path,
+                    "error": _sanitized_tool_error("tg_search", exc),
+                }
+                return _self._inject_mcp_contract_fields(json.dumps(payload, indent=2))
+            return _sanitized_tool_error_text("tg_search", exc)
+        except _mcp_snapshot._RulesetSnapshotLimitError as exc:
+            if structured_json:
+                payload = {
+                    "pattern": search_pattern,
+                    "path": path,
+                    "total_matches": 0,
+                    "total_files": 0,
+                    "rendered_match_count": 0,
+                    "rendered_file_count": 0,
+                    "matches": [],
+                    "truncated": True,
+                    "result_incomplete": True,
+                    "incomplete_reason": str(exc),
+                    "incomplete_reason_class": "scan_limit",
+                    "snapshot_limit": str(exc),
+                    "error": {
+                        "code": "scan_limit",
+                        "message": str(exc),
+                        "retryable": False,
+                    },
+                }
+                return _self._inject_mcp_contract_fields(json.dumps(payload, indent=2))
+            return f"Search stopped at snapshot limit: {exc}"
+        except PathConfinementError:
+            return _search_invalid_input_response(
+                search_pattern,
+                "Search source could not be safely snapshotted.",
+                path=path,
+                structured_json=structured_json,
+            )
         except _av.SEARCH_ERRORS as e:
             invalid = _av.search_error_message(e)
             if invalid is None:
@@ -791,6 +1064,9 @@ def tg_search(
     except Exception as exc:
         _log_tool_exception("tg_search", exc)
         return _sanitized_tool_error_text("tg_search", exc)
+    finally:
+        if snapshot_context is not None:
+            snapshot_context.__exit__(None, None, None)
 
 
 _MAX_WORKSPACE_ROOTS = 8
@@ -918,17 +1194,25 @@ def tg_query(
     grounding: Literal["off", "local", "registry"] = "local",
     rerank: Literal["off", "auto", "cross-encoder"] = "off",
 ) -> str:
-    """Code search: "search" (regex/literal), "ast" (pattern+lang), "find" (semantic), "index" (native trigram). Optional workspace_roots (<=8)."""
+    """Code search: text, AST, semantic find; the index action is unavailable on MCP."""
     try:
-        try:
-            confined_path = str(_confine_mcp_path(path, label="path"))
-        except PathConfinementError as exc:
-            return _meta_confinement_error("tg_query", action, exc)
+        if action == "index":
+            if pattern is None:
+                return _meta_missing_param_error("tg_query", action, "pattern")
+            payload = _meta_envelope(tool="tg_query", action=action)
+            payload["error"] = {
+                "code": "unsupported_option",
+                "message": "MCP index search is unavailable until its index root is retained through traversal.",
+            }
+            return _self._inject_mcp_contract_fields(json.dumps(payload, indent=2))
+        # The selected query route owns confinement and the identity receipt that binds its
+        # snapshot. Do not pre-resolve the path here and then pass only its name downstream.
+        confined_path = path
 
         refusal = _av.investigation_options_refusal(grounding, rerank)
         if refusal is not None:
             return _meta_invalid_input_error("tg_query", action, refusal)
-        confined_roots: list[tuple[str, bool]] | None = None
+        confined_roots: list[tuple[str, bool, tuple[int, ...]]] | None = None
         if workspace_roots:
             max_roots = _self._MAX_WORKSPACE_ROOTS
             if len(workspace_roots) > max_roots:
@@ -938,13 +1222,18 @@ def tg_query(
                     count=len(workspace_roots),
                     cap=max_roots,
                 )
-            try:
-                confined_roots = [
-                    (str(_confine_mcp_path(root, label="workspace_roots")), root == ".")
-                    for root in workspace_roots
-                ]
-            except PathConfinementError as exc:
-                return _meta_confinement_error("tg_query", action, exc)
+            # Reject the whole fan-out before starting any root if one escapes. This check
+            # authorizes no read; each leaf captures its own receipt immediately before scanning.
+            confined_roots = []
+            for root in workspace_roots:
+                try:
+                    root_identity: tuple[int, ...]
+                    validated_root, root_identity = _confine_mcp_path(
+                        root, label="workspace_roots", return_identity=True
+                    )
+                except PathConfinementError as exc:
+                    return _meta_invalid_input_error("tg_query", action, str(exc))
+                confined_roots.append((str(validated_root), root == ".", root_identity))
 
         try:
             if confined_roots is None:
@@ -984,7 +1273,7 @@ def tg_query(
             omitted_roots: list[str] = []
             # Share one absolute deadline across roots; later roots get only the remaining budget.
             loop_deadline_monotonic = _deadline_monotonic_from_seconds(deadline)
-            for root, paths_defaulted in confined_roots:
+            for root, paths_defaulted, root_identity in confined_roots:
                 if (
                     loop_deadline_monotonic is not None
                     and time.monotonic() >= loop_deadline_monotonic
@@ -999,35 +1288,50 @@ def tg_query(
                     if loop_deadline_monotonic is None
                     else max(0.1, loop_deadline_monotonic - time.monotonic())
                 )
-                single_text = _self._tg_query_dispatch(
-                    action,
-                    pattern=pattern,
-                    query=query,
-                    lang=lang,
-                    path=root,
-                    paths_defaulted=paths_defaulted,
-                    case_sensitive=case_sensitive,
-                    ignore_case=ignore_case,
-                    fixed_strings=fixed_strings,
-                    word_regexp=word_regexp,
-                    context=context,
-                    max_count=max_count,
-                    max_results=max_results,
-                    max_files=max_files,
-                    count_matches=count_matches,
-                    glob=glob,
-                    type_filter=type_filter,
-                    structured_json=structured_json,
-                    max_repo_files=max_repo_files,
-                    rank=rank,
-                    semantic=semantic,
-                    citations=citations,
-                    limit=limit,
-                    max_tokens=max_tokens,
-                    deadline=root_deadline,
-                    grounding=grounding,
-                    rerank=rerank,
-                )
+                receipt_state = {
+                    "path_key": os.path.normcase(os.path.abspath(root)),
+                    "identity": root_identity,
+                    "failed": False,
+                }
+                receipt_token = _WORKSPACE_ROOT_RECEIPT.set(receipt_state)
+                try:
+                    single_text = _self._tg_query_dispatch(
+                        action,
+                        pattern=pattern,
+                        query=query,
+                        lang=lang,
+                        path=root,
+                        paths_defaulted=paths_defaulted,
+                        case_sensitive=case_sensitive,
+                        ignore_case=ignore_case,
+                        fixed_strings=fixed_strings,
+                        word_regexp=word_regexp,
+                        context=context,
+                        max_count=max_count,
+                        max_results=max_results,
+                        max_files=max_files,
+                        count_matches=count_matches,
+                        glob=glob,
+                        type_filter=type_filter,
+                        structured_json=structured_json,
+                        max_repo_files=max_repo_files,
+                        rank=rank,
+                        semantic=semantic,
+                        citations=citations,
+                        limit=limit,
+                        max_tokens=max_tokens,
+                        deadline=root_deadline,
+                        grounding=grounding,
+                        rerank=rerank,
+                    )
+                finally:
+                    _WORKSPACE_ROOT_RECEIPT.reset(receipt_token)
+                if receipt_state["failed"]:
+                    return _meta_invalid_input_error(
+                        "tg_query",
+                        action,
+                        "A workspace root changed after MCP confinement; no workspace results were returned.",
+                    )
                 try:
                     results_by_root[root] = json.loads(single_text)
                 except json.JSONDecodeError:
@@ -1040,7 +1344,7 @@ def tg_query(
 
             extra: dict[str, Any] = {
                 "path": confined_path,
-                "workspace_roots": [root for root, _ in confined_roots],
+                "workspace_roots": [root for root, _, _ in confined_roots],
                 "results_by_root": results_by_root,
             }
             if omitted_roots:

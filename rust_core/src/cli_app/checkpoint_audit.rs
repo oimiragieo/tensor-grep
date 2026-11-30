@@ -24,7 +24,6 @@ use crate::search_flag_registry::{
 use ignore::overrides::OverrideBuilder;
 #[cfg(feature = "cuda")]
 use ignore::WalkBuilder;
-use process_control::{ChildExt, Control};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -235,6 +234,10 @@ pub(crate) fn ast_match_to_search_json(
 }
 
 pub(crate) fn validate_run_args(args: &RunArgs) -> anyhow::Result<()> {
+    let has_ast_grep_semantic_options = args.selector.is_some()
+        || args.strictness.is_some()
+        || args.stdin_flag
+        || !args.globs.is_empty();
     if args.batch_rewrite.is_some() && args.pattern_option.is_some() {
         anyhow::bail!("tg run --batch-rewrite uses the positional argument as PATH and does not accept --pattern");
     }
@@ -247,7 +250,7 @@ pub(crate) fn validate_run_args(args: &RunArgs) -> anyhow::Result<()> {
     if args.files_with_matches && args.json {
         anyhow::bail!("tg run --files-with-matches is a read-only text output mode");
     }
-    if ast_run_requires_python_passthrough(args)
+    if has_ast_grep_semantic_options
         && args.pattern_option.is_none()
         && args.positional.len() == 1
         && Path::new(&args.positional[0]).exists()
@@ -256,7 +259,7 @@ pub(crate) fn validate_run_args(args: &RunArgs) -> anyhow::Result<()> {
             "tg run ast-grep semantic options require --pattern <PATTERN> before PATH; positional arguments without --pattern are treated as PATTERN"
         );
     }
-    if ast_run_requires_python_passthrough(args) && run_has_mutating_options(args) {
+    if has_ast_grep_semantic_options && run_has_mutating_options(args) {
         anyhow::bail!(
             "ast-grep semantic run options are read-only in tg run; use ast-grep directly for semantic rewrites"
         );
@@ -277,11 +280,38 @@ pub(crate) fn validate_run_args(args: &RunArgs) -> anyhow::Result<()> {
     {
         anyhow::bail!("tg run --files-with-matches is a read-only search output mode");
     }
-    if (args.lint_cmd.is_some() || args.test_cmd.is_some()) && !args.apply {
-        anyhow::bail!("--lint-cmd and --test-cmd require --apply");
+    if args.interactive && args.rewrite.is_none() {
+        anyhow::bail!("--interactive requires --rewrite");
     }
-    if args.checkpoint && !args.apply {
-        anyhow::bail!("--checkpoint requires --apply");
+    if args.interactive
+        && (args.diff
+            || args.batch_rewrite.is_some()
+            || !args.apply_edit_ids.is_empty()
+            || !args.reject_edit_ids.is_empty()
+            || args.validation_timeout_ms.is_some()
+            || args.max_validation_targets != DEFAULT_MAX_VALIDATION_TARGETS)
+    {
+        anyhow::bail!(
+            "--interactive does not support native-only rewrite selection or validation controls"
+        );
+    }
+    if args.filter_regex.is_some() && run_has_mutating_options(args) {
+        anyhow::bail!("--filter cannot be combined with rewrite or apply modes");
+    }
+    if args.verbose && ast_run_requires_python_passthrough(args) {
+        anyhow::bail!("--verbose is not supported with Python-passthrough tg run options");
+    }
+    if (args.lint_cmd.is_some() || args.test_cmd.is_some()) && !args.apply && !args.interactive {
+        anyhow::bail!("--lint-cmd and --test-cmd require --apply or --interactive");
+    }
+    #[cfg(not(windows))]
+    if args.apply && (args.lint_cmd.is_some() || args.test_cmd.is_some()) {
+        anyhow::bail!(
+            "native --lint-cmd/--test-cmd apply validation requires Windows process-tree containment"
+        );
+    }
+    if args.checkpoint && !args.apply && !args.interactive {
+        anyhow::bail!("--checkpoint requires --apply or --interactive");
     }
     Ok(())
 }
@@ -291,6 +321,8 @@ pub(crate) fn ast_run_requires_python_passthrough(args: &RunArgs) -> bool {
         || args.strictness.is_some()
         || args.stdin_flag
         || !args.globs.is_empty()
+        || args.filter_regex.is_some()
+        || args.interactive
 }
 
 pub(crate) fn run_has_path_arg(args: &RunArgs) -> bool {
@@ -314,6 +346,7 @@ pub(crate) fn run_has_mutating_options(args: &RunArgs) -> bool {
         || !args.reject_edit_ids.is_empty()
         || args.lint_cmd.is_some()
         || args.test_cmd.is_some()
+        || args.interactive
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -336,6 +369,8 @@ pub(crate) fn can_use_one_shot_apply_fast_path(args: &RunArgs) -> bool {
         && args.audit_signing_key.is_none()
         && args.apply_edit_ids.is_empty()
         && args.reject_edit_ids.is_empty()
+        && args.filter_regex.is_none()
+        && !args.interactive
 }
 
 pub(crate) fn select_rewrite_apply_mode(args: &RunArgs) -> RewriteApplyMode {
@@ -938,6 +973,71 @@ pub(crate) fn resolve_validation_timeout_ms(flag: Option<u64>, env_value: Option
     DEFAULT_VALIDATION_TIMEOUT_MS
 }
 
+pub(crate) const MAX_VALIDATION_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
+
+struct CapturedValidationPipe {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+fn read_validation_pipe<R: Read + Send + 'static>(
+    mut pipe: R,
+) -> std::sync::mpsc::Receiver<io::Result<CapturedValidationPipe>> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::with_capacity(MAX_VALIDATION_CAPTURE_BYTES);
+        let mut buffer = [0_u8; 64 * 1024];
+        let mut truncated = false;
+        let result = loop {
+            match pipe.read(&mut buffer) {
+                Ok(0) => break Ok(CapturedValidationPipe { bytes, truncated }),
+                Ok(read) => {
+                    let remaining = MAX_VALIDATION_CAPTURE_BYTES.saturating_sub(bytes.len());
+                    bytes.extend_from_slice(&buffer[..read.min(remaining)]);
+                    truncated |= read > remaining;
+                }
+                Err(error) => break Err(error),
+            }
+        };
+        let _ = sender.send(result);
+    });
+    receiver
+}
+
+fn wait_validation_child(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> io::Result<Option<std::process::ExitStatus>> {
+    let started = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if started.elapsed() >= timeout {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn terminate_validation_process_tree(
+    job_handle: tensor_grep_rs::win_job::JobHandle,
+    _process_group_id: u32,
+) -> io::Result<()> {
+    drop(job_handle);
+    #[cfg(unix)]
+    {
+        let result = unsafe { libc::killpg(_process_group_id as i32, libc::SIGKILL) };
+        if result != 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn run_validation_command(
     kind: &'static str,
     template: &str,
@@ -987,88 +1087,201 @@ pub(crate) fn run_validation_command(
         };
     };
 
-    // A deadlocked/interactive/infinite-looping validation command must never hang `tg run
-    // --apply` forever (the #400 hang class, applied to the validation path -- audit #10). We
-    // spawn with piped stdout/stderr and bound the wait with `process_control`'s
-    // `controlled_with_output`, which drains the pipes WHILE timing out. Do NOT replace this with
-    // a hand-rolled `spawn` + `wait_timeout` + `wait_with_output`: if the child fills the OS pipe
-    // buffer before exiting, it blocks on write() until someone reads, but `wait_timeout` never
-    // reads the pipes -- the parent and child deadlock before the timeout can fire (rust-lang#45572).
-    // SENTINEL RETIREMENT (2026-08-01 backlog campaign, mirrors apply_policy.py): no `--`
-    // separator here either -- `program`/`args` are an operator-authored complete validation
-    // command, not our flags plus an untrusted positional, so the CWE-88 argv-sentinel census
-    // does not apply to this construction site. Adversarial gate note (corrected 2026-08-01: the
-    // prior comment overclaimed): `validation_template_file_path` (below) does NOT always
-    // absolutize the substituted `$file`/`{file}` token -- when `std::env::current_dir()` fails,
-    // its fallback joins the candidate against `PathBuf::from(".")`, which stays relative. The
-    // invariant that actually holds on BOTH arms is narrower but still sufficient: the result is
-    // either genuinely absolute or dot-PREFIXED (`./...`), and neither shape can ever lead with
-    // `-`, so the sibling Python bug (a repo file named e.g. `-cevil.ini` parsing as a flag,
-    // fixed in `apply_policy.py::_policy_file_arg`) cannot recur here either way. Do NOT
-    // "simplify" this by substituting a bare relative path with no dot-prefix guarantee -- the
-    // dot-prefix-or-absolute guarantee, not absolutization per se, is load-bearing.
-    let mut command = Command::new(program);
-    command
-        .args(args)
-        .current_dir(working_dir)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+    #[cfg(not(windows))]
+    {
+        let _ = (program, args, working_dir, timeout_ms);
+        return ValidationCommandResult {
+            kind,
+            command: display_command.to_string(),
+            success: false,
+            exit_code: None,
+            stdout: String::new(),
+            stderr: "validation command execution requires Windows process-tree containment"
+                .to_string(),
+        };
+    }
 
-    let child = match command.spawn() {
-        Ok(child) => child,
-        Err(error) => {
+    #[cfg(windows)]
+    {
+        // Drain both pipes on reader threads while the main thread enforces the deadline. The child
+        // starts in a Windows deny-breakaway kill-on-close job so cleanup covers descendants, not only
+        // the direct process.
+        // SENTINEL RETIREMENT (2026-08-01 backlog campaign, mirrors apply_policy.py): no `--`
+        // separator here either -- `program`/`args` are an operator-authored complete validation
+        // command, not our flags plus an untrusted positional, so the CWE-88 argv-sentinel census
+        // does not apply to this construction site. Adversarial gate note (corrected 2026-08-01: the
+        // prior comment overclaimed): `validation_template_file_path` (below) does NOT always
+        // absolutize the substituted `$file`/`{file}` token -- when `std::env::current_dir()` fails,
+        // its fallback joins the candidate against `PathBuf::from(".")`, which stays relative. The
+        // invariant that actually holds on BOTH arms is narrower but still sufficient: the result is
+        // either genuinely absolute or dot-PREFIXED (`./...`), and neither shape can ever lead with
+        // `-`, so the sibling Python bug (a repo file named e.g. `-cevil.ini` parsing as a flag,
+        // fixed in `apply_policy.py::_policy_file_arg`) cannot recur here either way. Do NOT
+        // "simplify" this by substituting a bare relative path with no dot-prefix guarantee -- the
+        // dot-prefix-or-absolute guarantee, not absolutization per se, is load-bearing.
+        let mut command = Command::new(program);
+        command
+            .args(args)
+            .current_dir(working_dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+
+        let (job_handle, mut child) = match tensor_grep_rs::win_job::spawn_in_kill_on_close_job(
+            &mut command,
+            tensor_grep_rs::win_job::JobBreakawayPolicy::DenyBreakaway,
+        ) {
+            Ok(spawned) => spawned,
+            Err(error) => {
+                return ValidationCommandResult {
+                    kind,
+                    command: display_command.to_string(),
+                    success: false,
+                    exit_code: None,
+                    stdout: String::new(),
+                    stderr: format!(
+                        "failed to spawn validation command in {}: {error}",
+                        working_dir.display()
+                    ),
+                };
+            }
+        };
+
+        let process_group_id = child.id();
+        let stdout = read_validation_pipe(child.stdout.take().expect("piped validation stdout"));
+        let stderr = read_validation_pipe(child.stderr.take().expect("piped validation stderr"));
+        let wait_result = wait_validation_child(&mut child, Duration::from_millis(timeout_ms));
+        let termination_result = terminate_validation_process_tree(job_handle, process_group_id);
+        let timed_out = matches!(wait_result, Ok(None));
+        let status = match wait_result {
+            Ok(Some(status)) => Ok(status),
+            Ok(None) => match wait_validation_child(&mut child, Duration::from_secs(5)) {
+                Ok(Some(status)) => Ok(status),
+                Ok(None) => {
+                    let kill_error = child.kill().err();
+                    match wait_validation_child(&mut child, Duration::from_secs(1)) {
+                        Ok(Some(status)) => Ok(status),
+                        Ok(None) => Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!(
+                                "validation child survived bounded cleanup{}",
+                                kill_error
+                                    .map(|error| format!("; direct kill failed: {error}"))
+                                    .unwrap_or_default()
+                            ),
+                        )),
+                        Err(error) => Err(error),
+                    }
+                }
+                Err(error) => Err(error),
+            },
+            Err(error) => Err(error),
+        };
+        let pipe_timeout = Duration::from_secs(5);
+        let stdout = stdout
+            .recv_timeout(pipe_timeout)
+            .map_err(|error| io::Error::other(format!("stdout drain failed: {error}")))
+            .and_then(|result| result);
+        let stderr = stderr
+            .recv_timeout(pipe_timeout)
+            .map_err(|error| io::Error::other(format!("stderr drain failed: {error}")))
+            .and_then(|result| result);
+
+        if timed_out {
+            let mut cleanup_details = Vec::new();
+            if let Err(error) = &termination_result {
+                cleanup_details.push(format!("process-tree cleanup failed: {error}"));
+            }
+            if let Err(error) = &status {
+                cleanup_details.push(error.to_string());
+            }
+            if let Err(error) = &stdout {
+                cleanup_details.push(format!("stdout cleanup incomplete: {error}"));
+            }
+            if let Err(error) = &stderr {
+                cleanup_details.push(format!("stderr cleanup incomplete: {error}"));
+            }
+            if stdout.as_ref().is_ok_and(|captured| captured.truncated) {
+                cleanup_details.push("stdout truncated at capture limit".to_string());
+            }
+            if stderr.as_ref().is_ok_and(|captured| captured.truncated) {
+                cleanup_details.push("stderr truncated at capture limit".to_string());
+            }
+            let cleanup_detail = if cleanup_details.is_empty() {
+                String::new()
+            } else {
+                format!("; {}", cleanup_details.join("; "))
+            };
             return ValidationCommandResult {
                 kind,
                 command: display_command.to_string(),
                 success: false,
                 exit_code: None,
-                stdout: String::new(),
+                stdout: stdout
+                    .map(|captured| String::from_utf8_lossy(&captured.bytes).to_string())
+                    .unwrap_or_default(),
                 stderr: format!(
-                    "failed to spawn validation command in {}: {error}",
-                    working_dir.display()
+                    "validation command exceeded {timeout_ms}ms timeout{cleanup_detail}"
                 ),
             };
         }
-    };
 
-    match child
-        .controlled_with_output()
-        .time_limit(Duration::from_millis(timeout_ms))
-        .terminate_for_timeout()
-        .wait()
-    {
-        Ok(Some(output)) => ValidationCommandResult {
-            kind,
-            command: display_command.to_string(),
-            success: output.status.success(),
-            exit_code: output.status.code().map(|code| code as i32),
-            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-        },
-        // `terminate_for_timeout()` makes `wait()` return `Ok(None)` when the time limit expires:
-        // the crate has already terminated (and reaped) the child, so there is no zombie left
-        // behind. Report this as a FAILED result (never a panic) so the caller's on_failure
-        // rollback path runs, exactly like any other failed validation command.
-        Ok(None) => ValidationCommandResult {
-            kind,
-            command: display_command.to_string(),
-            success: false,
-            exit_code: None,
-            stdout: String::new(),
-            stderr: format!("validation command exceeded {timeout_ms}ms timeout"),
-        },
-        Err(error) => ValidationCommandResult {
-            kind,
-            command: display_command.to_string(),
-            success: false,
-            exit_code: None,
-            stdout: String::new(),
-            stderr: format!(
-                "failed to wait for validation command in {}: {error}",
-                working_dir.display()
-            ),
-        },
+        match (status, termination_result, stdout, stderr) {
+            (Ok(status), Ok(()), Ok(stdout), Ok(stderr)) => {
+                let mut stderr_text = String::from_utf8_lossy(&stderr.bytes).to_string();
+                if stdout.truncated || stderr.truncated {
+                    if !stderr_text.is_empty() && !stderr_text.ends_with('\n') {
+                        stderr_text.push('\n');
+                    }
+                    stderr_text.push_str(&format!(
+                        "[tg] validation output truncated at {} MiB per stream{}{}",
+                        MAX_VALIDATION_CAPTURE_BYTES / (1024 * 1024),
+                        if stdout.truncated {
+                            "; stdout truncated"
+                        } else {
+                            ""
+                        },
+                        if stderr.truncated {
+                            "; stderr truncated"
+                        } else {
+                            ""
+                        }
+                    ));
+                }
+                ValidationCommandResult {
+                    kind,
+                    command: display_command.to_string(),
+                    success: status.success(),
+                    exit_code: status.code(),
+                    stdout: String::from_utf8_lossy(&stdout.bytes).to_string(),
+                    stderr: stderr_text,
+                }
+            }
+            (status_result, tree_result, stdout_result, stderr_result) => {
+                let error = tree_result
+                    .err()
+                    .map(|error| format!("process-tree cleanup failed: {error}"))
+                    .or_else(|| {
+                        status_result.err().map(|error| {
+                            format!(
+                                "failed to wait for validation command in {}: {error}",
+                                working_dir.display()
+                            )
+                        })
+                    })
+                    .or_else(|| stdout_result.err().map(|error| error.to_string()))
+                    .or_else(|| stderr_result.err().map(|error| error.to_string()))
+                    .unwrap_or_else(|| "validation command process cleanup failed".to_string());
+                ValidationCommandResult {
+                    kind,
+                    command: display_command.to_string(),
+                    success: false,
+                    exit_code: None,
+                    stdout: String::new(),
+                    stderr: error,
+                }
+            }
+        }
     }
 }
 

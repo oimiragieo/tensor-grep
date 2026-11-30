@@ -41,6 +41,7 @@ from tensor_grep.cli._index_lock import (
     index_lock,
 )
 from tensor_grep.cli.runtime_paths import _expected_tg_version
+from tensor_grep.cli.session_daemon_start_capture import _TRUSTED_MODULE_RUNNER
 
 DAEMON_HOST = "127.0.0.1"
 _DAEMON_SECRET_DIR_ENV = "TG_DAEMON_SECRET_DIR"
@@ -83,38 +84,54 @@ def _daemon_invocation_root(argv: list[str]) -> str | None:
     """The ``--root`` value iff ``argv`` is EXACTLY a daemon launch, else ``None``.
 
     ``<python> [interpreter options] -m tensor_grep.cli.session_daemon <daemon args>`` where
-    ``-m`` is the module selector (not ``-c``, not a script path, not ``--``, not the module name
-    appearing as an argument to something else) and the daemon args bind through the same argparse
-    grammar the daemon uses (so abbreviations and "last one wins" behave identically).
+    ``-m`` is the module selector, or the one fixed isolated ``-c`` runner emitted by
+    ``_trusted_daemon_argv``. Other ``-c`` code, script paths, ``--``, and module names appearing
+    only as arguments are refused. Daemon args bind through the same argparse grammar the daemon
+    uses (so abbreviations and "last one wins" behave identically).
     """
     if not argv or not _PYTHON_NAME.match(argv[0].replace("\\", "/").rsplit("/", 1)[-1]):
         return None
-    index, module = 1, None
-    while module is None:
-        if index >= len(argv):
+    trusted_prefix = ["-I", "-X", "utf8", "-c", _TRUSTED_MODULE_RUNNER]
+    if argv[1:6] == trusted_prefix:
+        if len(argv) < 8:
             return None
-        arg = argv[index]
-        if len(arg) < 2 or arg[0] != "-" or arg.startswith("--"):
-            return None  # a script path, "-", "--" or a long option: not a module launch
-        index += 1
-        for pos in range(1, len(arg)):
-            flag = arg[pos]
-            if flag == "m":
-                if arg[pos + 1 :]:
-                    module = arg[pos + 1 :]
-                elif index < len(argv):
-                    module, index = argv[index], index + 1
-                else:
-                    return None
-                break
-            if flag in _PY_ARG_FLAGS:
-                if not arg[pos + 1 :]:
-                    if index >= len(argv):
+        trusted_root = argv[6]
+        expected_root = str(Path(__file__).resolve().parents[2])
+        try:
+            if not os.path.isabs(trusted_root) or os.path.normcase(
+                os.path.realpath(trusted_root)
+            ) != os.path.normcase(os.path.realpath(expected_root)):
+                return None
+        except (OSError, ValueError):
+            return None
+        index, module = 7, _DAEMON_MODULE
+    else:
+        index, module = 1, None
+        while module is None:
+            if index >= len(argv):
+                return None
+            arg = argv[index]
+            if len(arg) < 2 or arg[0] != "-" or arg.startswith("--"):
+                return None  # a script path, "-", "--" or a long option: not a module launch
+            index += 1
+            for pos in range(1, len(arg)):
+                flag = arg[pos]
+                if flag == "m":
+                    if arg[pos + 1 :]:
+                        module = arg[pos + 1 :]
+                    elif index < len(argv):
+                        module, index = argv[index], index + 1
+                    else:
                         return None
-                    index += 1
-                break
-            if flag not in _PY_NOARG_FLAGS:
-                return None  # -c, -h, -V or anything unknown
+                    break
+                if flag in _PY_ARG_FLAGS:
+                    if not arg[pos + 1 :]:
+                        if index >= len(argv):
+                            return None
+                        index += 1
+                    break
+                if flag not in _PY_NOARG_FLAGS:
+                    return None  # -c, -h, -V or anything unknown
     if module != _DAEMON_MODULE:
         return None
     parser = _DaemonArgs(add_help=True)

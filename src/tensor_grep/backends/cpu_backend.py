@@ -14,6 +14,12 @@ from pathlib import Path
 from typing import BinaryIO, ClassVar
 
 from tensor_grep.backends.base import BackendExecutionError, ComputeBackend
+from tensor_grep.backends.cache_identity import (
+    content_fingerprint,
+    lexical_absolute_path,
+    read_persisted_search_cache,
+    write_persisted_search_cache,
+)
 from tensor_grep.backends.unicode_fold import ascii_fold_exact, delegate_to_rg
 from tensor_grep.cli.subprocess_policy import configured_ripgrep_timeout_seconds
 from tensor_grep.core.case_semantics import effective_ignore_case
@@ -42,8 +48,12 @@ _DEFAULT_CPU_LITERAL_INDEX_CACHE_MAX_ENTRIES = 512
 # defeat the fix (and read as WORSE than pre-fix, which was byte-identical to `rg` by
 # cancellation) until the source file's mtime/size next changed. `_load_literal_index`
 # rejects any payload whose `format_version` does not match, forcing a transparent
-# recompute (and on-disk overwrite) on first use after upgrade.
-_CPU_LITERAL_INDEX_CACHE_FORMAT_VERSION = 2
+# recompute (and on-disk overwrite) on first use after upgrade. Bumped 2 -> 3 when the
+# file signature gained object identity, ctime, and a content fingerprint: `(mtime_ns, size)`
+# alone aliases same-size rewrites whose mtime was preserved, and not every filesystem exposes
+# an unforgeable or sufficiently precise change time.
+_CPU_LITERAL_INDEX_CACHE_FORMAT_VERSION = 3
+_FileSignature = tuple[int, int, int, int, int, str]
 
 
 @contextmanager
@@ -209,7 +219,7 @@ class _RustUtf8DecodeMismatch(RuntimeError):
 
 class CPUBackend(ComputeBackend):
     _shared_literal_index_cache: ClassVar[
-        OrderedDict[tuple[str, bool], tuple[tuple[int, int], list[str], dict[str, list[int]]]]
+        OrderedDict[tuple[str, bool], tuple[_FileSignature, list[str], dict[str, list[int]]]]
     ] = OrderedDict()
 
     @classmethod
@@ -231,7 +241,7 @@ class CPUBackend(ComputeBackend):
     def _remember_literal_index(
         cls,
         cache_key: tuple[str, bool],
-        cache_entry: tuple[tuple[int, int], list[str], dict[str, list[int]]],
+        cache_entry: tuple[_FileSignature, list[str], dict[str, list[int]]],
     ) -> None:
         cls._shared_literal_index_cache.pop(cache_key, None)
         cls._shared_literal_index_cache[cache_key] = cache_entry
@@ -239,9 +249,21 @@ class CPUBackend(ComputeBackend):
             cls._shared_literal_index_cache.popitem(last=False)
 
     @staticmethod
-    def _build_file_signature(file_path: str) -> tuple[int, int]:
-        stat_result = Path(file_path).stat()
-        return stat_result.st_mtime_ns, stat_result.st_size
+    def _build_file_signature(file_path: str) -> _FileSignature:
+        # Bind identity and digest to the same safely opened object. The digest is required on
+        # Windows (st_ctime is creation time on supported runtimes) and remains load-bearing on
+        # filesystems where change time can be restored, aliased, or observed too coarsely.
+        with _open_search_file(Path(file_path)) as file_obj:
+            stat_result = os.fstat(file_obj.fileno())
+            content_digest = content_fingerprint(file_obj)
+        return (
+            stat_result.st_dev,
+            stat_result.st_ino,
+            stat_result.st_mtime_ns,
+            getattr(stat_result, "st_ctime_ns", int(stat_result.st_ctime * 1_000_000_000)),
+            stat_result.st_size,
+            content_digest,
+        )
 
     @staticmethod
     def _should_search_binary_as_text(config: SearchConfig | None) -> bool:
@@ -270,7 +292,7 @@ class CPUBackend(ComputeBackend):
     def _get_prefilter_cache_dir() -> Path:
         override = os.environ.get("TENSOR_GREP_CPU_REGEX_INDEX_DIR")
         if override:
-            return Path(override).expanduser().resolve()
+            return lexical_absolute_path(Path(override).expanduser())
         if os.name == "nt":
             local_appdata = os.environ.get("LOCALAPPDATA")
             if local_appdata:
@@ -281,14 +303,23 @@ class CPUBackend(ComputeBackend):
         return Path.home() / ".cache" / "tensor-grep" / "cpu-regex-index"
 
     @classmethod
-    def _get_prefilter_cache_path(cls, file_path: str, ignore_case: bool) -> Path:
-        key = f"{Path(file_path).resolve()}::{int(ignore_case)}"
+    def _get_prefilter_cache_path(
+        cls,
+        file_path: str,
+        ignore_case: bool,
+        file_signature: _FileSignature | None = None,
+    ) -> Path:
+        signature = file_signature or cls._build_file_signature(file_path)
+        key = (
+            f"{lexical_absolute_path(file_path)}::{signature[0]}::{signature[1]}::"
+            f"{int(ignore_case)}"
+        )
         digest = hashlib.sha256(key.encode()).hexdigest()
         # The format version is baked into the FILENAME, not just the payload's own
         # "format_version" field (task #262 forward-direction finding): an OLDER tg install
         # sharing this cache dir with a NEWER one (upgrade in place, or two versions on the
         # same machine) has no idea the payload schema field exists at all, so it would
-        # happily read a v2 payload verbatim and re-corrupt it (observed: a v2 payload's
+        # happily read a newer-version payload verbatim and re-corrupt it (observed: a v2 payload's
         # already-correct `\r` gets a SECOND `\r` appended by the old stdout-writing bug,
         # worse than either version alone). Versioning the path makes the two physically
         # unable to share a file -- an old reader just sees `cache miss` on the new path and
@@ -350,21 +381,22 @@ class CPUBackend(ComputeBackend):
         self, file_path: str, ignore_case: bool
     ) -> tuple[list[str], dict[str, list[int]]] | None:
         cache_key = (file_path, ignore_case)
-        cache_signature = self._build_file_signature(file_path)
+        cache_signature: _FileSignature | None = None
         cached = self._shared_literal_index_cache.get(cache_key)
-        if cached and cached[0] == cache_signature:
-            self._shared_literal_index_cache.move_to_end(cache_key)
-            return cached[1], cached[2]
         if cached:
+            cache_signature = self._build_file_signature(file_path)
+            if cached[0] == cache_signature:
+                self._shared_literal_index_cache.move_to_end(cache_key)
+                return cached[1], cached[2]
             self._shared_literal_index_cache.pop(cache_key, None)
         if not self._is_persistent_prefilter_enabled():
             return None
-        cache_path = self._get_prefilter_cache_path(file_path, ignore_case)
-        if not cache_path.exists():
-            return None
+        if cache_signature is None:
+            cache_signature = self._build_file_signature(file_path)
+        cache_path = self._get_prefilter_cache_path(file_path, ignore_case, cache_signature)
         try:
-            payload = json.loads(cache_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            payload = json.loads(read_persisted_search_cache(cache_path).decode("utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             return None
         if payload.get("format_version") != _CPU_LITERAL_INDEX_CACHE_FORMAT_VERSION:
             # Stale (pre-#262, or any future incompatible) cache -- treat as a miss so the
@@ -391,8 +423,11 @@ class CPUBackend(ComputeBackend):
         ignore_case: bool,
         lines: list[str],
         trigram_index: dict[str, list[int]],
+        content_digest: str,
     ) -> None:
         cache_signature = self._build_file_signature(file_path)
+        if cache_signature[-1] != content_digest:
+            return
         self._remember_literal_index(
             (file_path, ignore_case),
             (
@@ -403,18 +438,17 @@ class CPUBackend(ComputeBackend):
         )
         if not self._is_persistent_prefilter_enabled():
             return
-        cache_path = self._get_prefilter_cache_path(file_path, ignore_case)
+        cache_path = self._get_prefilter_cache_path(file_path, ignore_case, cache_signature)
         payload = {
             "format_version": _CPU_LITERAL_INDEX_CACHE_FORMAT_VERSION,
             "file_signature": list(cache_signature),
             "lines": lines,
             "trigram_index": trigram_index,
         }
-        try:
-            cache_path.parent.mkdir(parents=True, exist_ok=True)
-            cache_path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
-        except OSError:
-            return
+        write_persisted_search_cache(
+            cache_path,
+            json.dumps(payload, indent=2, sort_keys=True).encode("utf-8"),
+        )
 
     @classmethod
     def _candidate_line_indexes(
@@ -810,13 +844,20 @@ class CPUBackend(ComputeBackend):
                     # only (never `str.splitlines()`, same reasoning) so a genuine trailing `\r`
                     # survives, matching how the Rust engine and real `rg` both treat it.
                     with _open_search_file(path) as file_obj:
-                        decoded = file_obj.read().decode("utf-8", errors="replace")
+                        source_bytes = file_obj.read()
+                    decoded = source_bytes.decode("utf-8", errors="replace")
                     source_lines = split_source_lines(decoded)
                     normalized_lines = (
                         [line.lower() for line in source_lines] if ignore_case else source_lines
                     )
                     trigram_index = self._build_line_trigram_index(normalized_lines)
-                    self._store_literal_index(file_path, ignore_case, source_lines, trigram_index)
+                    self._store_literal_index(
+                        file_path,
+                        ignore_case,
+                        source_lines,
+                        trigram_index,
+                        hashlib.sha256(source_bytes).hexdigest(),
+                    )
                     routing_reason = "cpu_python_regex_prefilter"
                 else:
                     source_lines, trigram_index = cached_index

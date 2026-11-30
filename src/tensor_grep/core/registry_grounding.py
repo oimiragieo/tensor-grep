@@ -71,36 +71,10 @@ def _cache_root() -> Path:
 
 
 def _ensure_cache_directory(root: Path) -> None:
-    """Create the named cache path while pinning verified nonlinked parents."""
-    from tensor_grep.io.confined import (
-        _pin_windows_parents,
-        _real_components,
-        _verify_open_directory,
-        _verify_parents,
-    )
+    """Create the named cache path through progressively pinned real parents."""
+    from tensor_grep.io.confined import prepare_directory
 
-    anchor = Path(root.anchor)
-    current = anchor
-    for component in root.relative_to(anchor).parts:
-        child = current / component
-        parents = _real_components(anchor, child)
-        with _pin_windows_parents(parents):
-            if not os.path.lexists(child):
-                if os.name == "nt":
-                    child.mkdir()
-                else:
-                    descriptor = os.open(
-                        current,
-                        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
-                    )
-                    try:
-                        _verify_open_directory(descriptor, parents)
-                        _verify_parents(parents)
-                        os.mkdir(component, mode=0o700, dir_fd=descriptor)
-                    finally:
-                        os.close(descriptor)
-            _real_components(anchor, child / ".receipt")
-        current = child
+    prepare_directory(Path(root.anchor), root, mode=0o700)
 
 
 def _metadata(value: Any) -> dict[str, Any]:

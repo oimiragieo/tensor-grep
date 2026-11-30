@@ -93,7 +93,7 @@ def _mcp_server_version() -> str:
 # Earlier contracts added primary path confinement, tools, and task-shaped meta-tools.
 # Pass-through producers are public MCP wire surfaces; review their payload changes too.
 # compact outputSchema, tg_session preconditions & safety notes, verbatim-first MCP compaction & tg_impact compact=True, tg_scan matched_only=True & compact=True, tg_explore fast_context & batch deadline
-_TG_MCP_SERVER_CONTRACT_VERSION = "1.33.0"
+_TG_MCP_SERVER_CONTRACT_VERSION = "1.37.0"
 
 
 def _apply_mcp_server_metadata(server: MCPServer) -> None:

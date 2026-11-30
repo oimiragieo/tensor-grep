@@ -3,11 +3,54 @@ from unittest.mock import patch
 
 import pytest
 
+from tensor_grep.backends.base import BackendExecutionError
 from tensor_grep.core.config import SearchConfig
 from tensor_grep.core.pipeline import ConfigurationError, Pipeline
 
 
 class TestPipeline:
+    @patch("tensor_grep.core.pipeline.StringZillaBackend")
+    @patch("tensor_grep.core.pipeline.RipgrepBackend")
+    @patch("tensor_grep.core.pipeline.RustCoreBackend")
+    def test_fixed_string_max_filesize_routes_away_from_stringzilla(
+        self, mock_rust, mock_rg, mock_sz
+    ):
+        mock_rg.return_value.is_available.return_value = False
+        mock_rust.return_value.is_available.return_value = True
+        mock_sz.return_value.is_available.return_value = True
+
+        pipeline = Pipeline(
+            force_cpu=False,
+            config=SearchConfig(
+                query_pattern="needle",
+                fixed_strings=True,
+                max_filesize="1K",
+            ),
+        )
+
+        assert pipeline.backend == mock_rust.return_value
+        assert pipeline.selected_backend_reason == "rust_secondary_fast_path"
+
+    @patch("tensor_grep.core.pipeline.StringZillaBackend")
+    @patch("tensor_grep.core.pipeline.RipgrepBackend")
+    @patch("tensor_grep.core.pipeline.RustCoreBackend")
+    def test_fixed_string_max_filesize_refuses_when_no_backend_can_honor_it(
+        self, mock_rust, mock_rg, mock_sz
+    ):
+        mock_rg.return_value.is_available.return_value = False
+        mock_rust.return_value.is_available.return_value = False
+        mock_sz.return_value.is_available.return_value = True
+
+        with pytest.raises(BackendExecutionError, match="--max-filesize"):
+            Pipeline(
+                force_cpu=False,
+                config=SearchConfig(
+                    query_pattern="needle",
+                    fixed_strings=True,
+                    max_filesize="1K",
+                ),
+            )
+
     @patch("tensor_grep.core.pipeline.RipgrepBackend")
     @patch("tensor_grep.core.pipeline.RustCoreBackend")
     @patch("tensor_grep.backends.ast_wrapper_backend.AstGrepWrapperBackend")

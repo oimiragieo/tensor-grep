@@ -6,7 +6,13 @@ from pathlib import Path
 
 import pytest
 
-from tensor_grep.cli import native_frontdoor, session_daemon_trust, session_daemon_winsec
+from tensor_grep.cli import (
+    managed_runtime_activation,
+    managed_runtime_reader,
+    native_frontdoor,
+    session_daemon_trust,
+    session_daemon_winsec,
+)
 from tensor_grep.cli._index_lock import index_lock
 from tensor_grep.cli.managed_runtime_reader import read_managed_runtime
 from tensor_grep.cli.managed_runtime_selection import ManagedRuntimeSelection, encode_selection
@@ -163,6 +169,114 @@ def test_ManagedSelectionPublication_WhenCandidateMatchesSelectedVersion_Selects
     assert selected is not None
     assert selected.selection == ManagedRuntimeSelection(generation, "1.2.3")
     assert list(root.glob("runtime-selection.json.*.tmp")) == []
+
+
+@pytest.mark.parametrize("swap_point", ["normalize", "readback"])
+def test_ManagedSelectionPublication_HoldsPublishedSelectorAgainstLeafSwap(
+    trusted_base_dir, tmp_path, monkeypatch, swap_point
+):
+    root = _managed_root(trusted_base_dir, tmp_path)
+    previous_generation = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    candidate_generation = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    _create_generation(root, previous_generation)
+    candidate_root = _create_generation(root, candidate_generation)
+    _write_selection(root, previous_generation, "1.2.3")
+    selector = root / "runtime-selection.json"
+    attacker = root / "attacker-selection.json"
+    attacker.write_bytes(encode_selection(ManagedRuntimeSelection(previous_generation, "1.2.3")))
+    swap_attempted = False
+
+    def attempt_swap() -> None:
+        nonlocal swap_attempted
+        swap_attempted = True
+        with pytest.raises(OSError):
+            os.replace(attacker, selector)
+
+    if swap_point == "normalize":
+        real_normalize = session_daemon_winsec.normalize_elevated_handle_owner_checked
+
+        def normalize(*args, **kwargs):
+            attempt_swap()
+            return real_normalize(*args, **kwargs)
+
+        monkeypatch.setattr(
+            session_daemon_winsec,
+            "normalize_elevated_handle_owner_checked",
+            normalize,
+        )
+    else:
+        real_read_managed_runtime = managed_runtime_reader.read_managed_runtime
+
+        def read_with_swap(**kwargs):
+            if kwargs.get("_selection_share") == 7:
+                attempt_swap()
+            return real_read_managed_runtime(**kwargs)
+
+        monkeypatch.setattr(managed_runtime_reader, "read_managed_runtime", read_with_swap)
+
+    with ExitStack() as held:
+        _pin_managed_directory(candidate_root, held)
+        _pin_managed_generation_executables(candidate_root, held)
+        with index_lock(selector):
+            _publish_managed_generation(root, candidate_generation, "1.2.4", held)
+
+    assert swap_attempted
+    selected = read_managed_runtime(trusted_root=root)
+    assert selected is not None
+    assert selected.selection == ManagedRuntimeSelection(candidate_generation, "1.2.4")
+    assert attacker.is_file()
+
+
+def test_ManagedSelectionPublication_PreservesBodyAndCloseFailures(
+    trusted_base_dir, tmp_path, monkeypatch
+):
+    root = _managed_root(trusted_base_dir, tmp_path)
+    candidate_generation = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    candidate_root = _create_generation(root, candidate_generation)
+    captured_descriptor: list[int] = []
+    close_calls: list[int] = []
+    real_open = windows_publication.open_temporary
+    real_close = managed_runtime_activation._close_selector_descriptor
+
+    def open_temporary(*args, **kwargs):
+        descriptor = real_open(*args, **kwargs)
+        captured_descriptor.append(descriptor)
+        return descriptor
+
+    def close_with_receipt(descriptor):
+        close_calls.append(descriptor)
+        real_close(descriptor)
+        if captured_descriptor and descriptor == captured_descriptor[0]:
+            raise OSError("injected close failure")
+
+    monkeypatch.setattr(windows_publication, "open_temporary", open_temporary)
+    monkeypatch.setattr(
+        managed_runtime_activation, "_close_selector_descriptor", close_with_receipt
+    )
+    real_read_managed_runtime = managed_runtime_reader.read_managed_runtime
+
+    def interrupt_readback(**kwargs):
+        if kwargs.get("_selection_share") == 7:
+            raise KeyboardInterrupt("injected readback interrupt")
+        return real_read_managed_runtime(**kwargs)
+
+    monkeypatch.setattr(
+        managed_runtime_reader,
+        "read_managed_runtime",
+        interrupt_readback,
+    )
+
+    with ExitStack() as held:
+        _pin_managed_directory(candidate_root, held)
+        _pin_managed_generation_executables(candidate_root, held)
+        with index_lock(root / "runtime-selection.json"):
+            with pytest.raises(BaseExceptionGroup) as caught:
+                _publish_managed_generation(root, candidate_generation, "1.2.4", held)
+
+    leaf_errors = list(caught.value.exceptions)
+    assert any(isinstance(exc, KeyboardInterrupt) for exc in leaf_errors)
+    assert any(isinstance(exc, OSError) and "close failure" in str(exc) for exc in leaf_errors)
+    assert close_calls.count(captured_descriptor[0]) == 1
 
 
 def test_ManagedSelectionPublication_ProtectsSelectorFromInheritedForeignRead(

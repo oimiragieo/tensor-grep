@@ -625,9 +625,9 @@ def test_refresh_does_not_carry_decision_from_another_authenticated_scope(
     read = session_store.read_session_payload
     reads = 0
 
-    def substituted(root, path):
+    def substituted(root, path, **kwargs):
         nonlocal reads
-        actual = read(root, path)
+        actual = read(root, path, **kwargs)
         if path == target:
             reads += 1
             if reads == 2:

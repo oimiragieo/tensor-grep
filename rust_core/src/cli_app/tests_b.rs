@@ -226,6 +226,7 @@ fn platform_stdout_command(reps: usize) -> (&'static str, Vec<String>) {
 }
 
 #[test]
+#[cfg(windows)]
 fn run_validation_command_kills_a_hanging_process_within_the_timeout() {
     let (program, args) = platform_hang_forever_command();
     let template = command_template(program, &args);
@@ -259,6 +260,96 @@ fn run_validation_command_kills_a_hanging_process_within_the_timeout() {
 }
 
 #[test]
+#[cfg(windows)]
+fn run_validation_command_timeout_kills_descendants_before_they_can_write() {
+    let fixture = tempfile::tempdir().unwrap();
+    let started = fixture.path().join("descendant-started.txt");
+    let leaked = fixture.path().join("descendant-leaked.txt");
+
+    #[cfg(windows)]
+    let (program, args, timeout_ms, settle) = {
+        let child_script = fixture.path().join("child.ps1");
+        let parent_script = fixture.path().join("parent.ps1");
+        std::fs::write(
+            &child_script,
+            format!(
+                "[IO.File]::WriteAllText('{}','started'); Start-Sleep -Seconds 10; [IO.File]::WriteAllText('{}','leaked')",
+                started.display(),
+                leaked.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &parent_script,
+            format!(
+                "Start-Process powershell.exe -ArgumentList '-NoProfile','-NonInteractive','-File','{}' -WindowStyle Hidden; Start-Sleep -Seconds 300",
+                child_script.display()
+            ),
+        )
+        .unwrap();
+        (
+            "powershell",
+            vec![
+                "-NoProfile".to_string(),
+                "-NonInteractive".to_string(),
+                "-File".to_string(),
+                parent_script.to_string_lossy().into_owned(),
+            ],
+            8_000,
+            Duration::from_secs(4),
+        )
+    };
+
+    #[cfg(unix)]
+    let (program, args, timeout_ms, settle) = {
+        let child_script = fixture.path().join("child.sh");
+        let parent_script = fixture.path().join("parent.sh");
+        std::fs::write(
+            &child_script,
+            format!(
+                "printf started > '{}'; sleep 3; printf leaked > '{}'\n",
+                started.display(),
+                leaked.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &parent_script,
+            format!("sh '{}' & sleep 300\n", child_script.display()),
+        )
+        .unwrap();
+        (
+            "sh",
+            vec![parent_script.to_string_lossy().into_owned()],
+            1_000,
+            Duration::from_secs(3),
+        )
+    };
+
+    let template = command_template(program, &args);
+    let result = run_validation_command(
+        "test",
+        &template,
+        None,
+        &template,
+        fixture.path(),
+        timeout_ms,
+    );
+
+    assert!(!result.success, "the parent command must time out");
+    assert!(
+        started.exists(),
+        "fixture did not prove that the descendant started before timeout"
+    );
+    std::thread::sleep(settle);
+    assert!(
+        !leaked.exists(),
+        "a validation descendant survived timeout and wrote after rollback"
+    );
+}
+
+#[test]
+#[cfg(windows)]
 fn run_validation_command_fast_command_still_succeeds_within_timeout() {
     let (program, args) = platform_fast_success_command();
     let template = command_template(program, &args);
@@ -277,6 +368,7 @@ fn run_validation_command_fast_command_still_succeeds_within_timeout() {
 }
 
 #[test]
+#[cfg(windows)]
 fn run_validation_command_captures_large_stdout_without_deadlock() {
     let (program, args) = platform_stdout_command(40);
     let template = command_template(program, &args);
@@ -348,6 +440,49 @@ fn run_validation_command_captures_large_stdout_without_deadlock() {
          allowance of {drain_allowance:?}. Because the baseline is subtracted, a merely slow \
          or loaded runner does NOT reach this assertion; a real drain regression does."
     );
+}
+
+#[test]
+#[cfg(windows)]
+fn run_validation_command_caps_noisy_output_and_discloses_truncation() {
+    let reps = MAX_VALIDATION_CAPTURE_BYTES / 65_536 + 16;
+    let (program, args) = platform_stdout_command(reps);
+    let template = command_template(program, &args);
+
+    let result = run_validation_command(
+        "test",
+        &template,
+        None,
+        &template,
+        std::path::Path::new("."),
+        60_000,
+    );
+
+    assert!(result.success, "noisy command should complete: {result:?}");
+    assert_eq!(result.stdout.len(), MAX_VALIDATION_CAPTURE_BYTES);
+    assert!(
+        result.stderr.contains("stdout truncated"),
+        "truncation must be disclosed: {}",
+        result.stderr
+    );
+}
+
+#[test]
+#[cfg(not(windows))]
+fn run_validation_command_fails_closed_without_process_tree_containment() {
+    let result = run_validation_command(
+        "test",
+        "true",
+        None,
+        "true",
+        std::path::Path::new("."),
+        DEFAULT_VALIDATION_TIMEOUT_MS,
+    );
+
+    assert!(!result.success);
+    assert!(result
+        .stderr
+        .contains("requires Windows process-tree containment"));
 }
 
 #[test]

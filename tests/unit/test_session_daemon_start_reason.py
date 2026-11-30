@@ -18,6 +18,44 @@ from tensor_grep.cli.main import app
 from tensor_grep.cli.session_daemon_start_diagnostics import DaemonStartError
 
 
+def test_daemon_launch_ignores_hostile_workspace_and_pythonpath(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    hostile = project / "tensor_grep" / "cli"
+    hostile.mkdir(parents=True)
+    marker = tmp_path / "shadow-imported.txt"
+    (hostile.parent / "__init__.py").write_text("", encoding="utf-8")
+    (hostile / "__init__.py").write_text("", encoding="utf-8")
+    (hostile / "session_daemon.py").write_text(
+        "from pathlib import Path\n"
+        f"Path({str(marker)!r}).write_text('executed', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PYTHONPATH", str(project))
+
+    argv = session_daemon_start_capture._trusted_daemon_argv(project)
+    assert argv[:5] == [sys.executable, "-I", "-X", "utf8", "-c"]
+    assert (
+        Path(argv[6]).resolve() == Path(session_daemon_start_capture.__file__).resolve().parents[2]
+    )
+    assert argv[-2:] == ["--root", str(project)]
+
+    # `--help` exercises the exact fixed runner/import path without leaving a daemon behind.
+    completed = subprocess.run(
+        [*argv, "--help"],
+        cwd=project,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert "--root" in completed.stdout
+    assert not marker.exists()
+
+
 def test_start_reports_child_stderr_reason(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     project = tmp_path / "project"
     project.mkdir()

@@ -2,6 +2,7 @@
 
 import json
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from threading import Barrier
 from unittest.mock import MagicMock
 
@@ -34,8 +35,10 @@ def search_root(tmp_path, monkeypatch):
     monkeypatch.setattr(mcp_server, "Pipeline", lambda **_kwargs: pipeline)
     scanner = MagicMock()
     scanner.scan_truncated = False
-    files = [str(root / f"file_{i}.py") for i in range(1501)]
-    scanner.walk.side_effect = lambda _path: iter(files)
+    files = [f"file_{i}.py" for i in range(1501)]
+    scanner.walk.side_effect = lambda scan_root: iter(
+        str(Path(scan_root) / filename) for filename in files
+    )
     monkeypatch.setattr(mcp_server, "DirectoryScanner", lambda _config: scanner)
     return root, backend, scanner
 
@@ -57,7 +60,8 @@ def test_meta_default_scope_refuses_large_root(search_root, action, scope, filte
     assert payload["error"]["code"] == "broad_scan_refused"
     assert "1500" in payload["error"]["message"]
     assert payload["path"] == str(root)
-    scanner.walk.assert_called_once_with(str(root))
+    scanner.walk.assert_called_once()
+    assert "tensor-grep-mcp-scan-" in scanner.walk.call_args.args[0]
     backend.search.assert_not_called()
 
 
@@ -76,7 +80,8 @@ def test_meta_explicit_scope_with_glob_still_searches(search_root, action, multi
     assert "error" not in payload
     assert payload["total_matches"] == 1501
     assert payload["rendered_match_count"] == 1
-    scanner.walk.assert_called_once_with(str(root))
+    scanner.walk.assert_called_once()
+    assert "tensor-grep-mcp-scan-" in scanner.walk.call_args.args[0]
     assert backend.search.call_count == 1501
 
 

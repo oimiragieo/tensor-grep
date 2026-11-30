@@ -695,7 +695,7 @@ def test_mcp_sidecar_env_propagation():
     """Verify that the MCP sidecar correctly propagates TG_SIDECAR_PYTHON to subprocesses."""
     from tensor_grep.cli.mcp_server import _run_rewrite_subprocess
 
-    with patch("subprocess.run") as mock_run:
+    with patch("tensor_grep.cli.process_containment.run_contained_command") as mock_run:
         _run_rewrite_subprocess(["dummy", "cmd"])
         mock_run.assert_called_once()
         _, kwargs = mock_run.call_args

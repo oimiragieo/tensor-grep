@@ -14,14 +14,16 @@ def _call_meta(tool: str, action: str, **kwargs: object):
     return call_mcp_tool_parts(mcp_server.mcp.call_tool(tool, {"action": action, **kwargs}))
 
 
-def test_direct_call_tool_broad_poison_sanitized(capsys):
+def test_direct_call_tool_broad_poison_sanitized(tmp_path, monkeypatch, capsys):
     """SEC-007: Direct FastMCP mcp.call_tool handles broad exceptions without leaking poison on wire."""
 
     from tensor_grep.cli import mcp_server
 
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    (tmp_path / "sample.py").write_text("def foo(): pass\n", encoding="utf-8")
     poison = r"SEC007_BROAD_SECRET at C:\private\trace.py"
     with patch.object(mcp_server, "build_symbol_defs", side_effect=RuntimeError(poison)):
-        content, _data = _call_meta("tg_navigate", "defs", symbol="foo", path=".")
+        content, _data = _call_meta("tg_navigate", "defs", symbol="foo", path=str(tmp_path))
         text = content[0].text
         assert poison not in text
         assert "RuntimeError" in text
@@ -31,15 +33,17 @@ def test_direct_call_tool_broad_poison_sanitized(capsys):
         assert poison in captured.err
 
 
-def test_direct_call_tool_narrow_poison_sanitized(capsys):
+def test_direct_call_tool_narrow_poison_sanitized(tmp_path, monkeypatch, capsys):
     """SEC-007: Direct FastMCP mcp.call_tool handles narrow exceptions without leaking poison on wire."""
 
     from tensor_grep.cli import mcp_server
 
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    (tmp_path / "sample.py").write_text("def foo(): pass\n", encoding="utf-8")
     poison = r"SEC007_NARROW_SECRET at C:\private\missing.py"
     with patch.object(mcp_server, "build_file_importers", side_effect=FileNotFoundError(poison)):
         content, _data = _call_meta(
-            "tg_navigate", "importers", file="src/tensor_grep/cli/mcp_server.py", path="."
+            "tg_navigate", "importers", file="sample.py", path=str(tmp_path)
         )
         text = content[0].text
         assert poison not in text
@@ -92,13 +96,11 @@ def test_direct_call_tool_external_path_redacted(capsys):
 
 
 def test_direct_call_tool_session_open_get_session_poison_sanitized(tmp_path, monkeypatch, capsys):
-    """SEC-007: Direct FastMCP mcp.call_tool tg_session_open sanitizes get_session exception on wire."""
+    """MCP session creation fails closed until source bytes remain retained."""
 
     from tensor_grep.cli import mcp_server
 
     monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
-    (tmp_path / "sample.py").write_text("def f(): pass\n", encoding="utf-8")
-
     poison = r"SEC007_GET_SESSION_POISON_SECRET"
     with patch("tensor_grep.cli.session_store.get_session", side_effect=RuntimeError(poison)):
         from mcp import types
@@ -110,11 +112,9 @@ def test_direct_call_tool_session_open_get_session_poison_sanitized(tmp_path, mo
         text = content[0].text
         assert poison not in text
         payload = json.loads(text)
-        assert "tracked_file_count_error" in payload
-        assert "RuntimeError" in payload["tracked_file_count_error"]
-        assert poison not in payload["tracked_file_count_error"]
+        assert payload["error"]["code"] == "unsupported_option"
         captured = capsys.readouterr()
-        assert poison in captured.err
+        assert poison not in captured.err
 
 
 def test_direct_call_tool_rewrite_diff_subprocess_poison_sanitized(tmp_path, monkeypatch, capsys):
@@ -124,6 +124,8 @@ def test_direct_call_tool_rewrite_diff_subprocess_poison_sanitized(tmp_path, mon
     from tensor_grep.cli import mcp_server
 
     monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    source = tmp_path / "sample.py"
+    source.write_text("value = 1\n", encoding="utf-8")
     token = "SEC007_DIFF_SUBPROCESS_SECRET"
     poison = OSError(token + r" at C:\private\runner.exe")
     with (
@@ -134,7 +136,7 @@ def test_direct_call_tool_rewrite_diff_subprocess_poison_sanitized(tmp_path, mon
         patch.object(mcp_server, "_run_rewrite_subprocess", side_effect=poison),
     ):
         content, data = _call_meta(
-            "tg_rewrite", "diff", pattern="$A", replacement="$A", lang="python", path=str(tmp_path)
+            "tg_rewrite", "diff", pattern="$A", replacement="$A", lang="python", path=str(source)
         )
         text = content[0].text
         assert token not in text
@@ -148,13 +150,15 @@ def test_direct_call_tool_rewrite_diff_subprocess_poison_sanitized(tmp_path, mon
 
 
 def test_direct_call_tool_rewrite_plan_embedded_poison_sanitized(tmp_path, monkeypatch, capsys):
-    """SEC-007: Direct FastMCP mcp.call_tool tg_rewrite_plan handles embedded rewrite failure without leaking poison."""
+    """MCP-scoped rewrites fail closed when only embedded rewrite is available."""
     import types
     from unittest.mock import MagicMock
 
     from tensor_grep.cli import mcp_server
 
     monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    source = tmp_path / "sample.py"
+    source.write_text("value = 1\n", encoding="utf-8")
     token = "SEC007_REWRITE_PLAN_SECRET"
     poison = RuntimeError(token + r" at C:\private\native_model.bin")
 
@@ -165,16 +169,17 @@ def test_direct_call_tool_rewrite_plan_embedded_poison_sanitized(tmp_path, monke
 
     with patch.object(mcp_server, "_resolve_native_tg_binary_for_mcp", return_value=(None, None)):
         content, data = _call_meta(
-            "tg_rewrite", "plan", pattern="$A", replacement="$A", lang="python", path=str(tmp_path)
+            "tg_rewrite", "plan", pattern="$A", replacement="$A", lang="python", path=str(source)
         )
         text = content[0].text
         assert token not in text
         data_text = json.dumps(data, default=str)
         assert token not in data_text
         payload = json.loads(text)
-        assert "RuntimeError" in payload["error"]["message"]
+        assert payload["error"]["code"] == "unavailable"
+        assert "native path authorization" in payload["error"]["message"]
         captured = capsys.readouterr()
-        assert token in captured.err
+        assert token not in captured.err
 
 
 def test_direct_call_tool_rewrite_diff_native_stderr_poison_sanitized(
@@ -187,6 +192,8 @@ def test_direct_call_tool_rewrite_diff_native_stderr_poison_sanitized(
     from tensor_grep.cli import mcp_server
 
     monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    source = tmp_path / "sample.py"
+    source.write_text("value = 1\n", encoding="utf-8")
     token = "SEC007_NATIVE_STDERR_SECRET"
     completed = CompletedProcess(
         args=["tg.exe"],
@@ -202,7 +209,7 @@ def test_direct_call_tool_rewrite_diff_native_stderr_poison_sanitized(
         patch.object(mcp_server, "_run_rewrite_subprocess", return_value=completed),
     ):
         content, data = _call_meta(
-            "tg_rewrite", "diff", pattern="$A", replacement="$A", lang="python", path=str(tmp_path)
+            "tg_rewrite", "diff", pattern="$A", replacement="$A", lang="python", path=str(source)
         )
         text = content[0].text
         assert token not in text
@@ -216,36 +223,27 @@ def test_direct_call_tool_rewrite_diff_native_stderr_poison_sanitized(
 
 
 def test_direct_call_tool_index_search_subprocess_poison_sanitized(tmp_path, monkeypatch, capsys):
-    """SEC-007: Direct FastMCP mcp.call_tool tg_index_search handles subprocess failure without leaking poison."""
-    from pathlib import Path
-
+    """MCP index traversal is rejected before native subprocess resolution."""
     from tensor_grep.cli import mcp_server
 
     monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
     token = "SEC007_INDEX_SEARCH_SUBPROCESS_SECRET"
-    poison = OSError(token + r" at C:\private\runner.exe")
-    with (
-        patch.object(
-            mcp_server, "_resolve_native_tg_binary_for_mcp", return_value=(Path("tg"), None)
-        ),
-        patch.object(mcp_server, "resolve_native_tg_binary", return_value=Path("tg")),
-        patch.object(mcp_server, "_run_rewrite_subprocess", side_effect=poison),
-    ):
-        content, data = call_mcp_tool_parts(
-            mcp_server.mcp.call_tool(
-                "tg_query",
-                {"action": "index", "pattern": "def foo", "path": str(tmp_path)},
-            )
+    monkeypatch.setattr(
+        mcp_server,
+        "resolve_native_tg_binary",
+        lambda: (_ for _ in ()).throw(AssertionError("unsupported index resolved tg")),
+    )
+    content, data = call_mcp_tool_parts(
+        mcp_server.mcp.call_tool(
+            "tg_query",
+            {"action": "index", "pattern": "def foo", "path": str(tmp_path)},
         )
-        text = content[0].text
-        assert token not in text
-        data_text = json.dumps(data, default=str)
-        assert token not in data_text
-        payload = json.loads(text)
-        assert payload["error"]["code"] == "execution_failed"
-        assert "OSError" in payload["error"]["message"]
-        captured = capsys.readouterr()
-        assert token in captured.err
+    )
+    text = content[0].text
+    assert token not in text
+    assert token not in json.dumps(data, default=str)
+    assert json.loads(text)["error"]["code"] == "unsupported_option"
+    assert token not in capsys.readouterr().err
 
 
 def test_all_mcp_registered_tools_have_outer_fail_closed_boundary():
@@ -691,6 +689,8 @@ def test_direct_call_tool_rewrite_plan_resolver_poison_sanitized(tmp_path, monke
 
     poison = r"SEC007_RESOLVER_SECRET at C:\private\tg.exe"
     monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    source = tmp_path / "sample.py"
+    source.write_text("value = 1\n", encoding="utf-8")
 
     def _raise_resolver_poison():
         raise OSError(poison)
@@ -699,7 +699,7 @@ def test_direct_call_tool_rewrite_plan_resolver_poison_sanitized(tmp_path, monke
     monkeypatch.setattr(mcp_server, "_embedded_rewrite_available", lambda: False)
 
     content, data = _call_meta(
-        "tg_rewrite", "plan", pattern="$A", replacement="$A", lang="python", path="."
+        "tg_rewrite", "plan", pattern="$A", replacement="$A", lang="python", path=str(source)
     )
     assert json.loads(content[0].text)["error"]["code"] == "unavailable"
     wire = content[0].text + "\n" + json.dumps(data, default=str)
@@ -719,6 +719,8 @@ def test_direct_call_tool_rewrite_apply_policy_validation_details_poison_sanitiz
     poison_path = r"C:\private\root\secret.py"
 
     monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    source = tmp_path / "sample.py"
+    source.write_text("value = 1\n", encoding="utf-8")
 
     def _raise_policy_poison(*_args, **_kwargs):
         raise PolicyValidationError(
@@ -739,7 +741,7 @@ def test_direct_call_tool_rewrite_apply_policy_validation_details_poison_sanitiz
         pattern="$A",
         replacement="$A",
         lang="python",
-        path=".",
+        path=str(source),
         policy="policy.json",
     )
     wire = content[0].text
@@ -787,7 +789,7 @@ def test_direct_call_tool_rewrite_apply_policy_evaluation_poison_sanitized(
         pattern="x = 1",
         replacement="x = 2",
         lang="python",
-        path=".",
+        path="foo.py",
         policy="policy.json",
     )
     wire = content[0].text
@@ -882,36 +884,36 @@ def test_direct_call_tool_rewrite_apply_confinement_poison_sanitized(monkeypatch
     assert poison in captured.err, "Confinement poison not logged to stderr"
 
 
-def test_direct_call_tool_index_search_confinement_poison_sanitized(monkeypatch, capsys):
-    """SEC-007: Direct FastMCP mcp.call_tool tg_index_search handles confinement poison without leaking."""
+def test_index_search_refuses_before_path_confinement(monkeypatch, capsys):
+    """MCP index search is unavailable before it touches the caller-named root."""
 
     from tensor_grep.cli import mcp_audit_tools
 
-    poison = r"SEC007_OUTER_SECRET at C:\private\root.py"
-
     def _poison_confine(*_args, **_kwargs):
-        raise OSError(poison)
+        raise AssertionError("unavailable index search must not confine or inspect the path")
 
     monkeypatch.setattr(mcp_audit_tools, "_confine_mcp_path", _poison_confine)
 
     content, _data = _call_meta("tg_query", "index", pattern="x", path=".")
     wire = content[0].text
-    assert poison not in wire, f"Confinement poison leaked to wire: {wire}"
+    assert json.loads(wire)["error"]["code"] == "unsupported_option"
     captured = capsys.readouterr()
-    assert poison in captured.err, "Confinement poison not logged to stderr"
+    assert "SEC007_OUTER_SECRET" not in captured.err
 
 
 def test_direct_call_tool_ruleset_scan_confinement_poison_sanitized(monkeypatch, capsys):
     """SEC-007: Direct FastMCP mcp.call_tool tg_ruleset_scan handles confinement poison without leaking."""
 
-    from tensor_grep.cli import mcp_audit_tools
+    from tensor_grep.cli import mcp_ruleset_tools, mcp_server
+
+    assert mcp_server.mcp is not None
 
     poison = r"SEC007_OUTER_SECRET at C:\private\root.py"
 
     def _poison_confine(*_args, **_kwargs):
         raise OSError(poison)
 
-    monkeypatch.setattr(mcp_audit_tools, "_confine_mcp_path", _poison_confine)
+    monkeypatch.setattr(mcp_ruleset_tools, "_confine_mcp_path", _poison_confine)
 
     content, _data = _call_meta("tg_scan", "scan", ruleset="security", path=".")
     wire = content[0].text
@@ -956,7 +958,9 @@ def test_direct_call_tool_broken_stderr_poison_sanitized(monkeypatch):
 def test_direct_call_tool_dynamic_exception_type_sanitized(monkeypatch, capsys):
     """SEC-007: Attacker-controlled dynamic exception type name degrades safely to InternalError on wire."""
 
-    from tensor_grep.cli import mcp_audit_tools
+    from tensor_grep.cli import mcp_ruleset_tools, mcp_server
+
+    assert mcp_server.mcp is not None
 
     DynamicSecretError = type("SEC007_DYNAMIC_TYPE_SECRET", (Exception,), {})
     poison_msg = "some private failure at C:/private/rulesets.py"
@@ -964,7 +968,7 @@ def test_direct_call_tool_dynamic_exception_type_sanitized(monkeypatch, capsys):
     def _raise_dynamic_error():
         raise DynamicSecretError(poison_msg)
 
-    monkeypatch.setattr(mcp_audit_tools, "_build_rulesets_payload", _raise_dynamic_error)
+    monkeypatch.setattr(mcp_ruleset_tools, "_build_rulesets_payload", _raise_dynamic_error)
 
     content, _data = _call_meta("tg_scan", "rulesets")
     wire = content[0].text
@@ -983,7 +987,9 @@ def test_direct_call_tool_dynamic_exception_type_sanitized(monkeypatch, capsys):
 def test_direct_call_tool_hostile_class_property_sanitized(monkeypatch, capsys):
     """SEC-007: Hostile __class__ property accessor does not escape boundary or leak secret on wire."""
 
-    from tensor_grep.cli import mcp_audit_tools
+    from tensor_grep.cli import mcp_ruleset_tools, mcp_server
+
+    assert mcp_server.mcp is not None
 
     class HostileClassException(Exception):
         @property
@@ -993,7 +999,7 @@ def test_direct_call_tool_hostile_class_property_sanitized(monkeypatch, capsys):
     def _raise_hostile_error():
         raise HostileClassException("underlying secret")
 
-    monkeypatch.setattr(mcp_audit_tools, "_build_rulesets_payload", _raise_hostile_error)
+    monkeypatch.setattr(mcp_ruleset_tools, "_build_rulesets_payload", _raise_hostile_error)
 
     content, _data = _call_meta("tg_scan", "rulesets")
     wire = content[0].text
@@ -1007,7 +1013,9 @@ def test_direct_call_tool_hostile_class_property_sanitized(monkeypatch, capsys):
 def test_direct_call_tool_spoofed_module_exception_type_sanitized(monkeypatch, capsys):
     """SEC-007: Exception with forged __module__ matching tensor_grep degrades safely to InternalError on wire."""
 
-    from tensor_grep.cli import mcp_audit_tools
+    from tensor_grep.cli import mcp_ruleset_tools, mcp_server
+
+    assert mcp_server.mcp is not None
 
     SpoofedModuleError = type(
         "SEC007_SPOOFED_MODULE_SECRET",
@@ -1019,7 +1027,7 @@ def test_direct_call_tool_spoofed_module_exception_type_sanitized(monkeypatch, c
     def _raise_spoofed_error():
         raise SpoofedModuleError(poison_msg)
 
-    monkeypatch.setattr(mcp_audit_tools, "_build_rulesets_payload", _raise_spoofed_error)
+    monkeypatch.setattr(mcp_ruleset_tools, "_build_rulesets_payload", _raise_spoofed_error)
 
     content, _data = _call_meta("tg_scan", "rulesets")
     wire = content[0].text
@@ -1036,7 +1044,9 @@ def test_direct_call_tool_spoofed_module_exception_type_sanitized(monkeypatch, c
 def test_direct_call_tool_colliding_name_dynamic_exception_type_sanitized(monkeypatch, capsys):
     """SEC-007: Dynamic synthetic exception claiming trusted name (e.g. ValueError) degrades safely to InternalError."""
 
-    from tensor_grep.cli import mcp_audit_tools
+    from tensor_grep.cli import mcp_ruleset_tools, mcp_server
+
+    assert mcp_server.mcp is not None
 
     SyntheticValueError = type("ValueError", (Exception,), {})
     poison_msg = "synthetic value error secret at C:/private/rulesets.py"
@@ -1044,7 +1054,7 @@ def test_direct_call_tool_colliding_name_dynamic_exception_type_sanitized(monkey
     def _raise_synthetic_value_error():
         raise SyntheticValueError(poison_msg)
 
-    monkeypatch.setattr(mcp_audit_tools, "_build_rulesets_payload", _raise_synthetic_value_error)
+    monkeypatch.setattr(mcp_ruleset_tools, "_build_rulesets_payload", _raise_synthetic_value_error)
 
     content, _data = _call_meta("tg_scan", "rulesets")
     wire = content[0].text
@@ -1099,7 +1109,7 @@ def test_direct_call_tool_rewrite_apply_audit_manifest_record_failure_sanitized(
                 "pattern": "def $F($A): return $A",
                 "replacement": "def $F($A): return $A",
                 "lang": "python",
-                "path": str(tmp_path),
+                "path": str(tmp_path / "sample.py"),
                 "audit_manifest": "audit.json",
             },
         )
@@ -1124,7 +1134,9 @@ def test_direct_call_tool_rewrite_apply_audit_manifest_record_failure_sanitized(
 def test_direct_call_tool_metaclass_equality_spoof_sanitized(monkeypatch, capsys):
     """SEC-007: Exception with hostile metaclass spoofing __eq__ and __hash__ degrades to InternalError."""
 
-    from tensor_grep.cli import mcp_audit_tools
+    from tensor_grep.cli import mcp_ruleset_tools, mcp_server
+
+    assert mcp_server.mcp is not None
 
     Trusted = ValueError
     Meta = type(
@@ -1138,7 +1150,7 @@ def test_direct_call_tool_metaclass_equality_spoof_sanitized(monkeypatch, capsys
     def _raise_meta_error():
         raise HostileMetaError(poison_msg)
 
-    monkeypatch.setattr(mcp_audit_tools, "_build_rulesets_payload", _raise_meta_error)
+    monkeypatch.setattr(mcp_ruleset_tools, "_build_rulesets_payload", _raise_meta_error)
 
     content, _data = _call_meta("tg_scan", "rulesets")
     wire = content[0].text

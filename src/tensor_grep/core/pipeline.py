@@ -22,16 +22,17 @@ class ConfigurationError(RuntimeError):
     """Raised when explicit user routing intent cannot be satisfied."""
 
 
-# Flags (as emitted by ripgrep_backend._pattern_semantics_flags) each NON-rg engine VERIFIABLY
-# implements. Eligibility is derived from that one helper, never from a hand-listed field check:
-# anything outside the set is routed to rg, or refused when rg is unavailable.
+# Flags (normally emitted by ripgrep_backend._pattern_semantics_flags) each NON-rg engine
+# VERIFIABLY implements. Traversal constraints that an engine can silently ignore are appended
+# at selection time too. Anything outside the set is routed to rg, or refused when rg is
+# unavailable.
 #  * Rust search: rust_core/src/lib.rs `search(pattern, path, ignore_case, fixed_strings,
 #    invert_match)`; case comes from core/case_semantics (-i/-s/-S resolved Python-side).
 #  * Rust count: `count_matches(pattern, path, ignore_case, fixed_strings)` -- no invert input.
 #  * CPU (Python re / linear engine): additionally -w/-x (its own word/line wrapping).
 #  * StringZilla: literal (-F) search with exact-case lowering only.
-_RUST_SEARCH_FLAGS = frozenset({"-F", "-i", "-s", "-S", "-v"})
-_RUST_COUNT_FLAGS = frozenset({"-F", "-i", "-s", "-S"})
+_RUST_SEARCH_FLAGS = frozenset({"-F", "-i", "-s", "-S", "-v", "--max-filesize"})
+_RUST_COUNT_FLAGS = frozenset({"-F", "-i", "-s", "-S", "--max-filesize"})
 _CPU_FLAGS = frozenset({"-F", "-i", "-s", "-S", "-v", "-w", "-x"})
 _STRINGZILLA_FLAGS = frozenset({"-F", "-i", "-s", "-S"})
 
@@ -267,6 +268,8 @@ class Pipeline:
             # Validates --engine up front (raises BackendExecutionError for a bogus value)
             # before ANY backend is chosen or run, including with force_cpu=True.
             semantics_flags = _pattern_semantics_flags(config)
+            if config and config.max_filesize is not None:
+                semantics_flags.append("--max-filesize")
 
             # The rust backend is our fallback now because it's 30x faster than pure python for counts/simple strings
             rust_backend = RustCoreBackend()
@@ -513,6 +516,7 @@ class Pipeline:
                 and config.fixed_strings
                 and sz_backend.is_available()
                 and not needs_python_cpu
+                and config.max_filesize is None
             ):
                 # For literal string searches without context boundaries, StringZilla's SIMD destroys C
                 self.backend = sz_backend

@@ -8,6 +8,11 @@ semantics -- count real bytes read, not attacker-controlled Content-Length -- ar
 import pytest
 
 from tensor_grep.cli import main as tg_main
+from tensor_grep.cli import native_download_stream, native_frontdoor
+from tests.unit.test_native_download_collision import (
+    _patch_worker_bytes,
+    _patch_worker_download,
+)
 
 
 class _FakeResponse:
@@ -16,6 +21,10 @@ class _FakeResponse:
 
     def __init__(self, chunks: list[bytes]) -> None:
         self._chunks = list(chunks)
+        self.read_timeouts: list[float] = []
+
+    def settimeout(self, value: float) -> None:
+        self.read_timeouts.append(value)
 
     def read(self, _size: int = -1) -> bytes:
         if not self._chunks:
@@ -30,6 +39,7 @@ class _FakeResponse:
 
 
 def test_oversized_download_raises_via_streamed_byte_count(tmp_path, monkeypatch):
+    _patch_worker_download(monkeypatch)
     monkeypatch.setattr(tg_main, "_MAX_NATIVE_ASSET_DOWNLOAD_BYTES", 100)
 
     # Simulate the CDN streaming past the cap: 200 bytes in one chunk, well over the 100-byte cap.
@@ -45,6 +55,7 @@ def test_oversized_download_raises_via_streamed_byte_count(tmp_path, monkeypatch
 
 
 def test_within_cap_download_succeeds(tmp_path, monkeypatch):
+    _patch_worker_download(monkeypatch)
     monkeypatch.setattr(tg_main, "_MAX_NATIVE_ASSET_DOWNLOAD_BYTES", 1000)
     dest = tmp_path / "b.bin"
 
@@ -54,3 +65,36 @@ def test_within_cap_download_succeeds(tmp_path, monkeypatch):
     monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen)
     tg_main._download_native_frontdoor_asset("https://example/asset.bin", dest)
     assert dest.read_bytes() == b"x" * 42
+
+
+def test_checksum_response_is_capped_by_actual_bytes(monkeypatch):
+    _patch_worker_bytes(monkeypatch)
+    monkeypatch.setattr(native_frontdoor, "_NATIVE_CHECKSUMS_MAX_BYTES", 8)
+    monkeypatch.setattr(
+        "urllib.request.urlopen",
+        lambda _url, timeout=None: _FakeResponse([b"x" * 9]),
+    )
+
+    assert tg_main._fetch_native_frontdoor_checksums("9.9.9") is None
+
+
+def test_response_deadline_sets_each_blocking_read_to_the_remaining_budget(monkeypatch):
+    monkeypatch.setattr(native_download_stream.time, "monotonic", lambda: 0.0)
+    response = _FakeResponse([b"within-byte-cap"])
+
+    def block_until_socket_timeout(_size: int = -1) -> bytes:
+        assert response.read_timeouts[-1] == pytest.approx(1.0)
+        raise TimeoutError("socket read reached the remaining total deadline")
+
+    monkeypatch.setattr(response, "read", block_until_socket_timeout)
+    with pytest.raises(TimeoutError, match="remaining total deadline"):
+        list(
+            native_download_stream.bounded_response_chunks(
+                response,
+                max_bytes=1024,
+                deadline=1.0,
+                label="test asset",
+                read_timeout=30.0,
+            )
+        )
+    assert response.read_timeouts == [pytest.approx(1.0)]

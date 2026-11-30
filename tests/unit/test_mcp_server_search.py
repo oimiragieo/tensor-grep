@@ -19,26 +19,45 @@ from tests.unit.test_mcp_server_shared import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _private_mcp_scan_corpus(tmp_path, monkeypatch):
+    """Keep snapshot-backed tests small while retaining their mocked walker filenames."""
+    monkeypatch.chdir(tmp_path)
+    for name in ("a.log", "b.log", "c.log", "a.py", "b.py"):
+        (tmp_path / name).write_text("ERROR here\ninvoice = 1\n", encoding="utf-8")
+
+
 def test_tg_ast_search_accepts_ast_wrapper_backend():
+    import tempfile
+    from pathlib import Path
+
     from tensor_grep.cli import mcp_server
     from tensor_grep.core.result import SearchResult
 
     fake_backend = type("AstGrepWrapperBackend", (), {"search": MagicMock()})()
     fake_backend.search.return_value = SearchResult(matches=[], total_files=0, total_matches=0)
 
-    with (
-        patch("tensor_grep.cli.mcp_server.Pipeline") as mock_pipeline,
-        patch("tensor_grep.cli.mcp_server.DirectoryScanner") as mock_scanner,
-    ):
-        pipeline = mock_pipeline.return_value
-        pipeline.get_backend.return_value = fake_backend
-        pipeline.selected_backend_name = "AstGrepWrapperBackend"
-        pipeline.selected_backend_reason = "ast_grep_json"
-        pipeline.selected_gpu_device_ids = []
-        pipeline.selected_gpu_chunk_plan_mb = []
-        mock_scanner.return_value.walk.return_value = []
+    with tempfile.TemporaryDirectory() as temporary:
+        with (
+            patch("tensor_grep.cli.mcp_server.Pipeline") as mock_pipeline,
+            patch("tensor_grep.cli.mcp_server.DirectoryScanner") as mock_scanner,
+        ):
+            original_cwd = Path.cwd()
+            import os
 
-        out = mcp_server.tg_ast_search("def $A():", "python", ".", structured_json=False)
+            os.chdir(temporary)
+            pipeline = mock_pipeline.return_value
+            pipeline.get_backend.return_value = fake_backend
+            pipeline.selected_backend_name = "AstGrepWrapperBackend"
+            pipeline.selected_backend_reason = "ast_grep_json"
+            pipeline.selected_gpu_device_ids = []
+            pipeline.selected_gpu_chunk_plan_mb = []
+            mock_scanner.return_value.walk.return_value = []
+
+            try:
+                out = mcp_server.tg_ast_search("def $A():", "python", ".", structured_json=False)
+            finally:
+                os.chdir(original_cwd)
 
     # round-8 (audit #95): path="." is now confined+resolved to an absolute cwd path before
     # being echoed back, so only the message PREFIX (not the exact trailing path) is stable.
@@ -71,7 +90,7 @@ def test_tg_search_includes_routing_summary_in_non_empty_output():
         out = mcp_server.tg_search("ERROR", ".")
 
     payload = json.loads(out)
-    assert payload["total_matches"] == 1
+    assert payload["total_matches"] == 1, payload
     assert payload["total_files"] == 1
     routing = payload["routing"]
     assert routing["backend"] == "CuDFBackend"
@@ -243,7 +262,7 @@ def test_tg_search_can_return_bounded_structured_json():
     assert payload["routing"]["backend"] == "RipgrepBackend"
 
 
-def test_tg_search_uses_single_aggregate_ripgrep_search_for_cli_parity():
+def test_tg_search_snapshots_before_single_aggregate_ripgrep_search():
     from tensor_grep.backends.ripgrep_backend import RipgrepBackend
     from tensor_grep.cli import mcp_server
 
@@ -270,16 +289,15 @@ def test_tg_search_uses_single_aggregate_ripgrep_search_for_cli_parity():
         pipeline.selected_backend_reason = "rg_json"
         pipeline.selected_gpu_device_ids = []
         pipeline.selected_gpu_chunk_plan_mb = []
-        mock_scanner.return_value.walk.side_effect = AssertionError(
-            "MCP rg search must not enumerate explicit files"
-        )
+        mock_scanner.return_value.walk.return_value = ["a.log"]
 
         out = mcp_server.tg_search("ERROR", ".")
 
     backend.search.assert_called_once()
-    # round-8 (audit #95): path="." is now confined+resolved to an absolute cwd path before
-    # being forwarded to the backend.
-    assert backend.search.call_args.args[:2] == (str(Path.cwd().resolve()), "ERROR")
+    # Path-based backends receive only private snapshot paths; the result is remapped afterward.
+    assert "tensor-grep-mcp-scan-" in backend.search.call_args.args[0]
+    assert backend.search.call_args.args[0] != str(Path.cwd().resolve())
+    assert backend.search.call_args.args[1] == "ERROR"
     payload = json.loads(out)
     assert payload["total_matches"] == 1
     assert payload["total_files"] == 1
@@ -670,6 +688,31 @@ def test_tg_search_refuses_vendored_root_scan_with_actionable_message(tmp_path, 
     assert "vendor" in payload["error"]["message"]
     assert payload["result_incomplete"] is True
     assert payload["truncated"] is True
+
+
+def test_tg_search_refuses_direct_generated_source_root(tmp_path, monkeypatch):
+    from tensor_grep.cli import mcp_server
+
+    generated_root = tmp_path / ".venv"
+    generated_root.mkdir()
+    (generated_root / "pyvenv.cfg").write_text("home = python\n", encoding="utf-8")
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+
+    fake_backend = MagicMock()
+    with patch("tensor_grep.cli.mcp_server.Pipeline") as mock_pipeline:
+        pipeline = mock_pipeline.return_value
+        pipeline.get_backend.return_value = fake_backend
+        pipeline.selected_backend_name = "TorchBackend"
+        pipeline.selected_backend_reason = "gpu_native"
+        pipeline.selected_gpu_device_ids = []
+        pipeline.selected_gpu_chunk_plan_mb = []
+
+        out = mcp_server.tg_search("ERROR", str(generated_root))
+
+    fake_backend.search.assert_not_called()
+    payload = json.loads(out)
+    assert payload["error"]["code"] == "broad_scan_refused"
+    assert ".venv" in payload["error"]["message"]
 
 
 def test_tg_search_refuses_large_root_scan_for_non_ripgrep_backend():
@@ -1491,7 +1534,10 @@ def test_rewrite_plan_unsupported_language_is_invalid_input(tmp_path, monkeypatc
     from tensor_grep.cli import mcp_audit_tools
 
     monkeypatch.chdir(tmp_path)
-    payload = json.loads(mcp_audit_tools.tg_rewrite_plan("x", "y", "klingon", str(tmp_path)))
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    target = tmp_path / "target.py"
+    target.write_text("value = 1\n", encoding="utf-8")
+    payload = json.loads(mcp_audit_tools.tg_rewrite_plan("x", "y", "klingon", str(target)))
     assert payload["error"]["code"] == "invalid_input"
     assert "Supported languages" in payload["error"]["message"]
 

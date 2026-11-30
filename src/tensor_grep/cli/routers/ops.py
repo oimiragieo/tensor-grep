@@ -497,18 +497,16 @@ def repair_launcher(
         False,
         "--allow-foreign-rename",
         help=(
-            "Move aside the first foreign Windows tg.exe selected by Python subprocess "
-            "resolution and replace it with the managed tensor-grep native front door. "
-            "Use only when you own that foreign command."
+            "Legacy compatibility flag. PATH discovery never authorizes tensor-grep to "
+            "execute, rename, back up, or overwrite a launcher."
         ),
     ),
     json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON output."),
 ) -> None:
     """Repair Windows Python subprocess tg resolution.
 
-    Removes verified or self-identifying tensor-grep Python Scripts entrypoints
-    that shadow the managed native front door. Use --allow-foreign-rename only
-    for a foreign tg.exe that you own and want tensor-grep to back up.
+    Reports a PATH tg.exe that shadows the managed native front door without
+    executing or changing the discovered launcher.
     """
     payload = _repair_windows_python_subprocess_launcher(allow_foreign_rename=allow_foreign_rename)
     if json_output:
@@ -555,11 +553,11 @@ _INSTALL_DENSE_PACKAGE_SPEC = "tensor-grep[semantic]"
 
 def _run_install_dense() -> dict[str, Any]:
     """Do the actual `tg install-dense` work: install the `semantic` extra via the same
-    uv-tool -> uv pip -> pip cascade `tg upgrade` uses (`_upgrade_attempts`/`_run_upgrade`, module
+    config-blind absolute pip path `tg upgrade` uses (`_upgrade_attempts`/`_run_upgrade`, module
     level above), then run the hardened, checksum-pinned, deadline-bounded model fetch
     (`retrieval_dense.fetch_dense_model` -- never hand-rolled here).
 
-    Never raises: every failure mode (the pip cascade exhausted, a network error, a checksum
+    Never raises: every failure mode (the pip install failed, a network error, a checksum
     mismatch, or the fetch's own wall-clock deadline) is captured into the returned payload so the
     command layer picks exit code + rendering uniformly for both `--json` and text mode. Fail-
     closed -- a failed fetch leaves no partial model directory, per `fetch_dense_model`'s own
@@ -631,7 +629,7 @@ def install_dense(
     """One-shot install of the `tg find` / `tg search --semantic` dense-embedding leg.
 
     Installs the `semantic` extra (model2vec + numpy -- pure CPU/numpy, no torch or GPU
-    dependency) via the same uv-tool -> uv pip -> pip cascade `tg upgrade` uses, then fetches the
+    dependency) via the same config-blind absolute pip path `tg upgrade` uses, then fetches the
     checksum-pinned potion-code-16M model (~65MB) to the local model cache
     (`~/.tensor-grep/models/potion-code-16M`, or `TG_SEMANTIC_MODEL_DIR` if set). Never runs
     automatically -- `tg find` and `tg search --semantic` degrade visibly to BM25-only until this

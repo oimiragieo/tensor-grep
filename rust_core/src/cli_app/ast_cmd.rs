@@ -2,7 +2,8 @@
 use crate::native_multi_pattern::collect_native_multi_pattern_matches;
 use crate::validation_rollback::{
     collect_validation_rollback_snapshots, emit_rollback_status,
-    restore_validation_rollback_snapshots, retained_validation_targets, ValidationRollbackSummary,
+    restore_after_audit_manifest_failure, restore_validation_rollback_snapshots,
+    retained_validation_targets, ValidationRollbackSummary,
 };
 use anyhow::Context;
 #[cfg(feature = "cuda")]
@@ -93,6 +94,203 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     output
 }
 
+const MCP_AUDIT_MANIFEST_AUTH_ENV: &str = "TG_MCP_AUDIT_MANIFEST_AUTHORIZATION";
+const MCP_AUTHORIZED_MANIFEST_MAX_BYTES: u64 = 256 * 1024 * 1024;
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthorizedManifestAncestor {
+    path: PathBuf,
+    identity: [String; 2],
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuditManifestAuthorization {
+    version: u8,
+    path: PathBuf,
+    expected_sha256: Option<String>,
+    expected_file_identity: Option<[String; 2]>,
+    parent_identity: Option<[String; 2]>,
+    ancestor: Option<AuthorizedManifestAncestor>,
+}
+
+fn error_is_not_found(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<io::Error>()
+            .is_some_and(|io_error| io_error.kind() == io::ErrorKind::NotFound)
+    })
+}
+
+fn previous_manifest_digest_bytes(previous_bytes: &[u8]) -> String {
+    let previous_value: Option<serde_json::Value> = serde_json::from_slice(previous_bytes).ok();
+    previous_value
+        .as_ref()
+        .and_then(|value| value.get("manifest_sha256"))
+        .and_then(|value| value.as_str())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| sha256_hex(previous_bytes))
+}
+
+pub(crate) fn prepare_authorized_audit_manifest_target(
+    path: &Path,
+    authorization_json: &str,
+) -> anyhow::Result<(tensor_grep_rs::safe_write::AnchoredTarget, Option<Vec<u8>>)> {
+    use tensor_grep_rs::safe_write::AnchoredDirectory;
+
+    let authorization: AuditManifestAuthorization = serde_json::from_str(authorization_json)
+        .context("invalid MCP audit manifest authorization")?;
+    anyhow::ensure!(
+        authorization.version == 2,
+        "unsupported MCP audit manifest authorization version"
+    );
+    anyhow::ensure!(
+        authorization.path == path,
+        "MCP audit manifest authorization path mismatch"
+    );
+    let parent_path = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("audit manifest has no parent directory"))?;
+    let leaf_name = path
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("audit manifest has no file name"))?;
+
+    let parent = if let Some(expected_parent) = authorization.parent_identity.as_ref() {
+        anyhow::ensure!(
+            authorization.ancestor.is_none(),
+            "MCP audit manifest authorization has conflicting parent identities"
+        );
+        let parent = AnchoredDirectory::open(parent_path)?;
+        anyhow::ensure!(
+            parent.authorization_identity()? == *expected_parent,
+            "MCP audit manifest parent changed after authorization"
+        );
+        parent
+    } else {
+        let ancestor = authorization.ancestor.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("MCP audit manifest authorization has no parent identity")
+        })?;
+        let mut parent = AnchoredDirectory::open(&ancestor.path)?;
+        anyhow::ensure!(
+            parent.authorization_identity()? == ancestor.identity,
+            "MCP audit manifest ancestor changed after authorization"
+        );
+        let missing_parent = parent_path.strip_prefix(&ancestor.path).map_err(|_| {
+            anyhow::anyhow!("MCP audit manifest parent escapes its authorized ancestor")
+        })?;
+        for component in missing_parent.components() {
+            let std::path::Component::Normal(name) = component else {
+                anyhow::bail!("MCP audit manifest parent is not a normalized child path")
+            };
+            // Every component below the nearest authorized ancestor was absent at approval.
+            // Exclusive creation refuses an attacker-created directory instead of adopting it.
+            parent = parent.create_child(name)?;
+        }
+        parent
+    };
+
+    let target = parent.target(leaf_name)?;
+    let previous_bytes = match authorization.expected_sha256.as_deref() {
+        Some(expected_sha256) => {
+            let expected_file_identity =
+                authorization
+                    .expected_file_identity
+                    .as_ref()
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("MCP audit manifest authorization has no file identity")
+                    })?;
+            anyhow::ensure!(
+                target.authorization_identity()? == *expected_file_identity,
+                "MCP audit manifest file changed after authorization"
+            );
+            anyhow::ensure!(
+                expected_sha256.len() == 64
+                    && expected_sha256.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                "invalid MCP audit manifest authorization digest"
+            );
+            let bytes = target.read_bounded(MCP_AUTHORIZED_MANIFEST_MAX_BYTES)?;
+            target.require_single_link()?;
+            anyhow::ensure!(
+                sha256_hex(&bytes).eq_ignore_ascii_case(expected_sha256),
+                "MCP audit manifest changed after authorization"
+            );
+            Some(bytes)
+        }
+        None => {
+            anyhow::ensure!(
+                authorization.expected_file_identity.is_none(),
+                "MCP audit manifest authorization has unexpected file identity"
+            );
+            match target.metadata() {
+                Ok(_) => anyhow::bail!("MCP audit manifest appeared after authorization"),
+                Err(error) if error_is_not_found(&error) => None,
+                Err(error) => return Err(error),
+            }
+        }
+    };
+    Ok((target, previous_bytes))
+}
+
+fn prepare_audit_manifest_target(
+    path: &Path,
+) -> anyhow::Result<(tensor_grep_rs::safe_write::AnchoredTarget, Option<Vec<u8>>)> {
+    if let Some(raw_authorization) = env::var_os(MCP_AUDIT_MANIFEST_AUTH_ENV) {
+        let authorization_json = raw_authorization
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("MCP audit manifest authorization is not UTF-8"))?;
+        return prepare_authorized_audit_manifest_target(path, &authorization_json);
+    }
+
+    use tensor_grep_rs::safe_write::AnchoredDirectory;
+
+    let parent_path = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("audit manifest has no parent directory"))?;
+    let leaf_name = path
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("audit manifest has no file name"))?;
+    let mut existing_parent = parent_path;
+    let mut missing_names = Vec::<OsString>::new();
+    loop {
+        let probe = if existing_parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            existing_parent
+        };
+        match std::fs::symlink_metadata(probe) {
+            Ok(_) => {
+                existing_parent = probe;
+                break;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let name = existing_parent.file_name().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "audit manifest parent has no existing ancestor: {}",
+                        parent_path.display()
+                    )
+                })?;
+                missing_names.push(name.to_os_string());
+                existing_parent = existing_parent.parent().unwrap_or_else(|| Path::new("."));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let mut parent = AnchoredDirectory::open(existing_parent)?;
+    for name in missing_names.iter().rev() {
+        parent = parent.create_child(name)?;
+    }
+    let target = parent.target(leaf_name)?;
+    let previous_bytes = match target.read_bounded(MCP_AUTHORIZED_MANIFEST_MAX_BYTES) {
+        Ok(bytes) => {
+            target.require_single_link()?;
+            Some(bytes)
+        }
+        Err(error) if error_is_not_found(&error) => None,
+        Err(error) => return Err(error),
+    };
+    Ok((target, previous_bytes))
+}
+
 pub(crate) fn canonical_manifest_bytes(manifest: &RewriteAuditManifest) -> anyhow::Result<Vec<u8>> {
     let mut value = serde_json::to_value(manifest)?;
     value
@@ -109,13 +307,7 @@ pub(crate) fn canonical_manifest_bytes(manifest: &RewriteAuditManifest) -> anyho
 pub(crate) fn previous_manifest_digest(path: &Path) -> anyhow::Result<String> {
     let previous_bytes = std::fs::read(path)
         .with_context(|| format!("failed to read previous audit manifest {}", path.display()))?;
-    let previous_value: Option<serde_json::Value> = serde_json::from_slice(&previous_bytes).ok();
-    Ok(previous_value
-        .as_ref()
-        .and_then(|value| value.get("manifest_sha256"))
-        .and_then(|value| value.as_str())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| sha256_hex(&previous_bytes)))
+    Ok(previous_manifest_digest_bytes(&previous_bytes))
 }
 
 pub(crate) fn collect_pre_apply_hashes(
@@ -127,7 +319,10 @@ pub(crate) fn collect_pre_apply_hashes(
         .map(|edit| edit.file.clone())
         .collect::<std::collections::BTreeSet<_>>()
     {
-        let bytes = std::fs::read(&file)
+        let bytes = tensor_grep_rs::safe_write::read_bytes_or_mcp_primary(
+            &file,
+            tensor_grep_rs::backend_ast::MAX_REWRITE_FILE_BYTES,
+        )
             .with_context(|| format!("failed to read {} for audit manifest", file.display()))?;
         hashes.insert(file.to_string_lossy().to_string(), sha256_hex(&bytes));
     }
@@ -144,22 +339,39 @@ pub(crate) fn write_bytes_refuse_symlink(path: &Path, bytes: &[u8]) -> anyhow::R
 }
 
 pub(crate) struct AuditManifestWriteInput<'a> {
-    path: &'a Path,
-    lang: &'a str,
-    root_path: &'a str,
-    edits: &'a [tensor_grep_rs::backend_ast::RewriteEdit],
-    plan_total_edits: usize,
-    checkpoint: Option<&'a CheckpointCreateSummary>,
-    validation: Option<&'a ValidationSummary>,
-    before_hashes: &'a BTreeMap<String, String>,
-    signing_key_path: Option<&'a Path>,
+    pub(crate) path: &'a Path,
+    pub(crate) prepared_target: (tensor_grep_rs::safe_write::AnchoredTarget, Option<Vec<u8>>),
+    pub(crate) lang: &'a str,
+    pub(crate) root_path: &'a str,
+    pub(crate) edits: &'a [tensor_grep_rs::backend_ast::RewriteEdit],
+    pub(crate) plan_total_edits: usize,
+    pub(crate) checkpoint: Option<&'a CheckpointCreateSummary>,
+    pub(crate) validation: Option<&'a ValidationSummary>,
+    pub(crate) before_hashes: &'a BTreeMap<String, String>,
+    pub(crate) signing_key_path: Option<&'a Path>,
 }
 
 pub(crate) fn write_audit_manifest_for_plan(
     input: AuditManifestWriteInput<'_>,
 ) -> anyhow::Result<AuditManifestSummary> {
+    write_audit_manifest_for_plan_with_publisher(input, |target, bytes| {
+        target.publish_atomic_preserving_permissions(bytes)
+    })
+}
+
+pub(crate) fn write_audit_manifest_for_plan_with_publisher<P>(
+    input: AuditManifestWriteInput<'_>,
+    publish: P,
+) -> anyhow::Result<AuditManifestSummary>
+where
+    P: FnOnce(
+        &tensor_grep_rs::safe_write::AnchoredTarget,
+        &[u8],
+    ) -> Result<(), tensor_grep_rs::safe_write::AtomicPublishError>,
+{
     let AuditManifestWriteInput {
         path,
+        prepared_target: (manifest_target, previous_manifest_bytes),
         lang,
         root_path,
         edits,
@@ -169,11 +381,16 @@ pub(crate) fn write_audit_manifest_for_plan(
         before_hashes,
         signing_key_path,
     } = input;
-    let previous_manifest_sha256 = if path.exists() {
-        Some(previous_manifest_digest(path)?)
-    } else {
-        None
-    };
+    if let Some(expected_bytes) = previous_manifest_bytes.as_deref() {
+        let current_bytes = manifest_target.read_bounded(MCP_AUTHORIZED_MANIFEST_MAX_BYTES)?;
+        anyhow::ensure!(
+            current_bytes == expected_bytes,
+            "audit manifest changed after authorization"
+        );
+    }
+    let previous_manifest_sha256 = previous_manifest_bytes
+        .as_deref()
+        .map(previous_manifest_digest_bytes);
 
     let mut by_file: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for edit in edits {
@@ -185,7 +402,10 @@ pub(crate) fn write_audit_manifest_for_plan(
 
     let mut files = Vec::with_capacity(by_file.len());
     for (file, edit_ids) in by_file {
-        let after_bytes = std::fs::read(&file)
+        let after_bytes = tensor_grep_rs::safe_write::read_bytes_or_mcp_primary(
+            Path::new(&file),
+            tensor_grep_rs::backend_ast::MAX_REWRITE_FILE_BYTES,
+        )
             .with_context(|| format!("failed to read {} for audit manifest", file))?;
         let before_sha256 = before_hashes
             .get(&file)
@@ -242,12 +462,18 @@ pub(crate) fn write_audit_manifest_for_plan(
         });
     }
 
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create audit manifest dir {}", parent.display()))?;
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
+    if let Err(failure) = publish(&manifest_target, &manifest_bytes) {
+        if !failure.published {
+            return Err(failure.error)
+                .with_context(|| format!("failed to write audit manifest {}", path.display()));
+        }
+        eprintln!(
+            "warning: audit manifest {} was published but durability confirmation failed: {:#}",
+            path.display(),
+            failure.error
+        );
     }
-    write_bytes_refuse_symlink(path, &serde_json::to_vec_pretty(&manifest)?)
-        .with_context(|| format!("failed to write audit manifest {}", path.display()))?;
 
     Ok(AuditManifestSummary {
         path: path.to_string_lossy().to_string(),
@@ -488,6 +714,10 @@ pub(crate) fn handle_ast_run(mut args: RunArgs) -> anyhow::Result<()> {
     }
     validate_run_args(&args)?;
     if ast_run_requires_python_passthrough(&args) {
+        anyhow::ensure!(
+            !(args.rewrite.is_some() && env::var_os(MCP_PRIMARY_PATH_AUTH_ENV).is_some()),
+            "MCP-authorized rewrites cannot use the Python passthrough"
+        );
         let passthrough_args = ast_run_python_passthrough_args(&args)?;
         if args.stdin_flag {
             let mut stdin_bytes = Vec::new();
@@ -508,6 +738,23 @@ pub(crate) fn handle_ast_run(mut args: RunArgs) -> anyhow::Result<()> {
     }
 
     let (path, path_was_implicit) = run_search_path_with_origin(&args);
+    if args.rewrite.is_some()
+        && env::var_os(MCP_PRIMARY_PATH_AUTH_ENV).is_some()
+        && (args.checkpoint || args.lint_cmd.is_some() || args.test_cmd.is_some())
+    {
+        anyhow::bail!(
+            "MCP file-scoped rewrites do not support checkpoint creation or external validation commands"
+        );
+    }
+    let primary_path_pin = if args.rewrite.is_some() {
+        prepare_mcp_primary_path_pin(path)?
+    } else {
+        None
+    };
+    let path = primary_path_pin
+        .as_ref()
+        .map(|pin| pin.operation_path.as_str())
+        .unwrap_or(path);
 
     if let Some(replacement) = &args.rewrite {
         if args.apply && !args.diff {
@@ -605,6 +852,42 @@ pub(crate) fn ast_run_python_passthrough_args(args: &RunArgs) -> anyhow::Result<
     }
     if args.files_with_matches {
         passthrough_args.push("--files-with-matches".to_string());
+    }
+    if let Some(rewrite) = &args.rewrite {
+        passthrough_args.push("--rewrite".to_string());
+        passthrough_args.push(rewrite.clone());
+    }
+    if args.apply {
+        passthrough_args.push("--apply".to_string());
+    }
+    if args.verify {
+        passthrough_args.push("--verify".to_string());
+    }
+    if args.checkpoint {
+        passthrough_args.push("--checkpoint".to_string());
+    }
+    if let Some(audit_manifest) = &args.audit_manifest {
+        passthrough_args.push("--audit-manifest".to_string());
+        passthrough_args.push(audit_manifest.to_string_lossy().into_owned());
+    }
+    if let Some(audit_signing_key) = &args.audit_signing_key {
+        passthrough_args.push("--audit-signing-key".to_string());
+        passthrough_args.push(audit_signing_key.to_string_lossy().into_owned());
+    }
+    if let Some(lint_cmd) = &args.lint_cmd {
+        passthrough_args.push("--lint-cmd".to_string());
+        passthrough_args.push(lint_cmd.clone());
+    }
+    if let Some(test_cmd) = &args.test_cmd {
+        passthrough_args.push("--test-cmd".to_string());
+        passthrough_args.push(test_cmd.clone());
+    }
+    if let Some(filter_regex) = &args.filter_regex {
+        passthrough_args.push("--filter".to_string());
+        passthrough_args.push(filter_regex.clone());
+    }
+    if args.interactive {
+        passthrough_args.push("--interactive".to_string());
     }
     if let Some(selector) = &args.selector {
         passthrough_args.push("--selector".to_string());
@@ -748,6 +1031,15 @@ pub(crate) fn handle_ast_rewrite_apply(
         return Ok(());
     }
 
+    // Bind the requested manifest destination before any checkpoint or source mutation. The
+    // retained target handle is reused after apply, so an authorization refusal cannot leave
+    // edits applied without the requested audit artifact.
+    let mut prepared_audit_manifest = args
+        .audit_manifest
+        .as_deref()
+        .map(prepare_audit_manifest_target)
+        .transpose()?;
+
     let checkpoint = if args.checkpoint {
         let checkpoint = create_checkpoint(path)?;
         if !args.json {
@@ -761,11 +1053,12 @@ pub(crate) fn handle_ast_rewrite_apply(
         None
     };
 
-    let rollback_snapshots = if args.lint_cmd.is_some() || args.test_cmd.is_some() {
-        Some(collect_validation_rollback_snapshots(&plan.edits)?)
-    } else {
-        None
-    };
+    let rollback_snapshots =
+        if args.lint_cmd.is_some() || args.test_cmd.is_some() || args.audit_manifest.is_some() {
+            Some(collect_validation_rollback_snapshots(&plan.edits)?)
+        } else {
+            None
+        };
 
     let before_hashes = if args.audit_manifest.is_some() {
         Some(collect_pre_apply_hashes(&plan.edits)?)
@@ -839,8 +1132,11 @@ pub(crate) fn handle_ast_rewrite_apply(
     };
 
     let audit_manifest = if let Some(audit_manifest_path) = &args.audit_manifest {
-        Some(write_audit_manifest_for_plan(AuditManifestWriteInput {
+        let write_result = write_audit_manifest_for_plan(AuditManifestWriteInput {
             path: audit_manifest_path,
+            prepared_target: prepared_audit_manifest
+                .take()
+                .expect("audit manifest target should be prepared before apply"),
             lang: &args.lang,
             root_path: path,
             edits: &plan.edits,
@@ -851,7 +1147,21 @@ pub(crate) fn handle_ast_rewrite_apply(
                 .as_ref()
                 .expect("pre-apply hashes should exist when audit manifest requested"),
             signing_key_path: args.audit_signing_key.as_deref(),
-        })?)
+        });
+        match write_result {
+            Ok(summary) => Some(summary),
+            Err(error) => {
+                let snapshots = rollback_snapshots
+                    .as_ref()
+                    .expect("audit manifest apply should retain rollback snapshots");
+                if let Err(rollback_error) = restore_after_audit_manifest_failure(snapshots) {
+                    return Err(error.context(format!(
+                        "audit manifest failed and source rollback also failed: {rollback_error}"
+                    )));
+                }
+                return Err(error.context("audit manifest failed; source edits were rolled back"));
+            }
+        }
     } else {
         None
     };
@@ -997,6 +1307,13 @@ pub(crate) fn handle_ast_batch_rewrite_apply(
         return Ok(());
     }
 
+    // See the single-rewrite path: target authorization must succeed before apply.
+    let mut prepared_audit_manifest = args
+        .audit_manifest
+        .as_deref()
+        .map(prepare_audit_manifest_target)
+        .transpose()?;
+
     let checkpoint = if args.checkpoint {
         let checkpoint = create_checkpoint(path)?;
         if !args.json {
@@ -1010,11 +1327,12 @@ pub(crate) fn handle_ast_batch_rewrite_apply(
         None
     };
 
-    let rollback_snapshots = if args.lint_cmd.is_some() || args.test_cmd.is_some() {
-        Some(collect_validation_rollback_snapshots(&plan.edits)?)
-    } else {
-        None
-    };
+    let rollback_snapshots =
+        if args.lint_cmd.is_some() || args.test_cmd.is_some() || args.audit_manifest.is_some() {
+            Some(collect_validation_rollback_snapshots(&plan.edits)?)
+        } else {
+            None
+        };
 
     let before_hashes = if args.audit_manifest.is_some() {
         Some(collect_pre_apply_hashes(&plan.edits)?)
@@ -1093,8 +1411,11 @@ pub(crate) fn handle_ast_batch_rewrite_apply(
     };
 
     let audit_manifest = if let Some(audit_manifest_path) = &args.audit_manifest {
-        Some(write_audit_manifest_for_plan(AuditManifestWriteInput {
+        let write_result = write_audit_manifest_for_plan(AuditManifestWriteInput {
             path: audit_manifest_path,
+            prepared_target: prepared_audit_manifest
+                .take()
+                .expect("audit manifest target should be prepared before apply"),
             lang: &args.lang,
             root_path: path,
             edits: &plan.edits,
@@ -1105,7 +1426,21 @@ pub(crate) fn handle_ast_batch_rewrite_apply(
                 .as_ref()
                 .expect("pre-apply hashes should exist when audit manifest requested"),
             signing_key_path: args.audit_signing_key.as_deref(),
-        })?)
+        });
+        match write_result {
+            Ok(summary) => Some(summary),
+            Err(error) => {
+                let snapshots = rollback_snapshots
+                    .as_ref()
+                    .expect("audit manifest apply should retain rollback snapshots");
+                if let Err(rollback_error) = restore_after_audit_manifest_failure(snapshots) {
+                    return Err(error.context(format!(
+                        "audit manifest failed and source rollback also failed: {rollback_error}"
+                    )));
+                }
+                return Err(error.context("audit manifest failed; source edits were rolled back"));
+            }
+        }
     } else {
         None
     };

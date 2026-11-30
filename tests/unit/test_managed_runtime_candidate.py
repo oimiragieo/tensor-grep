@@ -1,19 +1,33 @@
 import json
 import subprocess
 import sys
-from importlib import util
 
 import pytest
 
 from tensor_grep.cli import managed_runtime_candidate as candidate
+from tensor_grep.cli.pip_isolation import is_config_blind_pip_command
+
+
+@pytest.fixture(autouse=True)
+def _preserve_probe_unit_seam(monkeypatch):
+    """Keep parser/profile unit tests on their existing fake subprocess boundary."""
+
+    def run(command, *, timeout=180):
+        return candidate._self.subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=True,
+            timeout=timeout,
+        )
+
+    monkeypatch.setattr(candidate, "_run_managed_probe", run)
 
 
 def _failed_probe(command, **_kwargs):
     raise subprocess.CalledProcessError(1, command, stderr="probe failed")
-
-
-def _failed_install(command, detail):
-    raise subprocess.CalledProcessError(2, command, stderr=detail)
 
 
 def _candidate_evidence(python, *, version="0.33.0", cuda="12.8", extension=None):
@@ -429,41 +443,84 @@ def test_CudaProfile_WhenProbeFails_RaisesVerificationError(monkeypatch):
     assert isinstance(caught.value.__cause__, OSError)
 
 
-def test_CandidateInstall_WhenUvSucceeds_UsesPinnedCandidatePythonAndPackageSpec(
+def test_CandidateInstall_UsesOnlyPinnedCandidatePythonAndIgnoresHostilePathUv(
     monkeypatch, tmp_path
 ):
     python = tmp_path / "python.exe"
+    hostile_uv = tmp_path / "hostile" / "uv.exe"
+    hostile_uv.parent.mkdir()
+    hostile_uv.write_bytes(b"hostile-uv")
     commands = []
-    monkeypatch.setattr(util, "find_spec", lambda _name: object())
-    monkeypatch.setattr("shutil.which", lambda _name: None)
+    monkeypatch.setenv("PATH", str(hostile_uv.parent))
     monkeypatch.setattr(
-        candidate._self.subprocess,
-        "run",
-        lambda command, **_kwargs: (
-            commands.append(command),
-            subprocess.CompletedProcess(command, 0, "", ""),
-        )[1],
+        candidate,
+        "_run_managed_command",
+        lambda command: commands.append(command),
     )
 
     install_method = candidate._run_managed_candidate_install(
         python, "tensor-grep==0.33.0", source_cuda=None, source_extras=()
     )
 
-    assert install_method == "uv"
-    assert commands == [
-        [
-            "uv",
-            "pip",
-            "install",
-            "--python",
-            str(python),
-            "--link-mode",
-            "copy",
-            "--upgrade-package",
-            "tensor-grep",
-            "tensor-grep==0.33.0",
-        ]
+    assert install_method == "pip"
+    assert len(commands) == 1
+    assert commands[0][0] == str(python)
+    assert is_config_blind_pip_command(commands[0])
+    assert commands[0][6:] == [
+        "install",
+        "--no-cache-dir",
+        "--index-url",
+        "https://pypi.org/simple",
+        "tensor-grep==0.33.0",
     ]
+    assert hostile_uv.read_bytes() == b"hostile-uv"
+
+
+def test_CandidateInstall_DropsHostilePipProxyCaAndOpenSslAuthority(monkeypatch, tmp_path):
+    from tensor_grep.cli import process_containment
+
+    python = tmp_path / "candidate" / "Scripts" / "python.exe"
+    python.parent.mkdir(parents=True)
+    blocked = {
+        "PIP_INDEX_URL",
+        "PIP_EXTRA_INDEX_URL",
+        "PIP_CONFIG_FILE",
+        "UV_INDEX_URL",
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "ALL_PROXY",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "OPENSSL_CONF",
+        "OPENSSL_CONF_INCLUDE",
+        "OPENSSL_ENGINES",
+        "OPENSSL_MODULES",
+    }
+    for name in blocked:
+        monkeypatch.setenv(name, str(tmp_path / f"hostile-{name.lower()}"))
+    captured = {}
+
+    def run(command, **kwargs):
+        captured["command"] = command
+        captured.update(kwargs)
+        return subprocess.CompletedProcess(command, 0, "installed", "")
+
+    monkeypatch.setattr(process_containment, "run_contained_command", run)
+
+    candidate._run_managed_candidate_install(
+        python, "tensor-grep==0.33.0", source_cuda=None, source_extras=()
+    )
+
+    assert blocked.isdisjoint(captured["env"])
+    assert captured["cwd"] == str(python.parent.resolve())
+    assert captured["command"][-3:] == [
+        "--index-url",
+        "https://pypi.org/simple",
+        "tensor-grep==0.33.0",
+    ]
+    assert "--isolated" in captured["command"] and "--no-input" in captured["command"]
 
 
 def test_CandidateInstall_WhenCudaProfileMatches_InstallsPinnedCudaAndPackage(
@@ -474,128 +531,95 @@ def test_CandidateInstall_WhenCudaProfileMatches_InstallsPinnedCudaAndPackage(
     monkeypatch.setattr(
         candidate, "_managed_candidate_package_spec", lambda _spec: "tensor-grep[gpu-win]"
     )
-    monkeypatch.setattr(candidate, "_managed_cuda_profile", lambda _executable: "12.8")
     monkeypatch.setattr(
-        candidate._self.subprocess,
-        "run",
-        lambda command, **_kwargs: (
-            commands.append(command),
-            subprocess.CompletedProcess(command, 0, "", ""),
-        )[1],
+        candidate,
+        "_run_managed_command",
+        lambda command: commands.append(command),
     )
 
     install_method = candidate._run_managed_candidate_install(
         python, "tensor-grep[gpu-win]", source_cuda="12.8"
     )
 
-    assert install_method == "uv"
-    assert commands[0] == [
-        "uv",
-        "pip",
+    assert install_method == "pip"
+    assert commands[0][0] == str(python)
+    assert is_config_blind_pip_command(commands[0])
+    assert commands[0][6:] == [
         "install",
-        "--python",
-        str(python),
+        "--no-cache-dir",
         "torch",
-        "--link-mode",
-        "copy",
         "--index-url",
         "https://download.pytorch.org/whl/cu128",
     ]
     assert commands[1][-1] == "tensor-grep[gpu-win]"
 
 
-def test_CandidateInstall_WhenCpuProfile_UsesCpuIndexAndCandidatePipFallback(monkeypatch, tmp_path):
+def test_CandidateInstall_WhenCpuProfile_UsesCpuIndexAndCandidatePython(monkeypatch, tmp_path):
     python = tmp_path / "python.exe"
     commands = []
-
-    def run(command, **_kwargs):
-        commands.append(command)
-        if command[0] == "uv":
-            raise FileNotFoundError("uv unavailable")
-        return subprocess.CompletedProcess(command, 0, "", "")
 
     monkeypatch.setattr(
         candidate, "_managed_candidate_package_spec", lambda _spec: "tensor-grep[gpu-win]"
     )
-    monkeypatch.setattr(candidate._self.subprocess, "run", run)
+    monkeypatch.setattr(
+        candidate,
+        "_run_managed_command",
+        lambda command: commands.append(command),
+    )
 
     candidate._run_managed_candidate_install(
         python, "tensor-grep[gpu-win]", source_cuda=None, source_torch_auxiliaries=("torchvision",)
     )
 
     assert commands[0][-2:] == ["--index-url", "https://download.pytorch.org/whl/cpu"]
-    assert commands[0][5:7] == ["torch", "torchvision"]
-    assert commands[0][7:9] == ["--link-mode", "copy"]
-    assert commands[1][0:5] == [str(python), "-m", "pip", "install", "torch"]
-    assert commands[1][-2:] == ["--index-url", "https://download.pytorch.org/whl/cpu"]
+    assert commands[0][0] == str(python)
+    assert is_config_blind_pip_command(commands[0])
+    assert commands[0][6:10] == [
+        "install",
+        "--no-cache-dir",
+        "torch",
+        "torchvision",
+    ]
+    assert commands[1][0] == str(python)
+    assert is_config_blind_pip_command(commands[1])
+    assert commands[1][6] == "install"
+    assert commands[1][-1] == "tensor-grep[gpu-win]"
 
 
-def test_CandidateInstall_WhenCpuTorchUvAndPipFail_ReportsBothAttempts(monkeypatch, tmp_path):
+def test_CandidateInstall_WhenTorchPipFails_ReportsPinnedAttempt(monkeypatch, tmp_path):
     python = tmp_path / "python.exe"
     commands = []
 
-    def run(command, **_kwargs):
+    def run(command):
         commands.append(command)
-        detail = "uv failed" if command[0] == "uv" else "pip failed"
-        raise _failed_install(command, detail)
+        raise subprocess.CalledProcessError(2, command, stderr="pip failed")
 
-    monkeypatch.setattr(candidate._self.subprocess, "run", run)
+    monkeypatch.setattr(candidate, "_run_managed_command", run)
 
-    with pytest.raises(RuntimeError, match="uv: uv failed; pip: pip failed"):
+    with pytest.raises(RuntimeError, match="managed torch install failed: pip: pip failed"):
         candidate._install_managed_torch(
             python, "https://download.pytorch.org/whl/cpu", ("torchvision",), pip_fallback=True
         )
 
-    assert len(commands) == 2
-    assert commands[0][0] == "uv"
-    assert commands[1][:4] == [str(python), "-m", "pip", "install"]
-
-
-def test_CandidateInstall_WhenUvInstallFails_UsesPipWithBoundedPackageArguments(
-    monkeypatch, tmp_path
-):
-    python = tmp_path / "python.exe"
-    commands = []
-    outcomes = iter([
-        lambda command: _failed_install(command, "uv failed"),
-        lambda command: subprocess.CompletedProcess(command, 0, "", ""),
-    ])
-    monkeypatch.setattr(candidate, "_managed_candidate_package_spec", lambda spec: spec)
-    monkeypatch.setattr(
-        candidate._self.subprocess,
-        "run",
-        lambda command, **_kwargs: (commands.append(command), next(outcomes)(command))[1],
-    )
-
-    install_method = candidate._run_managed_candidate_install(
-        python, "tensor-grep==0.33.0", source_cuda=None
-    )
-
-    assert install_method == "pip"
-    assert commands[0][:2] == ["uv", "pip"]
-    assert commands[1] == [
-        str(python),
-        "-m",
-        "pip",
+    assert len(commands) == 1
+    assert commands[0][0] == str(python)
+    assert is_config_blind_pip_command(commands[0])
+    assert commands[0][6:] == [
         "install",
         "--no-cache-dir",
-        "tensor-grep==0.33.0",
+        "torch",
+        "torchvision",
+        "--index-url",
+        "https://download.pytorch.org/whl/cpu",
     ]
 
 
-def test_CandidateInstall_WhenUvAndPipBothFail_ReportsBothErrors(monkeypatch, tmp_path):
-    outcomes = iter([
-        lambda command: _failed_install(command, "uv failed"),
-        lambda command: _failed_install(command, "pip failed"),
-    ])
-    monkeypatch.setattr(candidate, "_managed_candidate_package_spec", lambda spec: spec)
-    monkeypatch.setattr(
-        candidate._self.subprocess,
-        "run",
-        lambda command, **_kwargs: next(outcomes)(command),
-    )
+def test_CreateCandidateVenv_UsesOnlyVerifiedSourcePython(monkeypatch, tmp_path):
+    source_python = tmp_path / "managed" / "python.exe"
+    venv_path = tmp_path / "candidate"
+    commands = []
+    monkeypatch.setattr(candidate, "_run_managed_command", lambda command: commands.append(command))
 
-    with pytest.raises(RuntimeError, match="uv: uv failed; pip: pip failed"):
-        candidate._run_managed_candidate_install(
-            tmp_path / "python.exe", "tensor-grep==0.33.0", source_cuda=None
-        )
+    candidate._create_managed_candidate_venv(source_python, venv_path)
+
+    assert commands == [[str(source_python), "-I", "-m", "venv", str(venv_path)]]
