@@ -1932,3 +1932,44 @@ def test_run_check_treats_negative_retry_on_timeout_as_zero(monkeypatch, tmp_pat
     assert result["status"] == "failed", result
     assert result["attempts"] == 1, result
     assert calls["n"] == 1
+
+
+def test_python_subprocess_tg_version_probe_strips_python_runtime_env_vars(
+    monkeypatch, capsys
+) -> None:
+    """Cross-version tg subprocess probe must strip Python runtime env vars case-insensitively."""
+    import os
+
+    module = _load_script_module()
+    captured: dict[str, object] = {}
+
+    fake_environ = {
+        "Path": r"C:\Tools;C:\Windows\System32",
+        "CUSTOM_KEEP": "keep-me",
+        "PYTHONHOME": r"C:\py312",
+        "PythonPath": r"C:\other\site-packages",
+        "virtual_env": r"C:\repo\.venv",
+        "__PyVenv_Launcher__": r"C:\py312\python.exe",
+    }
+    monkeypatch.setattr(os, "environ", fake_environ)
+
+    def _fake_run(cmd, **kwargs):
+        captured["cmd"] = list(cmd)
+        captured["env"] = dict(kwargs["env"])
+        return subprocess.CompletedProcess(cmd, 0, stdout="tg 2.1.4\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    with pytest.raises(SystemExit) as exc_info:
+        exec(compile(module._PYTHON_SUBPROCESS_TG_VERSION_PROBE, "<probe>", "exec"), {})
+
+    assert exc_info.value.code == 0
+    assert captured["cmd"] == ["tg", "--version"]
+    child_env = captured["env"]
+    assert isinstance(child_env, dict)
+    assert child_env.get("Path") == r"C:\Tools;C:\Windows\System32"
+    assert child_env.get("CUSTOM_KEEP") == "keep-me"
+    upper_keys = {k.upper() for k in child_env}
+    for stripped in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV", "__PYVENV_LAUNCHER__"):
+        assert stripped not in upper_keys
+    assert capsys.readouterr().out == "tg 2.1.4\n"

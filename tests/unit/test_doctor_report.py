@@ -293,3 +293,152 @@ def test_render_doctor_payload_summarizes_multiline_lsp_last_error_and_venv_drif
     rendered_cross = doctor_payload._render_doctor_payload(cross_checkout_stale)
     assert "python_package_version_status: stale_editable" in rendered_cross
     assert "uv pip install" not in rendered_cross
+
+
+def test_normalize_lsp_last_error_flattens_dict_repr_and_multiline_strings() -> None:
+    dict_repr = str({
+        "code": -32603,
+        "message": (
+            "System.InvalidOperationException: No instances of MSBuild could be detected.\r\n"
+            "   at Microsoft.Build.Locator.MSBuildLocator.RegisterDefaults()\r\n"
+            "   at CSharpLanguageServer.Program.Main(String[] args)"
+        ),
+    })
+    normalized_dict = doctor_payload._normalize_lsp_last_error(dict_repr)
+    assert normalized_dict is not None
+    assert "\r" not in normalized_dict
+    assert "\n" not in normalized_dict
+    assert len(normalized_dict) <= 240
+    assert "-32603" in normalized_dict
+    assert (
+        "System.InvalidOperationException: No instances of MSBuild could be detected."
+        in normalized_dict
+    )
+    assert "MSBuildLocator.RegisterDefaults" not in normalized_dict
+
+    multiline = (
+        "System.InvalidOperationException: No instances of MSBuild could be detected.\r\n"
+        "   at CSharpLanguageServer.Program.Main(String[] args)\n"
+    )
+    normalized_multiline = doctor_payload._normalize_lsp_last_error(multiline)
+    assert (
+        normalized_multiline
+        == "System.InvalidOperationException: No instances of MSBuild could be detected."
+    )
+
+    long_err = "E" * 300
+    normalized_long = doctor_payload._normalize_lsp_last_error(long_err)
+    assert normalized_long is not None
+    assert len(normalized_long) <= 240
+    assert normalized_long.endswith("...")
+
+    assert doctor_payload._normalize_lsp_last_error(None) is None
+    assert doctor_payload._normalize_lsp_last_error("  \r\n ") is None
+
+
+def test_build_doctor_payload_populates_lsp_provider_items_health_and_normalizes_last_error(
+    monkeypatch, tmp_path: Path
+) -> None:
+    msbuild_dict_repr = str({
+        "code": -32603,
+        "message": (
+            "System.InvalidOperationException: No instances of MSBuild could be detected.\r\n"
+            "   at Microsoft.Build.Locator.MSBuildLocator.RegisterDefaults()"
+        ),
+    })
+    fake_statuses = [
+        {
+            "language": "python",
+            "available": True,
+            "running": True,
+            "health_status": "ready",
+            "health_check": "probe",
+            "lsp_proof": True,
+            "command_source": "managed",
+            "command": ["pyright-langserver", "--stdio"],
+            "last_error": None,
+        },
+        {
+            "language": "csharp",
+            "available": True,
+            "running": False,
+            "health": "",
+            "health_status": "unhealthy",
+            "health_check": "probe",
+            "lsp_proof": False,
+            "command_source": "path",
+            "command": ["csharp-ls"],
+            "last_error": msbuild_dict_repr,
+        },
+    ]
+
+    monkeypatch.setattr("tensor_grep.cli.main._doctor_installed_version", lambda: "2.1.4")
+    monkeypatch.setattr("tensor_grep.cli.main.resolve_native_tg_binary", lambda: None)
+    monkeypatch.setattr("tensor_grep.cli.main._doctor_rust_core_extension_available", lambda: True)
+    monkeypatch.setattr("tensor_grep.cli.main._doctor_path_tg_candidates", lambda: [])
+    monkeypatch.setattr("tensor_grep.cli.main._doctor_fresh_shell_path_tg_candidates", lambda: [])
+    monkeypatch.setattr(
+        "tensor_grep.cli.main._doctor_python_subprocess_path_tg_candidate", lambda: None
+    )
+    monkeypatch.setattr(
+        "tensor_grep.cli.main._doctor_session_daemon_status", lambda _p: {"running": False}
+    )
+    monkeypatch.setattr(
+        "tensor_grep.cli.main._doctor_gpu_status", lambda: {"available": False, "devices": []}
+    )
+    monkeypatch.setattr(
+        "tensor_grep.cli.main._doctor_ast_grep_status", lambda: {"available": False}
+    )
+    monkeypatch.setattr(
+        "tensor_grep.cli.main._doctor_lsp_provider_statuses", lambda _p: fake_statuses
+    )
+
+    payload = doctor_payload._build_doctor_payload(str(tmp_path), with_lsp=True, fast=False)
+
+    assert payload["lsp_provider_items"] == payload["lsp"]["providers"]
+    items_by_lang = {item["language"]: item for item in payload["lsp_provider_items"]}
+    assert items_by_lang["python"]["health"] == "ready"
+    assert items_by_lang["python"]["health"] == payload["lsp_providers"]["python"]["health"]
+    assert items_by_lang["csharp"]["health"] == "unhealthy"
+    assert items_by_lang["csharp"]["health"] == payload["lsp_providers"]["csharp"]["health"]
+
+    csharp_err = items_by_lang["csharp"]["last_error"]
+    assert isinstance(csharp_err, str)
+    assert "\r" not in csharp_err
+    assert "\n" not in csharp_err
+    assert len(csharp_err) <= 240
+    assert "-32603" in csharp_err
+    assert (
+        "System.InvalidOperationException: No instances of MSBuild could be detected." in csharp_err
+    )
+    assert payload["lsp_providers"]["csharp"]["last_error"] == csharp_err
+
+
+def test_normalize_lsp_last_error_bounds_deep_nesting_and_large_strings() -> None:
+    from unittest.mock import patch
+
+    deeply_nested = '{"a":' * 1200 + "1" + "}" * 1200
+    result = doctor_payload._normalize_lsp_last_error(deeply_nested)
+    assert isinstance(result, str)
+    assert len(result) <= 240
+    assert "\n" not in result
+
+    # Compact <=4096-char payload with 17 nested tuple/dict levels must bypass literal_eval
+    nested_tuples = "{'message': " + ("(" * 17) + "'boom'" + (")" * 17) + "}"
+    assert len(nested_tuples) <= 4096
+    assert not doctor_payload._within_lsp_error_nesting_limit(nested_tuples)
+
+    with patch.object(
+        doctor_payload.ast,
+        "literal_eval",
+        side_effect=AssertionError("ast.literal_eval should not be called past nesting limit"),
+    ):
+        tuple_result = doctor_payload._normalize_lsp_last_error(nested_tuples)
+    assert isinstance(tuple_result, str)
+    assert len(tuple_result) <= 240
+
+    huge_flat = "{" + '"k":"' + ("x" * 20000) + '"}'
+    flat_result = doctor_payload._normalize_lsp_last_error(huge_flat)
+    assert isinstance(flat_result, str)
+    assert len(flat_result) <= 240
+    assert flat_result.endswith("...")

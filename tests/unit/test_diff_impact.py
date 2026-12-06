@@ -1974,3 +1974,25 @@ def test_diff_impact_help_clarifies_ref_vs_path() -> None:
     normalized = " ".join(res.output.split())
     assert "--path" in normalized
     assert "Not a filesystem path" in normalized
+
+
+def test_build_diff_blast_radius_deduplicates_absolute_and_relative_paths(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    diff = "diff --git a/src/invoice.py b/src/invoice.py\n--- a/src/invoice.py\n+++ b/src/invoice.py\n@@ -1,2 +1,2 @@\n def compute_total():\n-    return 1\n+    return 2\n"
+    sym = [{"name": "compute_total", "file": "src/invoice.py"}]
+    repo = {"path": str(tmp_path), "files": [], "tests": [], "symbols": []}
+    radius = {
+        "callers": [{"file": "src/billing.py", "caller": "bill", "line": 1}],
+        "affected_files": [str(tmp_path / "src/invoice.py"), str(tmp_path / "src/billing.py")],
+        "tests": ["tests/test_invoice.py", str(tmp_path / "tests/test_invoice.py")],
+        "blast_radius_score": 0.1,
+    }
+    monkeypatch.setattr(di, "map_changed_lines_to_symbols", lambda *a, **k: sym)
+    monkeypatch.setattr(di, "build_repo_map", lambda *a, **k: repo)
+    monkeypatch.setattr(di, "build_symbol_blast_radius_from_map", lambda *a, **k: radius)
+    payload = build_diff_blast_radius(root=tmp_path, diff_text=diff)
+    assert payload["affected_files"] == ["src/billing.py", "src/invoice.py"]
+    assert payload["file_count"] == 2 and payload["test_count"] == 1
+    assert payload["affected_tests"] == ["tests/test_invoice.py"]
+    assert "affected_files_ge_3" not in payload["risk_reasons"] and payload["risk_tier"] == "low"

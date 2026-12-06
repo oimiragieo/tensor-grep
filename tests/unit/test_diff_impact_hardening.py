@@ -1662,3 +1662,36 @@ def test_snapshot_swapped_to_an_outside_symlink_with_identical_bytes_is_still_re
         {"path": "app.py", "reason": "path_changed_during_analysis"}
     ]
     assert payload["changed_symbols"] == []
+
+
+def test_normalize_impact_path_handles_dot_segments_case_and_escaping_symlink(
+    tmp_path: Path,
+) -> None:
+    from tensor_grep.cli.diff_impact_payload import _normalize_impact_path
+
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    target = repo / "src" / "invoice.py"
+    target.write_text("x = 1\n", encoding="utf-8")
+
+    # Dot segments collapse to identical canonical repo-relative path
+    assert _normalize_impact_path("src/../src/invoice.py", repo) == "src/invoice.py"
+    assert _normalize_impact_path(str(target), repo) == "src/invoice.py"
+
+    # Case-insensitive filesystems (Windows) canonicalize relative and absolute identically
+    if sys.platform == "win32":
+        assert _normalize_impact_path("src/Invoice.py", repo) == _normalize_impact_path(
+            str(target), repo
+        )
+
+    # Escaping symlink must NOT be lexically stripped to a repo-relative path
+    outside = tmp_path / "outside.py"
+    outside.write_text("secret = 1\n", encoding="utf-8")
+    escape_link = repo / "escape.py"
+    try:
+        escape_link.symlink_to(outside)
+    except (OSError, NotImplementedError):
+        return
+    normalized_escape = _normalize_impact_path(str(escape_link), repo)
+    assert normalized_escape != "escape.py"
+    assert normalized_escape == outside.resolve().as_posix()
