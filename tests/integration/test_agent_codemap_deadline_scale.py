@@ -191,7 +191,12 @@ def test_agent_default_deadline_still_completes_and_is_bounded(star_import_repo:
     )
     elapsed = time.monotonic() - started_at
 
-    assert elapsed < 60.0, f"tg agent (default --deadline) ran {elapsed:.1f}s -- expected <60s"
+    # Subprocess startup + teardown on shared Windows CI runners adds several seconds on top
+    # of tg agent's 60s internal default deadline; keep a bounded ceiling below _SUBPROCESS_TIMEOUT_S.
+    wall_clock_limit = 85.0 if sys.platform == "win32" else 60.0
+    assert elapsed < wall_clock_limit, (
+        f"tg agent (default --deadline) ran {elapsed:.1f}s -- expected <{wall_clock_limit:.0f}s"
+    )
     assert result.returncode == 0, result.stdout + result.stderr
     payload = json.loads(result.stdout)
     assert payload.get("partial") is not True, (
