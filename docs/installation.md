@@ -1,6 +1,6 @@
 # Installation
 
-As of 2026-10-06, the live install channels described here are PyPI, GitHub Release binaries, and the install scripts that download those binaries. npm, Homebrew, and Winget manifests are present in the repository, but those packages are not published to their registries. Check the [support matrix](SUPPORT_MATRIX.md) for tested platforms and versions.
+As of 2026-12-06, the live install channels described here are PyPI, GitHub Release binaries, and the install scripts that download those binaries. npm, Homebrew, and Winget manifests are present in the repository, but those packages are not published to their registries. Check the [support matrix](SUPPORT_MATRIX.md) for tested platforms and versions.
 
 ## Recommended channel by use case
 
@@ -17,16 +17,16 @@ The managed install script is the simplest choice for most individual users. It 
 **Windows PowerShell:**
 
 ```powershell
-irm https://raw.githubusercontent.com/oimiragieo/tensor-grep/v1.142.0/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/oimiragieo/tensor-grep/v2.1.4/scripts/install.ps1 | iex
 ```
 
 **Linux or macOS Bash:**
 
 ```bash
-curl -LsSf https://raw.githubusercontent.com/oimiragieo/tensor-grep/v1.142.0/scripts/install.sh | bash
+curl -LsSf https://raw.githubusercontent.com/oimiragieo/tensor-grep/v2.1.4/scripts/install.sh | bash
 ```
 
-The commands above pin a release tag (`v1.142.0`) rather than a mutable branch ref; substitute any newer release tag from [GitHub Releases](https://github.com/oimiragieo/tensor-grep/releases).
+The commands above pin a release tag (`v2.1.4`) rather than a mutable branch ref; substitute any newer release tag from [GitHub Releases](https://github.com/oimiragieo/tensor-grep/releases).
 
 The native installers compare downloaded bytes with the release's `CHECKSUMS.txt`. This checks consistency with that manifest; it does not independently authenticate a release or protect against an attacker who can replace both the asset and its checksum. These installers do not verify a release signature.
 
@@ -104,7 +104,7 @@ Get-Command tg -All
 tg doctor --fast --json
 ```
 
-`--fast` skips slow external LSP and PyPI network probes so local diagnostics return quickly. If more than one launcher appears, the first one on `PATH` wins. Follow the install script's diagnostics before removing old launchers. If `tg doctor` reports `installation_health: "managed_launcher_broken"` or `tg --version` reports `selector ACL is untrusted`, inspect the named `runtime-selection.json` path and owner/ACL details in the error message, then reset inherited/foreign write ACEs or reinstall the managed launcher.
+`--fast` skips slow external LSP and PyPI network probes so local diagnostics return quickly. When you run full `tg doctor --json`, any unavailable optional LSP runtime (for example a Windows ACL `WinError 5` on a managed provider binary) is condensed into a single-line summary alongside a provenance-aware reinstall hint tailored to your install channel. If more than one launcher appears, the first one on `PATH` wins. Follow the install script's diagnostics before removing old launchers. If `tg doctor` reports `installation_health: "managed_launcher_broken"` or `tg --version` reports `selector ACL is untrusted`, inspect the named `runtime-selection.json` path and owner/ACL details in the error message, then reset inherited/foreign write ACEs or reinstall the managed launcher.
 
 For a source checkout, `tg doctor PATH --json` inspects that checkout's `.venv` metadata without executing its interpreter. A `stale_editable` diagnosis includes the refresh command `uv run --refresh-package tensor-grep tg --version`; run it from that checkout, then use its environment interpreter for checkout scripts. Unrelated or ambiguous environments are reported separately.
 
