@@ -882,7 +882,7 @@ def _lock_identity_matches(fd: int, lock_path: Path, parent_fd: int | None = Non
         and stat.S_ISREG(current.st_mode)
         and held.st_nlink == 1
         and current.st_nlink == 1
-        and not getattr(current, "st_file_attributes", 0) & 0x400
+        and not ((getattr(current, "st_file_attributes", 0) or 0) & 0x400)
         and (held.st_dev, held.st_ino) == (current.st_dev, current.st_ino)
     )
 
