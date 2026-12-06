@@ -128,7 +128,11 @@ def _windows_entry_matches_stat(entry: _WindowsSnapshotEntry, info: os.stat_resu
         and (is_dir or entry.end_of_file == info.st_size)
         and entry.file_attributes == attributes
         and bool(entry.file_attributes & 0x10) == is_dir
-        and _windows_filetime_ns(entry.creation_time) == info.st_ctime_ns
+        and info.st_ctime_ns
+        in (
+            _windows_filetime_ns(entry.creation_time),
+            _windows_filetime_ns(entry.change_time),
+        )
         # Windows directory enumeration may report the directory's creation/write times
         # without reflecting later child creation, while os.stat reports the updated directory
         # mtime. Directory children are identity-bound separately when recursively opened.
@@ -331,11 +335,15 @@ def _read_windows_snapshot_file(
         descriptor = msvcrt_mod.open_osfhandle(handle, os.O_RDONLY | getattr(os, "O_BINARY", 0))
         handle = None
         opened = os.fstat(descriptor)
-        identity = (expected.st_dev, expected.st_ino, expected.st_size, expected.st_mtime_ns)
+        st_dev_matches = opened.st_dev == expected.st_dev or (
+            sys.platform == "win32" and opened.st_dev == (expected.st_dev & 0xFFFFFFFF)
+        )
         if (
             not stat.S_ISREG(opened.st_mode)
             or opened.st_nlink != 1
-            or (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns) != identity
+            or not st_dev_matches
+            or (opened.st_ino, opened.st_size, opened.st_mtime_ns)
+            != (expected.st_ino, expected.st_size, expected.st_mtime_ns)
             or (
                 expected_entry is not None
                 and not _windows_entry_matches_stat(expected_entry, opened)
@@ -367,7 +375,8 @@ def _read_windows_snapshot_file(
         if (
             len(raw) > limit
             or len(raw) != expected.st_size
-            or (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) != identity
+            or (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
+            != (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns)
             or (
                 expected_entry is not None
                 and not _windows_entry_matches_stat(expected_entry, after)
