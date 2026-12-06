@@ -311,7 +311,7 @@ Recommended consumer behavior:
 Use `tg diff-impact` to measure working-tree blast radius, risk score, impacted tests (backed by `.tg_cache/graph_v1/tdad_tests.sqlite3`), and a deterministic `change_slice` with `slice_digest`:
 
 ```powershell
-tg diff-impact . --json
+tg diff-impact --json
 tg review-bundle verify review-bundle.json --require-change-slice --expect-slice-digest <64-hex-sha256> --json
 ```
 

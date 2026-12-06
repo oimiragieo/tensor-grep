@@ -145,7 +145,7 @@ tg run -p 'print($VALUE)' --lang python ./src
 | Search by keywords and relevance | `tg find --hybrid 'invoice total' ./src --json` | Local-first keyword + relevance ranking (`SQLite FTS5` + RRF) with no API key or GPU |
 | Prepare an edit investigation | `tg prepare ./src 'add invoice tax field' --json` | Suggested target and supporting context for review, not approval to edit |
 | Check your local installation | `tg doctor . --fast --json` | Fast launcher, backend, and environment health report without slow network or LSP probes |
-| Measure blast radius of your git diff | `tg diff-impact . --json` | Modified symbols, affected callers/tests, KG-AST risk score, and a minimal change slice |
+| Measure blast radius of your git diff | `tg diff-impact --json` | Modified symbols, affected callers/tests, KG-AST risk score, and a minimal change slice (add `--path DIR` for another repo) |
 | Preview a repo code map without writing files | `tg codemap . --dry-run` | Prints the generated map and skips `.tg_cache/` writes and Git optional locks (`--no-write` is an alias) |
 | Check whether caches or sessions are stale | `tg freshness . --json` | Reports `stale_count`, `stale_session_count`, and `unified_cache_stale` separately |
 
@@ -189,7 +189,7 @@ When you are asked to fix a bug or add a small feature in an unfamiliar folder, 
    In a Git repository, after making edits, run:
 
    ```text
-   tg diff-impact . --json
+   tg diff-impact --json
    ```
 
    `tg diff-impact` inspects your working-tree diff, maps modified symbols to impacted callers and tests, and emits a **change slice** (the minimal set of files and symbols linked to the diff) with a SHA-256 `slice_digest` that CI gates can verify with `tg review-bundle verify --require-change-slice`.
