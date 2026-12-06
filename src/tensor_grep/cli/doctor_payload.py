@@ -775,6 +775,20 @@ def _format_reinstall_hint_command(python_executable: Any, checkout_root: Any) -
 
 
 _MAX_LSP_LAST_ERROR_LEN = 240
+_MAX_LSP_LAST_ERROR_PARSE_LEN = 4096
+_MAX_LSP_LAST_ERROR_NESTING = 16
+
+
+def _within_lsp_error_nesting_limit(text: str) -> bool:
+    depth = 0
+    for ch in text:
+        if ch in "{[":
+            depth += 1
+            if depth > _MAX_LSP_LAST_ERROR_NESTING:
+                return False
+        elif ch in "}]":
+            depth = max(0, depth - 1)
+    return True
 
 
 def _normalize_lsp_last_error(raw: Any) -> str | None:
@@ -785,21 +799,28 @@ def _normalize_lsp_last_error(raw: Any) -> str | None:
         stripped = raw.strip()
         if not stripped:
             return None
-        if stripped.startswith("{") and stripped.endswith("}"):
+        bounded = stripped[:_MAX_LSP_LAST_ERROR_PARSE_LEN]
+        if (
+            len(stripped) <= _MAX_LSP_LAST_ERROR_PARSE_LEN
+            and stripped.startswith("{")
+            and stripped.endswith("}")
+            and _within_lsp_error_nesting_limit(stripped)
+        ):
             try:
                 parsed = ast.literal_eval(stripped)
-            except (SyntaxError, ValueError):
+            except (SyntaxError, ValueError, RecursionError, MemoryError):
                 try:
                     parsed = json.loads(stripped)
-                except ValueError:
-                    parsed = stripped
+                except (ValueError, RecursionError, MemoryError):
+                    parsed = bounded
         else:
-            parsed = stripped
+            parsed = bounded
     if isinstance(parsed, dict):
         code = parsed.get("code")
         raw_message = parsed.get("message") or parsed.get("error")
         if raw_message is not None and str(raw_message).strip():
-            msg_lines = [line.strip() for line in str(raw_message).splitlines() if line.strip()]
+            msg_text = str(raw_message)[:_MAX_LSP_LAST_ERROR_PARSE_LEN]
+            msg_lines = [line.strip() for line in msg_text.splitlines() if line.strip()]
             first = " ".join(msg_lines[0].split()) if msg_lines else ""
             if code is not None and str(code) not in first:
                 summary = f"LSP error {code}: {first}" if first else f"LSP error {code}"
@@ -808,9 +829,9 @@ def _normalize_lsp_last_error(raw: Any) -> str | None:
         elif code is not None:
             summary = f"LSP error {code}"
         else:
-            summary = " ".join(str(parsed).split())
+            summary = " ".join(str(parsed)[:_MAX_LSP_LAST_ERROR_PARSE_LEN].split())
     else:
-        text = str(parsed)
+        text = str(parsed)[:_MAX_LSP_LAST_ERROR_PARSE_LEN]
         non_empty = [line.strip() for line in text.splitlines() if line.strip()]
         summary = " ".join(non_empty[0].split()) if non_empty else ""
     if not summary:

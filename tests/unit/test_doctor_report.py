@@ -412,3 +412,17 @@ def test_build_doctor_payload_populates_lsp_provider_items_health_and_normalizes
         "System.InvalidOperationException: No instances of MSBuild could be detected." in csharp_err
     )
     assert payload["lsp_providers"]["csharp"]["last_error"] == csharp_err
+
+
+def test_normalize_lsp_last_error_bounds_deep_nesting_and_large_strings() -> None:
+    deeply_nested = '{"a":' * 1200 + "1" + "}" * 1200
+    result = doctor_payload._normalize_lsp_last_error(deeply_nested)
+    assert isinstance(result, str)
+    assert len(result) <= 240
+    assert "\n" not in result
+
+    huge_flat = "{" + '"k":"' + ("x" * 20000) + '"}'
+    flat_result = doctor_payload._normalize_lsp_last_error(huge_flat)
+    assert isinstance(flat_result, str)
+    assert len(flat_result) <= 240
+    assert flat_result.endswith("...")

@@ -2,25 +2,27 @@
 
 from __future__ import annotations
 
-from pathlib import Path, PurePosixPath
+import posixpath
+from pathlib import Path
 from typing import Any
 
 
 def _normalize_impact_path(raw: str, root: Path) -> str:
-    """Normalize an affected file/test path to POSIX repo-relative form when inside root."""
-    normalized = raw.replace("\\", "/")
+    """Normalize an affected file/test path to canonical POSIX repo-relative form when inside root."""
+    normalized = raw.replace("\\", "/").strip()
     if not normalized:
         return ""
     candidate = Path(raw)
-    if candidate.is_absolute():
-        try:
-            return candidate.resolve().relative_to(root.resolve()).as_posix()
-        except (OSError, ValueError):
-            try:
-                return candidate.relative_to(root).as_posix()
-            except ValueError:
-                return normalized
-    return PurePosixPath(normalized).as_posix()
+    try:
+        root_resolved = root.resolve()
+        target = candidate if candidate.is_absolute() else (root_resolved / candidate)
+        resolved = target.resolve()
+        if resolved.is_relative_to(root_resolved):
+            return resolved.relative_to(root_resolved).as_posix()
+        return resolved.as_posix()
+    except OSError:
+        collapsed = posixpath.normpath(normalized)
+        return "" if collapsed == "." else collapsed
 
 
 def _empty_payload(
