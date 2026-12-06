@@ -36,6 +36,7 @@ from tensor_grep.cli.diff_impact_payload import (
     _build_diff_impact_payload,
     _emit_diff_impact_output,
     _empty_payload,
+    _normalize_impact_path,
 )
 from tensor_grep.cli.diff_impact_refs import _test_reference_evidence
 from tensor_grep.cli.repo_map import (
@@ -1229,7 +1230,7 @@ def build_diff_blast_radius(
     union_callers: list[dict[str, Any]] = []
     seen_callers: set[tuple[str, str, int]] = set()
 
-    union_affected_files: set[str] = set(changed_files)
+    union_affected_files: set[str] = {_normalize_impact_path(f, root) for f in changed_files}
     union_tests: set[str] = set()
     per_symbol_scores: list[float] = []
     cap_paths_analyzed = not (
@@ -1323,11 +1324,11 @@ def build_diff_blast_radius(
 
         # Collect affected files
         for f in sym_radius.get("affected_files", []):
-            union_affected_files.add(str(f).replace("\\", "/"))
+            union_affected_files.add(_normalize_impact_path(str(f), root))
 
         # Collect tests
         for t in sym_radius.get("tests", []):
-            union_tests.add(str(t).replace("\\", "/"))
+            union_tests.add(_normalize_impact_path(str(t), root))
 
         score = float(sym_radius.get("blast_radius_score", 0.0))
         per_symbol_scores.append(score)
