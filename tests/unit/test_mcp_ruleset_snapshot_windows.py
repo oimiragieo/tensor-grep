@@ -352,3 +352,26 @@ def test_preload_windows_numpy_skips_non_main_thread() -> None:
     assert not thread.is_alive()
     assert errors == []
     assert list(sys.path) == original
+
+
+def test_windows_volume_matches_stat_dev_handles_py311_and_py312(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Windows CPython <3.12 truncates st_dev to 32 bits; 3.12+ uses full 64-bit volume serial."""
+    from tensor_grep.cli import mcp_ruleset_snapshot
+
+    full_serial = 0x12345678_9ABCDEF0
+    low_32 = 0x9ABCDEF0
+
+    monkeypatch.setattr(mcp_ruleset_snapshot.sys, "platform", "win32")
+    monkeypatch.setattr(mcp_ruleset_snapshot.sys, "version_info", (3, 11, 9))
+    assert mcp_ruleset_snapshot._windows_volume_matches_stat_dev(full_serial, low_32) is True
+    assert mcp_ruleset_snapshot._windows_volume_matches_stat_dev(full_serial, low_32 + 1) is False
+
+    monkeypatch.setattr(mcp_ruleset_snapshot.sys, "version_info", (3, 12, 5))
+    assert mcp_ruleset_snapshot._windows_volume_matches_stat_dev(full_serial, full_serial) is True
+    assert mcp_ruleset_snapshot._windows_volume_matches_stat_dev(full_serial, low_32) is False
+    assert (
+        mcp_ruleset_snapshot._windows_volume_matches_stat_dev(0x99999999_9ABCDEF0, full_serial)
+        is False
+    )

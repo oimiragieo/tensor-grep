@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import stat
+import sys
 import tempfile
 import threading
 from collections.abc import Callable, Iterator
@@ -102,6 +103,17 @@ def confined_mcp_snapshot(
 
 def _windows_filetime_ns(value: int) -> int:
     return (value - 116_444_736_000_000_000) * 100
+
+
+def _windows_volume_matches_stat_dev(handle_volume: int, stat_dev: int) -> bool:
+    """Compare 64-bit FILE_ID_INFO VolumeSerialNumber with os.stat().st_dev.
+
+    CPython < 3.12 on Windows truncates st_dev to the low 32 bits; CPython >= 3.12
+    reports the full 64-bit volume serial number.
+    """
+    if sys.platform == "win32" and sys.version_info < (3, 12):
+        return (handle_volume & 0xFFFFFFFF) == stat_dev
+    return handle_volume == stat_dev
 
 
 def _windows_entry_matches_stat(entry: _WindowsSnapshotEntry, info: os.stat_result) -> bool:
@@ -302,7 +314,7 @@ def _read_windows_snapshot_file(
             opened_entry_identity = winsec.file_id_info(handle)
             if (
                 opened_entry_identity is None
-                or (opened_entry_identity[0] & ((1 << 32) - 1)) != expected.st_dev
+                or not _windows_volume_matches_stat_dev(opened_entry_identity[0], expected.st_dev)
                 or (opened_entry_identity[1] & ((1 << 64) - 1)) != expected_entry.file_id
             ):
                 raise OSError("ruleset file ID differs from directory enumeration")
@@ -406,14 +418,13 @@ def _open_windows_snapshot_directory(
         winsec.close_handle(handle)
         raise OSError("Windows directory snapshots require NTFS file identity semantics")
     identity = winsec.file_id_info(handle)
-    legacy_volume_mask = (1 << 32) - 1
     legacy_inode_mask = (1 << 64) - 1
     if (
         identity is None
         or (
             expected is not None
             and (
-                (identity[0] & legacy_volume_mask) != expected.st_dev
+                not _windows_volume_matches_stat_dev(identity[0], expected.st_dev)
                 or (identity[1] & legacy_inode_mask) != expected.st_ino
             )
         )
@@ -639,7 +650,9 @@ def _snapshot_ruleset_scope(
                         parent_identity = winsec.file_id_info(handle)
                         if (
                             parent_identity != expected_entry_identity[2:4]
-                            or info.st_dev != (expected_entry_identity[0] & ((1 << 32) - 1))
+                            or not _windows_volume_matches_stat_dev(
+                                expected_entry_identity[0], info.st_dev
+                            )
                             or info.st_ino != (expected_entry_identity[1] & ((1 << 64) - 1))
                             or not stat.S_ISREG(info.st_mode)
                             or stat.S_IFMT(info.st_mode) != expected_entry_identity[4]
