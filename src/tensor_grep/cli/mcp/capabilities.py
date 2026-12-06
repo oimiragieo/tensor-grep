@@ -410,8 +410,8 @@ _META_MCP_TOOL_CAPABILITIES: dict[str, dict[str, object]] = {
             },
         },
         "notes": (
-            "Task-shaped meta-tool: list/show cached session data. Source-backed open, refresh, "
-            "and query actions are unavailable until sessions retain a confined source snapshot."
+            "Task-shaped meta-tool: all session actions (including list and show) are currently "
+            "unavailable on MCP until sessions retain a confined source snapshot."
         ),
     },
     "tg_scan": {
@@ -451,6 +451,7 @@ _META_MCP_TOOL_CAPABILITIES: dict[str, dict[str, object]] = {
                 "mutation": False,
                 "embedded_fallback": False,
                 "available": False,
+                "unavailable_reason": "Audit history directory reads are not retained through traversal.",
             },
             "diff": {"native_required": False, "mutation": False, "embedded_fallback": False},
             "bundle_create": {
