@@ -415,11 +415,27 @@ def test_build_doctor_payload_populates_lsp_provider_items_health_and_normalizes
 
 
 def test_normalize_lsp_last_error_bounds_deep_nesting_and_large_strings() -> None:
+    from unittest.mock import patch
+
     deeply_nested = '{"a":' * 1200 + "1" + "}" * 1200
     result = doctor_payload._normalize_lsp_last_error(deeply_nested)
     assert isinstance(result, str)
     assert len(result) <= 240
     assert "\n" not in result
+
+    # Compact <=4096-char payload with 17 nested tuple/dict levels must bypass literal_eval
+    nested_tuples = "{'message': " + ("(" * 17) + "'boom'" + (")" * 17) + "}"
+    assert len(nested_tuples) <= 4096
+    assert not doctor_payload._within_lsp_error_nesting_limit(nested_tuples)
+
+    with patch.object(
+        doctor_payload.ast,
+        "literal_eval",
+        side_effect=AssertionError("ast.literal_eval should not be called past nesting limit"),
+    ):
+        tuple_result = doctor_payload._normalize_lsp_last_error(nested_tuples)
+    assert isinstance(tuple_result, str)
+    assert len(tuple_result) <= 240
 
     huge_flat = "{" + '"k":"' + ("x" * 20000) + '"}'
     flat_result = doctor_payload._normalize_lsp_last_error(huge_flat)

@@ -782,11 +782,11 @@ _MAX_LSP_LAST_ERROR_NESTING = 16
 def _within_lsp_error_nesting_limit(text: str) -> bool:
     depth = 0
     for ch in text:
-        if ch in "{[":
+        if ch in "{[(":
             depth += 1
             if depth > _MAX_LSP_LAST_ERROR_NESTING:
                 return False
-        elif ch in "}]":
+        elif ch in "}])":
             depth = max(0, depth - 1)
     return True
 
