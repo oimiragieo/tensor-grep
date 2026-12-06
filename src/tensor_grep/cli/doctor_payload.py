@@ -9,6 +9,8 @@
 module's docstring before adding a bare cross-module reference.
 """
 
+import ast
+import json
 import os
 import sys
 from pathlib import Path
@@ -702,8 +704,10 @@ def _build_doctor_payload(
             if main_loaded
             else _doctor_lsp_provider_statuses(str(root))
         )
-        lsp_providers = _doctor_apply_lsp_missing_component_remediation(
-            _doctor_apply_lsp_workspace_warnings(lsp_statuses)
+        lsp_providers = _normalize_lsp_provider_entries(
+            _doctor_apply_lsp_missing_component_remediation(
+                _doctor_apply_lsp_workspace_warnings(lsp_statuses)
+            )
         )
         lsp_providers_by_language = _doctor_lsp_providers_by_language(lsp_providers)
         lsp_pool_proof = _evaluate_lsp_warm_pool_proof(lsp_providers)
@@ -768,6 +772,66 @@ def _format_reinstall_hint_command(python_executable: Any, checkout_root: Any) -
     target = _quote_arg(checkout_root) if isinstance(checkout_root, str) and checkout_root else "."
     parts.extend(["--no-deps", "--reinstall", target])
     return " ".join(parts)
+
+
+_MAX_LSP_LAST_ERROR_LEN = 240
+
+
+def _normalize_lsp_last_error(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    parsed: Any = raw
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return None
+        if stripped.startswith("{") and stripped.endswith("}"):
+            try:
+                parsed = ast.literal_eval(stripped)
+            except (SyntaxError, ValueError):
+                try:
+                    parsed = json.loads(stripped)
+                except ValueError:
+                    parsed = stripped
+        else:
+            parsed = stripped
+    if isinstance(parsed, dict):
+        code = parsed.get("code")
+        raw_message = parsed.get("message") or parsed.get("error")
+        if raw_message is not None and str(raw_message).strip():
+            msg_lines = [line.strip() for line in str(raw_message).splitlines() if line.strip()]
+            first = " ".join(msg_lines[0].split()) if msg_lines else ""
+            if code is not None and str(code) not in first:
+                summary = f"LSP error {code}: {first}" if first else f"LSP error {code}"
+            else:
+                summary = first
+        elif code is not None:
+            summary = f"LSP error {code}"
+        else:
+            summary = " ".join(str(parsed).split())
+    else:
+        text = str(parsed)
+        non_empty = [line.strip() for line in text.splitlines() if line.strip()]
+        summary = " ".join(non_empty[0].split()) if non_empty else ""
+    if not summary:
+        return None
+    if len(summary) > _MAX_LSP_LAST_ERROR_LEN:
+        return summary[: _MAX_LSP_LAST_ERROR_LEN - 3].rstrip() + "..."
+    return summary
+
+
+def _normalize_lsp_provider_entries(
+    providers: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    normalized: list[dict[str, Any]] = []
+    for provider in providers:
+        entry = dict(provider)
+        if not entry.get("health") and "health_status" in entry:
+            entry["health"] = entry["health_status"]
+        if "last_error" in entry:
+            entry["last_error"] = _normalize_lsp_last_error(entry["last_error"])
+        normalized.append(entry)
+    return normalized
 
 
 def _summarize_doctor_last_error(last_error: Any) -> str:

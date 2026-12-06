@@ -443,7 +443,7 @@ def _doctor_lsp_providers_by_language(
         if not language:
             continue
         entry = dict(provider)
-        if "health" not in entry and "health_status" in entry:
+        if not entry.get("health") and "health_status" in entry:
             entry["health"] = entry["health_status"]
         keyed[language] = entry
     return keyed
