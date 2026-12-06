@@ -668,14 +668,21 @@ def _execute_search_command(
                 apply_semantic_zero_match_bm25_fallback,
             )
 
-            apply_semantic_zero_match_bm25_fallback(
-                all_results,
-                pattern,
-                candidate_files_ordered,
-                max_count=max_count,
-                corpus_chunk_cap=_self._SEMANTIC_CORPUS_CHUNK_CAP,
-                set_fallback_reason_fn=_set_semantic_rank_fallback_reason,
-            )
+            try:
+                apply_semantic_zero_match_bm25_fallback(
+                    all_results,
+                    pattern,
+                    candidate_files_ordered,
+                    max_count=max_count,
+                    corpus_chunk_cap=_self._SEMANTIC_CORPUS_CHUNK_CAP,
+                    set_fallback_reason_fn=_set_semantic_rank_fallback_reason,
+                )
+            except BackendExecutionError as exc:
+                if json:
+                    _emit_search_error_json("semantic_backend_error", str(exc))
+                else:
+                    typer.echo(f"tg: {exc}", err=True)
+                sys.exit(2)
     elif config.rank_bm25 and all_results.matches:
         from tensor_grep.core.reranker import rerank_by_bm25
 

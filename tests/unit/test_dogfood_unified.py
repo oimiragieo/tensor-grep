@@ -156,3 +156,111 @@ def test_runner_protocol_and_diagnostics_decode_independently(
     code, report = unified.run_unified_dogfood(root=tmp_path, features=True)
     assert code == int(malformed_stdout)
     assert report["verdict"]["status"] == ("FAIL" if malformed_stdout else "PASS")
+
+
+def test_features_prefers_invoked_argv0_over_sibling_and_stale_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import os
+
+    exe_name = "tg.exe" if os.name == "nt" else "tg"
+    invoked_dir = tmp_path / "invoked"
+    invoked_dir.mkdir()
+    invoked_tg = invoked_dir / exe_name
+    invoked_tg.write_bytes(b"invoked-tg")
+
+    venv_dir = tmp_path / "venv" / "Scripts"
+    venv_dir.mkdir(parents=True)
+    venv_py = venv_dir / ("python.exe" if os.name == "nt" else "python")
+    venv_tg = venv_dir / exe_name
+    venv_py.write_bytes(b"py")
+    venv_tg.write_bytes(b"venv-tg")
+
+    stale_dir = tmp_path / "stale_global"
+    stale_dir.mkdir()
+    (stale_dir / exe_name).write_bytes(b"stale-tg")
+
+    monkeypatch.delenv("TG_BIN", raising=False)
+    monkeypatch.delenv("TG_NATIVE_TG_BINARY", raising=False)
+    monkeypatch.setenv("PATH", str(stale_dir) + os.pathsep + os.environ.get("PATH", ""))
+    monkeypatch.setattr(unified.sys, "executable", str(venv_py))
+    monkeypatch.setattr(unified.sys, "argv", [str(invoked_tg), "dogfood", "--features"])
+
+    captured_env: dict[str, str] = {}
+
+    def run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        captured_env.update(kwargs["env"])  # type: ignore[arg-type]
+        return subprocess.CompletedProcess(command, 0, json.dumps(_feature_result()).encode(), b"")
+
+    monkeypatch.setattr(unified.subprocess, "run", run)
+    code, _report = unified.run_unified_dogfood(root=tmp_path, features=True)
+    assert code == 0
+    assert captured_env["TG_BIN"] == os.path.abspath(invoked_tg)
+
+
+def test_features_normalizes_relative_invoked_argv0_across_cwd(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import os
+
+    exe_name = "tg.exe" if os.name == "nt" else "tg"
+    invoked_dir = tmp_path / "caller_cwd"
+    invoked_dir.mkdir()
+    invoked_tg = invoked_dir / exe_name
+    invoked_tg.write_bytes(b"invoked-tg")
+
+    target_root = tmp_path / "other_repo"
+    target_root.mkdir()
+
+    monkeypatch.chdir(invoked_dir)
+    monkeypatch.delenv("TG_BIN", raising=False)
+    monkeypatch.delenv("TG_NATIVE_TG_BINARY", raising=False)
+    monkeypatch.setattr(unified.sys, "argv", [f".{os.sep}{exe_name}", "dogfood", "--features"])
+
+    captured_env: dict[str, str] = {}
+
+    def run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        captured_env.update(kwargs["env"])  # type: ignore[arg-type]
+        return subprocess.CompletedProcess(command, 0, json.dumps(_feature_result()).encode(), b"")
+
+    monkeypatch.setattr(unified.subprocess, "run", run)
+    code, _report = unified.run_unified_dogfood(root=target_root, features=True)
+    assert code == 0
+    assert os.path.isabs(captured_env["TG_BIN"])
+    assert captured_env["TG_BIN"] == os.path.abspath(invoked_tg)
+
+
+def test_features_falls_back_to_sibling_then_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import os
+
+    exe_name = "tg.exe" if os.name == "nt" else "tg"
+    venv_dir = tmp_path / "venv" / "Scripts"
+    venv_dir.mkdir(parents=True)
+    venv_py = venv_dir / ("python.exe" if os.name == "nt" else "python")
+    venv_tg = venv_dir / exe_name
+    venv_py.write_bytes(b"py")
+    venv_tg.write_bytes(b"venv-tg")
+
+    monkeypatch.delenv("TG_BIN", raising=False)
+    monkeypatch.delenv("TG_NATIVE_TG_BINARY", raising=False)
+    monkeypatch.setattr(unified.sys, "executable", str(venv_py))
+    monkeypatch.setattr(unified.sys, "argv", [str(venv_py), "-m", "tensor_grep", "dogfood"])
+
+    captured_envs: list[dict[str, str]] = []
+
+    def run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        captured_envs.append(dict(kwargs["env"]))  # type: ignore[arg-type]
+        return subprocess.CompletedProcess(command, 0, json.dumps(_feature_result()).encode(), b"")
+
+    monkeypatch.setattr(unified.subprocess, "run", run)
+    code, _report = unified.run_unified_dogfood(root=tmp_path, features=True)
+    assert code == 0
+    assert captured_envs[-1]["TG_BIN"] == os.path.abspath(venv_tg)
+
+    # Remove sibling binary -> TG_BIN is not forced, allowing PATH discovery in dogfood_features.
+    venv_tg.unlink()
+    code, _report = unified.run_unified_dogfood(root=tmp_path, features=True)
+    assert code == 0
+    assert "TG_BIN" not in captured_envs[-1]

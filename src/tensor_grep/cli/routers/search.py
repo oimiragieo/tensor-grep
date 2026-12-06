@@ -560,6 +560,14 @@ def search_command(
             "Use --format rg --json for ripgrep JSON Lines or --ndjson for tensor-grep streaming output."
         ),
     ),
+    index: bool = typer.Option(
+        False,
+        "--index",
+        help=(
+            "Use the persistent trigram index when the native tg binary is available; "
+            "falls back to standard search with a disclosed note otherwise."
+        ),
+    ),
     rank: bool = typer.Option(
         False,
         "--rank",
@@ -1159,6 +1167,7 @@ def search_command(
         native_tg_binary = None
     if (
         native_tg_binary is not None
+        and not index
         and not citations
         and not guarded_broad_root
         and not explicit_hidden_search_root
@@ -1253,6 +1262,12 @@ def search_command(
                 "to get the raw path list."
             ),
             json_mode=json,
+        )
+    if index:
+        typer.echo(
+            "tg: note: --index is only supported on the native tg search path; "
+            "falling back to unindexed search",
+            err=True,
         )
     _execute_search_command(
         allow_broad_generated_scan=allow_broad_generated_scan,

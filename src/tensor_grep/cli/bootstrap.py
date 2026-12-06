@@ -63,6 +63,7 @@ _TG_ONLY_SEARCH_FLAGS = {
     "--generate",
     "--glob",
     "--gpu-device-ids",
+    "--index",
     "--allow-broad-generated-scan",
     "--json",
     "--citations",
@@ -576,7 +577,7 @@ def _can_delegate_to_native_tg_search(search_args: list[str]) -> bool:
 
     # (P) `-e --cpu pat` searches for the pattern `--cpu`; it is not a delegation trigger.
     if not _flag_present(
-        search_args, {"--cpu", "--force-cpu", "--json", "--ndjson", "--gpu-device-ids"}
+        search_args, {"--cpu", "--force-cpu", "--index", "--json", "--ndjson", "--gpu-device-ids"}
     ):
         return False
 
