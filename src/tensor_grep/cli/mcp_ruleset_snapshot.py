@@ -106,19 +106,19 @@ def _windows_entry_matches_stat(entry: _WindowsSnapshotEntry, info: os.stat_resu
     attributes = getattr(info, "st_file_attributes", None)
     if attributes is None:
         return False
+    is_dir = stat.S_ISDIR(info.st_mode)
     return (
         entry.file_id == info.st_ino
-        and entry.end_of_file == info.st_size
+        # NTFS FileIdBothDirectoryInfo reports EndOfFile == 0 for directories while os.lstat()
+        # reports st_size == 4096 (or index-allocation size) once a directory has an index.
+        and (is_dir or entry.end_of_file == info.st_size)
         and entry.file_attributes == attributes
-        and bool(entry.file_attributes & 0x10) == stat.S_ISDIR(info.st_mode)
+        and bool(entry.file_attributes & 0x10) == is_dir
         and _windows_filetime_ns(entry.creation_time) == info.st_ctime_ns
         # Windows directory enumeration may report the directory's creation/write times
         # without reflecting later child creation, while os.stat reports the updated directory
         # mtime. Directory children are identity-bound separately when recursively opened.
-        and (
-            stat.S_ISDIR(info.st_mode)
-            or _windows_filetime_ns(entry.last_write_time) == info.st_mtime_ns
-        )
+        and (is_dir or _windows_filetime_ns(entry.last_write_time) == info.st_mtime_ns)
     )
 
 
@@ -433,12 +433,16 @@ def _open_windows_snapshot_directory(
             actual_metadata = metadata
             is_directory_entry = bool(expected_entry.file_attributes & 0x10)
             if is_directory_entry:
-                # Directory last-write/change times can lag or change as descendants are created;
-                # the opened handle still must agree on its 128-bit FILE_ID_INFO, creation time,
-                # type, attributes, and size. Child names are independently enumerated by this held
-                # handle and their own identities are checked before open.
+                # Directory last-write/change times can lag or change as descendants are created,
+                # and NTFS FileIdBothDirectoryInfo reports EndOfFile == 0 for directories while
+                # FileStandardInfo on the opened handle reports the index-allocation size (e.g.
+                # 4096). The opened handle still must agree on its 128-bit FILE_ID_INFO, creation
+                # time, attributes, and directory flag. Child names are independently enumerated by
+                # this held handle and their own identities are checked before open.
                 same_metadata = (
-                    metadata[0] == expected_metadata[0] and metadata[3:] == expected_metadata[3:]
+                    metadata[0] == expected_metadata[0]
+                    and metadata[3] == expected_metadata[3]
+                    and metadata[5] == expected_metadata[5]
                 )
             else:
                 same_metadata = actual_metadata == expected_metadata

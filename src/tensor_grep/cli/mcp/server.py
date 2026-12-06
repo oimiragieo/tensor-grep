@@ -369,7 +369,72 @@ async def _stdio_server_accepting_content_length(
         yield read_stream, write_stream
 
 
+def _preload_windows_numpy() -> None:
+    """Preload numpy from trusted stdlib/site-packages paths on the Windows main thread.
+
+    On Windows, first-time import of numpy's C-extension (_multiarray_umath / OpenBLAS)
+    inside a background tool worker thread while ProactorEventLoop and anyio stdio threads
+    are active deadlocks permanently in importlib._bootstrap_external.create_module.
+    Preloading on the main thread before starting stdio tasks avoids the deadlock while
+    keeping module import of mcp_server deferred for startup-budget invariants.
+    """
+    if sys.platform != "win32" or threading.current_thread() is not threading.main_thread():
+        return
+
+    import site
+    import sysconfig
+
+    try:
+        cwd_norm: str | None = os.path.normcase(os.path.abspath(os.getcwd()))
+    except OSError:
+        cwd_norm = None
+
+    raw_roots: list[str] = []
+    paths = sysconfig.get_paths()
+    for key in ("stdlib", "platstdlib", "purelib", "platlib"):
+        value = paths.get(key)
+        if value:
+            raw_roots.append(value)
+    for prefix in (sys.prefix, sys.exec_prefix, sys.base_prefix, sys.base_exec_prefix):
+        if prefix:
+            raw_roots.append(prefix)
+    getsitepackages = getattr(site, "getsitepackages", None)
+    if callable(getsitepackages):
+        raw_roots.extend(p for p in getsitepackages() if isinstance(p, str) and p)
+    if getattr(site, "ENABLE_USER_SITE", False):
+        getusersitepackages = getattr(site, "getusersitepackages", None)
+        if callable(getusersitepackages):
+            user_site = getusersitepackages()
+            if isinstance(user_site, str) and user_site:
+                raw_roots.append(user_site)
+    trusted_roots = tuple({os.path.normcase(os.path.abspath(root)) for root in raw_roots})
+
+    def _is_trusted_entry(entry: str) -> bool:
+        if not entry or entry.strip() in {"", "."}:
+            return False
+        resolved = os.path.normcase(os.path.abspath(entry))
+        if cwd_norm is not None and resolved == cwd_norm:
+            return False
+        for root in trusted_roots:
+            try:
+                if os.path.commonpath([resolved, root]) == root:
+                    return True
+            except ValueError:
+                continue
+        return False
+
+    original_sys_path = list(sys.path)
+    sys.path[:] = [entry for entry in original_sys_path if _is_trusted_entry(entry)]
+    try:
+        import numpy  # noqa: F401
+    except ImportError:
+        pass
+    finally:
+        sys.path[:] = original_sys_path
+
+
 async def _run_mcp_stdio_async() -> None:
+    _preload_windows_numpy()
     _apply_mcp_server_metadata(_self.mcp)
     async with _stdio_server_accepting_content_length() as (read_stream, write_stream):
         await _self.mcp._lowlevel_server.run(
