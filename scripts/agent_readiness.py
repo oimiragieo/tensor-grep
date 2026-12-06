@@ -111,8 +111,10 @@ def _windows_launcher_quoted_budget_s() -> float:
 
 
 _PYTHON_SUBPROCESS_TG_VERSION_PROBE = (
-    "import subprocess, sys; "
-    "completed = subprocess.run(['tg', '--version'], capture_output=True, text=True); "
+    "import os, subprocess, sys; "
+    "env = {k: v for k, v in os.environ.items() "
+    "if k.upper() not in {'PYTHONHOME', 'PYTHONPATH', 'VIRTUAL_ENV', '__PYVENV_LAUNCHER__'}}; "
+    "completed = subprocess.run(['tg', '--version'], capture_output=True, text=True, env=env); "
     "sys.stdout.write(completed.stdout); "
     "sys.stderr.write(completed.stderr); "
     "raise SystemExit(completed.returncode)"
