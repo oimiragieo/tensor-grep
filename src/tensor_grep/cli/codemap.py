@@ -1125,20 +1125,17 @@ def _build_codemap_locked(
     now_iso = _format_utc_iso(now)
     stamp_line = _format_stamp_line(revision, now_iso)
 
-    repo_map_kwargs: dict[str, Any] = {
-        "max_repo_files": max_repo_files,
-        "deadline_monotonic": deadline_monotonic,
-        "exclude_files": metadata,
-    }
-    if publication.dry_run:
-        repo_map_kwargs["persist_cache"] = False
-    rm = _repo_map.build_repo_map(root, **repo_map_kwargs)
+    rm = _repo_map.build_repo_map(
+        root,
+        max_repo_files=max_repo_files,
+        deadline_monotonic=deadline_monotonic,
+        exclude_files=metadata,
+        **({"persist_cache": False} if publication.dry_run else {}),
+    )
     rm = _orient_capsule._apply_ignore_globs(rm, ignore)
     rm = _exclude_output_paths(rm, out_dir=out_dir, index_path=index_path)
-    # Task #296. `rm["unreadable_paths"]` (read below) carries only the WALK's failures. Every
-    # helper BELOW the walk that drops an entry on OSError -- the tracked-file filter, the folder
-    # census, the freshness digest -- was invisible to it, so a map could lose real committed
-    # files while `coverage.partial` read false. One accumulator collects all of them.
+    # Task #296: collect OSError drops from post-walk helpers (tracked-file filter, folder census,
+    # freshness digest) so `coverage.partial` reflects unreadable files outside the walk itself.
     post_walk_unreadable = _repo_map._UnreadablePathFlag()
     rm = _exclude_untracked_paths(
         rm,
