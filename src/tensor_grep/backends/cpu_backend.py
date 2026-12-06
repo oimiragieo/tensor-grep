@@ -1,3 +1,4 @@
+import errno
 import hashlib
 import json
 import logging
@@ -67,6 +68,8 @@ def _open_search_file(path: Path) -> Iterator[BinaryIO]:
         try:
             handle = _native_open_search_file_handle(str(path))
         except RuntimeError as exc:
+            if not os.path.lexists(path):
+                raise FileNotFoundError(errno.ENOENT, str(exc), str(path)) from exc
             raise OSError(str(exc)) from exc
         try:
             descriptor = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)

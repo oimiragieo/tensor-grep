@@ -5,6 +5,7 @@ import json
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -278,7 +279,7 @@ def test_coverage_rejects_cache_rows_without_ast_products(tmp_path: Path, monkey
     )
     product = json.dumps({"imports": [], "symbols": []})
     receipt = symbols_cache._receipt(secret, entry_key, product)
-    with sqlite3.connect(cache) as connection:
+    with closing(sqlite3.connect(cache)) as connection, connection:
         connection.executescript("""
             CREATE TABLE generations(id INTEGER PRIMARY KEY, scope TEXT, merkle TEXT,
                 complete INTEGER, created REAL);
@@ -296,7 +297,7 @@ def test_coverage_rejects_cache_rows_without_ast_products(tmp_path: Path, monkey
         connection.execute("INSERT INTO entries VALUES(?, ?, ?, 1)", (entry_key, product, receipt))
 
     assert _ast_cache_entries(project) == {str(source): (digest, 1.0)}
-    with sqlite3.connect(cache) as connection:
+    with closing(sqlite3.connect(cache)) as connection, connection:
         connection.execute("DELETE FROM entries")
 
     payload = check_coverage(project)
@@ -339,7 +340,7 @@ def test_coverage_recursive_sqlite_view_is_bounded(tmp_path: Path) -> None:
     cache = project / ".tg_cache" / "symbols_v1" / "metadata.sqlite3"
     cache.parent.mkdir(parents=True)
     scope_literal = str(project).replace("'", "''")
-    with sqlite3.connect(cache) as connection:
+    with closing(sqlite3.connect(cache)) as connection, connection:
         connection.executescript(f"""
             CREATE VIEW generations AS WITH RECURSIVE x(id) AS
                 (SELECT 1 UNION ALL SELECT id + 1 FROM x)
@@ -392,7 +393,7 @@ def test_coverage_rejects_forged_cache_content_binding(tmp_path: Path, monkeypat
     product = json.dumps({"imports": [], "symbols": []})
     receipt = symbols_cache._receipt(secret, entry_key, product)
     forged_digest = hashlib.sha256(b"other-bytes").hexdigest()
-    with sqlite3.connect(cache) as connection:
+    with closing(sqlite3.connect(cache)) as connection, connection:
         connection.executescript("""
             CREATE TABLE generations(id INTEGER PRIMARY KEY, scope TEXT, merkle TEXT,
                 complete INTEGER, created REAL);
@@ -463,7 +464,7 @@ def test_coverage_rejects_stale_cache_after_ignore_rules_change(
     )
     product = json.dumps({"imports": [], "symbols": []})
     receipt = symbols_cache._receipt(secret, entry_key, product)
-    with sqlite3.connect(cache) as connection:
+    with closing(sqlite3.connect(cache)) as connection, connection:
         connection.executescript("""
             CREATE TABLE generations(id INTEGER PRIMARY KEY, scope TEXT, merkle TEXT,
                 complete INTEGER, created REAL);
