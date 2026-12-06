@@ -44,3 +44,13 @@ def test_sql_json_no_such_table_includes_available_tables(tmp_path: Path) -> Non
         "language",
         "signature",
     ]
+
+
+def test_sql_help_documents_symbols_and_imports_columns() -> None:
+    res = CliRunner().invoke(app, ["sql", "--help"])
+    assert res.exit_code == 0, res.output
+    for token in (
+        "symbols(file, symbol, kind, line, end_line, language, signature)",
+        "imports(file, module, line, resolved_file)",
+    ):
+        assert token in res.output

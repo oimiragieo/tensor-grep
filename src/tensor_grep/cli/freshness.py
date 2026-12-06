@@ -148,6 +148,8 @@ def check_freshness(root: Path) -> dict[str, Any]:
         "path": str(root),
         "sessions": [],
         "session_count": 0,
+        "stale_session_count": 0,
+        "unified_cache_stale": False,
         "stale_count": 0,
         "unknown_count": 0,
     }
@@ -185,6 +187,7 @@ def check_freshness(root: Path) -> dict[str, Any]:
             entry["detail"] = detail
         payload["sessions"].append(entry)
         if status == _STATUS_STALE:
+            payload["stale_session_count"] += 1
             payload["stale_count"] += 1
         elif status == _STATUS_UNKNOWN:
             payload["unknown_count"] += 1
@@ -195,6 +198,7 @@ def check_freshness(root: Path) -> dict[str, Any]:
     if cache_info is not None:
         payload["unified_cache"] = cache_info
         if cache_status == _STATUS_STALE:
+            payload["unified_cache_stale"] = True
             payload["stale_count"] += 1
         elif cache_status == _STATUS_UNKNOWN:
             payload["unknown_count"] += 1

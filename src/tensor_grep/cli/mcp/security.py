@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import itertools
 import json
 import os
@@ -47,10 +48,24 @@ _TG_SCAN_ACTIONS = _tool_contract.TG_SCAN_ACTIONS
 _TG_SESSION_ACTIONS = _tool_contract.TG_SESSION_ACTIONS
 register_mcp_tool = _tool_contract.register_mcp_tool
 
+_MCP_SERVER_MODULE = "tensor_grep.cli.mcp_server"
+
 if TYPE_CHECKING:
     from tensor_grep.cli import mcp_server as _self
 else:
-    _self = sys.modules["tensor_grep.cli.mcp_server"]
+
+    class _McpServerModuleProxy:
+        """Forwards attribute reads to ``tensor_grep.cli.mcp_server`` at call time."""
+
+        __slots__ = ()
+
+        def __getattr__(self, name: str) -> Any:
+            module = sys.modules.get(_MCP_SERVER_MODULE)
+            if module is None:
+                module = importlib.import_module(_MCP_SERVER_MODULE)
+            return getattr(module, name)
+
+    _self = _McpServerModuleProxy()
 
 
 def _repo_root() -> Path:

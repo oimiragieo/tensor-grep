@@ -1100,13 +1100,18 @@ def prepare(
 
 def diff_impact(
     ref: str | None = typer.Argument(
-        None, help="Git revision or commit range (e.g. HEAD~1, main)."
+        None,
+        help="Git revision or commit range (e.g. HEAD~1, main..HEAD). Not a filesystem path; "
+        "use --path to target another repository directory.",
     ),
     staged: bool = typer.Option(
         False, "--staged", help="Compare staged changes instead of working tree."
     ),
     path: str | None = typer.Option(
-        None, "--path", help="Target repository path (defaults to current directory)."
+        None,
+        "--path",
+        help="Target repository directory (defaults to current directory; e.g. "
+        "`tg diff-impact HEAD~1 --path /repo`).",
     ),
     deadline: float | None = _deadline_option(
         "Stop repo scan after N seconds and return partial:true JSON."
@@ -1125,7 +1130,11 @@ def diff_impact(
         help="Fail (exit 2) if risk_tier is at or above this level (low, medium, high, critical).",
     ),
 ) -> None:
-    """Analyze blast radius, affected callers, and test impact of git diff changes."""
+    """Analyze blast radius, affected callers, and test impact of git diff changes.
+
+    Pass an optional git REF positionally (e.g. `tg diff-impact HEAD~1`) and use `--path DIR` to
+    inspect a repository outside the current working directory.
+    """
     from tensor_grep.cli.diff_impact import diff_impact_command
 
     diff_impact_command(

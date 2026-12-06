@@ -9,11 +9,12 @@ through the final stamp; freshness callers must also retain it through verificat
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
+from typing import Any
 
 from tensor_grep.cli import _index_lock as locks
 from tensor_grep.cli.codemap_pinned import PinnedDirectory
@@ -29,16 +30,30 @@ def _index_conflicts(index_path: Path, held: list[tuple[PinnedDirectory, int]]) 
     return any(os.path.samestat(index_stat, os.fstat(fd)) for _, fd in held)
 
 
+class _DryRunWriter:
+    def write(
+        self,
+        name: str,
+        data: bytes,
+        *,
+        validate: Callable[[], None] | None = None,
+    ) -> None:
+        del name, data, validate
+
+
 @dataclass
 class Publication:
-    output: PinnedDirectory
-    index_parent: PinnedDirectory
+    output: Any
+    index_parent: Any
     _held: list[tuple[PinnedDirectory, int]]
     _owner_pid: int
     _index_path: Path
     _active: bool = True
+    dry_run: bool = False
 
     def unchanged(self) -> bool:
+        if self.dry_run:
+            return True
         try:
             return (
                 self._active
@@ -59,13 +74,26 @@ def _release(owner_pid: int, fd: int) -> None:
 
 
 @contextmanager
-def publication_lock(out_dir: Path, index_path: Path, *, create: bool) -> Iterator[Publication]:
+def publication_lock(
+    out_dir: Path, index_path: Path, *, create: bool, dry_run: bool = False
+) -> Iterator[Publication]:
     """Fail promptly on unavailable locks; only writers (``create=True``) prepare directories.
 
     Lock files persist indefinitely: replacing or deleting one would split mutual exclusion.
     Output and custom-index parents are deduplicated and acquired in stable lexical order.
     """
     owner_pid = os.getpid()
+    if dry_run:
+        writer = _DryRunWriter()
+        yield Publication(
+            output=writer,
+            index_parent=writer,
+            _held=[],
+            _owner_pid=owner_pid,
+            _index_path=Path(os.path.abspath(index_path)),
+            dry_run=True,
+        )
+        return
     output, index_parent = (os.path.abspath(path) for path in (out_dir, index_path.parent))
     index_path = Path(os.path.abspath(index_path))
     index_name = index_path.name

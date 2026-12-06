@@ -540,7 +540,8 @@ def codemap(
         None,
         "--out",
         "--output",
-        help="Output directory for pages + _coverage.json. Defaults to <path>/docs/code-map.",
+        help="Output directory for pages + _coverage.json (written by default, even with --json; "
+        "defaults to <path>/docs/code-map). Pass --dry-run/--no-write for a read-only preview.",
     ),
     index_file: str = typer.Option(
         "index.md",
@@ -593,9 +594,20 @@ def codemap(
         "--no-deadline",
         help="Disable the default --deadline bound; let the scan run unbounded.",
     ),
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        "--no-write",
+        help="Compute the code map summary/JSON without creating directories or writing files.",
+    ),
     json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON output."),
 ) -> None:
-    """Render a persisted, browsable folder->file->symbol code map (lean index + per-folder pages)."""
+    """Render a persisted, browsable folder->file->symbol code map (lean index + per-folder pages).
+
+    Writes Markdown pages and _coverage.json to --out (<path>/docs/code-map by default), even when
+    --json is passed. Use --dry-run / --no-write for a read-only preview or --check for a read-only
+    freshness check.
+    """
     # Anchor deadline_monotonic at CLI command entry (closes #197/#200): computed BEFORE the lazy
     # codemap import, so import cost counts against the (non-`--check`) scanning path's budget.
     # --check is a read-only freshness check with no scan/deadline; this is a cheap no-op there.
@@ -630,16 +642,18 @@ def codemap(
         return
 
     try:
-        payload = build_codemap(
-            path,
-            out=out,
-            index=index_file,
-            max_repo_files=max_repo_files,
-            max_symbols_per_file=max_symbols_per_file,
-            ignore=tuple(ignore),
-            deadline_seconds=effective_deadline,
-            deadline_monotonic=deadline_monotonic,
-        )
+        build_kwargs: dict[str, Any] = {
+            "out": out,
+            "index": index_file,
+            "max_repo_files": max_repo_files,
+            "max_symbols_per_file": max_symbols_per_file,
+            "ignore": tuple(ignore),
+            "deadline_seconds": effective_deadline,
+            "deadline_monotonic": deadline_monotonic,
+        }
+        if dry_run:
+            build_kwargs["dry_run"] = True
+        payload = build_codemap(path, **build_kwargs)
     except (CodemapRootNotFoundError, CodemapRootNotDirectoryError) as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from exc
@@ -664,7 +678,12 @@ def codemap(
         if payload.get("partial"):
             _safe_stdout_line(f"PARTIAL: {payload.get('remediation', '')}")
         _safe_stdout_line(f"Code map for {payload['path']}")
-        _safe_stdout_line(f"out={payload['out']} index={payload['index']}")
+        if payload.get("dry_run"):
+            _safe_stdout_line(
+                f"out={payload['out']} index={payload['index']} (dry-run, no files written)"
+            )
+        else:
+            _safe_stdout_line(f"out={payload['out']} index={payload['index']}")
         _safe_stdout_line(
             f"folders={payload['folders_total']} files={payload['files_total']} "
             f"symbols={payload['symbols_total']}"

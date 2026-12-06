@@ -1962,3 +1962,14 @@ def test_cross_check_catches_validator_parser_drift(monkeypatch: Any) -> None:
         di._parse_checked(REC_TEXT)
     assert exc_info.value.reason == "unparsed_git_output"
     assert "t.py" in str(exc_info.value)
+
+
+def test_diff_impact_help_clarifies_ref_vs_path() -> None:
+    from typer.testing import CliRunner
+
+    from tensor_grep.cli.main import app
+
+    res = CliRunner().invoke(app, ["diff-impact", "--help"])
+    assert res.exit_code == 0, res.output
+    assert "--path" in res.output
+    assert "Not a filesystem path" in res.output

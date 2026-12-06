@@ -1041,6 +1041,7 @@ def build_codemap(
     ignore: tuple[str, ...] = (),
     deadline_seconds: float | None = None,
     deadline_monotonic: float | None = None,
+    dry_run: bool = False,
     _revision_identity: Callable[[Path], dict[str, Any]] | None = None,
     _now: Callable[[], datetime] | None = None,
 ) -> dict[str, Any]:
@@ -1076,7 +1077,7 @@ def build_codemap(
     if deadline_monotonic is None:
         deadline_monotonic = _repo_map._deadline_monotonic_from_seconds(deadline_seconds)
 
-    with publication_lock(out_dir, index_path, create=True) as publication:
+    with publication_lock(out_dir, index_path, create=True, dry_run=dry_run) as publication:
         return _build_codemap_locked(
             root,
             out_dir,
@@ -1118,17 +1119,20 @@ def _build_codemap_locked(
             exclude_prefixes=_revision_exclude_prefixes(out_dir, root),
             exclude_files=_revision_exclude_files(index_path, out_dir, root),
             deadline_monotonic=deadline_monotonic,
+            no_optional_locks=publication.dry_run,
         )
     now = _now() if _now is not None else datetime.now(UTC)
     now_iso = _format_utc_iso(now)
     stamp_line = _format_stamp_line(revision, now_iso)
 
-    rm = _repo_map.build_repo_map(
-        root,
-        max_repo_files=max_repo_files,
-        deadline_monotonic=deadline_monotonic,
-        exclude_files=metadata,
-    )
+    repo_map_kwargs: dict[str, Any] = {
+        "max_repo_files": max_repo_files,
+        "deadline_monotonic": deadline_monotonic,
+        "exclude_files": metadata,
+    }
+    if publication.dry_run:
+        repo_map_kwargs["persist_cache"] = False
+    rm = _repo_map.build_repo_map(root, **repo_map_kwargs)
     rm = _orient_capsule._apply_ignore_globs(rm, ignore)
     rm = _exclude_output_paths(rm, out_dir=out_dir, index_path=index_path)
     # Task #296. `rm["unreadable_paths"]` (read below) carries only the WALK's failures. Every
@@ -1391,9 +1395,9 @@ def _build_codemap_locked(
     publication.output.write(_COVERAGE_FILENAME, stamp, validate=validate)
     written_files.append(coverage_path)
 
-    result = dict(coverage)
-    result["written_files"] = [str(p) for p in written_files]
-    return result
+    if publication.dry_run:
+        return {**coverage, "written_files": [], "dry_run": True}
+    return {**coverage, "written_files": [str(p) for p in written_files]}
 
 
 def build_codemap_json(path: str | Path = ".", **kwargs: Any) -> str:
