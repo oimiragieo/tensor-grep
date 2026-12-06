@@ -56,6 +56,54 @@ def _stdout_is_json_payload(stdout: str) -> bool:
 
 _DEFAULT_AST_GREP_COMMAND_TIMEOUT_SECONDS = 60.0
 _AST_GREP_COMMAND_TIMEOUT_ENV = "TG_AST_GREP_TIMEOUT_SECONDS"
+# Windows CreateProcessW rejects command lines longer than 32,767 UTF-16 code units
+# (including the terminating NUL) with WinError 206. Keep each ast-grep invocation
+# comfortably below that limit across all platforms.
+_MAX_COMMAND_LINE_CHARS = 24_000
+
+
+def _utf16_command_line_units(cmd: list[str]) -> int:
+    # Include +1 for the terminating UTF-16 NUL code unit required by CreateProcessW.
+    return len(subprocess.list2cmdline(cmd).encode("utf-16-le")) // 2 + 1
+
+
+def _batch_file_paths(
+    base_cmd: list[str],
+    file_paths: list[str],
+    *,
+    max_command_chars: int = _MAX_COMMAND_LINE_CHARS,
+) -> list[list[str]]:
+    if not file_paths:
+        if _utf16_command_line_units(base_cmd) > max_command_chars:
+            raise BackendExecutionError(
+                f"ast-grep base command exceeds the {max_command_chars} UTF-16 code-unit limit"
+            )
+        return [[]]
+
+    base_units = _utf16_command_line_units(base_cmd)
+    batches: list[list[str]] = []
+    current_batch: list[str] = []
+    current_units = base_units
+
+    for path in file_paths:
+        # +1 accounts for the separating space inserted by list2cmdline.
+        arg_units = len(subprocess.list2cmdline([path]).encode("utf-16-le")) // 2 + 1
+        if base_units + arg_units > max_command_chars:
+            raise BackendExecutionError(
+                "ast-grep command with a single file path exceeds the "
+                f"{max_command_chars} UTF-16 code-unit limit"
+            )
+        if current_batch and current_units + arg_units > max_command_chars:
+            batches.append(current_batch)
+            current_batch = [path]
+            current_units = base_units + arg_units
+        else:
+            current_batch.append(path)
+            current_units += arg_units
+
+    if current_batch:
+        batches.append(current_batch)
+    return batches
 
 
 def _is_ast_grep_sg_binary(binary: str) -> bool:
@@ -525,6 +573,64 @@ class AstGrepWrapperBackend(ComputeBackend):
             grouped_results[rule_id] = self._parse_result(json.dumps(items), partial=partial)
         return grouped_results
 
+    @staticmethod
+    def _match_dedup_key(match: MatchLine) -> tuple[object, ...]:
+        start_col: object = None
+        end_col: object = None
+        if isinstance(match.range, dict):
+            start_pos = match.range.get("start")
+            end_pos = match.range.get("end")
+            if isinstance(start_pos, dict):
+                start_col = start_pos.get("column")
+            if isinstance(end_pos, dict):
+                end_col = end_pos.get("column")
+        return (
+            match.file,
+            match.line_number,
+            match.start_byte,
+            match.end_byte,
+            start_col,
+            end_col,
+            match.text,
+        )
+
+    @classmethod
+    def _merge_results(cls, results: list[SearchResult]) -> SearchResult:
+        matches: list[MatchLine] = []
+        seen_matches: set[tuple[object, ...]] = set()
+        matched_files: list[str] = []
+        seen_files: set[str] = set()
+        partial = False
+
+        for batch_result in results:
+            if batch_result.result_incomplete:
+                partial = True
+            for match in batch_result.matches:
+                dedup_key = cls._match_dedup_key(match)
+                if dedup_key in seen_matches:
+                    continue
+                seen_matches.add(dedup_key)
+                matches.append(match)
+                if match.file and match.file not in seen_files:
+                    seen_files.add(match.file)
+                    matched_files.append(match.file)
+
+        merged = SearchResult(
+            matches=matches,
+            matched_file_paths=matched_files,
+            total_files=len(matched_files),
+            total_matches=len(matches),
+            routing_backend="AstGrepWrapperBackend",
+            routing_reason="ast_grep_json",
+            routing_distributed=False,
+            routing_worker_count=1,
+        )
+        if partial:
+            merged.result_incomplete = True
+            merged.incomplete_reason = "ast-grep skipped unreadable paths during the scan"
+            merged.incomplete_reason_class = "unreadable_path"
+        return merged
+
     def search_many(
         self, file_paths: list[str], pattern: str, config: SearchConfig | None = None
     ) -> SearchResult:
@@ -543,17 +649,41 @@ class AstGrepWrapperBackend(ComputeBackend):
             )
 
         try:
-            cmd, context = self._build_command(pattern, file_paths, config=config)
+            stdin_enabled = bool(config.ast_stdin) if config else False
+            if stdin_enabled:
+                cmd, context = self._build_command(pattern, file_paths, config=config)
+                with context:
+                    result = self._run_ast_grep_command(
+                        cmd,
+                        input_text=config.ast_stdin_input if config else None,
+                    )
+                    self._record_pattern_problem(pattern, result, self._effective_lang(config))
+                    partial = self._raise_for_nonzero(result)
+                    return self._cap_to_max_count(
+                        self._parse_result(result.stdout, partial=partial), config
+                    )
+
+            base_cmd, context = self._build_command(pattern, [], config=config)
+            batches = _batch_file_paths(base_cmd, file_paths)
+            if len(batches) == 1:
+                cmd = [*base_cmd, *batches[0]]
+                with context:
+                    result = self._run_ast_grep_command(cmd, input_text=None)
+                    self._record_pattern_problem(pattern, result, self._effective_lang(config))
+                    partial = self._raise_for_nonzero(result)
+                    return self._cap_to_max_count(
+                        self._parse_result(result.stdout, partial=partial), config
+                    )
+
+            batch_results: list[SearchResult] = []
             with context:
-                result = self._run_ast_grep_command(
-                    cmd,
-                    input_text=config.ast_stdin_input if config and config.ast_stdin else None,
-                )
-                self._record_pattern_problem(pattern, result, self._effective_lang(config))
-                partial = self._raise_for_nonzero(result)
-                return self._cap_to_max_count(
-                    self._parse_result(result.stdout, partial=partial), config
-                )
+                for batch in batches:
+                    cmd = [*base_cmd, *batch]
+                    result = self._run_ast_grep_command(cmd, input_text=None)
+                    self._record_pattern_problem(pattern, result, self._effective_lang(config))
+                    partial = self._raise_for_nonzero(result)
+                    batch_results.append(self._parse_result(result.stdout, partial=partial))
+            return self._cap_to_max_count(self._merge_results(batch_results), config)
         except BackendExecutionError:
             raise
         except Exception as e:

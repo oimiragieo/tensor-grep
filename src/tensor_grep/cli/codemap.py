@@ -1130,7 +1130,7 @@ def _build_codemap_locked(
         max_repo_files=max_repo_files,
         deadline_monotonic=deadline_monotonic,
         exclude_files=metadata,
-        **({"persist_cache": False} if publication.dry_run else {}),
+        persist_cache=not publication.dry_run,
     )
     rm = _orient_capsule._apply_ignore_globs(rm, ignore)
     rm = _exclude_output_paths(rm, out_dir=out_dir, index_path=index_path)
