@@ -48,8 +48,6 @@ _TG_SCAN_ACTIONS = _tool_contract.TG_SCAN_ACTIONS
 _TG_SESSION_ACTIONS = _tool_contract.TG_SESSION_ACTIONS
 register_mcp_tool = _tool_contract.register_mcp_tool
 
-_MCP_SERVER_MODULE = "tensor_grep.cli.mcp_server"
-
 if TYPE_CHECKING:
     from tensor_grep.cli import mcp_server as _self
 else:
@@ -60,9 +58,9 @@ else:
         __slots__ = ()
 
         def __getattr__(self, name: str) -> Any:
-            module = sys.modules.get(_MCP_SERVER_MODULE)
+            module = sys.modules.get("tensor_grep.cli.mcp_server")
             if module is None:
-                module = importlib.import_module(_MCP_SERVER_MODULE)
+                module = importlib.import_module("tensor_grep.cli.mcp_server")
             return getattr(module, name)
 
     _self = _McpServerModuleProxy()

@@ -1971,5 +1971,6 @@ def test_diff_impact_help_clarifies_ref_vs_path() -> None:
 
     res = CliRunner().invoke(app, ["diff-impact", "--help"])
     assert res.exit_code == 0, res.output
-    assert "--path" in res.output
-    assert "Not a filesystem path" in res.output
+    normalized = " ".join(res.output.split())
+    assert "--path" in normalized
+    assert "Not a filesystem path" in normalized
