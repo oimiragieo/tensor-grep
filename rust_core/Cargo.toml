@@ -1,6 +1,6 @@
 [package]
 name = "tensor_grep_rs"
-version = "2.1.3"
+version = "2.1.4"
 edition = "2021"
 description = "Rust core engine and native CLI for tensor-grep"
 license = "Apache-2.0"
