@@ -34,8 +34,21 @@ from typing import Any
 from tensor_grep.cli.dogfood import _terminate_process_tree
 from tensor_grep.cli.frontdoor_hops import probe_env
 
-# In Docker/venv `tg` is on PATH; TG_BIN lets you point at a specific binary for local verification.
-TG = os.environ.get("TG_BIN") or shutil.which("tg") or "tg"
+
+def _resolve_default_tg_binary() -> str:
+    """Prefer explicit TG_BIN, then a sibling tg binary next to sys.executable, then PATH."""
+    explicit = os.environ.get("TG_BIN")
+    if explicit:
+        return explicit
+    exe_name = "tg.exe" if os.name == "nt" else "tg"
+    sibling = Path(sys.executable).parent / exe_name
+    if sibling.is_file():
+        return str(sibling)
+    return shutil.which("tg") or "tg"
+
+
+# In Docker/venv `tg` is next to sys.executable or on PATH; TG_BIN overrides explicitly.
+TG = _resolve_default_tg_binary()
 _RESULTS: list[tuple[bool, str, int, str]] = []
 _SKIPS: list[str] = []
 _DEADLINE = float("inf")
@@ -402,7 +415,8 @@ def main() -> int:
         # the coverage gap that let two doors drift apart; closing that is a separate slice with a
         # public-output decision in it, not something to silently pick a winner for here.
         check("version", ["--version"], must_match=r"\b(?:tg|tensor-grep) \d+\.\d+\.\d+")
-        check("CLI command inventory", ["--help"], must_contain="dogfood")
+        check("CLI core help", ["--help"], must_contain="search")
+        check("CLI command inventory", ["--help-all"], must_contain="dogfood")
         query_file = Path(td) / "query.sql"
         query_file.write_text("SELECT 1 AS probe", encoding="utf-8-sig")
         check(

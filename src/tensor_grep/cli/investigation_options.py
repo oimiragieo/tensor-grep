@@ -90,23 +90,27 @@ def apply_semantic_zero_match_bm25_fallback(
     corpus_chunk_cap: int,
     set_fallback_reason_fn: object,
 ) -> None:
-    """Populate BM25 lexical hits when ``tg search --semantic`` found 0 literal regex matches."""
-    from tensor_grep.core.retrieval_dense import dense_available
+    """Populate hybrid (or BM25 fallback) hits when ``tg search --semantic`` found 0 regex matches."""
+    from tensor_grep.core.retrieval_dense import (
+        DenseIndex,
+        DenseUnavailableError,
+        dense_available,
+        load_preferred_dense_model,
+    )
 
     available, _reason = dense_available()
-    if available:
-        return
-    if callable(set_fallback_reason_fn):
+    if not available and callable(set_fallback_reason_fn):
         set_fallback_reason_fn(all_results)
     if not candidate_files_ordered:
         return
-    from tensor_grep.core.reranker import select_deduplicated_find_matches
+    from tensor_grep.core.reranker import rank_chunks, select_deduplicated_find_matches
     from tensor_grep.core.result import MatchLine
     from tensor_grep.core.retrieval_bm25 import Bm25Index
     from tensor_grep.core.retrieval_chunker import Chunk, chunk_file
     from tensor_grep.core.retrieval_lexical import split_terms
 
     chunks: list[Chunk] = []
+    corpus_cap_exceeded = False
     for file_path in candidate_files_ordered:
         try:
             file_chunks = chunk_file(file_path)
@@ -114,15 +118,66 @@ def apply_semantic_zero_match_bm25_fallback(
             continue
         chunks.extend(file_chunks)
         if len(chunks) > corpus_chunk_cap:
+            corpus_cap_exceeded = True
             break
     if not chunks:
         return
     query_terms = set(split_terms(pattern))
-    if not query_terms:
-        return
     top_k = max_count if (max_count is not None and max_count > 0) else 20
-    ranked = Bm25Index(chunks).query(pattern, top_k=top_k)
-    if not ranked:
+    bm25_index = Bm25Index(chunks)
+    dense_index: DenseIndex | None = None
+    if corpus_cap_exceeded:
+        reason = (
+            "semantic ranking unavailable: corpus chunk cap "
+            f"({corpus_chunk_cap}) exceeded across the candidate file set -- narrow "
+            "the search to fewer files for a semantic rerank"
+        )
+        all_results.rank_fallback_reason = (
+            f"{all_results.rank_fallback_reason}; {reason}"
+            if all_results.rank_fallback_reason
+            else reason
+        )
+        sys.stderr.write(f"tg: {reason}\n")
+    elif available:
+        try:
+            model, dense_meta = load_preferred_dense_model()
+            if dense_meta.get("fallback_reason"):
+                reason = str(dense_meta["fallback_reason"])
+                all_results.rank_fallback_reason = reason
+                sys.stderr.write(f"tg: {reason}\n")
+            dense_index = DenseIndex(chunks, model)
+        except DenseUnavailableError as exc:
+            all_results.rank_fallback_reason = str(exc)
+            sys.stderr.write(f"tg: {exc}\n")
+
+    if dense_index is not None:
+        try:
+            fused_order, rank_fallback = rank_chunks(
+                pattern,
+                chunks,
+                bm25_index=bm25_index,
+                dense_index=dense_index,
+                late_reranker=None,
+            )
+            if rank_fallback:
+                all_results.rank_fallback_reason = (
+                    f"{all_results.rank_fallback_reason}; {rank_fallback}"
+                    if all_results.rank_fallback_reason
+                    else rank_fallback
+                )
+            ranked_indices = fused_order
+        except DenseUnavailableError as exc:
+            _note_late_rerank_degraded(all_results, str(exc))
+            dense_index = None
+            if not query_terms:
+                return
+            ranked_indices = [idx for idx, _ in bm25_index.query(pattern, top_k=len(chunks))]
+    else:
+        if not query_terms:
+            return
+        ranked_indices = [idx for idx, _ in bm25_index.query(pattern, top_k=len(chunks))]
+
+    if not ranked_indices:
         return
 
     def _rep_line(chunk: Chunk, terms: set[str]) -> tuple[int, str]:
@@ -134,7 +189,7 @@ def apply_semantic_zero_match_bm25_fallback(
 
     matches, _ = select_deduplicated_find_matches(
         chunks,
-        [idx for idx, _ in ranked],
+        ranked_indices,
         query_terms,
         limit=top_k,
         why_ranked=False,
@@ -154,4 +209,6 @@ def apply_semantic_zero_match_bm25_fallback(
         all_results.match_counts_by_file[match.file] = (
             all_results.match_counts_by_file.get(match.file, 0) + 1
         )
-    all_results.routing_reason = "semantic_bm25_fallback"
+    all_results.routing_reason = (
+        "semantic_hybrid_fallback" if dense_index is not None else "semantic_bm25_fallback"
+    )

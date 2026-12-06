@@ -1888,3 +1888,26 @@ def test_reserved_top_level_commands_disjoint_and_refuse_cleanly(parity_env: Pat
             assert help_res.returncode == 2
             assert help_res.stdout.strip() == ""
             assert f"error: unknown command '{reserved}'" in help_res.stderr
+
+
+def test_search_index_flag_does_not_leak_to_ripgrep(tmp_path: Path) -> None:
+    """TG-03: --index must be registered in bootstrap._TG_ONLY_SEARCH_FLAGS and never leak to rg."""
+    from tensor_grep.cli import bootstrap
+
+    assert "--index" in bootstrap._TG_ONLY_SEARCH_FLAGS
+    assert bootstrap._can_delegate_to_native_tg_search(["--index", "create_invoice", str(tmp_path)])
+
+    sample = tmp_path / "invoice.py"
+    sample.write_text("def create_invoice(amount):\n    return amount\n", encoding="utf-8")
+
+    # Python bootstrap front door with native binary disabled must NOT leak --index to rg.
+    env = os.environ.copy()
+    env["TG_DISABLE_NATIVE_TG"] = "1"
+    py_res = _run_and_decode(
+        [sys.executable, "-m", "tensor_grep", "search", "--index", "create_invoice", str(tmp_path)],
+        env=env,
+    )
+    assert py_res.returncode == 0, py_res.stderr
+    assert "unrecognized flag" not in py_res.stderr
+    assert "falling back to unindexed search" in py_res.stderr
+    assert "create_invoice" in py_res.stdout

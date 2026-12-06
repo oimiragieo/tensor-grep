@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import itertools
 import json
 import os
@@ -50,7 +51,19 @@ register_mcp_tool = _tool_contract.register_mcp_tool
 if TYPE_CHECKING:
     from tensor_grep.cli import mcp_server as _self
 else:
-    _self = sys.modules["tensor_grep.cli.mcp_server"]
+
+    class _McpServerModuleProxy:
+        """Forwards attribute reads to ``tensor_grep.cli.mcp_server`` at call time."""
+
+        __slots__ = ()
+
+        def __getattr__(self, name: str) -> Any:
+            module = sys.modules.get("tensor_grep.cli.mcp_server")
+            if module is None:
+                module = importlib.import_module("tensor_grep.cli.mcp_server")
+            return getattr(module, name)
+
+    _self = _McpServerModuleProxy()
 
 
 def _repo_root() -> Path:

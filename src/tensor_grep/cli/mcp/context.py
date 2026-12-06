@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -58,7 +57,7 @@ register_mcp_tool = _tool_contract.register_mcp_tool
 if TYPE_CHECKING:
     from tensor_grep.cli import mcp_server as _self
 else:
-    _self = sys.modules["tensor_grep.cli.mcp_server"]
+    from tensor_grep.cli.mcp.security import _self
 
 _AGENT_ROUTING_REASON = "agent-context-capsule"
 

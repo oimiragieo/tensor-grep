@@ -1126,3 +1126,54 @@ def test_codemap_reports_partial_when_a_post_walk_path_becomes_unreadable(
     # The remediation must NOT send the reader to a budget knob: no --max-repo-files or
     # --deadline increase makes an unreadable path readable (#283 / #757 wrong-knob class).
     assert "will NOT fix this" in coverage["remediation"]
+
+
+def test_codemap_dry_run_and_no_write_do_not_create_output_files(tmp_path: Path) -> None:
+    repo = _copy_fixture(tmp_path)
+    out_dir = repo / "docs" / "code-map"
+    cache_dir = repo / ".tg_cache"
+    assert not out_dir.exists()
+    assert not cache_dir.exists()
+    before_tree = sorted(p.relative_to(repo).as_posix() for p in repo.rglob("*"))
+
+    for flag in ("--dry-run", "--no-write"):
+        res = CliRunner().invoke(app, ["codemap", str(repo), flag, "--json"])
+        assert res.exit_code == 0, res.output
+        payload = json.loads(res.stdout)
+        assert payload["dry_run"] is True
+        assert payload["written_files"] == []
+        assert payload["files_total"] > 0
+        assert payload["symbols_total"] > 0
+        assert not out_dir.exists(), f"{flag} must not create {out_dir}"
+        assert not cache_dir.exists(), f"{flag} must not create {cache_dir}"
+        after_tree = sorted(p.relative_to(repo).as_posix() for p in repo.rglob("*"))
+        assert after_tree == before_tree, f"{flag} created unexpected files in repo tree"
+
+
+def test_codemap_dry_run_passes_no_optional_locks_to_revision_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _copy_fixture(tmp_path)
+    calls: list[dict[str, object]] = []
+    original = _codemap._evidence_receipt._repo_revision_identity
+
+    def spy(root: Path, **kwargs: object) -> dict[str, object]:
+        calls.append(dict(kwargs))
+        return original(root, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(_codemap._evidence_receipt, "_repo_revision_identity", spy)
+    build_codemap(repo, dry_run=True)
+    assert len(calls) == 1
+    assert calls[0].get("no_optional_locks") is True
+
+    build_codemap(repo, dry_run=False)
+    assert len(calls) == 2
+    assert calls[1].get("no_optional_locks") is False
+
+
+def test_codemap_help_documents_default_writes_and_dry_run() -> None:
+    res = CliRunner().invoke(app, ["codemap", "--help"])
+    assert res.exit_code == 0, res.output
+    assert "--dry-run" in res.output
+    assert "--no-write" in res.output
+    assert "docs/code-map" in res.output

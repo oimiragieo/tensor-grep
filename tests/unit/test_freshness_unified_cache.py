@@ -366,3 +366,49 @@ def test_post_walk_unreadable_source_fails_closed_across_merkle_and_freshness(
         assert fresh_payload["result_incomplete"] is True
         cov_payload = coverage.check_coverage(repo)
         assert cov_payload["complete"] is False
+
+
+def test_freshness_separates_stale_session_count_from_unified_cache_stale(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import tensor_grep.cli.session_store as session_store
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".git").mkdir()
+    mod_py = repo / "mod.py"
+    mod_py.write_text("def alpha() -> int:\n    return 1\n", encoding="utf-8")
+
+    _seed_unified_cache(repo, [mod_py])
+    # Mutate mod.py so unified_cache becomes stale.
+    mod_py.write_text("def alpha() -> int:\n    return 2\n", encoding="utf-8")
+    st = mod_py.stat()
+    os.utime(mod_py, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+
+    class _Rec:
+        def __init__(self, sid: str) -> None:
+            self.session_id = sid
+
+    monkeypatch.setattr(
+        session_store,
+        "list_sessions",
+        lambda _p: [_Rec("session-current"), _Rec("session-stale")],
+    )
+    monkeypatch.setattr(
+        session_store,
+        "get_session",
+        lambda sid, _p: {"id": sid},
+    )
+
+    def _check_session(payload: dict, **_kw) -> None:
+        if payload["id"] == "session-stale":
+            raise session_store.SessionStaleError("modified")
+
+    monkeypatch.setattr(session_store, "_ensure_session_not_stale", _check_session)
+
+    payload = check_freshness(repo)
+    assert payload["session_count"] == 2
+    assert payload["stale_session_count"] == 1
+    assert payload["unified_cache_stale"] is True
+    # Backward-compatible aggregate still counts both stale session and stale unified_cache.
+    assert payload["stale_count"] == 2

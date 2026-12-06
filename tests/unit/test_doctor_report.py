@@ -203,3 +203,93 @@ def test_doctor_payload_and_gpu_probe_strip_windows_extended_prefix(
     assert probe_cmd is not None
     assert "\\\\?\\" not in probe_cmd
     assert probe_cmd.startswith(str(fake_bin))
+
+
+def test_render_doctor_payload_summarizes_multiline_lsp_last_error_and_venv_drift_hint() -> None:
+    multiline_err = (
+        "System.InvalidOperationException: csharp-ls failed to load MSBuild\n"
+        "   at CSharpLanguageServer.Program.Main(String[] args)\n"
+        "   at System.Threading.Tasks.Task.Execute()"
+    )
+    base_payload: dict[str, object] = {
+        "version": "2.1.3",
+        "platform": "win32",
+        "python_executable": "C:/repo/.venv/Scripts/python.exe",
+        "python_version": "3.13.0",
+        "invoked_as": "tg",
+        "root": "C:/repo",
+        "python_package_version_status": "stale_editable",
+        "checkout_environment": {"status": "stale_editable", "root": "C:/repo"},
+        "session_daemon": {"running": False},
+        "lsp": {
+            "enabled": True,
+            "lsp_proof": False,
+            "providers": [
+                {
+                    "language": "csharp",
+                    "available": False,
+                    "running": False,
+                    "health_status": "unhealthy",
+                    "health_check": "failed",
+                    "lsp_proof": False,
+                    "command_source": "path",
+                    "command": ["csharp-ls"],
+                    "last_error": multiline_err,
+                }
+            ],
+        },
+    }
+    rendered = doctor_payload._render_doctor_payload(base_payload)
+    assert "System.InvalidOperationException: csharp-ls failed to load MSBuild" in rendered
+    assert "run with --json for full error" in rendered
+    assert "at CSharpLanguageServer.Program.Main" not in rendered
+    assert (
+        "uv pip install --python C:/repo/.venv/Scripts/python.exe --no-deps --reinstall C:/repo"
+        in rendered
+    )
+    # JSON payload itself retains full multi-line detail untouched.
+    assert base_payload["lsp"]["providers"][0]["last_error"] == multiline_err  # type: ignore[index]
+
+    # version_mismatch with interpreter belonging to the selected checkout emits targeted reinstall hint.
+    checkout_mismatch = {
+        **base_payload,
+        "python_package_version_status": "version_mismatch",
+        "checkout_environment": {"status": "current", "root": "C:/repo"},
+    }
+    rendered_checkout_mismatch = doctor_payload._render_doctor_payload(checkout_mismatch)
+    assert (
+        "uv pip install --python C:/repo/.venv/Scripts/python.exe --no-deps --reinstall C:/repo"
+        in rendered_checkout_mismatch
+    )
+
+    # version_mismatch with unrelated_environment defers to checkout_environment guidance.
+    unrelated_mismatch = {
+        **base_payload,
+        "python_executable": "D:/other/.venv/Scripts/python.exe",
+        "python_package_version_status": "version_mismatch",
+        "checkout_environment": {
+            "status": "unrelated_environment",
+            "root": "C:/repo",
+            "remediation": "Use checkout .venv instead.",
+        },
+    }
+    rendered_unrelated = doctor_payload._render_doctor_payload(unrelated_mismatch)
+    assert "python_package_version_status: version_mismatch" in rendered_unrelated
+    assert "uv pip install" not in rendered_unrelated
+    assert "checkout_environment: unrelated_environment" in rendered_unrelated
+    assert "checkout_environment_remediation: Use checkout .venv instead." in rendered_unrelated
+
+    # stale_editable from a DIFFERENT checkout must NOT recommend reinstalling the selected checkout.
+    cross_checkout_stale = {
+        **base_payload,
+        "python_executable": "D:/other-checkout/.venv/Scripts/python.exe",
+        "python_package_version_status": "stale_editable",
+        "checkout_environment": {
+            "status": "unrelated_environment",
+            "root": "C:/repo",
+            "remediation": "Use checkout .venv instead.",
+        },
+    }
+    rendered_cross = doctor_payload._render_doctor_payload(cross_checkout_stale)
+    assert "python_package_version_status: stale_editable" in rendered_cross
+    assert "uv pip install" not in rendered_cross

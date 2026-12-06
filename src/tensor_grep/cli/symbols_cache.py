@@ -368,6 +368,7 @@ class SymbolGeneration:
         max_bytes: int,
         ignore_policy: list[str],
         deadline: float | None,
+        persist_cache: bool = True,
     ) -> None:
         self.root = root
         self.path = root / ".tg_cache" / "symbols_v1" / "metadata.sqlite3"
@@ -375,6 +376,7 @@ class SymbolGeneration:
         self.max_bytes = max_bytes
         self.ignore_policy = ignore_policy
         self.deadline = deadline
+        self.persist_cache = persist_cache
         self.connection: sqlite3.Connection | None = None
         self.entries: dict[str, tuple[str, str]] = {}
         self.files: dict[str, tuple[str, str]] = {}
@@ -389,6 +391,9 @@ class SymbolGeneration:
         self._dir_ignore_cache: dict[Path, tuple[str, str] | None] = {}
         self._parser_available_cache: dict[str, bool] = {}
         self._options_cache: dict[tuple[Path, str], dict[str, Any]] = {}
+        if not persist_cache:
+            self.cache_status = "not-persisted: read-only"
+            return
         if deadline is not None and time.monotonic() >= deadline:
             self.cache_status = "not-persisted: deadline exceeded"
             return
@@ -569,7 +574,9 @@ class SymbolGeneration:
             for path, (digest, _) in self.files.items():
                 record_content_receipt_digest(path, digest)
             merkle = _digest(_json(sorted(self.files.items())).encode())
-            if self.deadline is not None and time.monotonic() >= self.deadline:
+            if not self.persist_cache:
+                self.cache_status = "not-persisted: read-only"
+            elif self.deadline is not None and time.monotonic() >= self.deadline:
                 self.cache_status = "not-persisted: deadline exceeded"
             elif self.signing_key is not None:
                 self._persist(merkle, complete)

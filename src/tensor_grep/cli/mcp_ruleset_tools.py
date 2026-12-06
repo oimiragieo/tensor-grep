@@ -177,7 +177,7 @@ def tg_ruleset_scan(
             snapshot_admission_context = snapshot_admission()
             retain_slot = snapshot_admission_context.__enter__()
             snapshot_owner = tempfile.TemporaryDirectory(prefix="tensor-grep-mcp-scan-")
-            snapshot_dir = Path(snapshot_owner.name)
+            snapshot_dir = Path(snapshot_owner.name).resolve()
             source_path_map, scope_is_dir = _snapshot_ruleset_scope(
                 trusted_root,
                 original_scan_root,

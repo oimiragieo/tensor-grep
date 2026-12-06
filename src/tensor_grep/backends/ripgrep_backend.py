@@ -834,7 +834,7 @@ class RipgrepBackend(ComputeBackend):
             #
             # `test_quiet_survives_rg_passthrough.py` guards the placement now, and its control arm
             # asserts the three parsing consumers do NOT receive `-q`.
-            cmd.append("-q")
+            cmd.insert(1, "-q")
         try:
             result = run_subprocess(
                 cmd,

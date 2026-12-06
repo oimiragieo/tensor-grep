@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import sys
 from typing import TYPE_CHECKING, Any, cast
 
 from mcp import types
@@ -55,7 +54,7 @@ register_mcp_tool = _tool_contract.register_mcp_tool
 if TYPE_CHECKING:
     from tensor_grep.cli import mcp_server as _self
 else:
-    _self = sys.modules["tensor_grep.cli.mcp_server"]
+    from tensor_grep.cli.mcp.security import _self
 
 _PYTHON_LOCAL_MCP_TOOLS = (
     "tg_rulesets",
@@ -411,8 +410,8 @@ _META_MCP_TOOL_CAPABILITIES: dict[str, dict[str, object]] = {
             },
         },
         "notes": (
-            "Task-shaped meta-tool: list/show cached session data. Source-backed open, refresh, "
-            "and query actions are unavailable until sessions retain a confined source snapshot."
+            "Task-shaped meta-tool: all session actions (including list and show) are currently "
+            "unavailable on MCP until sessions retain a confined source snapshot."
         ),
     },
     "tg_scan": {
@@ -452,6 +451,7 @@ _META_MCP_TOOL_CAPABILITIES: dict[str, dict[str, object]] = {
                 "mutation": False,
                 "embedded_fallback": False,
                 "available": False,
+                "unavailable_reason": "Audit history directory reads are not retained through traversal.",
             },
             "diff": {"native_required": False, "mutation": False, "embedded_fallback": False},
             "bundle_create": {

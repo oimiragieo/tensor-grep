@@ -6,7 +6,6 @@ import contextvars
 import json
 import os
 import stat
-import sys
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -102,7 +101,7 @@ def _mark_workspace_root_receipt_failure(path: str | Path) -> None:
 if TYPE_CHECKING:
     from tensor_grep.cli import mcp_server as _self
 else:
-    _self = sys.modules["tensor_grep.cli.mcp_server"]
+    from tensor_grep.cli.mcp.security import _self
 
 _FIND_ROUTING_BACKEND = "HybridRank"
 _FIND_ROUTING_REASON = "tg-find"

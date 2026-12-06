@@ -1338,6 +1338,23 @@ def test_meta_tool_capabilities_query_index_action_unavailable():
     assert mcp_server._MCP_TOOL_CAPABILITIES["tg_query"]["native_required"] is False
 
 
+def test_tg_mcp_capabilities_marks_coverage_session_list_and_audit_history_unavailable():
+    from tensor_grep.cli import mcp_server
+
+    payload = json.loads(mcp_server.tg_mcp_capabilities())
+    tools = {tool["name"]: tool for tool in payload["tools"]}
+
+    assert tools["tg_coverage"]["mode"] == "unavailable"
+    assert tools["tg_coverage"]["available"] is False
+
+    assert tools["tg_session"]["actions"]["list"]["available"] is False
+    assert tools["tg_session"]["actions"]["list"]["unavailable_reason"]
+    assert "all session actions" in str(tools["tg_session"]["notes"]).lower()
+
+    assert tools["tg_audit"]["actions"]["history"]["available"] is False
+    assert tools["tg_audit"]["actions"]["history"]["unavailable_reason"]
+
+
 def test_meta_tool_capabilities_rewrite_apply_action_is_mutation():
     from tensor_grep.cli import mcp_server
 

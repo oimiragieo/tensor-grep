@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import stat
+import sys
 import tempfile
 import threading
 from collections.abc import Callable, Iterator
@@ -79,7 +80,9 @@ def confined_mcp_snapshot(
     with snapshot_admission() as retain_slot:
         temporary = tempfile.TemporaryDirectory(prefix="tensor-grep-mcp-scan-")
         try:
-            snapshot_root = Path(temporary.name)
+            # Resolve 8.3 short paths (e.g. RUNNER~1 -> runneradmin on Windows) so
+            # downstream Path.resolve() results match snapshot_root during path remapping.
+            snapshot_root = Path(temporary.name).resolve()
             path_map, is_directory = _snapshot_ruleset_scope(
                 trusted_root,
                 source,
@@ -102,23 +105,38 @@ def _windows_filetime_ns(value: int) -> int:
     return (value - 116_444_736_000_000_000) * 100
 
 
+def _windows_volume_matches_stat_dev(handle_volume: int, stat_dev: int) -> bool:
+    """Compare 64-bit FILE_ID_INFO VolumeSerialNumber with os.stat().st_dev.
+
+    CPython < 3.12 on Windows truncates st_dev to the low 32 bits; CPython >= 3.12
+    reports the full 64-bit volume serial number.
+    """
+    if sys.platform == "win32" and sys.version_info < (3, 12):
+        return (handle_volume & 0xFFFFFFFF) == stat_dev
+    return handle_volume == stat_dev
+
+
 def _windows_entry_matches_stat(entry: _WindowsSnapshotEntry, info: os.stat_result) -> bool:
     attributes = getattr(info, "st_file_attributes", None)
     if attributes is None:
         return False
+    is_dir = stat.S_ISDIR(info.st_mode)
     return (
         entry.file_id == info.st_ino
-        and entry.end_of_file == info.st_size
+        # NTFS FileIdBothDirectoryInfo reports EndOfFile == 0 for directories while os.lstat()
+        # reports st_size == 4096 (or index-allocation size) once a directory has an index.
+        and (is_dir or entry.end_of_file == info.st_size)
         and entry.file_attributes == attributes
-        and bool(entry.file_attributes & 0x10) == stat.S_ISDIR(info.st_mode)
-        and _windows_filetime_ns(entry.creation_time) == info.st_ctime_ns
+        and bool(entry.file_attributes & 0x10) == is_dir
+        and info.st_ctime_ns
+        in (
+            _windows_filetime_ns(entry.creation_time),
+            _windows_filetime_ns(entry.change_time),
+        )
         # Windows directory enumeration may report the directory's creation/write times
         # without reflecting later child creation, while os.stat reports the updated directory
         # mtime. Directory children are identity-bound separately when recursively opened.
-        and (
-            stat.S_ISDIR(info.st_mode)
-            or _windows_filetime_ns(entry.last_write_time) == info.st_mtime_ns
-        )
+        and (is_dir or _windows_filetime_ns(entry.last_write_time) == info.st_mtime_ns)
     )
 
 
@@ -300,7 +318,7 @@ def _read_windows_snapshot_file(
             opened_entry_identity = winsec.file_id_info(handle)
             if (
                 opened_entry_identity is None
-                or (opened_entry_identity[0] & ((1 << 32) - 1)) != expected.st_dev
+                or not _windows_volume_matches_stat_dev(opened_entry_identity[0], expected.st_dev)
                 or (opened_entry_identity[1] & ((1 << 64) - 1)) != expected_entry.file_id
             ):
                 raise OSError("ruleset file ID differs from directory enumeration")
@@ -317,11 +335,15 @@ def _read_windows_snapshot_file(
         descriptor = msvcrt_mod.open_osfhandle(handle, os.O_RDONLY | getattr(os, "O_BINARY", 0))
         handle = None
         opened = os.fstat(descriptor)
-        identity = (expected.st_dev, expected.st_ino, expected.st_size, expected.st_mtime_ns)
+        st_dev_matches = opened.st_dev == expected.st_dev or (
+            sys.platform == "win32" and opened.st_dev == (expected.st_dev & 0xFFFFFFFF)
+        )
         if (
             not stat.S_ISREG(opened.st_mode)
             or opened.st_nlink != 1
-            or (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns) != identity
+            or not st_dev_matches
+            or (opened.st_ino, opened.st_size, opened.st_mtime_ns)
+            != (expected.st_ino, expected.st_size, expected.st_mtime_ns)
             or (
                 expected_entry is not None
                 and not _windows_entry_matches_stat(expected_entry, opened)
@@ -353,7 +375,8 @@ def _read_windows_snapshot_file(
         if (
             len(raw) > limit
             or len(raw) != expected.st_size
-            or (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) != identity
+            or (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
+            != (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns)
             or (
                 expected_entry is not None
                 and not _windows_entry_matches_stat(expected_entry, after)
@@ -404,14 +427,13 @@ def _open_windows_snapshot_directory(
         winsec.close_handle(handle)
         raise OSError("Windows directory snapshots require NTFS file identity semantics")
     identity = winsec.file_id_info(handle)
-    legacy_volume_mask = (1 << 32) - 1
     legacy_inode_mask = (1 << 64) - 1
     if (
         identity is None
         or (
             expected is not None
             and (
-                (identity[0] & legacy_volume_mask) != expected.st_dev
+                not _windows_volume_matches_stat_dev(identity[0], expected.st_dev)
                 or (identity[1] & legacy_inode_mask) != expected.st_ino
             )
         )
@@ -433,12 +455,16 @@ def _open_windows_snapshot_directory(
             actual_metadata = metadata
             is_directory_entry = bool(expected_entry.file_attributes & 0x10)
             if is_directory_entry:
-                # Directory last-write/change times can lag or change as descendants are created;
-                # the opened handle still must agree on its 128-bit FILE_ID_INFO, creation time,
-                # type, attributes, and size. Child names are independently enumerated by this held
-                # handle and their own identities are checked before open.
+                # Directory last-write/change times can lag or change as descendants are created,
+                # and NTFS FileIdBothDirectoryInfo reports EndOfFile == 0 for directories while
+                # FileStandardInfo on the opened handle reports the index-allocation size (e.g.
+                # 4096). The opened handle still must agree on its 128-bit FILE_ID_INFO, creation
+                # time, attributes, and directory flag. Child names are independently enumerated by
+                # this held handle and their own identities are checked before open.
                 same_metadata = (
-                    metadata[0] == expected_metadata[0] and metadata[3:] == expected_metadata[3:]
+                    metadata[0] == expected_metadata[0]
+                    and metadata[3] == expected_metadata[3]
+                    and metadata[5] == expected_metadata[5]
                 )
             else:
                 same_metadata = actual_metadata == expected_metadata
@@ -633,7 +659,9 @@ def _snapshot_ruleset_scope(
                         parent_identity = winsec.file_id_info(handle)
                         if (
                             parent_identity != expected_entry_identity[2:4]
-                            or info.st_dev != (expected_entry_identity[0] & ((1 << 32) - 1))
+                            or not _windows_volume_matches_stat_dev(
+                                expected_entry_identity[0], info.st_dev
+                            )
                             or info.st_ino != (expected_entry_identity[1] & ((1 << 64) - 1))
                             or not stat.S_ISREG(info.st_mode)
                             or stat.S_IFMT(info.st_mode) != expected_entry_identity[4]

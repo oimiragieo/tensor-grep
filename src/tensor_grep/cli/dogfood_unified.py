@@ -18,6 +18,20 @@ from tensor_grep.cli.dogfood import (
 )
 
 
+def _resolve_invoked_tg_binary() -> str | None:
+    """Return the currently invoked tg binary or sibling tg next to sys.executable."""
+    exe_names = {"tg.exe", "tg"} if os.name == "nt" else {"tg"}
+    if sys.argv:
+        argv0 = Path(sys.argv[0])
+        if argv0.name.lower() in exe_names and argv0.is_file():
+            return os.path.abspath(argv0)
+    exe_name = "tg.exe" if os.name == "nt" else "tg"
+    sibling = Path(sys.executable).parent / exe_name
+    if sibling.is_file():
+        return os.path.abspath(sibling)
+    return None
+
+
 def run_unified_dogfood(
     *, features: bool = False, all_checks: bool = False, **kwargs: Any
 ) -> tuple[int, dict[str, Any]]:
@@ -46,8 +60,8 @@ def run_unified_dogfood(
             # No trusted selected-checkout version; the runner still checks installed metadata.
             checkout_version_error = str(exc)
     env = dict(os.environ)
-    # The caller's explicit selection always wins over PATH discovery in the packaged runner.
-    selected = env.get("TG_BIN") or env.get("TG_NATIVE_TG_BINARY")
+    # Explicit selection wins, then the invoked/venv tg binary, before PATH discovery.
+    selected = env.get("TG_BIN") or env.get("TG_NATIVE_TG_BINARY") or _resolve_invoked_tg_binary()
     if selected:
         env["TG_BIN"] = selected
     command = [

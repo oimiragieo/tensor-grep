@@ -484,11 +484,11 @@ def sql_command(
 ) -> None:
     """Query AST symbols and imports across a codebase using structured SQL in a read-only sandbox.
 
-    Two tables: ``symbols(file, symbol, kind, line, end_line, language, signature)`` and
-    ``imports(file, module, line, resolved_file)`` (``resolved_file`` is NULL when the import is
-    external or the language's resolver has no manifest to resolve against). JOIN them on
-    ``file`` to find, e.g., which of a file's own symbols use a given import:
-    ``SELECT s.symbol, i.module FROM symbols s JOIN imports i ON s.file = i.file``.
+    Tables:
+    - symbols(file, symbol, kind, line, end_line, language, signature)
+    - imports(file, module, line, resolved_file)  (resolved_file is NULL when external or unresolved)
+
+    Example JOIN: SELECT s.symbol, i.module FROM symbols s JOIN imports i ON s.file = i.file
     """
     import sqlite3
     import time

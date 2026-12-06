@@ -179,14 +179,17 @@ GOLDEN_SET: list[dict[str, Any]] = [
     },
     {
         "task": "the ripgrep subprocess timeout configuration",
-        "expected_files": ["cli/subprocess_policy.py"],
+        "expected_files": ["cli/subprocess_policy.py", "backends/ripgrep_backend.py"],
         "expected_symbols": [
             "configured_subprocess_timeout_seconds",
             "configured_ripgrep_timeout_seconds",
         ],
         "notes": (
-            "subprocess_policy.py defines configured_ripgrep_timeout_seconds/run_subprocess -- "
-            "the one file owning subprocess timeout policy for every backend that shells out."
+            "subprocess_policy.py defines configured_ripgrep_timeout_seconds/run_subprocess, "
+            "and backends/ripgrep_backend.py:20 re-exports configured_ripgrep_timeout_seconds "
+            "and wires every ripgrep subprocess timeout. Repro: on ubuntu-latest py3.12 (main "
+            '518e282) and Windows, `tg prepare src/tensor_grep "the ripgrep subprocess timeout '
+            'configuration"` resolves primary_target to backends/ripgrep_backend.py.'
         ),
     },
     {

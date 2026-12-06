@@ -96,3 +96,97 @@ def test_harness_checks_explicit_sidecar_version(
     else:
         with pytest.raises(RuntimeError, match="sidecar"):
             harness._artifact_identity()
+
+
+def test_dogfood_features_prefers_sibling_venv_binary_over_stale_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import os
+
+    from tensor_grep.cli import dogfood_features as harness
+
+    exe_name = "tg.exe" if os.name == "nt" else "tg"
+    venv_dir = tmp_path / "venv" / "Scripts"
+    venv_dir.mkdir(parents=True)
+    venv_py = venv_dir / ("python.exe" if os.name == "nt" else "python")
+    venv_tg = venv_dir / exe_name
+    venv_py.write_bytes(b"py")
+    venv_tg.write_bytes(b"venv-tg")
+
+    stale_dir = tmp_path / "stale_global"
+    stale_dir.mkdir()
+    stale_tg = stale_dir / exe_name
+    stale_tg.write_bytes(b"stale-tg")
+
+    monkeypatch.delenv("TG_BIN", raising=False)
+    monkeypatch.setattr(harness.sys, "executable", str(venv_py))
+    monkeypatch.setattr(harness.shutil, "which", lambda _name: str(stale_tg))
+
+    assert Path(harness._resolve_default_tg_binary()) == venv_tg
+
+
+def test_dogfood_features_honors_explicit_tg_bin_over_sibling(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import os
+
+    from tensor_grep.cli import dogfood_features as harness
+
+    exe_name = "tg.exe" if os.name == "nt" else "tg"
+    venv_dir = tmp_path / "venv" / "Scripts"
+    venv_dir.mkdir(parents=True)
+    venv_py = venv_dir / ("python.exe" if os.name == "nt" else "python")
+    venv_tg = venv_dir / exe_name
+    venv_py.write_bytes(b"py")
+    venv_tg.write_bytes(b"venv-tg")
+
+    explicit = tmp_path / "explicit_tg"
+    explicit.write_bytes(b"explicit")
+
+    monkeypatch.setenv("TG_BIN", str(explicit))
+    monkeypatch.setattr(harness.sys, "executable", str(venv_py))
+
+    assert harness._resolve_default_tg_binary() == str(explicit)
+
+
+def test_dogfood_features_cli_inventory_uses_help_all(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensor_grep.cli import dogfood_features as harness
+    from tensor_grep.cli import dogfood_regressions
+
+    invoked_args: list[list[str]] = []
+
+    def fake_run(
+        args: list[str], *, extra_env: dict[str, str] | None = None
+    ) -> tuple[int, str, str]:
+        invoked_args.append(list(args))
+        if args == ["--version"]:
+            return 0, "tg 2.0.0\n", ""
+        if args == ["--help"]:
+            return 0, "Commands:\n  search\n", ""
+        if args == ["--help-all"]:
+            return 0, "Commands:\n  search\n  dogfood\n", ""
+        return 0, "{}", ""
+
+    monkeypatch.setattr(harness, "_artifact_identity", lambda: {"version": "2.0.0"})
+    monkeypatch.setattr(
+        harness.subprocess,
+        "run",
+        lambda cmd, **kwargs: subprocess.CompletedProcess(
+            cmd,
+            0,
+            json.dumps({"mcp_tools": ["tg_search"], "mcp_actions": ["search"]}).encode("utf-8"),
+            b"",
+        ),
+    )
+    monkeypatch.setattr(harness, "_run", fake_run)
+    monkeypatch.setattr(dogfood_regressions, "run_regressions", lambda *args, **kwargs: None)
+
+    harness.main()
+
+    assert ["--help"] in invoked_args
+    assert ["--help-all"] in invoked_args
+    results_by_name = {desc: ok for ok, desc, _code, _detail in harness._RESULTS}
+    assert results_by_name["CLI core help"] is True
+    assert results_by_name["CLI command inventory"] is True

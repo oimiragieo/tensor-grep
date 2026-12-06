@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import sys
 from typing import TYPE_CHECKING
 
 from tensor_grep.cli import mcp_checkpoint_label_args as _checkpoint_label_args
@@ -47,7 +46,7 @@ register_mcp_tool = _tool_contract.register_mcp_tool
 if TYPE_CHECKING:
     from tensor_grep.cli import mcp_server as _self
 else:
-    _self = sys.modules["tensor_grep.cli.mcp_server"]
+    from tensor_grep.cli.mcp.security import _self
 
 
 @_register_tool  # type: ignore

@@ -581,11 +581,10 @@ jobs:
     needs: [smoke, changes, ci-cost-os-gate]
     if: github.event_name != 'pull_request' || needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.os }}
-    # The Windows 3.11 lane reached the 45-minute job limit with 11254 tests passing
-    # and no failures (run 37892501396, 2026-10-09), including dependency setup.
+    # The Windows lane reached the 60-minute job limit as the suite grew past 15,200 tests.
     # Keep bounded headroom for the full Windows suite and its accuracy gate;
     # other platforms retain their existing allowance. No matrix expansion.
-    timeout-minutes: ${{ matrix.os == 'windows-latest' && 60 || 45 }}
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 90 || 45 }}
     permissions:
       contents: read
     strategy:

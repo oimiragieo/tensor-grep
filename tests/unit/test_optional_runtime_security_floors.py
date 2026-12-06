@@ -25,11 +25,11 @@ def _dependency_names(dependencies: list[str]) -> set[str]:
 @pytest.mark.parametrize(
     ("extra", "requirement"),
     [
-        ("gpu", "filelock>=4.2.1"),
-        ("gpu-win", "filelock>=4.2.1"),
-        ("bench", "filelock>=4.2.1"),
-        ("nlp", "filelock>=4.2.1"),
-        ("semantic", "filelock>=4.2.1"),
+        ("gpu", "filelock>=4.3.0"),
+        ("gpu-win", "filelock>=4.3.0"),
+        ("bench", "filelock>=4.3.0"),
+        ("nlp", "filelock>=4.3.0"),
+        ("semantic", "filelock>=4.3.0"),
         ("gpu", "setuptools>=84.1.0; python_version >= '3.12'"),
         ("gpu-win", "setuptools>=84.1.0; python_version >= '3.12'"),
         ("bench", "setuptools>=84.1.0; python_version >= '3.12'"),
@@ -43,7 +43,7 @@ def test_Metadata_AffectedExtra_PublishesPatchedFloor(extra: str, requirement: s
     assert requirement in requirements
 
 
-@pytest.mark.parametrize(("name", "floor"), [("filelock", "4.2.1"), ("setuptools", "84.1.0")])
+@pytest.mark.parametrize(("name", "floor"), [("filelock", "4.3.0"), ("setuptools", "84.1.0")])
 def test_Lock_OptionalRuntimeAdvisory_ExcludesAffectedRelease(name: str, floor: str) -> None:
     lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
 
@@ -57,7 +57,7 @@ def test_Constraints_OptionalRuntimeAdvisories_RequirePatchedReleases() -> None:
 
     constraints = metadata["tool"]["uv"]["constraint-dependencies"]
 
-    assert "filelock>=4.2.1" in constraints
+    assert "filelock>=4.3.0" in constraints
     assert "setuptools>=84.1.0" in constraints
 
 

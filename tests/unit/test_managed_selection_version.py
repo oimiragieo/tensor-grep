@@ -343,13 +343,13 @@ def test_ManagedSelectionPublication_WhenSidUnavailable_PreservesSelector(
     candidate_root = _create_generation(root, candidate_generation)
     _write_selection(root, selected_generation, "1.2.3")
     original = (root / "runtime-selection.json").read_bytes()
-    monkeypatch.setattr(session_daemon_winsec, "current_user_sid", lambda: None)
     attempted = [False]
 
     with ExitStack() as held:
         _pin_managed_directory(candidate_root, held)
         _pin_managed_generation_executables(candidate_root, held)
         with index_lock(root / "runtime-selection.json"):
+            monkeypatch.setattr(session_daemon_winsec, "current_user_sid", lambda: None)
             with pytest.raises(RuntimeError, match="selector owner could not be determined"):
                 _publish_managed_generation(root, candidate_generation, "1.2.4", held, attempted)
 

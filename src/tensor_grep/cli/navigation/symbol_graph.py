@@ -17,6 +17,7 @@ def build_repo_map(
     deadline_monotonic: float | None = None,
     _profiling_collector: _repo_map._ProfileCollector | None = None,
     exclude_files: frozenset[_repo_map.Path] = frozenset(),
+    persist_cache: bool = True,
 ) -> dict[str, Any]:
     """Build repository context, optionally excluding exact lexically absolute file paths."""
     root = _repo_map._resolved_input_path(path)
@@ -41,6 +42,7 @@ def build_repo_map(
             max_bytes=_repo_map._max_parse_bytes(),
             ignore_policy=sorted(_repo_map._SKIP_DIR_NAMES),
             deadline=deadline_monotonic,
+            persist_cache=persist_cache,
         )
         payload = _repo_map._envelope(root)
         # Walking and parsing share the deadline; either phase can make the result partial.

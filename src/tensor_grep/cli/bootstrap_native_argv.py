@@ -91,6 +91,7 @@ _TG_DECLARED_LONG_FLAG_NAMES: frozenset[str] = frozenset({
     "ignore-parent",
     "ignore-vcs",
     "include-zero",
+    "index",
     "invert-match",
     "json",
     "lang",

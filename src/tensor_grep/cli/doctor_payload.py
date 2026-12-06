@@ -734,6 +734,53 @@ def _build_doctor_payload(
     return payload
 
 
+def _interpreter_belongs_to_checkout(
+    python_executable: Any,
+    checkout_root: Any,
+    checkout_environment: Any,
+) -> bool:
+    if not isinstance(checkout_environment, dict):
+        return False
+    if checkout_environment.get("status") not in {"current", "stale_editable"}:
+        return False
+    if not isinstance(python_executable, str) or not python_executable:
+        return False
+    root_str = checkout_environment.get("root") or checkout_root
+    if not isinstance(root_str, str) or not root_str:
+        return False
+    try:
+        venv_root = (Path(root_str) / ".venv").resolve()
+        # Resolve only the parent directory so POSIX venv symlinks (.venv/bin/python -> /usr/bin/python3)
+        # are not dereferenced out of the checkout's .venv tree.
+        exe_parent = Path(os.path.abspath(python_executable)).parent.resolve()
+        return exe_parent.is_relative_to(venv_root)
+    except OSError:
+        return False
+
+
+def _format_reinstall_hint_command(python_executable: Any, checkout_root: Any) -> str:
+    def _quote_arg(value: str) -> str:
+        return f'"{value}"' if any(ch.isspace() for ch in value) else value
+
+    parts = ["uv", "pip", "install"]
+    if isinstance(python_executable, str) and python_executable:
+        parts.extend(["--python", _quote_arg(python_executable)])
+    target = _quote_arg(checkout_root) if isinstance(checkout_root, str) and checkout_root else "."
+    parts.extend(["--no-deps", "--reinstall", target])
+    return " ".join(parts)
+
+
+def _summarize_doctor_last_error(last_error: Any) -> str:
+    text = str(last_error)
+    non_empty_lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not non_empty_lines:
+        return text.strip()
+    first = non_empty_lines[0]
+    if len(non_empty_lines) > 1:
+        return f"{first} (...; run with --json for full error)"
+    return first
+
+
 def _render_doctor_payload(payload: dict[str, Any]) -> str:
     lines = [
         "tensor-grep doctor",
@@ -797,6 +844,27 @@ def _render_doctor_payload(payload: dict[str, Any]) -> str:
         lines.append(f"rust_binary_remediation: {rust_binary_remediation}")
     if (status := payload.get("python_package_version_status")) and status != "ok":
         lines.append(f"python_package_version_status: {status}")
+        checkout_env = payload.get("checkout_environment")
+        python_exe = payload.get("python_executable")
+        checkout_root = (
+            checkout_env.get("root")
+            if isinstance(checkout_env, dict) and checkout_env.get("root")
+            else payload.get("root")
+        )
+        if status in {"stale_editable", "version_mismatch"} and _interpreter_belongs_to_checkout(
+            python_exe, checkout_root, checkout_env
+        ):
+            reinstall_cmd = _format_reinstall_hint_command(python_exe, checkout_root)
+            if status == "stale_editable":
+                lines.append(
+                    "  hint: editable package metadata is behind pyproject.toml; "
+                    f"run `{reinstall_cmd}`"
+                )
+            else:
+                lines.append(
+                    "  hint: installed package version differs from checkout pyproject.toml; "
+                    f"run `{reinstall_cmd}`"
+                )
     checkout_environment = payload.get("checkout_environment")
     if isinstance(checkout_environment, dict):
         lines.append(f"checkout_environment: {checkout_environment.get('status')}")
@@ -1004,7 +1072,7 @@ def _render_doctor_payload(payload: dict[str, Any]) -> str:
             health_check = current.get("health_check", "unknown")
             lsp_proof = current.get("lsp_proof", False)
             not_lsp_proof_reason = current.get("not_lsp_proof_reason")
-            suffix = f" last_error={last_error}" if last_error else ""
+            suffix = f" last_error={_summarize_doctor_last_error(last_error)}" if last_error else ""
             if managed_root:
                 suffix = f" managed_root={managed_root}{suffix}"
             if not_lsp_proof_reason:

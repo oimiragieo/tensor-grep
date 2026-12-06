@@ -78,7 +78,7 @@ register_mcp_tool = _tool_contract.register_mcp_tool
 if TYPE_CHECKING:
     from tensor_grep.cli import mcp_server as _self
 else:
-    _self = sys.modules["tensor_grep.cli.mcp_server"]
+    from tensor_grep.cli.mcp.security import _self
 
 _AST_UNAVAILABLE = "AstBackend is not available on this system. Requires ast-grep/tree-sitter."
 
