@@ -52,7 +52,7 @@ Commands default to concise human-readable text when `--json` is omitted; pass `
 
 | Stage | Core commands | What it gives you |
 |---|---|---|
-| Search & structure | `search`, `find`, `run`, `scan` | Regex/literal search (`--index`, `--rank`), local hybrid BM25+RRF (`find --hybrid`), structural AST patterns (`run`), and bounded AST rulesets (`scan`) |
+| Search & structure | `search`, `find`, `run`, `scan` | Regex/literal search (`--index`, `--rank`, `--semantic` with disclosed hybrid/BM25 fallback), local hybrid BM25+RRF (`find --hybrid`), structural AST patterns (`run`), and bounded AST rulesets (`scan`) |
 | Understand & trace | `orient`, `defs`, `callers`, `blast-radius` | Central files and entry points (`orient`), symbol definitions (`defs`), call sites (`callers`), and transitive file/test impact (`blast-radius`) |
 | Prepare, edit & verify | `prepare`, `diff-impact`, `checkpoint` | One-call edit-readiness capsule (`prepare`), git diff blast radius + change slice (`diff-impact`), and scoped rollback snapshots (`checkpoint`) |
 | Connect assistants | `mcp` | 15-tool compact default MCP server (`< 12 KB` `tools/list`, `tg_batch` step pipelines; `TG_MCP_LEGACY_TOOLS=1` for all 61 legacy tools) |
@@ -92,7 +92,7 @@ Windows (x64), macOS (x64 / Apple Silicon), and Linux (x64 / ARM64) installation
 
 | Guide | Purpose |
 |---|---|
-| [First search](docs/getting-started.md) | Sample project, 12-command core workflow, and glossary |
+| [User guide & first search](docs/getting-started.md) | Step-by-step beginner guide: 4-layer overview, practice project, 12-command workflow, troubleshooting, and glossary |
 | [Installation](docs/installation.md) | Install, verify, and troubleshoot the launcher |
 | [Upgrading (v1.x to v2.0)](docs/migration-v2.md) | Step-by-step migration guide from `v1.x` to `v2.0.0` |
 | [Architecture](docs/architecture.md) | Rust `cli_app/` + `native_search/`, Python `cli/` modules, and `.tg_cache/` |

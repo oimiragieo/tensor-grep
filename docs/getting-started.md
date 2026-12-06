@@ -12,6 +12,15 @@ This guide gets you from installation to a first search, then shows which comman
 - A **line number** identifies a line within a file. It is useful when you open a search result in an editor.
 - A **read-only search** reports matches and leaves the searched files unchanged.
 
+## How `tensor-grep` works (4 layers at a glance)
+
+Think of `tg` as four progressive layers built into one local command-line tool:
+
+1. **Text & ranked search (`tg search`, `tg find`):** Fast literal/regex search over logs and source files, optional warm trigram indexing (`tg search --index`), local hybrid BM25+RRF keyword ranking (`tg find --hybrid`), and semantic search (`tg search --semantic`, which automatically discloses a hybrid/BM25 fallback when no dense embedding model is installed).
+2. **Structural code search (`tg run`, `tg scan`):** Parses source code into an Abstract Syntax Tree (AST) so you can match code shapes like `print($VALUE)` or run security/lint rulesets without fragile regexes. On large Windows repositories, `tg` automatically batches file lists to stay within OS command-line limits.
+3. **Code understanding & impact (`tg orient`, `tg defs`, `tg callers`, `tg blast-radius`, `tg diff-impact`, `tg codemap`):** Maps central files, traces who calls a symbol, previews a code map without writing files (`tg codemap --dry-run` / `--no-write`), and measures which callers and tests your Git diff affects.
+4. **Safe edits & AI integration (`tg prepare`, `tg checkpoint`, `tg session`, `tg mcp`):** Builds bounded (`<= 4 KB` with `--compact`) edit-readiness capsules, saves per-file rollback checkpoints before edits, caches reusable local sessions, and exposes a 15-tool compact MCP server for coding assistants.
+
 ## Install and check the command
 
 Follow [installation](installation.md) to install `tg`. In a new terminal, run:
@@ -95,6 +104,11 @@ tg search -t py 'def invoice_total' ./src
 
 Use [the text-search reference](harness_api.md) for supported flags and output formats. `tg` supports a validated subset of ripgrep behavior; for the full ripgrep feature set, use `rg` directly.
 
+### Speed up repeated searches or search by meaning
+
+- **Warm trigram index (`--index`):** For repeated text searches on the same repository, add `--index` (`tg search --index -F -n 'ERROR' ./logs`). `tg` builds or reuses a local trigram index under `.tg_cache/index_v1/`. If a query cannot use the index (for example on an unindexed Python fallback path), `tg` explicitly discloses the fallback on `stderr` rather than pretending the index accelerated it.
+- **Semantic search with honest fallback (`--semantic`):** Run `tg search --semantic 'invoice tax total' ./src` to search by meaning. When optional dense embedding models are not installed, `tg` automatically falls back to local hybrid/BM25 ranking and discloses the fallback route instead of failing silently.
+
 ## Search code structure
 
 Text search finds characters. Structural search parses code and can match a shape such as “a call whose callee is `print`,” regardless of the argument expression. An **abstract syntax tree (AST)** is the parser's tree-shaped representation of code.
@@ -132,6 +146,8 @@ tg run -p 'print($VALUE)' --lang python ./src
 | Prepare an edit investigation | `tg prepare ./src 'add invoice tax field' --json` | Suggested target and supporting context for review, not approval to edit |
 | Check your local installation | `tg doctor . --fast --json` | Fast launcher, backend, and environment health report without slow network or LSP probes |
 | Measure blast radius of your git diff | `tg diff-impact . --json` | Modified symbols, affected callers/tests, KG-AST risk score, and a minimal change slice |
+| Preview a repo code map without writing files | `tg codemap . --dry-run` | Prints the generated map and skips `.tg_cache/` writes and Git optional locks (`--no-write` is an alias) |
+| Check whether caches or sessions are stale | `tg freshness . --json` | Reports `stale_count`, `stale_session_count`, and `unified_cache_stale` separately |
 
 If a literal pattern starts with `-` (for example `--compact`), place `--` before the pattern so `tg search` does not treat it as a flag: `tg search -F -- '--compact' ./src`.
 
@@ -246,6 +262,17 @@ Replace `CHECKPOINT_ID` with the returned ID. Undo restores the saved file and m
 Core text search works locally and does not require a GPU, API key, or dense model. `tg find`, dense similarity, GPU execution, and the resident AST worker have separate setup and support limits; see [experimental features](EXPERIMENTAL.md). GPU acceleration is opt-in and experimental. `tg calibrate` measures a CPU/GPU crossover for supported builds; it does not build or warm a text index.
 
 If an example fails, first confirm `tg --version`, the current directory, and that the sample files exist. For install channels and platform limits, see [installation](installation.md) and the [support matrix](SUPPORT_MATRIX.md). For caches and saved project state, see [cache management](runbooks/cache-management.md).
+
+## Common issues & quick fixes
+
+| Symptom | Likely cause | What to do |
+|---|---|---|
+| `tg search` exits with code `1` | No lines matched your pattern (not a crash) | Exit `0` = matches found, `1` = no matches, `2` = error. Check spelling or drop `-F` if using regex |
+| PowerShell mangles `print($VALUE)` | Double quotes expand `$VALUE` as an empty PowerShell variable | Wrap AST/regex patterns containing `$` in **single quotes**: `tg run -p 'print($VALUE)' --lang python ./src` |
+| Pattern starting with `-` fails | `tg` treats `-foo` as a CLI flag | Put `--` before the pattern: `tg search -F -- '--compact' ./src` |
+| `tg doctor` warns about an LSP or launcher issue | Missing optional runtime or restricted file ACL | Run `tg doctor --fast --json` for quick local checks, or follow the provenance-aware reinstall hint printed by `tg doctor --json` |
+| MCP client hangs or fails on Windows | Client pointed at `tg.ps1` wrapper instead of the executable | Point stdio MCP clients directly at `tg.exe` |
+| Cache or session looks outdated | Source files changed since last map or session | Run `tg freshness . --json` to inspect `stale_count`, `stale_session_count`, and `unified_cache_stale`, then refresh the session or rebuild the cache |
 
 ## Glossary
 
