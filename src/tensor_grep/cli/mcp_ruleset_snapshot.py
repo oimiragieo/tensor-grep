@@ -79,7 +79,9 @@ def confined_mcp_snapshot(
     with snapshot_admission() as retain_slot:
         temporary = tempfile.TemporaryDirectory(prefix="tensor-grep-mcp-scan-")
         try:
-            snapshot_root = Path(temporary.name)
+            # Resolve 8.3 short paths (e.g. RUNNER~1 -> runneradmin on Windows) so
+            # downstream Path.resolve() results match snapshot_root during path remapping.
+            snapshot_root = Path(temporary.name).resolve()
             path_map, is_directory = _snapshot_ruleset_scope(
                 trusted_root,
                 source,

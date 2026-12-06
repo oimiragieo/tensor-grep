@@ -363,6 +363,7 @@ def test_activation_worker_does_not_swallow_status_write_oserror(
     (gen_root / "bin" / "tg.exe").write_bytes(b"candidate native")
     (gen_root / ".venv" / "Scripts" / "python.exe").write_bytes(b"candidate python")
 
+    monkeypatch.setattr(winsec, "process_is_elevated", lambda: False)
     monkeypatch.setattr(managed_runtime_candidate, "_windows_profile_directory", lambda: profile)
     monkeypatch.setattr(
         managed_runtime_candidate,
@@ -398,6 +399,7 @@ def test_stage_and_upgrade_precheck_directory_writability_before_spawning_activa
     root = profile / ".tensor-grep"
     assert trust._ensure_secret_dir(profile)
     assert trust._ensure_secret_dir(root)
+    monkeypatch.setattr(winsec, "process_is_elevated", lambda: False)
     monkeypatch.setattr(managed_runtime_candidate, "_windows_profile_directory", lambda: profile)
     legacy_python = root / ".venv" / "Scripts" / "python.exe"
     legacy_python.parent.mkdir(parents=True)
