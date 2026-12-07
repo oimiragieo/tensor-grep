@@ -272,6 +272,7 @@ If an example fails, first confirm `tg --version`, the current directory, and th
 | Pattern starting with `-` fails | `tg` treats `-foo` as a CLI flag | Put `--` before the pattern: `tg search -F -- '--compact' ./src` |
 | `tg doctor` warns about `launcher_version_mismatch` or an LSP issue | An older `tg.exe` in Windows Machine `PATH` shadows User `PATH`, or an optional LSP runtime has a missing tool/ACL error | Run `where.exe tg` and `tg doctor --fast --json` to locate shadowing launchers (uninstall the old `tg` or move `%USERPROFILE%\.tensor-grep\bin` ahead of it); inspect `lsp_provider_items[].health` and the single-line `last_error` in `tg doctor --json` |
 | MCP client hangs or fails on Windows | Client pointed at `tg.ps1` wrapper instead of the executable | Point stdio MCP clients directly at `tg.exe` |
+| `tg update` fails with `could not fetch CHECKSUMS.txt` on `v2.1.5` or earlier | Older managed launchers hit CPython's `HTTPResponse` EOF close before final timeout refresh | Run the one-time tag-pinned `v2.1.6` installer from [installation](installation.md); `tg update` works natively on `v2.1.6+` |
 | Cache or session looks outdated | Source files changed since last map or session | Run `tg freshness . --json` to inspect `stale_count`, `stale_session_count`, and `unified_cache_stale`, then refresh the session or rebuild the cache |
 
 ## Glossary

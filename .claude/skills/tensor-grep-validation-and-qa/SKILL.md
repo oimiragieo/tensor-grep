@@ -83,3 +83,4 @@ Make performance claims only from reproducible measurements of the named artifac
 - **8.3 short paths (`RUNNER~1`):** Resolve temporary directories with `Path(tmp.name).resolve()` at creation before path-remapping or confinement comparisons on `windows-latest`.
 - **CPython 3.12 `lstat` vs `fstat`:** `os.lstat()` reports 64-bit `st_dev` and `ChangeTime` while `os.fstat(fd)` reports 32-bit `st_dev & 0xFFFFFFFF` and `CreationTime`; verify exact 64-bit `FILE_ID_INFO` on the opened handle.
 - **Elevated Windows runners & wall-clock jitter:** Stub `process_is_elevated -> False` in non-elevated unit tests, and leave bounded subprocess startup headroom on `windows-latest` wall-clock assertions.
+- **CPython `HTTPResponse` EOF socket-close in download loops:** Check `isclosed()` after deadline enforcement and before re-applying per-read socket timeouts; cover downloader changes with an EOF-closing `HTTPResponse` unit test and a live `CHECKSUMS.txt` fetch.
