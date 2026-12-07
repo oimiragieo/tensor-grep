@@ -339,3 +339,57 @@ def test_early_exit_stderr_flood_is_bounded_and_never_deadlocks(
         assert stderr_thread is None or not stderr_thread.is_alive()
     finally:
         client.stop()
+
+
+def test_stderr_summary_strips_c1_controls_and_unicode_bidi_overrides() -> None:
+    from tensor_grep.cli.lsp_stderr import format_closed_request_error
+
+    raw = [
+        "err\u009b31mred\x1b[0m\x7f",
+        "safe\u202ereversed\u2066isolated\u200btext",
+    ]
+    formatted = format_closed_request_error("initialize", returncode=1, stderr_lines=raw)
+    for forbidden in ("\u009b", "\x1b", "\x7f", "\u202e", "\u2066", "\u200b"):
+        assert forbidden not in formatted
+    assert "safereversedisolatedtext" in formatted
+
+
+def test_closed_ordinary_request_bounds_diagnostic_wait_by_request_timeout(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(provider_module, "_provider_command", lambda _language: ["fake-lsp"])
+    client = ExternalLSPClient(
+        language="python",
+        workspace_root=tmp_path,
+        request_timeout_seconds=0.05,
+        initialize_timeout_seconds=0.05,
+    )
+    assert client.deadline_monotonic is None
+
+    session = install_session(
+        client,
+        process=SimpleNamespace(stdin=object(), stdout=object(), poll=lambda: None),
+    )
+    monkeypatch.setattr(client, "_write_request", lambda *_args, **_kwargs: None)
+    session.orphan_responses[1] = provider_module._CLOSED_SENTINEL
+
+    observed_deadlines: list[float | None] = []
+
+    def fake_collect(
+        _session: Any,
+        _method: str,
+        *,
+        deadline_monotonic: float | None = None,
+        wait_timeout_seconds: float = 0.2,
+    ) -> tuple[str, int | None]:
+        observed_deadlines.append(deadline_monotonic)
+        return ("LSP process closed during request: textDocument/definition", 1)
+
+    monkeypatch.setattr(provider_module, "collect_closed_request_error", fake_collect)
+    started = time.monotonic()
+    with pytest.raises(provider_module.LSPTransportError):
+        client._request(session, "textDocument/definition", {})
+
+    assert len(observed_deadlines) == 1
+    assert observed_deadlines[0] is not None
+    assert observed_deadlines[0] <= started + 0.15

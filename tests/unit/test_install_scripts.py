@@ -1,6 +1,11 @@
 import json
 import re
+import shutil
+import subprocess
+import sys
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -233,7 +238,11 @@ def test_install_ps1_should_write_exe_bridge_for_python_subprocess_in_shim_dirs(
     assert '$exeShimPath = "$shimDir\\tg.exe"' in content
     assert '$exeShimMarkerPath = "$shimDir\\tg.exe.tensor-grep-bridge"' in content
     assert (
-        "Copy-Item -LiteralPath $nativeFrontdoorPath -Destination $exeShimPath -Force -ErrorAction Stop"
+        "Copy-Item -LiteralPath $nativeFrontdoorPath -Destination $exeShimStagingPath -Force -ErrorAction Stop"
+        in content
+    )
+    assert (
+        "Move-Item -LiteralPath $exeShimStagingPath -Destination $exeShimPath -Force -ErrorAction Stop"
         in content
     )
     assert (
@@ -741,20 +750,95 @@ def test_install_ps1_verifies_bridge_version_with_retry_and_recognizes_v2_native
 
     launcher_fn = content[
         content.index("function Test-TensorGrepLauncher") : content.index(
+            "function Invoke-BridgeVersionProbe"
+        )
+    ]
+    assert 'Test-Path -LiteralPath "$CandidatePath.tensor-grep-bridge"' not in launcher_fn
+    assert "Search code, follow symbols" in launcher_fn
+    assert "blast-radius" in launcher_fn
+    assert "diff-impact" in launcher_fn
+
+    probe_fn = content[
+        content.index("function Invoke-BridgeVersionProbe") : content.index(
             "function Remove-StaleShimLauncherWithRetry"
         )
     ]
-    assert 'Test-Path -LiteralPath "$CandidatePath.tensor-grep-bridge"' in launcher_fn
-    assert "Search code, follow symbols" in launcher_fn
-    assert "blast-radius" in launcher_fn
+    assert "WaitForExit($TimeoutMs)" in probe_fn
+    assert "$proc.Kill()" in probe_fn
+    assert "$proc.ExitCode" in probe_fn
 
     assert "$expectedBridgeVersion" in content
+    assert "$exeShimStagingPath" in content
+    assert "Move-Item -LiteralPath $exeShimStagingPath -Destination $exeShimPath -Force" in content
     assert "for ($bridgeAttempt = 1; $bridgeAttempt -le 3; $bridgeAttempt++)" in content
-    assert "& $exeShimPath --version" in content
-    assert "if ($bridgeActualVersion -eq $expectedBridgeVersion)" in content
+    assert "Invoke-BridgeVersionProbe -ExecutablePath $exeShimPath -TimeoutMs 5000" in content
+    assert (
+        "($bridgeExitCode -eq 0) -and ($bridgeActualVersion -eq $expectedBridgeVersion)" in content
+    )
     assert "Start-Sleep -Milliseconds 250" in content
+    assert "Remove-Item -LiteralPath $exeShimPath -Force -ErrorAction SilentlyContinue" in content
+    assert (
+        "Remove-Item -LiteralPath $exeShimMarkerPath -Force -ErrorAction SilentlyContinue"
+        in content
+    )
     assert "Python subprocess tg.exe bridge could not be refreshed or verified at" in content
     assert (
         "Copy-Item -LiteralPath '$nativeFrontdoorPath' -Destination '$exeShimPath' -Force"
         in content
     )
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows PowerShell execution")
+def test_install_ps1_test_tensor_grep_launcher_rejects_foreign_even_with_fake_marker(
+    tmp_path: Path,
+):
+    pwsh = shutil.which("pwsh") or shutil.which("powershell")
+    if not pwsh:
+        pytest.skip("PowerShell not available")
+
+    content = _read_script("scripts/install.ps1")
+    launcher_fn = content[
+        content.index("function Test-TensorGrepLauncher") : content.index(
+            "function Invoke-BridgeVersionProbe"
+        )
+    ]
+
+    foreign_tg = tmp_path / "foreign-tg.cmd"
+    foreign_tg.write_text("@echo off\r\necho Foreign tg tool help\r\n", encoding="ascii")
+    (tmp_path / "foreign-tg.cmd.tensor-grep-bridge").write_text(
+        "tensor-grep managed tg.exe bridge\r\n", encoding="ascii"
+    )
+
+    partial_tg = tmp_path / "partial-tg.cmd"
+    partial_tg.write_text(
+        "@echo off\r\necho Search code, follow symbols\r\necho blast-radius\r\n",
+        encoding="ascii",
+    )
+
+    managed_tg = tmp_path / "managed-tg.cmd"
+    managed_tg.write_text(
+        "@echo off\r\n"
+        "echo Search code, follow symbols\r\n"
+        "echo blast-radius\r\n"
+        "echo diff-impact\r\n",
+        encoding="ascii",
+    )
+
+    harness = tmp_path / "harness.ps1"
+    harness.write_text(
+        launcher_fn
+        + "\n"
+        + f"$foreign = Test-TensorGrepLauncher -CandidatePath '{foreign_tg}' -VersionLine 'tg 2.1.5'\n"
+        + f"$partial = Test-TensorGrepLauncher -CandidatePath '{partial_tg}' -VersionLine 'tg 2.1.5'\n"
+        + f"$managed = Test-TensorGrepLauncher -CandidatePath '{managed_tg}' -VersionLine 'tg 2.1.5'\n"
+        + 'Write-Output "$foreign,$partial,$managed"\n',
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(harness)],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=True,
+    )
+    assert proc.stdout.strip() == "False,False,True"

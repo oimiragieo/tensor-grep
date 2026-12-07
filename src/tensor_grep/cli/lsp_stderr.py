@@ -3,6 +3,7 @@ from __future__ import annotations
 import codecs
 import subprocess
 import time
+import unicodedata
 from collections.abc import Iterator
 from typing import Any
 
@@ -87,7 +88,14 @@ def _sanitize_lsp_stderr_summary(
     cleaned: list[str] = []
     for raw in lines:
         normalized = " ".join(
-            "".join(" " if ord(ch) < 32 or ord(ch) == 127 else ch for ch in raw).split()
+            "".join(
+                " "
+                if unicodedata.category(ch) == "Cc"
+                else ""
+                if unicodedata.category(ch) == "Cf"
+                else ch
+                for ch in raw
+            ).split()
         )
         if normalized:
             cleaned.append(normalized)

@@ -611,23 +611,15 @@ def _native_tg_version_from_verified_bytes(data: bytes, test_path: Path) -> str 
             parent_handle = winsec.open_no_follow(str(parent), directory=True, share=1)
             if parent_handle is None:
                 return None
-            descriptor: int | None = None
-            pinned_ro: int | None = None
             try:
                 candidate = parent / "tg-probe.exe"
-                descriptor = windows_publication.open_temporary(candidate, restrict_to_sid=sid)
-                with os.fdopen(descriptor, "wb", closefd=False) as output:
-                    output.write(data)
-                    output.flush()
-                    os.fsync(output.fileno())
-                writable, descriptor = descriptor, None
-                pinned_ro = windows_publication.reopen_read_only_pinned(writable)
-                return _self._native_tg_version(candidate)
+                with windows_publication.pinned_probe_file(
+                    candidate, data, restrict_to_sid=sid
+                ) as verified:
+                    if not verified:
+                        return None
+                    return _self._native_tg_version(candidate)
             finally:
-                if pinned_ro is not None:
-                    os.close(pinned_ro)
-                if descriptor is not None:
-                    windows_publication.close_discarded(descriptor)
                 winsec.close_handle(parent_handle)
     child_env = probe_env()
     if child_env is None:

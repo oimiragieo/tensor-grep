@@ -450,24 +450,35 @@ def test_doctor_stale_managed_bridges_detects_stale_secondary_tg_exe(
     import tensor_grep.cli.main as cli_main
 
     _ = cli_main
+    fake_home = tmp_path / "home"
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+
+    managed_frontdoor = str(fake_home / ".tensor-grep" / "bin" / "tg.exe")
+    local_bin_cmd = str(fake_home / ".local" / "bin" / "tg.cmd")
+    local_bin_exe = str(fake_home / ".local" / "bin" / "tg.exe")
+    user_bin_exe = str(fake_home / "bin" / "tg.exe")
+    other_tool_exe = str(tmp_path / "OtherTool" / "tg.exe")
+    unmanaged_tg_exe = str(tmp_path / "CustomInstall" / "bin" / "tg.exe")
+
     candidates = [
-        {"path": r"C:\Users\demo\.tensor-grep\bin\tg.exe", "version": "tg 2.1.6"},
-        {"path": r"C:\Users\demo\.local\bin\tg.cmd", "version": "tg 2.1.6"},
-        {"path": r"C:\Users\demo\.local\bin\tg.exe", "version": "tg 2.1.5"},
-        {"path": r"C:\Users\demo\bin\tg.exe", "version": "tg 2.1.5"},
-        {"path": r"C:\OtherTool\tg.exe", "version": "other-tool 0.9.0"},
+        {"path": managed_frontdoor, "version": "tg 2.1.6"},
+        {"path": local_bin_cmd, "version": "tg 2.1.6"},
+        {"path": local_bin_exe, "version": "tg 2.1.5"},
+        {"path": user_bin_exe, "version": "tg 2.1.5"},
+        {"path": other_tool_exe, "version": "other-tool 0.9.0"},
+        {"path": unmanaged_tg_exe, "version": "tg 2.1.5"},
     ]
 
     stale = doctor_payload._doctor_stale_managed_bridges(candidates, installed_version="2.1.6")
     assert stale == [
         {
-            "path": r"C:\Users\demo\.local\bin\tg.exe",
+            "path": local_bin_exe,
             "version": "tg 2.1.5",
             "expected_version": "2.1.6",
             "kind": "native-exe",
         },
         {
-            "path": r"C:\Users\demo\bin\tg.exe",
+            "path": user_bin_exe,
             "version": "tg 2.1.5",
             "expected_version": "2.1.6",
             "kind": "native-exe",
@@ -475,9 +486,9 @@ def test_doctor_stale_managed_bridges_detects_stale_secondary_tg_exe(
     ]
 
     clean_candidates = [
-        {"path": r"C:\Users\demo\.tensor-grep\bin\tg.exe", "version": "tg 2.1.6"},
-        {"path": r"C:\Users\demo\.local\bin\tg.exe", "version": "tg 2.1.6"},
-        {"path": r"C:\Users\demo\bin\tg.exe", "version": "tg 2.1.6"},
+        {"path": managed_frontdoor, "version": "tg 2.1.6"},
+        {"path": local_bin_exe, "version": "tg 2.1.6"},
+        {"path": user_bin_exe, "version": "tg 2.1.6"},
     ]
     assert (
         doctor_payload._doctor_stale_managed_bridges(clean_candidates, installed_version="2.1.6")
@@ -516,4 +527,39 @@ def test_doctor_stale_managed_bridges_detects_stale_secondary_tg_exe(
 
     rendered = doctor_payload._render_doctor_payload(payload)
     assert "stale_managed_bridges:" in rendered
-    assert r"C:\Users\demo\.local\bin\tg.exe version=tg 2.1.5 expected=2.1.6" in rendered
+    assert f"{local_bin_exe} version=tg 2.1.5 expected=2.1.6" in rendered
+
+
+def test_doctor_stale_managed_bridges_ignores_unmanaged_path_and_flags_prerelease_drift(
+    tmp_path: Path, monkeypatch
+) -> None:
+    fake_home = tmp_path / "home"
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+
+    unmanaged_dir = tmp_path / "custom" / "bin"
+    unmanaged_dir.mkdir(parents=True)
+    unmanaged_exe = unmanaged_dir / "tg.exe"
+    unmanaged_exe.write_bytes(b"")
+
+    prerelease_exe = fake_home / ".local" / "bin" / "tg.exe"
+    candidates = [
+        {"path": str(unmanaged_exe), "version": "tg 2.1.4"},
+        {"path": str(prerelease_exe), "version": "tg 2.1.6rc1"},
+    ]
+
+    stale = doctor_payload._doctor_stale_managed_bridges(candidates, installed_version="2.1.6")
+    assert stale == [
+        {
+            "path": str(prerelease_exe),
+            "version": "tg 2.1.6rc1",
+            "expected_version": "2.1.6",
+            "kind": "native-exe",
+        }
+    ]
+    assert (
+        doctor_payload._doctor_stale_managed_bridges(
+            [{"path": str(prerelease_exe), "version": "tg 2.1.6rc1"}],
+            installed_version="2.1.6rc1",
+        )
+        == []
+    )

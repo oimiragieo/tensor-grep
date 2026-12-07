@@ -67,6 +67,61 @@ def test_reopen_read_only_pinned_refuses_non_windows(monkeypatch: pytest.MonkeyP
         windows_publication.reopen_read_only_pinned(0)
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows ReOpenFile handle pinning")
+def test_verify_pinned_read_only_file_checks_kernel_identity_and_digest(tmp_path: Path) -> None:
+    import hashlib
+
+    from tensor_grep.cli import session_daemon_winsec as winsec
+
+    sid = winsec.current_user_sid()
+    assert sid is not None
+    candidate = tmp_path / "pinned-verify.bin"
+    other = tmp_path / "other-file.bin"
+    payload = b"verified-probe-bytes-123"
+    other.write_bytes(payload)
+
+    descriptor = windows_publication.open_temporary(candidate, restrict_to_sid=sid)
+    with os.fdopen(descriptor, "wb", closefd=False) as output:
+        output.write(payload)
+        output.flush()
+        os.fsync(output.fileno())
+
+    pinned_ro = windows_publication.reopen_read_only_pinned(descriptor)
+    try:
+        expected = hashlib.sha256(payload).digest()
+        assert windows_publication.verify_pinned_read_only_file(candidate, pinned_ro, expected)
+        assert not windows_publication.verify_pinned_read_only_file(
+            candidate, pinned_ro, hashlib.sha256(b"wrong").digest()
+        )
+        # Same bytes at a different kernel file object must be rejected.
+        assert not windows_publication.verify_pinned_read_only_file(other, pinned_ro, expected)
+    finally:
+        os.close(pinned_ro)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows probe verification")
+def test_native_tg_version_from_verified_bytes_refuses_execution_when_verification_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    assert cli_main._native_tg_version is runtime_paths._native_tg_version
+    monkeypatch.setattr(
+        windows_publication, "verify_pinned_read_only_file", lambda *_args, **_kwargs: False
+    )
+    executed: list[Path] = []
+    original_run = subprocess.run
+
+    def fail_if_called(*args: object, **kwargs: object) -> object:
+        executed.append(tmp_path)
+        return original_run(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(subprocess, "run", fail_if_called)
+    version = native_frontdoor._native_tg_version_from_verified_bytes(
+        b"dummy-bytes", tmp_path / "unused.exe"
+    )
+    assert version is None
+    assert executed == []
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="requires Windows CreateProcessW probe")
 def test_native_tg_version_from_verified_bytes_real_windows_probe(tmp_path: Path) -> None:
     assert cli_main._native_tg_version is runtime_paths._native_tg_version

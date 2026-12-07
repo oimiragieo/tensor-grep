@@ -967,7 +967,7 @@
     "identity": "cli/native_frontdoor.py:_native_tg_version_from_verified_bytes:injected.subprocess.run:96f15fe798a4df738e49cd91aab0274d989ed04d5c9c64ec2e05a7430633e917:0",
     "path": "cli/native_frontdoor.py",
     "function": "_native_tg_version_from_verified_bytes",
-    "line": 649,
+    "line": 641,
     "column": 21,
     "target": "injected.subprocess.run",
     "policy": "bytes-protocol",
@@ -981,7 +981,7 @@
     "positional_options": false,
     "generated_from": null,
     "call_fingerprint": "96f15fe798a4df738e49cd91aab0274d989ed04d5c9c64ec2e05a7430633e917",
-    "producer_fingerprint": "bd4afbc7f7de49d78aae3ca79d3b080425a95b38dd03086ceefd6cb8c60886fa"
+    "producer_fingerprint": "97367984f1e5ed2e41daba3913cd0aa280c16e10b0c26b464e7112d2cd86a7a5"
   },
   {
     "identity": "cli/predictive_test_selector.py:_bounded_git_cochanges:subprocess.Popen:ae4d580a3ef342c492f60533e5fa90d822ed184f7de69cbaca532a6efb80fb2a:0",
