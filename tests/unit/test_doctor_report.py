@@ -454,9 +454,24 @@ def test_doctor_stale_managed_bridges_detects_stale_secondary_tg_exe(
     monkeypatch.setattr(Path, "home", lambda: fake_home)
 
     managed_frontdoor = str(fake_home / ".tensor-grep" / "bin" / "tg.exe")
-    local_bin_cmd = str(fake_home / ".local" / "bin" / "tg.cmd")
-    local_bin_exe = str(fake_home / ".local" / "bin" / "tg.exe")
-    user_bin_exe = str(fake_home / "bin" / "tg.exe")
+    local_bin_dir = fake_home / ".local" / "bin"
+    local_bin_dir.mkdir(parents=True)
+    local_bin_cmd = str(local_bin_dir / "tg.cmd")
+    local_bin_exe_path = local_bin_dir / "tg.exe"
+    local_bin_exe_path.write_bytes(b"")
+    Path(f"{local_bin_exe_path}.tensor-grep-bridge").write_text(
+        "tensor-grep managed tg.exe bridge\n", encoding="utf-8"
+    )
+    local_bin_exe = str(local_bin_exe_path)
+
+    user_bin_dir = fake_home / "bin"
+    user_bin_dir.mkdir(parents=True)
+    user_bin_exe_path = user_bin_dir / "tg.exe"
+    user_bin_exe_path.write_bytes(b"")
+    Path(f"{user_bin_exe_path}.tensor-grep-bridge").write_text(
+        "tensor-grep managed tg.exe bridge\n", encoding="utf-8"
+    )
+    user_bin_exe = str(user_bin_exe_path)
     other_tool_exe = str(tmp_path / "OtherTool" / "tg.exe")
     unmanaged_tg_exe = str(tmp_path / "CustomInstall" / "bin" / "tg.exe")
 
@@ -541,9 +556,21 @@ def test_doctor_stale_managed_bridges_ignores_unmanaged_path_and_flags_prereleas
     unmanaged_exe = unmanaged_dir / "tg.exe"
     unmanaged_exe.write_bytes(b"")
 
-    prerelease_exe = fake_home / ".local" / "bin" / "tg.exe"
+    unmarked_local_bin = fake_home / ".local" / "bin"
+    unmarked_local_bin.mkdir(parents=True)
+    unmarked_foreign_exe = unmarked_local_bin / "tg.exe"
+    unmarked_foreign_exe.write_bytes(b"")
+
+    prerelease_dir = fake_home / "bin"
+    prerelease_dir.mkdir(parents=True)
+    prerelease_exe = prerelease_dir / "tg.exe"
+    prerelease_exe.write_bytes(b"")
+    Path(f"{prerelease_exe}.tensor-grep-bridge").write_text(
+        "tensor-grep managed tg.exe bridge\n", encoding="utf-8"
+    )
     candidates = [
         {"path": str(unmanaged_exe), "version": "tg 2.1.4"},
+        {"path": str(unmarked_foreign_exe), "version": "tg 0.9.0"},
         {"path": str(prerelease_exe), "version": "tg 2.1.6rc1"},
     ]
 

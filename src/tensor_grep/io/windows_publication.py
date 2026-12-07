@@ -368,8 +368,8 @@ def reopen_read_only_pinned(descriptor: int) -> int:
         bridge = bridge_handle
         # Drop the writable handle so CreateProcessW will not hit ERROR_SHARING_VIOLATION, then
         # tighten sharing to FILE_SHARE_READ (1) on the same kernel file object.
-        descriptor_open = False
         os.close(descriptor)
+        descriptor_open = False
         pinned = reopen(bridge, 0x80000000, 1, 0)
         pinned_error = ctypes.get_last_error()  # type: ignore[attr-defined]
         if pinned == invalid:

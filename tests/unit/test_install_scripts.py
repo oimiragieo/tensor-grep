@@ -149,11 +149,11 @@ def test_install_ps1_should_scan_earlier_path_entries_for_stale_tg_launchers():
     assert "Remove-StalePathLauncher" in content
     assert "Test-TensorGrepLauncher" in content
     assert 'StartsWith("tg ")' in content
-    assert "& $CandidatePath --help" in content
+    assert 'Invoke-BridgeVersionProbe -ExecutablePath $CandidatePath -Arguments "--help"' in content
     assert '$helpText -match "tensor-grep"' in content
     assert "$effectivePathParts" in content
     assert "$managedPathSet" in content
-    assert "& $candidatePath --version" in content
+    assert "Invoke-BridgeVersionProbe -ExecutablePath $candidatePath" in content
     assert "stale tg launcher remains ahead of managed shim" in content
 
 
@@ -750,7 +750,7 @@ def test_install_ps1_verifies_bridge_version_with_retry_and_recognizes_v2_native
 
     launcher_fn = content[
         content.index("function Test-TensorGrepLauncher") : content.index(
-            "function Invoke-BridgeVersionProbe"
+            "function Remove-StaleShimLauncherWithRetry"
         )
     ]
     assert 'Test-Path -LiteralPath "$CandidatePath.tensor-grep-bridge"' not in launcher_fn
@@ -771,16 +771,20 @@ def test_install_ps1_verifies_bridge_version_with_retry_and_recognizes_v2_native
     assert "$exeShimStagingPath" in content
     assert "Move-Item -LiteralPath $exeShimStagingPath -Destination $exeShimPath -Force" in content
     assert "for ($bridgeAttempt = 1; $bridgeAttempt -le 3; $bridgeAttempt++)" in content
-    assert "Invoke-BridgeVersionProbe -ExecutablePath $exeShimPath -TimeoutMs 5000" in content
+    assert (
+        "Invoke-BridgeVersionProbe -ExecutablePath $exeShimStagingPath -TimeoutMs 5000" in content
+    )
     assert (
         "($bridgeExitCode -eq 0) -and ($bridgeActualVersion -eq $expectedBridgeVersion)" in content
     )
     assert "Start-Sleep -Milliseconds 250" in content
-    assert "Remove-Item -LiteralPath $exeShimPath -Force -ErrorAction SilentlyContinue" in content
     assert (
-        "Remove-Item -LiteralPath $exeShimMarkerPath -Force -ErrorAction SilentlyContinue"
+        "Remove-Item -LiteralPath $exeShimStagingPath -Force -ErrorAction SilentlyContinue"
         in content
     )
+    assert content.index(
+        "Invoke-BridgeVersionProbe -ExecutablePath $exeShimStagingPath -TimeoutMs 5000"
+    ) < content.index("Move-Item -LiteralPath $exeShimStagingPath -Destination $exeShimPath -Force")
     assert "Python subprocess tg.exe bridge could not be refreshed or verified at" in content
     assert (
         "Copy-Item -LiteralPath '$nativeFrontdoorPath' -Destination '$exeShimPath' -Force"
@@ -799,7 +803,7 @@ def test_install_ps1_test_tensor_grep_launcher_rejects_foreign_even_with_fake_ma
     content = _read_script("scripts/install.ps1")
     launcher_fn = content[
         content.index("function Test-TensorGrepLauncher") : content.index(
-            "function Invoke-BridgeVersionProbe"
+            "function Remove-StaleShimLauncherWithRetry"
         )
     ]
 

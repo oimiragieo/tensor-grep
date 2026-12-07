@@ -175,13 +175,7 @@ def _doctor_stale_managed_bridges(
     tg 2.1.5 while active is 2.1.6).
     """
     home = Path.home()
-    managed_dirs = {
-        _normalize_managed_dir_key(home / ".tensor-grep" / "bin"),
-        _normalize_managed_dir_key(home / ".local" / "bin"),
-        _normalize_managed_dir_key(home / "bin"),
-    }
-    if native_tg_binary is not None:
-        managed_dirs.add(_normalize_managed_dir_key(native_tg_binary.parent))
+    managed_home_bin = _normalize_managed_dir_key(home / ".tensor-grep" / "bin")
 
     expected_token = _normalize_bridge_version_token(installed_version)
     stale: list[dict[str, str | None]] = []
@@ -202,7 +196,7 @@ def _doctor_stale_managed_bridges(
         candidate_path = Path(raw_path)
         parent_key = _normalize_managed_dir_key(candidate_path.parent)
         has_marker = "\x00" not in raw_path and Path(f"{raw_path}.tensor-grep-bridge").is_file()
-        if parent_key not in managed_dirs and not has_marker:
+        if parent_key != managed_home_bin and not has_marker:
             continue
         version_match = _doctor_route_version_matches(installed_version, raw_version)
         if version_match is True:

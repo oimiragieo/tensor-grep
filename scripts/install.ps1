@@ -334,7 +334,11 @@ function Test-TensorGrepLauncher {
         return $false
     }
     try {
-        $helpText = (& $CandidatePath --help 2>$null | Select-Object -First 64) -join "`n"
+        $helpProbe = Invoke-BridgeVersionProbe -ExecutablePath $CandidatePath -Arguments "--help" -TimeoutMs 5000
+        if ($helpProbe.TimedOut -or ($helpProbe.ExitCode -ne 0) -or !$helpProbe.Stdout) {
+            return $false
+        }
+        $helpText = (($helpProbe.Stdout -split "`r?`n") | Select-Object -First 64) -join "`n"
         if ($helpText -match "tensor-grep") {
             return $true
         }
@@ -351,12 +355,18 @@ function Test-TensorGrepLauncher {
 function Invoke-BridgeVersionProbe {
     param(
         [Parameter(Mandatory = $true)][string]$ExecutablePath,
+        [string]$Arguments = "--version",
         [int]$TimeoutMs = 5000
     )
 
     $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = $ExecutablePath
-    $psi.Arguments = "--version"
+    if ($ExecutablePath -match '\.(cmd|bat)$') {
+        $psi.FileName = Join-Path $env:SystemRoot "System32\cmd.exe"
+        $psi.Arguments = "/d /c `"`"$ExecutablePath`" $Arguments`""
+    } else {
+        $psi.FileName = $ExecutablePath
+        $psi.Arguments = $Arguments
+    }
     $psi.UseShellExecute = $false
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
@@ -375,9 +385,9 @@ function Invoke-BridgeVersionProbe {
                 TimedOut = $true
                 ExitCode = -1
                 FirstLine = ""
+                Stdout = ""
             }
         }
-        [void]$proc.WaitForExit()
         $stdoutText = if ($stdoutTask.Wait(1000)) { $stdoutTask.Result } else { "" }
         $firstLine = ""
         if ($stdoutText) {
@@ -392,6 +402,7 @@ function Invoke-BridgeVersionProbe {
             TimedOut = $false
             ExitCode = $proc.ExitCode
             FirstLine = $firstLine
+            Stdout = $stdoutText
         }
     } finally {
         $proc.Dispose()
@@ -463,7 +474,12 @@ function Remove-StalePathLauncher {
             $candidateVersion = ""
             $versionProbeFailed = $false
             try {
-                $candidateVersion = (& $candidatePath --version 2>$null | Select-Object -First 1)
+                $candidateProbe = Invoke-BridgeVersionProbe -ExecutablePath $candidatePath -TimeoutMs 5000
+                if ($candidateProbe.TimedOut -or ($candidateProbe.ExitCode -ne 0)) {
+                    $versionProbeFailed = $true
+                } else {
+                    $candidateVersion = [string]$candidateProbe.FirstLine
+                }
             } catch {
                 $versionProbeFailed = $true
             }
@@ -901,16 +917,6 @@ exit `$LASTEXITCODE
     # directly (identical to $frontdoorBashContent) instead of exec-chaining to the front-door
     # script. This collapses the compat-shim invocation from 2 bash-process hops to 1.
     $expectedBridgeVersion = "tg $installedVersion"
-    if (Test-Path -LiteralPath $nativeFrontdoorPath) {
-        try {
-            $probedFrontdoorVersion = (& $nativeFrontdoorPath --version 2>$null | Select-Object -First 1)
-            if ($probedFrontdoorVersion -and $probedFrontdoorVersion.Trim()) {
-                $expectedBridgeVersion = $probedFrontdoorVersion.Trim()
-            }
-        } catch {
-            $expectedBridgeVersion = "tg $installedVersion"
-        }
-    }
     $installedShimPaths = @()
     foreach ($shimDir in $shimDirs) {
         if (!(Test-Path $shimDir)) {
@@ -923,7 +929,10 @@ exit `$LASTEXITCODE
                 if ($staleShimName -eq "tg.exe") {
                     $staleVersion = ""
                     try {
-                        $staleVersion = (& $staleShimPath --version 2>$null | Select-Object -First 1)
+                        $staleProbe = Invoke-BridgeVersionProbe -ExecutablePath $staleShimPath -TimeoutMs 5000
+                        if ((!$staleProbe.TimedOut) -and ($staleProbe.ExitCode -eq 0)) {
+                            $staleVersion = [string]$staleProbe.FirstLine
+                        }
                     } catch {
                         $staleVersion = ""
                     }
@@ -958,12 +967,12 @@ exit `$LASTEXITCODE
                 $bridgeTimedOut = $false
                 try {
                     Copy-Item -LiteralPath $nativeFrontdoorPath -Destination $exeShimStagingPath -Force -ErrorAction Stop
-                    Move-Item -LiteralPath $exeShimStagingPath -Destination $exeShimPath -Force -ErrorAction Stop
-                    $bridgeProbe = Invoke-BridgeVersionProbe -ExecutablePath $exeShimPath -TimeoutMs 5000
+                    $bridgeProbe = Invoke-BridgeVersionProbe -ExecutablePath $exeShimStagingPath -TimeoutMs 5000
                     $bridgeTimedOut = [bool]$bridgeProbe.TimedOut
                     $bridgeExitCode = [int]$bridgeProbe.ExitCode
                     $bridgeActualVersion = [string]$bridgeProbe.FirstLine
                     if ((!$bridgeTimedOut) -and ($bridgeExitCode -eq 0) -and ($bridgeActualVersion -eq $expectedBridgeVersion)) {
+                        Move-Item -LiteralPath $exeShimStagingPath -Destination $exeShimPath -Force -ErrorAction Stop
                         Write-AsciiFile -Path $exeShimMarkerPath -Value "tensor-grep managed tg.exe bridge`r`n"
                         Write-Host "Installed Python subprocess tg.exe bridge: $exeShimPath ($bridgeActualVersion)"
                         $installedShimPaths += $exeShimPath
@@ -982,12 +991,6 @@ exit `$LASTEXITCODE
                 }
             }
             if (!$bridgeVerified) {
-                if (Test-Path -LiteralPath $exeShimPath) {
-                    Remove-Item -LiteralPath $exeShimPath -Force -ErrorAction SilentlyContinue
-                }
-                if (Test-Path -LiteralPath $exeShimMarkerPath) {
-                    Remove-Item -LiteralPath $exeShimMarkerPath -Force -ErrorAction SilentlyContinue
-                }
                 $bridgeDetail = if ($bridgeCopyError) {
                     "Error: $bridgeCopyError"
                 } elseif ($bridgeTimedOut) {
