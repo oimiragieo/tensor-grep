@@ -3041,7 +3041,7 @@
   },
   {
     "module": "cli/lsp_external_provider.py",
-    "lineno": 818,
+    "lineno": 824,
     "enclosing_symbol": "_notify_document_closed",
     "handler_index_within_symbol": 0,
     "category": "SILENT-SWALLOW",
@@ -3051,7 +3051,7 @@
   },
   {
     "module": "cli/lsp_external_provider.py",
-    "lineno": 1010,
+    "lineno": 1016,
     "enclosing_symbol": "_handle_server_request",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -3061,7 +3061,7 @@
   },
   {
     "module": "cli/lsp_external_provider.py",
-    "lineno": 1016,
+    "lineno": 1022,
     "enclosing_symbol": "_handle_server_request",
     "handler_index_within_symbol": 1,
     "category": "SILENT-SWALLOW",
@@ -3071,7 +3071,7 @@
   },
   {
     "module": "cli/lsp_external_provider.py",
-    "lineno": 1053,
+    "lineno": 1059,
     "enclosing_symbol": "_reader_loop",
     "handler_index_within_symbol": 0,
     "category": "LOGGED-DEGRADE",
@@ -3091,7 +3091,7 @@
   },
   {
     "module": "cli/lsp_external_provider.py",
-    "lineno": 1150,
+    "lineno": 1156,
     "enclosing_symbol": "_stderr_loop",
     "handler_index_within_symbol": 0,
     "category": "SILENT-SWALLOW",

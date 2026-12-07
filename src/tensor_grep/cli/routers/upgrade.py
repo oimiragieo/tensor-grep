@@ -783,6 +783,19 @@ def upgrade() -> None:
             sys.executable, previous_version, latest_version, package_spec, daemon_snapshot
         ):
             return
+        if (
+            previous_version is not None
+            and latest_version is not None
+            and previous_version == latest_version
+        ):
+            native_path = _self._managed_native_frontdoor_path()
+            if native_path is not None and native_path.is_file():
+                installed_native = _self._native_tg_version(native_path)
+                if _self._native_tg_version_matches(previous_version, installed_native):
+                    typer.echo(
+                        f"tensor-grep is already at the latest PyPI version ({previous_version})."
+                    )
+                    return
         result, method = _self._run_upgrade(attempts)
         current_version = _verify_target_python_tensor_grep_version(sys.executable)
         if (

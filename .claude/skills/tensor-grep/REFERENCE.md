@@ -107,8 +107,8 @@ Read reported capabilities rather than assuming a GPU or parser is available.
 A successful Python sidecar or CPU fallback is not proof of native GPU execution.
 MCP exposes 15 compact tools by default (`TG_MCP_LEGACY_TOOLS=1` opts into all 61 legacy tools);
 client discovery and the [harness API](../../../docs/harness_api.md) define the interface.
-Start with `tg_mcp_capabilities` and live tool schemas. Use `tg_batch` to chain read-only steps
-with `$prev.<field>` / `$steps[i].<field>` and `return_final_only=True`. `tg_query` accepts `text` and
+Start with `tg_mcp_capabilities` and live tool schemas. Use `tg_batch(queries=[...])` to chain
+read-only step objects (pass `queries`, not `steps`) with `$prev.<field>` / `$steps[i].<field>` and `return_final_only=True`. `tg_query` accepts `text` and
 `search` aliases; provide scoped paths or explicit workspace roots. Requests
 outside the configured MCP root are refused. On Windows, use the native
 `tg.exe` directly for stdio clients that launch a subprocess, with its required

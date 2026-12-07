@@ -442,3 +442,151 @@ def test_normalize_lsp_last_error_bounds_deep_nesting_and_large_strings() -> Non
     assert isinstance(flat_result, str)
     assert len(flat_result) <= 240
     assert flat_result.endswith("...")
+
+
+def test_doctor_stale_managed_bridges_detects_stale_secondary_tg_exe(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import tensor_grep.cli.main as cli_main
+
+    _ = cli_main
+    fake_home = tmp_path / "home"
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+
+    managed_frontdoor = str(fake_home / ".tensor-grep" / "bin" / "tg.exe")
+    local_bin_dir = fake_home / ".local" / "bin"
+    local_bin_dir.mkdir(parents=True)
+    local_bin_cmd = str(local_bin_dir / "tg.cmd")
+    local_bin_exe_path = local_bin_dir / "tg.exe"
+    local_bin_exe_path.write_bytes(b"")
+    Path(f"{local_bin_exe_path}.tensor-grep-bridge").write_text(
+        "tensor-grep managed tg.exe bridge\n", encoding="utf-8"
+    )
+    local_bin_exe = str(local_bin_exe_path)
+
+    user_bin_dir = fake_home / "bin"
+    user_bin_dir.mkdir(parents=True)
+    user_bin_exe_path = user_bin_dir / "tg.exe"
+    user_bin_exe_path.write_bytes(b"")
+    Path(f"{user_bin_exe_path}.tensor-grep-bridge").write_text(
+        "tensor-grep managed tg.exe bridge\n", encoding="utf-8"
+    )
+    user_bin_exe = str(user_bin_exe_path)
+    other_tool_exe = str(tmp_path / "OtherTool" / "tg.exe")
+    unmanaged_tg_exe = str(tmp_path / "CustomInstall" / "bin" / "tg.exe")
+
+    candidates = [
+        {"path": managed_frontdoor, "version": "tg 2.1.6"},
+        {"path": local_bin_cmd, "version": "tg 2.1.6"},
+        {"path": local_bin_exe, "version": "tg 2.1.5"},
+        {"path": user_bin_exe, "version": "tg 2.1.5"},
+        {"path": other_tool_exe, "version": "other-tool 0.9.0"},
+        {"path": unmanaged_tg_exe, "version": "tg 2.1.5"},
+    ]
+
+    stale = doctor_payload._doctor_stale_managed_bridges(candidates, installed_version="2.1.6")
+    assert stale == [
+        {
+            "path": local_bin_exe,
+            "version": "tg 2.1.5",
+            "expected_version": "2.1.6",
+            "kind": "native-exe",
+        },
+        {
+            "path": user_bin_exe,
+            "version": "tg 2.1.5",
+            "expected_version": "2.1.6",
+            "kind": "native-exe",
+        },
+    ]
+
+    clean_candidates = [
+        {"path": managed_frontdoor, "version": "tg 2.1.6"},
+        {"path": local_bin_exe, "version": "tg 2.1.6"},
+        {"path": user_bin_exe, "version": "tg 2.1.6"},
+    ]
+    assert (
+        doctor_payload._doctor_stale_managed_bridges(clean_candidates, installed_version="2.1.6")
+        == []
+    )
+
+    monkeypatch.setattr("tensor_grep.cli.main.resolve_native_tg_binary", lambda: None)
+    monkeypatch.setattr("tensor_grep.cli.main._doctor_installed_version", lambda: "2.1.6")
+    monkeypatch.setattr("tensor_grep.cli.main._doctor_rust_binary_version", lambda _b: None)
+    monkeypatch.setattr(
+        "tensor_grep.cli.main._doctor_skipped_native_tg_binaries", lambda _v, _b: []
+    )
+    monkeypatch.setattr("tensor_grep.cli.main._doctor_rust_core_extension_available", lambda: False)
+    monkeypatch.setattr("tensor_grep.cli.main._doctor_path_tg_candidates", lambda: candidates)
+    monkeypatch.setattr(
+        "tensor_grep.cli.main._doctor_fresh_shell_path_tg_candidates", lambda: candidates
+    )
+    monkeypatch.setattr(
+        "tensor_grep.cli.main._doctor_python_subprocess_path_tg_candidate",
+        lambda: candidates[0],
+    )
+    monkeypatch.setattr(
+        "tensor_grep.cli.main._doctor_session_daemon_status", lambda _p: {"running": False}
+    )
+    monkeypatch.setattr(
+        "tensor_grep.cli.main._doctor_ast_grep_status", lambda: {"available": False}
+    )
+    monkeypatch.setattr(
+        "tensor_grep.cli.main._doctor_gpu_search_runtime_probe",
+        lambda _b: {"status": "not_run"},
+    )
+
+    payload = doctor_payload._build_doctor_payload(str(tmp_path), with_lsp=False, fast=True)
+    assert payload["shadow_launchers"] == []
+    assert payload["stale_managed_bridges"] == stale
+
+    rendered = doctor_payload._render_doctor_payload(payload)
+    assert "stale_managed_bridges:" in rendered
+    assert f"{local_bin_exe} version=tg 2.1.5 expected=2.1.6" in rendered
+
+
+def test_doctor_stale_managed_bridges_ignores_unmanaged_path_and_flags_prerelease_drift(
+    tmp_path: Path, monkeypatch
+) -> None:
+    fake_home = tmp_path / "home"
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+
+    unmanaged_dir = tmp_path / "custom" / "bin"
+    unmanaged_dir.mkdir(parents=True)
+    unmanaged_exe = unmanaged_dir / "tg.exe"
+    unmanaged_exe.write_bytes(b"")
+
+    unmarked_local_bin = fake_home / ".local" / "bin"
+    unmarked_local_bin.mkdir(parents=True)
+    unmarked_foreign_exe = unmarked_local_bin / "tg.exe"
+    unmarked_foreign_exe.write_bytes(b"")
+
+    prerelease_dir = fake_home / "bin"
+    prerelease_dir.mkdir(parents=True)
+    prerelease_exe = prerelease_dir / "tg.exe"
+    prerelease_exe.write_bytes(b"")
+    Path(f"{prerelease_exe}.tensor-grep-bridge").write_text(
+        "tensor-grep managed tg.exe bridge\n", encoding="utf-8"
+    )
+    candidates = [
+        {"path": str(unmanaged_exe), "version": "tg 2.1.4"},
+        {"path": str(unmarked_foreign_exe), "version": "tg 0.9.0"},
+        {"path": str(prerelease_exe), "version": "tg 2.1.6rc1"},
+    ]
+
+    stale = doctor_payload._doctor_stale_managed_bridges(candidates, installed_version="2.1.6")
+    assert stale == [
+        {
+            "path": str(prerelease_exe),
+            "version": "tg 2.1.6rc1",
+            "expected_version": "2.1.6",
+            "kind": "native-exe",
+        }
+    ]
+    assert (
+        doctor_payload._doctor_stale_managed_bridges(
+            [{"path": str(prerelease_exe), "version": "tg 2.1.6rc1"}],
+            installed_version="2.1.6rc1",
+        )
+        == []
+    )

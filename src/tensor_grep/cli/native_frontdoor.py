@@ -596,8 +596,7 @@ def _native_tg_version_from_verified_bytes(data: bytes, test_path: Path) -> str 
     from tensor_grep.cli import runtime_paths
     from tensor_grep.cli.frontdoor_hops import probe_env
 
-    # Existing unit seams patch the public alias. Preserve that seam without weakening the
-    # production path, where the alias is the exact runtime_paths function object.
+    # Preserve patched unit seams while keeping the exact runtime_paths production path.
     if _self._native_tg_version is not runtime_paths._native_tg_version:
         return _self._native_tg_version(test_path)
     if sys.platform == "win32" and os.name == "nt":
@@ -612,21 +611,15 @@ def _native_tg_version_from_verified_bytes(data: bytes, test_path: Path) -> str 
             parent_handle = winsec.open_no_follow(str(parent), directory=True, share=1)
             if parent_handle is None:
                 return None
-            descriptor: int | None = None
             try:
                 candidate = parent / "tg-probe.exe"
-                descriptor = windows_publication.open_temporary(candidate, restrict_to_sid=sid)
-                with os.fdopen(descriptor, "wb", closefd=False) as output:
-                    output.write(data)
-                    output.flush()
-                    os.fsync(output.fileno())
-                return _self._native_tg_version(candidate)
+                with windows_publication.pinned_probe_file(
+                    candidate, data, restrict_to_sid=sid
+                ) as verified:
+                    if not verified:
+                        return None
+                    return _self._native_tg_version(candidate)
             finally:
-                if descriptor is not None:
-                    try:
-                        windows_publication.discard_open(descriptor)
-                    finally:
-                        os.close(descriptor)
                 winsec.close_handle(parent_handle)
     child_env = probe_env()
     if child_env is None:

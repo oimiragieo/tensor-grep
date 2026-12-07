@@ -149,7 +149,7 @@ tg run -p 'print($VALUE)' --lang python ./src
 | Preview a repo code map without writing files | `tg codemap . --dry-run` | Prints the generated map and skips `.tg_cache/` writes and Git optional locks (`--no-write` is an alias) |
 | Check whether caches or sessions are stale | `tg freshness . --json` | Reports `stale_count`, `stale_session_count`, and `unified_cache_stale` separately |
 
-If a literal pattern starts with `-` (for example `--compact`), place `--` before the pattern so `tg search` does not treat it as a flag: `tg search -F -- '--compact' ./src`.
+If a literal pattern starts with `-` (for example `--compact`), place `--` before the pattern so `tg search` does not treat it as a flag: in Bash/zsh use `tg search -F -- '--compact' ./src`, in PowerShell 7 quote `'--'` (`tg search -F '--' '--compact' ./src`), and in `cmd.exe` use double quotes (`tg search -F -- "--compact" ./src`).
 
 **JSON** is a text format for structured data. The `--json` options make results easier for programs to read; a person can still inspect them. A **context capsule** is a bounded package of selected files and metadata for a task. Limits such as `--max-tokens` constrain output size, not correctness. Caller and impact reports may be partial when a scan reaches its configured bounds; inspect their completeness fields before treating missing results as proof.
 
@@ -204,7 +204,7 @@ tg mcp
 
 - By default, `tg mcp` exposes **15 compact tools** (10 task-shaped meta-tools such as `tg_explore`, `tg_navigate`, `tg_context`, `tg_impact`, `tg_query`, `tg_rewrite`, and `tg_audit`, plus always-on helpers `tg_mcp_capabilities`, `tg_batch`, `tg_classify_logs`, and `tg_discover_tools`). This keeps the tool catalog small (`< 12 KB`) so assistants spend fewer tokens choosing tools.
 - Set `TG_MCP_LEGACY_TOOLS=1` only if an older client expects all 61 individual legacy tool names.
-- Use `tg_batch` to chain multiple read-only queries in one call (passing outputs forward with `$prev.<field>` or `$steps[i].<field>` and setting `return_final_only=True` to return just the final answer).
+- Use `tg_batch(queries=[...])` to chain multiple read-only step objects in one call (pass steps via `queries`, not `steps`; reference earlier outputs with `$prev.<field>` or `$steps[i].<field>`, and set `return_final_only=True` to return just the final answer).
 - On Windows, point stdio MCP clients directly at the native `tg.exe` executable rather than `tg.ps1`. See [automation recipes](harness_cookbook.md) and the [harness API](harness_api.md) for copyable MCP workflows.
 
 ## Where `tg` stores local files
@@ -269,7 +269,7 @@ If an example fails, first confirm `tg --version`, the current directory, and th
 |---|---|---|
 | `tg search` exits with code `1` | No lines matched your pattern (not a crash) | Exit `0` = matches found, `1` = no matches, `2` = error. Check spelling or drop `-F` if using regex |
 | PowerShell mangles `print($VALUE)` | Double quotes expand `$VALUE` as an empty PowerShell variable | Wrap AST/regex patterns containing `$` in **single quotes**: `tg run -p 'print($VALUE)' --lang python ./src` |
-| Pattern starting with `-` fails | `tg` treats `-foo` as a CLI flag | Put `--` before the pattern: `tg search -F -- '--compact' ./src` |
+| Pattern starting with `-` fails | `tg` treats `-foo` as a CLI flag (PowerShell 7 consumes bare `--`, and `cmd.exe` does not strip single quotes) | Put `--` before the pattern: in Bash/zsh use `tg search -F -- '--compact' ./src`; in PowerShell 7 quote `'--'` (`tg search -F '--' '--compact' ./src`); in `cmd.exe` use double quotes (`tg search -F -- "--compact" ./src`) |
 | `tg doctor` warns about `launcher_version_mismatch` or an LSP issue | An older `tg.exe` in Windows Machine `PATH` shadows User `PATH`, or an optional LSP runtime has a missing tool/ACL error | Run `where.exe tg` and `tg doctor --fast --json` to locate shadowing launchers (uninstall the old `tg` or move `%USERPROFILE%\.tensor-grep\bin` ahead of it); inspect `lsp_provider_items[].health` and the single-line `last_error` in `tg doctor --json` |
 | MCP client hangs or fails on Windows | Client pointed at `tg.ps1` wrapper instead of the executable | Point stdio MCP clients directly at `tg.exe` |
 | `tg update` fails with `could not fetch CHECKSUMS.txt` on `v2.1.5` or earlier | Older managed launchers hit CPython's `HTTPResponse` EOF close before final timeout refresh | Run the one-time tag-pinned `v2.1.6` installer from [installation](installation.md); `tg update` works natively on `v2.1.6+` |

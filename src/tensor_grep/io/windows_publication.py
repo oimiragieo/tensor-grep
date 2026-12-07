@@ -8,6 +8,8 @@ import os
 import re
 import stat
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from ctypes import wintypes
 from pathlib import Path
 from typing import Any
@@ -327,6 +329,133 @@ def discard_open(descriptor: int) -> None:
     _set_information(
         descriptor, 4, ctypes.byref(delete), ctypes.sizeof(delete)
     )  # FileDispositionInfo
+
+
+def close_discarded(descriptor: int) -> None:
+    """Mark a held temporary descriptor for deletion and always close it."""
+    try:
+        discard_open(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def reopen_read_only_pinned(descriptor: int) -> int:
+    """Transition a writable descriptor to a read-only handle denying write/delete.
+
+    Always consumes and closes ``descriptor`` (discarding it if reopening fails before the
+    writable handle is closed), and closes every intermediate handle on any error path.
+    """
+    if sys.platform != "win32":
+        raise OSError("Windows handle publication is unavailable on this platform")
+    import msvcrt
+
+    invalid = ctypes.c_void_p(-1).value
+    kernel: Any = None
+    bridge: int | None = None
+    descriptor_open = True
+    try:
+        kernel = _kernel()
+        reopen = kernel.ReOpenFile
+        reopen.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD]
+        reopen.restype = wintypes.HANDLE
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        # Open a read-only bridge on the exact same kernel file object while descriptor still holds
+        # GENERIC_WRITE | DELETE with FILE_SHARE_READ (denying other processes write/delete).
+        bridge_handle = reopen(msvcrt.get_osfhandle(descriptor), 0x80000000, 7, 0)
+        bridge_error = ctypes.get_last_error()  # type: ignore[attr-defined]
+        if bridge_handle == invalid:
+            raise ctypes.WinError(bridge_error)  # type: ignore[attr-defined]
+        bridge = bridge_handle
+        # Drop the writable handle so CreateProcessW will not hit ERROR_SHARING_VIOLATION, then
+        # tighten sharing to FILE_SHARE_READ (1) on the same kernel file object.
+        os.close(descriptor)
+        descriptor_open = False
+        pinned = reopen(bridge, 0x80000000, 1, 0)
+        pinned_error = ctypes.get_last_error()  # type: ignore[attr-defined]
+        if pinned == invalid:
+            raise ctypes.WinError(pinned_error)  # type: ignore[attr-defined]
+    except BaseException:
+        try:
+            if bridge is not None and kernel is not None:
+                kernel.CloseHandle(bridge)
+        finally:
+            if descriptor_open:
+                close_discarded(descriptor)
+        raise
+    try:
+        kernel.CloseHandle(bridge)
+    except BaseException:
+        kernel.CloseHandle(pinned)
+        raise
+    try:
+        pinned_descriptor: int = msvcrt.open_osfhandle(  # type: ignore[attr-defined]
+            pinned, os.O_RDONLY | getattr(os, "O_BINARY", 0)
+        )
+        return pinned_descriptor
+    except BaseException:
+        kernel.CloseHandle(pinned)
+        raise
+
+
+def verify_pinned_read_only_file(
+    candidate: Path,
+    pinned_descriptor: int,
+    expected_sha256: bytes,
+) -> bool:
+    """Verify ``candidate`` resolves to ``pinned_descriptor``'s exact kernel object and digest."""
+    if sys.platform != "win32":
+        return False
+    import hashlib
+    import msvcrt
+
+    from tensor_grep.io import winsec
+
+    pinned_handle = msvcrt.get_osfhandle(pinned_descriptor)  # type: ignore[attr-defined]
+    pinned_id = winsec.file_id_info(pinned_handle)
+    if pinned_id is None:
+        return False
+    check_handle = winsec.open_no_follow(str(candidate), directory=False, share=1)
+    if check_handle is None:
+        return False
+    try:
+        candidate_id = winsec.file_id_info(check_handle)
+    finally:
+        winsec.close_handle(check_handle)
+    if candidate_id is None or candidate_id != pinned_id:
+        return False
+    os.lseek(pinned_descriptor, 0, os.SEEK_SET)
+    digest = hashlib.sha256()
+    while True:
+        chunk = os.read(pinned_descriptor, 65536)
+        if not chunk:
+            break
+        digest.update(chunk)
+    return digest.digest() == expected_sha256
+
+
+@contextmanager
+def pinned_probe_file(candidate: Path, data: bytes, *, restrict_to_sid: str) -> Iterator[bool]:
+    """Write ``data`` to a private temp file, transition to read-only share=1, and verify it."""
+    import hashlib
+
+    descriptor: int | None = None
+    pinned_ro: int | None = None
+    try:
+        descriptor = open_temporary(candidate, restrict_to_sid=restrict_to_sid)
+        with os.fdopen(descriptor, "wb", closefd=False) as output:
+            output.write(data)
+            output.flush()
+            os.fsync(output.fileno())
+        writable, descriptor = descriptor, None
+        pinned_ro = reopen_read_only_pinned(writable)
+        yield verify_pinned_read_only_file(candidate, pinned_ro, hashlib.sha256(data).digest())
+    finally:
+        try:
+            if pinned_ro is not None:
+                os.close(pinned_ro)
+        finally:
+            if descriptor is not None:
+                close_discarded(descriptor)
 
 
 def _discard_handle(handle: int) -> None:

@@ -230,3 +230,174 @@ def test_real_provider_captures_short_stderr_while_running_and_stops_promptly(
         _assert_diagnostic_limits(session.stderr_tail, _diagnostic_trace(client))
     finally:
         client.stop()
+
+
+def test_early_exit_during_initialize_reports_exit_code_and_stderr_tail(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    server = textwrap.dedent(
+        """
+        import sys
+
+        sys.stdin.buffer.read(1)
+        sys.stderr.write("error: component 'rust-analyzer' is not installed\\n")
+        sys.stderr.write("hint: run rustup component add rust-analyzer\\n")
+        sys.stderr.flush()
+        sys.exit(1)
+        """
+    )
+    monkeypatch.setattr(provider_module, "_provider_command", lambda _language: ["fake-lsp"])
+    client = ExternalLSPClient(
+        language="rust",
+        workspace_root=tmp_path,
+        request_timeout_seconds=2.0,
+        initialize_timeout_seconds=2.0,
+    )
+    client.command = [sys.executable, "-u", "-c", server]
+
+    captured_sessions: list[Any] = []
+    original_stop = ExternalLSPClient._stop
+
+    def capture_stop(
+        self: ExternalLSPClient, session: Any, grace_seconds: float | None = None
+    ) -> None:
+        captured_sessions.append((session, session.reader_thread, session.stderr_thread))
+        original_stop(self, session, grace_seconds)
+
+    monkeypatch.setattr(ExternalLSPClient, "_stop", capture_stop)
+    try:
+        with pytest.raises(provider_module.LSPTransportError) as exc_info:
+            client.start()
+        error_text = str(exc_info.value)
+        assert error_text.startswith("LSP process closed during request: initialize")
+        assert client.last_error == error_text
+        assert "exit=1" in error_text
+        assert "component 'rust-analyzer' is not installed" in error_text
+        assert "rustup component add rust-analyzer" in error_text
+        assert "\n" not in error_text
+        assert client.status()["running"] is False
+        assert captured_sessions
+        _, reader_thread, stderr_thread = captured_sessions[-1]
+        assert reader_thread is None or not reader_thread.is_alive()
+        assert stderr_thread is None or not stderr_thread.is_alive()
+    finally:
+        client.stop()
+
+
+def test_early_exit_stderr_flood_is_bounded_and_never_deadlocks(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    server = textwrap.dedent(
+        """
+        import os, sys
+
+        sys.stdin.buffer.read(1)
+        for idx in range(500):
+            sys.stderr.write(f"flood diagnostic line {idx:04d} " + ("x" * 40) + "\\n")
+        sys.stderr.write("FINAL_FLOOD_MARKER_999\\n")
+        sys.stderr.flush()
+        os._exit(2)
+        """
+    )
+    monkeypatch.setattr(provider_module, "_provider_command", lambda _language: ["fake-lsp"])
+    client = ExternalLSPClient(
+        language="rust",
+        workspace_root=tmp_path,
+        request_timeout_seconds=10.0,
+        initialize_timeout_seconds=10.0,
+    )
+    client.command = [sys.executable, "-u", "-c", server]
+
+    captured_threads: list[tuple[Any, Any]] = []
+    original_stop = ExternalLSPClient._stop
+
+    def capture_stop(
+        self: ExternalLSPClient, session: Any, grace_seconds: float | None = None
+    ) -> None:
+        captured_threads.append((session.reader_thread, session.stderr_thread))
+        original_stop(self, session, grace_seconds)
+
+    monkeypatch.setattr(ExternalLSPClient, "_stop", capture_stop)
+    try:
+        started = time.monotonic()
+        with pytest.raises(provider_module.LSPTransportError) as exc_info:
+            client.start()
+        assert time.monotonic() - started < 12.0
+        error_text = str(exc_info.value)
+        expected_prefixes = (
+            (
+                "LSP process closed during request: initialize (exit=2: ",
+                "LSP process closed during request: initialize (exit=1: ",
+            )
+            if sys.platform == "win32"
+            else ("LSP process closed during request: initialize (exit=2: ",)
+        )
+        matched_prefix = next((p for p in expected_prefixes if error_text.startswith(p)), None)
+        assert matched_prefix is not None, error_text
+        assert error_text.endswith(")")
+        summary = error_text[len(matched_prefix) : -1]
+        assert len(summary) <= 300
+        assert summary.startswith("...")
+        assert "FINAL_FLOOD_MARKER_999" in summary
+        assert "\n" not in error_text
+        assert client.last_error == error_text
+        assert captured_threads
+        reader_thread, stderr_thread = captured_threads[-1]
+        assert reader_thread is None or not reader_thread.is_alive()
+        assert stderr_thread is None or not stderr_thread.is_alive()
+    finally:
+        client.stop()
+
+
+def test_stderr_summary_strips_c1_controls_and_unicode_bidi_overrides() -> None:
+    from tensor_grep.cli.lsp_stderr import format_closed_request_error
+
+    raw = [
+        "err\u009b31mred\x1b[0m\x7f",
+        "safe\u202ereversed\u2066isolated\u200btext",
+    ]
+    formatted = format_closed_request_error("initialize", returncode=1, stderr_lines=raw)
+    for forbidden in ("\u009b", "\x1b", "\x7f", "\u202e", "\u2066", "\u200b"):
+        assert forbidden not in formatted
+    assert "safereversedisolatedtext" in formatted
+
+
+def test_closed_ordinary_request_bounds_diagnostic_wait_by_request_timeout(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(provider_module, "_provider_command", lambda _language: ["fake-lsp"])
+    client = ExternalLSPClient(
+        language="python",
+        workspace_root=tmp_path,
+        request_timeout_seconds=0.05,
+        initialize_timeout_seconds=0.05,
+    )
+    assert client.deadline_monotonic is None
+
+    session = install_session(
+        client,
+        process=SimpleNamespace(stdin=object(), stdout=object(), poll=lambda: None),
+    )
+    monkeypatch.setattr(client, "_write_request", lambda *_args, **_kwargs: None)
+    session.orphan_responses[1] = provider_module._CLOSED_SENTINEL
+
+    observed_deadlines: list[float | None] = []
+
+    def fake_collect(
+        _session: Any,
+        _method: str,
+        *,
+        deadline_monotonic: float | None = None,
+        wait_timeout_seconds: float = 0.2,
+    ) -> tuple[str, int | None]:
+        observed_deadlines.append(deadline_monotonic)
+        return ("LSP process closed during request: textDocument/definition", 1)
+
+    monkeypatch.setattr(provider_module, "collect_closed_request_error", fake_collect)
+    started = time.monotonic()
+    with pytest.raises(provider_module.LSPTransportError):
+        client._request(session, "textDocument/definition", {})
+
+    assert len(observed_deadlines) == 1
+    assert observed_deadlines[0] is not None
+    assert observed_deadlines[0] <= started + 0.15

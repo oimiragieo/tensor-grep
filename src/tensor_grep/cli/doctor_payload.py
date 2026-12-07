@@ -125,6 +125,9 @@ from tensor_grep.cli.doctor_report import (
 from tensor_grep.cli.doctor_report import (
     _doctor_tg_launcher_kind as _doctor_tg_launcher_kind,
 )
+from tensor_grep.cli.doctor_report import (
+    _doctor_tg_version_looks_like_tensor_grep as _doctor_tg_version_looks_like_tensor_grep,
+)
 
 # Cross-module reads back into the head half of the split. These are NOT patched on
 # `main`, so a direct import is correct -- anything the test suite patches is reached
@@ -138,6 +141,85 @@ from tensor_grep.cli.doctor_report import (
 from tensor_grep.cli.version_info import (
     native_embeddings_ready as _native_embeddings_ready,
 )
+
+
+def _normalize_managed_dir_key(path: Path) -> str:
+    try:
+        normalized = str(path.expanduser().resolve())
+    except OSError:
+        normalized = str(path.expanduser())
+    normalized = normalized.replace("\\", "/").rstrip("/")
+    if sys.platform.startswith("win") or (len(normalized) >= 2 and normalized[1] == ":"):
+        return normalized.lower()
+    return normalized
+
+
+def _normalize_bridge_version_token(version_text: str) -> str:
+    cleaned = version_text.strip()
+    lowered = cleaned.lower()
+    for prefix in ("tensor-grep ", "tg "):
+        if lowered.startswith(prefix):
+            cleaned = cleaned[len(prefix) :].strip()
+            break
+    return cleaned.lstrip("vV").strip().lower()
+
+
+def _doctor_stale_managed_bridges(
+    candidates: list[dict[str, str | None]],
+    *,
+    installed_version: str,
+    native_tg_binary: Path | None = None,
+) -> list[dict[str, str | None]]:
+    """Return managed tg.exe/tg bridges in PATH candidates whose reported tensor-grep version
+    disagrees with the active installed_version (e.g. a stale ~/.local/bin/tg.exe left at
+    tg 2.1.5 while active is 2.1.6).
+    """
+    home = Path.home()
+    managed_home_bin = _normalize_managed_dir_key(home / ".tensor-grep" / "bin")
+
+    expected_token = _normalize_bridge_version_token(installed_version)
+    stale: list[dict[str, str | None]] = []
+    seen: set[str] = set()
+    for candidate in candidates:
+        raw_path = candidate.get("path")
+        raw_version = candidate.get("version")
+        if not isinstance(raw_path, str) or not raw_path:
+            continue
+        if not isinstance(raw_version, str) or not _doctor_tg_version_looks_like_tensor_grep(
+            raw_version
+        ):
+            continue
+        normalized_slashes = raw_path.replace("\\", "/")
+        leaf_name = normalized_slashes.rsplit("/", 1)[-1].lower()
+        if leaf_name not in {"tg.exe", "tg"}:
+            continue
+        candidate_path = Path(raw_path)
+        parent_key = _normalize_managed_dir_key(candidate_path.parent)
+        has_marker = "\x00" not in raw_path and Path(f"{raw_path}.tensor-grep-bridge").is_file()
+        if parent_key != managed_home_bin and not has_marker:
+            continue
+        version_match = _doctor_route_version_matches(installed_version, raw_version)
+        if version_match is True:
+            continue
+        if version_match is None:
+            candidate_token = _normalize_bridge_version_token(raw_version)
+            if not candidate_token or candidate_token == expected_token:
+                continue
+        dedupe_key = (
+            normalized_slashes.lower()
+            if (sys.platform.startswith("win") or (len(raw_path) >= 2 and raw_path[1] == ":"))
+            else normalized_slashes
+        )
+        if dedupe_key in seen:
+            continue
+        seen.add(dedupe_key)
+        stale.append({
+            "path": raw_path,
+            "version": raw_version,
+            "expected_version": installed_version,
+            "kind": _doctor_tg_launcher_kind(raw_path, raw_version),
+        })
+    return stale
 
 
 def _doctor_dense_routing_status() -> dict[str, Any]:
@@ -691,6 +773,12 @@ def _build_doctor_payload(
     ]
     shadow_launchers = _doctor_shadow_launchers(route_entries)
     payload["shadow_launchers"] = shadow_launchers
+    stale_managed_bridges = _doctor_stale_managed_bridges(
+        [*path_tg_candidates, *fresh_shell_path_tg_candidates],
+        installed_version=installed_version,
+        native_tg_binary=native_tg_binary,
+    )
+    payload["stale_managed_bridges"] = stale_managed_bridges
     payload["installation_health"] = _doctor_installation_health(
         shadow_launchers,
         installed_version=installed_version,
@@ -984,6 +1072,17 @@ def _render_doctor_payload(payload: dict[str, Any]) -> str:
             lines.append(
                 f"path_tg_warning: first PATH tg reports {payload.get('path_tg_first_version')} "
                 f"expected {payload.get('version')}"
+            )
+    stale_managed_bridges = cast(
+        list[dict[str, str | None]],
+        payload.get("stale_managed_bridges", []),
+    )
+    if stale_managed_bridges:
+        lines.append("stale_managed_bridges:")
+        for bridge in stale_managed_bridges:
+            lines.append(
+                f"  {bridge.get('path')} version={bridge.get('version') or 'unknown'} "
+                f"expected={bridge.get('expected_version') or payload.get('version')}"
             )
     fresh_shell_path_tg_candidates = cast(
         list[dict[str, str | None]],

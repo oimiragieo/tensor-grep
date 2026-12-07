@@ -42,6 +42,7 @@ from tensor_grep.cli.lsp_stderr import (
     _LSP_STDERR_MAX_TEXT_BYTES,
     _iter_lsp_stderr_lines,
     _truncate_lsp_stderr_line,
+    collect_closed_request_error,
 )
 from tensor_grep.cli.lsp_transport_writer import bounded_stdin
 from tensor_grep.cli.process_containment import (
@@ -688,6 +689,7 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
                 except queue.Full:
                     pass
             timeout_seconds = remaining_seconds(self, timeout_seconds)  # after lock + write
+            request_deadline = time.monotonic() + timeout_seconds
             try:
                 message = slot.get(timeout=timeout_seconds)
             except queue.Empty as exc:
@@ -723,11 +725,23 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
                     self.last_error = f"{error}; provider teardown deferred: {cleanup_error}"
                 raise error from exc
             if message is _CLOSED_SENTINEL:
+                closed_deadline = (
+                    min(request_deadline, self.deadline_monotonic)
+                    if self.deadline_monotonic is not None
+                    else request_deadline
+                )
+                reason, returncode = collect_closed_request_error(
+                    session, method, deadline_monotonic=closed_deadline
+                )
+                detail: dict[str, Any] = {}
+                if returncode is not None:
+                    detail["returncode"] = returncode
                 raise self._reject(
                     "request_closed",
                     method,
                     request_id,
-                    f"LSP process closed during request: {method}",
+                    reason,
+                    **detail,
                 )
             if "error" in message:
                 raise self._reject(

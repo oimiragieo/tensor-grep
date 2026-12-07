@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import codecs
+import subprocess
+import time
+import unicodedata
 from collections.abc import Iterator
 from typing import Any
 
@@ -9,6 +12,8 @@ _LSP_STDERR_MAX_LINES = 50
 _LSP_STDERR_MAX_TEXT_BYTES = 64 * 1024
 _LSP_STDERR_MAX_LINE_BYTES = 8 * 1024
 _LSP_STDERR_TRUNCATION_MARKER = "...[truncated]"
+_LSP_STDERR_SUMMARY_MAX_CHARS = 300
+_LSP_CLOSED_DIAGNOSTIC_WAIT_SECONDS = 0.2
 
 
 def _truncate_lsp_stderr_line(text: str) -> str:
@@ -75,3 +80,83 @@ def _iter_lsp_stderr_lines(stream: Any) -> Iterator[str]:
     line = "".join(line_parts).rstrip("\r")
     if line:
         yield line
+
+
+def _sanitize_lsp_stderr_summary(
+    lines: list[str], *, max_chars: int = _LSP_STDERR_SUMMARY_MAX_CHARS
+) -> str:
+    cleaned: list[str] = []
+    for raw in lines:
+        normalized = " ".join(
+            "".join(
+                " "
+                if unicodedata.category(ch) == "Cc"
+                else ""
+                if unicodedata.category(ch) == "Cf"
+                else ch
+                for ch in raw
+            ).split()
+        )
+        if normalized:
+            cleaned.append(normalized)
+    if not cleaned:
+        return ""
+    joined = " | ".join(cleaned)
+    if len(joined) <= max_chars:
+        return joined
+    if max_chars <= 3:
+        return joined[-max_chars:]
+    return "..." + joined[-(max_chars - 3) :]
+
+
+def format_closed_request_error(
+    method: str, *, returncode: int | None, stderr_lines: list[str]
+) -> str:
+    base = f"LSP process closed during request: {method}"
+    tail = _sanitize_lsp_stderr_summary(stderr_lines)
+    if returncode is not None and tail:
+        return f"{base} (exit={returncode}: {tail})"
+    if returncode is not None:
+        return f"{base} (exit={returncode})"
+    if tail:
+        return f"{base} ({tail})"
+    return base
+
+
+def collect_closed_request_error(
+    session: Any,
+    method: str,
+    *,
+    deadline_monotonic: float | None = None,
+    wait_timeout_seconds: float = _LSP_CLOSED_DIAGNOSTIC_WAIT_SECONDS,
+) -> tuple[str, int | None]:
+    budget = max(float(wait_timeout_seconds), 0.0)
+    if deadline_monotonic is not None:
+        budget = min(budget, max(deadline_monotonic - time.monotonic(), 0.0))
+    deadline = time.monotonic() + budget
+    process = getattr(session, "process", None)
+    returncode: int | None = None
+    if process is not None:
+        poll = getattr(process, "poll", None)
+        if callable(poll):
+            polled = poll()
+            if isinstance(polled, int) and not isinstance(polled, bool):
+                returncode = polled
+        if returncode is None:
+            wait = getattr(process, "wait", None)
+            remaining = max(deadline - time.monotonic(), 0.0)
+            if callable(wait) and remaining > 0.0:
+                try:
+                    waited = wait(timeout=remaining)
+                except (subprocess.TimeoutExpired, OSError, TypeError):
+                    waited = poll() if callable(poll) else None
+                if isinstance(waited, int) and not isinstance(waited, bool):
+                    returncode = waited
+    stderr_thread = getattr(session, "stderr_thread", None)
+    if stderr_thread is not None and stderr_thread.is_alive():
+        remaining = max(deadline - time.monotonic(), 0.0)
+        if remaining > 0.0:
+            stderr_thread.join(timeout=remaining)
+    stderr_lines = list(getattr(session, "stderr_tail", ()))
+    reason = format_closed_request_error(method, returncode=returncode, stderr_lines=stderr_lines)
+    return reason, returncode

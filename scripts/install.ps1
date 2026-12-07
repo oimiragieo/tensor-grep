@@ -334,10 +334,78 @@ function Test-TensorGrepLauncher {
         return $false
     }
     try {
-        $helpText = (& $CandidatePath --help 2>$null | Select-Object -First 8) -join "`n"
-        return $helpText -match "tensor-grep"
+        $helpProbe = Invoke-BridgeVersionProbe -ExecutablePath $CandidatePath -Arguments "--help" -TimeoutMs 5000
+        if ($helpProbe.TimedOut -or ($helpProbe.ExitCode -ne 0) -or !$helpProbe.Stdout) {
+            return $false
+        }
+        $helpText = (($helpProbe.Stdout -split "`r?`n") | Select-Object -First 64) -join "`n"
+        if ($helpText -match "tensor-grep") {
+            return $true
+        }
+        return (
+            ($helpText -match "Search code, follow symbols") -and
+            ($helpText -match "blast-radius") -and
+            ($helpText -match "diff-impact")
+        )
     } catch {
         return $false
+    }
+}
+
+function Invoke-BridgeVersionProbe {
+    param(
+        [Parameter(Mandatory = $true)][string]$ExecutablePath,
+        [string]$Arguments = "--version",
+        [int]$TimeoutMs = 5000
+    )
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    if ($ExecutablePath -match '\.(cmd|bat)$') {
+        $psi.FileName = Join-Path $env:SystemRoot "System32\cmd.exe"
+        $psi.Arguments = "/d /c `"`"$ExecutablePath`" $Arguments`""
+    } else {
+        $psi.FileName = $ExecutablePath
+        $psi.Arguments = $Arguments
+    }
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    try {
+        [void]$proc.Start()
+        $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+        $stderrTask = $proc.StandardError.ReadToEndAsync()
+        if (!$proc.WaitForExit($TimeoutMs)) {
+            try { $proc.Kill() } catch {}
+            try { [void]$proc.WaitForExit(1000) } catch {}
+            return @{
+                TimedOut = $true
+                ExitCode = -1
+                FirstLine = ""
+                Stdout = ""
+            }
+        }
+        $stdoutText = if ($stdoutTask.Wait(1000)) { $stdoutTask.Result } else { "" }
+        $firstLine = ""
+        if ($stdoutText) {
+            foreach ($line in ($stdoutText -split "`r?`n")) {
+                if ($line.Trim()) {
+                    $firstLine = $line.Trim()
+                    break
+                }
+            }
+        }
+        return @{
+            TimedOut = $false
+            ExitCode = $proc.ExitCode
+            FirstLine = $firstLine
+            Stdout = $stdoutText
+        }
+    } finally {
+        $proc.Dispose()
     }
 }
 
@@ -406,7 +474,12 @@ function Remove-StalePathLauncher {
             $candidateVersion = ""
             $versionProbeFailed = $false
             try {
-                $candidateVersion = (& $candidatePath --version 2>$null | Select-Object -First 1)
+                $candidateProbe = Invoke-BridgeVersionProbe -ExecutablePath $candidatePath -TimeoutMs 5000
+                if ($candidateProbe.TimedOut -or ($candidateProbe.ExitCode -ne 0)) {
+                    $versionProbeFailed = $true
+                } else {
+                    $candidateVersion = [string]$candidateProbe.FirstLine
+                }
             } catch {
                 $versionProbeFailed = $true
             }
@@ -843,6 +916,7 @@ exit `$LASTEXITCODE
     # Bash shims carry the front-door's own MSYS/WSL-detection + native-or-python exec logic
     # directly (identical to $frontdoorBashContent) instead of exec-chaining to the front-door
     # script. This collapses the compat-shim invocation from 2 bash-process hops to 1.
+    $expectedBridgeVersion = "tg $installedVersion"
     $installedShimPaths = @()
     foreach ($shimDir in $shimDirs) {
         if (!(Test-Path $shimDir)) {
@@ -855,7 +929,10 @@ exit `$LASTEXITCODE
                 if ($staleShimName -eq "tg.exe") {
                     $staleVersion = ""
                     try {
-                        $staleVersion = (& $staleShimPath --version 2>$null | Select-Object -First 1)
+                        $staleProbe = Invoke-BridgeVersionProbe -ExecutablePath $staleShimPath -TimeoutMs 5000
+                        if ((!$staleProbe.TimedOut) -and ($staleProbe.ExitCode -eq 0)) {
+                            $staleVersion = [string]$staleProbe.FirstLine
+                        }
                     } catch {
                         $staleVersion = ""
                     }
@@ -877,13 +954,55 @@ exit `$LASTEXITCODE
         $bashShimPath = "$shimDir\tg"
         Write-AsciiFile -Path $cmdShimPath -Value $cmdShimContent
         if ((Test-Path -LiteralPath $nativeFrontdoorPath) -and !$foreignExeInShimDir) {
-            try {
-                Copy-Item -LiteralPath $nativeFrontdoorPath -Destination $exeShimPath -Force -ErrorAction Stop
-                Write-AsciiFile -Path $exeShimMarkerPath -Value "tensor-grep managed tg.exe bridge`r`n"
-                Write-Host "Installed Python subprocess tg.exe bridge: $exeShimPath"
-                $installedShimPaths += $exeShimPath
-            } catch {
-                Write-Warning "Python subprocess tg.exe bridge could not be refreshed: $exeShimPath. Error: $_"
+            $bridgeVerified = $false
+            $bridgeActualVersion = ""
+            $bridgeExitCode = -1
+            $bridgeTimedOut = $false
+            $bridgeCopyError = $null
+            $exeShimStagingPath = "$exeShimPath.staging.tmp"
+            for ($bridgeAttempt = 1; $bridgeAttempt -le 3; $bridgeAttempt++) {
+                $bridgeCopyError = $null
+                $bridgeActualVersion = ""
+                $bridgeExitCode = -1
+                $bridgeTimedOut = $false
+                try {
+                    Copy-Item -LiteralPath $nativeFrontdoorPath -Destination $exeShimStagingPath -Force -ErrorAction Stop
+                    $bridgeProbe = Invoke-BridgeVersionProbe -ExecutablePath $exeShimStagingPath -TimeoutMs 5000
+                    $bridgeTimedOut = [bool]$bridgeProbe.TimedOut
+                    $bridgeExitCode = [int]$bridgeProbe.ExitCode
+                    $bridgeActualVersion = [string]$bridgeProbe.FirstLine
+                    if ((!$bridgeTimedOut) -and ($bridgeExitCode -eq 0) -and ($bridgeActualVersion -eq $expectedBridgeVersion)) {
+                        Move-Item -LiteralPath $exeShimStagingPath -Destination $exeShimPath -Force -ErrorAction Stop
+                        Write-AsciiFile -Path $exeShimMarkerPath -Value "tensor-grep managed tg.exe bridge`r`n"
+                        Write-Host "Installed Python subprocess tg.exe bridge: $exeShimPath ($bridgeActualVersion)"
+                        $installedShimPaths += $exeShimPath
+                        $bridgeVerified = $true
+                        break
+                    }
+                } catch {
+                    $bridgeCopyError = $_
+                } finally {
+                    if (Test-Path -LiteralPath $exeShimStagingPath) {
+                        Remove-Item -LiteralPath $exeShimStagingPath -Force -ErrorAction SilentlyContinue
+                    }
+                }
+                if ($bridgeAttempt -lt 3) {
+                    Start-Sleep -Milliseconds 250
+                }
+            }
+            if (!$bridgeVerified) {
+                $bridgeDetail = if ($bridgeCopyError) {
+                    "Error: $bridgeCopyError"
+                } elseif ($bridgeTimedOut) {
+                    "timed out probing '$exeShimPath --version'"
+                } else {
+                    "exit=$bridgeExitCode, actual '$bridgeActualVersion', expected '$expectedBridgeVersion'"
+                }
+                Write-Warning (
+                    "Python subprocess tg.exe bridge could not be refreshed or verified at " +
+                    "$exeShimPath ($bridgeDetail). Close any running tg.exe process and run: " +
+                    "Copy-Item -LiteralPath '$nativeFrontdoorPath' -Destination '$exeShimPath' -Force"
+                )
             }
         } elseif ($foreignExeInShimDir) {
             Write-Warning "Python subprocess tg.exe bridge was not installed because a foreign tg.exe already exists: $exeShimPath"
