@@ -259,7 +259,7 @@ tg_audit(action="manifest_verify", manifest_path="rewrite-audit.json")
 
 ### Chained `tg_batch` Pipeline Flow
 
-Use `tg_batch` to execute dependent read-only steps in a single round trip. Reference earlier completed step outputs with `$prev.<field>` or `$steps[i].<field>`, and set `return_final_only=True` when the agent only needs the last step's payload:
+Use `tg_batch` to execute dependent read-only steps in a single round trip by passing step objects in `queries` (not `steps`). Reference earlier completed step outputs with `$prev.<field>` or `$steps[i].<field>`, and set `return_final_only=True` when the agent only needs the last step's payload:
 
 ```json
 {
