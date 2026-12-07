@@ -333,9 +333,12 @@ function Test-TensorGrepLauncher {
     if (!$VersionLine.StartsWith("tg ")) {
         return $false
     }
+    if (Test-Path -LiteralPath "$CandidatePath.tensor-grep-bridge") {
+        return $true
+    }
     try {
-        $helpText = (& $CandidatePath --help 2>$null | Select-Object -First 8) -join "`n"
-        return $helpText -match "tensor-grep"
+        $helpText = (& $CandidatePath --help 2>$null | Select-Object -First 32) -join "`n"
+        return ($helpText -match "tensor-grep") -or ($helpText -match "Search code, follow symbols|blast-radius|tg prepare")
     } catch {
         return $false
     }
@@ -843,6 +846,17 @@ exit `$LASTEXITCODE
     # Bash shims carry the front-door's own MSYS/WSL-detection + native-or-python exec logic
     # directly (identical to $frontdoorBashContent) instead of exec-chaining to the front-door
     # script. This collapses the compat-shim invocation from 2 bash-process hops to 1.
+    $expectedBridgeVersion = "tg $installedVersion"
+    if (Test-Path -LiteralPath $nativeFrontdoorPath) {
+        try {
+            $probedFrontdoorVersion = (& $nativeFrontdoorPath --version 2>$null | Select-Object -First 1)
+            if ($probedFrontdoorVersion -and $probedFrontdoorVersion.Trim()) {
+                $expectedBridgeVersion = $probedFrontdoorVersion.Trim()
+            }
+        } catch {
+            $expectedBridgeVersion = "tg $installedVersion"
+        }
+    }
     $installedShimPaths = @()
     foreach ($shimDir in $shimDirs) {
         if (!(Test-Path $shimDir)) {
@@ -877,13 +891,44 @@ exit `$LASTEXITCODE
         $bashShimPath = "$shimDir\tg"
         Write-AsciiFile -Path $cmdShimPath -Value $cmdShimContent
         if ((Test-Path -LiteralPath $nativeFrontdoorPath) -and !$foreignExeInShimDir) {
-            try {
-                Copy-Item -LiteralPath $nativeFrontdoorPath -Destination $exeShimPath -Force -ErrorAction Stop
-                Write-AsciiFile -Path $exeShimMarkerPath -Value "tensor-grep managed tg.exe bridge`r`n"
-                Write-Host "Installed Python subprocess tg.exe bridge: $exeShimPath"
-                $installedShimPaths += $exeShimPath
-            } catch {
-                Write-Warning "Python subprocess tg.exe bridge could not be refreshed: $exeShimPath. Error: $_"
+            $bridgeVerified = $false
+            $bridgeActualVersion = ""
+            $bridgeCopyError = $null
+            for ($bridgeAttempt = 1; $bridgeAttempt -le 3; $bridgeAttempt++) {
+                $bridgeCopyError = $null
+                try {
+                    Copy-Item -LiteralPath $nativeFrontdoorPath -Destination $exeShimPath -Force -ErrorAction Stop
+                    $bridgeActualVersion = (& $exeShimPath --version 2>$null | Select-Object -First 1)
+                    if ($bridgeActualVersion) {
+                        $bridgeActualVersion = $bridgeActualVersion.Trim()
+                    } else {
+                        $bridgeActualVersion = ""
+                    }
+                    if ($bridgeActualVersion -eq $expectedBridgeVersion) {
+                        Write-AsciiFile -Path $exeShimMarkerPath -Value "tensor-grep managed tg.exe bridge`r`n"
+                        Write-Host "Installed Python subprocess tg.exe bridge: $exeShimPath ($bridgeActualVersion)"
+                        $installedShimPaths += $exeShimPath
+                        $bridgeVerified = $true
+                        break
+                    }
+                } catch {
+                    $bridgeCopyError = $_
+                }
+                if ($bridgeAttempt -lt 3) {
+                    Start-Sleep -Milliseconds 250
+                }
+            }
+            if (!$bridgeVerified) {
+                $bridgeDetail = if ($bridgeCopyError) {
+                    "Error: $bridgeCopyError"
+                } else {
+                    "actual '$bridgeActualVersion', expected '$expectedBridgeVersion'"
+                }
+                Write-Warning (
+                    "Python subprocess tg.exe bridge could not be refreshed or verified at " +
+                    "$exeShimPath ($bridgeDetail). Close any running tg.exe process and run: " +
+                    "Copy-Item -LiteralPath '$nativeFrontdoorPath' -Destination '$exeShimPath' -Force"
+                )
             }
         } elseif ($foreignExeInShimDir) {
             Write-Warning "Python subprocess tg.exe bridge was not installed because a foreign tg.exe already exists: $exeShimPath"

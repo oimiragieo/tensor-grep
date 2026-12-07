@@ -734,3 +734,27 @@ def test_install_ps1_has_no_utf8_bom_for_iex_compatibility():
     raw_bytes = (ROOT / "scripts" / "install.ps1").read_bytes()
     assert not raw_bytes.startswith(b"\xef\xbb\xbf")
     assert raw_bytes.startswith(b"<#")
+
+
+def test_install_ps1_verifies_bridge_version_with_retry_and_recognizes_v2_native_tg():
+    content = _read_script("scripts/install.ps1")
+
+    launcher_fn = content[
+        content.index("function Test-TensorGrepLauncher") : content.index(
+            "function Remove-StaleShimLauncherWithRetry"
+        )
+    ]
+    assert 'Test-Path -LiteralPath "$CandidatePath.tensor-grep-bridge"' in launcher_fn
+    assert "Search code, follow symbols" in launcher_fn
+    assert "blast-radius" in launcher_fn
+
+    assert "$expectedBridgeVersion" in content
+    assert "for ($bridgeAttempt = 1; $bridgeAttempt -le 3; $bridgeAttempt++)" in content
+    assert "& $exeShimPath --version" in content
+    assert "if ($bridgeActualVersion -eq $expectedBridgeVersion)" in content
+    assert "Start-Sleep -Milliseconds 250" in content
+    assert "Python subprocess tg.exe bridge could not be refreshed or verified at" in content
+    assert (
+        "Copy-Item -LiteralPath '$nativeFrontdoorPath' -Destination '$exeShimPath' -Force"
+        in content
+    )

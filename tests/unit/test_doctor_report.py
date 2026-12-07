@@ -442,3 +442,78 @@ def test_normalize_lsp_last_error_bounds_deep_nesting_and_large_strings() -> Non
     assert isinstance(flat_result, str)
     assert len(flat_result) <= 240
     assert flat_result.endswith("...")
+
+
+def test_doctor_stale_managed_bridges_detects_stale_secondary_tg_exe(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import tensor_grep.cli.main as cli_main
+
+    _ = cli_main
+    candidates = [
+        {"path": r"C:\Users\demo\.tensor-grep\bin\tg.exe", "version": "tg 2.1.6"},
+        {"path": r"C:\Users\demo\.local\bin\tg.cmd", "version": "tg 2.1.6"},
+        {"path": r"C:\Users\demo\.local\bin\tg.exe", "version": "tg 2.1.5"},
+        {"path": r"C:\Users\demo\bin\tg.exe", "version": "tg 2.1.5"},
+        {"path": r"C:\OtherTool\tg.exe", "version": "other-tool 0.9.0"},
+    ]
+
+    stale = doctor_payload._doctor_stale_managed_bridges(candidates, installed_version="2.1.6")
+    assert stale == [
+        {
+            "path": r"C:\Users\demo\.local\bin\tg.exe",
+            "version": "tg 2.1.5",
+            "expected_version": "2.1.6",
+            "kind": "native-exe",
+        },
+        {
+            "path": r"C:\Users\demo\bin\tg.exe",
+            "version": "tg 2.1.5",
+            "expected_version": "2.1.6",
+            "kind": "native-exe",
+        },
+    ]
+
+    clean_candidates = [
+        {"path": r"C:\Users\demo\.tensor-grep\bin\tg.exe", "version": "tg 2.1.6"},
+        {"path": r"C:\Users\demo\.local\bin\tg.exe", "version": "tg 2.1.6"},
+        {"path": r"C:\Users\demo\bin\tg.exe", "version": "tg 2.1.6"},
+    ]
+    assert (
+        doctor_payload._doctor_stale_managed_bridges(clean_candidates, installed_version="2.1.6")
+        == []
+    )
+
+    monkeypatch.setattr("tensor_grep.cli.main.resolve_native_tg_binary", lambda: None)
+    monkeypatch.setattr("tensor_grep.cli.main._doctor_installed_version", lambda: "2.1.6")
+    monkeypatch.setattr("tensor_grep.cli.main._doctor_rust_binary_version", lambda _b: None)
+    monkeypatch.setattr(
+        "tensor_grep.cli.main._doctor_skipped_native_tg_binaries", lambda _v, _b: []
+    )
+    monkeypatch.setattr("tensor_grep.cli.main._doctor_rust_core_extension_available", lambda: False)
+    monkeypatch.setattr("tensor_grep.cli.main._doctor_path_tg_candidates", lambda: candidates)
+    monkeypatch.setattr(
+        "tensor_grep.cli.main._doctor_fresh_shell_path_tg_candidates", lambda: candidates
+    )
+    monkeypatch.setattr(
+        "tensor_grep.cli.main._doctor_python_subprocess_path_tg_candidate",
+        lambda: candidates[0],
+    )
+    monkeypatch.setattr(
+        "tensor_grep.cli.main._doctor_session_daemon_status", lambda _p: {"running": False}
+    )
+    monkeypatch.setattr(
+        "tensor_grep.cli.main._doctor_ast_grep_status", lambda: {"available": False}
+    )
+    monkeypatch.setattr(
+        "tensor_grep.cli.main._doctor_gpu_search_runtime_probe",
+        lambda _b: {"status": "not_run"},
+    )
+
+    payload = doctor_payload._build_doctor_payload(str(tmp_path), with_lsp=False, fast=True)
+    assert payload["shadow_launchers"] == []
+    assert payload["stale_managed_bridges"] == stale
+
+    rendered = doctor_payload._render_doctor_payload(payload)
+    assert "stale_managed_bridges:" in rendered
+    assert r"C:\Users\demo\.local\bin\tg.exe version=tg 2.1.5 expected=2.1.6" in rendered
