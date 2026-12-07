@@ -329,6 +329,57 @@ def discard_open(descriptor: int) -> None:
     )  # FileDispositionInfo
 
 
+def close_discarded(descriptor: int) -> None:
+    """Mark a held temporary descriptor for deletion and always close it."""
+    try:
+        discard_open(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def reopen_read_only_pinned(descriptor: int) -> int:
+    """Atomically transition a writable descriptor to a read-only handle denying write/delete.
+
+    Always takes ownership of and closes ``descriptor`` (discarding it if reopening fails
+    before the writable handle is closed).
+    """
+    if sys.platform != "win32":
+        raise OSError("Windows handle publication is unavailable on this platform")
+    import msvcrt
+
+    kernel = _kernel()
+    reopen = kernel.ReOpenFile
+    reopen.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD]
+    reopen.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    invalid = ctypes.c_void_p(-1).value
+    # Open a read-only bridge on the exact same kernel file object while descriptor still holds
+    # GENERIC_WRITE | DELETE with FILE_SHARE_READ (denying other processes write/delete).
+    bridge = reopen(msvcrt.get_osfhandle(descriptor), 0x80000000, 7, 0)
+    bridge_error = ctypes.get_last_error()  # type: ignore[attr-defined]
+    if bridge == invalid:
+        close_discarded(descriptor)
+        raise ctypes.WinError(bridge_error)  # type: ignore[attr-defined]
+    # Drop the writable handle so CreateProcessW will not hit ERROR_SHARING_VIOLATION, then
+    # tighten sharing to FILE_SHARE_READ (1) on the same kernel file object.
+    os.close(descriptor)
+    try:
+        pinned = reopen(bridge, 0x80000000, 1, 0)
+        pinned_error = ctypes.get_last_error()  # type: ignore[attr-defined]
+    finally:
+        kernel.CloseHandle(bridge)
+    if pinned == invalid:
+        raise ctypes.WinError(pinned_error)  # type: ignore[attr-defined]
+    try:
+        pinned_descriptor: int = msvcrt.open_osfhandle(  # type: ignore[attr-defined]
+            pinned, os.O_RDONLY | getattr(os, "O_BINARY", 0)
+        )
+        return pinned_descriptor
+    except BaseException:
+        kernel.CloseHandle(pinned)
+        raise
+
+
 def _discard_handle(handle: int) -> None:
     delete = wintypes.BOOLEAN(1)
     _set_handle_information(handle, 4, ctypes.byref(delete), ctypes.sizeof(delete))
