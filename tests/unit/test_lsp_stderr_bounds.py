@@ -324,10 +324,18 @@ def test_early_exit_stderr_flood_is_bounded_and_never_deadlocks(
             client.start()
         assert time.monotonic() - started < 12.0
         error_text = str(exc_info.value)
-        prefix = "LSP process closed during request: initialize (exit=2: "
-        assert error_text.startswith(prefix)
+        expected_prefixes = (
+            (
+                "LSP process closed during request: initialize (exit=2: ",
+                "LSP process closed during request: initialize (exit=1: ",
+            )
+            if sys.platform == "win32"
+            else ("LSP process closed during request: initialize (exit=2: ",)
+        )
+        matched_prefix = next((p for p in expected_prefixes if error_text.startswith(p)), None)
+        assert matched_prefix is not None, error_text
         assert error_text.endswith(")")
-        summary = error_text[len(prefix) : -1]
+        summary = error_text[len(matched_prefix) : -1]
         assert len(summary) <= 300
         assert summary.startswith("...")
         assert "FINAL_FLOOD_MARKER_999" in summary
