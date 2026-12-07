@@ -1,5 +1,5 @@
 <!--
-release_docs_current_tag: v2.1.6
+release_docs_current_tag: v2.1.7
 -->
 
 <div align="center">
