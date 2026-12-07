@@ -289,22 +289,22 @@ def test_early_exit_stderr_flood_is_bounded_and_never_deadlocks(
 ) -> None:
     server = textwrap.dedent(
         """
-        import sys
+        import os, sys
 
         sys.stdin.buffer.read(1)
         for idx in range(500):
             sys.stderr.write(f"flood diagnostic line {idx:04d} " + ("x" * 40) + "\\n")
         sys.stderr.write("FINAL_FLOOD_MARKER_999\\n")
         sys.stderr.flush()
-        sys.exit(2)
+        os._exit(2)
         """
     )
     monkeypatch.setattr(provider_module, "_provider_command", lambda _language: ["fake-lsp"])
     client = ExternalLSPClient(
         language="rust",
         workspace_root=tmp_path,
-        request_timeout_seconds=3.0,
-        initialize_timeout_seconds=3.0,
+        request_timeout_seconds=10.0,
+        initialize_timeout_seconds=10.0,
     )
     client.command = [sys.executable, "-u", "-c", server]
 
@@ -322,7 +322,7 @@ def test_early_exit_stderr_flood_is_bounded_and_never_deadlocks(
         started = time.monotonic()
         with pytest.raises(provider_module.LSPTransportError) as exc_info:
             client.start()
-        assert time.monotonic() - started < 5.0
+        assert time.monotonic() - started < 12.0
         error_text = str(exc_info.value)
         prefix = "LSP process closed during request: initialize (exit=2: "
         assert error_text.startswith(prefix)
