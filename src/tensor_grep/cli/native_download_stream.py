@@ -74,6 +74,11 @@ def _set_response_read_timeout(response: Any, timeout: float) -> None:
     raise RuntimeError("download response does not expose an adjustable read timeout")
 
 
+def _response_is_closed(response: Any) -> bool:
+    isclosed = getattr(response, "isclosed", None)
+    return callable(isclosed) and isclosed() is True
+
+
 def bounded_response_chunks(
     response: _ReadableResponse,
     *,
@@ -88,6 +93,8 @@ def bounded_response_chunks(
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError(f"{label} download exceeded its deadline")
+        if _response_is_closed(response):
+            return
         _set_response_read_timeout(response, min(read_timeout, remaining))
         chunk = response.read(min(_DOWNLOAD_CHUNK_BYTES, max_bytes - total + 1))
         if time.monotonic() >= deadline:
