@@ -76,3 +76,10 @@ Use CI for broad platform matrices and expensive builds. Record the exact source
 SHA or installed artifact version, command, outcome, and limitations. A green
 test on one checkout does not validate another checkout or a published wheel.
 Make performance claims only from reproducible measurements of the named artifact.
+
+## Windows CI & confinement pitfalls
+
+- **SQLite handles under `share=1`:** Always close test `sqlite3.connect(...)` handles with `contextlib.closing(...)`; never weaken `io/confined.py` `FILE_SHARE_READ` (`share=1`) to work around a Windows `PermissionError`.
+- **8.3 short paths (`RUNNER~1`):** Resolve temporary directories with `Path(tmp.name).resolve()` at creation before path-remapping or confinement comparisons on `windows-latest`.
+- **CPython 3.12 `lstat` vs `fstat`:** `os.lstat()` reports 64-bit `st_dev` and `ChangeTime` while `os.fstat(fd)` reports 32-bit `st_dev & 0xFFFFFFFF` and `CreationTime`; verify exact 64-bit `FILE_ID_INFO` on the opened handle.
+- **Elevated Windows runners & wall-clock jitter:** Stub `process_is_elevated -> False` in non-elevated unit tests, and leave bounded subprocess startup headroom on `windows-latest` wall-clock assertions.

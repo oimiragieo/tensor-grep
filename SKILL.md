@@ -173,7 +173,7 @@ Only pass `--allow-broad-generated-scan` when the generated/cache/dependency tre
 | Callers / refs lookup | `tg callers src someSymbol --json` |
 | Blast radius | `tg blast-radius src someSymbol --json` |
 | One-call prepare | `tg prepare src "change invoice tax" --json` |
-| Diff impact | `tg diff-impact . --json` |
+| Diff impact | `tg diff-impact --json` (add `--path DIR` for another repo) |
 | Context bundle | `tg context-render src "how routing works" --render-profile llm --json` |
 | Device inventory | `tg devices --json` |
 | MCP server | `tg mcp` |

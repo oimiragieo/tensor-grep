@@ -17,16 +17,16 @@ The managed install script is the simplest choice for most individual users. It 
 **Windows PowerShell:**
 
 ```powershell
-irm https://raw.githubusercontent.com/oimiragieo/tensor-grep/v2.1.4/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/oimiragieo/tensor-grep/v2.1.5/scripts/install.ps1 | iex
 ```
 
 **Linux or macOS Bash:**
 
 ```bash
-curl -LsSf https://raw.githubusercontent.com/oimiragieo/tensor-grep/v2.1.4/scripts/install.sh | bash
+curl -LsSf https://raw.githubusercontent.com/oimiragieo/tensor-grep/v2.1.5/scripts/install.sh | bash
 ```
 
-The commands above pin a release tag (`v2.1.4`) rather than a mutable branch ref; substitute any newer release tag from [GitHub Releases](https://github.com/oimiragieo/tensor-grep/releases).
+The commands above pin a release tag (`v2.1.5`) rather than a mutable branch ref; substitute any newer release tag from [GitHub Releases](https://github.com/oimiragieo/tensor-grep/releases).
 
 The native installers compare downloaded bytes with the release's `CHECKSUMS.txt`. This checks consistency with that manifest; it does not independently authenticate a release or protect against an attacker who can replace both the asset and its checksum. These installers do not verify a release signature.
 
@@ -104,7 +104,7 @@ Get-Command tg -All
 tg doctor --fast --json
 ```
 
-`--fast` skips slow external LSP and PyPI network probes so local diagnostics return quickly. When you run full `tg doctor --json`, any unavailable optional LSP runtime (for example a Windows ACL `WinError 5` on a managed provider binary) is condensed into a single-line summary alongside a provenance-aware reinstall hint tailored to your install channel. If more than one launcher appears, the first one on `PATH` wins. Follow the install script's diagnostics before removing old launchers. If `tg doctor` reports `installation_health: "managed_launcher_broken"` or `tg --version` reports `selector ACL is untrusted`, inspect the named `runtime-selection.json` path and owner/ACL details in the error message, then reset inherited/foreign write ACEs or reinstall the managed launcher.
+`--fast` skips slow external LSP and PyPI network probes so local diagnostics return quickly. When you run full `tg doctor --json`, every entry in `lsp_provider_items` reports its `health` status and condenses any unavailable optional LSP runtime error (such as a Windows ACL `WinError 5` or missing MSBuild `-32603`) into a bounded single-line summary alongside a provenance-aware reinstall hint. If more than one launcher appears, the first one on `PATH` wins — note that on Windows, **Machine `PATH` always precedes User `PATH`**, so an older pip-installed `Scripts\tg.exe` in Machine `PATH` will shadow `%USERPROFILE%\.tensor-grep\bin\tg.exe` in `cmd` and `pwsh -NoProfile` until uninstalled or moved. Follow the install script's diagnostics before removing old launchers. If `tg doctor` reports `installation_health: "managed_launcher_broken"` or `tg --version` reports `selector ACL is untrusted`, inspect the named `runtime-selection.json` path and owner/ACL details in the error message, then reset inherited/foreign write ACEs or reinstall the managed launcher.
 
 For a source checkout, `tg doctor PATH --json` inspects that checkout's `.venv` metadata without executing its interpreter. A `stale_editable` diagnosis includes the refresh command `uv run --refresh-package tensor-grep tg --version`; run it from that checkout, then use its environment interpreter for checkout scripts. Unrelated or ambiguous environments are reported separately.
 
