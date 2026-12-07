@@ -349,3 +349,93 @@ def test_target_version_probe_reports_its_subprocess_deadline(
 
     with pytest.raises(RuntimeError, match="30s deadline"):
         native_frontdoor._verify_target_python_tensor_grep_version(sys.executable)
+
+
+def test_download_worker_and_stream_handle_http_response_closing_fp_at_eof(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    from types import SimpleNamespace
+
+    class _ClosingHTTPResponse:
+        """Mimics CPython http.client.HTTPResponse clearing fp=None when reaching EOF."""
+
+        def __init__(self, payload: bytes) -> None:
+            self._payload = payload
+            self._consumed = False
+            self.timeouts: list[float] = []
+            self.fp: object | None = SimpleNamespace(
+                raw=SimpleNamespace(_sock=SimpleNamespace(settimeout=self.timeouts.append))
+            )
+
+        def __enter__(self) -> _ClosingHTTPResponse:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            self.fp = None
+
+        def isclosed(self) -> bool:
+            return self.fp is None
+
+        def read(self, _size: int = -1) -> bytes:
+            if self._consumed:
+                return b""
+            self._consumed = True
+            self.fp = None
+            return self._payload
+
+    payload = b"a" * 64 + b"  tg-windows-amd64-cpu.exe\n"
+
+    # 1. Worker path
+    worker_resp = _ClosingHTTPResponse(payload)
+    monkeypatch.setattr(
+        native_download_worker,
+        "_open_with_trusted_tls",
+        lambda *_args, **_kwargs: worker_resp,
+    )
+    out = io.BytesIO()
+    native_download_worker._download(
+        "https://github.com/oimiragieo/tensor-grep/releases/download/v2.1.5/CHECKSUMS.txt",
+        out,
+        max_bytes=1024,
+        deadline_seconds=10.0,
+        request_timeout=5.0,
+        label="Native checksums",
+    )
+    assert out.getvalue() == payload
+    assert len(worker_resp.timeouts) == 1
+
+    # 2. Stream helper path
+    stream_resp = _ClosingHTTPResponse(payload)
+    chunks = list(
+        native_download_stream.bounded_response_chunks(
+            stream_resp,
+            max_bytes=1024,
+            deadline=time.monotonic() + 10.0,
+            label="Native checksums",
+            read_timeout=5.0,
+        )
+    )
+    assert b"".join(chunks) == payload
+    assert len(stream_resp.timeouts) == 1
+
+    # 3. Fail-closed control: open response without settimeout still raises
+    class _OpenNoTimeoutResponse:
+        fp = None
+
+        def isclosed(self) -> bool:
+            return False
+
+        def read(self, _size: int = -1) -> bytes:
+            return b"data"
+
+    with pytest.raises(RuntimeError, match="adjustable read timeout"):
+        list(
+            native_download_stream.bounded_response_chunks(
+                _OpenNoTimeoutResponse(),
+                max_bytes=1024,
+                deadline=time.monotonic() + 10.0,
+                label="Native checksums",
+                read_timeout=5.0,
+            )
+        )

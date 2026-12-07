@@ -77,6 +77,11 @@ def _open_with_trusted_tls(url: str, *, deadline: float, request_timeout: float,
     return opener.open(url, timeout=_remaining(deadline, request_timeout, label))
 
 
+def _response_is_closed(response: Any) -> bool:
+    isclosed = getattr(response, "isclosed", None)
+    return callable(isclosed) and isclosed() is True
+
+
 def _set_read_timeout(response: Any, timeout: float) -> None:
     for candidate in (
         response,
@@ -110,6 +115,8 @@ def _download(
     ) as response:
         while True:
             remaining = _remaining(deadline, request_timeout, label)
+            if _response_is_closed(response):
+                return
             _set_read_timeout(response, remaining)
             chunk = response.read(min(_CHUNK_BYTES, max_bytes - total + 1))
             if time.monotonic() >= deadline:
