@@ -230,3 +230,112 @@ def test_real_provider_captures_short_stderr_while_running_and_stops_promptly(
         _assert_diagnostic_limits(session.stderr_tail, _diagnostic_trace(client))
     finally:
         client.stop()
+
+
+def test_early_exit_during_initialize_reports_exit_code_and_stderr_tail(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    server = textwrap.dedent(
+        """
+        import sys
+
+        sys.stdin.buffer.read(1)
+        sys.stderr.write("error: component 'rust-analyzer' is not installed\\n")
+        sys.stderr.write("hint: run rustup component add rust-analyzer\\n")
+        sys.stderr.flush()
+        sys.exit(1)
+        """
+    )
+    monkeypatch.setattr(provider_module, "_provider_command", lambda _language: ["fake-lsp"])
+    client = ExternalLSPClient(
+        language="rust",
+        workspace_root=tmp_path,
+        request_timeout_seconds=2.0,
+        initialize_timeout_seconds=2.0,
+    )
+    client.command = [sys.executable, "-u", "-c", server]
+
+    captured_sessions: list[Any] = []
+    original_stop = ExternalLSPClient._stop
+
+    def capture_stop(
+        self: ExternalLSPClient, session: Any, grace_seconds: float | None = None
+    ) -> None:
+        captured_sessions.append((session, session.reader_thread, session.stderr_thread))
+        original_stop(self, session, grace_seconds)
+
+    monkeypatch.setattr(ExternalLSPClient, "_stop", capture_stop)
+    try:
+        with pytest.raises(provider_module.LSPTransportError) as exc_info:
+            client.start()
+        error_text = str(exc_info.value)
+        assert error_text.startswith("LSP process closed during request: initialize")
+        assert client.last_error == error_text
+        assert "exit=1" in error_text
+        assert "component 'rust-analyzer' is not installed" in error_text
+        assert "rustup component add rust-analyzer" in error_text
+        assert "\n" not in error_text
+        assert client.status()["running"] is False
+        assert captured_sessions
+        _, reader_thread, stderr_thread = captured_sessions[-1]
+        assert reader_thread is None or not reader_thread.is_alive()
+        assert stderr_thread is None or not stderr_thread.is_alive()
+    finally:
+        client.stop()
+
+
+def test_early_exit_stderr_flood_is_bounded_and_never_deadlocks(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    server = textwrap.dedent(
+        """
+        import sys
+
+        sys.stdin.buffer.read(1)
+        for idx in range(500):
+            sys.stderr.write(f"flood diagnostic line {idx:04d} " + ("x" * 40) + "\\n")
+        sys.stderr.write("FINAL_FLOOD_MARKER_999\\n")
+        sys.stderr.flush()
+        sys.exit(2)
+        """
+    )
+    monkeypatch.setattr(provider_module, "_provider_command", lambda _language: ["fake-lsp"])
+    client = ExternalLSPClient(
+        language="rust",
+        workspace_root=tmp_path,
+        request_timeout_seconds=3.0,
+        initialize_timeout_seconds=3.0,
+    )
+    client.command = [sys.executable, "-u", "-c", server]
+
+    captured_threads: list[tuple[Any, Any]] = []
+    original_stop = ExternalLSPClient._stop
+
+    def capture_stop(
+        self: ExternalLSPClient, session: Any, grace_seconds: float | None = None
+    ) -> None:
+        captured_threads.append((session.reader_thread, session.stderr_thread))
+        original_stop(self, session, grace_seconds)
+
+    monkeypatch.setattr(ExternalLSPClient, "_stop", capture_stop)
+    try:
+        started = time.monotonic()
+        with pytest.raises(provider_module.LSPTransportError) as exc_info:
+            client.start()
+        assert time.monotonic() - started < 5.0
+        error_text = str(exc_info.value)
+        prefix = "LSP process closed during request: initialize (exit=2: "
+        assert error_text.startswith(prefix)
+        assert error_text.endswith(")")
+        summary = error_text[len(prefix) : -1]
+        assert len(summary) <= 300
+        assert summary.startswith("...")
+        assert "FINAL_FLOOD_MARKER_999" in summary
+        assert "\n" not in error_text
+        assert client.last_error == error_text
+        assert captured_threads
+        reader_thread, stderr_thread = captured_threads[-1]
+        assert reader_thread is None or not reader_thread.is_alive()
+        assert stderr_thread is None or not stderr_thread.is_alive()
+    finally:
+        client.stop()
