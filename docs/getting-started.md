@@ -192,7 +192,7 @@ When you are asked to fix a bug or add a small feature in an unfamiliar folder, 
    tg diff-impact --json
    ```
 
-   `tg diff-impact` inspects your working-tree diff, maps modified symbols to impacted callers and tests, and emits a **change slice** (the minimal set of files and symbols linked to the diff) with a SHA-256 `slice_digest` that CI gates can verify with `tg review-bundle verify --require-change-slice`.
+   `tg diff-impact` inspects your working-tree diff, maps modified symbols to deduplicated repo-relative `affected_files` and `affected_tests`, and emits a **change slice** (the minimal set of files and symbols linked to the diff) with a SHA-256 `slice_digest` that CI gates can verify with `tg review-bundle verify --require-change-slice`. Pass `--path DIR` to inspect a repository outside your current directory, or a Git revision such as `tg diff-impact HEAD~1 --json`.
 
 ## Connect an AI assistant (MCP)
 
@@ -270,7 +270,7 @@ If an example fails, first confirm `tg --version`, the current directory, and th
 | `tg search` exits with code `1` | No lines matched your pattern (not a crash) | Exit `0` = matches found, `1` = no matches, `2` = error. Check spelling or drop `-F` if using regex |
 | PowerShell mangles `print($VALUE)` | Double quotes expand `$VALUE` as an empty PowerShell variable | Wrap AST/regex patterns containing `$` in **single quotes**: `tg run -p 'print($VALUE)' --lang python ./src` |
 | Pattern starting with `-` fails | `tg` treats `-foo` as a CLI flag | Put `--` before the pattern: `tg search -F -- '--compact' ./src` |
-| `tg doctor` warns about an LSP or launcher issue | Missing optional runtime or restricted file ACL | Run `tg doctor --fast --json` for quick local checks, or follow the provenance-aware reinstall hint printed by `tg doctor --json` |
+| `tg doctor` warns about `launcher_version_mismatch` or an LSP issue | An older `tg.exe` in Windows Machine `PATH` shadows User `PATH`, or an optional LSP runtime has a missing tool/ACL error | Run `where.exe tg` and `tg doctor --fast --json` to locate shadowing launchers (uninstall the old `tg` or move `%USERPROFILE%\.tensor-grep\bin` ahead of it); inspect `lsp_provider_items[].health` and the single-line `last_error` in `tg doctor --json` |
 | MCP client hangs or fails on Windows | Client pointed at `tg.ps1` wrapper instead of the executable | Point stdio MCP clients directly at `tg.exe` |
 | Cache or session looks outdated | Source files changed since last map or session | Run `tg freshness . --json` to inspect `stale_count`, `stale_session_count`, and `unified_cache_stale`, then refresh the session or rebuild the cache |
 

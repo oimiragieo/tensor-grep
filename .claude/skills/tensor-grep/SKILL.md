@@ -9,9 +9,9 @@ Use `tg` to find relevant files and inspect the evidence before editing. Start w
 `tg --version` and `tg --help` (which shows the 12-command core workflow: `search`, `find`, `run`, `scan`, `orient`, `defs`, `callers`, `blast-radius`, `prepare`, `diff-impact`, `checkpoint`, `mcp`; run `tg --help-all` for all commands); installed entry points and optional dependencies
 affect available features. Planning/orientation commands default to plain text unless `--json` is passed.
 
-This guidance was checked against v2.2.0+. Native `--version` prints `tg X.Y.Z`;
+This guidance was checked against v2.1.5+. Native `--version` prints `tg X.Y.Z`;
 the Python launcher prints `tensor-grep X.Y.Z`. Record the artifact and package
-origins separately. MCP's `serverInfo.version` is its contract version (1.33.0),
+origins separately. MCP's `serverInfo.version` is its contract version (1.37.0),
 not the installed CLI version; call `tg_mcp_capabilities` for both values. By default,
 `tg mcp` exposes the 15-tool compact surface (`TG_MCP_LEGACY_TOOLS=1` opts into all 61 tools),
 including `tg_explore` (`mode="fast_context"` bounded span compaction) and `tg_batch` step

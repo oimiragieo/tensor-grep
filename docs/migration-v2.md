@@ -40,11 +40,11 @@ tg doctor --fast --json
 - **Managed install (recommended, tag-pinned):**
   - Linux / macOS:
     ```bash
-    curl -LsSf https://raw.githubusercontent.com/oimiragieo/tensor-grep/v2.1.4/scripts/install.sh | bash
+    curl -LsSf https://raw.githubusercontent.com/oimiragieo/tensor-grep/v2.1.5/scripts/install.sh | bash
     ```
   - Windows PowerShell:
     ```powershell
-    irm https://raw.githubusercontent.com/oimiragieo/tensor-grep/v2.1.4/scripts/install.ps1 | iex
+    irm https://raw.githubusercontent.com/oimiragieo/tensor-grep/v2.1.5/scripts/install.ps1 | iex
     ```
 - **Python package (`pip` or `uv`):**
   ```bash
