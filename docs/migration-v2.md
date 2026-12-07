@@ -40,12 +40,13 @@ tg doctor --fast --json
 - **Managed install (recommended, tag-pinned):**
   - Linux / macOS:
     ```bash
-    curl -LsSf https://raw.githubusercontent.com/oimiragieo/tensor-grep/v2.1.5/scripts/install.sh | bash
+    curl -LsSf https://raw.githubusercontent.com/oimiragieo/tensor-grep/v2.1.6/scripts/install.sh | bash
     ```
   - Windows PowerShell:
     ```powershell
-    irm https://raw.githubusercontent.com/oimiragieo/tensor-grep/v2.1.5/scripts/install.ps1 | iex
+    irm https://raw.githubusercontent.com/oimiragieo/tensor-grep/v2.1.6/scripts/install.ps1 | iex
     ```
+  - Once you are on `v2.1.6+`, future upgrades can run directly via `tg update` (alias `tg upgrade`).
 - **Python package (`pip` or `uv`):**
   ```bash
   python -m pip install --upgrade tensor-grep

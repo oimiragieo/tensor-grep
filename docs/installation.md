@@ -1,6 +1,6 @@
 # Installation
 
-As of 2026-12-06, the live install channels described here are PyPI, GitHub Release binaries, and the install scripts that download those binaries. npm, Homebrew, and Winget manifests are present in the repository, but those packages are not published to their registries. Check the [support matrix](SUPPORT_MATRIX.md) for tested platforms and versions.
+As of 2026-12-07, the live install channels described here are PyPI, GitHub Release binaries, and the install scripts that download those binaries. npm, Homebrew, and Winget manifests are present in the repository, but those packages are not published to their registries. Check the [support matrix](SUPPORT_MATRIX.md) for tested platforms and versions.
 
 ## Recommended channel by use case
 
@@ -17,16 +17,16 @@ The managed install script is the simplest choice for most individual users. It 
 **Windows PowerShell:**
 
 ```powershell
-irm https://raw.githubusercontent.com/oimiragieo/tensor-grep/v2.1.5/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/oimiragieo/tensor-grep/v2.1.6/scripts/install.ps1 | iex
 ```
 
 **Linux or macOS Bash:**
 
 ```bash
-curl -LsSf https://raw.githubusercontent.com/oimiragieo/tensor-grep/v2.1.5/scripts/install.sh | bash
+curl -LsSf https://raw.githubusercontent.com/oimiragieo/tensor-grep/v2.1.6/scripts/install.sh | bash
 ```
 
-The commands above pin a release tag (`v2.1.5`) rather than a mutable branch ref; substitute any newer release tag from [GitHub Releases](https://github.com/oimiragieo/tensor-grep/releases).
+The commands above pin a release tag (`v2.1.6`) rather than a mutable branch ref; substitute any newer release tag from [GitHub Releases](https://github.com/oimiragieo/tensor-grep/releases).
 
 The native installers compare downloaded bytes with the release's `CHECKSUMS.txt`. This checks consistency with that manifest; it does not independently authenticate a release or protect against an attacker who can replace both the asset and its checksum. These installers do not verify a release signature.
 
@@ -66,7 +66,7 @@ For example:
 python -m pip install "tensor-grep[ast,scan]"
 ```
 
-The Python package path also supports the `tg update` / `tg upgrade` workflow. If you need those commands, install with `pip` or `uv` rather than a directly downloaded binary.
+The managed install script and Python package paths both support `tg update` (alias `tg upgrade`) starting in `v2.1.6+`. If you are upgrading from an older managed install (`v2.1.5` or earlier) and `tg update` reports `could not fetch CHECKSUMS.txt ... refusing to install an unverified native binary`, run the tag-pinned `v2.1.6` install script once; future `tg update` runs will then work natively. If you installed a raw release binary directly, replace it manually or switch to the managed script or `pip`/`uv`.
 
 ## Install a release binary directly
 
