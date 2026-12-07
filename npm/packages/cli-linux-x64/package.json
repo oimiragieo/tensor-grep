@@ -1,6 +1,6 @@
 {
   "name": "@tensor-grep/cli-linux-x64",
-  "version": "2.1.5",
+  "version": "2.1.6",
   "description": "Linux x64 native binary for tensor-grep",
   "os": [
     "linux"
