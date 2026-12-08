@@ -1047,45 +1047,6 @@ def _command_source(command: list[str] | None, root: Path) -> str:
     return "managed"
 
 
-_TOOLCHAIN_OPT_IN_LANGUAGES = ("rust", "go", "csharp")
-_EXTERNAL_SDK_LANGUAGES = ("kotlin", "swift")
-
-
-def _build_lsp_setup_summary(providers: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    supported = supported_lsp_languages()
-    available_languages = [
-        lang for lang in supported if providers.get(lang, {}).get("available") is True
-    ]
-    missing_languages = [lang for lang in supported if lang not in available_languages]
-    toolchain_opt_in_languages = [
-        lang for lang in _TOOLCHAIN_OPT_IN_LANGUAGES if lang in missing_languages
-    ]
-    external_sdk_languages = [lang for lang in _EXTERNAL_SDK_LANGUAGES if lang in missing_languages]
-    if toolchain_opt_in_languages:
-        next_step_hint: str | None = (
-            "Optional toolchain LSPs not installed "
-            f"({', '.join(toolchain_opt_in_languages)}; tree-sitter fallback active). "
-            "Run 'tg lsp-setup --include-toolchain-providers' or 'tg doctor --with-lsp'."
-        )
-    elif missing_languages:
-        next_step_hint = (
-            "Optional external LSPs not installed "
-            f"({', '.join(missing_languages)}; tree-sitter fallback active). "
-            "Run 'tg doctor --with-lsp' to inspect."
-        )
-    else:
-        next_step_hint = None
-    return {
-        "available_count": len(available_languages),
-        "total_count": len(supported),
-        "available_languages": available_languages,
-        "missing_languages": missing_languages,
-        "toolchain_opt_in_languages": toolchain_opt_in_languages,
-        "external_sdk_languages": external_sdk_languages,
-        "next_step_hint": next_step_hint,
-    }
-
-
 def install_managed_lsp_providers(
     *,
     python_executable: str,
@@ -1141,3 +1102,42 @@ def install_managed_lsp_providers(
     if errors:
         payload["install_errors"] = errors
     return payload
+
+
+_TOOLCHAIN_OPT_IN_LANGUAGES = ("rust", "go", "csharp")
+_EXTERNAL_SDK_LANGUAGES = ("kotlin", "swift")
+
+
+def _build_lsp_setup_summary(providers: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    supported = supported_lsp_languages()
+    available_languages = [
+        lang for lang in supported if providers.get(lang, {}).get("available") is True
+    ]
+    missing_languages = [lang for lang in supported if lang not in available_languages]
+    toolchain_opt_in_languages = [
+        lang for lang in _TOOLCHAIN_OPT_IN_LANGUAGES if lang in missing_languages
+    ]
+    external_sdk_languages = [lang for lang in _EXTERNAL_SDK_LANGUAGES if lang in missing_languages]
+    if toolchain_opt_in_languages:
+        next_step_hint: str | None = (
+            "Optional toolchain LSPs not installed "
+            f"({', '.join(toolchain_opt_in_languages)}; tree-sitter fallback active). "
+            "Run 'tg lsp-setup --include-toolchain-providers' or 'tg doctor --with-lsp'."
+        )
+    elif missing_languages:
+        next_step_hint = (
+            "Optional external LSPs not installed "
+            f"({', '.join(missing_languages)}; tree-sitter fallback active). "
+            "Run 'tg doctor --with-lsp' to inspect."
+        )
+    else:
+        next_step_hint = None
+    return {
+        "available_count": len(available_languages),
+        "total_count": len(supported),
+        "available_languages": available_languages,
+        "missing_languages": missing_languages,
+        "toolchain_opt_in_languages": toolchain_opt_in_languages,
+        "external_sdk_languages": external_sdk_languages,
+        "next_step_hint": next_step_hint,
+    }
