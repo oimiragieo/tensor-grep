@@ -6,6 +6,7 @@ from typing import Any, cast
 
 from tensor_grep.cli import repo_map as _repo_map
 from tensor_grep.cli import repo_map_graph as _repo_map_graph
+from tensor_grep.cli.navigation.lsp_hints import attach_missing_lsp_hint
 
 
 def _dedupe_symbol_references(references: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -400,12 +401,13 @@ def build_symbol_refs_from_map(
         merged_count=len(references),
         fallback_used=fallback_used,
     )
+    refs_provider_languages = _repo_map._provider_languages_for_symbol(
+        repo_map, symbol, payload["definitions"]
+    )
     payload["provider_status"] = _repo_map._provider_status_snapshot(
         repo_root,
         semantic_provider=normalized_provider,
-        languages=_repo_map._provider_languages_for_symbol(
-            repo_map, symbol, payload["definitions"]
-        ),
+        languages=refs_provider_languages,
         fallback_used=fallback_used,
     )
     _repo_map._attach_lsp_evidence_status(
@@ -414,6 +416,7 @@ def build_symbol_refs_from_map(
         lsp_count=lsp_proof_count,
         fallback_used=fallback_used,
     )
+    attach_missing_lsp_hint(payload, languages=refs_provider_languages)
     if refs_scan_deadline_hit or context_pack_deadline_hit.hit or coverage_gap_deadline_hit.hit:
         payload["partial"] = True
         payload["deadline_limit"] = {
@@ -994,12 +997,13 @@ def build_symbol_callers_from_map(
         merged_count=len(calls),
         fallback_used=fallback_used,
     )
+    callers_provider_languages = _repo_map._provider_languages_for_symbol(
+        repo_map, symbol, defs_payload["definitions"]
+    )
     payload["provider_status"] = _repo_map._provider_status_snapshot(
         repo_root,
         semantic_provider=normalized_provider,
-        languages=_repo_map._provider_languages_for_symbol(
-            repo_map, symbol, defs_payload["definitions"]
-        ),
+        languages=callers_provider_languages,
         fallback_used=fallback_used,
     )
     _repo_map._attach_lsp_evidence_status(
@@ -1008,6 +1012,7 @@ def build_symbol_callers_from_map(
         lsp_count=lsp_proof_count,
         fallback_used=fallback_used,
     )
+    attach_missing_lsp_hint(payload, languages=callers_provider_languages)
     _repo_map._copy_scan_limit(payload, defs_payload)
     _repo_map._copy_partial_signal(payload, defs_payload)
     if callers_ceiling_hit:

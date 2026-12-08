@@ -7,6 +7,7 @@ from typing import Any, cast
 from tensor_grep.cli import repo_map as _repo_map
 from tensor_grep.cli import repo_map_fast_cache as _fast_cache
 from tensor_grep.cli import repo_map_graph as _repo_map_graph
+from tensor_grep.cli.navigation.lsp_hints import attach_missing_lsp_hint
 
 
 def build_repo_map(
@@ -442,10 +443,11 @@ def build_symbol_defs_from_map(
         merged_count=len(definitions),
         fallback_used=fallback_used,
     )
+    provider_languages = _repo_map._provider_languages_for_symbol(repo_map, symbol, definitions)
     payload["provider_status"] = _repo_map._provider_status_snapshot(
         _repo_map._repo_map_root_dir(repo_map),
         semantic_provider=normalized_provider,
-        languages=_repo_map._provider_languages_for_symbol(repo_map, symbol, definitions),
+        languages=provider_languages,
         fallback_used=fallback_used,
     )
     _repo_map._attach_lsp_evidence_status(
@@ -454,6 +456,7 @@ def build_symbol_defs_from_map(
         lsp_count=lsp_proof_count,
         fallback_used=fallback_used,
     )
+    attach_missing_lsp_hint(payload, languages=provider_languages)
     coverage_gap_deadline_hit = _repo_map._DeadlineBreakFlag()
     if not definitions:
         payload["no_match"] = True

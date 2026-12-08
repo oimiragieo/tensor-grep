@@ -37,6 +37,7 @@ _PREPARE_PROTECTED_KEYS: frozenset[str] = frozenset({
 
 _PREPARE_TRIM_ORDER: tuple[str, ...] = (
     "fast_context",
+    "lsp_hint",
     "alternative_targets",
     "validation_plan",
     "coordination",
@@ -369,6 +370,8 @@ def format_prepare_text(payload: dict[str, Any]) -> str:
     ]
     if payload.get("partial"):
         lines.append(f"partial=true partial_reason={payload.get('partial_reason')}")
+    if payload.get("lsp_hint"):
+        lines.append(f"Hint: {payload['lsp_hint']}")
     return "\n".join(lines)
 
 
