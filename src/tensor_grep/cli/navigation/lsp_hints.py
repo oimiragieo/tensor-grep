@@ -14,6 +14,8 @@ from tensor_grep.cli.lsp_provider_setup import (
     supported_lsp_languages,
 )
 
+_NODE_MANAGED_LANGUAGES: frozenset[str] = frozenset({"python", "javascript", "typescript", "php"})
+_SYSTEM_PATH_LANGUAGES: frozenset[str] = frozenset({"c", "cpp", "java", "lua"})
 _TOOLCHAIN_OPT_IN_LANGUAGES: frozenset[str] = frozenset({"rust", "go", "csharp"})
 _EXTERNAL_SDK_LANGUAGES: frozenset[str] = frozenset({"kotlin", "swift"})
 _DARWIN_SWIFT_PATHS: tuple[str, ...] = (
@@ -103,39 +105,44 @@ def build_missing_lsp_hint(languages: Iterable[str]) -> str | None:
         return None
 
     langs_label = ", ".join(missing)
+    node_missing = [lang for lang in missing if lang in _NODE_MANAGED_LANGUAGES]
+    system_missing = [lang for lang in missing if lang in _SYSTEM_PATH_LANGUAGES]
     toolchain_missing = [lang for lang in missing if lang in _TOOLCHAIN_OPT_IN_LANGUAGES]
     external_missing = [lang for lang in missing if lang in _EXTERNAL_SDK_LANGUAGES]
-    other_missing = [
-        lang
-        for lang in missing
-        if lang not in _TOOLCHAIN_OPT_IN_LANGUAGES and lang not in _EXTERNAL_SDK_LANGUAGES
-    ]
-    if toolchain_missing and (external_missing or other_missing):
-        toolchain_label = "/".join(toolchain_missing)
+    categories_present = sum(
+        bool(group) for group in (node_missing, system_missing, toolchain_missing, external_missing)
+    )
+    if categories_present == 1:
+        if toolchain_missing:
+            return (
+                f"Optional {langs_label} LSP not installed (using tree-sitter fallback). "
+                "Run 'tg lsp-setup --include-toolchain-providers' or 'tg doctor --with-lsp' "
+                "to enable semantic LSP."
+            )
+        if external_missing or system_missing:
+            return (
+                f"Optional {langs_label} LSP not installed (using tree-sitter fallback). "
+                "Install the language server on PATH and verify with 'tg doctor --with-lsp'."
+            )
         return (
             f"Optional {langs_label} LSP not installed (using tree-sitter fallback). "
-            f"Run 'tg lsp-setup --include-toolchain-providers' for {toolchain_label} "
-            "and 'tg doctor --with-lsp' to inspect remaining providers."
+            "Run 'tg lsp-setup' or 'tg doctor --with-lsp' to enable semantic LSP."
         )
+
+    steps: list[str] = []
+    if node_missing:
+        steps.append(f"run 'tg lsp-setup' for {'/'.join(node_missing)}")
     if toolchain_missing:
-        return (
-            f"Optional {langs_label} LSP not installed (using tree-sitter fallback). "
-            "Run 'tg lsp-setup --include-toolchain-providers' or 'tg doctor --with-lsp' "
-            "to enable semantic LSP."
+        steps.append(
+            f"run 'tg lsp-setup --include-toolchain-providers' for {'/'.join(toolchain_missing)}"
         )
-    if external_missing and other_missing:
-        return (
-            f"Optional {langs_label} LSP not installed (using tree-sitter fallback). "
-            "Run 'tg lsp-setup' and 'tg doctor --with-lsp' to inspect installed providers."
-        )
-    if external_missing:
-        return (
-            f"Optional {langs_label} LSP not installed (using tree-sitter fallback). "
-            "Install the language server on PATH and verify with 'tg doctor --with-lsp'."
-        )
+    path_missing = [*system_missing, *external_missing]
+    if path_missing:
+        steps.append(f"install the language server on PATH for {'/'.join(path_missing)}")
+    actions = "; ".join(steps)
     return (
         f"Optional {langs_label} LSP not installed (using tree-sitter fallback). "
-        "Run 'tg lsp-setup' or 'tg doctor --with-lsp' to enable semantic LSP."
+        f"To enable semantic LSP, {actions}, then verify with 'tg doctor --with-lsp'."
     )
 
 

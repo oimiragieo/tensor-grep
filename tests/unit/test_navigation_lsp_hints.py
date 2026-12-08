@@ -58,6 +58,7 @@ def test_missing_external_sdk_hint_zero_subprocess(
     monkeypatch: pytest.MonkeyPatch, lang: str
 ) -> None:
     _forbid_subprocesses(monkeypatch)
+    monkeypatch.setattr(lsp_hints.sys, "platform", "linux")
     monkeypatch.setattr(lsp_hints, "resolved_provider_command", lambda *_a, **_kw: None)
     monkeypatch.setattr(lsp_hints.shutil, "which", lambda *_a, **_kw: None)
     hint = lsp_hints.build_missing_lsp_hint([lang])
@@ -220,11 +221,15 @@ def test_macos_swift_with_xcrun_is_indeterminate_not_false_positive(
     assert lsp_hints.build_missing_lsp_hint(["swift"]) is None
 
 
+@pytest.mark.parametrize(
+    "exc_cls",
+    [OSError, RuntimeError, ValueError],
+)
 def test_provider_lookup_errors_fail_soft_without_breaking_navigation(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, exc_cls: type[Exception]
 ) -> None:
     def _boom(*_args: object, **_kwargs: object) -> None:
-        raise OSError("inaccessible managed root")
+        raise exc_cls("inaccessible managed root")
 
     monkeypatch.setattr(lsp_hints, "resolved_provider_command", _boom)
     payload: dict[str, object] = {"definitions": [{"name": "foo"}]}
@@ -235,12 +240,20 @@ def test_provider_lookup_errors_fail_soft_without_breaking_navigation(
 
 def test_mixed_language_hint_names_both_remediations(monkeypatch: pytest.MonkeyPatch) -> None:
     _mock_availability(monkeypatch, set())
-    hint = lsp_hints.build_missing_lsp_hint(["rust", "kotlin"])
-    assert hint is not None
-    assert "rust" in hint
-    assert "kotlin" in hint
-    assert "--include-toolchain-providers" in hint
-    assert "tg doctor --with-lsp" in hint
+    rust_kotlin = lsp_hints.build_missing_lsp_hint(["rust", "kotlin"])
+    assert rust_kotlin is not None
+    assert "run 'tg lsp-setup --include-toolchain-providers' for rust" in rust_kotlin
+    assert "install the language server on PATH for kotlin" in rust_kotlin
+    assert "tg doctor --with-lsp" in rust_kotlin
+
+    py_kotlin = lsp_hints.build_missing_lsp_hint(["python", "kotlin"])
+    assert py_kotlin is not None
+    assert "run 'tg lsp-setup' for python" in py_kotlin
+    assert "install the language server on PATH for kotlin" in py_kotlin
+
+    cpp_only = lsp_hints.build_missing_lsp_hint(["cpp"])
+    assert cpp_only is not None
+    assert "Install the language server on PATH" in cpp_only
 
 
 def test_compact_symbol_output_preserves_lsp_hint_on_normal_payload(
