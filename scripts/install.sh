@@ -470,8 +470,12 @@ commit_staged_install
 cd "$INSTALL_DIR"
 
 echo "      Installing managed external LSP providers..."
-if LSP_SETUP_JSON="$("$INSTALL_DIR/bin/tg" lsp-setup --json 2>/dev/null)"; then
-  LSP_SUMMARY_LINES="$(printf '%s' "$LSP_SETUP_JSON" | "$INSTALL_DIR/.venv/bin/python" -c '
+LSP_SETUP_RC=0
+LSP_SETUP_JSON="$("$INSTALL_DIR/bin/tg" lsp-setup --json 2>/dev/null)" || LSP_SETUP_RC=$?
+if [ "$LSP_SETUP_RC" -ne 0 ]; then
+  echo "      Managed external LSP provider setup failed; run 'tg lsp-setup' manually." >&2
+fi
+LSP_SUMMARY_LINES="$(printf '%s' "$LSP_SETUP_JSON" | "$INSTALL_DIR/.venv/bin/python" -c '
 import json, sys
 try:
     payload = json.load(sys.stdin)
@@ -488,13 +492,10 @@ try:
 except Exception:
     pass
 ' 2>/dev/null || true)"
-  if [ -n "$LSP_SUMMARY_LINES" ]; then
-    printf '%s\n' "$LSP_SUMMARY_LINES"
-  else
-    echo "      Managed external LSP providers installed."
-  fi
-else
-  echo "      Managed external LSP provider setup failed; run 'tg lsp-setup' manually." >&2
+if [ -n "$LSP_SUMMARY_LINES" ]; then
+  printf '%s\n' "$LSP_SUMMARY_LINES"
+elif [ "$LSP_SETUP_RC" -eq 0 ]; then
+  echo "      Managed external LSP providers installed."
 fi
 
 SHIM_DIRS=("$HOME/.local/bin" "$HOME/bin")

@@ -127,11 +127,12 @@ The release's normal native asset profile is CPU. GPU execution is experimental 
 
 ## Optional Language Servers (LSP)
 
-Built-in **tree-sitter** parsing works for every supported language out of the box with zero extra setup. Optional Language Server Protocol (LSP) providers enrich cross-file symbol resolution in three tiers:
+Built-in **tree-sitter** parsing works for every supported language out of the box with zero extra setup. Optional Language Server Protocol (LSP) providers enrich cross-file symbol resolution across four provisioning categories:
 
-- **8 managed LSPs (auto-installed):** `install.ps1`, `install.sh`, and `tg lsp-setup` install `python`, `javascript`, `typescript`, `java`, `c`, `cpp`, `php`, and `lua` automatically.
+- **4 Node-managed LSPs (auto-installed):** `install.ps1`, `install.sh`, and `tg lsp-setup` install `python`, `javascript`, `typescript`, and `php` automatically.
+- **4 system/`PATH`-discovered LSPs:** `c`, `cpp`, `java`, and `lua` are used automatically when `clangd`, `jdtls`, or `lua-language-server` is available on `PATH`.
 - **3 toolchain-coupled LSPs (opt-in):** `rust`, `go`, and `csharp` are opt-in via `tg lsp-setup --include-toolchain-providers` so default installs stay lightweight and never mutate external developer toolchains.
-- **2 external OS/SDK LSPs (auto-detected):** `kotlin` and `swift` are used automatically whenever `kotlin-lsp` or `sourcekit-lsp` is already on `PATH`.
+- **2 external OS/SDK LSPs (auto-detected):** `kotlin` and `swift` are used automatically whenever `kotlin-lsp` or `sourcekit-lsp` is already on `PATH` (or via Xcode `xcrun` on macOS).
 
 Run `tg doctor --with-lsp` to inspect live health and exact diagnostics for all 13 LSPs.
 

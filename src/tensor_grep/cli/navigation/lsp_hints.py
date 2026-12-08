@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+import sys
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -15,22 +16,47 @@ from tensor_grep.cli.lsp_provider_setup import (
 
 _TOOLCHAIN_OPT_IN_LANGUAGES: frozenset[str] = frozenset({"rust", "go", "csharp"})
 _EXTERNAL_SDK_LANGUAGES: frozenset[str] = frozenset({"kotlin", "swift"})
+_DARWIN_SWIFT_PATHS: tuple[str, ...] = (
+    "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/sourcekit-lsp",
+    "/Library/Developer/CommandLineTools/usr/bin/sourcekit-lsp",
+)
 
 
 def resolve_lsp_command(language: str, *, managed_root: Path | None = None) -> dict[str, Any]:
     """Check whether an LSP binary is available via filesystem/PATH lookup only.
 
-    Never spawns a subprocess and never mutates disk.
+    Never spawns a subprocess and never mutates disk. Fails soft (marks
+    ``indeterminate=True``) when filesystem or environment lookup errors occur.
     """
     normalized = canonical_language(language)
     if normalized not in set(supported_lsp_languages()):
         return {"language": normalized, "available": False, "command": None}
-    if normalized == "swift":
-        # Avoid lsp_provider_setup._swift_command()'s darwin `xcrun` subprocess probe.
-        found = shutil.which("sourcekit-lsp")
-        command = [found] if found else None
-    else:
-        command = resolved_provider_command(normalized, managed_root=managed_root)
+    try:
+        if normalized == "swift":
+            # Avoid lsp_provider_setup._swift_command()'s darwin `xcrun` subprocess probe.
+            found = shutil.which("sourcekit-lsp")
+            if not found and sys.platform == "darwin":
+                for candidate in _DARWIN_SWIFT_PATHS:
+                    if Path(candidate).is_file():
+                        found = candidate
+                        break
+            if not found and sys.platform == "darwin" and shutil.which("xcrun"):
+                return {
+                    "language": normalized,
+                    "available": False,
+                    "command": None,
+                    "indeterminate": True,
+                }
+            command = [found] if found else None
+        else:
+            command = resolved_provider_command(normalized, managed_root=managed_root)
+    except (OSError, RuntimeError, ValueError):
+        return {
+            "language": normalized,
+            "available": False,
+            "command": None,
+            "indeterminate": True,
+        }
     return {
         "language": normalized,
         "available": bool(command),
@@ -68,6 +94,8 @@ def build_missing_lsp_hint(languages: Iterable[str]) -> str | None:
     missing: list[str] = []
     for lang in normalized_languages:
         resolved = resolve_lsp_command(lang)
+        if resolved.get("indeterminate") is True:
+            continue
         if not resolved.get("available"):
             missing.append(lang)
 
@@ -75,14 +103,32 @@ def build_missing_lsp_hint(languages: Iterable[str]) -> str | None:
         return None
 
     langs_label = ", ".join(missing)
-    missing_set = set(missing)
-    if missing_set & _TOOLCHAIN_OPT_IN_LANGUAGES:
+    toolchain_missing = [lang for lang in missing if lang in _TOOLCHAIN_OPT_IN_LANGUAGES]
+    external_missing = [lang for lang in missing if lang in _EXTERNAL_SDK_LANGUAGES]
+    other_missing = [
+        lang
+        for lang in missing
+        if lang not in _TOOLCHAIN_OPT_IN_LANGUAGES and lang not in _EXTERNAL_SDK_LANGUAGES
+    ]
+    if toolchain_missing and (external_missing or other_missing):
+        toolchain_label = "/".join(toolchain_missing)
+        return (
+            f"Optional {langs_label} LSP not installed (using tree-sitter fallback). "
+            f"Run 'tg lsp-setup --include-toolchain-providers' for {toolchain_label} "
+            "and 'tg doctor --with-lsp' to inspect remaining providers."
+        )
+    if toolchain_missing:
         return (
             f"Optional {langs_label} LSP not installed (using tree-sitter fallback). "
             "Run 'tg lsp-setup --include-toolchain-providers' or 'tg doctor --with-lsp' "
             "to enable semantic LSP."
         )
-    if missing_set & _EXTERNAL_SDK_LANGUAGES:
+    if external_missing and other_missing:
+        return (
+            f"Optional {langs_label} LSP not installed (using tree-sitter fallback). "
+            "Run 'tg lsp-setup' and 'tg doctor --with-lsp' to inspect installed providers."
+        )
+    if external_missing:
         return (
             f"Optional {langs_label} LSP not installed (using tree-sitter fallback). "
             "Install the language server on PATH and verify with 'tg doctor --with-lsp'."

@@ -132,6 +132,11 @@ def test_navigation_builders_attach_and_omit_lsp_hint(
 
     compact_json = format_prepare_compact_json(prepare_missing)
     assert len(compact_json.encode("utf-8")) <= PREPARE_COMPACT_MAX_BYTES
+    small_compact = format_prepare_compact_json({
+        "prepare_version": 1,
+        "lsp_hint": prepare_missing["lsp_hint"],
+    })
+    assert "lsp_hint" in json.loads(small_compact)
 
     _mock_availability(monkeypatch, {"rust"})
     defs_ok = build_symbol_defs("greet_user", repo)
@@ -168,3 +173,86 @@ def test_cli_text_and_json_rendering_for_lsp_hint(
         parsed = json.loads(json_res.output)
         assert "lsp_hint" in parsed
         assert "Hint:" not in json_res.output
+
+
+def test_real_resolver_all_13_languages_spawns_zero_subprocesses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+
+    from tensor_grep.cli.lsp_provider_setup import supported_lsp_languages
+
+    _forbid_subprocesses(monkeypatch)
+    empty_root = tmp_path / "empty_managed"
+    empty_root.mkdir()
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setenv("CARGO_HOME", str(tmp_path / "cargo"))
+    monkeypatch.setenv("GOPATH", str(tmp_path / "go"))
+    monkeypatch.setenv("TG_MANAGED_LSP_ROOT", str(empty_root))
+    monkeypatch.setattr(shutil, "which", lambda *_args, **_kwargs: None)
+
+    supported = supported_lsp_languages()
+    assert len(supported) == 13
+    for lang in supported:
+        resolved = lsp_hints.resolve_lsp_command(lang, managed_root=empty_root)
+        assert resolved["language"] == lang
+        assert resolved["available"] is False
+
+
+def test_macos_swift_with_xcrun_is_indeterminate_not_false_positive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_subprocesses(monkeypatch)
+    monkeypatch.setattr(lsp_hints.sys, "platform", "darwin")
+    monkeypatch.setattr(
+        lsp_hints.shutil,
+        "which",
+        lambda name, *_args, **_kwargs: "/usr/bin/xcrun" if name == "xcrun" else None,
+    )
+    monkeypatch.setattr(Path, "is_file", lambda _self: False)
+
+    resolved = lsp_hints.resolve_lsp_command("swift")
+    assert resolved["available"] is False
+    assert resolved.get("indeterminate") is True
+    assert lsp_hints.build_missing_lsp_hint(["swift"]) is None
+
+
+def test_provider_lookup_errors_fail_soft_without_breaking_navigation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _boom(*_args: object, **_kwargs: object) -> None:
+        raise OSError("inaccessible managed root")
+
+    monkeypatch.setattr(lsp_hints, "resolved_provider_command", _boom)
+    payload: dict[str, object] = {"definitions": [{"name": "foo"}]}
+    lsp_hints.attach_missing_lsp_hint(payload, languages=["rust"])
+    assert "lsp_hint" not in payload
+    assert payload["definitions"] == [{"name": "foo"}]
+
+
+def test_mixed_language_hint_names_both_remediations(monkeypatch: pytest.MonkeyPatch) -> None:
+    _mock_availability(monkeypatch, set())
+    hint = lsp_hints.build_missing_lsp_hint(["rust", "kotlin"])
+    assert hint is not None
+    assert "rust" in hint
+    assert "kotlin" in hint
+    assert "--include-toolchain-providers" in hint
+    assert "tg doctor --with-lsp" in hint
+
+
+def test_compact_symbol_output_preserves_lsp_hint_on_normal_payload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensor_grep.cli.symbol_compact import trim_symbol_compact_payload
+
+    repo = _write_rust_fixture(tmp_path)
+    _forbid_subprocesses(monkeypatch)
+    _mock_availability(monkeypatch, set())
+
+    defs_payload = build_symbol_defs("greet_user", repo)
+    trimmed = trim_symbol_compact_payload(defs_payload, result_key="definitions")
+    assert "lsp_hint" in trimmed
+    assert len(json.dumps(trimmed, separators=(",", ":")).encode("utf-8")) <= 4000

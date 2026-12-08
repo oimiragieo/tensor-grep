@@ -107,7 +107,7 @@ ending with "want me to apply this?". This does not authorize destructive operat
 
 For fast local environment diagnostics without external LSP/PyPI network probes, run
 `tg doctor . --fast --json` (checks `promotion_proof`, `native_embeddings_ready`, and LSP proof gates).
-`tg lsp-setup` installs 8 managed LSPs by default, `tg lsp-setup --include-toolchain-providers` opts into `rust`/`go`/`csharp`, and `lsp_hint` / `tg doctor --with-lsp` surface missing optional LSPs.
+`tg lsp-setup` installs Node-managed LSPs (`python`/`javascript`/`typescript`/`php`) by default while discovering system LSPs on `PATH`, `tg lsp-setup --include-toolchain-providers` opts into `rust`/`go`/`csharp`, and `lsp_hint` / `tg doctor --with-lsp` surface missing optional LSPs.
 `tg freshness REPO_PATH --json` reports `stale_session_count` and `unified_cache_stale` separately alongside `stale_count`.
 For persisted code maps, pass `tg codemap REPO_PATH --dry-run` (or `--no-write`) for a read-only preview without writing files to disk.
 For minimal change-slice verification, run `tg review-bundle verify <BUNDLE> --require-change-slice`

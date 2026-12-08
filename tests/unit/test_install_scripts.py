@@ -585,7 +585,8 @@ def test_install_sh_should_refresh_managed_lsp_providers_via_frontdoor():
 
     assert "Installing managed external LSP providers" in content
     assert (
-        'if LSP_SETUP_JSON="$("$INSTALL_DIR/bin/tg" lsp-setup --json 2>/dev/null)"; then' in content
+        'LSP_SETUP_JSON="$("$INSTALL_DIR/bin/tg" lsp-setup --json 2>/dev/null)" || LSP_SETUP_RC=$?'
+        in content
     )
     assert '"$INSTALL_DIR/.venv/bin/python" -c' in content
     assert "Managed external LSPs ready: {avail}/{total}" in content

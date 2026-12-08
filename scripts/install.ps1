@@ -876,28 +876,28 @@ exec "`$TG_PYTHON" -X utf8 -m tensor_grep "`$@"
     Write-Host "      Installing managed external LSP providers..."
     try {
         $lspRaw = & $frontdoorCmdPath lsp-setup --json 2>$null
-        if ($LASTEXITCODE -ne 0) {
-            Write-Warning "Managed external LSP provider setup failed; run 'tg lsp-setup' manually."
-        } else {
+        $lspExitCode = $LASTEXITCODE
+        $lspPayload = $null
+        try {
+            $lspText = ($lspRaw | Out-String)
+            if ($lspText -and $lspText.Trim()) {
+                $lspPayload = ($lspText | ConvertFrom-Json)
+            }
+        } catch {
             $lspPayload = $null
-            try {
-                $lspText = ($lspRaw | Out-String)
-                if ($lspText -and $lspText.Trim()) {
-                    $lspPayload = ($lspText | ConvertFrom-Json)
-                }
-            } catch {
-                $lspPayload = $null
+        }
+        $summary = if ($lspPayload -and ($lspPayload.PSObject.Properties.Name -contains "summary")) { $lspPayload.summary } else { $null }
+        if ($lspExitCode -ne 0) {
+            Write-Warning "Managed external LSP provider setup failed; run 'tg lsp-setup' manually."
+        }
+        if ($summary -and ($null -ne $summary.available_count) -and ($null -ne $summary.total_count)) {
+            $availList = if ($summary.available_languages) { ($summary.available_languages -join ', ') } else { 'none' }
+            Write-Host "      Managed external LSPs ready: $($summary.available_count)/$($summary.total_count) ($availList)."
+            if ($summary.next_step_hint) {
+                Write-Host "      $($summary.next_step_hint)"
             }
-            $summary = if ($lspPayload -and ($lspPayload.PSObject.Properties.Name -contains "summary")) { $lspPayload.summary } else { $null }
-            if ($summary -and ($null -ne $summary.available_count) -and ($null -ne $summary.total_count)) {
-                $availList = if ($summary.available_languages) { ($summary.available_languages -join ', ') } else { 'none' }
-                Write-Host "      Managed external LSPs ready: $($summary.available_count)/$($summary.total_count) ($availList)."
-                if ($summary.next_step_hint) {
-                    Write-Host "      $($summary.next_step_hint)"
-                }
-            } else {
-                Write-Host "      Managed external LSP providers installed."
-            }
+        } elseif ($lspExitCode -eq 0) {
+            Write-Host "      Managed external LSP providers installed."
         }
     } catch {
         Write-Warning "Managed external LSP provider setup failed; run 'tg lsp-setup' manually."
