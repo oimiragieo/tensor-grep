@@ -86,7 +86,7 @@ Bounded scans can return partial results. Confidence scores and caller graphs ar
 
 ## Installation & platform channels
 
-Windows (x64), macOS (x64 / Apple Silicon), and Linux (x64 / ARM64) installation options are documented in [docs/installation.md](docs/installation.md) and the [support matrix](docs/SUPPORT_MATRIX.md). Once installed on `v2.1.6+`, run `tg update` to stay current (older managed installs on `<= v2.1.5` should run the one-time `v2.1.6` install script first). npm, Homebrew, and Winget manifests exist in the repository but are not published to their registries yet.
+Windows (x64), macOS (x64 / Apple Silicon), and Linux (x64 / ARM64) installation options are documented in [docs/installation.md](docs/installation.md) and the [support matrix](docs/SUPPORT_MATRIX.md). Once installed on `v2.1.6+`, run `tg update` to stay current (older managed installs on `<= v2.1.5` should run the one-time `v2.1.6` install script first). Managed installs auto-provision 8 language servers; run `tg lsp-setup --include-toolchain-providers` for optional Rust/Go/C# LSPs (Kotlin and Swift are auto-detected from `PATH`) and `tg doctor --with-lsp` to inspect all 13. npm, Homebrew, and Winget manifests exist in the repository but are not published to their registries yet.
 
 ## Canonical docs
 

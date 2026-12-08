@@ -173,7 +173,7 @@ When you are asked to fix a bug or add a small feature in an unfamiliar folder, 
    tg callers ./src invoice_total --json --detail compact
    ```
 
-   Symbol commands always take the **path first**, then the **symbol name**. Always check `result_incomplete` and `output_limit` before treating an empty caller list as proof that a symbol is unused.
+   Symbol commands always take the **path first**, then the **symbol name**. Always check `result_incomplete` and `output_limit` before treating an empty caller list as proof that a symbol is unused. `tg defs`, `tg refs`, `tg callers`, `tg blast-radius`, and `tg prepare` use built-in tree-sitter fallback automatically and display a non-blocking `Hint:` (or `"lsp_hint"` in `--json` output) when an optional LSP for the queried language is not installed.
 
 3. **Find related code by plain-English keywords and assemble an edit plan.**
 
