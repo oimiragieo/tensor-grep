@@ -125,6 +125,17 @@ Managed native installs use the native binary as the command front door and may 
 
 The release's normal native asset profile is CPU. GPU execution is experimental and requires the appropriate opt-in build and compatible hardware and drivers. A platform-specific CI build or manifest does not mean that the install will use a GPU. See [experimental features](EXPERIMENTAL.md) and the [GPU troubleshooting runbook](runbooks/gpu-troubleshooting.md).
 
+## Optional Language Servers (LSP)
+
+Built-in **tree-sitter** parsing works for every supported language out of the box with zero extra setup. Optional Language Server Protocol (LSP) providers enrich cross-file symbol resolution across four provisioning categories:
+
+- **4 Node-managed LSPs (auto-installed):** `install.ps1`, `install.sh`, and `tg lsp-setup` install `python`, `javascript`, `typescript`, and `php` automatically.
+- **4 system/`PATH`-discovered LSPs:** `c`, `cpp`, `java`, and `lua` are used automatically when `clangd`, `jdtls`, or `lua-language-server` is available on `PATH`.
+- **3 toolchain-coupled LSPs (opt-in):** `rust`, `go`, and `csharp` are opt-in via `tg lsp-setup --include-toolchain-providers` so default installs stay lightweight and never mutate external developer toolchains.
+- **2 external OS/SDK LSPs (auto-detected):** `kotlin` and `swift` are used automatically whenever `kotlin-lsp` or `sourcekit-lsp` is already on `PATH` (or via Xcode `xcrun` on macOS).
+
+Run `tg doctor --with-lsp` to inspect live health and exact diagnostics for all 13 LSPs.
+
 ## Channels not yet published
 
 These source manifests are not live registry packages:

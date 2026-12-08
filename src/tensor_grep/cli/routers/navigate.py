@@ -1014,6 +1014,8 @@ def blast_radius(
         typer.echo(format_blast_radius_human(payload))
         if trailing is not None:
             typer.echo(trailing)
+        if payload.get("lsp_hint"):
+            typer.echo(f"Hint: {payload['lsp_hint']}")
 
     # Exit-order: a SCAN truncation (2) always wins over a genuine no-match (1) -- a truncated scan
     # never had the chance to find the symbol, so "not found" is not yet a trustworthy answer.

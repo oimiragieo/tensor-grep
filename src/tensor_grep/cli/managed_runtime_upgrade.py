@@ -125,8 +125,12 @@ def try_managed_windows_upgrade(
     if previous_version == latest_version:
         try:
             selected_version = _native_frontdoor.selected_managed_windows_version(install_root)
+            runtime_is_current = selected_version == latest_version or (
+                selected_version is None
+                and direct_managed_windows_venv_trusted(install_root, executable)
+            )
             launcher_is_current = (
-                selected_version == latest_version
+                runtime_is_current
                 and _native_frontdoor._stable_dispatcher_matches_release(
                     latest_version, install_root / "bin" / "tg.exe"
                 )
@@ -262,3 +266,60 @@ def _restart_managed_session_daemon(
                 )
     except Exception as exc:
         return f"WARNING: managed upgrade could not restart the session daemon for {root}: {exc}"
+
+
+def direct_managed_windows_venv_trusted(install_root: Path, executable: str) -> bool:
+    """Verify ``executable`` is the pinned direct ``install.ps1`` managed venv Python."""
+    if not sys.platform.startswith("win"):
+        return False
+    if not executable or "\x00" in executable:
+        return False
+    executable_path = Path(executable)
+    if not executable_path.is_absolute():
+        return False
+
+    from tensor_grep.cli import managed_runtime_reader as reader
+    from tensor_grep.cli import session_daemon_trust as trust
+    from tensor_grep.cli import session_daemon_winsec as winsec
+
+    venv_dir = install_root / ".venv"
+    scripts_dir = venv_dir / "Scripts"
+    expected_python = scripts_dir / "python.exe"
+    try:
+        with ExitStack() as held:
+            _native_frontdoor._pin_managed_directory(install_root, held)
+            _native_frontdoor._pin_managed_directory(venv_dir, held)
+            scripts_final = _native_frontdoor._pin_managed_directory(scripts_dir, held)
+            expected_handle = winsec.open_no_follow(str(expected_python), share=1)
+            if expected_handle is None:
+                return False
+            held.callback(winsec.close_handle, expected_handle)
+            if not trust._windows_integrity_handle_trusted(expected_handle):
+                return False
+            if winsec.link_count(expected_handle) != 1:
+                return False
+            expected_final = winsec.final_path(expected_handle)
+            if not reader._is_direct_child(expected_final, scripts_final, "python.exe"):
+                return False
+            executable_handle = winsec.open_no_follow(str(executable_path), share=1)
+            if executable_handle is None:
+                return False
+            held.callback(winsec.close_handle, executable_handle)
+            if not trust._windows_integrity_handle_trusted(executable_handle):
+                return False
+            if winsec.link_count(executable_handle) != 1:
+                return False
+            executable_final = winsec.final_path(executable_handle)
+            expected_key = reader._final_key(expected_final)
+            executable_key = reader._final_key(executable_final)
+            expected_id = winsec.file_id_info(expected_handle)
+            executable_id = winsec.file_id_info(executable_handle)
+            return (
+                expected_key is not None
+                and executable_key is not None
+                and executable_key == expected_key
+                and expected_id is not None
+                and executable_id == expected_id
+            )
+    except (OSError, RuntimeError):
+        return False

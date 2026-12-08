@@ -36,6 +36,7 @@ from typing import Any
 
 from tensor_grep.cli import prepare_larger as _prepare_larger
 from tensor_grep.cli import prepare_protocol as _prepare_protocol
+from tensor_grep.cli.navigation.lsp_hints import attach_missing_lsp_hint
 
 # AGT-03 (docs/plans/2026-09-07-agentic-quality-simplification.md Task 03): the exact-string
 # validation-recipe allowlist and its selector now live in prepare_protocol.py, alongside the
@@ -1423,6 +1424,10 @@ def _build_prepare_payload(
             "capsule": capsule_partial,
             "blast_radius_floor": floor_deadline_partial,
         }
+    attach_missing_lsp_hint(
+        result,
+        paths=[str(target["file"])] if target.get("file") else list(rm.get("files") or ()),
+    )
     return result
 
 

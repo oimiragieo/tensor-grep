@@ -27,6 +27,7 @@ _VERBOSE_PROSE_KEYS: tuple[str, ...] = (
     "caveat",
     "message",
     "not_lsp_proof_reason",
+    "lsp_hint",
     "semantic_provider",
     "lsp_proof",
     "no_match",

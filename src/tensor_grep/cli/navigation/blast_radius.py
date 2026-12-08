@@ -6,6 +6,7 @@ from typing import Any
 from tensor_grep.cli import focused_rendering as _focused_rendering
 from tensor_grep.cli import repo_map as _repo_map
 from tensor_grep.cli import repo_map_graph as _repo_map_graph
+from tensor_grep.cli.navigation.lsp_hints import attach_missing_lsp_hint
 
 
 def _blast_radius_no_match_is_possibly_truncated(payload: dict[str, Any]) -> bool:
@@ -571,6 +572,10 @@ def build_symbol_blast_radius_from_map(
     )
     payload["provider_status"] = dict(callers_payload.get("provider_status", default_status))
     _repo_map._copy_lsp_evidence_status(payload, callers_payload)
+    attach_missing_lsp_hint(
+        payload,
+        languages=_repo_map._provider_languages_for_symbol(repo_map, symbol, definitions),
+    )
     if "scan_limit" in repo_map:
         payload["scan_limit"] = dict(repo_map["scan_limit"])
     # capability P0-6 step 6: the direct-caller scan may have been cut by --deadline for a CENTRAL symbol

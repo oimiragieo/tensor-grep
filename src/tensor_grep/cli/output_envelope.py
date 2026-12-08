@@ -892,6 +892,8 @@ def _emit_symbol_command_result(
             typer.echo(f"Did you mean: {', '.join(suggestions)}?")
         if trailing is not None:
             typer.echo(trailing)
+        if payload.get("lsp_hint"):
+            typer.echo(f"Hint: {payload['lsp_hint']}")
     # Exit-code contract (council-verified B, 2026-07-05): a deadline/scan-truncated result is INCOMPLETE
     # and must NOT read as complete (0) nor as a genuine not-found (1). Exit 2 -- REGARDLESS of whether
     # results were found -- mirrors `tg search`'s result_incomplete convention (see the search command) so

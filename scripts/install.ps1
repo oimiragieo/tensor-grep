@@ -875,10 +875,28 @@ exec "`$TG_PYTHON" -X utf8 -m tensor_grep "`$@"
 
     Write-Host "      Installing managed external LSP providers..."
     try {
-        & $frontdoorCmdPath lsp-setup --json | Out-Null
-        if ($LASTEXITCODE -ne 0) {
+        $lspRaw = & $frontdoorCmdPath lsp-setup --json 2>$null
+        $lspExitCode = $LASTEXITCODE
+        $lspPayload = $null
+        try {
+            $lspText = ($lspRaw | Out-String)
+            if ($lspText -and $lspText.Trim()) {
+                $lspPayload = ($lspText | ConvertFrom-Json)
+            }
+        } catch {
+            $lspPayload = $null
+        }
+        $summary = if ($lspPayload -and ($lspPayload.PSObject.Properties.Name -contains "summary")) { $lspPayload.summary } else { $null }
+        if ($lspExitCode -ne 0) {
             Write-Warning "Managed external LSP provider setup failed; run 'tg lsp-setup' manually."
-        } else {
+        }
+        if ($summary -and ($null -ne $summary.available_count) -and ($null -ne $summary.total_count)) {
+            $availList = if ($summary.available_languages) { ($summary.available_languages -join ', ') } else { 'none' }
+            Write-Host "      Managed external LSPs ready: $($summary.available_count)/$($summary.total_count) ($availList)."
+            if ($summary.next_step_hint) {
+                Write-Host "      $($summary.next_step_hint)"
+            }
+        } elseif ($lspExitCode -eq 0) {
             Write-Host "      Managed external LSP providers installed."
         }
     } catch {
