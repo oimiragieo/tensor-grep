@@ -443,3 +443,154 @@ def test_managedUpgrade_WhenDaemonPinFails_ReturnsVisibleWarning(monkeypatch, tm
         "WARNING: managed upgrade could not restart the session daemon for repo: "
         "launcher pin refused"
     )
+
+
+def test_upgrade_WhenDirectInstallPs1VenvIsCurrent_ShortCircuitsWithoutStaging(
+    monkeypatch, tmp_path
+) -> None:
+    install_root = tmp_path / ".tensor-grep"
+    executable = install_root / ".venv" / "Scripts" / "python.exe"
+    _patch_managed_upgrade(monkeypatch, tmp_path, "1.1.0", "1.1.0")
+    monkeypatch.setattr(sys, "executable", str(executable))
+    monkeypatch.setattr(
+        cli_main._native_frontdoor,
+        "selected_managed_windows_version",
+        lambda _root: None,
+    )
+    checked: list[tuple[Path, str]] = []
+    monkeypatch.setattr(
+        upgrade,
+        "direct_managed_windows_venv_trusted",
+        lambda root, exe: checked.append((root, exe)) or True,
+    )
+    monkeypatch.setattr(
+        cli_main._native_frontdoor,
+        "_stable_dispatcher_matches_release",
+        lambda version, path: version == "1.1.0" and path == install_root / "bin" / "tg.exe",
+    )
+    monkeypatch.setattr(
+        cli_main._native_frontdoor,
+        "stage_managed_windows_runtime",
+        lambda *_args: pytest.fail("direct install.ps1 current runtime must not restage"),
+    )
+
+    result = CliRunner().invoke(cli_main.app, ["upgrade"])
+
+    assert result.exit_code == 0
+    assert checked == [(install_root, str(executable))]
+    assert "already at the latest PyPI version (1.1.0)" in result.output
+
+
+def test_upgrade_WhenDirectInstallPs1DispatcherMismatches_StagesGeneration(
+    monkeypatch, tmp_path
+) -> None:
+    install_root = tmp_path / ".tensor-grep"
+    executable = install_root / ".venv" / "Scripts" / "python.exe"
+    _patch_managed_upgrade(monkeypatch, tmp_path, "1.1.0", "1.1.0")
+    monkeypatch.setattr(sys, "executable", str(executable))
+    monkeypatch.setattr(
+        cli_main._native_frontdoor,
+        "selected_managed_windows_version",
+        lambda _root: None,
+    )
+    monkeypatch.setattr(upgrade, "direct_managed_windows_venv_trusted", lambda _root, _exe: True)
+    monkeypatch.setattr(
+        cli_main._native_frontdoor,
+        "_stable_dispatcher_matches_release",
+        lambda _version, _path: False,
+    )
+    staged_versions: list[tuple[str, str]] = []
+    staged = cli_main._native_frontdoor.ManagedWindowsRuntimeInstall("d" * 32, "1.1.0", "uv", "cpu")
+    monkeypatch.setattr(
+        cli_main._native_frontdoor,
+        "stage_managed_windows_runtime",
+        lambda _exe, package_spec, version: (
+            staged_versions.append((package_spec, version)) or staged
+        ),
+    )
+
+    result = CliRunner().invoke(cli_main.app, ["upgrade"])
+
+    assert result.exit_code == 0
+    assert staged_versions == [("tensor-grep==1.1.0", "1.1.0")]
+    assert "Successfully upgraded tensor-grep to 1.1.0 via managed staging." in result.output
+
+
+def test_upgrade_WhenDirectVenvExecutableIsForeign_DoesNotShortCircuit(
+    monkeypatch, tmp_path
+) -> None:
+    foreign_executable = tmp_path / "other" / "python.exe"
+    _patch_managed_upgrade(monkeypatch, tmp_path, "1.1.0", "1.1.0")
+    monkeypatch.setattr(sys, "executable", str(foreign_executable))
+    monkeypatch.setattr(
+        cli_main._native_frontdoor,
+        "selected_managed_windows_version",
+        lambda _root: None,
+    )
+    monkeypatch.setattr(
+        cli_main._native_frontdoor,
+        "_stable_dispatcher_matches_release",
+        lambda _version, _path: pytest.fail(
+            "untrusted/foreign executable must fail before dispatcher check"
+        ),
+    )
+    staged_versions: list[tuple[str, str]] = []
+    staged = cli_main._native_frontdoor.ManagedWindowsRuntimeInstall("e" * 32, "1.1.0", "uv", "cpu")
+    monkeypatch.setattr(
+        cli_main._native_frontdoor,
+        "stage_managed_windows_runtime",
+        lambda _exe, package_spec, version: (
+            staged_versions.append((package_spec, version)) or staged
+        ),
+    )
+
+    result = CliRunner().invoke(cli_main.app, ["upgrade"])
+
+    assert result.exit_code == 0
+    assert staged_versions == [("tensor-grep==1.1.0", "1.1.0")]
+
+
+def test_upgrade_WhenRuntimeSelectionIsCorrupt_StillRaisesManagedWindowsUpgradeError(
+    monkeypatch, tmp_path
+) -> None:
+    install_root = tmp_path / ".tensor-grep"
+    executable = install_root / ".venv" / "Scripts" / "python.exe"
+    _patch_managed_upgrade(monkeypatch, tmp_path, "1.1.0", "1.1.0")
+    monkeypatch.setattr(sys, "executable", str(executable))
+
+    def fail_selection(_root: Path) -> str | None:
+        raise RuntimeError("managed runtime selector cannot be trusted: corrupt json")
+
+    monkeypatch.setattr(
+        cli_main._native_frontdoor,
+        "selected_managed_windows_version",
+        fail_selection,
+    )
+    monkeypatch.setattr(
+        upgrade,
+        "direct_managed_windows_venv_trusted",
+        lambda _root, _exe: pytest.fail("corrupt selector must not fall back to direct venv check"),
+    )
+
+    with pytest.raises(upgrade.ManagedWindowsUpgradeError, match="corrupt json"):
+        upgrade.try_managed_windows_upgrade(
+            str(executable), "1.1.0", "1.1.0", "tensor-grep==1.1.0", None
+        )
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows handle and ACL pinning test")
+def test_direct_managed_windows_venv_trusted_VerifiesRealPinnedHandles(
+    trusted_base_dir: Path, tmp_path: Path
+) -> None:
+    install_root = trusted_base_dir / f"direct-venv-{tmp_path.name}"
+    scripts_dir = install_root / ".venv" / "Scripts"
+    scripts_dir.mkdir(parents=True)
+    managed_python = scripts_dir / "python.exe"
+    managed_python.write_bytes(b"MZ-stub")
+    foreign_python = trusted_base_dir / f"foreign-{tmp_path.name}.exe"
+    foreign_python.write_bytes(b"MZ-stub")
+
+    assert upgrade.direct_managed_windows_venv_trusted(install_root, str(managed_python)) is True
+    assert upgrade.direct_managed_windows_venv_trusted(install_root, str(foreign_python)) is False
+    assert upgrade.direct_managed_windows_venv_trusted(install_root, "python.exe") is False
+    assert upgrade.direct_managed_windows_venv_trusted(install_root, "") is False
