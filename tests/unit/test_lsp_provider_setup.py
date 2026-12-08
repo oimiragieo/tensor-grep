@@ -10,6 +10,7 @@ import tensor_grep.cli.lsp_provider_setup as provider_setup
 def test_find_go_binary_name_preserves_trailing_space_in_bytes_path(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    provider_setup.is_windows()  # Warm platform.uname() cache before patching subprocess.run.
     monkeypatch.setattr(provider_setup.shutil, "which", lambda _name: "go")
     monkeypatch.setattr(
         provider_setup.subprocess,
@@ -713,3 +714,89 @@ def test_install_managed_lsp_providers_should_return_status_without_network(
     assert payload["providers"]["go"]["command"][0].endswith("gopls")
     assert payload["providers"]["java"]["command_source"] == "path"
     assert payload["providers"]["csharp"]["command_source"] == "managed"
+    assert payload["summary"]["available_count"] == len(provider_setup.supported_lsp_languages())
+    assert payload["summary"]["total_count"] == len(provider_setup.supported_lsp_languages())
+    assert payload["summary"]["missing_languages"] == []
+    assert payload["summary"]["toolchain_opt_in_languages"] == []
+    assert payload["summary"]["external_sdk_languages"] == []
+    assert payload["summary"]["next_step_hint"] is None
+
+
+def test_build_lsp_setup_summary_classifies_toolchain_opt_in_and_external_sdk_missing() -> None:
+    supported = provider_setup.supported_lsp_languages()
+    node_only = {"python", "javascript", "typescript", "php"}
+    providers = {lang: {"available": lang in node_only} for lang in supported}
+
+    summary = provider_setup._build_lsp_setup_summary(providers)
+
+    assert summary["available_count"] == 4
+    assert summary["total_count"] == len(supported)
+    assert summary["available_languages"] == ["python", "javascript", "typescript", "php"]
+    assert summary["toolchain_opt_in_languages"] == ["rust", "go", "csharp"]
+    assert summary["external_sdk_languages"] == ["kotlin", "swift"]
+    assert summary["next_step_hint"] == (
+        "Optional toolchain LSPs not installed (rust, go, csharp; tree-sitter fallback active). "
+        "Run 'tg lsp-setup --include-toolchain-providers' or 'tg doctor --with-lsp'."
+    )
+
+
+def test_build_lsp_setup_summary_falls_back_to_external_hint_when_toolchains_present() -> None:
+    supported = provider_setup.supported_lsp_languages()
+    missing = {"kotlin", "swift"}
+    providers = {lang: {"available": lang not in missing} for lang in supported}
+
+    summary = provider_setup._build_lsp_setup_summary(providers)
+
+    assert summary["available_count"] == len(supported) - 2
+    assert summary["total_count"] == len(supported)
+    assert summary["missing_languages"] == ["kotlin", "swift"]
+    assert summary["toolchain_opt_in_languages"] == []
+    assert summary["external_sdk_languages"] == ["kotlin", "swift"]
+    assert summary["next_step_hint"] == (
+        "Optional external LSPs not installed (kotlin, swift; tree-sitter fallback active). "
+        "Run 'tg doctor --with-lsp' to inspect."
+    )
+
+
+def test_lsp_setup_cli_human_output_prints_summary_and_hint(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from typer.testing import CliRunner
+
+    from tensor_grep.cli.main import app
+
+    supported = provider_setup.supported_lsp_languages()
+    available = {"python", "javascript", "typescript", "php"}
+    providers = {
+        lang: {
+            "command": [f"/managed/{lang}"] if lang in available else None,
+            "available": lang in available,
+            "command_source": "managed" if lang in available else "missing",
+            "install_error": None,
+        }
+        for lang in supported
+    }
+    fake_payload = {
+        "python_executable": "python",
+        "managed_provider_root": str(tmp_path),
+        "include_toolchain_providers": False,
+        "node": {"installed": True},
+        "providers": providers,
+        "summary": provider_setup._build_lsp_setup_summary(providers),
+    }
+    monkeypatch.setattr(
+        provider_setup,
+        "install_managed_lsp_providers",
+        lambda **_kwargs: fake_payload,
+    )
+
+    result = CliRunner().invoke(app, ["lsp-setup"])
+
+    assert result.exit_code == 0, result.output
+    assert f"LSP providers available: 4/{len(supported)}" in result.output
+    assert (
+        "Hint: Optional toolchain LSPs not installed (rust, go, csharp; tree-sitter fallback active). "
+        "Run 'tg lsp-setup --include-toolchain-providers' or 'tg doctor --with-lsp'."
+        in result.output
+    )

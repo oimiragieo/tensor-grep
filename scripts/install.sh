@@ -470,8 +470,29 @@ commit_staged_install
 cd "$INSTALL_DIR"
 
 echo "      Installing managed external LSP providers..."
-if "$INSTALL_DIR/bin/tg" lsp-setup --json > /dev/null; then
-  echo "      Managed external LSP providers installed."
+if LSP_SETUP_JSON="$("$INSTALL_DIR/bin/tg" lsp-setup --json 2>/dev/null)"; then
+  LSP_SUMMARY_LINES="$(printf '%s' "$LSP_SETUP_JSON" | "$INSTALL_DIR/.venv/bin/python" -c '
+import json, sys
+try:
+    payload = json.load(sys.stdin)
+    summary = payload.get("summary") or {}
+    avail = summary.get("available_count")
+    total = summary.get("total_count")
+    langs = summary.get("available_languages") or []
+    hint = summary.get("next_step_hint")
+    if avail is not None and total is not None:
+        langs_text = ", ".join(str(lang) for lang in langs) if langs else "none"
+        print(f"      Managed external LSPs ready: {avail}/{total} ({langs_text}).")
+        if hint:
+            print(f"      {hint}")
+except Exception:
+    pass
+' 2>/dev/null || true)"
+  if [ -n "$LSP_SUMMARY_LINES" ]; then
+    printf '%s\n' "$LSP_SUMMARY_LINES"
+  else
+    echo "      Managed external LSP providers installed."
+  fi
 else
   echo "      Managed external LSP provider setup failed; run 'tg lsp-setup' manually." >&2
 fi

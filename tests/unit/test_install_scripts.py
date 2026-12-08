@@ -125,7 +125,12 @@ def test_install_ps1_should_refresh_managed_lsp_providers_via_frontdoor():
     content = _read_script("scripts/install.ps1")
 
     assert "Installing managed external LSP providers" in content
-    assert "& $frontdoorCmdPath lsp-setup --json | Out-Null" in content
+    assert "$lspRaw = & $frontdoorCmdPath lsp-setup --json 2>$null" in content
+    assert "ConvertFrom-Json" in content
+    assert (
+        "Managed external LSPs ready: $($summary.available_count)/$($summary.total_count)"
+        in content
+    )
     assert "Managed external LSP provider setup failed; run 'tg lsp-setup' manually." in content
 
 
@@ -579,7 +584,12 @@ def test_install_sh_should_refresh_managed_lsp_providers_via_frontdoor():
     content = _read_script("scripts/install.sh")
 
     assert "Installing managed external LSP providers" in content
-    assert 'if "$INSTALL_DIR/bin/tg" lsp-setup --json > /dev/null; then' in content
+    assert (
+        'if LSP_SETUP_JSON="$("$INSTALL_DIR/bin/tg" lsp-setup --json 2>/dev/null)"; then' in content
+    )
+    assert '"$INSTALL_DIR/.venv/bin/python" -c' in content
+    assert "Managed external LSPs ready: {avail}/{total}" in content
+    assert "Managed external LSP providers installed." in content
     assert "Managed external LSP provider setup failed; run 'tg lsp-setup' manually." in content
 
 
@@ -846,3 +856,110 @@ def test_install_ps1_test_tensor_grep_launcher_rejects_foreign_even_with_fake_ma
         check=True,
     )
     assert proc.stdout.strip() == "False,False,True"
+
+
+def test_install_sh_has_lf_line_endings_and_renders_lsp_summary_via_stdin():
+    raw_bytes = (ROOT / "scripts" / "install.sh").read_bytes()
+    assert b"\r\n" not in raw_bytes
+    content = raw_bytes.decode("utf-8")
+    match = re.search(
+        r'"\$INSTALL_DIR/\.venv/bin/python" -c \'\n(.*?)\n\' 2>/dev/null',
+        content,
+        re.DOTALL,
+    )
+    assert match is not None, "Expected python -c summary formatter in scripts/install.sh"
+    snippet = match.group(1)
+
+    sample_payload = json.dumps({
+        "summary": {
+            "available_count": 4,
+            "total_count": 13,
+            "available_languages": ["python", "javascript", "typescript", "php"],
+            "next_step_hint": "Optional toolchain LSPs not installed (rust, go, csharp; tree-sitter fallback active).",
+        }
+    })
+    proc = subprocess.run(
+        [sys.executable, "-c", snippet],
+        input=sample_payload,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=True,
+    )
+    assert proc.stdout.splitlines() == [
+        "      Managed external LSPs ready: 4/13 (python, javascript, typescript, php).",
+        "      Optional toolchain LSPs not installed (rust, go, csharp; tree-sitter fallback active).",
+    ]
+
+    bad_proc = subprocess.run(
+        [sys.executable, "-c", snippet],
+        input="{not valid json",
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=True,
+    )
+    assert bad_proc.stdout == ""
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows PowerShell execution")
+def test_install_ps1_parses_cleanly_and_renders_lsp_summary(tmp_path: Path):
+    pwsh = shutil.which("pwsh") or shutil.which("powershell")
+    if not pwsh:
+        pytest.skip("PowerShell not available")
+
+    install_ps1 = ROOT / "scripts" / "install.ps1"
+    raw_bytes = install_ps1.read_bytes()
+    assert not raw_bytes.startswith(b"\xef\xbb\xbf")
+
+    parse_cmd = (
+        "$tokens = $null; $errors = $null; "
+        f"[void][System.Management.Automation.Language.Parser]::ParseFile('{install_ps1}', [ref]$tokens, [ref]$errors); "
+        "if ($errors -and $errors.Count -gt 0) { $errors | ForEach-Object { Write-Error $_.Message }; exit 1 }"
+    )
+    subprocess.run(
+        [pwsh, "-NoProfile", "-Command", parse_cmd],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=True,
+    )
+
+    fake_cmd = tmp_path / "fake-tg.cmd"
+    payload = json.dumps({
+        "summary": {
+            "available_count": 4,
+            "total_count": 13,
+            "available_languages": ["python", "javascript", "typescript", "php"],
+            "next_step_hint": "Optional toolchain LSPs not installed (rust, go, csharp; tree-sitter fallback active).",
+        }
+    })
+    (tmp_path / "payload.json").write_text(payload, encoding="utf-8")
+    fake_cmd.write_text(
+        f'@echo off\r\ntype "{tmp_path / "payload.json"}"\r\n',
+        encoding="ascii",
+    )
+
+    content = install_ps1.read_text(encoding="utf-8")
+    block_start = content.index('Write-Host "      Installing managed external LSP providers..."')
+    block_end = content.index("$shimDirs = @(", block_start)
+    lsp_block = content[block_start:block_end].replace("Write-Host", "Write-Output")
+
+    harness = tmp_path / "lsp_summary_harness.ps1"
+    harness.write_text(
+        f"$frontdoorCmdPath = '{fake_cmd}'\n" + lsp_block,
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(harness)],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=True,
+    )
+    lines = [line for line in proc.stdout.splitlines() if line.strip()]
+    assert "      Managed external LSPs ready: 4/13 (python, javascript, typescript, php)." in lines
+    assert (
+        "      Optional toolchain LSPs not installed (rust, go, csharp; tree-sitter fallback active)."
+        in lines
+    )

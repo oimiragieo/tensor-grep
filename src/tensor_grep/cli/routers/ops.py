@@ -481,6 +481,15 @@ def lsp_setup(
         install_error = provider.get("install_error")
         suffix = f", error={install_error}" if install_error else ""
         typer.echo(f"  {language}: {command_text} [{source}, {availability}{suffix}]")
+    summary = payload.get("summary")
+    if isinstance(summary, dict):
+        available_count = summary.get("available_count")
+        total_count = summary.get("total_count")
+        if available_count is not None and total_count is not None:
+            typer.echo(f"LSP providers available: {available_count}/{total_count}")
+        next_step_hint = summary.get("next_step_hint")
+        if next_step_hint:
+            typer.echo(f"Hint: {next_step_hint}")
     if has_install_errors:
         raise typer.Exit(code=1)
 
