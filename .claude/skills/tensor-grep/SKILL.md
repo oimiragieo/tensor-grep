@@ -9,7 +9,7 @@ Use `tg` to find relevant files and inspect the evidence before editing. Start w
 `tg --version` and `tg --help` (which shows the 12-command core workflow: `search`, `find`, `run`, `scan`, `orient`, `defs`, `callers`, `blast-radius`, `prepare`, `diff-impact`, `checkpoint`, `mcp`; run `tg --help-all` for all commands); installed entry points and optional dependencies
 affect available features. Planning/orientation commands default to plain text unless `--json` is passed.
 
-This guidance was checked against v2.1.6+. Native `--version` prints `tg X.Y.Z`;
+This guidance was checked against v2.1.9+. Native `--version` prints `tg X.Y.Z`;
 the Python launcher prints `tensor-grep X.Y.Z`. Record the artifact and package
 origins separately. MCP's `serverInfo.version` is its contract version (1.37.0),
 not the installed CLI version; call `tg_mcp_capabilities` for both values. By default,
@@ -106,8 +106,9 @@ For already-authorized, reversible edits in non-interactive automation, do not a
 ending with "want me to apply this?". This does not authorize destructive operations.
 
 For fast local environment diagnostics without external LSP/PyPI network probes, run
-`tg doctor . --fast --json` (checks `promotion_proof`, `native_embeddings_ready`, and LSP proof gates).
-`tg lsp-setup` auto-installs 4 Node-managed LSPs (`python`/`javascript`/`typescript`/`php`), discovers 4 system `PATH` LSPs (`c`/`cpp`/`java`/`lua`), opts into 3 toolchain LSPs (`rust`/`go`/`csharp`) with `--include-toolchain-providers`, and detects 2 external OS/SDK LSPs (`kotlin`/`swift` via `PATH` or macOS `xcrun`); `lsp_hint` and `tg doctor --with-lsp` surface missing optional LSPs.
+`tg doctor . --fast --json` (checks `promotion_proof`, `native_embeddings_ready`, `stale_managed_bridges`, and LSP proof gates).
+`tg lsp-setup` auto-installs 4 Node-managed LSPs (`python`/`javascript`/`typescript`/`php`), discovers 4 system `PATH` LSPs (`c`/`cpp`/`java`/`lua`), opts into 3 toolchain LSPs (`rust`/`go`/`csharp`) with `--include-toolchain-providers`, and detects 2 external OS/SDK LSPs (`kotlin`/`swift` via `PATH` or macOS `xcrun`); `tg lsp-setup --json` emits a structured `summary`, and `lsp_hint` / `tg doctor --with-lsp` surface missing optional LSPs.
+On `v2.1.9+` Windows managed installs, `tg update` short-circuits in a few seconds when already current and permits detached post-exit activation cleanly.
 `tg freshness REPO_PATH --json` reports `stale_session_count` and `unified_cache_stale` separately alongside `stale_count`.
 For persisted code maps, pass `tg codemap REPO_PATH --dry-run` (or `--no-write`) for a read-only preview without writing files to disk.
 For minimal change-slice verification, run `tg review-bundle verify <BUNDLE> --require-change-slice`
