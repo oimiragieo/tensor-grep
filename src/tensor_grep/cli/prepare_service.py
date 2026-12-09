@@ -1427,6 +1427,7 @@ def _build_prepare_payload(
     attach_missing_lsp_hint(
         result,
         paths=[str(target["file"])] if target.get("file") else list(rm.get("files") or ()),
+        workspace_root=resolved_root_path,
     )
     return result
 

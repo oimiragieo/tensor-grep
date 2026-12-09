@@ -456,7 +456,6 @@ def build_symbol_defs_from_map(
         lsp_count=lsp_proof_count,
         fallback_used=fallback_used,
     )
-    attach_missing_lsp_hint(payload, languages=provider_languages)
     coverage_gap_deadline_hit = _repo_map._DeadlineBreakFlag()
     if not definitions:
         payload["no_match"] = True
@@ -522,6 +521,11 @@ def build_symbol_defs_from_map(
             deadline_monotonic=deadline_monotonic,
             deadline_hit=coverage_gap_deadline_hit,
         )
+    attach_missing_lsp_hint(
+        payload,
+        languages=provider_languages,
+        workspace_root=_repo_map._repo_map_root_dir(repo_map),
+    )
     if coverage_gap_deadline_hit.hit:
         payload["partial"] = True
         payload["graph_completeness"] = "partial"

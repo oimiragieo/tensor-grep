@@ -416,7 +416,7 @@ def build_symbol_refs_from_map(
         lsp_count=lsp_proof_count,
         fallback_used=fallback_used,
     )
-    attach_missing_lsp_hint(payload, languages=refs_provider_languages)
+    attach_missing_lsp_hint(payload, languages=refs_provider_languages, workspace_root=repo_root)
     if refs_scan_deadline_hit or context_pack_deadline_hit.hit or coverage_gap_deadline_hit.hit:
         payload["partial"] = True
         payload["deadline_limit"] = {
@@ -1012,7 +1012,7 @@ def build_symbol_callers_from_map(
         lsp_count=lsp_proof_count,
         fallback_used=fallback_used,
     )
-    attach_missing_lsp_hint(payload, languages=callers_provider_languages)
+    attach_missing_lsp_hint(payload, languages=callers_provider_languages, workspace_root=repo_root)
     _repo_map._copy_scan_limit(payload, defs_payload)
     _repo_map._copy_partial_signal(payload, defs_payload)
     if callers_ceiling_hit:

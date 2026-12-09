@@ -281,6 +281,11 @@ _last_guard_level: str | None = None
 _last_refusal: str | None = None
 
 
+def _record_pid_guard_level(level: str | None) -> None:
+    global _last_guard_level
+    _last_guard_level = level
+
+
 def _last_pid_guard_level() -> str | None:
     """Containment level used by the most recent real pid escalation (``None`` if none)."""
     return _last_guard_level
@@ -313,8 +318,8 @@ class _PidGuard:
     def terminate(self) -> bool:
         return False  # never signal by pid
 
-    def wait(self, seconds: float) -> None:
-        return None
+    def wait(self, seconds: float) -> bool:
+        return False
 
     def close(self) -> None:
         return None
@@ -335,8 +340,9 @@ class _PidfdGuard(_PidGuard):
         _pidfd_send_signal(self.fd, signal.SIGTERM)
         return True
 
-    def wait(self, seconds: float) -> None:
-        select.select([self.fd], [], [], seconds)  # a pidfd becomes readable when the process exits
+    def wait(self, seconds: float) -> bool:
+        ready, _, _ = select.select([self.fd], [], [], max(0.0, seconds))
+        return bool(ready)
 
     def close(self) -> None:
         os.close(self.fd)
@@ -360,8 +366,8 @@ class _WinGuard(_PidGuard):
     def terminate(self) -> bool:
         return bool(_winsec.terminate_process(self.handle))
 
-    def wait(self, seconds: float) -> None:
-        _winsec.wait_process(self.handle, int(seconds * 1000))
+    def wait(self, seconds: float) -> bool:
+        return bool(_winsec.wait_process(self.handle, int(max(0.0, seconds) * 1000)))
 
     def close(self) -> None:
         _winsec.close_handle(self.handle)
@@ -380,6 +386,24 @@ def _open_pid_guard(pid: int) -> _PidGuard | None:
         except OSError:
             pass  # EPERM / ENOSYS / EINVAL: no pidfd here -> an UNBOUND guard (never signals)
     return _PidGuard(pid)
+
+
+def _open_verified_daemon_guard(
+    metadata: dict[str, Any] | None, root: Path | None
+) -> _PidGuard | None:
+    """Open and verify a bound OS process guard for the attested daemon in ``metadata``."""
+    state, identity = _classify_daemon_pid(metadata, root)
+    if state == "ours" and identity is not None:
+        pid, created, argv = identity
+        guard = _open_pid_guard(pid)
+        if guard is not None:
+            try:
+                if guard.bound and guard.verify(created) and _process_info(pid) == (argv, created):
+                    return guard
+            except (OSError, LookupError, ValueError, RuntimeError, TypeError):
+                pass
+            guard.close()
+    return None
 
 
 def _terminate_identified(
@@ -405,11 +429,20 @@ def _terminate_identified(
             return False
         if not guard.verify(created) or _process_info(pid) != (argv, created):
             return False
-        if not guard.terminate():
+        try:
+            terminated = bool(guard.terminate())
+        except OSError as exc:
+            if exc.errno == errno.ESRCH:
+                return bool(guard.wait(0.0))
             return False
-        _last_guard_level = guard.level
-        guard.wait(wait_seconds)  # bounded; the caller still requires a refused connection
-        return True
+        if not terminated:
+            return False
+        exited = bool(
+            guard.wait(wait_seconds)
+        )  # bounded; the caller still requires a refused connection
+        if exited:
+            _last_guard_level = guard.level
+        return exited
     except Exception:
         return False
     finally:

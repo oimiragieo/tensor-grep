@@ -223,7 +223,7 @@ def test_macos_swift_with_xcrun_is_indeterminate_not_false_positive(
 
 @pytest.mark.parametrize(
     "exc_cls",
-    [OSError, RuntimeError, ValueError],
+    [OSError, RuntimeError, ValueError, RecursionError],
 )
 def test_provider_lookup_errors_fail_soft_without_breaking_navigation(
     monkeypatch: pytest.MonkeyPatch, exc_cls: type[Exception]
@@ -269,3 +269,128 @@ def test_compact_symbol_output_preserves_lsp_hint_on_normal_payload(
     trimmed = trim_symbol_compact_payload(defs_payload, result_key="definitions")
     assert "lsp_hint" in trimmed
     assert len(json.dumps(trimmed, separators=(",", ":")).encode("utf-8")) <= 4000
+
+
+@pytest.mark.parametrize("lang", ["kotlin", "swift", "lua"])
+def test_non_parser_backed_languages_disclose_text_regex_fallback(
+    monkeypatch: pytest.MonkeyPatch, lang: str
+) -> None:
+    _forbid_subprocesses(monkeypatch)
+    _mock_availability(monkeypatch, set())
+    hint = lsp_hints.build_missing_lsp_hint([lang])
+    assert hint is not None
+    assert "(using text/regex fallback)" in hint
+    assert "tree-sitter fallback" not in hint
+
+
+@pytest.mark.parametrize("lang", ["go", "rust", "python"])
+def test_parser_backed_languages_still_disclose_tree_sitter_fallback(
+    monkeypatch: pytest.MonkeyPatch, lang: str
+) -> None:
+    _forbid_subprocesses(monkeypatch)
+    _mock_availability(monkeypatch, set())
+    hint = lsp_hints.build_missing_lsp_hint([lang])
+    assert hint is not None
+    assert "(using tree-sitter fallback)" in hint
+
+
+def test_mixed_parser_and_non_parser_languages_disclose_mixed_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_subprocesses(monkeypatch)
+    _mock_availability(monkeypatch, set())
+    hint = lsp_hints.build_missing_lsp_hint(["go", "kotlin"])
+    assert hint is not None
+    assert "(using tree-sitter/text fallback)" in hint
+
+
+def test_resolution_gaps_with_no_registered_extractor_forces_text_regex_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_subprocesses(monkeypatch)
+    _mock_availability(monkeypatch, set())
+    gaps = [
+        {
+            "language": "python",
+            "reason": "no registered language extractor for this file suffix",
+        }
+    ]
+    hint = lsp_hints.build_missing_lsp_hint(["python"], resolution_gaps=gaps)
+    assert hint is not None
+    assert "(using text/regex fallback)" in hint
+    assert "tree-sitter fallback" not in hint
+
+    payload: dict[str, Any] = {"resolution_gaps": gaps}
+    lsp_hints.attach_missing_lsp_hint(payload, languages=["python"])
+    assert "(using text/regex fallback)" in payload["lsp_hint"]
+    assert "tree-sitter fallback" not in payload["lsp_hint"]
+
+    mixed_payload: dict[str, Any] = {"resolution_gaps": gaps}
+    lsp_hints.attach_missing_lsp_hint(mixed_payload, languages=["python", "go"])
+    assert "(using tree-sitter/text fallback)" in mixed_payload["lsp_hint"]
+
+
+def test_rust_broken_proxy_alongside_go_keeps_rustup_remediation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_subprocesses(monkeypatch)
+
+    def _fake_resolve(
+        language: str,
+        *,
+        managed_root: Path | None = None,
+        workspace_root: Path | None = None,
+    ) -> dict[str, Any]:
+        if language == "rust":
+            return {
+                "language": "rust",
+                "available": False,
+                "command": None,
+                "command_source": "rustup_proxy_missing_component",
+                "remediation": "Run 'rustup component add rust-analyzer'",
+            }
+        return {"language": language, "available": False, "command": None}
+
+    monkeypatch.setattr(lsp_hints, "resolve_lsp_command", _fake_resolve)
+
+    rust_go = lsp_hints.build_missing_lsp_hint(["rust", "go"])
+    assert rust_go is not None
+    assert "rustup component add rust-analyzer" in rust_go
+    assert "tg lsp-setup --include-toolchain-providers" in rust_go
+    assert "(rustup proxy lacks 'rust-analyzer' component; using tree-sitter fallback)" in rust_go
+
+    rust_go_kotlin = lsp_hints.build_missing_lsp_hint(["rust", "go", "kotlin"])
+    assert rust_go_kotlin is not None
+    assert "rustup component add rust-analyzer" in rust_go_kotlin
+    assert "tg lsp-setup --include-toolchain-providers" in rust_go_kotlin
+    assert "(using tree-sitter/text fallback)" in rust_go_kotlin
+
+
+def test_defs_no_match_attaches_lsp_hint_after_resolution_gaps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _forbid_subprocesses(monkeypatch)
+    _mock_availability(monkeypatch, set())
+    (tmp_path / "main.py").write_text("def real_fn():\n    return 1\n", encoding="utf-8")
+
+    # Force a no-registered-extractor resolution gap for python so the hint reflects
+    # resolution_gaps even on the defs no_match branch.
+    from tensor_grep.cli import repo_map as _rm
+
+    monkeypatch.setattr(
+        _rm,
+        "_language_coverage_gaps_for_universe",
+        lambda *_a, **_kw: [
+            {
+                "language": "python",
+                "reason": "no registered language extractor for this file suffix",
+                "files_affected": 1,
+                "remediation": "fallback",
+                "affects_completeness": "never",
+            }
+        ],
+    )
+    defs_payload = build_symbol_defs("nonexistent_symbol", tmp_path)
+    assert defs_payload["no_match"] is True
+    assert "lsp_hint" in defs_payload
+    assert "(using text/regex fallback)" in defs_payload["lsp_hint"]

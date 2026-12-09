@@ -102,6 +102,12 @@ The quotes keep the pattern together when it contains spaces or punctuation. In 
 tg search -t py 'def invoice_total' ./src
 ```
 
+On Windows, files often use `\r\n` (CRLF) line endings, so use `\r?\n` instead of bare `\n` in `-U` (`--multiline`) regexes:
+
+```text
+tg search -U 'def invoice_total.*:\r?\n\s+return' ./src
+```
+
 Use [the text-search reference](harness_api.md) for supported flags and output formats. `tg` supports a validated subset of ripgrep behavior; for the full ripgrep feature set, use `rg` directly.
 
 ### Speed up repeated searches or search by meaning
@@ -173,7 +179,7 @@ When you are asked to fix a bug or add a small feature in an unfamiliar folder, 
    tg callers ./src invoice_total --json --detail compact
    ```
 
-   Symbol commands always take the **path first**, then the **symbol name**. Always check `result_incomplete` and `output_limit` before treating an empty caller list as proof that a symbol is unused. `tg defs`, `tg refs`, `tg callers`, `tg blast-radius`, and `tg prepare` use built-in tree-sitter fallback automatically and display a non-blocking `Hint:` (or `"lsp_hint"` in `--json` output) when an optional LSP for the queried language is not installed.
+   Symbol commands always take the **path first**, then the **symbol name**. Always check `result_incomplete` and `output_limit` before treating an empty caller list as proof that a symbol is unused. `tg defs`, `tg refs`, `tg callers`, `tg blast-radius`, and `tg prepare` use built-in `tree-sitter fallback` for parser-backed languages, `text/regex fallback` for non-parser languages such as `kotlin`, `swift`, and `lua`, or mixed `tree-sitter/text fallback` when a query spans both, automatically and display a non-blocking `Hint:` (or `"lsp_hint"` in `--json` output) when an optional LSP for the queried language is not installed.
 
 3. **Find related code by plain-English keywords and assemble an edit plan.**
 
@@ -204,7 +210,16 @@ tg mcp
 
 - By default, `tg mcp` exposes **15 compact tools** (10 task-shaped meta-tools such as `tg_explore`, `tg_navigate`, `tg_context`, `tg_impact`, `tg_query`, `tg_rewrite`, and `tg_audit`, plus always-on helpers `tg_mcp_capabilities`, `tg_batch`, `tg_classify_logs`, and `tg_discover_tools`). This keeps the tool catalog small (`< 12 KB`) so assistants spend fewer tokens choosing tools.
 - Set `TG_MCP_LEGACY_TOOLS=1` only if an older client expects all 61 individual legacy tool names.
-- Use `tg_batch(queries=[...])` to chain multiple read-only step objects in one call (pass steps via `queries`, not `steps`; reference earlier outputs with `$prev.<field>` or `$steps[i].<field>`, and set `return_final_only=True` to return just the final answer).
+- Use `tg_batch(queries=[...])` to chain multiple read-only step objects in one call (pass steps via `queries`, not `steps`; reference earlier outputs with `$prev.<field>` or `$steps[i].<field>`, and set `return_final_only=True` to return just the final answer):
+
+  ```json
+  {
+    "queries": [
+      {"id": "s1", "kind": "orient", "path": "./src"},
+      {"id": "s2", "kind": "defs", "path": "./src", "symbol": "invoice_total"}
+    ]
+  }
+  ```
 - On Windows, point stdio MCP clients directly at the native `tg.exe` executable rather than `tg.ps1`. See [automation recipes](harness_cookbook.md) and the [harness API](harness_api.md) for copyable MCP workflows.
 
 ## Where `tg` stores local files
@@ -273,8 +288,8 @@ If an example fails, first confirm `tg --version`, the current directory, and th
 | `tg doctor` warns about `launcher_version_mismatch` or an LSP issue | An older `tg.exe` in Windows Machine `PATH` shadows User `PATH`, or an optional LSP runtime has a missing tool/ACL error | Run `where.exe tg` and `tg doctor --fast --json` to locate shadowing launchers (uninstall the old `tg` or move `%USERPROFILE%\.tensor-grep\bin` ahead of it); inspect `lsp_provider_items[].health` and the single-line `last_error` in `tg doctor --json` |
 | MCP client hangs or fails on Windows | Client pointed at `tg.ps1` wrapper instead of the executable | Point stdio MCP clients directly at `tg.exe` |
 | `tg update` fails with `could not fetch CHECKSUMS.txt` (`<= v2.1.5`) or stays on the old version on Windows (`<= v2.1.8`) | Older launchers hit CPython's EOF socket close (`<= v2.1.5`) or a Windows Job Object that blocked detached activation (`<= v2.1.8`) | Run the one-time tag-pinned `v2.1.9` installer (`raw.githubusercontent.com/.../scripts/install.ps1` or `install.sh`) from [installation](installation.md); future `tg update` runs will self-activate natively |
-| Output ends with `Hint: Optional <lang> LSP not installed (using tree-sitter fallback)` | `tg` already answered using built-in tree-sitter parsing, but the optional Language Server for that language is not installed | Optional: run `tg lsp-setup --include-toolchain-providers` for Rust/Go/C#, install system/SDK servers (`clangd`, `jdtls`, `lua-language-server`, `kotlin-lsp`, `sourcekit-lsp`) on `PATH`, or run `tg doctor --with-lsp` to inspect all 13 |
-| Cache or session looks outdated | Source files changed since last map or session | Run `tg freshness . --json` to inspect `stale_count`, `stale_session_count`, and `unified_cache_stale`, then refresh the session or rebuild the cache |
+| Output ends with `Hint: Optional <lang> LSP not installed` (`tree-sitter fallback`, `text/regex fallback`, or `tree-sitter/text fallback`) | `tg` already answered using built-in `tree-sitter fallback` for parser-backed languages (`python`, `javascript`, `typescript`, `rust`, `go`, `java`, `php`, `csharp`, `c`, `cpp`), `text/regex fallback` for non-parser languages (`kotlin`, `swift`, `lua`), or mixed `tree-sitter/text fallback` when a query spans both, because the optional Language Server is not installed (or a component-less `rustup` `rust-analyzer` proxy was detected) | Optional: run `rustup component add rust-analyzer` or `tg lsp-setup --include-toolchain-providers` for Rust/Go/C#, install system/SDK servers (`clangd`, `jdtls`, `lua-language-server`, `kotlin-lsp`, `sourcekit-lsp`) on `PATH`, or run `tg doctor --with-lsp` to inspect all 13 |
+| Cache or session looks outdated | Source files changed since last map or session | Run `tg freshness . --json` to inspect `stale_count`, `stale_session_count`, `unified_cache_stale`, `stale_views`, and the built-in `remediation` output (for example, `tg prepare <path> '<query>'` for stale `.tg_cache/manifest_v1.json` or `tg session refresh <session_id> <path>` for stale sessions) |
 
 ## Glossary
 

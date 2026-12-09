@@ -115,6 +115,9 @@ from tensor_grep.cli.session_daemon_trust import (
     _metadata_unconfirmed as _metadata_unconfirmed,
 )
 from tensor_grep.cli.session_daemon_trust import (
+    _open_verified_daemon_guard as _open_verified_daemon_guard,
+)
+from tensor_grep.cli.session_daemon_trust import (
     _ping_proof_fields as _ping_proof_fields,
 )
 from tensor_grep.cli.session_daemon_trust import (
@@ -122,6 +125,9 @@ from tensor_grep.cli.session_daemon_trust import (
 )
 from tensor_grep.cli.session_daemon_trust import (
     _read_user_secret as _read_user_secret,
+)
+from tensor_grep.cli.session_daemon_trust import (
+    _record_pid_guard_level as _record_pid_guard_level,
 )
 from tensor_grep.cli.session_daemon_trust import (
     _refresh_failed_error as _refresh_failed_error,
@@ -255,6 +261,7 @@ _DAEMON_RESPONSE_TIMEOUT_SECONDS = 60.0
 # next reader to build a fix that exists. Cite the mechanism, not a status word.)
 _DAEMON_RESPONSE_TIMEOUT_ENV = "TG_SESSION_DAEMON_RESPONSE_TIMEOUT_SECONDS"
 _DAEMON_START_TIMEOUT_SECONDS = 5.0
+_DAEMON_EXIT_SETTLE_SECONDS = 2.0
 _DAEMON_SESSION_LOOKUP_RETRY_SECONDS = 0.25
 _DAEMON_IMPLICIT_SESSION_MAX_ENTRIES = 16
 _DAEMON_RESPONSE_CACHE_SCOPE = (
@@ -387,28 +394,29 @@ def _write_daemon_metadata(root: Path, payload: dict[str, Any]) -> None:
 
     # audit S3: daemon.json carries the IPC token; write it 0600 so the secret is not exposed.
     metadata_path = _daemon_metadata_path(root)
-    if sys.platform == "win32":
-        # audit #81 #13: on Windows, os.chmod/the os.open `mode=` bits grant NO real per-user
-        # access control (see _restrict_windows_file_to_current_user below), so writing the
-        # token via the shared, POSIX-oriented _write_json_atomic and only running icacls
-        # AFTERWARD (the old sequence) left the token file world-readable-under-the-parent's-
-        # default-ACL for the whole write+rename+icacls duration. Lock the ACL down before any
-        # secret byte is written instead -- see _write_daemon_metadata_windows.
-        _write_daemon_metadata_windows(metadata_path, payload)
-    else:
-        write_json_atomic = globals().get("_write_json_atomic")
-        if write_json_atomic is None:
-            write_json_atomic = __getattr__("_write_json_atomic")
+    with index_lock(metadata_path, root=root):
+        if sys.platform == "win32":
+            # audit #81 #13: on Windows, os.chmod/the os.open `mode=` bits grant NO real per-user
+            # access control (see _restrict_windows_file_to_current_user below), so writing the
+            # token via the shared, POSIX-oriented _write_json_atomic and only running icacls
+            # AFTERWARD (the old sequence) left the token file world-readable-under-the-parent's-
+            # default-ACL for the whole write+rename+icacls duration. Lock the ACL down before any
+            # secret byte is written instead -- see _write_daemon_metadata_windows.
+            _write_daemon_metadata_windows(metadata_path, payload)
+        else:
+            write_json_atomic = globals().get("_write_json_atomic")
+            if write_json_atomic is None:
+                write_json_atomic = __getattr__("_write_json_atomic")
 
-        # POSIX: _write_json_atomic already creates the temp file AT mode 0600 via
-        # os.open(O_CREAT|O_EXCL, mode) -- the kernel applies the mode atomically at creation,
-        # so the file is never briefly world-readable between creation and the rename.
-        write_json_atomic(metadata_path, payload, mode=_DAEMON_METADATA_MODE)
-    # Defense-in-depth re-assertion on the *published* path. On the Windows path above this is
-    # redundant with the temp-file lock (a same-directory rename carries the explicit DACL we
-    # just set forward, it is not recomputed from the parent), but it is cheap insurance against
-    # any future change to the publish step; on POSIX it is a no-op (sys.platform guard below).
-    _restrict_windows_file_to_current_user(metadata_path)
+            # POSIX: _write_json_atomic already creates the temp file AT mode 0600 via
+            # os.open(O_CREAT|O_EXCL, mode) -- the kernel applies the mode atomically at creation,
+            # so the file is never briefly world-readable between creation and the rename.
+            write_json_atomic(metadata_path, payload, mode=_DAEMON_METADATA_MODE)
+        # Defense-in-depth re-assertion on the *published* path. On the Windows path above this is
+        # redundant with the temp-file lock (a same-directory rename carries the explicit DACL we
+        # just set forward, it is not recomputed from the parent), but it is cheap insurance against
+        # any future change to the publish step; on POSIX it is a no-op (sys.platform guard below).
+        _restrict_windows_file_to_current_user(metadata_path)
 
 
 def _write_daemon_metadata_windows(path: Path, payload: dict[str, Any]) -> None:
@@ -567,29 +575,30 @@ def _remove_daemon_metadata(
     the call entirely when it cannot establish one (see ``stop_session_daemon``).
     """
     metadata_path = _daemon_metadata_path(root)
-    if expected_pid is not None or expected_port is not None:
-        current = _read_daemon_metadata(root)
-        if current is None:
-            return
-        # NIT (v1.76 #603 gate, "NIT-D3"): compare through `_daemon_identity` on BOTH sides
-        # instead of `current.get("pid") != expected_pid` directly. Every writer today always
-        # stores pid/port as JSON ints, so the direct compare happens to work -- but trusting
-        # that on-disk shape is not type-safe: a future writer that stored either field as a
-        # string (or any other non-int JSON value) would make the direct compare silently NEVER
-        # match, so this guard would never delete that metadata -- a permanent orphan leak
-        # instead of a loud failure. `_daemon_identity` already coerces via `int(...)` (and
-        # resolves to `None` on anything unparseable), so routing the on-disk read through it
-        # here makes the compare type-safe the same way the callers computing `expected_pid`/
-        # `expected_port` already do (see `_daemon_identity`'s callers below).
-        current_pid, current_port = _daemon_identity(current)
-        if expected_pid is not None and current_pid != expected_pid:
-            return
-        if expected_port is not None and current_port != expected_port:
-            return
-    try:
-        metadata_path.unlink()
-    except OSError:
-        pass
+    with index_lock(metadata_path, root=root):
+        if expected_pid is not None or expected_port is not None:
+            current = _read_daemon_metadata(root)
+            if current is None:
+                return
+            # NIT (v1.76 #603 gate, "NIT-D3"): compare through `_daemon_identity` on BOTH sides
+            # instead of `current.get("pid") != expected_pid` directly. Every writer today always
+            # stores pid/port as JSON ints, so the direct compare happens to work -- but trusting
+            # that on-disk shape is not type-safe: a future writer that stored either field as a
+            # string (or any other non-int JSON value) would make the direct compare silently NEVER
+            # match, so this guard would never delete that metadata -- a permanent orphan leak
+            # instead of a loud failure. `_daemon_identity` already coerces via `int(...)` (and
+            # resolves to `None` on anything unparseable), so routing the on-disk read through it
+            # here makes the compare type-safe the same way the callers computing `expected_pid`/
+            # `expected_port` already do (see `_daemon_identity`'s callers below).
+            current_pid, current_port = _daemon_identity(current)
+            if expected_pid is not None and current_pid != expected_pid:
+                return
+            if expected_port is not None and current_port != expected_port:
+                return
+        try:
+            metadata_path.unlink()
+        except OSError:
+            pass
 
 
 def _daemon_identity(metadata: dict[str, Any] | None) -> tuple[int | None, int | None]:
@@ -1042,69 +1051,173 @@ def stop_session_daemon(path: str = ".") -> dict[str, Any]:
             "root": str(root),
             **_stale_success_fields(killed, stale_metadata is not None),
         }
-    response: dict[str, Any]
+    exit_guard = _open_verified_daemon_guard(metadata, root)
+    initial_pid_state = "ours" if exit_guard is not None else _daemon_pid_state(metadata, root)
     try:
-        response = _daemon_request(
-            str(metadata.get("host", _DAEMON_HOST)),
-            metadata.get("port", 0),  # _daemon_request refuses a malformed port before connecting
-            {"command": "stop"},
-            token=_daemon_token(metadata),
-        )
-    except Exception:
-        response = {"version": _SESSION_VERSION, "ok": False}
-    # Only an ok:true reply can start a cooperative stop (a failed/unauthorized reply is no
-    # evidence of anything), and even then it is not PROOF: see the refusal check below.
-    stop_method = "cooperative" if response.get("ok") is True else "none"
+        response: dict[str, Any]
+        try:
+            response = _daemon_request(
+                str(metadata.get("host", _DAEMON_HOST)),
+                metadata.get(
+                    "port", 0
+                ),  # _daemon_request refuses a malformed port before connecting
+                {"command": "stop"},
+                token=_daemon_token(metadata),
+            )
+        except Exception:
+            response = {"version": _SESSION_VERSION, "ok": False}
+        # Only an ok:true reply can start a cooperative stop (a failed/unauthorized reply is no
+        # evidence of anything), and even then it is not PROOF: see the refusal check below.
+        stop_method = "cooperative" if response.get("ok") is True else "none"
 
-    def _refused() -> bool:
-        return _await_endpoint_refused(
-            metadata.get("host", _DAEMON_HOST), metadata.get("port"), _DAEMON_START_TIMEOUT_SECONDS
-        )
+        def _refused() -> bool:
+            return _await_endpoint_refused(
+                metadata.get("host", _DAEMON_HOST),
+                metadata.get("port"),
+                _DAEMON_START_TIMEOUT_SECONDS,
+            )
 
-    delivered = False
+        delivered = False
+        guard_exited = False
+        guard_exit_unconfirmed = False
+        still_up = False
 
-    def _kill() -> bool:
-        nonlocal delivered
-        delivered = _terminate_daemon_by_pid(metadata, root=root) or delivered
-        return delivered
+        def _guard_terminate_and_wait() -> tuple[bool, bool, bool]:
+            import errno
 
-    still_up = False
-    deadline = monotonic() + _DAEMON_START_TIMEOUT_SECONDS
-    while monotonic() < deadline:
-        if _probe_daemon(root) is None:
-            if stop_method == "none":
-                if _kill():
-                    stop_method = "pid"  # stop request failed: a None probe is ambiguous (wedged?)
-                else:
-                    still_up = _daemon_pid_state(metadata, root) != "gone"
-            break
-        time.sleep(0.05)
-    else:
-        # audit I7: no effect within the deadline; escalate to a validated terminate of the pid
-        # PROVEN by the signed ping reply.
-        stop_method = "pid" if _kill() else "none"
-        still_up = stop_method == "none"  # still answering and never signalled
-    # An ok reply / a delivered signal is not a stopped daemon: "cooperative" and "pid" are
-    # reported only once a connection to the verified endpoint is REFUSED. An unproven cooperative
-    # stop falls through to the proven-pid path (which needs the same refusal).
-    if stop_method == "cooperative" and not _refused():
-        stop_method = "pid" if _kill() else "none"
-    if stop_method == "pid" and not _refused():
-        stop_method = "none"
-    if stop_method == "none" and (still_up or not _refused()):
-        still_up = True
-    if still_up:
-        # Unconfirmed: keep daemon.json and say why.
-        state = "gone" if delivered else _daemon_pid_state(metadata, root)
-        response.update(root=str(root), **_unconfirmed_fields(state, delivered))
-        return response
-    # Task #143a-a: only remove daemon.json if it still identifies the SAME daemon this call
-    # targeted (captured in `metadata` above) -- a replacement may have spawned and published its
-    # own metadata in the window since. See _remove_daemon_metadata's docstring for the full race.
-    target_pid, target_port = _daemon_identity(metadata)
-    if target_pid is not None:
-        _remove_daemon_metadata(root, expected_pid=target_pid, expected_port=target_port)
-    return _stop_success(response, root, stop_method)
+            assert exit_guard is not None
+            _record_pid_guard_level(None)
+            try:
+                terminated = bool(exit_guard.terminate())
+            except OSError as exc:
+                if exc.errno == errno.ESRCH:
+                    try:
+                        if exit_guard.wait(0.0):
+                            return False, True, False
+                    except OSError:
+                        pass
+                return False, False, True
+            if not terminated:
+                return False, False, True
+            _record_pid_guard_level(getattr(exit_guard, "level", None))
+            try:
+                exited = bool(exit_guard.wait(_DAEMON_EXIT_SETTLE_SECONDS))
+            except OSError:
+                return True, False, True
+            return True, exited, not exited
+
+        def _kill() -> bool:
+            nonlocal delivered, guard_exited, guard_exit_unconfirmed, still_up
+            if exit_guard is not None:
+                signalled, exited, failed = _guard_terminate_and_wait()
+                delivered = signalled or delivered
+                if exited:
+                    guard_exited = True
+                if failed:
+                    guard_exit_unconfirmed = True
+                    still_up = True
+                return signalled
+            delivered = _terminate_daemon_by_pid(metadata, root=root) or delivered
+            return delivered
+
+        deadline = monotonic() + _DAEMON_START_TIMEOUT_SECONDS
+        while monotonic() < deadline:
+            if _probe_daemon(root) is None:
+                if stop_method == "none":
+                    if _kill():
+                        stop_method = (
+                            "pid"  # stop request failed: a None probe is ambiguous (wedged?)
+                        )
+                    elif not guard_exited:
+                        still_up = still_up or _daemon_pid_state(metadata, root) != "gone"
+                break
+            time.sleep(0.05)
+        else:
+            # audit I7: no effect within the deadline; escalate to a validated terminate of the pid
+            # PROVEN by the signed ping reply.
+            if _kill():
+                stop_method = "pid"
+            else:
+                stop_method = "none"
+                if not guard_exited:
+                    still_up = True  # still answering and never signalled
+        # An ok reply / a delivered signal is not a stopped daemon: "cooperative" and "pid" are
+        # reported only once a connection to the verified endpoint is REFUSED. An unproven cooperative
+        # stop falls through to the proven-pid path (which needs the same refusal).
+        endpoint_refused_checked = False
+        endpoint_refused_ok = False
+        if stop_method == "cooperative":
+            if _refused():
+                endpoint_refused_ok = True
+            else:
+                stop_method = "pid" if _kill() else "none"
+        if stop_method == "pid":
+            endpoint_refused_checked = True
+            if _refused():
+                endpoint_refused_ok = True
+            else:
+                stop_method = "none"
+        if stop_method == "none":
+            if not endpoint_refused_ok and not endpoint_refused_checked:
+                endpoint_refused_ok = _refused()
+            if still_up or not endpoint_refused_ok:
+                still_up = True
+        if not still_up and exit_guard is not None and not guard_exited:
+            if guard_exit_unconfirmed:
+                still_up = True
+            else:
+                # V219-04: socket refusal happens before the daemon process finishes exiting and
+                # releasing OS CWD/SQLite/directory handles; wait on the pinned process handle.
+                try:
+                    exited = bool(exit_guard.wait(_DAEMON_EXIT_SETTLE_SECONDS))
+                except OSError:
+                    exited = False
+                    guard_exit_unconfirmed = True
+                    still_up = True
+                if not still_up and not exited:
+                    signalled, esrch_or_kill_exited, failed = _guard_terminate_and_wait()
+                    if signalled:
+                        delivered = True
+                    if esrch_or_kill_exited:
+                        guard_exited = True
+                        if signalled:
+                            stop_method = "pid"
+                    if failed:
+                        guard_exit_unconfirmed = True
+                        still_up = True
+        elif not still_up and exit_guard is None and initial_pid_state == "ours":
+            exit_deadline = monotonic() + _DAEMON_EXIT_SETTLE_SECONDS
+            while _daemon_pid_state(metadata, root) != "gone":
+                if monotonic() >= exit_deadline:
+                    guard_exit_unconfirmed = True
+                    still_up = True
+                    break
+                time.sleep(0.05)
+        # Note: when exit_guard is None and initial_pid_state == "unverifiable", the PID was never
+        # proven to belong to our daemon (e.g. in-process/mocked test PIDs or unattested fixtures),
+        # so the verified endpoint refusal remains the cooperative stop proof.
+        if still_up:
+            # Unconfirmed: keep daemon.json and say why.
+            if guard_exit_unconfirmed:
+                state = _daemon_pid_state(metadata, root)
+                if exit_guard is not None and state != "ours":
+                    state = "ours"
+                delivered_for_unconfirmed = delivered and not endpoint_refused_ok
+            else:
+                state = "gone" if delivered else _daemon_pid_state(metadata, root)
+                delivered_for_unconfirmed = delivered
+            response.update(root=str(root), **_unconfirmed_fields(state, delivered_for_unconfirmed))
+            return response
+        # Task #143a-a: only remove daemon.json if it still identifies the SAME daemon this call
+        # targeted (captured in `metadata` above) -- a replacement may have spawned and published its
+        # own metadata in the window since. See _remove_daemon_metadata's docstring for the full race.
+        target_pid, target_port = _daemon_identity(metadata)
+        if target_pid is not None:
+            _remove_daemon_metadata(root, expected_pid=target_pid, expected_port=target_port)
+        return _stop_success(response, root, stop_method)
+    finally:
+        if exit_guard is not None:
+            exit_guard.close()
 
 
 def _daemon_response_timeout() -> float:

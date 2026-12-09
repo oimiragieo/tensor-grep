@@ -1,0 +1,711 @@
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from tensor_grep.cli import lsp_external_provider as external_provider
+from tensor_grep.cli import lsp_provider_setup as provider_setup
+from tensor_grep.cli.navigation import lsp_hints
+
+
+def _forbid_subprocesses(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("zero-subprocess rustup inspection must never spawn a subprocess")
+
+    monkeypatch.setattr(subprocess, "Popen", _boom)
+    monkeypatch.setattr(subprocess, "run", _boom)
+
+
+def _exe_name(stem: str) -> str:
+    return f"{stem}.exe" if provider_setup.is_windows() else stem
+
+
+def _make_executable(path: Path, payload: bytes) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(payload)
+    if not provider_setup.is_windows():
+        path.chmod(0o755)
+    return path
+
+
+def _setup_rustup_env(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    hardlink: bool = False,
+    toolchain: str = "stable-x86_64-pc-windows-msvc",
+    with_component: bool = False,
+    rustup_bytes: bytes = b"RUSTUP-PROXY-PAYLOAD-" * 128,
+    proxy_bytes: bytes | None = None,
+    extra_path: list[Path] | None = None,
+) -> tuple[Path, Path, Path]:
+    cargo_home = tmp_path / "cargo"
+    cargo_bin = cargo_home / "bin"
+    rustup_home = tmp_path / "rustup"
+    tc_dir = rustup_home / "toolchains" / toolchain
+    (tc_dir / "bin").mkdir(parents=True, exist_ok=True)
+
+    rustup_bin = _make_executable(cargo_bin / _exe_name("rustup"), rustup_bytes)
+    ra_proxy = cargo_bin / _exe_name("rust-analyzer")
+    if hardlink:
+        os.link(rustup_bin, ra_proxy)
+    else:
+        _make_executable(ra_proxy, rustup_bytes if proxy_bytes is None else proxy_bytes)
+
+    if with_component:
+        _make_executable(tc_dir / "bin" / _exe_name("rust-analyzer"), b"REAL-RA-BINARY")
+
+    (rustup_home / "settings.toml").write_text(
+        f'default_toolchain = "{toolchain}"\n',
+        encoding="utf-8",
+    )
+
+    managed_root = tmp_path / "empty_managed"
+    managed_root.mkdir(exist_ok=True)
+    path_entries = [str(cargo_bin), *(str(p) for p in (extra_path or []))]
+    monkeypatch.setenv("CARGO_HOME", str(cargo_home))
+    monkeypatch.setenv("RUSTUP_HOME", str(rustup_home))
+    monkeypatch.setenv("TG_MANAGED_LSP_ROOT", str(managed_root))
+    monkeypatch.setenv("PATH", os.pathsep.join(path_entries))
+    monkeypatch.delenv("RUSTUP_TOOLCHAIN", raising=False)
+    return cargo_bin, rustup_home, ra_proxy
+
+
+@pytest.mark.parametrize("hardlink", [False, True])
+def test_broken_rustup_proxy_detected_without_subprocesses(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    hardlink: bool,
+) -> None:
+    _forbid_subprocesses(monkeypatch)
+    _setup_rustup_env(monkeypatch, tmp_path, hardlink=hardlink, with_component=False)
+    monkeypatch.chdir(tmp_path)
+
+    inspection = provider_setup.inspect_provider_command("rust", workspace_root=tmp_path)
+    assert inspection["available"] is False
+    assert inspection["command"] is None
+    assert inspection["command_source"] == "rustup_proxy_missing_component"
+    assert "rustup component add rust-analyzer" in str(inspection["remediation"])
+
+    assert provider_setup.path_provider_command("rust") is None
+
+    resolved = lsp_hints.resolve_lsp_command("rust")
+    assert resolved["available"] is False
+    assert resolved["command"] is None
+    assert resolved["command_source"] == "rustup_proxy_missing_component"
+
+    hint = lsp_hints.build_missing_lsp_hint(["rust"])
+    assert hint == (
+        "Optional rust LSP not installed (rustup proxy lacks 'rust-analyzer' component; "
+        "using tree-sitter fallback). Run 'rustup component add rust-analyzer' or "
+        "'tg lsp-setup --include-toolchain-providers', or verify with 'tg doctor --with-lsp'."
+    )
+
+
+def test_install_managed_lsp_providers_reports_broken_rustup_proxy_in_summary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_subprocesses(monkeypatch)
+    _setup_rustup_env(monkeypatch, tmp_path, with_component=False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(provider_setup, "_ensure_node_packages", lambda _root: None)
+
+    managed_root = tmp_path / "managed_out"
+    payload = provider_setup.install_managed_lsp_providers(
+        python_executable=sys.executable,
+        managed_root=managed_root,
+        include_toolchain_providers=False,
+    )
+
+    rust_entry = payload["providers"]["rust"]
+    assert rust_entry["available"] is False
+    assert rust_entry["command"] is None
+    assert rust_entry["command_source"] == "rustup_proxy_missing_component"
+    assert "rustup component add rust-analyzer" in rust_entry["remediation"]
+    assert "rust" in payload["summary"]["missing_languages"]
+    assert "rust" in payload["summary"]["toolchain_opt_in_languages"]
+
+
+def test_rustup_proxy_with_component_installed_resolves_available(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_subprocesses(monkeypatch)
+    _, _, ra_proxy = _setup_rustup_env(monkeypatch, tmp_path, with_component=True)
+    monkeypatch.chdir(tmp_path)
+
+    inspection = provider_setup.inspect_provider_command("rust", workspace_root=tmp_path)
+    assert inspection["available"] is True
+    assert inspection["command"] is not None
+    assert os.path.normcase(inspection["command"][0]) == os.path.normcase(str(ra_proxy))
+    assert inspection["command_source"] == "path"
+    assert lsp_hints.build_missing_lsp_hint(["rust"]) is None
+
+
+def test_rustup_toolchain_precedence_and_channel_prefix_match(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_subprocesses(monkeypatch)
+    _, rustup_home, ra_proxy = _setup_rustup_env(
+        monkeypatch,
+        tmp_path,
+        toolchain="stable-x86_64-pc-windows-msvc",
+        with_component=False,
+    )
+    pinned_tc = rustup_home / "toolchains" / "1.96.0-x86_64-pc-windows-msvc"
+    _make_executable(pinned_tc / "bin" / _exe_name("rust-analyzer"), b"PINNED-RA")
+
+    ws = tmp_path / "repo" / "nested"
+    ws.mkdir(parents=True)
+    (tmp_path / "repo" / "rust-toolchain.toml").write_text(
+        '[toolchain]\nchannel = "1.96.0"\n',
+        encoding="utf-8",
+    )
+
+    # Channel "1.96.0" uniquely matches 1.96.0-x86_64-pc-windows-msvc which HAS rust-analyzer.
+    inspection = provider_setup.inspect_provider_command("rust", workspace_root=ws)
+    assert inspection["available"] is True
+    assert inspection["command"] is not None
+    assert os.path.normcase(inspection["command"][0]) == os.path.normcase(str(ra_proxy))
+
+    # RUSTUP_TOOLCHAIN overrides rust-toolchain.toml back to stable (missing component).
+    monkeypatch.setenv("RUSTUP_TOOLCHAIN", "stable")
+    inspection_env = provider_setup.inspect_provider_command("rust", workspace_root=ws)
+    assert inspection_env["available"] is False
+    assert inspection_env["command_source"] == "rustup_proxy_missing_component"
+
+
+def test_rustup_settings_overrides_longest_prefix_match(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_subprocesses(monkeypatch)
+    _, rustup_home, ra_proxy = _setup_rustup_env(
+        monkeypatch,
+        tmp_path,
+        toolchain="stable-x86_64-pc-windows-msvc",
+        with_component=False,
+    )
+    nightly_tc = rustup_home / "toolchains" / "nightly-x86_64-pc-windows-msvc"
+    _make_executable(nightly_tc / "bin" / _exe_name("rust-analyzer"), b"NIGHTLY-RA")
+
+    parent_dir = tmp_path / "work"
+    child_dir = parent_dir / "rust_proj"
+    sibling_dir = parent_dir / "rust_proj_other"
+    child_dir.mkdir(parents=True)
+    sibling_dir.mkdir(parents=True)
+
+    (rustup_home / "settings.toml").write_text(
+        "\n".join([
+            'default_toolchain = "stable-x86_64-pc-windows-msvc"',
+            "[overrides]",
+            f'"{parent_dir.as_posix()}" = "stable-x86_64-pc-windows-msvc"',
+            f'"{child_dir.as_posix()}" = "nightly-x86_64-pc-windows-msvc"',
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+
+    child_inspection = provider_setup.inspect_provider_command("rust", workspace_root=child_dir)
+    assert child_inspection["available"] is True
+    assert child_inspection["command"] is not None
+    assert os.path.normcase(child_inspection["command"][0]) == os.path.normcase(str(ra_proxy))
+    assert child_inspection["command_source"] == "path"
+    assert child_inspection["remediation"] is None
+    assert (
+        provider_setup.inspect_provider_command("rust", workspace_root=sibling_dir)[
+            "command_source"
+        ]
+        == "rustup_proxy_missing_component"
+    )
+
+
+def test_standalone_non_proxy_in_cargo_bin_resolves_available(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_subprocesses(monkeypatch)
+    head = b"A" * (64 * 1024)
+    rustup_bytes = head + (b"B" * (64 * 1024)) + (b"C" * (64 * 1024))
+    # Same size and matching first 64 KiB, but different trailing 64 KiB -> NOT a rustup proxy.
+    standalone_bytes = head + (b"B" * (64 * 1024)) + (b"Z" * (64 * 1024))
+
+    _, _, ra_bin = _setup_rustup_env(
+        monkeypatch,
+        tmp_path,
+        with_component=False,
+        rustup_bytes=rustup_bytes,
+        proxy_bytes=standalone_bytes,
+    )
+    monkeypatch.chdir(tmp_path)
+
+    inspection = provider_setup.inspect_provider_command("rust", workspace_root=tmp_path)
+    assert inspection["available"] is True
+    assert inspection["command"] is not None
+    assert os.path.normcase(inspection["command"][0]) == os.path.normcase(str(ra_bin))
+    assert inspection["command_source"] == "path"
+
+
+def test_broken_proxy_falls_back_to_alternate_path_rust_analyzer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_subprocesses(monkeypatch)
+    alt_dir = tmp_path / "external_bin"
+    alt_bin = _make_executable(alt_dir / _exe_name("rust-analyzer"), b"ALT-STANDALONE-RA")
+    _setup_rustup_env(monkeypatch, tmp_path, with_component=False, extra_path=[alt_dir])
+    monkeypatch.chdir(tmp_path)
+
+    inspection = provider_setup.inspect_provider_command("rust", workspace_root=tmp_path)
+    assert inspection["available"] is True
+    assert inspection["command"] is not None
+    assert os.path.normcase(inspection["command"][0]) == os.path.normcase(str(alt_bin))
+    assert inspection["command_source"] == "path"
+    path_cmd = provider_setup.path_provider_command("rust")
+    assert path_cmd is not None
+    assert os.path.normcase(path_cmd[0]) == os.path.normcase(str(alt_bin))
+
+
+def test_malformed_or_unmatched_rustup_metadata_fails_open(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_subprocesses(monkeypatch)
+    _, rustup_home, ra_proxy = _setup_rustup_env(monkeypatch, tmp_path, with_component=False)
+    monkeypatch.chdir(tmp_path)
+
+    # 1. Malformed settings.toml -> fail-open (do not falsely reject).
+    (rustup_home / "settings.toml").write_text("default_toolchain = [unclosed", encoding="utf-8")
+    malformed_inspection = provider_setup.inspect_provider_command("rust", workspace_root=tmp_path)
+    assert malformed_inspection["available"] is True
+    assert malformed_inspection["command"] is not None
+    assert os.path.normcase(malformed_inspection["command"][0]) == os.path.normcase(str(ra_proxy))
+    assert malformed_inspection["command_source"] == "path"
+    assert malformed_inspection["remediation"] is None
+
+    # 2. Valid settings pointing to custom/missing toolchain dir -> fail-open.
+    (rustup_home / "settings.toml").write_text(
+        'default_toolchain = "custom-local-tc"\n', encoding="utf-8"
+    )
+    assert (
+        provider_setup.inspect_provider_command("rust", workspace_root=tmp_path)["available"]
+        is True
+    )
+
+    # 3. Malformed rust-toolchain.toml -> fail-open.
+    (rustup_home / "settings.toml").write_text(
+        'default_toolchain = "stable-x86_64-pc-windows-msvc"\n', encoding="utf-8"
+    )
+    (tmp_path / "rust-toolchain.toml").write_text("[[[broken", encoding="utf-8")
+    assert (
+        provider_setup.inspect_provider_command("rust", workspace_root=tmp_path)["available"]
+        is True
+    )
+
+
+def test_failed_lsp_startup_probe_preserves_stderr_tail_from_real_subprocess(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    script = (
+        "import sys; "
+        "print('first probe failure line', file=sys.stderr, flush=True); "
+        "print('second probe failure line', file=sys.stderr, flush=True); "
+        "sys.exit(1)"
+    )
+    monkeypatch.setattr(
+        external_provider,
+        "_provider_command",
+        lambda _language: [sys.executable, "-c", script],
+    )
+
+    status = external_provider.ExternalLSPProviderManager().provider_status(
+        language="python",
+        workspace_root=tmp_path,
+        verify_health=True,
+        probe_timeout_seconds=5.0,
+    )
+
+    assert status["health_status"] == "unhealthy"
+    assert status["lsp_proof"] is False
+    assert status["stderr_tail"] == [
+        "first probe failure line",
+        "second probe failure line",
+    ]
+
+
+def test_nested_toml_arrays_recursion_error_fails_indeterminate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_subprocesses(monkeypatch)
+    _, rustup_home, ra_proxy = _setup_rustup_env(monkeypatch, tmp_path, with_component=False)
+    monkeypatch.chdir(tmp_path)
+    deep_toml = "a = " + ("[" * 1200) + "1" + ("]" * 1200) + "\n"
+
+    (rustup_home / "settings.toml").write_text(deep_toml, encoding="utf-8")
+    settings_inspection = provider_setup.inspect_provider_command("rust", workspace_root=tmp_path)
+    assert settings_inspection["available"] is True
+    assert settings_inspection["command"] is not None
+    assert os.path.normcase(settings_inspection["command"][0]) == os.path.normcase(str(ra_proxy))
+
+    (rustup_home / "settings.toml").write_text(
+        'default_toolchain = "stable-x86_64-pc-windows-msvc"\n', encoding="utf-8"
+    )
+    (tmp_path / "rust-toolchain.toml").write_text(deep_toml, encoding="utf-8")
+    tc_inspection = provider_setup.inspect_provider_command("rust", workspace_root=tmp_path)
+    assert tc_inspection["available"] is True
+    assert tc_inspection["command"] is not None
+    assert os.path.normcase(tc_inspection["command"][0]) == os.path.normcase(str(ra_proxy))
+
+
+def test_custom_toolchain_path_and_empty_legacy_file_do_not_fall_through(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_subprocesses(monkeypatch)
+    _setup_rustup_env(monkeypatch, tmp_path, with_component=False)
+
+    ws_custom = tmp_path / "custom_ws"
+    ws_custom.mkdir()
+    (ws_custom / "rust-toolchain.toml").write_text(
+        '[toolchain]\npath = "/custom/toolchain"\n',
+        encoding="utf-8",
+    )
+    custom_inspection = provider_setup.inspect_provider_command("rust", workspace_root=ws_custom)
+    assert custom_inspection["available"] is True
+    assert custom_inspection["command_source"] == "path"
+
+    ws_empty_legacy = tmp_path / "empty_legacy_ws"
+    ws_empty_legacy.mkdir()
+    (ws_empty_legacy / "rust-toolchain").write_text("   \n", encoding="utf-8")
+    legacy_inspection = provider_setup.inspect_provider_command(
+        "rust", workspace_root=ws_empty_legacy
+    )
+    assert legacy_inspection["available"] is True
+    assert legacy_inspection["command_source"] == "path"
+
+
+def test_same_dir_override_beats_rust_toolchain_toml_and_child_file_beats_parent_override(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_subprocesses(monkeypatch)
+    _, rustup_home, _ = _setup_rustup_env(
+        monkeypatch,
+        tmp_path,
+        toolchain="broken-tc",
+        with_component=False,
+    )
+    good_tc = rustup_home / "toolchains" / "good-tc"
+    _make_executable(good_tc / "bin" / _exe_name("rust-analyzer"), b"GOOD-RA")
+
+    parent_ws = tmp_path / "parent_ws"
+    child_ws = parent_ws / "child_ws"
+    child_ws.mkdir(parents=True)
+
+    # Same directory: settings.toml override (good-tc) beats rust-toolchain.toml (broken-tc).
+    (parent_ws / "rust-toolchain.toml").write_text(
+        '[toolchain]\nchannel = "broken-tc"\n', encoding="utf-8"
+    )
+    # Child directory: child rust-toolchain.toml (good-tc) beats parent override (broken-tc)
+    # when child itself has no override; and same-dir override on parent beats parent file.
+    (child_ws / "rust-toolchain.toml").write_text(
+        '[toolchain]\nchannel = "good-tc"\n', encoding="utf-8"
+    )
+    (rustup_home / "settings.toml").write_text(
+        "\n".join([
+            'default_toolchain = "broken-tc"',
+            "[overrides]",
+            f'"{parent_ws.as_posix()}" = "good-tc"',
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    assert (
+        provider_setup.inspect_provider_command("rust", workspace_root=parent_ws)["available"]
+        is True
+    )
+
+    # Reverse: same-dir override (broken-tc) beats same-dir rust-toolchain.toml (good-tc),
+    # while child_ws's own rust-toolchain.toml (good-tc) still beats parent's override!
+    (parent_ws / "rust-toolchain.toml").write_text(
+        '[toolchain]\nchannel = "good-tc"\n', encoding="utf-8"
+    )
+    (rustup_home / "settings.toml").write_text(
+        "\n".join([
+            'default_toolchain = "good-tc"',
+            "[overrides]",
+            f'"{parent_ws.as_posix()}" = "broken-tc"',
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    parent_res = provider_setup.inspect_provider_command("rust", workspace_root=parent_ws)
+    assert parent_res["available"] is False
+    assert parent_res["command_source"] == "rustup_proxy_missing_component"
+    assert (
+        provider_setup.inspect_provider_command("rust", workspace_root=child_ws)["available"]
+        is True
+    )
+
+
+def test_drive_relative_and_traversal_toolchain_names_are_rejected(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_subprocesses(monkeypatch)
+    _, _, ra_proxy = _setup_rustup_env(monkeypatch, tmp_path, with_component=False)
+    monkeypatch.chdir(tmp_path)
+
+    for bad_tc in ("D:evil", "../escape", "foo/bar", "foo\\bar", "."):
+        monkeypatch.setenv("RUSTUP_TOOLCHAIN", bad_tc)
+        assert provider_setup._rustup_proxy_has_component(ra_proxy, workspace_root=tmp_path) is None
+        inspection = provider_setup.inspect_provider_command("rust", workspace_root=tmp_path)
+        assert inspection["available"] is True
+
+
+def test_component_stat_distinguishes_absent_vs_permission_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_subprocesses(monkeypatch)
+    _, _, ra_proxy = _setup_rustup_env(monkeypatch, tmp_path, with_component=False)
+    assert provider_setup._rustup_proxy_has_component(ra_proxy, workspace_root=tmp_path) is False
+
+    real_stat = os.stat
+
+    def _stat_perm_error(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if os.path.basename(str(path)) == _exe_name("rust-analyzer") and "toolchains" in str(path):
+            raise PermissionError("access denied")
+        return real_stat(path, *args, **kwargs)
+
+    from tensor_grep.cli import rustup_proxy
+
+    monkeypatch.setattr(rustup_proxy.os, "stat", _stat_perm_error)
+    assert provider_setup._rustup_proxy_has_component(ra_proxy, workspace_root=tmp_path) is None
+
+
+def test_relative_path_entry_is_normalized_to_absolute_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_subprocesses(monkeypatch)
+    cargo_bin, _, ra_proxy = _setup_rustup_env(monkeypatch, tmp_path, with_component=False)
+    rel_dir = tmp_path / "relative-tools"
+    rel_bin = _make_executable(rel_dir / _exe_name("rust-analyzer"), b"REL-STANDALONE-RA")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", os.pathsep.join([str(cargo_bin), "relative-tools"]))
+
+    alt = provider_setup._find_alternate_path_rust_analyzer(ra_proxy)
+    assert alt is not None
+    assert os.path.isabs(alt)
+    assert os.path.normcase(alt) == os.path.normcase(str(rel_bin.resolve()))
+
+    monkeypatch.setenv("PATH", "relative-tools")
+    cmd = provider_setup.path_provider_command("rust")
+    assert cmd is not None
+    assert os.path.isabs(cmd[0])
+    assert os.path.normcase(cmd[0]) == os.path.normcase(str(rel_bin.resolve()))
+
+
+def test_workspace_root_is_threaded_from_outside_cwd(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_subprocesses(monkeypatch)
+    _, rustup_home, ra_proxy = _setup_rustup_env(
+        monkeypatch,
+        tmp_path,
+        toolchain="broken-tc",
+        with_component=False,
+    )
+    good_tc = rustup_home / "toolchains" / "good-tc"
+    _make_executable(good_tc / "bin" / _exe_name("rust-analyzer"), b"GOOD-RA")
+
+    cwd_dir = tmp_path / "cwd_dir"
+    outside_repo = tmp_path / "outside_repo"
+    cwd_dir.mkdir()
+    outside_repo.mkdir()
+    (outside_repo / "rust-toolchain.toml").write_text(
+        '[toolchain]\nchannel = "good-tc"\n', encoding="utf-8"
+    )
+    monkeypatch.chdir(cwd_dir)
+
+    # CWD itself lacks the component; outside_repo selects good-tc which has it.
+    assert lsp_hints.resolve_lsp_command("rust", workspace_root=cwd_dir)["available"] is False
+    resolved_outside = lsp_hints.resolve_lsp_command("rust", workspace_root=outside_repo)
+    assert resolved_outside["available"] is True
+    assert lsp_hints.build_missing_lsp_hint(["rust"], workspace_root=outside_repo) is None
+
+    payload: dict[str, Any] = {"lsp_hint": "stale"}
+    lsp_hints.attach_missing_lsp_hint(payload, languages=["rust"], workspace_root=outside_repo)
+    assert "lsp_hint" not in payload
+
+    client = external_provider.ExternalLSPClient(language="rust", workspace_root=outside_repo)
+    assert os.path.normcase(client.command[0]) == os.path.normcase(str(ra_proxy))
+
+
+def test_cooldown_retry_preserves_last_stderr_tail_and_successful_restart_clears_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fail_script = (
+        "import sys; print('first failure stderr', file=sys.stderr, flush=True); sys.exit(1)"
+    )
+    ok_script = (
+        "import json, sys; "
+        "headers = {}; "
+        "\nwhile True:\n"
+        "  line = sys.stdin.buffer.readline()\n"
+        "  if not line: break\n"
+        "  if line in (b'\\r\\n', b'\\n'):\n"
+        "    length = int(headers.get('content-length', '0'))\n"
+        "    body = json.loads(sys.stdin.buffer.read(length).decode('utf-8'))\n"
+        "    if body.get('method') == 'initialize':\n"
+        "      resp = json.dumps({'jsonrpc': '2.0', 'id': body['id'], 'result': {'capabilities': {}}})\n"
+        "      raw = resp.encode('utf-8')\n"
+        "      sys.stdout.buffer.write(f'Content-Length: {len(raw)}\\r\\n\\r\\n'.encode('ascii') + raw)\n"
+        "      sys.stdout.buffer.flush()\n"
+        "    elif body.get('method') == 'shutdown':\n"
+        "      resp = json.dumps({'jsonrpc': '2.0', 'id': body['id'], 'result': None})\n"
+        "      raw = resp.encode('utf-8')\n"
+        "      sys.stdout.buffer.write(f'Content-Length: {len(raw)}\\r\\n\\r\\n'.encode('ascii') + raw)\n"
+        "      sys.stdout.buffer.flush()\n"
+        "    elif body.get('method') == 'exit':\n"
+        "      break\n"
+        "    headers = {}\n"
+        "  else:\n"
+        "    k, _, v = line.decode('ascii').partition(':')\n"
+        "    headers[k.strip().lower()] = v.strip()\n"
+    )
+    monkeypatch.setattr(
+        external_provider,
+        "_provider_command",
+        lambda _language: [sys.executable, "-c", fail_script],
+    )
+    client = external_provider.ExternalLSPClient(
+        language="python",
+        workspace_root=tmp_path,
+        retry_cooldown_seconds=60.0,
+        initialize_timeout_seconds=5.0,
+        request_timeout_seconds=5.0,
+    )
+    with pytest.raises(external_provider.LSPTransportError):
+        client.start()
+    assert client.stderr_tail() == ["first failure stderr"]
+
+    # Retry during cooldown must raise AND preserve _last_stderr_tail.
+    with pytest.raises(external_provider.LSPTransportError):
+        client.start()
+    assert client.stderr_tail() == ["first failure stderr"]
+    assert client.status()["stderr_tail"] == ["first failure stderr"]
+
+    # Successful restart clears _last_stderr_tail after the new process is published.
+    client.disabled_until_monotonic = 0.0
+    client.command = [sys.executable, "-c", ok_script]
+    try:
+        client.start()
+        assert client._last_stderr_tail == []
+        assert client.stderr_tail() == []
+    finally:
+        client.stop()
+
+
+def test_open_regular_file_rejects_windows_reparse_point_without_following(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensor_grep.cli import rustup_proxy
+    from tensor_grep.io import winsec
+
+    target = tmp_path / "real.toml"
+    target.write_text('default_toolchain = "stable"\n', encoding="utf-8")
+    link = tmp_path / "rust-toolchain.toml"
+
+    # Positive control: opening the regular file succeeds and yields its content.
+    fd, st = rustup_proxy._open_regular_file(target)
+    try:
+        assert rustup_proxy._read_bounded_utf8_from_fd(fd, st, 4096) is not None
+    finally:
+        os.close(fd)
+
+    # Negative control: if a real symlink can be created, _open_regular_file must reject it;
+    # otherwise exercise the exact winsec.open_no_follow(None) refusal path on Windows.
+    created_symlink = False
+    try:
+        link.symlink_to(target)
+        created_symlink = True
+    except (OSError, NotImplementedError):
+        link.write_text("placeholder", encoding="utf-8")
+        if sys.platform == "win32":
+            monkeypatch.setattr(winsec, "open_no_follow", lambda *_a, **_kw: None)
+
+    if created_symlink or sys.platform == "win32":
+        with pytest.raises(OSError):
+            rustup_proxy._open_regular_file(link)
+
+
+def test_find_alternate_path_rust_analyzer_uses_pathext_and_normalizes_drive_relative(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensor_grep.cli import rustup_proxy
+
+    cargo_bin, _, ra_proxy = _setup_rustup_env(monkeypatch, tmp_path, with_component=False)
+    alt_dir = tmp_path / "alt_pathext"
+    alt_dir.mkdir()
+    if sys.platform == "win32":
+        alt_cmd = _make_executable(alt_dir / "rust-analyzer.cmd", b"@echo off\n")
+        monkeypatch.setenv("PATHEXT", ".COM;.EXE;.BAT;.CMD")
+    else:
+        alt_cmd = _make_executable(alt_dir / "rust-analyzer", b"ALT-RA")
+    monkeypatch.setenv("PATH", os.pathsep.join([str(cargo_bin), str(alt_dir)]))
+
+    found = rustup_proxy._find_alternate_path_rust_analyzer(ra_proxy)
+    assert found is not None
+    assert os.path.isabs(found)
+    assert os.path.normcase(found) == os.path.normcase(str(alt_cmd))
+
+    # Drive-relative leading slash returned by shutil.which must be normalized via os.path.abspath.
+    monkeypatch.setattr(
+        rustup_proxy.shutil,
+        "which",
+        lambda name, path=None: (
+            "/repo/tools/rust-analyzer.exe" if name == "rust-analyzer" else None
+        ),
+    )
+    monkeypatch.setattr(rustup_proxy, "_is_rustup_proxy_binary", lambda _p: False)
+    normalized = rustup_proxy._find_alternate_path_rust_analyzer(ra_proxy)
+    assert normalized == os.path.abspath("/repo/tools/rust-analyzer.exe")
+    if os.name == "nt":
+        assert os.path.splitdrive(normalized)[0] != ""
+
+
+def test_is_rustup_proxy_recognizes_sibling_symlink_and_rejects_external_symlink(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from tensor_grep.cli import rustup_proxy
+
+    cargo_bin, _, ra_proxy = _setup_rustup_env(monkeypatch, tmp_path, with_component=False)
+    rustup_name = "rustup.exe" if sys.platform == "win32" else "rustup"
+    rustup_bin = cargo_bin / rustup_name
+
+    # Sibling symlink pointing directly to CARGO_HOME/bin/rustup[.exe] (with Windows \\?\ prefix)
+    win_target = f"\\\\?\\{rustup_bin}" if sys.platform == "win32" else str(rustup_bin)
+    monkeypatch.setattr(rustup_proxy.os, "readlink", lambda _p: win_target)
+    assert rustup_proxy._is_rustup_proxy_binary(ra_proxy) is True
+
+    # External symlink pointing outside CARGO_HOME/bin must be rejected without following.
+    outside = tmp_path / "outside" / rustup_name
+    outside.parent.mkdir()
+    outside.write_bytes(b"EVIL")
+    monkeypatch.setattr(rustup_proxy.os, "readlink", lambda _p: str(outside))
+    assert rustup_proxy._is_rustup_proxy_binary(ra_proxy) is False

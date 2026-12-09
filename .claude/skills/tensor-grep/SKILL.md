@@ -38,6 +38,7 @@ tg find 'task description' REPO_PATH --grounding off --rerank auto --json
 Symbol commands use path-first order. Search takes the pattern before the path.
 Pass an explicit project or source directory; narrow large scans to a subtree.
 Quote structural patterns containing `$NAME`, especially in PowerShell.
+For multiline regexes (`tg search -U`) on Windows CRLF files, use `\r?\n` instead of `\n`.
 
 Inspect the selected file and line before making a change. Ranking identifies
 candidates; it does not establish correctness. A zero-caller result is not proof
@@ -107,9 +108,9 @@ ending with "want me to apply this?". This does not authorize destructive operat
 
 For fast local environment diagnostics without external LSP/PyPI network probes, run
 `tg doctor . --fast --json` (checks `promotion_proof`, `native_embeddings_ready`, `stale_managed_bridges`, and LSP proof gates).
-`tg lsp-setup` auto-installs 4 Node-managed LSPs (`python`/`javascript`/`typescript`/`php`), discovers 4 system `PATH` LSPs (`c`/`cpp`/`java`/`lua`), opts into 3 toolchain LSPs (`rust`/`go`/`csharp`) with `--include-toolchain-providers`, and detects 2 external OS/SDK LSPs (`kotlin`/`swift` via `PATH` or macOS `xcrun`); `tg lsp-setup --json` emits a structured `summary`, and `lsp_hint` / `tg doctor --with-lsp` surface missing optional LSPs.
+`tg lsp-setup` auto-installs 4 Node-managed LSPs (`python`/`javascript`/`typescript`/`php`), discovers 4 system `PATH` LSPs (`c`/`cpp`/`java`/`lua`), opts into 3 toolchain LSPs (`rust`/`go`/`csharp`) with `--include-toolchain-providers`, and detects 2 external OS/SDK LSPs (`kotlin`/`swift` via `PATH` or macOS `xcrun`); `tg lsp-setup --json` emits a structured `summary`, and `lsp_hint` / `tg doctor --with-lsp` surface missing optional LSPs (parser-backed Python/JS/TS/Rust/Go/Java/PHP/C#/C/C++ use `tree-sitter fallback`, non-parser `kotlin`/`swift`/`lua` disclose `text/regex fallback`, and multi-language queries spanning both disclose mixed `tree-sitter/text fallback`; a component-less `rustup` `rust-analyzer` proxy suggests `rustup component add rust-analyzer` / `tg lsp-setup --include-toolchain-providers`).
 On `v2.1.9+` Windows managed installs, `tg update` short-circuits in a few seconds when already current and permits detached post-exit activation cleanly.
-`tg freshness REPO_PATH --json` reports `stale_session_count` and `unified_cache_stale` separately alongside `stale_count`.
+`tg freshness REPO_PATH --json` reports `stale_session_count` and `unified_cache_stale` separately alongside `stale_count`, always includes `stale_views`, and emits `remediation` whenever corrective action is needed (omitted when fresh; e.g., `tg prepare <path> '<query>'` for stale `.tg_cache/manifest_v1.json` or `tg session refresh <session_id> <path>` for stale sessions).
 For persisted code maps, pass `tg codemap REPO_PATH --dry-run` (or `--no-write`) for a read-only preview without writing files to disk.
 For minimal change-slice verification, run `tg review-bundle verify <BUNDLE> --require-change-slice`
 (optionally pinned with `--expect-slice-digest <SHA256>`). When testing or dogfooding against a disposable temporary

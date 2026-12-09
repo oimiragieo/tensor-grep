@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import queue
@@ -129,9 +130,11 @@ def _write_message(stream: Any, payload: dict[str, Any]) -> None:
         raise LSPTransportError(f"LSP write failed: {exc}") from exc
 
 
-def _provider_command(language: str) -> list[str]:
+def _provider_command(language: str, *, workspace_root: Path | None = None) -> list[str]:
     normalized = canonical_language(language)
-    command = resolved_provider_command(normalized, managed_root=_managed_provider_root())
+    command = resolved_provider_command(
+        normalized, managed_root=_managed_provider_root(), workspace_root=workspace_root
+    )
     if command is not None:
         return command
     missing_binary_by_language = {
@@ -152,6 +155,13 @@ def _provider_command(language: str) -> list[str]:
     if normalized in missing_binary_by_language:
         raise FileNotFoundError(f"{missing_binary_by_language[normalized]} binary not found")
     raise ValueError(f"Unsupported LSP language: {language}")
+
+
+def _call_provider_command(language: str, *, workspace_root: Path | None = None) -> list[str]:
+    params = inspect.signature(_provider_command).parameters.values()
+    if any(p.name == "workspace_root" or p.kind is inspect.Parameter.VAR_KEYWORD for p in params):
+        return _provider_command(language, workspace_root=workspace_root)
+    return _provider_command(language)
 
 
 def _configuration_settings(language: str) -> dict[str, Any]:
@@ -310,7 +320,7 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
     ) -> None:
         self.language = language
         self.workspace_root = workspace_root.resolve()
-        self.command = _provider_command(language)
+        self.command = _call_provider_command(language, workspace_root=self.workspace_root)
         self._session = ProviderSession()
         self._request_id = 0
         self._lock = threading.Lock()
@@ -358,6 +368,7 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
         self.containment_error: str | None = None  # set when the tree could not be contained
         self.last_error: str | None = None
         self.disabled_until_monotonic = 0.0
+        self._last_stderr_tail: list[str] = []
 
     def enable_debug_trace(self) -> None:
         with client_lock(self, lock=self._stderr_trace_lock):
@@ -374,7 +385,7 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
         return cast(ProviderSession, self._session)
 
     def stderr_tail(self) -> list[str]:
-        return list(self._session.stderr_tail)
+        return self._snapshot_stderr_tail(self._session)
 
     def _record_debug_trace(
         self,
@@ -484,6 +495,8 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
         try:
             with client_lock(self):
                 self._session = session  # NEW state: stale teardowns/readers cannot reach it
+                with client_lock(self, lock=self._stderr_trace_lock, follow_deadline=False):
+                    self._last_stderr_tail = []
                 if self.probe_budget is not None:
                     self.probe_budget.bind(session)
         except BaseException:
@@ -596,6 +609,8 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
             return
         try:
             if self._session is session:  # the ONLY shared write; a replacement is never touched
+                with client_lock(self, lock=self._stderr_trace_lock, follow_deadline=False):
+                    self._last_stderr_tail = list(session.stderr_tail)
                 self._session = ProviderSession(session.generation)
         finally:
             self._lock.release()
@@ -736,13 +751,7 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
                 detail: dict[str, Any] = {}
                 if returncode is not None:
                     detail["returncode"] = returncode
-                raise self._reject(
-                    "request_closed",
-                    method,
-                    request_id,
-                    reason,
-                    **detail,
-                )
+                raise self._reject("request_closed", method, request_id, reason, **detail)
             if "error" in message:
                 raise self._reject(
                     "receive_error",
@@ -884,11 +893,15 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
             "last_error": self.last_error,
             "opened_documents": len(session.opened_documents),
             "max_open_documents": self._max_open_documents,
-            "stderr_tail": list(session.stderr_tail),
+            "stderr_tail": self._snapshot_stderr_tail(session),
             "request_timeout_seconds": self.request_timeout_seconds,
             "initialize_timeout_seconds": self.initialize_timeout_seconds,
             "cooldown_remaining_s": max(0.0, self.disabled_until_monotonic - time.monotonic()),
         }
+
+    def _snapshot_stderr_tail(self, session: ProviderSession) -> list[str]:
+        with client_lock(self, lock=self._stderr_trace_lock, follow_deadline=False):
+            return list(session.stderr_tail or self._last_stderr_tail)
 
     def _writable(self, session: ProviderSession | None) -> ProviderSession:
         """The session a transport write targets; the caller holds the client lock. A write for a
@@ -1148,18 +1161,19 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
                 if not text:
                     continue
                 text_bytes = len(text.encode("utf-8", errors="replace"))
-                while session.stderr_tail and (
-                    len(session.stderr_tail) >= _LSP_STDERR_MAX_LINES
-                    or session.stderr_tail_bytes + text_bytes > _LSP_STDERR_MAX_TEXT_BYTES
-                ):
+                with client_lock(self, lock=self._stderr_trace_lock, follow_deadline=False):
+                    while session.stderr_tail and (
+                        len(session.stderr_tail) >= _LSP_STDERR_MAX_LINES
+                        or session.stderr_tail_bytes + text_bytes > _LSP_STDERR_MAX_TEXT_BYTES
+                    ):
+                        if self._session is not session:
+                            return
+                        removed = session.stderr_tail.pop(0)
+                        session.stderr_tail_bytes -= len(removed.encode("utf-8", errors="replace"))
                     if self._session is not session:
                         return
-                    removed = session.stderr_tail.pop(0)
-                    session.stderr_tail_bytes -= len(removed.encode("utf-8", errors="replace"))
-                session.stderr_tail.append(text)
-                session.stderr_tail_bytes += text_bytes
-                if self._session is not session:
-                    return
+                    session.stderr_tail.append(text)
+                    session.stderr_tail_bytes += text_bytes
                 self._record_debug_trace(event="stderr", detail={"message": text})
         except Exception as exc:
             if self._session is not session:
@@ -1243,7 +1257,7 @@ class ExternalLSPProviderManager:
             status["health_check"] = "cached-client"
             return _attach_lsp_proof_fields(status)
         try:
-            command = _provider_command(language)
+            command = _call_provider_command(language, workspace_root=workspace_root)
         except (FileNotFoundError, ValueError) as exc:
             return _attach_lsp_proof_fields({
                 "language": language.lower(),

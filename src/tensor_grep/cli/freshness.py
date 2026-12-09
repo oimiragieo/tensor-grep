@@ -150,6 +150,7 @@ def check_freshness(root: Path) -> dict[str, Any]:
         "session_count": 0,
         "stale_session_count": 0,
         "unified_cache_stale": False,
+        "stale_views": [],
         "stale_count": 0,
         "unknown_count": 0,
     }
@@ -197,6 +198,7 @@ def check_freshness(root: Path) -> dict[str, Any]:
     cache_info, cache_status, _ = _unified_cache_status(root)
     if cache_info is not None:
         payload["unified_cache"] = cache_info
+        payload["stale_views"] = _compute_stale_views(cache_info, cache_status)
         if cache_status == _STATUS_STALE:
             payload["unified_cache_stale"] = True
             payload["stale_count"] += 1
@@ -232,6 +234,10 @@ def check_freshness(root: Path) -> dict[str, Any]:
     else:
         payload["status"] = "fresh"
 
+    remediation = _build_freshness_remediation(payload, root)
+    if remediation is not None:
+        payload["remediation"] = remediation
+
     return payload
 
 
@@ -261,7 +267,73 @@ def render_freshness_text(payload: dict[str, Any]) -> str:
         f"sessions={payload['session_count']} stale={payload['stale_count']} "
         f"unknown={payload['unknown_count']}"
     )
+    stale_views = payload.get("stale_views")
+    if isinstance(stale_views, list) and stale_views:
+        lines.append(f"stale_views: {', '.join(str(view) for view in stale_views)}")
     if payload.get("result_incomplete"):
         lines.append(f"INCOMPLETE RESULT ({payload.get('incomplete_reason')})")
-        lines.append(str(payload.get("remediation") or ""))
+    remediation = payload.get("remediation")
+    if remediation:
+        lines.append(f"remediation: {remediation}")
     return "\n".join(lines)
+
+
+def _compute_stale_views(
+    cache_info: dict[str, Any] | None,
+    cache_status: str | None,
+) -> list[str]:
+    """Return sorted stale view names for ``unified_cache``, or ``[]`` when current."""
+    if cache_info is None or cache_status == _STATUS_CURRENT:
+        return []
+    if cache_status == _STATUS_STALE:
+        views = cache_info.get("views")
+        if isinstance(views, dict) and views:
+            has_ready_view = any(
+                isinstance(info, dict) and info.get("ready") is True for info in views.values()
+            )
+            if not has_ready_view:
+                return ["manifest_v1"]
+            stale = sorted(
+                str(name)
+                for name, info in views.items()
+                if isinstance(info, dict) and not info.get("fresh", False)
+            )
+            if stale:
+                return stale
+        return ["manifest_v1"]
+    if (
+        cache_status == _STATUS_UNKNOWN
+        and cache_info.get("detail") == "manifest_v1.json could not be verified or decoded"
+    ):
+        return ["manifest_v1"]
+    return []
+
+
+def _build_freshness_remediation(payload: dict[str, Any], root: Path) -> str | None:
+    """Build an actionable remediation hint when ``status == 'stale'`` and result is complete."""
+    del root
+    if payload.get("result_incomplete"):
+        return None
+    if payload.get("status") != _STATUS_STALE:
+        return None
+    unified_stale = bool(payload.get("unified_cache_stale"))
+    stale_sessions = int(payload.get("stale_session_count") or 0)
+    if unified_stale and stale_sessions == 0:
+        return (
+            "Unified cache (.tg_cache/manifest_v1.json) is out of date with the working tree. "
+            "Run 'tg prepare <path> \"<query>\"' (or 'tg search --index \"<pattern>\" <path>' "
+            "for trigram views) to refresh it."
+        )
+    if stale_sessions > 0 and not unified_stale:
+        return (
+            "Saved session snapshot(s) are stale. "
+            "Run 'tg session refresh <session_id> <path>' for each stale session to refresh it."
+        )
+    if unified_stale and stale_sessions > 0:
+        return (
+            "Unified cache (.tg_cache/manifest_v1.json) and saved session snapshot(s) are out of "
+            "date with the working tree. Run 'tg prepare <path> \"<query>\"' (or 'tg search "
+            '--index "<pattern>" <path>\' for trigram views) and '
+            "'tg session refresh <session_id> <path>' for each stale session to refresh them."
+        )
+    return None

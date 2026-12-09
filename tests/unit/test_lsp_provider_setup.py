@@ -566,7 +566,7 @@ def test_path_provider_command_should_resolve_extended_path_binaries(
 
     command = provider_setup.path_provider_command(language)
 
-    assert command == [f"/usr/bin/{expected_command}"]
+    assert command == [provider_setup.os.path.abspath(f"/usr/bin/{expected_command}")]
 
 
 def test_resolved_provider_command_should_prefer_managed_over_path(
@@ -735,7 +735,29 @@ def test_build_lsp_setup_summary_classifies_toolchain_opt_in_and_external_sdk_mi
     assert summary["toolchain_opt_in_languages"] == ["rust", "go", "csharp"]
     assert summary["external_sdk_languages"] == ["kotlin", "swift"]
     assert summary["next_step_hint"] == (
+        "Optional toolchain LSPs not installed (rust, go, csharp; tree-sitter/text fallback active). "
+        "Run 'tg lsp-setup --include-toolchain-providers' or 'tg doctor --with-lsp'."
+    )
+
+
+def test_build_lsp_setup_summary_distinguishes_toolchain_only_vs_mixed_missing() -> None:
+    supported = provider_setup.supported_lsp_languages()
+
+    toolchain_only = {"rust", "go", "csharp"}
+    tc_summary = provider_setup._build_lsp_setup_summary({
+        lang: {"available": lang not in toolchain_only} for lang in supported
+    })
+    assert tc_summary["next_step_hint"] == (
         "Optional toolchain LSPs not installed (rust, go, csharp; tree-sitter fallback active). "
+        "Run 'tg lsp-setup --include-toolchain-providers' or 'tg doctor --with-lsp'."
+    )
+
+    go_kotlin = {"go", "kotlin"}
+    mixed_summary = provider_setup._build_lsp_setup_summary({
+        lang: {"available": lang not in go_kotlin} for lang in supported
+    })
+    assert mixed_summary["next_step_hint"] == (
+        "Optional toolchain LSPs not installed (go; tree-sitter/text fallback active). "
         "Run 'tg lsp-setup --include-toolchain-providers' or 'tg doctor --with-lsp'."
     )
 
@@ -753,7 +775,29 @@ def test_build_lsp_setup_summary_falls_back_to_external_hint_when_toolchains_pre
     assert summary["toolchain_opt_in_languages"] == []
     assert summary["external_sdk_languages"] == ["kotlin", "swift"]
     assert summary["next_step_hint"] == (
-        "Optional external LSPs not installed (kotlin, swift; tree-sitter fallback active). "
+        "Optional external LSPs not installed (kotlin, swift; text/regex fallback active). "
+        "Run 'tg doctor --with-lsp' to inspect."
+    )
+
+
+def test_build_lsp_setup_summary_discloses_mixed_and_parser_only_external_fallbacks() -> None:
+    supported = provider_setup.supported_lsp_languages()
+
+    mixed_missing = {"java", "kotlin"}
+    mixed_summary = provider_setup._build_lsp_setup_summary({
+        lang: {"available": lang not in mixed_missing} for lang in supported
+    })
+    assert mixed_summary["next_step_hint"] == (
+        "Optional external LSPs not installed (java, kotlin; tree-sitter/text fallback active). "
+        "Run 'tg doctor --with-lsp' to inspect."
+    )
+
+    parser_only_missing = {"c", "cpp", "java"}
+    parser_summary = provider_setup._build_lsp_setup_summary({
+        lang: {"available": lang not in parser_only_missing} for lang in supported
+    })
+    assert parser_summary["next_step_hint"] == (
+        "Optional external LSPs not installed (java, c, cpp; tree-sitter fallback active). "
         "Run 'tg doctor --with-lsp' to inspect."
     )
 
@@ -796,7 +840,25 @@ def test_lsp_setup_cli_human_output_prints_summary_and_hint(
     assert result.exit_code == 0, result.output
     assert f"LSP providers available: 4/{len(supported)}" in result.output
     assert (
-        "Hint: Optional toolchain LSPs not installed (rust, go, csharp; tree-sitter fallback active). "
+        "Hint: Optional toolchain LSPs not installed "
+        "(rust, go, csharp; tree-sitter/text fallback active). "
         "Run 'tg lsp-setup --include-toolchain-providers' or 'tg doctor --with-lsp'."
         in result.output
     )
+
+
+def test_find_on_path_normalizes_drive_relative_leading_slash_on_windows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        provider_setup.shutil,
+        "which",
+        lambda candidate: "/repo/tools/rust-analyzer.exe" if candidate == "rust-analyzer" else None,
+    )
+
+    resolved = provider_setup._find_on_path(["rust-analyzer"])
+
+    assert resolved == provider_setup.os.path.abspath("/repo/tools/rust-analyzer.exe")
+    assert provider_setup.os.path.isabs(resolved)
+    if provider_setup.os.name == "nt":
+        assert provider_setup.os.path.splitdrive(resolved)[0] != ""
