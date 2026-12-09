@@ -115,6 +115,9 @@ from tensor_grep.cli.session_daemon_trust import (
     _metadata_unconfirmed as _metadata_unconfirmed,
 )
 from tensor_grep.cli.session_daemon_trust import (
+    _open_verified_daemon_guard as _open_verified_daemon_guard,
+)
+from tensor_grep.cli.session_daemon_trust import (
     _ping_proof_fields as _ping_proof_fields,
 )
 from tensor_grep.cli.session_daemon_trust import (
@@ -122,6 +125,9 @@ from tensor_grep.cli.session_daemon_trust import (
 )
 from tensor_grep.cli.session_daemon_trust import (
     _read_user_secret as _read_user_secret,
+)
+from tensor_grep.cli.session_daemon_trust import (
+    _record_pid_guard_level as _record_pid_guard_level,
 )
 from tensor_grep.cli.session_daemon_trust import (
     _refresh_failed_error as _refresh_failed_error,
@@ -255,6 +261,7 @@ _DAEMON_RESPONSE_TIMEOUT_SECONDS = 60.0
 # next reader to build a fix that exists. Cite the mechanism, not a status word.)
 _DAEMON_RESPONSE_TIMEOUT_ENV = "TG_SESSION_DAEMON_RESPONSE_TIMEOUT_SECONDS"
 _DAEMON_START_TIMEOUT_SECONDS = 5.0
+_DAEMON_EXIT_SETTLE_SECONDS = 2.0
 _DAEMON_SESSION_LOOKUP_RETRY_SECONDS = 0.25
 _DAEMON_IMPLICIT_SESSION_MAX_ENTRIES = 16
 _DAEMON_RESPONSE_CACHE_SCOPE = (
@@ -1042,69 +1049,94 @@ def stop_session_daemon(path: str = ".") -> dict[str, Any]:
             "root": str(root),
             **_stale_success_fields(killed, stale_metadata is not None),
         }
-    response: dict[str, Any]
+    exit_guard = _open_verified_daemon_guard(metadata, root)
     try:
-        response = _daemon_request(
-            str(metadata.get("host", _DAEMON_HOST)),
-            metadata.get("port", 0),  # _daemon_request refuses a malformed port before connecting
-            {"command": "stop"},
-            token=_daemon_token(metadata),
-        )
-    except Exception:
-        response = {"version": _SESSION_VERSION, "ok": False}
-    # Only an ok:true reply can start a cooperative stop (a failed/unauthorized reply is no
-    # evidence of anything), and even then it is not PROOF: see the refusal check below.
-    stop_method = "cooperative" if response.get("ok") is True else "none"
+        response: dict[str, Any]
+        try:
+            response = _daemon_request(
+                str(metadata.get("host", _DAEMON_HOST)),
+                metadata.get(
+                    "port", 0
+                ),  # _daemon_request refuses a malformed port before connecting
+                {"command": "stop"},
+                token=_daemon_token(metadata),
+            )
+        except Exception:
+            response = {"version": _SESSION_VERSION, "ok": False}
+        # Only an ok:true reply can start a cooperative stop (a failed/unauthorized reply is no
+        # evidence of anything), and even then it is not PROOF: see the refusal check below.
+        stop_method = "cooperative" if response.get("ok") is True else "none"
 
-    def _refused() -> bool:
-        return _await_endpoint_refused(
-            metadata.get("host", _DAEMON_HOST), metadata.get("port"), _DAEMON_START_TIMEOUT_SECONDS
-        )
+        def _refused() -> bool:
+            return _await_endpoint_refused(
+                metadata.get("host", _DAEMON_HOST),
+                metadata.get("port"),
+                _DAEMON_START_TIMEOUT_SECONDS,
+            )
 
-    delivered = False
+        delivered = False
 
-    def _kill() -> bool:
-        nonlocal delivered
-        delivered = _terminate_daemon_by_pid(metadata, root=root) or delivered
-        return delivered
+        def _kill() -> bool:
+            nonlocal delivered
+            delivered = _terminate_daemon_by_pid(metadata, root=root) or delivered
+            return delivered
 
-    still_up = False
-    deadline = monotonic() + _DAEMON_START_TIMEOUT_SECONDS
-    while monotonic() < deadline:
-        if _probe_daemon(root) is None:
-            if stop_method == "none":
-                if _kill():
-                    stop_method = "pid"  # stop request failed: a None probe is ambiguous (wedged?)
+        still_up = False
+        deadline = monotonic() + _DAEMON_START_TIMEOUT_SECONDS
+        while monotonic() < deadline:
+            if _probe_daemon(root) is None:
+                if stop_method == "none":
+                    if _kill():
+                        stop_method = (
+                            "pid"  # stop request failed: a None probe is ambiguous (wedged?)
+                        )
+                    else:
+                        still_up = _daemon_pid_state(metadata, root) != "gone"
+                break
+            time.sleep(0.05)
+        else:
+            # audit I7: no effect within the deadline; escalate to a validated terminate of the pid
+            # PROVEN by the signed ping reply.
+            stop_method = "pid" if _kill() else "none"
+            still_up = stop_method == "none"  # still answering and never signalled
+        # An ok reply / a delivered signal is not a stopped daemon: "cooperative" and "pid" are
+        # reported only once a connection to the verified endpoint is REFUSED. An unproven cooperative
+        # stop falls through to the proven-pid path (which needs the same refusal).
+        if stop_method == "cooperative" and not _refused():
+            stop_method = "pid" if _kill() else "none"
+        if stop_method == "pid" and not _refused():
+            stop_method = "none"
+        if stop_method == "none" and (still_up or not _refused()):
+            still_up = True
+        if not still_up and exit_guard is not None:
+            # V219-04: socket refusal happens before the daemon process finishes exiting and
+            # releasing OS CWD/SQLite/directory handles; wait on the pinned process handle.
+            exited = exit_guard.wait(_DAEMON_EXIT_SETTLE_SECONDS)
+            if not exited:
+                _record_pid_guard_level(None)
+                if exit_guard.terminate():
+                    exited = exit_guard.wait(_DAEMON_EXIT_SETTLE_SECONDS)
+                if exited:
+                    _record_pid_guard_level(getattr(exit_guard, "level", None))
+                    stop_method = "pid"
+                    delivered = True
                 else:
-                    still_up = _daemon_pid_state(metadata, root) != "gone"
-            break
-        time.sleep(0.05)
-    else:
-        # audit I7: no effect within the deadline; escalate to a validated terminate of the pid
-        # PROVEN by the signed ping reply.
-        stop_method = "pid" if _kill() else "none"
-        still_up = stop_method == "none"  # still answering and never signalled
-    # An ok reply / a delivered signal is not a stopped daemon: "cooperative" and "pid" are
-    # reported only once a connection to the verified endpoint is REFUSED. An unproven cooperative
-    # stop falls through to the proven-pid path (which needs the same refusal).
-    if stop_method == "cooperative" and not _refused():
-        stop_method = "pid" if _kill() else "none"
-    if stop_method == "pid" and not _refused():
-        stop_method = "none"
-    if stop_method == "none" and (still_up or not _refused()):
-        still_up = True
-    if still_up:
-        # Unconfirmed: keep daemon.json and say why.
-        state = "gone" if delivered else _daemon_pid_state(metadata, root)
-        response.update(root=str(root), **_unconfirmed_fields(state, delivered))
-        return response
-    # Task #143a-a: only remove daemon.json if it still identifies the SAME daemon this call
-    # targeted (captured in `metadata` above) -- a replacement may have spawned and published its
-    # own metadata in the window since. See _remove_daemon_metadata's docstring for the full race.
-    target_pid, target_port = _daemon_identity(metadata)
-    if target_pid is not None:
-        _remove_daemon_metadata(root, expected_pid=target_pid, expected_port=target_port)
-    return _stop_success(response, root, stop_method)
+                    still_up = True
+        if still_up:
+            # Unconfirmed: keep daemon.json and say why.
+            state = "gone" if delivered else _daemon_pid_state(metadata, root)
+            response.update(root=str(root), **_unconfirmed_fields(state, delivered))
+            return response
+        # Task #143a-a: only remove daemon.json if it still identifies the SAME daemon this call
+        # targeted (captured in `metadata` above) -- a replacement may have spawned and published its
+        # own metadata in the window since. See _remove_daemon_metadata's docstring for the full race.
+        target_pid, target_port = _daemon_identity(metadata)
+        if target_pid is not None:
+            _remove_daemon_metadata(root, expected_pid=target_pid, expected_port=target_port)
+        return _stop_success(response, root, stop_method)
+    finally:
+        if exit_guard is not None:
+            exit_guard.close()
 
 
 def _daemon_response_timeout() -> float:
