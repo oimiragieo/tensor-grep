@@ -49,18 +49,21 @@ pub(crate) enum LaunchFailure {
 }
 
 fn handoff_job_breakaway_policy(args: &[OsString]) -> crate::win_job::JobBreakawayPolicy {
-    let mut non_flag_args = args
-        .iter()
-        .filter_map(|arg| arg.to_str())
-        .filter(|arg| !arg.starts_with('-'));
-    if non_flag_args.next() == Some("session")
-        && non_flag_args.next() == Some("daemon")
-        && non_flag_args.next() == Some("start")
-    {
-        crate::win_job::JobBreakawayPolicy::AllowBreakaway
-    } else {
-        crate::win_job::JobBreakawayPolicy::DenyBreakaway
+    let first = args.first().and_then(|arg| arg.to_str());
+    if matches!(first, Some("upgrade" | "update")) {
+        return crate::win_job::JobBreakawayPolicy::AllowBreakaway;
     }
+    if first == Some("session") {
+        let mut non_flag_subargs = args[1..]
+            .iter()
+            .filter_map(|arg| arg.to_str())
+            .take_while(|arg| *arg != "--")
+            .filter(|arg| !arg.starts_with('-'));
+        if non_flag_subargs.next() == Some("daemon") && non_flag_subargs.next() == Some("start") {
+            return crate::win_job::JobBreakawayPolicy::AllowBreakaway;
+        }
+    }
+    crate::win_job::JobBreakawayPolicy::DenyBreakaway
 }
 
 pub(crate) fn launch_selected_native(
@@ -169,12 +172,95 @@ fn recover_wait_failure(
 #[cfg(test)]
 mod tests {
     use super::{
-        duplicate_process_handle, recover_wait_failure, terminate_and_confirm, wait_failure_error,
-        WaitRecoveryError,
+        duplicate_process_handle, handoff_job_breakaway_policy, recover_wait_failure,
+        terminate_and_confirm, wait_failure_error, WaitRecoveryError,
     };
+    use crate::win_job::JobBreakawayPolicy;
+    use std::ffi::OsString;
     use std::io;
     use std::process::Command;
     use std::time::Duration;
+
+    #[test]
+    fn handoff_job_breakaway_allows_upgrade_update_and_daemon_start() {
+        let to_args = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(
+            handoff_job_breakaway_policy(&to_args(&["update"])),
+            JobBreakawayPolicy::AllowBreakaway
+        );
+        assert_eq!(
+            handoff_job_breakaway_policy(&to_args(&["upgrade"])),
+            JobBreakawayPolicy::AllowBreakaway
+        );
+        assert_eq!(
+            handoff_job_breakaway_policy(&to_args(&["session", "daemon", "start"])),
+            JobBreakawayPolicy::AllowBreakaway
+        );
+        // Option-first searches and `--` operands must never receive breakaway.
+        assert_eq!(
+            handoff_job_breakaway_policy(&to_args(&["-e", "update"])),
+            JobBreakawayPolicy::DenyBreakaway
+        );
+        assert_eq!(
+            handoff_job_breakaway_policy(&to_args(&["--regexp", "upgrade"])),
+            JobBreakawayPolicy::DenyBreakaway
+        );
+        assert_eq!(
+            handoff_job_breakaway_policy(&to_args(&["--verbose", "update"])),
+            JobBreakawayPolicy::DenyBreakaway
+        );
+        assert_eq!(
+            handoff_job_breakaway_policy(&to_args(&["--", "update"])),
+            JobBreakawayPolicy::DenyBreakaway
+        );
+        assert_eq!(
+            handoff_job_breakaway_policy(&to_args(&["session", "--", "daemon", "start"])),
+            JobBreakawayPolicy::DenyBreakaway
+        );
+        assert_eq!(
+            handoff_job_breakaway_policy(&to_args(&["session", "daemon", "stop"])),
+            JobBreakawayPolicy::DenyBreakaway
+        );
+        assert_eq!(
+            handoff_job_breakaway_policy(&to_args(&["doctor"])),
+            JobBreakawayPolicy::DenyBreakaway
+        );
+    }
+
+    #[test]
+    fn update_handoff_policy_wires_breakaway_env_into_windows_job_spawn() {
+        use std::io::Read;
+        use std::process::Stdio;
+
+        let run_with_policy = |args: &[&str]| -> String {
+            let os_args = args.iter().map(OsString::from).collect::<Vec<_>>();
+            let policy = handoff_job_breakaway_policy(&os_args);
+            let mut cmd = Command::new("powershell.exe");
+            cmd.args([
+                "-NoProfile",
+                "-Command",
+                "Write-Output $env:TG_WIN_JOB_NO_BREAKAWAY",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+            let (job, mut child) =
+                crate::win_job::spawn_in_kill_on_close_job(&mut cmd, policy).unwrap();
+            let mut stdout = String::new();
+            child
+                .stdout
+                .take()
+                .unwrap()
+                .read_to_string(&mut stdout)
+                .unwrap();
+            assert!(child.wait().unwrap().success());
+            drop(job);
+            stdout.trim().to_string()
+        };
+
+        assert_eq!(run_with_policy(&["update"]), "");
+        assert_eq!(run_with_policy(&["-e", "update"]), "1");
+    }
 
     #[test]
     fn wait_failure_settlement_is_a_nonzero_error_preserving_original() {

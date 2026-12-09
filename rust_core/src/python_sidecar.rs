@@ -282,9 +282,10 @@ fn passthrough_job_breakaway_policy(
         .iter()
         .map(String::as_str)
         .filter(|arg| !arg.starts_with('-'));
-    if command == "session"
-        && non_flag_args.next() == Some("daemon")
-        && non_flag_args.next() == Some("start")
+    if matches!(command, "upgrade" | "update")
+        || (command == "session"
+            && non_flag_args.next() == Some("daemon")
+            && non_flag_args.next() == Some("start"))
     {
         crate::win_job::JobBreakawayPolicy::AllowBreakaway
     } else {
