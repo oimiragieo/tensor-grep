@@ -358,6 +358,7 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
         self.containment_error: str | None = None  # set when the tree could not be contained
         self.last_error: str | None = None
         self.disabled_until_monotonic = 0.0
+        self._last_stderr_tail: list[str] = []
 
     def enable_debug_trace(self) -> None:
         with client_lock(self, lock=self._stderr_trace_lock):
@@ -374,7 +375,7 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
         return cast(ProviderSession, self._session)
 
     def stderr_tail(self) -> list[str]:
-        return list(self._session.stderr_tail)
+        return list(self._session.stderr_tail or self._last_stderr_tail)
 
     def _record_debug_trace(
         self,
@@ -441,6 +442,7 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
             if not session.unusable and process is not None and process.poll() is None:
                 return
             self._starting = True
+            self._last_stderr_tail = []
             try:
                 self._start_locked()
             finally:
@@ -596,6 +598,7 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
             return
         try:
             if self._session is session:  # the ONLY shared write; a replacement is never touched
+                self._last_stderr_tail = list(session.stderr_tail)
                 self._session = ProviderSession(session.generation)
         finally:
             self._lock.release()
@@ -736,13 +739,7 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
                 detail: dict[str, Any] = {}
                 if returncode is not None:
                     detail["returncode"] = returncode
-                raise self._reject(
-                    "request_closed",
-                    method,
-                    request_id,
-                    reason,
-                    **detail,
-                )
+                raise self._reject("request_closed", method, request_id, reason, **detail)
             if "error" in message:
                 raise self._reject(
                     "receive_error",
@@ -884,7 +881,7 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
             "last_error": self.last_error,
             "opened_documents": len(session.opened_documents),
             "max_open_documents": self._max_open_documents,
-            "stderr_tail": list(session.stderr_tail),
+            "stderr_tail": list(session.stderr_tail or self._last_stderr_tail),
             "request_timeout_seconds": self.request_timeout_seconds,
             "initialize_timeout_seconds": self.initialize_timeout_seconds,
             "cooldown_remaining_s": max(0.0, self.disabled_until_monotonic - time.monotonic()),

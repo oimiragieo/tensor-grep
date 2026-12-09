@@ -10,9 +10,12 @@ from typing import Any
 
 from tensor_grep.cli.lsp_provider_setup import (
     canonical_language,
+    inspect_provider_command,
     resolved_provider_command,
     supported_lsp_languages,
 )
+
+_DEFAULT_RESOLVED_PROVIDER_COMMAND = resolved_provider_command
 
 _NODE_MANAGED_LANGUAGES: frozenset[str] = frozenset({"python", "javascript", "typescript", "php"})
 _SYSTEM_PATH_LANGUAGES: frozenset[str] = frozenset({"c", "cpp", "java", "lua"})
@@ -62,6 +65,17 @@ def resolve_lsp_command(language: str, *, managed_root: Path | None = None) -> d
                     "indeterminate": True,
                 }
             command = [found] if found else None
+        elif (
+            normalized == "rust" and resolved_provider_command is _DEFAULT_RESOLVED_PROVIDER_COMMAND
+        ):
+            inspection = inspect_provider_command("rust", managed_root=managed_root)
+            return {
+                "language": normalized,
+                "available": bool(inspection["available"]),
+                "command": inspection["command"],
+                "command_source": inspection["command_source"],
+                "remediation": inspection["remediation"],
+            }
         else:
             command = resolved_provider_command(normalized, managed_root=managed_root)
     except (OSError, RuntimeError, ValueError):
@@ -140,15 +154,27 @@ def build_missing_lsp_hint(
             normalized_languages.append(lang)
 
     missing: list[str] = []
+    missing_details: dict[str, dict[str, Any]] = {}
     for lang in normalized_languages:
         resolved = resolve_lsp_command(lang)
         if resolved.get("indeterminate") is True:
             continue
         if not resolved.get("available"):
             missing.append(lang)
+            missing_details[lang] = resolved
 
     if not missing:
         return None
+
+    if (
+        missing == ["rust"]
+        and missing_details["rust"].get("command_source") == "rustup_proxy_missing_component"
+    ):
+        return (
+            "Optional rust LSP not installed (rustup proxy lacks 'rust-analyzer' component; "
+            "using tree-sitter fallback). Run 'rustup component add rust-analyzer' or "
+            "'tg lsp-setup --include-toolchain-providers' to enable semantic LSP."
+        )
 
     langs_label = ", ".join(missing)
     fallback_label = _fallback_mode_label(missing, resolution_gaps=resolution_gaps)
@@ -180,9 +206,19 @@ def build_missing_lsp_hint(
     if node_missing:
         steps.append(f"run 'tg lsp-setup' for {'/'.join(node_missing)}")
     if toolchain_missing:
-        steps.append(
-            f"run 'tg lsp-setup --include-toolchain-providers' for {'/'.join(toolchain_missing)}"
-        )
+        if (
+            toolchain_missing == ["rust"]
+            and missing_details.get("rust", {}).get("command_source")
+            == "rustup_proxy_missing_component"
+        ):
+            steps.append(
+                "run 'rustup component add rust-analyzer' or "
+                "'tg lsp-setup --include-toolchain-providers' for rust"
+            )
+        else:
+            steps.append(
+                f"run 'tg lsp-setup --include-toolchain-providers' for {'/'.join(toolchain_missing)}"
+            )
     path_missing = [*system_missing, *external_missing]
     if path_missing:
         steps.append(f"install the language server on PATH for {'/'.join(path_missing)}")
