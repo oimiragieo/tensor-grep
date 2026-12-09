@@ -1050,6 +1050,7 @@ def stop_session_daemon(path: str = ".") -> dict[str, Any]:
             **_stale_success_fields(killed, stale_metadata is not None),
         }
     exit_guard = _open_verified_daemon_guard(metadata, root)
+    initial_pid_state = "ours" if exit_guard is not None else _daemon_pid_state(metadata, root)
     try:
         response: dict[str, Any]
         try:
@@ -1075,13 +1076,48 @@ def stop_session_daemon(path: str = ".") -> dict[str, Any]:
             )
 
         delivered = False
+        guard_exited = False
+        guard_exit_unconfirmed = False
+        still_up = False
+
+        def _guard_terminate_and_wait() -> tuple[bool, bool, bool]:
+            import errno
+
+            assert exit_guard is not None
+            _record_pid_guard_level(None)
+            try:
+                terminated = bool(exit_guard.terminate())
+            except OSError as exc:
+                if exc.errno == errno.ESRCH:
+                    try:
+                        if exit_guard.wait(0.0):
+                            return False, True, False
+                    except OSError:
+                        pass
+                return False, False, True
+            if not terminated:
+                return False, False, True
+            _record_pid_guard_level(getattr(exit_guard, "level", None))
+            try:
+                exited = bool(exit_guard.wait(_DAEMON_EXIT_SETTLE_SECONDS))
+            except OSError:
+                return True, False, True
+            return True, exited, not exited
 
         def _kill() -> bool:
-            nonlocal delivered
+            nonlocal delivered, guard_exited, guard_exit_unconfirmed, still_up
+            if exit_guard is not None:
+                signalled, exited, failed = _guard_terminate_and_wait()
+                delivered = signalled or delivered
+                if exited:
+                    guard_exited = True
+                if failed:
+                    guard_exit_unconfirmed = True
+                    still_up = True
+                return signalled
             delivered = _terminate_daemon_by_pid(metadata, root=root) or delivered
             return delivered
 
-        still_up = False
         deadline = monotonic() + _DAEMON_START_TIMEOUT_SECONDS
         while monotonic() < deadline:
             if _probe_daemon(root) is None:
@@ -1090,42 +1126,82 @@ def stop_session_daemon(path: str = ".") -> dict[str, Any]:
                         stop_method = (
                             "pid"  # stop request failed: a None probe is ambiguous (wedged?)
                         )
-                    else:
-                        still_up = _daemon_pid_state(metadata, root) != "gone"
+                    elif not guard_exited:
+                        still_up = still_up or _daemon_pid_state(metadata, root) != "gone"
                 break
             time.sleep(0.05)
         else:
             # audit I7: no effect within the deadline; escalate to a validated terminate of the pid
             # PROVEN by the signed ping reply.
-            stop_method = "pid" if _kill() else "none"
-            still_up = stop_method == "none"  # still answering and never signalled
+            if _kill():
+                stop_method = "pid"
+            else:
+                stop_method = "none"
+                if not guard_exited:
+                    still_up = True  # still answering and never signalled
         # An ok reply / a delivered signal is not a stopped daemon: "cooperative" and "pid" are
         # reported only once a connection to the verified endpoint is REFUSED. An unproven cooperative
         # stop falls through to the proven-pid path (which needs the same refusal).
-        if stop_method == "cooperative" and not _refused():
-            stop_method = "pid" if _kill() else "none"
-        if stop_method == "pid" and not _refused():
-            stop_method = "none"
-        if stop_method == "none" and (still_up or not _refused()):
-            still_up = True
-        if not still_up and exit_guard is not None:
-            # V219-04: socket refusal happens before the daemon process finishes exiting and
-            # releasing OS CWD/SQLite/directory handles; wait on the pinned process handle.
-            exited = exit_guard.wait(_DAEMON_EXIT_SETTLE_SECONDS)
-            if not exited:
-                _record_pid_guard_level(None)
-                if exit_guard.terminate():
-                    exited = exit_guard.wait(_DAEMON_EXIT_SETTLE_SECONDS)
-                if exited:
-                    _record_pid_guard_level(getattr(exit_guard, "level", None))
-                    stop_method = "pid"
-                    delivered = True
-                else:
+        endpoint_refused_checked = False
+        endpoint_refused_ok = False
+        if stop_method == "cooperative":
+            if _refused():
+                endpoint_refused_ok = True
+            else:
+                stop_method = "pid" if _kill() else "none"
+        if stop_method == "pid":
+            endpoint_refused_checked = True
+            if _refused():
+                endpoint_refused_ok = True
+            else:
+                stop_method = "none"
+        if stop_method == "none":
+            if not endpoint_refused_ok and not endpoint_refused_checked:
+                endpoint_refused_ok = _refused()
+            if still_up or not endpoint_refused_ok:
+                still_up = True
+        if not still_up and exit_guard is not None and not guard_exited:
+            if guard_exit_unconfirmed:
+                still_up = True
+            else:
+                # V219-04: socket refusal happens before the daemon process finishes exiting and
+                # releasing OS CWD/SQLite/directory handles; wait on the pinned process handle.
+                try:
+                    exited = bool(exit_guard.wait(_DAEMON_EXIT_SETTLE_SECONDS))
+                except OSError:
+                    exited = False
+                    guard_exit_unconfirmed = True
                     still_up = True
+                if not still_up and not exited:
+                    signalled, esrch_or_kill_exited, failed = _guard_terminate_and_wait()
+                    if signalled:
+                        delivered = True
+                    if esrch_or_kill_exited:
+                        guard_exited = True
+                        if signalled:
+                            stop_method = "pid"
+                    if failed:
+                        guard_exit_unconfirmed = True
+                        still_up = True
+        elif not still_up and exit_guard is None and initial_pid_state == "ours":
+            exit_deadline = monotonic() + _DAEMON_EXIT_SETTLE_SECONDS
+            while _daemon_pid_state(metadata, root) != "gone":
+                if monotonic() >= exit_deadline:
+                    guard_exit_unconfirmed = True
+                    still_up = True
+                    break
+                time.sleep(0.05)
         if still_up:
             # Unconfirmed: keep daemon.json and say why.
-            state = "gone" if delivered else _daemon_pid_state(metadata, root)
-            response.update(root=str(root), **_unconfirmed_fields(state, delivered))
+            if guard_exit_unconfirmed:
+                state = _daemon_pid_state(metadata, root)
+                if exit_guard is not None and state != "ours":
+                    state = "ours"
+                delivered_for_unconfirmed = delivered and not endpoint_refused_ok
+            else:
+                state = "gone" if delivered else _daemon_pid_state(metadata, root)
+                delivered_for_unconfirmed = delivered
+            response.update(root=str(root), **_unconfirmed_fields(state, delivered_for_unconfirmed))
             return response
         # Task #143a-a: only remove daemon.json if it still identifies the SAME daemon this call
         # targeted (captured in `metadata` above) -- a replacement may have spawned and published its

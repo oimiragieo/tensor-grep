@@ -57,7 +57,7 @@ Commands default to concise human-readable text when `--json` is omitted; pass `
 
 ## 12-command core workflow (`tg --help` vs `tg --help-all`)
 
-`tg --help` highlights the **12 core workflow commands** so humans and agents can start without noise. Run `tg --help-all` for the complete command catalog (including `tg codemap --dry-run` / `--no-write` for read-only code-map previews and `tg freshness --json`, which reports `stale_session_count` and `unified_cache_stale` separately from `stale_count` alongside `stale_views` and built-in `remediation`).
+`tg --help` highlights the **12 core workflow commands** so humans and agents can start without noise. Run `tg --help-all` for the complete command catalog (including `tg codemap --dry-run` / `--no-write` for read-only code-map previews and `tg freshness --json`, which reports `stale_session_count` and `unified_cache_stale` separately from `stale_count`, always includes `stale_views`, and emits `remediation` whenever corrective action is needed while omitting it when fresh).
 
 | Stage | Core commands | What it gives you |
 |---|---|---|

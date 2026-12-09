@@ -193,13 +193,45 @@ def test_stale_session_only_discloses_session_refresh_remediation(
     assert payload["stale_session_count"] == 1
     assert payload["unified_cache_stale"] is False
     assert payload["stale_views"] == []
-    assert "tg session refresh" in payload["remediation"]
-    assert "tg session open" in payload["remediation"]
+    assert "tg session refresh <session_id> <path>" in payload["remediation"]
+    assert "tg session open" not in payload["remediation"]
     assert "tg prepare" not in payload["remediation"]
 
     rendered = render_freshness_text(payload)
     assert f"remediation: {payload['remediation']}" in rendered
     assert "stale_views:" not in rendered
+
+
+def test_stale_session_recovers_after_refresh_session(tmp_path: Path) -> None:
+    import os
+
+    from tensor_grep.cli.session_store import open_session, refresh_session
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".git").mkdir()
+    mod_py = repo / "mod.py"
+    mod_py.write_text("def alpha() -> int:\n    return 1\n", encoding="utf-8")
+
+    opened = open_session(str(repo))
+    mod_py.write_text("def alpha() -> int:\n    return 2\n", encoding="utf-8")
+    st = mod_py.stat()
+    os.utime(mod_py, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
+
+    stale_payload = check_freshness(repo)
+    assert stale_payload["status"] == "stale"
+    assert stale_payload["stale_session_count"] == 1
+    assert "tg session refresh <session_id> <path>" in stale_payload["remediation"]
+    assert "tg session open" not in stale_payload["remediation"]
+
+    refresh_session(opened.session_id, str(repo))
+
+    recovered = check_freshness(repo)
+    assert stale_payload["stale_session_count"] == 1
+    assert recovered["stale_session_count"] == 0
+    assert recovered["stale_count"] == 0
+    assert recovered["status"] == "fresh"
+    assert "remediation" not in recovered
 
 
 def test_stale_plus_unknown_session_preserves_incomplete_remediation(

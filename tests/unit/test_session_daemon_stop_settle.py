@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import shutil
 import subprocess
 import sys
@@ -26,11 +27,17 @@ class _FakeBoundGuard(trust._PidGuard):
     level = "stub"
     bound = True
 
-    def __init__(self, wait_results: list[bool], *, terminate_ok: bool = True) -> None:
+    def __init__(
+        self,
+        wait_results: list[bool | BaseException],
+        *,
+        terminate_ok: bool | BaseException = True,
+    ) -> None:
         super().__init__(4321)
         self._wait_results = list(wait_results)
         self._terminate_ok = terminate_ok
         self.events: list[str] = []
+        self.wait_timeouts: list[float] = []
 
     def verify(self, created: float) -> bool:
         self.events.append("verify")
@@ -38,11 +45,19 @@ class _FakeBoundGuard(trust._PidGuard):
 
     def terminate(self) -> bool:
         self.events.append("terminate")
+        if isinstance(self._terminate_ok, BaseException):
+            raise self._terminate_ok
         return self._terminate_ok
 
     def wait(self, seconds: float) -> bool:
         self.events.append("wait")
-        return self._wait_results.pop(0) if self._wait_results else False
+        self.wait_timeouts.append(seconds)
+        if self._wait_results:
+            nxt = self._wait_results.pop(0)
+            if isinstance(nxt, BaseException):
+                raise nxt
+            return nxt
+        return False
 
     def close(self) -> None:
         self.events.append("close")
@@ -70,16 +85,18 @@ def test_real_daemon_stop_releases_directory_for_immediate_rmtree(
         root = (tmp_path / f"real_daemon_{i}").resolve()
         root.mkdir()
         started: dict[str, Any] | None = None
+        stopped = False
         try:
             started = sd.start_session_daemon(str(root))
             result = sd.stop_session_daemon(str(root))
-            assert result["stopped"] is True
+            stopped = bool(result.get("stopped"))
+            assert stopped is True
             assert result["running"] is False
             assert result["stop_method"] == "cooperative"
             shutil.rmtree(root)
             assert not root.exists()
         finally:
-            if started is not None and "pid" in started:
+            if not stopped and started is not None and "pid" in started:
                 try:
                     import psutil
 
@@ -218,3 +235,245 @@ def test_open_verified_daemon_guard_rejects_mismatched_create_time_and_closes_ha
         if proc.poll() is None:
             proc.kill()
         proc.wait(timeout=10)
+
+
+def test_guard_terminate_esrch_rechecks_wait_zero_and_treats_clean_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = (tmp_path / "esrch_ok").resolve()
+    root.mkdir()
+    metadata = _fake_metadata(root)
+    sd._write_daemon_metadata(root, metadata)
+
+    guard = _FakeBoundGuard(
+        [False, True],
+        terminate_ok=OSError(errno.ESRCH, "No such process"),
+    )
+    probe_calls = {"n": 0}
+
+    def _probe(_root: Path) -> dict[str, Any] | None:
+        probe_calls["n"] += 1
+        return metadata if probe_calls["n"] == 1 else None
+
+    monkeypatch.setattr(sd, "_probe_daemon", _probe)
+    monkeypatch.setattr(sd, "_open_verified_daemon_guard", lambda _m, _r: guard)
+    monkeypatch.setattr(
+        sd,
+        "_daemon_request",
+        lambda *_a, **_kw: {"version": 1, "ok": True, "stopping": True},
+    )
+    monkeypatch.setattr(sd, "_await_endpoint_refused", lambda *_a, **_kw: True)
+
+    result = sd.stop_session_daemon(str(root))
+
+    assert result["stopped"] is True
+    assert result["running"] is False
+    assert result["stop_method"] == "cooperative"
+    assert result["proof"] == "cooperative_refused"
+    assert guard.events == ["wait", "terminate", "wait", "close"]
+    assert guard.wait_timeouts == [2.0, 0.0]
+    assert sd._read_daemon_metadata(root) is None
+
+
+def test_guard_terminate_esrch_with_false_recheck_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = (tmp_path / "esrch_false").resolve()
+    root.mkdir()
+    metadata = _fake_metadata(root)
+    sd._write_daemon_metadata(root, metadata)
+
+    guard = _FakeBoundGuard(
+        [False, False],
+        terminate_ok=OSError(errno.ESRCH, "No such process"),
+    )
+    probe_calls = {"n": 0}
+
+    def _probe(_root: Path) -> dict[str, Any] | None:
+        probe_calls["n"] += 1
+        return metadata if probe_calls["n"] == 1 else None
+
+    monkeypatch.setattr(sd, "_probe_daemon", _probe)
+    monkeypatch.setattr(sd, "_open_verified_daemon_guard", lambda _m, _r: guard)
+    monkeypatch.setattr(
+        sd,
+        "_daemon_request",
+        lambda *_a, **_kw: {"version": 1, "ok": True, "stopping": True},
+    )
+    monkeypatch.setattr(sd, "_await_endpoint_refused", lambda *_a, **_kw: True)
+    monkeypatch.setattr(sd, "_daemon_pid_state", lambda _m, _r: "gone")
+
+    result = sd.stop_session_daemon(str(root))
+
+    assert result["stopped"] is False
+    assert result["running"] is True
+    assert result["stop_method"] == "none"
+    assert result["unconfirmed_reason"] == "termination_failed"
+    assert guard.events == ["wait", "terminate", "wait", "close"]
+    assert guard.wait_timeouts == [2.0, 0.0]
+    assert sd._read_daemon_metadata(root) is not None
+
+
+@pytest.mark.parametrize(
+    ("wait_results", "terminate_ok", "expected_events"),
+    [
+        ([OSError(errno.EIO, "wait failed")], True, ["wait", "close"]),
+        (
+            [False],
+            OSError(errno.EPERM, "permission denied"),
+            ["wait", "terminate", "close"],
+        ),
+    ],
+)
+def test_guard_non_esrch_oserror_returns_unconfirmed_and_closes_guard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    wait_results: list[bool | BaseException],
+    terminate_ok: bool | BaseException,
+    expected_events: list[str],
+) -> None:
+    root = (tmp_path / "guard_oserror").resolve()
+    root.mkdir()
+    metadata = _fake_metadata(root)
+    sd._write_daemon_metadata(root, metadata)
+
+    guard = _FakeBoundGuard(wait_results, terminate_ok=terminate_ok)
+    probe_calls = {"n": 0}
+
+    def _probe(_root: Path) -> dict[str, Any] | None:
+        probe_calls["n"] += 1
+        return metadata if probe_calls["n"] == 1 else None
+
+    monkeypatch.setattr(sd, "_probe_daemon", _probe)
+    monkeypatch.setattr(sd, "_open_verified_daemon_guard", lambda _m, _r: guard)
+    monkeypatch.setattr(
+        sd,
+        "_daemon_request",
+        lambda *_a, **_kw: {"version": 1, "ok": True, "stopping": True},
+    )
+    monkeypatch.setattr(sd, "_await_endpoint_refused", lambda *_a, **_kw: True)
+    monkeypatch.setattr(sd, "_daemon_pid_state", lambda _m, _r: "gone")
+
+    result = sd.stop_session_daemon(str(root))
+
+    assert result["stopped"] is False
+    assert result["running"] is True
+    assert result["stop_method"] == "none"
+    assert result["unconfirmed_reason"] == "termination_failed"
+    assert guard.events == expected_events
+    assert sd._read_daemon_metadata(root) is not None
+
+
+def test_guard_acquired_strictly_before_stop_request_and_reused_in_kill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = (tmp_path / "order_reuse").resolve()
+    root.mkdir()
+    metadata = _fake_metadata(root)
+    sd._write_daemon_metadata(root, metadata)
+
+    guard = _FakeBoundGuard([True], terminate_ok=True)
+    call_order: list[str] = []
+    probe_calls = {"n": 0}
+
+    def _probe(_root: Path) -> dict[str, Any] | None:
+        probe_calls["n"] += 1
+        return metadata if probe_calls["n"] == 1 else None
+
+    def _open_guard(_m: Any, _r: Any) -> _FakeBoundGuard:
+        call_order.append("open_guard")
+        return guard
+
+    def _request(_host: str, _port: int, req: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        call_order.append(f"request:{req.get('command')}")
+        return {"version": 1, "ok": False}
+
+    def _forbid_reopen(*_a: Any, **_kw: Any) -> bool:
+        raise AssertionError("_terminate_daemon_by_pid should not run when exit_guard is bound")
+
+    monkeypatch.setattr(sd, "_probe_daemon", _probe)
+    monkeypatch.setattr(sd, "_open_verified_daemon_guard", _open_guard)
+    monkeypatch.setattr(sd, "_daemon_request", _request)
+    monkeypatch.setattr(sd, "_terminate_daemon_by_pid", _forbid_reopen)
+    monkeypatch.setattr(sd, "_await_endpoint_refused", lambda *_a, **_kw: True)
+
+    result = sd.stop_session_daemon(str(root))
+
+    assert call_order == ["open_guard", "request:stop"]
+    assert guard.events == ["terminate", "wait", "close"]
+    assert result["stopped"] is True
+    assert result["stop_method"] == "pid"
+    assert result["pid_reuse_guard"] == "stub"
+
+
+def test_unbound_live_daemon_polls_pid_state_until_gone_and_fails_closed_when_still_ours(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Transitions from "ours" -> "ours" -> "gone": succeeds.
+    root_ok = (tmp_path / "unbound_ok").resolve()
+    root_ok.mkdir()
+    metadata_ok = _fake_metadata(root_ok)
+    sd._write_daemon_metadata(root_ok, metadata_ok)
+
+    probe_ok = {"n": 0}
+    states_ok = ["ours", "ours", "gone"]
+
+    monkeypatch.setattr(
+        sd,
+        "_probe_daemon",
+        lambda _r: (
+            metadata_ok
+            if (probe_ok.__setitem__("n", probe_ok["n"] + 1) or probe_ok["n"] == 1)
+            else None
+        ),
+    )
+    monkeypatch.setattr(sd, "_open_verified_daemon_guard", lambda _m, _r: None)
+    monkeypatch.setattr(
+        sd, "_daemon_pid_state", lambda _m, _r: states_ok.pop(0) if states_ok else "gone"
+    )
+    monkeypatch.setattr(
+        sd,
+        "_daemon_request",
+        lambda *_a, **_kw: {"version": 1, "ok": True, "stopping": True},
+    )
+    monkeypatch.setattr(sd, "_await_endpoint_refused", lambda *_a, **_kw: True)
+
+    res_ok = sd.stop_session_daemon(str(root_ok))
+    assert res_ok["stopped"] is True
+    assert res_ok["running"] is False
+    assert res_ok["stop_method"] == "cooperative"
+    assert states_ok == []
+    assert sd._read_daemon_metadata(root_ok) is None
+
+    # 2. Remains "ours" past settle budget: fails closed and keeps daemon.json.
+    root_fail = (tmp_path / "unbound_fail").resolve()
+    root_fail.mkdir()
+    metadata_fail = _fake_metadata(root_fail)
+    sd._write_daemon_metadata(root_fail, metadata_fail)
+
+    probe_fail = {"n": 0}
+    monkeypatch.setattr(sd, "_DAEMON_EXIT_SETTLE_SECONDS", 0.05)
+    monkeypatch.setattr(
+        sd,
+        "_probe_daemon",
+        lambda _r: (
+            metadata_fail
+            if (probe_fail.__setitem__("n", probe_fail["n"] + 1) or probe_fail["n"] == 1)
+            else None
+        ),
+    )
+    monkeypatch.setattr(sd, "_open_verified_daemon_guard", lambda _m, _r: None)
+    monkeypatch.setattr(sd, "_daemon_pid_state", lambda _m, _r: "ours")
+    monkeypatch.setattr(
+        sd,
+        "_daemon_request",
+        lambda *_a, **_kw: {"version": 1, "ok": True, "stopping": True},
+    )
+    monkeypatch.setattr(sd, "_await_endpoint_refused", lambda *_a, **_kw: True)
+
+    res_fail = sd.stop_session_daemon(str(root_fail))
+    assert res_fail["stopped"] is False
+    assert res_fail["running"] is True
+    assert res_fail["stop_method"] == "none"
+    assert res_fail["unconfirmed_reason"] == "termination_failed"
+    assert sd._read_daemon_metadata(root_fail) is not None

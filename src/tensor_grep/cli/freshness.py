@@ -288,6 +288,11 @@ def _compute_stale_views(
     if cache_status == _STATUS_STALE:
         views = cache_info.get("views")
         if isinstance(views, dict) and views:
+            has_ready_view = any(
+                isinstance(info, dict) and info.get("ready") is True for info in views.values()
+            )
+            if not has_ready_view:
+                return ["manifest_v1"]
             stale = sorted(
                 str(name)
                 for name, info in views.items()
@@ -316,19 +321,19 @@ def _build_freshness_remediation(payload: dict[str, Any], root: Path) -> str | N
     if unified_stale and stale_sessions == 0:
         return (
             "Unified cache (.tg_cache/manifest_v1.json) is out of date with the working tree. "
-            "Run 'tg prepare <path>' (or 'tg search --index' for trigram views) to refresh it."
+            "Run 'tg prepare <path> \"<query>\"' (or 'tg search --index \"<pattern>\" <path>' "
+            "for trigram views) to refresh it."
         )
     if stale_sessions > 0 and not unified_stale:
         return (
             "Saved session snapshot(s) are stale. "
-            "Run 'tg session refresh <session_id> <path>' (or 'tg session open <path>') "
-            "to refresh them."
+            "Run 'tg session refresh <session_id> <path>' for each stale session to refresh it."
         )
     if unified_stale and stale_sessions > 0:
         return (
             "Unified cache (.tg_cache/manifest_v1.json) and saved session snapshot(s) are out of "
-            "date with the working tree. Run 'tg prepare <path>' (or 'tg search --index' for "
-            "trigram views) and 'tg session refresh <session_id> <path>' (or "
-            "'tg session open <path>') to refresh them."
+            "date with the working tree. Run 'tg prepare <path> \"<query>\"' (or 'tg search "
+            '--index "<pattern>" <path>\' for trigram views) and '
+            "'tg session refresh <session_id> <path>' for each stale session to refresh them."
         )
     return None
