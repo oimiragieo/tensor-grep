@@ -1106,6 +1106,28 @@ def install_managed_lsp_providers(
 
 _TOOLCHAIN_OPT_IN_LANGUAGES = ("rust", "go", "csharp")
 _EXTERNAL_SDK_LANGUAGES = ("kotlin", "swift")
+_PARSER_BACKED_LANGUAGES = frozenset({
+    "python",
+    "javascript",
+    "typescript",
+    "rust",
+    "go",
+    "java",
+    "php",
+    "csharp",
+    "c",
+    "cpp",
+})
+
+
+def _summary_fallback_label(languages: list[str]) -> str:
+    """Return an honest fallback status label for *languages*."""
+    parser_backed_count = sum(1 for lang in languages if lang in _PARSER_BACKED_LANGUAGES)
+    if parser_backed_count == len(languages):
+        return "tree-sitter fallback active"
+    if parser_backed_count == 0:
+        return "text/regex fallback active"
+    return "tree-sitter/text fallback active"
 
 
 def _build_lsp_setup_summary(providers: dict[str, dict[str, Any]]) -> dict[str, Any]:
@@ -1119,15 +1141,17 @@ def _build_lsp_setup_summary(providers: dict[str, dict[str, Any]]) -> dict[str, 
     ]
     external_sdk_languages = [lang for lang in _EXTERNAL_SDK_LANGUAGES if lang in missing_languages]
     if toolchain_opt_in_languages:
+        fallback_label = _summary_fallback_label(toolchain_opt_in_languages)
         next_step_hint: str | None = (
             "Optional toolchain LSPs not installed "
-            f"({', '.join(toolchain_opt_in_languages)}; tree-sitter fallback active). "
+            f"({', '.join(toolchain_opt_in_languages)}; {fallback_label}). "
             "Run 'tg lsp-setup --include-toolchain-providers' or 'tg doctor --with-lsp'."
         )
     elif missing_languages:
+        fallback_label = _summary_fallback_label(missing_languages)
         next_step_hint = (
             "Optional external LSPs not installed "
-            f"({', '.join(missing_languages)}; tree-sitter fallback active). "
+            f"({', '.join(missing_languages)}; {fallback_label}). "
             "Run 'tg doctor --with-lsp' to inspect."
         )
     else:

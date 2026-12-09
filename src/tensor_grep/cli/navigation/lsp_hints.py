@@ -18,6 +18,18 @@ _NODE_MANAGED_LANGUAGES: frozenset[str] = frozenset({"python", "javascript", "ty
 _SYSTEM_PATH_LANGUAGES: frozenset[str] = frozenset({"c", "cpp", "java", "lua"})
 _TOOLCHAIN_OPT_IN_LANGUAGES: frozenset[str] = frozenset({"rust", "go", "csharp"})
 _EXTERNAL_SDK_LANGUAGES: frozenset[str] = frozenset({"kotlin", "swift"})
+_PARSER_BACKED_LANGUAGES: frozenset[str] = frozenset({
+    "python",
+    "javascript",
+    "typescript",
+    "rust",
+    "go",
+    "java",
+    "php",
+    "csharp",
+    "c",
+    "cpp",
+})
 _DARWIN_SWIFT_PATHS: tuple[str, ...] = (
     "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/sourcekit-lsp",
     "/Library/Developer/CommandLineTools/usr/bin/sourcekit-lsp",
@@ -78,7 +90,41 @@ def detect_languages_from_paths(paths: Iterable[str | Path]) -> list[str]:
     return sorted(detected)
 
 
-def build_missing_lsp_hint(languages: Iterable[str]) -> str | None:
+def _fallback_mode_label(
+    missing_languages: Iterable[str],
+    *,
+    resolution_gaps: Iterable[dict[str, Any]] | None = None,
+) -> str:
+    """Return an honest fallback label for *missing_languages*."""
+    non_parser_from_gaps: set[str] = set()
+    if resolution_gaps is not None:
+        for gap in resolution_gaps:
+            if not isinstance(gap, dict):
+                continue
+            reason = str(gap.get("reason") or "")
+            if "no registered language extractor" in reason.lower():
+                gap_lang = gap.get("language")
+                if gap_lang:
+                    non_parser_from_gaps.add(canonical_language(str(gap_lang)))
+
+    langs = [canonical_language(str(lang)) for lang in missing_languages]
+    if not langs:
+        return "text/regex fallback"
+    parser_backed_count = sum(
+        1 for lang in langs if lang in _PARSER_BACKED_LANGUAGES and lang not in non_parser_from_gaps
+    )
+    if parser_backed_count == len(langs):
+        return "tree-sitter fallback"
+    if parser_backed_count == 0:
+        return "text/regex fallback"
+    return "tree-sitter/text fallback"
+
+
+def build_missing_lsp_hint(
+    languages: Iterable[str],
+    *,
+    resolution_gaps: Iterable[dict[str, Any]] | None = None,
+) -> str | None:
     """Return a concise single-line hint if any supported language lacks an LSP binary.
 
     Returns ``None`` when all normalized supported languages have an available LSP binary
@@ -105,6 +151,7 @@ def build_missing_lsp_hint(languages: Iterable[str]) -> str | None:
         return None
 
     langs_label = ", ".join(missing)
+    fallback_label = _fallback_mode_label(missing, resolution_gaps=resolution_gaps)
     node_missing = [lang for lang in missing if lang in _NODE_MANAGED_LANGUAGES]
     system_missing = [lang for lang in missing if lang in _SYSTEM_PATH_LANGUAGES]
     toolchain_missing = [lang for lang in missing if lang in _TOOLCHAIN_OPT_IN_LANGUAGES]
@@ -115,17 +162,17 @@ def build_missing_lsp_hint(languages: Iterable[str]) -> str | None:
     if categories_present == 1:
         if toolchain_missing:
             return (
-                f"Optional {langs_label} LSP not installed (using tree-sitter fallback). "
+                f"Optional {langs_label} LSP not installed (using {fallback_label}). "
                 "Run 'tg lsp-setup --include-toolchain-providers' or 'tg doctor --with-lsp' "
                 "to enable semantic LSP."
             )
         if external_missing or system_missing:
             return (
-                f"Optional {langs_label} LSP not installed (using tree-sitter fallback). "
+                f"Optional {langs_label} LSP not installed (using {fallback_label}). "
                 "Install the language server on PATH and verify with 'tg doctor --with-lsp'."
             )
         return (
-            f"Optional {langs_label} LSP not installed (using tree-sitter fallback). "
+            f"Optional {langs_label} LSP not installed (using {fallback_label}). "
             "Run 'tg lsp-setup' or 'tg doctor --with-lsp' to enable semantic LSP."
         )
 
@@ -141,7 +188,7 @@ def build_missing_lsp_hint(languages: Iterable[str]) -> str | None:
         steps.append(f"install the language server on PATH for {'/'.join(path_missing)}")
     actions = "; ".join(steps)
     return (
-        f"Optional {langs_label} LSP not installed (using tree-sitter fallback). "
+        f"Optional {langs_label} LSP not installed (using {fallback_label}). "
         f"To enable semantic LSP, {actions}, then verify with 'tg doctor --with-lsp'."
     )
 
@@ -159,7 +206,9 @@ def attach_missing_lsp_hint(
     resolved_languages = (
         list(languages) if languages is not None else detect_languages_from_paths(paths or ())
     )
-    hint = build_missing_lsp_hint(resolved_languages)
+    raw_gaps = payload.get("resolution_gaps")
+    resolution_gaps = raw_gaps if isinstance(raw_gaps, list) else None
+    hint = build_missing_lsp_hint(resolved_languages, resolution_gaps=resolution_gaps)
     if hint is not None:
         payload["lsp_hint"] = hint
     else:

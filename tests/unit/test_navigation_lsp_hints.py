@@ -269,3 +269,62 @@ def test_compact_symbol_output_preserves_lsp_hint_on_normal_payload(
     trimmed = trim_symbol_compact_payload(defs_payload, result_key="definitions")
     assert "lsp_hint" in trimmed
     assert len(json.dumps(trimmed, separators=(",", ":")).encode("utf-8")) <= 4000
+
+
+@pytest.mark.parametrize("lang", ["kotlin", "swift", "lua"])
+def test_non_parser_backed_languages_disclose_text_regex_fallback(
+    monkeypatch: pytest.MonkeyPatch, lang: str
+) -> None:
+    _forbid_subprocesses(monkeypatch)
+    _mock_availability(monkeypatch, set())
+    hint = lsp_hints.build_missing_lsp_hint([lang])
+    assert hint is not None
+    assert "(using text/regex fallback)" in hint
+    assert "tree-sitter fallback" not in hint
+
+
+@pytest.mark.parametrize("lang", ["go", "rust", "python"])
+def test_parser_backed_languages_still_disclose_tree_sitter_fallback(
+    monkeypatch: pytest.MonkeyPatch, lang: str
+) -> None:
+    _forbid_subprocesses(monkeypatch)
+    _mock_availability(monkeypatch, set())
+    hint = lsp_hints.build_missing_lsp_hint([lang])
+    assert hint is not None
+    assert "(using tree-sitter fallback)" in hint
+
+
+def test_mixed_parser_and_non_parser_languages_disclose_mixed_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_subprocesses(monkeypatch)
+    _mock_availability(monkeypatch, set())
+    hint = lsp_hints.build_missing_lsp_hint(["go", "kotlin"])
+    assert hint is not None
+    assert "(using tree-sitter/text fallback)" in hint
+
+
+def test_resolution_gaps_with_no_registered_extractor_forces_text_regex_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_subprocesses(monkeypatch)
+    _mock_availability(monkeypatch, set())
+    gaps = [
+        {
+            "language": "python",
+            "reason": "no registered language extractor for this file suffix",
+        }
+    ]
+    hint = lsp_hints.build_missing_lsp_hint(["python"], resolution_gaps=gaps)
+    assert hint is not None
+    assert "(using text/regex fallback)" in hint
+    assert "tree-sitter fallback" not in hint
+
+    payload: dict[str, Any] = {"resolution_gaps": gaps}
+    lsp_hints.attach_missing_lsp_hint(payload, languages=["python"])
+    assert "(using text/regex fallback)" in payload["lsp_hint"]
+    assert "tree-sitter fallback" not in payload["lsp_hint"]
+
+    mixed_payload: dict[str, Any] = {"resolution_gaps": gaps}
+    lsp_hints.attach_missing_lsp_hint(mixed_payload, languages=["python", "go"])
+    assert "(using tree-sitter/text fallback)" in mixed_payload["lsp_hint"]

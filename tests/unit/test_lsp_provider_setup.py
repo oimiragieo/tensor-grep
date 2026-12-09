@@ -753,7 +753,29 @@ def test_build_lsp_setup_summary_falls_back_to_external_hint_when_toolchains_pre
     assert summary["toolchain_opt_in_languages"] == []
     assert summary["external_sdk_languages"] == ["kotlin", "swift"]
     assert summary["next_step_hint"] == (
-        "Optional external LSPs not installed (kotlin, swift; tree-sitter fallback active). "
+        "Optional external LSPs not installed (kotlin, swift; text/regex fallback active). "
+        "Run 'tg doctor --with-lsp' to inspect."
+    )
+
+
+def test_build_lsp_setup_summary_discloses_mixed_and_parser_only_external_fallbacks() -> None:
+    supported = provider_setup.supported_lsp_languages()
+
+    mixed_missing = {"java", "kotlin"}
+    mixed_summary = provider_setup._build_lsp_setup_summary({
+        lang: {"available": lang not in mixed_missing} for lang in supported
+    })
+    assert mixed_summary["next_step_hint"] == (
+        "Optional external LSPs not installed (java, kotlin; tree-sitter/text fallback active). "
+        "Run 'tg doctor --with-lsp' to inspect."
+    )
+
+    parser_only_missing = {"c", "cpp", "java"}
+    parser_summary = provider_setup._build_lsp_setup_summary({
+        lang: {"available": lang not in parser_only_missing} for lang in supported
+    })
+    assert parser_summary["next_step_hint"] == (
+        "Optional external LSPs not installed (java, c, cpp; tree-sitter fallback active). "
         "Run 'tg doctor --with-lsp' to inspect."
     )
 
