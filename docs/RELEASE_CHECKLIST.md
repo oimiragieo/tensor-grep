@@ -105,7 +105,7 @@ Before calling a release enterprise-ready, confirm the exact release commit has:
    PY
    ```
    `python -m pip index versions tensor-grep` can lag because of client/cache behavior.
-10. If the installer or update path changed, PyPI/public installer availability is verified before release completion is reported.
+10. If the installer or update path changed, verify public installer availability via HTTP `HEAD` against the repo tag URLs (`https://raw.githubusercontent.com/oimiragieo/tensor-grep/vX.Y.Z/scripts/install.ps1` and `install.sh` — note that install scripts are hosted in the git tag, not as GitHub Release attachments) before sharing upgrade commands.
 11. On main CI, confirm GitHub release asset verification passes before accepting the release:
    - `publish-github-release-assets`
    - step `Verify GitHub release native asset coverage`

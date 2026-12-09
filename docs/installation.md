@@ -1,6 +1,6 @@
 # Installation
 
-As of 2026-12-07, the live install channels described here are PyPI, GitHub Release binaries, and the install scripts that download those binaries. npm, Homebrew, and Winget manifests are present in the repository, but those packages are not published to their registries. Check the [support matrix](SUPPORT_MATRIX.md) for tested platforms and versions.
+As of 2026-12-09, the live install channels described here are PyPI, GitHub Release binaries, and the install scripts that download those binaries. npm, Homebrew, and Winget manifests are present in the repository, but those packages are not published to their registries. Check the [support matrix](SUPPORT_MATRIX.md) for tested platforms and versions.
 
 ## Recommended channel by use case
 
@@ -17,16 +17,16 @@ The managed install script is the simplest choice for most individual users. It 
 **Windows PowerShell:**
 
 ```powershell
-irm https://raw.githubusercontent.com/oimiragieo/tensor-grep/v2.1.6/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/oimiragieo/tensor-grep/v2.1.9/scripts/install.ps1 | iex
 ```
 
 **Linux or macOS Bash:**
 
 ```bash
-curl -LsSf https://raw.githubusercontent.com/oimiragieo/tensor-grep/v2.1.6/scripts/install.sh | bash
+curl -LsSf https://raw.githubusercontent.com/oimiragieo/tensor-grep/v2.1.9/scripts/install.sh | bash
 ```
 
-The commands above pin a release tag (`v2.1.6`) rather than a mutable branch ref; substitute any newer release tag from [GitHub Releases](https://github.com/oimiragieo/tensor-grep/releases).
+The commands above pin a release tag (`v2.1.9`) from the repository's `scripts/` directory (install scripts are hosted in the git tag at `raw.githubusercontent.com`, not as GitHub Release file attachments). Substitute any newer release tag from [GitHub Releases](https://github.com/oimiragieo/tensor-grep/releases).
 
 The native installers compare downloaded bytes with the release's `CHECKSUMS.txt`. This checks consistency with that manifest; it does not independently authenticate a release or protect against an attacker who can replace both the asset and its checksum. These installers do not verify a release signature.
 
@@ -90,9 +90,10 @@ Open a new terminal and run:
 tg --version
 tg --help
 tg search -F 'ERROR' .
+tg update
 ```
 
-Use `tg --help` for commands and `tg COMMAND --help` for options. See [CLI environment settings](cli_environment.md) for launcher, sidecar, and feature overrides.
+Use `tg --help` for commands and `tg COMMAND --help` for options. On `v2.1.9+` managed installs, `tg update` verifies your version and returns in a few seconds when you are already up to date (or stages and activates a newer version automatically when one is released). See [CLI environment settings](cli_environment.md) for launcher, sidecar, and feature overrides.
 
 The final command searches the current directory for the literal word `ERROR`. It can return no matches if your files do not contain that word; that is a valid search result.
 
@@ -134,7 +135,11 @@ Built-in **tree-sitter** parsing works for every supported language out of the b
 - **3 toolchain-coupled LSPs (opt-in):** `rust`, `go`, and `csharp` are opt-in via `tg lsp-setup --include-toolchain-providers` so default installs stay lightweight and never mutate external developer toolchains.
 - **2 external OS/SDK LSPs (auto-detected):** `kotlin` and `swift` are used automatically whenever `kotlin-lsp` or `sourcekit-lsp` is already on `PATH` (or via Xcode `xcrun` on macOS).
 
-Run `tg doctor --with-lsp` to inspect live health and exact diagnostics for all 13 LSPs.
+### How you know which LSPs are installed
+
+1. **Right after install:** `install.ps1` and `install.sh` print a short readiness summary (for example, `Managed external LSPs ready: 10/13 (...)`) and a next-step hint if optional toolchain LSPs are missing. You can also run `tg lsp-setup` (or `tg lsp-setup --json`) at any time to inspect the `summary` block.
+2. **While navigating code:** When you run `tg defs`, `tg refs`, `tg callers`, `tg blast-radius`, or `tg prepare` on a language whose optional LSP is not installed, `tg` still answers immediately using built-in tree-sitter parsing and appends a single non-blocking `Hint:` line (or `"lsp_hint"` in `--json` output) telling you the exact command to enable semantic LSP for that language. Once the LSP is installed, the hint disappears automatically.
+3. **Full health check:** Run `tg doctor --with-lsp` to inspect live health, executable paths, and exact diagnostics for all 13 LSPs.
 
 ## Channels not yet published
 

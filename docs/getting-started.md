@@ -272,7 +272,8 @@ If an example fails, first confirm `tg --version`, the current directory, and th
 | Pattern starting with `-` fails | `tg` treats `-foo` as a CLI flag (PowerShell 7 consumes bare `--`, and `cmd.exe` does not strip single quotes) | Put `--` before the pattern: in Bash/zsh use `tg search -F -- '--compact' ./src`; in PowerShell 7 quote `'--'` (`tg search -F '--' '--compact' ./src`); in `cmd.exe` use double quotes (`tg search -F -- "--compact" ./src`) |
 | `tg doctor` warns about `launcher_version_mismatch` or an LSP issue | An older `tg.exe` in Windows Machine `PATH` shadows User `PATH`, or an optional LSP runtime has a missing tool/ACL error | Run `where.exe tg` and `tg doctor --fast --json` to locate shadowing launchers (uninstall the old `tg` or move `%USERPROFILE%\.tensor-grep\bin` ahead of it); inspect `lsp_provider_items[].health` and the single-line `last_error` in `tg doctor --json` |
 | MCP client hangs or fails on Windows | Client pointed at `tg.ps1` wrapper instead of the executable | Point stdio MCP clients directly at `tg.exe` |
-| `tg update` fails with `could not fetch CHECKSUMS.txt` on `v2.1.5` or earlier | Older managed launchers hit CPython's `HTTPResponse` EOF close before final timeout refresh | Run the one-time tag-pinned `v2.1.6` installer from [installation](installation.md); `tg update` works natively on `v2.1.6+` |
+| `tg update` fails with `could not fetch CHECKSUMS.txt` (`<= v2.1.5`) or stays on the old version on Windows (`<= v2.1.8`) | Older launchers hit CPython's EOF socket close (`<= v2.1.5`) or a Windows Job Object that blocked detached activation (`<= v2.1.8`) | Run the one-time tag-pinned `v2.1.9` installer (`raw.githubusercontent.com/.../scripts/install.ps1` or `install.sh`) from [installation](installation.md); future `tg update` runs will self-activate natively |
+| Output ends with `Hint: Optional <lang> LSP not installed (using tree-sitter fallback)` | `tg` already answered using built-in tree-sitter parsing, but the optional Language Server for that language is not installed | Optional: run `tg lsp-setup --include-toolchain-providers` for Rust/Go/C#, install system/SDK servers (`clangd`, `jdtls`, `lua-language-server`, `kotlin-lsp`, `sourcekit-lsp`) on `PATH`, or run `tg doctor --with-lsp` to inspect all 13 |
 | Cache or session looks outdated | Source files changed since last map or session | Run `tg freshness . --json` to inspect `stale_count`, `stale_session_count`, and `unified_cache_stale`, then refresh the session or rebuild the cache |
 
 ## Glossary
@@ -287,8 +288,10 @@ These short definitions are repeated above where the terms first appear:
 - **Hybrid search:** local retrieval combining keyword full-text matching (SQLite FTS5 / BM25) with Reciprocal Rank Fusion (RRF) and optional dense/1-bit reranking.
 - **Index (trigram index):** saved character-group search data under `.tg_cache/index_v1/` (or legacy `.tg_index`) used to narrow candidate files for repeated text searches.
 - **JSON:** a text format for structured values such as objects, arrays, strings, and numbers.
+- **LSP (Language Server Protocol):** an optional external compiler/type-checker server (such as `pyright` or `rust-analyzer`) that enriches cross-file symbol resolution beyond built-in tree-sitter parsing.
 - **MCP (Model Context Protocol):** a standard protocol allowing coding assistants to call `tg` search and analysis tools over stdio (`tg mcp`).
 - **Parser:** software that reads source text and identifies its code structure.
 - **Session:** saved project context used by related requests.
 - **Sidecar:** a separate managed program that a front door may invoke for a command.
 - **Symbol:** a named code element, such as a function, class, or variable.
+- **Tree-sitter:** the fast, built-in syntax parser shipped inside `tg` that powers structural search and symbol navigation out of the box without needing external language servers.

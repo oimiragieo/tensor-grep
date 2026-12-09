@@ -20,9 +20,18 @@ release_docs_current_tag: v2.1.9
 
 ## 30-second quickstart
 
-With Python 3.11+ on **Windows, macOS, and Linux** (or the managed native installer in [docs/installation.md](docs/installation.md)):
+Install on **Windows, macOS, and Linux** with the managed native script (recommended — includes CPU binary, isolated Python runtime, and auto-provisioned Node LSPs) or with Python 3.11+ via PyPI:
+
+```powershell
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/oimiragieo/tensor-grep/v2.1.9/scripts/install.ps1 | iex
+```
 
 ```bash
+# macOS / Linux (Bash)
+curl -LsSf https://raw.githubusercontent.com/oimiragieo/tensor-grep/v2.1.9/scripts/install.sh | bash
+
+# Or Python package (any OS)
 python -m pip install tensor-grep
 tg --version
 ```
