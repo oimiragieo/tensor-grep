@@ -135,6 +135,22 @@ def _is_rustup_proxy_binary(candidate: Path) -> bool:
             ):
                 return False
         rustup_path = cargo_bin / ("rustup.exe" if _is_win() else "rustup")
+        try:
+            link_target: str | None = os.readlink(candidate)
+        except OSError:
+            link_target = None
+        if link_target is not None:
+            cleaned_target = (
+                link_target[4:] if _is_win() and link_target.startswith("\\\\?\\") else link_target
+            )
+            resolved_target = os.path.normcase(
+                os.path.normpath(os.path.join(cand_parent_norm, cleaned_target))
+            )
+            rustup_norm = os.path.normcase(os.path.abspath(str(rustup_path)))
+            if resolved_target != rustup_norm:
+                return False
+            rustup_fd, _ = _open_regular_file(rustup_path)
+            return True
         cand_fd, cand_st = _open_regular_file(candidate)
         rustup_fd, rustup_st = _open_regular_file(rustup_path)
         if os.path.samestat(cand_st, rustup_st):

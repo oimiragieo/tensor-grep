@@ -687,3 +687,25 @@ def test_find_alternate_path_rust_analyzer_uses_pathext_and_normalizes_drive_rel
     assert normalized == os.path.abspath("/repo/tools/rust-analyzer.exe")
     if os.name == "nt":
         assert os.path.splitdrive(normalized)[0] != ""
+
+
+def test_is_rustup_proxy_recognizes_sibling_symlink_and_rejects_external_symlink(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from tensor_grep.cli import rustup_proxy
+
+    cargo_bin, _, ra_proxy = _setup_rustup_env(monkeypatch, tmp_path, with_component=False)
+    rustup_name = "rustup.exe" if sys.platform == "win32" else "rustup"
+    rustup_bin = cargo_bin / rustup_name
+
+    # Sibling symlink pointing directly to CARGO_HOME/bin/rustup[.exe] (with Windows \\?\ prefix)
+    win_target = f"\\\\?\\{rustup_bin}" if sys.platform == "win32" else str(rustup_bin)
+    monkeypatch.setattr(rustup_proxy.os, "readlink", lambda _p: win_target)
+    assert rustup_proxy._is_rustup_proxy_binary(ra_proxy) is True
+
+    # External symlink pointing outside CARGO_HOME/bin must be rejected without following.
+    outside = tmp_path / "outside" / rustup_name
+    outside.parent.mkdir()
+    outside.write_bytes(b"EVIL")
+    monkeypatch.setattr(rustup_proxy.os, "readlink", lambda _p: str(outside))
+    assert rustup_proxy._is_rustup_proxy_binary(ra_proxy) is False
