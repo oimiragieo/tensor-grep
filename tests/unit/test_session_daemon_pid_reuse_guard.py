@@ -346,8 +346,9 @@ class _StubGuard(trust._PidGuard):
         self.log.append("terminate")
         return self.term_ok
 
-    def wait(self, seconds: float) -> None:
+    def wait(self, seconds: float) -> bool:
         self.log.append("wait")
+        return True
 
     def close(self) -> None:
         self.log.append("close")
@@ -392,3 +393,49 @@ def test_any_failed_verification_signals_nothing_and_releases_the_guard(
 def test_an_unopenable_process_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(trust, "_open_pid_guard", lambda pid: None)
     assert trust._terminate_identified((1, 5.0, ["a"])) is False
+
+
+def test_terminate_identified_returns_false_when_guard_wait_times_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    log: list[str] = []
+
+    class _TimedOutGuard(_StubGuard):
+        def wait(self, seconds: float) -> bool:
+            self.log.append("wait")
+            return False
+
+    monkeypatch.setattr(trust, "_open_pid_guard", lambda pid: _TimedOutGuard(log))
+    monkeypatch.setattr(trust, "_process_info", lambda pid: (["a"], 5.0))
+    assert trust._terminate_identified((1, 5.0, ["a"]), wait_seconds=0.1) is False
+    assert log == ["verify", "terminate", "wait", "close"]
+    assert trust._last_pid_guard_level() is None
+
+
+def test_terminate_identified_handles_esrch_via_wait_zero(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import errno
+
+    for exited in (True, False):
+        log: list[str] = []
+
+        class _EsrchGuard(_StubGuard):
+            def __init__(self, events: list[str], expected: bool) -> None:
+                super().__init__(events)
+                self._expected = expected
+
+            def terminate(self) -> bool:
+                self.log.append("terminate")
+                raise OSError(errno.ESRCH, "No such process")
+
+            def wait(self, seconds: float) -> bool:
+                self.log.append(f"wait:{seconds}")
+                return self._expected
+
+        monkeypatch.setattr(
+            trust, "_open_pid_guard", lambda pid, events=log, e=exited: _EsrchGuard(events, e)
+        )
+        monkeypatch.setattr(trust, "_process_info", lambda pid: (["a"], 5.0))
+        assert trust._terminate_identified((1, 5.0, ["a"]), wait_seconds=5.0) is exited
+        assert log == ["verify", "terminate", "wait:0.0", "close"]

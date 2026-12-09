@@ -566,7 +566,7 @@ def test_path_provider_command_should_resolve_extended_path_binaries(
 
     command = provider_setup.path_provider_command(language)
 
-    assert command == [f"/usr/bin/{expected_command}"]
+    assert command == [provider_setup.os.path.abspath(f"/usr/bin/{expected_command}")]
 
 
 def test_resolved_provider_command_should_prefer_managed_over_path(
@@ -845,3 +845,20 @@ def test_lsp_setup_cli_human_output_prints_summary_and_hint(
         "Run 'tg lsp-setup --include-toolchain-providers' or 'tg doctor --with-lsp'."
         in result.output
     )
+
+
+def test_find_on_path_normalizes_drive_relative_leading_slash_on_windows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        provider_setup.shutil,
+        "which",
+        lambda candidate: "/repo/tools/rust-analyzer.exe" if candidate == "rust-analyzer" else None,
+    )
+
+    resolved = provider_setup._find_on_path(["rust-analyzer"])
+
+    assert resolved == provider_setup.os.path.abspath("/repo/tools/rust-analyzer.exe")
+    assert provider_setup.os.path.isabs(resolved)
+    if provider_setup.os.name == "nt":
+        assert provider_setup.os.path.splitdrive(resolved)[0] != ""

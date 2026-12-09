@@ -2801,7 +2801,7 @@
   },
   {
     "module": "cli/session_daemon.py",
-    "lineno": 627,
+    "lineno": 636,
     "enclosing_symbol": "_pid_looks_like_tg_daemon",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",

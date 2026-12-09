@@ -477,3 +477,110 @@ def test_unbound_live_daemon_polls_pid_state_until_gone_and_fails_closed_when_st
     assert res_fail["stop_method"] == "none"
     assert res_fail["unconfirmed_reason"] == "termination_failed"
     assert sd._read_daemon_metadata(root_fail) is not None
+
+
+def test_version_skew_stop_waits_on_verified_exit_guard_and_escalates_if_stuck(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    import socketserver
+    import threading
+
+    from tensor_grep.cli import session_daemon_stop as stop_mod
+
+    secret = trust._load_or_create_user_secret()
+    assert secret is not None
+
+    def _make_skew_server(root: Path, pid_value: int) -> tuple[Any, int, list[str]]:
+        commands: list[str] = []
+
+        class _Handler(socketserver.StreamRequestHandler):
+            def handle(self_inner) -> None:
+                req = json.loads(self_inner.rfile.readline())
+                cmd = str(req.get("command"))
+                commands.append(cmd)
+                port = int(server.server_address[1])
+                if cmd == "ping":
+                    nonce = str(req["nonce"])
+                    reply = {
+                        "version": 1,
+                        "ok": True,
+                        "pid": pid_value,
+                        "root": str(root),
+                        "port": port,
+                        "proof": trust._daemon_ping_proof(
+                            secret, nonce, pid_value, str(root), port
+                        ),
+                        "package_version": "0.0.0-skewed",
+                        "version_proof": trust._daemon_version_proof(
+                            secret, nonce, pid_value, str(root), port, "0.0.0-skewed"
+                        ),
+                    }
+                else:
+                    reply = {"version": 1, "ok": True, "stopping": True}
+                self_inner.wfile.write((json.dumps(reply) + "\n").encode("utf-8"))
+
+        server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _Handler)
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return server, int(server.server_address[1]), commands
+
+    # 1. Cooperative version-skew stop waits on exit_guard after endpoint refusal and closes it.
+    root_ok = (tmp_path / "skew_ok").resolve()
+    root_ok.mkdir()
+    server_ok, port_ok, _ = _make_skew_server(root_ok, 4321)
+    sd._write_daemon_metadata(
+        root_ok,
+        {**_fake_metadata(root_ok, pid=4321, port=port_ok), "package_version": "0.0.0-skewed"},
+    )
+    guard_ok = _FakeBoundGuard([True])
+    order_ok: list[str] = []
+    real_request = sd._daemon_request
+
+    def _open_ok(_m: Any, _r: Any) -> _FakeBoundGuard:
+        order_ok.append("open_guard")
+        return guard_ok
+
+    def _req_ok(host: str, port: int, req: dict[str, Any], **kw: Any) -> dict[str, Any]:
+        order_ok.append(f"request:{req.get('command')}")
+        return real_request(host, port, req, **kw)
+
+    monkeypatch.setattr(sd, "_probe_daemon", lambda _r: None)
+    monkeypatch.setattr(sd, "_open_verified_daemon_guard", _open_ok)
+    monkeypatch.setattr(sd, "_daemon_request", _req_ok)
+    monkeypatch.setattr(stop_mod, "_await_endpoint_refused", lambda *_a, **_kw: True)
+    try:
+        res_ok = sd.stop_session_daemon(str(root_ok))
+    finally:
+        server_ok.shutdown()
+        server_ok.server_close()
+    assert res_ok["stopped"] is True
+    assert res_ok["stop_method"] == "cooperative"
+    assert order_ok == ["request:ping", "open_guard", "request:stop"]
+    assert guard_ok.events == ["wait", "close"]
+    assert guard_ok.wait_timeouts == [2.0]
+    assert sd._read_daemon_metadata(root_ok) is None
+
+    # 2. Endpoint refuses, exit_guard.wait times out, terminate+wait fails -> fails closed, keeps file.
+    root_fail = (tmp_path / "skew_fail").resolve()
+    root_fail.mkdir()
+    server_fail, port_fail, _ = _make_skew_server(root_fail, 4321)
+    sd._write_daemon_metadata(
+        root_fail,
+        {**_fake_metadata(root_fail, pid=4321, port=port_fail), "package_version": "0.0.0-skewed"},
+    )
+    guard_fail = _FakeBoundGuard([False, False], terminate_ok=True)
+    monkeypatch.setattr(sd, "_open_verified_daemon_guard", lambda _m, _r: guard_fail)
+    monkeypatch.setattr(sd, "_daemon_request", real_request)
+    monkeypatch.setattr(stop_mod, "_daemon_pid_state", lambda _m, _r: "ours")
+    try:
+        res_fail = sd.stop_session_daemon(str(root_fail))
+    finally:
+        server_fail.shutdown()
+        server_fail.server_close()
+    assert res_fail["stopped"] is False
+    assert res_fail["running"] is True
+    assert res_fail["stop_method"] == "none"
+    assert res_fail["unconfirmed_reason"] == "termination_failed"
+    assert guard_fail.events == ["wait", "terminate", "wait", "close"]
+    assert sd._read_daemon_metadata(root_fail) is not None

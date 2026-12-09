@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shutil
 import stat
 import sys
 import tomllib
@@ -34,6 +35,32 @@ def _rustup_home_dir() -> Path:
 
 
 def _open_regular_file(path: Path) -> tuple[int, os.stat_result]:
+    if sys.platform == "win32":
+        import msvcrt
+
+        from tensor_grep.io import winsec
+
+        handle = winsec.open_no_follow(str(path), share=7, raise_missing=True)
+        if handle is None:
+            os.lstat(path)  # propagate FileNotFoundError / NotADirectoryError for missing parents
+            raise OSError("not a regular non-reparse file")
+        try:
+            msvcrt_mod: Any = msvcrt
+            fd = msvcrt_mod.open_osfhandle(int(handle), os.O_RDONLY | getattr(os, "O_BINARY", 0))
+        except BaseException:
+            winsec.close_handle(handle)
+            raise
+        try:
+            st = os.fstat(fd)
+            if (
+                not stat.S_ISREG(st.st_mode)
+                or (getattr(st, "st_file_attributes", 0) & _WINDOWS_REPARSE_ATTR) != 0
+            ):
+                raise OSError("not a regular non-reparse file")
+            return fd, st
+        except BaseException:
+            os.close(fd)
+            raise
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     fd = os.open(path, flags)
     try:
@@ -307,25 +334,67 @@ def _rustup_proxy_has_component(
         return None
 
 
+def _which_in_dir(directory: str, stem: str) -> str | None:
+    """Resolve *stem* inside a single *directory* honoring Windows PATHEXT when applicable."""
+    if _is_win():
+        pathext_raw = os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD"
+        extensions = [ext for ext in pathext_raw.split(os.pathsep) if ext]
+        candidates = (
+            [stem]
+            if any(stem.lower().endswith(ext.lower()) for ext in extensions)
+            else [stem + ext for ext in extensions]
+        )
+        for name in candidates:
+            cand = os.path.join(directory, name)
+            if os.path.isfile(cand) and os.access(cand, os.F_OK | os.X_OK):
+                return cand
+        return None
+    cand = os.path.join(directory, stem)
+    if os.path.isfile(cand) and os.access(cand, os.F_OK | os.X_OK):
+        return cand
+    return None
+
+
 def _find_alternate_path_rust_analyzer(excluded: Path) -> str | None:
     """Scan PATH skipping *excluded.parent* for another non-proxy rust-analyzer binary."""
-    excluded_dir = os.path.normcase(os.path.abspath(str(excluded.parent)))
+    excluded_dirs = {os.path.normcase(os.path.abspath(str(excluded.parent)))}
     win = _is_win()
-    exe_name = "rust-analyzer.exe" if win else "rust-analyzer"
-    seen: set[str] = {excluded_dir}
+    remaining: list[str] = []
+    seen: set[str] = set()
     for raw_entry in os.environ.get("PATH", "").split(os.pathsep):
         if not raw_entry:
             continue
-        abs_entry = os.path.abspath(raw_entry)
-        norm_entry = os.path.normcase(abs_entry)
-        if norm_entry in seen:
+        cleaned = raw_entry.strip('"') if win else raw_entry
+        if not cleaned:
+            continue
+        norm_entry = os.path.normcase(os.path.abspath(cleaned))
+        if norm_entry in excluded_dirs or norm_entry in seen:
             continue
         seen.add(norm_entry)
-        cand_str = os.path.abspath(os.path.join(abs_entry, exe_name))
-        if not os.path.isfile(cand_str):
-            continue
-        if not win and not os.access(cand_str, os.X_OK):
-            continue
+        remaining.append(cleaned)
+    while remaining:
+        found = shutil.which("rust-analyzer", path=os.pathsep.join(remaining))
+        if not found:
+            return None
+        cand_str = os.path.abspath(found)
+        cand_dir_norm = os.path.normcase(os.path.abspath(os.path.dirname(cand_str)))
+        if cand_dir_norm in excluded_dirs:
+            # Windows shutil.which prepends os.curdir; if CWD is excluded, scan remaining directly.
+            for entry in remaining:
+                direct = _which_in_dir(entry, "rust-analyzer")
+                if not direct:
+                    continue
+                direct_abs = os.path.abspath(direct)
+                if not _is_rustup_proxy_binary(Path(direct_abs)):
+                    return direct_abs
+                excluded_dirs.add(os.path.normcase(os.path.abspath(entry)))
+            return None
         if not _is_rustup_proxy_binary(Path(cand_str)):
             return cand_str
+        excluded_dirs.add(cand_dir_norm)
+        remaining = [
+            entry
+            for entry in remaining
+            if os.path.normcase(os.path.abspath(entry)) != cand_dir_norm
+        ]
     return None

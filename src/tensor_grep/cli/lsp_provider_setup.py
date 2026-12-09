@@ -928,17 +928,11 @@ def _accepts_kwarg(func: Any, name: str) -> bool:
     return any(p.name == name or p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
 
 
-def _normalize_path_binary(found: str) -> str:
-    if os.name == "nt" and found.startswith("/"):
-        return found
-    return os.path.abspath(found)
-
-
 def _find_on_path(candidates: list[str]) -> str | None:
     for candidate in candidates:
         resolved = shutil.which(candidate)
         if resolved:
-            return _normalize_path_binary(resolved)
+            return os.path.abspath(resolved)
     return None
 
 
@@ -1217,8 +1211,6 @@ def _build_lsp_setup_summary(providers: dict[str, dict[str, Any]]) -> dict[str, 
 _RUSTUP_PROXY_REMEDIATION = (
     "Run 'rustup component add rust-analyzer' or 'tg lsp-setup --include-toolchain-providers'."
 )
-_DEFAULT_RESOLVED_PROVIDER_COMMAND = resolved_provider_command
-_DEFAULT_PATH_PROVIDER_COMMAND = path_provider_command
 
 
 def _resolve_rust_path_command(
@@ -1253,46 +1245,22 @@ def inspect_provider_command(
     workspace_root: Path | None = None,
 ) -> dict[str, Any]:
     normalized = canonical_language(language)
-    if resolved_provider_command is not _DEFAULT_RESOLVED_PROVIDER_COMMAND:
-        root = managed_provider_root(managed_root)
-        if _accepts_kwarg(resolved_provider_command, "workspace_root"):
-            command = resolved_provider_command(
-                normalized, managed_root=managed_root, workspace_root=workspace_root
-            )
-        else:
-            command = resolved_provider_command(normalized, managed_root=managed_root)
-        if command is not None:
-            return {
-                "command": command,
-                "available": True,
-                "command_source": _command_source(command, root),
-                "remediation": None,
-            }
+    root = managed_provider_root(managed_root)
+    if _accepts_kwarg(resolved_provider_command, "workspace_root"):
+        command = resolved_provider_command(
+            normalized, managed_root=managed_root, workspace_root=workspace_root
+        )
+    else:
+        command = resolved_provider_command(normalized, managed_root=managed_root)
+    if command is not None:
         return {
-            "command": None,
-            "available": False,
-            "command_source": "missing",
-            "remediation": None,
-        }
-
-    managed = managed_provider_command(normalized, managed_root=managed_root)
-    if managed is not None:
-        return {
-            "command": managed,
+            "command": command,
             "available": True,
-            "command_source": "managed",
+            "command_source": _command_source(command, root),
             "remediation": None,
         }
-
-    if normalized == "rust" and path_provider_command is _DEFAULT_PATH_PROVIDER_COMMAND:
-        command, broken_proxy = _resolve_rust_path_command(workspace_root=workspace_root)
-        if command is not None:
-            return {
-                "command": command,
-                "available": True,
-                "command_source": "path",
-                "remediation": None,
-            }
+    if normalized == "rust":
+        _, broken_proxy = _resolve_rust_path_command(workspace_root=workspace_root)
         if broken_proxy:
             return {
                 "command": None,
@@ -1300,24 +1268,6 @@ def inspect_provider_command(
                 "command_source": "rustup_proxy_missing_component",
                 "remediation": _RUSTUP_PROXY_REMEDIATION,
             }
-        return {
-            "command": None,
-            "available": False,
-            "command_source": "missing",
-            "remediation": None,
-        }
-
-    if _accepts_kwarg(path_provider_command, "workspace_root"):
-        command = path_provider_command(normalized, workspace_root=workspace_root)
-    else:
-        command = path_provider_command(normalized)
-    if command is not None:
-        return {
-            "command": command,
-            "available": True,
-            "command_source": "path",
-            "remediation": None,
-        }
     return {
         "command": None,
         "available": False,

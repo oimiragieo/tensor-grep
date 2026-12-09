@@ -17,8 +17,6 @@ from tensor_grep.cli.lsp_provider_setup import (
     supported_lsp_languages,
 )
 
-_DEFAULT_RESOLVED_PROVIDER_COMMAND = resolved_provider_command
-
 _NODE_MANAGED_LANGUAGES: frozenset[str] = frozenset({"python", "javascript", "typescript", "php"})
 _SYSTEM_PATH_LANGUAGES: frozenset[str] = frozenset({"c", "cpp", "java", "lua"})
 _TOOLCHAIN_OPT_IN_LANGUAGES: frozenset[str] = frozenset({"rust", "go", "csharp"})
@@ -65,19 +63,6 @@ def resolve_lsp_command(
                     "indeterminate": True,
                 }
             command = [found] if found else None
-        elif (
-            normalized == "rust" and resolved_provider_command is _DEFAULT_RESOLVED_PROVIDER_COMMAND
-        ):
-            inspection = inspect_provider_command(
-                "rust", managed_root=managed_root, workspace_root=workspace_root
-            )
-            return {
-                "language": normalized,
-                "available": bool(inspection["available"]),
-                "command": inspection["command"],
-                "command_source": inspection["command_source"],
-                "remediation": inspection["remediation"],
-            }
         else:
             if _accepts_kwarg(resolved_provider_command, "workspace_root"):
                 command = resolved_provider_command(
@@ -85,6 +70,18 @@ def resolve_lsp_command(
                 )
             else:
                 command = resolved_provider_command(normalized, managed_root=managed_root)
+            if command is None and normalized == "rust":
+                inspection = inspect_provider_command(
+                    "rust", managed_root=managed_root, workspace_root=workspace_root
+                )
+                if inspection["command_source"] == "rustup_proxy_missing_component":
+                    return {
+                        "language": normalized,
+                        "available": False,
+                        "command": None,
+                        "command_source": inspection["command_source"],
+                        "remediation": inspection["remediation"],
+                    }
     except (OSError, RuntimeError, ValueError, RecursionError):
         return {
             "language": normalized,

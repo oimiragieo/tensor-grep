@@ -429,11 +429,20 @@ def _terminate_identified(
             return False
         if not guard.verify(created) or _process_info(pid) != (argv, created):
             return False
-        if not guard.terminate():
+        try:
+            terminated = bool(guard.terminate())
+        except OSError as exc:
+            if exc.errno == errno.ESRCH:
+                return bool(guard.wait(0.0))
             return False
-        _last_guard_level = guard.level
-        guard.wait(wait_seconds)  # bounded; the caller still requires a refused connection
-        return True
+        if not terminated:
+            return False
+        exited = bool(
+            guard.wait(wait_seconds)
+        )  # bounded; the caller still requires a refused connection
+        if exited:
+            _last_guard_level = guard.level
+        return exited
     except Exception:
         return False
     finally:

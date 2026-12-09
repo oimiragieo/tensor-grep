@@ -8,7 +8,9 @@ Kept out of ``session_daemon.py`` (size-ratcheted). Every collaborator is looked
 
 from __future__ import annotations
 
+import errno
 import secrets
+import time
 from pathlib import Path
 from typing import Any
 
@@ -80,15 +82,72 @@ def _stop_unprobed_daemon(root: Path, metadata: dict[str, Any] | None) -> tuple[
         return "unverified", None
     if signed_version == _expected_tg_version():
         return "current_version", proven_pid
+    target_metadata = {**metadata, "pid": proven_pid}
+    exit_guard = sd._open_verified_daemon_guard(target_metadata, root)
+    initial_pid_state = (
+        "ours" if exit_guard is not None else _daemon_pid_state(target_metadata, root)
+    )
     try:
-        ack = sd._daemon_request(str(host), port, {"command": "stop"}, **timeouts)
-    except (OSError, RuntimeError, ValueError):  # socket error/timeout, closed connection, bad JSON
-        return "unresponsive", proven_pid
-    if not ack.get("ok"):
-        return "unresponsive", proven_pid
-    if _await_endpoint_refused(host, port, sd._DAEMON_START_TIMEOUT_SECONDS):
-        return "cooperative", proven_pid
-    return "unresponsive", proven_pid
+        try:
+            ack = sd._daemon_request(str(host), port, {"command": "stop"}, **timeouts)
+        except (
+            OSError,
+            RuntimeError,
+            ValueError,
+        ):  # socket error/timeout, closed connection, bad JSON
+            ack = {"ok": False}
+        refused = bool(ack.get("ok")) and _await_endpoint_refused(
+            host, port, sd._DAEMON_START_TIMEOUT_SECONDS
+        )
+        if refused:
+            if exit_guard is not None:
+                try:
+                    if exit_guard.wait(sd._DAEMON_EXIT_SETTLE_SECONDS):
+                        return "cooperative", proven_pid
+                except OSError:
+                    return "unconfirmed", proven_pid
+            elif initial_pid_state == "ours":
+                deadline = time.monotonic() + sd._DAEMON_EXIT_SETTLE_SECONDS
+                while _daemon_pid_state(target_metadata, root) != "gone":
+                    if time.monotonic() >= deadline:
+                        return "unconfirmed", proven_pid
+                    time.sleep(0.05)
+                return "cooperative", proven_pid
+            else:
+                return "cooperative", proven_pid
+
+        if exit_guard is None:
+            return "unresponsive", proven_pid
+
+        sd._record_pid_guard_level(None)
+        signalled = False
+        exited = False
+        terminated = False
+        try:
+            terminated = bool(exit_guard.terminate())
+        except OSError as exc:
+            if exc.errno == errno.ESRCH:
+                try:
+                    exited = bool(exit_guard.wait(0.0))
+                except OSError:
+                    exited = False
+        if terminated:
+            signalled = True
+            sd._record_pid_guard_level(getattr(exit_guard, "level", None))
+            try:
+                exited = bool(exit_guard.wait(sd._DAEMON_EXIT_SETTLE_SECONDS))
+            except OSError:
+                exited = False
+        if exited and (
+            refused or _await_endpoint_refused(host, port, sd._DAEMON_START_TIMEOUT_SECONDS)
+        ):
+            return ("pid" if signalled else "cooperative"), proven_pid
+        return (
+            "unconfirmed_delivered" if (signalled and not refused) else "unconfirmed"
+        ), proven_pid
+    finally:
+        if exit_guard is not None:
+            exit_guard.close()
 
 
 def _records_no_process(metadata: dict[str, Any]) -> bool:
@@ -117,6 +176,15 @@ def _stop_rejected_daemon(
         return {**base, **_unconfirmed_fields("gone", False, endpoint_ok=False)}, outcome
     host, port = str(stale_metadata.get("host", sd._DAEMON_HOST)), stale_metadata.get("port")
     stale_pid, stale_port = sd._daemon_identity(stale_metadata)
+    if outcome in {"unconfirmed", "unconfirmed_delivered"}:
+        target = {**stale_metadata, "pid": proven_pid} if proven_pid is not None else stale_metadata
+        state = _daemon_pid_state(target, root)
+        if state != "ours":
+            state = "ours"
+        return {
+            **base,
+            **_unconfirmed_fields(state, outcome == "unconfirmed_delivered"),
+        }, "unresponsive"
     if outcome == "unresponsive" and proven_pid is not None:
         target = {**stale_metadata, "pid": proven_pid}
         signalled = sd._terminate_daemon_by_pid(target, root=root)

@@ -287,3 +287,70 @@ def test_stop_session_daemon_removes_own_metadata_when_uncontested(
     assert result["running"] is False
     assert result["stopped"] is True
     assert session_daemon._read_daemon_metadata(root) is None
+
+
+def test_remove_daemon_metadata_is_serialized_against_concurrent_write_under_index_lock(
+    tmp_path: Path,
+) -> None:
+    import threading
+
+    from tensor_grep.cli._index_lock import index_lock
+
+    root = tmp_path.resolve()
+    session_daemon._write_daemon_metadata(root, _payload(pid=111, port=2222, token="a"))
+    metadata_path = session_daemon._daemon_metadata_path(root)
+
+    lock_acquired = threading.Event()
+    release_writer = threading.Event()
+    errors: list[BaseException] = []
+
+    def _concurrent_writer() -> None:
+        try:
+            with index_lock(metadata_path, root=root):
+                lock_acquired.set()
+                assert release_writer.wait(5.0)
+                if session_daemon.sys.platform == "win32":
+                    session_daemon._write_daemon_metadata_windows(
+                        metadata_path, _payload(pid=222, port=3333, token="b")
+                    )
+                else:
+                    session_daemon._write_json_atomic(
+                        metadata_path,
+                        _payload(pid=222, port=3333, token="b"),
+                        mode=session_daemon._DAEMON_METADATA_MODE,
+                    )
+        except BaseException as exc:  # pragma: no cover - diagnostic surface
+            errors.append(exc)
+
+    writer = threading.Thread(target=_concurrent_writer, daemon=True)
+    writer.start()
+    assert lock_acquired.wait(5.0)
+
+    remover_started = threading.Event()
+    remover_done = threading.Event()
+
+    def _concurrent_remover() -> None:
+        try:
+            remover_started.set()
+            session_daemon._remove_daemon_metadata(root, expected_pid=111, expected_port=2222)
+        except BaseException as exc:  # pragma: no cover - diagnostic surface
+            errors.append(exc)
+        finally:
+            remover_done.set()
+
+    remover = threading.Thread(target=_concurrent_remover, daemon=True)
+    remover.start()
+    assert remover_started.wait(5.0)
+    # While the writer holds index_lock, _remove_daemon_metadata must block instead of racing.
+    assert not remover_done.wait(0.1)
+
+    release_writer.set()
+    writer.join(timeout=5.0)
+    assert remover_done.wait(5.0)
+    remover.join(timeout=5.0)
+    assert errors == []
+
+    survivor = session_daemon._read_daemon_metadata(root)
+    assert survivor is not None
+    assert survivor["pid"] == 222
+    assert survivor["port"] == 3333

@@ -394,28 +394,29 @@ def _write_daemon_metadata(root: Path, payload: dict[str, Any]) -> None:
 
     # audit S3: daemon.json carries the IPC token; write it 0600 so the secret is not exposed.
     metadata_path = _daemon_metadata_path(root)
-    if sys.platform == "win32":
-        # audit #81 #13: on Windows, os.chmod/the os.open `mode=` bits grant NO real per-user
-        # access control (see _restrict_windows_file_to_current_user below), so writing the
-        # token via the shared, POSIX-oriented _write_json_atomic and only running icacls
-        # AFTERWARD (the old sequence) left the token file world-readable-under-the-parent's-
-        # default-ACL for the whole write+rename+icacls duration. Lock the ACL down before any
-        # secret byte is written instead -- see _write_daemon_metadata_windows.
-        _write_daemon_metadata_windows(metadata_path, payload)
-    else:
-        write_json_atomic = globals().get("_write_json_atomic")
-        if write_json_atomic is None:
-            write_json_atomic = __getattr__("_write_json_atomic")
+    with index_lock(metadata_path, root=root):
+        if sys.platform == "win32":
+            # audit #81 #13: on Windows, os.chmod/the os.open `mode=` bits grant NO real per-user
+            # access control (see _restrict_windows_file_to_current_user below), so writing the
+            # token via the shared, POSIX-oriented _write_json_atomic and only running icacls
+            # AFTERWARD (the old sequence) left the token file world-readable-under-the-parent's-
+            # default-ACL for the whole write+rename+icacls duration. Lock the ACL down before any
+            # secret byte is written instead -- see _write_daemon_metadata_windows.
+            _write_daemon_metadata_windows(metadata_path, payload)
+        else:
+            write_json_atomic = globals().get("_write_json_atomic")
+            if write_json_atomic is None:
+                write_json_atomic = __getattr__("_write_json_atomic")
 
-        # POSIX: _write_json_atomic already creates the temp file AT mode 0600 via
-        # os.open(O_CREAT|O_EXCL, mode) -- the kernel applies the mode atomically at creation,
-        # so the file is never briefly world-readable between creation and the rename.
-        write_json_atomic(metadata_path, payload, mode=_DAEMON_METADATA_MODE)
-    # Defense-in-depth re-assertion on the *published* path. On the Windows path above this is
-    # redundant with the temp-file lock (a same-directory rename carries the explicit DACL we
-    # just set forward, it is not recomputed from the parent), but it is cheap insurance against
-    # any future change to the publish step; on POSIX it is a no-op (sys.platform guard below).
-    _restrict_windows_file_to_current_user(metadata_path)
+            # POSIX: _write_json_atomic already creates the temp file AT mode 0600 via
+            # os.open(O_CREAT|O_EXCL, mode) -- the kernel applies the mode atomically at creation,
+            # so the file is never briefly world-readable between creation and the rename.
+            write_json_atomic(metadata_path, payload, mode=_DAEMON_METADATA_MODE)
+        # Defense-in-depth re-assertion on the *published* path. On the Windows path above this is
+        # redundant with the temp-file lock (a same-directory rename carries the explicit DACL we
+        # just set forward, it is not recomputed from the parent), but it is cheap insurance against
+        # any future change to the publish step; on POSIX it is a no-op (sys.platform guard below).
+        _restrict_windows_file_to_current_user(metadata_path)
 
 
 def _write_daemon_metadata_windows(path: Path, payload: dict[str, Any]) -> None:
@@ -574,29 +575,30 @@ def _remove_daemon_metadata(
     the call entirely when it cannot establish one (see ``stop_session_daemon``).
     """
     metadata_path = _daemon_metadata_path(root)
-    if expected_pid is not None or expected_port is not None:
-        current = _read_daemon_metadata(root)
-        if current is None:
-            return
-        # NIT (v1.76 #603 gate, "NIT-D3"): compare through `_daemon_identity` on BOTH sides
-        # instead of `current.get("pid") != expected_pid` directly. Every writer today always
-        # stores pid/port as JSON ints, so the direct compare happens to work -- but trusting
-        # that on-disk shape is not type-safe: a future writer that stored either field as a
-        # string (or any other non-int JSON value) would make the direct compare silently NEVER
-        # match, so this guard would never delete that metadata -- a permanent orphan leak
-        # instead of a loud failure. `_daemon_identity` already coerces via `int(...)` (and
-        # resolves to `None` on anything unparseable), so routing the on-disk read through it
-        # here makes the compare type-safe the same way the callers computing `expected_pid`/
-        # `expected_port` already do (see `_daemon_identity`'s callers below).
-        current_pid, current_port = _daemon_identity(current)
-        if expected_pid is not None and current_pid != expected_pid:
-            return
-        if expected_port is not None and current_port != expected_port:
-            return
-    try:
-        metadata_path.unlink()
-    except OSError:
-        pass
+    with index_lock(metadata_path, root=root):
+        if expected_pid is not None or expected_port is not None:
+            current = _read_daemon_metadata(root)
+            if current is None:
+                return
+            # NIT (v1.76 #603 gate, "NIT-D3"): compare through `_daemon_identity` on BOTH sides
+            # instead of `current.get("pid") != expected_pid` directly. Every writer today always
+            # stores pid/port as JSON ints, so the direct compare happens to work -- but trusting
+            # that on-disk shape is not type-safe: a future writer that stored either field as a
+            # string (or any other non-int JSON value) would make the direct compare silently NEVER
+            # match, so this guard would never delete that metadata -- a permanent orphan leak
+            # instead of a loud failure. `_daemon_identity` already coerces via `int(...)` (and
+            # resolves to `None` on anything unparseable), so routing the on-disk read through it
+            # here makes the compare type-safe the same way the callers computing `expected_pid`/
+            # `expected_port` already do (see `_daemon_identity`'s callers below).
+            current_pid, current_port = _daemon_identity(current)
+            if expected_pid is not None and current_pid != expected_pid:
+                return
+            if expected_port is not None and current_port != expected_port:
+                return
+        try:
+            metadata_path.unlink()
+        except OSError:
+            pass
 
 
 def _daemon_identity(metadata: dict[str, Any] | None) -> tuple[int | None, int | None]:
@@ -1191,6 +1193,9 @@ def stop_session_daemon(path: str = ".") -> dict[str, Any]:
                     still_up = True
                     break
                 time.sleep(0.05)
+        # Note: when exit_guard is None and initial_pid_state == "unverifiable", the PID was never
+        # proven to belong to our daemon (e.g. in-process/mocked test PIDs or unattested fixtures),
+        # so the verified endpoint refusal remains the cooperative stop proof.
         if still_up:
             # Unconfirmed: keep daemon.json and say why.
             if guard_exit_unconfirmed:

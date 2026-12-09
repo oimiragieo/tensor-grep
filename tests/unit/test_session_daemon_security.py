@@ -14,6 +14,7 @@ repo-map builder so they import only the light session-store path.
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
@@ -227,6 +228,10 @@ def test_write_daemon_metadata_locks_down_token_file_on_windows(
 
     monkeypatch.setattr(session_daemon.subprocess, "run", _fake_run)
     monkeypatch.setattr(session_daemon.sys, "platform", "win32")
+    if os.name != "nt":
+        monkeypatch.setattr(
+            session_daemon, "index_lock", lambda *_a, **_kw: contextlib.nullcontext()
+        )
     monkeypatch.setenv("USERNAME", "testuser")
 
     session_daemon._write_daemon_metadata(tmp_path.resolve(), {"token": "sekret", "version": 1})
@@ -268,6 +273,10 @@ def test_write_daemon_metadata_locks_acl_before_token_bytes_are_written(
 
     monkeypatch.setattr(session_daemon.subprocess, "run", _fake_run)
     monkeypatch.setattr(session_daemon.sys, "platform", "win32")
+    if os.name != "nt":
+        monkeypatch.setattr(
+            session_daemon, "index_lock", lambda *_a, **_kw: contextlib.nullcontext()
+        )
     monkeypatch.setenv("USERNAME", "testuser")
 
     root = tmp_path.resolve()
@@ -305,6 +314,10 @@ def test_write_daemon_metadata_acl_targets_temp_file_before_publish(
 
     monkeypatch.setattr(session_daemon.subprocess, "run", _fake_run)
     monkeypatch.setattr(session_daemon.sys, "platform", "win32")
+    if os.name != "nt":
+        monkeypatch.setattr(
+            session_daemon, "index_lock", lambda *_a, **_kw: contextlib.nullcontext()
+        )
     monkeypatch.setenv("USERNAME", "testuser")
 
     root = tmp_path.resolve()
@@ -328,6 +341,10 @@ def test_write_daemon_metadata_windows_cleans_up_temp_on_lock_failure(
 
     monkeypatch.setattr(session_daemon, "_restrict_windows_file_to_current_user", _boom)
     monkeypatch.setattr(session_daemon.sys, "platform", "win32")
+    if os.name != "nt":
+        monkeypatch.setattr(
+            session_daemon, "index_lock", lambda *_a, **_kw: contextlib.nullcontext()
+        )
 
     root = tmp_path.resolve()
     with pytest.raises(RuntimeError, match="boom"):
@@ -349,6 +366,10 @@ def test_write_daemon_metadata_windows_refuses_a_pre_existing_symlink(
     replaced (POSIX O_NOFOLLOW is a no-op on Windows, so this precheck is the only defense
     available on this code path)."""
     monkeypatch.setattr(session_daemon.sys, "platform", "win32")
+    if os.name != "nt":
+        monkeypatch.setattr(
+            session_daemon, "index_lock", lambda *_a, **_kw: contextlib.nullcontext()
+        )
     root = tmp_path.resolve()
 
     real_target = tmp_path / "real.json"
@@ -386,6 +407,10 @@ def test_write_daemon_metadata_honors_monkeypatched_write_json_atomic(
         calls.append((path, payload, mode))
 
     monkeypatch.setattr(session_daemon.sys, "platform", "linux")
+    if os.name == "nt":
+        monkeypatch.setattr(
+            session_daemon, "index_lock", lambda *_a, **_kw: contextlib.nullcontext()
+        )
     monkeypatch.setattr(session_daemon, "_write_json_atomic", _fake_write_json_atomic)
 
     root = tmp_path.resolve()

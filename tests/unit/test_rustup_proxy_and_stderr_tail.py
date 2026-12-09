@@ -617,3 +617,73 @@ def test_cooldown_retry_preserves_last_stderr_tail_and_successful_restart_clears
         assert client.stderr_tail() == []
     finally:
         client.stop()
+
+
+def test_open_regular_file_rejects_windows_reparse_point_without_following(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensor_grep.cli import rustup_proxy
+    from tensor_grep.io import winsec
+
+    target = tmp_path / "real.toml"
+    target.write_text('default_toolchain = "stable"\n', encoding="utf-8")
+    link = tmp_path / "rust-toolchain.toml"
+
+    # Positive control: opening the regular file succeeds and yields its content.
+    fd, st = rustup_proxy._open_regular_file(target)
+    try:
+        assert rustup_proxy._read_bounded_utf8_from_fd(fd, st, 4096) is not None
+    finally:
+        os.close(fd)
+
+    # Negative control: if a real symlink can be created, _open_regular_file must reject it;
+    # otherwise exercise the exact winsec.open_no_follow(None) refusal path on Windows.
+    created_symlink = False
+    try:
+        link.symlink_to(target)
+        created_symlink = True
+    except (OSError, NotImplementedError):
+        link.write_text("placeholder", encoding="utf-8")
+        if sys.platform == "win32":
+            monkeypatch.setattr(winsec, "open_no_follow", lambda *_a, **_kw: None)
+
+    if created_symlink or sys.platform == "win32":
+        with pytest.raises(OSError):
+            rustup_proxy._open_regular_file(link)
+
+
+def test_find_alternate_path_rust_analyzer_uses_pathext_and_normalizes_drive_relative(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensor_grep.cli import rustup_proxy
+
+    cargo_bin, _, ra_proxy = _setup_rustup_env(monkeypatch, tmp_path, with_component=False)
+    alt_dir = tmp_path / "alt_pathext"
+    alt_dir.mkdir()
+    if sys.platform == "win32":
+        alt_cmd = _make_executable(alt_dir / "rust-analyzer.cmd", b"@echo off\n")
+        monkeypatch.setenv("PATHEXT", ".COM;.EXE;.BAT;.CMD")
+    else:
+        alt_cmd = _make_executable(alt_dir / "rust-analyzer", b"ALT-RA")
+    monkeypatch.setenv("PATH", os.pathsep.join([str(cargo_bin), str(alt_dir)]))
+
+    found = rustup_proxy._find_alternate_path_rust_analyzer(ra_proxy)
+    assert found is not None
+    assert os.path.isabs(found)
+    assert os.path.normcase(found) == os.path.normcase(str(alt_cmd))
+
+    # Drive-relative leading slash returned by shutil.which must be normalized via os.path.abspath.
+    monkeypatch.setattr(
+        rustup_proxy.shutil,
+        "which",
+        lambda name, path=None: (
+            "/repo/tools/rust-analyzer.exe" if name == "rust-analyzer" else None
+        ),
+    )
+    monkeypatch.setattr(rustup_proxy, "_is_rustup_proxy_binary", lambda _p: False)
+    normalized = rustup_proxy._find_alternate_path_rust_analyzer(ra_proxy)
+    assert normalized == os.path.abspath("/repo/tools/rust-analyzer.exe")
+    if os.name == "nt":
+        assert os.path.splitdrive(normalized)[0] != ""
