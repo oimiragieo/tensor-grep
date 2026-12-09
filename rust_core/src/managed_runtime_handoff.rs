@@ -53,9 +53,11 @@ fn handoff_job_breakaway_policy(args: &[OsString]) -> crate::win_job::JobBreakaw
         .iter()
         .filter_map(|arg| arg.to_str())
         .filter(|arg| !arg.starts_with('-'));
-    if non_flag_args.next() == Some("session")
-        && non_flag_args.next() == Some("daemon")
-        && non_flag_args.next() == Some("start")
+    let first = non_flag_args.next();
+    if matches!(first, Some("upgrade" | "update"))
+        || (first == Some("session")
+            && non_flag_args.next() == Some("daemon")
+            && non_flag_args.next() == Some("start"))
     {
         crate::win_job::JobBreakawayPolicy::AllowBreakaway
     } else {
@@ -169,12 +171,43 @@ fn recover_wait_failure(
 #[cfg(test)]
 mod tests {
     use super::{
-        duplicate_process_handle, recover_wait_failure, terminate_and_confirm, wait_failure_error,
-        WaitRecoveryError,
+        duplicate_process_handle, handoff_job_breakaway_policy, recover_wait_failure,
+        terminate_and_confirm, wait_failure_error, WaitRecoveryError,
     };
+    use crate::win_job::JobBreakawayPolicy;
+    use std::ffi::OsString;
     use std::io;
     use std::process::Command;
     use std::time::Duration;
+
+    #[test]
+    fn handoff_job_breakaway_allows_upgrade_update_and_daemon_start() {
+        let to_args = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(
+            handoff_job_breakaway_policy(&to_args(&["update"])),
+            JobBreakawayPolicy::AllowBreakaway
+        );
+        assert_eq!(
+            handoff_job_breakaway_policy(&to_args(&["upgrade"])),
+            JobBreakawayPolicy::AllowBreakaway
+        );
+        assert_eq!(
+            handoff_job_breakaway_policy(&to_args(&["--verbose", "update"])),
+            JobBreakawayPolicy::AllowBreakaway
+        );
+        assert_eq!(
+            handoff_job_breakaway_policy(&to_args(&["session", "daemon", "start"])),
+            JobBreakawayPolicy::AllowBreakaway
+        );
+        assert_eq!(
+            handoff_job_breakaway_policy(&to_args(&["session", "daemon", "stop"])),
+            JobBreakawayPolicy::DenyBreakaway
+        );
+        assert_eq!(
+            handoff_job_breakaway_policy(&to_args(&["doctor"])),
+            JobBreakawayPolicy::DenyBreakaway
+        );
+    }
 
     #[test]
     fn wait_failure_settlement_is_a_nonzero_error_preserving_original() {

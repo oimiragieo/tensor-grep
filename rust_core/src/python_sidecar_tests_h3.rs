@@ -1,4 +1,7 @@
-use super::{command_for_executable, is_long_running_passthrough_command};
+use super::{
+    command_for_executable, is_long_running_passthrough_command, passthrough_job_breakaway_policy,
+};
+use crate::win_job::JobBreakawayPolicy;
 use std::ffi::OsStr;
 
 #[test]
@@ -66,4 +69,28 @@ fn unrelated_one_shot_commands_are_not_exempt() {
         &["create".to_string()]
     ));
     assert!(!is_long_running_passthrough_command("upgrade", &[]));
+}
+
+#[test]
+fn passthrough_job_breakaway_allows_upgrade_update_and_daemon_start() {
+    assert_eq!(
+        passthrough_job_breakaway_policy("upgrade", &[]),
+        JobBreakawayPolicy::AllowBreakaway
+    );
+    assert_eq!(
+        passthrough_job_breakaway_policy("update", &[]),
+        JobBreakawayPolicy::AllowBreakaway
+    );
+    assert_eq!(
+        passthrough_job_breakaway_policy("session", &["daemon".to_string(), "start".to_string()]),
+        JobBreakawayPolicy::AllowBreakaway
+    );
+    assert_eq!(
+        passthrough_job_breakaway_policy("session", &["daemon".to_string(), "stop".to_string()]),
+        JobBreakawayPolicy::DenyBreakaway
+    );
+    assert_eq!(
+        passthrough_job_breakaway_policy("doctor", &[]),
+        JobBreakawayPolicy::DenyBreakaway
+    );
 }
