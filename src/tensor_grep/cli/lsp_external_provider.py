@@ -385,8 +385,7 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
         return cast(ProviderSession, self._session)
 
     def stderr_tail(self) -> list[str]:
-        with client_lock(self, lock=self._stderr_trace_lock, follow_deadline=False):
-            return list(self._session.stderr_tail or self._last_stderr_tail)
+        return self._snapshot_stderr_tail(self._session)
 
     def _record_debug_trace(
         self,
@@ -894,11 +893,15 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
             "last_error": self.last_error,
             "opened_documents": len(session.opened_documents),
             "max_open_documents": self._max_open_documents,
-            "stderr_tail": self.stderr_tail(),
+            "stderr_tail": self._snapshot_stderr_tail(session),
             "request_timeout_seconds": self.request_timeout_seconds,
             "initialize_timeout_seconds": self.initialize_timeout_seconds,
             "cooldown_remaining_s": max(0.0, self.disabled_until_monotonic - time.monotonic()),
         }
+
+    def _snapshot_stderr_tail(self, session: ProviderSession) -> list[str]:
+        with client_lock(self, lock=self._stderr_trace_lock, follow_deadline=False):
+            return list(session.stderr_tail or self._last_stderr_tail)
 
     def _writable(self, session: ProviderSession | None) -> ProviderSession:
         """The session a transport write targets; the caller holds the client lock. A write for a

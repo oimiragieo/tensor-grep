@@ -154,7 +154,7 @@ def build_missing_lsp_hint(
         return (
             "Optional rust LSP not installed (rustup proxy lacks 'rust-analyzer' component; "
             f"using {fallback_label}). Run 'rustup component add rust-analyzer' or "
-            "'tg lsp-setup --include-toolchain-providers' to enable semantic LSP."
+            "'tg lsp-setup --include-toolchain-providers', or verify with 'tg doctor --with-lsp'."
         )
 
     langs_label = ", ".join(missing)

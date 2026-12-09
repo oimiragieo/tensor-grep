@@ -103,7 +103,7 @@ def test_broken_rustup_proxy_detected_without_subprocesses(
     assert hint == (
         "Optional rust LSP not installed (rustup proxy lacks 'rust-analyzer' component; "
         "using tree-sitter fallback). Run 'rustup component add rust-analyzer' or "
-        "'tg lsp-setup --include-toolchain-providers' to enable semantic LSP."
+        "'tg lsp-setup --include-toolchain-providers', or verify with 'tg doctor --with-lsp'."
     )
 
 
