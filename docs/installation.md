@@ -66,7 +66,7 @@ For example:
 python -m pip install "tensor-grep[ast,scan]"
 ```
 
-The managed install script and Python package paths both support `tg update` (alias `tg upgrade`) starting in `v2.1.6+`. If you are upgrading from an older managed install (`v2.1.5` or earlier) and `tg update` reports `could not fetch CHECKSUMS.txt ... refusing to install an unverified native binary`, run the tag-pinned `v2.1.6` install script once; future `tg update` runs will then work natively. If you installed a raw release binary directly, replace it manually or switch to the managed script or `pip`/`uv`.
+The managed install script and Python package paths both support `tg update` (alias `tg upgrade`) starting in `v2.1.6+` on macOS/Linux and `v2.1.9+` on Windows managed installs. If you are upgrading from an older managed install (`v2.1.5` or earlier on macOS/Linux, or `v2.1.8` or earlier on Windows managed installs where the older native launcher's Job Object blocked detached activation), run the latest tag-pinned install script once; future `tg update` runs will then work natively. If you installed a raw release binary directly, replace it manually or switch to the managed script or `pip`/`uv`.
 
 ## Install a release binary directly
 
