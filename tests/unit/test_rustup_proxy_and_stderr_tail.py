@@ -339,3 +339,281 @@ def test_failed_lsp_startup_probe_preserves_stderr_tail_from_real_subprocess(
         "first probe failure line",
         "second probe failure line",
     ]
+
+
+def test_nested_toml_arrays_recursion_error_fails_indeterminate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_subprocesses(monkeypatch)
+    _, rustup_home, ra_proxy = _setup_rustup_env(monkeypatch, tmp_path, with_component=False)
+    monkeypatch.chdir(tmp_path)
+    deep_toml = "a = " + ("[" * 1200) + "1" + ("]" * 1200) + "\n"
+
+    (rustup_home / "settings.toml").write_text(deep_toml, encoding="utf-8")
+    settings_inspection = provider_setup.inspect_provider_command("rust", workspace_root=tmp_path)
+    assert settings_inspection["available"] is True
+    assert settings_inspection["command"] is not None
+    assert os.path.normcase(settings_inspection["command"][0]) == os.path.normcase(str(ra_proxy))
+
+    (rustup_home / "settings.toml").write_text(
+        'default_toolchain = "stable-x86_64-pc-windows-msvc"\n', encoding="utf-8"
+    )
+    (tmp_path / "rust-toolchain.toml").write_text(deep_toml, encoding="utf-8")
+    tc_inspection = provider_setup.inspect_provider_command("rust", workspace_root=tmp_path)
+    assert tc_inspection["available"] is True
+    assert tc_inspection["command"] is not None
+    assert os.path.normcase(tc_inspection["command"][0]) == os.path.normcase(str(ra_proxy))
+
+
+def test_custom_toolchain_path_and_empty_legacy_file_do_not_fall_through(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_subprocesses(monkeypatch)
+    _setup_rustup_env(monkeypatch, tmp_path, with_component=False)
+
+    ws_custom = tmp_path / "custom_ws"
+    ws_custom.mkdir()
+    (ws_custom / "rust-toolchain.toml").write_text(
+        '[toolchain]\npath = "/custom/toolchain"\n',
+        encoding="utf-8",
+    )
+    custom_inspection = provider_setup.inspect_provider_command("rust", workspace_root=ws_custom)
+    assert custom_inspection["available"] is True
+    assert custom_inspection["command_source"] == "path"
+
+    ws_empty_legacy = tmp_path / "empty_legacy_ws"
+    ws_empty_legacy.mkdir()
+    (ws_empty_legacy / "rust-toolchain").write_text("   \n", encoding="utf-8")
+    legacy_inspection = provider_setup.inspect_provider_command(
+        "rust", workspace_root=ws_empty_legacy
+    )
+    assert legacy_inspection["available"] is True
+    assert legacy_inspection["command_source"] == "path"
+
+
+def test_same_dir_override_beats_rust_toolchain_toml_and_child_file_beats_parent_override(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_subprocesses(monkeypatch)
+    _, rustup_home, _ = _setup_rustup_env(
+        monkeypatch,
+        tmp_path,
+        toolchain="broken-tc",
+        with_component=False,
+    )
+    good_tc = rustup_home / "toolchains" / "good-tc"
+    _make_executable(good_tc / "bin" / _exe_name("rust-analyzer"), b"GOOD-RA")
+
+    parent_ws = tmp_path / "parent_ws"
+    child_ws = parent_ws / "child_ws"
+    child_ws.mkdir(parents=True)
+
+    # Same directory: settings.toml override (good-tc) beats rust-toolchain.toml (broken-tc).
+    (parent_ws / "rust-toolchain.toml").write_text(
+        '[toolchain]\nchannel = "broken-tc"\n', encoding="utf-8"
+    )
+    # Child directory: child rust-toolchain.toml (good-tc) beats parent override (broken-tc)
+    # when child itself has no override; and same-dir override on parent beats parent file.
+    (child_ws / "rust-toolchain.toml").write_text(
+        '[toolchain]\nchannel = "good-tc"\n', encoding="utf-8"
+    )
+    (rustup_home / "settings.toml").write_text(
+        "\n".join([
+            'default_toolchain = "broken-tc"',
+            "[overrides]",
+            f'"{parent_ws.as_posix()}" = "good-tc"',
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    assert (
+        provider_setup.inspect_provider_command("rust", workspace_root=parent_ws)["available"]
+        is True
+    )
+
+    # Reverse: same-dir override (broken-tc) beats same-dir rust-toolchain.toml (good-tc),
+    # while child_ws's own rust-toolchain.toml (good-tc) still beats parent's override!
+    (parent_ws / "rust-toolchain.toml").write_text(
+        '[toolchain]\nchannel = "good-tc"\n', encoding="utf-8"
+    )
+    (rustup_home / "settings.toml").write_text(
+        "\n".join([
+            'default_toolchain = "good-tc"',
+            "[overrides]",
+            f'"{parent_ws.as_posix()}" = "broken-tc"',
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    parent_res = provider_setup.inspect_provider_command("rust", workspace_root=parent_ws)
+    assert parent_res["available"] is False
+    assert parent_res["command_source"] == "rustup_proxy_missing_component"
+    assert (
+        provider_setup.inspect_provider_command("rust", workspace_root=child_ws)["available"]
+        is True
+    )
+
+
+def test_drive_relative_and_traversal_toolchain_names_are_rejected(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_subprocesses(monkeypatch)
+    _, _, ra_proxy = _setup_rustup_env(monkeypatch, tmp_path, with_component=False)
+    monkeypatch.chdir(tmp_path)
+
+    for bad_tc in ("D:evil", "../escape", "foo/bar", "foo\\bar", "."):
+        monkeypatch.setenv("RUSTUP_TOOLCHAIN", bad_tc)
+        assert provider_setup._rustup_proxy_has_component(ra_proxy, workspace_root=tmp_path) is None
+        inspection = provider_setup.inspect_provider_command("rust", workspace_root=tmp_path)
+        assert inspection["available"] is True
+
+
+def test_component_stat_distinguishes_absent_vs_permission_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_subprocesses(monkeypatch)
+    _, _, ra_proxy = _setup_rustup_env(monkeypatch, tmp_path, with_component=False)
+    assert provider_setup._rustup_proxy_has_component(ra_proxy, workspace_root=tmp_path) is False
+
+    real_stat = os.stat
+
+    def _stat_perm_error(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if os.path.basename(str(path)) == _exe_name("rust-analyzer") and "toolchains" in str(path):
+            raise PermissionError("access denied")
+        return real_stat(path, *args, **kwargs)
+
+    from tensor_grep.cli import rustup_proxy
+
+    monkeypatch.setattr(rustup_proxy.os, "stat", _stat_perm_error)
+    assert provider_setup._rustup_proxy_has_component(ra_proxy, workspace_root=tmp_path) is None
+
+
+def test_relative_path_entry_is_normalized_to_absolute_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_subprocesses(monkeypatch)
+    cargo_bin, _, ra_proxy = _setup_rustup_env(monkeypatch, tmp_path, with_component=False)
+    rel_dir = tmp_path / "relative-tools"
+    rel_bin = _make_executable(rel_dir / _exe_name("rust-analyzer"), b"REL-STANDALONE-RA")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", os.pathsep.join([str(cargo_bin), "relative-tools"]))
+
+    alt = provider_setup._find_alternate_path_rust_analyzer(ra_proxy)
+    assert alt is not None
+    assert os.path.isabs(alt)
+    assert os.path.normcase(alt) == os.path.normcase(str(rel_bin.resolve()))
+
+    monkeypatch.setenv("PATH", "relative-tools")
+    cmd = provider_setup.path_provider_command("rust")
+    assert cmd is not None
+    assert os.path.isabs(cmd[0])
+    assert os.path.normcase(cmd[0]) == os.path.normcase(str(rel_bin.resolve()))
+
+
+def test_workspace_root_is_threaded_from_outside_cwd(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_subprocesses(monkeypatch)
+    _, rustup_home, ra_proxy = _setup_rustup_env(
+        monkeypatch,
+        tmp_path,
+        toolchain="broken-tc",
+        with_component=False,
+    )
+    good_tc = rustup_home / "toolchains" / "good-tc"
+    _make_executable(good_tc / "bin" / _exe_name("rust-analyzer"), b"GOOD-RA")
+
+    cwd_dir = tmp_path / "cwd_dir"
+    outside_repo = tmp_path / "outside_repo"
+    cwd_dir.mkdir()
+    outside_repo.mkdir()
+    (outside_repo / "rust-toolchain.toml").write_text(
+        '[toolchain]\nchannel = "good-tc"\n', encoding="utf-8"
+    )
+    monkeypatch.chdir(cwd_dir)
+
+    # CWD itself lacks the component; outside_repo selects good-tc which has it.
+    assert lsp_hints.resolve_lsp_command("rust", workspace_root=cwd_dir)["available"] is False
+    resolved_outside = lsp_hints.resolve_lsp_command("rust", workspace_root=outside_repo)
+    assert resolved_outside["available"] is True
+    assert lsp_hints.build_missing_lsp_hint(["rust"], workspace_root=outside_repo) is None
+
+    payload: dict[str, Any] = {"lsp_hint": "stale"}
+    lsp_hints.attach_missing_lsp_hint(payload, languages=["rust"], workspace_root=outside_repo)
+    assert "lsp_hint" not in payload
+
+    client = external_provider.ExternalLSPClient(language="rust", workspace_root=outside_repo)
+    assert os.path.normcase(client.command[0]) == os.path.normcase(str(ra_proxy))
+
+
+def test_cooldown_retry_preserves_last_stderr_tail_and_successful_restart_clears_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fail_script = (
+        "import sys; print('first failure stderr', file=sys.stderr, flush=True); sys.exit(1)"
+    )
+    ok_script = (
+        "import json, sys; "
+        "headers = {}; "
+        "\nwhile True:\n"
+        "  line = sys.stdin.buffer.readline()\n"
+        "  if not line: break\n"
+        "  if line in (b'\\r\\n', b'\\n'):\n"
+        "    length = int(headers.get('content-length', '0'))\n"
+        "    body = json.loads(sys.stdin.buffer.read(length).decode('utf-8'))\n"
+        "    if body.get('method') == 'initialize':\n"
+        "      resp = json.dumps({'jsonrpc': '2.0', 'id': body['id'], 'result': {'capabilities': {}}})\n"
+        "      raw = resp.encode('utf-8')\n"
+        "      sys.stdout.buffer.write(f'Content-Length: {len(raw)}\\r\\n\\r\\n'.encode('ascii') + raw)\n"
+        "      sys.stdout.buffer.flush()\n"
+        "    elif body.get('method') == 'shutdown':\n"
+        "      resp = json.dumps({'jsonrpc': '2.0', 'id': body['id'], 'result': None})\n"
+        "      raw = resp.encode('utf-8')\n"
+        "      sys.stdout.buffer.write(f'Content-Length: {len(raw)}\\r\\n\\r\\n'.encode('ascii') + raw)\n"
+        "      sys.stdout.buffer.flush()\n"
+        "    elif body.get('method') == 'exit':\n"
+        "      break\n"
+        "    headers = {}\n"
+        "  else:\n"
+        "    k, _, v = line.decode('ascii').partition(':')\n"
+        "    headers[k.strip().lower()] = v.strip()\n"
+    )
+    monkeypatch.setattr(
+        external_provider,
+        "_provider_command",
+        lambda _language: [sys.executable, "-c", fail_script],
+    )
+    client = external_provider.ExternalLSPClient(
+        language="python",
+        workspace_root=tmp_path,
+        retry_cooldown_seconds=60.0,
+        initialize_timeout_seconds=5.0,
+        request_timeout_seconds=5.0,
+    )
+    with pytest.raises(external_provider.LSPTransportError):
+        client.start()
+    assert client.stderr_tail() == ["first failure stderr"]
+
+    # Retry during cooldown must raise AND preserve _last_stderr_tail.
+    with pytest.raises(external_provider.LSPTransportError):
+        client.start()
+    assert client.stderr_tail() == ["first failure stderr"]
+    assert client.status()["stderr_tail"] == ["first failure stderr"]
+
+    # Successful restart clears _last_stderr_tail after the new process is published.
+    client.disabled_until_monotonic = 0.0
+    client.command = [sys.executable, "-c", ok_script]
+    try:
+        client.start()
+        assert client._last_stderr_tail == []
+        assert client.stderr_tail() == []
+    finally:
+        client.stop()

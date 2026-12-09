@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import shutil
 import sys
 from collections.abc import Iterable
@@ -10,6 +11,7 @@ from typing import Any
 
 from tensor_grep.cli.lsp_provider_setup import (
     canonical_language,
+    fallback_mode_label,
     inspect_provider_command,
     resolved_provider_command,
     supported_lsp_languages,
@@ -21,25 +23,23 @@ _NODE_MANAGED_LANGUAGES: frozenset[str] = frozenset({"python", "javascript", "ty
 _SYSTEM_PATH_LANGUAGES: frozenset[str] = frozenset({"c", "cpp", "java", "lua"})
 _TOOLCHAIN_OPT_IN_LANGUAGES: frozenset[str] = frozenset({"rust", "go", "csharp"})
 _EXTERNAL_SDK_LANGUAGES: frozenset[str] = frozenset({"kotlin", "swift"})
-_PARSER_BACKED_LANGUAGES: frozenset[str] = frozenset({
-    "python",
-    "javascript",
-    "typescript",
-    "rust",
-    "go",
-    "java",
-    "php",
-    "csharp",
-    "c",
-    "cpp",
-})
 _DARWIN_SWIFT_PATHS: tuple[str, ...] = (
     "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/sourcekit-lsp",
     "/Library/Developer/CommandLineTools/usr/bin/sourcekit-lsp",
 )
 
 
-def resolve_lsp_command(language: str, *, managed_root: Path | None = None) -> dict[str, Any]:
+def _accepts_kwarg(func: Any, name: str) -> bool:
+    params = inspect.signature(func).parameters.values()
+    return any(p.name == name or p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
+
+
+def resolve_lsp_command(
+    language: str,
+    *,
+    managed_root: Path | None = None,
+    workspace_root: Path | None = None,
+) -> dict[str, Any]:
     """Check whether an LSP binary is available via filesystem/PATH lookup only.
 
     Never spawns a subprocess and never mutates disk. Fails soft (marks
@@ -68,7 +68,9 @@ def resolve_lsp_command(language: str, *, managed_root: Path | None = None) -> d
         elif (
             normalized == "rust" and resolved_provider_command is _DEFAULT_RESOLVED_PROVIDER_COMMAND
         ):
-            inspection = inspect_provider_command("rust", managed_root=managed_root)
+            inspection = inspect_provider_command(
+                "rust", managed_root=managed_root, workspace_root=workspace_root
+            )
             return {
                 "language": normalized,
                 "available": bool(inspection["available"]),
@@ -77,8 +79,13 @@ def resolve_lsp_command(language: str, *, managed_root: Path | None = None) -> d
                 "remediation": inspection["remediation"],
             }
         else:
-            command = resolved_provider_command(normalized, managed_root=managed_root)
-    except (OSError, RuntimeError, ValueError):
+            if _accepts_kwarg(resolved_provider_command, "workspace_root"):
+                command = resolved_provider_command(
+                    normalized, managed_root=managed_root, workspace_root=workspace_root
+                )
+            else:
+                command = resolved_provider_command(normalized, managed_root=managed_root)
+    except (OSError, RuntimeError, ValueError, RecursionError):
         return {
             "language": normalized,
             "available": False,
@@ -104,40 +111,11 @@ def detect_languages_from_paths(paths: Iterable[str | Path]) -> list[str]:
     return sorted(detected)
 
 
-def _fallback_mode_label(
-    missing_languages: Iterable[str],
-    *,
-    resolution_gaps: Iterable[dict[str, Any]] | None = None,
-) -> str:
-    """Return an honest fallback label for *missing_languages*."""
-    non_parser_from_gaps: set[str] = set()
-    if resolution_gaps is not None:
-        for gap in resolution_gaps:
-            if not isinstance(gap, dict):
-                continue
-            reason = str(gap.get("reason") or "")
-            if "no registered language extractor" in reason.lower():
-                gap_lang = gap.get("language")
-                if gap_lang:
-                    non_parser_from_gaps.add(canonical_language(str(gap_lang)))
-
-    langs = [canonical_language(str(lang)) for lang in missing_languages]
-    if not langs:
-        return "text/regex fallback"
-    parser_backed_count = sum(
-        1 for lang in langs if lang in _PARSER_BACKED_LANGUAGES and lang not in non_parser_from_gaps
-    )
-    if parser_backed_count == len(langs):
-        return "tree-sitter fallback"
-    if parser_backed_count == 0:
-        return "text/regex fallback"
-    return "tree-sitter/text fallback"
-
-
 def build_missing_lsp_hint(
     languages: Iterable[str],
     *,
     resolution_gaps: Iterable[dict[str, Any]] | None = None,
+    workspace_root: Path | None = None,
 ) -> str | None:
     """Return a concise single-line hint if any supported language lacks an LSP binary.
 
@@ -155,8 +133,13 @@ def build_missing_lsp_hint(
 
     missing: list[str] = []
     missing_details: dict[str, dict[str, Any]] = {}
+    pass_workspace_root = _accepts_kwarg(resolve_lsp_command, "workspace_root")
     for lang in normalized_languages:
-        resolved = resolve_lsp_command(lang)
+        resolved = (
+            resolve_lsp_command(lang, workspace_root=workspace_root)
+            if pass_workspace_root
+            else resolve_lsp_command(lang)
+        )
         if resolved.get("indeterminate") is True:
             continue
         if not resolved.get("available"):
@@ -166,18 +149,18 @@ def build_missing_lsp_hint(
     if not missing:
         return None
 
-    if (
-        missing == ["rust"]
-        and missing_details["rust"].get("command_source") == "rustup_proxy_missing_component"
-    ):
+    fallback_label = fallback_mode_label(missing, resolution_gaps=resolution_gaps)
+    rust_broken_proxy = (
+        missing_details.get("rust", {}).get("command_source") == "rustup_proxy_missing_component"
+    )
+    if missing == ["rust"] and rust_broken_proxy:
         return (
             "Optional rust LSP not installed (rustup proxy lacks 'rust-analyzer' component; "
-            "using tree-sitter fallback). Run 'rustup component add rust-analyzer' or "
+            f"using {fallback_label}). Run 'rustup component add rust-analyzer' or "
             "'tg lsp-setup --include-toolchain-providers' to enable semantic LSP."
         )
 
     langs_label = ", ".join(missing)
-    fallback_label = _fallback_mode_label(missing, resolution_gaps=resolution_gaps)
     node_missing = [lang for lang in missing if lang in _NODE_MANAGED_LANGUAGES]
     system_missing = [lang for lang in missing if lang in _SYSTEM_PATH_LANGUAGES]
     toolchain_missing = [lang for lang in missing if lang in _TOOLCHAIN_OPT_IN_LANGUAGES]
@@ -187,6 +170,14 @@ def build_missing_lsp_hint(
     )
     if categories_present == 1:
         if toolchain_missing:
+            if rust_broken_proxy:
+                return (
+                    f"Optional {langs_label} LSP not installed (rustup proxy lacks "
+                    f"'rust-analyzer' component; using {fallback_label}). "
+                    "Run 'rustup component add rust-analyzer' for rust or "
+                    "'tg lsp-setup --include-toolchain-providers' "
+                    f"for {'/'.join(toolchain_missing)}, or verify with 'tg doctor --with-lsp'."
+                )
             return (
                 f"Optional {langs_label} LSP not installed (using {fallback_label}). "
                 "Run 'tg lsp-setup --include-toolchain-providers' or 'tg doctor --with-lsp' "
@@ -206,15 +197,17 @@ def build_missing_lsp_hint(
     if node_missing:
         steps.append(f"run 'tg lsp-setup' for {'/'.join(node_missing)}")
     if toolchain_missing:
-        if (
-            toolchain_missing == ["rust"]
-            and missing_details.get("rust", {}).get("command_source")
-            == "rustup_proxy_missing_component"
-        ):
-            steps.append(
-                "run 'rustup component add rust-analyzer' or "
-                "'tg lsp-setup --include-toolchain-providers' for rust"
-            )
+        if rust_broken_proxy:
+            if toolchain_missing == ["rust"]:
+                steps.append(
+                    "run 'rustup component add rust-analyzer' or "
+                    "'tg lsp-setup --include-toolchain-providers' for rust"
+                )
+            else:
+                steps.append(
+                    "run 'rustup component add rust-analyzer' for rust or "
+                    f"'tg lsp-setup --include-toolchain-providers' for {'/'.join(toolchain_missing)}"
+                )
         else:
             steps.append(
                 f"run 'tg lsp-setup --include-toolchain-providers' for {'/'.join(toolchain_missing)}"
@@ -234,6 +227,7 @@ def attach_missing_lsp_hint(
     *,
     languages: Iterable[str] | None = None,
     paths: Iterable[str | Path] | None = None,
+    workspace_root: Path | None = None,
 ) -> None:
     """Attach ``lsp_hint`` to *payload* only when LSP is not proven and a provider is missing."""
     if payload.get("lsp_proof") is True:
@@ -242,9 +236,18 @@ def attach_missing_lsp_hint(
     resolved_languages = (
         list(languages) if languages is not None else detect_languages_from_paths(paths or ())
     )
+    effective_workspace_root = workspace_root
+    if effective_workspace_root is None:
+        raw_path = payload.get("path")
+        if isinstance(raw_path, (str, Path)) and str(raw_path):
+            effective_workspace_root = Path(str(raw_path))
     raw_gaps = payload.get("resolution_gaps")
     resolution_gaps = raw_gaps if isinstance(raw_gaps, list) else None
-    hint = build_missing_lsp_hint(resolved_languages, resolution_gaps=resolution_gaps)
+    hint = build_missing_lsp_hint(
+        resolved_languages,
+        resolution_gaps=resolution_gaps,
+        workspace_root=effective_workspace_root,
+    )
     if hint is not None:
         payload["lsp_hint"] = hint
     else:

@@ -575,6 +575,7 @@ def build_symbol_blast_radius_from_map(
     attach_missing_lsp_hint(
         payload,
         languages=_repo_map._provider_languages_for_symbol(repo_map, symbol, definitions),
+        workspace_root=_repo_map._repo_map_root_dir(repo_map),
     )
     if "scan_limit" in repo_map:
         payload["scan_limit"] = dict(repo_map["scan_limit"])

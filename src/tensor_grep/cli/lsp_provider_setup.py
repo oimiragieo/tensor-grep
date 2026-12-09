@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import inspect
 import json
 import os
 import platform
@@ -13,6 +14,7 @@ import tarfile
 import tempfile
 import urllib.request
 import zipfile
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -921,11 +923,22 @@ def _ensure_csharp_ls(root: Path) -> Path:
     return destination
 
 
+def _accepts_kwarg(func: Any, name: str) -> bool:
+    params = inspect.signature(func).parameters.values()
+    return any(p.name == name or p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
+
+
+def _normalize_path_binary(found: str) -> str:
+    if os.name == "nt" and found.startswith("/"):
+        return found
+    return os.path.abspath(found)
+
+
 def _find_on_path(candidates: list[str]) -> str | None:
     for candidate in candidates:
         resolved = shutil.which(candidate)
         if resolved:
-            return resolved
+            return _normalize_path_binary(resolved)
     return None
 
 
@@ -976,7 +989,7 @@ def managed_provider_command(
     return _provider_args(str(binary.resolve()), normalized)
 
 
-def path_provider_command(language: str) -> list[str] | None:
+def path_provider_command(language: str, *, workspace_root: Path | None = None) -> list[str] | None:
     normalized = canonical_language(language)
     if normalized == "python":
         resolved = _find_on_path(["pyright-langserver"])
@@ -985,7 +998,7 @@ def path_provider_command(language: str) -> list[str] | None:
     elif normalized == "go":
         resolved = _find_on_path(["gopls"])
     elif normalized == "rust":
-        resolved = _resolve_rust_path_binary()
+        resolved = _resolve_rust_path_binary(workspace_root=workspace_root)
     elif normalized == "java":
         resolved = _find_on_path(["jdtls"])
     elif normalized in {"c", "cpp"}:
@@ -1008,12 +1021,15 @@ def path_provider_command(language: str) -> list[str] | None:
 
 
 def resolved_provider_command(
-    language: str, *, managed_root: Path | None = None
+    language: str,
+    *,
+    managed_root: Path | None = None,
+    workspace_root: Path | None = None,
 ) -> list[str] | None:
     managed = managed_provider_command(language, managed_root=managed_root)
     if managed is not None:
         return managed
-    return path_provider_command(language)
+    return path_provider_command(language, workspace_root=workspace_root)
 
 
 def managed_provider_env(
@@ -1126,14 +1142,39 @@ _PARSER_BACKED_LANGUAGES = frozenset({
 })
 
 
-def _summary_fallback_label(languages: list[str]) -> str:
-    """Return an honest fallback status label for *languages*."""
-    parser_backed_count = sum(1 for lang in languages if lang in _PARSER_BACKED_LANGUAGES)
-    if parser_backed_count == len(languages):
-        return "tree-sitter fallback active"
+def fallback_mode_label(
+    missing_languages: Iterable[str],
+    *,
+    resolution_gaps: Iterable[dict[str, Any]] | None = None,
+) -> str:
+    """Return an honest fallback label for *missing_languages*."""
+    from tensor_grep.cli.lang_registry import LANGUAGE_REGISTRY
+
+    parser_backed = (
+        frozenset(LANGUAGE_REGISTRY.keys()) if LANGUAGE_REGISTRY else _PARSER_BACKED_LANGUAGES
+    )
+    non_parser_from_gaps: set[str] = set()
+    if resolution_gaps is not None:
+        for gap in resolution_gaps:
+            if not isinstance(gap, dict):
+                continue
+            reason = str(gap.get("reason") or "")
+            if "no registered language extractor" in reason.lower():
+                gap_lang = gap.get("language")
+                if gap_lang:
+                    non_parser_from_gaps.add(canonical_language(str(gap_lang)))
+
+    langs = [canonical_language(str(lang)) for lang in missing_languages]
+    if not langs:
+        return "text/regex fallback"
+    parser_backed_count = sum(
+        1 for lang in langs if lang in parser_backed and lang not in non_parser_from_gaps
+    )
+    if parser_backed_count == len(langs):
+        return "tree-sitter fallback"
     if parser_backed_count == 0:
-        return "text/regex fallback active"
-    return "tree-sitter/text fallback active"
+        return "text/regex fallback"
+    return "tree-sitter/text fallback"
 
 
 def _build_lsp_setup_summary(providers: dict[str, dict[str, Any]]) -> dict[str, Any]:
@@ -1147,14 +1188,14 @@ def _build_lsp_setup_summary(providers: dict[str, dict[str, Any]]) -> dict[str, 
     ]
     external_sdk_languages = [lang for lang in _EXTERNAL_SDK_LANGUAGES if lang in missing_languages]
     if toolchain_opt_in_languages:
-        fallback_label = _summary_fallback_label(toolchain_opt_in_languages)
+        fallback_label = f"{fallback_mode_label(missing_languages)} active"
         next_step_hint: str | None = (
             "Optional toolchain LSPs not installed "
             f"({', '.join(toolchain_opt_in_languages)}; {fallback_label}). "
             "Run 'tg lsp-setup --include-toolchain-providers' or 'tg doctor --with-lsp'."
         )
     elif missing_languages:
-        fallback_label = _summary_fallback_label(missing_languages)
+        fallback_label = f"{fallback_mode_label(missing_languages)} active"
         next_step_hint = (
             "Optional external LSPs not installed "
             f"({', '.join(missing_languages)}; {fallback_label}). "
@@ -1178,7 +1219,6 @@ _RUSTUP_PROXY_REMEDIATION = (
 )
 _DEFAULT_RESOLVED_PROVIDER_COMMAND = resolved_provider_command
 _DEFAULT_PATH_PROVIDER_COMMAND = path_provider_command
-_DEFAULT_SHUTIL_WHICH = shutil.which
 
 
 def _resolve_rust_path_command(
@@ -1186,51 +1226,23 @@ def _resolve_rust_path_command(
 ) -> tuple[list[str] | None, bool]:
     win = is_windows()
     exe_name = "rust-analyzer.exe" if win else "rust-analyzer"
-    if shutil.which is not _DEFAULT_SHUTIL_WHICH:
-        resolved = _find_on_path(["rust-analyzer"])
-        if resolved is None:
-            cargo_bin = _cargo_bin_dir() / exe_name
-            if cargo_bin.is_file():
-                resolved = str(cargo_bin)
-        if not resolved:
-            return None, False
-        if _rustup_proxy_has_component(Path(resolved), workspace_root=workspace_root) is False:
-            alternate = _find_alternate_path_rust_analyzer(Path(resolved))
-            if alternate is not None:
-                return _provider_args(alternate, "rust"), False
-            return None, True
-        return _provider_args(resolved, "rust"), False
-
-    broken_proxy_seen = False
-    seen_dirs: set[str] = set()
-    for raw_entry in os.environ.get("PATH", "").split(os.pathsep):
-        if not raw_entry:
-            continue
-        norm_entry = os.path.normcase(os.path.normpath(raw_entry))
-        if norm_entry in seen_dirs:
-            continue
-        seen_dirs.add(norm_entry)
-        cand_str = os.path.join(raw_entry, exe_name)
-        if not os.path.isfile(cand_str):
-            continue
-        if not win and not os.access(cand_str, os.X_OK):
-            continue
-        if _rustup_proxy_has_component(Path(cand_str), workspace_root=workspace_root) is False:
-            broken_proxy_seen = True
-            continue
-        return _provider_args(cand_str, "rust"), False
-
-    if not broken_proxy_seen:
+    resolved = _find_on_path(["rust-analyzer"])
+    if resolved is None:
         cargo_bin = _cargo_bin_dir() / exe_name
         if cargo_bin.is_file():
-            if _rustup_proxy_has_component(cargo_bin, workspace_root=workspace_root) is False:
-                return None, True
-            return _provider_args(str(cargo_bin), "rust"), False
-    return None, broken_proxy_seen
+            resolved = os.path.abspath(str(cargo_bin))
+    if not resolved:
+        return None, False
+    if _rustup_proxy_has_component(Path(resolved), workspace_root=workspace_root) is False:
+        alternate = _find_alternate_path_rust_analyzer(Path(resolved))
+        if alternate is not None:
+            return _provider_args(os.path.abspath(alternate), "rust"), False
+        return None, True
+    return _provider_args(resolved, "rust"), False
 
 
-def _resolve_rust_path_binary() -> str | None:
-    command, _ = _resolve_rust_path_command()
+def _resolve_rust_path_binary(*, workspace_root: Path | None = None) -> str | None:
+    command, _ = _resolve_rust_path_command(workspace_root=workspace_root)
     return command[0] if command else None
 
 
@@ -1243,7 +1255,12 @@ def inspect_provider_command(
     normalized = canonical_language(language)
     if resolved_provider_command is not _DEFAULT_RESOLVED_PROVIDER_COMMAND:
         root = managed_provider_root(managed_root)
-        command = resolved_provider_command(normalized, managed_root=managed_root)
+        if _accepts_kwarg(resolved_provider_command, "workspace_root"):
+            command = resolved_provider_command(
+                normalized, managed_root=managed_root, workspace_root=workspace_root
+            )
+        else:
+            command = resolved_provider_command(normalized, managed_root=managed_root)
         if command is not None:
             return {
                 "command": command,
@@ -1290,7 +1307,10 @@ def inspect_provider_command(
             "remediation": None,
         }
 
-    command = path_provider_command(normalized)
+    if _accepts_kwarg(path_provider_command, "workspace_root"):
+        command = path_provider_command(normalized, workspace_root=workspace_root)
+    else:
+        command = path_provider_command(normalized)
     if command is not None:
         return {
             "command": command,

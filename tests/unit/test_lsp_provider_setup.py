@@ -735,7 +735,29 @@ def test_build_lsp_setup_summary_classifies_toolchain_opt_in_and_external_sdk_mi
     assert summary["toolchain_opt_in_languages"] == ["rust", "go", "csharp"]
     assert summary["external_sdk_languages"] == ["kotlin", "swift"]
     assert summary["next_step_hint"] == (
+        "Optional toolchain LSPs not installed (rust, go, csharp; tree-sitter/text fallback active). "
+        "Run 'tg lsp-setup --include-toolchain-providers' or 'tg doctor --with-lsp'."
+    )
+
+
+def test_build_lsp_setup_summary_distinguishes_toolchain_only_vs_mixed_missing() -> None:
+    supported = provider_setup.supported_lsp_languages()
+
+    toolchain_only = {"rust", "go", "csharp"}
+    tc_summary = provider_setup._build_lsp_setup_summary({
+        lang: {"available": lang not in toolchain_only} for lang in supported
+    })
+    assert tc_summary["next_step_hint"] == (
         "Optional toolchain LSPs not installed (rust, go, csharp; tree-sitter fallback active). "
+        "Run 'tg lsp-setup --include-toolchain-providers' or 'tg doctor --with-lsp'."
+    )
+
+    go_kotlin = {"go", "kotlin"}
+    mixed_summary = provider_setup._build_lsp_setup_summary({
+        lang: {"available": lang not in go_kotlin} for lang in supported
+    })
+    assert mixed_summary["next_step_hint"] == (
+        "Optional toolchain LSPs not installed (go; tree-sitter/text fallback active). "
         "Run 'tg lsp-setup --include-toolchain-providers' or 'tg doctor --with-lsp'."
     )
 
@@ -818,7 +840,8 @@ def test_lsp_setup_cli_human_output_prints_summary_and_hint(
     assert result.exit_code == 0, result.output
     assert f"LSP providers available: 4/{len(supported)}" in result.output
     assert (
-        "Hint: Optional toolchain LSPs not installed (rust, go, csharp; tree-sitter fallback active). "
+        "Hint: Optional toolchain LSPs not installed "
+        "(rust, go, csharp; tree-sitter/text fallback active). "
         "Run 'tg lsp-setup --include-toolchain-providers' or 'tg doctor --with-lsp'."
         in result.output
     )
