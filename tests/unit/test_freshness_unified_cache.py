@@ -412,3 +412,117 @@ def test_freshness_separates_stale_session_count_from_unified_cache_stale(
     assert payload["unified_cache_stale"] is True
     # Backward-compatible aggregate still counts both stale session and stale unified_cache.
     assert payload["stale_count"] == 2
+    assert "tg prepare" in payload["remediation"]
+    assert "tg session refresh" in payload["remediation"]
+
+
+def test_freshness_v219_stale_unified_cache_after_fresh_session_open_and_prepare_recovery(
+    tmp_path: Path,
+) -> None:
+    """Reproduce V219-03: prepare -> edit+revert (mtime bump) -> session open -> stale unified cache
+    must disclose stale_views and actionable tg prepare remediation, then recover on re-prepare."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".git").mkdir()
+    mod_py = repo / "billing.py"
+    original_src = "def compute_invoice_total(amount: int) -> int:\n    return amount + 1\n"
+    mod_py.write_text(original_src, encoding="utf-8")
+
+    runner = CliRunner()
+    prep = runner.invoke(app, ["prepare", str(repo), "compute_invoice_total", "--json"])
+    assert prep.exit_code == 0, prep.output
+
+    # Edit and revert content with a bumped mtime so unified_cache merkle mismatches.
+    mod_py.write_text(
+        "def compute_invoice_total(amount: int) -> int:\n    return amount + 99\n",
+        encoding="utf-8",
+    )
+    mod_py.write_text(original_src, encoding="utf-8")
+    st = mod_py.stat()
+    os.utime(mod_py, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
+
+    opened = runner.invoke(app, ["session", "open", str(repo), "--json"])
+    assert opened.exit_code == 0, opened.output
+
+    payload = check_freshness(repo)
+    assert payload["status"] == "stale"
+    assert payload["session_count"] == 1
+    assert payload["stale_session_count"] == 0
+    assert payload["unified_cache_stale"] is True
+    assert payload["stale_views"] == sorted(payload["stale_views"])
+    assert len(payload["stale_views"]) > 0
+    assert "prepare_v1" in payload["stale_views"]
+    assert "tg prepare" in payload["remediation"]
+    assert "tg search --index" in payload["remediation"]
+
+    rendered = render_freshness_text(payload)
+    assert f"stale_views: {', '.join(payload['stale_views'])}" in rendered
+    assert f"remediation: {payload['remediation']}" in rendered
+
+    cli_json = runner.invoke(app, ["freshness", str(repo), "--json"])
+    assert cli_json.exit_code == 2, cli_json.output
+    cli_payload = json.loads(cli_json.stdout)
+    assert cli_payload["stale_views"] == payload["stale_views"]
+    assert cli_payload["remediation"] == payload["remediation"]
+
+    cli_text = runner.invoke(app, ["freshness", str(repo)])
+    assert cli_text.exit_code == 2, cli_text.output
+    assert "stale_views:" in cli_text.stdout
+    assert "remediation:" in cli_text.stdout
+
+    # Follow-through control: re-running prepare restores fresh state with empty stale_views
+    # and no remediation key.
+    re_prep = runner.invoke(app, ["prepare", str(repo), "compute_invoice_total", "--json"])
+    assert re_prep.exit_code == 0, re_prep.output
+
+    recovered = check_freshness(repo)
+    assert recovered["status"] == "fresh"
+    assert recovered["unified_cache_stale"] is False
+    assert recovered["stale_views"] == []
+    assert "remediation" not in recovered
+
+
+def test_freshness_stale_views_falls_back_to_manifest_v1_without_view_map(
+    tmp_path: Path,
+) -> None:
+    from tensor_grep.cli.unified_cache import build_source_address_contract, save_unified_manifest
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".git").mkdir()
+    mod_py = repo / "mod.py"
+    mod_py.write_text("def alpha() -> int:\n    return 1\n", encoding="utf-8")
+
+    merkle_root, source_address = build_source_address_contract(repo, [mod_py])
+    assert save_unified_manifest(repo, merkle_root, source_address=source_address, views={})
+
+    mod_py.write_text("def alpha() -> int:\n    return 2\n", encoding="utf-8")
+    st = mod_py.stat()
+    os.utime(mod_py, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
+
+    payload = check_freshness(repo)
+    assert payload["status"] == "stale"
+    assert payload["unified_cache_stale"] is True
+    assert payload["stale_views"] == ["manifest_v1"]
+    assert "tg prepare" in payload["remediation"]
+
+
+def test_freshness_tampered_manifest_discloses_manifest_v1_and_keeps_incomplete_remediation(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".git").mkdir()
+    mod_py = repo / "mod.py"
+    mod_py.write_text("def alpha() -> int:\n    return 1\n", encoding="utf-8")
+
+    _seed_unified_cache(repo, [mod_py])
+    manifest_path = repo / MANIFEST_REL_PATH
+    envelope = json.loads(manifest_path.read_text(encoding="utf-8"))
+    envelope["mac"] = "0" * 64
+    manifest_path.write_text(json.dumps(envelope), encoding="utf-8")
+
+    payload = check_freshness(repo)
+    assert payload["result_incomplete"] is True
+    assert payload["stale_views"] == ["manifest_v1"]
+    assert "UNRESOLVED" in payload["remediation"]

@@ -169,3 +169,65 @@ def test_an_unexpected_staleness_error_is_unknown_never_current(
     # classifiable as adding disclosure rather than suppressing a finding.
     assert "RuntimeError" in payload["sessions"][0]["detail"]
     assert payload["result_incomplete"] is True
+
+
+def test_stale_session_only_discloses_session_refresh_remediation(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import tensor_grep.cli.session_store as session_store
+
+    class _Record:
+        session_id = "session-stale"
+
+    monkeypatch.setattr(session_store, "list_sessions", lambda _path: [_Record()])
+    monkeypatch.setattr(session_store, "get_session", lambda _s, _p: {"snapshot": []})
+
+    def _stale(_payload, **_kwargs):
+        raise session_store.SessionStaleError("cached session files changed on disk")
+
+    monkeypatch.setattr(session_store, "_ensure_session_not_stale", _stale)
+
+    payload = check_freshness(tmp_path)
+
+    assert payload["status"] == "stale"
+    assert payload["stale_session_count"] == 1
+    assert payload["unified_cache_stale"] is False
+    assert payload["stale_views"] == []
+    assert "tg session refresh" in payload["remediation"]
+    assert "tg session open" in payload["remediation"]
+    assert "tg prepare" not in payload["remediation"]
+
+    rendered = render_freshness_text(payload)
+    assert f"remediation: {payload['remediation']}" in rendered
+    assert "stale_views:" not in rendered
+
+
+def test_stale_plus_unknown_session_preserves_incomplete_remediation(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import tensor_grep.cli.session_store as session_store
+
+    class _Rec:
+        def __init__(self, sid: str) -> None:
+            self.session_id = sid
+
+    monkeypatch.setattr(
+        session_store,
+        "list_sessions",
+        lambda _path: [_Rec("session-stale"), _Rec("session-boom")],
+    )
+    monkeypatch.setattr(session_store, "get_session", lambda sid, _p: {"id": sid})
+
+    def _check(payload, **_kwargs):
+        if payload["id"] == "session-stale":
+            raise session_store.SessionStaleError("modified")
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(session_store, "_ensure_session_not_stale", _check)
+
+    payload = check_freshness(tmp_path)
+
+    assert payload["status"] == "stale"
+    assert payload["result_incomplete"] is True
+    assert "UNRESOLVED" in payload["remediation"]
+    assert "tg session refresh" not in payload["remediation"]
