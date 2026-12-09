@@ -1,6 +1,6 @@
 {
   "name": "@tensor-grep/cli-darwin-x64",
-  "version": "2.1.9",
+  "version": "2.1.10",
   "description": "macOS Intel (x64) native binary for tensor-grep",
   "os": [
     "darwin"
