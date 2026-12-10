@@ -219,6 +219,56 @@ def build_missing_lsp_hint(
     )
 
 
+def _extract_matched_result_paths(payload: dict[str, Any]) -> list[str]:
+    """Return deduplicated file paths from matched definitions, references, and callers."""
+    paths: list[str] = []
+    seen: set[str] = set()
+
+    def _collect_from_items(items: object) -> None:
+        if not isinstance(items, list):
+            return
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            file_path = item.get("file")
+            if isinstance(file_path, str) and file_path and file_path not in seen:
+                seen.add(file_path)
+                paths.append(file_path)
+            for nested_key in ("references", "callers"):
+                _collect_from_items(item.get(nested_key))
+
+    for key in ("definitions", "references", "callers"):
+        _collect_from_items(payload.get(key))
+    return paths
+
+
+def _resolution_gap_languages(payload: dict[str, Any]) -> list[str]:
+    """Return supported LSP languages with missing extractor or parser resolution gaps."""
+    raw_gaps = payload.get("resolution_gaps")
+    if not isinstance(raw_gaps, list):
+        return []
+    supported = set(supported_lsp_languages())
+    languages: list[str] = []
+    seen: set[str] = set()
+    for gap in raw_gaps:
+        if not isinstance(gap, dict):
+            continue
+        raw_lang = gap.get("language")
+        if not isinstance(raw_lang, str) or not raw_lang.strip():
+            continue
+        lang = canonical_language(raw_lang.strip())
+        if lang not in supported or lang in seen:
+            continue
+        reason = str(gap.get("reason") or "").lower()
+        if (
+            "no registered language extractor" in reason
+            or "required parser/grammar is not installed" in reason
+        ):
+            seen.add(lang)
+            languages.append(lang)
+    return languages
+
+
 def attach_missing_lsp_hint(
     payload: dict[str, Any],
     *,
@@ -230,9 +280,22 @@ def attach_missing_lsp_hint(
     if payload.get("lsp_proof") is True:
         payload.pop("lsp_hint", None)
         return
-    resolved_languages = (
+    base_languages = (
         list(languages) if languages is not None else detect_languages_from_paths(paths or ())
     )
+    matched_paths = _extract_matched_result_paths(payload)
+    merged_languages = [*base_languages, *detect_languages_from_paths(matched_paths)]
+    if not matched_paths:
+        merged_languages.extend(_resolution_gap_languages(payload))
+
+    resolved_languages: list[str] = []
+    seen_languages: set[str] = set()
+    for raw_lang in merged_languages:
+        lang = canonical_language(str(raw_lang))
+        if lang and lang not in seen_languages:
+            seen_languages.add(lang)
+            resolved_languages.append(lang)
+
     effective_workspace_root = workspace_root
     if effective_workspace_root is None:
         raw_path = payload.get("path")

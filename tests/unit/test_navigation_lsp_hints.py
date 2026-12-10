@@ -394,3 +394,93 @@ def test_defs_no_match_attaches_lsp_hint_after_resolution_gaps(
     assert defs_payload["no_match"] is True
     assert "lsp_hint" in defs_payload
     assert "(using text/regex fallback)" in defs_payload["lsp_hint"]
+
+
+def test_refs_polyglot_go_definition_with_rust_caller_includes_both_languages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _forbid_subprocesses(monkeypatch)
+    _mock_availability(monkeypatch, set())
+    (tmp_path / "main.go").write_text(
+        "package main\n\nfunc calcMix(x int) int {\n\treturn x + 1\n}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "caller.rs").write_text(
+        "pub fn run() -> i32 {\n    calcMix(41)\n}\n",
+        encoding="utf-8",
+    )
+
+    payload = build_symbol_refs("calcMix", tmp_path)
+    assert payload["definitions"]
+    assert any(str(ref.get("file", "")).endswith("caller.rs") for ref in payload["references"])
+    assert "lsp_hint" in payload
+    hint = payload["lsp_hint"]
+    assert "go" in hint
+    assert "rust" in hint
+    assert "tree-sitter fallback" in hint
+
+
+def test_attach_missing_lsp_hint_merges_go_definition_and_kotlin_reference(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_subprocesses(monkeypatch)
+    _mock_availability(monkeypatch, set())
+    payload: dict[str, Any] = {
+        "definitions": [{"name": "calcMix", "file": "main.go", "line": 3}],
+        "references": [{"name": "calcMix", "file": "Main.kt", "line": 2}],
+        "resolution_gaps": [
+            {
+                "language": "kotlin",
+                "reason": "no registered language extractor for this file suffix",
+            }
+        ],
+    }
+
+    lsp_hints.attach_missing_lsp_hint(payload, languages=["go"])
+    assert "lsp_hint" in payload
+    hint = payload["lsp_hint"]
+    assert "go" in hint
+    assert "kotlin" in hint
+    assert "tree-sitter/text fallback" in hint
+
+
+def test_refs_unrelated_kotlin_file_does_not_trigger_false_positive_lsp_hint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _forbid_subprocesses(monkeypatch)
+    _mock_availability(monkeypatch, {"python"})
+    (tmp_path / "app.py").write_text(
+        "def invoice_total(a: int, b: int) -> int:\n    return a + b\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "caller.py").write_text(
+        "from app import invoice_total\n\nresult = invoice_total(1, 2)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "Unrelated.kt").write_text(
+        "fun unrelatedHelper(): Int = 7\n",
+        encoding="utf-8",
+    )
+
+    payload = build_symbol_refs("invoice_total", tmp_path)
+    assert payload["definitions"]
+    assert payload["references"]
+    assert any(gap.get("language") == "kotlin" for gap in payload.get("resolution_gaps", []))
+    assert "lsp_hint" not in payload
+
+
+def test_defs_no_match_kotlin_repo_still_emits_text_regex_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _forbid_subprocesses(monkeypatch)
+    _mock_availability(monkeypatch, set())
+    (tmp_path / "Main.kt").write_text(
+        'fun greet(): String = "hi"\n',
+        encoding="utf-8",
+    )
+
+    defs_payload = build_symbol_defs("nonexistent_kotlin_symbol", tmp_path)
+    assert defs_payload["no_match"] is True
+    assert "lsp_hint" in defs_payload
+    assert "kotlin" in defs_payload["lsp_hint"]
+    assert "(using text/regex fallback)" in defs_payload["lsp_hint"]
