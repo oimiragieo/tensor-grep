@@ -98,7 +98,7 @@ explicit refresh reconstructs bounded state from sources.
 
 ## Inspect before clearing
 
-Use `tg doctor --json` to inspect installation and local diagnostic information, and `tg freshness . --json` to check whether caches or sessions are out of date (`stale_count` tracks stale map/cache entries, `stale_session_count` tracks stale sessions under `.tensor-grep/sessions/`, and `unified_cache_stale` flags an out-of-date `.tg_cache/manifest_v1.json`). If you only want to preview a repository map without writing to `.tg_cache/` or touching Git lock files, run `tg codemap . --dry-run` (or `--no-write`). For session state, use the session commands rather than browsing into or deleting the store:
+Use `tg doctor --json` to inspect installation and local diagnostic information, and `tg freshness . --json` to check whether caches or sessions are out of date (`stale_count` tracks stale map/cache entries, `stale_session_count` tracks stale sessions under `.tensor-grep/sessions/`, `unified_cache_stale` flags an out-of-date `.tg_cache/manifest_v1.json`, `stale_views` lists each stale view, and `remediation` provides exact refresh commands whenever corrective action is needed while being omitted when fresh). If you only want to preview a repository map without writing to `.tg_cache/` or touching Git lock files, run `tg codemap . --dry-run` (or `--no-write`). On Windows, stop any active session daemon (`tg session daemon stop <DIR>`) before deleting a disposable directory so an open handle does not block cleanup. For session state, use the session commands rather than browsing into or deleting the store:
 
 ```text
 tg session list . --json

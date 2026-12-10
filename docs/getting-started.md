@@ -153,7 +153,7 @@ tg run -p 'print($VALUE)' --lang python ./src
 | Check your local installation | `tg doctor . --fast --json` | Fast launcher, backend, and environment health report without slow network or LSP probes |
 | Measure blast radius of your git diff | `tg diff-impact --json` | Modified symbols, affected callers/tests, KG-AST risk score, and a minimal change slice (add `--path DIR` for another repo) |
 | Preview a repo code map without writing files | `tg codemap . --dry-run` | Prints the generated map and skips `.tg_cache/` writes and Git optional locks (`--no-write` is an alias) |
-| Check whether caches or sessions are stale | `tg freshness . --json` | Reports `stale_count`, `stale_session_count`, and `unified_cache_stale` separately |
+| Check whether caches or sessions are stale | `tg freshness . --json` | Reports `stale_count`, `stale_session_count`, `unified_cache_stale`, `stale_views`, and conditional `remediation` commands |
 
 If a literal pattern starts with `-` (for example `--compact`), place `--` before the pattern so `tg search` does not treat it as a flag: in Bash/zsh use `tg search -F -- '--compact' ./src`, in PowerShell 7 quote `'--'` (`tg search -F '--' '--compact' ./src`), and in `cmd.exe` use double quotes (`tg search -F -- "--compact" ./src`).
 
@@ -278,6 +278,28 @@ Core text search works locally and does not require a GPU, API key, or dense mod
 
 If an example fails, first confirm `tg --version`, the current directory, and that the sample files exist. For install channels and platform limits, see [installation](installation.md) and the [support matrix](SUPPORT_MATRIX.md). For caches and saved project state, see [cache management](runbooks/cache-management.md).
 
+## Check optional language servers (`tg doctor --with-lsp`)
+
+You do **not** need external Language Server Protocol (LSP) tools to use `tg`. Built-in parsing answers symbol queries immediately and always tells you which fallback ran:
+
+- **`tree-sitter fallback`** — used for the 10 parser-backed languages (`python`, `javascript`, `typescript`, `rust`, `go`, `java`, `php`, `csharp`, `c`, `cpp`).
+- **`text/regex fallback`** — used for the 3 non-parser languages (`kotlin`, `swift`, `lua`).
+- **`tree-sitter/text fallback`** — shown when a single multi-language query matches files across both groups (unrelated files sitting elsewhere in the repo are never hinted).
+
+Use these three commands whenever you want to check or enable optional LSPs:
+
+```text
+tg doctor . --fast --json
+tg doctor . --with-lsp --json
+tg lsp-setup --json
+```
+
+How to read the output (structured fields vs navigation hint):
+
+- **`tg doctor . --with-lsp --json`** returns structured diagnostics per language under `lsp_providers.<lang>`, including `available`, `health_status`, `lsp_proof`, `command_source`, `not_lsp_proof_reason`, and (when Rust's `rustup` proxy shim is on `PATH` without the `rust-analyzer` component) `command_source: "rustup_proxy_missing_component"` plus `lsp_missing_component_remediation` (`Run 'rustup component add rust-analyzer' or 'tg lsp-setup --include-toolchain-providers'.`).
+- **`tg lsp-setup --json`** returns a structured `summary` with per-provider `command_source` and `remediation`. Pass `--include-toolchain-providers` only when you want `tg` to install opt-in `rust`, `go`, or `csharp` providers.
+- **Navigation commands (`tg defs`, `tg refs`, `tg callers`, `tg blast-radius`, `tg prepare`)** emit a single human-readable **`lsp_hint` string** (printed as `Hint: ...` in text mode) rather than nested diagnostic objects. Once the matching LSP is installed and healthy, `lsp_hint` disappears automatically.
+
 ## Common issues & quick fixes
 
 | Symptom | Likely cause | What to do |
@@ -287,7 +309,7 @@ If an example fails, first confirm `tg --version`, the current directory, and th
 | Pattern starting with `-` fails | `tg` treats `-foo` as a CLI flag (PowerShell 7 consumes bare `--`, and `cmd.exe` does not strip single quotes) | Put `--` before the pattern: in Bash/zsh use `tg search -F -- '--compact' ./src`; in PowerShell 7 quote `'--'` (`tg search -F '--' '--compact' ./src`); in `cmd.exe` use double quotes (`tg search -F -- "--compact" ./src`) |
 | `tg doctor` warns about `launcher_version_mismatch` or an LSP issue | An older `tg.exe` in Windows Machine `PATH` shadows User `PATH`, or an optional LSP runtime has a missing tool/ACL error or component-less `rustup` `rust-analyzer` proxy | Run `where.exe tg` and `tg doctor --fast --json` to locate shadowing launchers (uninstall the old `tg` or move `%USERPROFILE%\.tensor-grep\bin` ahead of it); inspect `lsp_provider_items[].health`, `command_source` (`"rustup_proxy_missing_component"`), `lsp_missing_component_remediation`, and the single-line `last_error` in `tg doctor --with-lsp --json` |
 | MCP client hangs or fails on Windows | Client pointed at `tg.ps1` wrapper instead of the executable | Point stdio MCP clients directly at `tg.exe` |
-| `tg update` fails with `could not fetch CHECKSUMS.txt` (`<= v2.1.5`) or stays on the old version on Windows (`<= v2.1.8`) | Older launchers hit CPython's EOF socket close (`<= v2.1.5`) or a Windows Job Object that blocked detached activation (`<= v2.1.8`) | Run the one-time tag-pinned `v2.1.9` installer (`raw.githubusercontent.com/.../scripts/install.ps1` or `install.sh`) from [installation](installation.md); future `tg update` runs will self-activate natively |
+| `tg update` fails with `could not fetch CHECKSUMS.txt` (`<= v2.1.5`) or stays on the old version on Windows (`<= v2.1.8`) | Older launchers hit CPython's EOF socket close (`<= v2.1.5`) or a Windows Job Object that blocked detached activation (`<= v2.1.8`) | Run the one-time tag-pinned `v2.1.11` installer (`raw.githubusercontent.com/.../scripts/install.ps1` or `install.sh`) from [installation](installation.md); future `tg update` runs will self-activate natively |
 | Output ends with `Hint: Optional <lang> LSP not installed` (`tree-sitter fallback`, `text/regex fallback`, or `tree-sitter/text fallback`) | `tg` already answered using built-in `tree-sitter fallback` for parser-backed languages (`python`, `javascript`, `typescript`, `rust`, `go`, `java`, `php`, `csharp`, `c`, `cpp`), `text/regex fallback` for non-parser languages (`kotlin`, `swift`, `lua`), or mixed `tree-sitter/text fallback` when a query matches files across both, because the optional Language Server is not installed (or a component-less `rustup` `rust-analyzer` proxy was detected) | Optional: run `rustup component add rust-analyzer` (surfaced as structured `command_source: "rustup_proxy_missing_component"`, `lsp_missing_component_remediation`, and `not_lsp_proof_reason` in `tg doctor --with-lsp --json`, as `command_source` and `remediation` in `tg lsp-setup --json`, and as human-readable remediation text inside navigation `lsp_hint` strings) or `tg lsp-setup --include-toolchain-providers` for Rust/Go/C#, install system/SDK servers (`clangd`, `jdtls`, `lua-language-server`, `kotlin-lsp`, `sourcekit-lsp`) on `PATH`, or run `tg doctor --with-lsp` to inspect all 13 |
 | Cache or session looks outdated | Source files changed since last map or session | Run `tg freshness . --json` to inspect `stale_count`, `stale_session_count`, `unified_cache_stale`, `stale_views`, and the built-in `remediation` output (for example, `tg prepare <path> '<query>'` for stale `.tg_cache/manifest_v1.json` or `tg session refresh <session_id> <path>` for stale sessions) |
 
