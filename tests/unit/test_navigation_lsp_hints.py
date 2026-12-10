@@ -562,3 +562,50 @@ def test_refs_real_go_and_kotlin_fixture_is_truthful_without_false_kotlin_refs(
     assert "lsp_hint" in payload
     assert "go" in payload["lsp_hint"]
     assert "tree-sitter fallback" in payload["lsp_hint"]
+
+
+def test_extract_matched_result_paths_shallow_alias_after_max_depth_and_wide_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tracemalloc
+
+    _forbid_subprocesses(monkeypatch)
+    _mock_availability(monkeypatch, set())
+
+    # Shared node reached first at depth 32 (where children are depth-pruned),
+    # then later at depth 0 (where hidden.kt must still be discovered).
+    shared_node: dict[str, Any] = {
+        "file": "shared.go",
+        "references": [{"file": "hidden.kt"}],
+    }
+    deep_chain: dict[str, Any] = {"file": "root.go", "references": []}
+    cur = deep_chain
+    for idx in range(31):
+        nxt: dict[str, Any] = {"file": f"hop_{idx}.go", "references": []}
+        cur["references"] = [nxt]
+        cur = nxt
+    cur["references"] = [shared_node]
+
+    payload: dict[str, Any] = {
+        "definitions": [deep_chain],
+        "references": [shared_node],
+    }
+    paths = lsp_hints._extract_matched_result_paths(payload)
+    assert "shared.go" in paths
+    assert "hidden.kt" in paths
+
+    lsp_hints.attach_missing_lsp_hint(payload)
+    assert "lsp_hint" in payload
+    assert "kotlin" in payload["lsp_hint"]
+    assert "tree-sitter/text fallback" in payload["lsp_hint"]
+
+    # Wide 200,000-entry list stays bounded without eager stack allocation.
+    wide_entry = {"file": "wide.py"}
+    wide_payload = {"definitions": [wide_entry] * 200_000}
+    tracemalloc.start()
+    baseline, _ = tracemalloc.get_traced_memory()
+    wide_paths = lsp_hints._extract_matched_result_paths(wide_payload)
+    _, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert wide_paths == ["wide.py"]
+    assert peak - baseline < 2 * 1024 * 1024

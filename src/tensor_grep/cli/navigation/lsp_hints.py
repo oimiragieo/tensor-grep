@@ -251,36 +251,41 @@ def _extract_matched_result_paths(payload: dict[str, Any]) -> list[str]:
     """Return deduplicated file paths from matched definitions, references, and callers."""
     paths: list[str] = []
     seen: set[str] = set()
-    seen_ids: set[int] = set()
-    stack: list[tuple[object, int]] = []
+    seen_depth: dict[int, int] = {}
+    # O(depth) cursor stack: (items, next_index, depth)
+    stack: list[tuple[list[Any], int, int]] = []
     for key in ("callers", "references", "definitions"):
         items = payload.get(key)
-        if isinstance(items, list):
-            stack.append((items, 0))
+        if isinstance(items, list) and items:
+            stack.append((items, 0, 0))
 
     nodes_visited = 0
     while stack:
-        current, depth = stack.pop()
-        if isinstance(current, list):
-            current_id = id(current)
-            if current_id in seen_ids:
+        items, index, depth = stack[-1]
+        if index == 0:
+            list_id = id(items)
+            prev_list_depth = seen_depth.get(list_id)
+            if depth > _MAX_MATCHED_RESULT_DEPTH or (
+                prev_list_depth is not None and prev_list_depth <= depth
+            ):
+                stack.pop()
                 continue
-            seen_ids.add(current_id)
-            if depth > _MAX_MATCHED_RESULT_DEPTH:
-                continue
-            for item in reversed(current):
-                if isinstance(item, dict):
-                    stack.append((item, depth))
+            seen_depth[list_id] = depth
+        if index >= len(items):
+            stack.pop()
             continue
-        if not isinstance(current, dict):
-            continue
-        current_id = id(current)
-        if current_id in seen_ids:
-            continue
-        seen_ids.add(current_id)
+        stack[-1] = (items, index + 1, depth)
         nodes_visited += 1
         if nodes_visited > _MAX_MATCHED_RESULT_NODES:
             break
+        current = items[index]
+        if not isinstance(current, dict):
+            continue
+        current_id = id(current)
+        prev_depth = seen_depth.get(current_id)
+        if prev_depth is not None and prev_depth <= depth:
+            continue
+        seen_depth[current_id] = depth
         file_path = current.get("file")
         if isinstance(file_path, str) and file_path and file_path not in seen:
             seen.add(file_path)
@@ -289,8 +294,8 @@ def _extract_matched_result_paths(payload: dict[str, Any]) -> list[str]:
             continue
         for nested_key in ("callers", "references"):
             nested = current.get(nested_key)
-            if isinstance(nested, list):
-                stack.append((nested, depth + 1))
+            if isinstance(nested, list) and nested:
+                stack.append((nested, 0, depth + 1))
     return paths
 
 

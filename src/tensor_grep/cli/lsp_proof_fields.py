@@ -184,17 +184,23 @@ def _document_symbol_names(result: object) -> list[str]:
     if not isinstance(result, list):
         return []
     names: list[str] = []
-    stack: list[tuple[object, int]] = [(item, 0) for item in reversed(result)]
-    nodes_visited = 0
+    # O(depth) cursor stack: (items, next_index, depth)
+    stack: list[tuple[list[Any], int, int]] = [(result, 0, 1)]
+    visited = 0
     while stack:
-        item, depth = stack.pop()
-        nodes_visited += 1
-        if nodes_visited > _MAX_DOCUMENT_SYMBOL_NODES:
-            raise ValueError("documentSymbol response exceeded nesting/node limit")
-        if not isinstance(item, dict):
+        items, index, depth = stack[-1]
+        if index >= len(items):
+            stack.pop()
             continue
+        stack[-1] = (items, index + 1, depth)
+        visited += 1
+        if visited > _MAX_DOCUMENT_SYMBOL_NODES:
+            raise ValueError("documentSymbol response exceeded nesting/node limit")
         if depth > _MAX_DOCUMENT_SYMBOL_DEPTH:
             raise ValueError("documentSymbol response exceeded nesting/node limit")
+        item = items[index]
+        if not isinstance(item, dict):
+            continue
         name = item.get("name")
         if isinstance(name, str):
             names.append(name)
@@ -202,8 +208,7 @@ def _document_symbol_names(result: object) -> list[str]:
         if isinstance(children, list) and children:
             if depth + 1 > _MAX_DOCUMENT_SYMBOL_DEPTH:
                 raise ValueError("documentSymbol response exceeded nesting/node limit")
-            for child in reversed(children):
-                stack.append((child, depth + 1))
+            stack.append((children, 0, depth + 1))
     return names
 
 

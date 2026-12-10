@@ -208,3 +208,67 @@ def test_deeply_nested_document_symbol_probe_fails_closed_without_recursion_erro
     assert status["health_status"] == "unhealthy"
     assert status["lsp_proof"] is False
     assert "nesting/node limit" in str(status["last_error"])
+
+
+def test_wide_200k_document_symbol_list_raises_at_node_cap_without_eager_allocation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import tracemalloc
+
+    import tensor_grep.cli.lsp_external_provider as external_provider
+    from tensor_grep.cli import lsp_proof_fields
+
+    shared_symbol: dict[str, Any] = {"name": "tg_lsp_health_probe"}
+    wide_payload = [shared_symbol] * 200_000
+
+    tracemalloc.start()
+    baseline, _ = tracemalloc.get_traced_memory()
+    with pytest.raises(ValueError, match="nesting/node limit"):
+        lsp_proof_fields._document_symbol_names(wide_payload)
+    _, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert peak - baseline < 2 * 1024 * 1024
+
+    class _FakeClient:
+        request_timeout_seconds = 5.0
+        initialize_timeout_seconds = 5.0
+        stop_grace_seconds: float | None = None
+        containment_error: str | None = None
+        teardown_error: str | None = None
+
+        def start(self) -> None:
+            return None
+
+        def current_session(self) -> Any:
+            return type("Session", (), {"lsp_provider_response": True})()
+
+        def ensure_document(self, **_kwargs: Any) -> None:
+            return None
+
+        def status(self) -> dict[str, Any]:
+            return {
+                "language": "python",
+                "workspace_root": str(tmp_path),
+                "available": True,
+                "running": True,
+                "initialized": True,
+                "capabilities": {},
+                "last_error": None,
+                "lsp_provider_response": True,
+            }
+
+        def stop(self) -> None:
+            return None
+
+    monkeypatch.setattr(external_provider, "proof_request", lambda *_a, **_kw: wide_payload)
+    status = ExternalLSPProviderManager()._verified_provider_status(
+        client=_FakeClient(),  # type: ignore[arg-type]
+        language="python",
+        workspace_root=tmp_path,
+        probe_timeout_seconds=5.0,
+        stop_after_probe=True,
+    )
+    assert status["health_status"] == "unhealthy"
+    assert status["lsp_proof"] is False
+    assert "nesting/node limit" in str(status["last_error"])
