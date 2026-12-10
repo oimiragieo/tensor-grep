@@ -1140,7 +1140,8 @@ Example: [`examples/defs.json`](examples/defs.json)
 | `provider_status` | `object` | Provider health snapshot including attempted providers, capabilities, `health_status`, `health_check`, and last error. `available=true` means the provider command was found; it is not proof that initialization or navigation requests succeeded. |
 | `lsp_proof` | `boolean` | `true` only when an external LSP provider contributed usable evidence for the response. Navigation rows must carry `lsp_provider_response = true`; provenance strings alone do not count as proof. |
 | `lsp_evidence_status` | `string` | LSP evidence status such as `not_requested`, `lsp_proof`, `fallback_native`, or `no_lsp_evidence`. |
-| `not_lsp_proof_reason` | `string` | Optional reason explaining why the response should not be treated as LSP-confirmed. |
+| `not_lsp_proof_reason` | `string` | Optional reason explaining why the response should not be treated as LSP-confirmed (for a component-less Rust `rustup` proxy in `tg doctor --with-lsp --json`, paired with `command_source: "rustup_proxy_missing_component"` and `lsp_missing_component_remediation`). |
+| `lsp_hint` | `string` | Optional human-readable fallback note emitted when an optional LSP for a matched language (or empty-result resolution gap) is unavailable, disclosing `tree-sitter fallback`, `text/regex fallback`, or mixed `tree-sitter/text fallback`. |
 | `definitions` | `array<object>` | Exact symbol definitions. |
 | `graph_completeness` | `string` | Trust label for the returned definition graph, currently `strong`. |
 | `no_match` | `boolean` | Optional; `true` when no exact definition was found. No-match payloads intentionally keep `files`, `symbols`, `imports`, `tests`, and `related_paths` empty. |
@@ -1177,7 +1178,8 @@ Example: [`examples/source.json`](examples/source.json)
 | `provider_status` | `object` | Same provider health snapshot exposed by Symbol Defs JSON. |
 | `lsp_proof` | `boolean` | Same provider-evidence proof flag exposed by Symbol Defs JSON. |
 | `lsp_evidence_status` | `string` | Same provider-evidence status exposed by Symbol Defs JSON. |
-| `not_lsp_proof_reason` | `string` | Optional reason explaining why the response should not be treated as LSP-confirmed. |
+| `not_lsp_proof_reason` | `string` | Optional reason explaining why the response should not be treated as LSP-confirmed (for a component-less Rust `rustup` proxy in `tg doctor --with-lsp --json`, paired with `command_source: "rustup_proxy_missing_component"` and `lsp_missing_component_remediation`). |
+| `lsp_hint` | `string` | Optional human-readable fallback note emitted when an optional LSP for a matched language (or empty-result resolution gap) is unavailable, disclosing `tree-sitter fallback`, `text/regex fallback`, or mixed `tree-sitter/text fallback`. |
 | `definitions` | `array<object>` | Exact symbol definitions. |
 | `sources` | `array<object>` | Exact Python blocks or heuristic JS/TS/Rust blocks for the resolved symbol. |
 | `no_match` | `boolean` | Optional; `true` when no exact definition/source block was found. No-match payloads intentionally stay compact. |

@@ -17,6 +17,7 @@ cargo clippy --manifest-path rust_core/Cargo.toml --all-targets -- -D warnings
 uv run --no-sync ruff check .
 uv run --no-sync ruff format --check --preview .
 uv run --no-sync mypy src/tensor_grep
+uv run --no-sync mypy --platform linux src/tensor_grep   # required when editing Windows/ctypes code on Windows
 uv run --no-sync python scripts/file_size_budget.py --report
 uv run --no-sync python scripts/bare_call_ratchet.py --report
 ```
@@ -42,9 +43,11 @@ When touching `subprocess` calls, text decoding, or `_TG_MCP_SERVER_CONTRACT_VER
 - Regenerate the subprocess policy inventory with `uv run --no-sync python scripts/check_subprocess_decoding.py --write-inventory`.
 - Run `uv run --no-sync pytest -q tests/unit/test_subprocess_decoding_guard.py tests/unit/test_mcp_contract_version_docs_are_pinned.py`.
 
-When touching imports in `src/tensor_grep/` or default MCP tool exposure (`TG_MCP_LEGACY_TOOLS`):
+When touching imports in `src/tensor_grep/`, language suffix mappings, or default MCP tool exposure (`TG_MCP_LEGACY_TOOLS`):
 
 - Avoid dynamic `importlib.import_module(variable)` calls in `src/tensor_grep/` (use explicit literal allowlist dispatch) and run `uv run --no-sync pytest -q tests/unit/test_import_edges_baseline.py`.
+- Reuse `tensor_grep.core.lang_suffixes.TS_SUFFIXES` instead of duplicating TypeScript suffix literals and run `uv run --no-sync pytest -q tests/unit/test_ts_suffix_single_source.py`.
+- Run each newly added or modified pytest module **standalone** (one file per `pytest` invocation) as well as in combined runs so pre-imported modules from an earlier suite cannot hide circular imports.
 - When modifying default MCP tools or schemas, run `uv run --no-sync pytest -q tests/unit/test_mcp_compact_parity.py tests/unit/test_mcp_error_sanitization.py tests/unit/test_trust_parity.py tests/unit/test_checkpoint_labels.py tests/unit/test_citations_output.py`.
 
 In Rust `anyhow` error checks, use `err.is::<T>()` (not `err.chain().any(|c| c.is::<T>())`)
@@ -86,3 +89,4 @@ Make performance claims only from reproducible measurements of the named artifac
 - **CPython `HTTPResponse` EOF socket-close in download loops:** Check `isclosed()` after deadline enforcement and before re-applying per-read socket timeouts; cover downloader changes with an EOF-closing `HTTPResponse` unit test and a live `CHECKSUMS.txt` fetch.
 - **Windows `KILL_ON_JOB_CLOSE` + `DenyBreakaway` for detached updaters:** Both `rust_core/src/python_sidecar.rs` (`passthrough_job_breakaway_policy`) and `rust_core/src/managed_runtime_handoff.rs` (`handoff_job_breakaway_policy`) must return `JobBreakawayPolicy::AllowBreakaway` strictly for leading `args.first()` commands that spawn detached helpers (`update`, `upgrade`, `session daemon start` before `--`) — never filter out `-*` tokens naively (`-e update` and `-- update` must remain `DenyBreakaway`).
 - **Installer script encoding & partial-failure summaries:** Strip any UTF-8 BOM from `scripts/install.ps1` after Windows edits (`test_install_ps1_has_no_utf8_bom_for_iex_compatibility`), validate with PowerShell AST parsing (and LF-only + `bash -n` on `scripts/install.sh`), and preserve valid `lsp-setup --json` summary rendering even when setup exits nonzero.
+- **Win32 `ctypes` cross-platform parity & `.venv` dev extras:** Guard Win32-only `ctypes` helpers (`WinDLL`, `set_last_error`, `get_last_error`) with `if sys.platform != "win32":` and guard Windows-only `ctypes` unit tests with `@pytest.mark.skipif(sys.platform != "win32", ...)`; verify both `mypy --platform linux` and `mypy --platform win32` locally on Windows. Refresh `.venv` with `uv sync --extra dev --extra ast` (not bare `uv sync`, which removes `ruff`, `mypy`, `pytest`, and tree-sitter grammars).

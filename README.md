@@ -24,12 +24,12 @@ Install on **Windows, macOS, and Linux** with the managed native script (recomme
 
 ```powershell
 # Windows (PowerShell)
-irm https://raw.githubusercontent.com/oimiragieo/tensor-grep/v2.1.9/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/oimiragieo/tensor-grep/v2.1.11/scripts/install.ps1 | iex
 ```
 
 ```bash
 # macOS / Linux (Bash)
-curl -LsSf https://raw.githubusercontent.com/oimiragieo/tensor-grep/v2.1.9/scripts/install.sh | bash
+curl -LsSf https://raw.githubusercontent.com/oimiragieo/tensor-grep/v2.1.11/scripts/install.sh | bash
 
 # Or Python package (any OS)
 python -m pip install tensor-grep
@@ -101,7 +101,7 @@ Windows (x64), macOS (x64 / Apple Silicon), and Linux (x64 / ARM64) installation
 
 | Guide | Purpose |
 |---|---|
-| [User guide & first search](docs/getting-started.md) | Step-by-step beginner guide: 4-layer overview, practice project, 12-command workflow, troubleshooting, and glossary |
+| [User guide & first search](docs/getting-started.md) | Step-by-step beginner guide: 4-layer overview, practice project, 12-command workflow, LSP diagnostics walkthrough, troubleshooting, and glossary |
 | [Installation](docs/installation.md) | Install, verify, and troubleshoot the launcher |
 | [Upgrading (v1.x to v2.0)](docs/migration-v2.md) | Step-by-step migration guide from `v1.x` to `v2.0.0` |
 | [Architecture](docs/architecture.md) | Rust `cli_app/` + `native_search/`, Python `cli/` modules, and `.tg_cache/` |
