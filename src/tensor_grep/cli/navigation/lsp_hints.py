@@ -28,6 +28,34 @@ _DARWIN_SWIFT_PATHS: tuple[str, ...] = (
 _DEFAULT_RESOLVED_PROVIDER_COMMAND = resolved_provider_command
 _MAX_MATCHED_RESULT_DEPTH = 32
 _MAX_MATCHED_RESULT_NODES = 10_000
+_PROVIDER_LANGUAGE_BY_SUFFIX: dict[str, str] = {
+    ".py": "python",
+    ".js": "javascript",
+    ".jsx": "javascript",
+    ".mjs": "javascript",
+    ".cjs": "javascript",
+    ".ts": "typescript",
+    ".tsx": "typescript",
+    ".mts": "typescript",
+    ".cts": "typescript",
+    ".rs": "rust",
+    ".go": "go",
+    ".java": "java",
+    ".c": "c",
+    ".cc": "cpp",
+    ".cpp": "cpp",
+    ".cxx": "cpp",
+    ".h": "cpp",
+    ".hh": "cpp",
+    ".hpp": "cpp",
+    ".hxx": "cpp",
+    ".cs": "csharp",
+    ".php": "php",
+    ".kt": "kotlin",
+    ".kts": "kotlin",
+    ".swift": "swift",
+    ".lua": "lua",
+}
 
 
 def _accepts_kwarg(func: Any, name: str) -> bool:
@@ -126,11 +154,9 @@ def resolve_lsp_command(
 
 def detect_languages_from_paths(paths: Iterable[str | Path]) -> list[str]:
     """Return sorted unique supported LSP language names inferred from *paths*."""
-    from tensor_grep.cli.navigation.lsp_provider import _provider_language_for_path
-
     detected: set[str] = set()
     for current in paths:
-        language = _provider_language_for_path(current)
+        language = _PROVIDER_LANGUAGE_BY_SUFFIX.get(Path(current).suffix.lower())
         if language:
             detected.add(language)
     return sorted(detected)

@@ -476,6 +476,8 @@ def _rustup_proxy_has_component(
 
 
 def _get_win_find_api() -> tuple[Any, Any, Any, Any, int]:
+    if sys.platform != "win32":
+        raise RuntimeError("Windows FindFirstFileW API is only available on win32")
     global _WIN_FIND_API
     with _CACHE_LOCK:
         if _WIN_FIND_API is None:
@@ -503,6 +505,8 @@ def _get_win_find_api() -> tuple[Any, Any, Any, Any, int]:
 
 
 def _win_find_matching_names(directory: str, stem: str) -> dict[str, str] | None:
+    if sys.platform != "win32":
+        return None
     if not directory or "\x00" in directory or "\x00" in stem:
         return {}
 
@@ -636,6 +640,8 @@ def _cache_put(cache: dict[Any, Any], key: Any, value: Any) -> None:
 
 
 def _get_win_attr_api() -> tuple[Any, Any]:
+    if sys.platform != "win32":
+        raise RuntimeError("Windows GetFileAttributesExW API is only available on win32")
     global _WIN_ATTR_API
     with _CACHE_LOCK:
         if _WIN_ATTR_API is None:
