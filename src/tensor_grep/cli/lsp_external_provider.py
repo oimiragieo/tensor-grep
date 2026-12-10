@@ -33,7 +33,6 @@ from tensor_grep.cli.lsp_provider_setup import (
     direct_managed_node_command,
     inspect_provider_command,
     managed_provider_env,
-    resolved_provider_command,
     wrap_windows_batch_command,
 )
 from tensor_grep.cli.lsp_provider_setup import (
@@ -150,22 +149,6 @@ def _write_message(stream: Any, payload: dict[str, Any]) -> None:
 
 def _provider_command(language: str, *, workspace_root: Path | None = None) -> list[str]:
     normalized = canonical_language(language)
-    command = resolved_provider_command(
-        normalized, managed_root=_managed_provider_root(), workspace_root=workspace_root
-    )
-    if command is not None:
-        return command
-    if normalized == "rust":
-        inspection = inspect_provider_command(
-            "rust", managed_root=_managed_provider_root(), workspace_root=workspace_root
-        )
-        if inspection["command_source"] == "rustup_proxy_missing_component":
-            raise _RustupProxyMissingComponentError(
-                "rustup proxy 'rust-analyzer' lacks the rust-analyzer component "
-                "for the active toolchain",
-                command_source=str(inspection["command_source"]),
-                remediation=inspection["remediation"],
-            )
     missing_binary_by_language = {
         "python": "pyright-langserver",
         "javascript": "typescript-language-server",
@@ -181,9 +164,21 @@ def _provider_command(language: str, *, workspace_root: Path | None = None) -> l
         "swift": "sourcekit-lsp",
         "lua": "lua-language-server",
     }
-    if normalized in missing_binary_by_language:
-        raise FileNotFoundError(f"{missing_binary_by_language[normalized]} binary not found")
-    raise ValueError(f"Unsupported LSP language: {language}")
+    if normalized not in missing_binary_by_language:
+        raise ValueError(f"Unsupported LSP language: {language}")
+    inspection = inspect_provider_command(
+        normalized, managed_root=_managed_provider_root(), workspace_root=workspace_root
+    )
+    if inspection["available"] and inspection["command"]:
+        return list(inspection["command"])
+    if inspection["command_source"] == "rustup_proxy_missing_component":
+        raise _RustupProxyMissingComponentError(
+            "rustup proxy 'rust-analyzer' lacks the rust-analyzer component "
+            "for the active toolchain",
+            command_source=str(inspection["command_source"]),
+            remediation=inspection["remediation"],
+        )
+    raise FileNotFoundError(f"{missing_binary_by_language[normalized]} binary not found")
 
 
 def _call_provider_command(language: str, *, workspace_root: Path | None = None) -> list[str]:

@@ -6,6 +6,7 @@ import hashlib
 import os
 import stat
 import sys
+import threading
 import time
 import tomllib
 from pathlib import Path
@@ -17,10 +18,10 @@ _RUSTUP_TOOLCHAIN_FILE_MAX_BYTES = 4096
 _RUSTUP_SETTINGS_FILE_MAX_BYTES = 64 * 1024
 _WINDOWS_REPARSE_ATTR = 0x400
 _MAX_TOOLCHAINS_SCAN_ENTRIES = 256
+_FileSig = tuple[int, int, int, int, int, int]
+_DirSig = tuple[int, int]
+_CACHE_LOCK = threading.RLock()
 _SETTINGS_TOML_CACHE: tuple[int, int, int, int, dict[str, Any]] | None = None
-_ALTERNATE_RUST_ANALYZER_CACHE: dict[tuple[str, str, str, str], tuple[float, str | None]] = {}
-_PRIMARY_RUST_ANALYZER_CACHE: dict[tuple[str, str, str, str], tuple[float, str | None]] = {}
-_PATH_HAS_RELATIVE_CACHE: dict[tuple[str, bool], bool] = {}
 _RUST_PATH_STATE_CACHE: dict[
     tuple[str, str, str, str, str, str, str],
     tuple[
@@ -28,7 +29,8 @@ _RUST_PATH_STATE_CACHE: dict[
         str | None,
         bool,
         str | None,
-        tuple[tuple[str, bool, tuple[int, int, int, int] | None], ...],
+        tuple[tuple[str, _FileSig | None], ...],
+        tuple[tuple[str, _DirSig | None], ...],
     ],
 ] = {}
 _ALTERNATE_CACHE_MAX_ENTRIES = 16
@@ -40,11 +42,9 @@ _WIN_ATTR_API: tuple[Any, Any] | None = None
 def clear_rustup_proxy_caches() -> None:
     """Clear bounded rustup settings and PATH lookup caches."""
     global _SETTINGS_TOML_CACHE
-    _SETTINGS_TOML_CACHE = None
-    _ALTERNATE_RUST_ANALYZER_CACHE.clear()
-    _PRIMARY_RUST_ANALYZER_CACHE.clear()
-    _RUST_PATH_STATE_CACHE.clear()
-    _PATH_HAS_RELATIVE_CACHE.clear()
+    with _CACHE_LOCK:
+        _SETTINGS_TOML_CACHE = None
+        _RUST_PATH_STATE_CACHE.clear()
 
 
 def _is_win() -> bool:
@@ -219,9 +219,10 @@ def _load_rustup_settings(settings_path: Path) -> dict[str, Any] | None:
         if st.st_size > _RUSTUP_SETTINGS_FILE_MAX_BYTES:
             return None
         key = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
-        cached = _SETTINGS_TOML_CACHE
-        if cached is not None and cached[:4] == key:
-            return cached[4]
+        with _CACHE_LOCK:
+            cached = _SETTINGS_TOML_CACHE
+            if cached is not None and cached[:4] == key:
+                return cached[4]
         settings_text = _read_bounded_utf8_from_fd(fd, st, _RUSTUP_SETTINGS_FILE_MAX_BYTES)
     except OSError:
         return None
@@ -233,7 +234,8 @@ def _load_rustup_settings(settings_path: Path) -> dict[str, Any] | None:
         parsed = tomllib.loads(settings_text)
     except (tomllib.TOMLDecodeError, RecursionError):
         return None
-    _SETTINGS_TOML_CACHE = (*key, parsed)
+    with _CACHE_LOCK:
+        _SETTINGS_TOML_CACHE = (*key, parsed)
     return parsed
 
 
@@ -317,12 +319,12 @@ def _resolve_rustup_active_toolchain(workspace_root: Path | None = None) -> str 
     return None
 
 
-def _rustup_proxy_has_component(
+def _rustup_component_installed(
     candidate: Path, *, workspace_root: Path | None = None
-) -> bool | None:
-    """Return True/False when toolchain rust-analyzer presence is known, else None (fail-open)."""
+) -> tuple[bool | None, Path | None]:
+    """Return (True/False/None, resolved_toolchain_dir) for *candidate*."""
     if not _is_rustup_proxy_binary(candidate):
-        return None
+        return None, None
     try:
         active = _resolve_rustup_active_toolchain(workspace_root=workspace_root)
         if (
@@ -335,7 +337,7 @@ def _rustup_proxy_has_component(
             or os.path.basename(active) != active
             or active in {".", ".."}
         ):
-            return None
+            return None, None
         toolchains_dir = os.path.abspath(os.path.join(str(_rustup_home_dir()), "toolchains"))
         toolchains_norm = os.path.normcase(toolchains_dir)
         tc_dir: str | None = None
@@ -345,7 +347,7 @@ def _rustup_proxy_has_component(
             os.path.commonpath([toolchains_norm, exact_norm]) != toolchains_norm
             or exact_norm == toolchains_norm
         ):
-            return None
+            return None, None
         if os.path.isdir(exact):
             tc_dir = exact
         elif os.path.isdir(toolchains_dir):
@@ -354,7 +356,7 @@ def _rustup_proxy_has_component(
             with os.scandir(toolchains_dir) as entries:
                 for count, entry in enumerate(entries, start=1):
                     if count > _MAX_TOOLCHAINS_SCAN_ENTRIES:
-                        return None
+                        return None, None
                     if entry.name.startswith(prefix) and entry.is_dir():
                         cand_tc = os.path.abspath(os.path.join(toolchains_dir, entry.name))
                         cand_norm = os.path.normcase(cand_tc)
@@ -362,52 +364,62 @@ def _rustup_proxy_has_component(
                             os.path.commonpath([toolchains_norm, cand_norm]) != toolchains_norm
                             or cand_norm == toolchains_norm
                         ):
-                            return None
+                            return None, None
                         matches.append(cand_tc)
                         if len(matches) > 1:
-                            return None
+                            return None, None
             if len(matches) == 1:
                 tc_dir = matches[0]
         if tc_dir is None:
-            return None
+            return None, None
+        tc_path = Path(tc_dir)
         binary_name = "rust-analyzer.exe" if _is_win() else "rust-analyzer"
         bin_path = os.path.join(tc_dir, "bin", binary_name)
         try:
             st = os.stat(bin_path)
         except (FileNotFoundError, NotADirectoryError):
-            return False
+            return False, tc_path
         except OSError:
-            return None
-        return stat.S_ISREG(st.st_mode)
+            return None, tc_path
+        return stat.S_ISREG(st.st_mode), tc_path
     except OSError:
-        return None
+        return None, None
+
+
+def _rustup_proxy_has_component(
+    candidate: Path, *, workspace_root: Path | None = None
+) -> bool | None:
+    """Return True/False when toolchain rust-analyzer presence is known, else None (fail-open)."""
+    has_component, _ = _rustup_component_installed(candidate, workspace_root=workspace_root)
+    return has_component
 
 
 def _get_win_find_api() -> tuple[Any, Any, Any, Any, int]:
     global _WIN_FIND_API
-    if _WIN_FIND_API is None:
-        import ctypes
-        from ctypes import wintypes
+    with _CACHE_LOCK:
+        if _WIN_FIND_API is None:
+            import ctypes
+            from ctypes import wintypes
 
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        find_first = kernel32.FindFirstFileW
-        find_first.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.WIN32_FIND_DATAW)]
-        find_first.restype = wintypes.HANDLE
-        find_next = kernel32.FindNextFileW
-        find_next.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.WIN32_FIND_DATAW)]
-        find_next.restype = wintypes.BOOL
-        find_close = kernel32.FindClose
-        find_close.argtypes = [wintypes.HANDLE]
-        find_close.restype = wintypes.BOOL
-        invalid_handle = int(wintypes.HANDLE(-1).value or -1)
-        _WIN_FIND_API = (
-            find_first,
-            find_next,
-            find_close,
-            wintypes.WIN32_FIND_DATAW,
-            invalid_handle,
-        )
-    return _WIN_FIND_API
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            find_first = kernel32.FindFirstFileW
+            find_first.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.WIN32_FIND_DATAW)]
+            find_first.restype = wintypes.HANDLE
+            find_next = kernel32.FindNextFileW
+            find_next.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.WIN32_FIND_DATAW)]
+            find_next.restype = wintypes.BOOL
+            find_close = kernel32.FindClose
+            find_close.argtypes = [wintypes.HANDLE]
+            find_close.restype = wintypes.BOOL
+            invalid_handle = int(wintypes.HANDLE(-1).value or -1)
+            _WIN_FIND_API = (
+                find_first,
+                find_next,
+                find_close,
+                wintypes.WIN32_FIND_DATAW,
+                invalid_handle,
+            )
+        return _WIN_FIND_API
 
 
 def _win_find_matching_names(directory: str, stem: str) -> dict[str, str]:
@@ -417,10 +429,10 @@ def _win_find_matching_names(directory: str, stem: str) -> dict[str, str]:
 
     find_first, find_next, find_close, find_data_cls, invalid_handle = _get_win_find_api()
     data = find_data_cls()
+    matches: dict[str, str] = {}
     handle = find_first(os.path.join(directory, f"{stem}.*"), ctypes.byref(data))
     if handle == invalid_handle:
         return {}
-    matches: dict[str, str] = {}
     try:
         while True:
             if (data.dwFileAttributes & 0x10) == 0:
@@ -475,33 +487,23 @@ def _safe_getcwd_norm() -> str:
         return ""
 
 
+def _is_relative_or_drive_relative(entry: str, *, win: bool) -> bool:
+    if not entry:
+        return False
+    cleaned = entry.strip('"') if win else entry
+    if not cleaned:
+        return False
+    if win:
+        return not os.path.isabs(cleaned) or not os.path.splitdrive(cleaned)[0]
+    return not os.path.isabs(cleaned)
+
+
 def _path_has_relative_entry(raw_path: str, *, win: bool) -> bool:
-    cache_key = (raw_path, win)
-    cached = _PATH_HAS_RELATIVE_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
-    has_rel = False
-    for raw_entry in raw_path.split(os.pathsep):
-        if not raw_entry:
-            continue
-        cleaned = raw_entry.strip('"') if win else raw_entry
-        if not cleaned:
-            continue
-        if win:
-            if not os.path.isabs(cleaned) or not os.path.splitdrive(cleaned)[0]:
-                has_rel = True
-                break
-        elif not os.path.isabs(cleaned):
-            has_rel = True
-            break
-    _cache_put(_PATH_HAS_RELATIVE_CACHE, cache_key, has_rel)
-    return has_rel
-
-
-def _compute_cwd_key(raw_path: str, *, win: bool, cwd_norm: str | None = None) -> str:
-    if _path_has_relative_entry(raw_path, win=win):
-        return _safe_getcwd_norm() if cwd_norm is None else cwd_norm
-    return ""
+    return any(
+        _is_relative_or_drive_relative(raw_entry, win=win)
+        for raw_entry in raw_path.split(os.pathsep)
+        if raw_entry
+    )
 
 
 def _parse_path_entries(
@@ -534,34 +536,50 @@ def _cache_put(cache: dict[Any, Any], key: Any, value: Any) -> None:
 
 def _get_win_attr_api() -> tuple[Any, Any]:
     global _WIN_ATTR_API
-    if _WIN_ATTR_API is None:
-        import ctypes
-        from ctypes import wintypes
+    with _CACHE_LOCK:
+        if _WIN_ATTR_API is None:
+            import ctypes
+            from ctypes import wintypes
 
-        class _FileAttrData(ctypes.Structure):
-            _fields_ = [
-                ("dwFileAttributes", wintypes.DWORD),
-                ("ftCreationTime", wintypes.FILETIME),
-                ("ftLastAccessTime", wintypes.FILETIME),
-                ("ftLastWriteTime", wintypes.FILETIME),
-                ("nFileSizeHigh", wintypes.DWORD),
-                ("nFileSizeLow", wintypes.DWORD),
+            class _FileAttrData(ctypes.Structure):
+                _fields_ = [
+                    ("dwFileAttributes", wintypes.DWORD),
+                    ("ftCreationTime", wintypes.FILETIME),
+                    ("ftLastAccessTime", wintypes.FILETIME),
+                    ("ftLastWriteTime", wintypes.FILETIME),
+                    ("nFileSizeHigh", wintypes.DWORD),
+                    ("nFileSizeLow", wintypes.DWORD),
+                ]
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            get_attr_ex = kernel32.GetFileAttributesExW
+            get_attr_ex.argtypes = [
+                wintypes.LPCWSTR,
+                ctypes.c_int,
+                ctypes.POINTER(_FileAttrData),
             ]
-
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        get_attr_ex = kernel32.GetFileAttributesExW
-        get_attr_ex.argtypes = [
-            wintypes.LPCWSTR,
-            ctypes.c_int,
-            ctypes.POINTER(_FileAttrData),
-        ]
-        get_attr_ex.restype = wintypes.BOOL
-        _WIN_ATTR_API = (get_attr_ex, _FileAttrData)
-    return _WIN_ATTR_API
+            get_attr_ex.restype = wintypes.BOOL
+            _WIN_ATTR_API = (get_attr_ex, _FileAttrData)
+        return _WIN_ATTR_API
 
 
-def _stat_sig(path: str, *, follow_symlinks: bool = False) -> tuple[int, int, int, int] | None:
-    if sys.platform == "win32" and not follow_symlinks:
+def _stat_sig(path: str) -> _FileSig | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (
+        st.st_dev,
+        st.st_ino,
+        st.st_mode,
+        getattr(st, "st_file_attributes", 0),
+        st.st_mtime_ns,
+        st.st_size,
+    )
+
+
+def _dir_sig(path: str) -> _DirSig | None:
+    if sys.platform == "win32":
         import ctypes
 
         get_attr_ex, data_cls = _get_win_attr_api()
@@ -571,110 +589,115 @@ def _stat_sig(path: str, *, follow_symlinks: bool = False) -> tuple[int, int, in
         mtime = (int(info.ftLastWriteTime.dwHighDateTime) << 32) | int(
             info.ftLastWriteTime.dwLowDateTime
         )
-        size = (int(info.nFileSizeHigh) << 32) | int(info.nFileSizeLow)
-        return (0, int(info.dwFileAttributes), mtime, size)
+        return (int(info.dwFileAttributes), mtime)
     try:
-        st = os.stat(path) if follow_symlinks else os.lstat(path)
+        st = os.stat(path)
     except OSError:
         return None
-    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+    return (st.st_mode, st.st_mtime_ns)
+
+
+def _find_primary_rust_analyzer_with_index(
+    path_entries: list[str], *, win: bool
+) -> tuple[str | None, int | None]:
+    for idx, entry in enumerate(path_entries):
+        direct = _which_in_dir(entry, "rust-analyzer")
+        if direct:
+            return os.path.abspath(direct), idx
+    exe_name = "rust-analyzer.exe" if win else "rust-analyzer"
+    cargo_bin = _cargo_bin_dir() / exe_name
+    if cargo_bin.is_file() and (win or os.access(cargo_bin, os.X_OK)):
+        return os.path.abspath(str(cargo_bin)), None
+    return None, None
 
 
 def _find_primary_rust_analyzer() -> str | None:
     """Resolve the first rust-analyzer binary on PATH (or CARGO_HOME/bin) without subprocesses."""
     win = _is_win()
-    raw_path = os.environ.get("PATH", "")
-    raw_pathext = (os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD") if win else ""
-    cargo_home_raw = os.environ.get("CARGO_HOME", "")
-    cwd_key = _compute_cwd_key(raw_path, win=win)
-    cache_key = (raw_path, raw_pathext, cargo_home_raw, cwd_key)
-
-    cached = _PRIMARY_RUST_ANALYZER_CACHE.get(cache_key)
-    if cached is not None:
-        cached_ts, cached_val = cached
-        if cached_val is not None:
-            if os.path.isfile(cached_val):
-                return cached_val
-            _PRIMARY_RUST_ANALYZER_CACHE.pop(cache_key, None)
-        elif time.monotonic() - cached_ts < _ALTERNATE_NEGATIVE_TTL_SECONDS:
-            return None
-        else:
-            _PRIMARY_RUST_ANALYZER_CACHE.pop(cache_key, None)
-
-    for entry in _parse_path_entries(raw_path, win=win):
-        direct = _which_in_dir(entry, "rust-analyzer")
-        if direct:
-            direct_abs = os.path.abspath(direct)
-            _cache_put(_PRIMARY_RUST_ANALYZER_CACHE, cache_key, (time.monotonic(), direct_abs))
-            return direct_abs
-
-    exe_name = "rust-analyzer.exe" if win else "rust-analyzer"
-    cargo_bin = _cargo_bin_dir() / exe_name
-    if cargo_bin.is_file():
-        cargo_abs = os.path.abspath(str(cargo_bin))
-        _cache_put(_PRIMARY_RUST_ANALYZER_CACHE, cache_key, (time.monotonic(), cargo_abs))
-        return cargo_abs
-
-    _cache_put(_PRIMARY_RUST_ANALYZER_CACHE, cache_key, (time.monotonic(), None))
-    return None
+    path_entries = _parse_path_entries(os.environ.get("PATH", ""), win=win)
+    resolved, _ = _find_primary_rust_analyzer_with_index(path_entries, win=win)
+    return resolved
 
 
-def _find_alternate_path_rust_analyzer(excluded: Path) -> str | None:
-    """Scan PATH skipping *excluded.parent* for another non-proxy rust-analyzer binary."""
-    win = _is_win()
-    raw_path = os.environ.get("PATH", "")
-    raw_pathext = (os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD") if win else ""
+def _find_alternate_path_rust_analyzer_with_index(
+    excluded: Path,
+    *,
+    path_entries: list[str] | None = None,
+    win: bool | None = None,
+) -> tuple[str | None, int | None]:
+    is_win = _is_win() if win is None else win
+    entries = (
+        _parse_path_entries(os.environ.get("PATH", ""), win=is_win)
+        if path_entries is None
+        else path_entries
+    )
     excluded_dir_norm = os.path.normcase(os.path.abspath(str(excluded.parent)))
-    cwd_key = _compute_cwd_key(raw_path, win=win)
-    cache_key = (raw_path, raw_pathext, excluded_dir_norm, cwd_key)
-
-    cached = _ALTERNATE_RUST_ANALYZER_CACHE.get(cache_key)
-    if cached is not None:
-        cached_ts, cached_val = cached
-        if cached_val is not None:
-            if os.path.isfile(cached_val) and not _is_rustup_proxy_binary(Path(cached_val)):
-                return cached_val
-            _ALTERNATE_RUST_ANALYZER_CACHE.pop(cache_key, None)
-        elif time.monotonic() - cached_ts < _ALTERNATE_NEGATIVE_TTL_SECONDS:
-            return None
-        else:
-            _ALTERNATE_RUST_ANALYZER_CACHE.pop(cache_key, None)
-
-    remaining = _parse_path_entries(raw_path, win=win, excluded_dirs={excluded_dir_norm})
-    for entry in remaining:
+    for idx, entry in enumerate(entries):
+        if os.path.normcase(os.path.abspath(entry)) == excluded_dir_norm:
+            continue
         direct = _which_in_dir(entry, "rust-analyzer")
         if not direct:
             continue
         direct_abs = os.path.abspath(direct)
         if not _is_rustup_proxy_binary(Path(direct_abs)):
-            _cache_put(_ALTERNATE_RUST_ANALYZER_CACHE, cache_key, (time.monotonic(), direct_abs))
-            return direct_abs
-    _cache_put(_ALTERNATE_RUST_ANALYZER_CACHE, cache_key, (time.monotonic(), None))
-    return None
+            return direct_abs, idx
+    return None, None
+
+
+def _find_alternate_path_rust_analyzer(excluded: Path) -> str | None:
+    """Scan PATH skipping *excluded.parent* for another non-proxy rust-analyzer binary."""
+    alt, _ = _find_alternate_path_rust_analyzer_with_index(excluded)
+    return alt
 
 
 def _collect_rustup_watch_paths(
     resolved: str,
     workspace_root: Path | None,
     *,
-    active_toolchain: str | None = None,
-) -> tuple[tuple[str, bool, tuple[int, int, int, int] | None], ...]:
+    is_proxy_related: bool,
+    toolchain_dir: Path | None = None,
+    alternate: str | None = None,
+    preceding_path_dirs: list[str] | tuple[str, ...] = (),
+) -> tuple[tuple[tuple[str, _FileSig | None], ...], tuple[tuple[str, _DirSig | None], ...]]:
     win = _is_win()
+    watched_files: list[tuple[str, _FileSig | None]] = []
+    watched_dirs: list[tuple[str, _DirSig | None]] = []
+    seen_files: set[str] = set()
+    seen_dirs: set[str] = set()
+
+    def _add_file(path_str: str) -> None:
+        norm = os.path.normcase(path_str)
+        if norm not in seen_files:
+            seen_files.add(norm)
+            watched_files.append((path_str, _stat_sig(path_str)))
+
+    def _add_dir(path_str: str) -> None:
+        norm = os.path.normcase(path_str)
+        if norm not in seen_dirs:
+            seen_dirs.add(norm)
+            watched_dirs.append((path_str, _dir_sig(path_str)))
+
+    _add_file(resolved)
+    if alternate is not None:
+        _add_file(alternate)
+    for dir_entry in preceding_path_dirs:
+        _add_dir(dir_entry)
+
+    if not is_proxy_related:
+        return tuple(watched_files), tuple(watched_dirs)
+
     rustup_name = "rustup.exe" if win else "rustup"
-    cargo_rustup = str(_cargo_bin_dir() / rustup_name)
-    watched: list[tuple[str, bool, tuple[int, int, int, int] | None]] = [
-        (resolved, False, _stat_sig(resolved)),
-        (cargo_rustup, False, _stat_sig(cargo_rustup)),
-    ]
+    _add_file(str(_cargo_bin_dir() / rustup_name))
     rustup_home = _rustup_home_dir()
     toolchains_dir = os.path.abspath(os.path.join(str(rustup_home), "toolchains"))
     env_toolchain = (os.environ.get("RUSTUP_TOOLCHAIN") or "").strip()
     if not env_toolchain:
         settings_path = str(rustup_home / "settings.toml")
         settings_sig = _stat_sig(settings_path)
-        watched.append((settings_path, False, settings_sig))
+        seen_files.add(os.path.normcase(settings_path))
+        watched_files.append((settings_path, settings_sig))
         if settings_sig is None:
-            watched.append((str(rustup_home), False, _stat_sig(str(rustup_home))))
+            _add_dir(str(rustup_home))
         try:
             target_str = os.path.abspath(str(workspace_root)) if workspace_root else os.getcwd()
             current_path = Path(target_str).resolve()
@@ -683,77 +706,66 @@ def _collect_rustup_watch_paths(
         if current_path is not None:
             for _ in range(32):
                 dir_str = str(current_path)
-                watched.append((dir_str, False, _stat_sig(dir_str)))
+                _add_dir(dir_str)
                 toml_str = os.path.join(dir_str, "rust-toolchain.toml")
                 toml_sig = _stat_sig(toml_str)
                 if toml_sig is not None:
-                    watched.append((toml_str, False, toml_sig))
+                    seen_files.add(os.path.normcase(toml_str))
+                    watched_files.append((toml_str, toml_sig))
                     break
                 legacy_str = os.path.join(dir_str, "rust-toolchain")
                 legacy_sig = _stat_sig(legacy_str)
                 if legacy_sig is not None:
-                    watched.append((legacy_str, False, legacy_sig))
+                    seen_files.add(os.path.normcase(legacy_str))
+                    watched_files.append((legacy_str, legacy_sig))
                     break
                 parent_path = current_path.parent
                 if parent_path == current_path:
                     break
                 current_path = parent_path
-    active = (
-        active_toolchain
-        if active_toolchain is not None
-        else _resolve_rustup_active_toolchain(workspace_root=workspace_root)
-    )
-    if (
-        active
-        and not os.path.isabs(active)
-        and "/" not in active
-        and "\\" not in active
-        and ":" not in active
-        and not os.path.splitdrive(active)[0]
-        and os.path.basename(active) == active
-        and active not in {".", ".."}
-    ):
+
+    if toolchain_dir is not None:
         binary_name = "rust-analyzer.exe" if win else "rust-analyzer"
-        exact = os.path.abspath(os.path.join(toolchains_dir, active))
-        if os.path.isdir(exact):
-            tc_bin = os.path.join(exact, "bin", binary_name)
-            tc_follow = sys.platform != "win32" or os.path.islink(tc_bin)
-            watched.append((tc_bin, tc_follow, _stat_sig(tc_bin, follow_symlinks=tc_follow)))
-        else:
-            watched.append((toolchains_dir, False, _stat_sig(toolchains_dir)))
-    else:
-        watched.append((toolchains_dir, False, _stat_sig(toolchains_dir)))
-    return tuple(watched)
+        _add_dir(str(toolchain_dir))
+        _add_file(str(toolchain_dir / "bin" / binary_name))
+    _add_dir(toolchains_dir)
+    return tuple(watched_files), tuple(watched_dirs)
 
 
 def _watched_paths_valid(
-    watched: tuple[tuple[str, bool, tuple[int, int, int, int] | None], ...],
+    watched_files: tuple[tuple[str, _FileSig | None], ...],
+    watched_dirs: tuple[tuple[str, _DirSig | None], ...],
 ) -> bool:
+    for path, expected_file in watched_files:
+        if _stat_sig(path) != expected_file:
+            return False
     if sys.platform == "win32":
+        if not watched_dirs:
+            return True
         import ctypes
 
         get_attr_ex, data_cls = _get_win_attr_api()
         info = data_cls()
         buf = ctypes.byref(info)
-        for path, follow, expected in watched:
-            if not follow:
-                if not get_attr_ex(path, 0, buf):
-                    if expected is not None:
-                        return False
-                else:
-                    mtime = (int(info.ftLastWriteTime.dwHighDateTime) << 32) | int(
-                        info.ftLastWriteTime.dwLowDateTime
-                    )
-                    size = (int(info.nFileSizeHigh) << 32) | int(info.nFileSizeLow)
-                    if (0, int(info.dwFileAttributes), mtime, size) != expected:
-                        return False
-            elif _stat_sig(path, follow_symlinks=True) != expected:
-                return False
+        for path, expected_dir in watched_dirs:
+            if not get_attr_ex(path, 0, buf):
+                if expected_dir is not None:
+                    return False
+            else:
+                mtime = (int(info.ftLastWriteTime.dwHighDateTime) << 32) | int(
+                    info.ftLastWriteTime.dwLowDateTime
+                )
+                if (int(info.dwFileAttributes), mtime) != expected_dir:
+                    return False
         return True
-    for path, follow, expected in watched:
-        if _stat_sig(path, follow_symlinks=follow) != expected:
+    for path, expected_dir in watched_dirs:
+        if _dir_sig(path) != expected_dir:
             return False
     return True
+
+
+def _has_exec_permission(path: str) -> bool:
+    return os.name == "nt" or os.access(path, os.X_OK)
 
 
 def _resolve_rust_analyzer_path_state(
@@ -766,59 +778,104 @@ def _resolve_rust_analyzer_path_state(
     cargo_home_raw = os.environ.get("CARGO_HOME", "")
     rustup_home_raw = os.environ.get("RUSTUP_HOME", "")
     rustup_toolchain_raw = os.environ.get("RUSTUP_TOOLCHAIN", "")
-    if workspace_root is None:
-        ws_key = _safe_getcwd_norm()
-        cwd_key = _compute_cwd_key(raw_path, win=win, cwd_norm=ws_key)
-    else:
-        ws_key = os.path.normcase(os.path.abspath(str(workspace_root)))
-        cwd_key = _compute_cwd_key(raw_path, win=win)
+    cargo_bin_abs = os.path.normcase(os.path.abspath(str(_cargo_bin_dir())))
+    rustup_home_abs = os.path.normcase(os.path.abspath(str(_rustup_home_dir())))
+    ws_key = (
+        _safe_getcwd_norm()
+        if workspace_root is None
+        else os.path.normcase(os.path.abspath(str(workspace_root)))
+    )
+    has_relative = (
+        workspace_root is None
+        or _is_relative_or_drive_relative(str(workspace_root), win=win)
+        or _is_relative_or_drive_relative(cargo_home_raw, win=win)
+        or _is_relative_or_drive_relative(rustup_home_raw, win=win)
+        or _path_has_relative_entry(raw_path, win=win)
+    )
+    cwd_key = _safe_getcwd_norm() if has_relative else ""
     cache_key = (
         raw_path,
         raw_pathext,
-        cargo_home_raw,
-        rustup_home_raw,
+        cargo_bin_abs,
+        rustup_home_abs,
         rustup_toolchain_raw,
         ws_key,
         cwd_key,
     )
 
-    cached = _RUST_PATH_STATE_CACHE.get(cache_key)
-    if cached is not None:
-        cached_ts, cached_primary, cached_broken_proxy, cached_alt, watched = cached
-        if cached_primary is None:
-            if time.monotonic() - cached_ts < _ALTERNATE_NEGATIVE_TTL_SECONDS:
-                return None, False
-            _RUST_PATH_STATE_CACHE.pop(cache_key, None)
-        elif _watched_paths_valid(watched):
-            if not cached_broken_proxy:
-                return cached_primary, False
-            if cached_alt is not None:
-                if os.path.isfile(cached_alt) and not _is_rustup_proxy_binary(Path(cached_alt)):
-                    return cached_alt, False
+    with _CACHE_LOCK:
+        cached = _RUST_PATH_STATE_CACHE.get(cache_key)
+        if cached is not None:
+            (
+                cached_ts,
+                cached_primary,
+                cached_broken_proxy,
+                cached_alt,
+                watched_files,
+                watched_dirs,
+            ) = cached
+            if cached_primary is None:
+                if time.monotonic() - cached_ts < _ALTERNATE_NEGATIVE_TTL_SECONDS:
+                    return None, False
                 _RUST_PATH_STATE_CACHE.pop(cache_key, None)
-            elif time.monotonic() - cached_ts < _ALTERNATE_NEGATIVE_TTL_SECONDS:
-                return None, True
+            elif _watched_paths_valid(watched_files, watched_dirs):
+                if not cached_broken_proxy:
+                    if _has_exec_permission(cached_primary):
+                        return cached_primary, False
+                    _RUST_PATH_STATE_CACHE.pop(cache_key, None)
+                elif cached_alt is not None:
+                    if _has_exec_permission(cached_alt):
+                        return cached_alt, False
+                    _RUST_PATH_STATE_CACHE.pop(cache_key, None)
+                elif time.monotonic() - cached_ts < _ALTERNATE_NEGATIVE_TTL_SECONDS:
+                    return None, True
+                else:
+                    _RUST_PATH_STATE_CACHE.pop(cache_key, None)
             else:
                 _RUST_PATH_STATE_CACHE.pop(cache_key, None)
-        else:
-            _RUST_PATH_STATE_CACHE.pop(cache_key, None)
 
-    resolved = _find_primary_rust_analyzer()
+    path_entries = _parse_path_entries(raw_path, win=win)
+    resolved, primary_idx = _find_primary_rust_analyzer_with_index(path_entries, win=win)
     if resolved is None:
-        _cache_put(_RUST_PATH_STATE_CACHE, cache_key, (time.monotonic(), None, False, None, ()))
+        with _CACHE_LOCK:
+            _cache_put(
+                _RUST_PATH_STATE_CACHE,
+                cache_key,
+                (time.monotonic(), None, False, None, (), ()),
+            )
         return None, False
 
-    has_comp = _rustup_proxy_has_component(Path(resolved), workspace_root=workspace_root)
-    broken_proxy = has_comp is False
-    watched = _collect_rustup_watch_paths(resolved, workspace_root)
-    alternate: str | None = None
-    if broken_proxy:
-        alternate = _find_alternate_path_rust_analyzer(Path(resolved))
-    _cache_put(
-        _RUST_PATH_STATE_CACHE,
-        cache_key,
-        (time.monotonic(), resolved, broken_proxy, alternate, watched),
+    has_comp, toolchain_dir = _rustup_component_installed(
+        Path(resolved), workspace_root=workspace_root
     )
+    broken_proxy = has_comp is False
+    alternate: str | None = None
+    alt_idx: int | None = None
+    if broken_proxy:
+        alternate, alt_idx = _find_alternate_path_rust_analyzer_with_index(
+            Path(resolved), path_entries=path_entries, win=win
+        )
+
+    preceding_dirs: list[str] = []
+    if not broken_proxy:
+        preceding_dirs = path_entries[:primary_idx] if primary_idx is not None else path_entries
+    elif alternate is not None and alt_idx is not None:
+        preceding_dirs = path_entries[:alt_idx]
+
+    watched_files, watched_dirs = _collect_rustup_watch_paths(
+        resolved,
+        workspace_root,
+        is_proxy_related=has_comp is not None,
+        toolchain_dir=toolchain_dir,
+        alternate=alternate,
+        preceding_path_dirs=preceding_dirs,
+    )
+    with _CACHE_LOCK:
+        _cache_put(
+            _RUST_PATH_STATE_CACHE,
+            cache_key,
+            (time.monotonic(), resolved, broken_proxy, alternate, watched_files, watched_dirs),
+        )
     if broken_proxy:
         if alternate is not None:
             return alternate, False

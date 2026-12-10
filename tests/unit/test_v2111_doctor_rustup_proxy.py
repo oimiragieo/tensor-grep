@@ -60,7 +60,7 @@ def _setup_broken_rustup_proxy(
     managed_root.mkdir(exist_ok=True)
     monkeypatch.setenv("CARGO_HOME", str(cargo_home))
     monkeypatch.setenv("RUSTUP_HOME", str(rustup_home))
-    monkeypatch.setenv("TG_MANAGED_LSP_ROOT", str(managed_root))
+    monkeypatch.setenv("TENSOR_GREP_LSP_PROVIDER_HOME", str(managed_root))
     monkeypatch.setenv("PATH", str(cargo_bin))
     monkeypatch.delenv("RUSTUP_TOOLCHAIN", raising=False)
 
@@ -110,7 +110,7 @@ def test_provider_status_reports_missing_rust_analyzer_when_no_proxy_exists(
 
     monkeypatch.setenv("CARGO_HOME", str(cargo_home))
     monkeypatch.setenv("RUSTUP_HOME", str(rustup_home))
-    monkeypatch.setenv("TG_MANAGED_LSP_ROOT", str(managed_root))
+    monkeypatch.setenv("TENSOR_GREP_LSP_PROVIDER_HOME", str(managed_root))
     monkeypatch.setenv("PATH", str(empty_bin))
     monkeypatch.delenv("RUSTUP_TOOLCHAIN", raising=False)
     monkeypatch.chdir(tmp_path)
@@ -149,3 +149,62 @@ def test_doctor_apply_lsp_missing_component_remediation_is_idempotent_on_proxy_s
     assert updated["not_lsp_proof_reason"] == first_reason
     assert updated["lsp_missing_component_remediation"] == first_remediation
     assert updated["not_lsp_proof_reason"].count("rustup component add rust-analyzer") == 1
+
+
+def test_deeply_nested_document_symbol_probe_fails_closed_without_recursion_error(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import tensor_grep.cli.lsp_external_provider as external_provider
+
+    nested: dict[str, Any] = {"name": "tg_lsp_health_probe", "children": []}
+    current = nested
+    for idx in range(1200):
+        child: dict[str, Any] = {"name": f"sym_{idx}", "children": []}
+        current["children"] = [child]
+        current = child
+
+    class _FakeClient:
+        request_timeout_seconds = 5.0
+        initialize_timeout_seconds = 5.0
+        stop_grace_seconds: float | None = None
+        containment_error: str | None = None
+        teardown_error: str | None = None
+
+        def start(self) -> None:
+            return None
+
+        def current_session(self) -> Any:
+            return type("Session", (), {"lsp_provider_response": True})()
+
+        def ensure_document(self, **_kwargs: Any) -> None:
+            return None
+
+        def status(self) -> dict[str, Any]:
+            return {
+                "language": "python",
+                "workspace_root": str(tmp_path),
+                "available": True,
+                "running": True,
+                "initialized": True,
+                "capabilities": {},
+                "last_error": None,
+                "lsp_provider_response": True,
+            }
+
+        def stop(self) -> None:
+            return None
+
+    monkeypatch.setattr(external_provider, "proof_request", lambda *_a, **_kw: [nested])
+
+    status = ExternalLSPProviderManager()._verified_provider_status(
+        client=_FakeClient(),  # type: ignore[arg-type]
+        language="python",
+        workspace_root=tmp_path,
+        probe_timeout_seconds=5.0,
+        stop_after_probe=True,
+    )
+
+    assert status["health_status"] == "unhealthy"
+    assert status["lsp_proof"] is False
+    assert "nesting/node limit" in str(status["last_error"])

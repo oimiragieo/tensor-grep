@@ -484,3 +484,81 @@ def test_defs_no_match_kotlin_repo_still_emits_text_regex_fallback(
     assert "lsp_hint" in defs_payload
     assert "kotlin" in defs_payload["lsp_hint"]
     assert "(using text/regex fallback)" in defs_payload["lsp_hint"]
+
+
+def test_resolve_lsp_command_rust_single_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensor_grep.cli import lsp_provider_setup as provider_setup
+    from tensor_grep.cli import rustup_proxy
+
+    rustup_proxy.clear_rustup_proxy_caches()
+    _forbid_subprocesses(monkeypatch)
+    empty_bin = tmp_path / "empty_bin"
+    empty_bin.mkdir()
+    empty_managed = tmp_path / "empty_managed"
+    empty_managed.mkdir()
+    monkeypatch.setenv("PATH", str(empty_bin))
+    monkeypatch.setenv("CARGO_HOME", str(tmp_path / "cargo"))
+    monkeypatch.setenv("RUSTUP_HOME", str(tmp_path / "rustup"))
+    monkeypatch.setenv("TENSOR_GREP_LSP_PROVIDER_HOME", str(empty_managed))
+    monkeypatch.delenv("RUSTUP_TOOLCHAIN", raising=False)
+
+    calls = 0
+    orig_state = rustup_proxy._resolve_rust_analyzer_path_state
+
+    def _counting_state(workspace_root: Path | None = None) -> tuple[str | None, bool]:
+        nonlocal calls
+        calls += 1
+        return orig_state(workspace_root=workspace_root)
+
+    monkeypatch.setattr(rustup_proxy, "_resolve_rust_analyzer_path_state", _counting_state)
+    resolved = lsp_hints.resolve_lsp_command(
+        "rust", managed_root=empty_managed, workspace_root=tmp_path
+    )
+    assert resolved["available"] is False
+    assert calls == 1
+    assert provider_setup.canonical_language("rust") == "rust"
+
+
+def test_extract_matched_result_paths_handles_deep_and_cyclic_payloads_without_recursion_error() -> (
+    None
+):
+    deep_root: dict[str, Any] = {"file": "root.py", "references": []}
+    cur = deep_root
+    for idx in range(1200):
+        nxt: dict[str, Any] = {"file": f"nested_{idx}.py", "references": []}
+        cur["references"] = [nxt]
+        cur = nxt
+
+    deep_paths = lsp_hints._extract_matched_result_paths({"definitions": [deep_root]})
+    assert "root.py" in deep_paths
+    assert len(deep_paths) <= 33  # bounded by _MAX_MATCHED_RESULT_DEPTH = 32
+
+    cyclic_a: dict[str, Any] = {"file": "a.py"}
+    cyclic_b: dict[str, Any] = {"file": "b.py", "callers": [cyclic_a]}
+    cyclic_a["references"] = [cyclic_b]
+    cyclic_paths = lsp_hints._extract_matched_result_paths({"definitions": [cyclic_a]})
+    assert cyclic_paths == ["a.py", "b.py"]
+
+
+def test_refs_real_go_and_kotlin_fixture_is_truthful_without_false_kotlin_refs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _forbid_subprocesses(monkeypatch)
+    _mock_availability(monkeypatch, set())
+    (tmp_path / "main.go").write_text(
+        "package main\n\nfunc calcMix(x int) int {\n\treturn x + 1\n}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "Main.kt").write_text(
+        "fun caller(): Int = calcMix(41)\n",
+        encoding="utf-8",
+    )
+
+    payload = build_symbol_refs("calcMix", tmp_path)
+    assert any(str(item.get("file", "")).endswith("main.go") for item in payload["definitions"])
+    assert any(gap.get("language") == "kotlin" for gap in payload.get("resolution_gaps", []))
+    assert "lsp_hint" in payload
+    assert "go" in payload["lsp_hint"]
+    assert "tree-sitter fallback" in payload["lsp_hint"]

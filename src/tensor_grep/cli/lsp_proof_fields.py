@@ -176,17 +176,34 @@ def build_available_unverified_provider_status(
     )
 
 
+_MAX_DOCUMENT_SYMBOL_DEPTH = 64
+_MAX_DOCUMENT_SYMBOL_NODES = 10_000
+
+
 def _document_symbol_names(result: object) -> list[str]:
-    names: list[str] = []
     if not isinstance(result, list):
-        return names
-    for item in result:
+        return []
+    names: list[str] = []
+    stack: list[tuple[object, int]] = [(item, 0) for item in reversed(result)]
+    nodes_visited = 0
+    while stack:
+        item, depth = stack.pop()
+        nodes_visited += 1
+        if nodes_visited > _MAX_DOCUMENT_SYMBOL_NODES:
+            raise ValueError("documentSymbol response exceeded nesting/node limit")
         if not isinstance(item, dict):
             continue
+        if depth > _MAX_DOCUMENT_SYMBOL_DEPTH:
+            raise ValueError("documentSymbol response exceeded nesting/node limit")
         name = item.get("name")
         if isinstance(name, str):
             names.append(name)
-        names.extend(_document_symbol_names(item.get("children")))
+        children = item.get("children")
+        if isinstance(children, list) and children:
+            if depth + 1 > _MAX_DOCUMENT_SYMBOL_DEPTH:
+                raise ValueError("documentSymbol response exceeded nesting/node limit")
+            for child in reversed(children):
+                stack.append((child, depth + 1))
     return names
 
 

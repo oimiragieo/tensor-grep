@@ -132,11 +132,13 @@ _LANGUAGE_ORDER = [
 
 def managed_provider_root(root_override: Path | None = None) -> Path:
     if root_override is not None:
-        return root_override.expanduser().resolve()
+        return Path(os.path.realpath(os.path.expanduser(str(root_override))))
     configured = os.environ.get(_MANAGED_PROVIDER_HOME_ENV_VAR)
     if configured:
-        return _resolve_cached_managed_root(configured)
-    return _resolve_cached_managed_root(None)
+        return Path(os.path.realpath(os.path.expanduser(configured)))
+    return Path(
+        os.path.realpath(os.path.join(os.path.expanduser("~"), ".tensor-grep", "providers"))
+    )
 
 
 def supported_lsp_languages() -> list[str]:
@@ -1024,10 +1026,13 @@ def resolved_provider_command(
     managed_root: Path | None = None,
     workspace_root: Path | None = None,
 ) -> list[str] | None:
-    managed = managed_provider_command(language, managed_root=managed_root)
-    if managed is not None:
-        return managed
-    return path_provider_command(language, workspace_root=workspace_root)
+    command, _, _ = _resolve_provider_state(
+        language, managed_root=managed_root, workspace_root=workspace_root
+    )
+    return command
+
+
+_DEFAULT_RESOLVED_PROVIDER_COMMAND = resolved_provider_command
 
 
 def managed_provider_env(
@@ -1217,41 +1222,12 @@ _RUSTUP_PROXY_REMEDIATION = (
 )
 
 
-_MANAGED_PROVIDER_ROOT_CACHE: dict[tuple[str, str], Path] = {}
-
-
-def _resolve_cached_managed_root(configured: str | None) -> Path:
-    raw = (
-        Path(configured).expanduser()
-        if configured
-        else (Path.home() / ".tensor-grep" / "providers")
-    )
-    raw_str = str(raw)
-    cwd_key = os.getcwd() if not raw.is_absolute() else ""
-    cache_key = (raw_str, cwd_key)
-    cached = _MANAGED_PROVIDER_ROOT_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
-    resolved = raw.resolve()
-    if len(_MANAGED_PROVIDER_ROOT_CACHE) >= 16:
-        _MANAGED_PROVIDER_ROOT_CACHE.pop(next(iter(_MANAGED_PROVIDER_ROOT_CACHE)))
-    _MANAGED_PROVIDER_ROOT_CACHE[cache_key] = resolved
-    return resolved
-
-
-_RUST_PATH_CALL_SEQ = 0
-_LAST_RUST_BROKEN_PROXY = False
-
-
 def _resolve_rust_path_command(
     workspace_root: Path | None = None,
 ) -> tuple[list[str] | None, bool]:
-    global _RUST_PATH_CALL_SEQ, _LAST_RUST_BROKEN_PROXY
     from tensor_grep.cli.rustup_proxy import _resolve_rust_analyzer_path_state
 
     resolved, broken_proxy = _resolve_rust_analyzer_path_state(workspace_root=workspace_root)
-    _RUST_PATH_CALL_SEQ += 1
-    _LAST_RUST_BROKEN_PROXY = broken_proxy
     if resolved is None:
         return None, broken_proxy
     return _provider_args(resolved, "rust"), False
@@ -1262,6 +1238,29 @@ def _resolve_rust_path_binary(*, workspace_root: Path | None = None) -> str | No
     return command[0] if command else None
 
 
+def _resolve_provider_state(
+    language: str,
+    *,
+    managed_root: Path | None = None,
+    workspace_root: Path | None = None,
+) -> tuple[list[str] | None, str, str | None]:
+    normalized = canonical_language(language)
+    managed = managed_provider_command(normalized, managed_root=managed_root)
+    if managed is not None:
+        return managed, "managed", None
+    if normalized == "rust":
+        command, broken_proxy = _resolve_rust_path_command(workspace_root=workspace_root)
+        if command is not None:
+            return command, "path", None
+        if broken_proxy:
+            return None, "rustup_proxy_missing_component", _RUSTUP_PROXY_REMEDIATION
+        return None, "missing", None
+    command = path_provider_command(normalized, workspace_root=workspace_root)
+    if command is not None:
+        return command, "path", None
+    return None, "missing", None
+
+
 def inspect_provider_command(
     language: str,
     *,
@@ -1269,8 +1268,17 @@ def inspect_provider_command(
     workspace_root: Path | None = None,
 ) -> dict[str, Any]:
     normalized = canonical_language(language)
+    if resolved_provider_command is _DEFAULT_RESOLVED_PROVIDER_COMMAND:
+        command, command_source, remediation = _resolve_provider_state(
+            normalized, managed_root=managed_root, workspace_root=workspace_root
+        )
+        return {
+            "command": command,
+            "available": command is not None,
+            "command_source": command_source,
+            "remediation": remediation,
+        }
     root = managed_provider_root(managed_root)
-    seq_before = _RUST_PATH_CALL_SEQ
     if _accepts_kwarg(resolved_provider_command, "workspace_root"):
         command = resolved_provider_command(
             normalized, managed_root=managed_root, workspace_root=workspace_root
@@ -1285,10 +1293,7 @@ def inspect_provider_command(
             "remediation": None,
         }
     if normalized == "rust":
-        if _RUST_PATH_CALL_SEQ != seq_before:
-            broken_proxy = _LAST_RUST_BROKEN_PROXY
-        else:
-            _, broken_proxy = _resolve_rust_path_command(workspace_root=workspace_root)
+        _, broken_proxy = _resolve_rust_path_command(workspace_root=workspace_root)
         if broken_proxy:
             return {
                 "command": None,

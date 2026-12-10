@@ -25,6 +25,9 @@ _DARWIN_SWIFT_PATHS: tuple[str, ...] = (
     "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/sourcekit-lsp",
     "/Library/Developer/CommandLineTools/usr/bin/sourcekit-lsp",
 )
+_DEFAULT_RESOLVED_PROVIDER_COMMAND = resolved_provider_command
+_MAX_MATCHED_RESULT_DEPTH = 32
+_MAX_MATCHED_RESULT_NODES = 10_000
 
 
 def _accepts_kwarg(func: Any, name: str) -> bool:
@@ -64,17 +67,42 @@ def resolve_lsp_command(
                 }
             command = [found] if found else None
         else:
-            if _accepts_kwarg(resolved_provider_command, "workspace_root"):
-                command = resolved_provider_command(
-                    normalized, managed_root=managed_root, workspace_root=workspace_root
-                )
+            if resolved_provider_command is not _DEFAULT_RESOLVED_PROVIDER_COMMAND:
+                if _accepts_kwarg(resolved_provider_command, "workspace_root"):
+                    command = resolved_provider_command(
+                        normalized, managed_root=managed_root, workspace_root=workspace_root
+                    )
+                else:
+                    command = resolved_provider_command(normalized, managed_root=managed_root)
+                if command is None and normalized == "rust":
+                    inspection = (
+                        inspect_provider_command(
+                            "rust", managed_root=managed_root, workspace_root=workspace_root
+                        )
+                        if _accepts_kwarg(inspect_provider_command, "workspace_root")
+                        else inspect_provider_command("rust", managed_root=managed_root)
+                    )
+                    if inspection["command_source"] == "rustup_proxy_missing_component":
+                        return {
+                            "language": normalized,
+                            "available": False,
+                            "command": None,
+                            "command_source": inspection["command_source"],
+                            "remediation": inspection["remediation"],
+                        }
             else:
-                command = resolved_provider_command(normalized, managed_root=managed_root)
-            if command is None and normalized == "rust":
-                inspection = inspect_provider_command(
-                    "rust", managed_root=managed_root, workspace_root=workspace_root
+                inspection = (
+                    inspect_provider_command(
+                        normalized, managed_root=managed_root, workspace_root=workspace_root
+                    )
+                    if _accepts_kwarg(inspect_provider_command, "workspace_root")
+                    else inspect_provider_command(normalized, managed_root=managed_root)
                 )
-                if inspection["command_source"] == "rustup_proxy_missing_component":
+                command = inspection["command"]
+                if (
+                    not inspection["available"]
+                    and inspection["command_source"] == "rustup_proxy_missing_component"
+                ):
                     return {
                         "language": normalized,
                         "available": False,
@@ -223,22 +251,46 @@ def _extract_matched_result_paths(payload: dict[str, Any]) -> list[str]:
     """Return deduplicated file paths from matched definitions, references, and callers."""
     paths: list[str] = []
     seen: set[str] = set()
+    seen_ids: set[int] = set()
+    stack: list[tuple[object, int]] = []
+    for key in ("callers", "references", "definitions"):
+        items = payload.get(key)
+        if isinstance(items, list):
+            stack.append((items, 0))
 
-    def _collect_from_items(items: object) -> None:
-        if not isinstance(items, list):
-            return
-        for item in items:
-            if not isinstance(item, dict):
+    nodes_visited = 0
+    while stack:
+        current, depth = stack.pop()
+        if isinstance(current, list):
+            current_id = id(current)
+            if current_id in seen_ids:
                 continue
-            file_path = item.get("file")
-            if isinstance(file_path, str) and file_path and file_path not in seen:
-                seen.add(file_path)
-                paths.append(file_path)
-            for nested_key in ("references", "callers"):
-                _collect_from_items(item.get(nested_key))
-
-    for key in ("definitions", "references", "callers"):
-        _collect_from_items(payload.get(key))
+            seen_ids.add(current_id)
+            if depth > _MAX_MATCHED_RESULT_DEPTH:
+                continue
+            for item in reversed(current):
+                if isinstance(item, dict):
+                    stack.append((item, depth))
+            continue
+        if not isinstance(current, dict):
+            continue
+        current_id = id(current)
+        if current_id in seen_ids:
+            continue
+        seen_ids.add(current_id)
+        nodes_visited += 1
+        if nodes_visited > _MAX_MATCHED_RESULT_NODES:
+            break
+        file_path = current.get("file")
+        if isinstance(file_path, str) and file_path and file_path not in seen:
+            seen.add(file_path)
+            paths.append(file_path)
+        if depth >= _MAX_MATCHED_RESULT_DEPTH:
+            continue
+        for nested_key in ("callers", "references"):
+            nested = current.get(nested_key)
+            if isinstance(nested, list):
+                stack.append((nested, depth + 1))
     return paths
 
 

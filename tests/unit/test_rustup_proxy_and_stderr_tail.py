@@ -744,18 +744,20 @@ def test_alternate_path_cache_coherency_across_env_cwd_deletion_and_ttl(
         return real_which_in_dir(directory, stem)
 
     monkeypatch.setattr(rustup_proxy, "_which_in_dir", _counting_which_in_dir)
-    first = rustup_proxy._find_alternate_path_rust_analyzer(ra_proxy)
+    first, broken = rustup_proxy._resolve_rust_analyzer_path_state(workspace_root=tmp_path)
+    assert broken is False
     assert first is not None and os.path.normcase(first) == os.path.normcase(str(bin_a))
     initial_scans = scan_calls
     assert initial_scans >= 1
     for _ in range(100):
-        warm = rustup_proxy._find_alternate_path_rust_analyzer(ra_proxy)
+        warm, warm_broken = rustup_proxy._resolve_rust_analyzer_path_state(workspace_root=tmp_path)
+        assert warm_broken is False
         assert warm == first
     assert scan_calls == initial_scans
 
     # 2. PATH change invalidates cache immediately.
     monkeypatch.setenv("PATH", os.pathsep.join([str(cargo_bin), str(alt_b)]))
-    second = rustup_proxy._find_alternate_path_rust_analyzer(ra_proxy)
+    second, _ = rustup_proxy._resolve_rust_analyzer_path_state(workspace_root=tmp_path)
     assert second is not None and os.path.normcase(second) == os.path.normcase(str(bin_b))
     assert scan_calls > initial_scans
 
@@ -764,9 +766,15 @@ def test_alternate_path_cache_coherency_across_env_cwd_deletion_and_ttl(
         bin_a.unlink()
         monkeypatch.setenv("PATH", os.pathsep.join([str(cargo_bin), str(alt_a)]))
         monkeypatch.setenv("PATHEXT", ".EXE")
-        assert rustup_proxy._find_alternate_path_rust_analyzer(ra_proxy) is None
+        assert rustup_proxy._resolve_rust_analyzer_path_state(workspace_root=tmp_path) == (
+            None,
+            True,
+        )
         monkeypatch.setenv("PATHEXT", ".CMD;.EXE")
-        re_enabled = rustup_proxy._find_alternate_path_rust_analyzer(ra_proxy)
+        re_enabled, re_broken = rustup_proxy._resolve_rust_analyzer_path_state(
+            workspace_root=tmp_path
+        )
+        assert re_broken is False
         assert re_enabled is not None
         assert os.path.normcase(re_enabled) == os.path.normcase(str(cmd_a))
         bin_a = _make_executable(alt_a / "rust-analyzer.exe", b"ALT-A-EXE")
@@ -775,11 +783,10 @@ def test_alternate_path_cache_coherency_across_env_cwd_deletion_and_ttl(
     monkeypatch.setenv("PATH", os.pathsep.join([str(cargo_bin), str(alt_a), str(alt_b)]))
     if provider_setup.is_windows():
         monkeypatch.setenv("PATHEXT", ".EXE")
-    assert os.path.normcase(str(rustup_proxy._find_alternate_path_rust_analyzer(ra_proxy))) == (
-        os.path.normcase(str(bin_a))
-    )
+    current_bin, _ = rustup_proxy._resolve_rust_analyzer_path_state(workspace_root=tmp_path)
+    assert os.path.normcase(str(current_bin)) == os.path.normcase(str(bin_a))
     bin_a.unlink()
-    rescanned = rustup_proxy._find_alternate_path_rust_analyzer(ra_proxy)
+    rescanned, _ = rustup_proxy._resolve_rust_analyzer_path_state(workspace_root=tmp_path)
     assert rescanned is not None and os.path.normcase(rescanned) == os.path.normcase(str(bin_b))
 
     # 5. Relative PATH entry uses cwd in cache key; chdir invalidates cleanly.
@@ -789,34 +796,35 @@ def test_alternate_path_cache_coherency_across_env_cwd_deletion_and_ttl(
     rel_two = _make_executable(ws_two / "rel_tools" / _exe_name("rust-analyzer"), b"REL-2")
     monkeypatch.setenv("PATH", os.pathsep.join([str(cargo_bin), "rel_tools"]))
     monkeypatch.chdir(ws_one)
-    hit_one = rustup_proxy._find_alternate_path_rust_analyzer(ra_proxy)
+    hit_one, _ = rustup_proxy._resolve_rust_analyzer_path_state(workspace_root=tmp_path)
     assert hit_one is not None and os.path.normcase(hit_one) == os.path.normcase(str(rel_one))
     monkeypatch.chdir(ws_two)
-    hit_two = rustup_proxy._find_alternate_path_rust_analyzer(ra_proxy)
+    hit_two, _ = rustup_proxy._resolve_rust_analyzer_path_state(workspace_root=tmp_path)
     assert hit_two is not None and os.path.normcase(hit_two) == os.path.normcase(str(rel_two))
 
-    # 6. Negative cache respects TTL and rescans once expired.
+    # 6. Negative alternate cache respects TTL and rescans once expired.
     empty_dir = tmp_path / "empty_alt"
     empty_dir.mkdir()
     now = [100.0]
     monkeypatch.setattr(rustup_proxy.time, "monotonic", lambda: now[0])
     monkeypatch.setenv("PATH", os.pathsep.join([str(cargo_bin), str(empty_dir)]))
-    assert rustup_proxy._find_alternate_path_rust_analyzer(ra_proxy) is None
+    assert rustup_proxy._resolve_rust_analyzer_path_state(workspace_root=tmp_path) == (None, True)
     late_bin = _make_executable(empty_dir / _exe_name("rust-analyzer"), b"LATE-ALT")
     now[0] += rustup_proxy._ALTERNATE_NEGATIVE_TTL_SECONDS / 2.0
-    assert rustup_proxy._find_alternate_path_rust_analyzer(ra_proxy) is None
+    assert rustup_proxy._resolve_rust_analyzer_path_state(workspace_root=tmp_path) == (None, True)
     now[0] += rustup_proxy._ALTERNATE_NEGATIVE_TTL_SECONDS
-    after_ttl = rustup_proxy._find_alternate_path_rust_analyzer(ra_proxy)
+    after_ttl, after_broken = rustup_proxy._resolve_rust_analyzer_path_state(
+        workspace_root=tmp_path
+    )
+    assert after_broken is False
     assert after_ttl is not None and os.path.normcase(after_ttl) == os.path.normcase(str(late_bin))
 
     # 7. Cache size stays bounded by _ALTERNATE_CACHE_MAX_ENTRIES.
     for idx in range(rustup_proxy._ALTERNATE_CACHE_MAX_ENTRIES + 6):
         monkeypatch.setenv("PATH", os.pathsep.join([str(cargo_bin), str(tmp_path / f"miss_{idx}")]))
-        rustup_proxy._find_alternate_path_rust_analyzer(ra_proxy)
-    assert (
-        len(rustup_proxy._ALTERNATE_RUST_ANALYZER_CACHE)
-        <= rustup_proxy._ALTERNATE_CACHE_MAX_ENTRIES
-    )
+        rustup_proxy._resolve_rust_analyzer_path_state(workspace_root=tmp_path)
+    assert len(rustup_proxy._RUST_PATH_STATE_CACHE) <= rustup_proxy._ALTERNATE_CACHE_MAX_ENTRIES
+    assert ra_proxy.is_file()
 
 
 def test_rust_provider_inspection_avoids_redundant_scans_and_respects_env_changes(
@@ -846,6 +854,7 @@ def test_rust_provider_inspection_avoids_redundant_scans_and_respects_env_change
 
     resolved = lsp_hints.resolve_lsp_command("rust", workspace_root=tmp_path)
     assert resolved["command_source"] == "rustup_proxy_missing_component"
+    assert state_calls == 2
 
     # Changing TENSOR_GREP_LSP_PROVIDER_HOME to a populated managed root switches immediately.
     new_managed = tmp_path / "new_managed"
@@ -860,3 +869,204 @@ def test_rust_provider_inspection_avoids_redundant_scans_and_respects_env_change
     assert os.path.normcase(managed_inspection["command"][0]) == os.path.normcase(
         str(managed_ra.resolve())
     )
+
+
+def test_abbreviated_toolchain_component_install_and_remove_invalidates_immediately(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensor_grep.cli import rustup_proxy
+
+    rustup_proxy.clear_rustup_proxy_caches()
+    _forbid_subprocesses(monkeypatch)
+    _, rustup_home, ra_proxy = _setup_rustup_env(
+        monkeypatch,
+        tmp_path,
+        toolchain="stable-x86_64-pc-windows-msvc",
+        with_component=False,
+    )
+    (rustup_home / "settings.toml").write_text('default_toolchain = "stable"\n', encoding="utf-8")
+    monkeypatch.setenv("TENSOR_GREP_LSP_PROVIDER_HOME", str(tmp_path / "empty_managed"))
+    monkeypatch.chdir(tmp_path)
+
+    initial = provider_setup.inspect_provider_command("rust", workspace_root=tmp_path)
+    assert initial["available"] is False
+    assert initial["command_source"] == "rustup_proxy_missing_component"
+
+    comp_bin = _make_executable(
+        rustup_home
+        / "toolchains"
+        / "stable-x86_64-pc-windows-msvc"
+        / "bin"
+        / _exe_name("rust-analyzer"),
+        b"REAL-RA-COMPONENT",
+    )
+    installed = provider_setup.inspect_provider_command("rust", workspace_root=tmp_path)
+    assert installed["available"] is True
+    assert installed["command"] is not None
+    assert os.path.normcase(installed["command"][0]) == os.path.normcase(str(ra_proxy))
+
+    comp_bin.unlink()
+    removed = provider_setup.inspect_provider_command("rust", workspace_root=tmp_path)
+    assert removed["available"] is False
+    assert removed["command_source"] == "rustup_proxy_missing_component"
+
+
+def test_earlier_path_shadowing_and_executable_permission_invalidate_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensor_grep.cli import rustup_proxy
+
+    rustup_proxy.clear_rustup_proxy_caches()
+    _forbid_subprocesses(monkeypatch)
+    earlier_dir = tmp_path / "earlier_bin"
+    later_dir = tmp_path / "later_bin"
+    earlier_dir.mkdir()
+    later_dir.mkdir()
+    later_bin = _make_executable(later_dir / _exe_name("rust-analyzer"), b"LATER-RA")
+
+    empty_home = tmp_path / "empty_home"
+    empty_home.mkdir()
+    monkeypatch.setenv("CARGO_HOME", str(empty_home / "cargo"))
+    monkeypatch.setenv("RUSTUP_HOME", str(empty_home / "rustup"))
+    monkeypatch.setenv("TENSOR_GREP_LSP_PROVIDER_HOME", str(empty_home / "managed"))
+    monkeypatch.setenv("PATH", os.pathsep.join([str(earlier_dir), str(later_dir)]))
+    monkeypatch.delenv("RUSTUP_TOOLCHAIN", raising=False)
+    if provider_setup.is_windows():
+        monkeypatch.setenv("PATHEXT", ".EXE;.CMD")
+
+    first = provider_setup.inspect_provider_command("rust", workspace_root=tmp_path)
+    assert first["available"] is True
+    assert os.path.normcase(first["command"][0]) == os.path.normcase(str(later_bin))
+
+    earlier_bin = _make_executable(earlier_dir / _exe_name("rust-analyzer"), b"EARLIER-RA")
+    shadowed = provider_setup.inspect_provider_command("rust", workspace_root=tmp_path)
+    assert shadowed["available"] is True
+    assert os.path.normcase(shadowed["command"][0]) == os.path.normcase(str(earlier_bin))
+
+    if os.name != "nt":
+        earlier_bin.chmod(0o644)
+        after_chmod = provider_setup.inspect_provider_command("rust", workspace_root=tmp_path)
+        assert after_chmod["available"] is True
+        assert os.path.normcase(after_chmod["command"][0]) == os.path.normcase(str(later_bin))
+    else:
+        monkeypatch.setattr(
+            rustup_proxy,
+            "_has_exec_permission",
+            lambda path: os.path.normcase(str(path)) != os.path.normcase(str(earlier_bin)),
+        )
+        real_access = os.access
+        monkeypatch.setattr(
+            rustup_proxy.os,
+            "access",
+            lambda path, mode: (
+                False
+                if os.path.normcase(str(path)) == os.path.normcase(str(earlier_bin))
+                else real_access(path, mode)
+            ),
+        )
+        after_access_fail = provider_setup.inspect_provider_command("rust", workspace_root=tmp_path)
+        assert after_access_fail["available"] is True
+        assert os.path.normcase(after_access_fail["command"][0]) == os.path.normcase(str(later_bin))
+
+
+def test_relative_cargo_and_rustup_home_isolate_across_chdir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensor_grep.cli import rustup_proxy
+
+    rustup_proxy.clear_rustup_proxy_caches()
+    _forbid_subprocesses(monkeypatch)
+    ws_broken = tmp_path / "ws_broken"
+    ws_healthy = tmp_path / "ws_healthy"
+    for ws, with_comp in ((ws_broken, False), (ws_healthy, True)):
+        cargo_bin = ws / "cargo" / "bin"
+        rustup_home = ws / "rustup"
+        tc_dir = rustup_home / "toolchains" / "stable-host"
+        (tc_dir / "bin").mkdir(parents=True, exist_ok=True)
+        proxy_bytes = b"RUSTUP-PROXY-" * 128
+        _make_executable(cargo_bin / _exe_name("rustup"), proxy_bytes)
+        _make_executable(cargo_bin / _exe_name("rust-analyzer"), proxy_bytes)
+        (rustup_home / "settings.toml").write_text(
+            'default_toolchain = "stable-host"\n', encoding="utf-8"
+        )
+        if with_comp:
+            _make_executable(tc_dir / "bin" / _exe_name("rust-analyzer"), b"REAL-RA")
+
+    empty_path = tmp_path / "empty_abs_path"
+    empty_path.mkdir()
+    monkeypatch.setenv("PATH", str(empty_path))
+    monkeypatch.setenv("CARGO_HOME", "cargo")
+    monkeypatch.setenv("RUSTUP_HOME", "rustup")
+    monkeypatch.setenv("TENSOR_GREP_LSP_PROVIDER_HOME", str(tmp_path / "empty_managed"))
+    monkeypatch.delenv("RUSTUP_TOOLCHAIN", raising=False)
+
+    monkeypatch.chdir(ws_broken)
+    broken_res = provider_setup.inspect_provider_command("rust", workspace_root=tmp_path)
+    assert broken_res["available"] is False
+    assert broken_res["command_source"] == "rustup_proxy_missing_component"
+
+    monkeypatch.chdir(ws_healthy)
+    healthy_res = provider_setup.inspect_provider_command("rust", workspace_root=tmp_path)
+    assert healthy_res["available"] is True
+    assert healthy_res["command"] is not None
+    assert os.path.normcase(healthy_res["command"][0]) == os.path.normcase(
+        str(ws_healthy / "cargo" / "bin" / _exe_name("rust-analyzer"))
+    )
+
+
+def test_concurrent_rust_provider_inspection_has_no_cross_thread_contamination(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    from tensor_grep.cli import rustup_proxy
+
+    rustup_proxy.clear_rustup_proxy_caches()
+    _forbid_subprocesses(monkeypatch)
+    _, rustup_home, _ = _setup_rustup_env(
+        monkeypatch,
+        tmp_path,
+        toolchain="broken-tc",
+        with_component=False,
+    )
+    good_tc = rustup_home / "toolchains" / "good-tc"
+    _make_executable(good_tc / "bin" / _exe_name("rust-analyzer"), b"GOOD-RA")
+
+    ws_broken = tmp_path / "ws_broken"
+    ws_healthy = tmp_path / "ws_healthy"
+    ws_broken.mkdir()
+    ws_healthy.mkdir()
+    (ws_broken / "rust-toolchain.toml").write_text(
+        '[toolchain]\nchannel = "broken-tc"\n', encoding="utf-8"
+    )
+    (ws_healthy / "rust-toolchain.toml").write_text(
+        '[toolchain]\nchannel = "good-tc"\n', encoding="utf-8"
+    )
+    monkeypatch.setenv("TENSOR_GREP_LSP_PROVIDER_HOME", str(tmp_path / "empty_managed"))
+
+    barrier = threading.Barrier(2)
+    errors: list[str] = []
+
+    def _worker(ws: Path, expect_available: bool) -> None:
+        barrier.wait(timeout=5.0)
+        for _ in range(30):
+            res = provider_setup.inspect_provider_command("rust", workspace_root=ws)
+            if res["available"] is not expect_available:
+                errors.append(f"unexpected available={res['available']} for {ws}")
+                break
+            expected_src = "path" if expect_available else "rustup_proxy_missing_component"
+            if res["command_source"] != expected_src:
+                errors.append(f"unexpected source={res['command_source']} for {ws}")
+                break
+
+    t1 = threading.Thread(target=_worker, args=(ws_broken, False))
+    t2 = threading.Thread(target=_worker, args=(ws_healthy, True))
+    t1.start()
+    t2.start()
+    t1.join(timeout=10.0)
+    t2.join(timeout=10.0)
+    assert errors == []
