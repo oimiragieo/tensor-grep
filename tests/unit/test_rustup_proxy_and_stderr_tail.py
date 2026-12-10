@@ -1286,6 +1286,7 @@ def test_concurrent_component_install_during_watch_collection_is_not_cached(
     assert second is not None and os.path.normcase(second) == os.path.normcase(str(ra_proxy))
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows FindFirstFileW/GetLastError test")
 def test_win_find_matching_names_falls_back_on_error_and_match_cap(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

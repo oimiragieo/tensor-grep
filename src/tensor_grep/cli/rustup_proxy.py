@@ -949,14 +949,18 @@ def _resolve_rust_analyzer_path_state(
                 _RUST_PATH_STATE_CACHE.pop(cache_key, None)
 
     path_entries = _parse_path_entries(raw_path, win=win)
+    pre_path_dir_sigs = {entry: _dir_sig(entry) for entry in path_entries}
     resolved, primary_idx = _find_primary_rust_analyzer_with_index(path_entries, win=win)
     if resolved is None:
-        with _CACHE_LOCK:
-            _cache_put(
-                _RUST_PATH_STATE_CACHE,
-                cache_key,
-                (time.monotonic(), None, False, None, (), ()),
-            )
+        if _safe_realpath_norm(workspace_root) == ws_realpath_key and all(
+            _dir_sig(entry) == sig for entry, sig in pre_path_dir_sigs.items()
+        ):
+            with _CACHE_LOCK:
+                _cache_put(
+                    _RUST_PATH_STATE_CACHE,
+                    cache_key,
+                    (time.monotonic(), None, False, None, (), ()),
+                )
         return None, False
 
     is_proxy, has_comp, toolchain_dir, pre_comp_files, pre_comp_dirs = (
@@ -984,6 +988,9 @@ def _resolve_rust_analyzer_path_state(
         )
     elif alternate is not None and alt_idx is not None:
         preceding_dirs = path_entries[: alt_idx + 1]
+    pre_dirs.extend(
+        (entry, pre_path_dir_sigs[entry]) for entry in preceding_dirs if entry in pre_path_dir_sigs
+    )
 
     watched_files, watched_dirs = _collect_rustup_watch_paths(
         resolved,
@@ -993,7 +1000,9 @@ def _resolve_rust_analyzer_path_state(
         alternate=alternate,
         preceding_path_dirs=preceding_dirs,
     )
-    if _snapshots_match(pre_files, pre_dirs, watched_files, watched_dirs):
+    if _safe_realpath_norm(workspace_root) == ws_realpath_key and _snapshots_match(
+        pre_files, pre_dirs, watched_files, watched_dirs
+    ):
         with _CACHE_LOCK:
             _cache_put(
                 _RUST_PATH_STATE_CACHE,
