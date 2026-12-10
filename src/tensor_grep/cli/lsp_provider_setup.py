@@ -21,15 +21,19 @@ from uuid import uuid4
 
 from tensor_grep.cli._index_lock import atomic_write_bytes_anchored
 from tensor_grep.cli.rustup_proxy import (
-    _cargo_bin_dir,
-    _find_alternate_path_rust_analyzer,
-    _rustup_proxy_has_component,
+    _cargo_bin_dir as _cargo_bin_dir,
+)
+from tensor_grep.cli.rustup_proxy import (
+    _find_alternate_path_rust_analyzer as _find_alternate_path_rust_analyzer,
 )
 from tensor_grep.cli.rustup_proxy import (
     _is_rustup_proxy_binary as _is_rustup_proxy_binary,
 )
 from tensor_grep.cli.rustup_proxy import (
     _resolve_rustup_active_toolchain as _resolve_rustup_active_toolchain,
+)
+from tensor_grep.cli.rustup_proxy import (
+    _rustup_proxy_has_component as _rustup_proxy_has_component,
 )
 
 _MANAGED_PROVIDER_HOME_ENV_VAR = "TENSOR_GREP_LSP_PROVIDER_HOME"
@@ -131,8 +135,8 @@ def managed_provider_root(root_override: Path | None = None) -> Path:
         return root_override.expanduser().resolve()
     configured = os.environ.get(_MANAGED_PROVIDER_HOME_ENV_VAR)
     if configured:
-        return Path(configured).expanduser().resolve()
-    return (Path.home() / ".tensor-grep" / "providers").resolve()
+        return _resolve_cached_managed_root(configured)
+    return _resolve_cached_managed_root(None)
 
 
 def supported_lsp_languages() -> list[str]:
@@ -1213,23 +1217,43 @@ _RUSTUP_PROXY_REMEDIATION = (
 )
 
 
+_MANAGED_PROVIDER_ROOT_CACHE: dict[tuple[str, str], Path] = {}
+
+
+def _resolve_cached_managed_root(configured: str | None) -> Path:
+    raw = (
+        Path(configured).expanduser()
+        if configured
+        else (Path.home() / ".tensor-grep" / "providers")
+    )
+    raw_str = str(raw)
+    cwd_key = os.getcwd() if not raw.is_absolute() else ""
+    cache_key = (raw_str, cwd_key)
+    cached = _MANAGED_PROVIDER_ROOT_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    resolved = raw.resolve()
+    if len(_MANAGED_PROVIDER_ROOT_CACHE) >= 16:
+        _MANAGED_PROVIDER_ROOT_CACHE.pop(next(iter(_MANAGED_PROVIDER_ROOT_CACHE)))
+    _MANAGED_PROVIDER_ROOT_CACHE[cache_key] = resolved
+    return resolved
+
+
+_RUST_PATH_CALL_SEQ = 0
+_LAST_RUST_BROKEN_PROXY = False
+
+
 def _resolve_rust_path_command(
     workspace_root: Path | None = None,
 ) -> tuple[list[str] | None, bool]:
-    win = is_windows()
-    exe_name = "rust-analyzer.exe" if win else "rust-analyzer"
-    resolved = _find_on_path(["rust-analyzer"])
+    global _RUST_PATH_CALL_SEQ, _LAST_RUST_BROKEN_PROXY
+    from tensor_grep.cli.rustup_proxy import _resolve_rust_analyzer_path_state
+
+    resolved, broken_proxy = _resolve_rust_analyzer_path_state(workspace_root=workspace_root)
+    _RUST_PATH_CALL_SEQ += 1
+    _LAST_RUST_BROKEN_PROXY = broken_proxy
     if resolved is None:
-        cargo_bin = _cargo_bin_dir() / exe_name
-        if cargo_bin.is_file():
-            resolved = os.path.abspath(str(cargo_bin))
-    if not resolved:
-        return None, False
-    if _rustup_proxy_has_component(Path(resolved), workspace_root=workspace_root) is False:
-        alternate = _find_alternate_path_rust_analyzer(Path(resolved))
-        if alternate is not None:
-            return _provider_args(os.path.abspath(alternate), "rust"), False
-        return None, True
+        return None, broken_proxy
     return _provider_args(resolved, "rust"), False
 
 
@@ -1246,6 +1270,7 @@ def inspect_provider_command(
 ) -> dict[str, Any]:
     normalized = canonical_language(language)
     root = managed_provider_root(managed_root)
+    seq_before = _RUST_PATH_CALL_SEQ
     if _accepts_kwarg(resolved_provider_command, "workspace_root"):
         command = resolved_provider_command(
             normalized, managed_root=managed_root, workspace_root=workspace_root
@@ -1260,7 +1285,10 @@ def inspect_provider_command(
             "remediation": None,
         }
     if normalized == "rust":
-        _, broken_proxy = _resolve_rust_path_command(workspace_root=workspace_root)
+        if _RUST_PATH_CALL_SEQ != seq_before:
+            broken_proxy = _LAST_RUST_BROKEN_PROXY
+        else:
+            _, broken_proxy = _resolve_rust_path_command(workspace_root=workspace_root)
         if broken_proxy:
             return {
                 "command": None,
