@@ -1,6 +1,6 @@
 {
   "name": "@tensor-grep/cli-win32-x64",
-  "version": "2.1.10",
+  "version": "2.1.11",
   "description": "Windows x64 native binary for tensor-grep",
   "os": [
     "win32"

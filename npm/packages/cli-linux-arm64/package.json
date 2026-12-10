@@ -1,6 +1,6 @@
 {
   "name": "@tensor-grep/cli-linux-arm64",
-  "version": "2.1.10",
+  "version": "2.1.11",
   "description": "Linux arm64 native binary for tensor-grep",
   "os": [
     "linux"
