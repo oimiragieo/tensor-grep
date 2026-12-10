@@ -16,6 +16,7 @@ from tensor_grep.cli.lsp_provider_setup import (
     resolved_provider_command,
     supported_lsp_languages,
 )
+from tensor_grep.core.lang_suffixes import TS_SUFFIXES
 
 _NODE_MANAGED_LANGUAGES: frozenset[str] = frozenset({"python", "javascript", "typescript", "php"})
 _SYSTEM_PATH_LANGUAGES: frozenset[str] = frozenset({"c", "cpp", "java", "lua"})
@@ -25,6 +26,34 @@ _DARWIN_SWIFT_PATHS: tuple[str, ...] = (
     "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/sourcekit-lsp",
     "/Library/Developer/CommandLineTools/usr/bin/sourcekit-lsp",
 )
+_DEFAULT_RESOLVED_PROVIDER_COMMAND = resolved_provider_command
+_MAX_MATCHED_RESULT_DEPTH = 32
+_MAX_MATCHED_RESULT_NODES = 10_000
+_PROVIDER_LANGUAGE_BY_SUFFIX: dict[str, str] = {
+    ".py": "python",
+    ".js": "javascript",
+    ".jsx": "javascript",
+    ".mjs": "javascript",
+    ".cjs": "javascript",
+    **dict.fromkeys(TS_SUFFIXES, "typescript"),
+    ".rs": "rust",
+    ".go": "go",
+    ".java": "java",
+    ".c": "c",
+    ".cc": "cpp",
+    ".cpp": "cpp",
+    ".cxx": "cpp",
+    ".h": "cpp",
+    ".hh": "cpp",
+    ".hpp": "cpp",
+    ".hxx": "cpp",
+    ".cs": "csharp",
+    ".php": "php",
+    ".kt": "kotlin",
+    ".kts": "kotlin",
+    ".swift": "swift",
+    ".lua": "lua",
+}
 
 
 def _accepts_kwarg(func: Any, name: str) -> bool:
@@ -64,17 +93,42 @@ def resolve_lsp_command(
                 }
             command = [found] if found else None
         else:
-            if _accepts_kwarg(resolved_provider_command, "workspace_root"):
-                command = resolved_provider_command(
-                    normalized, managed_root=managed_root, workspace_root=workspace_root
-                )
+            if resolved_provider_command is not _DEFAULT_RESOLVED_PROVIDER_COMMAND:
+                if _accepts_kwarg(resolved_provider_command, "workspace_root"):
+                    command = resolved_provider_command(
+                        normalized, managed_root=managed_root, workspace_root=workspace_root
+                    )
+                else:
+                    command = resolved_provider_command(normalized, managed_root=managed_root)
+                if command is None and normalized == "rust":
+                    inspection = (
+                        inspect_provider_command(
+                            "rust", managed_root=managed_root, workspace_root=workspace_root
+                        )
+                        if _accepts_kwarg(inspect_provider_command, "workspace_root")
+                        else inspect_provider_command("rust", managed_root=managed_root)
+                    )
+                    if inspection["command_source"] == "rustup_proxy_missing_component":
+                        return {
+                            "language": normalized,
+                            "available": False,
+                            "command": None,
+                            "command_source": inspection["command_source"],
+                            "remediation": inspection["remediation"],
+                        }
             else:
-                command = resolved_provider_command(normalized, managed_root=managed_root)
-            if command is None and normalized == "rust":
-                inspection = inspect_provider_command(
-                    "rust", managed_root=managed_root, workspace_root=workspace_root
+                inspection = (
+                    inspect_provider_command(
+                        normalized, managed_root=managed_root, workspace_root=workspace_root
+                    )
+                    if _accepts_kwarg(inspect_provider_command, "workspace_root")
+                    else inspect_provider_command(normalized, managed_root=managed_root)
                 )
-                if inspection["command_source"] == "rustup_proxy_missing_component":
+                command = inspection["command"]
+                if (
+                    not inspection["available"]
+                    and inspection["command_source"] == "rustup_proxy_missing_component"
+                ):
                     return {
                         "language": normalized,
                         "available": False,
@@ -98,11 +152,9 @@ def resolve_lsp_command(
 
 def detect_languages_from_paths(paths: Iterable[str | Path]) -> list[str]:
     """Return sorted unique supported LSP language names inferred from *paths*."""
-    from tensor_grep.cli.navigation.lsp_provider import _provider_language_for_path
-
     detected: set[str] = set()
     for current in paths:
-        language = _provider_language_for_path(current)
+        language = _PROVIDER_LANGUAGE_BY_SUFFIX.get(Path(current).suffix.lower())
         if language:
             detected.add(language)
     return sorted(detected)
@@ -219,6 +271,85 @@ def build_missing_lsp_hint(
     )
 
 
+def _extract_matched_result_paths(payload: dict[str, Any]) -> list[str]:
+    """Return deduplicated file paths from matched definitions, references, and callers."""
+    paths: list[str] = []
+    seen: set[str] = set()
+    seen_depth: dict[int, int] = {}
+    # O(depth) cursor stack: (items, next_index, depth)
+    stack: list[tuple[list[Any], int, int]] = []
+    for key in ("callers", "references", "definitions"):
+        items = payload.get(key)
+        if isinstance(items, list) and items:
+            stack.append((items, 0, 0))
+
+    nodes_visited = 0
+    while stack:
+        items, index, depth = stack[-1]
+        if index == 0:
+            list_id = id(items)
+            prev_list_depth = seen_depth.get(list_id)
+            if depth > _MAX_MATCHED_RESULT_DEPTH or (
+                prev_list_depth is not None and prev_list_depth <= depth
+            ):
+                stack.pop()
+                continue
+            seen_depth[list_id] = depth
+        if index >= len(items):
+            stack.pop()
+            continue
+        stack[-1] = (items, index + 1, depth)
+        nodes_visited += 1
+        if nodes_visited > _MAX_MATCHED_RESULT_NODES:
+            break
+        current = items[index]
+        if not isinstance(current, dict):
+            continue
+        current_id = id(current)
+        prev_depth = seen_depth.get(current_id)
+        if prev_depth is not None and prev_depth <= depth:
+            continue
+        seen_depth[current_id] = depth
+        file_path = current.get("file")
+        if isinstance(file_path, str) and file_path and file_path not in seen:
+            seen.add(file_path)
+            paths.append(file_path)
+        if depth >= _MAX_MATCHED_RESULT_DEPTH:
+            continue
+        for nested_key in ("callers", "references"):
+            nested = current.get(nested_key)
+            if isinstance(nested, list) and nested:
+                stack.append((nested, 0, depth + 1))
+    return paths
+
+
+def _resolution_gap_languages(payload: dict[str, Any]) -> list[str]:
+    """Return supported LSP languages with missing extractor or parser resolution gaps."""
+    raw_gaps = payload.get("resolution_gaps")
+    if not isinstance(raw_gaps, list):
+        return []
+    supported = set(supported_lsp_languages())
+    languages: list[str] = []
+    seen: set[str] = set()
+    for gap in raw_gaps:
+        if not isinstance(gap, dict):
+            continue
+        raw_lang = gap.get("language")
+        if not isinstance(raw_lang, str) or not raw_lang.strip():
+            continue
+        lang = canonical_language(raw_lang.strip())
+        if lang not in supported or lang in seen:
+            continue
+        reason = str(gap.get("reason") or "").lower()
+        if (
+            "no registered language extractor" in reason
+            or "required parser/grammar is not installed" in reason
+        ):
+            seen.add(lang)
+            languages.append(lang)
+    return languages
+
+
 def attach_missing_lsp_hint(
     payload: dict[str, Any],
     *,
@@ -230,9 +361,22 @@ def attach_missing_lsp_hint(
     if payload.get("lsp_proof") is True:
         payload.pop("lsp_hint", None)
         return
-    resolved_languages = (
+    base_languages = (
         list(languages) if languages is not None else detect_languages_from_paths(paths or ())
     )
+    matched_paths = _extract_matched_result_paths(payload)
+    merged_languages = [*base_languages, *detect_languages_from_paths(matched_paths)]
+    if not matched_paths:
+        merged_languages.extend(_resolution_gap_languages(payload))
+
+    resolved_languages: list[str] = []
+    seen_languages: set[str] = set()
+    for raw_lang in merged_languages:
+        lang = canonical_language(str(raw_lang))
+        if lang and lang not in seen_languages:
+            seen_languages.add(lang)
+            resolved_languages.append(lang)
+
     effective_workspace_root = workspace_root
     if effective_workspace_root is None:
         raw_path = payload.get("path")

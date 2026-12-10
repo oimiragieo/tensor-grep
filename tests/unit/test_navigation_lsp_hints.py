@@ -394,3 +394,218 @@ def test_defs_no_match_attaches_lsp_hint_after_resolution_gaps(
     assert defs_payload["no_match"] is True
     assert "lsp_hint" in defs_payload
     assert "(using text/regex fallback)" in defs_payload["lsp_hint"]
+
+
+def test_refs_polyglot_go_definition_with_rust_caller_includes_both_languages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _forbid_subprocesses(monkeypatch)
+    _mock_availability(monkeypatch, set())
+    (tmp_path / "main.go").write_text(
+        "package main\n\nfunc calcMix(x int) int {\n\treturn x + 1\n}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "caller.rs").write_text(
+        "pub fn run() -> i32 {\n    calcMix(41)\n}\n",
+        encoding="utf-8",
+    )
+
+    payload = build_symbol_refs("calcMix", tmp_path)
+    assert payload["definitions"]
+    assert any(str(ref.get("file", "")).endswith("caller.rs") for ref in payload["references"])
+    assert "lsp_hint" in payload
+    hint = payload["lsp_hint"]
+    assert "go" in hint
+    assert "rust" in hint
+    assert "tree-sitter fallback" in hint
+
+
+def test_attach_missing_lsp_hint_merges_go_definition_and_kotlin_reference(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_subprocesses(monkeypatch)
+    _mock_availability(monkeypatch, set())
+    payload: dict[str, Any] = {
+        "definitions": [{"name": "calcMix", "file": "main.go", "line": 3}],
+        "references": [{"name": "calcMix", "file": "Main.kt", "line": 2}],
+        "resolution_gaps": [
+            {
+                "language": "kotlin",
+                "reason": "no registered language extractor for this file suffix",
+            }
+        ],
+    }
+
+    lsp_hints.attach_missing_lsp_hint(payload, languages=["go"])
+    assert "lsp_hint" in payload
+    hint = payload["lsp_hint"]
+    assert "go" in hint
+    assert "kotlin" in hint
+    assert "tree-sitter/text fallback" in hint
+
+
+def test_refs_unrelated_kotlin_file_does_not_trigger_false_positive_lsp_hint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _forbid_subprocesses(monkeypatch)
+    _mock_availability(monkeypatch, {"python"})
+    (tmp_path / "app.py").write_text(
+        "def invoice_total(a: int, b: int) -> int:\n    return a + b\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "caller.py").write_text(
+        "from app import invoice_total\n\nresult = invoice_total(1, 2)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "Unrelated.kt").write_text(
+        "fun unrelatedHelper(): Int = 7\n",
+        encoding="utf-8",
+    )
+
+    payload = build_symbol_refs("invoice_total", tmp_path)
+    assert payload["definitions"]
+    assert payload["references"]
+    assert any(gap.get("language") == "kotlin" for gap in payload.get("resolution_gaps", []))
+    assert "lsp_hint" not in payload
+
+
+def test_defs_no_match_kotlin_repo_still_emits_text_regex_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _forbid_subprocesses(monkeypatch)
+    _mock_availability(monkeypatch, set())
+    (tmp_path / "Main.kt").write_text(
+        'fun greet(): String = "hi"\n',
+        encoding="utf-8",
+    )
+
+    defs_payload = build_symbol_defs("nonexistent_kotlin_symbol", tmp_path)
+    assert defs_payload["no_match"] is True
+    assert "lsp_hint" in defs_payload
+    assert "kotlin" in defs_payload["lsp_hint"]
+    assert "(using text/regex fallback)" in defs_payload["lsp_hint"]
+
+
+def test_resolve_lsp_command_rust_single_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensor_grep.cli import lsp_provider_setup as provider_setup
+    from tensor_grep.cli import rustup_proxy
+
+    rustup_proxy.clear_rustup_proxy_caches()
+    _forbid_subprocesses(monkeypatch)
+    empty_bin = tmp_path / "empty_bin"
+    empty_bin.mkdir()
+    empty_managed = tmp_path / "empty_managed"
+    empty_managed.mkdir()
+    monkeypatch.setenv("PATH", str(empty_bin))
+    monkeypatch.setenv("CARGO_HOME", str(tmp_path / "cargo"))
+    monkeypatch.setenv("RUSTUP_HOME", str(tmp_path / "rustup"))
+    monkeypatch.setenv("TENSOR_GREP_LSP_PROVIDER_HOME", str(empty_managed))
+    monkeypatch.delenv("RUSTUP_TOOLCHAIN", raising=False)
+
+    calls = 0
+    orig_state = rustup_proxy._resolve_rust_analyzer_path_state
+
+    def _counting_state(workspace_root: Path | None = None) -> tuple[str | None, bool]:
+        nonlocal calls
+        calls += 1
+        return orig_state(workspace_root=workspace_root)
+
+    monkeypatch.setattr(rustup_proxy, "_resolve_rust_analyzer_path_state", _counting_state)
+    resolved = lsp_hints.resolve_lsp_command(
+        "rust", managed_root=empty_managed, workspace_root=tmp_path
+    )
+    assert resolved["available"] is False
+    assert calls == 1
+    assert provider_setup.canonical_language("rust") == "rust"
+
+
+def test_extract_matched_result_paths_handles_deep_and_cyclic_payloads_without_recursion_error() -> (
+    None
+):
+    deep_root: dict[str, Any] = {"file": "root.py", "references": []}
+    cur = deep_root
+    for idx in range(1200):
+        nxt: dict[str, Any] = {"file": f"nested_{idx}.py", "references": []}
+        cur["references"] = [nxt]
+        cur = nxt
+
+    deep_paths = lsp_hints._extract_matched_result_paths({"definitions": [deep_root]})
+    assert "root.py" in deep_paths
+    assert len(deep_paths) <= 33  # bounded by _MAX_MATCHED_RESULT_DEPTH = 32
+
+    cyclic_a: dict[str, Any] = {"file": "a.py"}
+    cyclic_b: dict[str, Any] = {"file": "b.py", "callers": [cyclic_a]}
+    cyclic_a["references"] = [cyclic_b]
+    cyclic_paths = lsp_hints._extract_matched_result_paths({"definitions": [cyclic_a]})
+    assert cyclic_paths == ["a.py", "b.py"]
+
+
+def test_refs_real_go_and_kotlin_fixture_is_truthful_without_false_kotlin_refs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _forbid_subprocesses(monkeypatch)
+    _mock_availability(monkeypatch, set())
+    (tmp_path / "main.go").write_text(
+        "package main\n\nfunc calcMix(x int) int {\n\treturn x + 1\n}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "Main.kt").write_text(
+        "fun caller(): Int = calcMix(41)\n",
+        encoding="utf-8",
+    )
+
+    payload = build_symbol_refs("calcMix", tmp_path)
+    assert any(str(item.get("file", "")).endswith("main.go") for item in payload["definitions"])
+    assert any(gap.get("language") == "kotlin" for gap in payload.get("resolution_gaps", []))
+    assert "lsp_hint" in payload
+    assert "go" in payload["lsp_hint"]
+    assert "tree-sitter fallback" in payload["lsp_hint"]
+
+
+def test_extract_matched_result_paths_shallow_alias_after_max_depth_and_wide_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tracemalloc
+
+    _forbid_subprocesses(monkeypatch)
+    _mock_availability(monkeypatch, set())
+
+    # Shared node reached first at depth 32 (where children are depth-pruned),
+    # then later at depth 0 (where hidden.kt must still be discovered).
+    shared_node: dict[str, Any] = {
+        "file": "shared.go",
+        "references": [{"file": "hidden.kt"}],
+    }
+    deep_chain: dict[str, Any] = {"file": "root.go", "references": []}
+    cur = deep_chain
+    for idx in range(31):
+        nxt: dict[str, Any] = {"file": f"hop_{idx}.go", "references": []}
+        cur["references"] = [nxt]
+        cur = nxt
+    cur["references"] = [shared_node]
+
+    payload: dict[str, Any] = {
+        "definitions": [deep_chain],
+        "references": [shared_node],
+    }
+    paths = lsp_hints._extract_matched_result_paths(payload)
+    assert "shared.go" in paths
+    assert "hidden.kt" in paths
+
+    lsp_hints.attach_missing_lsp_hint(payload)
+    assert "lsp_hint" in payload
+    assert "kotlin" in payload["lsp_hint"]
+    assert "tree-sitter/text fallback" in payload["lsp_hint"]
+
+    # Wide 200,000-entry list stays bounded without eager stack allocation.
+    wide_entry = {"file": "wide.py"}
+    wide_payload = {"definitions": [wide_entry] * 200_000}
+    tracemalloc.start()
+    baseline, _ = tracemalloc.get_traced_memory()
+    wide_paths = lsp_hints._extract_matched_result_paths(wide_payload)
+    _, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert wide_paths == ["wide.py"]
+    assert peak - baseline < 2 * 1024 * 1024

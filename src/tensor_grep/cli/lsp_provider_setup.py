@@ -21,15 +21,19 @@ from uuid import uuid4
 
 from tensor_grep.cli._index_lock import atomic_write_bytes_anchored
 from tensor_grep.cli.rustup_proxy import (
-    _cargo_bin_dir,
-    _find_alternate_path_rust_analyzer,
-    _rustup_proxy_has_component,
+    _cargo_bin_dir as _cargo_bin_dir,
+)
+from tensor_grep.cli.rustup_proxy import (
+    _find_alternate_path_rust_analyzer as _find_alternate_path_rust_analyzer,
 )
 from tensor_grep.cli.rustup_proxy import (
     _is_rustup_proxy_binary as _is_rustup_proxy_binary,
 )
 from tensor_grep.cli.rustup_proxy import (
     _resolve_rustup_active_toolchain as _resolve_rustup_active_toolchain,
+)
+from tensor_grep.cli.rustup_proxy import (
+    _rustup_proxy_has_component as _rustup_proxy_has_component,
 )
 
 _MANAGED_PROVIDER_HOME_ENV_VAR = "TENSOR_GREP_LSP_PROVIDER_HOME"
@@ -128,11 +132,13 @@ _LANGUAGE_ORDER = [
 
 def managed_provider_root(root_override: Path | None = None) -> Path:
     if root_override is not None:
-        return root_override.expanduser().resolve()
+        return Path(os.path.realpath(os.path.expanduser(str(root_override))))
     configured = os.environ.get(_MANAGED_PROVIDER_HOME_ENV_VAR)
     if configured:
-        return Path(configured).expanduser().resolve()
-    return (Path.home() / ".tensor-grep" / "providers").resolve()
+        return Path(os.path.realpath(os.path.expanduser(configured)))
+    return Path(
+        os.path.realpath(os.path.join(os.path.expanduser("~"), ".tensor-grep", "providers"))
+    )
 
 
 def supported_lsp_languages() -> list[str]:
@@ -1020,10 +1026,13 @@ def resolved_provider_command(
     managed_root: Path | None = None,
     workspace_root: Path | None = None,
 ) -> list[str] | None:
-    managed = managed_provider_command(language, managed_root=managed_root)
-    if managed is not None:
-        return managed
-    return path_provider_command(language, workspace_root=workspace_root)
+    command, _, _ = _resolve_provider_state(
+        language, managed_root=managed_root, workspace_root=workspace_root
+    )
+    return command
+
+
+_DEFAULT_RESOLVED_PROVIDER_COMMAND = resolved_provider_command
 
 
 def managed_provider_env(
@@ -1216,26 +1225,40 @@ _RUSTUP_PROXY_REMEDIATION = (
 def _resolve_rust_path_command(
     workspace_root: Path | None = None,
 ) -> tuple[list[str] | None, bool]:
-    win = is_windows()
-    exe_name = "rust-analyzer.exe" if win else "rust-analyzer"
-    resolved = _find_on_path(["rust-analyzer"])
+    from tensor_grep.cli.rustup_proxy import _resolve_rust_analyzer_path_state
+
+    resolved, broken_proxy = _resolve_rust_analyzer_path_state(workspace_root=workspace_root)
     if resolved is None:
-        cargo_bin = _cargo_bin_dir() / exe_name
-        if cargo_bin.is_file():
-            resolved = os.path.abspath(str(cargo_bin))
-    if not resolved:
-        return None, False
-    if _rustup_proxy_has_component(Path(resolved), workspace_root=workspace_root) is False:
-        alternate = _find_alternate_path_rust_analyzer(Path(resolved))
-        if alternate is not None:
-            return _provider_args(os.path.abspath(alternate), "rust"), False
-        return None, True
+        return None, broken_proxy
     return _provider_args(resolved, "rust"), False
 
 
 def _resolve_rust_path_binary(*, workspace_root: Path | None = None) -> str | None:
     command, _ = _resolve_rust_path_command(workspace_root=workspace_root)
     return command[0] if command else None
+
+
+def _resolve_provider_state(
+    language: str,
+    *,
+    managed_root: Path | None = None,
+    workspace_root: Path | None = None,
+) -> tuple[list[str] | None, str, str | None]:
+    normalized = canonical_language(language)
+    managed = managed_provider_command(normalized, managed_root=managed_root)
+    if managed is not None:
+        return managed, "managed", None
+    if normalized == "rust":
+        command, broken_proxy = _resolve_rust_path_command(workspace_root=workspace_root)
+        if command is not None:
+            return command, "path", None
+        if broken_proxy:
+            return None, "rustup_proxy_missing_component", _RUSTUP_PROXY_REMEDIATION
+        return None, "missing", None
+    command = path_provider_command(normalized, workspace_root=workspace_root)
+    if command is not None:
+        return command, "path", None
+    return None, "missing", None
 
 
 def inspect_provider_command(
@@ -1245,6 +1268,16 @@ def inspect_provider_command(
     workspace_root: Path | None = None,
 ) -> dict[str, Any]:
     normalized = canonical_language(language)
+    if resolved_provider_command is _DEFAULT_RESOLVED_PROVIDER_COMMAND:
+        command, command_source, remediation = _resolve_provider_state(
+            normalized, managed_root=managed_root, workspace_root=workspace_root
+        )
+        return {
+            "command": command,
+            "available": command is not None,
+            "command_source": command_source,
+            "remediation": remediation,
+        }
     root = managed_provider_root(managed_root)
     if _accepts_kwarg(resolved_provider_command, "workspace_root"):
         command = resolved_provider_command(

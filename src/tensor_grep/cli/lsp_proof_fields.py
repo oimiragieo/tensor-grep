@@ -62,7 +62,19 @@ def _attach_lsp_proof_fields(status: dict[str, Any]) -> dict[str, Any]:
             status["stderr_tail_suppressed"] = True
         return status
     if not status.get("available"):
-        reason = "Provider binary is unavailable."
+        if status.get("command_source") == "rustup_proxy_missing_component":
+            remediation = str(
+                status.get("remediation")
+                or "Run 'rustup component add rust-analyzer' or "
+                "'tg lsp-setup --include-toolchain-providers'."
+            ).strip()
+            reason = (
+                "Rustup proxy lacks the 'rust-analyzer' component for the active toolchain. "
+                f"{remediation}"
+            )
+            status["lsp_missing_component_remediation"] = remediation
+        else:
+            reason = "Provider binary is unavailable."
     elif health_status == "available_unverified" and health_check == "not_run":
         reason = "Provider binary is available but health was not verified."
     elif health_status == "unhealthy":
@@ -73,3 +85,143 @@ def _attach_lsp_proof_fields(status: dict[str, Any]) -> dict[str, Any]:
         reason = "Provider has not completed a successful initialization probe."
     status["not_lsp_proof_reason"] = reason
     return status
+
+
+def _build_base_provider_status(
+    *,
+    language: str,
+    workspace_root: str,
+    available: bool,
+    health_status: str,
+    command: list[str],
+    command_source: str,
+    managed_provider_root: str,
+    last_error: str | None,
+    request_timeout_seconds: float,
+    initialize_timeout_seconds: float,
+) -> dict[str, Any]:
+    return {
+        "language": language.lower(),
+        "workspace_root": workspace_root,
+        "available": available,
+        "health_status": health_status,
+        "health_check": "not_run",
+        "running": False,
+        "command": command,
+        "command_source": command_source,
+        "managed_provider_root": managed_provider_root,
+        "initialized": False,
+        "capabilities": {},
+        "last_error": last_error,
+        "opened_documents": 0,
+        "request_timeout_seconds": request_timeout_seconds,
+        "initialize_timeout_seconds": initialize_timeout_seconds,
+        "cooldown_remaining_s": 0.0,
+    }
+
+
+def build_missing_provider_status(
+    *,
+    language: str,
+    workspace_root: str,
+    managed_provider_root: str,
+    last_error: str,
+    request_timeout_seconds: float,
+    initialize_timeout_seconds: float,
+    command_source: str = "missing",
+    remediation: str | None = None,
+) -> dict[str, Any]:
+    """Build a missing-provider status dict and attach LSP proof fields."""
+    status = _build_base_provider_status(
+        language=language,
+        workspace_root=workspace_root,
+        available=False,
+        health_status="missing",
+        command=[],
+        command_source=command_source,
+        managed_provider_root=managed_provider_root,
+        last_error=last_error,
+        request_timeout_seconds=request_timeout_seconds,
+        initialize_timeout_seconds=initialize_timeout_seconds,
+    )
+    if remediation is not None:
+        status["remediation"] = remediation
+    return _attach_lsp_proof_fields(status)
+
+
+def build_available_unverified_provider_status(
+    *,
+    language: str,
+    workspace_root: str,
+    command: list[str],
+    command_source: str,
+    managed_provider_root: str,
+    request_timeout_seconds: float,
+    initialize_timeout_seconds: float,
+) -> dict[str, Any]:
+    """Build an unverified available-provider status dict and attach LSP proof fields."""
+    return _attach_lsp_proof_fields(
+        _build_base_provider_status(
+            language=language,
+            workspace_root=workspace_root,
+            available=True,
+            health_status="available_unverified",
+            command=command,
+            command_source=command_source,
+            managed_provider_root=managed_provider_root,
+            last_error=None,
+            request_timeout_seconds=request_timeout_seconds,
+            initialize_timeout_seconds=initialize_timeout_seconds,
+        )
+    )
+
+
+_MAX_DOCUMENT_SYMBOL_DEPTH = 64
+_MAX_DOCUMENT_SYMBOL_NODES = 10_000
+
+
+def _document_symbol_names(result: object) -> list[str]:
+    if not isinstance(result, list):
+        return []
+    names: list[str] = []
+    # O(depth) cursor stack: (items, next_index, depth)
+    stack: list[tuple[list[Any], int, int]] = [(result, 0, 1)]
+    visited = 0
+    while stack:
+        items, index, depth = stack[-1]
+        if index >= len(items):
+            stack.pop()
+            continue
+        stack[-1] = (items, index + 1, depth)
+        visited += 1
+        if visited > _MAX_DOCUMENT_SYMBOL_NODES:
+            raise ValueError("documentSymbol response exceeded nesting/node limit")
+        if depth > _MAX_DOCUMENT_SYMBOL_DEPTH:
+            raise ValueError("documentSymbol response exceeded nesting/node limit")
+        item = items[index]
+        if not isinstance(item, dict):
+            continue
+        name = item.get("name")
+        if isinstance(name, str):
+            names.append(name)
+        children = item.get("children")
+        if isinstance(children, list) and children:
+            if depth + 1 > _MAX_DOCUMENT_SYMBOL_DEPTH:
+                raise ValueError("documentSymbol response exceeded nesting/node limit")
+            stack.append((children, 0, depth + 1))
+    return names
+
+
+def _document_symbol_result_contains(result: object, expected_symbol: str) -> bool:
+    return expected_symbol in _document_symbol_names(result)
+
+
+def _lookup_configuration_section(settings: dict[str, Any], section: object) -> Any:
+    if not isinstance(section, str) or not section:
+        return settings
+    current: Any = settings
+    for part in section.split("."):
+        if not isinstance(current, dict) or part not in current:
+            return None
+        current = current[part]
+    return current
