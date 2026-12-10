@@ -16,6 +16,7 @@ from tensor_grep.cli.lsp_provider_setup import (
     resolved_provider_command,
     supported_lsp_languages,
 )
+from tensor_grep.core.lang_suffixes import TS_SUFFIXES
 
 _NODE_MANAGED_LANGUAGES: frozenset[str] = frozenset({"python", "javascript", "typescript", "php"})
 _SYSTEM_PATH_LANGUAGES: frozenset[str] = frozenset({"c", "cpp", "java", "lua"})
@@ -34,10 +35,7 @@ _PROVIDER_LANGUAGE_BY_SUFFIX: dict[str, str] = {
     ".jsx": "javascript",
     ".mjs": "javascript",
     ".cjs": "javascript",
-    ".ts": "typescript",
-    ".tsx": "typescript",
-    ".mts": "typescript",
-    ".cts": "typescript",
+    **dict.fromkeys(TS_SUFFIXES, "typescript"),
     ".rs": "rust",
     ".go": "go",
     ".java": "java",
