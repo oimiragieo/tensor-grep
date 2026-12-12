@@ -823,6 +823,27 @@ class CPUBackend(ComputeBackend):
         prefilter_literal = None
         routing_reason = "cpu_python_regex"
         ignore_case = effective_ignore_case(config, pattern)
+        invert_match = bool(config.invert_match)
+        _bytes_regex_usable = isinstance(getattr(regex, "pattern", None), bytes)
+        _pattern_is_ascii = pattern.isascii()
+        _bytes_exact_on_ascii_lines = (
+            _bytes_regex_usable
+            and _pattern_is_ascii
+            and "\\s" not in pattern
+            and "\\S" not in pattern
+        )
+        _bytes_exact_on_all_lines = (
+            _bytes_regex_usable
+            and _pattern_is_ascii
+            and not ignore_case
+            and (
+                config.fixed_strings
+                or (
+                    not config.word_regexp
+                    and not any(tok in pattern for tok in ("\\", ".", "[^", "(?"))
+                )
+            )
+        )
         source_lines: list[str] | None = None
         candidate_line_indexes: set[int] | None = None
         if not (
@@ -871,68 +892,17 @@ class CPUBackend(ComputeBackend):
         total_matches_count = 0
         try:
             if source_lines is not None:
-                line_iter = (
-                    (idx + 1, f"{line}\n".encode()) for idx, line in enumerate(source_lines)
+                candidate_indexes = (
+                    sorted(candidate_line_indexes)
+                    if candidate_line_indexes is not None
+                    else range(len(source_lines))
                 )
-                for line_idx, line_bytes in line_iter:
-                    if (
-                        candidate_line_indexes is not None
-                        and (line_idx - 1) not in candidate_line_indexes
-                    ):
-                        continue
-                    # Try using python regex to decode byte string, else try the decoded string
-                    matched = False
-                    try:
-                        matched = bool(regex.search(line_bytes))
-                    except Exception:
-                        pass
-
-                    if not matched:
-                        # This `line_text` is a throwaway match-test-only decode -- it is
-                        # unconditionally recomputed via `strip_line_terminator` below whenever
-                        # this iteration proceeds to build output, so the `.rstrip("\n\r")` here
-                        # does not affect any MatchLine.text a caller ever sees (task #262 only
-                        # targets the CRLF-fidelity of what actually reaches output).
-                        # Decode-only inside try/except; regex_str.search stays OUTSIDE so a
-                        # regex engine failure cannot look like "line unmatched" (Sol FIX-FIRST
-                        # on HANDLER-CENSUS-W2-a / Backend Fail-Closed). Outer try at ~810 wraps
-                        # unexpected failures as RuntimeError.
-                        try:
-                            line_text = line_bytes.decode("utf-8").rstrip("\n\r")
-                        except Exception:
-                            try:
-                                line_text = line_bytes.decode("latin-1").rstrip("\n\r")
-                            except Exception:
-                                pass
-                            else:
-                                matched = bool(regex_str.search(line_text))
-                        else:
-                            matched = bool(regex_str.search(line_text))
-
-                    if config.invert_match:
-                        matched = not matched
-
-                    if matched:
-                        # Decode lazily only what we need to return
-                        try:
-                            line = line_bytes.decode("utf-8")
-                        except UnicodeDecodeError:
-                            try:
-                                line = line_bytes.decode("latin-1")
-                            except Exception:
-                                line = line_bytes.decode("utf-8", errors="replace")
-                        line_text = strip_line_terminator(line)
-
-                        # Apply python regex search for decoded text to be safe
-                        matched = bool(regex_str.search(line_text))
-
-                        if config.invert_match:
-                            matched = not matched
-
-                    if matched:
+                for zero_idx in candidate_indexes:
+                    line_text = source_lines[zero_idx]
+                    if regex_str.search(line_text):
                         matches.append(
                             MatchLine(
-                                line_number=line_idx,
+                                line_number=zero_idx + 1,
                                 text=line_text,
                                 file=file_path,
                                 citation_matched=True,
@@ -945,70 +915,42 @@ class CPUBackend(ComputeBackend):
             else:
                 with _open_search_file(path) as f:
                     for line_idx, line_bytes in enumerate(f, 1):
-                        if (
-                            candidate_line_indexes is not None
-                            and (line_idx - 1) not in candidate_line_indexes
+                        line_body = line_bytes.removesuffix(b"\n")
+                        if _bytes_exact_on_all_lines or (
+                            _bytes_exact_on_ascii_lines and line_body.isascii()
                         ):
-                            continue
-                        # Try using python regex to decode byte string, else try the decoded string
-                        matched = False
-                        try:
-                            matched = bool(regex.search(line_bytes))
-                        except Exception:
-                            pass
-
-                        if not matched:
-                            # Throwaway match-test decode -- see the sibling comment above; this
-                            # `line_text` is unconditionally overwritten via
-                            # `strip_line_terminator` before anything is returned.
-                            # Twin of the source_lines arm: decode-only in try/except.
-                            try:
-                                line_text = line_bytes.decode("utf-8").rstrip("\n\r")
-                            except Exception:
-                                try:
-                                    line_text = line_bytes.decode("latin-1").rstrip("\n\r")
-                                except Exception:
-                                    pass
-                                else:
-                                    matched = bool(regex_str.search(line_text))
-                            else:
-                                matched = bool(regex_str.search(line_text))
-
-                        if config.invert_match:
-                            matched = not matched
-
-                        if matched:
-                            # Decode lazily only what we need to return
-                            try:
-                                line = line_bytes.decode("utf-8")
-                            except UnicodeDecodeError:
-                                try:
-                                    line = line_bytes.decode("latin-1")
-                                except Exception:
-                                    line = line_bytes.decode("utf-8", errors="replace")
-                            line_text = strip_line_terminator(line)
-
-                            # Apply python regex search for decoded text to be safe
-                            matched = bool(regex_str.search(line_text))
-
-                            if config.invert_match:
+                            matched = bool(regex.search(line_body))
+                            if invert_match:
                                 matched = not matched
+                            if not matched:
+                                continue
+                            line_text = self._decode_line_body(line_body)
+                        else:
+                            line_text = self._decode_line_body(line_body)
+                            matched = bool(regex_str.search(line_text))
+                            if invert_match:
+                                matched = not matched
+                            if not matched:
+                                continue
 
-                        if matched:
-                            matches.append(
-                                MatchLine(
-                                    line_number=line_idx,
-                                    text=line_text,
-                                    file=file_path,
-                                    citation_matched=True,
-                                )
+                        matches.append(
+                            MatchLine(
+                                line_number=line_idx,
+                                text=line_text,
+                                file=file_path,
+                                citation_matched=True,
                             )
-                            total_matches_count += 1
+                        )
+                        total_matches_count += 1
 
-                            if config.max_count and total_matches_count >= config.max_count:
-                                break
+                        if config.max_count and total_matches_count >= config.max_count:
+                            break
+        except BackendExecutionError:
+            raise
         except Exception as exc:
-            raise RuntimeError(f"CPU backend search failed for {file_path}: {exc}") from exc
+            raise BackendExecutionError(
+                f"CPU backend search failed for {file_path}: {exc}"
+            ) from exc
 
         return SearchResult(
             matches=matches,
@@ -1019,6 +961,13 @@ class CPUBackend(ComputeBackend):
             routing_distributed=False,
             routing_worker_count=1,
         )
+
+    @staticmethod
+    def _decode_line_body(line_body: bytes) -> str:
+        try:
+            return line_body.decode("utf-8")
+        except UnicodeDecodeError:
+            return line_body.decode("latin-1")
 
     @staticmethod
     def _decode_line(line_bytes: bytes) -> str:
