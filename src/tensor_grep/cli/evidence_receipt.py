@@ -1059,7 +1059,7 @@ def keygen_evidence_receipt(
     out_path: str | Path | None = None, *, force: bool = False
 ) -> dict[str, Any]:
     resolved_out = (
-        Path(out_path).expanduser().resolve()
+        Path(os.path.abspath(Path(out_path).expanduser()))
         if out_path is not None
         else evidence_signing.resolve_signing_key_path(None)
     )

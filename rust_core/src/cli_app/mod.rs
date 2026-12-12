@@ -1,5 +1,6 @@
 pub(crate) mod args;
 pub(crate) mod ast_cmd;
+pub(crate) mod audit_key;
 pub(crate) mod checkpoint_audit;
 pub(crate) mod dispatch;
 pub(crate) mod early_rg;
@@ -22,6 +23,7 @@ mod tests_d;
 
 pub(crate) use args::*;
 pub(crate) use ast_cmd::*;
+pub(crate) use audit_key::*;
 pub(crate) use checkpoint_audit::*;
 pub(crate) use dispatch::*;
 pub(crate) use early_rg::*;

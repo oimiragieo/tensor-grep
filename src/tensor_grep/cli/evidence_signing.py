@@ -34,6 +34,8 @@ import hashlib
 import hmac
 import json
 import os
+import stat
+import sys
 import uuid
 from pathlib import Path
 from typing import Any
@@ -146,10 +148,10 @@ def _default_signing_key_path() -> Path:
 def resolve_signing_key_path(flag: str | Path | None) -> Path:
     """Precedence: --signing-key flag > TG_EVIDENCE_SIGNING_KEY env > the per-user default."""
     if flag is not None:
-        return Path(flag).expanduser().resolve()
+        return Path(os.path.abspath(Path(flag).expanduser()))
     env_value = os.environ.get(_SIGNING_KEY_ENV)
     if env_value:
-        return Path(env_value).expanduser().resolve()
+        return Path(os.path.abspath(Path(env_value).expanduser()))
     return _default_signing_key_path()
 
 
@@ -244,19 +246,44 @@ def key_id_from_public_b64(public_key_b64_value: str) -> str:
 
 def load_private_key(path: str | Path) -> Ed25519PrivateKey:
     _require_cryptography()
-    resolved = Path(path).expanduser().resolve()
-    if not resolved.exists():
+    from tensor_grep.io.root_probe import open_regular_nontraversing_fd
+
+    resolved = Path(os.path.abspath(Path(path).expanduser()))
+    fd = open_regular_nontraversing_fd(resolved)
+    if fd is None:
+        if os.path.lexists(resolved):
+            raise EvidenceSigningError(
+                f"Evidence signing key is not a regular non-symlink file: {resolved}"
+            )
         raise EvidenceSigningError(
             f"Evidence signing key not found: {resolved}\n"
             "Run `tg evidence keygen` to create one, or pass --signing-key / set "
             f"{_SIGNING_KEY_ENV}."
         )
     try:
-        raw = resolved.read_bytes()
+        with os.fdopen(fd, "rb", buffering=0) as handle:
+            st = os.fstat(handle.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                raise EvidenceSigningError(f"Evidence signing key is not regular: {resolved}")
+            if st.st_size > 64:
+                raise EvidenceSigningError(
+                    f"Evidence signing key exceeds 64 byte limit: {resolved}"
+                )
+            chunks: list[bytes] = []
+            remaining = 65
+            while remaining > 0:
+                chunk = handle.read(remaining)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            raw = b"".join(chunks)
     except OSError as exc:
         raise EvidenceSigningError(
             f"Evidence signing key could not be read: {resolved} ({exc})"
         ) from exc
+    if len(raw) > 64:
+        raise EvidenceSigningError(f"Evidence signing key exceeds 64 byte limit: {resolved}")
     try:
         return Ed25519PrivateKey.from_private_bytes(raw)
     except Exception as exc:
@@ -282,11 +309,56 @@ def _write_private_key_atomic(path: Path, raw_private_bytes: bytes, *, force: bo
             f"Signing key already exists: {path} (pass --force to overwrite)"
         )
 
-    # audit S3 / round-3 / task #211 (uniform-onofollow-211): create+publish via the shared
-    # C4/#659 hardening baseline (`_index_lock.atomic_write_bytes` -- 0600 from byte one via
-    # os.open(O_CREAT|O_EXCL[|O_NOFOLLOW]), fsync before the rename, os.replace) instead of a
-    # hand-rolled copy of the same pattern.
-    atomic_write_bytes(path, raw_private_bytes, mode=0o600)
+    if sys.platform == "win32":
+        import msvcrt
+        from uuid import uuid4
+
+        from tensor_grep.cli import session_daemon_trust as trust
+        from tensor_grep.io import windows_publication
+
+        sid = trust._win_current_user_sid()
+        if sid is None:
+            raise EvidenceSigningError(
+                f"Unable to write signing key {path}: cannot determine current user SID"
+            )
+        tmp = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+        fd: int | None = None
+        try:
+            fd = windows_publication.open_temporary(tmp, restrict_to_sid=sid)
+            handle = msvcrt.get_osfhandle(fd)  # type: ignore[attr-defined]
+            queried = trust._win_owner_and_dacl(handle)
+            if (
+                queried is None
+                or queried[0] not in trust._our_owners(sid)
+                or any(granted != sid for granted in queried[1])
+            ):
+                raise OSError("created signing key has an unexpected security descriptor")
+            view = memoryview(raw_private_bytes)
+            written = 0
+            while written < len(view):
+                step = os.write(fd, view[written:])
+                if step <= 0:
+                    raise OSError("short write while writing signing key")
+                written += step
+            os.fsync(fd)
+            windows_publication.rename_open(fd, path, replace=force)
+        except OSError as exc:
+            if fd is not None:
+                discard_fd = fd
+                fd = None
+                windows_publication.close_discarded(discard_fd)
+            raise EvidenceSigningError(f"Unable to write signing key {path}: {exc}") from exc
+        except BaseException:
+            if fd is not None:
+                discard_fd = fd
+                fd = None
+                windows_publication.close_discarded(discard_fd)
+            raise
+        finally:
+            if fd is not None:
+                os.close(fd)
+    else:
+        atomic_write_bytes(path, raw_private_bytes, mode=0o600)
 
 
 def generate_keypair(out_path: str | Path, *, force: bool = False) -> dict[str, str]:

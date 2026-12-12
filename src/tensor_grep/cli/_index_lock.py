@@ -421,7 +421,11 @@ def atomic_write_bytes_anchored(
         try:
             os.chmod(tmp_path, mode)
         except OSError:
-            pass
+            if os.name != "nt":
+                tmp_path.unlink(missing_ok=True)
+                raise
+            # Windows chmod only controls the read-only flag; DACLs are handled by
+            # Windows-specific private-file writers where confidentiality matters.
 
     try:
         if replace:
