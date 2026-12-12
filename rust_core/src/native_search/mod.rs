@@ -188,6 +188,7 @@ impl Write for AtomicLineWriter {
 #[derive(Debug, Clone)]
 pub struct NativeSearchConfig {
     pub pattern: String,
+    pub patterns: Vec<String>,
     pub paths: Vec<PathBuf>,
     pub routing_backend: &'static str,
     pub routing_reason: &'static str,
@@ -252,6 +253,7 @@ impl Default for NativeSearchConfig {
     fn default() -> Self {
         Self {
             pattern: String::new(),
+            patterns: Vec::new(),
             paths: vec![PathBuf::from(".")],
             routing_backend: "NativeCpuBackend",
             routing_reason: "native_search",
@@ -315,18 +317,33 @@ fn render_output_text<'a>(config: &NativeSearchConfig, text: &'a str) -> Result<
         return Ok(Cow::Borrowed(text));
     };
 
-    let mut pattern = if config.fixed_strings {
-        regex::escape(&config.pattern)
+    let patterns = effective_patterns(config);
+    let mut pattern = if patterns.len() == 1 {
+        if config.fixed_strings {
+            regex::escape(patterns[0])
+        } else {
+            patterns[0].to_string()
+        }
     } else {
-        config.pattern.clone()
+        patterns
+            .iter()
+            .map(|pat| {
+                if config.fixed_strings {
+                    regex::escape(pat)
+                } else {
+                    format!("(?:{pat})")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("|")
     };
     if config.word_boundary {
         pattern = format!(r"\b(?:{pattern})\b");
     }
 
     let regex = OutputRegexBuilder::new(&pattern)
-        .case_insensitive(effective_ignore_case(
-            &config.pattern,
+        .case_insensitive(effective_ignore_case_many(
+            &patterns,
             config.ignore_case,
             config.smart_case,
         ))
@@ -967,7 +984,8 @@ pub fn run_native_search(config: NativeSearchConfig) -> Result<SearchStats> {
             "native search cannot enable both JSON and NDJSON output simultaneously"
         ));
     }
-    if config.pattern.is_empty() {
+    let patterns = effective_patterns(&config);
+    if patterns.is_empty() || patterns.iter().any(|pattern| pattern.is_empty()) {
         return Err(anyhow!("native search requires a non-empty pattern"));
     }
 
@@ -1293,7 +1311,8 @@ mod walk;
 use output::*;
 use walk::*;
 pub use walk::{
-    effective_ignore_case, native_search_pattern_compiles, smart_case_pattern_is_case_insensitive,
+    effective_ignore_case, effective_ignore_case_many, native_search_pattern_compiles,
+    smart_case_pattern_is_case_insensitive,
 };
 
 #[cfg(test)]

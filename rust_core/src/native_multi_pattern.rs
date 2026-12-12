@@ -2,11 +2,12 @@ use super::{
     execute_native_search, exit_on_native_multi_pattern_ceiling_refusal, native_json_text_fields,
     native_search_config_path_display, NativeSearchConfig, SearchMatchJson,
 };
-use std::collections::BTreeSet;
-use std::fs;
+use grep_matcher::Matcher as _;
+use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use std::sync::{Arc, Mutex};
 use tensor_grep_rs::native_search::{
-    run_native_fixed_multi_pattern_search_with_stats, NativeOutputTarget,
+    effective_ignore_case_many, run_native_fixed_multi_pattern_search_with_stats,
+    NativeOutputTarget,
 };
 
 fn sort_and_deduplicate_line_matches(matches: &mut Vec<SearchMatchJson>) {
@@ -22,9 +23,31 @@ fn sort_and_deduplicate_line_matches(matches: &mut Vec<SearchMatchJson>) {
     });
 }
 
+fn build_pattern_attribution_matchers(
+    patterns: &[String],
+    config: &NativeSearchConfig,
+) -> anyhow::Result<Vec<RegexMatcher>> {
+    let pattern_slices: Vec<&str> = patterns.iter().map(String::as_str).collect();
+    let case_insensitive =
+        effective_ignore_case_many(&pattern_slices, config.ignore_case, config.smart_case);
+    patterns
+        .iter()
+        .map(|pattern| {
+            let mut builder = RegexMatcherBuilder::new();
+            builder.case_insensitive(case_insensitive);
+            builder.fixed_strings(config.fixed_strings);
+            builder.word(config.word_boundary);
+            if config.crlf {
+                builder.crlf(true);
+            }
+            builder.build(pattern).map_err(|err| anyhow::anyhow!(err))
+        })
+        .collect()
+}
+
 pub(super) fn collect_native_multi_pattern_matches(
     patterns: &[String],
-    mut base_config: NativeSearchConfig,
+    base_config: NativeSearchConfig,
 ) -> anyhow::Result<(Vec<SearchMatchJson>, Option<usize>, usize)> {
     let include_pattern_metadata = patterns.len() > 1;
     let json_output = base_config.json;
@@ -59,29 +82,37 @@ pub(super) fn collect_native_multi_pattern_matches(
         ));
     }
 
-    base_config.json = false;
-    base_config.ndjson = false;
-    base_config.count = false;
-    base_config.output_target = NativeOutputTarget::Buffer(Arc::new(Mutex::new(Vec::new())));
+    let mut combined_config = base_config;
+    combined_config.json = false;
+    combined_config.ndjson = false;
+    combined_config.count = false;
+    combined_config.pattern = patterns.first().cloned().unwrap_or_default();
+    combined_config.patterns = patterns.to_vec();
+    combined_config.track_binary_match_paths = structured_output;
+    combined_config.output_target = NativeOutputTarget::Buffer(Arc::new(Mutex::new(Vec::new())));
 
-    let mut matches = Vec::new();
-    let mut binary_match_paths = BTreeSet::new();
-    let mut walk_errors = 0;
-    for (pattern_id, pattern) in patterns.iter().enumerate() {
-        let mut pattern_config = base_config.clone();
-        pattern_config.pattern = pattern.clone();
-        pattern_config.track_binary_match_paths = structured_output;
-        let stats = execute_native_search(pattern_config).map_err(|err| {
-            exit_on_native_multi_pattern_ceiling_refusal(err, json_output, &refusal_path)
-        })?;
-        walk_errors += stats.walk_errors;
-        binary_match_paths.extend(
-            stats
-                .binary_match_paths
-                .into_iter()
-                .map(|path| fs::canonicalize(&path).unwrap_or(path)),
-        );
-        matches.extend(stats.matches.into_iter().map(|matched| {
+    let stats = execute_native_search(combined_config.clone()).map_err(|err| {
+        exit_on_native_multi_pattern_ceiling_refusal(err, json_output, &refusal_path)
+    })?;
+    let attribution_matchers = if include_pattern_metadata && !combined_config.invert_match {
+        Some(build_pattern_attribution_matchers(
+            patterns,
+            &combined_config,
+        )?)
+    } else {
+        None
+    };
+
+    let mut matches: Vec<SearchMatchJson> = stats
+        .matches
+        .into_iter()
+        .map(|matched| {
+            let pattern_id = attribution_matchers.as_ref().and_then(|matchers| {
+                matchers
+                    .iter()
+                    .position(|matcher| matcher.is_match(&matched.raw).unwrap_or(false))
+            });
+            let pattern_text = pattern_id.map(|id| patterns[id].clone());
             let (text, bytes) = native_json_text_fields(&matched.raw);
             SearchMatchJson {
                 file: matched.path.to_string_lossy().into_owned(),
@@ -91,15 +122,21 @@ pub(super) fn collect_native_multi_pattern_matches(
                 raw: matched.raw,
                 range: None,
                 meta_variables: None,
-                pattern_id: include_pattern_metadata.then_some(pattern_id),
-                pattern_text: include_pattern_metadata.then(|| pattern.clone()),
+                pattern_id,
+                pattern_text,
             }
-        }));
-    }
+        })
+        .collect();
 
     sort_and_deduplicate_line_matches(&mut matches);
 
-    Ok((matches, Some(walk_errors), binary_match_paths.len()))
+    let binary_match_files = if structured_output {
+        stats.binary_match_files
+    } else {
+        0
+    };
+
+    Ok((matches, Some(stats.walk_errors), binary_match_files))
 }
 
 #[cfg(test)]
@@ -236,5 +273,151 @@ mod tests {
             incomplete_paths.is_some_and(|count| count >= 1),
             "unreadable subtree must propagate to the incomplete-path count"
         );
+    }
+
+    #[test]
+    fn multi_pattern_invert_match_excludes_all_patterns() {
+        let dir = tempfile::tempdir().expect("fixture directory must be created");
+        let text = dir.path().join("invert.txt");
+        std::fs::write(&text, b"alpha\nbeta\nother\n").expect("text fixture must be written");
+        let config = NativeSearchConfig {
+            pattern: "alpha".to_string(),
+            paths: vec![text],
+            invert_match: true,
+            json: true,
+            ..NativeSearchConfig::default()
+        };
+
+        let (matches, incomplete_paths, binary_match_files) = collect_native_multi_pattern_matches(
+            &["alpha".to_string(), "beta".to_string()],
+            config,
+        )
+        .expect("multi-pattern invert search must complete");
+
+        assert_eq!(incomplete_paths, Some(0));
+        assert_eq!(binary_match_files, 0);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].line, 3);
+        assert_eq!(matches[0].text.as_deref(), Some("other"));
+        assert_eq!(matches[0].pattern_id, None);
+        assert_eq!(matches[0].pattern_text, None);
+    }
+
+    #[test]
+    fn multi_pattern_invert_match_returns_empty_when_all_lines_match() {
+        let dir = tempfile::tempdir().expect("fixture directory must be created");
+        let text = dir.path().join("all_match.txt");
+        std::fs::write(&text, b"alpha\nbeta\n").expect("text fixture must be written");
+        let config = NativeSearchConfig {
+            pattern: "alpha".to_string(),
+            paths: vec![text],
+            invert_match: true,
+            json: true,
+            ..NativeSearchConfig::default()
+        };
+
+        let (matches, incomplete_paths, binary_match_files) = collect_native_multi_pattern_matches(
+            &["alpha".to_string(), "beta".to_string()],
+            config,
+        )
+        .expect("multi-pattern invert search must complete");
+
+        assert_eq!(incomplete_paths, Some(0));
+        assert_eq!(binary_match_files, 0);
+        assert!(matches.is_empty());
+    }
+
+    #[test]
+    fn multi_pattern_max_count_applies_once_across_patterns_per_file() {
+        let dir = tempfile::tempdir().expect("fixture directory must be created");
+        let file_a = dir.path().join("a.txt");
+        let file_b = dir.path().join("b.txt");
+        std::fs::write(&file_a, b"alpha\nbeta\nother\n").expect("fixture a must be written");
+        std::fs::write(&file_b, b"alpha\nbeta\nother\n").expect("fixture b must be written");
+        let config = NativeSearchConfig {
+            pattern: "alpha".to_string(),
+            paths: vec![file_a, file_b],
+            max_count: Some(1),
+            json: true,
+            ..NativeSearchConfig::default()
+        };
+
+        let (matches, incomplete_paths, binary_match_files) = collect_native_multi_pattern_matches(
+            &["alpha".to_string(), "beta".to_string()],
+            config,
+        )
+        .expect("multi-pattern max-count search must complete");
+
+        assert_eq!(incomplete_paths, Some(0));
+        assert_eq!(binary_match_files, 0);
+        assert_eq!(matches.len(), 2);
+        for matched in &matches {
+            assert_eq!(matched.line, 1);
+            assert_eq!(matched.text.as_deref(), Some("alpha"));
+            assert_eq!(matched.pattern_id, Some(0));
+            assert_eq!(matched.pattern_text.as_deref(), Some("alpha"));
+        }
+    }
+
+    #[test]
+    fn multi_pattern_invert_and_max_count_combined() {
+        let dir = tempfile::tempdir().expect("fixture directory must be created");
+        let text = dir.path().join("invert_max.txt");
+        std::fs::write(&text, b"alpha\nother1\nother2\nbeta\n")
+            .expect("text fixture must be written");
+        let config = NativeSearchConfig {
+            pattern: "alpha".to_string(),
+            paths: vec![text],
+            invert_match: true,
+            max_count: Some(1),
+            json: true,
+            ..NativeSearchConfig::default()
+        };
+
+        let (matches, incomplete_paths, binary_match_files) = collect_native_multi_pattern_matches(
+            &["alpha".to_string(), "beta".to_string()],
+            config,
+        )
+        .expect("multi-pattern invert + max-count search must complete");
+
+        assert_eq!(incomplete_paths, Some(0));
+        assert_eq!(binary_match_files, 0);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].line, 2);
+        assert_eq!(matches[0].text.as_deref(), Some("other1"));
+        assert_eq!(matches[0].pattern_id, None);
+        assert_eq!(matches[0].pattern_text, None);
+    }
+
+    #[test]
+    fn multi_pattern_smart_case_respects_uppercase_in_any_pattern() {
+        let dir = tempfile::tempdir().expect("fixture directory must be created");
+        let text = dir.path().join("smart_case.txt");
+        std::fs::write(&text, b"ALPHA\nalpha\nBeta\nbeta\n").expect("text fixture must be written");
+        let config = NativeSearchConfig {
+            pattern: "alpha".to_string(),
+            paths: vec![text],
+            smart_case: true,
+            json: true,
+            ..NativeSearchConfig::default()
+        };
+
+        let (matches, incomplete_paths, binary_match_files) = collect_native_multi_pattern_matches(
+            &["alpha".to_string(), "Beta".to_string()],
+            config,
+        )
+        .expect("multi-pattern smart-case search must complete");
+
+        assert_eq!(incomplete_paths, Some(0));
+        assert_eq!(binary_match_files, 0);
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0].line, 2);
+        assert_eq!(matches[0].text.as_deref(), Some("alpha"));
+        assert_eq!(matches[0].pattern_id, Some(0));
+        assert_eq!(matches[0].pattern_text.as_deref(), Some("alpha"));
+        assert_eq!(matches[1].line, 3);
+        assert_eq!(matches[1].text.as_deref(), Some("Beta"));
+        assert_eq!(matches[1].pattern_id, Some(1));
+        assert_eq!(matches[1].pattern_text.as_deref(), Some("Beta"));
     }
 }

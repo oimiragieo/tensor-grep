@@ -456,10 +456,19 @@ pub(super) fn search_file_count(
     search_file_count_with_searcher(matcher, path, &mut searcher)
 }
 
+pub(super) fn effective_patterns(config: &NativeSearchConfig) -> Vec<&str> {
+    if config.patterns.is_empty() {
+        vec![config.pattern.as_str()]
+    } else {
+        config.patterns.iter().map(String::as_str).collect()
+    }
+}
+
 pub(super) fn build_matcher(config: &NativeSearchConfig) -> Result<RegexMatcher> {
+    let patterns = effective_patterns(config);
     let mut builder = RegexMatcherBuilder::new();
-    builder.case_insensitive(effective_ignore_case(
-        &config.pattern,
+    builder.case_insensitive(effective_ignore_case_many(
+        &patterns,
         config.ignore_case,
         config.smart_case,
     ));
@@ -468,9 +477,16 @@ pub(super) fn build_matcher(config: &NativeSearchConfig) -> Result<RegexMatcher>
     if config.crlf {
         builder.crlf(true);
     }
-    builder.build(&config.pattern).with_context(|| {
-        crate::regex_hint::native_pattern_error_detail(&config.pattern, config.fixed_strings)
-    })
+    if patterns.len() == 1 {
+        builder.build(patterns[0]).with_context(|| {
+            crate::regex_hint::native_pattern_error_detail(patterns[0], config.fixed_strings)
+        })
+    } else {
+        builder.build_many(&patterns).with_context(|| {
+            let joined = patterns.join(" | ");
+            crate::regex_hint::native_pattern_error_detail(&joined, config.fixed_strings)
+        })
+    }
 }
 
 /// Fail-closed pre-flight for the plain-text native route: can `build_matcher` -- the EXACT
@@ -505,7 +521,15 @@ pub fn native_search_pattern_compiles(
 }
 
 pub fn effective_ignore_case(pattern: &str, ignore_case: bool, smart_case: bool) -> bool {
-    ignore_case || (smart_case && smart_case_pattern_is_case_insensitive(pattern))
+    effective_ignore_case_many(&[pattern], ignore_case, smart_case)
+}
+
+pub fn effective_ignore_case_many(patterns: &[&str], ignore_case: bool, smart_case: bool) -> bool {
+    ignore_case
+        || (smart_case
+            && patterns
+                .iter()
+                .all(|pattern| smart_case_pattern_is_case_insensitive(pattern)))
 }
 
 pub fn smart_case_pattern_is_case_insensitive(pattern: &str) -> bool {
