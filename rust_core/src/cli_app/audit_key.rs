@@ -47,6 +47,9 @@ pub(crate) fn read_bounded_regular_key(path: &Path, max_bytes: usize) -> anyhow:
     file.take(limit as u64)
         .read_to_end(&mut key_bytes)
         .with_context(|| format!("failed to read audit signing key {}", path.display()))?;
+    if key_bytes.is_empty() {
+        anyhow::bail!("audit signing key is empty: {}", path.display());
+    }
     if key_bytes.len() > max_bytes {
         anyhow::bail!(
             "audit signing key exceeds {max_bytes} byte limit: {}",

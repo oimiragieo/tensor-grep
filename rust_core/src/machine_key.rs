@@ -229,6 +229,14 @@ fn read_machine_secret(dir: &AnchoredDirectory) -> Result<Option<[u8; MACHINE_SE
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err.into()),
     };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = file.metadata()?.permissions().mode();
+        if mode & 0o077 != 0 {
+            anyhow::bail!("machine secret file permissions are too permissive: {mode:o}");
+        }
+    }
     let mut bytes = Vec::with_capacity(MACHINE_SECRET_LEN + 1);
     file.take((MACHINE_SECRET_LEN + 1) as u64)
         .read_to_end(&mut bytes)?;
@@ -246,7 +254,7 @@ fn load_or_create_from(dir: &AnchoredDirectory) -> Result<[u8; MACHINE_SECRET_LE
     }
     let fresh = random_bytes::<MACHINE_SECRET_LEN>()?;
     let target = dir.target(OsStr::new(MACHINE_SECRET_FILE))?;
-    match target.publish_atomic_new(&fresh) {
+    match target.publish_atomic_new_owner_only(&fresh) {
         Ok(()) => Ok(fresh),
         Err(err) => {
             if let Some(existing) = read_machine_secret(dir)? {

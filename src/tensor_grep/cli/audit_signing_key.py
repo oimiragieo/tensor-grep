@@ -32,6 +32,8 @@ def read_bounded_regular_key(path: Path, *, max_bytes: int = 4096) -> bytes:
         if str(path) in str(exc):
             raise
         raise OSError(f"Signing key could not be read: {path} ({exc})") from exc
+    if not data:
+        raise OSError(f"Signing key is empty: {path}")
     if len(data) > max_bytes:
         raise OSError(f"Signing key exceeds {max_bytes} byte limit: {path}")
     return data

@@ -574,6 +574,12 @@ impl AnchoredTarget {
         self.atomic_write_inner(bytes, |_| Ok(()), true, false, false, false, |_| Ok(()))
     }
 
+    /// Publishes a new owner-only leaf (0600 on Unix) only if the name is absent.
+    #[doc(hidden)]
+    pub fn publish_atomic_new_owner_only(&self, bytes: &[u8]) -> Result<(), AtomicPublishError> {
+        self.atomic_write_inner(bytes, |_| Ok(()), true, false, true, false, |_| Ok(()))
+    }
+
     pub(crate) fn write_atomic_with_hook<F>(
         &self,
         bytes: &[u8],

@@ -867,8 +867,13 @@ class CPUBackend(ComputeBackend):
                     # stdout-writing layer (task #262). Read raw bytes and split on a bare `\n`
                     # only (never `str.splitlines()`, same reasoning) so a genuine trailing `\r`
                     # survives, matching how the Rust engine and real `rg` both treat it.
-                    with _open_search_file(path) as file_obj:
-                        source_bytes = file_obj.read()
+                    try:
+                        with _open_search_file(path) as file_obj:
+                            source_bytes = file_obj.read()
+                    except OSError as exc:
+                        raise BackendExecutionError(
+                            f"CPU backend search failed for {file_path}: {exc}"
+                        ) from exc
                     decoded = source_bytes.decode("utf-8", errors="replace")
                     source_lines = split_source_lines(decoded)
                     normalized_lines = (

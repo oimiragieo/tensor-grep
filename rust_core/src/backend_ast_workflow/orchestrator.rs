@@ -117,9 +117,17 @@ impl AstWorkflowOrchestrator {
         if content.len() as u64 > MAX_PROJECT_CACHE_BYTES {
             return Ok(None);
         }
-        let mut data: ProjectDataV6 = match serde_json::from_slice(&content) {
-            Ok(data) => data,
-            Err(_) => return Ok(None),
+        let canonical_root = fs::canonicalize(&self.root_dir)?;
+        let Some(mac_key) = crate::machine_key::derive_existing_domain_mac_key(
+            Some(&canonical_root),
+            b"ast-project-cache-v6",
+        )?
+        else {
+            return Ok(None);
+        };
+        let mut data: ProjectDataV6 = match verify_authenticated_project_cache(&content, &mac_key) {
+            Some(data) => data,
+            None => return Ok(None),
         };
 
         // M16 (F3): a legacy-schema cache (field absent/old) must not be served
@@ -136,7 +144,6 @@ impl AstWorkflowOrchestrator {
             return Ok(None);
         }
 
-        let canonical_root = fs::canonicalize(&self.root_dir)?;
         let mut confined_candidates = Vec::with_capacity(data.candidate_files.len());
         for path_str in &data.candidate_files {
             let Some(confined) = self.confined_cached_path(path_str, &canonical_root) else {
@@ -352,7 +359,11 @@ impl AstWorkflowOrchestrator {
     }
 
     pub fn save_cache(&self, data: &ProjectDataV6) -> Result<()> {
-        let content = serde_json::to_vec_pretty(data)?;
+        let canonical_root = fs::canonicalize(&self.root_dir)?;
+        let mac_key =
+            crate::machine_key::derive_domain_mac_key(&canonical_root, b"ast-project-cache-v6")
+                .ok_or_else(|| anyhow::anyhow!("machine HMAC key unavailable for AST cache"))?;
+        let content = serialize_authenticated_project_cache(data, &mac_key)?;
         crate::safe_write::AnchoredDirectory::open(&self.root_dir)?
             .open_or_create_child(std::ffi::OsStr::new(".tg_cache"))?
             .open_or_create_child(std::ffi::OsStr::new("ast"))?
@@ -678,4 +689,63 @@ pub(super) fn ast_rule_member_patterns(rule: &AstRuleSpec) -> Vec<String> {
     } else {
         rule.patterns.clone()
     }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct AuthenticatedProjectCache {
+    payload_json: String,
+    mac_hex: String,
+}
+
+fn serialize_authenticated_project_cache(
+    data: &ProjectDataV6,
+    mac_key: &[u8; 32],
+) -> Result<Vec<u8>> {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+
+    let payload_json = serde_json::to_string(data)?;
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(mac_key).map_err(|_| anyhow::anyhow!("invalid MAC key"))?;
+    mac.update(payload_json.as_bytes());
+    let tag = mac.finalize().into_bytes();
+    let mut mac_hex = String::with_capacity(64);
+    for byte in tag {
+        use std::fmt::Write as _;
+        let _ = write!(&mut mac_hex, "{byte:02x}");
+    }
+    let envelope = AuthenticatedProjectCache {
+        payload_json,
+        mac_hex,
+    };
+    Ok(serde_json::to_vec_pretty(&envelope)?)
+}
+
+fn verify_authenticated_project_cache(content: &[u8], mac_key: &[u8; 32]) -> Option<ProjectDataV6> {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+
+    let envelope: AuthenticatedProjectCache = serde_json::from_slice(content).ok()?;
+    let encoded = envelope.mac_hex.as_bytes();
+    if encoded.len() != 64 || !envelope.mac_hex.is_ascii() {
+        return None;
+    }
+    let mut expected = [0u8; 32];
+    for (idx, pair) in encoded.chunks_exact(2).enumerate() {
+        let hi = match pair[0] {
+            b'0'..=b'9' => pair[0] - b'0',
+            b'a'..=b'f' => pair[0] - b'a' + 10,
+            _ => return None,
+        };
+        let lo = match pair[1] {
+            b'0'..=b'9' => pair[1] - b'0',
+            b'a'..=b'f' => pair[1] - b'a' + 10,
+            _ => return None,
+        };
+        expected[idx] = (hi << 4) | lo;
+    }
+    let mut mac = Hmac::<Sha256>::new_from_slice(mac_key).ok()?;
+    mac.update(envelope.payload_json.as_bytes());
+    mac.verify_slice(&expected).ok()?;
+    serde_json::from_str(&envelope.payload_json).ok()
 }

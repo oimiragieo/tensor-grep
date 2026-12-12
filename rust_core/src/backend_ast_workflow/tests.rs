@@ -429,11 +429,15 @@ mod tests {
         };
         let cache_file = orchestrator.get_cache_file();
         fs::create_dir_all(cache_file.parent().unwrap()).unwrap();
+        // Raw unauthenticated JSON must be rejected as a cache miss.
         fs::write(&cache_file, serde_json::to_string(&data).unwrap()).unwrap();
+        assert!(orchestrator.load_cache().unwrap().is_none());
+
+        orchestrator.save_cache(&data).unwrap();
         let loaded = orchestrator
             .load_cache()
             .unwrap()
-            .expect("current-schema cache must be served");
+            .expect("authenticated current-schema cache must be served");
         assert_eq!(loaded.rule_specs[0].patterns.len(), 2);
         assert_eq!(loaded.rule_specs[0].severity, "high");
         assert_eq!(loaded.rule_specs[0].message, "custom message");
