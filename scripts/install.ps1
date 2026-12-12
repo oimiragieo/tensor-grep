@@ -697,23 +697,64 @@ function Restore-PreviousManagedInstall {
         return
     }
     if (!(Test-Path -LiteralPath $installDir)) {
-        New-Item -ItemType Directory -Path $installDir -Force | Out-Null
+        New-Item -ItemType Directory -Path $installDir -Force -ErrorAction Stop | Out-Null
     }
     foreach ($sub in $managedSubdirs) {
         $targetSub = Join-Path $installDir $sub
         $backupSub = Join-Path $backupInstallDir $sub
         if (Test-Path -LiteralPath $backupSub) {
             if (Test-Path -LiteralPath $targetSub) {
-                Remove-Item -LiteralPath $targetSub -Recurse -Force -ErrorAction SilentlyContinue
+                Remove-Item -LiteralPath $targetSub -Recurse -Force -ErrorAction Stop
             }
-            Move-Item -LiteralPath $backupSub -Destination $targetSub -Force
+            if (Test-Path -LiteralPath $targetSub) {
+                throw "Failed to remove $targetSub before restoring previous install"
+            }
+            Move-Item -LiteralPath $backupSub -Destination $targetSub -Force -ErrorAction Stop
         } elseif (-not $PreserveUnbacked) {
             if (Test-Path -LiteralPath $targetSub) {
-                Remove-Item -LiteralPath $targetSub -Recurse -Force -ErrorAction SilentlyContinue
+                Remove-Item -LiteralPath $targetSub -Recurse -Force -ErrorAction Stop
+            }
+            if (Test-Path -LiteralPath $targetSub) {
+                throw "Failed to remove unbacked $targetSub during rollback"
             }
         }
     }
-    Remove-Item -LiteralPath $backupInstallDir -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $backupInstallDir -Recurse -Force -ErrorAction Stop
+    if (Test-Path -LiteralPath $backupInstallDir) {
+        throw "Failed to remove backup directory after rollback: $backupInstallDir"
+    }
+}
+
+function Recover-IncompleteManagedActivation {
+    param(
+        [Parameter(Mandatory = $true)][string]$installDir,
+        [Parameter(Mandatory = $true)][string]$backupInstallDir
+    )
+
+    if (!(Test-Path -LiteralPath $backupInstallDir)) {
+        return
+    }
+    $managedSubdirs = @(".venv", "bin")
+    $activationMarkerName = ".tg-activation-in-progress"
+    $markerPath = Join-Path $backupInstallDir $activationMarkerName
+    if (Test-Path -LiteralPath $markerPath) {
+        $rawPhase = Get-Content -LiteralPath $markerPath -Raw -ErrorAction Stop
+        $phase = if ($null -ne $rawPhase) { $rawPhase.Trim() } else { "" }
+        if ($phase -eq "promote") {
+            Restore-PreviousManagedInstall -installDir $installDir -backupInstallDir $backupInstallDir
+        } else {
+            Restore-PreviousManagedInstall -installDir $installDir -backupInstallDir $backupInstallDir -PreserveUnbacked
+        }
+        return
+    }
+    foreach ($sub in $managedSubdirs) {
+        $backupSub = Join-Path $backupInstallDir $sub
+        $targetSub = Join-Path $installDir $sub
+        if ((Test-Path -LiteralPath $backupSub) -and !(Test-Path -LiteralPath $targetSub)) {
+            Restore-PreviousManagedInstall -installDir $installDir -backupInstallDir $backupInstallDir -PreserveUnbacked
+            return
+        }
+    }
 }
 
 function Commit-StagedManagedInstall {
@@ -724,14 +765,25 @@ function Commit-StagedManagedInstall {
     )
 
     $managedSubdirs = @(".venv", "bin")
+    $activationMarkerName = ".tg-activation-in-progress"
+    Recover-IncompleteManagedActivation -installDir $installDir -backupInstallDir $backupInstallDir
     if (Test-Path -LiteralPath $backupInstallDir) {
-        Remove-Item -LiteralPath $backupInstallDir -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $backupInstallDir -Recurse -Force -ErrorAction Stop
+    }
+    if (Test-Path -LiteralPath $backupInstallDir) {
+        throw "Refusing to activate staged install because previous backup directory could not be removed: $backupInstallDir"
     }
     if (!(Test-Path -LiteralPath $installDir)) {
-        New-Item -ItemType Directory -Path $installDir -Force | Out-Null
+        New-Item -ItemType Directory -Path $installDir -Force -ErrorAction Stop | Out-Null
     }
-    New-Item -ItemType Directory -Path $backupInstallDir -Force | Out-Null
-    $promotionStarted = $false
+    New-Item -ItemType Directory -Path $backupInstallDir -Force -ErrorAction Stop | Out-Null
+    $markerPath = Join-Path $backupInstallDir $activationMarkerName
+    Set-Content -LiteralPath $markerPath -Value "backup" -NoNewline -ErrorAction Stop
+    $script:activationInstallDir = $installDir
+    $script:activationBackupDir = $backupInstallDir
+    $script:activationInProgress = $true
+    $script:activationPromotionStarted = $false
+    $script:activationCommitted = $false
     try {
         foreach ($sub in $managedSubdirs) {
             $currentSub = Join-Path $installDir $sub
@@ -740,7 +792,8 @@ function Commit-StagedManagedInstall {
                 Move-Item -LiteralPath $currentSub -Destination $backupSub -ErrorAction Stop
             }
         }
-        $promotionStarted = $true
+        Set-Content -LiteralPath $markerPath -Value "promote" -NoNewline -ErrorAction Stop
+        $script:activationPromotionStarted = $true
         foreach ($sub in $managedSubdirs) {
             $stagedSub = Join-Path $stagingInstallDir $sub
             $targetSub = Join-Path $installDir $sub
@@ -748,19 +801,32 @@ function Commit-StagedManagedInstall {
                 Move-Item -LiteralPath $stagedSub -Destination $targetSub -ErrorAction Stop
             }
         }
-        if (Test-Path -LiteralPath $backupInstallDir) {
-            Remove-Item -LiteralPath $backupInstallDir -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $markerPath -Force -ErrorAction Stop
+        $script:activationCommitted = $true
+        $script:activationInProgress = $false
+        $script:activationPromotionStarted = $false
+    } finally {
+        if ($script:activationInProgress -and -not $script:activationCommitted) {
+            $preserveUnbacked = -not $script:activationPromotionStarted
+            try {
+                Restore-PreviousManagedInstall `
+                    -installDir $installDir `
+                    -backupInstallDir $backupInstallDir `
+                    -PreserveUnbacked:$preserveUnbacked
+            } finally {
+                $script:activationInProgress = $false
+                $script:activationPromotionStarted = $false
+            }
         }
-        if (Test-Path -LiteralPath $stagingInstallDir) {
-            Remove-Item -LiteralPath $stagingInstallDir -Recurse -Force -ErrorAction SilentlyContinue
-        }
-    } catch {
-        if ($promotionStarted) {
-            Restore-PreviousManagedInstall -installDir $installDir -backupInstallDir $backupInstallDir
-        } else {
-            Restore-PreviousManagedInstall -installDir $installDir -backupInstallDir $backupInstallDir -PreserveUnbacked
-        }
-        throw
+    }
+    if (Test-Path -LiteralPath $backupInstallDir) {
+        Remove-Item -LiteralPath $backupInstallDir -Recurse -Force -ErrorAction Stop
+    }
+    if (Test-Path -LiteralPath $backupInstallDir) {
+        throw "Installation committed to $installDir, but failed to remove backup directory: $backupInstallDir"
+    }
+    if (Test-Path -LiteralPath $stagingInstallDir) {
+        Remove-Item -LiteralPath $stagingInstallDir -Recurse -Force -ErrorAction Stop
     }
 }
 
@@ -770,6 +836,12 @@ Write-Host "=========================================================="
 
 $uvExtractDir = $null
 $uvTempDir = $null
+$script:activationInProgress = $false
+$script:activationPromotionStarted = $false
+$script:activationCommitted = $false
+$script:activationInstallDir = $null
+$script:activationBackupDir = $null
+$activationMarkerName = ".tg-activation-in-progress"
 
 try {
     # 1. Download and verify uv
@@ -1299,6 +1371,18 @@ exit `$LASTEXITCODE
     Write-Host "=========================================================="
 }
 finally {
+    if ($script:activationInProgress -and -not $script:activationCommitted -and $script:activationInstallDir -and $script:activationBackupDir) {
+        $preserveUnbacked = -not $script:activationPromotionStarted
+        try {
+            Restore-PreviousManagedInstall `
+                -installDir $script:activationInstallDir `
+                -backupInstallDir $script:activationBackupDir `
+                -PreserveUnbacked:$preserveUnbacked
+        } finally {
+            $script:activationInProgress = $false
+            $script:activationPromotionStarted = $false
+        }
+    }
     if ($uvTempDir -and (Test-Path -LiteralPath $uvTempDir)) {
         Remove-Item -LiteralPath $uvTempDir -Recurse -Force -ErrorAction SilentlyContinue
     }

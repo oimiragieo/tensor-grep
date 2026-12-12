@@ -8,6 +8,10 @@ INSTALL_CHANNEL="${TENSOR_GREP_CHANNEL:-stable}"
 REQUESTED_VERSION="${TENSOR_GREP_VERSION:-}"
 VERIFY_COSIGN="${TENSOR_GREP_VERIFY_COSIGN:-auto}"
 UV_TMP_DIR=""
+ACTIVATION_IN_PROGRESS=0
+ACTIVATION_PROMOTION_STARTED=0
+ACTIVATION_COMMITTED=0
+ACTIVATION_MARKER_NAME=".tg-activation-in-progress"
 
 show_help() {
     cat << 'EOF'
@@ -63,6 +67,15 @@ while [ "$#" -gt 0 ]; do
 done
 
 restore_original_dir() {
+    if [ "${ACTIVATION_IN_PROGRESS:-0}" = "1" ] && [ "${ACTIVATION_COMMITTED:-0}" != "1" ]; then
+        if [ "${ACTIVATION_PROMOTION_STARTED:-0}" = "1" ]; then
+            restore_previous_install 0 || echo "ERROR: Failed to restore previous install after interruption." >&2
+        else
+            restore_previous_install 1 || echo "ERROR: Failed to restore previous install after interruption." >&2
+        fi
+        ACTIVATION_IN_PROGRESS=0
+        ACTIVATION_PROMOTION_STARTED=0
+    fi
     if [ -n "${STAGING_INSTALL_DIR:-}" ] && [ -d "$STAGING_INSTALL_DIR" ]; then
         rm -rf "$STAGING_INSTALL_DIR"
     fi
@@ -73,6 +86,8 @@ restore_original_dir() {
     echo "Returned to original directory: $ORIGINAL_DIR"
 }
 
+trap 'exit 130' INT
+trap 'exit 143' TERM
 trap restore_original_dir EXIT
 
 clear_tensor_grep_uv_cache() {
@@ -108,18 +123,68 @@ restore_previous_install() {
     local preserve_unbacked="${1:-0}"
     local sub
     if [ ! -d "$BACKUP_INSTALL_DIR" ]; then
-        return
+        return 0
     fi
-    mkdir -p "$INSTALL_DIR"
+    mkdir -p "$INSTALL_DIR" || return 1
     for sub in "${MANAGED_SUBDIRS[@]}"; do
         if [ -e "$BACKUP_INSTALL_DIR/$sub" ]; then
-            rm -rf "$INSTALL_DIR/$sub"
-            mv "$BACKUP_INSTALL_DIR/$sub" "$INSTALL_DIR/$sub"
+            if [ -e "$INSTALL_DIR/$sub" ]; then
+                rm -rf "$INSTALL_DIR/$sub" || {
+                    echo "ERROR: Failed to remove $INSTALL_DIR/$sub during rollback." >&2
+                    return 1
+                }
+            fi
+            if [ -e "$INSTALL_DIR/$sub" ]; then
+                echo "ERROR: Failed to remove $INSTALL_DIR/$sub during rollback." >&2
+                return 1
+            fi
+            mv "$BACKUP_INSTALL_DIR/$sub" "$INSTALL_DIR/$sub" || return 1
         elif [ "$preserve_unbacked" != "1" ]; then
-            rm -rf "$INSTALL_DIR/$sub"
+            if [ -e "$INSTALL_DIR/$sub" ]; then
+                rm -rf "$INSTALL_DIR/$sub" || {
+                    echo "ERROR: Failed to remove $INSTALL_DIR/$sub during rollback." >&2
+                    return 1
+                }
+            fi
+            if [ -e "$INSTALL_DIR/$sub" ]; then
+                echo "ERROR: Failed to remove $INSTALL_DIR/$sub during rollback." >&2
+                return 1
+            fi
         fi
     done
-    rm -rf "$BACKUP_INSTALL_DIR"
+    rm -rf "$BACKUP_INSTALL_DIR" || {
+        echo "ERROR: Failed to remove backup directory $BACKUP_INSTALL_DIR after rollback." >&2
+        return 1
+    }
+    if [ -e "$BACKUP_INSTALL_DIR" ]; then
+        echo "ERROR: Backup directory still exists after rollback: $BACKUP_INSTALL_DIR" >&2
+        return 1
+    fi
+    return 0
+}
+
+recover_incomplete_prior_activation() {
+    local marker_path phase sub
+    if [ ! -e "$BACKUP_INSTALL_DIR" ]; then
+        return 0
+    fi
+    marker_path="$BACKUP_INSTALL_DIR/$ACTIVATION_MARKER_NAME"
+    if [ -f "$marker_path" ]; then
+        phase="$(tr -d '\r\n' < "$marker_path" 2>/dev/null || true)"
+        if [ "$phase" = "promote" ]; then
+            restore_previous_install 0
+        else
+            restore_previous_install 1
+        fi
+        return $?
+    fi
+    for sub in "${MANAGED_SUBDIRS[@]}"; do
+        if [ -e "$BACKUP_INSTALL_DIR/$sub" ] && [ ! -e "$INSTALL_DIR/$sub" ]; then
+            restore_previous_install 1
+            return $?
+        fi
+    done
+    return 0
 }
 
 # Compare a downloaded release asset with the published CHECKSUMS.txt before it is
@@ -197,26 +262,72 @@ _verify_native_asset() {
 }
 
 commit_staged_install() {
-    local sub
-    rm -rf "$BACKUP_INSTALL_DIR"
-    mkdir -p "$INSTALL_DIR" "$BACKUP_INSTALL_DIR"
+    local sub marker_path
+    recover_incomplete_prior_activation || return 1
+    if [ -e "$BACKUP_INSTALL_DIR" ]; then
+        rm -rf "$BACKUP_INSTALL_DIR" || {
+            echo "ERROR: Failed to remove previous backup directory $BACKUP_INSTALL_DIR" >&2
+            return 1
+        }
+        if [ -e "$BACKUP_INSTALL_DIR" ]; then
+            echo "ERROR: Failed to remove previous backup directory $BACKUP_INSTALL_DIR" >&2
+            return 1
+        fi
+    fi
+    mkdir -p "$INSTALL_DIR" "$BACKUP_INSTALL_DIR" || return 1
+    marker_path="$BACKUP_INSTALL_DIR/$ACTIVATION_MARKER_NAME"
+    printf 'backup\n' > "$marker_path" || return 1
+    ACTIVATION_IN_PROGRESS=1
+    ACTIVATION_PROMOTION_STARTED=0
+    ACTIVATION_COMMITTED=0
     for sub in "${MANAGED_SUBDIRS[@]}"; do
         if [ -e "$INSTALL_DIR/$sub" ]; then
             if ! mv "$INSTALL_DIR/$sub" "$BACKUP_INSTALL_DIR/$sub"; then
-                restore_previous_install 1
+                restore_previous_install 1 || true
+                ACTIVATION_IN_PROGRESS=0
+                ACTIVATION_PROMOTION_STARTED=0
                 return 1
             fi
         fi
     done
+    if ! printf 'promote\n' > "$marker_path"; then
+        restore_previous_install 1 || true
+        ACTIVATION_IN_PROGRESS=0
+        ACTIVATION_PROMOTION_STARTED=0
+        return 1
+    fi
+    ACTIVATION_PROMOTION_STARTED=1
     for sub in "${MANAGED_SUBDIRS[@]}"; do
         if [ -e "$STAGING_INSTALL_DIR/$sub" ]; then
             if ! mv "$STAGING_INSTALL_DIR/$sub" "$INSTALL_DIR/$sub"; then
-                restore_previous_install
+                restore_previous_install 0 || true
+                ACTIVATION_IN_PROGRESS=0
+                ACTIVATION_PROMOTION_STARTED=0
                 return 1
             fi
         fi
     done
-    rm -rf "$BACKUP_INSTALL_DIR" "$STAGING_INSTALL_DIR"
+    rm -f "$BACKUP_INSTALL_DIR/$ACTIVATION_MARKER_NAME" || return 1
+    ACTIVATION_COMMITTED=1
+    ACTIVATION_IN_PROGRESS=0
+    ACTIVATION_PROMOTION_STARTED=0
+    if [ -e "$BACKUP_INSTALL_DIR" ]; then
+        rm -rf "$BACKUP_INSTALL_DIR" || {
+            echo "ERROR: New installation committed to $INSTALL_DIR, but failed to remove backup directory $BACKUP_INSTALL_DIR" >&2
+            return 1
+        }
+        if [ -e "$BACKUP_INSTALL_DIR" ]; then
+            echo "ERROR: New installation committed to $INSTALL_DIR, but backup directory still exists: $BACKUP_INSTALL_DIR" >&2
+            return 1
+        fi
+    fi
+    if [ -e "$STAGING_INSTALL_DIR" ]; then
+        rm -rf "$STAGING_INSTALL_DIR" || {
+            echo "ERROR: New installation committed to $INSTALL_DIR, but failed to remove staging directory $STAGING_INSTALL_DIR" >&2
+            return 1
+        }
+    fi
+    return 0
 }
 
 echo "=========================================================="

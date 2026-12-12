@@ -1324,10 +1324,10 @@ if ($errors -and $errors.Count -gt 0) {{
 $fns = $ast.FindAll({{
     param($n)
     $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
-    $n.Name -in @('Restore-PreviousManagedInstall', 'Commit-StagedManagedInstall')
+    $n.Name -in @('Restore-PreviousManagedInstall', 'Recover-IncompleteManagedActivation', 'Commit-StagedManagedInstall')
 }}, $true)
-if ($fns.Count -ne 2) {{
-    throw "Expected Restore-PreviousManagedInstall and Commit-StagedManagedInstall in install.ps1"
+if ($fns.Count -ne 3) {{
+    throw "Expected Restore-PreviousManagedInstall, Recover-IncompleteManagedActivation, and Commit-StagedManagedInstall in install.ps1"
 }}
 foreach ($fn in $fns) {{
     . ([scriptblock]::Create($fn.Extent.Text))
@@ -1445,6 +1445,206 @@ Write-Output "PROMO_FAILED:$promoFailed;BACKUP_FAILED:$backupFailed"
     assert not backup_backup.exists()
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows PowerShell execution")
+def test_install_ps1_interruption_recovery_and_fail_closed_backup_cleanup(
+    tmp_path: Path,
+) -> None:
+    pwsh = shutil.which("pwsh") or shutil.which("powershell")
+    if not pwsh:
+        pytest.skip("PowerShell not available")
+
+    install_ps1 = ROOT / "scripts" / "install.ps1"
+
+    def seed(root: Path, files: dict[str, str]) -> None:
+        for rel, text in files.items():
+            path = root / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+
+    v1_files = {
+        ".venv/old.txt": "v1-venv",
+        "bin/old.txt": "v1-bin",
+        "keys/evidence_ed25519.key": "PRIVATE-KEY-BYTES",
+    }
+    v2_files = {".venv/new.txt": "v2-venv", "bin/new.txt": "v2-bin"}
+
+    cases = {}
+    for name in ("break_backup", "break_promo", "prior_incomplete", "pre_rm_fail", "post_rm_fail"):
+        base = tmp_path / name
+        inst = base / ".tensor-grep"
+        stg = base / ".tensor-grep.installing"
+        bak = base / ".tensor-grep.previous"
+        if name == "prior_incomplete":
+            seed(
+                inst,
+                {"bin/old.txt": "v1-bin", "keys/evidence_ed25519.key": "PRIVATE-KEY-BYTES"},
+            )
+            seed(bak, {".venv/old.txt": "v1-venv", ".tg-activation-in-progress": "backup"})
+        else:
+            seed(inst, v1_files)
+        if name == "pre_rm_fail":
+            seed(bak, {"stale.txt": "keep-me"})
+        seed(stg, v2_files)
+        cases[name] = (inst, stg, bak)
+
+    harness = tmp_path / "hardening_harness.ps1"
+    harness.write_text(
+        f"""
+$ErrorActionPreference = 'Stop'
+$tokens = $null
+$errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile('{install_ps1}', [ref]$tokens, [ref]$errors)
+if ($errors -and $errors.Count -gt 0) {{
+    throw ("Parse error in install.ps1: " + ($errors[0].Message))
+}}
+$fns = $ast.FindAll({{
+    param($n)
+    $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+    $n.Name -in @('Restore-PreviousManagedInstall', 'Recover-IncompleteManagedActivation', 'Commit-StagedManagedInstall')
+}}, $true)
+foreach ($fn in $fns) {{
+    . ([scriptblock]::Create($fn.Extent.Text))
+}}
+$hasRecoverFn = ($fns | Where-Object {{ $_.Name -eq 'Recover-IncompleteManagedActivation' }}).Count -eq 1
+
+$script:breakSourceSuffix = $null
+$script:breakDestMatch = $null
+$script:failSourceSuffix = $null
+$script:failDestMatch = $null
+function Move-Item {{
+    [CmdletBinding()]
+    param(
+        [Parameter(ValueFromPipelineByPropertyName=$true)][string]$LiteralPath,
+        [Parameter(ValueFromPipelineByPropertyName=$true)][string]$Path,
+        [string]$Destination,
+        [switch]$Force
+    )
+    $src = if ($LiteralPath) {{ $LiteralPath }} else {{ $Path }}
+    if ($script:breakDestMatch -and ($Destination -like $script:breakDestMatch) -and ($src -like $script:breakSourceSuffix)) {{
+        break outerLoop
+    }}
+    if ($script:failDestMatch -and ($Destination -like $script:failDestMatch) -and ($src -like $script:failSourceSuffix)) {{
+        throw "Simulated move failure: $src -> $Destination"
+    }}
+    Microsoft.PowerShell.Management\\Move-Item @PSBoundParameters
+}}
+
+$script:noopRemoveTarget = $null
+$script:noopOnlyAfterCommit = $false
+function Remove-Item {{
+    [CmdletBinding()]
+    param(
+        [Parameter(ValueFromPipelineByPropertyName=$true)][string]$LiteralPath,
+        [Parameter(ValueFromPipelineByPropertyName=$true)][string]$Path,
+        [switch]$Recurse,
+        [switch]$Force
+    )
+    $target = if ($LiteralPath) {{ $LiteralPath }} else {{ $Path }}
+    if ($script:noopRemoveTarget -and ($target -eq $script:noopRemoveTarget)) {{
+        if (-not $script:noopOnlyAfterCommit -or -not (Test-Path -LiteralPath (Join-Path $target '.tg-activation-in-progress'))) {{
+            return
+        }}
+    }}
+    Microsoft.PowerShell.Management\\Remove-Item @PSBoundParameters
+}}
+
+# A: break (bypassing catch) during backup phase
+$script:breakSourceSuffix = '*\\bin'
+$script:breakDestMatch = '*break_backup*.previous*'
+:outerLoop do {{
+    Commit-StagedManagedInstall -installDir '{cases["break_backup"][0]}' -stagingInstallDir '{cases["break_backup"][1]}' -backupInstallDir '{cases["break_backup"][2]}'
+}} while ($false)
+$script:breakSourceSuffix = $null
+$script:breakDestMatch = $null
+
+# B: break (bypassing catch) during promotion phase
+$script:breakSourceSuffix = '*.installing\\bin'
+$script:breakDestMatch = '*break_promo\\.tensor-grep*'
+:outerLoop do {{
+    Commit-StagedManagedInstall -installDir '{cases["break_promo"][0]}' -stagingInstallDir '{cases["break_promo"][1]}' -backupInstallDir '{cases["break_promo"][2]}'
+}} while ($false)
+$script:breakSourceSuffix = $null
+$script:breakDestMatch = $null
+
+# C: prior incomplete activation recovery before new attempt fails on backup
+$priorFailed = $false
+$script:failSourceSuffix = '*\\bin'
+$script:failDestMatch = '*prior_incomplete*.previous*'
+try {{
+    Commit-StagedManagedInstall -installDir '{cases["prior_incomplete"][0]}' -stagingInstallDir '{cases["prior_incomplete"][1]}' -backupInstallDir '{cases["prior_incomplete"][2]}'
+}} catch {{
+    $priorFailed = $true
+}}
+$script:failSourceSuffix = $null
+$script:failDestMatch = $null
+
+# D: fail-closed pre-activation backup removal failure
+$preRmFailed = $false
+$script:noopRemoveTarget = '{cases["pre_rm_fail"][2]}'
+$script:noopOnlyAfterCommit = $false
+try {{
+    Commit-StagedManagedInstall -installDir '{cases["pre_rm_fail"][0]}' -stagingInstallDir '{cases["pre_rm_fail"][1]}' -backupInstallDir '{cases["pre_rm_fail"][2]}'
+}} catch {{
+    $preRmFailed = $true
+}}
+$script:noopRemoveTarget = $null
+
+# E: fail-closed post-commit backup removal failure
+$postRmFailed = $false
+$script:noopRemoveTarget = '{cases["post_rm_fail"][2]}'
+$script:noopOnlyAfterCommit = $true
+try {{
+    Commit-StagedManagedInstall -installDir '{cases["post_rm_fail"][0]}' -stagingInstallDir '{cases["post_rm_fail"][1]}' -backupInstallDir '{cases["post_rm_fail"][2]}'
+}} catch {{
+    $postRmFailed = $true
+}}
+$script:noopRemoveTarget = $null
+$script:noopOnlyAfterCommit = $false
+
+Write-Output "RECOVER_FN:$hasRecoverFn;PRIOR:$priorFailed;PRE_RM:$preRmFailed;POST_RM:$postRmFailed"
+""",
+        encoding="utf-8",
+    )
+
+    proc = subprocess.run(
+        [pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(harness)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, (
+        f"pwsh failed (rc={proc.returncode}):\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    )
+
+    for label in ("break_backup", "break_promo", "prior_incomplete"):
+        inst, _, bak = cases[label]
+        assert (inst / ".venv" / "old.txt").read_text(encoding="utf-8") == "v1-venv", label
+        assert (inst / "bin" / "old.txt").read_text(encoding="utf-8") == "v1-bin", label
+        assert (inst / "keys" / "evidence_ed25519.key").read_text(
+            encoding="utf-8"
+        ) == "PRIVATE-KEY-BYTES", label
+        assert not (inst / ".venv" / "new.txt").exists(), label
+        assert not bak.exists(), label
+
+    assert "PRIOR:True" in proc.stdout
+    assert "PRE_RM:True" in proc.stdout
+    pre_inst, _, pre_bak = cases["pre_rm_fail"]
+    assert (pre_inst / ".venv" / "old.txt").read_text(encoding="utf-8") == "v1-venv"
+    assert (pre_inst / "bin" / "old.txt").read_text(encoding="utf-8") == "v1-bin"
+    assert (pre_bak / "stale.txt").read_text(encoding="utf-8") == "keep-me"
+
+    assert "POST_RM:True" in proc.stdout
+    post_inst, _, post_bak = cases["post_rm_fail"]
+    assert (post_inst / ".venv" / "new.txt").read_text(encoding="utf-8") == "v2-venv"
+    assert (post_inst / "bin" / "new.txt").read_text(encoding="utf-8") == "v2-bin"
+    assert not (post_inst / ".venv" / "old.txt").exists()
+    assert post_bak.exists()
+
+    assert "RECOVER_FN:True" in proc.stdout
+    ps1_text = _read_script("scripts/install.ps1")
+    assert "$script:activationInProgress -and -not $script:activationCommitted" in ps1_text
+
+
 def test_install_sh_commit_and_rollback_preserve_persistent_user_data() -> None:
     bash = _find_working_bash()
     if not bash:
@@ -1453,13 +1653,17 @@ def test_install_sh_commit_and_rollback_preserve_persistent_user_data() -> None:
     content = _read_script("scripts/install.sh")
     subdirs_match = re.search(r"^MANAGED_SUBDIRS=\(.*?\)$", content, re.MULTILINE)
     subdirs_decl = subdirs_match.group(0) if subdirs_match else ""
+    activation_decls = "\n".join(re.findall(r"^ACTIVATION_[A-Z0-9_]+=.*$", content, re.MULTILINE))
     restore_fn = _extract_sh_function(content, "restore_previous_install")
+    recover_fn = _extract_sh_function(content, "recover_incomplete_prior_activation")
     commit_fn = _extract_sh_function(content, "commit_staged_install")
 
     bash_script = f"""
 set -euo pipefail
+{activation_decls}
 {subdirs_decl}
 {restore_fn}
+{recover_fn}
 {commit_fn}
 
 WORK_ROOT="$(mktemp -d)"
@@ -1593,3 +1797,149 @@ assert_persistent "$INSTALL_DIR" "backup_rollback"
     assert proc.returncode == 0, (
         f"bash failed (rc={proc.returncode}):\nstdout:\n{stdout}\nstderr:\n{stderr}"
     )
+
+
+def test_install_sh_interruption_and_incomplete_prior_backup_recovery() -> None:
+    bash = _find_working_bash()
+    if not bash:
+        pytest.skip("bash not available")
+
+    content = _read_script("scripts/install.sh")
+    subdirs_match = re.search(r"^MANAGED_SUBDIRS=\(.*?\)$", content, re.MULTILINE)
+    subdirs_decl = subdirs_match.group(0) if subdirs_match else ""
+    activation_decls = "\n".join(re.findall(r"^ACTIVATION_[A-Z0-9_]+=.*$", content, re.MULTILINE))
+    trap_lines = "\n".join(re.findall(r"^trap .*$", content, re.MULTILINE))
+    restore_dir_fn = _extract_sh_function(content, "restore_original_dir")
+    restore_fn = _extract_sh_function(content, "restore_previous_install")
+    recover_match = re.search(
+        r"^recover_incomplete_prior_activation\(\)\s*\{.*?^\}", content, re.MULTILINE | re.DOTALL
+    )
+    recover_fn = recover_match.group(0) if recover_match else ""
+    commit_fn = _extract_sh_function(content, "commit_staged_install")
+
+    preamble = f"""
+set -e
+ORIGINAL_DIR="$(pwd)"
+UV_TMP_DIR=""
+{activation_decls}
+{subdirs_decl}
+{restore_dir_fn}
+{restore_fn}
+{recover_fn}
+{commit_fn}
+{trap_lines}
+"""
+
+    bash_script = f"""
+set -euo pipefail
+WORK_ROOT="$(mktemp -d)"
+trap 'rm -rf "$WORK_ROOT"' EXIT
+
+seed_v1() {{
+    local root="$1"
+    mkdir -p "$root/.venv" "$root/bin" "$root/keys"
+    printf 'v1-venv' > "$root/.venv/old.txt"
+    printf 'v1-bin' > "$root/bin/old.txt"
+    printf 'PRIVATE-KEY-BYTES' > "$root/keys/evidence_ed25519.key"
+}}
+
+seed_v2() {{
+    local root="$1"
+    mkdir -p "$root/.venv" "$root/bin"
+    printf 'v2-venv' > "$root/.venv/new.txt"
+    printf 'v2-bin' > "$root/bin/new.txt"
+}}
+
+PREAMBLE_FILE="$WORK_ROOT/preamble.sh"
+cat << 'EOF_PREAMBLE' > "$PREAMBLE_FILE"
+{preamble}
+EOF_PREAMBLE
+
+# Subcase A: SIGINT during backup phase
+A_INST="$WORK_ROOT/a/.tensor-grep"; A_STG="$A_INST.installing"; A_BAK="$A_INST.previous"
+seed_v1 "$A_INST"; seed_v2 "$A_STG"
+set +e
+bash -c '
+source "$1"; INSTALL_DIR="$2"; STAGING_INSTALL_DIR="$3"; BACKUP_INSTALL_DIR="$4"
+mv() {{ [ "$1" = "$INSTALL_DIR/bin" ] && [ "$2" = "$BACKUP_INSTALL_DIR/bin" ] && kill -INT $$; command mv "$@"; }}
+commit_staged_install
+' _ "$PREAMBLE_FILE" "$A_INST" "$A_STG" "$A_BAK"
+[ "$?" -ne 0 ] || {{ echo "FAIL A: expected non-zero rc" >&2; exit 1; }}
+set -e
+[ "$(cat "$A_INST/.venv/old.txt" 2>/dev/null || true)" = "v1-venv" ] || {{ echo "FAIL A: .venv not restored" >&2; exit 1; }}
+[ "$(cat "$A_INST/bin/old.txt" 2>/dev/null || true)" = "v1-bin" ] || {{ echo "FAIL A: bin lost" >&2; exit 1; }}
+[ "$(cat "$A_INST/keys/evidence_ed25519.key")" = "PRIVATE-KEY-BYTES" ]
+[ ! -e "$A_STG" ] && [ ! -e "$A_BAK" ]
+
+# Subcase B: SIGINT during promotion phase
+B_INST="$WORK_ROOT/b/.tensor-grep"; B_STG="$B_INST.installing"; B_BAK="$B_INST.previous"
+seed_v1 "$B_INST"; seed_v2 "$B_STG"
+set +e
+bash -c '
+source "$1"; INSTALL_DIR="$2"; STAGING_INSTALL_DIR="$3"; BACKUP_INSTALL_DIR="$4"
+mv() {{ [ "$1" = "$STAGING_INSTALL_DIR/bin" ] && [ "$2" = "$INSTALL_DIR/bin" ] && kill -INT $$; command mv "$@"; }}
+commit_staged_install
+' _ "$PREAMBLE_FILE" "$B_INST" "$B_STG" "$B_BAK"
+[ "$?" -ne 0 ] || {{ echo "FAIL B: expected non-zero rc" >&2; exit 1; }}
+set -e
+[ "$(cat "$B_INST/.venv/old.txt" 2>/dev/null || true)" = "v1-venv" ] || {{ echo "FAIL B: .venv not restored" >&2; exit 1; }}
+[ "$(cat "$B_INST/bin/old.txt" 2>/dev/null || true)" = "v1-bin" ] || {{ echo "FAIL B: bin not restored" >&2; exit 1; }}
+[ ! -e "$B_INST/.venv/new.txt" ] && [ "$(cat "$B_INST/keys/evidence_ed25519.key")" = "PRIVATE-KEY-BYTES" ]
+[ ! -e "$B_STG" ] && [ ! -e "$B_BAK" ]
+
+# Subcase C: Incomplete prior activation recovery before new attempt
+C_INST="$WORK_ROOT/c/.tensor-grep"; C_STG="$C_INST.installing"; C_BAK="$C_INST.previous"
+mkdir -p "$C_INST/bin" "$C_INST/keys" "$C_BAK/.venv"
+printf 'v1-bin' > "$C_INST/bin/old.txt"; printf 'PRIVATE-KEY-BYTES' > "$C_INST/keys/evidence_ed25519.key"
+printf 'v1-venv' > "$C_BAK/.venv/old.txt"; printf 'backup\n' > "$C_BAK/.tg-activation-in-progress"
+seed_v2 "$C_STG"
+set +e
+bash -c '
+source "$1"; INSTALL_DIR="$2"; STAGING_INSTALL_DIR="$3"; BACKUP_INSTALL_DIR="$4"
+mv() {{ [ "$1" = "$INSTALL_DIR/bin" ] && [ "$2" = "$BACKUP_INSTALL_DIR/bin" ] && return 1; command mv "$@"; }}
+commit_staged_install
+' _ "$PREAMBLE_FILE" "$C_INST" "$C_STG" "$C_BAK"
+[ "$?" -ne 0 ] || {{ echo "FAIL C: expected failure on backup move" >&2; exit 1; }}
+set -e
+[ "$(cat "$C_INST/.venv/old.txt" 2>/dev/null || true)" = "v1-venv" ] || {{ echo "FAIL C: prior .venv not recovered" >&2; exit 1; }}
+[ "$(cat "$C_INST/bin/old.txt")" = "v1-bin" ] && [ "$(cat "$C_INST/keys/evidence_ed25519.key")" = "PRIVATE-KEY-BYTES" ]
+
+# Subcase D: Fail-closed pre-activation backup removal failure
+D_INST="$WORK_ROOT/d/.tensor-grep"; D_STG="$D_INST.installing"; D_BAK="$D_INST.previous"
+seed_v1 "$D_INST"; seed_v2 "$D_STG"; mkdir -p "$D_BAK"; printf 'keep-me' > "$D_BAK/stale.txt"
+set +e
+bash -c '
+source "$1"; INSTALL_DIR="$2"; STAGING_INSTALL_DIR="$3"; BACKUP_INSTALL_DIR="$4"
+rm() {{ for arg in "$@"; do [ "$arg" = "$BACKUP_INSTALL_DIR" ] && return 1; done; command rm "$@"; }}
+commit_staged_install
+' _ "$PREAMBLE_FILE" "$D_INST" "$D_STG" "$D_BAK"
+[ "$?" -ne 0 ] || {{ echo "FAIL D: expected pre-activation backup rm failure" >&2; exit 1; }}
+set -e
+[ "$(cat "$D_INST/.venv/old.txt")" = "v1-venv" ] && [ "$(cat "$D_INST/bin/old.txt")" = "v1-bin" ] && [ "$(cat "$D_BAK/stale.txt")" = "keep-me" ]
+
+# Subcase E: Fail-closed post-commit backup removal failure
+E_INST="$WORK_ROOT/e/.tensor-grep"; E_STG="$E_INST.installing"; E_BAK="$E_INST.previous"
+seed_v1 "$E_INST"; seed_v2 "$E_STG"
+set +e
+bash -c '
+source "$1"; INSTALL_DIR="$2"; STAGING_INSTALL_DIR="$3"; BACKUP_INSTALL_DIR="$4"
+rm() {{ for arg in "$@"; do [ "$arg" = "$BACKUP_INSTALL_DIR" ] && [ ! -e "$BACKUP_INSTALL_DIR/.tg-activation-in-progress" ] && return 1; done; command rm "$@"; }}
+commit_staged_install
+' _ "$PREAMBLE_FILE" "$E_INST" "$E_STG" "$E_BAK"
+[ "$?" -ne 0 ] || {{ echo "FAIL E: expected post-commit backup rm failure" >&2; exit 1; }}
+set -e
+[ "$(cat "$E_INST/.venv/new.txt")" = "v2-venv" ] && [ "$(cat "$E_INST/bin/new.txt")" = "v2-bin" ]
+[ ! -e "$E_INST/.venv/old.txt" ] && [ -d "$E_BAK" ]
+"""
+    proc = subprocess.run(
+        [bash, "-s"],
+        input=bash_script.replace("\r\n", "\n").encode("utf-8"),
+        capture_output=True,
+        timeout=30,
+    )
+    stdout = proc.stdout.decode("utf-8", errors="replace")
+    stderr = proc.stderr.decode("utf-8", errors="replace")
+    assert proc.returncode == 0, (
+        f"bash failed (rc={proc.returncode}):\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    )
+    assert recover_fn != "", "recover_incomplete_prior_activation missing from scripts/install.sh"
