@@ -383,6 +383,132 @@ def test_install_ps1_should_place_extras_before_pinned_version_specifier():
     assert '"$pkgSpec[ast,nlp]"' not in content
 
 
+def test_install_sh_should_place_extras_before_pinned_version_specifier() -> None:
+    content = _read_script("scripts/install.sh")
+
+    assert "build_pkg_requirement()" in content
+    assert 'printf \'tensor-grep[%s]==%s\\n\' "$extras" "$REQUESTED_VERSION"' in content
+    assert '"$PKG_SPEC[gpu,nlp,ast]"' not in content
+    assert '"$PKG_SPEC[gpu-win,nlp,ast]"' not in content
+    assert '"$PKG_SPEC[ast,nlp]"' not in content
+
+
+def _find_working_bash() -> str:
+    candidates: list[str] = []
+    if sys.platform == "win32":
+        for git_bash in (
+            r"C:\Program Files\Git\bin\bash.exe",
+            r"C:\Program Files\Git\usr\bin\bash.exe",
+        ):
+            if Path(git_bash).is_file():
+                candidates.append(git_bash)
+    which_bash = shutil.which("bash")
+    if which_bash and which_bash not in candidates:
+        candidates.append(which_bash)
+    for candidate in candidates:
+        try:
+            probe = subprocess.run(
+                [candidate, "-c", "true"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=5,
+            )
+        except subprocess.TimeoutExpired:
+            continue
+        if probe.returncode == 0:
+            return candidate
+    pytest.skip("working bash not available")
+
+
+def test_install_sh_generated_requirements_parse_with_packaging() -> None:
+    from packaging.requirements import Requirement
+
+    bash = _find_working_bash()
+    content = _read_script("scripts/install.sh")
+
+    pinned_match = re.search(r'^PINNED_RELEASE_VERSION="([^"]+)"', content, re.MULTILINE)
+    assert pinned_match is not None, "Could not find PINNED_RELEASE_VERSION in scripts/install.sh"
+    pinned_version = pinned_match.group(1)
+
+    build_pkg_fn = (
+        _extract_sh_function(content, "build_pkg_requirement")
+        if "build_pkg_requirement()" in content
+        else ""
+    )
+    block_match = re.search(
+        r'^(TAG_VERSION="\$\{REQUESTED_VERSION:-\$PINNED_RELEASE_VERSION\}".*?)'
+        r"^# Ensure AST runtime grammars",
+        content,
+        re.MULTILINE | re.DOTALL,
+    )
+    assert block_match is not None, "Could not extract requirement block from scripts/install.sh"
+    req_block = block_match.group(1)
+
+    hardware_cases = (
+        ("nvidia", {"gpu", "nlp", "ast"}, "--index-url https://download.pytorch.org/whl/cu128"),
+        ("amd", {"gpu-win", "nlp", "ast"}, "--index-url https://download.pytorch.org/whl/rocm7.2"),
+        ("cpu", {"ast", "nlp"}, ""),
+    )
+    channel_cases = (
+        ("stable-pinned", "stable", "2.1.12"),
+        ("stable-unpinned", "stable", ""),
+        ("tag", "tag", ""),
+        ("tag-pinned", "tag", "2.1.12"),
+    )
+
+    for hardware_flag, expected_extras, index_url in hardware_cases:
+        for channel_label, install_channel, requested_version in channel_cases:
+            bash_script = f"""
+set -euo pipefail
+PINNED_RELEASE_VERSION="{pinned_version}"
+INSTALL_CHANNEL="{install_channel}"
+REQUESTED_VERSION="{requested_version}"
+HARDWARE_FLAG="{hardware_flag}"
+INDEX_URL="{index_url}"
+UV_BIN_PATH="uv_stub"
+uv_stub() {{
+    if [ "$1" = "pip" ] && [ "$2" = "install" ] && [ "$3" != "torch" ]; then
+        printf 'REQ:%s\\n' "$3"
+    fi
+}}
+{build_pkg_fn}
+{req_block}
+"""
+            proc = subprocess.run(
+                [bash, "-s"],
+                input=bash_script.replace("\r\n", "\n").encode("utf-8"),
+                capture_output=True,
+                timeout=15,
+            )
+            stdout = proc.stdout.decode("utf-8", errors="replace")
+            stderr = proc.stderr.decode("utf-8", errors="replace")
+            assert proc.returncode == 0, (
+                f"bash failed for {hardware_flag}/{channel_label} (rc={proc.returncode}):\n"
+                f"stdout:\n{stdout}\nstderr:\n{stderr}"
+            )
+            req_lines = [line[4:] for line in stdout.splitlines() if line.startswith("REQ:")]
+            assert len(req_lines) == 1, (
+                f"Expected 1 requirement for {hardware_flag}/{channel_label}, got {req_lines}"
+            )
+            req_str = req_lines[0]
+            parsed = Requirement(req_str)
+            assert parsed.name == "tensor-grep"
+            assert parsed.extras == expected_extras
+            if install_channel == "tag":
+                expected_tag = requested_version or pinned_version
+                assert (
+                    parsed.url
+                    == f"git+https://github.com/oimiragieo/tensor-grep.git@v{expected_tag}"
+                )
+                assert str(parsed.specifier) == ""
+            elif requested_version:
+                assert str(parsed.specifier) == f"=={requested_version}"
+                assert parsed.url is None
+            else:
+                assert str(parsed.specifier) == ""
+                assert parsed.url is None
+
+
 def test_install_ps1_should_use_current_gpu_wheel_indexes():
     content = _read_script("scripts/install.ps1")
 
@@ -1320,7 +1446,7 @@ Write-Output "PROMO_FAILED:$promoFailed;BACKUP_FAILED:$backupFailed"
 
 
 def test_install_sh_commit_and_rollback_preserve_persistent_user_data() -> None:
-    bash = shutil.which("bash")
+    bash = _find_working_bash()
     if not bash:
         pytest.skip("bash not available")
 

@@ -320,30 +320,29 @@ if [ "$INSTALL_CHANNEL" = "stable" ]; then
     echo "      Package: $PKG_SPEC"
 fi
 
+build_pkg_requirement() {
+    local extras="$1"
+    if [ "$INSTALL_CHANNEL" = "tag" ]; then
+        printf 'tensor-grep[%s] @ %s\n' "$extras" "$PKG_SPEC"
+    elif [ -n "$REQUESTED_VERSION" ]; then
+        printf 'tensor-grep[%s]==%s\n' "$extras" "$REQUESTED_VERSION"
+    else
+        printf 'tensor-grep[%s]\n' "$extras"
+    fi
+}
+
 if [ "$HARDWARE_FLAG" != "cpu" ]; then
     "$UV_BIN_PATH" pip install torch torchvision torchaudio $INDEX_URL --python .venv/bin/python
     # For linux, we also install kvikio and cudf dependencies if NVIDIA
     if [ "$HARDWARE_FLAG" == "nvidia" ]; then
-        if [ "$INSTALL_CHANNEL" = "tag" ]; then
-            PKG_REQUIREMENT="tensor-grep[gpu,nlp,ast] @ $PKG_SPEC"
-        else
-            PKG_REQUIREMENT="$PKG_SPEC[gpu,nlp,ast]"
-        fi
+        PKG_REQUIREMENT="$(build_pkg_requirement "gpu,nlp,ast")"
         "$UV_BIN_PATH" pip install "$PKG_REQUIREMENT" --python .venv/bin/python
     else
-        if [ "$INSTALL_CHANNEL" = "tag" ]; then
-            PKG_REQUIREMENT="tensor-grep[gpu-win,nlp,ast] @ $PKG_SPEC"
-        else
-            PKG_REQUIREMENT="$PKG_SPEC[gpu-win,nlp,ast]"
-        fi
+        PKG_REQUIREMENT="$(build_pkg_requirement "gpu-win,nlp,ast")"
         "$UV_BIN_PATH" pip install "$PKG_REQUIREMENT" --python .venv/bin/python
     fi
 else
-    if [ "$INSTALL_CHANNEL" = "tag" ]; then
-        PKG_REQUIREMENT="tensor-grep[ast,nlp] @ $PKG_SPEC"
-    else
-        PKG_REQUIREMENT="$PKG_SPEC[ast,nlp]"
-    fi
+    PKG_REQUIREMENT="$(build_pkg_requirement "ast,nlp")"
     "$UV_BIN_PATH" pip install "$PKG_REQUIREMENT" --python .venv/bin/python
 fi
 
