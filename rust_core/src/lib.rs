@@ -62,6 +62,7 @@ pub mod managed_runtime_resolver;
 pub mod managed_runtime_selection;
 #[cfg(windows)]
 pub use managed_runtime_dispatch::prepare_main_startup;
+pub mod machine_key;
 #[cfg(windows)]
 pub mod managed_runtime_windows_file;
 #[cfg(windows)]

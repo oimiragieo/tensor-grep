@@ -17,12 +17,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 const MMAP_INDEX_MAGIC: &[u8; 4] = b"TGMM";
-const MMAP_INDEX_VERSION: u32 = 1;
+const MMAP_INDEX_VERSION: u32 = 2;
 const MMAP_HEADER_LEN: usize = 80;
 const MMAP_HMAC_LEN: usize = 32;
 const MMAP_FILE_RECORD_LEN: usize = 40;
 const MMAP_TRIGRAM_RECORD_LEN: usize = 16;
-const MMAP_HMAC_DOMAIN_KEY: &[u8] = b"tensor-grep-mmap-index-v1";
+const MMAP_HMAC_DOMAIN: &[u8] = b"tensor-grep-mmap-index-v2";
 
 type HmacSha256 = Hmac<Sha256>;
 type IndexQueryOutput = (Vec<IndexQueryResult>, Vec<(PathBuf, u64)>);
@@ -38,8 +38,8 @@ fn align_up_8(offset: usize) -> usize {
     (offset + 7) & !7
 }
 
-fn compute_hmac(payload: &[u8]) -> Result<[u8; MMAP_HMAC_LEN]> {
-    let mut mac = HmacSha256::new_from_slice(MMAP_HMAC_DOMAIN_KEY)
+fn compute_hmac(key: &[u8; MMAP_HMAC_LEN], payload: &[u8]) -> Result<[u8; MMAP_HMAC_LEN]> {
+    let mut mac = HmacSha256::new_from_slice(key)
         .map_err(|_| anyhow::anyhow!("failed to initialize mmap index HMAC"))?;
     mac.update(payload);
     let bytes = mac.finalize().into_bytes();
@@ -48,8 +48,8 @@ fn compute_hmac(payload: &[u8]) -> Result<[u8; MMAP_HMAC_LEN]> {
     Ok(out)
 }
 
-fn verify_hmac(payload: &[u8], tag: &[u8]) -> Result<()> {
-    let mut mac = HmacSha256::new_from_slice(MMAP_HMAC_DOMAIN_KEY)
+fn verify_hmac(key: &[u8; MMAP_HMAC_LEN], payload: &[u8], tag: &[u8]) -> Result<()> {
+    let mut mac = HmacSha256::new_from_slice(key)
         .map_err(|_| anyhow::anyhow!("failed to initialize mmap index HMAC"))?;
     mac.update(payload);
     mac.verify_slice(tag)
@@ -127,6 +127,9 @@ impl MmapIndex {
         files: &[FileEntry],
         postings: &HashMap<[u8; 3], Vec<PostingEntry>>,
     ) -> Result<Vec<u8>> {
+        let mac_key =
+            crate::machine_key::derive_domain_mac_key(canonical_root, MMAP_HMAC_DOMAIN)
+                .ok_or_else(|| anyhow::anyhow!("mmap index machine HMAC key is unavailable"))?;
         let canonical_root_str = canonical_root
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("canonical root is not valid UTF-8"))?;
@@ -209,7 +212,7 @@ impl MmapIndex {
             }
         }
 
-        let tag = compute_hmac(&buf[..payload_len])?;
+        let tag = compute_hmac(&mac_key, &buf[..payload_len])?;
         buf[payload_len..payload_len + MMAP_HMAC_LEN].copy_from_slice(&tag);
         Ok(buf)
     }
@@ -234,10 +237,14 @@ impl MmapIndex {
 
     pub fn open_confined(path: &Path) -> Result<Self> {
         let file = open_confined_regular_file(path)?;
-        Self::from_file(&file)
+        Self::from_file_with_trusted_root(&file, path.parent())
     }
 
     pub fn from_file(file: &fs::File) -> Result<Self> {
+        Self::from_file_with_trusted_root(file, None)
+    }
+
+    fn from_file_with_trusted_root(file: &fs::File, trusted_root: Option<&Path>) -> Result<Self> {
         const MAX_MMAP_INDEX_BYTES: u64 = 1024 * 1024 * 1024;
         const MAX_MMAP_FILE_COUNT: usize = 10_000_000;
         const MAX_MMAP_TRIGRAM_COUNT: usize = 16_777_216;
@@ -290,7 +297,10 @@ impl MmapIndex {
             .filter(|&end| end <= postings_offset)
             .ok_or_else(|| anyhow::anyhow!("mmap index trigram table out of bounds"))?;
         let _ = trigram_table_end;
-        verify_hmac(&mmap[..payload_len], &mmap[payload_len..])?;
+        let mac_key =
+            crate::machine_key::derive_existing_domain_mac_key(trusted_root, MMAP_HMAC_DOMAIN)?
+                .ok_or_else(|| anyhow::anyhow!("mmap index machine HMAC key is unavailable"))?;
+        verify_hmac(&mac_key, &mmap[..payload_len], &mmap[payload_len..])?;
 
         let root_end = canonical_root_offset
             .checked_add(canonical_root_len)
@@ -859,6 +869,43 @@ mod tests {
         bytes[trigram_off] ^= 0xFF;
         fs::write(&mmap_path, &bytes).unwrap();
         assert!(MmapIndex::open_confined(&mmap_path).is_err());
+    }
+
+    #[test]
+    fn index_mmap_rejects_legacy_public_hmac_key() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("a.rs"), "fn alpha_needle() {}\n").unwrap();
+        let trigram_index = TrigramIndex::build(root).unwrap();
+        let mmap_path = root.join("legacy-key.tg_index.mmap");
+        let (croot, fp, no_ignore, files, postings) = trigram_index.mmap_parts();
+        let mut bytes =
+            MmapIndex::serialize_from_parts(croot, fp, no_ignore, files, postings).unwrap();
+        let payload_len = read_u64_at(&bytes, 72) as usize;
+        let mut legacy_mac = HmacSha256::new_from_slice(b"tensor-grep-mmap-index-v1").unwrap();
+        legacy_mac.update(&bytes[..payload_len]);
+        bytes[payload_len..].copy_from_slice(&legacy_mac.finalize().into_bytes());
+        fs::write(&mmap_path, &bytes).unwrap();
+
+        let file = fs::File::open(&mmap_path).unwrap();
+        assert!(MmapIndex::from_file(&file).is_err());
+        assert!(MmapIndex::open_confined(&mmap_path).is_err());
+    }
+
+    #[test]
+    fn index_mmap_machine_key_round_trip_succeeds() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("a.rs"), "fn alpha_needle() {}\n").unwrap();
+        let trigram_index = TrigramIndex::build(root).unwrap();
+        let mmap_path = root.join("round-trip.tg_index.mmap");
+        let (croot, fp, no_ignore, files, postings) = trigram_index.mmap_parts();
+        let bytes = MmapIndex::serialize_from_parts(croot, fp, no_ignore, files, postings).unwrap();
+        fs::write(&mmap_path, &bytes).unwrap();
+
+        let reopened = MmapIndex::open_confined(&mmap_path).unwrap();
+        assert_eq!(reopened.canonical_root, croot);
+        assert_eq!(reopened.file_count(), files.len());
     }
 
     #[test]
