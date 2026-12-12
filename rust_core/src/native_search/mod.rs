@@ -33,11 +33,11 @@ use crate::search_file_open::{
 mod binary_summary;
 use binary_summary::{emit_ndjson_binary_summary, should_emit_ndjson_summary};
 pub(crate) mod binary;
-use binary::emit_binary_match_warning;
 pub use binary::emit_index_binary_match_warning;
 pub(crate) use binary::{
     binary_file_matches_pattern, first_binary_nul_offset, index_binary_matcher,
 };
+use binary::{binary_file_matches_pattern_with_config, emit_binary_match_warning};
 
 const JSON_OUTPUT_VERSION: u32 = 1;
 const LARGE_FILE_CHUNK_THRESHOLD_BYTES: usize = 50 * 1024 * 1024;
@@ -394,6 +394,13 @@ fn render_matched_line_bytes<'a>(
     }
 }
 
+pub fn render_native_matched_line_bytes<'a>(
+    config: &NativeSearchConfig,
+    raw: &'a [u8],
+) -> Result<Cow<'a, [u8]>> {
+    render_matched_line_bytes(config, raw)
+}
+
 /// Render matched line bytes for JSON/NDJSON output the same way real `rg --json` does
 /// (verified via hexdump against `rg.exe` 15.1.0): valid-UTF-8 content is returned as `text`;
 /// anything else is base64-encoded into `bytes` instead of being lossily replaced with U+FFFD
@@ -658,8 +665,12 @@ impl ParallelWalkWorker {
 
         let binary_detected = sink.saw_binary();
         let binary_byte_offset = sink.binary_byte_offset();
-        let binary_match_detected =
-            binary_file_matches_pattern(&self.matcher, path, binary_detected)?;
+        let binary_match_detected = binary_file_matches_pattern_with_config(
+            &self.config,
+            &self.matcher,
+            path,
+            binary_detected,
+        )?;
         if binary_detected {
             matches.clear();
             match_count = 0;
@@ -705,8 +716,12 @@ impl ParallelWalkWorker {
 
         let binary_detected = sink.saw_binary();
         let binary_byte_offset = sink.binary_byte_offset();
-        let binary_match_detected =
-            binary_file_matches_pattern(&self.matcher, path, binary_detected)?;
+        let binary_match_detected = binary_file_matches_pattern_with_config(
+            &self.config,
+            &self.matcher,
+            path,
+            binary_detected,
+        )?;
         if binary_detected {
             matches.clear();
             match_count = 0;
@@ -723,7 +738,8 @@ impl ParallelWalkWorker {
     }
 
     fn search_count(&mut self, path: &Path) -> Result<FileSearchResult> {
-        let file_result = search_file_count_with_searcher(
+        let file_result = search_file_count_with_config_and_searcher(
+            &self.config,
             &self.matcher,
             path,
             &mut self.searcher_with_line_numbers,

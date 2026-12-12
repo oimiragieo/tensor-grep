@@ -311,7 +311,8 @@ pub(super) fn search_file_streaming_standard_sequential(
     };
     printer.get_mut().get_mut().finish()?;
 
-    let binary_match_detected = binary_file_matches_pattern(matcher, path, binary_detected)?;
+    let binary_match_detected =
+        binary_file_matches_pattern_with_config(config, matcher, path, binary_detected)?;
     let (matches, match_count) = if binary_detected {
         (Vec::new(), 0)
     } else {
@@ -394,7 +395,8 @@ pub(super) fn search_file_streaming_plain_sequential(
     )?;
 
     let binary_detected = sink.saw_binary();
-    let binary_match_detected = binary_file_matches_pattern(matcher, path, binary_detected)?;
+    let binary_match_detected =
+        binary_file_matches_pattern_with_config(config, matcher, path, binary_detected)?;
     let binary_byte_offset = sink.binary_byte_offset();
     if binary_detected {
         matches.clear();
@@ -453,7 +455,7 @@ pub(super) fn search_file_count(
         return search_file_chunk_parallel(config, matcher, path);
     }
     let mut searcher = build_searcher(config, true);
-    search_file_count_with_searcher(matcher, path, &mut searcher)
+    search_file_count_with_config_and_searcher(config, matcher, path, &mut searcher)
 }
 
 pub(super) fn effective_patterns(config: &NativeSearchConfig) -> Vec<&str> {
@@ -817,7 +819,12 @@ pub(super) fn search_file_chunk_parallel(
     if chunk_plan.len() <= 1 {
         if config.count {
             let mut searcher = build_searcher(config, true);
-            return search_file_count_with_searcher(matcher, path, &mut searcher);
+            return search_file_count_with_config_and_searcher(
+                config,
+                matcher,
+                path,
+                &mut searcher,
+            );
         }
         return search_file_json(config, matcher, path);
     }
@@ -833,7 +840,8 @@ pub(super) fn search_file_chunk_parallel(
     // like the serial path instead of falling through to the parallel scan and emitting raw byte
     // "matches" (mojibake).
     if let Some(binary_byte_offset) = detect_binary_prefix(config, &mmap) {
-        let binary_match_detected = binary_file_matches_pattern(matcher, path, true)?;
+        let binary_match_detected =
+            binary_file_matches_pattern_with_config(config, matcher, path, true)?;
         return Ok(FileSearchResult {
             matches: Vec::new(),
             match_count: 0,

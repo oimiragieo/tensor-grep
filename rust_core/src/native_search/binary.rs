@@ -59,12 +59,13 @@ pub(crate) fn native_binary_nul_offset(matcher: &RegexMatcher, path: &Path) -> R
     Ok(sink.binary_byte_offset())
 }
 
-pub(crate) fn binary_file_matches_pattern(
+pub(super) fn binary_file_matches_pattern_with_config(
+    config: &NativeSearchConfig,
     matcher: &RegexMatcher,
     path: &Path,
     binary_detected: bool,
 ) -> Result<bool> {
-    if !binary_detected {
+    if !binary_detected || config.max_count == Some(0) {
         return Ok(false);
     }
 
@@ -80,9 +81,47 @@ pub(crate) fn binary_file_matches_pattern(
     file.take(max_read)
         .read_to_end(&mut contents)
         .with_context(|| format!("failed to read binary candidate {}", path.display()))?;
-    matcher
-        .is_match(&contents)
-        .with_context(|| format!("failed to match binary candidate {}", path.display()))
+    if !config.invert_match {
+        return matcher
+            .is_match(&contents)
+            .with_context(|| format!("failed to match binary candidate {}", path.display()));
+    }
+
+    let mut builder = grep_searcher::SearcherBuilder::new();
+    builder
+        .invert_match(true)
+        .binary_detection(grep_searcher::BinaryDetection::none());
+    if config.null_data {
+        builder.line_terminator(grep_matcher::LineTerminator::byte(b'\0'));
+    } else if config.crlf {
+        builder.line_terminator(grep_matcher::LineTerminator::crlf());
+    }
+    let mut searcher = builder.build();
+    let mut matched = false;
+    searcher
+        .search_slice(
+            matcher,
+            &contents,
+            Bytes(|_, _| {
+                matched = true;
+                Ok(false)
+            }),
+        )
+        .with_context(|| format!("failed to match binary candidate {}", path.display()))?;
+    Ok(matched)
+}
+
+pub(crate) fn binary_file_matches_pattern(
+    matcher: &RegexMatcher,
+    path: &Path,
+    binary_detected: bool,
+) -> Result<bool> {
+    binary_file_matches_pattern_with_config(
+        &NativeSearchConfig::default(),
+        matcher,
+        path,
+        binary_detected,
+    )
 }
 
 /// `with_filename` mirrors the SAME rule real `rg` uses for every other match line (and that

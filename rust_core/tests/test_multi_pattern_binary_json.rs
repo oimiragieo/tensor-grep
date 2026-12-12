@@ -195,3 +195,61 @@ fn multi_pattern_invert_match_and_max_count_cli_json_and_ndjson() {
         assert_eq!(matches[1]["pattern_id"], 1);
     }
 }
+
+#[test]
+fn multi_pattern_invert_match_binary_json_and_ndjson_report_binary_match() {
+    let dir = tempdir().unwrap();
+    let binary_path = dir.path().join("binary.bin");
+    fs::write(&binary_path, b"\0alpha\0payload").unwrap();
+
+    for format in ["--json", "--ndjson"] {
+        let (code, summary, matches) = run_tg_structured(
+            format,
+            &["-v", "-e", "absent1", "-e", "absent2"],
+            &binary_path,
+        );
+        assert_eq!(code, Some(0));
+        assert_eq!(summary["total_matches"], 0);
+        assert_eq!(summary["binary_match_files"], 1);
+        assert!(matches.is_empty());
+
+        let (code, summary, matches) = run_tg_structured(
+            format,
+            &["-v", "-e", "alpha", "-e", "absent2"],
+            &binary_path,
+        );
+        assert_eq!(code, Some(1));
+        assert_eq!(summary["total_matches"], 0);
+        assert!(
+            summary.get("binary_match_files").is_none() || summary["binary_match_files"] == 0,
+            "unexpected binary_match_files in {summary}"
+        );
+        assert!(matches.is_empty());
+    }
+}
+
+#[test]
+fn multi_pattern_replace_cli_json_and_ndjson_keep_pattern_metadata() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("replace.rs");
+    fs::write(&path, "use foo;\nsuper::bar();\n").unwrap();
+
+    for format in ["--json", "--ndjson"] {
+        let (code, summary, matches) = run_tg_structured(
+            format,
+            &["--replace", "X", "-e", "use", "-e", "super"],
+            &path,
+        );
+        assert_eq!(code, Some(0));
+        assert_eq!(summary["total_matches"], 2);
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0]["line"], 1);
+        assert_eq!(matches[0]["text"], "X foo;");
+        assert_eq!(matches[0]["pattern_id"], 0);
+        assert_eq!(matches[0]["pattern_text"], "use");
+        assert_eq!(matches[1]["line"], 2);
+        assert_eq!(matches[1]["text"], "X::bar();");
+        assert_eq!(matches[1]["pattern_id"], 1);
+        assert_eq!(matches[1]["pattern_text"], "super");
+    }
+}

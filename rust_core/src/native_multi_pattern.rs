@@ -6,8 +6,8 @@ use grep_matcher::Matcher as _;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use std::sync::{Arc, Mutex};
 use tensor_grep_rs::native_search::{
-    effective_ignore_case_many, run_native_fixed_multi_pattern_search_with_stats,
-    NativeOutputTarget,
+    effective_ignore_case_many, render_native_matched_line_bytes,
+    run_native_fixed_multi_pattern_search_with_stats, NativeOutputTarget,
 };
 
 fn sort_and_deduplicate_line_matches(matches: &mut Vec<SearchMatchJson>) {
@@ -90,6 +90,9 @@ pub(super) fn collect_native_multi_pattern_matches(
     combined_config.patterns = patterns.to_vec();
     combined_config.track_binary_match_paths = structured_output;
     combined_config.output_target = NativeOutputTarget::Buffer(Arc::new(Mutex::new(Vec::new())));
+    let original_replace = combined_config.replace.take();
+    let mut replace_config = combined_config.clone();
+    replace_config.replace = original_replace.clone();
 
     let stats = execute_native_search(combined_config.clone()).map_err(|err| {
         exit_on_native_multi_pattern_ceiling_refusal(err, json_output, &refusal_path)
@@ -106,27 +109,32 @@ pub(super) fn collect_native_multi_pattern_matches(
     let mut matches: Vec<SearchMatchJson> = stats
         .matches
         .into_iter()
-        .map(|matched| {
+        .map(|matched| -> anyhow::Result<SearchMatchJson> {
             let pattern_id = attribution_matchers.as_ref().and_then(|matchers| {
                 matchers
                     .iter()
                     .position(|matcher| matcher.is_match(&matched.raw).unwrap_or(false))
             });
             let pattern_text = pattern_id.map(|id| patterns[id].clone());
-            let (text, bytes) = native_json_text_fields(&matched.raw);
-            SearchMatchJson {
+            let rendered_raw = if original_replace.is_some() {
+                render_native_matched_line_bytes(&replace_config, &matched.raw)?.into_owned()
+            } else {
+                matched.raw
+            };
+            let (text, bytes) = native_json_text_fields(&rendered_raw);
+            Ok(SearchMatchJson {
                 file: matched.path.to_string_lossy().into_owned(),
                 line: matched.line_number.unwrap_or(0) as usize,
                 text: text.map(str::to_string),
                 bytes,
-                raw: matched.raw,
+                raw: rendered_raw,
                 range: None,
                 meta_variables: None,
                 pattern_id,
                 pattern_text,
-            }
+            })
         })
-        .collect();
+        .collect::<anyhow::Result<Vec<_>>>()?;
 
     sort_and_deduplicate_line_matches(&mut matches);
 
@@ -419,5 +427,94 @@ mod tests {
         assert_eq!(matches[1].text.as_deref(), Some("Beta"));
         assert_eq!(matches[1].pattern_id, Some(1));
         assert_eq!(matches[1].pattern_text.as_deref(), Some("Beta"));
+    }
+
+    #[test]
+    fn multi_pattern_invert_match_detects_non_matching_binary_file() {
+        let dir = tempfile::tempdir().expect("fixture directory must be created");
+        let single_line_bin = dir.path().join("single_line.bin");
+        let multi_line_bin = dir.path().join("multi_line.bin");
+        std::fs::write(&single_line_bin, b"\0alpha\0payload")
+            .expect("binary fixture must be written");
+        std::fs::write(&multi_line_bin, b"\0alpha\0\nother\n")
+            .expect("binary fixture must be written");
+
+        let config_non_matching = NativeSearchConfig {
+            pattern: "absent1".to_string(),
+            paths: vec![single_line_bin.clone()],
+            invert_match: true,
+            json: true,
+            ..NativeSearchConfig::default()
+        };
+        let (matches, incomplete_paths, binary_match_files) = collect_native_multi_pattern_matches(
+            &["absent1".to_string(), "absent2".to_string()],
+            config_non_matching,
+        )
+        .expect("multi-pattern invert binary search must complete");
+        assert_eq!(incomplete_paths, Some(0));
+        assert!(matches.is_empty());
+        assert_eq!(binary_match_files, 1);
+
+        let config_only_line_matches = NativeSearchConfig {
+            pattern: "alpha".to_string(),
+            paths: vec![single_line_bin],
+            invert_match: true,
+            json: true,
+            ..NativeSearchConfig::default()
+        };
+        let (matches, incomplete_paths, binary_match_files) = collect_native_multi_pattern_matches(
+            &["alpha".to_string(), "absent2".to_string()],
+            config_only_line_matches,
+        )
+        .expect("multi-pattern invert binary search must complete");
+        assert_eq!(incomplete_paths, Some(0));
+        assert!(matches.is_empty());
+        assert_eq!(binary_match_files, 0);
+
+        let config_second_line_non_matching = NativeSearchConfig {
+            pattern: "alpha".to_string(),
+            paths: vec![multi_line_bin],
+            invert_match: true,
+            json: true,
+            ..NativeSearchConfig::default()
+        };
+        let (matches, incomplete_paths, binary_match_files) = collect_native_multi_pattern_matches(
+            &["alpha".to_string(), "absent2".to_string()],
+            config_second_line_non_matching,
+        )
+        .expect("multi-pattern invert binary search must complete");
+        assert_eq!(incomplete_paths, Some(0));
+        assert!(matches.is_empty());
+        assert_eq!(binary_match_files, 1);
+    }
+
+    #[test]
+    fn multi_pattern_replace_preserves_pattern_attribution() {
+        let dir = tempfile::tempdir().expect("fixture directory must be created");
+        let text = dir.path().join("replace.rs");
+        std::fs::write(&text, b"use foo;\nsuper::bar();\n").expect("text fixture must be written");
+        let config = NativeSearchConfig {
+            pattern: "use".to_string(),
+            paths: vec![text],
+            replace: Some("X".to_string()),
+            json: true,
+            ..NativeSearchConfig::default()
+        };
+
+        let (matches, incomplete_paths, binary_match_files) =
+            collect_native_multi_pattern_matches(&["use".to_string(), "super".to_string()], config)
+                .expect("multi-pattern replace search must complete");
+
+        assert_eq!(incomplete_paths, Some(0));
+        assert_eq!(binary_match_files, 0);
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0].line, 1);
+        assert_eq!(matches[0].text.as_deref(), Some("X foo;"));
+        assert_eq!(matches[0].pattern_id, Some(0));
+        assert_eq!(matches[0].pattern_text.as_deref(), Some("use"));
+        assert_eq!(matches[1].line, 2);
+        assert_eq!(matches[1].text.as_deref(), Some("X::bar();"));
+        assert_eq!(matches[1].pattern_id, Some(1));
+        assert_eq!(matches[1].pattern_text.as_deref(), Some("super"));
     }
 }

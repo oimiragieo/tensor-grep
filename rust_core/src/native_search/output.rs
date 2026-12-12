@@ -25,7 +25,8 @@ pub(super) fn search_file_collect_matches_with_searcher(
 
     let binary_detected = sink.saw_binary();
     let binary_byte_offset = sink.binary_byte_offset();
-    let binary_match_detected = binary_file_matches_pattern(matcher, path, binary_detected)?;
+    let binary_match_detected =
+        binary_file_matches_pattern_with_config(config, matcher, path, binary_detected)?;
     if binary_detected {
         matches.clear();
     }
@@ -71,7 +72,8 @@ pub(super) fn search_file_ndjson_with_searcher(
 
     let binary_detected = sink.saw_binary();
     let binary_byte_offset = sink.binary_byte_offset();
-    let binary_match_detected = binary_file_matches_pattern(matcher, path, binary_detected)?;
+    let binary_match_detected =
+        binary_file_matches_pattern_with_config(config, matcher, path, binary_detected)?;
     if binary_detected {
         matches.clear();
     } else {
@@ -94,7 +96,22 @@ pub(super) fn search_file_ndjson_with_searcher(
     })
 }
 
+#[cfg(test)]
 pub(super) fn search_file_count_with_searcher(
+    matcher: &RegexMatcher,
+    path: &Path,
+    searcher: &mut Searcher,
+) -> Result<FileSearchResult> {
+    search_file_count_with_config_and_searcher(
+        &NativeSearchConfig::default(),
+        matcher,
+        path,
+        searcher,
+    )
+}
+
+pub(super) fn search_file_count_with_config_and_searcher(
+    config: &NativeSearchConfig,
     matcher: &RegexMatcher,
     path: &Path,
     searcher: &mut Searcher,
@@ -114,7 +131,8 @@ pub(super) fn search_file_count_with_searcher(
 
     let binary_detected = sink.saw_binary();
     let binary_byte_offset = sink.binary_byte_offset();
-    let binary_match_detected = binary_file_matches_pattern(matcher, path, binary_detected)?;
+    let binary_match_detected =
+        binary_file_matches_pattern_with_config(config, matcher, path, binary_detected)?;
     if binary_detected {
         match_count = 0;
     }
