@@ -698,6 +698,32 @@ struct AuthenticatedProjectCache {
     cache_mac_hex: String,
 }
 
+fn canonicalize_json_value(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut sorted: std::collections::BTreeMap<String, serde_json::Value> =
+                std::collections::BTreeMap::new();
+            for (k, v) in map {
+                sorted.insert(k, canonicalize_json_value(v));
+            }
+            let mut out = serde_json::Map::new();
+            for (k, v) in sorted {
+                out.insert(k, v);
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.into_iter().map(canonicalize_json_value).collect())
+        }
+        other => other,
+    }
+}
+
+fn canonical_project_cache_bytes(data: &ProjectDataV6) -> Result<Vec<u8>> {
+    let value = canonicalize_json_value(serde_json::to_value(data)?);
+    Ok(serde_json::to_vec(&value)?)
+}
+
 fn serialize_authenticated_project_cache(
     data: &ProjectDataV6,
     mac_key: &[u8; 32],
@@ -705,7 +731,7 @@ fn serialize_authenticated_project_cache(
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
 
-    let payload_bytes = serde_json::to_vec(data)?;
+    let payload_bytes = canonical_project_cache_bytes(data)?;
     let mut mac =
         Hmac::<Sha256>::new_from_slice(mac_key).map_err(|_| anyhow::anyhow!("invalid MAC key"))?;
     mac.update(&payload_bytes);
@@ -745,7 +771,7 @@ fn verify_authenticated_project_cache(content: &[u8], mac_key: &[u8; 32]) -> Opt
         };
         expected[idx] = (hi << 4) | lo;
     }
-    let payload_bytes = serde_json::to_vec(&envelope.payload).ok()?;
+    let payload_bytes = canonical_project_cache_bytes(&envelope.payload).ok()?;
     let mut mac = Hmac::<Sha256>::new_from_slice(mac_key).ok()?;
     mac.update(&payload_bytes);
     mac.verify_slice(&expected).ok()?;

@@ -239,7 +239,8 @@ fn read_machine_secret(dir: &AnchoredDirectory) -> Result<Option<[u8; MACHINE_SE
         }
         let mode = meta.permissions().mode();
         if mode & 0o077 != 0 {
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            // Do not trust a previously group/world-accessible key; force rotation to a fresh 0600 key.
+            return Ok(None);
         }
     }
     let mut bytes = Vec::with_capacity(MACHINE_SECRET_LEN + 1);
@@ -265,7 +266,11 @@ fn load_or_create_from(dir: &AnchoredDirectory) -> Result<[u8; MACHINE_SECRET_LE
             if let Some(existing) = read_machine_secret(dir)? {
                 Ok(existing)
             } else {
-                Err(err.error)
+                // Existing file was permissive/untrusted (returned Ok(None)); atomically replace with fresh 0600 key.
+                target
+                    .publish_atomic_owner_only(&fresh)
+                    .map_err(|replace_err| replace_err.error.context(err.error.to_string()))?;
+                Ok(fresh)
             }
         }
     }
