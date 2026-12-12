@@ -31,7 +31,7 @@ use crate::search_file_open::{
 };
 #[path = "../native_search_binary_summary.rs"]
 mod binary_summary;
-use binary_summary::emit_ndjson_binary_summary;
+use binary_summary::{emit_ndjson_binary_summary, should_emit_ndjson_summary};
 pub(crate) mod binary;
 use binary::emit_binary_match_warning;
 pub use binary::emit_index_binary_match_warning;
@@ -1030,7 +1030,7 @@ pub fn run_native_search(config: NativeSearchConfig) -> Result<SearchStats> {
 
     if effective_config.json {
         emit_json_matches(&effective_config, &stats)?;
-    } else if effective_config.ndjson && stats.binary_match_files > 0 {
+    } else if effective_config.ndjson && should_emit_ndjson_summary(&effective_config, &stats) {
         emit_ndjson_binary_summary(&effective_config, &stats)?;
     }
 
