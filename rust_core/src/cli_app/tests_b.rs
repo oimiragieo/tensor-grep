@@ -226,7 +226,7 @@ fn platform_stdout_command(reps: usize) -> (&'static str, Vec<String>) {
 }
 
 #[test]
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 fn run_validation_command_kills_a_hanging_process_within_the_timeout() {
     let (program, args) = platform_hang_forever_command();
     let template = command_template(program, &args);
@@ -260,7 +260,7 @@ fn run_validation_command_kills_a_hanging_process_within_the_timeout() {
 }
 
 #[test]
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 fn run_validation_command_timeout_kills_descendants_before_they_can_write() {
     let fixture = tempfile::tempdir().unwrap();
     let started = fixture.path().join("descendant-started.txt");
@@ -349,7 +349,7 @@ fn run_validation_command_timeout_kills_descendants_before_they_can_write() {
 }
 
 #[test]
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 fn run_validation_command_fast_command_still_succeeds_within_timeout() {
     let (program, args) = platform_fast_success_command();
     let template = command_template(program, &args);
@@ -368,7 +368,7 @@ fn run_validation_command_fast_command_still_succeeds_within_timeout() {
 }
 
 #[test]
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 fn run_validation_command_captures_large_stdout_without_deadlock() {
     let (program, args) = platform_stdout_command(40);
     let template = command_template(program, &args);
@@ -443,7 +443,7 @@ fn run_validation_command_captures_large_stdout_without_deadlock() {
 }
 
 #[test]
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 fn run_validation_command_caps_noisy_output_and_discloses_truncation() {
     let reps = MAX_VALIDATION_CAPTURE_BYTES / 65_536 + 16;
     let (program, args) = platform_stdout_command(reps);
@@ -468,7 +468,7 @@ fn run_validation_command_caps_noisy_output_and_discloses_truncation() {
 }
 
 #[test]
-#[cfg(not(windows))]
+#[cfg(not(any(windows, unix)))]
 fn run_validation_command_fails_closed_without_process_tree_containment() {
     let result = run_validation_command(
         "test",
@@ -483,6 +483,32 @@ fn run_validation_command_fails_closed_without_process_tree_containment() {
     assert!(result
         .stderr
         .contains("requires Windows process-tree containment"));
+}
+
+#[test]
+#[cfg(unix)]
+fn run_validation_command_unix_sh_echo_succeeds() {
+    let result = run_validation_command(
+        "test",
+        "sh -c 'echo ok'",
+        None,
+        "sh -c 'echo ok'",
+        std::path::Path::new("."),
+        DEFAULT_VALIDATION_TIMEOUT_MS,
+    );
+    assert!(result.success, "expected sh echo ok to succeed: {result:?}");
+    assert_eq!(result.exit_code, Some(0));
+    assert_eq!(result.stdout.trim(), "ok");
+}
+
+#[test]
+#[cfg(unix)]
+fn run_validation_command_unix_rejects_invalid_pgid_before_killpg() {
+    for invalid in [0, (i32::MAX as u32) + 1] {
+        let err = terminate_validation_process_tree(tensor_grep_rs::win_job::JobHandle, invalid)
+            .expect_err("invalid pgid must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
 }
 
 #[test]
@@ -529,7 +555,7 @@ fn cap_validation_targets_truncates_and_reports_totals() {
     assert_eq!(total, 100);
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 #[test]
 fn run_post_apply_validation_caps_targets_and_reports_truncation() {
     let edits: Vec<tensor_grep_rs::backend_ast::RewriteEdit> = (0..100)
@@ -575,7 +601,7 @@ fn run_post_apply_validation_caps_targets_and_reports_truncation() {
     );
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 #[test]
 fn run_post_apply_validation_does_not_truncate_when_under_the_cap() {
     let edits: Vec<tensor_grep_rs::backend_ast::RewriteEdit> = (0..5)
