@@ -1047,17 +1047,46 @@ impl AnchoredDirectory {
         &self,
         f: impl FnOnce() -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
-        use std::os::unix::io::AsRawFd;
-        let fd = self
+        use std::ffi::CString;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+
+        let dir_fd = self
             .handles
             .last()
             .ok_or_else(|| anyhow::anyhow!("anchored directory has no open descriptor"))?
             .as_raw_fd();
-        if unsafe { libc::flock(fd, libc::LOCK_EX) } != 0 {
+        let lock_name = CString::new(".machine_hmac.key.lock")?;
+        let raw_fd = unsafe {
+            libc::openat(
+                dir_fd,
+                lock_name.as_ptr(),
+                libc::O_WRONLY
+                    | libc::O_CREAT
+                    | libc::O_NOFOLLOW
+                    | libc::O_NONBLOCK
+                    | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if raw_fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: raw_fd was just opened exclusively by openat above.
+        let lock_file = unsafe { File::from_raw_fd(raw_fd) };
+        let meta = lock_file.metadata()?;
+        let uid = unsafe { libc::geteuid() };
+        if !meta.is_file() || meta.uid() != uid {
+            anyhow::bail!("anchored lock file has unexpected type or owner");
+        }
+        if meta.permissions().mode() & 0o7777 != 0o600 {
+            lock_file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) } != 0 {
             return Err(std::io::Error::last_os_error().into());
         }
         let result = f();
-        let _ = unsafe { libc::flock(fd, libc::LOCK_UN) };
+        let _ = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN) };
         result
     }
 
