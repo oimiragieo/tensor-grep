@@ -1230,3 +1230,144 @@ fn test_tg_search_index_crlf_and_trailing_cr_parity_cold_fresh_and_reopened_mmap
         );
     }
 }
+
+#[test]
+fn test_tg_search_explicit_index_ascii_pattern_matches_unicode_casefold_equivalents() {
+    let normalize_sorted = |payload: &Value| -> Vec<(String, u64, String)> {
+        let mut rows: Vec<(String, u64, String)> = match_tuples(payload)
+            .into_iter()
+            .map(|(file, line, text)| {
+                let name = Path::new(&file)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or(file);
+                (name, line, text)
+            })
+            .collect();
+        rows.sort();
+        rows
+    };
+
+    let fixture =
+        "\u{212A}ey word\n\u{017F}un rise\nalpha_\u{212A}ey tag\nBienvenue au CAFÉ\nneedle ok\n";
+    let cases: &[(&str, &[&str], &[&str])] = &[
+        (
+            "key",
+            &["-F", "-i"],
+            &["\u{212A}ey word", "alpha_\u{212A}ey tag"],
+        ),
+        ("key", &["-F"], &[]),
+        ("sun", &["-F", "-i"], &["\u{017F}un rise"]),
+        ("sun", &["-F"], &[]),
+        ("alpha_key", &["-F", "-i"], &["alpha_\u{212A}ey tag"]),
+        ("key", &["-i"], &["\u{212A}ey word", "alpha_\u{212A}ey tag"]),
+        ("sun", &["-i"], &["\u{017F}un rise"]),
+        ("café", &["-F", "-i"], &["Bienvenue au CAFÉ"]),
+        ("needle", &["-F", "-i"], &["needle ok"]),
+    ];
+
+    for (pattern, flags, expected_lines) in cases {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("unicode_fold.txt"), fixture).unwrap();
+
+        let expected_cold_code = if expected_lines.is_empty() {
+            Some(1)
+        } else {
+            Some(0)
+        };
+
+        let cold_output = tg()
+            .arg("search")
+            .arg("--cpu")
+            .arg("--json")
+            .args(*flags)
+            .arg(pattern)
+            .arg(dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(
+            cold_output.status.code(),
+            expected_cold_code,
+            "cold stderr={} pattern={pattern} flags={flags:?}",
+            String::from_utf8_lossy(&cold_output.stderr)
+        );
+        let cold_json: Value = serde_json::from_slice(&cold_output.stdout).unwrap();
+        let cold_rows = normalize_sorted(&cold_json);
+        let mut expected_texts: Vec<String> =
+            expected_lines.iter().map(|s| (*s).to_string()).collect();
+        expected_texts.sort();
+        let mut cold_texts: Vec<String> = cold_rows.iter().map(|(_, _, t)| t.clone()).collect();
+        cold_texts.sort();
+        assert_eq!(
+            cold_texts, expected_texts,
+            "cold baseline mismatch for pattern={pattern} flags={flags:?}"
+        );
+
+        // Fresh --index search (builds binary + mmap index)
+        let fresh_output = tg()
+            .arg("search")
+            .arg("--index")
+            .arg("--json")
+            .args(*flags)
+            .arg(pattern)
+            .arg(dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            fresh_output.status.success(),
+            "fresh index stderr={} pattern={pattern} flags={flags:?}",
+            String::from_utf8_lossy(&fresh_output.stderr)
+        );
+        let fresh_json: Value = serde_json::from_slice(&fresh_output.stdout).unwrap();
+        assert_eq!(
+            fresh_json["routing_backend"], "TrigramIndex",
+            "pattern={pattern} flags={flags:?}"
+        );
+        assert_eq!(
+            fresh_json["total_matches"], cold_json["total_matches"],
+            "fresh --index total_matches mismatch for pattern={pattern} flags={flags:?}"
+        );
+        assert_eq!(
+            normalize_sorted(&fresh_json),
+            cold_rows,
+            "fresh --index mismatch for pattern={pattern} flags={flags:?}"
+        );
+
+        // Second --index search (reopens persisted mmap index)
+        let mmap_path =
+            tensor_grep_rs::index_mmap::mmap_index_path(&resolved_index_path(dir.path()));
+        assert!(
+            mmap_path.exists(),
+            "expected persisted mmap index at {} for pattern={pattern} flags={flags:?}",
+            mmap_path.display()
+        );
+        let reopened_output = tg()
+            .arg("search")
+            .arg("--index")
+            .arg("--json")
+            .args(*flags)
+            .arg(pattern)
+            .arg(dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            reopened_output.status.success(),
+            "reopened index stderr={} pattern={pattern} flags={flags:?}",
+            String::from_utf8_lossy(&reopened_output.stderr)
+        );
+        let reopened_json: Value = serde_json::from_slice(&reopened_output.stdout).unwrap();
+        assert_eq!(
+            reopened_json["routing_backend"], "TrigramIndex",
+            "pattern={pattern} flags={flags:?}"
+        );
+        assert_eq!(
+            reopened_json["total_matches"], cold_json["total_matches"],
+            "reopened --index total_matches mismatch for pattern={pattern} flags={flags:?}"
+        );
+        assert_eq!(
+            normalize_sorted(&reopened_json),
+            cold_rows,
+            "reopened --index mismatch for pattern={pattern} flags={flags:?}"
+        );
+    }
+}

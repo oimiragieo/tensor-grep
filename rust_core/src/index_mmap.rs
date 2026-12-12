@@ -1,7 +1,7 @@
 use crate::index::{
-    canonical_root_of, compute_tree_fingerprint, extract_trigrams, index_walker, metadata_mtime_ns,
-    relativize_entry, select_regex_prefilter_literals, validate_entry_rel_path, FileEntry,
-    IndexQueryResult, PostingEntry, TrigramIndex, MAX_INDEXED_FILE_BYTES, TRIGRAM_LEN,
+    canonical_root_of, compute_tree_fingerprint, index_walker, metadata_mtime_ns, relativize_entry,
+    select_regex_prefilter_literals, validate_entry_rel_path, FileEntry, IndexQueryResult,
+    PostingEntry, TrigramIndex, MAX_INDEXED_FILE_BYTES,
 };
 use crate::index_cache::open_confined_regular_file;
 use anyhow::{Context, Result};
@@ -640,45 +640,40 @@ impl MmapIndex {
         fixed_strings: bool,
     ) -> Result<IndexQueryOutput> {
         let mut work: HashMap<PathBuf, Option<Vec<usize>>> = HashMap::new();
+        let mut record_candidates = |trigrams: &[[u8; 3]]| {
+            for (path, line) in self.query_with_trigrams(trigrams) {
+                work.entry(path)
+                    .and_modify(|v| {
+                        if let Some(lines) = v {
+                            lines.push(line);
+                        }
+                    })
+                    .or_insert_with(|| Some(vec![line]));
+            }
+        };
         let full_scan = if fixed_strings {
-            if ignore_case && !pattern.is_ascii() {
-                true
+            if let Some(trigrams) =
+                crate::index::query::fixed_string_prefilter_trigrams(pattern, ignore_case)
+            {
+                record_candidates(&trigrams);
+                false
             } else {
-                let normalized = if ignore_case {
-                    pattern.to_lowercase()
-                } else {
-                    pattern.to_string()
-                };
-                if normalized.len() < TRIGRAM_LEN {
-                    true
-                } else {
-                    for (path, line) in
-                        self.query_with_trigrams(&extract_trigrams(normalized.as_bytes()))
-                    {
-                        work.entry(path)
-                            .and_modify(|v| {
-                                if let Some(lines) = v {
-                                    lines.push(line);
-                                }
-                            })
-                            .or_insert_with(|| Some(vec![line]));
-                    }
-                    false
-                }
+                true
             }
         } else if let Some(plan) = select_regex_prefilter_literals(pattern, ignore_case) {
+            let mut needs_full_scan = false;
             for literal in &plan.literals {
-                for (path, line) in self.query_with_trigrams(&extract_trigrams(literal)) {
-                    work.entry(path)
-                        .and_modify(|v| {
-                            if let Some(lines) = v {
-                                lines.push(line);
-                            }
-                        })
-                        .or_insert_with(|| Some(vec![line]));
+                if let Some(trigrams) =
+                    crate::index::query::safe_prefilter_trigrams(literal, ignore_case)
+                {
+                    record_candidates(&trigrams);
+                } else {
+                    work.clear();
+                    needs_full_scan = true;
+                    break;
                 }
             }
-            false
+            needs_full_scan
         } else {
             true
         };

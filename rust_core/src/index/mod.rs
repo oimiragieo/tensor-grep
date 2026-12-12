@@ -72,9 +72,7 @@ impl RegexLiteralPlan {
         let mut normalized = Vec::with_capacity(literals.len());
         for literal in literals {
             let literal = normalize_prefilter_literal(&literal, ignore_case)?;
-            if literal.len() < TRIGRAM_LEN {
-                return None;
-            }
+            query::safe_prefilter_trigrams(&literal, ignore_case)?;
             normalized.push(literal);
         }
 
@@ -736,21 +734,13 @@ impl TrigramIndex {
         pattern: &str,
         ignore_case: bool,
     ) -> Result<RegexCandidateSelection> {
-        if ignore_case && !pattern.is_ascii() {
+        self.ensure_searchable()?;
+        let Some(trigrams) = query::fixed_string_prefilter_trigrams(pattern, ignore_case) else {
             return Ok(RegexCandidateSelection::FullScan);
-        }
-
-        let normalized_len = if ignore_case {
-            pattern.to_lowercase().len()
-        } else {
-            pattern.len()
         };
-        if normalized_len < TRIGRAM_LEN {
-            return Ok(RegexCandidateSelection::FullScan);
-        }
 
         Ok(RegexCandidateSelection::Indexed(
-            self.query_candidates_fixed_checked(pattern, ignore_case)?,
+            self.query_with_trigrams(&trigrams),
         ))
     }
 
@@ -765,7 +755,10 @@ impl TrigramIndex {
 
         let mut candidates = Vec::new();
         for literal in &plan.literals {
-            candidates.extend(self.query_with_trigrams(&extract_trigrams(literal)));
+            let Some(trigrams) = query::safe_prefilter_trigrams(literal, ignore_case) else {
+                return Ok(RegexCandidateSelection::FullScan);
+            };
+            candidates.extend(self.query_with_trigrams(&trigrams));
         }
 
         candidates.sort();
