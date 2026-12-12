@@ -254,6 +254,30 @@ fn read_machine_secret(dir: &AnchoredDirectory) -> Result<Option<[u8; MACHINE_SE
     Ok(Some(secret))
 }
 
+#[cfg(unix)]
+fn with_rotation_lock<T>(dir: &AnchoredDirectory, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    use std::os::fd::AsRawFd;
+
+    let lock_path = dir.path().join(".machine_hmac.key.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    // SAFETY: valid open file descriptor; LOCK_EX blocks until exclusive lock is acquired.
+    if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let result = f();
+    let _ = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN) };
+    result
+}
+
+#[cfg(not(unix))]
+fn with_rotation_lock<T>(_dir: &AnchoredDirectory, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    f()
+}
+
 fn load_or_create_from(dir: &AnchoredDirectory) -> Result<[u8; MACHINE_SECRET_LEN]> {
     if let Some(secret) = read_machine_secret(dir)? {
         return Ok(secret);
@@ -262,19 +286,18 @@ fn load_or_create_from(dir: &AnchoredDirectory) -> Result<[u8; MACHINE_SECRET_LE
     let target = dir.target(OsStr::new(MACHINE_SECRET_FILE))?;
     match target.publish_atomic_new_owner_only(&fresh) {
         Ok(()) => Ok(fresh),
-        Err(err) => {
+        Err(err) => with_rotation_lock(dir, || {
             if let Some(existing) = read_machine_secret(dir)? {
-                Ok(existing)
-            } else {
-                // Existing file was permissive/untrusted (returned Ok(None)); atomically replace with fresh 0600 key,
-                // then re-read so concurrent rotators converge on whichever key won on disk.
-                target
-                    .publish_atomic_owner_only(&fresh)
-                    .map_err(|replace_err| replace_err.error.context(err.error.to_string()))?;
-                read_machine_secret(dir)?
-                    .ok_or_else(|| anyhow::anyhow!("machine secret unreadable after rotation"))
+                return Ok(existing);
             }
-        }
+            // Existing file was permissive/untrusted (returned Ok(None)); serialize rotation under
+            // the exclusive lock so competing rotators never overwrite each other's fresh 0600 key.
+            let fresh_target = dir.target(OsStr::new(MACHINE_SECRET_FILE))?;
+            fresh_target
+                .publish_atomic_owner_only(&fresh)
+                .map_err(|replace_err| replace_err.error.context(err.error.to_string()))?;
+            Ok(fresh)
+        }),
     }
 }
 
