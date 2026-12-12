@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Installs Tensor-Grep with automatic GPU detection and Python 3.12 isolation via uv.
 #>

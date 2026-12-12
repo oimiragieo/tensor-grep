@@ -396,7 +396,7 @@ def _score_entries(
     for entry, bm25, iso in zip(entries, bm25_raw, iso_scores, strict=True):
         bm25_norm = (bm25 / max_bm25) if max_bm25 > 0.0 else 0.0
         score = 0.45 * bm25_norm + 0.55 * iso
-        if not entry.is_legacy and score > 0.0:
+        if not entry.is_legacy and iso >= 0.25:
             score += compact_boost
         combined.append(score)
     return combined, iso_scores
