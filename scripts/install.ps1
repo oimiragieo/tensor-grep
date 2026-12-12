@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Installs Tensor-Grep with automatic GPU detection and Python 3.12 isolation via uv.
 #>
@@ -17,7 +17,7 @@ Usage:
   install.ps1 [-Version <VER>] [-VerifyCosign] [-Help]
 
 Options:
-  -Version <VER>   Install a specific version-pinned release (e.g. 1.142.0)
+  -Version <VER>   Install a specific version-pinned release (e.g. 2.1.11)
   -VerifyCosign    Require Cosign Sigstore bundle verification (fails if cosign missing)
   -Help            Show this help message and exit
 
@@ -32,10 +32,20 @@ Environment:
 $ErrorActionPreference = "Stop"
 $originalPath = (Get-Location).Path
 $originalProcessPath = $env:Path
-$pinnedReleaseVersion = "1.142.0"
+$pinnedReleaseVersion = "2.1.11"
 $installChannel = if ($env:TENSOR_GREP_CHANNEL) { $env:TENSOR_GREP_CHANNEL } else { "stable" }
 $requestedVersion = if ($Version) { $Version } else { $env:TENSOR_GREP_VERSION }
 $requireCosign = $VerifyCosign -or ($env:TENSOR_GREP_VERIFY_COSIGN -in @("1", "true", "TRUE"))
+
+try {
+    if ([Enum]::IsDefined([Net.SecurityProtocolType], "Tls13")) {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]"Tls12, Tls13"
+    } else {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    }
+} catch {
+    # Ignore if ServicePointManager is unavailable; Invoke-HttpsDownload also sets -SslProtocol on PS 7+.
+}
 
 function Convert-ToMsysPath {
     param([Parameter(Mandatory = $true)][string]$Path)
@@ -136,6 +146,132 @@ function Get-ExpectedAssetSha256 {
     return ""
 }
 
+function Assert-HttpsUrl {
+    param(
+        [Parameter(Mandatory = $true)][string]$Url
+    )
+
+    $parsedUri = $null
+    if (-not [System.Uri]::TryCreate($Url, [System.UriKind]::Absolute, [ref]$parsedUri) -or
+        $parsedUri.Scheme -ne [System.Uri]::UriSchemeHttps) {
+        throw "Refusing non-HTTPS download URL: $Url"
+    }
+}
+
+function Invoke-HttpsDownload {
+    param(
+        [Parameter(Mandatory = $true)][string]$Url,
+        [Parameter(Mandatory = $true)][string]$OutFile,
+        [int]$MaxRedirects = 5
+    )
+
+    $currentUrl = $Url
+    $iwrCmd = Get-Command Invoke-WebRequest
+    $useSslProtocol = $iwrCmd.Parameters.ContainsKey("SslProtocol")
+    $sslProtocolValue = "Tls12"
+    if ($useSslProtocol) {
+        $sslParamType = $iwrCmd.Parameters["SslProtocol"].ParameterType
+        if ($sslParamType.IsEnum -and [Enum]::IsDefined($sslParamType, "Tls13")) {
+            $sslProtocolValue = "Tls12, Tls13"
+        }
+    }
+    $useHttpWebRequest = $PSVersionTable.PSVersion.Major -lt 6
+    for ($hop = 0; $hop -le $MaxRedirects; $hop++) {
+        Assert-HttpsUrl -Url $currentUrl
+        $redirectLocation = $null
+        $statusCode = 0
+        if ($useHttpWebRequest) {
+            # Windows PowerShell 5.1 throws MaximumRedirectExceeded without Exception.Response when
+            # Invoke-WebRequest uses -MaximumRedirection 0, so use HttpWebRequest directly.
+            $request = [System.Net.HttpWebRequest]::Create($currentUrl)
+            $request.AllowAutoRedirect = $false
+            $request.Method = "GET"
+            $webResponse = $null
+            try {
+                try {
+                    $webResponse = [System.Net.HttpWebResponse]$request.GetResponse()
+                } catch [System.Net.WebException] {
+                    if ($null -eq $_.Exception.Response) {
+                        throw
+                    }
+                    $webResponse = [System.Net.HttpWebResponse]$_.Exception.Response
+                }
+                $statusCode = [int]$webResponse.StatusCode
+                if ($statusCode -in @(301, 302, 303, 307, 308)) {
+                    $redirectLocation = $webResponse.Headers["Location"]
+                } elseif ($statusCode -ge 200 -and $statusCode -lt 300) {
+                    $inStream = $webResponse.GetResponseStream()
+                    $outStream = [System.IO.File]::Create($OutFile)
+                    try {
+                        $inStream.CopyTo($outStream)
+                    } finally {
+                        $outStream.Dispose()
+                        if ($null -ne $inStream) { $inStream.Dispose() }
+                    }
+                    return
+                } else {
+                    throw "HTTP error $statusCode downloading $currentUrl"
+                }
+            } finally {
+                if ($null -ne $webResponse) { $webResponse.Close() }
+            }
+        } else {
+            $invokeParams = @{
+                Uri                = $currentUrl
+                OutFile            = $OutFile
+                MaximumRedirection = 0
+            }
+            if ($useSslProtocol) {
+                $invokeParams["SslProtocol"] = $sslProtocolValue
+            }
+            try {
+                $response = Invoke-WebRequest @invokeParams
+                $statusCode = if ($response -and ($null -ne $response.StatusCode)) { [int]$response.StatusCode } else { 200 }
+                if ($statusCode -in @(301, 302, 303, 307, 308)) {
+                    $redirectLocation = $response.Headers["Location"]
+                    if ($redirectLocation -is [array]) {
+                        $redirectLocation = $redirectLocation[0]
+                    }
+                } else {
+                    return
+                }
+            } catch {
+                $resp = $_.Exception.Response
+                if ($null -eq $resp) {
+                    throw
+                }
+                $statusCode = [int]$resp.StatusCode
+                if ($statusCode -notin @(301, 302, 303, 307, 308)) {
+                    throw
+                }
+                if ($resp.Headers -is [System.Net.Http.Headers.HttpResponseHeaders]) {
+                    if ($resp.Headers.Location) {
+                        $redirectLocation = $resp.Headers.Location.OriginalString
+                    } else {
+                        $locValues = $null
+                        if ($resp.Headers.TryGetValues("Location", [ref]$locValues)) {
+                            $redirectLocation = $locValues | Select-Object -First 1
+                        }
+                    }
+                } else {
+                    $redirectLocation = $resp.Headers["Location"]
+                }
+            }
+        }
+
+        Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue
+        if ($hop -ge $MaxRedirects) {
+            throw "Too many HTTP redirects (max $MaxRedirects) downloading $Url"
+        }
+        if ([string]::IsNullOrWhiteSpace([string]$redirectLocation)) {
+            throw "Redirect response ($statusCode) missing Location header for $currentUrl"
+        }
+        $nextUri = [System.Uri]::new([System.Uri]::new($currentUrl), [string]$redirectLocation)
+        $currentUrl = $nextUri.AbsoluteUri
+        Assert-HttpsUrl -Url $currentUrl
+    }
+}
+
 function Test-CosignSignature {
     param(
         [Parameter(Mandatory = $true)][string]$FilePath,
@@ -149,9 +285,10 @@ function Test-CosignSignature {
         if ($RequireCosign) {
             throw "-VerifyCosign requested but 'cosign' is not installed on PATH."
         }
+        Write-Warning "'cosign' not found on PATH; skipping Cosign Sigstore signature verification (SHA-256 checksum still enforced). Pass -VerifyCosign or set TENSOR_GREP_VERIFY_COSIGN=1 to enforce."
         return
     }
-    Invoke-WebRequest -Uri $BundleUrl -OutFile $BundleTempPath
+    Invoke-HttpsDownload -Url $BundleUrl -OutFile $BundleTempPath
     $oidcIssuer = "https://token.actions.githubusercontent.com"
     $certIdentity = "https://github.com/oimiragieo/tensor-grep/.github/workflows/ci.yml@refs/heads/main"
     & $cosignCmd.Source verify-blob `
@@ -184,7 +321,7 @@ function Install-NativeFrontdoorBinary {
     $checksumsPath = Join-Path $frontdoorDir "CHECKSUMS.txt"
     $checksumsUrl = "https://github.com/oimiragieo/tensor-grep/releases/download/v$installedVersion/CHECKSUMS.txt"
     try {
-        Invoke-WebRequest -Uri $checksumsUrl -OutFile $checksumsPath
+        Invoke-HttpsDownload -Url $checksumsUrl -OutFile $checksumsPath
     } catch {
         $checksumsPath = ""
         Write-Warning "Could not fetch CHECKSUMS.txt; native front door will be skipped (Python fallback). Error: $_"
@@ -198,7 +335,7 @@ function Install-NativeFrontdoorBinary {
         $nativeFlavor = if ($nativeAssetName -match "nvidia") { "nvidia" } else { "cpu" }
         Write-Host "      Downloading native tg front door asset flavor ${nativeFlavor}: $nativeAssetName"
         try {
-            Invoke-WebRequest -Uri $nativeDownloadUrl -OutFile $nativeTempPath
+            Invoke-HttpsDownload -Url $nativeDownloadUrl -OutFile $nativeTempPath
             $expectedSha = Get-ExpectedAssetSha256 -checksumsPath $checksumsPath -assetName $nativeAssetName
             $actualSha = (Get-FileHash -LiteralPath $nativeTempPath -Algorithm SHA256).Hash.ToLower()
             if ([string]::IsNullOrEmpty($expectedSha)) {
@@ -621,7 +758,7 @@ try {
     $uvZipPath = Join-Path $uvTempDir $uvZipName
     $uvExtractDir = Join-Path $uvTempDir "extract"
     try {
-        Invoke-WebRequest -Uri $uvZipUrl -OutFile $uvZipPath
+        Invoke-HttpsDownload -Url $uvZipUrl -OutFile $uvZipPath
         $actualSha = (Get-FileHash -LiteralPath $uvZipPath -Algorithm SHA256).Hash.ToLower()
         if ($actualSha -ne $uvExpectedSha) {
             throw "uv zip checksum MISMATCH for $uvZipName (expected $uvExpectedSha, got $actualSha). Aborting installation."

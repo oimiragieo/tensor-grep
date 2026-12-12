@@ -136,11 +136,11 @@ def test_should_require_semantic_release_build_to_refresh_uv_lock():
             "scripts/tensor-grep.rb:TENSOR_GREP_VERSION",
             "scripts/oimiragieo.tensor-grep.yaml:PackageVersion",
             "scripts/oimiragieo.tensor-grep.yaml:InstallerUrl",
+            "scripts/install.sh:PINNED_RELEASE_VERSION",
+            "scripts/install.ps1:$pinnedReleaseVersion",
             "AGENTS.md:release_docs_current_tag:tf",
             "README.md:release_docs_current_tag:tf",
             "SKILL.md:release_docs_current_tag:tf",
-            "docs/CONTRACTS.md:release_docs_current_tag:tf",
-            "AGENTS.md:release_docs_current_tag:tf",
             "docs/CONTRACTS.md:release_docs_current_tag:tf",
         ]
         """
@@ -484,3 +484,30 @@ def test_should_fail_winget_manifest_when_installer_url_not_nested():
     )
     errors = module.validate_winget_manifest(winget_content=winget, py_version="1.2.3")
     assert any("InstallerUrl must be nested under first installer mapping" in err for err in errors)
+
+
+def test_should_reject_drifted_installer_and_security_versions():
+    root = Path(__file__).resolve().parents[2]
+    script_path = root / "scripts" / "validate_release_assets.py"
+    spec = importlib.util.spec_from_file_location("validate_release_assets", script_path)
+    assert spec is not None and spec.loader is not None
+
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    errors = module.validate_installer_and_security_versions(
+        install_sh_content='PINNED_RELEASE_VERSION="1.142.0"\n',
+        install_ps1_content='$pinnedReleaseVersion = "1.142.0"\n',
+        security_md_content="| `1.142.x` (current `1.x` line) | Yes |\n| `< 1.0` | No (EOL) |\n",
+        expected_version="2.1.11",
+    )
+    assert len(errors) == 4
+    assert (
+        module.validate_installer_and_security_versions(
+            install_sh_content='PINNED_RELEASE_VERSION="2.1.11"\n',
+            install_ps1_content='$pinnedReleaseVersion = "2.1.11"\n',
+            security_md_content="| `2.1.x` (current `2.x` line) | Yes |\n| `< 2.0` | No (EOL) |\n",
+            expected_version="2.1.11",
+        )
+        == []
+    )

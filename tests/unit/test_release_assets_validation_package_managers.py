@@ -112,6 +112,33 @@ def test_should_fail_when_npm_installer_contract_drifts():
     assert any("must reference current release asset names" in err for err in errors)
 
 
+def test_should_accept_npm_installer_covering_all_five_native_targets():
+    root = Path(__file__).resolve().parents[2]
+    script_path = root / "scripts" / "validate_release_assets.py"
+    spec = importlib.util.spec_from_file_location("validate_release_assets", script_path)
+    assert spec is not None and spec.loader is not None
+
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    install_js = (root / "npm" / "install.js").read_text(encoding="utf-8")
+    assert (
+        module.validate_npm_installer_contract(
+            install_js_content=install_js,
+            expected_version="2.1.11",
+        )
+        == []
+    )
+    for platform_key, asset in (
+        ("'win32:x64'", "'tg-windows-amd64-cpu.exe'"),
+        ("'darwin:arm64'", "'tg-macos-arm64-cpu'"),
+        ("'darwin:x64'", "'tg-macos-amd64-cpu'"),
+        ("'linux:x64'", "'tg-linux-amd64-cpu'"),
+        ("'linux:arm64'", "'tg-linux-arm64-cpu'"),
+    ):
+        assert f"{platform_key}: {asset}" in install_js
+
+
 def test_should_fail_when_npm_manifest_declares_js_main_entrypoint():
     root = Path(__file__).resolve().parents[2]
     script_path = root / "scripts" / "validate_release_assets.py"

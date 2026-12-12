@@ -497,7 +497,10 @@ def test_install_sh_should_write_frontdoor_inside_staging_before_swap():
 
     assert 'mkdir -p "$STAGING_INSTALL_DIR/bin"' in content
     assert 'STAGING_NATIVE_BINARY="$STAGING_INSTALL_DIR/bin/tg-native"' in content
-    assert 'curl -fL "$NATIVE_URL" -o "$STAGING_NATIVE_BINARY.tmp"' in content
+    assert (
+        'curl --proto \'=https\' --tlsv1.2 -fsSL "$NATIVE_URL" -o "$STAGING_NATIVE_BINARY.tmp"'
+        in content
+    )
     assert 'cat > "$STAGING_INSTALL_DIR/bin/tg" << EOF' in content
     assert 'chmod +x "$STAGING_INSTALL_DIR/bin/tg"' in content
     assert content.index('chmod +x "$STAGING_INSTALL_DIR/bin/tg"') < content.rindex(
@@ -963,4 +966,132 @@ def test_install_ps1_parses_cleanly_and_renders_lsp_summary(tmp_path: Path):
     assert (
         "      Optional toolchain LSPs not installed (rust, go, csharp; tree-sitter fallback active)."
         in lines
+    )
+
+
+def test_install_sh_enforces_https_tlsv12_on_all_curls_and_warns_when_cosign_missing() -> None:
+    content = _read_script("scripts/install.sh")
+
+    assert "curl -fL " not in content
+    assert "curl -fLsS" not in content
+    curl_lines = [
+        line.strip()
+        for line in content.splitlines()
+        if re.search(r"\bcurl\b", line) and not line.strip().startswith("#")
+    ]
+    assert len(curl_lines) == 4
+    for line in curl_lines:
+        assert "curl --proto '=https' --tlsv1.2 -fsSL" in line
+
+    verify_fn = content[
+        content.index("_verify_cosign_bundle()") : content.index("_verify_native_asset()")
+    ]
+    assert "WARNING:" in verify_fn
+    assert "--verify-cosign" in verify_fn
+    assert ">&2" in verify_fn
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows PowerShell execution")
+def test_install_ps1_enforces_tls12_https_urls_and_warns_when_cosign_missing(
+    tmp_path: Path,
+) -> None:
+    pwsh = shutil.which("pwsh") or shutil.which("powershell")
+    if not pwsh:
+        pytest.skip("PowerShell not available")
+
+    content = _read_script("scripts/install.ps1")
+    assert "[Net.ServicePointManager]::SecurityProtocol -bor" not in content
+    assert "[Net.SecurityProtocolType]::Tls12" in content
+    assert '"Tls12, Tls13"' in content
+    assert "function Assert-HttpsUrl" in content
+    assert "function Invoke-HttpsDownload" in content
+    assert "MaximumRedirection = 0" in content
+    assert content.count("Invoke-WebRequest @invokeParams") == 1
+    assert content.count("Invoke-HttpsDownload -Url") == 4
+
+    helpers = content[
+        content.index("function Assert-HttpsUrl") : content.index(
+            "function Install-NativeFrontdoorBinary"
+        )
+    ]
+    empty_path_dir = tmp_path / "empty-path"
+    empty_path_dir.mkdir()
+    harness = tmp_path / "https_and_cosign_harness.ps1"
+    harness.write_text(
+        helpers
+        + "\n"
+        + "$WarningPreference = 'Continue'\n"
+        + "$env:Path = '"
+        + str(empty_path_dir)
+        + "'\n"
+        + "Assert-HttpsUrl -Url 'https://github.com/oimiragieo/tensor-grep'\n"
+        + "$rejectedHttp = $false\n"
+        + "try { Assert-HttpsUrl -Url 'http://example.invalid/tg' } catch { $rejectedHttp = $true }\n"
+        + "$script:visited = @()\n"
+        + "function Invoke-WebRequest {\n"
+        + "    param([string]$Uri, [string]$OutFile, [int]$MaximumRedirection, [string]$SslProtocol, [switch]$UseBasicParsing)\n"
+        + "    $script:visited += $Uri\n"
+        + "    if ($Uri -eq 'https://github.com/start') {\n"
+        + "        return [pscustomobject]@{ StatusCode = 302; Headers = @{ Location = '/rel/ok' } }\n"
+        + "    }\n"
+        + "    if ($Uri -eq 'https://github.com/rel/ok') {\n"
+        + "        Set-Content -Path $OutFile -Value 'ok'\n"
+        + "        return [pscustomobject]@{ StatusCode = 200; Headers = @{} }\n"
+        + "    }\n"
+        + "    if ($Uri -eq 'https://github.com/downgrade') {\n"
+        + "        return [pscustomobject]@{ StatusCode = 302; Headers = @{ Location = 'http://evil.invalid/payload' } }\n"
+        + "    }\n"
+        + "    if ($Uri -eq 'https://github.com/exception-redirect') {\n"
+        + "        if ('Microsoft.PowerShell.Commands.HttpResponseException' -as [type]) {\n"
+        + "            $respMsg = [System.Net.Http.HttpResponseMessage]::new([System.Net.HttpStatusCode]::Found)\n"
+        + "            $respMsg.Headers.Location = [System.Uri]::new('/rel/ok', [System.UriKind]::Relative)\n"
+        + "            throw [Microsoft.PowerShell.Commands.HttpResponseException]::new('302 Found', $respMsg)\n"
+        + "        }\n"
+        + "        return [pscustomobject]@{ StatusCode = 302; Headers = @{ Location = '/rel/ok' } }\n"
+        + "    }\n"
+        + "    if ($Uri -like 'https://github.com/loop*') {\n"
+        + "        return [pscustomobject]@{ StatusCode = 302; Headers = @{ Location = 'https://github.com/loop-next' } }\n"
+        + "    }\n"
+        + '    throw "Unexpected URL: $Uri"\n'
+        + "}\n"
+        + "$okOut = '"
+        + str(tmp_path / "ok.bin")
+        + "'\n"
+        + "Invoke-HttpsDownload -Url 'https://github.com/start' -OutFile $okOut\n"
+        + "Remove-Item -LiteralPath $okOut -Force -ErrorAction SilentlyContinue\n"
+        + "Invoke-HttpsDownload -Url 'https://github.com/exception-redirect' -OutFile $okOut\n"
+        + "$exceptionRedirectOk = (Test-Path -LiteralPath $okOut)\n"
+        + "$downgradeRejected = $false\n"
+        + "try { Invoke-HttpsDownload -Url 'https://github.com/downgrade' -OutFile $okOut } catch { $downgradeRejected = $_ -match 'Refusing non-HTTPS' }\n"
+        + "$downgradeReachedHttp = ($script:visited -contains 'http://evil.invalid/payload')\n"
+        + "$loopRejected = $false\n"
+        + "try { Invoke-HttpsDownload -Url 'https://github.com/loop' -OutFile $okOut } catch { $loopRejected = $_ -match 'Too many HTTP redirects' }\n"
+        + "$bundlePath = '"
+        + str(tmp_path / "bundle.sigstore.json")
+        + "'\n"
+        + "$filePath = '"
+        + str(tmp_path / "tg.exe")
+        + "'\n"
+        + "Set-Content -Path $filePath -Value 'stub'\n"
+        + "Test-CosignSignature -FilePath $filePath -BundleUrl 'https://example.invalid/b.sigstore.json' -BundleTempPath $bundlePath -RequireCosign $false 3>&1 | ForEach-Object { Write-Output \"WARN:$_\" }\n"
+        + "$strictFailed = $false\n"
+        + "try { Test-CosignSignature -FilePath $filePath -BundleUrl 'https://example.invalid/b.sigstore.json' -BundleTempPath $bundlePath -RequireCosign $true } catch { $strictFailed = $true }\n"
+        + 'Write-Output ("VISITED=" + ($script:visited -join ","))\n'
+        + 'Write-Output "HTTP:$rejectedHttp,EX_REDIRECT:$exceptionRedirectOk,DOWNGRADE:$downgradeRejected,HTTP_CALLED:$downgradeReachedHttp,LOOP:$loopRejected,STRICT:$strictFailed"\n',
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(harness)],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=True,
+    )
+    assert "WARN:'cosign' not found on PATH" in proc.stdout
+    assert "-verifycosign" in proc.stdout.lower()
+    assert "https://github.com/start,https://github.com/rel/ok" in proc.stdout
+    assert "https://github.com/exception-redirect,https://github.com/rel/ok" in proc.stdout
+    assert (
+        "HTTP:True,EX_REDIRECT:True,DOWNGRADE:True,HTTP_CALLED:False,LOOP:True,STRICT:True"
+        in proc.stdout
     )

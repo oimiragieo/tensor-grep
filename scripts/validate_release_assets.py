@@ -29,6 +29,7 @@ from _release_assets_checks.docs_and_manifest_checks import (  # noqa: E402
     validate_dev_tooling_constraints,
     validate_homebrew_formula_contract,
     validate_installation_docs,
+    validate_installer_and_security_versions,
     validate_npm_installer_contract,
     validate_npm_manifest_contract,
     validate_package_manager_docs,
@@ -67,6 +68,7 @@ __all__ = [
     "validate_dev_tooling_constraints",
     "validate_homebrew_formula_contract",
     "validate_installation_docs",
+    "validate_installer_and_security_versions",
     "validate_native_cli_contract",
     "validate_npm_installer_contract",
     "validate_npm_manifest_contract",
@@ -339,6 +341,14 @@ def validate_all() -> list[str]:
     errors.extend(validate_uv_security_constraints(pyproject_content=pyproject_content))
     errors.extend(validate_dev_tooling_constraints(pyproject_content=pyproject_content))
     errors.extend(validate_semantic_release_config(pyproject_content=pyproject_content))
+    errors.extend(
+        validate_installer_and_security_versions(
+            install_sh_content=_read(ROOT / "scripts" / "install.sh"),
+            install_ps1_content=_read(ROOT / "scripts" / "install.ps1"),
+            security_md_content=_read(ROOT / "SECURITY.md"),
+            expected_version=py_version,
+        )
+    )
 
     return errors
 

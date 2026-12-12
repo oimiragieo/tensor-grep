@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import sys
 import tomllib
 from pathlib import Path
 
@@ -25,8 +26,11 @@ def _read(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
-def _write(path: Path, content: str) -> None:
-    path.write_text(content, encoding="utf-8")
+def _write(path: Path, content: str, *, force_lf: bool = False) -> None:
+    newline = "\n"
+    if not force_lf and path.exists() and b"\r\n" in path.read_bytes():
+        newline = "\r\n"
+    path.write_text(content, encoding="utf-8", newline=newline)
 
 
 def _version_from_pyproject() -> str:
@@ -135,59 +139,145 @@ def _stamp_release_doc(content: str, *, version: str) -> str:
     return stamped
 
 
+def _sub_required(
+    content: str,
+    pattern: str,
+    replacement: str,
+    *,
+    label: str,
+    errors: list[str],
+) -> str:
+    updated, count = re.subn(pattern, replacement, content, count=1)
+    if count == 0:
+        errors.append(f"Expected stamp pattern did not match in {label}")
+    return updated
+
+
+def _stamp_install_sh(content: str, *, version: str, errors: list[str]) -> str:
+    stamped = _sub_required(
+        content,
+        r'(?m)^(PINNED_RELEASE_VERSION=)"[^"]+"(\s*)$',
+        rf'\g<1>"{version}"\2',
+        label="scripts/install.sh (PINNED_RELEASE_VERSION)",
+        errors=errors,
+    )
+    stamped = _sub_required(
+        stamped,
+        r"(?m)^(\s*-v,\s*--version\s+<VER>\s+Install a specific version-pinned release \(e\.g\.\s+)\d+\.\d+\.\d+(\)\s*)$",
+        rf"\g<1>{version}\2",
+        label="scripts/install.sh (--version help example)",
+        errors=errors,
+    )
+    return _sub_required(
+        stamped,
+        r'(?m)^(\s*echo "ERROR: --version requires a value \(e\.g\.\s+)\d+\.\d+\.\d+(\)" >&2\s*)$',
+        rf"\g<1>{version}\2",
+        label="scripts/install.sh (--version error example)",
+        errors=errors,
+    )
+
+
+def _stamp_install_ps1(content: str, *, version: str, errors: list[str]) -> str:
+    stamped = _sub_required(
+        content,
+        r'(?m)^(\$pinnedReleaseVersion\s*=\s*)"[^"]+"(\s*)$',
+        rf'\g<1>"{version}"\2',
+        label="scripts/install.ps1 ($pinnedReleaseVersion)",
+        errors=errors,
+    )
+    return _sub_required(
+        stamped,
+        r"(?m)^(\s*-Version\s+<VER>\s+Install a specific version-pinned release \(e\.g\.\s+)\d+\.\d+\.\d+(\)\s*)$",
+        rf"\g<1>{version}\2",
+        label="scripts/install.ps1 (-Version help example)",
+        errors=errors,
+    )
+
+
+def _stamp_security_md(content: str, *, version: str, errors: list[str]) -> str:
+    parts = version.split(".", 2)
+    if len(parts) < 2:
+        errors.append(f"Invalid semantic version for SECURITY.md: {version}")
+        return content
+    major, minor = parts[0], parts[1]
+    minor_line = f"{major}.{minor}.x"
+    major_line = f"{major}.x"
+    stamped = _sub_required(
+        content,
+        r"(?m)^(\|\s*`)\d+\.\d+\.x(`\s*\(current\s+`)\d+\.x(`\s+line\)\s*\|)",
+        rf"\g<1>{minor_line}\g<2>{major_line}\3",
+        label="SECURITY.md (supported minor line)",
+        errors=errors,
+    )
+    return _sub_required(
+        stamped,
+        r"(?m)^(\|\s*`< )\d+\.0(`\s*\|\s*No \(EOL\)\s*\|\s*Upgrade to latest `)\d+\.x(` release\s*\|)",
+        rf"\g<1>{major}.0\g<2>{major_line}\3",
+        label="SECURITY.md (EOL threshold)",
+        errors=errors,
+    )
+
+
 def stamp_assets(*, check_only: bool) -> int:
     version = _version_from_pyproject()
+    errors: list[str] = []
+    pending_writes: list[tuple[Path, str, bool]] = []
+    changed = False
 
     brew_path = ROOT / "scripts" / "tensor-grep.rb"
-    winget_path = ROOT / "scripts" / "oimiragieo.tensor-grep.yaml"
-
-    brew_before = _read(brew_path)
-    winget_before = _read(winget_path)
-
-    brew_after = brew_before
-    if re.search(r'(?m)^\s*TENSOR_GREP_VERSION\s*=\s*"[^"]+"\s*$', brew_after):
-        brew_after = re.sub(
-            r'(?m)^(\s*TENSOR_GREP_VERSION\s*=\s*)"[^"]+"(\s*)$',
-            rf'\g<1>"{version}"\2',
-            brew_after,
-            count=1,
-        )
+    if not brew_path.exists():
+        errors.append("Missing required stamped file: scripts/tensor-grep.rb")
     else:
-        brew_after = re.sub(
-            r'(?m)^(\s*version\s+)"[^"]+"(\s*)$',
-            rf'\g<1>"{version}"\2',
-            brew_after,
-            count=1,
+        brew_before = _read(brew_path)
+        if re.search(r'(?m)^\s*TENSOR_GREP_VERSION\s*=\s*"[^"]+"\s*$', brew_before):
+            brew_after = _sub_required(
+                brew_before,
+                r'(?m)^(\s*TENSOR_GREP_VERSION\s*=\s*)"[^"]+"(\s*)$',
+                rf'\g<1>"{version}"\2',
+                label="scripts/tensor-grep.rb (TENSOR_GREP_VERSION)",
+                errors=errors,
+            )
+        else:
+            brew_after = _sub_required(
+                brew_before,
+                r'(?m)^(\s*version\s+)"[^"]+"(\s*)$',
+                rf'\g<1>"{version}"\2',
+                label="scripts/tensor-grep.rb (version)",
+                errors=errors,
+            )
+        if brew_after != brew_before:
+            changed = True
+            pending_writes.append((brew_path, brew_after, False))
+
+    winget_path = ROOT / "scripts" / "oimiragieo.tensor-grep.yaml"
+    if not winget_path.exists():
+        errors.append("Missing required stamped file: scripts/oimiragieo.tensor-grep.yaml")
+    else:
+        winget_before = _read(winget_path)
+        winget_after = _sub_required(
+            winget_before,
+            r"(?m)^(\ufeff)?# Winget Manifest for tensor-grep v[^\s]+$",
+            rf"\1# Winget Manifest for tensor-grep v{version}",
+            label="scripts/oimiragieo.tensor-grep.yaml (header)",
+            errors=errors,
         )
-    winget_after = re.sub(
-        r"(?m)^(\ufeff)?# Winget Manifest for tensor-grep v[^\s]+$",
-        rf"\1# Winget Manifest for tensor-grep v{version}",
-        winget_before,
-        count=1,
-    )
-    winget_after = re.sub(
-        r"(?m)^(PackageVersion:\s*).*$",
-        rf"\g<1>{version}",
-        winget_after,
-        count=1,
-    )
-    winget_after = re.sub(
-        r"(?m)^\s*InstallerUrl:\s*https://github\.com/oimiragieo/tensor-grep/releases/download/v[^/]+/tg-windows-amd64-cpu\.exe\s*$",
-        rf"    InstallerUrl: https://github.com/oimiragieo/tensor-grep/releases/download/v{version}/tg-windows-amd64-cpu.exe",
-        winget_after,
-        count=1,
-    )
-
-    changed = False
-    if brew_after != brew_before:
-        changed = True
-        if not check_only:
-            _write(brew_path, brew_after)
-
-    if winget_after != winget_before:
-        changed = True
-        if not check_only:
-            _write(winget_path, winget_after)
+        winget_after = _sub_required(
+            winget_after,
+            r"(?m)^(PackageVersion:\s*).*$",
+            rf"\g<1>{version}",
+            label="scripts/oimiragieo.tensor-grep.yaml (PackageVersion)",
+            errors=errors,
+        )
+        winget_after = _sub_required(
+            winget_after,
+            r"(?m)^\s*InstallerUrl:\s*https://github\.com/oimiragieo/tensor-grep/releases/download/v[^/]+/tg-windows-amd64-cpu\.exe\s*$",
+            rf"    InstallerUrl: https://github.com/oimiragieo/tensor-grep/releases/download/v{version}/tg-windows-amd64-cpu.exe",
+            label="scripts/oimiragieo.tensor-grep.yaml (InstallerUrl)",
+            errors=errors,
+        )
+        if winget_after != winget_before:
+            changed = True
+            pending_writes.append((winget_path, winget_after, False))
 
     for relative in STAMPED_DOC_PATHS:
         doc_path = ROOT / relative
@@ -197,8 +287,7 @@ def stamp_assets(*, check_only: bool) -> int:
         after = _stamp_release_doc(before, version=version)
         if after != before:
             changed = True
-            if not check_only:
-                _write(doc_path, after)
+            pending_writes.append((doc_path, after, False))
 
     npm_pkg_path = ROOT / "npm" / "package.json"
     if npm_pkg_path.exists():
@@ -211,8 +300,7 @@ def stamp_assets(*, check_only: bool) -> int:
         npm_after = json.dumps(npm_data, indent=2) + "\n"
         if npm_after != npm_before:
             changed = True
-            if not check_only:
-                _write(npm_pkg_path, npm_after)
+            pending_writes.append((npm_pkg_path, npm_after, False))
 
     npm_lock_path = ROOT / "npm" / "package-lock.json"
     if npm_lock_path.exists():
@@ -228,23 +316,60 @@ def stamp_assets(*, check_only: bool) -> int:
         lock_after = json.dumps(lock_data, indent=2) + "\n"
         if lock_after != lock_before:
             changed = True
-            if not check_only:
-                _write(npm_lock_path, lock_after)
+            pending_writes.append((npm_lock_path, lock_after, False))
 
-    for subpkg_path in sorted((ROOT / "npm" / "packages").glob("cli-*/package.json")):
-        sub_before = _read(subpkg_path)
-        sub_data = json.loads(sub_before)
-        sub_data["version"] = version
-        sub_after = json.dumps(sub_data, indent=2) + "\n"
-        if sub_after != sub_before:
+    npm_packages_dir = ROOT / "npm" / "packages"
+    if npm_packages_dir.exists():
+        expected_subpkgs = (
+            "cli-darwin-arm64",
+            "cli-darwin-x64",
+            "cli-linux-arm64",
+            "cli-linux-x64",
+            "cli-win32-x64",
+        )
+        for pkg_name in expected_subpkgs:
+            subpkg_path = npm_packages_dir / pkg_name / "package.json"
+            if not subpkg_path.exists():
+                errors.append(
+                    f"Missing required npm platform manifest: npm/packages/{pkg_name}/package.json"
+                )
+                continue
+            sub_before = _read(subpkg_path)
+            sub_data = json.loads(sub_before)
+            sub_data["version"] = version
+            sub_after = json.dumps(sub_data, indent=2) + "\n"
+            if sub_after != sub_before:
+                changed = True
+                pending_writes.append((subpkg_path, sub_after, False))
+
+    for relative, stamper, force_lf in (
+        ("scripts/install.sh", _stamp_install_sh, True),
+        ("scripts/install.ps1", _stamp_install_ps1, False),
+        ("SECURITY.md", _stamp_security_md, True),
+    ):
+        asset_path = ROOT / relative
+        if not asset_path.exists():
+            errors.append(f"Missing required stamped file: {relative}")
+            continue
+        before = _read(asset_path)
+        after = stamper(before, version=version, errors=errors)
+        if after != before:
             changed = True
-            if not check_only:
-                _write(subpkg_path, sub_after)
+            pending_writes.append((asset_path, after, force_lf))
+
+    if errors:
+        for err in errors:
+            print(f"ERROR: {err}", file=sys.stderr)
+        return 1
 
     if check_only and changed:
         print("Release assets are not stamped to current pyproject version.")
         print("Run: python scripts/stamp_release_assets.py")
         return 1
+
+    if not check_only:
+        for write_path, content, force_lf in pending_writes:
+            _write(write_path, content, force_lf=force_lf)
 
     if changed:
         print(f"Stamped release assets to version {version}.")

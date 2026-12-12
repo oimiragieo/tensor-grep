@@ -1,3 +1,7 @@
+// Legacy GitHub Releases fallback downloader for npm distributions.
+// npm/package.json distributes platform binaries via optionalDependencies (see npm/bin/tg.js)
+// without a postinstall hook and omits this script from `files`; RELEASE_ASSET_MAP stays
+// aligned with the 5 native CPU targets checked by release asset contracts.
 const fs = require('fs');
 const path = require('path');
 const https = require('https');
@@ -10,8 +14,10 @@ const GITHUB_REPO = 'oimiragieo/tensor-grep';
 
 const RELEASE_ASSET_MAP = {
   'win32:x64': 'tg-windows-amd64-cpu.exe',
+  'darwin:arm64': 'tg-macos-arm64-cpu',
+  'darwin:x64': 'tg-macos-amd64-cpu',
   'linux:x64': 'tg-linux-amd64-cpu',
-  'darwin:x64': 'tg-macos-amd64-cpu'
+  'linux:arm64': 'tg-linux-arm64-cpu'
 };
 
 // Only follow redirects that stay on GitHub / its asset CDN. A downloaded binary is
