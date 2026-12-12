@@ -2591,7 +2591,7 @@
   },
   {
     "module": "cli/lsp_provider_setup.py",
-    "lineno": 519,
+    "lineno": 578,
     "enclosing_symbol": "_ensure_node_runtime",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2601,7 +2601,7 @@
   },
   {
     "module": "cli/lsp_provider_setup.py",
-    "lineno": 1082,
+    "lineno": 1158,
     "enclosing_symbol": "install_managed_lsp_providers",
     "handler_index_within_symbol": 0,
     "category": "LOGGED-DEGRADE",
@@ -2611,7 +2611,7 @@
   },
   {
     "module": "cli/lsp_provider_setup.py",
-    "lineno": 1087,
+    "lineno": 1163,
     "enclosing_symbol": "install_managed_lsp_providers",
     "handler_index_within_symbol": 1,
     "category": "LOGGED-DEGRADE",
@@ -2621,7 +2621,7 @@
   },
   {
     "module": "cli/lsp_provider_setup.py",
-    "lineno": 1093,
+    "lineno": 1169,
     "enclosing_symbol": "install_managed_lsp_providers",
     "handler_index_within_symbol": 2,
     "category": "LOGGED-DEGRADE",

@@ -862,3 +862,293 @@ def test_find_on_path_normalizes_drive_relative_leading_slash_on_windows(
     assert provider_setup.os.path.isabs(resolved)
     if provider_setup.os.name == "nt":
         assert provider_setup.os.path.splitdrive(resolved)[0] != ""
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "http://example.invalid/node.tar.gz",
+        "file:///etc/passwd",
+        "ftp://example.invalid/node.tar.gz",
+        "",
+    ],
+)
+def test_download_rejects_non_https_urls(tmp_path: Path, bad_url: str) -> None:
+    destination = tmp_path / "node.tar.gz"
+    with pytest.raises(ValueError, match="non-HTTPS"):
+        provider_setup._download(bad_url, destination)
+    assert not destination.exists()
+
+
+def test_download_exceeds_total_deadline_raises_runtime_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import itertools
+
+    class _FakeDripResponse:
+        def __init__(self, chunks: list[bytes]) -> None:
+            self._chunks = iter(chunks)
+
+        def __enter__(self) -> _FakeDripResponse:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self, _size: int = -1) -> bytes:
+            return next(self._chunks, b"")
+
+    monkeypatch.setattr(
+        provider_setup.urllib.request,
+        "urlopen",
+        lambda *_args, **_kwargs: _FakeDripResponse([b"a" * 8, b"b" * 8]),
+    )
+    monkeypatch.setenv("TG_LSP_DOWNLOAD_DEADLINE_S", "1")
+    monotonic_values = itertools.chain([0.0, 0.5], itertools.repeat(5.0))
+    monkeypatch.setattr(provider_setup.time, "monotonic", lambda: next(monotonic_values))
+
+    destination = tmp_path / "node.tar.gz"
+    with pytest.raises(RuntimeError, match="deadline"):
+        provider_setup._download("https://example.invalid/node.tar.gz", destination)
+
+    assert not destination.exists()
+    assert list(tmp_path.glob(".tg-download-*")) == []
+
+
+def test_download_zero_deadline_raises_runtime_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import io
+
+    monkeypatch.setattr(
+        provider_setup.urllib.request,
+        "urlopen",
+        lambda *_args, **_kwargs: io.BytesIO(b"payload"),
+    )
+    monkeypatch.setenv("TG_LSP_DOWNLOAD_DEADLINE_S", "0")
+
+    destination = tmp_path / "node.tar.gz"
+    with pytest.raises(RuntimeError, match="deadline"):
+        provider_setup._download("https://example.invalid/node.tar.gz", destination)
+
+    assert not destination.exists()
+
+
+def test_safe_extract_tar_rejects_hardlink_escaping_destination(tmp_path: Path) -> None:
+    import io
+    import tarfile
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        link = tarfile.TarInfo("a/b/c")
+        link.type = tarfile.LNKTYPE
+        link.linkname = "../../outside"
+        tf.addfile(link)
+    buf.seek(0)
+
+    # Mode 1: Python 3.12+ filter="data" path — pre-check must reject before extractall runs.
+    dest_filtered = tmp_path / "dest_filtered"
+    dest_filtered.mkdir()
+    with tarfile.open(fileobj=io.BytesIO(buf.getvalue()), mode="r") as tf:
+        extract_calls: list[tuple[object, object]] = []
+        original_extractall = tf.extractall
+
+        def _spy_extractall(*args: object, **kwargs: object) -> object:
+            extract_calls.append((args, kwargs))
+            return original_extractall(*args, **kwargs)
+
+        tf.extractall = _spy_extractall  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError, match="escapes destination"):
+            provider_setup._safe_extract_tar(tf, dest_filtered)
+        assert extract_calls == []
+
+    # Mode 2: Simulated Python < 3.12 without filter="data" support — manual guard must reject.
+    dest_unfiltered = tmp_path / "dest_unfiltered"
+    dest_unfiltered.mkdir()
+    with tarfile.open(fileobj=io.BytesIO(buf.getvalue()), mode="r") as tf:
+        fallback_calls: list[tuple[object, object]] = []
+
+        def _no_filter_extractall(path: object = ".", **kwargs: object) -> None:
+            if "filter" in kwargs:
+                raise TypeError("unexpected keyword argument 'filter'")
+            fallback_calls.append((path, kwargs))
+
+        tf.extractall = _no_filter_extractall  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError, match="escapes destination"):
+            provider_setup._safe_extract_tar(tf, dest_unfiltered)
+        assert fallback_calls == []
+
+
+def test_safe_extract_tar_allows_valid_hardlink_with_and_without_filter_data(
+    tmp_path: Path,
+) -> None:
+    import io
+    import tarfile
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        payload = b"hello-node"
+        file_info = tarfile.TarInfo("pkg/a/target.txt")
+        file_info.size = len(payload)
+        tf.addfile(file_info, io.BytesIO(payload))
+
+        link_info = tarfile.TarInfo("pkg/a/b/c")
+        link_info.type = tarfile.LNKTYPE
+        link_info.linkname = "pkg/a/target.txt"
+        tf.addfile(link_info)
+
+    dest_filtered = tmp_path / "filtered"
+    dest_filtered.mkdir()
+    with tarfile.open(fileobj=io.BytesIO(buf.getvalue()), mode="r") as tf:
+        provider_setup._safe_extract_tar(tf, dest_filtered)
+    assert (dest_filtered / "pkg" / "a" / "b" / "c").read_bytes() == b"hello-node"
+
+    dest_fallback = tmp_path / "fallback"
+    dest_fallback.mkdir()
+    with tarfile.open(fileobj=io.BytesIO(buf.getvalue()), mode="r") as tf:
+        original_extractall = tf.extractall
+
+        def _legacy_extractall(*args: object, **kwargs: object) -> object:
+            if "filter" in kwargs:
+                raise TypeError("unexpected keyword argument 'filter'")
+            return original_extractall(*args, **kwargs)
+
+        tf.extractall = _legacy_extractall  # type: ignore[method-assign]
+        provider_setup._safe_extract_tar(tf, dest_fallback)
+    assert (dest_fallback / "pkg" / "a" / "b" / "c").read_bytes() == b"hello-node"
+
+
+def test_safe_extract_tar_and_zip_reject_oversized_uncompressed_bytes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import io
+    import tarfile
+    import zipfile
+
+    monkeypatch.setattr(provider_setup, "_MAX_TOOLCHAIN_EXTRACTED_BYTES", 100)
+
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w") as tf:
+        for idx in range(2):
+            data = b"x" * 60
+            info = tarfile.TarInfo(f"dir/f{idx}.bin")
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    tar_dest = tmp_path / "tar_dest"
+    tar_dest.mkdir()
+    with tarfile.open(fileobj=io.BytesIO(tar_buf.getvalue()), mode="r") as tf:
+        with pytest.raises(RuntimeError, match="exceeds 100 bytes"):
+            provider_setup._safe_extract_tar(tf, tar_dest)
+    assert list(tar_dest.iterdir()) == []
+
+    zip_path = tmp_path / "bomb.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr("dir/f0.bin", b"x" * 60)
+        zf.writestr("dir/f1.bin", b"x" * 60)
+    zip_dest = tmp_path / "zip_dest"
+    zip_dest.mkdir()
+    with zipfile.ZipFile(zip_path) as zf:
+        with pytest.raises(RuntimeError, match="exceeds 100 bytes"):
+            provider_setup._safe_extract_zip(zf, zip_dest)
+    assert list(zip_dest.iterdir()) == []
+
+
+def test_managed_provider_js_entrypoint_rejects_bin_escape(tmp_path: Path) -> None:
+    root = tmp_path / "providers"
+    pkg_dir = root / "node-packages" / "node_modules" / "pyright"
+    pkg_dir.mkdir(parents=True)
+    outside = root / "outside.js"
+    outside.write_text("evil", encoding="utf-8")
+
+    (pkg_dir / "package.json").write_text(
+        '{"bin": {"pyright-langserver": "../../../outside.js"}}',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="escapes package directory"):
+        provider_setup.managed_provider_js_entrypoint("pyright-langserver", root)
+
+    (pkg_dir / "package.json").write_text(
+        '{"bin": "../../../missing-outside.js"}',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="escapes package directory"):
+        provider_setup.managed_provider_js_entrypoint("pyright-langserver", root)
+
+    # Positive control: bin inside package_dir resolves cleanly.
+    entry_rel = pkg_dir / "dist" / "index.js"
+    entry_rel.parent.mkdir(parents=True)
+    entry_rel.write_text("ok", encoding="utf-8")
+    (pkg_dir / "package.json").write_text(
+        '{"bin": {"pyright-langserver": "dist/index.js"}}',
+        encoding="utf-8",
+    )
+    assert provider_setup.managed_provider_js_entrypoint("pyright-langserver", root) == (
+        entry_rel.resolve()
+    )
+
+
+def test_ensure_node_runtime_uses_index_lock_and_double_checks_inside_lock(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from contextlib import contextmanager
+
+    root = tmp_path / "providers"
+    node_exe = provider_setup._node_executable(root)
+    lock_paths: list[Path] = []
+    download_calls: list[str] = []
+
+    @contextmanager
+    def _fake_lock(lock_path: Path, **_kwargs: object):
+        lock_paths.append(lock_path)
+        node_exe.parent.mkdir(parents=True, exist_ok=True)
+        node_exe.write_text("installed-by-winner", encoding="utf-8")
+        yield None
+
+    monkeypatch.setattr(provider_setup, "index_lock", _fake_lock)
+    monkeypatch.setattr(
+        provider_setup,
+        "_download",
+        lambda url, _dest: download_calls.append(url),
+    )
+
+    result = provider_setup._ensure_node_runtime(root)
+    assert result == provider_setup._node_runtime_dir(root)
+    assert lock_paths == [root / ".node-runtime.lock"]
+    assert download_calls == []
+
+
+def test_subprocess_calls_enforce_timeouts_and_handle_timeout_expired(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import subprocess
+
+    seen_timeouts: list[object] = []
+
+    def _timeout_run(cmd: list[str], **kwargs: object) -> object:
+        seen_timeouts.append(kwargs.get("timeout"))
+        raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout") or 0)
+
+    monkeypatch.setattr(provider_setup, "is_windows", lambda: False)
+    monkeypatch.setattr(provider_setup.subprocess, "run", _timeout_run)
+
+    with pytest.raises(RuntimeError, match="timed out after 300s"):
+        provider_setup._run_checked(["npm", "install"])
+
+    monkeypatch.setattr(
+        provider_setup.shutil,
+        "which",
+        lambda name: {
+            "go": "/usr/bin/go",
+            "dotnet": "/usr/bin/dotnet",
+            "xcrun": "/usr/bin/xcrun",
+        }.get(name),
+    )
+    assert provider_setup._find_go_binary_name(tmp_path, "gopls") is None
+
+    with pytest.raises(RuntimeError, match="timed out after 300s"):
+        provider_setup._ensure_csharp_ls(tmp_path)
+
+    monkeypatch.setattr(provider_setup, "sys_platform", lambda: "darwin")
+    assert provider_setup._swift_command() is None
+
+    assert seen_timeouts == [300, 15, 300, 15]
