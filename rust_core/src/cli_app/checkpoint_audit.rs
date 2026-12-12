@@ -1116,8 +1116,8 @@ pub(crate) fn run_validation_command(
     {
         // Drain both pipes on reader threads while the main thread enforces the deadline. Windows
         // starts the child in a deny-breakaway kill-on-close job; Unix places the child in its own
-        // process group (`pgid == child.id()`) and Linux also arms `PR_SET_PDEATHSIG` so cleanup
-        // covers descendants, not only the direct process.
+        // process group (`pgid == child.id()`) so `killpg` terminates descendants on timeout, and
+        // Linux also arms `PR_SET_PDEATHSIG` so the direct child receives SIGKILL if the parent dies.
         // SENTINEL RETIREMENT (2026-08-01 backlog campaign, mirrors apply_policy.py): no `--`
         // separator here either -- `program`/`args` are an operator-authored complete validation
         // command, not our flags plus an untrusted positional, so the CWE-88 argv-sentinel census
