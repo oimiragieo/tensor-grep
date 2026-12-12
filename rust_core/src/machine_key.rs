@@ -266,11 +266,13 @@ fn load_or_create_from(dir: &AnchoredDirectory) -> Result<[u8; MACHINE_SECRET_LE
             if let Some(existing) = read_machine_secret(dir)? {
                 Ok(existing)
             } else {
-                // Existing file was permissive/untrusted (returned Ok(None)); atomically replace with fresh 0600 key.
+                // Existing file was permissive/untrusted (returned Ok(None)); atomically replace with fresh 0600 key,
+                // then re-read so concurrent rotators converge on whichever key won on disk.
                 target
                     .publish_atomic_owner_only(&fresh)
                     .map_err(|replace_err| replace_err.error.context(err.error.to_string()))?;
-                Ok(fresh)
+                read_machine_secret(dir)?
+                    .ok_or_else(|| anyhow::anyhow!("machine secret unreadable after rotation"))
             }
         }
     }
