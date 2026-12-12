@@ -42,14 +42,14 @@ if (!binaryPath) {
   console.error(
     `tensor-grep native binary is missing for ${targetDesc}. Reinstall without --no-optional or install the binary directly from GitHub Releases.`
   );
-  process.exit(1);
+  process.exit(2);
 }
 
 const child = spawn(binaryPath, process.argv.slice(2), { stdio: "inherit" });
 
 child.on("error", (error) => {
   console.error(`Failed to launch tensor-grep native binary: ${error.message}`);
-  process.exit(1);
+  process.exit(2);
 });
 
 child.on("exit", (code, signal) => {
@@ -57,5 +57,5 @@ child.on("exit", (code, signal) => {
     process.kill(process.pid, signal);
     return;
   }
-  process.exit(code ?? 1);
+  process.exit(code ?? 2);
 });
