@@ -174,9 +174,6 @@ pub(crate) fn collect_matches(
         let terminated = bytes.last() == Some(&b'\n');
         if terminated {
             bytes.pop();
-            if bytes.last() == Some(&b'\r') {
-                bytes.pop();
-            }
         }
         if candidate_lines
             .as_ref()

@@ -522,9 +522,22 @@ fn test_format_version_in_binary() {
     let data = fs::read(&index_path).unwrap();
     assert_eq!(&data[0..4], b"TGI\x00", "magic bytes");
     // M17 gate (audit): 6 adds the tree_fingerprint u64 and drops the build-spelling root
-    // byte; an older index fails the version gate and is rebuilt from scratch (safe, by the
-    // same rationale the 3->4 no_ignore bump and the 4->5 canonical-root bump used).
-    assert_eq!(data[4], 6, "format version should be 6");
+    // byte; F3 bumps 6 -> 7 to preserve trailing `\r` in indexed line trigrams (matching
+    // cold native search and `rg`), so older indexes fail the version gate and rebuild.
+    assert_eq!(
+        data[4], INDEX_FORMAT_VERSION,
+        "format version should match INDEX_FORMAT_VERSION"
+    );
+
+    let mut previous = data;
+    previous[4] = INDEX_FORMAT_VERSION - 1;
+    let prev_path = dir.path().join(".tg_index_prev");
+    fs::write(&prev_path, &previous).unwrap();
+    let err = TrigramIndex::load(&prev_path).unwrap_err().to_string();
+    assert!(
+        err.contains("unsupported index format version"),
+        "expected version gate rejection for previous format, got: {err}"
+    );
 }
 
 #[test]

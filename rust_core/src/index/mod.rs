@@ -173,16 +173,20 @@ impl TrigramIndex {
 }
 
 const INDEX_MAGIC: &[u8; 4] = b"TGI\x00";
-// Bumped 5 -> 6 (audit M17 gate): the wire no longer carries the build-spelling `root` (loaded
-// indices carry only the canonical root -- M17 F2), it adds the `tree_fingerprint` u64 (F1),
-// and the canonical root is strict UTF-8 in both directions (F5). Any index written by an older
-// binary fails the version gate in bincode_deserialize and is rebuilt from scratch by every
-// caller of TrigramIndex::load (main.rs's detect_warm_index_state and handle_index_search both
-// already treat a load error as "stale, rebuild"), so the bump is safe. Previous bump 4 -> 5
-// (audit M17) added the canonical root itself; 3 -> 4 (audit H1d) added the no_ignore byte.
+// Bumped 6 -> 7 (F3 CRLF parity): trigram extraction no longer strips `\r` before `\n`,
+// matching cold native search (`strip_native_line_terminator`) and `rg` so `\r` is preserved
+// in line trigrams and matched line text. Any v6 index fails the version gate and rebuilds
+// automatically. Previous bump 5 -> 6 (audit M17 gate): the wire no longer carries the
+// build-spelling `root` (loaded indices carry only the canonical root -- M17 F2), adds the
+// `tree_fingerprint` u64 (F1), and the canonical root is strict UTF-8 in both directions (F5).
+// Any index written by an older binary fails the version gate in bincode_deserialize and is
+// rebuilt from scratch by every caller of TrigramIndex::load (main.rs's detect_warm_index_state
+// and handle_index_search both already treat a load error as "stale, rebuild"), so the bump is
+// safe. Previous bump 4 -> 5 (audit M17) added the canonical root itself; 3 -> 4 (audit H1d)
+// added the no_ignore byte.
 // pub so the wire-format tests (tests/test_index.rs) pin the CURRENT version, not a stale
 // hardcoded literal that silently goes wrong on the next bump (A27-twin / provenance rules).
-pub const INDEX_FORMAT_VERSION: u8 = 6;
+pub const INDEX_FORMAT_VERSION: u8 = 7;
 
 mod codec;
 use codec::*;
@@ -1186,13 +1190,7 @@ fn extract_file_trigrams_with(
         map(&file).with_context(|| format!("failed to map index file {}", path.display()))?;
     let mut trigrams = Vec::new();
 
-    for (line_num, line_bytes) in (1_u32..).zip(mmap.split(|&b| b == b'\n')) {
-        let line = if line_bytes.last() == Some(&b'\r') {
-            &line_bytes[..line_bytes.len() - 1]
-        } else {
-            line_bytes
-        };
-
+    for (line_num, line) in (1_u32..).zip(mmap.split(|&b| b == b'\n')) {
         if line.len() >= TRIGRAM_LEN {
             let lower: Vec<u8> = line.iter().map(|b| b.to_ascii_lowercase()).collect();
             let mut seen = std::collections::HashSet::new();

@@ -1105,3 +1105,128 @@ fn test_tg_search_explicit_index_smart_case_lowercase_pattern_matches_native() {
     );
     assert_eq!(match_tuples(&indexed_json), match_tuples(&native_json));
 }
+
+#[test]
+fn test_tg_search_index_crlf_and_trailing_cr_parity_cold_fresh_and_reopened_mmap() {
+    let normalize_sorted = |payload: &Value| -> Vec<(String, u64, String)> {
+        let mut rows: Vec<(String, u64, String)> = match_tuples(payload)
+            .into_iter()
+            .map(|(file, line, text)| {
+                let name = Path::new(&file)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or(file);
+                (name, line, text)
+            })
+            .collect();
+        rows.sort();
+        rows
+    };
+
+    type ExpectedMatch = (&'static str, u64, &'static str);
+    let cases: &[(&str, &[ExpectedMatch])] = &[
+        ("alpha$", &[("lf.txt", 1, "alpha")]),
+        (
+            r"alpha\r$",
+            &[("bare_cr.txt", 1, "alpha\r"), ("crlf.txt", 1, "alpha\r")],
+        ),
+        (
+            "alpha",
+            &[
+                ("bare_cr.txt", 1, "alpha\r"),
+                ("crlf.txt", 1, "alpha\r"),
+                ("lf.txt", 1, "alpha"),
+            ],
+        ),
+    ];
+
+    for (pattern, expected_rows) in cases {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("lf.txt"), b"alpha\n").unwrap();
+        fs::write(dir.path().join("crlf.txt"), b"alpha\r\n").unwrap();
+        fs::write(dir.path().join("bare_cr.txt"), b"alpha\r").unwrap();
+
+        let expected: Vec<(String, u64, String)> = expected_rows
+            .iter()
+            .map(|(file, line, text)| ((*file).to_string(), *line, (*text).to_string()))
+            .collect();
+
+        // 1. Cold native CPU search
+        let cold_output = tg()
+            .arg("search")
+            .arg("--cpu")
+            .arg("--json")
+            .arg(pattern)
+            .arg(dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            cold_output.status.success(),
+            "cold stderr={} pattern={pattern}",
+            String::from_utf8_lossy(&cold_output.stderr)
+        );
+        let cold_json: Value = serde_json::from_slice(&cold_output.stdout).unwrap();
+        assert_eq!(
+            normalize_sorted(&cold_json),
+            expected,
+            "cold baseline mismatch for pattern={pattern}"
+        );
+
+        // 2. Fresh --index search (builds binary + mmap index)
+        let fresh_output = tg()
+            .arg("search")
+            .arg("--index")
+            .arg("--json")
+            .arg(pattern)
+            .arg(dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            fresh_output.status.success(),
+            "fresh index stderr={} pattern={pattern}",
+            String::from_utf8_lossy(&fresh_output.stderr)
+        );
+        let fresh_json: Value = serde_json::from_slice(&fresh_output.stdout).unwrap();
+        assert_eq!(
+            fresh_json["routing_backend"], "TrigramIndex",
+            "pattern={pattern}"
+        );
+        assert_eq!(
+            normalize_sorted(&fresh_json),
+            expected,
+            "fresh --index mismatch for pattern={pattern}"
+        );
+
+        // 3. Second --index search (reopens persisted mmap index)
+        let mmap_path =
+            tensor_grep_rs::index_mmap::mmap_index_path(&resolved_index_path(dir.path()));
+        assert!(
+            mmap_path.exists(),
+            "expected persisted mmap index at {} for pattern={pattern}",
+            mmap_path.display()
+        );
+        let reopened_output = tg()
+            .arg("search")
+            .arg("--index")
+            .arg("--json")
+            .arg(pattern)
+            .arg(dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            reopened_output.status.success(),
+            "reopened index stderr={} pattern={pattern}",
+            String::from_utf8_lossy(&reopened_output.stderr)
+        );
+        let reopened_json: Value = serde_json::from_slice(&reopened_output.stdout).unwrap();
+        assert_eq!(
+            reopened_json["routing_backend"], "TrigramIndex",
+            "pattern={pattern}"
+        );
+        assert_eq!(
+            normalize_sorted(&reopened_json),
+            expected,
+            "reopened --index mismatch for pattern={pattern}"
+        );
+    }
+}

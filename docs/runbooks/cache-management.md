@@ -122,7 +122,7 @@ From the project root, use `tg search --index` to explicitly build or refresh th
 tg search --index -F -n 'KNOWN_TEXT' .
 ```
 
-Replace `KNOWN_TEXT` with a literal expected in the project. Current builds write trigram indexes under `.tg_cache/index_v1/<hash>.tg_index` (while retaining read compatibility with a legacy root `.tg_index` file) and update them when the recorded file state is stale. The query's match result does not determine whether the index is built. To force a full rebuild, first close any running `tg` work that may be using the project, then remove only the index file(s):
+Replace `KNOWN_TEXT` with a literal expected in the project. Current builds write trigram indexes under `.tg_cache/index_v1/<hash>.tg_index` (while retaining read compatibility with a legacy root `.tg_index` file) and update them when the recorded file state is stale. Indexed search strips at most one trailing `\n` line terminator (preserving `\r` as genuine line content for CRLF parity with cold native search and `rg`), and format bumps (such as binary `v6 -> v7` and mmap `v2 -> v3`) automatically reject and rebuild older persisted index files without manual cleanup. The query's match result does not determine whether the index is built. To force a full rebuild, first close any running `tg` work that may be using the project, then remove only the index file(s):
 
 **PowerShell:**
 

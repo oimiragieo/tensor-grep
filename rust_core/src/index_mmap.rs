@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 const MMAP_INDEX_MAGIC: &[u8; 4] = b"TGMM";
-const MMAP_INDEX_VERSION: u32 = 2;
+const MMAP_INDEX_VERSION: u32 = 3;
 const MMAP_HEADER_LEN: usize = 80;
 const MMAP_HMAC_LEN: usize = 32;
 const MMAP_FILE_RECORD_LEN: usize = 40;
@@ -926,6 +926,30 @@ mod tests {
         };
         assert!(
             err.to_string().contains("file_count exceeds limit"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn index_mmap_rejects_previous_version() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("a.rs"), "fn alpha_needle() {}\n").unwrap();
+        let trigram_index = TrigramIndex::build(root).unwrap();
+        let mmap_path = root.join("previous-version.tg_index.mmap");
+        let (croot, fp, no_ignore, files, postings) = trigram_index.mmap_parts();
+        let mut bytes =
+            MmapIndex::serialize_from_parts(croot, fp, no_ignore, files, postings).unwrap();
+        bytes[4..8].copy_from_slice(&(MMAP_INDEX_VERSION - 1).to_le_bytes());
+        fs::write(&mmap_path, &bytes).unwrap();
+
+        let file = fs::File::open(&mmap_path).unwrap();
+        let err = match MmapIndex::from_file(&file) {
+            Ok(_) => panic!("expected previous mmap version rejection"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("unsupported mmap index version"),
             "unexpected error: {err:#}"
         );
     }
