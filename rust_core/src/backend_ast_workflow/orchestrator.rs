@@ -1,13 +1,40 @@
 #![allow(unused_imports)]
 use super::*;
+use std::io::Read;
 
 impl AstWorkflowOrchestrator {
     pub fn new(config_path: Option<&str>) -> Result<Self> {
-        let path = Path::new(config_path.unwrap_or("sgconfig.yml"));
-        let resolved_config = if path.is_absolute() {
-            path.to_path_buf()
+        let current_dir = std::env::current_dir()?;
+        Self::new_from(config_path, &current_dir)
+    }
+
+    pub(super) fn new_from(config_path: Option<&str>, current_dir: &Path) -> Result<Self> {
+        let (resolved_config, root_dir) = if let Some(config_path) = config_path {
+            let path = Path::new(config_path);
+            let resolved = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                current_dir.join(path)
+            };
+            let root = resolved
+                .parent()
+                .context("Config file must have a parent directory")?
+                .to_path_buf();
+            (resolved, root)
         } else {
-            std::env::current_dir()?.join(path)
+            let canonical_root = fs::canonicalize(current_dir)
+                .context("Failed to resolve the project root for sgconfig.yml")?;
+            let default_config = canonical_root.join("sgconfig.yml");
+            let canonical_config = fs::canonicalize(&default_config).with_context(|| {
+                format!(
+                    "Config file {:?} not found. Use `tg new` to create one.",
+                    default_config
+                )
+            })?;
+            if !canonical_config.starts_with(&canonical_root) {
+                anyhow::bail!("default sgconfig.yml escapes the project root");
+            }
+            (canonical_config, canonical_root)
         };
 
         if !resolved_config.exists() {
@@ -16,11 +43,6 @@ impl AstWorkflowOrchestrator {
                 resolved_config
             );
         }
-
-        let root_dir = resolved_config
-            .parent()
-            .context("Config file must have a parent directory")?
-            .to_path_buf();
 
         Ok(Self {
             root_dir,
@@ -49,16 +71,63 @@ impl AstWorkflowOrchestrator {
         self.get_cache_dir().join("project_data_v6.json")
     }
 
-    pub fn load_cache(&self) -> Result<Option<ProjectDataV6>> {
-        let cache_file = self.get_cache_file();
-        if !cache_file.exists() {
-            return Ok(None);
+    fn confine_subdir(&self, rel: &str) -> Result<PathBuf> {
+        let relative = Path::new(rel);
+        if relative.is_absolute()
+            || relative.components().any(|component| {
+                matches!(
+                    component,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            })
+        {
+            anyhow::bail!("configured directory must stay within the project root: {rel}");
         }
 
-        let content = fs::read_to_string(&cache_file)?;
-        let data: ProjectDataV6 = match serde_json::from_str(&content) {
-            Ok(data) => data,
+        let joined = self.root_dir.join(relative);
+        if !joined.exists() {
+            return Ok(joined);
+        }
+        let canonical_root = fs::canonicalize(&self.root_dir)?;
+        let canonical = fs::canonicalize(&joined)?;
+        if !canonical.starts_with(&canonical_root) {
+            anyhow::bail!("configured directory escapes the project root: {rel}");
+        }
+        Ok(canonical)
+    }
+
+    pub fn load_cache(&self) -> Result<Option<ProjectDataV6>> {
+        const MAX_PROJECT_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+
+        let cache_path = self.get_cache_file();
+        let cache_file = match crate::index_cache::open_confined_regular_file(&cache_path) {
+            Ok(file) => file,
             Err(_) => return Ok(None),
+        };
+        if cache_file.metadata()?.len() > MAX_PROJECT_CACHE_BYTES {
+            return Ok(None);
+        }
+        let cache_mtime = cache_file.metadata()?.modified()?;
+        let mut content = Vec::new();
+        cache_file
+            .take(MAX_PROJECT_CACHE_BYTES + 1)
+            .read_to_end(&mut content)?;
+        if content.len() as u64 > MAX_PROJECT_CACHE_BYTES {
+            return Ok(None);
+        }
+        let canonical_root = fs::canonicalize(&self.root_dir)?;
+        let Some(mac_key) = crate::machine_key::derive_existing_domain_mac_key(
+            Some(&canonical_root),
+            b"ast-project-cache-v6",
+        )?
+        else {
+            return Ok(None);
+        };
+        let mut data: ProjectDataV6 = match verify_authenticated_project_cache(&content, &mac_key) {
+            Some(data) => data,
+            None => return Ok(None),
         };
 
         // M16 (F3): a legacy-schema cache (field absent/old) must not be served
@@ -69,19 +138,36 @@ impl AstWorkflowOrchestrator {
             return Ok(None);
         }
 
-        let cache_mtime = fs::metadata(&cache_file)?.modified()?;
         let config_mtime = fs::metadata(&self.config_path)?.modified()?;
 
         if config_mtime > cache_mtime {
             return Ok(None);
         }
 
-        for (path_str, recorded_mtime_ns) in &data.validation_metadata.rule_files {
-            let path = Path::new(path_str);
-            if !path.exists() {
+        let mut confined_candidates = Vec::with_capacity(data.candidate_files.len());
+        for path_str in &data.candidate_files {
+            let Some(confined) = self.confined_cached_path(path_str, &canonical_root) else {
                 return Ok(None);
+            };
+            confined_candidates.push(confined.to_string_lossy().into_owned());
+        }
+        data.candidate_files = confined_candidates;
+        for test in &data.test_data {
+            if let Some(path_str) = test.get("file").and_then(serde_json::Value::as_str) {
+                if self
+                    .confined_cached_path(path_str, &canonical_root)
+                    .is_none()
+                {
+                    return Ok(None);
+                }
             }
-            let actual_mtime = fs::metadata(path)?.modified()?;
+        }
+
+        for (path_str, recorded_mtime_ns) in &data.validation_metadata.rule_files {
+            let Some(path) = self.confined_cached_path(path_str, &canonical_root) else {
+                return Ok(None);
+            };
+            let actual_mtime = fs::metadata(&path)?.modified()?;
             let actual_ns = actual_mtime
                 .duration_since(SystemTime::UNIX_EPOCH)?
                 .as_nanos() as u64;
@@ -91,11 +177,10 @@ impl AstWorkflowOrchestrator {
         }
 
         for (path_str, recorded_mtime_ns) in &data.validation_metadata.test_files {
-            let path = Path::new(path_str);
-            if !path.exists() {
+            let Some(path) = self.confined_cached_path(path_str, &canonical_root) else {
                 return Ok(None);
-            }
-            let actual_mtime = fs::metadata(path)?.modified()?;
+            };
+            let actual_mtime = fs::metadata(&path)?.modified()?;
             let actual_ns = actual_mtime
                 .duration_since(SystemTime::UNIX_EPOCH)?
                 .as_nanos() as u64;
@@ -105,11 +190,10 @@ impl AstWorkflowOrchestrator {
         }
 
         for (path_str, recorded_mtime_ns) in &data.validation_metadata.tree_dirs {
-            let path = Path::new(path_str);
-            if !path.exists() {
+            let Some(path) = self.confined_cached_path(path_str, &canonical_root) else {
                 return Ok(None);
-            }
-            let actual_mtime = fs::metadata(path)?.modified()?;
+            };
+            let actual_mtime = fs::metadata(&path)?.modified()?;
             let actual_ns = actual_mtime
                 .duration_since(SystemTime::UNIX_EPOCH)?
                 .as_nanos() as u64;
@@ -121,6 +205,17 @@ impl AstWorkflowOrchestrator {
         Ok(Some(data))
     }
 
+    fn confined_cached_path(&self, path_str: &str, canonical_root: &Path) -> Option<PathBuf> {
+        let path = Path::new(path_str);
+        let joined = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.root_dir.join(path)
+        };
+        let canonical = fs::canonicalize(joined).ok()?;
+        canonical.starts_with(canonical_root).then_some(canonical)
+    }
+
     pub fn discover_rules(
         &self,
         config: &AstProjectConfig,
@@ -129,7 +224,7 @@ impl AstWorkflowOrchestrator {
         let mut meta = HashMap::new();
 
         for rule_dir_rel in &config.rule_dirs {
-            let rule_dir = self.root_dir.join(rule_dir_rel);
+            let rule_dir = self.confine_subdir(rule_dir_rel)?;
             if !rule_dir.exists() {
                 continue;
             }
@@ -238,14 +333,25 @@ impl AstWorkflowOrchestrator {
             .filter_entry(|e| e.file_name() != ".tg_cache")
             .build();
 
+        let canonical_root = fs::canonicalize(&self.root_dir)?;
         for entry in walker.filter_map(|e| e.ok()) {
             let path = entry.path();
-            if path.is_dir() {
+            let Some(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
                 let mtime = entry.metadata()?.modified()?;
                 let ns = mtime.duration_since(SystemTime::UNIX_EPOCH)?.as_nanos() as u64;
                 dir_meta.insert(path.to_string_lossy().to_string(), ns);
-            } else if path.is_file() {
-                files.push(path.to_string_lossy().to_string());
+            } else if ft.is_file() {
+                if let Ok(canon) = fs::canonicalize(path) {
+                    if canon.starts_with(&canonical_root) {
+                        files.push(canon.to_string_lossy().into_owned());
+                    }
+                }
             }
         }
 
@@ -253,12 +359,17 @@ impl AstWorkflowOrchestrator {
     }
 
     pub fn save_cache(&self, data: &ProjectDataV6) -> Result<()> {
-        let cache_file = self.get_cache_file();
-        if let Some(parent) = cache_file.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let content = serde_json::to_string_pretty(data)?;
-        fs::write(cache_file, content)?;
+        let canonical_root = fs::canonicalize(&self.root_dir)?;
+        let mac_key =
+            crate::machine_key::derive_domain_mac_key(&canonical_root, b"ast-project-cache-v6")
+                .ok_or_else(|| anyhow::anyhow!("machine HMAC key unavailable for AST cache"))?;
+        let content = serialize_authenticated_project_cache(data, &mac_key)?;
+        crate::safe_write::AnchoredDirectory::open(&self.root_dir)?
+            .open_or_create_child(std::ffi::OsStr::new(".tg_cache"))?
+            .open_or_create_child(std::ffi::OsStr::new("ast"))?
+            .target(std::ffi::OsStr::new("project_data_v6.json"))?
+            .publish_atomic(&content)
+            .map_err(|failure| failure.error)?;
         Ok(())
     }
 
@@ -281,7 +392,7 @@ impl AstWorkflowOrchestrator {
         let mut meta = HashMap::new();
 
         for test_dir_rel in &config.test_dirs {
-            let test_dir = self.root_dir.join(test_dir_rel);
+            let test_dir = self.confine_subdir(test_dir_rel)?;
             if !test_dir.exists() {
                 continue;
             }
@@ -578,4 +689,91 @@ pub(super) fn ast_rule_member_patterns(rule: &AstRuleSpec) -> Vec<String> {
     } else {
         rule.patterns.clone()
     }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct AuthenticatedProjectCache {
+    #[serde(flatten)]
+    payload: ProjectDataV6,
+    cache_mac_hex: String,
+}
+
+fn canonicalize_json_value(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut sorted: std::collections::BTreeMap<String, serde_json::Value> =
+                std::collections::BTreeMap::new();
+            for (k, v) in map {
+                sorted.insert(k, canonicalize_json_value(v));
+            }
+            let mut out = serde_json::Map::new();
+            for (k, v) in sorted {
+                out.insert(k, v);
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.into_iter().map(canonicalize_json_value).collect())
+        }
+        other => other,
+    }
+}
+
+fn canonical_project_cache_bytes(data: &ProjectDataV6) -> Result<Vec<u8>> {
+    let value = canonicalize_json_value(serde_json::to_value(data)?);
+    Ok(serde_json::to_vec(&value)?)
+}
+
+fn serialize_authenticated_project_cache(
+    data: &ProjectDataV6,
+    mac_key: &[u8; 32],
+) -> Result<Vec<u8>> {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+
+    let payload_bytes = canonical_project_cache_bytes(data)?;
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(mac_key).map_err(|_| anyhow::anyhow!("invalid MAC key"))?;
+    mac.update(&payload_bytes);
+    let tag = mac.finalize().into_bytes();
+    let mut cache_mac_hex = String::with_capacity(64);
+    for byte in tag {
+        use std::fmt::Write as _;
+        let _ = write!(&mut cache_mac_hex, "{byte:02x}");
+    }
+    let envelope = AuthenticatedProjectCache {
+        payload: data.clone(),
+        cache_mac_hex,
+    };
+    Ok(serde_json::to_vec_pretty(&envelope)?)
+}
+
+fn verify_authenticated_project_cache(content: &[u8], mac_key: &[u8; 32]) -> Option<ProjectDataV6> {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+
+    let envelope: AuthenticatedProjectCache = serde_json::from_slice(content).ok()?;
+    let encoded = envelope.cache_mac_hex.as_bytes();
+    if encoded.len() != 64 || !envelope.cache_mac_hex.is_ascii() {
+        return None;
+    }
+    let mut expected = [0u8; 32];
+    for (idx, pair) in encoded.chunks_exact(2).enumerate() {
+        let hi = match pair[0] {
+            b'0'..=b'9' => pair[0] - b'0',
+            b'a'..=b'f' => pair[0] - b'a' + 10,
+            _ => return None,
+        };
+        let lo = match pair[1] {
+            b'0'..=b'9' => pair[1] - b'0',
+            b'a'..=b'f' => pair[1] - b'a' + 10,
+            _ => return None,
+        };
+        expected[idx] = (hi << 4) | lo;
+    }
+    let payload_bytes = canonical_project_cache_bytes(&envelope.payload).ok()?;
+    let mut mac = Hmac::<Sha256>::new_from_slice(mac_key).ok()?;
+    mac.update(&payload_bytes);
+    mac.verify_slice(&expected).ok()?;
+    Some(envelope.payload)
 }

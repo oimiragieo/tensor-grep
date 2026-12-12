@@ -156,23 +156,20 @@ def tokenize(lines: list[str]) -> dict[str, Any]:
 
     # -------------------------------------------------------------
     # PHASE 3.2: GPU-Accelerated Tokenization (Zero-Copy cuDF Handoff)
-    # If the environment has cuDF installed, we can tokenize directly in VRAM
-    # using the highly optimized C++ subword tokenizer instead of transferring
+    # If the environment has cuDF installed and an explicit vocab path is configured,
+    # tokenize directly in VRAM using the C++ subword tokenizer instead of transferring
     # strings back to the CPU for HuggingFace Transformers.
     # -------------------------------------------------------------
-    try:
-        import cudf
-        from cudf.core.subword_tokenize import subword_tokenize
+    vocab_path = os.environ.get("TG_CYBERT_VOCAB_PATH", "").strip()
+    if vocab_path and os.path.isfile(vocab_path):
+        try:
+            import cudf
+            from cudf.core.subword_tokenize import subword_tokenize
 
-        # In a fully integrated pipeline, `cleaned_lines` would already be a cuDF Series
-        # But for compatibility, we map it to the GPU here.
-        gpu_series = cudf.Series(cleaned_lines)
+            # In a fully integrated pipeline, `cleaned_lines` would already be a cuDF Series
+            # But for compatibility, we map it to the GPU here.
+            gpu_series = cudf.Series(cleaned_lines)
 
-        # We need an explicit path to the vocab file for cuDF's tokenizer
-        # In an enterprise environment, this is cached locally.
-        vocab_path = "vocab.txt"
-
-        if os.path.exists(vocab_path):
             tokens = subword_tokenize(
                 gpu_series,
                 vocab_path,
@@ -185,10 +182,12 @@ def tokenize(lines: list[str]) -> dict[str, Any]:
             # Convert cuDF tensors to numpy arrays (or torch via DLPack)
             # dlpack is preferred: torch.from_dlpack(tokens.input_ids.to_dlpack())
             return {"input_ids": tokens.input_ids.values_host}
-    except ImportError:
-        pass
-    except Exception as exc:
-        logger.warning("cuDF tokenization failed, falling back to transformers tokenizer: %s", exc)
+        except ImportError:
+            pass
+        except Exception as exc:
+            logger.warning(
+                "cuDF tokenization failed, falling back to transformers tokenizer: %s", exc
+            )
 
     try:
         from transformers import AutoTokenizer

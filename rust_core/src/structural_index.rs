@@ -21,14 +21,11 @@ use ast_grep_core::{
 use ast_grep_language::SupportLang;
 use hmac::{Hmac, Mac};
 use rayon::prelude::*;
-use sha2::{Digest, Sha256};
-use std::collections::hash_map::RandomState;
+use sha2::Sha256;
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::hash::{BuildHasher, Hasher};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::time::UNIX_EPOCH;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -45,11 +42,7 @@ const MAX_SWHFOREST_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SWHFOREST_CACHE_ENTRIES: usize = 50_000;
 const MAX_SWHFOREST_PATH_BYTES: usize = 4096;
 const MAX_SIGNATURE_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
-const KEY_APP_DIR: &str = "tensor-grep";
-const KEY_FILE_NAME: &str = "swhforest_v2.key";
 const KEY_LEN: usize = 32;
-
-static SWHFOREST_MACHINE_KEY: OnceLock<Option<[u8; KEY_LEN]>> = OnceLock::new();
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SwhForestFilterStats {
@@ -278,104 +271,8 @@ fn collect_pattern_node_bits(
     }
 }
 
-fn generate_random_key_bytes() -> [u8; KEY_LEN] {
-    let mut hasher = Sha256::new();
-    hasher.update(b"tensor-grep-swhforest-key-seed\0");
-    hasher.update(std::process::id().to_le_bytes());
-    let now_ns = std::time::SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    hasher.update(now_ns.to_le_bytes());
-    for i in 0..8u64 {
-        let state = RandomState::new();
-        let mut h = state.build_hasher();
-        h.write_u64(i);
-        hasher.update(h.finish().to_le_bytes());
-    }
-    hasher.finalize().into()
-}
-
-fn derive_mac_key(secret: &[u8; KEY_LEN]) -> [u8; KEY_LEN] {
-    let mut hasher = Sha256::new();
-    hasher.update(SWHFOREST_HMAC_CONTEXT);
-    hasher.update(secret);
-    hasher.finalize().into()
-}
-
-fn open_user_state_app_dir() -> Result<AnchoredDirectory> {
-    #[cfg(windows)]
-    {
-        let root = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .ok_or_else(|| anyhow::anyhow!("LOCALAPPDATA unavailable"))?;
-        let canonical = std::fs::canonicalize(&root).unwrap_or(root);
-        let anchored = AnchoredDirectory::open(&canonical)?;
-        anchored.open_or_create_child(OsStr::new(KEY_APP_DIR))
-    }
-    #[cfg(unix)]
-    {
-        if let Some(xdg) = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from) {
-            let canonical = std::fs::canonicalize(&xdg).unwrap_or(xdg);
-            let anchored = AnchoredDirectory::open(&canonical)?;
-            return anchored.open_or_create_child(OsStr::new(KEY_APP_DIR));
-        }
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .ok_or_else(|| anyhow::anyhow!("HOME unavailable"))?;
-        let canonical = std::fs::canonicalize(&home).unwrap_or(home);
-        let home_dir = AnchoredDirectory::open(&canonical)?;
-        let local_dir = home_dir.open_or_create_child(OsStr::new(".local"))?;
-        let state_dir = local_dir.open_or_create_child(OsStr::new("state"))?;
-        state_dir.open_or_create_child(OsStr::new(KEY_APP_DIR))
-    }
-    #[cfg(not(any(windows, unix)))]
-    {
-        anyhow::bail!("unsupported platform for swhforest machine key")
-    }
-}
-
-fn read_exact_key_file(dir: &AnchoredDirectory, name: &OsStr) -> Result<[u8; KEY_LEN]> {
-    let file = dir.open_regular_file(name)?;
-    let mut buf = Vec::with_capacity(KEY_LEN + 1);
-    file.take((KEY_LEN + 1) as u64).read_to_end(&mut buf)?;
-    if buf.len() != KEY_LEN {
-        anyhow::bail!("invalid swhforest machine key length: {}", buf.len());
-    }
-    let mut out = [0u8; KEY_LEN];
-    out.copy_from_slice(&buf);
-    Ok(out)
-}
-
-fn load_or_create_machine_key() -> Option<[u8; KEY_LEN]> {
-    let dir = open_user_state_app_dir().ok()?;
-    let key_name = OsStr::new(KEY_FILE_NAME);
-    if let Ok(secret) = read_exact_key_file(&dir, key_name) {
-        return Some(derive_mac_key(&secret));
-    }
-    let target = dir.target(key_name).ok()?;
-    let fresh = generate_random_key_bytes();
-    let _ = target.publish_atomic_new(&fresh);
-    let secret = read_exact_key_file(&dir, key_name).ok()?;
-    Some(derive_mac_key(&secret))
-}
-
 fn machine_mac_key(repo_root: &Path) -> Option<[u8; KEY_LEN]> {
-    #[cfg(windows)]
-    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-        let canon = std::fs::canonicalize(&local_app_data).unwrap_or(local_app_data);
-        if canon.starts_with(repo_root) {
-            return None;
-        }
-    }
-    #[cfg(unix)]
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        let canon = std::fs::canonicalize(&home).unwrap_or(home);
-        if canon.starts_with(repo_root) {
-            return None;
-        }
-    }
-    *SWHFOREST_MACHINE_KEY.get_or_init(load_or_create_machine_key)
+    crate::machine_key::derive_domain_mac_key(repo_root, SWHFOREST_HMAC_CONTEXT)
 }
 
 fn compute_cache_hmac(mac_key: &[u8; KEY_LEN], payload: &[u8]) -> Option<[u8; SWHFOREST_HMAC_LEN]> {

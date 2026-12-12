@@ -29,8 +29,8 @@ Public issue triage is automated and intentionally conservative. If a public iss
 
 | Version | Supported | Notes |
 | --- | --- | --- |
-| `1.142.x` (current `1.x` line) | Yes | Active security patches, SLSA Level 3 provenance, Sigstore signing |
-| `< 1.0` | No (EOL) | Upgrade to latest `1.x` release |
+| `2.1.x` (current `2.x` line) | Yes | Active security patches, SLSA Level 3 provenance, Sigstore signing |
+| `< 2.0` | No (EOL) | Upgrade to latest `2.x` release |
 
 ## Zero-Telemetry Guarantee
 

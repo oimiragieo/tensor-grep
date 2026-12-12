@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from tensor_grep.cli._index_lock import atomic_write_json
+from tensor_grep.cli.audit_signing_key import read_bounded_regular_key
 from tensor_grep.cli.subprocess_policy import (
     configured_git_timeout_seconds,
     decode_diagnostic_output,
@@ -1405,15 +1406,15 @@ def verify_audit_manifest(
                     "refusing to trust the key_path embedded in the manifest."
                 )
             else:
-                key_path = Path(signing_key).expanduser().resolve()
-                if not key_path.exists():
+                key_path = Path(os.path.abspath(Path(signing_key).expanduser()))
+                try:
+                    key_bytes = read_bounded_regular_key(key_path)
+                except OSError as exc:
                     signature_valid = False
-                    signature_error = f"Signing key not found: {key_path}"
+                    signature_error = str(exc)
                 else:
                     actual_signature = hmac.new(
-                        key_path.read_bytes(),
-                        canonical_bytes,
-                        hashlib.sha256,
+                        key_bytes, canonical_bytes, hashlib.sha256
                     ).hexdigest()
                     signature_valid = _digests_equal(signature_value, actual_signature)
                     if not signature_valid:

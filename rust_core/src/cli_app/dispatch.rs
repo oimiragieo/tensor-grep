@@ -215,6 +215,9 @@ pub(crate) fn try_resident_execution(
 ) -> anyhow::Result<Option<i32>> {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpStream;
+    use tensor_grep_rs::backend_ast_workflow::{
+        AuthenticatedSessionRequest, SessionResponse, WorkerEndpointMetadata,
+    };
 
     // Check if worker is requested or if we are stopping it
     let is_stop = matches!(
@@ -225,8 +228,12 @@ pub(crate) fn try_resident_execution(
         return Ok(None);
     }
 
-    // Try to find the port
-    let port_file = std::env::current_dir()?
+    const MAX_WORKER_ENDPOINT_BYTES: u64 = 8 * 1024;
+    const MAX_WORKER_RESPONSE_HEADER_BYTES: usize = 64 * 1024;
+    const MAX_WORKER_RESPONSE_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+    let current_root = std::fs::canonicalize(std::env::current_dir()?)?;
+    let port_file = current_root
         .join(".tg_cache")
         .join("ast")
         .join("worker_port.txt");
@@ -234,21 +241,39 @@ pub(crate) fn try_resident_execution(
         return Ok(None);
     }
 
-    let port_str = std::fs::read_to_string(&port_file)?;
-    let port: u16 = port_str.trim().parse()?;
+    let metadata_file = tensor_grep_rs::index_cache::open_confined_regular_file(&port_file)?;
+    if metadata_file.metadata()?.len() > MAX_WORKER_ENDPOINT_BYTES {
+        return Ok(None);
+    }
+    let mut metadata_bytes = Vec::new();
+    metadata_file
+        .take(MAX_WORKER_ENDPOINT_BYTES + 1)
+        .read_to_end(&mut metadata_bytes)?;
+    if metadata_bytes.len() as u64 > MAX_WORKER_ENDPOINT_BYTES {
+        return Ok(None);
+    }
+    let metadata: WorkerEndpointMetadata = match serde_json::from_slice(&metadata_bytes) {
+        Ok(metadata) => metadata,
+        Err(_) => return Ok(None),
+    };
+    if Path::new(&metadata.repo_root) != current_root {
+        return Ok(None);
+    }
 
-    // Connect
-    let mut stream = match TcpStream::connect(format!("127.0.0.1:{}", port)) {
+    let mut stream = match TcpStream::connect(("127.0.0.1", metadata.port)) {
         Ok(s) => s,
         Err(_) => return Ok(None),
     };
+    stream.set_read_timeout(Some(Duration::from_secs(15)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(15)))?;
 
-    // Send request
-    let req_json = serde_json::to_string(&req)?;
+    let req_json = serde_json::to_string(&AuthenticatedSessionRequest {
+        token: metadata.token,
+        request: req,
+    })?;
     stream.write_all(req_json.as_bytes())?;
+    stream.write_all(b"\n")?;
     stream.flush()?;
-
-    const MAX_WORKER_RESPONSE_HEADER_BYTES: usize = 64 * 1024;
 
     // Read response header with an explicit size bound before deserializing
     let mut reader = BufReader::new(stream);
@@ -260,7 +285,6 @@ pub(crate) fn try_resident_execution(
         return Ok(None);
     }
 
-    use tensor_grep_rs::backend_ast_workflow::SessionResponse;
     let resp: SessionResponse = match serde_json::from_str(&line) {
         Ok(r) => r,
         Err(_) => return Ok(None), // Protocol mismatch, fallback to cold
@@ -273,21 +297,53 @@ pub(crate) fn try_resident_execution(
         return Ok(None); // Fallback to cold path for infrastructure/project errors
     }
 
-    // Stream the rest of the output
-    loop {
-        let mut buf = [0; 4096];
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        std::io::stdout().write_all(&buf[..n])?;
-    }
+    // Once any worker body reaches stdout, cold-path fallback is no longer safe:
+    // it would mix two executions. Oversized or interrupted bodies therefore
+    // surface an error instead of returning `Ok(None)`.
+    copy_resident_response_body(
+        &mut reader,
+        &mut std::io::stdout(),
+        MAX_WORKER_RESPONSE_BODY_BYTES,
+        resp.body_len,
+    )?;
     std::io::stdout().flush()?;
 
     if !resp.success {
         Ok(Some(1))
     } else {
         Ok(Some(0))
+    }
+}
+
+fn copy_resident_response_body(
+    reader: &mut dyn std::io::Read,
+    writer: &mut dyn std::io::Write,
+    max_bytes: usize,
+    expected_bytes: Option<usize>,
+) -> anyhow::Result<()> {
+    let mut body_bytes = 0usize;
+    loop {
+        let mut buffer = [0; 4096];
+        let bytes_read = reader.read(&mut buffer)?;
+        if bytes_read == 0 {
+            if let Some(expected) = expected_bytes {
+                if body_bytes != expected {
+                    anyhow::bail!(
+                        "resident worker response truncated ({body_bytes} of {expected} bytes)"
+                    );
+                }
+            }
+            return Ok(());
+        }
+        let remaining = max_bytes.saturating_sub(body_bytes);
+        if bytes_read > remaining {
+            if remaining > 0 {
+                writer.write_all(&buffer[..remaining])?;
+            }
+            anyhow::bail!("resident worker response exceeds the {max_bytes}-byte limit");
+        }
+        writer.write_all(&buffer[..bytes_read])?;
+        body_bytes += bytes_read;
     }
 }
 
@@ -781,4 +837,25 @@ pub(crate) fn levenshtein_distance(a: &str, b: &str) -> usize {
         std::mem::swap(&mut prev, &mut curr);
     }
     prev[bb.len()]
+}
+
+#[cfg(test)]
+mod resident_response_tests {
+    use super::copy_resident_response_body;
+
+    #[test]
+    fn resident_oversized_response_errors_after_bounded_partial_output() {
+        let mut reader = std::io::Cursor::new(b"abcde");
+        let mut output = Vec::new();
+        let error = copy_resident_response_body(&mut reader, &mut output, 4, None).unwrap_err();
+
+        assert_eq!(output, b"abcd");
+        assert!(error.to_string().contains("exceeds the 4-byte limit"));
+
+        let mut short_reader = std::io::Cursor::new(b"ab");
+        let mut short_out = Vec::new();
+        let trunc = copy_resident_response_body(&mut short_reader, &mut short_out, 16, Some(5))
+            .unwrap_err();
+        assert!(trunc.to_string().contains("truncated"));
+    }
 }

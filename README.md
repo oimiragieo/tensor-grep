@@ -64,7 +64,7 @@ Commands default to concise human-readable text when `--json` is omitted; pass `
 | Search & structure | `search`, `find`, `run`, `scan` | Regex/literal search (`--index`, `--rank`, `--semantic` with disclosed hybrid/BM25 fallback), local hybrid BM25+RRF (`find --hybrid`), structural AST patterns (`run`), and bounded AST rulesets (`scan`) |
 | Understand & trace | `orient`, `defs`, `callers`, `blast-radius` | Central files and entry points (`orient`), symbol definitions (`defs`), call sites (`callers`), and transitive file/test impact (`blast-radius`) |
 | Prepare, edit & verify | `prepare`, `diff-impact`, `checkpoint` | One-call edit-readiness capsule (`prepare`), git diff blast radius + change slice (`diff-impact`), and scoped rollback snapshots (`checkpoint`) |
-| Connect assistants | `mcp` | 15-tool compact default MCP server (`< 12 KB` `tools/list`, `tg_batch(queries=[...])` step pipelines; `TG_MCP_LEGACY_TOOLS=1` for all 61 legacy tools) |
+| Connect assistants | `mcp` | 14-tool compact default MCP server (`< 12 KB` `tools/list`, `tg_batch(queries=[...])` step pipelines; `TG_MCP_LEGACY_TOOLS=1` for all 61 legacy tools) |
 
 For AST structural search and rulesets via PyPI, install `python -m pip install "tensor-grep[ast,scan]"` (the managed native binary supports `tg run` directly). In PowerShell, wrap patterns containing `$VALUE` in single quotes:
 
@@ -87,7 +87,7 @@ Performance and accuracy claims in `tensor-grep` are **benchmark-governed** and 
 |---|---|---|
 | Text search (`rg` vs native CPU vs `TrigramIndex`) | `benchmarks/run_benchmarks.py`, `benchmarks/run_hot_query_benchmarks.py` | Cold exact-text baseline is `rg`; warm trigram indexes (`.tg_cache/index_v1/*.tg_index`) report `routing_reason: "index-accelerated"` (`tg search --index`); `SWHForest` (`SWHF2` HMAC-SHA256) accelerates warm AST structural queries (`tg run`) |
 | Agent localization & edit loop | `benchmarks/run_repo_retrieval_benchmarks.py`, `benchmarks/run_agent_workflow_benchmarks.py` | `tg prepare`, `tg agent` (context capsule), `FastContext` (`tg_explore` / `tg_batch` multi-turn span compaction), and `tg orient --compact` bound JSON output to `<= 4,000` bytes and reuse warm `.tg_cache/` views (`manifest_v1.json`, `symbols_v1/`, `graph_v1/tdad_tests.sqlite3`) alongside a 10-language warm LSP pool (`capacity=12`) |
-| MCP schema & pipeline budget | `tests/unit/test_mcp_compact_parity.py` | Default `tg mcp` (contract `1.37.0`) exposes 15 compact tools (`~12 KB` `tools/list`, vs 61 with `TG_MCP_LEGACY_TOOLS=1`) and `tg_batch(queries=[...], return_final_only=True)` (`$prev.<field>` / `$steps[i].<field>`) |
+| MCP schema & pipeline budget | `tests/unit/test_mcp_compact_parity.py` | Default `tg mcp` (contract `1.38.0`) exposes 14 compact tools (`< 12 KB` `tools/list`, vs 61 with `TG_MCP_LEGACY_TOOLS=1`) and `tg_batch(queries=[...], return_final_only=True)` (`$prev.<field>` / `$steps[i].<field>`) |
 | Security & AST rulesets (`tg scan`) | `benchmarks/run_ast_benchmarks.py` | Built-in rulesets (e.g., `secrets`), multi-language UAST taint analysis, and 4D log-typicality anomaly detection via `tensor-grep[scan]`; fails closed when `ast-grep` is absent and discloses `partial` / `partial_reason` |
 | Native GPU (experimental) | `benchmarks/run_gpu_native_benchmarks.py` | Explicit `--gpu-device-ids` only; never inferred from fallback/sidecar rows ([docs/gpu_crossover.md](docs/gpu_crossover.md)) |
 
@@ -105,7 +105,7 @@ Windows (x64), macOS (x64 / Apple Silicon), and Linux (x64 / ARM64) installation
 | [Installation](docs/installation.md) | Install, verify, and troubleshoot the launcher |
 | [Upgrading (v1.x to v2.0)](docs/migration-v2.md) | Step-by-step migration guide from `v1.x` to `v2.0.0` |
 | [Architecture](docs/architecture.md) | Rust `cli_app/` + `native_search/`, Python `cli/` modules, and `.tg_cache/` |
-| [docs/harness_api.md](docs/harness_api.md) | Machine-readable CLI and MCP contracts (15-tool compact default + `tg_batch`) |
+| [docs/harness_api.md](docs/harness_api.md) | Machine-readable CLI and MCP contracts (14-tool compact default + `tg_batch`) |
 | [docs/harness_cookbook.md](docs/harness_cookbook.md) | End-to-end CLI, MCP, and diff-impact automation recipes |
 | [docs/runbooks/cache-management.md](docs/runbooks/cache-management.md) | Unified `.tg_cache/` layout, sessions, and rollback checkpoints |
 | [docs/enterprise_review_bundle_ci.md](docs/enterprise_review_bundle_ci.md) | Signed evidence receipts and `--require-change-slice` CI gates |

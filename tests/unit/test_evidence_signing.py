@@ -363,16 +363,13 @@ def test_verify_with_malformed_trusted_key_entry_never_matches_and_never_crashes
 def test_generate_keypair_creates_the_temp_at_a_restrictive_mode(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Cross-platform (works on Windows too): confirm the PRIVATE KEY temp is created via
-    os.open with a mode that grants no group/other bits, mirroring session_store's own
-    atomic-write-permission-window regression test -- never create-world-readable-then-chmod.
+    """On POSIX, confirm the private-key temp is created with no group/other bits.
 
-    The sibling ``.pub`` file (also routed through the shared atomic-write helper as of the
-    uniform-onofollow-211 hardening pass, task #211) is deliberately created at a WIDER 0o644
-    mode -- it is public key material, not a secret -- so this spy records ``(path, mode)`` pairs
-    and asserts the private-key temp specifically (identified by its ``.pub.`` -free temp name),
-    rather than blanket-asserting over every ``os.open`` call `generate_keypair` makes.
+    Windows uses CreateFileW with an explicit protected DACL instead, covered by the focused
+    Windows ACL test in test_key_dacl_and_bounds.py.
     """
+    if os.name != "posix":
+        pytest.skip("POSIX creation modes are only meaningful on POSIX")
     key_path = tmp_path / "key"
     created: list[tuple[str, int]] = []
     real_open = os.open

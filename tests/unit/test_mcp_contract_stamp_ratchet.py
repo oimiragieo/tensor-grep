@@ -819,6 +819,7 @@ def test_census_allowlist_entries_refer_to_registered_tools(monkeypatch) -> None
     by_name = {t.name: t for t in tools}
     catalog = (
         registered
+        | set(mcp_server._LEGACY_META_MCP_TOOLS)
         | set(mcp_server._PYTHON_LOCAL_MCP_TOOLS)
         | set(mcp_server._EMBEDDED_SAFE_MCP_TOOLS)
         | set(mcp_server._NATIVE_REQUIRED_MCP_TOOLS)

@@ -7,6 +7,7 @@ import json
 import shutil
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -147,3 +148,20 @@ def test_verify_release_channels_dry_run_passes_and_catches_drift(tmp_path: Path
 
     errors = verifier.verify_release_channels(fake_root)
     assert any("postinstall" in err for err in errors)
+
+
+def test_installers_and_security_md_match_pyproject_version() -> None:
+    expected_version = str(
+        tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+    )
+    major, minor, _patch = expected_version.split(".", 2)
+    install_sh = (ROOT / "scripts" / "install.sh").read_text(encoding="utf-8")
+    install_ps1 = (ROOT / "scripts" / "install.ps1").read_text(encoding="utf-8")
+    security_md = (ROOT / "SECURITY.md").read_text(encoding="utf-8")
+
+    assert f'PINNED_RELEASE_VERSION="{expected_version}"' in install_sh
+    assert f"(e.g. {expected_version})" in install_sh
+    assert f'$pinnedReleaseVersion = "{expected_version}"' in install_ps1
+    assert f"(e.g. {expected_version})" in install_ps1
+    assert f"`{major}.{minor}.x` (current `{major}.x` line)" in security_md
+    assert f"`< {major}.0`" in security_md

@@ -12,6 +12,8 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
+import urllib.parse
 import urllib.request
 import zipfile
 from collections.abc import Iterable
@@ -19,7 +21,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from tensor_grep.cli._index_lock import atomic_write_bytes_anchored
+from tensor_grep.cli._index_lock import atomic_write_bytes_anchored, index_lock
 from tensor_grep.cli.rustup_proxy import (
     _cargo_bin_dir as _cargo_bin_dir,
 )
@@ -70,6 +72,7 @@ _NODE_SHA256: dict[str, str] = {
 # Cap toolchain downloads so a malicious/oversized response can't exhaust memory or disk before
 # the checksum is verified (mirrors the native front-door + npm install posture).
 _MAX_TOOLCHAIN_DOWNLOAD_BYTES = 256 * 1024 * 1024
+_MAX_TOOLCHAIN_EXTRACTED_BYTES = 1024 * 1024 * 1024
 
 # audit S5: pin rust-analyzer to an exact release + verify each artifact's SHA-256 (fail-closed).
 # Hashes are the sha256 of the downloaded release asset (the .gz on Unix, the .zip on Windows) for
@@ -238,7 +241,20 @@ def _node_archive_name() -> str:
     raise RuntimeError(f"Unsupported platform for managed Node runtime: {system}/{machine}")
 
 
+_STDLIB_URLOPEN = urllib.request.urlopen
+
+
+class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        if urllib.parse.urlparse(newurl).scheme.lower() != "https":
+            raise ValueError(f"Refusing non-HTTPS toolchain redirect URL: {newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _download(url: str, destination: Path) -> None:
+    if urllib.parse.urlparse(url).scheme.lower() != "https":
+        raise ValueError(f"Refusing non-HTTPS toolchain download URL: {url}")
+    deadline_s = float(os.environ.get("TG_LSP_DOWNLOAD_DEADLINE_S", "300"))
     # Stream through one held descriptor. Windows claims DESTINATION directly and deletes by
     # opened-object identity on failure. POSIX writes inside a private anchored staging directory
     # and hard-links the completed file into place, so a failed transfer never needs a racy
@@ -270,11 +286,40 @@ def _download(url: str, destination: Path) -> None:
             raw_fd = os.open(staging_leaf, flags, 0o600, dir_fd=staging_fd)
         owned = os.fstat(raw_fd)
         total = 0
-        with urllib.request.urlopen(url, timeout=60) as response:
+        start = time.monotonic()
+        if deadline_s <= 0:
+            raise RuntimeError(
+                f"Toolchain download exceeded {deadline_s}s total download deadline: {url}"
+            )
+        request_timeout = min(60.0, deadline_s)
+        if urllib.request.urlopen is _STDLIB_URLOPEN:
+            opener = urllib.request.build_opener(_HttpsOnlyRedirectHandler())
+            response_cm = opener.open(url, timeout=request_timeout)
+        else:
+            response_cm = urllib.request.urlopen(url, timeout=request_timeout)
+        with response_cm as response:
+            final_url = response.geturl() if hasattr(response, "geturl") else url
+            if (
+                isinstance(final_url, str)
+                and final_url
+                and urllib.parse.urlparse(final_url).scheme.lower() != "https"
+            ):
+                raise ValueError(f"Refusing non-HTTPS toolchain redirect URL: {final_url}")
             # Keep descriptor ownership here so failure cleanup can validate the opened object.
             with os.fdopen(raw_fd, "wb", closefd=False) as output:
                 while True:
-                    chunk = response.read(1024 * 1024)
+                    if time.monotonic() - start > deadline_s:
+                        raise RuntimeError(
+                            f"Toolchain download exceeded {deadline_s}s total download deadline: "
+                            f"{url}"
+                        )
+                    chunk = response.read(65536)
+                    elapsed = time.monotonic() - start
+                    if elapsed > deadline_s:
+                        raise RuntimeError(
+                            f"Toolchain download exceeded {deadline_s}s total download deadline: "
+                            f"{url}"
+                        )
                     if not chunk:
                         break
                     total += len(chunk)
@@ -399,27 +444,54 @@ def _safe_extract_tar(archive: tarfile.TarFile, destination: Path) -> None:
     # audit S6: validate member names AND symlink/hardlink targets; reject members
     # that would resolve outside the destination tree (CVE-2007-4559 class).
     destination_root = destination.resolve()
-    for member in archive.getmembers():
-        # Check the entry path itself.
+    members = archive.getmembers()
+    member_sizes: dict[Path, int] = {}
+    link_targets: dict[Path, Path] = {}
+    total_extracted_bytes = 0
+    for member in members:
+        if member.size < 0:
+            raise RuntimeError(f"Archive member has invalid negative size: {member.name}")
         target = (destination / member.name).resolve()
         if target != destination_root and destination_root not in target.parents:
             raise RuntimeError(f"Archive member escapes destination: {member.name}")
-        # Check symlink targets (issym) and hardlink targets (islnk).
+        total_extracted_bytes += member.size
+        if member.isfile():
+            member_sizes[target] = member.size
         if member.issym() or member.islnk():
+            if target == destination_root:
+                raise RuntimeError(f"Archive member link overwrites destination: {member.name}")
             link_target = member.linkname
-            if link_target:
-                # Resolve relative to the member's containing directory so that
-                # both absolute and relative link targets are handled correctly.
-                member_parent = (destination / member.name).parent
-                resolved_link = (member_parent / link_target).resolve()
-                if (
-                    resolved_link != destination_root
-                    and destination_root not in resolved_link.parents
-                ):
-                    raise RuntimeError(
-                        f"Archive member symlink/hardlink escapes destination: "
-                        f"{member.name} -> {link_target}"
-                    )
+            if (
+                not link_target
+                or Path(link_target).is_absolute()
+                or link_target.startswith(("/", "\\"))
+            ):
+                raise RuntimeError(
+                    f"Archive member symlink/hardlink escapes destination: "
+                    f"{member.name} -> {link_target}"
+                )
+            if member.issym():
+                link_base = (destination / member.name).parent
+            else:
+                link_base = destination_root
+            resolved_link = (link_base / link_target).resolve()
+            if (
+                resolved_link != destination_root and destination_root not in resolved_link.parents
+            ) or (member.islnk() and resolved_link == destination_root):
+                raise RuntimeError(
+                    f"Archive member symlink/hardlink escapes destination: "
+                    f"{member.name} -> {link_target}"
+                )
+            link_targets[target] = resolved_link
+    for resolved_link in link_targets.values():
+        cursor = resolved_link
+        seen: set[Path] = set()
+        while cursor in link_targets and cursor not in seen and len(seen) < 16:
+            seen.add(cursor)
+            cursor = link_targets[cursor]
+        total_extracted_bytes += member_sizes.get(cursor, 0)
+    if total_extracted_bytes > _MAX_TOOLCHAIN_EXTRACTED_BYTES:
+        raise RuntimeError(f"Archive extracted size exceeds {_MAX_TOOLCHAIN_EXTRACTED_BYTES} bytes")
     # Use filter='data' on Python 3.12+ to apply additional hardening; fall back
     # to our pre-validated extractall on older releases.
     try:
@@ -432,10 +504,18 @@ def _safe_extract_tar(archive: tarfile.TarFile, destination: Path) -> None:
 
 def _safe_extract_zip(archive: zipfile.ZipFile, destination: Path) -> None:
     destination_root = destination.resolve()
-    for member_name in archive.namelist():
-        target = (destination / member_name).resolve()
+    total_extracted_bytes = 0
+    for info in archive.infolist():
+        target = (destination / info.filename).resolve()
         if target != destination_root and destination_root not in target.parents:
-            raise RuntimeError(f"Archive member escapes destination: {member_name}")
+            raise RuntimeError(f"Archive member escapes destination: {info.filename}")
+        if info.file_size < 0:
+            raise RuntimeError(f"Archive member has invalid negative size: {info.filename}")
+        total_extracted_bytes += info.file_size
+        if total_extracted_bytes > _MAX_TOOLCHAIN_EXTRACTED_BYTES:
+            raise RuntimeError(
+                f"Archive extracted size exceeds {_MAX_TOOLCHAIN_EXTRACTED_BYTES} bytes"
+            )
     archive.extractall(destination)
 
 
@@ -499,38 +579,46 @@ def _ensure_node_runtime(root: Path) -> Path:
     archive_name = _node_archive_name()
     url = f"https://nodejs.org/dist/v{_NODE_VERSION}/{archive_name}"
     runtime_dir.parent.mkdir(parents=True, exist_ok=True)
-    # Stage the new runtime NEXT TO runtime_dir (same filesystem -> atomic rename), and BACK UP the
-    # existing runtime instead of deleting it up front. A download/extract/move failure must never
-    # brick a previously-working provider runtime (audit): on any failure the backup is restored.
-    staged_dir = runtime_dir.with_name(f".{runtime_dir.name}.staging-{os.getpid()}")
-    backup_dir = runtime_dir.with_name(f".{runtime_dir.name}.backup-{os.getpid()}")
-    for stale in (staged_dir, backup_dir):
-        _remove_stale_staging_path(stale)
-    with tempfile.TemporaryDirectory(prefix="tg-node-") as temp_dir_raw:
-        temp_dir = Path(temp_dir_raw)
-        archive_path = temp_dir / archive_name
-        _download(url, archive_path)
-        _verify_node_archive(archive_path, archive_name)
-        extracted_dir = _extract_archive(archive_path, temp_dir / "extract")
-        shutil.move(
-            str(extracted_dir), str(staged_dir)
-        )  # into place (cross-fs copy) before any swap
-    had_previous = runtime_dir.exists()
-    if had_previous:
-        os.replace(str(runtime_dir), str(backup_dir))  # atomic move-aside, not a destructive delete
-    try:
-        os.replace(str(staged_dir), str(runtime_dir))  # atomic swap-in (same filesystem)
-        if not node_executable.is_file():
-            raise RuntimeError(f"Managed Node runtime install failed: missing {node_executable}")
-    except Exception:
-        # Restore the previous working runtime on any failure of the swap/verify.
-        _remove_stale_staging_path(runtime_dir)
+    with index_lock(root / ".node-runtime.lock", timeout_s=300.0):
+        if node_executable.is_file():
+            return runtime_dir
+        # Stage the new runtime NEXT TO runtime_dir (same filesystem -> atomic rename), and BACK UP
+        # the existing runtime instead of deleting it up front. A download/extract/move failure must
+        # never brick a previously-working provider runtime (audit): on any failure the backup is
+        # restored.
+        staged_dir = runtime_dir.with_name(f".{runtime_dir.name}.staging-{os.getpid()}")
+        backup_dir = runtime_dir.with_name(f".{runtime_dir.name}.backup-{os.getpid()}")
+        for stale in (staged_dir, backup_dir):
+            _remove_stale_staging_path(stale)
+        with tempfile.TemporaryDirectory(prefix="tg-node-") as temp_dir_raw:
+            temp_dir = Path(temp_dir_raw)
+            archive_path = temp_dir / archive_name
+            _download(url, archive_path)
+            _verify_node_archive(archive_path, archive_name)
+            extracted_dir = _extract_archive(archive_path, temp_dir / "extract")
+            shutil.move(
+                str(extracted_dir), str(staged_dir)
+            )  # into place (cross-fs copy) before any swap
+        had_previous = runtime_dir.exists()
         if had_previous:
-            os.replace(str(backup_dir), str(runtime_dir))
-        raise
-    if had_previous:
-        _remove_stale_staging_path(backup_dir)
-    return runtime_dir
+            os.replace(
+                str(runtime_dir), str(backup_dir)
+            )  # atomic move-aside, not a destructive delete
+        try:
+            os.replace(str(staged_dir), str(runtime_dir))  # atomic swap-in (same filesystem)
+            if not node_executable.is_file():
+                raise RuntimeError(
+                    f"Managed Node runtime install failed: missing {node_executable}"
+                )
+        except Exception:
+            # Restore the previous working runtime on any failure of the swap/verify.
+            _remove_stale_staging_path(runtime_dir)
+            if had_previous:
+                os.replace(str(backup_dir), str(runtime_dir))
+            raise
+        if had_previous:
+            _remove_stale_staging_path(backup_dir)
+        return runtime_dir
 
 
 def _write_package_json(root: Path) -> None:
@@ -591,9 +679,15 @@ def managed_provider_js_entrypoint(binary_name: str, root: Path) -> Path:
         relative = bin_field.get(binary_name)
     else:
         relative = None
-    if not relative:
+    if not isinstance(relative, str) or not relative:
         raise ValueError(f"package.json for {package!r} has no bin entry for {binary_name!r}")
+    package_root = package_dir.resolve()
     entry = (package_dir / relative).resolve()
+    if not entry.is_relative_to(package_root):
+        raise ValueError(
+            f"package.json bin entry for {package!r} ({binary_name!r}) escapes package directory: "
+            f"{relative!r}"
+        )
     if not entry.is_file():
         raise FileNotFoundError(f"managed LSP entrypoint missing: {entry}")
     return entry
@@ -630,17 +724,21 @@ def direct_managed_node_command(command: list[str], *, root: Path) -> list[str] 
 
 def _run_checked(command: list[str], *, cwd: Path | None = None) -> None:
     command = wrap_windows_batch_command(command)
-    completed = subprocess.run(
-        command,
-        cwd=str(cwd) if cwd is not None else None,
-        stdin=subprocess.DEVNULL,
-        check=False,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
-    )
+    try:
+        completed = subprocess.run(
+            command,
+            cwd=str(cwd) if cwd is not None else None,
+            stdin=subprocess.DEVNULL,
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=300,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"Command timed out after 300s: {' '.join(command)}") from exc
     if completed.returncode == 0:
         return
     raise RuntimeError(
@@ -836,14 +934,18 @@ def _find_go_binary_name(root: Path, binary_name: str) -> Path | None:
     if not go:
         return None
     for env_name in ("GOBIN", "GOPATH"):
-        completed = subprocess.run(
-            [go, "env", env_name],
-            stdin=subprocess.DEVNULL,
-            check=False,
-            capture_output=True,
-            text=False,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
-        )
+        try:
+            completed = subprocess.run(
+                [go, "env", env_name],
+                stdin=subprocess.DEVNULL,
+                check=False,
+                capture_output=True,
+                text=False,
+                timeout=15,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+            )
+        except subprocess.TimeoutExpired:
+            return None
         value = os.fsdecode(completed.stdout or b"").removesuffix("\n")
         if not value:
             continue
@@ -898,16 +1000,20 @@ def _ensure_csharp_ls(root: Path) -> Path:
         _CSHARP_LS_VERSION,
         "csharp-ls",
     ]
-    completed = subprocess.run(
-        install_cmd,
-        stdin=subprocess.DEVNULL,
-        check=False,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
-    )
+    try:
+        completed = subprocess.run(
+            install_cmd,
+            stdin=subprocess.DEVNULL,
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=300,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("dotnet tool install csharp-ls timed out after 300s") from exc
     if completed.returncode != 0:
         if "already installed" in completed.stderr.lower():
             # A different version may already be on the tool-path; converge it to the pinned
@@ -951,14 +1057,18 @@ def _swift_command() -> list[str] | None:
     xcrun = shutil.which("xcrun")
     if not xcrun:
         return None
-    completed = subprocess.run(
-        [xcrun, "--find", "sourcekit-lsp"],
-        stdin=subprocess.DEVNULL,
-        check=False,
-        capture_output=True,
-        text=False,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
-    )
+    try:
+        completed = subprocess.run(
+            [xcrun, "--find", "sourcekit-lsp"],
+            stdin=subprocess.DEVNULL,
+            check=False,
+            capture_output=True,
+            text=False,
+            timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+        )
+    except subprocess.TimeoutExpired:
+        return None
     candidate = os.fsdecode(completed.stdout or b"").removesuffix("\n")
     if completed.returncode == 0 and candidate:
         return [candidate]

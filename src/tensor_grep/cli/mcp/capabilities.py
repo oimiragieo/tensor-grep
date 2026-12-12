@@ -159,22 +159,24 @@ _SINGLETON_MCP_TOOLS = (
     "tg_coverage",
     "tg_discover_tools",
 )
-# The 10 additive task-shaped meta-tools (#98, Phase-1): ALWAYS registered/advertised
-# regardless of `TG_MCP_LEGACY_TOOLS`, since they are the additive surface this flag exists to
-# let an operator eventually rely on ALONE. Each composes several of the 47 legacy tools by an
-# `action` string param; see `_META_MCP_TOOL_CAPABILITIES` below for the composition map.
+# The 9 always-on task-shaped meta-tools (#98, Phase-1; tg_session moved behind
+# TG_MCP_LEGACY_TOOLS=1 in contract 1.38.0): ALWAYS registered/advertised regardless
+# of `TG_MCP_LEGACY_TOOLS`, since they are the additive surface this flag exists to
+# let an operator eventually rely on ALONE. Each composes several of the 46 legacy
+# per-function tools by an `action` string param; see `_META_MCP_TOOL_CAPABILITIES`
+# below for the full 10-meta composition map.
 _META_MCP_TOOLS = (
     "tg_navigate",
     "tg_impact",
     "tg_query",
     "tg_context",
     "tg_explore",
-    "tg_session",
     "tg_scan",
     "tg_audit",
     "tg_checkpoint",
     "tg_rewrite",
 )
+_LEGACY_META_MCP_TOOLS = ("tg_session",)
 # Per-action 3-class signal (native_required / mutation / embedded_fallback) for each meta
 # tool's composed actions -- preserves the SAME signal `_MCP_TOOL_CAPABILITIES` already tracks
 # per legacy tool, just keyed one level deeper since a single meta tool's actions can span
@@ -528,10 +530,11 @@ _META_MCP_TOOL_CAPABILITIES: dict[str, dict[str, object]] = {
 def _build_mcp_tool_capabilities() -> dict[str, dict[str, object]]:
     """Build the live `_MCP_TOOL_CAPABILITIES` registry (#98 build-precision must-fix #4).
 
-    The 47 legacy entries are included ONLY when `_legacy_tools_enabled()` -- evaluated once
-    here, at IMPORT time, the SAME read `_register_legacy_tool` uses for actual registration,
-    so the two can never disagree within one running process (see that decorator's docstring).
-    The 3 always-on tools and the 10 meta tools are ALWAYS included, unconditionally.
+    The 47 legacy entries (46 per-function tools plus ``tg_session``) are included ONLY
+    when ``_legacy_tools_enabled()`` -- evaluated once here, at IMPORT time, the SAME
+    read ``_register_legacy_tool`` uses for actual registration, so the two can never
+    disagree within one running process (see that decorator's docstring).
+    The 5 always-on singletons and 9 always-on meta tools are ALWAYS included, unconditionally.
     """
     capabilities: dict[str, dict[str, object]] = {}
     if _legacy_tools_enabled():
@@ -607,7 +610,10 @@ def _build_mcp_tool_capabilities() -> dict[str, dict[str, object]]:
         "share the four-slot, 512 MiB process budget; a saturated slot returns retryable "
         "resource_limit."
     )
-    for name in _META_MCP_TOOLS:
+    meta_tools = (
+        (*_META_MCP_TOOLS, *_LEGACY_META_MCP_TOOLS) if _legacy_tools_enabled() else _META_MCP_TOOLS
+    )
+    for name in meta_tools:
         entry = dict(_META_MCP_TOOL_CAPABILITIES[name])
         actions = cast(dict[str, dict[str, object]], entry["actions"])
         # Aggregate top-level native_required/embedded_fallback (True if ANY action needs it)
@@ -752,7 +758,11 @@ def tg_mcp_capabilities(summary: bool = False) -> str:
                 embedded_rewrite_available=bool(_self._embedded_rewrite_available()),
                 legacy_tools_enabled=bool(_legacy_tools_enabled()),
                 total_tools=len(_MCP_TOOL_CAPABILITIES),
-                meta_tools=sorted(_META_MCP_TOOLS),
+                meta_tools=sorted(
+                    (*_META_MCP_TOOLS, *_LEGACY_META_MCP_TOOLS)
+                    if _legacy_tools_enabled()
+                    else _META_MCP_TOOLS
+                ),
                 singleton_tools=sorted(_SINGLETON_MCP_TOOLS),
             )
             injected = _self._inject_mcp_contract_fields(json.dumps(summary_payload, indent=2))

@@ -12,13 +12,16 @@ from tensor_grep.cli.mcp_tool_contract import _error_result
 
 
 def test_meta_action_schemas_match_runtime_action_tuples() -> None:
+    import os
+    import subprocess
+    import sys
+
     action_tuples = {
         "tg_navigate": mcp_server._TG_NAVIGATE_ACTIONS,
         "tg_query": mcp_server._TG_QUERY_ACTIONS,
         "tg_impact": mcp_server._TG_IMPACT_ACTIONS,
         "tg_context": mcp_server._TG_CONTEXT_ACTIONS,
         "tg_explore": mcp_server._TG_EXPLORE_ACTIONS,
-        "tg_session": mcp_server._TG_SESSION_ACTIONS,
         "tg_scan": mcp_server._TG_SCAN_ACTIONS,
         "tg_audit": mcp_server._TG_AUDIT_ACTIONS,
         "tg_checkpoint": mcp_server._TG_CHECKPOINT_ACTIONS,
@@ -29,6 +32,32 @@ def test_meta_action_schemas_match_runtime_action_tuples() -> None:
     for name, valid_actions in action_tuples.items():
         schema = tools[name].input_schema["properties"]["action"]
         assert schema["enum"] == list(valid_actions)
+
+    if mcp_server._legacy_tools_enabled():
+        session_enum = tools["tg_session"].input_schema["properties"]["action"]["enum"]
+        assert session_enum == list(mcp_server._TG_SESSION_ACTIONS)
+    else:
+        assert "tg_session" not in tools
+        repo_root = Path(__file__).resolve().parents[2]
+        env = {**os.environ, "TG_MCP_LEGACY_TOOLS": "1", "PYTHONPATH": str(repo_root / "src")}
+        done = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import asyncio, json; from tensor_grep.cli import mcp_server as m; "
+                    "tools = {t.name: t for t in asyncio.run(m.mcp.list_tools())}; "
+                    "print(json.dumps(tools['tg_session'].input_schema['properties']['action']['enum']))"
+                ),
+            ],
+            env=env,
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=90,
+            check=True,
+        )
+        assert json.loads(done.stdout) == list(mcp_server._TG_SESSION_ACTIONS)
 
 
 def _call_tool(name: str, arguments: dict[str, object]) -> types.CallToolResult:

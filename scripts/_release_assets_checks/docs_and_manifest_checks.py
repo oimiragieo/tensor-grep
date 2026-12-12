@@ -214,7 +214,9 @@ def validate_npm_installer_contract(*, install_js_content: str, expected_version
     expected_asset_markers = (
         "tg-windows-amd64-cpu.exe",
         "tg-linux-amd64-cpu",
+        "tg-linux-arm64-cpu",
         "tg-macos-amd64-cpu",
+        "tg-macos-arm64-cpu",
     )
     if not all(marker in install_js_content for marker in expected_asset_markers):
         errors.append("npm/install.js must reference current release asset names")
@@ -265,6 +267,30 @@ def validate_npm_manifest_contract(
             + ", ".join(sorted(str(name) for name in dependencies))
         )
 
+    return errors
+
+
+def validate_installer_and_security_versions(
+    *,
+    install_sh_content: str,
+    install_ps1_content: str,
+    security_md_content: str,
+    expected_version: str,
+) -> list[str]:
+    errors: list[str] = []
+    if f'PINNED_RELEASE_VERSION="{expected_version}"' not in install_sh_content:
+        errors.append(f'scripts/install.sh PINNED_RELEASE_VERSION must equal "{expected_version}"')
+    if f'$pinnedReleaseVersion = "{expected_version}"' not in install_ps1_content:
+        errors.append(f'scripts/install.ps1 $pinnedReleaseVersion must equal "{expected_version}"')
+    parts = expected_version.split(".", 2)
+    if len(parts) >= 2:
+        major, minor = parts[0], parts[1]
+        expected_supported = f"`{major}.{minor}.x` (current `{major}.x` line)"
+        expected_eol = f"`< {major}.0`"
+        if expected_supported not in security_md_content:
+            errors.append(f"SECURITY.md Supported Versions must list {expected_supported}")
+        if expected_eol not in security_md_content:
+            errors.append(f"SECURITY.md Supported Versions must mark {expected_eol} as EOL")
     return errors
 
 
@@ -742,6 +768,8 @@ def validate_semantic_release_config(*, pyproject_content: str) -> list[str]:
         "scripts/tensor-grep.rb:TENSOR_GREP_VERSION",
         "scripts/oimiragieo.tensor-grep.yaml:PackageVersion",
         "scripts/oimiragieo.tensor-grep.yaml:InstallerUrl",
+        "scripts/install.sh:PINNED_RELEASE_VERSION",
+        "scripts/install.ps1:$pinnedReleaseVersion",
         "AGENTS.md:release_docs_current_tag:tf",
         "README.md:release_docs_current_tag:tf",
         "SKILL.md:release_docs_current_tag:tf",

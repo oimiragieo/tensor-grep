@@ -1,5 +1,9 @@
 # syntax=docker/dockerfile:1
 # Minimal distroless container image for ghcr.io/oimiragieo/tensor-grep
+# Ships the native Rust `tg` binary only (no Python interpreter or Python sidecar);
+# Python-backed AST, ML, and LSP features are unavailable in this runtime image.
+# Base image tags (rust:1.96-slim-bookworm, gcr.io/distroless/cc-debian12:nonroot) are not
+# pinned to @sha256 digests here because registry manifest digests were not queried offline.
 # Respects .dockerignore to exclude .git, target/, .venv/, and local scratch directories.
 
 FROM rust:1.96-slim-bookworm AS builder

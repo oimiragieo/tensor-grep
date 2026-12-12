@@ -1,4 +1,4 @@
-"""Tests for Wave 4 Track Q (IMP-05): compact 15-tool default surface & < 12 KB TSCG schema budget."""
+"""Tests for Wave 4 Track Q (IMP-05): compact 14-tool default surface & < 12 KB TSCG schema budget."""
 
 from __future__ import annotations
 
@@ -46,13 +46,14 @@ def _probe_tools_list(env_overrides: dict[str, str] | None = None) -> dict[str, 
     return dict(json.loads(done.stdout))
 
 
-def test_default_surface_is_compact_15_tools_under_12kb() -> None:
+def test_default_surface_is_compact_14_tools_under_12kb() -> None:
     info = _probe_tools_list()
     assert info["legacy_enabled"] is False
-    assert info["count"] == 15
+    assert info["count"] == 14
     names = set(info["names"])  # type: ignore[arg-type]
     assert "tg_batch" in names
     assert "tg_discover_tools" in names
+    assert "tg_session" not in names
     assert "tg_symbol_defs" not in names
     assert int(info["min_bytes"]) < _MAX_TOOLS_LIST_BYTES  # type: ignore[arg-type]
     assert int(info["std_bytes"]) < _MAX_TOOLS_LIST_BYTES  # type: ignore[arg-type]
@@ -64,6 +65,7 @@ def test_legacy_tools_opt_in_exposes_full_61_tools() -> None:
     assert info["legacy_enabled"] is True
     assert info["count"] == 61
     names = set(info["names"])  # type: ignore[arg-type]
+    assert "tg_session" in names
     assert "tg_symbol_defs" in names
     assert "tg_search" in names
     assert "tg_discover_tools" in names

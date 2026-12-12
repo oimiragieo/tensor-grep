@@ -137,11 +137,37 @@ pub enum SessionRequest {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+pub struct AuthenticatedSessionRequest {
+    pub token: String,
+    pub request: SessionRequest,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WorkerEndpointMetadata {
+    pub port: u16,
+    pub token: String,
+    pub pid: u32,
+    pub repo_root: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionResponse {
     pub success: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_len: Option<usize>,
+}
+
+impl SessionResponse {
+    fn status(success: bool, error: Option<String>) -> Self {
+        Self {
+            success,
+            error,
+            body_len: None,
+        }
+    }
 }
 
 /// Resident worker state to keep metadata and backend warm in memory.
@@ -205,10 +231,6 @@ impl ResidentAstWorker {
         }
         self.data = Some(data);
     }
-}
-
-pub fn handle_ast_session_serve() -> Result<()> {
-    Ok(())
 }
 
 pub fn handle_ast_scan(config_path: Option<&str>) -> Result<()> {
@@ -696,231 +718,481 @@ mod orchestrator;
 use orchestrator::ast_rule_member_patterns;
 
 pub fn handle_ast_worker_tcp(port: u16) -> Result<()> {
+    use std::fmt::Write as _;
+    use std::io::Read as _;
     use std::net::{TcpListener, TcpStream};
 
-    let port_file = std::env::current_dir()?
+    let worker_root = fs::canonicalize(std::env::current_dir()?)?;
+    let existing_metadata_path = worker_root
         .join(".tg_cache")
         .join("ast")
         .join("worker_port.txt");
-
-    if port_file.exists() {
-        if let Ok(existing_port_str) = fs::read_to_string(&port_file) {
-            if let Ok(existing_port) = existing_port_str.trim().parse::<u16>() {
-                if TcpStream::connect(format!("127.0.0.1:{}", existing_port)).is_ok() {
+    if let Ok(file) = crate::index_cache::open_confined_regular_file(&existing_metadata_path) {
+        let mut bytes = Vec::new();
+        if file.take(8 * 1024 + 1).read_to_end(&mut bytes).is_ok() && bytes.len() <= 8 * 1024 {
+            if let Ok(existing) = serde_json::from_slice::<WorkerEndpointMetadata>(&bytes) {
+                if Path::new(&existing.repo_root) == worker_root
+                    && TcpStream::connect(("127.0.0.1", existing.port)).is_ok()
+                {
                     anyhow::bail!(
                         "A resident AST worker is already running on port {} for this repository.",
-                        existing_port
+                        existing.port
                     );
                 }
             }
         }
     }
 
-    let listener = TcpListener::bind(format!("127.0.0.1:{}", port))?;
-    println!("Resident AST worker listening on 127.0.0.1:{}", port);
-
-    if let Some(parent) = port_file.parent() {
-        fs::create_dir_all(parent)?;
+    let mut worker_token = String::with_capacity(64);
+    for byte in crate::machine_key::random_bytes::<32>()? {
+        write!(&mut worker_token, "{byte:02x}").expect("writing to String cannot fail");
     }
-    fs::write(&port_file, port.to_string())?;
+
+    let listener = TcpListener::bind(("127.0.0.1", port))?;
+    let actual_port = listener.local_addr()?.port();
+    println!("Resident AST worker listening on 127.0.0.1:{actual_port}");
+
+    let metadata = WorkerEndpointMetadata {
+        port: actual_port,
+        token: worker_token.clone(),
+        pid: std::process::id(),
+        repo_root: worker_root.to_string_lossy().into_owned(),
+    };
+    let bytes = serde_json::to_vec(&metadata)?;
+    let port_target = publish_worker_endpoint_metadata(&worker_root, &bytes)?;
 
     let mut worker = ResidentAstWorker::new();
 
     for stream in listener.incoming() {
-        let mut stream = stream?;
-
-        let mut de = serde_json::Deserializer::from_reader(&stream);
-        let request: Result<SessionRequest, _> = SessionRequest::deserialize(&mut de);
-
-        match request {
-            Ok(SessionRequest::Scan { config_path }) => {
-                if let Err(err) = worker.ensure_project(config_path.as_deref()) {
-                    let resp = SessionResponse {
-                        success: false,
-                        error: Some(err.to_string()),
-                    };
-                    let _ = serde_json::to_writer(&mut stream, &resp);
-                    let _ = writeln!(&mut stream);
-                } else {
-                    let mut output = Vec::new();
-                    let success = match execute_ast_scan_core(
-                        worker.orchestrator.as_ref().unwrap(),
-                        worker.data.as_ref().unwrap(),
-                        &worker.backend,
-                        &worker.lang_to_files,
-                        &mut output,
-                    ) {
-                        Ok(s) => s,
-                        Err(err) => {
-                            let _ = writeln!(&mut output, "Error: {}", err);
-                            false
-                        }
-                    };
-
-                    let resp = SessionResponse {
-                        success,
-                        error: None,
-                    };
-                    let _ = serde_json::to_writer(&mut stream, &resp);
-                    let _ = writeln!(&mut stream);
-                    let _ = stream.write_all(&output);
-                }
+        let mut stream = match stream {
+            Ok(stream) => stream,
+            Err(err) => {
+                eprintln!("resident AST worker accept error: {err}");
+                continue;
             }
-            Ok(SessionRequest::Test { config_path }) => {
-                if let Err(err) = worker.ensure_project(config_path.as_deref()) {
-                    let resp = SessionResponse {
-                        success: false,
-                        error: Some(err.to_string()),
-                    };
-                    let _ = serde_json::to_writer(&mut stream, &resp);
-                    let _ = writeln!(&mut stream);
-                } else {
-                    let mut output = Vec::new();
-                    let success = match execute_ast_test_core(
-                        worker.orchestrator.as_ref().unwrap(),
-                        worker.data.as_ref().unwrap(),
-                        &worker.backend,
-                        &mut output,
-                    ) {
-                        Ok(s) => s,
-                        Err(err) => {
-                            let _ = writeln!(&mut output, "Error: {}", err);
-                            false
-                        }
-                    };
-
-                    let resp = SessionResponse {
-                        success,
-                        error: None,
-                    };
-                    let _ = serde_json::to_writer(&mut stream, &resp);
-                    let _ = writeln!(&mut stream);
-                    let _ = stream.write_all(&output);
+        };
+        if let Err(err) = stream.set_read_timeout(Some(std::time::Duration::from_secs(15))) {
+            eprintln!("resident AST worker read-timeout setup error: {err}");
+            continue;
+        }
+        if let Err(err) = stream.set_write_timeout(Some(std::time::Duration::from_secs(15))) {
+            eprintln!("resident AST worker write-timeout setup error: {err}");
+            continue;
+        }
+        match handle_worker_connection(&mut stream, &worker_root, &worker_token, &mut worker) {
+            Ok(true) => {
+                if let Err(err) = port_target.remove_file() {
+                    eprintln!("resident AST worker metadata cleanup error: {err}");
                 }
-            }
-            Ok(SessionRequest::Defs {
-                path,
-                symbol,
-                provider: _provider,
-            }) => {
-                let p = PathBuf::from(path);
-                if let Err(err) = worker.ensure_project(p.parent().and_then(|p| p.to_str())) {
-                    let resp = SessionResponse {
-                        success: false,
-                        error: Some(err.to_string()),
-                    };
-                    let _ = serde_json::to_writer(&mut stream, &resp);
-                    let _ = writeln!(&mut stream);
-                } else {
-                    let resp = SessionResponse {
-                        success: true,
-                        error: None,
-                    };
-                    let _ = serde_json::to_writer(&mut stream, &resp);
-                    let _ = writeln!(&mut stream);
-
-                    use crate::editor_plane::execute_defs_core;
-                    if let Err(err) = execute_defs_core(
-                        &p,
-                        &symbol,
-                        worker.data.as_ref().unwrap(),
-                        &worker.backend,
-                        true,
-                        &mut stream,
-                    ) {
-                        let _ = writeln!(&mut stream, "Error: {}", err);
-                    }
-                }
-            }
-            Ok(SessionRequest::Refs {
-                path,
-                symbol,
-                provider: _provider,
-            }) => {
-                let p = PathBuf::from(path);
-                if let Err(err) = worker.ensure_project(p.parent().and_then(|p| p.to_str())) {
-                    let resp = SessionResponse {
-                        success: false,
-                        error: Some(err.to_string()),
-                    };
-                    let _ = serde_json::to_writer(&mut stream, &resp);
-                    let _ = writeln!(&mut stream);
-                } else {
-                    let resp = SessionResponse {
-                        success: true,
-                        error: None,
-                    };
-                    let _ = serde_json::to_writer(&mut stream, &resp);
-                    let _ = writeln!(&mut stream);
-
-                    use crate::editor_plane::execute_refs_core;
-                    if let Err(err) = execute_refs_core(
-                        &p,
-                        &symbol,
-                        worker.data.as_ref().unwrap(),
-                        &worker.backend,
-                        true,
-                        &mut stream,
-                    ) {
-                        let _ = writeln!(&mut stream, "Error: {}", err);
-                    }
-                }
-            }
-            Ok(SessionRequest::Context { path, query }) => {
-                let p = PathBuf::from(path);
-                if let Err(err) = worker.ensure_project(p.parent().and_then(|p| p.to_str())) {
-                    let resp = SessionResponse {
-                        success: false,
-                        error: Some(err.to_string()),
-                    };
-                    let _ = serde_json::to_writer(&mut stream, &resp);
-                    let _ = writeln!(&mut stream);
-                } else {
-                    let resp = SessionResponse {
-                        success: true,
-                        error: None,
-                    };
-                    let _ = serde_json::to_writer(&mut stream, &resp);
-                    let _ = writeln!(&mut stream);
-
-                    use crate::editor_plane::execute_context_core;
-                    if let Err(err) = execute_context_core(
-                        &p,
-                        &query,
-                        worker.data.as_ref().unwrap(),
-                        &worker.backend,
-                        true,
-                        &mut stream,
-                    ) {
-                        let _ = writeln!(&mut stream, "Error: {}", err);
-                    }
-                }
-            }
-            Ok(SessionRequest::Stop) => {
-                let resp = SessionResponse {
-                    success: true,
-                    error: None,
-                };
-                let _ = serde_json::to_writer(&mut stream, &resp);
-                let _ = writeln!(&mut stream);
-                let _ = writeln!(&mut stream, "Stopping");
-                let _ = fs::remove_file(&port_file);
-                let _ = stream.flush();
                 break;
             }
-            Err(err) => {
-                let resp = SessionResponse {
-                    success: false,
-                    error: Some(err.to_string()),
-                };
-                let _ = serde_json::to_writer(&mut stream, &resp);
-                let _ = writeln!(&mut stream);
-            }
+            Ok(false) => {}
+            Err(err) => eprintln!("resident AST worker client error: {err:#}"),
         }
-        let _ = stream.flush();
     }
 
     Ok(())
+}
+
+fn publish_worker_endpoint_metadata(
+    worker_root: &Path,
+    bytes: &[u8],
+) -> Result<crate::safe_write::AnchoredTarget> {
+    let ast_dir = crate::safe_write::AnchoredDirectory::open(worker_root)?
+        .open_or_create_child(std::ffi::OsStr::new(".tg_cache"))?
+        .open_or_create_child(std::ffi::OsStr::new("ast"))?;
+    let target = ast_dir.target(std::ffi::OsStr::new("worker_port.txt"))?;
+    target
+        .publish_atomic_owner_only(bytes)
+        .map_err(|failure| failure.error)?;
+    Ok(target)
+}
+
+const MAX_WORKER_REQUEST_BYTES: usize = 64 * 1024;
+const WORKER_FRAME_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
+
+fn write_worker_response(stream: &mut std::net::TcpStream, response: &SessionResponse) {
+    let _ = serde_json::to_writer(&mut *stream, response);
+    let _ = writeln!(stream);
+}
+
+fn confine_worker_path(worker_root: &Path, path: &str) -> Result<PathBuf> {
+    let requested = Path::new(path);
+    let joined = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        worker_root.join(requested)
+    };
+    let canonical = fs::canonicalize(&joined)
+        .with_context(|| format!("failed to resolve worker path {}", joined.display()))?;
+    if !canonical.starts_with(worker_root) {
+        anyhow::bail!("worker path escapes repository root");
+    }
+    Ok(canonical)
+}
+
+fn confine_session_request(request: SessionRequest, worker_root: &Path) -> Result<SessionRequest> {
+    Ok(match request {
+        SessionRequest::Scan { config_path } => SessionRequest::Scan {
+            config_path: config_path
+                .map(|path| confine_worker_path(worker_root, &path))
+                .transpose()?
+                .map(|path| path.to_string_lossy().into_owned()),
+        },
+        SessionRequest::Test { config_path } => SessionRequest::Test {
+            config_path: config_path
+                .map(|path| confine_worker_path(worker_root, &path))
+                .transpose()?
+                .map(|path| path.to_string_lossy().into_owned()),
+        },
+        SessionRequest::Defs {
+            path,
+            symbol,
+            provider,
+        } => SessionRequest::Defs {
+            path: confine_worker_path(worker_root, &path)?
+                .to_string_lossy()
+                .into_owned(),
+            symbol,
+            provider,
+        },
+        SessionRequest::Refs {
+            path,
+            symbol,
+            provider,
+        } => SessionRequest::Refs {
+            path: confine_worker_path(worker_root, &path)?
+                .to_string_lossy()
+                .into_owned(),
+            symbol,
+            provider,
+        },
+        SessionRequest::Context { path, query } => SessionRequest::Context {
+            path: confine_worker_path(worker_root, &path)?
+                .to_string_lossy()
+                .into_owned(),
+            query,
+        },
+        SessionRequest::Stop => SessionRequest::Stop,
+    })
+}
+
+fn handle_worker_connection(
+    mut stream: &mut std::net::TcpStream,
+    worker_root: &Path,
+    worker_token: &str,
+    worker: &mut ResidentAstWorker,
+) -> Result<bool> {
+    use subtle::ConstantTimeEq;
+
+    let line = match read_worker_request_frame(stream, WORKER_FRAME_READ_DEADLINE) {
+        Ok(line) => line,
+        Err(err) => {
+            write_worker_response(
+                stream,
+                &SessionResponse {
+                    success: false,
+                    error: Some(format!("invalid request frame: {err}")),
+                    body_len: None,
+                },
+            );
+            return Ok(false);
+        }
+    };
+
+    let value: serde_json::Value = match serde_json::from_str(&line) {
+        Ok(value) => value,
+        Err(err) => {
+            write_worker_response(
+                stream,
+                &SessionResponse {
+                    success: false,
+                    error: Some(format!("invalid request: {err}")),
+                    body_len: None,
+                },
+            );
+            return Ok(false);
+        }
+    };
+    let supplied_token = value
+        .get("token")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    if !bool::from(supplied_token.as_bytes().ct_eq(worker_token.as_bytes())) {
+        write_worker_response(
+            stream,
+            &SessionResponse {
+                success: false,
+                error: Some("unauthorized".into()),
+                body_len: None,
+            },
+        );
+        return Ok(false);
+    }
+
+    let envelope: AuthenticatedSessionRequest = match serde_json::from_value(value) {
+        Ok(envelope) => envelope,
+        Err(err) => {
+            write_worker_response(
+                stream,
+                &SessionResponse {
+                    success: false,
+                    error: Some(format!("invalid request: {err}")),
+                    body_len: None,
+                },
+            );
+            return Ok(false);
+        }
+    };
+    let request = match confine_session_request(envelope.request, worker_root) {
+        Ok(request) => request,
+        Err(err) => {
+            write_worker_response(
+                stream,
+                &SessionResponse {
+                    success: false,
+                    error: Some(err.to_string()),
+                    body_len: None,
+                },
+            );
+            return Ok(false);
+        }
+    };
+
+    match request {
+        SessionRequest::Scan { config_path } => {
+            if let Err(err) = worker.ensure_project(config_path.as_deref()) {
+                let resp = SessionResponse {
+                    success: false,
+                    error: Some(err.to_string()),
+                    body_len: None,
+                };
+                let _ = serde_json::to_writer(&mut stream, &resp);
+                let _ = writeln!(&mut stream);
+            } else {
+                let mut output = Vec::new();
+                let success = match execute_ast_scan_core(
+                    worker.orchestrator.as_ref().unwrap(),
+                    worker.data.as_ref().unwrap(),
+                    &worker.backend,
+                    &worker.lang_to_files,
+                    &mut output,
+                ) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        let _ = writeln!(&mut output, "Error: {}", err);
+                        false
+                    }
+                };
+
+                let resp = SessionResponse {
+                    success,
+                    error: None,
+                    body_len: Some(output.len()),
+                };
+                let _ = serde_json::to_writer(&mut stream, &resp);
+                let _ = writeln!(&mut stream);
+                let _ = stream.write_all(&output);
+            }
+        }
+        SessionRequest::Test { config_path } => {
+            if let Err(err) = worker.ensure_project(config_path.as_deref()) {
+                let resp = SessionResponse::status(false, Some(err.to_string()));
+                let _ = serde_json::to_writer(&mut stream, &resp);
+                let _ = writeln!(&mut stream);
+            } else {
+                let mut output = Vec::new();
+                let success = match execute_ast_test_core(
+                    worker.orchestrator.as_ref().unwrap(),
+                    worker.data.as_ref().unwrap(),
+                    &worker.backend,
+                    &mut output,
+                ) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        let _ = writeln!(&mut output, "Error: {}", err);
+                        false
+                    }
+                };
+
+                let resp = SessionResponse {
+                    success,
+                    error: None,
+                    body_len: Some(output.len()),
+                };
+                let _ = serde_json::to_writer(&mut stream, &resp);
+                let _ = writeln!(&mut stream);
+                let _ = stream.write_all(&output);
+            }
+        }
+        SessionRequest::Defs {
+            path,
+            symbol,
+            provider: _provider,
+        } => {
+            let p = PathBuf::from(path);
+            if let Err(err) = worker.ensure_project(p.parent().and_then(|p| p.to_str())) {
+                let resp = SessionResponse {
+                    success: false,
+                    error: Some(err.to_string()),
+                    body_len: None,
+                };
+                let _ = serde_json::to_writer(&mut stream, &resp);
+                let _ = writeln!(&mut stream);
+            } else {
+                let resp = SessionResponse {
+                    success: true,
+                    error: None,
+                    body_len: None,
+                };
+                let _ = serde_json::to_writer(&mut stream, &resp);
+                let _ = writeln!(&mut stream);
+
+                use crate::editor_plane::execute_defs_core;
+                if let Err(err) = execute_defs_core(
+                    &p,
+                    &symbol,
+                    worker.data.as_ref().unwrap(),
+                    &worker.backend,
+                    true,
+                    &mut stream,
+                ) {
+                    let _ = writeln!(&mut stream, "Error: {}", err);
+                }
+            }
+        }
+        SessionRequest::Refs {
+            path,
+            symbol,
+            provider: _provider,
+        } => {
+            let p = PathBuf::from(path);
+            if let Err(err) = worker.ensure_project(p.parent().and_then(|p| p.to_str())) {
+                let resp = SessionResponse {
+                    success: false,
+                    error: Some(err.to_string()),
+                    body_len: None,
+                };
+                let _ = serde_json::to_writer(&mut stream, &resp);
+                let _ = writeln!(&mut stream);
+            } else {
+                let resp = SessionResponse {
+                    success: true,
+                    error: None,
+                    body_len: None,
+                };
+                let _ = serde_json::to_writer(&mut stream, &resp);
+                let _ = writeln!(&mut stream);
+
+                use crate::editor_plane::execute_refs_core;
+                if let Err(err) = execute_refs_core(
+                    &p,
+                    &symbol,
+                    worker.data.as_ref().unwrap(),
+                    &worker.backend,
+                    true,
+                    &mut stream,
+                ) {
+                    let _ = writeln!(&mut stream, "Error: {}", err);
+                }
+            }
+        }
+        SessionRequest::Context { path, query } => {
+            let p = PathBuf::from(path);
+            if let Err(err) = worker.ensure_project(p.parent().and_then(|p| p.to_str())) {
+                let resp = SessionResponse {
+                    success: false,
+                    error: Some(err.to_string()),
+                    body_len: None,
+                };
+                let _ = serde_json::to_writer(&mut stream, &resp);
+                let _ = writeln!(&mut stream);
+            } else {
+                let resp = SessionResponse {
+                    success: true,
+                    error: None,
+                    body_len: None,
+                };
+                let _ = serde_json::to_writer(&mut stream, &resp);
+                let _ = writeln!(&mut stream);
+
+                use crate::editor_plane::execute_context_core;
+                if let Err(err) = execute_context_core(
+                    &p,
+                    &query,
+                    worker.data.as_ref().unwrap(),
+                    &worker.backend,
+                    true,
+                    &mut stream,
+                ) {
+                    let _ = writeln!(&mut stream, "Error: {}", err);
+                }
+            }
+        }
+        SessionRequest::Stop => {
+            let resp = SessionResponse {
+                success: true,
+                error: None,
+                body_len: None,
+            };
+            let _ = serde_json::to_writer(&mut stream, &resp);
+            let _ = writeln!(&mut stream);
+            let _ = writeln!(&mut stream, "Stopping");
+            let _ = stream.flush();
+            return Ok(true);
+        }
+    }
+    let _ = stream.flush();
+    Ok(false)
+}
+
+fn read_worker_request_frame(
+    stream: &mut std::net::TcpStream,
+    timeout: std::time::Duration,
+) -> std::io::Result<String> {
+    use std::io::Read;
+
+    let deadline = std::time::Instant::now() + timeout;
+    let mut frame = Vec::with_capacity(1024);
+    loop {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "worker request frame deadline exceeded",
+            ));
+        }
+        stream.set_read_timeout(Some(deadline.saturating_duration_since(now)))?;
+
+        let remaining = MAX_WORKER_REQUEST_BYTES + 1 - frame.len();
+        let mut buffer = [0u8; 4096];
+        let read_limit = remaining.min(buffer.len());
+        let bytes_read = stream.read(&mut buffer[..read_limit])?;
+        if bytes_read == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "worker request frame ended before newline",
+            ));
+        }
+        if let Some(newline) = buffer[..bytes_read].iter().position(|byte| *byte == b'\n') {
+            frame.extend_from_slice(&buffer[..=newline]);
+            if frame.len() > MAX_WORKER_REQUEST_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "worker request frame exceeds size limit",
+                ));
+            }
+            return String::from_utf8(frame)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error));
+        }
+        frame.extend_from_slice(&buffer[..bytes_read]);
+        if frame.len() > MAX_WORKER_REQUEST_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "worker request frame exceeds size limit",
+            ));
+        }
+    }
 }
 
 #[cfg(test)]

@@ -428,3 +428,104 @@ class TestCybertBackend:
         assert result.fallback_reason is None
         assert result.matches[0].line_number == 1
         assert result.matches[0].text == "[warn 0.850] warning: latency is high"
+
+    def test_tokenize_ignores_planted_cwd_vocab_txt(self, monkeypatch, tmp_path):
+        import types
+
+        (tmp_path / "vocab.txt").write_text("planted-attacker-vocab\n", encoding="utf-8")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("TG_CYBERT_VOCAB_PATH", raising=False)
+
+        subword_calls = []
+
+        def _forbidden_subword_tokenize(*args, **kwargs):
+            subword_calls.append((args, kwargs))
+            raise AssertionError("subword_tokenize must not read CWD vocab.txt")
+
+        def _fake_series(lines):
+            return lines
+
+        fake_cudf = types.ModuleType("cudf")
+        fake_cudf.Series = _fake_series  # type: ignore[attr-defined]
+        fake_cudf_core = types.ModuleType("cudf.core")
+        fake_subword_mod = types.ModuleType("cudf.core.subword_tokenize")
+        fake_subword_mod.subword_tokenize = _forbidden_subword_tokenize  # type: ignore[attr-defined]
+        fake_cudf.core = fake_cudf_core  # type: ignore[attr-defined]
+        fake_cudf_core.subword_tokenize = fake_subword_mod  # type: ignore[attr-defined]
+
+        mock_tokenizer = MagicMock()
+        mock_instance = MagicMock()
+        mock_instance.return_value = {"input_ids": [[7, 8, 9]]}
+        mock_tokenizer.from_pretrained.return_value = mock_instance
+        fake_transformers = types.ModuleType("transformers")
+        fake_transformers.AutoTokenizer = mock_tokenizer  # type: ignore[attr-defined]
+
+        with patch.dict(
+            "sys.modules",
+            {
+                "cudf": fake_cudf,
+                "cudf.core": fake_cudf_core,
+                "cudf.core.subword_tokenize": fake_subword_mod,
+                "transformers": fake_transformers,
+            },
+        ):
+            from tensor_grep.backends.cybert_backend import tokenize
+
+            tokens = tokenize(["test line"])
+
+        assert subword_calls == []
+        assert tokens == {"input_ids": [[7, 8, 9]]}
+
+    def test_tokenize_uses_explicit_tg_cybert_vocab_path_file_only(self, monkeypatch, tmp_path):
+        import types
+
+        vocab_file = tmp_path / "vocab.txt"
+        vocab_file.write_text("[PAD]\n[UNK]\n", encoding="utf-8")
+
+        subword_calls = []
+
+        def _fake_subword_tokenize(series, vocab_path, **_kwargs):
+            subword_calls.append((series, vocab_path))
+            return types.SimpleNamespace(input_ids=types.SimpleNamespace(values_host=[[42, 43]]))
+
+        def _fake_series(lines):
+            return lines
+
+        fake_cudf = types.ModuleType("cudf")
+        fake_cudf.Series = _fake_series  # type: ignore[attr-defined]
+        fake_cudf_core = types.ModuleType("cudf.core")
+        fake_subword_mod = types.ModuleType("cudf.core.subword_tokenize")
+        fake_subword_mod.subword_tokenize = _fake_subword_tokenize  # type: ignore[attr-defined]
+        fake_cudf.core = fake_cudf_core  # type: ignore[attr-defined]
+        fake_cudf_core.subword_tokenize = fake_subword_mod  # type: ignore[attr-defined]
+
+        mock_tokenizer = MagicMock()
+        mock_instance = MagicMock()
+        mock_instance.return_value = {"input_ids": [[99]]}
+        mock_tokenizer.from_pretrained.return_value = mock_instance
+        fake_transformers = types.ModuleType("transformers")
+        fake_transformers.AutoTokenizer = mock_tokenizer  # type: ignore[attr-defined]
+
+        with patch.dict(
+            "sys.modules",
+            {
+                "cudf": fake_cudf,
+                "cudf.core": fake_cudf_core,
+                "cudf.core.subword_tokenize": fake_subword_mod,
+                "transformers": fake_transformers,
+            },
+        ):
+            from tensor_grep.backends.cybert_backend import tokenize
+
+            # Directory path must not be passed to subword_tokenize.
+            monkeypatch.setenv("TG_CYBERT_VOCAB_PATH", str(tmp_path))
+            dir_tokens = tokenize(["test line"])
+            assert subword_calls == []
+            assert dir_tokens == {"input_ids": [[99]]}
+
+            # Existing regular file configured via TG_CYBERT_VOCAB_PATH is used.
+            monkeypatch.setenv("TG_CYBERT_VOCAB_PATH", str(vocab_file))
+            file_tokens = tokenize(["test line"])
+            assert len(subword_calls) == 1
+            assert subword_calls[0][1] == str(vocab_file)
+            assert file_tokens == {"input_ids": [[42, 43]]}

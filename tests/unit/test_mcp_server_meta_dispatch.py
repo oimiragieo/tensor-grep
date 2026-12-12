@@ -8,6 +8,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from tests.unit.test_mcp_server_shared import (
+    _EXPECTED_LEGACY_META_TOOL_NAMES,
     _EXPECTED_META_TOOL_NAMES,
     _EXPECTED_SINGLETON_TOOL_NAMES,
     _call_mcp_tool_text,
@@ -109,12 +110,13 @@ def test_tg_mcp_capabilities_reports_bad_native_override(monkeypatch, tmp_path):
 
 
 def test_mcp_legacy_tools_flag_off_by_default_subprocess():
-    """Default (flag unset -> treated as "" -> OFF): 15 compact tools register, and the
+    """Default (flag unset -> treated as "" -> OFF): 14 compact tools register, and the
     capability registry stays exactly in lockstep with the live registry."""
     result = _run_mcp_flag_probe_subprocess({"TG_MCP_LEGACY_TOOLS": ""})
     assert result["legacy_enabled"] is False
     assert result["tool_names"] == result["capability_names"]
-    assert len(result["tool_names"]) == 15
+    assert len(result["tool_names"]) == 14
+    assert "tg_session" not in result["tool_names"]
     assert set(result["tool_names"]) == _EXPECTED_META_TOOL_NAMES | _EXPECTED_SINGLETON_TOOL_NAMES
 
 
@@ -125,24 +127,28 @@ def test_mcp_legacy_tools_flag_on_opt_in_subprocess():
     assert result["legacy_enabled"] is True
     assert result["tool_names"] == result["capability_names"]
     assert len(result["tool_names"]) == 61
-    assert _EXPECTED_META_TOOL_NAMES <= set(result["tool_names"])
+    assert (_EXPECTED_META_TOOL_NAMES | _EXPECTED_LEGACY_META_TOOL_NAMES) <= set(
+        result["tool_names"]
+    )
     assert _EXPECTED_SINGLETON_TOOL_NAMES <= set(result["tool_names"])
     assert "tg_discover_tools" in result["tool_names"]
     assert "tg_coverage" in result["tool_names"]
+    assert "tg_session" in result["tool_names"]
     assert "tg_symbol_defs" in result["tool_names"]
     assert "tg_search" in result["tool_names"]
 
 
 @pytest.mark.parametrize("off_value", ["0", "false", "no", "off", "OFF", "False", "  off  "])
 def test_mcp_legacy_tools_flag_off_deregisters_legacy_tools_subprocess(off_value):
-    """TG_MCP_LEGACY_TOOLS set to a recognized off-token de-registers all 46 legacy tool names,
-    leaving EXACTLY the 10 meta tools + 5 always-on tools (15 total)."""
+    """TG_MCP_LEGACY_TOOLS set to a recognized off-token de-registers all 47 legacy tool names,
+    leaving EXACTLY the 9 always-on meta tools + 5 always-on tools (14 total)."""
     result = _run_mcp_flag_probe_subprocess({"TG_MCP_LEGACY_TOOLS": off_value})
     assert result["legacy_enabled"] is False
     assert result["tool_names"] == result["capability_names"]
-    assert len(result["tool_names"]) == 15
+    assert len(result["tool_names"]) == 14
     assert set(result["tool_names"]) == _EXPECTED_META_TOOL_NAMES | _EXPECTED_SINGLETON_TOOL_NAMES
     for legacy_name in (
+        "tg_session",
         "tg_symbol_defs",
         "tg_search",
         "tg_ast_search",
@@ -1320,12 +1326,14 @@ def test_meta_tool_capabilities_carry_composes_and_actions():
         "tg_checkpoint",
         "tg_rewrite",
     ):
-        entry = mcp_server._MCP_TOOL_CAPABILITIES[name]
+        entry = mcp_server._META_MCP_TOOL_CAPABILITIES[name]
         assert entry["mode"] == "meta"
         assert isinstance(entry["composes"], list) and entry["composes"]
         assert isinstance(entry["actions"], dict) and entry["actions"]
         for action_flags in entry["actions"].values():
             assert {"native_required", "mutation", "embedded_fallback"} <= set(action_flags)
+        if name in mcp_server._META_MCP_TOOLS:
+            assert mcp_server._MCP_TOOL_CAPABILITIES[name]["mode"] == "meta"
 
 
 def test_meta_tool_capabilities_query_index_action_unavailable():
@@ -1339,6 +1347,10 @@ def test_meta_tool_capabilities_query_index_action_unavailable():
 
 
 def test_tg_mcp_capabilities_marks_coverage_session_list_and_audit_history_unavailable():
+    import os
+    import subprocess
+    import sys
+
     from tensor_grep.cli import mcp_server
 
     payload = json.loads(mcp_server.tg_mcp_capabilities())
@@ -1347,12 +1359,31 @@ def test_tg_mcp_capabilities_marks_coverage_session_list_and_audit_history_unava
     assert tools["tg_coverage"]["mode"] == "unavailable"
     assert tools["tg_coverage"]["available"] is False
 
-    assert tools["tg_session"]["actions"]["list"]["available"] is False
-    assert tools["tg_session"]["actions"]["list"]["unavailable_reason"]
-    assert "all session actions" in str(tools["tg_session"]["notes"]).lower()
+    if not mcp_server._legacy_tools_enabled():
+        assert "tg_session" not in tools
 
     assert tools["tg_audit"]["actions"]["history"]["available"] is False
     assert tools["tg_audit"]["actions"]["history"]["unavailable_reason"]
+
+    repo_root = Path(__file__).resolve().parents[2]
+    env = {**os.environ, "TG_MCP_LEGACY_TOOLS": "1", "PYTHONPATH": str(repo_root / "src")}
+    done = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import json; from tensor_grep.cli import mcp_server as m; print(m.tg_mcp_capabilities())",
+        ],
+        env=env,
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        timeout=90,
+        check=True,
+    )
+    legacy_tools = {tool["name"]: tool for tool in json.loads(done.stdout)["tools"]}
+    assert legacy_tools["tg_session"]["actions"]["list"]["available"] is False
+    assert legacy_tools["tg_session"]["actions"]["list"]["unavailable_reason"]
+    assert "all session actions" in str(legacy_tools["tg_session"]["notes"]).lower()
 
 
 def test_meta_tool_capabilities_rewrite_apply_action_is_mutation():
@@ -1380,27 +1411,32 @@ def test_singleton_capabilities_never_gate():
 
 
 def test_meta_and_singleton_tool_names_partition_cleanly():
-    """The 10 meta names, the 5 always-on names, and the 46 legacy names (python-local +
-    embedded-safe + native-required) must be pairwise disjoint and together equal the full
-    default-ON registry -- a name accidentally listed in two groups would double-count or
-    silently shadow in `_build_mcp_tool_capabilities`."""
+    """The 9 default meta names, the 1 legacy-gated meta name (tg_session), the 5 always-on names,
+    and the 46 legacy per-function names (python-local + embedded-safe + native-required) must be
+    pairwise disjoint and together equal the full opt-in registry -- a name accidentally listed in
+    two groups would double-count or silently shadow in `_build_mcp_tool_capabilities`."""
     from tensor_grep.cli import mcp_server
 
     meta = set(mcp_server._META_MCP_TOOLS)
+    legacy_meta = set(mcp_server._LEGACY_META_MCP_TOOLS)
     singletons = set(mcp_server._SINGLETON_MCP_TOOLS)
     legacy = (
         set(mcp_server._PYTHON_LOCAL_MCP_TOOLS)
         | set(mcp_server._EMBEDDED_SAFE_MCP_TOOLS)
         | set(mcp_server._NATIVE_REQUIRED_MCP_TOOLS)
     )
-    assert len(meta) == 10
+    assert len(meta) == 9
+    assert len(legacy_meta) == 1
     assert len(singletons) == 5
     assert len(legacy) == 46
+    assert meta.isdisjoint(legacy_meta)
     assert meta.isdisjoint(singletons)
     assert meta.isdisjoint(legacy)
+    assert legacy_meta.isdisjoint(singletons)
+    assert legacy_meta.isdisjoint(legacy)
     assert singletons.isdisjoint(legacy)
     if mcp_server._legacy_tools_enabled():
-        assert meta | singletons | legacy == set(mcp_server._MCP_TOOL_CAPABILITIES)
+        assert meta | legacy_meta | singletons | legacy == set(mcp_server._MCP_TOOL_CAPABILITIES)
     else:
         assert meta | singletons == set(mcp_server._MCP_TOOL_CAPABILITIES)
 
@@ -1433,14 +1469,15 @@ def test_legacy_tool_descriptions_name_their_covering_meta_tool():
         check=True,
     )
     tools = json.loads(done.stdout)
-    legacy = set(tools) - _EXPECTED_META_TOOL_NAMES - _EXPECTED_SINGLETON_TOOL_NAMES
+    all_meta = _EXPECTED_META_TOOL_NAMES | _EXPECTED_LEGACY_META_TOOL_NAMES
+    legacy = set(tools) - all_meta - _EXPECTED_SINGLETON_TOOL_NAMES
     assert len(legacy) == 46
     for name in legacy:
         desc = tools[name]
         assert desc.endswith(_LEGACY_NOTE_TAIL), name
         match = re.search(r"meta-tool `(tg_\w+)` \(action=(\w+)\)", desc)
         assert match is not None, name
-        assert match.group(1) in _EXPECTED_META_TOOL_NAMES, name
+        assert match.group(1) in all_meta, name
         owners = {
             meta
             for meta, spec in mcp_server._META_MCP_TOOL_CAPABILITIES.items()
@@ -1451,7 +1488,7 @@ def test_legacy_tool_descriptions_name_their_covering_meta_tool():
         meta_actions = mcp_server._META_MCP_TOOL_CAPABILITIES[match.group(1)]["actions"]
         assert match.group(2) in meta_actions, name
         assert desc.count(_LEGACY_NOTE_MARKER) == 1, name
-    for name in _EXPECTED_META_TOOL_NAMES | _EXPECTED_SINGLETON_TOOL_NAMES:
+    for name in all_meta | _EXPECTED_SINGLETON_TOOL_NAMES:
         assert _LEGACY_NOTE_MARKER not in tools[name], name
         assert "TG_MCP_LEGACY_TOOLS=off" not in tools[name], name
 
@@ -1477,4 +1514,4 @@ def test_legacy_note_absent_when_legacy_tools_flag_off_subprocess():
         timeout=90,
     )
     assert done.returncode == 0, done.stderr
-    assert done.stdout.split() == ["15", "0"]
+    assert done.stdout.split() == ["14", "0"]

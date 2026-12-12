@@ -1026,7 +1026,7 @@ jobs:
             exit 0
           fi
           case "$RUNNER_OS" in
-            macOS) brew install ripgrep ;;
+            macOS) HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install --force-bottle ripgrep || true ;;
             Linux)
               for attempt in 1 2 3; do
                 if sudo apt-get update -qq && sudo apt-get install -y -qq ripgrep; then

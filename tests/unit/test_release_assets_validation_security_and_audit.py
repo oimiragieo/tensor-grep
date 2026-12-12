@@ -1,6 +1,7 @@
 """CI uv pins, Dependabot, audit.yml, and security-floor contracts."""
 
 import importlib.util
+import json
 import shlex
 import textwrap
 import tomllib
@@ -238,14 +239,15 @@ def test_ReleaseBootstrap_NetworkInstall_UsesFixedPipBeforeTools() -> None:
         0
     ]
 
-    build_tokens = shlex.split(
-        tomllib.loads(pyproject)["tool"]["semantic_release"]["build_command"]
+    build_command = tomllib.loads(pyproject)["tool"]["semantic_release"]["build_command"]
+    build_tokens = shlex.split(build_command)
+    uv_checksums = json.loads((root / "scripts" / "uv_checksums.json").read_text(encoding="utf-8"))
+    uv_linux_sha = uv_checksums["0.13.4/x86_64-unknown-linux-gnu"]
+    uv_tarball_url = (
+        "https://github.com/astral-sh/uv/releases/download/0.13.4/"
+        "uv-x86_64-unknown-linux-gnu.tar.gz"
     )
 
-    assert build_tokens[build_tokens.index("--no-deps") + 1] == (
-        "pip @ https://files.pythonhosted.org/packages/3f/06/3e4420302363fbb71be3c7f35ce042f54bfca330e3e66b3a2e3c4cca579f/"
-        "pip-26.2.2-py3-none-any.whl#sha256=fd7f4dfa8190e014013b9f08f3e973f4e4c26ffd179a204895533a7254813a70"
-    )
     assert "sh.rustup.rs" not in pyproject
     assert (
         "https://static.rust-lang.org/rustup/archive/1.28.2/x86_64-unknown-linux-gnu/rustup-init"
@@ -253,7 +255,6 @@ def test_ReleaseBootstrap_NetworkInstall_UsesFixedPipBeforeTools() -> None:
     )
     assert "20a06e644b0d9bd2fbdbfd52d42540bdde820ea7df86e92e533c073da0cdd43c" in pyproject
     assert "sha256sum --check --strict" in pyproject
-    build_command = tomllib.loads(pyproject)["tool"]["semantic_release"]["build_command"]
     assert 'RUSTUP_TMP_DIR="$(mktemp -d)"' in build_command
     assert 'RUSTUP_INIT="$RUSTUP_TMP_DIR/rustup-init"' in build_command
     assert 'trap \'rm -f "$RUSTUP_INIT"; rmdir "$RUSTUP_TMP_DIR"\' 0' in build_command
@@ -272,13 +273,21 @@ def test_ReleaseBootstrap_NetworkInstall_UsesFixedPipBeforeTools() -> None:
     assert fixed_pip in rust_core_job
     assert "uv sync --locked --no-dev --no-install-project --extra scan" in rust_core_job
     assert "tg-runtime-deps.txt" not in rust_core_job
-    assert fixed_pip in gpu_workflow
     assert dockerfile.index(
         "python3.12 -m pip install --break-system-packages --no-deps"
     ) < dockerfile.index("python3.12 -m pip install --break-system-packages uv==0.13.4")
-    assert pyproject.index('python -m pip install --no-deps \\"pip @') < pyproject.index(
-        "python -m pip install uv==0.13.4"
-    )
+    for surface_name, surface_text in (
+        ("pyproject.toml semantic_release.build_command", build_command),
+        ("public-gpu-proof.yml", gpu_workflow),
+    ):
+        assert "pip install uv" not in surface_text, surface_name
+        assert uv_tarball_url in surface_text, surface_name
+        assert uv_linux_sha in surface_text, surface_name
+        assert "curl --proto '=https' --tlsv1.2" in surface_text, surface_name
+        assert "sha256sum --check --strict" in surface_text, surface_name
+        assert surface_text.index(uv_tarball_url) < surface_text.rindex(
+            "sha256sum --check --strict"
+        ), surface_name
     assert "--with 'certifi>=2026.10.19'" in audit_workflow
 
 

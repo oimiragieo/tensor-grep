@@ -441,12 +441,7 @@ where
     let canonical_bytes = canonical_manifest_bytes(&manifest)?;
     manifest.manifest_sha256 = Some(sha256_hex(&canonical_bytes));
     if let Some(signing_key_path) = signing_key_path {
-        let key_bytes = std::fs::read(signing_key_path).with_context(|| {
-            format!(
-                "failed to read audit signing key {}",
-                signing_key_path.display()
-            )
-        })?;
+        let key_bytes = read_bounded_regular_key(signing_key_path, 4096)?;
         let mut mac = Hmac::<Sha256>::new_from_slice(&key_bytes)
             .map_err(|_| anyhow::anyhow!("invalid audit signing key"))?;
         mac.update(&canonical_bytes);
@@ -586,17 +581,7 @@ pub(crate) fn verify_audit_manifest_payload(
         }
     }
 
-    let signing_key_path = args
-        .signing_key
-        .as_ref()
-        .map(|path| path.canonicalize())
-        .transpose()
-        .with_context(|| {
-            args.signing_key
-                .as_ref()
-                .map(|path| format!("failed to resolve signing key {}", path.display()))
-                .unwrap_or_default()
-        })?;
+    let signing_key_path = args.signing_key.clone();
     let mut signature_valid = true;
     let signature_kind = manifest
         .signature
@@ -607,22 +592,25 @@ pub(crate) fn verify_audit_manifest_payload(
             signature_valid = false;
             errors.push(format!("Unsupported signature kind: {}", signature.kind));
         } else if let Some(key_path) = signing_key_path.as_deref() {
-            let key_bytes = std::fs::read(key_path).with_context(|| {
-                format!("failed to read audit signing key {}", key_path.display())
-            })?;
-            let mut mac = Hmac::<Sha256>::new_from_slice(&key_bytes)
-                .map_err(|_| anyhow::anyhow!("invalid audit signing key"))?;
-            mac.update(&canonical_bytes);
-            let actual_signature = mac.finalize().into_bytes();
-            let mut actual_signature_hex = String::with_capacity(actual_signature.len() * 2);
-            for byte in actual_signature {
-                actual_signature_hex.push_str(&format!("{byte:02x}"));
-            }
-            if actual_signature_hex != signature.value {
-                signature_valid = false;
-                errors.push(
-                    "Manifest signature does not match the supplied signing key.".to_string(),
-                );
+            match read_bounded_regular_key(key_path, 4096) {
+                Ok(key_bytes) => {
+                    let mut mac = Hmac::<Sha256>::new_from_slice(&key_bytes)
+                        .map_err(|_| anyhow::anyhow!("invalid audit signing key"))?;
+                    mac.update(&canonical_bytes);
+                    let signature_matches = decode_hmac_sha256_hex(&signature.value)
+                        .is_some_and(|decoded| mac.verify_slice(&decoded).is_ok());
+                    if !signature_matches {
+                        signature_valid = false;
+                        errors.push(
+                            "Manifest signature does not match the supplied signing key."
+                                .to_string(),
+                        );
+                    }
+                }
+                Err(err) => {
+                    signature_valid = false;
+                    errors.push(err.to_string());
+                }
             }
         } else {
             // Never derive the verification key from inside the manifest being verified:

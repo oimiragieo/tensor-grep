@@ -21,7 +21,6 @@ from tensor_grep.cli.mcp.server import (
     _DEFAULT_MCP_REPO_SCAN_LIMIT,
     _TG_MCP_SERVER_CONTRACT_VERSION,
     _register_legacy_tool,
-    _register_tool,
 )
 
 AuditAction = _tool_contract.AuditAction
@@ -425,7 +424,7 @@ def tg_session_context(
 _TG_SESSION_ACTIONS_NEEDING_ID = frozenset(_TG_SESSION_ACTIONS) - {"open", "list"}
 
 
-@_register_tool  # type: ignore
+@_register_legacy_tool  # type: ignore
 def tg_session(
     action: SessionAction,
     session_id: str | None = None,

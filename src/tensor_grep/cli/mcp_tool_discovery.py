@@ -43,7 +43,7 @@ tg_impact|Symbol change-impact, blast radius, plan, and rendered bundle.|action,
 tg_query|Text regex, AST structural, whole-repo semantic find, or trigram index search.|action,pattern,query,lang,path,workspace_roots,citations|query search text regex ast find semantic index trigram|0
 tg_context|Ranked edit-planning context pack, edit plan, render, or agent capsule.|action,query,path,max_files,max_tokens,plan_hops,citations|context pack edit plan render agent capsule|0
 tg_explore|Repository orientation and repo map snapshots; doctor is unavailable pending snapshot support.|action,path,max_tokens,max_central_files,with_lsp|explore orient repo map diagnostics gpu devices|0
-tg_session|Unavailable on MCP until session indexes and payloads are read from retained confined snapshots.|action,session_id,query,symbol,file,path,refresh_on_stale|session cache open list show refresh context blast radius importers unavailable|0
+tg_session|Unavailable on MCP until session indexes and payloads are read from retained confined snapshots.|action,session_id,query,symbol,file,path,refresh_on_stale|session cache open list show refresh context blast radius importers unavailable|1
 tg_scan|Run built-in or inline ast-grep security ruleset scans and list rulesets.|action,ruleset,inline_rules,path,language,baseline_path|scan ruleset security lint ast-grep compliance|0
 tg_audit|Verify and diff rewrite manifests and create or verify review bundles; MCP history and checkpoint artifacts are unavailable.|action,manifest_path,previous_manifest,current_manifest,bundle_path|audit manifest verify diff review bundle history unavailable|0
 tg_checkpoint|Unavailable on MCP until checkpoint scope is retained through traversal and restore.|action,checkpoint_id,path,label|checkpoint create list undo unavailable|0
@@ -396,7 +396,7 @@ def _score_entries(
     for entry, bm25, iso in zip(entries, bm25_raw, iso_scores, strict=True):
         bm25_norm = (bm25 / max_bm25) if max_bm25 > 0.0 else 0.0
         score = 0.45 * bm25_norm + 0.55 * iso
-        if not entry.is_legacy and score > 0.0:
+        if not entry.is_legacy and iso >= 0.25:
             score += compact_boost
         combined.append(score)
     return combined, iso_scores

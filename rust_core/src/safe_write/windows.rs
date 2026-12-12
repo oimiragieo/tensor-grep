@@ -481,12 +481,14 @@ pub(super) fn copy_existing_dacl(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn atomic_write<F, H>(
     target: &AnchoredTarget,
     bytes: &[u8],
     before_publish: F,
     durable: bool,
     preserve_permissions: bool,
+    _owner_only: bool,
     replace_existing: bool,
     mut stage_hook: H,
 ) -> Result<(), AtomicPublishError>

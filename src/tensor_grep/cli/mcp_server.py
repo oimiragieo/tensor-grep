@@ -165,6 +165,9 @@ from tensor_grep.cli.mcp.capabilities import (  # noqa: E402
     _EMBEDDED_SAFE_MCP_TOOLS as _EMBEDDED_SAFE_MCP_TOOLS,
 )
 from tensor_grep.cli.mcp.capabilities import (  # noqa: E402
+    _LEGACY_META_MCP_TOOLS as _LEGACY_META_MCP_TOOLS,
+)
+from tensor_grep.cli.mcp.capabilities import (  # noqa: E402
     _MCP_TOOL_CAPABILITIES as _MCP_TOOL_CAPABILITIES,
 )
 from tensor_grep.cli.mcp.capabilities import (  # noqa: E402
@@ -292,9 +295,6 @@ from tensor_grep.cli.mcp.security import (  # noqa: E402
 )
 from tensor_grep.cli.mcp.security import (  # noqa: E402
     _record_generated_audit_manifest as _record_generated_audit_manifest,
-)
-from tensor_grep.cli.mcp.security import (  # noqa: E402
-    _repo_root as _repo_root,
 )
 from tensor_grep.cli.mcp.security import (  # noqa: E402
     _safe_exception_class_name as _safe_exception_class_name,

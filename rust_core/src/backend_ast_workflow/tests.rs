@@ -429,11 +429,15 @@ mod tests {
         };
         let cache_file = orchestrator.get_cache_file();
         fs::create_dir_all(cache_file.parent().unwrap()).unwrap();
+        // Raw unauthenticated JSON must be rejected as a cache miss.
         fs::write(&cache_file, serde_json::to_string(&data).unwrap()).unwrap();
+        assert!(orchestrator.load_cache().unwrap().is_none());
+
+        orchestrator.save_cache(&data).unwrap();
         let loaded = orchestrator
             .load_cache()
             .unwrap()
-            .expect("current-schema cache must be served");
+            .expect("authenticated current-schema cache must be served");
         assert_eq!(loaded.rule_specs[0].patterns.len(), 2);
         assert_eq!(loaded.rule_specs[0].severity, "high");
         assert_eq!(loaded.rule_specs[0].message, "custom message");
@@ -531,6 +535,328 @@ mod tests {
                 .expect("non-finite float severity must parse");
             assert_eq!(spec.severity, expected);
         }
+    }
+
+    fn orchestrator_at(root: &Path) -> AstWorkflowOrchestrator {
+        AstWorkflowOrchestrator {
+            root_dir: root.to_path_buf(),
+            config_path: root.join("sgconfig.yml"),
+        }
+    }
+
+    #[test]
+    fn configured_rule_and_test_dirs_reject_escape_paths() {
+        let root = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        fs::write(root.path().join("sgconfig.yml"), "language: python\n").unwrap();
+        let orchestrator = orchestrator_at(root.path());
+
+        for hostile in [
+            "../outside".to_string(),
+            outside.path().to_string_lossy().into_owned(),
+        ] {
+            let rules = AstProjectConfig {
+                rule_dirs: vec![hostile.clone()],
+                test_dirs: Vec::new(),
+                language: "python".into(),
+            };
+            assert!(orchestrator.discover_rules(&rules).is_err(), "{hostile}");
+
+            let tests = AstProjectConfig {
+                rule_dirs: Vec::new(),
+                test_dirs: vec![hostile.clone()],
+                language: "python".into(),
+            };
+            assert!(orchestrator.discover_tests(&tests).is_err(), "{hostile}");
+        }
+    }
+
+    fn empty_project_data() -> ProjectDataV6 {
+        ProjectDataV6 {
+            project_cfg: serde_json::json!({}),
+            rule_specs: Vec::new(),
+            candidate_files: Vec::new(),
+            test_data: Vec::new(),
+            orchestration_hints: serde_json::json!({}),
+            validation_metadata: ValidationMetadata {
+                rule_files: HashMap::new(),
+                test_files: HashMap::new(),
+                tree_dirs: HashMap::new(),
+            },
+            cache_schema_version: PROJECT_DATA_V6_SCHEMA_VERSION,
+        }
+    }
+
+    #[test]
+    fn save_cache_refuses_preplanted_leaf_symlink() {
+        let root = tempdir().unwrap();
+        fs::write(root.path().join("sgconfig.yml"), "language: python\n").unwrap();
+        let cache_dir = root.path().join(".tg_cache").join("ast");
+        fs::create_dir_all(&cache_dir).unwrap();
+        let outside = root.path().join("outside.json");
+        fs::write(&outside, b"preserve me").unwrap();
+        let cache_file = cache_dir.join("project_data_v6.json");
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &cache_file).unwrap();
+        #[cfg(windows)]
+        if let Err(err) = std::os::windows::fs::symlink_file(&outside, &cache_file) {
+            if err.raw_os_error() == Some(1314) {
+                return;
+            }
+            panic!("failed to create test symlink: {err}");
+        }
+
+        assert!(orchestrator_at(root.path())
+            .save_cache(&empty_project_data())
+            .is_err());
+        assert_eq!(fs::read(&outside).unwrap(), b"preserve me");
+    }
+
+    #[test]
+    fn default_config_refuses_out_of_root_symlink() {
+        let root = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let outside_config = outside.path().join("sgconfig.yml");
+        fs::write(&outside_config, "language: python\n").unwrap();
+        let default_config = root.path().join("sgconfig.yml");
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside_config, &default_config).unwrap();
+        #[cfg(windows)]
+        if let Err(err) = std::os::windows::fs::symlink_file(&outside_config, &default_config) {
+            if err.raw_os_error() == Some(1314) {
+                return;
+            }
+            panic!("failed to create test symlink: {err}");
+        }
+
+        let error = AstWorkflowOrchestrator::new_from(None, root.path())
+            .err()
+            .expect("out-of-root default config symlink must be refused");
+        assert!(error.to_string().contains("escapes the project root"));
+    }
+
+    #[test]
+    fn load_cache_refuses_symlink_leaf_and_out_of_root_cached_paths() {
+        let root = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        fs::write(root.path().join("sgconfig.yml"), "language: python\n").unwrap();
+        let orchestrator = orchestrator_at(root.path());
+        let cache_file = orchestrator.get_cache_file();
+        fs::create_dir_all(cache_file.parent().unwrap()).unwrap();
+        let outside_cache = outside.path().join("cache.json");
+        fs::write(
+            &outside_cache,
+            serde_json::to_vec(&empty_project_data()).unwrap(),
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside_cache, &cache_file).unwrap();
+        #[cfg(windows)]
+        if let Err(err) = std::os::windows::fs::symlink_file(&outside_cache, &cache_file) {
+            if err.raw_os_error() == Some(1314) {
+                return;
+            }
+            panic!("failed to create test symlink: {err}");
+        }
+        assert!(orchestrator.load_cache().unwrap().is_none());
+        fs::remove_file(&cache_file).unwrap();
+
+        let outside_candidate = outside.path().join("outside.py");
+        fs::write(&outside_candidate, "danger()\n").unwrap();
+        let mut candidate_escape = empty_project_data();
+        candidate_escape.candidate_files = vec![outside_candidate.to_string_lossy().into_owned()];
+        fs::write(&cache_file, serde_json::to_vec(&candidate_escape).unwrap()).unwrap();
+        assert!(orchestrator.load_cache().unwrap().is_none());
+
+        let outside_rule = outside.path().join("outside-rule.yml");
+        fs::write(&outside_rule, "id: outside\npattern: danger\n").unwrap();
+        let rule_mtime = fs::metadata(&outside_rule)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+        let mut rule_escape = empty_project_data();
+        rule_escape
+            .validation_metadata
+            .rule_files
+            .insert(outside_rule.to_string_lossy().into_owned(), rule_mtime);
+        fs::write(&cache_file, serde_json::to_vec(&rule_escape).unwrap()).unwrap();
+        assert!(orchestrator.load_cache().unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_endpoint_metadata_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempdir().unwrap();
+        let canonical_root = fs::canonicalize(root.path()).unwrap();
+        let target = publish_worker_endpoint_metadata(&canonical_root, b"secret metadata").unwrap();
+        let mode = target.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        target.remove_file().unwrap();
+    }
+
+    #[test]
+    fn worker_frame_deadline_is_cumulative_across_slow_reads() {
+        use std::io::Write;
+        use std::net::{TcpListener, TcpStream};
+        use std::time::{Duration, Instant};
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(address).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let sender = std::thread::spawn(move || {
+            for _ in 0..10 {
+                if client.write_all(b"{").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+
+        let started = Instant::now();
+        let error = read_worker_request_frame(&mut server, Duration::from_millis(75)).unwrap_err();
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(matches!(
+            error.kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        ));
+        drop(server);
+        sender.join().unwrap();
+    }
+
+    fn invoke_worker(root: &Path, token: &str, request: &[u8]) -> (bool, SessionResponse, String) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::{Shutdown, TcpListener, TcpStream};
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(address).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        client.write_all(request).unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+
+        let mut worker = ResidentAstWorker::new();
+        let stopped = handle_worker_connection(&mut server, root, token, &mut worker).unwrap();
+        drop(server);
+        let mut reader = BufReader::new(client);
+        let mut header = String::new();
+        reader.read_line(&mut header).unwrap();
+        let trimmed = header.trim();
+        let success = trimmed.contains("\"success\":true");
+        let error = trimmed
+            .split("\"error\":\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .map(ToString::to_string);
+        let response = SessionResponse {
+            success,
+            error,
+            body_len: None,
+        };
+        let mut output = String::new();
+        if let Err(error) = reader.read_to_string(&mut output) {
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionReset,
+                "unexpected worker response read error"
+            );
+        }
+        (stopped, response, output)
+    }
+
+    fn authenticated_request(token: &str, request: SessionRequest) -> Vec<u8> {
+        let mut bytes = serde_json::to_vec(&AuthenticatedSessionRequest {
+            token: token.to_string(),
+            request,
+        })
+        .unwrap();
+        bytes.push(b'\n');
+        bytes
+    }
+
+    #[test]
+    fn worker_rejects_unauthenticated_stop_and_oversized_frame() {
+        let root = tempdir().unwrap();
+        let canonical_root = fs::canonicalize(root.path()).unwrap();
+        let (stopped, response, _) = invoke_worker(
+            &canonical_root,
+            "worker-secret",
+            br#"{"command":"stop"}
+"#,
+        );
+        assert!(!stopped);
+        assert_eq!(response.error.as_deref(), Some("unauthorized"));
+
+        let mut oversized = vec![b' '; MAX_WORKER_REQUEST_BYTES];
+        oversized.push(b'\n');
+        let (stopped, response, _) = invoke_worker(&canonical_root, "worker-secret", &oversized);
+        assert!(!stopped);
+        assert!(response
+            .error
+            .as_deref()
+            .is_some_and(|error| error.starts_with("invalid request frame")));
+    }
+
+    #[test]
+    fn worker_confines_paths_and_accepts_authenticated_in_root_request() {
+        let root = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let canonical_root = fs::canonicalize(root.path()).unwrap();
+        let outside_config = outside.path().join("sgconfig.yml");
+        fs::write(&outside_config, "language: python\n").unwrap();
+        let hostile = authenticated_request(
+            "worker-secret",
+            SessionRequest::Scan {
+                config_path: Some(outside_config.to_string_lossy().into_owned()),
+            },
+        );
+        let (_, response, _) = invoke_worker(&canonical_root, "worker-secret", &hostile);
+        assert!(response
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("escapes repository root")));
+
+        let config = root.path().join("sgconfig.yml");
+        fs::create_dir(root.path().join("rules")).unwrap();
+        fs::write(
+            root.path().join("rules").join("danger.yml"),
+            "id: danger\nlanguage: python\npattern: danger\n",
+        )
+        .unwrap();
+        fs::write(root.path().join("sample.py"), "danger()\n").unwrap();
+        fs::write(
+            &config,
+            "ruleDirs: [rules]\ntestDirs: []\nlanguage: python\n",
+        )
+        .unwrap();
+        let valid = authenticated_request(
+            "worker-secret",
+            SessionRequest::Scan {
+                config_path: Some(config.to_string_lossy().into_owned()),
+            },
+        );
+        let (_, response, output) = invoke_worker(&canonical_root, "worker-secret", &valid);
+        assert!(response.success, "worker scan failed: {response:?}");
+        assert_eq!(
+            response.error, None,
+            "authenticated in-root request rejected"
+        );
+        assert!(
+            output.contains("[scan] rule=danger lang=python matches=1 files=1"),
+            "expected scan output missing: {output}"
+        );
+        assert!(
+            output.contains("Scan completed. rules=1 matched_rules=1 total_matches=1"),
+            "expected scan summary missing: {output}"
+        );
     }
 }
 

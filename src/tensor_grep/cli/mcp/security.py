@@ -10,7 +10,6 @@ import re
 import subprocess
 import sys
 from collections.abc import Iterator
-from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, overload
 
@@ -66,21 +65,10 @@ else:
     _self = _McpServerModuleProxy()
 
 
-def _repo_root() -> Path:
-    return Path(__file__).resolve().parents[3]
-
-
-@lru_cache(maxsize=1)
 def _json_output_version() -> int:
-    main_rs = _repo_root() / "rust_core" / "src" / "main.rs"
-    try:
-        match = re.search(
-            r"const\s+JSON_OUTPUT_VERSION\s*:\s*u32\s*=\s*(\d+)\s*;",
-            main_rs.read_text(encoding="utf-8"),
-        )
-    except OSError:
-        match = None
-    return int(match.group(1)) if match else 1
+    from tensor_grep.core.result import JSON_OUTPUT_VERSION
+
+    return JSON_OUTPUT_VERSION
 
 
 def _envelope_base(

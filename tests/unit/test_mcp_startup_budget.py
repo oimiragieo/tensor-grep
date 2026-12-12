@@ -64,7 +64,7 @@ def test_import_mcp_server_submodule_defers_heavy_modules() -> None:
     assert json.loads(proc.stdout)["loaded"] == []
 
 
-def test_import_mcp_server_facade_defers_heavy_modules_and_lists_15_tools() -> None:
+def test_import_mcp_server_facade_defers_heavy_modules_and_lists_14_tools() -> None:
     probe = (
         "import asyncio, json, sys, tensor_grep.cli.mcp_server as ms\n"
         f"forbidden = {_FORBIDDEN_STARTUP_MODULES!r}\n"
@@ -83,7 +83,7 @@ def test_import_mcp_server_facade_defers_heavy_modules_and_lists_15_tools() -> N
     )
     data = json.loads(proc.stdout)
     assert data["loaded"] == []
-    assert data["tool_count"] == 15
+    assert data["tool_count"] == 14
 
 
 def _start_stdout_reader(stream: IO[bytes]) -> tuple[queue.Queue[bytes], threading.Thread]:
@@ -210,7 +210,7 @@ def test_cold_mcp_stdio_initialize_and_tools_list_within_budget() -> None:
         tools_payload = json.loads(tools_line.decode("utf-8"))
         assert tools_payload["id"] == 2
         tools = tools_payload["result"]["tools"]
-        assert len(tools) == 15
+        assert len(tools) == 14
 
         proc.stdin.close()
         exit_code = proc.wait(timeout=5.0)
@@ -249,7 +249,7 @@ def test_legacy_tools_env_registers_full_legacy_surface() -> None:
     )
     data = json.loads(proc.stdout)
     assert data["tool_count"] == 61
-    assert data["tool_count"] > 15
+    assert data["tool_count"] > 14
     assert {"tg_repo_map", "tg_symbol_defs", "tg_rewrite_plan"}.issubset(data["tools"])
 
 

@@ -232,6 +232,7 @@ fn atomic_prepublication_stage_faults_clean_temp_and_preserve_valid_old_json() {
                 |_| Ok(()),
                 true,
                 true,
+                false,
                 true,
                 |stage| {
                     if stage == failed_stage {
@@ -276,6 +277,7 @@ fn atomic_parent_sync_fault_is_published_and_keeps_valid_new_json() {
             |_| Ok(()),
             true,
             true,
+            false,
             true,
             |stage| {
                 if stage == AtomicPublishStage::ParentSync {
@@ -665,6 +667,7 @@ fn atomic_security_preservation_survives_postpublication_failure_and_rollback() 
             |_| Ok(()),
             true,
             true,
+            false,
             true,
             |stage| {
                 if stage == AtomicPublishStage::ParentSync {
@@ -724,6 +727,7 @@ fn atomic_replace_refuses_regular_leaf_swapped_at_last_prepublication_hook() {
             |_| Ok(()),
             false,
             false,
+            false,
             true,
             |stage| {
                 if stage == AtomicPublishStage::Replace {
@@ -759,6 +763,7 @@ fn atomic_create_does_not_replace_a_leaf_created_after_identity_validation() {
         .atomic_write_inner(
             br#"{"owner":"ours"}"#,
             |_| Ok(()),
+            false,
             false,
             false,
             true,

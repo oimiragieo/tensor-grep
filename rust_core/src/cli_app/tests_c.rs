@@ -1299,3 +1299,156 @@ fn early_positional_ripgrep_args_reject_structured_and_force_cpu_shapes() {
     assert!(parse_early_positional_ripgrep_args(&structured).is_none());
     assert!(parse_early_positional_ripgrep_args(&force_cpu).is_none());
 }
+
+fn signed_audit_manifest_value(key: &[u8]) -> serde_json::Value {
+    let mut manifest = serde_json::json!({
+        "kind": "rewrite-audit-manifest",
+        "previous_manifest_sha256": null,
+    });
+    let canonical = serde_json::to_vec_pretty(&manifest).unwrap();
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).unwrap();
+    mac.update(&canonical);
+    let signature = mac.finalize().into_bytes();
+    let signature_hex = signature
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let object = manifest.as_object_mut().unwrap();
+    object.insert(
+        "manifest_sha256".to_string(),
+        serde_json::Value::String(sha256_hex(&canonical)),
+    );
+    object.insert(
+        "signature".to_string(),
+        serde_json::json!({
+            "kind": "hmac-sha256",
+            "key_path": "informational-only",
+            "value": signature_hex,
+        }),
+    );
+    manifest
+}
+
+fn verify_test_manifest(
+    manifest_path: &Path,
+    key_path: &Path,
+) -> anyhow::Result<AuditManifestVerifyJson> {
+    verify_audit_manifest_payload(&AuditVerifyArgs {
+        manifest_path: manifest_path.to_path_buf(),
+        signing_key: Some(key_path.to_path_buf()),
+        previous_manifest: None,
+        json: true,
+    })
+}
+
+#[test]
+fn audit_manifest_hmac_verify_accepts_valid_and_rejects_hostile_hex() {
+    let dir = tempfile::tempdir().unwrap();
+    let key_path = dir.path().join("audit.key");
+    let manifest_path = dir.path().join("manifest.json");
+    let key = b"bounded-test-key";
+    std::fs::write(&key_path, key).unwrap();
+
+    let valid = signed_audit_manifest_value(key);
+    std::fs::write(&manifest_path, serde_json::to_vec_pretty(&valid).unwrap()).unwrap();
+    assert!(
+        verify_test_manifest(&manifest_path, &key_path)
+            .unwrap()
+            .checks
+            .signature_valid
+    );
+
+    let valid_hex = valid["signature"]["value"].as_str().unwrap();
+    let mut flipped = decode_hmac_sha256_hex(valid_hex).unwrap();
+    flipped[0] ^= 1;
+    let flipped_hex = flipped
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    for hostile in [flipped_hex, "é".to_string(), "not-hex".to_string()] {
+        let mut candidate = valid.clone();
+        candidate["signature"]["value"] = serde_json::Value::String(hostile);
+        std::fs::write(
+            &manifest_path,
+            serde_json::to_vec_pretty(&candidate).unwrap(),
+        )
+        .unwrap();
+        let result = verify_test_manifest(&manifest_path, &key_path).unwrap();
+        assert!(!result.checks.signature_valid);
+        assert!(!result.valid);
+    }
+}
+
+#[test]
+fn audit_manifest_verify_rejects_oversized_signing_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let key_path = dir.path().join("oversized.key");
+    let manifest_path = dir.path().join("manifest.json");
+    let key = vec![b'k'; 4097];
+    std::fs::write(&key_path, &key).unwrap();
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&signed_audit_manifest_value(&key)).unwrap(),
+    )
+    .unwrap();
+
+    let result = verify_test_manifest(&manifest_path, &key_path).unwrap();
+    assert!(!result.checks.signature_valid);
+    assert!(!result.valid);
+    assert!(result
+        .errors
+        .iter()
+        .any(|error| error.contains("exceeds 4096 byte limit")));
+}
+
+#[test]
+fn audit_manifest_sign_rejects_oversized_signing_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let key_path = dir.path().join("oversized-sign.key");
+    let manifest_path = dir.path().join("manifest.json");
+    std::fs::write(&key_path, vec![b'k'; 4097]).unwrap();
+
+    let prepared_target = (
+        tensor_grep_rs::safe_write::AnchoredTarget::open(&manifest_path).unwrap(),
+        None,
+    );
+    let before_hashes = BTreeMap::new();
+    let error = write_audit_manifest_for_plan(AuditManifestWriteInput {
+        path: &manifest_path,
+        prepared_target,
+        lang: "python",
+        root_path: dir.path().to_str().unwrap(),
+        edits: &[],
+        plan_total_edits: 0,
+        checkpoint: None,
+        validation: None,
+        before_hashes: &before_hashes,
+        signing_key_path: Some(&key_path),
+    })
+    .unwrap_err();
+    assert!(error.to_string().contains("exceeds 4096 byte limit"));
+}
+
+#[test]
+fn audit_signing_key_reader_rejects_symlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let real_key = dir.path().join("real.key");
+    let link_key = dir.path().join("link.key");
+    std::fs::write(&real_key, b"bounded-test-key").unwrap();
+
+    #[cfg(unix)]
+    let created = std::os::unix::fs::symlink(&real_key, &link_key);
+    #[cfg(windows)]
+    let created = std::os::windows::fs::symlink_file(&real_key, &link_key);
+
+    if created.is_err() {
+        return;
+    }
+
+    let error = read_bounded_regular_key(&link_key, 4096).unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.contains("not a regular file") || message.contains("failed to open"),
+        "unexpected symlink error: {message}"
+    );
+}

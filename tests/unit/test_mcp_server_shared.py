@@ -931,12 +931,12 @@ _EXPECTED_META_TOOL_NAMES = {
     "tg_query",
     "tg_context",
     "tg_explore",
-    "tg_session",
     "tg_scan",
     "tg_audit",
     "tg_checkpoint",
     "tg_rewrite",
 }
+_EXPECTED_LEGACY_META_TOOL_NAMES = {"tg_session"}
 _EXPECTED_SINGLETON_TOOL_NAMES = {
     "tg_mcp_capabilities",
     "tg_classify_logs",

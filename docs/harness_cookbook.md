@@ -241,7 +241,7 @@ Recommended consumer behavior:
 
 ## End-to-End MCP Flow
 
-By default (`TG_MCP_LEGACY_TOOLS=0`, contract `1.37.0`), `tg mcp` exposes **15 compact tools** (10 task-shaped meta-tools + 4 always-on tools + `tg_discover_tools`). Prefer the compact meta-tools and `tg_batch` chaining below; set `TG_MCP_LEGACY_TOOLS=1` only when an older client needs the 46 gated legacy tool names (61 tools total).
+By default (`TG_MCP_LEGACY_TOOLS=0`, contract `1.38.0`), `tg mcp` exposes **14 compact tools** (9 task-shaped meta-tools + 4 always-on tools + `tg_discover_tools`). Prefer the compact meta-tools and `tg_batch` chaining below; set `TG_MCP_LEGACY_TOOLS=1` only when an older client needs the 47 gated legacy tool names (`tg_session` plus 46 per-function tools; 61 tools total).
 
 Default compact MCP chain:
 
@@ -297,7 +297,7 @@ tg_audit_manifest_verify(manifest_path="rewrite-audit.json")
 Recommended consumer behavior:
 
 1. call `tg_mcp_capabilities` before picking rewrite/index tools in PyPI or sandboxed installs
-2. prefer the 15-tool default surface (`tg_explore`, `tg_navigate`, `tg_context`, `tg_impact`, `tg_query`, `tg_batch`, `tg_rewrite`, `tg_audit`, `tg_checkpoint`) to minimize tool-schema token overhead
+2. prefer the 14-tool default surface (`tg_explore`, `tg_navigate`, `tg_context`, `tg_impact`, `tg_query`, `tg_batch`, `tg_rewrite`, `tg_audit`, `tg_checkpoint`) to minimize tool-schema token overhead
 3. preserve machine-readable envelopes from each tool instead of scraping prose
 4. treat `native-required` tools as unavailable unless `native_tg.available = true`
 5. inspect `native_required_options` before calling `tg_rewrite(action="apply", ...)` / `tg_rewrite_apply`; `verify`, `audit_manifest`, `audit_signing_key`, `lint_cmd`, and `test_cmd` require standalone native `tg`
@@ -603,11 +603,11 @@ Read stdout line-by-line and parse each row independently.
 
 Use MCP when the consumer speaks tool calls instead of shelling out directly.
 
-Default 15-tool compact surface (`TG_MCP_LEGACY_TOOLS=0`, contract `1.30.0`):
+Default 14-tool compact surface (`TG_MCP_LEGACY_TOOLS=0`, contract `1.38.0`):
 
 - Always-on: `tg_mcp_capabilities`, `tg_batch`, `tg_classify_logs`, `tg_discover_tools`
-- Task-shaped meta-tools (`action=...`): `tg_explore`, `tg_query`, `tg_navigate`, `tg_impact`, `tg_context`, `tg_session`, `tg_scan`, `tg_rewrite`, `tg_audit`, `tg_checkpoint`
-- Legacy 61-tool compatibility names (opt-in with `TG_MCP_LEGACY_TOOLS=1`): `tg_repo_map`, `tg_context_pack`, `tg_edit_plan`, `tg_symbol_defs`, `tg_symbol_source`, `tg_symbol_impact`, `tg_symbol_refs`, `tg_symbol_callers`, `tg_session_open`, `tg_session_list`, `tg_session_show`, `tg_session_refresh`, `tg_session_context`, `tg_agent_capsule`, `tg_checkpoint_create`, `tg_checkpoint_list`, `tg_checkpoint_undo`, `tg_index_search`, `tg_rewrite_plan`, `tg_rewrite_apply`, `tg_rewrite_diff`, `tg_audit_manifest_verify`.
+- Task-shaped meta-tools (`action=...`): `tg_explore`, `tg_query`, `tg_navigate`, `tg_impact`, `tg_context`, `tg_scan`, `tg_rewrite`, `tg_audit`, `tg_checkpoint`
+- Legacy 61-tool compatibility names (opt-in with `TG_MCP_LEGACY_TOOLS=1`): `tg_session`, `tg_repo_map`, `tg_context_pack`, `tg_edit_plan`, `tg_symbol_defs`, `tg_symbol_source`, `tg_symbol_impact`, `tg_symbol_refs`, `tg_symbol_callers`, `tg_session_open`, `tg_session_list`, `tg_session_show`, `tg_session_refresh`, `tg_session_context`, `tg_agent_capsule`, `tg_checkpoint_create`, `tg_checkpoint_list`, `tg_checkpoint_undo`, `tg_index_search`, `tg_rewrite_plan`, `tg_rewrite_apply`, `tg_rewrite_diff`, `tg_audit_manifest_verify`.
 
 Example flow:
 

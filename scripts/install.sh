@@ -3,7 +3,7 @@
 set -e
 
 ORIGINAL_DIR="$(pwd)"
-PINNED_RELEASE_VERSION="1.142.0"
+PINNED_RELEASE_VERSION="2.1.11"
 INSTALL_CHANNEL="${TENSOR_GREP_CHANNEL:-stable}"
 REQUESTED_VERSION="${TENSOR_GREP_VERSION:-}"
 VERIFY_COSIGN="${TENSOR_GREP_VERIFY_COSIGN:-auto}"
@@ -17,7 +17,7 @@ Usage:
   install.sh [OPTIONS]
 
 Options:
-  -v, --version <VER>   Install a specific version-pinned release (e.g. 1.142.0)
+  -v, --version <VER>   Install a specific version-pinned release (e.g. 2.1.11)
       --verify-cosign   Require Cosign Sigstore bundle verification (fails if cosign missing)
       --no-verify-cosign Skip Cosign bundle verification (SHA-256 still enforced)
   -h, --help            Show this help message and exit
@@ -37,7 +37,7 @@ while [ "$#" -gt 0 ]; do
             ;;
         -v|--version)
             if [ "$#" -lt 2 ] || [ -z "$2" ]; then
-                echo "ERROR: --version requires a value (e.g. 1.142.0)" >&2
+                echo "ERROR: --version requires a value (e.g. 2.1.11)" >&2
                 exit 1
             fi
             REQUESTED_VERSION="$2"
@@ -145,9 +145,10 @@ _verify_cosign_bundle() {
             echo "      ERROR: --verify-cosign requested but 'cosign' is not installed." >&2
             return 1
         fi
+        echo "      WARNING: 'cosign' not found in PATH; skipping Cosign Sigstore signature verification (SHA-256 checksum still enforced). Pass --verify-cosign or set TENSOR_GREP_VERIFY_COSIGN=1 to enforce." >&2
         return 0
     fi
-    if ! curl -fLsS "$bundle_url" -o "$bundle_path"; then
+    if ! curl --proto '=https' --tlsv1.2 -fsSL "$bundle_url" -o "$bundle_path"; then
         echo "      ERROR: Failed to download Sigstore bundle from $bundle_url" >&2
         return 1
     fi
@@ -232,7 +233,7 @@ esac
 uv_url="https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-${uv_triple}.tar.gz"
 uv_tmp="$(mktemp -d)"
 UV_TMP_DIR="${uv_tmp}"
-if ! curl -fLsS "${uv_url}" -o "${uv_tmp}/uv.tar.gz"; then
+if ! curl --proto '=https' --tlsv1.2 -fsSL "${uv_url}" -o "${uv_tmp}/uv.tar.gz"; then
     echo "ERROR: failed to download uv archive from ${uv_url}" >&2
     rm -rf "${uv_tmp}"; exit 1
 fi
@@ -353,7 +354,7 @@ esac
 if [ -n "$INSTALLED_VERSION" ]; then
     NATIVE_CHECKSUMS_FILE="$STAGING_INSTALL_DIR/bin/CHECKSUMS.txt"
     NATIVE_CHECKSUMS_URL="https://github.com/oimiragieo/tensor-grep/releases/download/v${INSTALLED_VERSION}/CHECKSUMS.txt"
-    if ! curl -fLsS "$NATIVE_CHECKSUMS_URL" -o "$NATIVE_CHECKSUMS_FILE"; then
+    if ! curl --proto '=https' --tlsv1.2 -fsSL "$NATIVE_CHECKSUMS_URL" -o "$NATIVE_CHECKSUMS_FILE"; then
         NATIVE_CHECKSUMS_FILE=""
         echo "      Could not fetch CHECKSUMS.txt; native front door will be skipped (Python fallback)." >&2
     fi
@@ -387,7 +388,7 @@ if [ -n "$INSTALLED_VERSION" ]; then
         fi
         NATIVE_URL="https://github.com/oimiragieo/tensor-grep/releases/download/v${INSTALLED_VERSION}/${NATIVE_ASSET}"
         echo "      Downloading native tg front door asset flavor ${NATIVE_FLAVOR}: $NATIVE_ASSET"
-        if curl -fL "$NATIVE_URL" -o "$STAGING_NATIVE_BINARY.tmp"; then
+        if curl --proto '=https' --tlsv1.2 -fsSL "$NATIVE_URL" -o "$STAGING_NATIVE_BINARY.tmp"; then
             if ! _verify_native_asset "$STAGING_NATIVE_BINARY.tmp" "$NATIVE_CHECKSUMS_FILE" "$NATIVE_ASSET"; then
                 rm -f "$STAGING_NATIVE_BINARY.tmp"
                 if [ "$NATIVE_FLAVOR" = "nvidia" ]; then

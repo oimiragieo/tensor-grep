@@ -304,7 +304,7 @@ pub(crate) fn validate_run_args(args: &RunArgs) -> anyhow::Result<()> {
     if (args.lint_cmd.is_some() || args.test_cmd.is_some()) && !args.apply && !args.interactive {
         anyhow::bail!("--lint-cmd and --test-cmd require --apply or --interactive");
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, unix)))]
     if args.apply && (args.lint_cmd.is_some() || args.test_cmd.is_some()) {
         anyhow::bail!(
             "native --lint-cmd/--test-cmd apply validation requires Windows process-tree containment"
@@ -1020,17 +1020,25 @@ fn wait_validation_child(
     }
 }
 
-fn terminate_validation_process_tree(
+pub(crate) fn terminate_validation_process_tree(
     job_handle: tensor_grep_rs::win_job::JobHandle,
-    _process_group_id: u32,
+    process_group_id: u32,
 ) -> io::Result<()> {
     #[cfg(windows)]
     drop(job_handle);
     #[cfg(not(windows))]
     let _ = job_handle;
+    #[cfg(not(unix))]
+    let _ = process_group_id;
     #[cfg(unix)]
     {
-        let result = unsafe { libc::killpg(_process_group_id as i32, libc::SIGKILL) };
+        if process_group_id == 0 || process_group_id > i32::MAX as u32 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid validation process group id: {process_group_id}"),
+            ));
+        }
+        let result = unsafe { libc::killpg(process_group_id as i32, libc::SIGKILL) };
         if result != 0 {
             let error = io::Error::last_os_error();
             if error.raw_os_error() != Some(libc::ESRCH) {
@@ -1090,7 +1098,7 @@ pub(crate) fn run_validation_command(
         };
     };
 
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, unix)))]
     {
         let _ = (program, args, working_dir, timeout_ms);
         ValidationCommandResult {
@@ -1104,11 +1112,12 @@ pub(crate) fn run_validation_command(
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     {
-        // Drain both pipes on reader threads while the main thread enforces the deadline. The child
-        // starts in a Windows deny-breakaway kill-on-close job so cleanup covers descendants, not only
-        // the direct process.
+        // Drain both pipes on reader threads while the main thread enforces the deadline. Windows
+        // starts the child in a deny-breakaway kill-on-close job; Unix places the child in its own
+        // process group (`pgid == child.id()`) so `killpg` terminates descendants on timeout, and
+        // Linux also arms `PR_SET_PDEATHSIG` so the direct child receives SIGKILL if the parent dies.
         // SENTINEL RETIREMENT (2026-08-01 backlog campaign, mirrors apply_policy.py): no `--`
         // separator here either -- `program`/`args` are an operator-authored complete validation
         // command, not our flags plus an untrusted positional, so the CWE-88 argv-sentinel census
@@ -1130,10 +1139,47 @@ pub(crate) fn run_validation_command(
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
 
-        let (job_handle, mut child) = match tensor_grep_rs::win_job::spawn_in_kill_on_close_job(
+        #[cfg(windows)]
+        let spawned = tensor_grep_rs::win_job::spawn_in_kill_on_close_job(
             &mut command,
             tensor_grep_rs::win_job::JobBreakawayPolicy::DenyBreakaway,
-        ) {
+        );
+
+        #[cfg(unix)]
+        let spawned = {
+            use std::os::unix::process::CommandExt;
+
+            command.process_group(0);
+            #[cfg(target_os = "linux")]
+            {
+                let parent_pid = unsafe { libc::getpid() };
+                // SAFETY: `prctl`, `getppid`, and `_exit` are async-signal-safe syscalls with no
+                // heap allocation, so invoking them in `pre_exec` after `fork()` is safe.
+                unsafe {
+                    command.pre_exec(move || {
+                        if libc::prctl(
+                            libc::PR_SET_PDEATHSIG,
+                            libc::SIGKILL as libc::c_ulong,
+                            0 as libc::c_ulong,
+                            0 as libc::c_ulong,
+                            0 as libc::c_ulong,
+                        ) != 0
+                        {
+                            return Err(io::Error::last_os_error());
+                        }
+                        if libc::getppid() != parent_pid {
+                            libc::_exit(127);
+                        }
+                        Ok(())
+                    });
+                }
+            }
+            command
+                .spawn()
+                .map(|child| (tensor_grep_rs::win_job::JobHandle, child))
+        };
+
+        let (job_handle, mut child) = match spawned {
             Ok(spawned) => spawned,
             Err(error) => {
                 return ValidationCommandResult {

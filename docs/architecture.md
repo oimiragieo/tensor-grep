@@ -67,7 +67,7 @@ underlying services, while their public input and output contracts are documente
 the [harness API](harness_api.md). Running an MCP server does not by itself grant a
 client permission to apply every proposed change.
 
-By default, `tg mcp` starts an `MCPServer` (`mcp>=2`) exposing 15 compact tools (set `TG_MCP_LEGACY_TOOLS=1` for the full 61-tool legacy surface; `tg_discover_tools` searches the full catalog, and `tg_batch` chains multi-step pipelines). The registered tool list is
+By default, `tg mcp` starts an `MCPServer` (`mcp>=2`) exposing 14 compact tools (set `TG_MCP_LEGACY_TOOLS=1` for the full 61-tool legacy surface; `tg_discover_tools` searches the full catalog, and `tg_batch` chains multi-step pipelines). The registered tool list is
 the source of truth; clients can discover it through MCP, and the
 [API reference](harness_api.md#mcp-tool-responses) describes the available operations.
 
@@ -114,7 +114,7 @@ size-capped; applications must bound input when they need a resource limit.
 | `src/tensor_grep/cli/routers/` | Python CLI command routers (`typer>=0.26` compatible) |
 | `src/tensor_grep/cli/navigation/` | Symbol lookup, callers, refs, and blast-radius handlers |
 | `src/tensor_grep/cli/agent/` | Orientation, context capsules, edit-plan, and `prepare` workflows |
-| `src/tensor_grep/cli/mcp/` | Modular `MCPServer` (`mcp>=2`) 15-tool compact surface and `tg_batch` |
+| `src/tensor_grep/cli/mcp/` | Modular `MCPServer` (`mcp>=2`) 14-tool compact surface and `tg_batch` |
 | `src/tensor_grep/cli/state/` | Sessions, rollback checkpoints, and `.tg_cache/` state management |
 | `src/tensor_grep/backends/` | Backend interfaces and implementations |
 | `src/tensor_grep/core/` | Shared Python core logic |
