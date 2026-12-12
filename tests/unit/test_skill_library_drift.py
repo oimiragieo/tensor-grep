@@ -17,6 +17,7 @@ PUBLIC_SKILLS = {
     "tensor-grep-add-language",
     "tensor-grep-validation-and-qa",
     "tensor-grep-docs-and-writing",
+    "tensor-grep-security-boundaries",
 }
 PUBLIC_FILES = {f".claude/skills/{name}/SKILL.md" for name in PUBLIC_SKILLS} | {
     ".claude/skills/tensor-grep/REFERENCE.md",

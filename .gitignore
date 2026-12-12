@@ -129,6 +129,7 @@ MEMORY.md
 !/.claude/skills/tensor-grep-add-language/
 !/.claude/skills/tensor-grep-validation-and-qa/
 !/.claude/skills/tensor-grep-docs-and-writing/
+!/.claude/skills/tensor-grep-security-boundaries/
 /.claude/skills/*/*
 !/.claude/skills/*/SKILL.md
 !/.claude/skills/tensor-grep/REFERENCE.md

@@ -18,3 +18,4 @@ These reviewed public skills live in `.claude/skills/`:
 - `tensor-grep-add-language` — language support registration.
 - `tensor-grep-validation-and-qa` — testing and reproducible validation.
 - `tensor-grep-docs-and-writing` — public documentation maintenance.
+- `tensor-grep-security-boundaries` — cache HMACs, key DACLs, confinement, IPC, and transport security.

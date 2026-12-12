@@ -36,14 +36,16 @@ full candidate lists.
 ## Distinguish stored state
 
 - `.tg_cache/manifest_v1.json` is the HMAC-signed unified cache manifest, and `.tg_cache/.gitignore` keeps rebuildable cache artifacts untracked.
-- `.tg_cache/index_v1/` holds native trigram index files (`*.tg_index`, with legacy root `.tg_index` compatibility).
-- `.tg_cache/ast/` holds rebuildable AST project data.
+- `.tg_cache/index_v1/` holds native trigram index files (`*.tg_index`, authenticated via per-user OS-CSPRNG `machine_key`, with legacy root `.tg_index` compatibility).
+- `.tg_cache/ast/` holds rebuildable AST project data (including `project_data_v6.json` and `SWHForest` `SWHF2` caches authenticated with the per-user `machine_key`).
 - `.tg_cache/symbols_v1/` holds content-addressed symbol products and SQLite generation metadata;
   repository-map builds reconcile bounded content, including same-mtime edits.
 - `.tg_cache/graph_v1/tdad_tests.sqlite3` holds the confined TDAD source-to-test graph cache.
 - `.tensor-grep/sessions/` holds reusable context snapshots.
 - `.tensor-grep/checkpoints/` holds recovery data and must not be cleared as cache.
+- Per-user private keys (`machine_key` and Ed25519 evidence signing keys) live in OS user state with owner-only permissions (`0600` on Unix / owner-only DACL on Windows), never inside the repository checkout.
 
 Read [cache management](../../../docs/runbooks/cache-management.md) before
-changing cleanup behavior. Preserve compatibility or document an explicit
+changing cleanup behavior, and follow [tensor-grep-security-boundaries](../tensor-grep-security-boundaries/SKILL.md)
+whenever modifying cache authentication, key readers, loopback IPC, or subprocess containment. Preserve compatibility or document an explicit
 migration whenever persistent data or public responses change.

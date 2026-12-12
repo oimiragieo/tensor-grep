@@ -1,8 +1,16 @@
 # tensor-grep documentation
 
-`tensor-grep` (`tg`) helps you search text and code, inspect relationships between symbols, and prepare bounded context for a code change. Start with the [first-search guide](getting-started.md) if you are new to the command line, or [Upgrading (v1.x to v2.0)](migration-v2.md) if you are moving from `v1.x`.
+`tensor-grep` (`tg`) helps you search text and code, inspect relationships between symbols, and prepare bounded context for a code change. Start with the [first-search user guide](getting-started.md) if you are new to `tg` or to command-line code analysis, or [Upgrading (v1.x to v2.0)](migration-v2.md) if you are moving from `v1.x`.
 
 Run `tg --help` for the **12-command core workflow** (`search`, `find`, `run`, `scan`, `orient`, `defs`, `callers`, `blast-radius`, `prepare`, `diff-impact`, `checkpoint`, `mcp`), or `tg --help-all` for the full command list. Planning and orientation commands default to concise plain text and accept `--json` (or `--json --compact` for `<= 4 KB` payloads) for automation.
+
+## Recommended reading path (new users & junior analysts)
+
+1. **[Installation](installation.md)** — pick the right install channel for your OS, verify `tg --version`, and run `tg doctor --fast --json`.
+2. **[User guide & first search](getting-started.md)** — follow the 4-layer mental model, practice project, annotated JSON field guide, day-1 cheat sheet, and plain-English safety overview.
+3. **[Architecture](architecture.md)** — see which engine runs for each command and where local caches, sessions, and rollback checkpoints live.
+4. **[Cache management](runbooks/cache-management.md)** — learn which local folders are safe to rebuild (`.tg_cache/`) vs. which hold recovery data (`.tensor-grep/checkpoints/`).
+5. **[Automation recipes](harness_cookbook.md)** & **[Contracts](CONTRACTS.md)** — integrate `tg` into scripts, CI review bundles, or MCP coding assistants.
 
 ## Choose a task
 
