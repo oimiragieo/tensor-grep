@@ -231,10 +231,15 @@ fn read_machine_secret(dir: &AnchoredDirectory) -> Result<Option<[u8; MACHINE_SE
     };
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = file.metadata()?.permissions().mode();
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = file.metadata()?;
+        let uid = unsafe { libc::geteuid() };
+        if meta.uid() != uid {
+            anyhow::bail!("machine secret file is not owned by current user");
+        }
+        let mode = meta.permissions().mode();
         if mode & 0o077 != 0 {
-            anyhow::bail!("machine secret file permissions are too permissive: {mode:o}");
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
     }
     let mut bytes = Vec::with_capacity(MACHINE_SECRET_LEN + 1);

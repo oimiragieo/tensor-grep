@@ -693,8 +693,9 @@ pub(super) fn ast_rule_member_patterns(rule: &AstRuleSpec) -> Vec<String> {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct AuthenticatedProjectCache {
-    payload_json: String,
-    mac_hex: String,
+    #[serde(flatten)]
+    payload: ProjectDataV6,
+    cache_mac_hex: String,
 }
 
 fn serialize_authenticated_project_cache(
@@ -704,19 +705,19 @@ fn serialize_authenticated_project_cache(
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
 
-    let payload_json = serde_json::to_string(data)?;
+    let payload_bytes = serde_json::to_vec(data)?;
     let mut mac =
         Hmac::<Sha256>::new_from_slice(mac_key).map_err(|_| anyhow::anyhow!("invalid MAC key"))?;
-    mac.update(payload_json.as_bytes());
+    mac.update(&payload_bytes);
     let tag = mac.finalize().into_bytes();
-    let mut mac_hex = String::with_capacity(64);
+    let mut cache_mac_hex = String::with_capacity(64);
     for byte in tag {
         use std::fmt::Write as _;
-        let _ = write!(&mut mac_hex, "{byte:02x}");
+        let _ = write!(&mut cache_mac_hex, "{byte:02x}");
     }
     let envelope = AuthenticatedProjectCache {
-        payload_json,
-        mac_hex,
+        payload: data.clone(),
+        cache_mac_hex,
     };
     Ok(serde_json::to_vec_pretty(&envelope)?)
 }
@@ -726,8 +727,8 @@ fn verify_authenticated_project_cache(content: &[u8], mac_key: &[u8; 32]) -> Opt
     use sha2::Sha256;
 
     let envelope: AuthenticatedProjectCache = serde_json::from_slice(content).ok()?;
-    let encoded = envelope.mac_hex.as_bytes();
-    if encoded.len() != 64 || !envelope.mac_hex.is_ascii() {
+    let encoded = envelope.cache_mac_hex.as_bytes();
+    if encoded.len() != 64 || !envelope.cache_mac_hex.is_ascii() {
         return None;
     }
     let mut expected = [0u8; 32];
@@ -744,8 +745,9 @@ fn verify_authenticated_project_cache(content: &[u8], mac_key: &[u8; 32]) -> Opt
         };
         expected[idx] = (hi << 4) | lo;
     }
+    let payload_bytes = serde_json::to_vec(&envelope.payload).ok()?;
     let mut mac = Hmac::<Sha256>::new_from_slice(mac_key).ok()?;
-    mac.update(envelope.payload_json.as_bytes());
+    mac.update(&payload_bytes);
     mac.verify_slice(&expected).ok()?;
-    serde_json::from_str(&envelope.payload_json).ok()
+    Some(envelope.payload)
 }
