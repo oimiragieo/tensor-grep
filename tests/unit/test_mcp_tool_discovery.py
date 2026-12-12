@@ -33,22 +33,25 @@ def _list_tools_subprocess(env_overrides: dict[str, str] | None = None) -> list[
 
 def test_compact_mcp_list_tools_advertises_compact_surface() -> None:
     names = _list_tools_subprocess({"TG_MCP_LEGACY_TOOLS": "0"})
-    assert len(names) == 15
+    assert len(names) == 14
     assert "tg_discover_tools" in names
     assert "tg_mcp_capabilities" in names
     assert "tg_navigate" in names
+    assert "tg_session" not in names
     assert "tg_symbol_defs" not in names
 
 
 def test_default_mcp_surface_uses_compact_tools_and_legacy_opt_in() -> None:
     default_names = _list_tools_subprocess()
-    assert len(default_names) == 15
+    assert len(default_names) == 14
     assert "tg_discover_tools" in default_names
+    assert "tg_session" not in default_names
     assert "tg_symbol_defs" not in default_names
 
     legacy_names = _list_tools_subprocess({"TG_MCP_LEGACY_TOOLS": "1"})
     assert len(legacy_names) == 61
     assert "tg_discover_tools" in legacy_names
+    assert "tg_session" in legacy_names
     assert "tg_symbol_defs" in legacy_names
     assert "tg_search" in legacy_names
 
@@ -132,7 +135,7 @@ def test_compact_mcp_list_tools_payload_under_20kb_budget() -> None:
         check=True,
     )
     info = json.loads(done.stdout)
-    assert info["count"] == 15
+    assert info["count"] == 14
     assert info["has_output_schema"] is True
     assert info["bytes"] < 20_000
 
@@ -180,6 +183,7 @@ def test_tg_discover_tools_includes_state_preconditions_and_next_steps() -> None
     open_payload = json.loads(mcp_server.tg_discover_tools("open cached session", limit=5))
     open_by_name = {tool["name"]: tool for tool in open_payload["tools"]}
     assert "tg_session" in open_by_name
+    assert open_by_name["tg_session"]["legacy_opt_in_env"] == "TG_MCP_LEGACY_TOOLS=1"
     assert open_by_name["tg_session"]["requires_session"] is False
     session_actions = set(open_by_name["tg_session"]["session_actions_requiring_session"])
     assert {"open", "list"}.isdisjoint(session_actions)

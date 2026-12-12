@@ -155,7 +155,7 @@ Only pass `--allow-broad-generated-scan` when the generated/cache/dependency tre
 
 ## Core CLI Workflows
 
-`tg --help` shows the **12-command core workflow** (`search`, `find`, `run`, `scan`, `orient`, `defs`, `callers`, `blast-radius`, `prepare`, `diff-impact`, `checkpoint`, `mcp`). Run `tg --help-all` for all commands. Planning and orientation commands default to human-readable plain text when `--json` is omitted. `tg mcp` exposes 15 compact tools by default (including `tg_batch` step pipelines; `TG_MCP_LEGACY_TOOLS=1` for all 61). Modular Wave 8 sources live under `src/tensor_grep/cli/{routers,navigation,agent,mcp,state}/` and `rust_core/src/{cli_app,native_search}/`.
+`tg --help` shows the **12-command core workflow** (`search`, `find`, `run`, `scan`, `orient`, `defs`, `callers`, `blast-radius`, `prepare`, `diff-impact`, `checkpoint`, `mcp`). Run `tg --help-all` for all commands. Planning and orientation commands default to human-readable plain text when `--json` is omitted. `tg mcp` exposes 14 compact tools by default (including `tg_batch` step pipelines; `TG_MCP_LEGACY_TOOLS=1` for all 61). Modular Wave 8 sources live under `src/tensor_grep/cli/{routers,navigation,agent,mcp,state}/` and `rust_core/src/{cli_app,native_search}/`.
 
 | Task | Command |
 | --- | --- |

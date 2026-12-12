@@ -88,7 +88,8 @@ async def _stdio_protocol_roundtrip() -> None:
 
             listed = await session.list_tools()
             tool_names = {tool.name for tool in listed.tools}
-            assert len(listed.tools) == 15
+            assert len(listed.tools) == 14
+            assert "tg_session" not in tool_names
             assert {
                 "tg_mcp_capabilities",
                 "tg_discover_tools",
@@ -183,6 +184,7 @@ async def _stdio_legacy_tools_roundtrip() -> None:
                 "tg_mcp_capabilities",
                 "tg_rulesets",
                 "tg_search",
+                "tg_session",
                 "tg_navigate",
                 "tg_rewrite",
                 "tg_query",

@@ -95,26 +95,46 @@ def test_direct_call_tool_external_path_redacted(capsys):
     assert "path confinement refusal" in captured.err
 
 
-def test_direct_call_tool_session_open_get_session_poison_sanitized(tmp_path, monkeypatch, capsys):
+def test_direct_call_tool_session_open_get_session_poison_sanitized(tmp_path):
     """MCP session creation fails closed until source bytes remain retained."""
+    import os
+    import subprocess
+    from pathlib import Path
 
-    from tensor_grep.cli import mcp_server
-
-    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
     poison = r"SEC007_GET_SESSION_POISON_SECRET"
-    with patch("tensor_grep.cli.session_store.get_session", side_effect=RuntimeError(poison)):
-        from mcp import types
-
-        res = asyncio.run(
-            mcp_server.mcp.call_tool("tg_session", {"action": "open", "path": str(tmp_path)})
-        )
-        content = res.content if isinstance(res, types.CallToolResult) else res[0]
-        text = content[0].text
-        assert poison not in text
-        payload = json.loads(text)
-        assert payload["error"]["code"] == "unsupported_option"
-        captured = capsys.readouterr()
-        assert poison not in captured.err
+    repo_root = Path(__file__).resolve().parents[2]
+    env = {
+        **os.environ,
+        "TG_MCP_LEGACY_TOOLS": "1",
+        "TG_MCP_ROOT": str(tmp_path),
+        "PYTHONPATH": str(repo_root / "src"),
+    }
+    script = (
+        "import asyncio, json\n"
+        "from unittest.mock import patch\n"
+        "from mcp import types\n"
+        "from tensor_grep.cli import mcp_server\n"
+        f"poison = {poison!r}\n"
+        f"path = {str(tmp_path)!r}\n"
+        "with patch('tensor_grep.cli.session_store.get_session', side_effect=RuntimeError(poison)):\n"
+        "    res = asyncio.run(mcp_server.mcp.call_tool('tg_session', {'action': 'open', 'path': path}))\n"
+        "    content = res.content if isinstance(res, types.CallToolResult) else res[0]\n"
+        "    print(content[0].text)\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        timeout=90,
+        check=True,
+    )
+    text = done.stdout
+    assert poison not in text
+    payload = json.loads(text)
+    assert payload["error"]["code"] == "unsupported_option"
+    assert poison not in done.stderr
 
 
 def test_direct_call_tool_rewrite_diff_subprocess_poison_sanitized(tmp_path, monkeypatch, capsys):

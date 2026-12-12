@@ -202,12 +202,13 @@ def test_tg_mcp_capabilities_summary_under_3072_bytes() -> None:
     assert payload["mcp_contract_version"] == mcp_server._TG_MCP_SERVER_CONTRACT_VERSION
     assert isinstance(payload["cli_version"], str) and payload["cli_version"]
     assert isinstance(payload["native_available"], bool)
-    assert isinstance(payload["meta_tools"], list) and len(payload["meta_tools"]) == 10
+    assert isinstance(payload["meta_tools"], list) and len(payload["meta_tools"]) == 9
+    assert "tg_session" not in payload["meta_tools"]
     assert isinstance(payload["legacy_tools_enabled"], bool)
     assert "tools" not in payload
 
     full_payload = json.loads(mcp_server.tg_mcp_capabilities(summary=False))
-    assert isinstance(full_payload["tools"], list) and len(full_payload["tools"]) >= 15
+    assert isinstance(full_payload["tools"], list) and len(full_payload["tools"]) >= 14
 
 
 def test_build_capabilities_summary_enforces_3072_byte_cap() -> None:
@@ -457,3 +458,64 @@ def test_compact_mcp_json_result_prioritizes_compact_budget_omissions_in_extreme
     ]
     assert zero_entries and zero_entries[0]["section"] == "primary_target"
     assert zero_entries[0]["omitted_count"] == 1
+
+
+def test_mcp_security_json_output_version_and_compact_session_hygiene(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    import subprocess
+    import sys
+
+    from tensor_grep.cli.mcp import security as mcp_security
+    from tensor_grep.core import result as core_result
+
+    assert mcp_security._json_output_version() == core_result.JSON_OUTPUT_VERSION
+
+    sentinel = 4242
+    monkeypatch.setattr(core_result, "JSON_OUTPUT_VERSION", sentinel)
+    monkeypatch.setattr(
+        Path,
+        "read_text",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("no rust_core in wheel")),
+    )
+    assert mcp_security._json_output_version() == sentinel
+
+    repo_root = Path(__file__).resolve().parents[2]
+    probe = (
+        "import asyncio, json; from tensor_grep.cli import mcp_server as m; "
+        "tools = asyncio.run(m.mcp.list_tools()); "
+        "payload = [t.model_dump(mode='json', by_alias=True, exclude_none=True) for t in tools]; "
+        "raw = json.dumps({'tools': payload}).encode('utf-8'); "
+        "print(json.dumps({'names': [t.name for t in tools], 'bytes': len(raw)}))"
+    )
+
+    default_env = {**os.environ, "PYTHONPATH": str(repo_root / "src")}
+    default_env.pop("TG_MCP_LEGACY_TOOLS", None)
+    default_done = subprocess.run(
+        [sys.executable, "-c", probe],
+        env=default_env,
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        timeout=90,
+        check=True,
+    )
+    default_info = json.loads(default_done.stdout)
+    assert "tg_session" not in default_info["names"]
+    assert len(default_info["names"]) == 14
+    assert int(default_info["bytes"]) < 12 * 1024
+
+    legacy_env = {**default_env, "TG_MCP_LEGACY_TOOLS": "1"}
+    legacy_done = subprocess.run(
+        [sys.executable, "-c", probe],
+        env=legacy_env,
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        timeout=90,
+        check=True,
+    )
+    legacy_info = json.loads(legacy_done.stdout)
+    assert "tg_session" in legacy_info["names"]
+    assert len(legacy_info["names"]) == 61

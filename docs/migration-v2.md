@@ -12,8 +12,8 @@ This guide walks you through upgrading `tensor-grep` (`tg`) from the `v1.x` line
    - Planning and orientation commands such as `tg prepare`, `tg orient`, and `tg edit-plan` now emit concise human-readable text when `--json` is omitted.
    - Scripts and AI harnesses should pass `--json` (or `--json --compact` for a bounded `<= 4,000`-byte JSON payload).
 
-3. **Compact 15-tool MCP surface (`mcp>=2.0.0`)**
-   - `tg mcp` now runs on `mcp>=2` (`MCPServer`) and exposes **15 compact tools** (`< 12 KB` tool catalog) by default, including `tg_batch` step pipelines (`$prev.<field>`, `$steps[i].<field>`, `return_final_only=True`).
+3. **Compact 14-tool MCP surface (`mcp>=2.0.0`)**
+   - `tg mcp` now runs on `mcp>=2` (`MCPServer`) and exposes **14 compact tools** (`< 12 KB` tool catalog) by default, including `tg_batch` step pipelines (`$prev.<field>`, `$steps[i].<field>`, `return_final_only=True`).
    - Legacy clients that expect all 61 individual tool names can set `TG_MCP_LEGACY_TOOLS=1`.
 
 4. **Unified `.tg_cache/` and automatic `.gitignore`**

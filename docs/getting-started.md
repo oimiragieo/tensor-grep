@@ -19,7 +19,7 @@ Think of `tg` as four progressive layers built into one local command-line tool:
 1. **Text & ranked search (`tg search`, `tg find`):** Fast literal/regex search over logs and source files, optional warm trigram indexing (`tg search --index`), local hybrid BM25+RRF keyword ranking (`tg find --hybrid`), and semantic search (`tg search --semantic`, which automatically discloses a hybrid/BM25 fallback when no dense embedding model is installed).
 2. **Structural code search (`tg run`, `tg scan`):** Parses source code into an Abstract Syntax Tree (AST) so you can match code shapes like `print($VALUE)` or run security/lint rulesets without fragile regexes. On large Windows repositories, `tg` automatically batches file lists to stay within OS command-line limits.
 3. **Code understanding & impact (`tg orient`, `tg defs`, `tg callers`, `tg blast-radius`, `tg diff-impact`, `tg codemap`):** Maps central files, traces who calls a symbol, previews a code map without writing files (`tg codemap --dry-run` / `--no-write`), and measures which callers and tests your Git diff affects.
-4. **Safe edits & AI integration (`tg prepare`, `tg checkpoint`, `tg session`, `tg mcp`):** Builds bounded (`<= 4 KB` with `--compact`) edit-readiness capsules, saves per-file rollback checkpoints before edits, caches reusable local sessions, and exposes a 15-tool compact MCP server for coding assistants.
+4. **Safe edits & AI integration (`tg prepare`, `tg checkpoint`, `tg session`, `tg mcp`):** Builds bounded (`<= 4 KB` with `--compact`) edit-readiness capsules, saves per-file rollback checkpoints before edits, caches reusable local sessions, and exposes a 14-tool compact MCP server for coding assistants.
 
 ## Install and check the command
 
@@ -208,7 +208,7 @@ If you use an editor or coding assistant that speaks **MCP** (Model Context Prot
 tg mcp
 ```
 
-- By default, `tg mcp` exposes **15 compact tools** (10 task-shaped meta-tools such as `tg_explore`, `tg_navigate`, `tg_context`, `tg_impact`, `tg_query`, `tg_rewrite`, and `tg_audit`, plus always-on helpers `tg_mcp_capabilities`, `tg_batch`, `tg_classify_logs`, and `tg_discover_tools`). This keeps the tool catalog small (`< 12 KB`) so assistants spend fewer tokens choosing tools.
+- By default, `tg mcp` exposes **14 compact tools** (9 task-shaped meta-tools such as `tg_explore`, `tg_navigate`, `tg_context`, `tg_impact`, `tg_query`, `tg_rewrite`, and `tg_audit`, plus always-on helpers `tg_mcp_capabilities`, `tg_batch`, `tg_classify_logs`, and `tg_discover_tools`). This keeps the tool catalog small (`< 12 KB`) so assistants spend fewer tokens choosing tools.
 - Set `TG_MCP_LEGACY_TOOLS=1` only if an older client expects all 61 individual legacy tool names.
 - Use `tg_batch(queries=[...])` to chain multiple read-only step objects in one call (pass steps via `queries`, not `steps`; reference earlier outputs with `$prev.<field>` or `$steps[i].<field>`, and set `return_final_only=True` to return just the final answer):
 

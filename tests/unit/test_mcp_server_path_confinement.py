@@ -1432,11 +1432,36 @@ def test_confinement_exempt_allowlist_has_no_unused_entries():
     schema -- otherwise a stale allowlist entry could mask a real future gap. (inline_rules
     shipped as a real tg_ruleset_scan param in audit #95 Part 2; no forward-looking
     reservation remains.)"""
+    import subprocess
+    import sys
+
     from tensor_grep.cli import mcp_server
 
     all_param_names: set[str] = set()
     for tool in asyncio.run(mcp_server.mcp.list_tools()):
         all_param_names.update(tool.input_schema.get("properties", {}))
+    if not mcp_server._legacy_tools_enabled():
+        repo_root = Path(__file__).resolve().parents[2]
+        env = {**os.environ, "TG_MCP_LEGACY_TOOLS": "1", "PYTHONPATH": str(repo_root / "src")}
+        done = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import asyncio, json; from tensor_grep.cli import mcp_server as m; "
+                    "names = sorted({p for t in asyncio.run(m.mcp.list_tools()) "
+                    "for p in t.input_schema.get('properties', {})}); "
+                    "print(json.dumps(names))"
+                ),
+            ],
+            env=env,
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=90,
+            check=True,
+        )
+        all_param_names.update(json.loads(done.stdout))
 
     stale = set(CONFINEMENT_EXEMPT) - all_param_names
     assert not stale, f"CONFINEMENT_EXEMPT has stale/unused entries: {sorted(stale)}"
