@@ -1043,6 +1043,24 @@ pub struct AnchoredDirectory {
 
 #[cfg(unix)]
 impl AnchoredDirectory {
+    pub(crate) fn with_exclusive_lock<T>(
+        &self,
+        f: impl FnOnce() -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        use std::os::unix::io::AsRawFd;
+        let fd = self
+            .handles
+            .last()
+            .ok_or_else(|| anyhow::anyhow!("anchored directory has no open descriptor"))?
+            .as_raw_fd();
+        if unsafe { libc::flock(fd, libc::LOCK_EX) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let result = f();
+        let _ = unsafe { libc::flock(fd, libc::LOCK_UN) };
+        result
+    }
+
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
@@ -1102,6 +1120,12 @@ pub struct AnchoredDirectory {
 
 #[cfg(windows)]
 impl AnchoredDirectory {
+    pub(crate) fn with_exclusive_lock<T>(
+        &self,
+        f: impl FnOnce() -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        f()
+    }
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         use std::path::Component;
         let mut current = PathBuf::new();

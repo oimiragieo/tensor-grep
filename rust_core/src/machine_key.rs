@@ -254,38 +254,6 @@ fn read_machine_secret(dir: &AnchoredDirectory) -> Result<Option<[u8; MACHINE_SE
     Ok(Some(secret))
 }
 
-#[cfg(unix)]
-fn with_rotation_lock<T>(dir: &AnchoredDirectory, f: impl FnOnce() -> Result<T>) -> Result<T> {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-
-    let lock_path = dir.path().join(".machine_hmac.key.lock");
-    let lock_file = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(&lock_path)?;
-    let meta = lock_file.metadata()?;
-    let uid = unsafe { libc::geteuid() };
-    if !meta.is_file() || meta.uid() != uid || meta.permissions().mode() & 0o077 != 0 {
-        anyhow::bail!("machine key rotation lock has unexpected type, owner, or permissions");
-    }
-    // SAFETY: valid open regular-file descriptor owned by current user at 0600.
-    if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    let result = f();
-    let _ = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN) };
-    result
-}
-
-#[cfg(not(unix))]
-fn with_rotation_lock<T>(_dir: &AnchoredDirectory, f: impl FnOnce() -> Result<T>) -> Result<T> {
-    f()
-}
-
 fn load_or_create_from(dir: &AnchoredDirectory) -> Result<[u8; MACHINE_SECRET_LEN]> {
     if let Some(secret) = read_machine_secret(dir)? {
         return Ok(secret);
@@ -294,12 +262,12 @@ fn load_or_create_from(dir: &AnchoredDirectory) -> Result<[u8; MACHINE_SECRET_LE
     let target = dir.target(OsStr::new(MACHINE_SECRET_FILE))?;
     match target.publish_atomic_new_owner_only(&fresh) {
         Ok(()) => Ok(fresh),
-        Err(err) => with_rotation_lock(dir, || {
+        Err(err) => dir.with_exclusive_lock(|| {
             if let Some(existing) = read_machine_secret(dir)? {
                 return Ok(existing);
             }
             // Existing file was permissive/untrusted (returned Ok(None)); serialize rotation under
-            // the exclusive lock so competing rotators never overwrite each other's fresh 0600 key.
+            // an exclusive flock on the anchored directory fd so competing rotators never race.
             let fresh_target = dir.target(OsStr::new(MACHINE_SECRET_FILE))?;
             fresh_target
                 .publish_atomic_owner_only(&fresh)
