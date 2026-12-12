@@ -35,6 +35,8 @@ manifest in `scripts/uv_checksums.json`. Only the binary from that verified arch
 pip/uv users should follow the [Python security team's upgrade instructions](https://discuss.python.org/t/information-for-python-users-regarding-emudhra-emsign-ca-certificate-security-incident/109576).
 The installer keeps this bootstrap binary in its temporary directory and removes it when installation exits; it does not install a separate `uv` or `uvx` command in `~/.local/bin`.
 
+When reinstalling or upgrading into `~/.tensor-grep`, `install.sh` and `install.ps1` replace only the managed `.venv` and `bin` subdirectories inside `~/.tensor-grep` and preserve persistent user data such as `keys/`, `models/`, `runtimes/`, `runtime-selection.json`, and custom subdirectories in place (including on rollback).
+
 ## Install the Python package
 
 Install from PyPI with either `pip` or `uv`:

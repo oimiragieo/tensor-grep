@@ -688,14 +688,32 @@ function Clear-TensorGrepUvCache {
 function Restore-PreviousManagedInstall {
     param(
         [Parameter(Mandatory = $true)][string]$installDir,
-        [Parameter(Mandatory = $true)][string]$backupInstallDir
+        [Parameter(Mandatory = $true)][string]$backupInstallDir,
+        [switch]$PreserveUnbacked
     )
 
+    $managedSubdirs = @(".venv", "bin")
     if (!(Test-Path -LiteralPath $backupInstallDir)) {
         return
     }
-    Remove-Item -LiteralPath $installDir -Recurse -Force -ErrorAction SilentlyContinue
-    Move-Item -LiteralPath $backupInstallDir -Destination $installDir -Force
+    if (!(Test-Path -LiteralPath $installDir)) {
+        New-Item -ItemType Directory -Path $installDir -Force | Out-Null
+    }
+    foreach ($sub in $managedSubdirs) {
+        $targetSub = Join-Path $installDir $sub
+        $backupSub = Join-Path $backupInstallDir $sub
+        if (Test-Path -LiteralPath $backupSub) {
+            if (Test-Path -LiteralPath $targetSub) {
+                Remove-Item -LiteralPath $targetSub -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            Move-Item -LiteralPath $backupSub -Destination $targetSub -Force
+        } elseif (-not $PreserveUnbacked) {
+            if (Test-Path -LiteralPath $targetSub) {
+                Remove-Item -LiteralPath $targetSub -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+    Remove-Item -LiteralPath $backupInstallDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 function Commit-StagedManagedInstall {
@@ -705,15 +723,43 @@ function Commit-StagedManagedInstall {
         [Parameter(Mandatory = $true)][string]$backupInstallDir
     )
 
-    Remove-Item -LiteralPath $backupInstallDir -Recurse -Force -ErrorAction SilentlyContinue
-    if (Test-Path -LiteralPath $installDir) {
-        Move-Item -LiteralPath $installDir -Destination $backupInstallDir
-    }
-    try {
-        Move-Item -LiteralPath $stagingInstallDir -Destination $installDir
+    $managedSubdirs = @(".venv", "bin")
+    if (Test-Path -LiteralPath $backupInstallDir) {
         Remove-Item -LiteralPath $backupInstallDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if (!(Test-Path -LiteralPath $installDir)) {
+        New-Item -ItemType Directory -Path $installDir -Force | Out-Null
+    }
+    New-Item -ItemType Directory -Path $backupInstallDir -Force | Out-Null
+    $promotionStarted = $false
+    try {
+        foreach ($sub in $managedSubdirs) {
+            $currentSub = Join-Path $installDir $sub
+            $backupSub = Join-Path $backupInstallDir $sub
+            if (Test-Path -LiteralPath $currentSub) {
+                Move-Item -LiteralPath $currentSub -Destination $backupSub -ErrorAction Stop
+            }
+        }
+        $promotionStarted = $true
+        foreach ($sub in $managedSubdirs) {
+            $stagedSub = Join-Path $stagingInstallDir $sub
+            $targetSub = Join-Path $installDir $sub
+            if (Test-Path -LiteralPath $stagedSub) {
+                Move-Item -LiteralPath $stagedSub -Destination $targetSub -ErrorAction Stop
+            }
+        }
+        if (Test-Path -LiteralPath $backupInstallDir) {
+            Remove-Item -LiteralPath $backupInstallDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        if (Test-Path -LiteralPath $stagingInstallDir) {
+            Remove-Item -LiteralPath $stagingInstallDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
     } catch {
-        Restore-PreviousManagedInstall -installDir $installDir -backupInstallDir $backupInstallDir
+        if ($promotionStarted) {
+            Restore-PreviousManagedInstall -installDir $installDir -backupInstallDir $backupInstallDir
+        } else {
+            Restore-PreviousManagedInstall -installDir $installDir -backupInstallDir $backupInstallDir -PreserveUnbacked
+        }
         throw
     }
 }

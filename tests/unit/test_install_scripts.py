@@ -410,8 +410,11 @@ def test_install_ps1_should_stage_install_before_replacing_existing_managed_dir(
     assert '$backupInstallDir = "$installDir.previous"' in content
     assert "Set-Location $stagingInstallDir" in content
     assert "Set-Location -Path $env:USERPROFILE" in content
-    assert "Move-Item -LiteralPath $installDir -Destination $backupInstallDir" in content
-    assert "Move-Item -LiteralPath $stagingInstallDir -Destination $installDir" in content
+    assert '$managedSubdirs = @(".venv", "bin")' in content
+    assert "Move-Item -LiteralPath $currentSub -Destination $backupSub" in content
+    assert "Move-Item -LiteralPath $stagedSub -Destination $targetSub" in content
+    assert "Move-Item -LiteralPath $installDir -Destination $backupInstallDir" not in content
+    assert "Move-Item -LiteralPath $stagingInstallDir -Destination $installDir" not in content
     assert "Restore-PreviousManagedInstall" in content
     assert "Write-AsciiFile -Path $stagingFrontdoorCmdPath" in content
     staged_frontdoor_write_index = content.index("Write-AsciiFile -Path $stagingFrontdoorCmdPath")
@@ -419,6 +422,7 @@ def test_install_ps1_should_stage_install_before_replacing_existing_managed_dir(
         "Commit-StagedManagedInstall `", staged_frontdoor_write_index
     )
     assert "Remove-Item -Recurse -Force $installDir" not in content
+    assert "Remove-Item -LiteralPath $installDir" not in content
 
 
 def test_install_sh_should_target_native_frontdoor_instead_of_venv_console_script():
@@ -572,8 +576,11 @@ def test_install_sh_should_stage_install_before_replacing_existing_managed_dir()
     assert 'BACKUP_INSTALL_DIR="$INSTALL_DIR.previous"' in content
     assert 'cd "$STAGING_INSTALL_DIR"' in content
     assert 'cd "$HOME"' in content
-    assert 'mv "$INSTALL_DIR" "$BACKUP_INSTALL_DIR"' in content
-    assert 'mv "$STAGING_INSTALL_DIR" "$INSTALL_DIR"' in content
+    assert 'MANAGED_SUBDIRS=(".venv" "bin")' in content
+    assert 'mv "$INSTALL_DIR/$sub" "$BACKUP_INSTALL_DIR/$sub"' in content
+    assert 'mv "$STAGING_INSTALL_DIR/$sub" "$INSTALL_DIR/$sub"' in content
+    assert 'mv "$INSTALL_DIR" "$BACKUP_INSTALL_DIR"' not in content
+    assert 'mv "$STAGING_INSTALL_DIR" "$INSTALL_DIR"' not in content
     assert "restore_previous_install" in content
     assert 'cat > "$STAGING_INSTALL_DIR/bin/tg"' in content
     staged_frontdoor_write_index = content.index('cat > "$STAGING_INSTALL_DIR/bin/tg"')
@@ -581,6 +588,7 @@ def test_install_sh_should_stage_install_before_replacing_existing_managed_dir()
         "commit_staged_install", staged_frontdoor_write_index
     )
     assert 'rm -rf "$INSTALL_DIR"\nmkdir -p "$INSTALL_DIR"' not in content
+    assert 'rm -rf "$INSTALL_DIR"' not in content
 
 
 def test_install_sh_should_refresh_managed_lsp_providers_via_frontdoor():
@@ -1094,4 +1102,368 @@ def test_install_ps1_enforces_tls12_https_urls_and_warns_when_cosign_missing(
     assert (
         "HTTP:True,EX_REDIRECT:True,DOWNGRADE:True,HTTP_CALLED:False,LOOP:True,STRICT:True"
         in proc.stdout
+    )
+
+
+def _extract_sh_function(content: str, name: str) -> str:
+    match = re.search(rf"^{re.escape(name)}\(\)\s*\{{.*?^\}}", content, re.MULTILINE | re.DOTALL)
+    assert match is not None, f"Could not extract bash function {name} from scripts/install.sh"
+    return match.group(0)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows PowerShell execution")
+def test_install_ps1_commit_and_rollback_preserve_persistent_user_data(tmp_path: Path) -> None:
+    pwsh = shutil.which("pwsh") or shutil.which("powershell")
+    if not pwsh:
+        pytest.skip("PowerShell not available")
+
+    install_ps1 = ROOT / "scripts" / "install.ps1"
+
+    fresh_root = tmp_path / "fresh"
+    fresh_install = fresh_root / ".tensor-grep"
+    fresh_staging = fresh_root / ".tensor-grep.installing"
+    fresh_backup = fresh_root / ".tensor-grep.previous"
+    (fresh_staging / ".venv").mkdir(parents=True)
+    (fresh_staging / "bin").mkdir(parents=True)
+    (fresh_staging / ".venv" / "new.txt").write_text("v1-venv", encoding="utf-8")
+    (fresh_staging / "bin" / "new.txt").write_text("v1-bin", encoding="utf-8")
+
+    upgrade_root = tmp_path / "upgrade"
+    upgrade_install = upgrade_root / ".tensor-grep"
+    upgrade_staging = upgrade_root / ".tensor-grep.installing"
+    upgrade_backup = upgrade_root / ".tensor-grep.previous"
+    for rel, text in (
+        (".venv/old.txt", "v1-venv"),
+        ("bin/old.txt", "v1-bin"),
+        ("keys/evidence_ed25519.key", "PRIVATE-KEY-BYTES"),
+        ("models/potion-code-16M/w.bin", "MODEL-WEIGHTS"),
+        ("custom/note.txt", "USER-NOTE"),
+    ):
+        path = upgrade_install / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    (upgrade_staging / ".venv").mkdir(parents=True)
+    (upgrade_staging / "bin").mkdir(parents=True)
+    (upgrade_staging / ".venv" / "new.txt").write_text("v2-venv", encoding="utf-8")
+    (upgrade_staging / "bin" / "new.txt").write_text("v2-bin", encoding="utf-8")
+
+    promo_root = tmp_path / "promo_fail"
+    promo_install = promo_root / ".tensor-grep"
+    promo_staging = promo_root / ".tensor-grep.installing"
+    promo_backup = promo_root / ".tensor-grep.previous"
+    for rel, text in (
+        (".venv/old.txt", "v1-venv"),
+        ("bin/old.txt", "v1-bin"),
+        ("keys/evidence_ed25519.key", "PRIVATE-KEY-BYTES"),
+        ("models/potion-code-16M/w.bin", "MODEL-WEIGHTS"),
+        ("custom/note.txt", "USER-NOTE"),
+    ):
+        path = promo_install / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    (promo_staging / ".venv").mkdir(parents=True)
+    (promo_staging / "bin").mkdir(parents=True)
+    (promo_staging / ".venv" / "new.txt").write_text("v2-venv", encoding="utf-8")
+    (promo_staging / "bin" / "new.txt").write_text("v2-bin", encoding="utf-8")
+
+    backup_root = tmp_path / "backup_fail"
+    backup_install = backup_root / ".tensor-grep"
+    backup_staging = backup_root / ".tensor-grep.installing"
+    backup_backup = backup_root / ".tensor-grep.previous"
+    for rel, text in (
+        (".venv/old.txt", "v1-venv"),
+        ("bin/old.txt", "v1-bin"),
+        ("keys/evidence_ed25519.key", "PRIVATE-KEY-BYTES"),
+        ("models/potion-code-16M/w.bin", "MODEL-WEIGHTS"),
+        ("custom/note.txt", "USER-NOTE"),
+    ):
+        path = backup_install / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    (backup_staging / ".venv").mkdir(parents=True)
+    (backup_staging / "bin").mkdir(parents=True)
+    (backup_staging / ".venv" / "new.txt").write_text("v2-venv", encoding="utf-8")
+    (backup_staging / "bin" / "new.txt").write_text("v2-bin", encoding="utf-8")
+
+    harness = tmp_path / "commit_rollback_harness.ps1"
+    harness.write_text(
+        f"""
+$ErrorActionPreference = 'Stop'
+$tokens = $null
+$errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile('{install_ps1}', [ref]$tokens, [ref]$errors)
+if ($errors -and $errors.Count -gt 0) {{
+    throw ("Parse error in install.ps1: " + ($errors[0].Message))
+}}
+$fns = $ast.FindAll({{
+    param($n)
+    $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+    $n.Name -in @('Restore-PreviousManagedInstall', 'Commit-StagedManagedInstall')
+}}, $true)
+if ($fns.Count -ne 2) {{
+    throw "Expected Restore-PreviousManagedInstall and Commit-StagedManagedInstall in install.ps1"
+}}
+foreach ($fn in $fns) {{
+    . ([scriptblock]::Create($fn.Extent.Text))
+}}
+
+$script:failSourceExact = $null
+$script:failSourceSuffix = $null
+$script:failDestMatch = $null
+function Move-Item {{
+    [CmdletBinding()]
+    param(
+        [Parameter(ValueFromPipelineByPropertyName=$true)][string]$LiteralPath,
+        [Parameter(ValueFromPipelineByPropertyName=$true)][string]$Path,
+        [string]$Destination,
+        [switch]$Force
+    )
+    $src = if ($LiteralPath) {{ $LiteralPath }} else {{ $Path }}
+    if ($script:failDestMatch -and ($Destination -like $script:failDestMatch)) {{
+        if (($script:failSourceExact -and ($src -eq $script:failSourceExact)) -or
+            ($script:failSourceSuffix -and ($src -like $script:failSourceSuffix))) {{
+            throw "Simulated move failure: $src -> $Destination"
+        }}
+    }}
+    Microsoft.PowerShell.Management\\Move-Item @PSBoundParameters
+}}
+
+Commit-StagedManagedInstall -installDir '{fresh_install}' -stagingInstallDir '{fresh_staging}' -backupInstallDir '{fresh_backup}'
+Commit-StagedManagedInstall -installDir '{upgrade_install}' -stagingInstallDir '{upgrade_staging}' -backupInstallDir '{upgrade_backup}'
+
+$promoFailed = $false
+$script:failSourceExact = '{promo_staging}'
+$script:failSourceSuffix = '*{promo_staging.name}\\bin'
+$script:failDestMatch = '*{promo_install.name}*'
+try {{
+    Commit-StagedManagedInstall -installDir '{promo_install}' -stagingInstallDir '{promo_staging}' -backupInstallDir '{promo_backup}'
+}} catch {{
+    $promoFailed = $true
+}}
+
+$backupFailed = $false
+$script:failSourceExact = $null
+$script:failSourceSuffix = '*\\bin'
+$script:failDestMatch = '*{backup_backup.name}*'
+try {{
+    Commit-StagedManagedInstall -installDir '{backup_install}' -stagingInstallDir '{backup_staging}' -backupInstallDir '{backup_backup}'
+}} catch {{
+    $backupFailed = $true
+}}
+
+Write-Output "PROMO_FAILED:$promoFailed;BACKUP_FAILED:$backupFailed"
+""",
+        encoding="utf-8",
+    )
+
+    proc = subprocess.run(
+        [pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(harness)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, (
+        f"pwsh failed (rc={proc.returncode}):\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    )
+
+    # Fresh install
+    assert (fresh_install / ".venv" / "new.txt").read_text(encoding="utf-8") == "v1-venv"
+    assert (fresh_install / "bin" / "new.txt").read_text(encoding="utf-8") == "v1-bin"
+    assert not fresh_staging.exists()
+    assert not fresh_backup.exists()
+
+    # Upgrade preserves persistent user data while swapping .venv and bin
+    assert (upgrade_install / "keys" / "evidence_ed25519.key").exists(), (
+        "persistent key missing after upgrade"
+    )
+    assert (upgrade_install / "keys" / "evidence_ed25519.key").read_text(
+        encoding="utf-8"
+    ) == "PRIVATE-KEY-BYTES"
+    assert (upgrade_install / "models" / "potion-code-16M" / "w.bin").read_text(
+        encoding="utf-8"
+    ) == "MODEL-WEIGHTS"
+    assert (upgrade_install / "custom" / "note.txt").read_text(encoding="utf-8") == "USER-NOTE"
+    assert (upgrade_install / ".venv" / "new.txt").read_text(encoding="utf-8") == "v2-venv"
+    assert (upgrade_install / "bin" / "new.txt").read_text(encoding="utf-8") == "v2-bin"
+    assert not (upgrade_install / ".venv" / "old.txt").exists()
+    assert not (upgrade_install / "bin" / "old.txt").exists()
+    assert not upgrade_staging.exists()
+    assert not upgrade_backup.exists()
+
+    # Failed-promotion rollback restores .venv and bin and preserves persistent user data
+    assert "PROMO_FAILED:True" in proc.stdout
+    assert (promo_install / ".venv" / "old.txt").read_text(encoding="utf-8") == "v1-venv"
+    assert (promo_install / "bin" / "old.txt").read_text(encoding="utf-8") == "v1-bin"
+    assert not (promo_install / ".venv" / "new.txt").exists()
+    assert not (promo_install / "bin" / "new.txt").exists()
+    assert (promo_install / "keys" / "evidence_ed25519.key").read_text(
+        encoding="utf-8"
+    ) == "PRIVATE-KEY-BYTES"
+    assert (promo_install / "models" / "potion-code-16M" / "w.bin").read_text(
+        encoding="utf-8"
+    ) == "MODEL-WEIGHTS"
+    assert (promo_install / "custom" / "note.txt").read_text(encoding="utf-8") == "USER-NOTE"
+    assert not promo_backup.exists()
+
+    # Failed-backup rollback restores .venv and leaves bin and persistent user data intact
+    assert "BACKUP_FAILED:True" in proc.stdout
+    assert (backup_install / ".venv" / "old.txt").read_text(encoding="utf-8") == "v1-venv"
+    assert (backup_install / "bin" / "old.txt").read_text(encoding="utf-8") == "v1-bin"
+    assert (backup_install / "keys" / "evidence_ed25519.key").read_text(
+        encoding="utf-8"
+    ) == "PRIVATE-KEY-BYTES"
+    assert (backup_install / "models" / "potion-code-16M" / "w.bin").read_text(
+        encoding="utf-8"
+    ) == "MODEL-WEIGHTS"
+    assert (backup_install / "custom" / "note.txt").read_text(encoding="utf-8") == "USER-NOTE"
+    assert not backup_backup.exists()
+
+
+def test_install_sh_commit_and_rollback_preserve_persistent_user_data() -> None:
+    bash = shutil.which("bash")
+    if not bash:
+        pytest.skip("bash not available")
+
+    content = _read_script("scripts/install.sh")
+    subdirs_match = re.search(r"^MANAGED_SUBDIRS=\(.*?\)$", content, re.MULTILINE)
+    subdirs_decl = subdirs_match.group(0) if subdirs_match else ""
+    restore_fn = _extract_sh_function(content, "restore_previous_install")
+    commit_fn = _extract_sh_function(content, "commit_staged_install")
+
+    bash_script = f"""
+set -euo pipefail
+{subdirs_decl}
+{restore_fn}
+{commit_fn}
+
+WORK_ROOT="$(mktemp -d)"
+trap 'rm -rf "$WORK_ROOT"' EXIT
+
+check_mode_600() {{
+    local target="$1"
+    case "$(uname -s)" in
+        Linux)
+            local mode
+            mode="$(stat -c '%a' "$target")"
+            [ "$mode" = "600" ] || {{ echo "FAIL: expected mode 600 on $target, got $mode" >&2; exit 1; }}
+            ;;
+        Darwin)
+            local mode
+            mode="$(stat -f '%Lp' "$target")"
+            [ "$mode" = "600" ] || {{ echo "FAIL: expected mode 600 on $target, got $mode" >&2; exit 1; }}
+            ;;
+    esac
+}}
+
+seed_existing() {{
+    local root="$1"
+    mkdir -p "$root/.venv" "$root/bin" "$root/keys" "$root/models/potion-code-16M" "$root/custom"
+    printf 'v1-venv' > "$root/.venv/old.txt"
+    printf 'v1-bin' > "$root/bin/old.txt"
+    printf 'PRIVATE-KEY-BYTES' > "$root/keys/evidence_ed25519.key"
+    chmod 0600 "$root/keys/evidence_ed25519.key"
+    printf 'MODEL-WEIGHTS' > "$root/models/potion-code-16M/w.bin"
+    printf 'USER-NOTE' > "$root/custom/note.txt"
+}}
+
+seed_staging() {{
+    local root="$1"
+    mkdir -p "$root/.venv" "$root/bin"
+    printf 'v2-venv' > "$root/.venv/new.txt"
+    printf 'v2-bin' > "$root/bin/new.txt"
+}}
+
+assert_persistent() {{
+    local root="$1"
+    local label="$2"
+    [ -f "$root/keys/evidence_ed25519.key" ] || {{ echo "FAIL: persistent key missing ($label)" >&2; exit 1; }}
+    [ "$(cat "$root/keys/evidence_ed25519.key")" = "PRIVATE-KEY-BYTES" ] || {{ echo "FAIL: key contents altered ($label)" >&2; exit 1; }}
+    check_mode_600 "$root/keys/evidence_ed25519.key"
+    [ "$(cat "$root/models/potion-code-16M/w.bin")" = "MODEL-WEIGHTS" ] || {{ echo "FAIL: model missing/altered ($label)" >&2; exit 1; }}
+    [ "$(cat "$root/custom/note.txt")" = "USER-NOTE" ] || {{ echo "FAIL: custom file missing/altered ($label)" >&2; exit 1; }}
+}}
+
+# 1. Fresh install
+INSTALL_DIR="$WORK_ROOT/fresh/.tensor-grep"
+STAGING_INSTALL_DIR="$INSTALL_DIR.installing"
+BACKUP_INSTALL_DIR="$INSTALL_DIR.previous"
+seed_staging "$STAGING_INSTALL_DIR"
+commit_staged_install
+[ "$(cat "$INSTALL_DIR/.venv/new.txt")" = "v2-venv" ] || {{ echo "FAIL: fresh .venv missing" >&2; exit 1; }}
+[ "$(cat "$INSTALL_DIR/bin/new.txt")" = "v2-bin" ] || {{ echo "FAIL: fresh bin missing" >&2; exit 1; }}
+[ ! -e "$STAGING_INSTALL_DIR" ] && [ ! -e "$BACKUP_INSTALL_DIR" ]
+
+# 2. Upgrade with persistent user data
+INSTALL_DIR="$WORK_ROOT/upgrade/.tensor-grep"
+STAGING_INSTALL_DIR="$INSTALL_DIR.installing"
+BACKUP_INSTALL_DIR="$INSTALL_DIR.previous"
+seed_existing "$INSTALL_DIR"
+seed_staging "$STAGING_INSTALL_DIR"
+commit_staged_install
+assert_persistent "$INSTALL_DIR" "upgrade"
+[ "$(cat "$INSTALL_DIR/.venv/new.txt")" = "v2-venv" ] && [ ! -e "$INSTALL_DIR/.venv/old.txt" ]
+[ "$(cat "$INSTALL_DIR/bin/new.txt")" = "v2-bin" ] && [ ! -e "$INSTALL_DIR/bin/old.txt" ]
+[ ! -e "$STAGING_INSTALL_DIR" ] && [ ! -e "$BACKUP_INSTALL_DIR" ]
+
+# 3. Failed-promotion rollback
+FAIL_MOVE_SRC=""
+FAIL_MOVE_DST=""
+mv() {{
+    if [ -n "$FAIL_MOVE_SRC" ] && [ -n "$FAIL_MOVE_DST" ]; then
+        case "$1:$2" in
+            $FAIL_MOVE_SRC:$FAIL_MOVE_DST)
+                return 1
+                ;;
+        esac
+    fi
+    command mv "$@"
+}}
+
+INSTALL_DIR="$WORK_ROOT/promo_fail/.tensor-grep"
+STAGING_INSTALL_DIR="$INSTALL_DIR.installing"
+BACKUP_INSTALL_DIR="$INSTALL_DIR.previous"
+seed_existing "$INSTALL_DIR"
+seed_staging "$STAGING_INSTALL_DIR"
+FAIL_MOVE_SRC="$STAGING_INSTALL_DIR/bin"
+FAIL_MOVE_DST="$INSTALL_DIR/bin"
+if commit_staged_install; then
+    echo "FAIL: expected promotion failure" >&2
+    exit 1
+fi
+FAIL_MOVE_SRC=""
+FAIL_MOVE_DST=""
+assert_persistent "$INSTALL_DIR" "promo_rollback"
+[ "$(cat "$INSTALL_DIR/.venv/old.txt")" = "v1-venv" ] || {{ echo "FAIL: .venv not restored on promo fail" >&2; exit 1; }}
+[ "$(cat "$INSTALL_DIR/bin/old.txt")" = "v1-bin" ] || {{ echo "FAIL: bin not restored on promo fail" >&2; exit 1; }}
+[ ! -e "$INSTALL_DIR/.venv/new.txt" ] && [ ! -e "$BACKUP_INSTALL_DIR" ]
+
+# 4. Failed-backup rollback
+INSTALL_DIR="$WORK_ROOT/backup_fail/.tensor-grep"
+STAGING_INSTALL_DIR="$INSTALL_DIR.installing"
+BACKUP_INSTALL_DIR="$INSTALL_DIR.previous"
+seed_existing "$INSTALL_DIR"
+seed_staging "$STAGING_INSTALL_DIR"
+FAIL_MOVE_SRC="$INSTALL_DIR/bin"
+FAIL_MOVE_DST="$BACKUP_INSTALL_DIR/bin"
+if commit_staged_install; then
+    echo "FAIL: expected backup failure" >&2
+    exit 1
+fi
+FAIL_MOVE_SRC=""
+FAIL_MOVE_DST=""
+assert_persistent "$INSTALL_DIR" "backup_rollback"
+[ "$(cat "$INSTALL_DIR/.venv/old.txt")" = "v1-venv" ] || {{ echo "FAIL: .venv not restored on backup fail" >&2; exit 1; }}
+[ "$(cat "$INSTALL_DIR/bin/old.txt")" = "v1-bin" ] || {{ echo "FAIL: bin lost on backup fail" >&2; exit 1; }}
+[ ! -e "$BACKUP_INSTALL_DIR" ]
+"""
+    proc = subprocess.run(
+        [bash, "-s"],
+        input=bash_script.replace("\r\n", "\n").encode("utf-8"),
+        capture_output=True,
+        timeout=30,
+    )
+    stdout = proc.stdout.decode("utf-8", errors="replace")
+    stderr = proc.stderr.decode("utf-8", errors="replace")
+    assert proc.returncode == 0, (
+        f"bash failed (rc={proc.returncode}):\nstdout:\n{stdout}\nstderr:\n{stderr}"
     )

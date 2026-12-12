@@ -102,12 +102,24 @@ native_frontdoor_asset_candidates() {
     esac
 }
 
+MANAGED_SUBDIRS=(".venv" "bin")
+
 restore_previous_install() {
+    local preserve_unbacked="${1:-0}"
+    local sub
     if [ ! -d "$BACKUP_INSTALL_DIR" ]; then
         return
     fi
-    rm -rf "$INSTALL_DIR"
-    mv "$BACKUP_INSTALL_DIR" "$INSTALL_DIR"
+    mkdir -p "$INSTALL_DIR"
+    for sub in "${MANAGED_SUBDIRS[@]}"; do
+        if [ -e "$BACKUP_INSTALL_DIR/$sub" ]; then
+            rm -rf "$INSTALL_DIR/$sub"
+            mv "$BACKUP_INSTALL_DIR/$sub" "$INSTALL_DIR/$sub"
+        elif [ "$preserve_unbacked" != "1" ]; then
+            rm -rf "$INSTALL_DIR/$sub"
+        fi
+    done
+    rm -rf "$BACKUP_INSTALL_DIR"
 }
 
 # Compare a downloaded release asset with the published CHECKSUMS.txt before it is
@@ -185,16 +197,26 @@ _verify_native_asset() {
 }
 
 commit_staged_install() {
+    local sub
     rm -rf "$BACKUP_INSTALL_DIR"
-    if [ -d "$INSTALL_DIR" ]; then
-        mv "$INSTALL_DIR" "$BACKUP_INSTALL_DIR"
-    fi
-    if mv "$STAGING_INSTALL_DIR" "$INSTALL_DIR"; then
-        rm -rf "$BACKUP_INSTALL_DIR"
-    else
-        restore_previous_install
-        return 1
-    fi
+    mkdir -p "$INSTALL_DIR" "$BACKUP_INSTALL_DIR"
+    for sub in "${MANAGED_SUBDIRS[@]}"; do
+        if [ -e "$INSTALL_DIR/$sub" ]; then
+            if ! mv "$INSTALL_DIR/$sub" "$BACKUP_INSTALL_DIR/$sub"; then
+                restore_previous_install 1
+                return 1
+            fi
+        fi
+    done
+    for sub in "${MANAGED_SUBDIRS[@]}"; do
+        if [ -e "$STAGING_INSTALL_DIR/$sub" ]; then
+            if ! mv "$STAGING_INSTALL_DIR/$sub" "$INSTALL_DIR/$sub"; then
+                restore_previous_install
+                return 1
+            fi
+        fi
+    done
+    rm -rf "$BACKUP_INSTALL_DIR" "$STAGING_INSTALL_DIR"
 }
 
 echo "=========================================================="
