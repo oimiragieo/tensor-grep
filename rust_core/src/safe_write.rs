@@ -548,7 +548,15 @@ impl AnchoredTarget {
     /// Unix syncs the parent directory; Windows has no portable directory-entry durability
     /// guarantee. Post-rename errors have `published == true`; callers must preserve the new object.
     pub fn publish_atomic(&self, bytes: &[u8]) -> Result<(), AtomicPublishError> {
-        self.atomic_write_inner(bytes, |_| Ok(()), true, false, true, |_| Ok(()))
+        self.atomic_write_inner(bytes, |_| Ok(()), true, false, false, true, |_| Ok(()))
+    }
+
+    /// Atomically publishes a secret leaf with owner-only permissions on Unix.
+    ///
+    /// The temporary file is created as `0600`, so the contents are never exposed
+    /// under a broader mode before the atomic publication step.
+    pub fn publish_atomic_owner_only(&self, bytes: &[u8]) -> Result<(), AtomicPublishError> {
+        self.atomic_write_inner(bytes, |_| Ok(()), true, false, true, true, |_| Ok(()))
     }
 
     /// Atomically publishes the leaf while copying its existing mode or DACL when present.
@@ -556,14 +564,14 @@ impl AnchoredTarget {
         &self,
         bytes: &[u8],
     ) -> Result<(), AtomicPublishError> {
-        self.atomic_write_inner(bytes, |_| Ok(()), true, true, true, |_| Ok(()))
+        self.atomic_write_inner(bytes, |_| Ok(()), true, true, false, true, |_| Ok(()))
     }
 
     /// Publishes a new leaf only if the name is absent, then flushes the file and parent.
     /// This is used for checkpoint metadata inside a newly admitted checkpoint directory.
     #[doc(hidden)]
     pub fn publish_atomic_new(&self, bytes: &[u8]) -> Result<(), AtomicPublishError> {
-        self.atomic_write_inner(bytes, |_| Ok(()), true, false, false, |_| Ok(()))
+        self.atomic_write_inner(bytes, |_| Ok(()), true, false, false, false, |_| Ok(()))
     }
 
     pub(crate) fn write_atomic_with_hook<F>(
@@ -574,7 +582,7 @@ impl AnchoredTarget {
     where
         F: FnOnce(&Path) -> anyhow::Result<()>,
     {
-        self.atomic_write_inner(bytes, before_publish, false, false, true, |_| Ok(()))
+        self.atomic_write_inner(bytes, before_publish, false, false, false, true, |_| Ok(()))
             .map_err(|failure| failure.error)
     }
 
@@ -791,12 +799,14 @@ impl AnchoredTarget {
         anyhow::bail!("anchored writes are unsupported on this platform")
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn atomic_write_inner<F, H>(
         &self,
         bytes: &[u8],
         before_publish: F,
         durable: bool,
         preserve_permissions: bool,
+        owner_only: bool,
         replace_existing: bool,
         stage_hook: H,
     ) -> Result<(), AtomicPublishError>
@@ -826,6 +836,7 @@ impl AnchoredTarget {
                 before_publish,
                 durable,
                 preserve_permissions,
+                owner_only,
                 replace_existing,
                 stage_hook,
             )
@@ -838,6 +849,7 @@ impl AnchoredTarget {
                 before_publish,
                 durable,
                 preserve_permissions,
+                owner_only,
                 replace_existing,
                 stage_hook,
             )
@@ -849,6 +861,7 @@ impl AnchoredTarget {
                 before_publish,
                 durable,
                 preserve_permissions,
+                owner_only,
                 replace_existing,
                 stage_hook,
             );
@@ -1301,6 +1314,7 @@ mod unix {
         before_publish: F,
         durable: bool,
         preserve_permissions: bool,
+        owner_only: bool,
         replace_existing: bool,
         mut stage_hook: H,
     ) -> Result<(), AtomicPublishError>
@@ -1309,7 +1323,7 @@ mod unix {
         H: FnMut(AtomicPublishStage) -> anyhow::Result<()>,
     {
         let parent_fd = target.parent.raw_fd();
-        let (temp_name, temp_path, mut temp_file) = match create_temp(target) {
+        let (temp_name, temp_path, mut temp_file) = match create_temp(target, owner_only) {
             Ok(temp) => temp,
             Err(error) => {
                 return Err(AtomicPublishError {
@@ -1400,6 +1414,7 @@ mod unix {
 
     fn create_temp(
         target: &AnchoredTarget,
+        owner_only: bool,
     ) -> anyhow::Result<(std::ffi::OsString, std::path::PathBuf, std::fs::File)> {
         use std::os::unix::io::FromRawFd;
         for _ in 0..64 {
@@ -1416,7 +1431,7 @@ mod unix {
                         | libc::O_EXCL
                         | libc::O_CLOEXEC
                         | libc::O_NOFOLLOW,
-                    0o666,
+                    if owner_only { 0o600 } else { 0o666 },
                 )
             };
             if fd >= 0 {
