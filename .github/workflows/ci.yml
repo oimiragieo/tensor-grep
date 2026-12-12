@@ -1018,7 +1018,7 @@ jobs:
       # Bound package-manager stalls and verify the executable after any fallback installation.
       - name: Ensure ripgrep is available
         shell: bash
-        timeout-minutes: 10
+        timeout-minutes: 6
         run: |
           set -euo pipefail
           if command -v rg >/dev/null 2>&1; then
