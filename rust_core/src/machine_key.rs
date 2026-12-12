@@ -257,14 +257,22 @@ fn read_machine_secret(dir: &AnchoredDirectory) -> Result<Option<[u8; MACHINE_SE
 #[cfg(unix)]
 fn with_rotation_lock<T>(dir: &AnchoredDirectory, f: impl FnOnce() -> Result<T>) -> Result<T> {
     use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
     let lock_path = dir.path().join(".machine_hmac.key.lock");
     let lock_file = std::fs::OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(&lock_path)?;
-    // SAFETY: valid open file descriptor; LOCK_EX blocks until exclusive lock is acquired.
+    let meta = lock_file.metadata()?;
+    let uid = unsafe { libc::geteuid() };
+    if !meta.is_file() || meta.uid() != uid || meta.permissions().mode() & 0o077 != 0 {
+        anyhow::bail!("machine key rotation lock has unexpected type, owner, or permissions");
+    }
+    // SAFETY: valid open regular-file descriptor owned by current user at 0600.
     if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) } != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
