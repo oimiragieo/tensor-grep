@@ -23,6 +23,18 @@ flowchart TD
 
 The diagram is a map, not a complete routing specification. Some commands have early passthrough paths, and `tg run` has an AST path. The maintained conditions are in [routing policy](routing_policy.md).
 
+### Plain-English command-to-component map
+
+| When you run… | Which component handles it | Files read / written |
+|---|---|---|
+| `tg search` / `tg PATTERN PATH` | Rust native router (`rg`, `NativeCpuBackend`, `TrigramIndex`, or opt-in GPU) or Python fallback (`CPUBackend`, single-pass regex + fail-closed `BackendExecutionError`) | Reads target files; with `--index`, reads/writes HMAC-verified `.tg_cache/index_v1/*.tg_index` |
+| `tg find` | Python retrieval (`SQLite FTS5` + RRF for `--hybrid`; optional local dense / ONNX cross-encoder) | Reads target files; never downloads models automatically |
+| `tg run` / `tg scan` | Native Rust AST engine (`SWHForest` `SWHF2` cache) or Python `ast-grep` / tree-sitter backends | Reads target files + `.tg_cache/ast/`; writes source files **only** with `--rewrite --apply` (contained validation children) |
+| `tg orient` / `tg defs` / `tg callers` / `tg blast-radius` / `tg file-api` | Python symbol-graph services (`cli/navigation/` + tree-sitter + optional warm LSP pool) | Reads source files + `.tg_cache/symbols_v1/` + `.tg_cache/manifest_v1.json` |
+| `tg prepare` / `tg agent` / `tg diff-impact` | Python agent planner (`cli/agent/`) + confined TDAD test graph (`.tg_cache/graph_v1/tdad_tests.sqlite3`) | Read-only over source files; persists capsule only when `--out FILE` is passed |
+| `tg session` / `tg checkpoint` | Local state manager (`cli/state/`) | Reads/writes `.tensor-grep/sessions/` or durable `.tensor-grep/checkpoints/` |
+| `tg mcp` | Modular `MCPServer` (`cli/mcp/`, contract `1.38.0`, 14 compact tools by default) | Confined strictly to MCP workspace root; blocks `lint_cmd`/`test_cmd` unless opted in |
+
 ## The two installation entry points
 
 - **Managed native install:** the released native binary is the `tg` front door. It handles native text search and can hand Python-backed commands to the managed Python sidecar. A sidecar is a separate process used to provide commands implemented in Python.
@@ -75,15 +87,18 @@ the source of truth; clients can discover it through MCP, and the
 
 | Location | Purpose | How to treat it |
 |---|---|---|
+| OS user state (`machine_key`, `~/.tensor-grep/keys/`) | Per-user OS-CSPRNG `machine_key` (HMAC-SHA256 cache auth) and Ed25519 signing keys | Private owner-only key material (`0600` on Unix / owner-only DACL on Windows); never stored in a checkout |
 | `.tg_cache/manifest_v1.json` | HMAC-signed unified cache manifest linking index, AST, symbol, and graph views | Rebuildable cache metadata; verified fail-closed before reuse |
-| `.tg_cache/index_v1/<hash>.tg_index` (legacy `.tg_index`) | Native trigram index files used by eligible text searches | Rebuildable search data; may be removed when stale |
-| `.tg_cache/ast/` | AST project data, including `project_data_v6.json` | Rebuildable parser and project data; separate from the text index |
+| `.tg_cache/index_v1/<hash>.tg_index` (legacy `.tg_index`) | Native trigram index files authenticated with `machine_key` for eligible text searches | Rebuildable search data; invalid or unsigned entries fail closed and rebuild |
+| `.tg_cache/ast/` | AST project data (`project_data_v6.json` and `SWHForest` `SWHF2` caches), authenticated with `machine_key` | Rebuildable parser and project data; separate from the text index |
 | `.tg_cache/symbols_v1/` | Content-addressed symbol products and SQLite generation metadata | Rebuildable symbol cache; reconciled against file content |
 | `.tg_cache/graph_v1/tdad_tests.sqlite3` | Confined source-to-test dependency graph used by `tg diff-impact` and `tg prepare` | Rebuildable graph cache; invalidated when repository content changes |
 | `.tg_cache/.gitignore` | Auto-created ignore file (`*`) keeping generated caches out of `git status` | Managed cache hygiene file; does not alter repository `.gitignore` |
 | `.tensor-grep/sessions/` | Persisted session metadata and snapshots | State for reusable project context; inspect before cleanup |
 | `.tensor-grep/checkpoints/` | Saved file contents and metadata for rollback | Durable recovery material; do not delete when clearing caches |
-| Resident worker memory | Optional in-process AST data | Volatile; worker behavior is experimental |
+| Resident worker memory & loopback bearer token | Optional in-process AST data (`TG_RESIDENT_AST=1`) authenticated with a per-worker `0600` OS-CSPRNG bearer token | Volatile and experimental; enforces 15s deadline, 64 KiB/16 MiB caps, and canonical root confinement |
+
+Native rewrite apply validation isolates child commands in Unix process groups (`setsid`/`killpg` plus Linux `PR_SET_PDEATHSIG`) or Windows Job Objects so timed-out validation steps cannot leave orphaned background processes. Optional `CybertBackend` log classification requires explicit configured model/vocab paths and does not fall back to a bare `vocab.txt` in the current working directory.
 
 Some session requests may use an optional daemon response cache. That cache is scoped to daemon requests and is not the checkpoint store. See [cache management](runbooks/cache-management.md) before removing local state and [session daemon protocol](session_daemon_protocol.md) for session behavior.
 

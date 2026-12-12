@@ -68,6 +68,7 @@ APPROVED_AGENT_FILES = frozenset({
     ".claude/skills/tensor-grep-add-language/SKILL.md",
     ".claude/skills/tensor-grep-validation-and-qa/SKILL.md",
     ".claude/skills/tensor-grep-docs-and-writing/SKILL.md",
+    ".claude/skills/tensor-grep-security-boundaries/SKILL.md",
 })
 APPROVED_DOC_FILES = frozenset({
     "docs/CI_PIPELINE.md",

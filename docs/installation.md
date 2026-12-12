@@ -1,6 +1,6 @@
 # Installation
 
-As of 2026-12-10 (`v2.1.11`), the live install channels described here are PyPI, GitHub Release binaries, and the install scripts that download those binaries. npm, Homebrew, and Winget manifests are present in the repository, but those packages are not published to their registries. Check the [support matrix](SUPPORT_MATRIX.md) for tested platforms and versions.
+As of 2026-12-12 (`v2.1.12`), the live install channels described here are PyPI, GitHub Release binaries, and the install scripts that download those binaries. npm, Homebrew, and Winget manifests are present in the repository, but those packages are not published to their registries. Check the [support matrix](SUPPORT_MATRIX.md) for tested platforms and versions.
 
 ## Recommended channel by use case
 
@@ -17,18 +17,18 @@ The managed install script is the simplest choice for most individual users. It 
 **Windows PowerShell:**
 
 ```powershell
-irm https://raw.githubusercontent.com/oimiragieo/tensor-grep/v2.1.11/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/oimiragieo/tensor-grep/v2.1.12/scripts/install.ps1 | iex
 ```
 
 **Linux or macOS Bash:**
 
 ```bash
-curl -LsSf https://raw.githubusercontent.com/oimiragieo/tensor-grep/v2.1.11/scripts/install.sh | bash
+curl -LsSf https://raw.githubusercontent.com/oimiragieo/tensor-grep/v2.1.12/scripts/install.sh | bash
 ```
 
-The commands above pin a release tag (`v2.1.11`) from the repository's `scripts/` directory (install scripts are hosted in the git tag at `raw.githubusercontent.com`, not as GitHub Release file attachments). Substitute any newer release tag from [GitHub Releases](https://github.com/oimiragieo/tensor-grep/releases).
+The commands above pin a release tag (`v2.1.12`) from the repository's `scripts/` directory (install scripts are hosted in the git tag at `raw.githubusercontent.com`, not as GitHub Release file attachments). Substitute any newer release tag from [GitHub Releases](https://github.com/oimiragieo/tensor-grep/releases).
 
-The native installers compare downloaded bytes with the release's `CHECKSUMS.txt`. This checks consistency with that manifest; it does not independently authenticate a release or protect against an attacker who can replace both the asset and its checksum. These installers do not verify a release signature.
+Starting in `v2.1.12`, the installers (`install.ps1`, `install.sh`, and `npm/install.js`) enforce `https://` with an explicit TLS 1.2+ floor and validate every redirect hop's scheme and host before following it. They compare downloaded bytes with the release's `CHECKSUMS.txt` (failing closed on a missing or mismatched SHA-256 digest) and print an explicit warning when `cosign` is not installed so you know Sigstore verification did not run automatically. `CHECKSUMS.txt` checks consistency with that manifest; for independent Sigstore/Cosign or SLSA Level 3 attestation verification (including air-gapped environments), follow [SECURITY.md](https://github.com/oimiragieo/tensor-grep/blob/main/SECURITY.md#supply-chain--air-gapped-verification-guide).
 
 Managed scripts select uv `0.13.4` and verify each platform archive against the SHA-256
 manifest in `scripts/uv_checksums.json`. Only the binary from that verified archive is executed; a PATH executable is not reused. This refresh removes affected bundled CA trust; existing

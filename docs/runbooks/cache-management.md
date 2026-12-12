@@ -8,13 +8,15 @@ Paths below are relative to a project root unless otherwise noted.
 
 | Path | Purpose | Safe assumption |
 |---|---|---|
-| `.tg_cache/index_v1/<hash>.tg_index` (legacy fallback `.tg_index`) | Native trigram index for eligible repeated text searches | Rebuildable search data |
+| `.tg_cache/index_v1/<hash>.tg_index` (legacy fallback `.tg_index`) | Native trigram index (`machine_key` HMAC-authenticated) for eligible repeated text searches | Rebuildable search data |
 | `.tg_cache/manifest_v1.json` | Signed `CodeNib` unified cross-view cache manifest | Rebuildable cache metadata |
-| `.tg_cache/ast/project_data_v6.json` | AST project cache | Rebuildable AST data |
+| `.tg_cache/ast/project_data_v6.json` | `machine_key` HMAC-authenticated AST project cache (alongside `SWHForest` `SWHF2` caches) | Rebuildable AST data |
 | `.tg_cache/symbols_v1/metadata.sqlite3` | Content-addressed whole-file symbol/import products and transactional generation/Merkle metadata | Rebuildable symbol data |
 | `.tg_cache/graph_v1/tdad_tests.sqlite3` | `TDAD` source-to-test pre-change dependency map | Rebuildable graph data |
 | `.tensor-grep/sessions/` | Persisted session metadata and snapshots | May contain context you intend to reuse |
 | `.tensor-grep/checkpoints/` | Saved checkpoint metadata and file snapshots | Recovery data; preserve it unless you intend to remove those recovery points |
+
+**Quick rule of thumb for newcomers:** individual cache files under `.tg_cache/` can be removed and rebuilt safely (follow the targeted removal commands below), whereas `.tensor-grep/checkpoints/` holds your rollback snapshots and should never be deleted to clear a search cache.
 
 The names are similar, but `.tg_index` is a file and `.tg_cache/ast/` holds AST data. `tg calibrate` measures CPU/GPU crossover behavior; it does not create or warm either cache.
 
@@ -67,12 +69,12 @@ identity check and unlink; Windows cleanup acts on the held object. These guaran
 apply to optional rebuildable caches, not to arbitrary concurrent same-user cache
 mutators or authenticated parser provenance.
 
-Cached symbol products carry a machine-private HMAC over the entry key and payload;
+Cached symbol products, native trigram mmap indexes, `SWHForest` (`SWHF2`) caches, and `.tg_cache/ast/project_data_v6.json` carry a machine-private HMAC-SHA256 authenticated by the per-user OS-CSPRNG `machine_key`;
 checkout-provided checksums cannot establish parser-backed evidence. The signing key
-uses the OS account's private state location and is never stored in the checkout.
-If it is unavailable or fails ownership, permissions, link, or confinement checks,
+uses the OS account's private state location (`0600` on Unix with NFS-safe lockfile rotation for permissive upgrades, and handle-bound owner-only DACLs on Windows) and is never stored in the checkout.
+Empty 0-byte keys, symlinked keys, or keys that fail ownership, permissions, or confinement checks fail closed:
 queries parse fresh sources and disclose that persistent reuse is unavailable.
-Unsigned legacy entries are rebuilt. Generation/Merkle values describe observed
+Unsigned or tampered legacy entries are rebuilt. Generation/Merkle values describe observed
 contents and are not signatures establishing parser provenance.
 
 Sessions capture bounded content SHA-256 receipts tied to the map's source generation.

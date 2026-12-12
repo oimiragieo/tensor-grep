@@ -373,8 +373,26 @@ The JSON schemas emitted by `tensor-grep search --json`, `tensor-grep search --n
 
 - **MCP contract 1.38.0** gates the unavailable `tg_session` stub behind `TG_MCP_LEGACY_TOOLS=1`
   (leaving 14 live compact tools on the default surface and 61 tools with `TG_MCP_LEGACY_TOOLS=1`,
-  while keeping `tg_session` discoverable via `tg_discover_tools`) and resolves MCP
+  while keeping `tg_session` discoverable via `tg_discover_tools`), requires
+  `intent_schema_overlap >= 0.25` before applying discovery `compact_boost`, and resolves MCP
   `_json_output_version()` directly from `tensor_grep.core.result.JSON_OUTPUT_VERSION`.
+
+- **Native & supply-chain hardening (`v2.1.12`)**:
+  - Native mmap trigram caches, `SWHForest` (`SWHF2`) caches, and `.tg_cache/ast/project_data_v6.json`
+    are HMAC-SHA256 authenticated with a per-user OS-CSPRNG `machine_key` published atomically with
+    owner-only permissions (`0600` on Unix with NFS-safe lockfile rotation; handle-bound owner-only
+    DACLs on Windows). Python and Rust key readers perform bounded no-follow regular-file reads,
+    reject 0-byte empty keys, decode strict lowercase 64-hex digests, and verify in constant time.
+  - Native rewrite apply validation isolates child processes in Unix process groups (`setsid`/`killpg`
+    plus Linux `PR_SET_PDEATHSIG`) or Windows Job Objects. The experimental resident AST worker
+    authenticates loopback TCP requests with a per-worker `0600` OS-CSPRNG bearer token, enforces
+    a 15s whole-frame deadline and 64 KiB/16 MiB frame caps, and confines paths to the canonical root.
+  - Installers (`scripts/install.sh`, `scripts/install.ps1`, `npm/install.js`) and LSP downloads
+    enforce `https://` with an explicit TLS 1.2+ floor, per-hop redirect validation, explicit
+    cosign-unavailable warnings on native installers, and bounded archive extraction separating
+    root-relative TAR hardlinks from parent-relative symlinks. `CPUBackend` runs single-pass regex
+    matching and raises `BackendExecutionError` fail-closed on prefilter/search I/O errors;
+    `CybertBackend` removes bare CWD `vocab.txt` lookup; and `Dockerfile` runs as a non-root user.
 
 Executable discovery excludes the current directory and its descendants from automatic PATH
 lookup for ripgrep and the AST wrapper. `TG_RG_PATH` remains an explicit ripgrep override.
