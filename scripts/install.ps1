@@ -17,7 +17,7 @@ Usage:
   install.ps1 [-Version <VER>] [-VerifyCosign] [-Help]
 
 Options:
-  -Version <VER>   Install a specific version-pinned release (e.g. 2.1.11)
+  -Version <VER>   Install a specific version-pinned release (e.g. 2.1.12)
   -VerifyCosign    Require Cosign Sigstore bundle verification (fails if cosign missing)
   -Help            Show this help message and exit
 
@@ -32,7 +32,7 @@ Environment:
 $ErrorActionPreference = "Stop"
 $originalPath = (Get-Location).Path
 $originalProcessPath = $env:Path
-$pinnedReleaseVersion = "2.1.11"
+$pinnedReleaseVersion = "2.1.12"
 $installChannel = if ($env:TENSOR_GREP_CHANNEL) { $env:TENSOR_GREP_CHANNEL } else { "stable" }
 $requestedVersion = if ($Version) { $Version } else { $env:TENSOR_GREP_VERSION }
 $requireCosign = $VerifyCosign -or ($env:TENSOR_GREP_VERIFY_COSIGN -in @("1", "true", "TRUE"))

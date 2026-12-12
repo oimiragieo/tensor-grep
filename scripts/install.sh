@@ -3,7 +3,7 @@
 set -e
 
 ORIGINAL_DIR="$(pwd)"
-PINNED_RELEASE_VERSION="2.1.11"
+PINNED_RELEASE_VERSION="2.1.12"
 INSTALL_CHANNEL="${TENSOR_GREP_CHANNEL:-stable}"
 REQUESTED_VERSION="${TENSOR_GREP_VERSION:-}"
 VERIFY_COSIGN="${TENSOR_GREP_VERIFY_COSIGN:-auto}"
@@ -17,7 +17,7 @@ Usage:
   install.sh [OPTIONS]
 
 Options:
-  -v, --version <VER>   Install a specific version-pinned release (e.g. 2.1.11)
+  -v, --version <VER>   Install a specific version-pinned release (e.g. 2.1.12)
       --verify-cosign   Require Cosign Sigstore bundle verification (fails if cosign missing)
       --no-verify-cosign Skip Cosign bundle verification (SHA-256 still enforced)
   -h, --help            Show this help message and exit
@@ -37,7 +37,7 @@ while [ "$#" -gt 0 ]; do
             ;;
         -v|--version)
             if [ "$#" -lt 2 ] || [ -z "$2" ]; then
-                echo "ERROR: --version requires a value (e.g. 2.1.11)" >&2
+                echo "ERROR: --version requires a value (e.g. 2.1.12)" >&2
                 exit 1
             fi
             REQUESTED_VERSION="$2"
