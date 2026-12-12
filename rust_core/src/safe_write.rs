@@ -1043,53 +1043,6 @@ pub struct AnchoredDirectory {
 
 #[cfg(unix)]
 impl AnchoredDirectory {
-    pub(crate) fn with_exclusive_lock<T>(
-        &self,
-        f: impl FnOnce() -> anyhow::Result<T>,
-    ) -> anyhow::Result<T> {
-        use std::ffi::CString;
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        use std::os::unix::io::{AsRawFd, FromRawFd};
-
-        let dir_fd = self
-            .handles
-            .last()
-            .ok_or_else(|| anyhow::anyhow!("anchored directory has no open descriptor"))?
-            .as_raw_fd();
-        let lock_name = CString::new(".machine_hmac.key.lock")?;
-        let raw_fd = unsafe {
-            libc::openat(
-                dir_fd,
-                lock_name.as_ptr(),
-                libc::O_WRONLY
-                    | libc::O_CREAT
-                    | libc::O_NOFOLLOW
-                    | libc::O_NONBLOCK
-                    | libc::O_CLOEXEC,
-                0o600 as libc::c_uint,
-            )
-        };
-        if raw_fd < 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        // SAFETY: raw_fd was just opened exclusively by openat above.
-        let lock_file = unsafe { File::from_raw_fd(raw_fd) };
-        let meta = lock_file.metadata()?;
-        let uid = unsafe { libc::geteuid() };
-        if !meta.is_file() || meta.uid() != uid {
-            anyhow::bail!("anchored lock file has unexpected type or owner");
-        }
-        if meta.permissions().mode() & 0o7777 != 0o600 {
-            lock_file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
-        if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        let result = f();
-        let _ = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN) };
-        result
-    }
-
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
@@ -1122,7 +1075,7 @@ impl AnchoredDirectory {
         })
     }
 
-    fn raw_fd(&self) -> std::os::unix::io::RawFd {
+    pub(crate) fn raw_fd(&self) -> std::os::unix::io::RawFd {
         use std::os::unix::io::AsRawFd;
         self.handles.last().unwrap().as_raw_fd()
     }
@@ -1149,12 +1102,6 @@ pub struct AnchoredDirectory {
 
 #[cfg(windows)]
 impl AnchoredDirectory {
-    pub(crate) fn with_exclusive_lock<T>(
-        &self,
-        f: impl FnOnce() -> anyhow::Result<T>,
-    ) -> anyhow::Result<T> {
-        f()
-    }
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         use std::path::Component;
         let mut current = PathBuf::new();
@@ -1251,12 +1198,16 @@ impl AnchoredDirectory {
 
     /// Opens a regular file relative to this retained directory without following a reparse leaf.
     pub fn open_regular_file(&self, name: &OsStr) -> std::io::Result<File> {
-        let target = self
-            .target(name)
-            .map_err(|error| std::io::Error::other(error.to_string()))?;
-        target
-            .open_leaf_read()
-            .map_err(|error| std::io::Error::other(error.to_string()))
+        let target = self.target(name).map_err(|error| {
+            error
+                .downcast::<std::io::Error>()
+                .unwrap_or_else(|err| std::io::Error::other(err.to_string()))
+        })?;
+        target.open_leaf_read().map_err(|error| {
+            error
+                .downcast::<std::io::Error>()
+                .unwrap_or_else(|err| std::io::Error::other(err.to_string()))
+        })
     }
 
     /// Opens a regular child file through the retained parent handle (no pathname re-walk).
@@ -1367,6 +1318,7 @@ mod unix {
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn atomic_write<F, H>(
         target: &AnchoredTarget,
         bytes: &[u8],

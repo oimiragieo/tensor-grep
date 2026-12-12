@@ -1020,7 +1020,7 @@ fn wait_validation_child(
     }
 }
 
-fn terminate_validation_process_tree(
+pub(crate) fn terminate_validation_process_tree(
     job_handle: tensor_grep_rs::win_job::JobHandle,
     process_group_id: u32,
 ) -> io::Result<()> {

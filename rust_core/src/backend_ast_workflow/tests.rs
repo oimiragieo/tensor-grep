@@ -749,7 +749,18 @@ mod tests {
         let mut reader = BufReader::new(client);
         let mut header = String::new();
         reader.read_line(&mut header).unwrap();
-        let response = serde_json::from_str(&header).unwrap();
+        let trimmed = header.trim();
+        let success = trimmed.contains("\"success\":true");
+        let error = trimmed
+            .split("\"error\":\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .map(ToString::to_string);
+        let response = SessionResponse {
+            success,
+            error,
+            body_len: None,
+        };
         let mut output = String::new();
         if let Err(error) = reader.read_to_string(&mut output) {
             assert_eq!(

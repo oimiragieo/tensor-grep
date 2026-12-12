@@ -310,9 +310,6 @@ def _write_private_key_atomic(path: Path, raw_private_bytes: bytes, *, force: bo
         )
 
     if sys.platform == "win32":
-        import msvcrt
-        from uuid import uuid4
-
         from tensor_grep.cli import session_daemon_trust as trust
         from tensor_grep.io import windows_publication
 
@@ -321,11 +318,8 @@ def _write_private_key_atomic(path: Path, raw_private_bytes: bytes, *, force: bo
             raise EvidenceSigningError(
                 f"Unable to write signing key {path}: cannot determine current user SID"
             )
-        tmp = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
-        fd: int | None = None
-        try:
-            fd = windows_publication.open_temporary(tmp, restrict_to_sid=sid)
-            handle = msvcrt.get_osfhandle(fd)  # type: ignore[attr-defined]
+
+        def _verify_owner_only(handle: object) -> None:
             queried = trust._win_owner_and_dacl(handle)
             if (
                 queried is None
@@ -333,30 +327,17 @@ def _write_private_key_atomic(path: Path, raw_private_bytes: bytes, *, force: bo
                 or any(granted != sid for granted in queried[1])
             ):
                 raise OSError("created signing key has an unexpected security descriptor")
-            view = memoryview(raw_private_bytes)
-            written = 0
-            while written < len(view):
-                step = os.write(fd, view[written:])
-                if step <= 0:
-                    raise OSError("short write while writing signing key")
-                written += step
-            os.fsync(fd)
-            windows_publication.rename_open(fd, path, replace=force)
+
+        try:
+            windows_publication.write_private_bytes_atomic(
+                path,
+                raw_private_bytes,
+                restrict_to_sid=sid,
+                replace=force,
+                verify_handle=_verify_owner_only,
+            )
         except OSError as exc:
-            if fd is not None:
-                discard_fd = fd
-                fd = None
-                windows_publication.close_discarded(discard_fd)
             raise EvidenceSigningError(f"Unable to write signing key {path}: {exc}") from exc
-        except BaseException:
-            if fd is not None:
-                discard_fd = fd
-                fd = None
-                windows_publication.close_discarded(discard_fd)
-            raise
-        finally:
-            if fd is not None:
-                os.close(fd)
     else:
         atomic_write_bytes(path, raw_private_bytes, mode=0o600)
 

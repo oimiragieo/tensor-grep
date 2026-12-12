@@ -519,3 +519,41 @@ def unlink_open(
         discard_open(descriptor)
     finally:
         os.close(descriptor)
+
+
+def write_private_bytes_atomic(
+    path: Path,
+    data: bytes,
+    *,
+    restrict_to_sid: str,
+    replace: bool = False,
+    verify_handle: Any = None,
+) -> None:
+    """Write and atomically publish owner-only bytes by still-open verified Windows handle."""
+    if sys.platform != "win32":
+        raise OSError("Windows handle publication is unavailable on this platform")
+    import msvcrt
+    from uuid import uuid4
+
+    from tensor_grep.io import winsec
+
+    tmp = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+    fd: int | None = None
+    try:
+        fd = open_temporary(tmp, restrict_to_sid=restrict_to_sid)
+        handle = msvcrt.get_osfhandle(fd)  # type: ignore[attr-defined]
+        if verify_handle is not None:
+            verify_handle(handle)
+        if not winsec.write_all(handle, data):
+            raise OSError("short write while writing private file")
+        os.fsync(fd)
+        rename_open(fd, path, replace=replace)
+    except BaseException:
+        if fd is not None:
+            discard_fd = fd
+            fd = None
+            close_discarded(discard_fd)
+        raise
+    finally:
+        if fd is not None:
+            os.close(fd)

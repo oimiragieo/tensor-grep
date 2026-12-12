@@ -254,6 +254,48 @@ fn read_machine_secret(dir: &AnchoredDirectory) -> Result<Option<[u8; MACHINE_SE
     Ok(Some(secret))
 }
 
+#[cfg(unix)]
+fn with_rotation_lock<T>(dir: &AnchoredDirectory, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    use std::ffi::CString;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    let dir_fd = dir.raw_fd();
+    let lock_name = CString::new(".machine_hmac.key.lock")?;
+    let raw_fd = unsafe {
+        libc::openat(
+            dir_fd,
+            lock_name.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: raw_fd was just opened exclusively by openat above.
+    let lock_file = unsafe { std::fs::File::from_raw_fd(raw_fd) };
+    let meta = lock_file.metadata()?;
+    let uid = unsafe { libc::geteuid() };
+    if !meta.is_file() || meta.uid() != uid {
+        anyhow::bail!("anchored lock file has unexpected type or owner");
+    }
+    if meta.permissions().mode() & 0o7777 != 0o600 {
+        lock_file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let result = f();
+    let _ = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN) };
+    result
+}
+
+#[cfg(not(unix))]
+fn with_rotation_lock<T>(_dir: &AnchoredDirectory, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    f()
+}
+
 fn load_or_create_from(dir: &AnchoredDirectory) -> Result<[u8; MACHINE_SECRET_LEN]> {
     if let Some(secret) = read_machine_secret(dir)? {
         return Ok(secret);
@@ -262,7 +304,7 @@ fn load_or_create_from(dir: &AnchoredDirectory) -> Result<[u8; MACHINE_SECRET_LE
     let target = dir.target(OsStr::new(MACHINE_SECRET_FILE))?;
     match target.publish_atomic_new_owner_only(&fresh) {
         Ok(()) => Ok(fresh),
-        Err(err) => dir.with_exclusive_lock(|| {
+        Err(err) => with_rotation_lock(dir, || {
             if let Some(existing) = read_machine_secret(dir)? {
                 return Ok(existing);
             }
@@ -353,6 +395,16 @@ mod tests {
         assert_ne!(a, [0u8; 32]);
         assert_ne!(b, [0u8; 32]);
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn load_or_create_from_creates_key_in_fresh_empty_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let anchored = AnchoredDirectory::open(dir.path()).unwrap();
+        let created = load_or_create_from(&anchored).expect("fresh directory must create key");
+        assert_ne!(created, [0u8; 32]);
+        let reloaded = load_or_create_from(&anchored).expect("existing key must reload");
+        assert_eq!(created, reloaded);
     }
 
     #[test]
