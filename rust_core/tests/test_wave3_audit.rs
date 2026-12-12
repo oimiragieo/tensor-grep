@@ -1211,6 +1211,38 @@ fn single_pattern_ndjson_emits_summary_on_defaulted_scope_zero_matches_and_omits
         "explicit zero-match search must emit empty stdout, got {}",
         String::from_utf8_lossy(&explicit_empty.stdout)
     );
+
+    // Multi-pattern native NDJSON always emits a terminal summary record even on a clean explicit path.
+    let multi_explicit = run(
+        root.path(),
+        &[
+            "search", "--cpu", "--ndjson", "-e", "needle", "-e", "other", ".",
+        ],
+    );
+    assert_eq!(
+        multi_explicit.status.code(),
+        Some(0),
+        "stdout={}; stderr={}",
+        String::from_utf8_lossy(&multi_explicit.stdout),
+        String::from_utf8_lossy(&multi_explicit.stderr)
+    );
+    let multi_records: Vec<Value> = std::str::from_utf8(&multi_explicit.stdout)
+        .unwrap()
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(
+        multi_records.len() >= 2,
+        "expected match + terminal summary record for multi-pattern NDJSON: {multi_records:?}"
+    );
+    assert_eq!(
+        multi_records
+            .last()
+            .and_then(|record| record.get("type"))
+            .and_then(Value::as_str),
+        Some("summary")
+    );
 }
 
 #[cfg(unix)]
