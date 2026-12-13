@@ -903,23 +903,14 @@ def tg_search(
                     by_file[match.file] = []
                 by_file[match.file].append(match)
 
-            rendered_by_file: dict[str, list[Any]] = {}
-            rendered_match_count = 0
-            if by_file:
-                for filepath, matches in by_file.items():
-                    if filepath not in rendered_by_file:
-                        if len(rendered_by_file) >= rendered_file_limit:
-                            continue
-                        rendered_by_file[filepath] = []
-                    for match in matches:
-                        if rendered_match_count >= rendered_result_limit:
-                            break
-                        rendered_by_file[filepath].append(match)
-                        rendered_match_count += 1
-                    if rendered_match_count >= rendered_result_limit:
-                        break
-
-            rendered_file_count = len(rendered_by_file)
+            rendered_by_file, rendered_match_count, rendered_file_count = (
+                _bounds._select_bounded_matches(
+                    by_file,
+                    rendered_file_limit=rendered_file_limit,
+                    rendered_result_limit=rendered_result_limit,
+                    context_lines=context or 0,
+                )
+            )
             omitted_matches = max(0, all_results.total_matches - rendered_match_count)
             omitted_files = max(0, all_results.total_files - rendered_file_count)
             scan_capped = bool(scan_limit_payload and scan_limit_payload["possibly_truncated"])
@@ -930,12 +921,13 @@ def tg_search(
                 if byte_cap:
                     omitted_matches, omitted_files, rendered_file_count = byte_cap
                     truncated = True
+                rendered_match_count = len(_bounds._actual_match_rows(payload_matches))
                 payload = {
                     "pattern": search_pattern,
                     "path": path,
                     "total_matches": all_results.total_matches,
                     "total_files": all_results.total_files,
-                    "rendered_match_count": len(payload_matches),
+                    "rendered_match_count": rendered_match_count,
                     "rendered_file_count": rendered_file_count,
                     "matches": payload_matches,
                     "truncated": truncated,

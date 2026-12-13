@@ -520,3 +520,60 @@ def test_tg_batch_return_final_only_non_ascii_and_long_id_under_4000_bytes(
     )
     assert len(raw.encode("utf-8")) <= 4000
     assert "error" not in json.loads(raw)["results"][0]
+
+
+def test_tg_batch_search_context_with_max_results_one_keeps_actual_match(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensor_grep.backends.ripgrep_backend import RipgrepBackend
+
+    if not RipgrepBackend().is_available():
+        pytest.skip("rg binary not installed")
+
+    sample = tmp_path / "sample.txt"
+    sample.write_text("before\nneedle\nafter\n", encoding="utf-8")
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+
+    raw = mcp_batch_tools.run_tg_batch(
+        mcp_server,
+        [
+            {
+                "id": "json_ctx",
+                "kind": "search",
+                "pattern": "needle",
+                "path": str(sample),
+                "context": 1,
+                "max_results": 1,
+                "structured_json": True,
+            },
+            {
+                "id": "plain_ctx",
+                "kind": "search",
+                "pattern": "needle",
+                "path": str(sample),
+                "context": 1,
+                "max_results": 1,
+                "structured_json": False,
+            },
+        ],
+        path=str(tmp_path),
+    )
+    payload = json.loads(raw)
+    assert payload["result_incomplete"] is False
+    json_item = payload["results"][0]["result"]
+    assert json_item["total_matches"] == 1
+    assert json_item["rendered_match_count"] == 1
+    assert json_item["omitted_matches"] == 0
+    assert json_item["truncated"] is False
+    needle_rows = [row for row in json_item["matches"] if row["text"] == "needle"]
+    context_rows = [row for row in json_item["matches"] if row["text"] in {"before", "after"}]
+    assert len(needle_rows) == 1
+    assert "kind" not in needle_rows[0]
+    assert len(context_rows) == 2
+    assert all(row.get("kind") == "context" for row in context_rows)
+
+    plain_item = payload["results"][1]["result"]
+    assert "  2: needle" in plain_item
+    assert "  1- before" in plain_item
+    assert "  3- after" in plain_item
+    assert "output truncated" not in plain_item

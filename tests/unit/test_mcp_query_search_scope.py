@@ -132,3 +132,82 @@ def test_concurrent_search_scopes_are_isolated():
     with ThreadPoolExecutor(max_workers=2) as pool:
         futures = [pool.submit(request, defaulted) for defaulted in (True, False)]
         assert [future.result(timeout=10) for future in futures] == ["ok", "ok"]
+
+
+def test_tg_query_text_context_with_max_results_one_keeps_actual_match(tmp_path, monkeypatch):
+    from tensor_grep.backends.ripgrep_backend import RipgrepBackend
+
+    root = tmp_path / "rg-context-root"
+    root.mkdir()
+    sample = root / "sample.txt"
+    sample.write_text("before\nneedle\nafter\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TG_MCP_ROOT", str(root))
+
+    ndjson = "\n".join([
+        json.dumps({
+            "type": "context",
+            "data": {
+                "path": {"text": str(sample)},
+                "lines": {"text": "before\n"},
+                "line_number": 1,
+            },
+        }),
+        json.dumps({
+            "type": "match",
+            "data": {
+                "path": {"text": str(sample)},
+                "lines": {"text": "needle\n"},
+                "line_number": 2,
+                "submatches": [{"match": {"text": "needle"}, "start": 0, "end": 6}],
+            },
+        }),
+        json.dumps({
+            "type": "context",
+            "data": {
+                "path": {"text": str(sample)},
+                "lines": {"text": "after\n"},
+                "line_number": 3,
+            },
+        }),
+    ])
+    matches, files, counts, total = RipgrepBackend._parse_ndjson_matches(ndjson, str(sample))
+    backend = RipgrepBackend()
+    backend.search = MagicMock(
+        return_value=SearchResult(
+            matches=matches,
+            matched_file_paths=files,
+            match_counts_by_file=counts,
+            total_files=len(files),
+            total_matches=total,
+            routing_backend="RipgrepBackend",
+            routing_reason="rg_json",
+        )
+    )
+    pipeline = MagicMock()
+    pipeline.get_backend.return_value = backend
+    pipeline.selected_backend_name = "RipgrepBackend"
+    pipeline.selected_backend_reason = "rg_json"
+    pipeline.selected_gpu_device_ids = []
+    pipeline.selected_gpu_chunk_plan_mb = []
+    monkeypatch.setattr(mcp_server, "Pipeline", lambda **_kwargs: pipeline)
+
+    payload = json.loads(
+        mcp_server.tg_query(
+            action="text",
+            pattern="needle",
+            path=str(root),
+            context=1,
+            max_results=1,
+        )
+    )
+    assert payload["total_matches"] == 1
+    assert payload["rendered_match_count"] == 1
+    assert payload["omitted_matches"] == 0
+    assert payload["truncated"] is False
+    needle_rows = [row for row in payload["matches"] if row["text"] == "needle"]
+    context_rows = [row for row in payload["matches"] if row["text"] in {"before", "after"}]
+    assert len(needle_rows) == 1
+    assert "kind" not in needle_rows[0]
+    assert len(context_rows) == 2
+    assert all(row.get("kind") == "context" for row in context_rows)

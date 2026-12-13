@@ -122,12 +122,24 @@ def _clip_match_text(match: Any) -> tuple[str, int]:
     return window, max(0, len(stripped) - len(window))
 
 
+def _is_context_item(item: Any) -> bool:
+    if isinstance(item, dict):
+        return item.get("kind") == "context"
+    return getattr(item, "rg_kind", None) == "context"
+
+
+def _actual_match_rows(rows: list[Any]) -> list[dict[str, Any]]:
+    return [row for row in rows if isinstance(row, dict) and row.get("kind") != "context"]
+
+
 def _bounded_match_row(filepath: str, match: Any) -> dict[str, Any]:
     """One ``matches[]`` row. A line wider than the cap is windowed around the first submatch and
     flagged additively with ``text_truncated`` / ``text_chars`` so a caller can tell the text is
     a window."""
     text, removed = _clip_match_text(match)
     row: dict[str, Any] = {"file": filepath, "line_number": match.line_number, "text": text}
+    if _is_context_item(match):
+        row["kind"] = "context"
     if removed:
         row["text_truncated"] = True
         row["text_chars"] = len(str(match.text))
@@ -165,15 +177,84 @@ def _cap_match_rows(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], b
 _MCP_MAX_RENDERED_ROWS = 2000  # fixed rendering ceiling, whatever ``max_results`` the caller passes
 
 
+def _select_bounded_matches(
+    by_file: dict[str, list[Any]],
+    *,
+    rendered_file_limit: int,
+    rendered_result_limit: int,
+    context_lines: int = 0,
+) -> tuple[dict[str, list[Any]], int, int]:
+    """Bound ``by_file`` by actual matches/files while keeping adjacent context lines attached."""
+    if not by_file or rendered_file_limit <= 0 or rendered_result_limit <= 0:
+        return {}, 0, 0
+    rendered_by_file: dict[str, list[Any]] = {}
+    rendered_actual_match_count = 0
+    for filepath, entries in by_file.items():
+        if (
+            len(rendered_by_file) >= rendered_file_limit
+            or rendered_actual_match_count >= rendered_result_limit
+        ):
+            break
+        match_indices = [idx for idx, item in enumerate(entries) if not _is_context_item(item)]
+        remaining_budget = rendered_result_limit - rendered_actual_match_count
+        kept_match_indices = match_indices[:remaining_budget]
+        if not kept_match_indices:
+            continue
+        if len(kept_match_indices) == len(match_indices):
+            selected = list(entries)
+        else:
+            last_kept_pos = kept_match_indices[-1]
+            next_omitted_pos = match_indices[len(kept_match_indices)]
+            selected = list(entries[: last_kept_pos + 1])
+            last_kept_line = getattr(entries[last_kept_pos], "line_number", None)
+            next_omitted_line = getattr(entries[next_omitted_pos], "line_number", None)
+            for item in entries[last_kept_pos + 1 : next_omitted_pos]:
+                line_no = getattr(item, "line_number", None)
+                if isinstance(line_no, int) and isinstance(last_kept_line, int):
+                    if context_lines > 0:
+                        keep = line_no <= last_kept_line + context_lines
+                    elif isinstance(next_omitted_line, int):
+                        keep = (line_no - last_kept_line) <= (next_omitted_line - line_no)
+                    else:
+                        keep = False
+                else:
+                    keep = False
+                if not keep:
+                    break
+                selected.append(item)
+        rendered_by_file[filepath] = selected
+        rendered_actual_match_count += len(kept_match_indices)
+    return rendered_by_file, rendered_actual_match_count, len(rendered_by_file)
+
+
 def _cap_counts(rows: list[dict[str, Any]], all_results: Any) -> tuple[int, int, int]:
-    """``(omitted_matches, omitted_files, rendered_file_count)`` for the rows actually kept,
-    derived arithmetically from the original totals."""
-    rendered_files = len({row["file"] for row in rows})
+    """``(omitted_matches, omitted_files, rendered_file_count)`` for the actual match rows
+    actually kept, derived arithmetically from the original totals."""
+    actual_rows = _actual_match_rows(rows)
+    rendered_matches = len(actual_rows)
+    rendered_files = len({row["file"] for row in actual_rows})
     return (
-        max(0, all_results.total_matches - len(rows)),
+        max(0, all_results.total_matches - rendered_matches),
         max(0, all_results.total_files - rendered_files),
         rendered_files,
     )
+
+
+def _render_rows_pass(
+    rendered_by_file: dict[str, list[Any]], *, include_context: bool
+) -> tuple[list[dict[str, Any]], bool]:
+    rows: list[dict[str, Any]] = []
+    used = 0
+    for filepath, matches in rendered_by_file.items():
+        for match in matches:
+            if not include_context and _is_context_item(match):
+                continue
+            row = _bounded_match_row(filepath, match)
+            used += _rendered_row_bytes(row)
+            if used > _MCP_MATCHES_MAX_BYTES:
+                return rows, True
+            rows.append(row)
+    return rows, False
 
 
 def _render_rows(
@@ -181,35 +262,39 @@ def _render_rows(
 ) -> tuple[list[dict[str, Any]], tuple[int, int, int] | None]:
     """Render the selected matches LAZILY, keeping a running rendered-byte total (the accounting
     ``_cap_match_rows`` uses) and stopping at the first row that would cross the budget: at most
-    ``retained + 1`` render calls, however many matches the caller selected. Returns
-    ``(rows, None)`` when everything fit, else ``(rows, (omitted_matches, omitted_files,
-    rendered_file_count))``."""
-    rows: list[dict[str, Any]] = []
-    used = 0
-    for filepath, matches in rendered_by_file.items():
-        for match in matches:
-            row = _bounded_match_row(filepath, match)
-            used += _rendered_row_bytes(row)
-            if used > _MCP_MATCHES_MAX_BYTES:
-                return rows, _cap_counts(rows, all_results)
-            rows.append(row)
-    return rows, None
+    ``retained + 1`` render calls, however many matches the caller selected. When context rows are
+    present and the budget is exceeded, retry rendering actual matches only so matches survive."""
+    rows, capped = _render_rows_pass(rendered_by_file, include_context=True)
+    if not capped:
+        return rows, None
+    has_context = any(
+        _is_context_item(match) for matches in rendered_by_file.values() for match in matches
+    )
+    if has_context:
+        actual_rows, _actual_capped = _render_rows_pass(rendered_by_file, include_context=False)
+        return actual_rows, _cap_counts(actual_rows, all_results)
+    return rows, _cap_counts(rows, all_results)
 
 
-def _render_plain(
-    output: list[str], rendered_by_file: dict[str, list[Any]]
+def _render_plain_pass(
+    output: list[str],
+    rendered_by_file: dict[str, list[Any]],
+    *,
+    include_context: bool,
 ) -> tuple[int, int, bool]:
-    """Append file headers and match lines to ``output`` lazily, stopping (and appending the ASCII
-    notice) at the first line that would cross the cumulative byte budget. Returns
-    ``(rendered_match_count, rendered_file_count, byte_capped)``."""
     used = sum(len(line.encode("utf-8")) + 1 for line in output)
     rendered_matches = 0
     rendered_files = 0
     for filepath, matches in rendered_by_file.items():
         header = f"\n{filepath}:"
         header_open = False
+        file_has_actual_match = False
         for match in matches:
-            line = f"  {match.line_number}: {_plain_match_text(match)}"
+            is_context = _is_context_item(match)
+            if not include_context and is_context:
+                continue
+            sep = "-" if is_context else ":"
+            line = f"  {match.line_number}{sep} {_plain_match_text(match)}"
             cost = len(line.encode("utf-8")) + 1 + (0 if header_open else len(header.encode()) + 1)
             if used + cost > _MCP_MATCHES_MAX_BYTES:
                 output.append(_MCP_OUTPUT_TRUNCATED_NOTICE)
@@ -217,11 +302,40 @@ def _render_plain(
             if not header_open:
                 output.append(header)
                 header_open = True
+            if not is_context and not file_has_actual_match:
+                file_has_actual_match = True
                 rendered_files += 1
             output.append(line)
             used += cost
-            rendered_matches += 1
+            if not is_context:
+                rendered_matches += 1
     return rendered_matches, rendered_files, False
+
+
+def _render_plain(
+    output: list[str], rendered_by_file: dict[str, list[Any]]
+) -> tuple[int, int, bool]:
+    """Append file headers and match lines to ``output`` lazily, stopping (and appending the ASCII
+    notice) at the first line that would cross the cumulative byte budget. When context rows are
+    present and the budget is exceeded, retry rendering actual match lines only."""
+    initial_len = len(output)
+    rendered_matches, rendered_files, capped = _render_plain_pass(
+        output, rendered_by_file, include_context=True
+    )
+    if not capped:
+        return rendered_matches, rendered_files, False
+    has_context = any(
+        _is_context_item(match) for matches in rendered_by_file.values() for match in matches
+    )
+    if has_context:
+        del output[initial_len:]
+        rendered_matches, rendered_files, actual_capped = _render_plain_pass(
+            output, rendered_by_file, include_context=False
+        )
+        if not actual_capped:
+            output.append(_MCP_OUTPUT_TRUNCATED_NOTICE)
+        return rendered_matches, rendered_files, True
+    return rendered_matches, rendered_files, True
 
 
 def _render_ast_plain(output: list[str], by_file: dict[str, list[Any]], total_matches: int) -> None:
@@ -309,17 +423,19 @@ def _clip_strings(node: dict[str, Any], *, skip: frozenset[str] = frozenset()) -
 
 
 def _set_rows(doc: dict[str, Any], rows: list[Any], total_rows: int) -> None:
-    """Install ``rows`` and recompute every counter that describes them from the retained rows and
-    the ORIGINAL totals (``total_matches`` / ``total_files`` are never changed), so a trim here
-    cannot leave a count from an earlier, larger render behind."""
+    """Install ``rows`` and recompute every counter that describes them from the retained actual
+    match rows and the ORIGINAL totals (``total_matches`` / ``total_files`` are never changed), so a
+    trim here cannot leave a count from an earlier, larger render behind."""
     doc["matches"] = rows
-    files = {row.get("file") for row in rows if isinstance(row, dict)}
+    actual_rows = _actual_match_rows(rows)
+    actual_count = len(actual_rows)
+    files = {row.get("file") for row in actual_rows}
     if isinstance(doc.get("rendered_match_count"), int):
-        doc["rendered_match_count"] = len(rows)
+        doc["rendered_match_count"] = actual_count
     if isinstance(doc.get("rendered_file_count"), int):
         doc["rendered_file_count"] = len(files)
     if isinstance(doc.get("total_matches"), int) and isinstance(doc.get("omitted_matches"), int):
-        doc["omitted_matches"] = max(0, doc["total_matches"] - len(rows))
+        doc["omitted_matches"] = max(0, doc["total_matches"] - actual_count)
     if isinstance(doc.get("total_files"), int) and isinstance(doc.get("omitted_files"), int):
         doc["omitted_files"] = max(0, doc["total_files"] - len(files))
     if len(rows) < total_rows:
@@ -338,16 +454,23 @@ def _bound_json_envelope(doc: dict[str, Any]) -> dict[str, Any] | None:
     doc["output_truncated"] = True  # present while measuring: it is part of the final size
     rows = doc.get("matches")
     if _json_size(doc) > _MCP_RESPONSE_MAX_BYTES and isinstance(rows, list) and rows:
-        all_rows = rows
+        total_rows = len(rows)
+        if any(_is_context_item(row) for row in rows):
+            all_rows: list[Any] = _actual_match_rows(rows)
+            _set_rows(doc, all_rows, total_rows)
+            if _json_size(doc) <= _MCP_RESPONSE_MAX_BYTES:
+                return doc
+        else:
+            all_rows = rows
         lo, hi = 0, len(all_rows)  # largest k whose FULL envelope fits (monotonic in k)
         while lo < hi:
             mid = (lo + hi + 1) // 2
-            _set_rows(doc, all_rows[:mid], len(all_rows))
+            _set_rows(doc, all_rows[:mid], total_rows)
             if _json_size(doc) <= _MCP_RESPONSE_MAX_BYTES:
                 lo = mid
             else:
                 hi = mid - 1
-        _set_rows(doc, all_rows[:lo], len(all_rows))
+        _set_rows(doc, all_rows[:lo], total_rows)
     return doc
 
 

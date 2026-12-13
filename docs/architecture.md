@@ -33,7 +33,7 @@ The diagram is a map, not a complete routing specification. Some commands have e
 | `tg orient` / `tg defs` / `tg callers` / `tg blast-radius` / `tg file-api` | Python symbol-graph services (`cli/navigation/` + tree-sitter + optional warm LSP pool) | Reads source files + `.tg_cache/symbols_v1/` + `.tg_cache/manifest_v1.json` |
 | `tg prepare` / `tg agent` / `tg diff-impact` | Python agent planner (`cli/agent/`) + confined TDAD test graph (`.tg_cache/graph_v1/tdad_tests.sqlite3`) | Read-only over source files; persists capsule only when `--out FILE` is passed |
 | `tg session` / `tg checkpoint` | Local state manager (`cli/state/`) | Reads/writes `.tensor-grep/sessions/` or durable `.tensor-grep/checkpoints/` |
-| `tg mcp` | Modular `MCPServer` (`cli/mcp/`, contract `1.38.0`, 14 compact tools by default) | Confined strictly to MCP workspace root; blocks `lint_cmd`/`test_cmd` unless opted in |
+| `tg mcp` | Modular `MCPServer` (`cli/mcp/`, contract `1.39.0`, 14 compact tools by default) | Confined strictly to MCP workspace root; blocks `lint_cmd`/`test_cmd` unless opted in |
 
 ## The two installation entry points
 
