@@ -281,6 +281,53 @@ def test_c2_f10_refresh_paused_before_initial_index_read_cannot_resurrect_pruned
     assert path_a.read_bytes() == session_a_bytes
 
 
+def test_c2_f10_tombstone_write_failure_aborts_before_index_publication(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    monkeypatch.setenv("TG_SESSION_MAX", "1")
+    session_a = open_session(str(tmp_path)).session_id
+    root = session_store._resolve_root(tmp_path)
+    path_a = session_store._session_payload_path(root, session_a)
+
+    real_write = session_store._write_session_json
+
+    def fail_tombstone(r: Path, p: Path, payload: object, **kw: object) -> None:
+        if p.name == "pruned.json":
+            raise PermissionError("read-only")
+        real_write(r, p, payload, **kw)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(session_store, "_write_session_json", fail_tombstone)
+    with pytest.raises(PermissionError):
+        open_session(str(tmp_path))
+    monkeypatch.undo()
+
+    # Index publication must have aborted before pruning A; A remains the sole indexed session.
+    assert [r.session_id for r in list_sessions(str(tmp_path))] == [session_a]
+    assert path_a.exists()
+
+    # Now simulate a crash right after index publication (before unlink runs): A must already
+    # be durably tombstoned so a subsequent refresh cannot resurrect A or evict B.
+    monkeypatch.setenv("TG_SESSION_MAX", "1")
+    monkeypatch.setattr(
+        session_store,
+        "_unlink_session_records",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("simulated crash before unlink")),
+    )
+    with pytest.raises(RuntimeError, match="simulated crash before unlink"):
+        open_session(str(tmp_path))
+    monkeypatch.undo()
+
+    retained = list_sessions(str(tmp_path))
+    assert len(retained) == 1 and retained[0].session_id != session_a
+    session_b = retained[0].session_id
+    assert path_a.exists()
+    with pytest.raises(FileNotFoundError):
+        refresh_session(session_a, str(tmp_path))
+    assert [r.session_id for r in list_sessions(str(tmp_path))] == [session_b]
+
+
 def test_refresh_index_repair_enforces_tg_session_max(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

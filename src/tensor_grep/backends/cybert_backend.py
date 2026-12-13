@@ -517,11 +517,20 @@ def _validate_cybert_logits(
 
 
 def _read_cybert_lines(file_path: str) -> list[str]:
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = -1
     try:
-        with open(file_path, "rb") as raw_fh:
-            info = os.fstat(raw_fh.fileno())
-            if not stat.S_ISREG(info.st_mode):
-                raise OSError(f"Not a regular file: '{file_path}'")
+        fd = os.open(file_path, flags)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(f"Not a regular file: '{file_path}'")
+        with os.fdopen(fd, "rb") as raw_fh:
+            fd = -1
             if file_path.lower().endswith(".gz"):
                 with gzip.GzipFile(fileobj=raw_fh, mode="rb") as gz_fh:
                     raw = gz_fh.read()
@@ -536,6 +545,9 @@ def _read_cybert_lines(file_path: str) -> list[str]:
         raise BackendExecutionError(f"CyBERT failed to read input '{file_path}': {exc}") from exc
     except (gzip.BadGzipFile, zlib.error, EOFError, OSError, ValueError) as exc:
         raise BackendExecutionError(f"CyBERT failed to read input '{file_path}': {exc}") from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
     if not raw:
         return []
     try:

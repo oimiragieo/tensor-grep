@@ -558,18 +558,13 @@ def _prune_session_records(
 def _unlink_session_records(
     root: Path, records: list[SessionRecord], *, parent_fd: int | None = None
 ) -> None:
-    failed_ids: list[str] = []
     for dropped in records:
         try:
             _unlink_session_payload(
                 root, _session_payload_path(root, dropped.session_id), parent_fd=parent_fd
             )
-        except ValueError:
-            pass  # Locally-tampered traversal-shaped id is refused.
-        except OSError:
-            failed_ids.append(dropped.session_id)
-    if failed_ids:
-        _record_pruned_session_ids(root, failed_ids, parent_fd=parent_fd)
+        except (OSError, ValueError):
+            pass  # Unlink failure is durable via WAL tombstones; traversal ids are refused.
 
 
 def _unlink_session_payload(root: Path, path: Path, *, parent_fd: int | None = None) -> None:
@@ -1009,6 +1004,10 @@ def open_session(
             dropped_records = [
                 existing for existing in candidates if existing.session_id not in retained_ids
             ]
+            if dropped_records:
+                _record_pruned_session_ids(
+                    root, [d.session_id for d in dropped_records], parent_fd=parent_fd
+                )
             _write_index(
                 root,
                 records,
@@ -1221,6 +1220,10 @@ def refresh_session(
             dropped_records = [
                 record for record in candidates if record.session_id not in retained_ids
             ]
+        if dropped_records:
+            _record_pruned_session_ids(
+                root, [d.session_id for d in dropped_records], parent_fd=parent_fd
+            )
         _write_index(root, records, parent_fd=parent_fd)
         _unlink_session_records(root, dropped_records, parent_fd=parent_fd)
         if payload_cache is not None:
@@ -1344,17 +1347,11 @@ def _load_pruned_session_ids(root: Path, *, parent_fd: int | None = None) -> set
 
 
 def _record_pruned_session_ids(
-    root: Path, failed_ids: list[str], *, parent_fd: int | None = None
+    root: Path, pruned_ids: list[str], *, parent_fd: int | None = None
 ) -> None:
-    try:
-        existing = list(_load_pruned_session_ids(root, parent_fd=parent_fd))
-    except (OSError, ValueError):
-        existing = []
-    merged = list(dict.fromkeys([*existing, *failed_ids]))[-_SESSION_PRUNED_MAX_IDS:]
-    try:
-        _write_session_json(root, _pruned_path(root), merged, parent_fd=parent_fd)
-    except OSError:
-        pass
+    existing = list(_load_pruned_session_ids(root, parent_fd=parent_fd))
+    merged = list(dict.fromkeys([*existing, *pruned_ids]))[-_SESSION_PRUNED_MAX_IDS:]
+    _write_session_json(root, _pruned_path(root), merged, parent_fd=parent_fd)
 
 
 def _session_payload_identity(root: Path, session_id: str) -> tuple[int, int, int, int, int] | None:
@@ -1371,7 +1368,9 @@ def _session_payload_identity(root: Path, session_id: str) -> tuple[int, int, in
     raw_path = _sessions_dir(root) / f"{session_id}.json"
     try:
         info = stat_confined(root, raw_path)
-        if session_id in _load_pruned_session_ids(root):
+        if session_id in _load_pruned_session_ids(root) and not any(
+            record.session_id == session_id for record in _load_index(root)
+        ):
             return None
     except (OSError, ValueError):
         return None

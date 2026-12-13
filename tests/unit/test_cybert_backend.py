@@ -771,7 +771,6 @@ class TestCybertBackend:
 def test_c2_f20_search_fails_closed_on_missing_dir_unreadable_and_corrupt_gzip(
     tmp_path, monkeypatch
 ):
-    import builtins
     import gzip
 
     from tensor_grep.backends.base import BackendExecutionError
@@ -797,14 +796,16 @@ def test_c2_f20_search_fails_closed_on_missing_dir_unreadable_and_corrupt_gzip(
     # (3) Unreadable regular file
     unreadable_path = tmp_path / "unreadable.log"
     unreadable_path.write_text("ERROR secret\n", encoding="utf-8")
-    real_open = builtins.open
+    import os
+
+    real_os_open = os.open
 
     def _raise_permission(file, *args, **kwargs):
         if str(file) == str(unreadable_path):
             raise PermissionError("denied")
-        return real_open(file, *args, **kwargs)
+        return real_os_open(file, *args, **kwargs)
 
-    monkeypatch.setattr(builtins, "open", _raise_permission)
+    monkeypatch.setattr(os, "open", _raise_permission)
     with pytest.raises(BackendExecutionError):
         backend.search(str(unreadable_path), "error", config=config)
     monkeypatch.undo()
@@ -886,3 +887,46 @@ def test_c2_f20_search_fails_closed_when_file_removed_after_path_validation(tmp_
     result = CybertBackend().search(str(target), "error", config=SearchConfig())
     assert result.total_matches >= 0
     assert target.exists()  # single-open did not rely on Path.is_file pre-check!
+
+
+def test_c2_f20_search_opens_nonblocking_and_refuses_non_regular_files(tmp_path, monkeypatch):
+    import os
+    import stat
+
+    from tensor_grep.backends.base import BackendExecutionError
+    from tensor_grep.backends.cybert_backend import CybertBackend, _read_cybert_lines
+    from tensor_grep.core.config import SearchConfig
+
+    target = tmp_path / "regular.log"
+    target.write_text("ERROR line\n", encoding="utf-8")
+
+    observed_flags: list[int] = []
+    real_os_open = os.open
+
+    def spy_os_open(path, flags, *args, **kwargs):
+        if str(path) == str(target):
+            observed_flags.append(flags)
+        return real_os_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", spy_os_open)
+    assert _read_cybert_lines(str(target)) == ["ERROR line\n"]
+    assert len(observed_flags) == 1
+    expected_nb = getattr(os, "O_NONBLOCK", 0)
+    assert (observed_flags[0] & expected_nb) == expected_nb
+
+    # Non-regular descriptor (e.g. FIFO) must fail closed with BackendExecutionError.
+    real_fstat = os.fstat
+
+    class _FakeFifoStat:
+        st_mode = stat.S_IFIFO | 0o600
+
+    monkeypatch.setattr(os, "fstat", lambda fd: _FakeFifoStat())
+    with pytest.raises(BackendExecutionError):
+        CybertBackend().search(str(target), "error", config=SearchConfig())
+    monkeypatch.setattr(os, "fstat", real_fstat)
+
+    if hasattr(os, "mkfifo"):
+        fifo = tmp_path / "pipe.log"
+        os.mkfifo(fifo)
+        with pytest.raises(BackendExecutionError):
+            _read_cybert_lines(str(fifo))
