@@ -403,7 +403,11 @@ _DYN_ATTR_FUNCS = frozenset({"getattr", "hasattr", "setattr", "delattr"})
 _DYN_PATCH_FUNCS = frozenset({"patch", "attrgetter", "methodcaller"})
 _DYN_HARD_MODULES = frozenset({"builtins", "importlib"})
 _DYN_ALL_NAMES = (
-    _DYN_BUILTIN_HARD | _DYN_DUNDER_ATTRS | _DYN_ATTR_FUNCS | _DYN_PATCH_FUNCS | {"import_module"}
+    _DYN_BUILTIN_HARD
+    | _DYN_DUNDER_ATTRS
+    | _DYN_ATTR_FUNCS
+    | _DYN_PATCH_FUNCS
+    | {"import_module", "modules"}
 )
 
 
@@ -482,8 +486,8 @@ def _is_safe_patch_call(
         return False
     for expr in call_args:
         val = _const_str(expr)
-        if val is not None and (
-            val in targets or val in _DYN_ALL_NAMES or any(val.endswith(f".{t}") for t in targets)
+        if val is not None and any(
+            seg in targets or seg in _DYN_ALL_NAMES for seg in val.split(".")
         ):
             return False
     if name == "attrgetter":
@@ -541,9 +545,9 @@ def _has_unsafe_dynamic_reflection(
                     return True
                 if alias.name in (
                     _DYN_BUILTIN_HARD | _DYN_DUNDER_ATTRS | _DYN_ATTR_FUNCS | {"import_module"}
-                ) and not (alias.name == "compile" and root_mod == "re"):
+                ) and not (alias.name == "compile" and mod == "re" and parent.level == 0):
                     return True
-                if alias.name == "modules" and root_mod == "sys":
+                if alias.name == "modules":
                     has_sys_modules = True
                 if alias.name in _DYN_PATCH_FUNCS and alias.asname is not None:
                     return True

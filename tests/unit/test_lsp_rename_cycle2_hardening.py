@@ -1404,3 +1404,72 @@ def test_c2_b4_r15_unconditional_dunder_builtins_import_and_js_dollar_word_resol
         )
         is None
     )
+
+
+def test_c2_b4_r16_strict_re_compile_exemption_and_reflected_sys_modules(tmp_path: Path) -> None:
+    import ast
+
+    from tensor_grep.cli.lsp_rename_python_scopes import _has_unsafe_dynamic_reflection
+
+    # 1. Only absolute `from re import compile` is exempt; relative/subpackage imports fail closed.
+    assert _has_unsafe_dynamic_reflection(
+        ast.parse("from .re import compile"),
+        {"old", "fresh"},
+        frozenset({"demo"}),
+        touches_target=True,
+    )
+    assert _has_unsafe_dynamic_reflection(
+        ast.parse("from re.evil import compile"),
+        {"old", "fresh"},
+        frozenset({"demo"}),
+        touches_target=True,
+    )
+    assert not _has_unsafe_dynamic_reflection(
+        ast.parse("from re import compile\nPAT = compile('x')"),
+        {"old", "fresh"},
+        frozenset({"demo"}),
+        touches_target=False,
+    )
+
+    # 2. Reflected `getattr(sys, "modules")` and `attrgetter("modules")` fail closed.
+    cases = [
+        (
+            "getattr_sys_modules",
+            {
+                "demo.py": "def old():\n    return 1\n",
+                "use.py": 'import sys\nvalue = getattr(sys, "modules")["demo"].old()\n',
+            },
+        ),
+        (
+            "attrgetter_sys_modules",
+            {
+                "demo.py": "def old():\n    return 1\n",
+                "use.py": 'import operator, sys\nvalue = operator.attrgetter("modules")(sys)["demo"].old()\n',
+            },
+        ),
+        (
+            "attrgetter_dotted_modules",
+            {
+                "demo.py": "def old():\n    return 1\n",
+                "use.py": 'import operator, sys\nvalue = operator.attrgetter("a.modules")(sys)["demo"].old()\n',
+            },
+        ),
+        (
+            "relative_re_compile",
+            {
+                "demo.py": "from .re import compile\ndef old():\n    return 1\n",
+            },
+        ),
+    ]
+    for name, files in cases:
+        ws = tmp_path / name
+        ws.mkdir()
+        assert (
+            _rename_raw(
+                ws,
+                files,
+                ("demo.py", 0, 4) if name != "relative_re_compile" else ("demo.py", 1, 4),
+                "fresh",
+            )
+            is None
+        ), name
