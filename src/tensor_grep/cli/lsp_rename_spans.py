@@ -469,7 +469,8 @@ def _text_may_mention_ts_symbol(text: str, symbol: str, def_suffix: str, other_s
         _canonical_ts_ident(symbol, def_suffix),
     }
     sym_re = re.compile(
-        r"\b(?:" + "|".join(re.escape(v) for v in sorted(variants) if v) + r")\b", flags
+        r"(?<![\w$])(?:" + "|".join(re.escape(v) for v in sorted(variants) if v) + r")(?![\w$])",
+        flags,
     )
     if sym_re.search(text):
         return True

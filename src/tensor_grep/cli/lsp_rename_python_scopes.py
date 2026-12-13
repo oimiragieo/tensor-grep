@@ -380,10 +380,20 @@ def _stmt_maybe_class_bindings(stmt: ast.stmt) -> set[str]:
     return bound
 
 
-_DYN_BUILTIN_HARD = frozenset({"globals", "locals", "vars", "eval", "exec", "compile"})
+_DYN_BUILTIN_HARD = frozenset({
+    "globals",
+    "locals",
+    "vars",
+    "eval",
+    "exec",
+    "compile",
+    "__builtins__",
+    "__import__",
+})
 _DYN_DUNDER_ATTRS = frozenset({"__dict__", "__getattribute__", "__setattr__", "__delattr__"})
 _DYN_ATTR_FUNCS = frozenset({"getattr", "hasattr", "setattr", "delattr"})
-_DYN_PATCH_FUNCS = frozenset({"patch", "attrgetter"})
+_DYN_PATCH_FUNCS = frozenset({"patch", "attrgetter", "methodcaller"})
+_DYN_HARD_MODULES = frozenset({"builtins", "importlib"})
 _DYN_ALL_NAMES = (
     _DYN_BUILTIN_HARD | _DYN_DUNDER_ATTRS | _DYN_ATTR_FUNCS | _DYN_PATCH_FUNCS | {"import_module"}
 )
@@ -437,6 +447,54 @@ def _is_safe_attr_builtin_call(call: ast.Call, targets: set[str]) -> bool:
     return folded is not None and folded not in targets and folded not in _DYN_ALL_NAMES
 
 
+def _is_safe_patch_call(
+    node: ast.AST, name: str, parents: dict[int, ast.AST], targets: set[str]
+) -> bool:
+    node_parent = parents.get(id(node))
+    is_patch_object = False
+    call = node_parent if (isinstance(node_parent, ast.Call) and node_parent.func is node) else None
+    if (
+        call is None
+        and name == "patch"
+        and isinstance(node_parent, ast.Attribute)
+        and node_parent.attr == "object"
+    ):
+        gp = parents.get(id(node_parent))
+        if isinstance(gp, ast.Call) and gp.func is node_parent:
+            call = gp
+            is_patch_object = True
+    if call is None:
+        return False
+    if any(isinstance(a, ast.Starred) for a in call.args) or any(
+        kw.arg is None for kw in call.keywords
+    ):
+        return False
+    call_args = [*call.args, *(kw.value for kw in call.keywords)]
+    if not call_args:
+        return False
+    for expr in call_args:
+        val = _const_str(expr)
+        if val is not None and (
+            val in targets or val in _DYN_ALL_NAMES or any(val.endswith(f".{t}") for t in targets)
+        ):
+            return False
+    if name == "attrgetter":
+        return bool(call.args) and all(_const_str(a) is not None for a in call.args)
+    if name == "methodcaller":
+        return bool(call.args) and _const_str(call.args[0]) is not None
+    if is_patch_object:
+        attr_expr: ast.expr | None = call.args[1] if len(call.args) >= 2 else None
+        for kw in call.keywords:
+            if kw.arg == "attribute":
+                attr_expr = kw.value
+        return attr_expr is not None and _const_str(attr_expr) is not None
+    target_expr: ast.expr | None = call.args[0] if call.args else None
+    for kw in call.keywords:
+        if kw.arg == "target":
+            target_expr = kw.value
+    return target_expr is not None and _const_str(target_expr) is not None
+
+
 def _has_unsafe_dynamic_reflection(
     tree: ast.Module,
     targets: set[str],
@@ -445,28 +503,29 @@ def _has_unsafe_dynamic_reflection(
     touches_target: bool,
 ) -> bool:
     """Closed-world check rejecting unanalyzable dynamic reflection or metaprogramming."""
-    builtins_aliases = {"builtins"}
     parents: dict[int, ast.AST] = {}
     for parent in ast.walk(tree):
         for child in ast.iter_child_nodes(parent):
             parents[id(child)] = parent
         if isinstance(parent, ast.Import):
             for alias in parent.names:
-                if alias.name == "builtins":
-                    builtins_aliases.add(alias.asname or "builtins")
+                root_mod = alias.name.split(".")[0]
+                if root_mod in _DYN_HARD_MODULES:
+                    return True
         elif isinstance(parent, ast.ImportFrom):
             mod = parent.module or ""
+            root_mod = mod.split(".")[0]
+            if root_mod in _DYN_HARD_MODULES:
+                return True
             for alias in parent.names:
-                if alias.name == "*" and mod in {
-                    "builtins",
-                    "operator",
-                    "unittest.mock",
-                    "importlib",
-                }:
+                if alias.name == "*" and mod in {"operator", "unittest.mock", "unittest"}:
                     return True
-                if alias.name in _DYN_BUILTIN_HARD | _DYN_ATTR_FUNCS | {"import_module"}:
-                    if touches_target or mod in {"builtins", "importlib"}:
-                        return True
+                if (
+                    alias.name
+                    in _DYN_BUILTIN_HARD | _DYN_DUNDER_ATTRS | _DYN_ATTR_FUNCS | {"import_module"}
+                    and touches_target
+                ):
+                    return True
                 if alias.name in _DYN_PATCH_FUNCS and alias.asname is not None:
                     return True
 
@@ -494,48 +553,20 @@ def _has_unsafe_dynamic_reflection(
                     and _is_safe_attr_builtin_call(node_parent, targets)
                 ):
                     return True
-            if node.id in _DYN_PATCH_FUNCS:
-                call = (
-                    node_parent
-                    if (isinstance(node_parent, ast.Call) and node_parent.func is node)
-                    else None
-                )
-                if (
-                    call is None
-                    and isinstance(node_parent, ast.Attribute)
-                    and node_parent.attr == "object"
-                ):
-                    gp = parents.get(id(node_parent))
-                    if isinstance(gp, ast.Call) and gp.func is node_parent:
-                        call = gp
-                if call is None:
-                    return True
-                call_args = [*call.args, *(kw.value for kw in call.keywords)]
-                if not call_args:
-                    return True
-                for expr in call_args:
-                    val = _const_str(expr)
-                    if val is not None and (
-                        val in targets or any(val.endswith(f".{t}") for t in targets)
-                    ):
-                        return True
-                if node.id == "attrgetter" and any(_const_str(a) is None for a in call_args):
-                    return True
-                if node.id == "patch" and call.args and _const_str(call.args[0]) is None:
-                    return True
+            if node.id in _DYN_PATCH_FUNCS and not _is_safe_patch_call(
+                node, node.id, parents, targets
+            ):
+                return True
         elif isinstance(node, ast.Attribute):
-            is_builtins = isinstance(node.value, ast.Name) and node.value.id in builtins_aliases
             if node.attr in _DYN_DUNDER_ATTRS and touches_target:
                 return True
             if node.attr == "import_module":
                 return True
-            if is_builtins and node.attr in _DYN_BUILTIN_HARD and touches_target:
-                return True
-            if (
-                (is_builtins or node.attr in {"setattr", "delattr"})
-                and node.attr in _DYN_ATTR_FUNCS
-                and touches_target
+            if node.attr in _DYN_PATCH_FUNCS and not _is_safe_patch_call(
+                node, node.attr, parents, targets
             ):
+                return True
+            if node.attr in {"setattr", "delattr"} and touches_target:
                 if not (
                     isinstance(node_parent, ast.Call)
                     and node_parent.func is node

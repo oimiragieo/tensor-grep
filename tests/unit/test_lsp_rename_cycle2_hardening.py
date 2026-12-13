@@ -1251,3 +1251,85 @@ def test_c2_b4_r13_closed_world_dynamic_reflection_rejects_deep_aliases_nonconst
     assert applied["demo.py"] == (
         'def fresh(obj):\n    return getattr(obj, "other", None)\n\nval = fresh(object())\n'
     )
+
+
+def test_c2_b4_r14_builtins_alias_dunder_import_attr_patch_methodcaller_and_js_dollar_buffer(
+    tmp_path: Path,
+) -> None:
+    py_cases = [
+        (
+            "builtins_assign_alias",
+            {
+                "demo.py": "def old():\n    return 1\n",
+                "use.py": 'import builtins, demo\nb = builtins\ng = b.globals\nvalue = g()["old"]()\n',
+            },
+        ),
+        (
+            "builtins_dunder_dict_import",
+            {
+                "demo.py": "def old():\n    return 1\n",
+                "use.py": 'import demo\nfrom builtins import __dict__ as d\nvalue = d["getattr"](demo, "old")()\n',
+            },
+        ),
+        (
+            "attr_mock_patch_alias",
+            {
+                "demo.py": "def old():\n    return 1\n",
+                "use.py": 'import demo\nfrom unittest import mock\np = mock.patch\nname = "demo.old"\nhandle = p(name)\n',
+            },
+        ),
+        (
+            "patch_nonconst_kwarg",
+            {
+                "demo.py": "def old():\n    return 1\n",
+                "use.py": 'import demo\nfrom unittest.mock import patch\nname = "demo.old"\nhandle = patch(target=name)\n',
+            },
+        ),
+        (
+            "operator_attrgetter_nonconst",
+            {
+                "demo.py": "def old():\n    return 1\n",
+                "use.py": 'import demo, operator\nname = "old"\ngetter = operator.attrgetter(name)\nvalue = getter(demo)()\n',
+            },
+        ),
+        (
+            "operator_methodcaller",
+            {
+                "demo.py": "def old():\n    return 1\n",
+                "use.py": 'import demo, operator\nvalue = operator.methodcaller("old")(demo)\n',
+            },
+        ),
+    ]
+    for name, files in py_cases:
+        ws = tmp_path / name
+        ws.mkdir()
+        assert _rename_raw(ws, files, ("demo.py", 0, 4), "fresh") is None, name
+
+    # JS `$foo` identifier in unsaved sibling buffer must be detected without `\b` failure.
+    ws_js = tmp_path / "js_dollar_buf"
+    ws_js.mkdir()
+    def_js, use_js = ws_js / "def.js", ws_js / "use.js"
+    def_text = "function $foo() { return 1; }\n$foo();\n"
+    use_text = "console.log($foo());\n"
+    def_js.write_text(def_text, encoding="utf-8")
+    use_js.write_text("console.log(1);\n", encoding="utf-8")
+    bufs = {
+        lsp_rename_spans.doc_key(def_js.resolve()): lsp_rename_spans.ConfinedDocument(
+            def_js.resolve(), def_js.resolve().as_uri(), def_text
+        ),
+        lsp_rename_spans.doc_key(use_js.resolve()): lsp_rename_spans.ConfinedDocument(
+            use_js.resolve(), use_js.resolve().as_uri(), use_text
+        ),
+    }
+    assert (
+        lsp_rename_spans.build_native_rename_plan(
+            workspace_root=ws_js,
+            current_repo_map={"files": [str(def_js), str(use_js)], "tests": []},
+            defs_payload={"definitions": [{"file": str(def_js), "line": 1, "kind": "function"}]},
+            refs_payload={"references": [{"file": str(def_js), "line": 2, "kind": "reference"}]},
+            symbol="$foo",
+            open_buffers=bufs,
+            new_name="$bar",
+        )
+        is None
+    )
