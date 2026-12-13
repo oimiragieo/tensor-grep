@@ -1430,3 +1430,145 @@ def test_c3_b3_r1_f4_computed_global_octal_surrogate_pair_and_undecodable_static
             )
             is None
         ), ext
+
+
+def test_c3_b3_r2_f1_broken_intermediary_alias_taint_fails_closed_via_build_native_rename_plan(
+    tmp_path: Path,
+) -> None:
+    def _direct_plan(ws: Path, files: dict[str, str]) -> lsp_rename_spans.NativeRenamePlan | None:
+        ws.mkdir(parents=True, exist_ok=True)
+        (ws / "pyproject.toml").write_text("[project]\nname='demo'\nversion='0.1.0'\n", "utf-8")
+        docs: dict[str, lsp_rename_spans.ConfinedDocument] = {}
+        file_paths: list[str] = []
+        for name, text in files.items():
+            p = (ws / name).resolve()
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(text, encoding="utf-8")
+            file_paths.append(str(p))
+            docs[lsp_rename_spans.doc_key(p)] = lsp_rename_spans.ConfinedDocument(
+                resolved_path=p, uri=p.as_uri(), text=text, raw_bytes=len(text.encode("utf-8"))
+            )
+        prov = (ws / "provider.py").resolve()
+        return lsp_rename_spans.build_native_rename_plan(
+            workspace_root=ws,
+            current_repo_map={"path": str(ws), "files": file_paths, "tests": []},
+            defs_payload={
+                "symbol": "widget",
+                "definitions": [
+                    {"name": "widget", "kind": "function", "file": str(prov), "line": 1}
+                ],
+            },
+            refs_payload={"symbol": "widget", "definitions": [], "references": []},
+            symbol="widget",
+            open_buffers=docs,
+            new_name="renewed",
+            request_doc_key=lsp_rename_spans.doc_key(prov),
+            request_line=0,
+            request_span=(4, 10),
+        )
+
+    provider_src = "def widget(): return 1\nvalue = widget()\n"
+    broken_aliaser = "import provider as p\nq = p\n(\n"
+    cases = {
+        "direct": {
+            "provider.py": provider_src,
+            "aliaser.py": broken_aliaser,
+            "consumer.py": "from aliaser import q\nvalue = q.widget()\n",
+        },
+        "transitive": {
+            "provider.py": provider_src,
+            "aliaser.py": broken_aliaser,
+            "mid.py": "from aliaser import q\nr = q\n",
+            "consumer.py": "from mid import r\nvalue = r.widget()\n",
+        },
+        "dotted": {
+            "provider.py": provider_src,
+            "aliaser.py": broken_aliaser,
+            "consumer.py": "import aliaser\nvalue = aliaser.q.widget()\n",
+        },
+        "wildcard": {
+            "provider.py": provider_src,
+            "aliaser.py": broken_aliaser,
+            "consumer.py": "from aliaser import *\nvalue = q.widget()\n",
+        },
+    }
+    for name, files in cases.items():
+        assert _direct_plan(tmp_path / f"{name}_plan", files) is None, name
+        assert (
+            _rename_raw(tmp_path / f"{name}_lsp", files, ("provider.py", 0, 4), "renewed") is None
+        ), name
+
+    ok_files = {
+        "provider.py": provider_src,
+        "unrelated_broken.py": "x = 1\n(\n",
+        "other.py": "from unrelated_broken import helper\nhelper.bar()\n",
+    }
+    ok_plan = _direct_plan(tmp_path / "ok_plan", ok_files)
+    assert ok_plan is not None
+    assert set(ok_plan.spans_by_file) == {
+        lsp_rename_spans.doc_key((tmp_path / "ok_plan" / "provider.py").resolve())
+    }
+    ok_edit = _rename_raw(tmp_path / "ok_lsp", ok_files, ("provider.py", 0, 4), "renewed")
+    assert ok_edit is not None
+    applied = _apply_workspace_edit_text(ok_edit, ok_files, tmp_path / "ok_lsp")
+    assert applied["provider.py"] == "def renewed(): return 1\nvalue = renewed()\n"
+
+
+def test_c3_b3_r2_f2_tristate_js_static_key_depth_wrapping_primitives_and_dynamic_control(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("tree_sitter_javascript")
+    pytest.importorskip("tree_sitter_typescript")
+
+    deep_name = "abcdefghijklmnopqr"
+    deep_concat = " + ".join(f'"{ch}"' for ch in deep_name)
+    deep_src = f"function {deep_name}() {{ return 1; }}\nglobalThis[{deep_concat}]();\n"
+    cls_deep = lsp_rename_spans._classify_tree_sitter_symbol(
+        deep_src, "mod.js", deep_name, new_name="renewed"
+    )
+    assert cls_deep is not None and cls_deep.ambiguous is True
+    assert (
+        _rename_raw(tmp_path / "deep_concat", {"mod.js": deep_src}, ("mod.js", 0, 9), "renewed")
+        is None
+    )
+
+    parens_src = f'function widget() {{ return 1; }}\nglobalThis[{"(" * 36}"widget"{")" * 36}]();\n'
+    cls_parens = lsp_rename_spans._classify_tree_sitter_symbol(
+        parens_src, "mod.js", "widget", new_name="renewed"
+    )
+    assert cls_parens is not None and cls_parens.ambiguous is True
+    assert (
+        _rename_raw(tmp_path / "deep_parens", {"mod.js": parens_src}, ("mod.js", 0, 9), "renewed")
+        is None
+    )
+
+    for label, expr in (
+        ("plus_num", '"foo" + 1'),
+        ("tmpl_num", "`foo${1}`"),
+        ("plus_bool", '"foo" + true'),
+        ("plus_undef", '"foo" + undefined'),
+    ):
+        prim_src = f"function foo1() {{ return 1; }}\nglobalThis[{expr}]();\n"
+        cls_prim = lsp_rename_spans._classify_tree_sitter_symbol(
+            prim_src, "mod.js", "foo1", new_name="renewed"
+        )
+        assert cls_prim is not None and cls_prim.ambiguous is True, label
+        assert (
+            _rename_raw(tmp_path / label, {"mod.js": prim_src}, ("mod.js", 0, 9), "renewed") is None
+        ), label
+
+    dyn_src = (
+        "function widget() { return 1; }\n"
+        "const out = globalThis[dynamicKey]();\n"
+        'const out2 = globalThis["prefix_" + dynamicKey]();\n'
+        "const r = widget();\n"
+    )
+    for ext in ("js", "ts"):
+        ws = tmp_path / f"dyn_{ext}"
+        edit = _rename_raw(ws, {f"mod.{ext}": dyn_src}, (f"mod.{ext}", 0, 9), "renewed")
+        assert edit is not None, ext
+        applied = _apply_workspace_edit_text(edit, {f"mod.{ext}": dyn_src}, ws)
+        assert "function renewed()" in applied[f"mod.{ext}"]
+        assert "const r = renewed();" in applied[f"mod.{ext}"]
+        assert "globalThis[dynamicKey]()" in applied[f"mod.{ext}"]
+        assert 'globalThis["prefix_" + dynamicKey]()' in applied[f"mod.{ext}"]

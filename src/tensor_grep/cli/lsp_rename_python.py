@@ -473,6 +473,65 @@ def _propagate_module_alias_copies(
     return alias_copy_target_names
 
 
+def _attr_root_name(expr: ast.expr) -> str | None:
+    cur = expr
+    while isinstance(cur, ast.Attribute):
+        cur = cur.value
+    return cur.id if isinstance(cur, ast.Name) else None
+
+
+def _attr_matches_prefix(expr: ast.expr, prefixes: set[tuple[str, ...]]) -> bool:
+    path = _attribute_path(expr)
+    return path is not None and any(
+        len(path) >= len(prefix) and path[: len(prefix)] == prefix for prefix in prefixes
+    )
+
+
+def _uses_attr_on_names_or_chain(tree: ast.Module, names: set[str], targets: set[str]) -> bool:
+    return any(
+        isinstance(node, ast.Attribute)
+        and node.attr in targets
+        and _attr_root_name(node.value) in names
+        for node in ast.walk(tree)
+    )
+
+
+def _collect_tainted_import_from(
+    node: ast.ImportFrom,
+    *,
+    current_path: Path,
+    root_resolved: Path,
+    tainted_modules: set[str],
+    tainted_exports: dict[str, set[str]],
+    tainted_names: set[str],
+    tainted_prefixes: set[tuple[str, ...]],
+) -> bool:
+    if not (tainted_modules or tainted_exports):
+        return False
+    resolved_mod = _import_module(node, current_path, root_resolved)
+    if resolved_mod is None:
+        return False
+    wildcard = any(a.name == "*" for a in node.names) and (
+        resolved_mod in tainted_modules or bool(tainted_exports.get(resolved_mod))
+    )
+    for alias in node.names:
+        if alias.name == "*":
+            continue
+        bound = alias.asname if alias.asname is not None else alias.name
+        submod = f"{resolved_mod}.{alias.name}" if resolved_mod else alias.name
+        if (
+            resolved_mod in tainted_modules
+            or alias.name in tainted_exports.get(resolved_mod, ())
+            or submod in tainted_modules
+        ):
+            tainted_names.add(bound)
+            tainted_prefixes.add((bound,))
+        if submod in tainted_exports:
+            for t_name in tainted_exports[submod]:
+                tainted_prefixes.add((bound, t_name))
+    return wildcard
+
+
 def _analyze_module_bindings(
     tree: ast.Module,
     *,
@@ -488,6 +547,9 @@ def _analyze_module_bindings(
     exported_module_aliases: dict[str, set[str]] | None = None,
     conditional_module_aliases: dict[str, set[str]] | None = None,
     modules_with_dunder_all: set[str] | None = None,
+    tainted_modules: set[str] | None = None,
+    tainted_exports: dict[str, set[str]] | None = None,
+    check_new_name: str | None = None,
 ) -> _ModuleBindingState | None:
     has_bare_symbol_name = any(
         isinstance(node, ast.Name) and node.id == symbol for node in ast.walk(tree)
@@ -503,6 +565,11 @@ def _analyze_module_bindings(
         disjoint_module_aliases=set(),
         ambiguous_module_aliases=set(),
     )
+    t_mods = tainted_modules or set()
+    t_exps = tainted_exports or {}
+    tainted_names: set[str] = set()
+    tainted_prefixes: set[tuple[str, ...]] = set()
+    has_tainted_wildcard = False
 
     for node in ast.walk(tree):
         in_module_scope = id(node) in module_stmt_ids
@@ -526,6 +593,15 @@ def _analyze_module_bindings(
             )
             if not ok:
                 return None
+            has_tainted_wildcard |= _collect_tainted_import_from(
+                node,
+                current_path=current_path,
+                root_resolved=root_resolved,
+                tainted_modules=t_mods,
+                tainted_exports=t_exps,
+                tainted_names=tainted_names,
+                tainted_prefixes=tainted_prefixes,
+            )
         elif isinstance(node, ast.Import):
             ok = _analyze_import_stmt(
                 node,
@@ -540,6 +616,67 @@ def _analyze_module_bindings(
             )
             if not ok:
                 return None
+            if t_mods or t_exps:
+                for alias in node.names:
+                    mod_name = alias.name
+                    bound = mod_name.split(".")[0] if alias.asname is None else alias.asname
+                    if mod_name in t_mods:
+                        if alias.asname is None and "." in mod_name:
+                            tainted_prefixes.add(tuple(mod_name.split(".")))
+                        else:
+                            tainted_names.add(bound)
+                            tainted_prefixes.add((bound,))
+                    if mod_name in t_exps:
+                        prefix = (alias.asname,) if alias.asname else tuple(mod_name.split("."))
+                        for t_name in t_exps[mod_name]:
+                            tainted_prefixes.add((*prefix, t_name))
+
+    if tainted_names or tainted_prefixes:
+        simple_assigns: list[tuple[list[str], ast.expr]] = []
+        for sub in ast.walk(tree):
+            if isinstance(sub, ast.Assign) and all(isinstance(t, ast.Name) for t in sub.targets):
+                simple_assigns.append((
+                    [t.id for t in sub.targets if isinstance(t, ast.Name)],
+                    sub.value,
+                ))
+            elif (
+                isinstance(sub, ast.AnnAssign)
+                and isinstance(sub.target, ast.Name)
+                and sub.value is not None
+            ):
+                simple_assigns.append(([sub.target.id], sub.value))
+        while True:
+            taint_changed = False
+            for names, value in simple_assigns:
+                if all(n in tainted_names for n in names):
+                    continue
+                rhs_tainted = (isinstance(value, ast.Name) and value.id in tainted_names) or (
+                    isinstance(value, ast.Attribute)
+                    and (
+                        _attr_root_name(value.value) in tainted_names
+                        or _attr_matches_prefix(value, tainted_prefixes)
+                    )
+                )
+                if rhs_tainted:
+                    tainted_names.update(names)
+                    taint_changed = True
+            if not taint_changed:
+                break
+
+    targets = {symbol} | ({check_new_name} if check_new_name else set())
+    if tainted_names and _uses_attr_on_names_or_chain(tree, tainted_names, targets):
+        return None
+    if tainted_prefixes and any(
+        isinstance(n, ast.Attribute)
+        and n.attr in targets
+        and _attr_matches_prefix(n.value, tainted_prefixes)
+        for n in ast.walk(tree)
+    ):
+        return None
+    if has_tainted_wildcard and any(
+        isinstance(n, ast.Attribute) and n.attr in targets for n in ast.walk(tree)
+    ):
+        return None
 
     module_bound_names, _ = _collect_direct_body_bindings(tree.body, include_imports=False)
     if not is_target_file and symbol in module_bound_names:
@@ -747,14 +884,18 @@ def _expand_exported_module_aliases(
     broken_modules: set[str],
     root_resolved: Path,
     symbol: str,
-) -> tuple[dict[str, set[str]], dict[str, set[str]], set[str]] | None:
-    """Compute fixed-point exported, conditional, and ``__all__``-gated module-alias maps."""
-    del broken_modules
+) -> (
+    tuple[dict[str, set[str]], dict[str, set[str]], set[str], set[str], dict[str, set[str]]] | None
+):
+    """Compute fixed-point exported, conditional, ``__all__``-gated, and tainted alias maps."""
     exported: dict[str, set[str]] = {}
     conditional: dict[str, set[str]] = {}
     modules_with_dunder_all: set[str] = set()
     dotted_clean: dict[str, set[tuple[str, ...]]] = {}
     dotted_cond: dict[str, set[tuple[str, ...]]] = {}
+    tainted_modules: set[str] = set(broken_modules)
+    tainted_exports: dict[str, set[str]] = {}
+    tainted_dotted_by_doc: dict[str, set[tuple[str, ...]]] = {}
     doc_meta: list[tuple[_ParsedPythonDoc, set[int], Any, set[str], list[ast.stmt]]] = []
 
     for pdoc in parsed_docs:
@@ -813,6 +954,27 @@ def _expand_exported_module_aliases(
             did_change = True
         return did_change
 
+    def mark_tainted_module(origins: set[str]) -> bool:
+        before = len(tainted_modules)
+        tainted_modules.update(origins)
+        return len(tainted_modules) != before
+
+    def mark_tainted_export(origins: set[str], name: str) -> bool:
+        did_change = False
+        for mod in origins:
+            bucket = tainted_exports.setdefault(mod, set())
+            if name not in bucket:
+                bucket.add(name)
+                did_change = True
+        return did_change
+
+    def mark_tainted_dotted(doc_key: str, path: tuple[str, ...]) -> bool:
+        bucket = tainted_dotted_by_doc.setdefault(doc_key, set())
+        if path not in bucket:
+            bucket.add(path)
+            return True
+        return False
+
     while True:
         changed = False
         for pdoc, direct_ids, counts, globals_mutated, stmts in doc_meta:
@@ -860,6 +1022,12 @@ def _expand_exported_module_aliases(
                                 for cond_name in list(conditional.get(resolved_mod, ())):
                                     if not cond_name.startswith("_"):
                                         changed |= mark_alias(pdoc.origin_modules, cond_name, False)
+                            if resolved_mod in tainted_modules:
+                                changed |= mark_tainted_module(pdoc.origin_modules)
+                            if resolved_mod in tainted_exports:
+                                for t_name in list(tainted_exports[resolved_mod]):
+                                    if not t_name.startswith("_"):
+                                        changed |= mark_tainted_export(pdoc.origin_modules, t_name)
                             continue
                         bound = alias.asname if alias.asname is not None else alias.name
                         submod = f"{resolved_mod}.{alias.name}" if resolved_mod else alias.name
@@ -877,6 +1045,15 @@ def _expand_exported_module_aliases(
                         if submod in conditional:
                             for exp_name in list(conditional[submod]):
                                 changed |= mark_dotted(pdoc.key, (bound, exp_name), False)
+                        if (
+                            resolved_mod in tainted_modules
+                            or alias.name in tainted_exports.get(resolved_mod, ())
+                            or submod in tainted_modules
+                        ):
+                            changed |= mark_tainted_export(pdoc.origin_modules, bound)
+                        if submod in tainted_exports:
+                            for t_name in list(tainted_exports[submod]):
+                                changed |= mark_tainted_dotted(pdoc.key, (bound, t_name))
                 elif isinstance(stmt, ast.Import):
                     for alias in stmt.names:
                         mod_name = alias.name
@@ -898,6 +1075,16 @@ def _expand_exported_module_aliases(
                             prefix = (alias.asname,) if alias.asname else tuple(mod_name.split("."))
                             for exp_name in list(conditional[mod_name]):
                                 changed |= mark_dotted(pdoc.key, (*prefix, exp_name), False)
+                        if mod_name in tainted_modules:
+                            if alias.asname is None and "." in mod_name:
+                                changed |= mark_tainted_dotted(pdoc.key, tuple(mod_name.split(".")))
+                            else:
+                                changed |= mark_tainted_export(pdoc.origin_modules, bound)
+                                changed |= mark_tainted_dotted(pdoc.key, (bound,))
+                        if mod_name in tainted_exports:
+                            prefix = (alias.asname,) if alias.asname else tuple(mod_name.split("."))
+                            for t_name in list(tainted_exports[mod_name]):
+                                changed |= mark_tainted_dotted(pdoc.key, (*prefix, t_name))
                 else:
                     names: list[str] | None = None
                     value: ast.expr | None = None
@@ -922,6 +1109,9 @@ def _expand_exported_module_aliases(
                         elif value.id in conditional.get(any_origin, ()):
                             for n in names:
                                 changed |= mark_alias(pdoc.origin_modules, n, False)
+                        if value.id in tainted_exports.get(any_origin, ()):
+                            for n in names:
+                                changed |= mark_tainted_export(pdoc.origin_modules, n)
                     elif (
                         isinstance(value, ast.Attribute)
                         and (attr_path := _attribute_path(value)) is not None
@@ -932,6 +1122,12 @@ def _expand_exported_module_aliases(
                         elif attr_path in dotted_cond.get(pdoc.key, ()):
                             for n in names:
                                 changed |= mark_alias(pdoc.origin_modules, n, False)
+                        if any(
+                            len(attr_path) >= len(prefix) and attr_path[: len(prefix)] == prefix
+                            for prefix in tainted_dotted_by_doc.get(pdoc.key, ())
+                        ) or attr_path[0] in tainted_exports.get(any_origin, ()):
+                            for n in names:
+                                changed |= mark_tainted_export(pdoc.origin_modules, n)
         if not changed:
             break
 
@@ -939,6 +1135,8 @@ def _expand_exported_module_aliases(
         {k: v for k, v in exported.items() if v},
         {k: v for k, v in conditional.items() if v},
         modules_with_dunder_all,
+        tainted_modules,
+        {k: v for k, v in tainted_exports.items() if v},
     )
 
 
@@ -1028,7 +1226,13 @@ def plan_python_workspace_rename(
     )
     if alias_info is None:
         return None
-    exported_module_aliases, conditional_module_aliases, modules_with_dunder_all = alias_info
+    (
+        exported_module_aliases,
+        conditional_module_aliases,
+        modules_with_dunder_all,
+        tainted_modules,
+        tainted_exports,
+    ) = alias_info
     visibility_change = check_new_name is not None and (
         symbol.startswith("_") != check_new_name.startswith("_")
     )
@@ -1054,6 +1258,9 @@ def plan_python_workspace_rename(
             exported_module_aliases=exported_module_aliases,
             conditional_module_aliases=conditional_module_aliases,
             modules_with_dunder_all=modules_with_dunder_all,
+            tainted_modules=tainted_modules,
+            tainted_exports=tainted_exports,
+            check_new_name=check_new_name,
         )
         if binding is None:
             return None
