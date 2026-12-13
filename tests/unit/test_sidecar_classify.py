@@ -903,3 +903,134 @@ def test_sidecar_and_cli_classify_bounds_raw_gzip_bytes_before_line_materializat
         assert cli_res.exit_code == 1
         assert cli_res.stderr.startswith("failed to read classify input:")
         assert "1024 bytes" in cli_res.stderr
+
+
+def test_c2_f19_bounded_classify_reports_lower_bound_metadata_when_stopped_before_eof(
+    monkeypatch, tmp_path
+) -> None:
+    from tensor_grep.cli.main import app
+    from tensor_grep.sidecar import _classify_payload
+
+    monkeypatch.delenv("TENSOR_GREP_CLASSIFY_PROVIDER", raising=False)
+
+    five_line_gz = tmp_path / "five.log.gz"
+    five_line_gz.write_bytes(
+        gzip.compress("".join(f"INFO {i}\n" for i in range(5)).encode("utf-8"))
+    )
+    expected_gz_budget = {
+        "max_lines": 1,
+        "total_lines": None,
+        "emitted_lines": 1,
+        "omitted_lines": None,
+        "truncated": True,
+        "total_lines_exact": False,
+        "min_total_lines": 2,
+        "min_omitted_lines": 1,
+    }
+
+    sc_out, sc_err, sc_rc = _classify_payload(
+        ["--format=json", "--max-lines=1", "--", str(five_line_gz)],
+        None,
+    )
+    assert sc_rc == 0, sc_err
+    assert json.loads(sc_out)["line_budget"] == expected_gz_budget
+
+    cli_json = CliRunner().invoke(
+        app, ["classify", "--format", "json", "--max-lines", "1", "--", str(five_line_gz)]
+    )
+    assert cli_json.exit_code == 0, cli_json.stderr
+    assert json.loads(cli_json.stdout)["line_budget"] == expected_gz_budget
+
+    sc_txt_out, sc_txt_err, sc_txt_rc = _classify_payload(
+        ["--format=text", "--max-lines=1", "--", str(five_line_gz)],
+        None,
+    )
+    assert sc_txt_rc == 0, sc_txt_err
+    assert sc_txt_out.rstrip("\r\n").endswith(
+        "... (at least 1 more line omitted; pass --max-lines 0 for all)"
+    )
+
+    cli_txt = CliRunner().invoke(
+        app, ["classify", "--format", "text", "--max-lines", "1", "--", str(five_line_gz)]
+    )
+    assert cli_txt.exit_code == 0, cli_txt.stderr
+    assert cli_txt.stdout.rstrip("\r\n").endswith(
+        "... (at least 1 more line omitted; pass --max-lines 0 for all)"
+    )
+
+    plain_1005 = tmp_path / "plain_1005.log"
+    plain_1005.write_text("".join(f"INFO {i}\n" for i in range(1005)), encoding="utf-8")
+
+    for fmt_out in (
+        json.loads(
+            _classify_payload(["--format=json", "--max-lines=1", "--", str(plain_1005)], None)[0]
+        ),
+        json.loads(
+            CliRunner()
+            .invoke(
+                app, ["classify", "--format", "json", "--max-lines", "1", "--", str(plain_1005)]
+            )
+            .stdout
+        ),
+    ):
+        budget = fmt_out["line_budget"]
+        assert budget["total_lines"] is None
+        assert budget["omitted_lines"] is None
+        assert budget["truncated"] is True
+        assert budget["total_lines_exact"] is False
+        assert budget["min_total_lines"] == 1001
+        assert budget["min_omitted_lines"] == 1000
+
+    sc_plain_txt, sc_plain_err, sc_plain_rc = _classify_payload(
+        ["--format=text", "--max-lines=1", "--", str(plain_1005)],
+        None,
+    )
+    assert sc_plain_rc == 0, sc_plain_err
+    assert sc_plain_txt.rstrip("\r\n").endswith(
+        "... (at least 1000 more lines omitted; pass --max-lines 0 for all)"
+    )
+
+    cli_plain_txt = CliRunner().invoke(
+        app, ["classify", "--format", "text", "--max-lines", "1", "--", str(plain_1005)]
+    )
+    assert cli_plain_txt.exit_code == 0, cli_plain_txt.stderr
+    assert cli_plain_txt.stdout.rstrip("\r\n").endswith(
+        "... (at least 1000 more lines omitted; pass --max-lines 0 for all)"
+    )
+
+    # Exact-EOF controls
+    one_line_gz = tmp_path / "one.log.gz"
+    one_line_gz.write_bytes(gzip.compress(b"INFO 0\n"))
+    one_sc_out, one_sc_err, one_sc_rc = _classify_payload(
+        ["--format=json", "--max-lines=1", "--", str(one_line_gz)],
+        None,
+    )
+    assert one_sc_rc == 0, one_sc_err
+    one_budget = json.loads(one_sc_out)["line_budget"]
+    assert one_budget["total_lines"] == 1
+    assert one_budget["omitted_lines"] == 0
+    assert one_budget["truncated"] is False
+    assert "total_lines_exact" not in one_budget
+
+    one_cli = CliRunner().invoke(
+        app, ["classify", "--format", "json", "--max-lines", "1", "--", str(one_line_gz)]
+    )
+    assert one_cli.exit_code == 0, one_cli.stderr
+    assert json.loads(one_cli.stdout)["line_budget"] == one_budget
+
+    all_sc_out, all_sc_err, all_sc_rc = _classify_payload(
+        ["--format=json", "--max-lines=0", "--", str(five_line_gz)],
+        None,
+    )
+    assert all_sc_rc == 0, all_sc_err
+    all_budget = json.loads(all_sc_out)["line_budget"]
+    assert all_budget["total_lines"] == 5
+    assert all_budget["omitted_lines"] == 0
+    assert all_budget["truncated"] is False
+    assert "total_lines_exact" not in all_budget
+
+    all_cli = CliRunner().invoke(
+        app, ["classify", "--format", "json", "--max-lines", "0", "--", str(five_line_gz)]
+    )
+    assert all_cli.exit_code == 0, all_cli.stderr
+    assert json.loads(all_cli.stdout)["line_budget"] == all_budget

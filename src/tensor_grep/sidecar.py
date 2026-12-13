@@ -169,17 +169,10 @@ def _classify_lines_with_metadata(
         )
 
 
-def _classify_line_budget(total_lines: int, max_lines: int | None) -> dict[str, Any]:
-    effective_max = None if max_lines is None or max_lines <= 0 else max_lines
-    emitted_lines = total_lines if effective_max is None else min(total_lines, effective_max)
-    omitted_lines = max(0, total_lines - emitted_lines)
-    return {
-        "max_lines": effective_max,
-        "total_lines": total_lines,
-        "emitted_lines": emitted_lines,
-        "omitted_lines": omitted_lines,
-        "truncated": omitted_lines > 0,
-    }
+def _classify_line_budget(
+    total_lines: int, max_lines: int | None, *, stopped_before_eof: bool = False
+) -> dict[str, Any]:
+    return _classify_line_budget_impl(total_lines, max_lines, stopped_before_eof=stopped_before_eof)
 
 
 def _apply_classify_line_budget(
@@ -672,6 +665,28 @@ _CLASSIFY_MAX_DECOMPRESSED_BYTES = 32 * 1024 * 1024
 _CLASSIFY_PLAIN_OMITTED_COUNT_CAP = 1000
 
 
+def _classify_line_budget_impl(
+    total_lines: int, max_lines: int | None, *, stopped_before_eof: bool = False
+) -> dict[str, Any]:
+    effective_max = None if max_lines is None or max_lines <= 0 else max_lines
+    emitted_lines = total_lines if effective_max is None else min(total_lines, effective_max)
+    omitted_lines = max(0, total_lines - emitted_lines)
+    base: dict[str, Any] = {
+        "max_lines": effective_max,
+        "total_lines": None if stopped_before_eof else total_lines,
+        "emitted_lines": emitted_lines,
+        "omitted_lines": None if stopped_before_eof else omitted_lines,
+        "truncated": True if stopped_before_eof else omitted_lines > 0,
+    }
+    if stopped_before_eof:
+        base.update({
+            "total_lines_exact": False,
+            "min_total_lines": total_lines,
+            "min_omitted_lines": omitted_lines,
+        })
+    return base
+
+
 def _read_budgeted_classify_lines(
     line_iter: Any,
     max_lines: int | None = DEFAULT_CLASSIFY_MAX_LINES,
@@ -684,6 +699,7 @@ def _read_budgeted_classify_lines(
     total_lines = 0
     streamed_bytes = 0
     omitted_cap = 1 if is_gzip else _CLASSIFY_PLAIN_OMITTED_COUNT_CAP
+    stopped_before_eof = False
     for line in line_iter:
         if is_gzip:
             streamed_bytes += len(line.encode("utf-8", errors="replace"))
@@ -695,8 +711,11 @@ def _read_budgeted_classify_lines(
         if effective_max is None or len(kept) < effective_max:
             kept.append(line)
         if effective_max is not None and total_lines >= effective_max + omitted_cap:
+            stopped_before_eof = True
             break
-    return kept, _classify_line_budget(total_lines, max_lines)
+    return kept, _classify_line_budget(
+        total_lines, max_lines, stopped_before_eof=stopped_before_eof
+    )
 
 
 if __name__ == "__main__":

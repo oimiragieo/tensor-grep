@@ -78,8 +78,22 @@ def format_classify_human(
         else:
             out.append(f"L{source_idx + 1}: {label} ({confidence:.2f}){score_tag}")
     if line_budget.get("truncated"):
-        omitted = line_budget.get("omitted_lines", 0)
-        out.append(f"... ({omitted} more lines omitted; pass --max-lines 0 for all)")
+        omitted = line_budget.get("omitted_lines")
+        if omitted is None or line_budget.get("total_lines_exact") is False:
+            min_omitted = line_budget.get("min_omitted_lines")
+            if (
+                isinstance(min_omitted, int)
+                and not isinstance(min_omitted, bool)
+                and min_omitted > 0
+            ):
+                noun = "line" if min_omitted == 1 else "lines"
+                out.append(
+                    f"... (at least {min_omitted} more {noun} omitted; pass --max-lines 0 for all)"
+                )
+            else:
+                out.append("... (more lines omitted; pass --max-lines 0 for all)")
+        else:
+            out.append(f"... ({omitted} more lines omitted; pass --max-lines 0 for all)")
     return "\n".join(out)
 
 
