@@ -242,7 +242,13 @@ def _analyze_import_from(
     name_tokens_by_line: dict[int, set[tuple[int, int]]],
     symbol: str,
     state: _ModuleBindingState,
+    exported_module_aliases: dict[str, set[str]] | None = None,
+    conditional_module_aliases: dict[str, set[str]] | None = None,
+    modules_with_dunder_all: set[str] | None = None,
 ) -> bool:
+    exp_aliases = exported_module_aliases or {}
+    cond_aliases = conditional_module_aliases or {}
+    dunder_all_mods = modules_with_dunder_all or set()
     try:
         resolved_mod = _import_module(node, current_path, root_resolved)
     except ValueError:
@@ -266,6 +272,18 @@ def _analyze_import_from(
                 return False
             if in_module_scope:
                 state.has_disjoint_wildcard = True
+        if resolved_mod is not None and (
+            resolved_mod in exp_aliases or resolved_mod in cond_aliases
+        ):
+            if not in_module_scope:
+                return False
+            if resolved_mod in dunder_all_mods or any(
+                not name.startswith("_") for name in cond_aliases.get(resolved_mod, ())
+            ):
+                return False
+            for exp_name in exp_aliases.get(resolved_mod, ()):
+                if not exp_name.startswith("_"):
+                    state.target_module_aliases.add(exp_name)
 
     for alias in node.names:
         if alias.name == "*":
@@ -287,6 +305,8 @@ def _analyze_import_from(
                 if alias.asname is None:
                     state.target_bare_bound = True
             else:
+                if alias.name in cond_aliases.get(resolved_mod, ()):
+                    return False
                 if not _workspace_module_exists(
                     root_resolved, resolved_mod, candidate_modules
                 ) and _is_ambiguous_module_match(resolved_mod, target_modules):
@@ -304,15 +324,27 @@ def _analyze_import_from(
                 return False
             continue
         imported_mod = f"{resolved_mod}.{alias.name}" if resolved_mod else alias.name
+        if alias.name in cond_aliases.get(resolved_mod, ()) or cond_aliases.get(imported_mod):
+            return False
+        is_exported_alias = alias.name in exp_aliases.get(resolved_mod, ())
+        is_exported_submod = imported_mod in exp_aliases
+        if is_exported_alias or is_exported_submod:
+            if not in_module_scope:
+                return False
+            if is_exported_alias:
+                state.target_module_aliases.add(bound_name)
+            if is_exported_submod:
+                for exp_name in exp_aliases[imported_mod]:
+                    state.target_dotted_modules.add((bound_name, exp_name))
         if imported_mod in target_modules:
             if not in_module_scope:
                 return False
             state.target_module_aliases.add(bound_name)
-        elif not in_module_scope and any(
-            tm.startswith(f"{imported_mod}.") for tm in target_modules
-        ):
-            return False
-        else:
+        elif not is_exported_alias and not is_exported_submod:
+            if not in_module_scope and any(
+                tm.startswith(f"{imported_mod}.") for tm in target_modules
+            ):
+                return False
             is_ambig = (
                 not _workspace_module_exists(root_resolved, resolved_mod, candidate_modules)
                 and not _workspace_module_exists(root_resolved, imported_mod, candidate_modules)
@@ -337,15 +369,23 @@ def _analyze_import_stmt(
     candidate_modules: set[str],
     symbol: str,
     state: _ModuleBindingState,
+    exported_module_aliases: dict[str, set[str]] | None = None,
+    conditional_module_aliases: dict[str, set[str]] | None = None,
 ) -> bool:
+    exp_aliases = exported_module_aliases or {}
+    cond_aliases = conditional_module_aliases or {}
     for alias in node.names:
         mod_name = alias.name
+        if cond_aliases.get(mod_name):
+            return False
         is_ambig = not _workspace_module_exists(
             root_resolved, mod_name, candidate_modules
         ) and _is_ambiguous_module_match(mod_name, target_modules)
+        has_exported_aliases = mod_name in exp_aliases
         if not in_module_scope:
             if (
                 mod_name in target_modules
+                or has_exported_aliases
                 or any(tm == mod_name or tm.startswith(f"{mod_name}.") for tm in target_modules)
                 or (
                     alias.asname is None
@@ -359,15 +399,20 @@ def _analyze_import_stmt(
         bound_name = mod_name.split(".")[0] if alias.asname is None else alias.asname
         if bound_name == symbol:
             state.disjoint_bare_bound = True
+        if has_exported_aliases:
+            prefix = (alias.asname,) if alias.asname else tuple(mod_name.split("."))
+            for exp_name in exp_aliases[mod_name]:
+                state.target_dotted_modules.add((*prefix, exp_name))
         if mod_name in target_modules:
             if alias.asname is None and "." in mod_name:
                 state.target_dotted_modules.add(tuple(mod_name.split(".")))
             else:
                 state.target_module_aliases.add(bound_name)
-        elif is_ambig:
-            state.ambiguous_module_aliases.add(bound_name)
-        else:
-            state.disjoint_module_aliases.add(bound_name)
+        elif not has_exported_aliases:
+            if is_ambig:
+                state.ambiguous_module_aliases.add(bound_name)
+            else:
+                state.disjoint_module_aliases.add(bound_name)
     return True
 
 
@@ -440,6 +485,9 @@ def _analyze_module_bindings(
     symbol: str,
     is_target_file: bool,
     is_ref_file: bool,
+    exported_module_aliases: dict[str, set[str]] | None = None,
+    conditional_module_aliases: dict[str, set[str]] | None = None,
+    modules_with_dunder_all: set[str] | None = None,
 ) -> _ModuleBindingState | None:
     has_bare_symbol_name = any(
         isinstance(node, ast.Name) and node.id == symbol for node in ast.walk(tree)
@@ -472,6 +520,9 @@ def _analyze_module_bindings(
                 name_tokens_by_line=name_tokens_by_line,
                 symbol=symbol,
                 state=state,
+                exported_module_aliases=exported_module_aliases,
+                conditional_module_aliases=conditional_module_aliases,
+                modules_with_dunder_all=modules_with_dunder_all,
             )
             if not ok:
                 return None
@@ -484,6 +535,8 @@ def _analyze_module_bindings(
                 candidate_modules=candidate_modules,
                 symbol=symbol,
                 state=state,
+                exported_module_aliases=exported_module_aliases,
+                conditional_module_aliases=conditional_module_aliases,
             )
             if not ok:
                 return None
@@ -672,6 +725,223 @@ def _expand_reexport_modules(
     return export_modules, export_modules - explicit_export_modules
 
 
+def _defines_dunder_all(tree: ast.Module) -> bool:
+    bound, _ = _collect_direct_body_bindings(tree.body, include_imports=True)
+    if "__all__" in bound:
+        return True
+    return any(
+        (isinstance(n, ast.Name) and n.id == "__all__" and isinstance(n.ctx, (ast.Store, ast.Del)))
+        or (isinstance(n, ast.Attribute) and n.attr == "__all__")
+        or (
+            isinstance(n, ast.Subscript)
+            and getattr(n.value, "id", None) == "__all__"
+            and isinstance(n.ctx, (ast.Store, ast.Del))
+        )
+        for n in ast.walk(tree)
+    )
+
+
+def _expand_exported_module_aliases(
+    parsed_docs: list[_ParsedPythonDoc],
+    export_modules: set[str],
+    broken_modules: set[str],
+    root_resolved: Path,
+    symbol: str,
+) -> tuple[dict[str, set[str]], dict[str, set[str]], set[str]] | None:
+    """Compute fixed-point exported, conditional, and ``__all__``-gated module-alias maps."""
+    del broken_modules
+    exported: dict[str, set[str]] = {}
+    conditional: dict[str, set[str]] = {}
+    modules_with_dunder_all: set[str] = set()
+    dotted_clean: dict[str, set[tuple[str, ...]]] = {}
+    dotted_cond: dict[str, set[tuple[str, ...]]] = {}
+    doc_meta: list[tuple[_ParsedPythonDoc, set[int], Any, set[str], list[ast.stmt]]] = []
+
+    for pdoc in parsed_docs:
+        if not pdoc.origin_modules:
+            continue
+        if _defines_dunder_all(pdoc.tree):
+            modules_with_dunder_all.update(pdoc.origin_modules)
+        direct_ids = {id(stmt) for stmt in pdoc.tree.body}
+        counts, _ = _collect_module_binding_counts(pdoc.tree)
+        globals_mutated = {
+            name
+            for node in ast.walk(pdoc.tree)
+            if isinstance(node, ast.Global)
+            for name in node.names
+        }
+        doc_meta.append((
+            pdoc,
+            direct_ids,
+            counts,
+            globals_mutated,
+            _iter_module_level_stmts(pdoc.tree),
+        ))
+
+    def mark_alias(origins: set[str], name: str, is_clean: bool) -> bool:
+        did_change = False
+        for mod in origins:
+            if is_clean and name not in conditional.get(mod, ()):
+                bucket = exported.setdefault(mod, set())
+                if name not in bucket:
+                    bucket.add(name)
+                    did_change = True
+            else:
+                if mod in exported and name in exported[mod]:
+                    exported[mod].discard(name)
+                    did_change = True
+                bucket = conditional.setdefault(mod, set())
+                if name not in bucket:
+                    bucket.add(name)
+                    did_change = True
+        return did_change
+
+    def mark_dotted(doc_key: str, path: tuple[str, ...], is_clean: bool) -> bool:
+        if is_clean and path not in dotted_cond.get(doc_key, ()):
+            bucket = dotted_clean.setdefault(doc_key, set())
+            if path not in bucket:
+                bucket.add(path)
+                return True
+            return False
+        did_change = False
+        if doc_key in dotted_clean and path in dotted_clean[doc_key]:
+            dotted_clean[doc_key].discard(path)
+            did_change = True
+        bucket = dotted_cond.setdefault(doc_key, set())
+        if path not in bucket:
+            bucket.add(path)
+            did_change = True
+        return did_change
+
+    while True:
+        changed = False
+        for pdoc, direct_ids, counts, globals_mutated, stmts in doc_meta:
+            any_origin = next(iter(pdoc.origin_modules))
+            for stmt in stmts:
+                is_direct = id(stmt) in direct_ids
+
+                def clean_name(
+                    n: str,
+                    *,
+                    _direct: bool = is_direct,
+                    _c: Any = counts,
+                    _g: set[str] = globals_mutated,
+                ) -> bool:
+                    return _direct and n != symbol and _c[n] == 1 and n not in _g
+
+                if isinstance(stmt, ast.ImportFrom):
+                    try:
+                        resolved_mod = _import_module(stmt, pdoc.doc.resolved_path, root_resolved)
+                    except ValueError:
+                        return None
+                    if resolved_mod is None:
+                        continue
+                    for alias in stmt.names:
+                        if alias.name == "*":
+                            if resolved_mod in exported or resolved_mod in conditional:
+                                star_clean = (
+                                    is_direct
+                                    and resolved_mod not in modules_with_dunder_all
+                                    and not any(
+                                        not c.startswith("_")
+                                        for c in conditional.get(resolved_mod, ())
+                                    )
+                                )
+                                for exp_name in list(exported.get(resolved_mod, ())):
+                                    if not exp_name.startswith("_"):
+                                        changed |= mark_alias(
+                                            pdoc.origin_modules,
+                                            exp_name,
+                                            star_clean
+                                            and exp_name != symbol
+                                            and counts[exp_name] == 0
+                                            and exp_name not in globals_mutated,
+                                        )
+                                for cond_name in list(conditional.get(resolved_mod, ())):
+                                    if not cond_name.startswith("_"):
+                                        changed |= mark_alias(pdoc.origin_modules, cond_name, False)
+                            continue
+                        bound = alias.asname if alias.asname is not None else alias.name
+                        submod = f"{resolved_mod}.{alias.name}" if resolved_mod else alias.name
+                        if alias.name in exported.get(resolved_mod, ()):
+                            changed |= mark_alias(pdoc.origin_modules, bound, clean_name(bound))
+                        if alias.name in conditional.get(resolved_mod, ()):
+                            changed |= mark_alias(pdoc.origin_modules, bound, False)
+                        if submod in export_modules:
+                            changed |= mark_alias(pdoc.origin_modules, bound, clean_name(bound))
+                        if submod in exported:
+                            for exp_name in list(exported[submod]):
+                                changed |= mark_dotted(
+                                    pdoc.key, (bound, exp_name), clean_name(bound)
+                                )
+                        if submod in conditional:
+                            for exp_name in list(conditional[submod]):
+                                changed |= mark_dotted(pdoc.key, (bound, exp_name), False)
+                elif isinstance(stmt, ast.Import):
+                    for alias in stmt.names:
+                        mod_name = alias.name
+                        bound = mod_name.split(".")[0] if alias.asname is None else alias.asname
+                        if mod_name in export_modules:
+                            if alias.asname is None and "." in mod_name:
+                                changed |= mark_dotted(
+                                    pdoc.key, tuple(mod_name.split(".")), clean_name(bound)
+                                )
+                            else:
+                                changed |= mark_alias(pdoc.origin_modules, bound, clean_name(bound))
+                        if mod_name in exported:
+                            prefix = (alias.asname,) if alias.asname else tuple(mod_name.split("."))
+                            for exp_name in list(exported[mod_name]):
+                                changed |= mark_dotted(
+                                    pdoc.key, (*prefix, exp_name), clean_name(prefix[0])
+                                )
+                        if mod_name in conditional:
+                            prefix = (alias.asname,) if alias.asname else tuple(mod_name.split("."))
+                            for exp_name in list(conditional[mod_name]):
+                                changed |= mark_dotted(pdoc.key, (*prefix, exp_name), False)
+                else:
+                    names: list[str] | None = None
+                    value: ast.expr | None = None
+                    if isinstance(stmt, ast.Assign) and all(
+                        isinstance(t, ast.Name) for t in stmt.targets
+                    ):
+                        names = [t.id for t in stmt.targets if isinstance(t, ast.Name)]
+                        value = stmt.value
+                    elif (
+                        isinstance(stmt, ast.AnnAssign)
+                        and isinstance(stmt.target, ast.Name)
+                        and stmt.value is not None
+                    ):
+                        names = [stmt.target.id]
+                        value = stmt.value
+                    if not names or value is None:
+                        continue
+                    if isinstance(value, ast.Name):
+                        if value.id in exported.get(any_origin, ()):
+                            for n in names:
+                                changed |= mark_alias(pdoc.origin_modules, n, clean_name(n))
+                        elif value.id in conditional.get(any_origin, ()):
+                            for n in names:
+                                changed |= mark_alias(pdoc.origin_modules, n, False)
+                    elif (
+                        isinstance(value, ast.Attribute)
+                        and (attr_path := _attribute_path(value)) is not None
+                    ):
+                        if attr_path in dotted_clean.get(pdoc.key, ()):
+                            for n in names:
+                                changed |= mark_alias(pdoc.origin_modules, n, clean_name(n))
+                        elif attr_path in dotted_cond.get(pdoc.key, ()):
+                            for n in names:
+                                changed |= mark_alias(pdoc.origin_modules, n, False)
+        if not changed:
+            break
+
+    return (
+        {k: v for k, v in exported.items() if v},
+        {k: v for k, v in conditional.items() if v},
+        modules_with_dunder_all,
+    )
+
+
 def plan_python_workspace_rename(
     *,
     workspace_root: Path,
@@ -753,6 +1023,12 @@ def plan_python_workspace_rename(
     if expanded is None:
         return None
     export_modules, wildcard_export_modules = expanded
+    alias_info = _expand_exported_module_aliases(
+        parsed_docs, export_modules, broken_modules, root_resolved, symbol
+    )
+    if alias_info is None:
+        return None
+    exported_module_aliases, conditional_module_aliases, modules_with_dunder_all = alias_info
     visibility_change = check_new_name is not None and (
         symbol.startswith("_") != check_new_name.startswith("_")
     )
@@ -775,6 +1051,9 @@ def plan_python_workspace_rename(
             symbol=symbol,
             is_target_file=is_target_file,
             is_ref_file=current_key in norm_ref_keys,
+            exported_module_aliases=exported_module_aliases,
+            conditional_module_aliases=conditional_module_aliases,
+            modules_with_dunder_all=modules_with_dunder_all,
         )
         if binding is None:
             return None

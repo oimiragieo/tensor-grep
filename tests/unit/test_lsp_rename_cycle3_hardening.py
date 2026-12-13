@@ -1108,3 +1108,122 @@ def test_c3_f24_allows_plain_string_literals_and_non_global_subscripts(tmp_path:
         assert edit is not None, filename
         applied = _apply_workspace_edit_text(edit, {filename: src}, ws)
         assert applied[filename] == expected
+
+
+def test_c3_b3_r1_f2_exported_module_alias_copies_direct_wildcard_dotted_and_transitive(
+    tmp_path: Path,
+) -> None:
+    files = {
+        "provider.py": "def widget(): return 1\n",
+        "aliaser.py": "import provider as p\nq = p\n",
+        "aliaser2.py": "from aliaser import q as r\ns = r\n",
+        "consumer.py": "from aliaser import q\nvalue = q.widget()\n",
+        "consumer_star.py": "from aliaser import *\nvalue = q.widget() + p.widget()\n",
+        "consumer_dot.py": "import aliaser\nvalue = aliaser.q.widget()\n",
+        "consumer_trans.py": "from aliaser2 import s\nvalue = s.widget()\n",
+    }
+    ws = tmp_path / "ok"
+    edit = _rename_raw(ws, files, ("provider.py", 0, 4), "renewed")
+    assert edit is not None
+    applied = _apply_workspace_edit_text(edit, files, ws)
+    assert "def renewed(): return 1" in applied["provider.py"]
+    assert "value = q.renewed()" in applied["consumer.py"]
+    assert "value = q.renewed() + p.renewed()" in applied["consumer_star.py"]
+    assert "value = aliaser.q.renewed()" in applied["consumer_dot.py"]
+    assert "value = s.renewed()" in applied["consumer_trans.py"]
+    _run_python_check(
+        tmp_path / "ok_run",
+        applied,
+        (
+            "import provider, consumer, consumer_star, consumer_dot, consumer_trans\n"
+            "assert provider.renewed() == 1 and not hasattr(provider, 'widget')\n"
+            "assert consumer.value == 1 and consumer_star.value == 2\n"
+            "assert consumer_dot.value == 1 and consumer_trans.value == 1\n"
+        ),
+    )
+
+    escape_files = {
+        "provider.py": "def widget(): return 1\n",
+        "aliaser.py": "import provider as p\nq = p\n",
+        "consumer_escape.py": "from aliaser import q\ndef use(x): return x\nuse(q)\n",
+    }
+    assert _rename_raw(tmp_path / "escape", escape_files, ("provider.py", 0, 4), "renewed") is None
+
+
+def test_c3_b3_r1_f3_deferred_class_annotations_later_binding_and_capture(
+    tmp_path: Path,
+) -> None:
+    import inspect
+    import typing
+
+    quoted_later_binding = "class widget: pass\nclass C:\n    field: 'widget'\n    widget = int\n"
+    ns_pre: dict[str, Any] = {}
+    exec(compile(quoted_later_binding, "<test>", "exec", dont_inherit=True), ns_pre)
+    assert inspect.get_annotations(ns_pre["C"], globals=ns_pre, eval_str=True)["field"] is int
+    assert (
+        _rename_raw(
+            tmp_path / "q_bind", {"mod.py": quoted_later_binding}, ("mod.py", 0, 6), "renewed"
+        )
+        is None
+    )
+
+    quoted_later_capture = "class widget: pass\nclass C:\n    field: 'widget'\n    renewed = int\n"
+    assert (
+        _rename_raw(
+            tmp_path / "q_cap", {"mod.py": quoted_later_capture}, ("mod.py", 0, 6), "renewed"
+        )
+        is None
+    )
+
+    future_later_binding = (
+        "from __future__ import annotations\n"
+        "class widget: pass\n"
+        "class C:\n"
+        "    field: widget\n"
+        "    widget = int\n"
+    )
+    assert (
+        _rename_raw(
+            tmp_path / "f_bind", {"mod.py": future_later_binding}, ("mod.py", 1, 6), "renewed"
+        )
+        is None
+    )
+
+    future_later_capture = (
+        "from __future__ import annotations\n"
+        "class widget: pass\n"
+        "class C:\n"
+        "    field: widget\n"
+        "    renewed = int\n"
+    )
+    assert (
+        _rename_raw(
+            tmp_path / "f_cap", {"mod.py": future_later_capture}, ("mod.py", 1, 6), "renewed"
+        )
+        is None
+    )
+
+    for case_name, line_no, src in (
+        ("ok_quoted", 0, "class widget: pass\nclass C:\n    field: 'widget'\n    other = int\n"),
+        (
+            "ok_future",
+            1,
+            "from __future__ import annotations\n"
+            "class widget: pass\n"
+            "class C:\n"
+            "    field: widget\n"
+            "    other = int\n",
+        ),
+    ):
+        ws = tmp_path / case_name
+        edit = _rename_raw(ws, {"mod.py": src}, ("mod.py", line_no, 6), "renewed")
+        assert edit is not None, case_name
+        applied = _apply_workspace_edit_text(edit, {"mod.py": src}, ws)
+        assert "renewed" in applied["mod.py"]
+        ns_post: dict[str, Any] = {}
+        exec(compile(applied["mod.py"], "<test>", "exec", dont_inherit=True), ns_post)
+        assert typing.get_type_hints(ns_post["C"], ns_post)["field"] is ns_post["renewed"]
+        assert (
+            inspect.get_annotations(ns_post["C"], globals=ns_post, eval_str=True)["field"]
+            is ns_post["renewed"]
+        )
