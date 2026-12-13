@@ -1076,3 +1076,88 @@ def test_c2_b4_r11_aliased_dynamic_calls_kwargs_and_folded_strings_fail_closed(
         ws = tmp_path / name
         ws.mkdir()
         assert _rename_raw(ws, files, at, "fresh") is None, name
+
+
+def test_c2_b4_r12_annotated_chained_globals_eval_exec_and_class_name_mangling(
+    tmp_path: Path,
+) -> None:
+    reject_cases = [
+        (
+            "annotated_globals",
+            {"demo.py": 'def old():\n    return 1\n\nns: dict = globals()\nval = ns["old"]()\n'},
+            ("demo.py", 0, 4),
+            "fresh",
+        ),
+        (
+            "chained_globals",
+            {
+                "demo.py": (
+                    'def old():\n    return 1\n\nns = alias = globals()\nval = alias["old"]()\n'
+                )
+            },
+            ("demo.py", 0, 4),
+            "fresh",
+        ),
+        (
+            "eval_code",
+            {"demo.py": 'def old():\n    return 1\n\nval = eval("old")()\n'},
+            ("demo.py", 0, 4),
+            "fresh",
+        ),
+        (
+            "exec_code",
+            {"demo.py": 'def old():\n    return 1\n\nexec("x = old()")\n'},
+            ("demo.py", 0, 4),
+            "fresh",
+        ),
+        (
+            "mangled_bare_in_class",
+            {
+                "demo.py": (
+                    "def old():\n    return 1\n\nclass C:\n    def call(self):\n        return old()\n"
+                )
+            },
+            ("demo.py", 0, 4),
+            "__fresh",
+        ),
+        (
+            "mangled_attr_in_class",
+            {
+                "demo.py": "def old():\n    return 1\n",
+                "use.py": (
+                    "import demo\n\nclass C:\n    def call(self):\n        return demo.old()\n"
+                ),
+            },
+            ("demo.py", 0, 4),
+            "__fresh",
+        ),
+    ]
+    for name, files, at, target_name in reject_cases:
+        ws = tmp_path / name
+        ws.mkdir()
+        assert _rename_raw(ws, files, at, target_name) is None, name
+
+    # Positive controls: module-only __fresh and dunder __fresh__ inside class are NOT mangled.
+    ws_mod = tmp_path / "mangled_mod_only"
+    ws_mod.mkdir()
+    applied_mod = _rename(
+        ws_mod,
+        {"demo.py": "def old():\n    return 1\n\nval = old()\n"},
+        ("demo.py", 0, 4),
+        "__fresh",
+    )
+    assert applied_mod["demo.py"] == "def __fresh():\n    return 1\n\nval = __fresh()\n"
+
+    ws_dunder = tmp_path / "dunder_in_class"
+    ws_dunder.mkdir()
+    applied_dunder = _rename(
+        ws_dunder,
+        {
+            "demo.py": (
+                "def old():\n    return 1\n\nclass C:\n    def call(self):\n        return old()\n"
+            )
+        },
+        ("demo.py", 0, 4),
+        "__fresh__",
+    )
+    assert "return __fresh__()" in applied_dunder["demo.py"]

@@ -8,6 +8,7 @@ import DAG (``lsp_rename_python`` -> ``lsp_rename_python_scopes`` -> ``diff_impa
 from __future__ import annotations
 
 import ast
+import re
 import tokenize
 from dataclasses import dataclass
 from typing import Any
@@ -383,6 +384,11 @@ def _stmt_maybe_class_bindings(stmt: ast.stmt) -> set[str]:
 _DYN_NS_FUNCS = frozenset({"globals", "locals", "vars"})
 _DYN_ATTR_FUNCS = frozenset({"getattr", "hasattr", "setattr", "delattr"})
 _DYN_PATCH_FUNCS = frozenset({"patch", "object", "setattr", "attrgetter"})
+_DYN_EXEC_FUNCS = frozenset({"eval", "exec", "compile"})
+
+
+def _is_python_mangled_name(name: str) -> bool:
+    return name.startswith("__") and not name.endswith("__")
 
 
 def _const_str(node: ast.expr, depth: int = 0) -> str | None:
@@ -429,10 +435,11 @@ def _is_dynamic_namespace_expr(expr: ast.expr, ns_funcs: set[str], ns_vars: set[
 
 def _collect_dynamic_aliases(
     tree: ast.Module,
-) -> tuple[set[str], set[str], set[str], set[str]]:
+) -> tuple[set[str], set[str], set[str], set[str], set[str]]:
     ns_funcs = set(_DYN_NS_FUNCS)
     attr_funcs = set(_DYN_ATTR_FUNCS)
     patch_funcs = set(_DYN_PATCH_FUNCS)
+    exec_funcs = set(_DYN_EXEC_FUNCS)
     ns_vars: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
@@ -444,28 +451,49 @@ def _collect_dynamic_aliases(
                     attr_funcs.add(local)
                 if alias.name in _DYN_PATCH_FUNCS:
                     patch_funcs.add(local)
+                if alias.name in _DYN_EXEC_FUNCS:
+                    exec_funcs.add(local)
+    bindings: list[tuple[list[str], ast.expr]] = []
     for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Assign)
-            and len(node.targets) == 1
-            and isinstance(node.targets[0], ast.Name)
-        ):
-            lhs = node.targets[0].id
-            rhs = node.value
+        if isinstance(node, ast.Assign):
+            lhs_names = [n for t in node.targets for n in _target_names(t)]
+            if lhs_names:
+                bindings.append((lhs_names, node.value))
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            lhs_names = _target_names(node.target)
+            if lhs_names:
+                bindings.append((lhs_names, node.value))
+        elif isinstance(node, ast.NamedExpr):
+            lhs_names = _target_names(node.target)
+            if lhs_names:
+                bindings.append((lhs_names, node.value))
+    for _ in range(3):
+        changed = False
+        for lhs_names, rhs in bindings:
             rhs_name = (
                 rhs.id
                 if isinstance(rhs, ast.Name)
                 else (rhs.attr if isinstance(rhs, ast.Attribute) else "")
             )
-            if rhs_name in ns_funcs:
-                ns_funcs.add(lhs)
-            if rhs_name in attr_funcs:
-                attr_funcs.add(lhs)
-            if rhs_name in patch_funcs:
-                patch_funcs.add(lhs)
-            if _is_dynamic_namespace_expr(rhs, ns_funcs, ns_vars):
-                ns_vars.add(lhs)
-    return ns_funcs, ns_vars, attr_funcs, patch_funcs
+            for lhs in lhs_names:
+                if rhs_name in ns_funcs and lhs not in ns_funcs:
+                    ns_funcs.add(lhs)
+                    changed = True
+                if rhs_name in attr_funcs and lhs not in attr_funcs:
+                    attr_funcs.add(lhs)
+                    changed = True
+                if rhs_name in patch_funcs and lhs not in patch_funcs:
+                    patch_funcs.add(lhs)
+                    changed = True
+                if rhs_name in exec_funcs and lhs not in exec_funcs:
+                    exec_funcs.add(lhs)
+                    changed = True
+                if _is_dynamic_namespace_expr(rhs, ns_funcs, ns_vars) and lhs not in ns_vars:
+                    ns_vars.add(lhs)
+                    changed = True
+        if not changed:
+            break
+    return ns_funcs, ns_vars, attr_funcs, patch_funcs, exec_funcs
 
 
 @dataclass
@@ -507,6 +535,8 @@ class _ScopedPythonSpanCollector:
         self._ns_vars: set[str] = set()
         self._attr_funcs: set[str] = set(_DYN_ATTR_FUNCS)
         self._patch_funcs: set[str] = set(_DYN_PATCH_FUNCS)
+        self._exec_funcs: set[str] = set(_DYN_EXEC_FUNCS)
+        self._class_depth = 0
         self._class_capture_hazard: frozenset[str] = frozenset()
         self._class_ann_capture_hazard: frozenset[str] = frozenset()
         self.spans: dict[int, list[tuple[int, int]]] = {
@@ -516,9 +546,13 @@ class _ScopedPythonSpanCollector:
         self.failed = False
 
     def collect(self, tree: ast.Module) -> dict[int, list[tuple[int, int]]] | None:
-        self._ns_funcs, self._ns_vars, self._attr_funcs, self._patch_funcs = (
-            _collect_dynamic_aliases(tree)
-        )
+        (
+            self._ns_funcs,
+            self._ns_vars,
+            self._attr_funcs,
+            self._patch_funcs,
+            self._exec_funcs,
+        ) = _collect_dynamic_aliases(tree)
         self._walk_stmt_list(
             tree.body,
             expr_shadowed=frozenset(),
@@ -533,6 +567,12 @@ class _ScopedPythonSpanCollector:
         return {line_no: _merge_sorted_spans(cols) for line_no, cols in self.spans.items() if cols}
 
     def _add_span(self, line_no: int, span: tuple[int, int]) -> None:
+        if self._class_depth > 0 and (
+            _is_python_mangled_name(self.symbol)
+            or (self._check_new_name is not None and _is_python_mangled_name(self._check_new_name))
+        ):
+            self.failed = True
+            return
         self.spans.setdefault(line_no, []).append(span)
 
     def _walk_stmt_list(
@@ -796,9 +836,11 @@ class _ScopedPythonSpanCollector:
 
         for dec in node.decorator_list:
             self._walk_expr(dec, eval_shadowed, enclosing_shadowed)
+        self._class_depth += 1
         tp_names, _, class_enclosing = self._walk_type_params(
             node, enclosing_shadowed, class_annotation_shadowed
         )
+        self._class_depth -= 1
         base_shadowed = (eval_shadowed | tp_names) if tp_names else eval_shadowed
         for base in node.bases:
             self._walk_expr(base, base_shadowed, class_enclosing)
@@ -821,32 +863,38 @@ class _ScopedPythonSpanCollector:
             else frozenset()
         )
         self._class_capture_hazard = frozenset()
-        for stmt in node.body:
-            if self.failed:
-                break
-            if isinstance(stmt, ast.ImportFrom) and any(alias.name == "*" for alias in stmt.names):
-                self.failed = True
-                break
-            stmt_maybe = _stmt_maybe_class_bindings(stmt)
-            if stmt_maybe & tracked:
-                self.failed = True
-                break
-            if self.binding.target_bare_bound and stmt_maybe:
-                maybe_class_bindings.update(stmt_maybe)
-                self._class_capture_hazard = frozenset(maybe_class_bindings)
+        self._class_depth += 1
+        try:
+            for stmt in node.body:
+                if self.failed:
+                    break
+                if isinstance(stmt, ast.ImportFrom) and any(
+                    alias.name == "*" for alias in stmt.names
+                ):
+                    self.failed = True
+                    break
+                stmt_maybe = _stmt_maybe_class_bindings(stmt)
+                if stmt_maybe & tracked:
+                    self.failed = True
+                    break
+                if self.binding.target_bare_bound and stmt_maybe:
+                    maybe_class_bindings.update(stmt_maybe)
+                    self._class_capture_hazard = frozenset(maybe_class_bindings)
 
-            self._walk_stmt(
-                stmt,
-                expr_shadowed=class_enclosing | current_class_bindings,
-                def_enclosing_shadowed=class_enclosing,
-                at_module_level=False,
-                in_class_body=True,
-                class_annotation_shadowed=inner_annotation_shadowed,
-            )
-            if self.failed:
-                break
-            current_class_bindings.update(_direct_unconditional_class_bindings(stmt))
-        self._class_capture_hazard, self._class_ann_capture_hazard = prev_hazards
+                self._walk_stmt(
+                    stmt,
+                    expr_shadowed=class_enclosing | current_class_bindings,
+                    def_enclosing_shadowed=class_enclosing,
+                    at_module_level=False,
+                    in_class_body=True,
+                    class_annotation_shadowed=inner_annotation_shadowed,
+                )
+                if self.failed:
+                    break
+                current_class_bindings.update(_direct_unconditional_class_bindings(stmt))
+        finally:
+            self._class_depth -= 1
+            self._class_capture_hazard, self._class_ann_capture_hazard = prev_hazards
 
     def _walk_arguments_outside(
         self,
@@ -966,13 +1014,21 @@ class _ScopedPythonSpanCollector:
                 if key is None or key in {self.symbol, self._check_new_name}:
                     self.failed = True
                     return
-        elif isinstance(node, ast.Call) and self._is_dynamic_symbol_call(node):
-            self.failed = True
-            return
+                self._walk_expr(node.slice, shadowed, base_enclosing)
+                return
+        elif isinstance(node, ast.Call):
+            dyn_status = self._check_dynamic_symbol_call(node)
+            if dyn_status == "fail":
+                self.failed = True
+                return
+            if dyn_status == "safe_ns_lookup":
+                for arg in (*node.args, *(kw.value for kw in node.keywords)):
+                    self._walk_expr(arg, shadowed, base_enclosing)
+                return
         for child in ast.iter_child_nodes(node):
             self._walk_expr(child, shadowed, base_enclosing)
 
-    def _is_dynamic_symbol_call(self, node: ast.Call) -> bool:
+    def _check_dynamic_symbol_call(self, node: ast.Call) -> str:
         targets = {self.symbol}
         if self._check_new_name is not None:
             targets.add(self._check_new_name)
@@ -984,14 +1040,12 @@ class _ScopedPythonSpanCollector:
             for mod in self._export_modules
             for t in targets
         ):
-            return True
+            return "fail"
         func_name = (
             node.func.id
             if isinstance(node.func, ast.Name)
             else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
         )
-        if func_name in self._attr_funcs and any(s in targets for s in folded_strs):
-            return True
         if (
             isinstance(node.func, ast.Attribute)
             and func_name in {"get", "pop", "setdefault", "__getitem__"}
@@ -999,13 +1053,24 @@ class _ScopedPythonSpanCollector:
             and all_arg_exprs
         ):
             first = _const_str(all_arg_exprs[0])
-            if first is None or first in targets:
-                return True
+            return "fail" if (first is None or first in targets) else "safe_ns_lookup"
+        if func_name in self._ns_funcs:
+            return "fail"
+        if func_name in self._exec_funcs:
+            if not all_arg_exprs:
+                return "fail"
+            first_code = _const_str(all_arg_exprs[0])
+            if first_code is None or any(
+                re.search(rf"\b{re.escape(t)}\b", first_code) for t in targets
+            ):
+                return "fail"
+        if func_name in self._attr_funcs and any(s in targets for s in folded_strs):
+            return "fail"
         if func_name in self._patch_funcs and any(
             s in targets or any(s.endswith(f".{t}") for t in targets) for s in folded_strs
         ):
-            return True
-        return False
+            return "fail"
+        return "ok"
 
     def _is_verified_target_attr(self, value: ast.expr, shadowed: frozenset[str]) -> bool:
         if isinstance(value, ast.Name):
