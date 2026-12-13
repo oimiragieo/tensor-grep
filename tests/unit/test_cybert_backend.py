@@ -923,6 +923,15 @@ def test_c2_f20_search_opens_nonblocking_and_refuses_non_regular_files(tmp_path,
     monkeypatch.setattr(os, "fstat", lambda fd: _FakeFifoStat())
     with pytest.raises(BackendExecutionError):
         CybertBackend().search(str(target), "error", config=SearchConfig())
+
+    # POSIX permits os.open() on a directory; fstat S_IFDIR must raise IsADirectoryError cause.
+    class _FakeDirStat:
+        st_mode = stat.S_IFDIR | 0o755
+
+    monkeypatch.setattr(os, "fstat", lambda fd: _FakeDirStat())
+    with pytest.raises(BackendExecutionError) as dir_exc_info:
+        CybertBackend().search(str(target), "error", config=SearchConfig())
+    assert isinstance(dir_exc_info.value.__cause__, IsADirectoryError)
     monkeypatch.setattr(os, "fstat", real_fstat)
 
     if hasattr(os, "mkfifo"):

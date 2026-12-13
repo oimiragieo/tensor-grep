@@ -1345,6 +1345,15 @@ def _load_pruned_session_ids(root: Path, *, parent_fd: int | None = None) -> set
     return set(payload)
 
 
+def _is_single_segment_session_id(session_id: str) -> bool:
+    if not session_id or session_id in {".", ".."} or os.sep in session_id:
+        return False
+    if os.altsep and os.altsep in session_id:
+        return False
+    candidate = Path(session_id)
+    return not candidate.is_absolute() and len(candidate.parts) == 1
+
+
 def _record_pruned_session_ids(
     root: Path, pruned_ids: list[str], *, parent_fd: int | None = None
 ) -> None:
@@ -1352,7 +1361,7 @@ def _record_pruned_session_ids(
     sessions = _sessions_dir(root)
     live_existing: list[str] = []
     for sid in sorted(existing):
-        if not sid or "/" in sid or "\\" in sid or sid in {".", ".."}:
+        if not _is_single_segment_session_id(sid):
             continue
         try:
             if parent_fd is not None:
@@ -1373,15 +1382,7 @@ def _record_pruned_session_ids(
 
 
 def _session_payload_identity(root: Path, session_id: str) -> tuple[int, int, int, int, int] | None:
-    candidate = Path(session_id)
-    if (
-        not session_id
-        or candidate.is_absolute()
-        or len(candidate.parts) != 1
-        or candidate.parts[0] in {".", ".."}
-        or "/" in session_id
-        or "\\" in session_id
-    ):
+    if not _is_single_segment_session_id(session_id):
         return None
     raw_path = _sessions_dir(root) / f"{session_id}.json"
     try:

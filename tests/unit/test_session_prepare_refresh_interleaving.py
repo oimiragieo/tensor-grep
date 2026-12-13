@@ -374,6 +374,18 @@ def test_c2_f10_tombstones_retain_all_present_payloads_and_gc_unlinked_ones(
     session_store._record_pruned_session_ids(root, [])
     assert session_store._load_pruned_session_ids(root) == {session_a}
 
+    # On POSIX (os.sep == "/", os.altsep is None), backslash in root.name / session_id is a
+    # single valid path segment and must NOT be dropped by tombstone retention.
+    import os
+    from pathlib import PurePosixPath
+
+    monkeypatch.setattr(os, "sep", "/")
+    monkeypatch.setattr(os, "altsep", None)
+    monkeypatch.setattr(session_store, "Path", PurePosixPath)
+    assert session_store._is_single_segment_session_id(r"session-2026-repo\name-deadbeef")
+    assert not session_store._is_single_segment_session_id("a/b")
+    assert not session_store._is_single_segment_session_id("..")
+
 
 def test_refresh_index_repair_enforces_tg_session_max(
     monkeypatch: pytest.MonkeyPatch,

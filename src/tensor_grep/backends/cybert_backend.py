@@ -527,6 +527,8 @@ def _read_cybert_lines(file_path: str) -> list[str]:
     try:
         fd = os.open(file_path, flags)
         info = os.fstat(fd)
+        if stat.S_ISDIR(info.st_mode):
+            raise IsADirectoryError(f"Is a directory: '{file_path}'")
         if not stat.S_ISREG(info.st_mode):
             raise OSError(f"Not a regular file: '{file_path}'")
         with os.fdopen(fd, "rb") as raw_fh:
