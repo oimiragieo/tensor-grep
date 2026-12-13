@@ -1076,3 +1076,26 @@ fn detect_binary_prefix_does_not_scan_past_the_guaranteed_prefix() {
 
     assert_eq!(detect_binary_prefix(&config, &contents), None);
 }
+
+#[test]
+fn plain_single_pattern_context_with_line_number_false_omits_line_prefixes() {
+    let dir = tempfile::tempdir().expect("fixture directory must be created");
+    let path = write_fixture(dir.path(), "plain_context.txt", b"alpha\nhit\nbeta\n");
+    let buffer = Arc::new(Mutex::new(Vec::new()));
+    let config = NativeSearchConfig {
+        pattern: "hit".to_string(),
+        paths: vec![path],
+        before_context: 1,
+        after_context: 1,
+        line_number: false,
+        output_target: NativeOutputTarget::Buffer(Arc::clone(&buffer)),
+        ..NativeSearchConfig::default()
+    };
+
+    let stats = run_native_search(config).expect("plain context search must complete");
+    let rendered = String::from_utf8(buffer.lock().expect("buffer lock").clone())
+        .expect("output must be valid UTF-8");
+
+    assert_eq!(stats.total_matches, 1);
+    assert_eq!(rendered, "alpha\nhit\nbeta\n");
+}

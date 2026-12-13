@@ -86,6 +86,7 @@ pub(super) fn collect_native_multi_pattern_matches(
     combined_config.json = false;
     combined_config.ndjson = false;
     combined_config.count = false;
+    combined_config.line_number = true;
     combined_config.pattern = patterns.first().cloned().unwrap_or_default();
     combined_config.patterns = patterns.to_vec();
     combined_config.track_binary_match_paths = structured_output;
@@ -122,9 +123,16 @@ pub(super) fn collect_native_multi_pattern_matches(
                 matched.raw
             };
             let (text, bytes) = native_json_text_fields(&rendered_raw);
+            let line_number = matched.line_number.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "native multi-pattern search missing line number for {}",
+                    matched.path.display()
+                )
+            })?;
+            let line = usize::try_from(line_number)?;
             Ok(SearchMatchJson {
                 file: matched.path.to_string_lossy().into_owned(),
-                line: matched.line_number.unwrap_or(0) as usize,
+                line,
                 text: text.map(str::to_string),
                 bytes,
                 raw: rendered_raw,
@@ -516,5 +524,104 @@ mod tests {
         assert_eq!(matches[1].text.as_deref(), Some("X::bar();"));
         assert_eq!(matches[1].pattern_id, Some(1));
         assert_eq!(matches[1].pattern_text.as_deref(), Some("super"));
+    }
+
+    #[test]
+    fn multi_pattern_context_without_line_number_flag_preserves_all_distinct_blank_lines() {
+        let dir = tempfile::tempdir().expect("fixture directory must be created");
+        let text = dir.path().join("blanks.txt");
+        std::fs::write(&text, b"alpha\n\nbeta\n\n\ngamma\n").expect("text fixture must be written");
+        let config = NativeSearchConfig {
+            pattern: "^$".to_string(),
+            paths: vec![text],
+            line_number: false,
+            before_context: 1,
+            after_context: 1,
+            json: true,
+            ..NativeSearchConfig::default()
+        };
+
+        let (matches, incomplete_paths, binary_match_files) = collect_native_multi_pattern_matches(
+            &["^$".to_string(), "NotHere22222".to_string()],
+            config,
+        )
+        .expect("multi-pattern context search must complete");
+
+        assert_eq!(incomplete_paths, Some(0));
+        assert_eq!(binary_match_files, 0);
+        let lines: Vec<usize> = matches.iter().map(|m| m.line).collect();
+        assert_eq!(
+            matches.len(),
+            3,
+            "expected 3 distinct blank lines, got lines {lines:?}"
+        );
+        assert_eq!(lines, vec![2, 4, 5]);
+        assert!(matches.iter().all(|m| m.text.as_deref() == Some("")));
+        assert!(matches.iter().all(|m| m.pattern_id == Some(0)));
+    }
+
+    #[test]
+    fn multi_pattern_context_with_max_count_and_ndjson_without_line_number_flag_keeps_two_matches()
+    {
+        let dir = tempfile::tempdir().expect("fixture directory must be created");
+        let text = dir.path().join("blanks.txt");
+        std::fs::write(&text, b"alpha\n\nbeta\n\n\ngamma\n").expect("text fixture must be written");
+        let config = NativeSearchConfig {
+            pattern: "^$".to_string(),
+            paths: vec![text],
+            line_number: false,
+            before_context: 1,
+            after_context: 1,
+            max_count: Some(2),
+            ndjson: true,
+            ..NativeSearchConfig::default()
+        };
+
+        let (matches, incomplete_paths, binary_match_files) = collect_native_multi_pattern_matches(
+            &["^$".to_string(), "NotHere22222".to_string()],
+            config,
+        )
+        .expect("multi-pattern context ndjson search must complete");
+
+        assert_eq!(incomplete_paths, Some(0));
+        assert_eq!(binary_match_files, 0);
+        let lines: Vec<usize> = matches.iter().map(|m| m.line).collect();
+        assert_eq!(
+            matches.len(),
+            2,
+            "expected 2 distinct blank lines, got lines {lines:?}"
+        );
+        assert_eq!(lines, vec![2, 4]);
+    }
+
+    #[test]
+    fn multi_pattern_only_matching_without_line_number_flag_preserves_distinct_lines() {
+        let dir = tempfile::tempdir().expect("fixture directory must be created");
+        let text = dir.path().join("only_matching.txt");
+        std::fs::write(&text, b"hit\nother\nhit\n").expect("text fixture must be written");
+        let config = NativeSearchConfig {
+            pattern: "hit".to_string(),
+            paths: vec![text],
+            line_number: false,
+            only_matching: true,
+            json: true,
+            ..NativeSearchConfig::default()
+        };
+
+        let (matches, incomplete_paths, binary_match_files) = collect_native_multi_pattern_matches(
+            &["hit".to_string(), "absent".to_string()],
+            config,
+        )
+        .expect("multi-pattern only-matching search must complete");
+
+        assert_eq!(incomplete_paths, Some(0));
+        assert_eq!(binary_match_files, 0);
+        let lines: Vec<usize> = matches.iter().map(|m| m.line).collect();
+        assert_eq!(
+            matches.len(),
+            2,
+            "expected 2 distinct matching lines, got lines {lines:?}"
+        );
+        assert_eq!(lines, vec![1, 3]);
     }
 }
