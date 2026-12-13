@@ -1729,3 +1729,153 @@ def test_c3_b3_r3_f2_deeply_wrapped_js_ts_global_receivers_fail_closed(tmp_path:
         assert ok_applied[f"mod.{ext}"] == (
             'function renewed() { return 1; }\nobj.widget();\nobj["widget"]();\nrenewed();\n'
         )
+
+
+def test_c3_b3_r4_dotted_import_suppresses_overwritten_parent_package_alias(
+    tmp_path: Path,
+) -> None:
+    def _direct_plan(ws: Path, files: dict[str, str]) -> lsp_rename_spans.NativeRenamePlan | None:
+        ws.mkdir(parents=True, exist_ok=True)
+        (ws / "pyproject.toml").write_text("[project]\nname='demo'\nversion='0.1.0'\n", "utf-8")
+        docs: dict[str, lsp_rename_spans.ConfinedDocument] = {}
+        file_paths: list[str] = []
+        for name, text in files.items():
+            p = (ws / name).resolve()
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(text, encoding="utf-8")
+            file_paths.append(str(p))
+            docs[lsp_rename_spans.doc_key(p)] = lsp_rename_spans.ConfinedDocument(
+                resolved_path=p, uri=p.as_uri(), text=text, raw_bytes=len(text.encode("utf-8"))
+            )
+        prov = (ws / "provider.py").resolve()
+        return lsp_rename_spans.build_native_rename_plan(
+            workspace_root=ws,
+            current_repo_map={"path": str(ws), "files": file_paths, "tests": []},
+            defs_payload={
+                "symbol": "widget",
+                "definitions": [
+                    {"name": "widget", "kind": "function", "file": str(prov), "line": 1}
+                ],
+            },
+            refs_payload={"symbol": "widget", "definitions": [], "references": []},
+            symbol="widget",
+            open_buffers=docs,
+            new_name="renewed",
+            request_doc_key=lsp_rename_spans.doc_key(prov),
+            request_line=0,
+            request_span=(4, 10),
+        )
+
+    provider_src = "def widget(): return 1\n"
+    child_def_src = "def widget(): return 2\n"
+    child_lambda_src = "widget = lambda: 2\n"
+    pkg_init = "import provider as child\nimport provider as q\n"
+
+    direct_files = {
+        "provider.py": provider_src,
+        "pkg/__init__.py": pkg_init,
+        "pkg/child.py": child_def_src,
+        "consumer.py": "import pkg.child\nval_real = pkg.child.widget()\nval_alias = pkg.q.widget()\n",
+    }
+    direct_plan = _direct_plan(tmp_path / "direct_plan", direct_files)
+    assert direct_plan is not None
+    direct_consumer_key = lsp_rename_spans.doc_key(
+        (tmp_path / "direct_plan" / "consumer.py").resolve()
+    )
+    assert set(direct_plan.spans_by_file[direct_consumer_key]) == {2}
+    direct_lsp_files = {**direct_files, "pkg/child.py": child_lambda_src}
+    direct_edit = _rename_raw(
+        tmp_path / "direct_lsp", direct_lsp_files, ("provider.py", 0, 4), "renewed"
+    )
+    assert direct_edit is not None
+    direct_applied = _apply_workspace_edit_text(
+        direct_edit, direct_lsp_files, tmp_path / "direct_lsp"
+    )
+    assert direct_applied["provider.py"] == "def renewed(): return 1\n"
+    assert direct_applied["consumer.py"] == (
+        "import pkg.child\nval_real = pkg.child.widget()\nval_alias = pkg.q.renewed()\n"
+    )
+    _run_python_check(
+        tmp_path / "direct_exec",
+        direct_applied,
+        "import consumer; assert consumer.val_real == 2 and consumer.val_alias == 1",
+    )
+
+    trans_files = {
+        "provider.py": provider_src,
+        "pkg/__init__.py": pkg_init,
+        "pkg/child.py": child_def_src,
+        "mid.py": "import pkg.child\nr = pkg.child\ns = pkg.q\n",
+        "consumer2.py": "from mid import r, s\nx = r.widget()\ny = s.widget()\n",
+    }
+    trans_plan = _direct_plan(tmp_path / "trans_plan", trans_files)
+    assert trans_plan is not None
+    trans_c2_key = lsp_rename_spans.doc_key((tmp_path / "trans_plan" / "consumer2.py").resolve())
+    assert set(trans_plan.spans_by_file[trans_c2_key]) == {2}
+    trans_lsp_files = {**trans_files, "pkg/child.py": child_lambda_src}
+    trans_edit = _rename_raw(
+        tmp_path / "trans_lsp", trans_lsp_files, ("provider.py", 0, 4), "renewed"
+    )
+    assert trans_edit is not None
+    trans_applied = _apply_workspace_edit_text(trans_edit, trans_lsp_files, tmp_path / "trans_lsp")
+    assert trans_applied["consumer2.py"] == (
+        "from mid import r, s\nx = r.widget()\ny = s.renewed()\n"
+    )
+    _run_python_check(
+        tmp_path / "trans_exec",
+        trans_applied,
+        "import consumer2; assert consumer2.x == 2 and consumer2.y == 1",
+    )
+
+    for label, cond_init, extra in (
+        (
+            "cond_child",
+            "flag = True\nif flag:\n    import provider as child\n",
+            {},
+        ),
+        (
+            "tainted_child",
+            "from broken_mod import thing as child\n",
+            {"broken_mod.py": "x = (\n"},
+        ),
+    ):
+        ctrl_files = {
+            "provider.py": provider_src,
+            "pkg/__init__.py": cond_init,
+            "pkg/child.py": child_def_src,
+            "mid.py": "import pkg.child\nr = pkg.child\n",
+            "consumer.py": "import pkg.child\nfrom mid import r\na = pkg.child.widget()\nb = r.widget()\n",
+            **extra,
+        }
+        ctrl_plan = _direct_plan(tmp_path / f"{label}_plan", ctrl_files)
+        assert ctrl_plan is not None, label
+        assert set(ctrl_plan.spans_by_file) == {
+            lsp_rename_spans.doc_key((tmp_path / f"{label}_plan" / "provider.py").resolve())
+        }, label
+        ctrl_lsp_files = {**ctrl_files, "pkg/child.py": child_lambda_src}
+        ctrl_edit = _rename_raw(
+            tmp_path / f"{label}_lsp", ctrl_lsp_files, ("provider.py", 0, 4), "renewed"
+        )
+        assert ctrl_edit is not None, label
+        ctrl_applied = _apply_workspace_edit_text(
+            ctrl_edit, ctrl_lsp_files, tmp_path / f"{label}_lsp"
+        )
+        assert ctrl_applied["provider.py"] == "def renewed(): return 1\n", label
+        assert ctrl_applied["consumer.py"] == ctrl_files["consumer.py"], label
+
+    broken_files = {
+        "provider.py": provider_src,
+        "pkg/__init__.py": "import provider as q\n(\n",
+        "pkg/child.py": child_def_src,
+        "consumer.py": "import pkg.child\nval = pkg.q.widget()\n",
+    }
+    assert _direct_plan(tmp_path / "broken_plan", broken_files) is None
+    assert (
+        _rename_raw(
+            tmp_path / "broken_lsp",
+            {**broken_files, "pkg/child.py": child_lambda_src},
+            ("provider.py", 0, 4),
+            "renewed",
+        )
+        is None
+    )

@@ -360,14 +360,17 @@ def _analyze_import_from(
     return True
 
 
-def _dotted_module_prefixes(mod_name: str) -> list[tuple[str, tuple[str, ...]]]:
+def _dotted_module_prefixes(mod_name: str) -> list[tuple[str, tuple[str, ...], str | None]]:
     parts = mod_name.split(".")
-    return [(".".join(parts[:k]), tuple(parts[:k])) for k in range(1, len(parts) + 1)]
+    return [
+        (".".join(parts[:k]), tuple(parts[:k]), parts[k] if k < len(parts) else None)
+        for k in range(1, len(parts) + 1)
+    ]
 
 
-def _import_prefixes(alias: ast.alias) -> list[tuple[str, tuple[str, ...]]]:
+def _import_prefixes(alias: ast.alias) -> list[tuple[str, tuple[str, ...], str | None]]:
     if alias.asname is not None:
-        return [(alias.name, (alias.asname,))]
+        return [(alias.name, (alias.asname,), None)]
     return _dotted_module_prefixes(alias.name)
 
 
@@ -388,16 +391,24 @@ def _analyze_import_stmt(
     for alias in node.names:
         mod_name = alias.name
         prefixes = _import_prefixes(alias)
-        if any(cond_aliases.get(prefix_mod) for prefix_mod, _ in prefixes):
+        if any(
+            n != overwritten_attr
+            for prefix_mod, _, overwritten_attr in prefixes
+            for n in cond_aliases.get(prefix_mod, ())
+        ):
             return False
         mod_exists = _workspace_module_exists(root_resolved, mod_name, candidate_modules)
         is_ambig = not mod_exists and any(
             not _workspace_module_exists(root_resolved, pm, candidate_modules)
             and _is_ambiguous_module_match(pm, target_modules)
-            for pm, _ in prefixes
+            for pm, _, _ in prefixes
         )
-        has_exported_aliases = any(pm in exp_aliases for pm, _ in prefixes)
-        has_target_mod = any(pm in target_modules for pm, _ in prefixes)
+        has_exported_aliases = any(
+            exp_name != overwritten_attr
+            for pm, _, overwritten_attr in prefixes
+            for exp_name in exp_aliases.get(pm, ())
+        )
+        has_target_mod = any(pm in target_modules for pm, _, _ in prefixes)
         if not in_module_scope:
             if (
                 has_target_mod
@@ -415,10 +426,11 @@ def _analyze_import_stmt(
         bound_name = mod_name.split(".")[0] if alias.asname is None else alias.asname
         if bound_name == symbol:
             state.disjoint_bare_bound = True
-        for prefix_mod, prefix_tuple in prefixes:
+        for prefix_mod, prefix_tuple, overwritten_attr in prefixes:
             if prefix_mod in exp_aliases:
                 for exp_name in exp_aliases[prefix_mod]:
-                    state.target_dotted_modules.add((*prefix_tuple, exp_name))
+                    if exp_name != overwritten_attr:
+                        state.target_dotted_modules.add((*prefix_tuple, exp_name))
             if prefix_mod in target_modules:
                 if len(prefix_tuple) == 1:
                     state.target_module_aliases.add(bound_name)
@@ -634,14 +646,15 @@ def _analyze_module_bindings(
                 return None
             if t_mods or t_exps:
                 for alias in node.names:
-                    for prefix_mod, prefix_tuple in _import_prefixes(alias):
+                    for prefix_mod, prefix_tuple, overwritten_attr in _import_prefixes(alias):
                         if prefix_mod in t_mods:
                             tainted_prefixes.add(prefix_tuple)
                             if len(prefix_tuple) == 1:
                                 tainted_names.add(prefix_tuple[0])
                         if prefix_mod in t_exps:
                             for t_name in t_exps[prefix_mod]:
-                                tainted_prefixes.add((*prefix_tuple, t_name))
+                                if t_name != overwritten_attr:
+                                    tainted_prefixes.add((*prefix_tuple, t_name))
 
     if tainted_names or tainted_prefixes:
         simple_assigns: list[tuple[list[str], ast.expr]] = []
@@ -856,7 +869,7 @@ def _expand_reexport_modules(
                     )
             elif isinstance(node, ast.Import):
                 for a in node.names:
-                    for prefix_mod, prefix_tuple in _import_prefixes(a):
+                    for prefix_mod, prefix_tuple, _ in _import_prefixes(a):
                         if prefix_mod in unsafe:
                             if len(prefix_tuple) == 1:
                                 aliases.add(prefix_tuple[0])
@@ -1071,7 +1084,7 @@ def _expand_exported_module_aliases(
                     for alias in stmt.names:
                         mod_name = alias.name
                         bound = mod_name.split(".")[0] if alias.asname is None else alias.asname
-                        for prefix_mod, prefix_tuple in _import_prefixes(alias):
+                        for prefix_mod, prefix_tuple, overwritten_attr in _import_prefixes(alias):
                             if prefix_mod in export_modules:
                                 if len(prefix_tuple) == 1:
                                     changed |= mark_alias(
@@ -1083,16 +1096,18 @@ def _expand_exported_module_aliases(
                                     )
                             if prefix_mod in exported:
                                 for exp_name in list(exported[prefix_mod]):
-                                    changed |= mark_dotted(
-                                        pdoc.key,
-                                        (*prefix_tuple, exp_name),
-                                        clean_name(prefix_tuple[0]),
-                                    )
+                                    if exp_name != overwritten_attr:
+                                        changed |= mark_dotted(
+                                            pdoc.key,
+                                            (*prefix_tuple, exp_name),
+                                            clean_name(prefix_tuple[0]),
+                                        )
                             if prefix_mod in conditional:
                                 for exp_name in list(conditional[prefix_mod]):
-                                    changed |= mark_dotted(
-                                        pdoc.key, (*prefix_tuple, exp_name), False
-                                    )
+                                    if exp_name != overwritten_attr:
+                                        changed |= mark_dotted(
+                                            pdoc.key, (*prefix_tuple, exp_name), False
+                                        )
                             if prefix_mod in tainted_modules:
                                 if len(prefix_tuple) == 1:
                                     changed |= mark_tainted_export(
@@ -1101,9 +1116,10 @@ def _expand_exported_module_aliases(
                                 changed |= mark_tainted_dotted(pdoc.key, prefix_tuple)
                             if prefix_mod in tainted_exports:
                                 for t_name in list(tainted_exports[prefix_mod]):
-                                    changed |= mark_tainted_dotted(
-                                        pdoc.key, (*prefix_tuple, t_name)
-                                    )
+                                    if t_name != overwritten_attr:
+                                        changed |= mark_tainted_dotted(
+                                            pdoc.key, (*prefix_tuple, t_name)
+                                        )
                 else:
                     names: list[str] | None = None
                     value: ast.expr | None = None
