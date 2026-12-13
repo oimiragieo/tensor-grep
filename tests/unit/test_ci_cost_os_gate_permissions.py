@@ -44,8 +44,8 @@ _EXPECTED_WORKFLOW_ENV = {
 _EXPECTED_WORKFLOW_GLOBALS = {
     "name": "CI",
     "concurrency": {
-        "group": "${{ github.workflow }}-${{ github.event_name == 'schedule' && 'schedule' || github.ref }}",
-        "cancel-in-progress": "${{ github.ref != 'refs/heads/main' }}",
+        "group": "${{ github.workflow }}-${{ github.event_name == 'schedule' && 'schedule' || github.event_name == 'push' && 'main' || github.run_id }}",
+        "queue": "max",
     },
     "env": _EXPECTED_WORKFLOW_ENV,
 }
@@ -53,7 +53,7 @@ _YAML_BOOL_TAG = "tag:yaml.org,2002:bool"
 _YAML_STR_TAG = "tag:yaml.org,2002:str"
 
 _EXPECTED_STEP_SCRIPT = (
-    'if [ "${{ github.event.schedule }}" = "0 6 1 * *" ]; then\n'
+    'if [ "${{ github.event_name }}" = "schedule" ]; then\n'
     '  echo \'test_os=["ubuntu-latest","windows-latest","macos-latest"]\' >> '
     '"$GITHUB_OUTPUT"\n'
     "else\n"
@@ -63,6 +63,7 @@ _EXPECTED_STEP_SCRIPT = (
 
 _EXPECTED_JOB: dict[str, Any] = {
     "name": "ci-cost-os-gate",
+    "timeout-minutes": 5,
     "runs-on": "ubuntu-latest",
     "permissions": {},
     "outputs": {"test_os": "${{ steps.set.outputs.test_os }}"},
@@ -369,8 +370,8 @@ def test_ci_cost_os_gate_output_and_trigger_contract_is_unchanged() -> None:
     assert script == _EXPECTED_STEP_SCRIPT
     scheduled_branch, separator, default_branch = script.partition("else")
     assert separator, "the schedule comparison lost its else branch"
-    assert "github.event.schedule" in scheduled_branch
-    assert _MONTHLY_CRON in scheduled_branch
+    assert "github.event_name" in scheduled_branch
+    assert '"schedule"' in scheduled_branch
     assert _SCHEDULED_OS_JSON in scheduled_branch
     assert _DEFAULT_OS_JSON not in scheduled_branch
     assert _DEFAULT_OS_JSON in default_branch

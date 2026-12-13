@@ -10,9 +10,10 @@ from .constants import RELEASE_JOB_REQUIRED_GATES
 from .helpers import _normalize_pinned_actions, _validate_uv_security_pins
 
 
-def validate_ci_workflow_content(*, ci_workflow: str) -> list[str]:
+def validate_ci_workflow_content(*, ci_workflow: str, distribution_workflow: str = "") -> list[str]:
     ci_workflow = _normalize_pinned_actions(ci_workflow)
     errors: list[str] = []
+    distribution_workflow = _normalize_pinned_actions(distribution_workflow)
     for expected in (
         "release-intent:",
         "Validate PR title for semantic release",
@@ -59,7 +60,7 @@ def validate_ci_workflow_content(*, ci_workflow: str) -> list[str]:
         "uses: actions/upload-artifact@v7",
         "uses: actions/download-artifact@v8",
     ):
-        if expected not in ci_workflow:
+        if expected not in ci_workflow and expected not in distribution_workflow:
             errors.append(
                 f"CI workflow missing expected package-manager validation block: {expected}"
             )
@@ -99,7 +100,10 @@ def validate_ci_workflow_content(*, ci_workflow: str) -> list[str]:
             "CI workflow must pass --pypi-poll-interval-seconds to release parity validation"
         )
 
-    if "needs: [release, publish-pypi, publish-github-release-assets]" not in ci_workflow:
+    if (
+        "needs: [release, publish-pypi, publish-github-release-assets, finalize-release]"
+        not in ci_workflow
+    ):
         errors.append(
             "CI workflow publish-success-gate must depend on release + publish-pypi + publish-github-release-assets"
         )
@@ -303,12 +307,31 @@ def validate_ci_workflow_content(*, ci_workflow: str) -> list[str]:
                             f"CI workflow test-gpu-linux job must include step `{required_step}`"
                         )
 
+            try:
+                builder_document = yaml.safe_load(distribution_workflow)
+                builder = builder_document["jobs"]["distribution"]
+                pypi_steps = builder["steps"]
+                if (
+                    builder_document.get("permissions") != {"contents": "read"}
+                    or builder_document[True].keys() != {"workflow_call"}
+                    or not isinstance(pypi_steps, list)
+                    or any("continue-on-error" in step for step in pypi_steps)
+                ):
+                    errors.append(
+                        "Distribution builds require isolated read-only jobs with mandatory checks"
+                    )
+            except (yaml.YAMLError, AttributeError, KeyError, TypeError):
+                errors.append("CI requires a valid reusable distribution workflow")
+                pypi_steps = []
             for job_name in ("build-wheels-pypi", "build-sdist-pypi"):
                 pypi_build_job = jobs.get(job_name)
                 if not isinstance(pypi_build_job, dict):
                     errors.append(f"CI workflow must define `{job_name}` for PyPI artifacts")
                     continue
-                pypi_steps = pypi_build_job.get("steps", [])
+                if pypi_build_job.get("uses") != "./.github/workflows/build-distribution.yml":
+                    errors.append(
+                        f"CI workflow {job_name} must use the isolated distribution builder"
+                    )
                 pypi_step_by_name: dict[str, dict[str, object]] = {}
                 maturin_steps: list[dict[str, object]] = []
                 if isinstance(pypi_steps, list):

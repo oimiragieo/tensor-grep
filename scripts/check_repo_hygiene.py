@@ -53,6 +53,7 @@ APPROVED_GITHUB_FILES = frozenset({
     ".github/dependabot.yml",
     ".github/workflows/audit.yml",
     ".github/workflows/benchmark.yml",
+    ".github/workflows/build-distribution.yml",
     ".github/workflows/ci.yml",
     ".github/workflows/dependabot-automation.yml",
     ".github/workflows/issue-triage.yml",

@@ -1,0 +1,74 @@
+name: Build Python distribution
+on:
+  workflow_call:
+    inputs:
+      os:
+        required: true
+        type: string
+      command:
+        required: true
+        type: string
+      version:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  distribution:
+    timeout-minutes: 60
+    runs-on: ${{ inputs.os }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - name: Prefetch Rust dependencies for PyPI artifacts
+        shell: bash
+        env:
+          CARGO_HTTP_TIMEOUT: "60"
+          CARGO_NET_RETRY: "10"
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3 4 5; do
+            if cargo fetch --manifest-path rust_core/Cargo.toml; then
+              exit 0
+            fi
+            delay=$((attempt * 15))
+            echo "Cargo dependency prefetch failed on attempt ${attempt}/5; retrying in ${delay}s..."
+            sleep "$delay"
+          done
+          echo "Cargo dependency prefetch failed after 5 attempts."
+          cargo fetch --manifest-path rust_core/Cargo.toml
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
+        with:
+          command: ${{ inputs.command }}
+          args: ${{ inputs.command == 'build' && '--release --locked --out dist' || '--out dist' }}
+          manylinux: ${{ runner.os == 'Linux' && inputs.command == 'build' && '2_28' || '' }}
+          container: ${{ runner.os == 'Linux' && inputs.command == 'build' && (runner.arch == 'ARM64' && 'quay.io/pypa/manylinux_2_28_aarch64' || 'quay.io/pypa/manylinux_2_28_x86_64') || 'off' }}
+          rust-toolchain: 1.96.0
+        env:
+          CARGO_HTTP_TIMEOUT: "60"
+          CARGO_NET_RETRY: "10"
+          PYO3_USE_ABI3_FORWARD_COMPATIBILITY: "1"
+      - name: Rebuild the source archive in isolation
+        if: inputs.command == 'sdist'
+        run: python -m pip wheel --no-deps dist/*.tar.gz --wheel-dir rebuilt
+      - name: Smoke-test the platform wheel in a clean environment
+        env:
+          VERSION: ${{ inputs.version }}
+          WHEELS: ${{ inputs.command == 'sdist' && 'rebuilt' || 'dist' }}
+        shell: bash
+        run: |
+          python scripts/smoke_test_pypi_artifacts.py --dist-dir "$WHEELS" --work-dir .tmp --version "$VERSION"
+      - name: Upload tested distribution
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          retention-days: 90
+          name: ${{ inputs.command == 'sdist' && 'pypi-sdist' || format('pypi-wheels-{0}', inputs.os) }}
+          if-no-files-found: error
+          path: dist

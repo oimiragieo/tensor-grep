@@ -22,7 +22,7 @@ def test_ci_publish_parity_gate_should_validate_package_manager_versions() -> No
 def test_ci_workflow_should_run_smoke_gate_before_expensive_jobs() -> None:
     workflow = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
     smoke_section = _job_section(workflow, "smoke")
-    assert "needs: repo-hygiene" in smoke_section
+    assert "needs: [repo-hygiene, changes]" in smoke_section
     assert "cargo build --no-default-features" in smoke_section
     assert "uv run python -m tensor_grep --version" in smoke_section
     assert "tests/golden/fixture_data" in smoke_section

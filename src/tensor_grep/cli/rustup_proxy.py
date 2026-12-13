@@ -787,9 +787,18 @@ def _collect_rustup_watch_paths(
             seen_dirs.add(norm)
             watched_dirs.append((path_str, _dir_sig(path_str)))
 
-    _add_file(resolved)
-    if alternate is not None:
-        _add_file(alternate)
+    for candidate in (resolved, alternate):
+        if candidate is None:
+            continue
+        _add_file(candidate)
+        if win:
+            # Directory timestamps can miss a newly created higher-priority sibling.
+            stem, suffix = os.path.splitext(candidate)
+            for ext in (os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD").split(os.pathsep):
+                if ext.lower() == suffix.lower():
+                    break
+                if ext:
+                    watched_files.append((stem + ext, None))
     for dir_entry in preceding_path_dirs:
         _add_dir(dir_entry)
 

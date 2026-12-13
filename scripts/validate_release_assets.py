@@ -237,9 +237,14 @@ def validate_all() -> list[str]:
         errors.append("Homebrew formula contains unresolved PLACEHOLDER text")
 
     ci_workflow = _read(ROOT / ".github" / "workflows" / "ci.yml")
-    errors.extend(validate_ci_workflow_content(ci_workflow=ci_workflow))
-    errors.extend(validate_ci_release_security_contract(ci_workflow=ci_workflow))
     workflow_dir = ROOT / ".github" / "workflows"
+    errors.extend(
+        validate_ci_workflow_content(
+            ci_workflow=ci_workflow,
+            distribution_workflow=_read(workflow_dir / "build-distribution.yml"),
+        )
+    )
+    errors.extend(validate_ci_release_security_contract(ci_workflow=ci_workflow))
     errors.extend(
         validate_release_publisher_census(workflows=_workflow_sources(workflow_dir, root=ROOT))
     )

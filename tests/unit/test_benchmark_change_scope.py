@@ -161,8 +161,7 @@ def test_actual_workflow_gate(event, code, benchmark):
     job = yaml.safe_load(CI.read_text())["jobs"]["benchmark-regression"]
     work = next(s for s in job["steps"] if s.get("name") == "Run core benchmark suite")
     job_runs = evaluate_gate(job.get("if", "True"), event, code, benchmark)
-    if event == "push":
-        assert job_runs, "main job must succeed so release.needs can proceed"
+    assert job_runs is benchmark
     assert (job_runs and evaluate_gate(work.get("if", "True"), event, code, benchmark)) is benchmark
 
 

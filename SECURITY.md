@@ -29,7 +29,7 @@ Public issue triage is automated and intentionally conservative. If a public iss
 
 | Version | Supported | Notes |
 | --- | --- | --- |
-| `2.1.x` (current `2.x` line) | Yes | Active security patches, SLSA Level 3 provenance, Sigstore signing |
+| `2.1.x` (current `2.x` line) | Yes | Active security patches, SLSA provenance, Sigstore signing |
 | `< 2.0` | No (EOL) | Upgrade to latest `2.x` release |
 
 ## Zero-Telemetry Guarantee
@@ -45,7 +45,7 @@ Every tagged release (`vX.Y.Z`) publishes:
 
 1. **SHA-256 Checksums**: `CHECKSUMS.txt` covering all native binaries and SBOMs.
 2. **Sigstore / Cosign Keyless Bundles**: `*.sigstore.json` signed by GitHub Actions OIDC (`https://token.actions.githubusercontent.com`).
-3. **SLSA Level 3 Build Provenance**: GitHub Artifact Attestations via `actions/attest-build-provenance`.
+3. **SLSA Build Provenance**: GitHub Artifact Attestations via `actions/attest-build-provenance`.
 4. **CycloneDX SBOMs**: `sbom-rust.json` (Rust crate graph) and `sbom-python.json` (locked Python dependency graph).
 
 ### Online / Standard Verification
@@ -61,7 +61,7 @@ cosign verify-blob \
   --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
   tg-linux-amd64-cpu
 
-# 3. Verify SLSA Level 3 provenance attestation
+# 3. Verify SLSA provenance attestation
 gh attestation verify tg-linux-amd64-cpu --repo oimiragieo/tensor-grep
 ```
 

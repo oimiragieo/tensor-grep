@@ -41,10 +41,17 @@ def test_PythonTestCommand_DurationsEnabled_PreservesCoverageArguments() -> None
 
     step = _step(_job(workflow, "test-python"), "Run Pytest")
 
-    assert step["run"] == (
+    assert "PYTEST_ADDOPTS" not in step["env"]
+    assert step["run"].startswith(
         'uv run pytest tests -v --tb=short -m "not eval" --maxfail=0 '
         "--durations=30 --durations-min=1"
     )
+    timing_module = "tests/unit/test_k4_log_typicality.py"
+    assert "--cov=tensor_grep" in step["run"]
+    assert f"--ignore={timing_module}" in step["run"]
+    timing = _step(_job(workflow, "test-python"), "Run timing checks without coverage")
+    assert timing["if"] in step["run"]
+    assert timing["run"] == f"uv run pytest {timing_module} --maxfail=0"
 
 
 def _cargo_step_index(steps: list[dict[str, Any]]) -> int:

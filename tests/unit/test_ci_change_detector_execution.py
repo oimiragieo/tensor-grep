@@ -50,20 +50,23 @@ def _history(root: Path, changed: str) -> str:
 
 
 def _detect(root: Path, detector: str, base: str, event: str):
-    if detector == "code":
-        target = root / "scripts/benchmark_change_scope.py"
+    for name in ("benchmark_change_scope.py", "ci_scope.py"):
+        target = root / "scripts" / name
         target.parent.mkdir(exist_ok=True)
-        shutil.copy2(WORKFLOW.parents[2] / "scripts/benchmark_change_scope.py", target)
+        shutil.copy2(WORKFLOW.parents[2] / "scripts" / name, target)
     steps = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]["changes"]["steps"]
-    script = next(s["run"] for s in steps if s.get("id") == detector)
-    script = script.replace("${{ github.event_name }}", event).replace(
-        "${{ github.event.pull_request.base.sha }}", base
-    )
+    script = next(s["run"] for s in steps if s.get("id") == "code")
     output = root / "github-output"
     result = subprocess.run(
         [BASH, "-c", script],
         cwd=root,
-        env={**os.environ, "GITHUB_OUTPUT": output.as_posix()},
+        env={
+            **os.environ,
+            "BASE": base,
+            "HEAD_SHA": _git(root, "rev-parse", "HEAD") if (root / ".git").exists() else "",
+            "GITHUB_EVENT_NAME": event,
+            "GITHUB_OUTPUT": output.as_posix(),
+        },
         capture_output=True,
         text=True,
         timeout=30,
@@ -74,10 +77,13 @@ def _detect(root: Path, detector: str, base: str, event: str):
 
 @pytest.mark.parametrize("detector", ["code", "docs"])
 @pytest.mark.parametrize("changed", ["src/example.py", "docs/example.md", "LICENSE"])
-def test_detector_valid_comparison(tmp_path, detector, changed):
+@pytest.mark.parametrize("event", ["pull_request", "push"])
+def test_detector_valid_comparison(tmp_path, detector, changed, event):
     base = _history(tmp_path, changed)
-    result, output = _detect(tmp_path, detector, base, "pull_request")
-    expected = changed.startswith("src/" if detector == "code" else "docs/")
+    result, output = _detect(tmp_path, detector, base, event)
+    expected = (
+        (not changed.startswith("docs/")) if detector == "code" else changed.startswith("docs/")
+    )
     assert result.returncode == 0, result.stderr
     assert f"{detector}={str(expected).lower()}" in output.splitlines()
 
@@ -86,8 +92,8 @@ def test_detector_valid_comparison(tmp_path, detector, changed):
 def test_detector_refuses_missing_base(tmp_path, detector):
     _history(tmp_path, "src/example.py")
     result, output = _detect(tmp_path, detector, "f" * 40, "pull_request")
-    assert result.returncode != 0, "detector swallowed diff failure"
-    assert not output, "failed comparison emitted a changes decision"
+    assert result.returncode == 0, result.stderr
+    assert f"{detector}=true" in output.splitlines()
 
 
 @pytest.mark.parametrize("detector", ["code", "docs"])

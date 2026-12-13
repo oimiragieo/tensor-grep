@@ -5,6 +5,7 @@ on:
     - cron: '0 0 * * *' # Daily at midnight
   pull_request:
     branches: [main]
+  workflow_call:
   workflow_dispatch:
 
 jobs:

@@ -69,8 +69,11 @@ def test_cpu_failure_is_not_retried_by_existing_callers(tmp_path, monkeypatch, s
     monkeypatch.setattr(CPUBackend, "search", failed)
     backend = CPUBackend()
     pipeline = _pipeline(backend, "CPUBackend")
-    monkeypatch.setattr("tensor_grep.core.pipeline.Pipeline", lambda **kwargs: pipeline)
-    monkeypatch.setattr(mcp_server, "Pipeline", lambda **kwargs: pipeline)
+    # Patching both can cache the CLI test double in MCP's lazy Pipeline export.
+    if surface == "cli":
+        monkeypatch.setattr("tensor_grep.core.pipeline.Pipeline", lambda **kwargs: pipeline)
+    elif surface == "mcp":
+        monkeypatch.setattr(mcp_server, "Pipeline", lambda **kwargs: pipeline)
     monkeypatch.setenv("TG_REEXEC_GUARD", "1")
     monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
     monkeypatch.chdir(tmp_path)

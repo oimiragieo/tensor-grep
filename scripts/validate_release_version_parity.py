@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import tarfile
@@ -133,6 +134,22 @@ def _artifact_versions_from_dist_dir(dist_dir: Path) -> dict[str, str]:
     return versions
 
 
+def check_inventory(dist_dir: Path, records: list[dict]) -> list[str]:
+    expected = {}
+    for path in dist_dir.iterdir():
+        if path.is_file() and path.name.endswith((".whl", ".tar.gz")):
+            with path.open("rb") as stream:
+                expected[path.name] = hashlib.file_digest(stream, "sha256").hexdigest()
+    actual = {row["filename"]: row["digests"]["sha256"] for row in records}
+    errors = []
+    if not expected or len(actual) != len(records) or any(row["yanked"] for row in records):
+        errors.append("Empty local inventory, duplicate filename or yanked PyPI artifact")
+    for name in sorted(expected.keys() | actual.keys()):
+        if name not in expected or name not in actual or expected[name] != actual[name]:
+            errors.append(f"PyPI artifact missing, unexpected or SHA-256 mismatch: {name}")
+    return errors
+
+
 def _fetch_pypi_latest(package_name: str = "tensor-grep") -> str:
     with urllib.request.urlopen(f"https://pypi.org/pypi/{package_name}/json", timeout=15) as resp:
         data = json.load(resp)
@@ -258,6 +275,17 @@ def validate_release_version_parity(
         )
         if latest != expected_version:
             errors.append(f"pypi latest {latest} != expected {expected_version}")
+
+        elif dist_dir is not None:
+            deadline = time.monotonic() + pypi_wait_seconds
+            while True:
+                url = f"https://pypi.org/pypi/tensor-grep/{expected_version}/json"
+                with urllib.request.urlopen(url, timeout=15) as response:
+                    mismatches = check_inventory(dist_dir, json.load(response)["urls"])
+                if not mismatches or time.monotonic() >= deadline:
+                    errors.extend(mismatches)
+                    break
+                time.sleep(max(1, pypi_poll_interval_seconds))
 
     if check_npm:
         latest_npm = _fetch_npm_latest_with_retry(
