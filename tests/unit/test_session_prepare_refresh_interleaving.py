@@ -153,6 +153,81 @@ def test_refresh_does_not_resurrect_session_pruned_under_tg_session_max_1(
     assert cache.get(session_a, str(tmp_path)) is None
 
 
+def test_c2_f10_refresh_does_not_resurrect_pruned_session_when_unlink_fails_with_permission_error(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    f1 = tmp_path / "calc.py"
+    f1.write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+
+    monkeypatch.setenv("TG_SESSION_MAX", "1")
+    session_a = open_session(str(tmp_path)).session_id
+    root = session_store._resolve_root(tmp_path)
+    session_a_path = session_store._session_payload_path(root, session_a)
+    assert session_a_path.exists()
+
+    cache = session_store._SessionServeCache()
+    cache.load(session_a, str(tmp_path))
+    assert cache.get(session_a, str(tmp_path)) is not None
+    session_a_bytes = session_a_path.read_bytes()
+
+    f2 = tmp_path / "extra.py"
+    f2.write_text("def noop():\n    pass\n", encoding="utf-8")
+
+    refresh_pre_lock_ready = threading.Event()
+    concurrent_open_done = threading.Event()
+    gate_fired = threading.Event()
+    main_thread = threading.current_thread()
+    real_capture_snapshot = session_store._capture_snapshot
+    real_unlink_session_payload = session_store._unlink_session_payload
+
+    def gated_capture_snapshot(*args: object, **kwargs: object) -> list[dict[str, object]]:
+        result = real_capture_snapshot(*args, **kwargs)  # type: ignore[arg-type]
+        if threading.current_thread() is not main_thread and not gate_fired.is_set():
+            gate_fired.set()
+            refresh_pre_lock_ready.set()
+            assert concurrent_open_done.wait(_TIMEOUT_S), "concurrent open_session never finished"
+        return result  # type: ignore[return-value]
+
+    def failing_unlink_session_payload(
+        root_arg: Path, path: Path, *, parent_fd: int | None = None
+    ) -> None:
+        if path == session_a_path:
+            raise PermissionError("locked")
+        real_unlink_session_payload(root_arg, path, parent_fd=parent_fd)
+
+    monkeypatch.setattr(session_store, "_capture_snapshot", gated_capture_snapshot)
+    monkeypatch.setattr(session_store, "_unlink_session_payload", failing_unlink_session_payload)
+    refresh_result: dict[str, Exception | None] = {"error": None}
+
+    def run_refresh() -> None:
+        try:
+            refresh_session(session_a, str(tmp_path), payload_cache=cache)
+        except Exception as exc:
+            refresh_result["error"] = exc
+
+    refresh_thread = threading.Thread(target=run_refresh)
+    refresh_thread.start()
+
+    assert refresh_pre_lock_ready.wait(_TIMEOUT_S), (
+        "refresh_session never reached its pre-lock snapshot gate"
+    )
+    session_b = open_session(str(tmp_path)).session_id
+    session_b_path = session_store._session_payload_path(root, session_b)
+    assert [record.session_id for record in list_sessions(str(tmp_path))] == [session_b]
+    assert session_a_path.exists()
+
+    concurrent_open_done.set()
+    refresh_thread.join(_TIMEOUT_S)
+    assert not refresh_thread.is_alive(), "refresh_session did not finish within timeout"
+
+    assert isinstance(refresh_result["error"], FileNotFoundError)
+    assert [record.session_id for record in list_sessions(str(tmp_path))] == [session_b]
+    assert session_b_path.exists()
+    assert session_a_path.read_bytes() == session_a_bytes
+    assert cache.get(session_a, str(tmp_path)) is None
+
+
 def test_refresh_index_repair_enforces_tg_session_max(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

@@ -1030,6 +1030,11 @@ def refresh_session(
     # Invalidate process-local products before rederiving a session from current sources.
     _clear_all_source_caches()
     root = _resolve_root(Path(path))
+    try:
+        initial_records = _load_index(root)
+    except (OSError, ValueError):
+        initial_records = []
+    was_indexed_initially = any(record.session_id == session_id for record in initial_records)
     verified_existing = True
     try:
         existing = get_session(session_id, path)
@@ -1128,6 +1133,13 @@ def refresh_session(
     with index_lock(
         _index_path(root), deadline_monotonic=deadline_monotonic, root=root
     ) as parent_fd:
+        records = _load_index(root, parent_fd=parent_fd)
+        is_indexed_now = any(record.session_id == session_id for record in records)
+        if was_indexed_initially and not is_indexed_now:
+            if payload_cache is not None:
+                payload_cache.evict(session_id, str(root))
+            raise FileNotFoundError(f"Session not found: {session_id}") from None
+
         # Preserve a concurrent prepare only from a still-authenticated session payload.
         current_on_disk = existing
         try:
@@ -1160,7 +1172,6 @@ def refresh_session(
             file_count=len(repo_map["files"]),
             symbol_count=len(repo_map["symbols"]),
         )
-        records = _load_index(root, parent_fd=parent_fd)
         dropped_records: list[SessionRecord] = []
         for index, record in enumerate(records):
             if record.session_id == session_id:
