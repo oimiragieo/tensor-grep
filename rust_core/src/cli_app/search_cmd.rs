@@ -464,10 +464,12 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
     // explicit-index path's OWN `IndexFlagPolicy::Refuse` message for these flags (mirrors the
     // structured validator's carve-out below). Pure `--count-matches`/`-l` without
     // `--gpu-device-ids` stays on its honored rg passthrough (the predicate returns empty).
-    if !args.index {
+    if args.index {
+        ensure_index_flags_supported(&args, &request)?;
+    } else {
         let dropped = rg_passthrough_gpu_dropped_search_flags(&args);
         if !dropped.is_empty() {
-            exit_gpu_dropped_on_rg_passthrough(&dropped);
+            exit_gpu_dropped_on_rg_passthrough(&dropped, args.json, args.ndjson);
         }
     }
 
@@ -606,6 +608,10 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
             handle_index_search(&args, &request, &query, warm_loaded_index)
         }
         BackendSelection::NativeGpu => {
+            let dropped = rg_passthrough_gpu_dropped_search_flags(&args);
+            if !dropped.is_empty() {
+                exit_gpu_dropped_on_rg_passthrough(&dropped, args.json, args.ndjson);
+            }
             let gpu_device_ids = if args.gpu_device_ids.is_empty() {
                 &auto_gpu_ids
             } else {
@@ -815,14 +821,7 @@ pub(crate) fn handle_index_search(
     // handled as a transparent full-scan fallback inside
     // TrigramIndex::search/fixed_string_candidate_selection instead of a refusal, since the
     // index can still honor them correctly, just without the trigram prefilter.
-    let unsupported_with_index = index_flag_violations(args, request);
-    if !unsupported_with_index.is_empty() {
-        anyhow::bail!(
-            "--index does not support {} yet; rerun without --index (or without the \
-             flag(s) above) to search without the trigram index accelerator",
-            unsupported_with_index.join(", ")
-        );
-    }
+    ensure_index_flags_supported(args, request)?;
 
     let search_path = Path::new(request.primary_path());
     if !search_path.exists() {

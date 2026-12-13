@@ -432,6 +432,21 @@ pub(crate) fn index_flag_violations(
     violations
 }
 
+pub(crate) fn ensure_index_flags_supported(
+    args: &SearchArgs,
+    request: &ResolvedSearchRequest,
+) -> anyhow::Result<()> {
+    let unsupported_with_index = index_flag_violations(args, request);
+    if !unsupported_with_index.is_empty() {
+        anyhow::bail!(
+            "--index does not support {} yet; rerun without --index (or without the \
+             flag(s) above) to search without the trigram index accelerator",
+            unsupported_with_index.join(", ")
+        );
+    }
+    Ok(())
+}
+
 /// Test-only, independent-of-the-destructure classification table -- see
 /// `index_flag_violations`'s doc comment for why this exists alongside the compile-time
 /// exhaustive destructure. Keyed by clap arg id, which for a `#[derive(Args)]` struct field is
@@ -1079,32 +1094,56 @@ pub(crate) fn rg_passthrough_gpu_dropped_search_flags(args: &SearchArgs) -> Vec<
     if args.gpu_device_ids.is_empty() {
         return Vec::new();
     }
-    let mut dropped = Vec::new();
-    if args.count_matches {
-        dropped.push("--count-matches");
-    }
-    if args.files_with_matches {
-        dropped.push("--files-with-matches");
-    }
-    if args.files_without_match {
-        dropped.push("--files-without-match");
-    }
-    dropped
+    [
+        (
+            "--format rg",
+            args.json && args.format.as_deref() == Some("rg"),
+        ),
+        ("--count-matches", args.count_matches),
+        ("--files-with-matches", args.files_with_matches),
+        ("--files-without-match", args.files_without_match),
+        ("--column", args.column),
+        ("--follow", args.follow),
+        ("--passthru", args.passthru),
+        ("--auto-hybrid-regex", args.auto_hybrid_regex),
+        ("--require-git", args.require_git),
+        ("--path-separator", args.path_separator.is_some()),
+        ("--vimgrep", args.vimgrep),
+        ("--no-ignore-dot", args.no_ignore_dot),
+        ("--no-ignore-exclude", args.no_ignore_exclude),
+        ("--no-ignore-files", args.no_ignore_files),
+        ("--no-ignore-global", args.no_ignore_global),
+        ("--no-ignore-parent", args.no_ignore_parent),
+        ("--sort", args.sort.is_some()),
+        ("--sortr", args.sort_reverse.is_some()),
+        ("--sort-files", args.sort_files),
+        ("--null", args.null),
+        ("--null-data", args.null_data),
+        ("--multiline", args.multiline),
+        ("--multiline-dotall", args.multiline_dotall),
+        ("--type", !args.file_type.is_empty()),
+    ]
+    .into_iter()
+    .filter_map(|(flag, active)| active.then_some(flag))
+    .collect()
 }
 
 /// Fail closed (exit 2) when the rg-passthrough route would silently drop an explicit
 /// `--gpu-device-ids` request (`command_ripgrep_args` has no GPU field). Names the combined
-/// flags and the remedy; message style mirrors `exit_native_structured_flag_dropped`'s
-/// non-structured arm.
-pub(crate) fn exit_gpu_dropped_on_rg_passthrough(flag_names: &[&'static str]) {
+/// flags and the remedy; emits structured JSON/NDJSON when `--json`/`--ndjson` is active.
+pub(crate) fn exit_gpu_dropped_on_rg_passthrough(
+    flag_names: &[&'static str],
+    json: bool,
+    ndjson: bool,
+) -> ! {
     let flags = flag_names.join(", ");
-    eprintln!(
+    let message = format!(
         "error: --gpu-device-ids combined with {flags} cannot be honored: the ripgrep passthrough \
          that carries {flags} has no GPU field, so the explicit GPU request would be silently \
          dropped; refusing rather than silently ignoring it. Drop --gpu-device-ids, or drop \
          {flags}."
     );
-    std::process::exit(2);
+    exit_structured_search_error_if_needed(json, ndjson, "unsupported_flag", message);
 }
 
 pub(crate) fn search_prefers_ripgrep_passthrough(
@@ -1112,15 +1151,13 @@ pub(crate) fn search_prefers_ripgrep_passthrough(
     request: &ResolvedSearchRequest,
     rg_available: bool,
 ) -> bool {
+    if args.index || !args.gpu_device_ids.is_empty() {
+        return false;
+    }
     if search_requires_ripgrep_passthrough(args) {
         return true;
     }
-    if args.json
-        || args.ndjson
-        || args.index
-        || args.force_cpu
-        || !args.gpu_device_ids.is_empty()
-        || detect_warm_index_state(args, request).0.exists
+    if args.json || args.ndjson || args.force_cpu || detect_warm_index_state(args, request).0.exists
     {
         return false;
     }
