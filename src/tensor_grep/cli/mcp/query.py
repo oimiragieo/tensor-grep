@@ -862,6 +862,7 @@ def tg_search(
                     plain_lines,
                     result_incomplete=all_results.result_incomplete,
                     incomplete_reason=all_results.incomplete_reason,
+                    truncated=empty_scan_capped,
                 )
 
             if count_matches:
@@ -903,6 +904,7 @@ def tg_search(
                     plain_lines,
                     result_incomplete=all_results.result_incomplete,
                     incomplete_reason=all_results.incomplete_reason,
+                    truncated=empty_scan_capped,
                 )
 
             by_file: dict[str, list[Any]] = {}
@@ -965,6 +967,7 @@ def tg_search(
                 _routing_summary(all_results),
             ]
 
+            plain_truncated = False
             if by_file:
                 if rendered_by_file:
                     rendered_match_count, rendered_file_count, plain_capped = _bounds._render_plain(
@@ -985,6 +988,7 @@ def tg_search(
                     output.append(
                         f"\nScan capped at {normalized_max_repo_files} files; results may be incomplete."
                     )
+                plain_truncated = bool(truncated or scan_capped)
             elif all_results.match_counts_by_file:
                 rendered_counts = list(all_results.match_counts_by_file.items())[
                     :rendered_file_limit
@@ -1001,6 +1005,7 @@ def tg_search(
                     output.append(
                         f"\nScan capped at {normalized_max_repo_files} files; results may be incomplete."
                     )
+                plain_truncated = bool(omitted_count_files > 0 or scan_capped)
             elif all_results.matched_file_paths:
                 rendered_paths = all_results.matched_file_paths[:rendered_file_limit]
                 for filepath in rendered_paths:
@@ -1014,11 +1019,13 @@ def tg_search(
                     output.append(
                         f"\nScan capped at {normalized_max_repo_files} files; results may be incomplete."
                     )
+                plain_truncated = bool(omitted_path_files > 0 or scan_capped)
 
             return _bounds.emit_mcp_plain_search_output(
                 output,
                 result_incomplete=all_results.result_incomplete,
                 incomplete_reason=all_results.incomplete_reason,
+                truncated=plain_truncated,
             )
 
         except SnapshotAdmissionError as exc:

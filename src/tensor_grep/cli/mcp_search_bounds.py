@@ -24,6 +24,17 @@ _MCP_OUTPUT_TRUNCATED_NOTICE = (
 )
 
 
+class _PlainSearchOutput(str):
+    """Plain-text MCP search output carrying authenticated incompleteness state."""
+
+    is_incomplete: bool
+
+    def __new__(cls, value: str, *, is_incomplete: bool = False) -> _PlainSearchOutput:
+        obj = super().__new__(cls, value)
+        obj.is_incomplete = bool(is_incomplete)
+        return obj
+
+
 def _is_untrusted_plain_body_or_header_line(line: str) -> bool:
     return (
         not line.strip()
@@ -58,11 +69,11 @@ def _format_plain_incomplete_reason(incomplete_reason: str | None) -> str:
         raw_reason = raw_reason[:_MCP_ECHO_MAX_CHARS]
     if not raw_reason:
         return "Search result is incomplete; results may be partial."
-    first_line = raw_reason.splitlines()[0]
+    first_line = raw_reason.split("\n", 1)[0]
     if _plain_footer_line_is_incomplete(first_line) and not first_line.endswith(":"):
         return raw_reason
     reason = f"Search result is incomplete: {raw_reason}"
-    reason_lines = reason.splitlines()
+    reason_lines = reason.split("\n")
     if reason_lines[0].endswith(":"):
         reason_lines[0] = f"{reason_lines[0].rstrip(':')}."
         reason = "\n".join(reason_lines)
@@ -74,6 +85,7 @@ def emit_mcp_plain_search_output(
     *,
     result_incomplete: bool,
     incomplete_reason: str | None,
+    truncated: bool = False,
 ) -> str:
     trailing_reason: str | None = None
     if result_incomplete:
@@ -81,14 +93,22 @@ def emit_mcp_plain_search_output(
         if not any(
             reason in subline and _plain_footer_line_is_incomplete(subline)
             for line in lines
-            for subline in line.splitlines()
+            for subline in line.split("\n")
         ):
             trailing_reason = f"\n{reason}"
-    return "\n".join(_cap_output_lines(lines, trailing_reason=trailing_reason))
+    capped_lines, byte_capped = _cap_output_lines_with_status(
+        lines, trailing_reason=trailing_reason
+    )
+    return _PlainSearchOutput(
+        "\n".join(capped_lines),
+        is_incomplete=bool(result_incomplete or truncated or byte_capped),
+    )
 
 
 def mcp_plain_search_output_is_incomplete(output: str) -> bool:
-    return any(_plain_footer_line_is_incomplete(line) for line in output.splitlines())
+    if isinstance(output, _PlainSearchOutput):
+        return output.is_incomplete
+    return any(_plain_footer_line_is_incomplete(line) for line in output.split("\n"))
 
 
 _MCP_MAX_SUBMATCHES_EXAMINED = 1000
@@ -396,10 +416,12 @@ def _hit_rendering_ceiling(max_results: int | None, all_results: Any) -> bool:
     )
 
 
-def _cap_output_lines(lines: list[str], *, trailing_reason: str | None = None) -> list[str]:
-    """Cumulative byte budget for the plain-text branches (UTF-8 bytes + 1 per newline); the
-    first line that would cross it is dropped together with everything after, and an ASCII
-    notice is appended while fitting any trailing AST omission summary within the budget."""
+def _cap_output_lines_with_status(
+    lines: list[str], *, trailing_reason: str | None = None
+) -> tuple[list[str], bool]:
+    """Cumulative byte budget for the plain-text branches (UTF-8 bytes + 1 per newline); returns
+    ``(capped_lines, was_capped)`` while keeping any AST omission summary and trailing incomplete
+    reason within the budget."""
     omission_line = next(
         (line for line in reversed(lines) if line.startswith("\n... output truncated; omitted ")),
         None,
@@ -433,9 +455,14 @@ def _cap_output_lines(lines: list[str], *, trailing_reason: str | None = None) -
                 )
             if trailing_reason is not None:
                 capped.append(trailing_reason)
-            return capped
+            return capped, True
         used += line_cost
-    return [*lines, trailing_reason] if trailing_reason is not None else lines
+    return ([*lines, trailing_reason] if trailing_reason is not None else lines), False
+
+
+def _cap_output_lines(lines: list[str], *, trailing_reason: str | None = None) -> list[str]:
+    capped_lines, _ = _cap_output_lines_with_status(lines, trailing_reason=trailing_reason)
+    return capped_lines
 
 
 # --- FINAL response budget (the whole serialized envelope, not just matches[]) -----------------
@@ -532,7 +559,10 @@ def bound_response(text: str) -> str:
         line if len(line) <= _MCP_LINE_MAX_CHARS else line[:_MCP_ECHO_MAX_CHARS] + "... [truncated]"
         for line in text.split("\n")
     ]
-    return "\n".join(_cap_output_lines(lines))
+    bounded_text = "\n".join(_cap_output_lines(lines))
+    if isinstance(text, _PlainSearchOutput):
+        return _PlainSearchOutput(bounded_text, is_incomplete=True)
+    return bounded_text
 
 
 def bounded_response(fn: Any) -> Any:
