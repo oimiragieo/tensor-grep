@@ -969,9 +969,42 @@ def tg_search(
 
             plain_truncated = False
             if by_file:
+                scan_capped_footer = (
+                    f"\nScan capped at {normalized_max_repo_files} files; "
+                    "results may be incomplete."
+                    if scan_capped
+                    else None
+                )
                 if rendered_by_file:
+                    pass1_omission_footer = (
+                        f"\n... output truncated to {rendered_match_count} results across "
+                        f"{rendered_file_count} files; omitted {omitted_matches} matches "
+                        f"across {omitted_files} files."
+                        if truncated
+                        else None
+                    )
+                    worst_omission_footer = (
+                        f"\n... output truncated to {all_results.total_matches} results across "
+                        f"{all_results.total_files} files; omitted {all_results.total_matches} "
+                        f"matches across {all_results.total_files} files."
+                    )
+                    reserved_bytes = _bounds._plain_footer_reserved_bytes(
+                        omission_footer=pass1_omission_footer,
+                        scan_capped_footer=scan_capped_footer,
+                        result_incomplete=all_results.result_incomplete,
+                        incomplete_reason=all_results.incomplete_reason,
+                    )
+                    capped_reserved_bytes = _bounds._plain_footer_reserved_bytes(
+                        omission_footer=worst_omission_footer,
+                        scan_capped_footer=scan_capped_footer,
+                        result_incomplete=all_results.result_incomplete,
+                        incomplete_reason=all_results.incomplete_reason,
+                    )
                     rendered_match_count, rendered_file_count, plain_capped = _bounds._render_plain(
-                        output, rendered_by_file
+                        output,
+                        rendered_by_file,
+                        reserved_bytes=reserved_bytes,
+                        capped_reserved_bytes=capped_reserved_bytes,
                     )
                     if plain_capped:
                         omitted_matches = max(0, all_results.total_matches - rendered_match_count)
@@ -984,10 +1017,8 @@ def tg_search(
                         f"{rendered_file_count} files; omitted {omitted_matches} matches "
                         f"across {omitted_files} files."
                     )
-                if scan_capped:
-                    output.append(
-                        f"\nScan capped at {normalized_max_repo_files} files; results may be incomplete."
-                    )
+                if scan_capped_footer is not None:
+                    output.append(scan_capped_footer)
                 plain_truncated = bool(truncated or scan_capped)
             elif all_results.match_counts_by_file:
                 rendered_counts = list(all_results.match_counts_by_file.items())[

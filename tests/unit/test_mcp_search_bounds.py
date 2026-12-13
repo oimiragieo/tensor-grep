@@ -1150,3 +1150,85 @@ def test_is_context_item_classification_matrix():
         )
         is False
     )
+
+
+def test_tg_search_plain_642_context_rows_plus_omission_footer_preserves_actual_match():
+    from tensor_grep.cli import mcp_search_bounds, mcp_server
+
+    matches = [
+        MatchLine(line_number=i + 1, text="c" * 400, file="a.txt", rg_kind="context")
+        for i in range(642)
+    ]
+    matches.append(
+        MatchLine(line_number=643, text="NEEDLE" + ("x" * 100), file="a.txt", rg_kind="match")
+    )
+    matches.append(MatchLine(line_number=650, text="NEEDLE_SECOND", file="a.txt", rg_kind="match"))
+    result = SearchResult(
+        matches=matches,
+        matched_file_paths=["a.txt"],
+        total_files=1,
+        total_matches=2,
+        routing_backend="RipgrepBackend",
+        routing_reason="rg_json",
+    )
+    with _stub_rg_search_result(result):
+        out = mcp_server.tg_search("NEEDLE", ".", context=642, max_results=1, structured_json=False)
+    assert "NEEDLE" in out
+    assert len(out.encode("utf-8")) <= 262_144
+    assert "output truncated" in out
+    assert mcp_search_bounds.mcp_plain_search_output_is_incomplete(out) is True
+    assert f"  1- {'c' * 400}" not in out
+
+
+def test_tg_search_plain_context_plus_incomplete_reason_footer_preserves_actual_match():
+    from tensor_grep.cli import mcp_search_bounds, mcp_server
+
+    matches = [
+        MatchLine(line_number=i + 1, text="c" * 400, file="a.txt", rg_kind="context")
+        for i in range(641)
+    ]
+    matches.append(
+        MatchLine(line_number=642, text="NEEDLE" + ("x" * 60), file="a.txt", rg_kind="match")
+    )
+    reason = "partial scan: " + ("r" * 586)
+    result = SearchResult(
+        matches=matches,
+        matched_file_paths=["a.txt"],
+        total_files=1,
+        total_matches=1,
+        routing_backend="RipgrepBackend",
+        routing_reason="rg_json",
+        result_incomplete=True,
+        incomplete_reason=reason,
+    )
+    with _stub_rg_search_result(result):
+        out = mcp_server.tg_search("NEEDLE", ".", context=641, max_results=1, structured_json=False)
+    assert "NEEDLE" in out
+    assert reason in out
+    assert len(out.encode("utf-8")) <= 262_144
+    assert mcp_search_bounds.mcp_plain_search_output_is_incomplete(out) is True
+
+
+def test_emit_mcp_plain_search_output_drops_context_lines_before_actual_match(monkeypatch):
+    from tensor_grep.cli import mcp_search_bounds
+
+    monkeypatch.setattr(mcp_search_bounds, "_MCP_MATCHES_MAX_BYTES", 350)
+    lines = [
+        "Found 1 matches across 1 files:",
+        "Routing: backend=RipgrepBackend",
+        "\na.txt:",
+        "  1- " + ("c" * 150),
+        "  2- " + ("d" * 150),
+        "  3: NEEDLE",
+    ]
+    out = mcp_search_bounds.emit_mcp_plain_search_output(
+        lines,
+        result_incomplete=True,
+        incomplete_reason="partial scan timeout",
+    )
+    assert "  3: NEEDLE" in out
+    assert "partial scan timeout" in out
+    assert "  1- " not in out
+    assert "  2- " not in out
+    assert len(out.encode("utf-8")) <= 350
+    assert mcp_search_bounds.mcp_plain_search_output_is_incomplete(out) is True

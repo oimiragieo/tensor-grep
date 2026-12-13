@@ -337,12 +337,45 @@ def _render_rows(
     return rows, _cap_counts(rows, all_results)
 
 
+def _plain_footer_reserved_bytes(
+    *,
+    omission_footer: str | None = None,
+    scan_capped_footer: str | None = None,
+    result_incomplete: bool = False,
+    incomplete_reason: str | None = None,
+    include_truncated_notice: bool = False,
+) -> int:
+    total = 0
+    if include_truncated_notice:
+        total += len(_MCP_OUTPUT_TRUNCATED_NOTICE.encode("utf-8")) + 1
+    if omission_footer:
+        total += len(omission_footer.encode("utf-8")) + 1
+    if scan_capped_footer:
+        total += len(scan_capped_footer.encode("utf-8")) + 1
+    if result_incomplete:
+        trailing_reason = f"\n{_format_plain_incomplete_reason(incomplete_reason)}"
+        total += len(trailing_reason.encode("utf-8")) + 1
+    return total
+
+
+def _is_plain_context_line(line: str) -> bool:
+    if not line.startswith("  "):
+        return False
+    sep = line.find("- ", 2)
+    if sep <= 2:
+        return False
+    digits = line[2:sep]
+    return digits.isascii() and digits.isdigit()
+
+
 def _render_plain_pass(
     output: list[str],
     rendered_by_file: dict[str, list[Any]],
     *,
     include_context: bool,
+    reserved_bytes: int = 0,
 ) -> tuple[int, int, bool]:
+    budget = max(0, _MCP_MATCHES_MAX_BYTES - max(0, reserved_bytes))
     used = sum(len(line.encode("utf-8")) + 1 for line in output)
     rendered_matches = 0
     rendered_files = 0
@@ -357,7 +390,7 @@ def _render_plain_pass(
             sep = "-" if is_context else ":"
             line = f"  {match.line_number}{sep} {_plain_match_text(match)}"
             cost = len(line.encode("utf-8")) + 1 + (0 if header_open else len(header.encode()) + 1)
-            if used + cost > _MCP_MATCHES_MAX_BYTES:
+            if used + cost > budget:
                 output.append(_MCP_OUTPUT_TRUNCATED_NOTICE)
                 return rendered_matches, rendered_files, True
             if not header_open:
@@ -374,14 +407,21 @@ def _render_plain_pass(
 
 
 def _render_plain(
-    output: list[str], rendered_by_file: dict[str, list[Any]]
+    output: list[str],
+    rendered_by_file: dict[str, list[Any]],
+    *,
+    reserved_bytes: int = 0,
+    capped_reserved_bytes: int | None = None,
 ) -> tuple[int, int, bool]:
     """Append file headers and match lines to ``output`` lazily, stopping (and appending the ASCII
     notice) at the first line that would cross the cumulative byte budget. When context rows are
     present and the budget is exceeded, retry rendering actual match lines only."""
     initial_len = len(output)
     rendered_matches, rendered_files, capped = _render_plain_pass(
-        output, rendered_by_file, include_context=True
+        output,
+        rendered_by_file,
+        include_context=True,
+        reserved_bytes=reserved_bytes,
     )
     if not capped:
         return rendered_matches, rendered_files, False
@@ -390,8 +430,20 @@ def _render_plain(
     )
     if has_context:
         del output[initial_len:]
+        notice_bytes = len(_MCP_OUTPUT_TRUNCATED_NOTICE.encode("utf-8")) + 1
+        retry_reserved = reserved_bytes if capped_reserved_bytes is None else capped_reserved_bytes
+        total_retry_reserved = max(0, retry_reserved) + notice_bytes
+        initial_used = sum(len(line.encode("utf-8")) + 1 for line in output)
+        if (
+            initial_used + total_retry_reserved >= _MCP_MATCHES_MAX_BYTES
+            and initial_used + max(0, reserved_bytes) + notice_bytes < _MCP_MATCHES_MAX_BYTES
+        ):
+            total_retry_reserved = max(0, reserved_bytes) + notice_bytes
         rendered_matches, rendered_files, actual_capped = _render_plain_pass(
-            output, rendered_by_file, include_context=False
+            output,
+            rendered_by_file,
+            include_context=False,
+            reserved_bytes=total_retry_reserved,
         )
         if not actual_capped:
             output.append(_MCP_OUTPUT_TRUNCATED_NOTICE)
@@ -400,8 +452,32 @@ def _render_plain(
 
 
 def _render_ast_plain(output: list[str], by_file: dict[str, list[Any]], total_matches: int) -> None:
+    subset = {filepath: matches[:10] for filepath, matches in list(by_file.items())[:15]}
+    subset_matches = sum(
+        1 for matches in subset.values() for match in matches if not _is_context_item(match)
+    )
+    omitted_files_footer = (
+        f"\n... and {len(by_file) - 15} more files." if len(by_file) > 15 else None
+    )
+    pass1_omission = (
+        f"\n... output truncated; omitted {max(0, total_matches - subset_matches)} matches."
+        if total_matches > subset_matches
+        else None
+    )
+    worst_omission = (
+        f"\n... output truncated; omitted {total_matches} matches." if total_matches > 0 else None
+    )
     rendered, _, _ = _render_plain(
-        output, {filepath: matches[:10] for filepath, matches in list(by_file.items())[:15]}
+        output,
+        subset,
+        reserved_bytes=_plain_footer_reserved_bytes(
+            omission_footer=pass1_omission,
+            scan_capped_footer=omitted_files_footer,
+        ),
+        capped_reserved_bytes=_plain_footer_reserved_bytes(
+            omission_footer=worst_omission,
+            scan_capped_footer=omitted_files_footer,
+        ),
     )
     omitted = max(0, total_matches - rendered)
     if omitted:
@@ -430,28 +506,66 @@ def _cap_output_lines_with_status(
         None,
     )
     reason_cost = (len(trailing_reason.encode("utf-8")) + 1) if trailing_reason is not None else 0
+    total_bytes = sum(len(line.encode("utf-8")) + 1 for line in lines) + reason_cost
+    if total_bytes <= _MCP_MATCHES_MAX_BYTES:
+        return ([*lines, trailing_reason] if trailing_reason is not None else lines), False
+
+    was_context_stripped = False
+    active_lines = lines
+    if any(_is_plain_context_line(line) for line in lines):
+        was_context_stripped = True
+        context_free = [
+            line
+            for line in lines
+            if not _is_plain_context_line(line) and line != _MCP_OUTPUT_TRUNCATED_NOTICE
+        ]
+        footer_start = len(context_free)
+        while footer_start > 0 and context_free[footer_start - 1].startswith((
+            "\n... output truncated",
+            "\nScan capped at ",
+            "\n... and ",
+        )):
+            footer_start -= 1
+        with_notice = [
+            *context_free[:footer_start],
+            _MCP_OUTPUT_TRUNCATED_NOTICE,
+            *context_free[footer_start:],
+        ]
+        if (
+            sum(len(line.encode("utf-8")) + 1 for line in with_notice) + reason_cost
+            <= _MCP_MATCHES_MAX_BYTES
+        ):
+            return (
+                [*with_notice, trailing_reason] if trailing_reason is not None else with_notice,
+                True,
+            )
+        active_lines = context_free
+
+    notice_cost = len(_MCP_OUTPUT_TRUNCATED_NOTICE.encode("utf-8")) + 1
     reserved = (
-        len(_MCP_OUTPUT_TRUNCATED_NOTICE.encode("utf-8"))
-        + 1
+        notice_cost
         + (len(omission_line.encode("utf-8")) + 16 if omission_line is not None else 0)
         + reason_cost
     )
+    extra_notice_cost = notice_cost if was_context_stripped else 0
     used = 0
-    for index, line in enumerate(lines):
+    for index, line in enumerate(active_lines):
         line_cost = len(line.encode("utf-8")) + 1
-        if used + line_cost + reason_cost > _MCP_MATCHES_MAX_BYTES:
+        if used + line_cost + extra_notice_cost + reason_cost > _MCP_MATCHES_MAX_BYTES:
             cut = index
             while cut > 0 and used + reserved > _MCP_MATCHES_MAX_BYTES:
                 cut -= 1
-                used -= len(lines[cut].encode("utf-8")) + 1
-            capped = [*lines[:cut], _MCP_OUTPUT_TRUNCATED_NOTICE]
+                used -= len(active_lines[cut].encode("utf-8")) + 1
+            capped = [*active_lines[:cut], _MCP_OUTPUT_TRUNCATED_NOTICE]
             if omission_line is not None:
                 try:
                     base_omitted = int(omission_line.rsplit(" ", 2)[1])
                 except (IndexError, ValueError):
                     base_omitted = 0
                 extra_dropped = sum(
-                    1 for dropped in lines[cut:] if dropped.startswith("  ") and ": " in dropped
+                    1
+                    for dropped in active_lines[cut:]
+                    if dropped.startswith("  ") and ": " in dropped
                 )
                 capped.append(
                     f"\n... output truncated; omitted {base_omitted + extra_dropped} matches."
@@ -460,7 +574,9 @@ def _cap_output_lines_with_status(
                 capped.append(trailing_reason)
             return capped, True
         used += line_cost
-    return ([*lines, trailing_reason] if trailing_reason is not None else lines), False
+    return (
+        [*active_lines, trailing_reason] if trailing_reason is not None else active_lines
+    ), False
 
 
 def _cap_output_lines(lines: list[str], *, trailing_reason: str | None = None) -> list[str]:
