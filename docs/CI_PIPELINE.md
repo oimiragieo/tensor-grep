@@ -272,7 +272,8 @@ be required on main. Main pushes run the same audit before release preparation.
 
 The stable matrix tests Linux and Windows. Scheduled runs add macOS and advisory Rust nightly
 on Linux and Windows. Monthly runs also test Python 3.13 and 3.14. Windows splits modules
-between two deterministic shards. Linux Python 3.12 reports branch coverage. Set the repository
+between two deterministic shards. Linux Python 3.12 reports branch coverage and runs the log typicality
+timing checks separately without tracing. Set the repository
 variable `COVERAGE_FLOOR` to the measured percentage rounded down, capped initially at 60.
 Raise it only after consistent results. The default of zero collects the baseline.
 

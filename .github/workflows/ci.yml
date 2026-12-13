@@ -685,8 +685,13 @@ jobs:
         # Override the local fail-fast default so one matrix run reports all regressions.
         env:
           TG_WINDOWS_SHARD: ${{ matrix.os == 'windows-latest' && matrix.shard || '' }}
-          PYTEST_ADDOPTS: ${{ matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12' && '--cov=tensor_grep --cov-report=term --cov-fail-under=0 --cov-report=json' || '' }}
-        run: uv run pytest tests -v --tb=short -m "not eval" --maxfail=0 --durations=30 --durations-min=1
+        run: >-
+          uv run pytest tests -v --tb=short -m "not eval" --maxfail=0 --durations=30 --durations-min=1
+          ${{ matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12' && '--cov=tensor_grep --cov-report=term --cov-fail-under=0 --cov-report=json --ignore=tests/unit/test_k4_log_typicality.py' || '' }}
+
+      - name: Run timing checks without coverage
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        run: uv run pytest tests/unit/test_k4_log_typicality.py --maxfail=0
 
       - name: Record coverage and enforce the measured floor
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
