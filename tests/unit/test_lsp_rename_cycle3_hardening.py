@@ -804,3 +804,85 @@ def test_c3_f19_allows_explicit_import_to_private_and_wildcard_public_to_public(
         "import provider, reexport, consumer\n"
         "assert provider.renewed() == 1 and reexport.renewed() == 1 and consumer.val == 1\n",
     )
+
+
+def test_c3_f20_rewrites_quoted_forward_annotations_and_preserves_non_type_strings(
+    tmp_path: Path,
+) -> None:
+    import typing
+
+    ws = tmp_path / "fwd_ann"
+    files = {
+        "provider.py": (
+            "import typing\n"
+            "from typing import Annotated, Callable, Literal\n"
+            "\n"
+            "class widget: pass\n"
+            "\n"
+            'def make(x: "widget") -> "list[widget]":\n'
+            '    """widget"""\n'
+            '    msg = "widget"\n'
+            "    return [x]\n"
+            "\n"
+            'item: "widget" = widget()\n'
+            'lit: Literal["widget"] = "widget"\n'
+            'lit2: typing.Literal["widget", "other"] = "other"\n'
+            'ann: Annotated["widget", "widget"] = widget()\n'
+            "ann_call: Annotated[int, widget()] = 1\n"
+            'outer: list["widget"] = []\n'
+            'nested: "dict[str, widget | None]" = {}\n'
+            'fn_t: "Callable[[widget], widget]" = make\n'
+            "deep: \"list['widget']\" = []\n"
+        ),
+        "consumer.py": (
+            'import provider as p\n\ndef load() -> "p.widget":\n    return p.widget()\n'
+        ),
+    }
+    edit = _rename_raw(ws, files, ("provider.py", 3, 6), "renewed")
+    assert edit is not None
+    applied = _apply_workspace_edit_text(edit, files, ws)
+
+    prov = applied["provider.py"]
+    assert "class renewed: pass" in prov
+    assert 'def make(x: "renewed") -> "list[renewed]":' in prov
+    assert '    """widget"""' in prov
+    assert '    msg = "widget"' in prov
+    assert 'item: "renewed" = renewed()' in prov
+    assert 'lit: Literal["widget"] = "widget"' in prov
+    assert 'lit2: typing.Literal["widget", "other"] = "other"' in prov
+    assert 'ann: Annotated["renewed", "widget"] = renewed()' in prov
+    assert "ann_call: Annotated[int, renewed()] = 1" in prov
+    assert 'outer: list["renewed"] = []' in prov
+    assert 'nested: "dict[str, renewed | None]" = {}' in prov
+    assert 'fn_t: "Callable[[renewed], renewed]" = make' in prov
+    assert "deep: \"list['renewed']\" = []" in prov
+    assert 'def load() -> "p.renewed":' in applied["consumer.py"]
+    assert "return p.renewed()" in applied["consumer.py"]
+
+    ns: dict[str, Any] = {}
+    exec(prov, ns)
+    renewed_cls = ns["renewed"]
+    assert typing.get_type_hints(ns["make"], ns) == {
+        "x": renewed_cls,
+        "return": list[renewed_cls],
+    }
+
+
+@pytest.mark.parametrize(
+    ("case_name", "ann_code"),
+    [
+        ("escaped", 'def make() -> "\\x77idget":\n    return widget()\n'),
+        ("implicit_concat", 'def make() -> "wid" "get":\n    return widget()\n'),
+        ("multiline", 'def make() -> """\nwidget\n""":\n    return widget()\n'),
+        ("colliding", 'def make() -> "renewed":\n    return widget()\n'),
+        ("colliding_nested", 'def make() -> "list[renewed]":\n    return [widget()]\n'),
+        ("class_shadow", 'class C:\n    widget = 1\n    def m(self) -> "widget": pass\n'),
+    ],
+)
+def test_c3_f20_refuses_unmappable_or_colliding_quoted_annotations(
+    tmp_path: Path,
+    case_name: str,
+    ann_code: str,
+) -> None:
+    files = {"provider.py": f"class widget: pass\n{ann_code}"}
+    assert _rename_raw(tmp_path / case_name, files, ("provider.py", 0, 6), "renewed") is None

@@ -8,8 +8,12 @@ import DAG (``lsp_rename_python`` -> ``lsp_rename_python_scopes`` -> ``diff_impa
 from __future__ import annotations
 
 import ast
+import io
+import re
 import tokenize
+import unicodedata
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -22,6 +26,14 @@ _MATCH_TYPE: tuple[type[Any], ...] = (ast.Match,) if hasattr(ast, "Match") else 
 _TYPE_ALIAS_ATTR = getattr(ast, "TypeAlias", None)
 _TYPE_ALIAS_TYPE: tuple[type[Any], ...] = (
     (_TYPE_ALIAS_ATTR,) if _TYPE_ALIAS_ATTR is not None else ()
+)
+_STRING_ANN_COMPLEX_NODES = (
+    ast.Lambda,
+    ast.ListComp,
+    ast.SetComp,
+    ast.GeneratorExp,
+    ast.DictComp,
+    ast.NamedExpr,
 )
 
 
@@ -40,6 +52,56 @@ def _utf8_byte_col_to_cp(line_text: str, byte_col: int) -> int | None:
 
 def _merge_sorted_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
     return sorted(set(spans))
+
+
+def _is_annotation_head(expr: ast.expr, name: str) -> bool:
+    return (isinstance(expr, ast.Name) and expr.id == name) or (
+        isinstance(expr, ast.Attribute) and expr.attr == name
+    )
+
+
+def _str_mentions_ident(text: str, ident: str) -> bool:
+    norm = unicodedata.normalize("NFKC", ident)
+    return bool(re.search(rf"\b{re.escape(norm)}\b", unicodedata.normalize("NFKC", text)))
+
+
+def _extract_single_line_string_inner(raw_lit: str, expected_value: str) -> int | None:
+    idx = 1 if raw_lit[:1] in ("r", "R") else 0
+    rest = raw_lit[idx:]
+    for quote in ('"""', "'''", '"', "'"):
+        q = len(quote)
+        if len(rest) >= 2 * q and rest.startswith(quote) and rest.endswith(quote):
+            return (idx + q) if rest[q:-q] == expected_value else None
+    return None
+
+
+def _walk_type_container(
+    node: ast.AST, walk_type: Callable[[ast.AST], None], walk_expr: Callable[[ast.AST], None]
+) -> bool:
+    if isinstance(node, ast.Subscript):
+        walk_expr(node.value)
+        if _is_annotation_head(node.value, "Literal"):
+            walk_expr(node.slice)
+        elif (
+            _is_annotation_head(node.value, "Annotated")
+            and isinstance(node.slice, ast.Tuple)
+            and node.slice.elts
+        ):
+            walk_type(node.slice.elts[0])
+            for meta in node.slice.elts[1:]:
+                walk_expr(meta)
+        else:
+            walk_type(node.slice)
+        return True
+    if isinstance(node, (ast.Tuple, ast.List)):
+        for elt in node.elts:
+            walk_type(elt)
+        return True
+    if isinstance(node, ast.BinOp):
+        walk_type(node.left)
+        walk_type(node.right)
+        return True
+    return False
 
 
 def _find_python_def_name_span(
@@ -854,6 +916,12 @@ class _ScopedPythonSpanCollector:
                     class_annotation_shadowed=class_annotation_shadowed,
                 )
             return
+        if isinstance(stmt, ast.AnnAssign):
+            self._walk_expr(stmt.target, expr_shadowed, def_enclosing_shadowed)
+            self._walk_annotation_expr(stmt.annotation, expr_shadowed, def_enclosing_shadowed)
+            if stmt.value is not None:
+                self._walk_expr(stmt.value, expr_shadowed, def_enclosing_shadowed)
+            return
         if _TYPE_ALIAS_TYPE and isinstance(stmt, _TYPE_ALIAS_TYPE):
             prev_cap = self._class_capture_hazard
             if self._class_ann_capture_hazard:
@@ -863,7 +931,7 @@ class _ScopedPythonSpanCollector:
             )
             alias_value = getattr(stmt, "value", None)
             if isinstance(alias_value, ast.expr):
-                self._walk_expr(alias_value, direct, nested)
+                self._walk_annotation_expr(alias_value, direct, nested)
             self._class_capture_hazard = prev_cap
             return
         for child in ast.iter_child_nodes(stmt):
@@ -882,7 +950,7 @@ class _ScopedPythonSpanCollector:
         for tp in getattr(node, "type_params", ()):
             for child in ast.iter_child_nodes(tp):
                 if isinstance(child, ast.expr):
-                    self._walk_expr(child, tp_direct, tp_enclosing)
+                    self._walk_annotation_expr(child, tp_direct, tp_enclosing)
         self._class_capture_hazard = prev_cap
         return tp_names, tp_direct, tp_enclosing
 
@@ -947,7 +1015,7 @@ class _ScopedPythonSpanCollector:
             annotation_enclosing=tp_enclosing if tp_names else enclosing_shadowed,
         )
         if node.returns is not None:
-            self._walk_expr(node.returns, ann_shadowed, tp_enclosing)
+            self._walk_annotation_expr(node.returns, ann_shadowed, tp_enclosing)
 
         local_bindings, global_names = _collect_direct_body_bindings(
             node.body, include_imports=True
@@ -1071,7 +1139,218 @@ class _ScopedPythonSpanCollector:
                 self._walk_expr(default, shadowed, enclosing_shadowed)
         for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg):
             if arg is not None and arg.annotation is not None:
-                self._walk_expr(arg.annotation, ann_shadowed, ann_enclosing)
+                self._walk_annotation_expr(arg.annotation, ann_shadowed, ann_enclosing)
+
+    def _walk_annotation_expr(
+        self,
+        node: ast.AST,
+        shadowed: frozenset[str],
+        enclosing_shadowed: frozenset[str] | None = None,
+    ) -> None:
+        if self.failed:
+            return
+        base_enclosing = shadowed if enclosing_shadowed is None else enclosing_shadowed
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            self._walk_string_annotation(node, shadowed, base_enclosing)
+            return
+        if _walk_type_container(
+            node,
+            lambda c: self._walk_annotation_expr(c, shadowed, base_enclosing),
+            lambda c: self._walk_expr(c, shadowed, base_enclosing),
+        ):
+            return
+        self._walk_expr(node, shadowed, base_enclosing)
+
+    def _single_line_str_literal_offset(
+        self, node: ast.Constant, line_text: str, expected_lineno: int
+    ) -> tuple[int, int] | None:
+        if (
+            not isinstance(node.value, str)
+            or "\n" in node.value
+            or "\r" in node.value
+            or node.lineno != expected_lineno
+            or node.end_lineno != expected_lineno
+            or node.end_col_offset is None
+        ):
+            return None
+        s_cp = _utf8_byte_col_to_cp(line_text, node.col_offset)
+        e_cp = _utf8_byte_col_to_cp(line_text, node.end_col_offset)
+        if s_cp is None or e_cp is None:
+            return None
+        qlen = _extract_single_line_string_inner(line_text[s_cp:e_cp], node.value)
+        return None if qlen is None else (s_cp, qlen)
+
+    def _walk_string_annotation(
+        self, node: ast.Constant, shadowed: frozenset[str], base_enclosing: frozenset[str]
+    ) -> None:
+        assert isinstance(node.value, str)
+        sub_spans: list[tuple[int, int]] = []
+        self._inspect_string_annotation_value(node.value, 0, shadowed, base_enclosing, sub_spans)
+        if self.failed or not sub_spans:
+            return
+        line_no = node.lineno - 1
+        mapped = (
+            self._single_line_str_literal_offset(node, self.lines[line_no], node.lineno)
+            if 0 <= line_no < len(self.lines)
+            else None
+        )
+        if mapped is None:
+            self.failed = True
+            return
+        lit_start, qlen = mapped
+        for s, e in sub_spans:
+            doc_span = (lit_start + qlen + s, lit_start + qlen + e)
+            if (
+                not (0 <= doc_span[0] < doc_span[1] <= len(self.lines[line_no]))
+                or self.lines[line_no][doc_span[0] : doc_span[1]] != self.symbol
+            ):
+                self.failed = True
+                return
+            self._add_span(line_no, doc_span)
+
+    def _inspect_string_annotation_value(
+        self,
+        src_text: str,
+        base_offset: int,
+        shadowed: frozenset[str],
+        base_enclosing: frozenset[str],
+        out_spans: list[tuple[int, int]],
+    ) -> None:
+        try:
+            parsed = ast.parse(src_text, mode="eval")
+        except (SyntaxError, ValueError):
+            if _str_mentions_ident(src_text, self.symbol) or (
+                self._check_new_name is not None
+                and _str_mentions_ident(src_text, self._check_new_name)
+            ):
+                self.failed = True
+            return
+        sub_tokens: list[tuple[int, str, tuple[int, int], tuple[int, int]]] | None = None
+        has_nl = "\n" in src_text or "\r" in src_text
+        tracked = self._tracked_names()
+        if self._check_new_name is not None:
+            tracked.add(self._check_new_name)
+
+        def walk(node: ast.AST, is_type_pos: bool) -> None:
+            nonlocal sub_tokens
+            if self.failed:
+                return
+            if is_type_pos and isinstance(node, ast.Constant) and isinstance(node.value, str):
+                mapped = self._single_line_str_literal_offset(node, src_text, 1)
+                if mapped is None or has_nl:
+                    if any(_str_mentions_ident(node.value, t) for t in tracked):
+                        self.failed = True
+                    return
+                self._inspect_string_annotation_value(
+                    node.value,
+                    base_offset + mapped[0] + mapped[1],
+                    shadowed,
+                    base_enclosing,
+                    out_spans,
+                )
+                return
+            if is_type_pos and _walk_type_container(
+                node, lambda c: walk(c, True), lambda c: walk(c, False)
+            ):
+                return
+            if isinstance(node, _STRING_ANN_COMPLEX_NODES):
+                if any(
+                    (isinstance(c, ast.Name) and c.id in tracked)
+                    or (isinstance(c, ast.Attribute) and c.attr == self.symbol)
+                    for c in ast.walk(node)
+                ):
+                    self.failed = True
+                return
+            if isinstance(node, ast.Name):
+                if isinstance(node.ctx, ast.Load) and self.binding.target_bare_bound:
+                    if (
+                        self._check_new_name is not None
+                        and node.id == self._check_new_name
+                        and self._check_new_name not in shadowed
+                    ):
+                        self.failed = True
+                        return
+                    if node.id == self.symbol:
+                        if self.symbol in shadowed:
+                            if self.symbol not in base_enclosing:
+                                self.failed = True
+                            return
+                        if self._check_new_name is not None and self._check_new_name in (
+                            shadowed | self._class_capture_hazard
+                        ):
+                            self.failed = True
+                            return
+                        if (
+                            has_nl
+                            or node.lineno != 1
+                            or node.end_lineno != 1
+                            or node.end_col_offset is None
+                        ):
+                            self.failed = True
+                            return
+                        s_cp = _utf8_byte_col_to_cp(src_text, node.col_offset)
+                        e_cp = _utf8_byte_col_to_cp(src_text, node.end_col_offset)
+                        if s_cp is None or e_cp is None or src_text[s_cp:e_cp] != self.symbol:
+                            self.failed = True
+                            return
+                        out_spans.append((base_offset + s_cp, base_offset + e_cp))
+                if (
+                    isinstance(node.ctx, ast.Load)
+                    and node.id in self.binding.target_module_aliases
+                    and node.id not in shadowed
+                ):
+                    self.failed = True
+                return
+            if isinstance(node, ast.Attribute):
+                if (
+                    (ap := _attribute_path(node)) is not None
+                    and ap in self.binding.target_dotted_modules
+                    and ap[0] not in shadowed
+                ):
+                    self.failed = True
+                    return
+                if self._is_verified_target_attr(node.value, shadowed):
+                    if node.attr == self.symbol:
+                        if has_nl:
+                            self.failed = True
+                            return
+                        if sub_tokens is None:
+                            try:
+                                sub_tokens = [
+                                    (t.type, t.string, t.start, t.end)
+                                    for t in tokenize.generate_tokens(
+                                        io.StringIO(src_text).readline
+                                    )
+                                    if t.type
+                                    not in {
+                                        tokenize.NL,
+                                        tokenize.COMMENT,
+                                        tokenize.INDENT,
+                                        tokenize.DEDENT,
+                                        tokenize.ENCODING,
+                                        tokenize.ENDMARKER,
+                                    }
+                                ]
+                            except (tokenize.TokenError, SyntaxError, ValueError):
+                                sub_tokens = None
+                        res = (
+                            None
+                            if sub_tokens is None
+                            else _find_python_attr_name_span(
+                                node, [src_text], sub_tokens, self.symbol
+                            )
+                        )
+                        if res is None or src_text[res[1][0] : res[1][1]] != self.symbol:
+                            self.failed = True
+                            return
+                        out_spans.append((base_offset + res[1][0], base_offset + res[1][1]))
+                    return
+                walk(node.value, False)
+                return
+            for child in ast.iter_child_nodes(node):
+                walk(child, False)
+
+        walk(parsed.body, True)
 
     def _walk_comprehension(
         self,
