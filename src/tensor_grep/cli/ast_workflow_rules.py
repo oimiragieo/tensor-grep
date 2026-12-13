@@ -747,14 +747,12 @@ def _extract_rule_member_patterns(rule_data: dict[str, object]) -> list[str] | N
 
 
 def _empty_rule_ids(project_cfg: dict[str, Any]) -> set[str]:
-    from tensor_grep.cli import ast_workflows
-
     root_dir = Path(project_cfg["root_dir"])
     rule_dirs = cast("list[str]", project_cfg["rule_dirs"])
     empty_ids: set[str] = set()
 
     for rule_file in _iter_yaml_files(root_dir, rule_dirs):
-        payload = ast_workflows._load_yaml_dict(rule_file)
+        payload, _ = _load_confined_yaml_dict(root_dir, rule_file)
         raw_rules = payload.get("rules")
         items = raw_rules if isinstance(raw_rules, list) else [payload]
         for idx, item in enumerate(items):

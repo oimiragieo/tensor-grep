@@ -439,6 +439,32 @@ def test_c3_f3_python_rule_and_test_loaders_refuse_post_enumeration_parent_swap(
     finally:
         _cleanup_link(repo / "tests")
 
+    # Recreate rules dir with an empty-pattern rule and verify _empty_rule_ids refuses the swap.
+    (repo / "rules").mkdir(parents=True, exist_ok=True)
+    (repo / "rules" / "empty.yml").write_text(
+        "id: local-empty\nlanguage: python\npattern: ''\n", encoding="utf-8"
+    )
+    (outside_dir / "empty.yml").write_text(
+        "id: escaped-empty\nlanguage: python\npattern: ''\n", encoding="utf-8"
+    )
+
+    def _iter_then_swap_empty_rules(base_dir: Path, rel_dirs: list[str]) -> list[Path]:
+        paths = real_iter(base_dir, rel_dirs)
+        if not _swap_dir_with_link(repo / "rules"):
+            pytest.skip("neither symlink nor junction creation available")
+        return paths
+
+    monkeypatch.setattr(ast_workflow_rules, "_iter_yaml_files", _iter_then_swap_empty_rules)
+    try:
+        with pytest.raises(ValueError, match="confined read"):
+            ast_workflow_rules._empty_rule_ids({
+                "root_dir": str(repo),
+                "rule_dirs": ["rules"],
+                "language": "python",
+            })
+    finally:
+        _cleanup_link(repo / "rules")
+
 
 def test_c3_f3_python_consumes_real_rust_written_authenticated_cache(
     tmp_path: Path, monkeypatch
