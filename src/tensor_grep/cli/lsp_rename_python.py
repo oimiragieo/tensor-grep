@@ -13,6 +13,7 @@ import keyword
 import os
 import re
 import tokenize
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -596,9 +597,21 @@ def plan_python_workspace_rename(
     """
     if not symbol:
         return None
-    if new_name is not None and (not new_name.isidentifier() or keyword.iskeyword(new_name)):
+    norm_symbol = unicodedata.normalize("NFKC", symbol)
+    if norm_symbol != symbol:
         return None
-    check_new_name = new_name if (new_name is not None and new_name != symbol) else None
+    check_new_name: str | None = None
+    if new_name is not None:
+        norm_new = unicodedata.normalize("NFKC", new_name)
+        if (
+            not new_name.isidentifier()
+            or keyword.iskeyword(new_name)
+            or not norm_new.isidentifier()
+            or keyword.iskeyword(norm_new)
+        ):
+            return None
+        if norm_new != norm_symbol:
+            check_new_name = norm_new
     root_resolved = workspace_root.resolve()
     target_key = os.path.normcase(str(target_def_doc.resolved_path))
     target_modules = _normalize_origin_modules(root_resolved, target_def_doc.resolved_path)
@@ -630,6 +643,13 @@ def plan_python_workspace_rename(
             broken_modules.update(origin_modules)
             continue
         lines = doc.text.split("\n")
+        if any(
+            tok_type == tokenize.NAME
+            and tok_str != symbol
+            and unicodedata.normalize("NFKC", tok_str) == norm_symbol
+            for tok_type, tok_str, _, _ in tokens
+        ):
+            return None
         ntbl = _name_token_spans_by_line(tokens, symbol)
         parsed_docs.append(
             _ParsedPythonDoc(current_key, doc, tree, tokens, lines, ntbl, origin_modules)

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import re
+import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -184,6 +185,7 @@ _TS_SAFE_REF_BY_FIELD: dict[str, str] = {
 }
 _TS_NODE_TYPES = _TS_BINDING_NODE_TYPES | _TS_MEMBER_NODE_TYPES | _TS_AMBIGUOUS_SHORTHAND_NODE_TYPES
 _JS_TS_IDENT_RE = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*")
+_TS_UNICODE_ESC_RE = re.compile(r"\\u\{([0-9A-Fa-f]+)\}|\\u([0-9A-Fa-f]{4})|\\U([0-9A-Fa-f]{8})")
 _TS_INTERPOLATION_ANCESTORS = frozenset(
     "template_substitution interpolation embedded_expression".split()
 )
@@ -432,6 +434,32 @@ def _ts_is_safe_ref_site(node: Any, parent: Any, parent_type: str) -> bool:
     return req_field is not None and node in parent.children_by_field_name(req_field)
 
 
+def _decode_ts_unicode_escape(match: re.Match[str]) -> str:
+    hex_digits = match.group(1) or match.group(2) or match.group(3)
+    cp = int(hex_digits, 16)
+    if 0 <= cp <= 0x10FFFF and not (0xD800 <= cp <= 0xDFFF):
+        return chr(cp)
+    return match.group(0)
+
+
+def _canonical_ts_ident(text: str, suffix: str) -> str:
+    decoded = text
+    if suffix == ".rs" and decoded.startswith("r#"):
+        decoded = decoded[2:]
+    elif suffix == ".cs" and decoded.startswith("@"):
+        decoded = decoded[1:]
+    elif (
+        suffix in {".kt", ".kts", ".swift"}
+        and len(decoded) >= 2
+        and decoded[0] == "`" == decoded[-1]
+    ):
+        decoded = decoded[1:-1]
+    if "\\" in decoded:
+        decoded = _TS_UNICODE_ESC_RE.sub(_decode_ts_unicode_escape, decoded)
+    decoded = unicodedata.normalize("NFC", decoded)
+    return decoded.lower() if suffix in {".php", ".phtml"} else decoded
+
+
 def _is_valid_ts_target_name(file_path: str, new_name: str) -> bool:
     if not new_name or any(ch.isspace() for ch in new_name):
         return False
@@ -540,9 +568,10 @@ def _classify_tree_sitter_symbol(
     tree = parser.parse(source_bytes)
     if tree is None or tree.root_node is None or tree.root_node.has_error:
         return None
-    case_insensitive = Path(file_path).suffix.lower() in {".php", ".phtml"}
-    sym_key = symbol.lower() if case_insensitive else symbol
-    new_key = new_name.lower() if (case_insensitive and new_name is not None) else new_name
+    suffix = Path(file_path).suffix.lower()
+    case_insensitive = suffix in {".php", ".phtml"}
+    sym_key = _canonical_ts_ident(symbol, suffix)
+    new_key = _canonical_ts_ident(new_name, suffix) if new_name is not None else None
     check_new = new_name is not None and new_key != sym_key
     if check_new and new_name is not None and not _is_valid_ts_target_name(file_path, new_name):
         return _TreeSitterClassification({}, {}, True)
@@ -555,7 +584,7 @@ def _classify_tree_sitter_symbol(
     member_spans: dict[int, list[tuple[int, int]]] = {}
     declaration_count, ambiguous = 0, False
     for node, node_type, text, start_row, start_byte_col, end_byte_col in leaves:
-        leaf_key = text.lower() if case_insensitive else text
+        leaf_key = _canonical_ts_ident(text, suffix)
         if leaf_key != sym_key and not (check_new and leaf_key == new_key):
             continue
         parent = getattr(node, "parent", None)
@@ -579,6 +608,13 @@ def _classify_tree_sitter_symbol(
                 ambiguous = True
                 continue
         if leaf_key != sym_key:
+            continue
+        if not is_member and (
+            text.startswith(("r#", "@"))
+            or "\\" in text
+            or (not case_insensitive and text != symbol)
+        ):
+            ambiguous = True
             continue
         start_cp = _utf8_byte_col_to_cp(lines[start_row], start_byte_col)
         end_cp = _utf8_byte_col_to_cp(lines[start_row], end_byte_col)

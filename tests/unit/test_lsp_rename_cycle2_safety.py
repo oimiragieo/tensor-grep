@@ -1932,3 +1932,54 @@ def test_c2_b4_r6_closed_world_leaves_reject_implicit_parameter_and_namespace_co
     assert applied["app.js"] == (
         "function fresh() { return 1; }\nconst o = { fresh: 2 };\nconst v = o.fresh + fresh();\n"
     )
+
+
+def test_c2_b4_r7_nfkc_python_and_escaped_ts_identifier_collisions_rejected(tmp_path: Path) -> None:
+    # 1. Python NFKC destination capture: U+212A KELVIN SIGN normalizes to 'K'.
+    py_src = "def old():\n    return 1\n\ndef g():\n    K = 2\n    return old()\n"
+    ws_py = tmp_path / "py_nfkc"
+    ws_py.mkdir()
+    assert _rename_raw(ws_py, {"demo.py": py_src}, ("demo.py", 0, 4), "\u212a") is None
+
+    # Python NFKC source spelling of target symbol also fails closed rather than dropping a call.
+    py_src_kelvin = "def K():\n    return 1\n\nx = \u212a()\n"
+    ws_py2 = tmp_path / "py_nfkc_src"
+    ws_py2.mkdir()
+    assert _rename_raw(ws_py2, {"demo.py": py_src_kelvin}, ("demo.py", 0, 4), "fresh") is None
+
+    # 2. C# verbatim identifier `@fresh` collision.
+    cs_src = (
+        "class A {\n"
+        "  static int old() => 1;\n"
+        "  static int @fresh() => 2;\n"
+        "  static int g() => old();\n"
+        "}\n"
+    )
+    cs_entries = [{"line": 2, "kind": "function"}, {"line": 4, "kind": "reference"}]
+    assert (
+        lsp_rename_spans.extract_verified_file_symbol_spans(
+            cs_src, str(tmp_path / "A.cs"), "old", cs_entries, new_name="fresh"
+        )
+        is None
+    )
+
+    # 3. Rust raw identifier `r#fresh` collision.
+    rs_src = "fn old() -> i32 { 1 }\nfn r#fresh() -> i32 { 2 }\nfn g() -> i32 { old() }\n"
+    ws_rs = tmp_path / "rs_raw"
+    ws_rs.mkdir()
+    assert (
+        _rename_raw(ws_rs, {"main.rs": rs_src}, ("main.rs", 0, 3), "fresh", language_id="rust")
+        is None
+    )
+
+    # 4. JS unicode-escaped identifier `fr\u0065sh` and `fr\u{65}sh` capture.
+    for idx, var_spelling in enumerate((r"fr\u0065sh", r"fr\u{65}sh")):
+        js_src = f"function old() {{ return 1; }}\nfunction g() {{\n  let {var_spelling} = 2;\n  return old();\n}}\n"
+        ws_js = tmp_path / f"js_esc_{idx}"
+        ws_js.mkdir()
+        assert (
+            _rename_raw(
+                ws_js, {"app.js": js_src}, ("app.js", 0, 9), "fresh", language_id="javascript"
+            )
+            is None
+        )
