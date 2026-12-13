@@ -997,6 +997,7 @@ class _ScopedPythonSpanCollector:
             eval_shadowed,
             enclosing_shadowed,
             annotation_shadowed=tp_enclosing if tp_names else eval_shadowed,
+            annotation_enclosing=tp_enclosing if tp_names else enclosing_shadowed,
         )
         if node.returns is not None:
             ret_shadowed = tp_enclosing if tp_names else eval_shadowed
@@ -1109,14 +1110,16 @@ class _ScopedPythonSpanCollector:
         enclosing_shadowed: frozenset[str] | None = None,
         *,
         annotation_shadowed: frozenset[str] | None = None,
+        annotation_enclosing: frozenset[str] | None = None,
     ) -> None:
         ann_shadowed = shadowed if annotation_shadowed is None else annotation_shadowed
+        ann_enclosing = enclosing_shadowed if annotation_enclosing is None else annotation_enclosing
         for default in (*args.defaults, *args.kw_defaults):
             if default is not None:
                 self._walk_expr(default, shadowed, enclosing_shadowed)
         for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg):
             if arg is not None and arg.annotation is not None:
-                self._walk_expr(arg.annotation, ann_shadowed, enclosing_shadowed)
+                self._walk_expr(arg.annotation, ann_shadowed, ann_enclosing)
 
     def _walk_comprehension(
         self,

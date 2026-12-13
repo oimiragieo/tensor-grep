@@ -1089,6 +1089,8 @@ def test_native_rename_treats_pep695_type_alias_and_type_params_as_shadows(
                 "    return issue\n\n"
                 "def g[issue](x: issue) -> issue:\n"
                 "    return x\n\n"
+                "def h[issue](x: (lambda: issue)):\n"
+                "    return x\n\n"
                 "type Alias[issue] = list[issue]\n\n"
                 "result = issue()\n"
             ),
@@ -1102,6 +1104,8 @@ def test_native_rename_treats_pep695_type_alias_and_type_params_as_shadows(
         "    type issue = int\n"
         "    return issue\n\n"
         "def g[issue](x: issue) -> issue:\n"
+        "    return x\n\n"
+        "def h[issue](x: (lambda: issue)):\n"
         "    return x\n\n"
         "type Alias[issue] = list[issue]\n\n"
         "result = create()\n"
