@@ -13,6 +13,8 @@ by a plausible-looking range) and check the resulting program text.
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -79,14 +81,14 @@ def _apply(edit: WorkspaceEdit, originals: dict[str, str]) -> dict[str, str]:
     return results
 
 
-def _rename(
+def _rename_raw(
     tmp_path: Path,
     files: dict[str, str],
     at: tuple[str, int, int],
     new: str,
     *,
     language_id: str = "python",
-) -> dict[str, str]:
+) -> WorkspaceEdit | None:
     if language_id == "javascript":
         (tmp_path / "package.json").write_text('{"name": "demo", "version": "0.1.0"}\n', "utf-8")
     else:
@@ -95,11 +97,12 @@ def _rename(
         )
     paths = {name: tmp_path / name for name in files}
     for name, text in files.items():
+        paths[name].parent.mkdir(parents=True, exist_ok=True)
         paths[name].write_text(text, encoding="utf-8")
     server = TensorGrepLSPServer("test", "v1")
     uris = {name: _open(server, path, language_id=language_id) for name, path in paths.items()}
     name, line, character = at
-    edit = rename(
+    return rename(
         server,
         RenameParams(
             text_document=TextDocumentIdentifier(uri=uris[name]),
@@ -107,9 +110,38 @@ def _rename(
             new_name=new,
         ),
     )
+
+
+def _rename(
+    tmp_path: Path,
+    files: dict[str, str],
+    at: tuple[str, int, int],
+    new: str,
+    *,
+    language_id: str = "python",
+) -> dict[str, str]:
+    edit = _rename_raw(tmp_path, files, at, new, language_id=language_id)
     assert edit is not None
+    uris = {name: (tmp_path / name).resolve().as_uri() for name in files}
     applied = _apply(edit, {uris[n]: files[n] for n in files})
     return {n: applied[uris[n]] for n in files}
+
+
+def _write_applied_and_run_python(tmp_path: Path, files: dict[str, str], code: str) -> None:
+    for name, text in files.items():
+        target = tmp_path / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", code],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"python execution failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
+    )
 
 
 SERVICE = "def create_invoice(total: int) -> int:\n    return total + 1\n"
@@ -127,11 +159,150 @@ def test_native_rename_replaces_only_the_symbol_in_definition_and_reference(
     )
 
     assert out["service.py"] == "def issue_invoice(total: int) -> int:\n    return total + 1\n"
-    # The repo map's references do not include IMPORT statements (a pre-existing coverage limit,
-    # tracked separately), so the import line is left alone; what must hold is that no line is
-    # MANGLED: the import is byte-identical and the call is renamed in place.
-    assert out["consumer.py"].startswith("from service import create_invoice\n\n")
+    assert out["consumer.py"].startswith("from service import issue_invoice\n\n")
     assert "result = issue_invoice(3)" in out["consumer.py"]
+    _write_applied_and_run_python(
+        tmp_path,
+        out,
+        (
+            "import sys; "
+            f"sys.path.insert(0, {str(tmp_path)!r}); "
+            "import consumer; assert consumer.result == 4"
+        ),
+    )
+
+
+def test_native_rename_updates_aliased_python_import_and_preserves_local_alias(
+    tmp_path: Path,
+) -> None:
+    consumer = "from service import create_invoice as make_inv\n\nresult = make_inv(3)\n"
+    out = _rename(
+        tmp_path,
+        {"service.py": SERVICE, "consumer.py": consumer},
+        ("service.py", 0, 6),
+        "issue_invoice",
+    )
+
+    assert out["service.py"] == "def issue_invoice(total: int) -> int:\n    return total + 1\n"
+    assert out["consumer.py"] == (
+        "from service import issue_invoice as make_inv\n\nresult = make_inv(3)\n"
+    )
+    _write_applied_and_run_python(
+        tmp_path,
+        out,
+        (
+            "import sys; "
+            f"sys.path.insert(0, {str(tmp_path)!r}); "
+            "import consumer; assert consumer.result == 4"
+        ),
+    )
+
+
+def test_native_rename_handles_parenthesized_and_relative_python_imports(
+    tmp_path: Path,
+) -> None:
+    service = (
+        "def helper() -> int:\n"
+        "    return 0\n\n\n"
+        "def create_invoice(total: int) -> int:\n"
+        "    return total + 1\n"
+    )
+    consumer = (
+        "from .service import (\n"
+        "    helper,\n"
+        "    create_invoice,  # create_invoice\n"
+        ")\n"
+        "result = create_invoice(3)\n"
+    )
+    out = _rename(
+        tmp_path,
+        {"pkg/__init__.py": "", "pkg/service.py": service, "pkg/consumer.py": consumer},
+        ("pkg/service.py", 4, 6),
+        "issue_invoice",
+    )
+
+    assert "def issue_invoice(total: int) -> int:" in out["pkg/service.py"]
+    assert out["pkg/consumer.py"] == (
+        "from .service import (\n"
+        "    helper,\n"
+        "    issue_invoice,  # create_invoice\n"
+        ")\n"
+        "result = issue_invoice(3)\n"
+    )
+    _write_applied_and_run_python(
+        tmp_path,
+        out,
+        (
+            "import sys; "
+            f"sys.path.insert(0, {str(tmp_path)!r}); "
+            "import pkg.consumer; assert pkg.consumer.result == 4"
+        ),
+    )
+
+
+def test_native_rename_skips_provably_disjoint_module_import_and_calls(
+    tmp_path: Path,
+) -> None:
+    other = "create_invoice = lambda x: x + 10\n"
+    other_consumer = "from other import create_invoice\n\nval = create_invoice(3)\n"
+    out = _rename(
+        tmp_path,
+        {
+            "service.py": SERVICE,
+            "consumer.py": CONSUMER,
+            "other.py": other,
+            "other_consumer.py": other_consumer,
+        },
+        ("service.py", 0, 6),
+        "issue_invoice",
+    )
+
+    assert out["service.py"] == "def issue_invoice(total: int) -> int:\n    return total + 1\n"
+    assert out["consumer.py"] == "from service import issue_invoice\n\nresult = issue_invoice(3)\n"
+    assert out["other.py"] == other
+    assert out["other_consumer.py"] == other_consumer
+    _write_applied_and_run_python(
+        tmp_path,
+        out,
+        (
+            "import sys; "
+            f"sys.path.insert(0, {str(tmp_path)!r}); "
+            "import consumer, other_consumer; "
+            "assert consumer.result == 4; "
+            "assert other_consumer.val == 13"
+        ),
+    )
+
+
+def test_native_rename_refuses_ambiguous_multi_definition_fail_closed(
+    tmp_path: Path,
+) -> None:
+    edit = _rename_raw(
+        tmp_path,
+        {
+            "service_a.py": SERVICE,
+            "service_b.py": SERVICE,
+            "consumer.py": "from service_a import create_invoice\n\nresult = create_invoice(3)\n",
+        },
+        ("service_a.py", 0, 6),
+        "issue_invoice",
+    )
+    assert edit is None
+
+
+def test_native_rename_refuses_unresolvable_relative_import_fail_closed(
+    tmp_path: Path,
+) -> None:
+    edit = _rename_raw(
+        tmp_path,
+        {
+            "service.py": SERVICE,
+            "consumer.py": "from ..service import create_invoice\n\nresult = create_invoice(3)\n",
+        },
+        ("service.py", 0, 6),
+        "issue_invoice",
+    )
+    assert edit is None
 
 
 def test_native_rename_does_not_touch_a_longer_identifier_on_the_same_line(

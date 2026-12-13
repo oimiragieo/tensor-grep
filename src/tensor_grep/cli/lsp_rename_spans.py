@@ -10,10 +10,12 @@ from __future__ import annotations
 import ast
 import io
 import tokenize
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from tensor_grep.cli import lang_registry
+from tensor_grep.cli.diff_impact_refs import _import_module, _origin_modules
 
 _PYTHON_SUFFIXES = frozenset({".py", ".pyi"})
 
@@ -338,3 +340,258 @@ def verified_symbol_spans_for_entry(
     line_no = int(entry.get("line", 1)) - 1
     spans = spans_by_line.get(line_no)
     return spans if spans else None
+
+
+@dataclass(frozen=True)
+class PythonImportRenamePlan:
+    """Verified Python cross-file ``from ... import ...`` spans and ref-excluded files."""
+
+    import_spans_by_file: dict[str, dict[int, list[tuple[int, int]]]]
+    excluded_ref_files: frozenset[str]
+
+
+def _normalize_origin_modules(workspace_root: Path, file_path: Path) -> set[str]:
+    normalized = file_path.with_suffix(".py") if file_path.suffix.lower() == ".pyi" else file_path
+    try:
+        return _origin_modules(workspace_root, (str(normalized),))
+    except ValueError:
+        return set()
+
+
+def _workspace_module_exists(
+    workspace_root: Path,
+    module_name: str,
+    candidate_modules: set[str],
+) -> bool:
+    if module_name in candidate_modules:
+        return True
+    parts = [part for part in module_name.split(".") if part]
+    if not parts or any(part in {".", ".."} for part in parts):
+        return False
+    root_resolved = workspace_root.resolve()
+    for base in (root_resolved, root_resolved / "src"):
+        for suffix in _PYTHON_SUFFIXES:
+            for candidate in (
+                base.joinpath(*parts).with_suffix(suffix),
+                base.joinpath(*parts, f"__init__{suffix}"),
+            ):
+                if not candidate.is_file():
+                    continue
+                try:
+                    resolved = candidate.resolve()
+                    resolved.relative_to(root_resolved)
+                except (OSError, ValueError):
+                    continue
+                return True
+    return False
+
+
+def _is_ambiguous_module_match(resolved_mod: str, target_modules: set[str]) -> bool:
+    return any(
+        tm.endswith(f".{resolved_mod}") or resolved_mod.endswith(f".{tm}") for tm in target_modules
+    )
+
+
+def _find_python_import_alias_span(
+    alias: ast.alias,
+    lines: list[str],
+    name_tokens_by_line: dict[int, set[tuple[int, int]]],
+    symbol: str,
+) -> tuple[int, tuple[int, int]] | None:
+    line_no = alias.lineno - 1
+    if not (0 <= line_no < len(lines)):
+        return None
+    start_cp = _utf8_byte_col_to_cp(lines[line_no], alias.col_offset)
+    if start_cp is None:
+        return None
+    span = (start_cp, start_cp + len(symbol))
+    if span not in name_tokens_by_line.get(line_no, ()):
+        return None
+    return (line_no, span)
+
+
+def _target_names(target: ast.expr) -> list[str]:
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, (ast.Tuple, ast.List)):
+        names: list[str] = []
+        for elt in target.elts:
+            names.extend(_target_names(elt))
+        return names
+    return []
+
+
+def _has_module_level_binding(tree: ast.Module, symbol: str) -> bool:
+    pending: list[ast.stmt] = list(tree.body)
+    while pending:
+        stmt = pending.pop()
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if stmt.name == symbol:
+                return True
+            continue
+        if isinstance(stmt, ast.Assign):
+            if any(symbol in _target_names(target) for target in stmt.targets):
+                return True
+        elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+            if symbol in _target_names(stmt.target):
+                return True
+        elif isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.While)):
+            pending.extend(stmt.body)
+            pending.extend(stmt.orelse)
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            pending.extend(stmt.body)
+        elif isinstance(stmt, ast.Try):
+            pending.extend(stmt.body)
+            pending.extend(stmt.orelse)
+            pending.extend(stmt.finalbody)
+            for handler in stmt.handlers:
+                pending.extend(handler.body)
+    return False
+
+
+def _tokens_mention_import_and_symbol(
+    tokens: list[tuple[int, str, tuple[int, int], tuple[int, int]]] | None,
+    source_text: str,
+    symbol: str,
+) -> bool:
+    if tokens is None:
+        return "import" in source_text and symbol in source_text
+    has_import = any(
+        tok_type == tokenize.NAME and tok_str == "import" for tok_type, tok_str, _, _ in tokens
+    )
+    has_symbol = any(
+        tok_type == tokenize.NAME and tok_str == symbol for tok_type, tok_str, _, _ in tokens
+    )
+    return has_import and has_symbol
+
+
+def collect_python_import_rename_plan(
+    *,
+    workspace_root: Path,
+    target_def_file: Path,
+    symbol: str,
+    candidate_sources: dict[str, str],
+    ref_files: set[str],
+) -> PythonImportRenamePlan | None:
+    """Collect verified Python ``from ... import ...`` rename spans across *candidate_sources*.
+
+    Returns ``None`` fail-closed on unresolvable relative imports, ambiguous suffix/PYTHONPATH
+    module matches, mixed matching/disjoint bare bindings in one file, or syntax errors in files
+    that reference or import *symbol*.
+    """
+    if not symbol:
+        return None
+    root_resolved = workspace_root.resolve()
+    target_resolved = target_def_file.resolve()
+    target_modules = _normalize_origin_modules(root_resolved, target_resolved)
+    if not target_modules:
+        return None
+
+    candidate_modules: set[str] = set()
+    for raw_path in candidate_sources:
+        candidate_modules.update(_normalize_origin_modules(root_resolved, Path(raw_path).resolve()))
+
+    import_spans_by_file: dict[str, dict[int, list[tuple[int, int]]]] = {}
+    excluded_ref_files: set[str] = set()
+
+    for current_file, source_text in sorted(candidate_sources.items()):
+        current_resolved = str(Path(current_file).resolve())
+        current_path = Path(current_resolved)
+        tokens = _python_token_stream(source_text)
+        try:
+            tree = ast.parse(source_text)
+        except (SyntaxError, ValueError):
+            if current_resolved in ref_files or _tokens_mention_import_and_symbol(
+                tokens, source_text, symbol
+            ):
+                return None
+            continue
+        if tokens is None:
+            if current_resolved in ref_files or _tokens_mention_import_and_symbol(
+                None, source_text, symbol
+            ):
+                return None
+            continue
+
+        lines = source_text.split("\n")
+        name_tokens_by_line: dict[int, set[tuple[int, int]]] = {}
+        for tok_type, tok_str, tok_start, tok_end in tokens:
+            if tok_type == tokenize.NAME and tok_str == symbol and tok_start[0] == tok_end[0]:
+                name_tokens_by_line.setdefault(tok_start[0] - 1, set()).add((
+                    tok_start[1],
+                    tok_end[1],
+                ))
+
+        has_bare_symbol_name = any(
+            isinstance(node, ast.Name) and node.id == symbol for node in ast.walk(tree)
+        )
+        matched_bare_import = False
+        matched_aliased_import = False
+        disjoint_import = False
+        file_import_spans: dict[int, list[tuple[int, int]]] = {}
+
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ImportFrom):
+                continue
+            try:
+                resolved_mod = _import_module(node, current_path, root_resolved)
+            except ValueError:
+                return None
+            if any(alias.name == "*" for alias in node.names):
+                if resolved_mod is None:
+                    if has_bare_symbol_name or current_resolved in ref_files:
+                        return None
+                elif resolved_mod in target_modules:
+                    matched_bare_import = True
+                elif (
+                    not _workspace_module_exists(root_resolved, resolved_mod, candidate_modules)
+                    and _is_ambiguous_module_match(resolved_mod, target_modules)
+                    and (has_bare_symbol_name or current_resolved in ref_files)
+                ):
+                    return None
+
+            for alias in node.names:
+                if alias.name != symbol:
+                    continue
+                if resolved_mod is None:
+                    return None
+                if resolved_mod in target_modules:
+                    resolved_span = _find_python_import_alias_span(
+                        alias, lines, name_tokens_by_line, symbol
+                    )
+                    if resolved_span is None:
+                        return None
+                    line_no, span = resolved_span
+                    file_import_spans.setdefault(line_no, []).append(span)
+                    if alias.asname is None:
+                        matched_bare_import = True
+                    else:
+                        matched_aliased_import = True
+                elif _workspace_module_exists(root_resolved, resolved_mod, candidate_modules):
+                    if alias.asname is None or alias.asname == symbol:
+                        disjoint_import = True
+                elif _is_ambiguous_module_match(resolved_mod, target_modules):
+                    return None
+                else:
+                    if alias.asname is None or alias.asname == symbol:
+                        disjoint_import = True
+
+        if matched_bare_import and disjoint_import:
+            return None
+        if file_import_spans:
+            import_spans_by_file[current_resolved] = {
+                line_no: _merge_sorted_spans(spans) for line_no, spans in file_import_spans.items()
+            }
+        if (
+            not matched_bare_import
+            and current_resolved != str(target_resolved)
+            and (
+                disjoint_import or matched_aliased_import or _has_module_level_binding(tree, symbol)
+            )
+        ):
+            excluded_ref_files.add(current_resolved)
+
+    return PythonImportRenamePlan(
+        import_spans_by_file=import_spans_by_file,
+        excluded_ref_files=frozenset(excluded_ref_files),
+    )
