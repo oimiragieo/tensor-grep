@@ -2901,7 +2901,7 @@
   },
   {
     "module": "cli/lsp_server.py",
-    "lineno": 973,
+    "lineno": 1002,
     "enclosing_symbol": "_workspace_edit_for_symbol",
     "handler_index_within_symbol": 0,
     "category": "SILENT-SWALLOW",
@@ -2911,7 +2911,7 @@
   },
   {
     "module": "cli/lsp_server.py",
-    "lineno": 1066,
+    "lineno": 1087,
     "enclosing_symbol": "did_close",
     "handler_index_within_symbol": 0,
     "category": "SILENT-SWALLOW",
@@ -2921,7 +2921,7 @@
   },
   {
     "module": "cli/lsp_server.py",
-    "lineno": 1071,
+    "lineno": 1092,
     "enclosing_symbol": "did_close",
     "handler_index_within_symbol": 1,
     "category": "SILENT-SWALLOW",

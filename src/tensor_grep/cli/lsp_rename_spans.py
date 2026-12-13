@@ -8,14 +8,12 @@ files fail closed (`None`) instead of producing partial or heuristic edits.
 from __future__ import annotations
 
 import os
-import stat
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from tensor_grep.cli import lang_registry
-from tensor_grep.cli.diff_impact_refs import _opened_file_path
 from tensor_grep.cli.lsp_rename_python import (
     _PYTHON_SUFFIXES,
     ConfinedDocument,
@@ -25,6 +23,7 @@ from tensor_grep.cli.lsp_rename_python import (
     _utf8_byte_col_to_cp,
     plan_python_workspace_rename,
 )
+from tensor_grep.io.confined import read_confined, validate_confined_path
 
 MAX_RENAME_FILE_BYTES = 2 * 1024 * 1024
 MAX_RENAME_TOTAL_BYTES = 32 * 1024 * 1024
@@ -67,45 +66,100 @@ class NativeRenamePlan:
     spans_by_file: dict[str, dict[int, list[tuple[int, int]]]]
 
 
+def _path_has_link_component(path: Path) -> bool:
+    """Return True if *path* or any of its parents is a symlink or Windows reparse point."""
+    current = Path(path.anchor) if path.anchor else Path(".")
+    for part in path.parts[1:] if path.anchor else path.parts:
+        current = current / part
+        try:
+            st = current.lstat()
+        except OSError:
+            return True
+        if current.is_symlink() or (getattr(st, "st_file_attributes", 0) & 0x400):
+            return True
+    return False
+
+
+def _rebase_confined_candidate(
+    raw_path: str | Path,
+    root_resolved: Path,
+    workspace_root: Path | None = None,
+) -> Path | None:
+    """Rebase *raw_path* lexically beneath *root_resolved* without resolving links/junctions."""
+    raw = Path(raw_path)
+    if ".." in raw.parts:
+        return None
+    if not raw.is_absolute():
+        rel_parts = tuple(part for part in raw.parts if part not in ("", "."))
+        if not rel_parts:
+            return None
+        return root_resolved.joinpath(*rel_parts)
+
+    abs_raw = Path(os.path.normpath(str(raw)))
+    if ".." in abs_raw.parts:
+        return None
+    bases: list[Path] = [root_resolved]
+    if workspace_root is not None:
+        ws_abs = Path(os.path.normpath(os.path.abspath(workspace_root)))
+        if ws_abs != root_resolved:
+            bases.append(ws_abs)
+    raw_parts = abs_raw.parts
+    for base in bases:
+        base_parts = base.parts
+        if len(raw_parts) <= len(base_parts):
+            continue
+        if os.name == "nt":
+            prefix_matches = all(
+                os.path.normcase(a) == os.path.normcase(b)
+                for a, b in zip(raw_parts[: len(base_parts)], base_parts, strict=True)
+            )
+        else:
+            prefix_matches = raw_parts[: len(base_parts)] == base_parts
+        if prefix_matches:
+            return root_resolved.joinpath(*raw_parts[len(base_parts) :])
+
+    # Windows 8.3 short-name aliases above the root (e.g. RUNNER~1) have no reparse points.
+    if os.name == "nt" and len(raw_parts) > 1:
+        prefix = Path(raw_parts[0])
+        for idx in range(1, len(raw_parts) - 1):
+            prefix = prefix / raw_parts[idx]
+            try:
+                if not _path_has_link_component(prefix) and prefix.resolve() == root_resolved:
+                    return root_resolved.joinpath(*raw_parts[idx + 1 :])
+            except (OSError, RuntimeError, ValueError):
+                return None
+    return None
+
+
 def _read_confined_file_text_with_raw_size(
     raw_path: str | Path,
     root_resolved: Path,
     *,
     max_bytes: int | None = None,
+    workspace_root: Path | None = None,
 ) -> tuple[Path, str, int] | None:
-    """Open *raw_path* once without symlink following, returning ``(opened, text, raw_bytes)``."""
+    """Read *raw_path* via canonical no-follow confinement, returning ``(path, text, raw_bytes)``."""
     byte_limit = MAX_RENAME_FILE_BYTES if max_bytes is None else max_bytes
     if byte_limit < 0:
         return None
     try:
         root = root_resolved.resolve()
-        candidate = Path(raw_path).resolve(strict=True)
     except (OSError, RuntimeError, ValueError):
         return None
-    if not _is_confined_path(candidate, root):
-        return None
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-    try:
-        fd = os.open(candidate, flags)
-    except OSError:
+    candidate = _rebase_confined_candidate(raw_path, root, workspace_root=workspace_root)
+    if candidate is None:
         return None
     try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size > byte_limit:
-            return None
-        opened = _opened_file_path(fd, candidate).resolve()
-        if not _is_confined_path(opened, root):
-            return None
-        with os.fdopen(fd, "rb", closefd=False) as handle:
-            raw_bytes = handle.read(byte_limit + 1)
-        if len(raw_bytes) > byte_limit:
-            return None
+        raw_bytes = read_confined(root, candidate, byte_limit)
+    except (OSError, ValueError):
+        return None
+    if len(raw_bytes) > byte_limit:
+        return None
+    try:
         text = raw_bytes.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
-        return (opened, text, len(raw_bytes))
-    except (OSError, UnicodeDecodeError, ValueError):
+    except UnicodeDecodeError:
         return None
-    finally:
-        os.close(fd)
+    return (candidate, text, len(raw_bytes))
 
 
 def read_confined_file_text(
@@ -274,20 +328,20 @@ def verified_symbol_spans_for_entry(
 def _partition_workspace_definitions(
     defs_payload: dict[str, Any],
     root_resolved: Path,
+    workspace_root: Path,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     python_defs: list[dict[str, Any]] = []
     non_python_defs: list[dict[str, Any]] = []
     for current in defs_payload.get("definitions", []):
         raw_file = str(current["file"])
-        try:
-            resolved = Path(raw_file).resolve()
-        except (OSError, RuntimeError, ValueError):
-            continue
-        if not _is_confined_path(resolved, root_resolved):
+        candidate = _rebase_confined_candidate(
+            raw_file, root_resolved, workspace_root=workspace_root
+        )
+        if candidate is None:
             continue
         record = dict(current)
-        record["resolved_file"] = str(resolved)
-        if resolved.suffix.lower() in _PYTHON_SUFFIXES:
+        record["resolved_file"] = str(candidate)
+        if candidate.suffix.lower() in _PYTHON_SUFFIXES:
             python_defs.append(record)
         else:
             non_python_defs.append(record)
@@ -323,21 +377,25 @@ def _load_confined_doc(
     remaining_bytes: list[int],
 ) -> tuple[ConfinedDocument | None, bool]:
     """Load a confined document snapshot once. Returns ``(doc, failed_in_root)``."""
-    candidate = Path(raw_path)
-    if not candidate.is_absolute():
-        candidate = workspace_root / candidate
-    try:
-        pre_resolved = candidate.resolve(strict=True)
-    except (OSError, RuntimeError, ValueError):
-        # If the unresolved path sits inside root_resolved, missing/broken target must fail closed.
-        try:
-            abs_candidate = candidate.resolve(strict=False)
-        except (OSError, RuntimeError, ValueError):
-            return None, True
-        return None, _is_confined_path(abs_candidate, root_resolved)
-    if not _is_confined_path(pre_resolved, root_resolved):
+    raw_obj = Path(raw_path)
+    confined_candidate = _rebase_confined_candidate(
+        raw_obj, root_resolved, workspace_root=workspace_root
+    )
+    if confined_candidate is None:
+        # Outside-root entries are ignored; parent-traversal entries resolving inside root fail closed.
+        if ".." in raw_obj.parts:
+            try:
+                lexical = Path(
+                    os.path.abspath(
+                        raw_obj if raw_obj.is_absolute() else (workspace_root / raw_obj)
+                    )
+                )
+            except (OSError, RuntimeError, ValueError):
+                return None, True
+            return None, _is_confined_path(lexical, root_resolved)
         return None, False
-    key = str(pre_resolved)
+
+    key = str(confined_candidate)
     if key in docs_by_resolved:
         return docs_by_resolved[key], False
     if key in open_buffers:
@@ -352,7 +410,10 @@ def _load_confined_doc(
         return None, True
     read_limit = min(file_limit, remaining_bytes[0])
     read_result = _read_confined_file_text_with_raw_size(
-        pre_resolved, root_resolved, max_bytes=read_limit
+        confined_candidate,
+        root_resolved,
+        max_bytes=read_limit,
+        workspace_root=workspace_root,
     )
     if read_result is None:
         return None, True
@@ -376,15 +437,23 @@ def collect_open_buffers(
     open_buffers: dict[str, ConfinedDocument] = {}
     for cached_uri, cached_text in cached_items:
         try:
-            cached_path = uri_to_path(cached_uri).resolve()
+            raw_path = uri_to_path(cached_uri)
         except (OSError, RuntimeError, ValueError):
             continue
-        if _is_confined_path(cached_path, root_resolved):
-            open_buffers[str(cached_path)] = ConfinedDocument(
-                resolved_path=cached_path,
-                uri=cached_uri,
-                text=cached_text,
-            )
+        candidate = _rebase_confined_candidate(
+            raw_path, root_resolved, workspace_root=workspace_root
+        )
+        if candidate is None:
+            continue
+        try:
+            validate_confined_path(root_resolved, candidate, allow_missing=True)
+        except (OSError, ValueError):
+            continue
+        open_buffers[str(candidate)] = ConfinedDocument(
+            resolved_path=candidate,
+            uri=cached_uri,
+            text=cached_text,
+        )
     return open_buffers
 
 
@@ -410,7 +479,7 @@ def build_native_rename_plan(
 
     root_resolved = workspace_root.resolve()
     python_def_records, non_python_def_records = _partition_workspace_definitions(
-        defs_payload, root_resolved
+        defs_payload, root_resolved, workspace_root
     )
     if python_def_records and (non_python_def_records or len(python_def_records) != 1):
         return None

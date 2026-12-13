@@ -641,7 +641,10 @@ def test_read_confined_file_text_rejects_escaped_opened_handle(
     positive = lsp_rename_spans.read_confined_file_text(inside, root.resolve())
     assert positive == (inside.resolve(), "x = 1\n")
 
-    monkeypatch.setattr(lsp_rename_spans, "_opened_file_path", lambda _fd, _p: outside.resolve())
+    def _raise_escaped(*_args: object, **_kwargs: object) -> bytes:
+        raise OSError(f"confined opened directory path changed: {outside}")
+
+    monkeypatch.setattr(lsp_rename_spans, "read_confined", _raise_escaped)
     assert lsp_rename_spans.read_confined_file_text(inside, root.resolve()) is None
 
 
@@ -962,3 +965,54 @@ def test_native_rename_fails_closed_on_unpaired_surrogate_in_open_buffer(
         ),
     )
     assert edit is None
+
+
+def test_read_confined_file_text_rejects_in_root_reparse_parent(
+    tmp_path: Path,
+) -> None:
+    import os
+
+    from tensor_grep.cli import lsp_rename_spans
+
+    root = tmp_path / "repo"
+    real_dir = root / "real_pkg"
+    real_dir.mkdir(parents=True)
+    target = real_dir / "mod.py"
+    target.write_text("def issue():\n    return 1\n", encoding="utf-8")
+
+    # Positive control: real confined file passes.
+    assert lsp_rename_spans.read_confined_file_text(target, root.resolve()) == (
+        target.resolve(),
+        "def issue():\n    return 1\n",
+    )
+
+    link_dir = root / "link_pkg"
+    (root / "pyproject.toml").write_text("[project]\nname='demo'\nversion='0.1.0'\n", "utf-8")
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(real_dir), str(link_dir))
+    else:
+        link_dir.symlink_to(real_dir, target_is_directory=True)
+
+    try:
+        # In-root directory junction/symlink parent must be refused fail-closed.
+        assert lsp_rename_spans.read_confined_file_text(link_dir / "mod.py", root.resolve()) is None
+
+        # Native rename requested through the junction/symlink URI must also fail closed.
+        server = TensorGrepLSPServer("test", "v1")
+        link_uri = (link_dir / "mod.py").as_uri()
+        edit = rename(
+            server,
+            RenameParams(
+                text_document=TextDocumentIdentifier(uri=link_uri),
+                position=Position(line=0, character=4),
+                new_name="create",
+            ),
+        )
+        assert edit is None
+    finally:
+        if os.name == "nt":
+            os.rmdir(link_dir)
+        else:
+            link_dir.unlink()

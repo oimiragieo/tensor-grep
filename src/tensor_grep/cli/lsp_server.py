@@ -94,7 +94,7 @@ def _uri_scheme(uri: str) -> str | None:
     return None
 
 
-def _uri_to_path(uri: str) -> Path:
+def _uri_to_path(uri: str, *, resolve: bool = True) -> Path:
     """Resolve a URI — or a bare local path handed in by an in-process caller — to a Path.
 
     Only URI-shaped strings (a ``scheme:`` token that is not a Windows drive prefix) are
@@ -125,8 +125,9 @@ def _uri_to_path(uri: str) -> Path:
         # file_uri: `assert True is False`).
         if os.name == "nt" and len(path) >= 3 and path[0] == "/" and path[2] == ":":
             path = path[1:]
-        return Path(path).resolve()
-    return Path(uri).expanduser().resolve()
+        return Path(path).resolve() if resolve else Path(path)
+    expanded = Path(uri).expanduser()
+    return expanded.resolve() if resolve else expanded
 
 
 def _path_to_uri(path: str | Path) -> str:
@@ -939,15 +940,23 @@ def _workspace_edit_for_symbol(
     # Audit MED (edit-outside-workspace): confine every rename edit — external provider OR
     # native — to the resolved workspace root, so a rename can never write to a file outside it.
     try:
-        target_path = _uri_to_path(uri)
+        target_path = _uri_to_path(uri, resolve=False)
     except (OSError, ValueError):
         return None
     workspace_root = _resolve_repo_root(target_path)
+
+    def _lexical_uri_to_path(raw_uri: str) -> Path:
+        return _uri_to_path(raw_uri, resolve=False)
+
     open_buffers = lsp_rename_spans.collect_open_buffers(
-        list(ls.documents_cache.items()), _uri_to_path, workspace_root
+        list(ls.documents_cache.items()), _lexical_uri_to_path, workspace_root
     )
     cached_text = _lru_get(ls.documents_cache, uri)
     if cached_text is not None:
+        if not lsp_rename_spans.collect_open_buffers(
+            [(uri, cast(str, cached_text))], _lexical_uri_to_path, workspace_root
+        ):
+            return None
         try:
             resolved = _word_range_at_position(cast(str, cached_text), position, ls)
         except UnicodeEncodeError:
