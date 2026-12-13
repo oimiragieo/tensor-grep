@@ -151,6 +151,25 @@ def read_confined_file_text(
     return (opened, text)
 
 
+def read_confined_document(
+    raw_path: str | Path,
+    root_resolved: Path,
+    *,
+    max_bytes: int | None = None,
+    workspace_root: Path | None = None,
+) -> ConfinedDocument | None:
+    """Open *raw_path* once without symlink following, returning a confined document snapshot."""
+    result = _read_confined_file_text_with_raw_size(
+        raw_path, root_resolved, max_bytes=max_bytes, workspace_root=workspace_root
+    )
+    if result is None:
+        return None
+    opened, text, raw_size = result
+    return ConfinedDocument(
+        resolved_path=opened, uri=opened.as_uri(), text=text, raw_bytes=raw_size
+    )
+
+
 def _is_definition_entry(entry: dict[str, Any]) -> bool:
     kind = str(entry.get("kind", "")).lower()
     return kind not in {"reference", "call", "string-reference"}
@@ -376,7 +395,10 @@ def _load_confined_doc(
     if key in open_buffers:
         buf_doc = open_buffers[key]
         if not _consume_doc_budget(
-            buf_doc.text, file_limit=file_limit, remaining_bytes=remaining_bytes
+            buf_doc.text,
+            file_limit=file_limit,
+            remaining_bytes=remaining_bytes,
+            raw_bytes=buf_doc.raw_bytes,
         ):
             return None, True
         docs_by_resolved[key] = buf_doc
@@ -397,7 +419,7 @@ def _load_confined_doc(
         text, file_limit=file_limit, remaining_bytes=remaining_bytes, raw_bytes=raw_size
     ):
         return None, True
-    doc = ConfinedDocument(resolved_path=opened, uri=opened.as_uri(), text=text)
+    doc = ConfinedDocument(resolved_path=opened, uri=opened.as_uri(), text=text, raw_bytes=raw_size)
     docs_by_resolved[str(opened)] = doc
     return doc, False
 
@@ -497,7 +519,10 @@ def build_native_rename_plan(
                 continue
             if key not in docs_by_resolved:
                 if not _consume_doc_budget(
-                    doc.text, file_limit=file_limit, remaining_bytes=remaining_bytes
+                    doc.text,
+                    file_limit=file_limit,
+                    remaining_bytes=remaining_bytes,
+                    raw_bytes=doc.raw_bytes,
                 ):
                     return None
                 docs_by_resolved[key] = doc
@@ -565,6 +590,7 @@ __all__ = [
     "collect_open_buffers",
     "extract_verified_file_symbol_spans",
     "plan_python_workspace_rename",
+    "read_confined_document",
     "read_confined_file_text",
     "verified_symbol_spans_for_entry",
 ]

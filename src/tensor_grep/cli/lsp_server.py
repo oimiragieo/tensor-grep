@@ -952,20 +952,23 @@ def _workspace_edit_for_symbol(
         list(ls.documents_cache.items()), _lexical_uri_to_path, workspace_root
     )
     cached_text = _lru_get(ls.documents_cache, uri)
+    target_doc: lsp_rename_spans.ConfinedDocument | None
     if cached_text is not None:
-        if not lsp_rename_spans.collect_open_buffers(
+        target_open = lsp_rename_spans.collect_open_buffers(
             [(uri, cast(str, cached_text))], _lexical_uri_to_path, workspace_root
-        ):
+        )
+        if not target_open:
             return None
-        try:
-            resolved = _word_range_at_position(cast(str, cached_text), position, ls)
-        except UnicodeEncodeError:
-            return None
+        target_doc = next(iter(target_open.values()))
     else:
-        confined_read = lsp_rename_spans.read_confined_file_text(target_path, workspace_root)
-        if confined_read is None:
+        target_doc = lsp_rename_spans.read_confined_document(target_path, workspace_root)
+        if target_doc is None:
             return None
-        resolved = _word_range_at_position(confined_read[1], position, ls)
+        open_buffers[str(target_doc.resolved_path)] = target_doc
+    try:
+        resolved = _word_range_at_position(target_doc.text, position, ls)
+    except UnicodeEncodeError:
+        return None
     if resolved is None:
         return None
     symbol, _ = resolved

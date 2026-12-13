@@ -44,6 +44,7 @@ class ConfinedDocument:
     resolved_path: Path
     uri: str
     text: str
+    raw_bytes: int | None = None
 
 
 def _is_confined_path(candidate: Path, root_resolved: Path) -> bool:
