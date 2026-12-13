@@ -121,42 +121,56 @@ MANAGED_SUBDIRS=(".venv" "bin")
 
 restore_previous_install() {
     local preserve_unbacked="${1:-0}"
-    local sub
-    if [ ! -d "$BACKUP_INSTALL_DIR" ]; then
+    local sub entry
+    if [ ! -e "$BACKUP_INSTALL_DIR" ] && [ ! -L "$BACKUP_INSTALL_DIR" ]; then
         return 0
+    fi
+    if [ ! -d "$BACKUP_INSTALL_DIR" ] || [ -L "$BACKUP_INSTALL_DIR" ]; then
+        echo "ERROR: Refusing rollback because backup path is not a directory: $BACKUP_INSTALL_DIR" >&2
+        return 1
     fi
     mkdir -p "$INSTALL_DIR" || return 1
     for sub in "${MANAGED_SUBDIRS[@]}"; do
-        if [ -e "$BACKUP_INSTALL_DIR/$sub" ]; then
-            if [ -e "$INSTALL_DIR/$sub" ]; then
+        if [ -e "$BACKUP_INSTALL_DIR/$sub" ] || [ -L "$BACKUP_INSTALL_DIR/$sub" ]; then
+            if [ -e "$INSTALL_DIR/$sub" ] || [ -L "$INSTALL_DIR/$sub" ]; then
                 rm -rf "$INSTALL_DIR/$sub" || {
                     echo "ERROR: Failed to remove $INSTALL_DIR/$sub during rollback." >&2
                     return 1
                 }
             fi
-            if [ -e "$INSTALL_DIR/$sub" ]; then
+            if [ -e "$INSTALL_DIR/$sub" ] || [ -L "$INSTALL_DIR/$sub" ]; then
                 echo "ERROR: Failed to remove $INSTALL_DIR/$sub during rollback." >&2
                 return 1
             fi
             mv "$BACKUP_INSTALL_DIR/$sub" "$INSTALL_DIR/$sub" || return 1
         elif [ "$preserve_unbacked" != "1" ]; then
-            if [ -e "$INSTALL_DIR/$sub" ]; then
+            if [ -e "$INSTALL_DIR/$sub" ] || [ -L "$INSTALL_DIR/$sub" ]; then
                 rm -rf "$INSTALL_DIR/$sub" || {
                     echo "ERROR: Failed to remove $INSTALL_DIR/$sub during rollback." >&2
                     return 1
                 }
             fi
-            if [ -e "$INSTALL_DIR/$sub" ]; then
+            if [ -e "$INSTALL_DIR/$sub" ] || [ -L "$INSTALL_DIR/$sub" ]; then
                 echo "ERROR: Failed to remove $INSTALL_DIR/$sub during rollback." >&2
                 return 1
             fi
+        fi
+    done
+    rm -f "$BACKUP_INSTALL_DIR/$ACTIVATION_MARKER_NAME" || {
+        echo "ERROR: Failed to remove activation marker in $BACKUP_INSTALL_DIR after rollback." >&2
+        return 1
+    }
+    for entry in "$BACKUP_INSTALL_DIR"/* "$BACKUP_INSTALL_DIR"/.[!.]* "$BACKUP_INSTALL_DIR"/..?*; do
+        if [ -e "$entry" ] || [ -L "$entry" ]; then
+            echo "ERROR: Refusing recursive cleanup of non-empty backup directory $BACKUP_INSTALL_DIR (remaining entry: $entry)" >&2
+            return 1
         fi
     done
     rm -rf "$BACKUP_INSTALL_DIR" || {
         echo "ERROR: Failed to remove backup directory $BACKUP_INSTALL_DIR after rollback." >&2
         return 1
     }
-    if [ -e "$BACKUP_INSTALL_DIR" ]; then
+    if [ -e "$BACKUP_INSTALL_DIR" ] || [ -L "$BACKUP_INSTALL_DIR" ]; then
         echo "ERROR: Backup directory still exists after rollback: $BACKUP_INSTALL_DIR" >&2
         return 1
     fi
@@ -164,9 +178,13 @@ restore_previous_install() {
 }
 
 recover_incomplete_prior_activation() {
-    local marker_path phase sub
-    if [ ! -e "$BACKUP_INSTALL_DIR" ]; then
+    local marker_path phase sub entry base skip_managed has_remaining has_managed
+    if [ ! -e "$BACKUP_INSTALL_DIR" ] && [ ! -L "$BACKUP_INSTALL_DIR" ]; then
         return 0
+    fi
+    if [ ! -d "$BACKUP_INSTALL_DIR" ] || [ -L "$BACKUP_INSTALL_DIR" ]; then
+        echo "ERROR: Refusing recovery because backup path is not a directory: $BACKUP_INSTALL_DIR" >&2
+        return 1
     fi
     marker_path="$BACKUP_INSTALL_DIR/$ACTIVATION_MARKER_NAME"
     if [ -f "$marker_path" ]; then
@@ -178,12 +196,61 @@ recover_incomplete_prior_activation() {
         fi
         return $?
     fi
+    has_managed=0
     for sub in "${MANAGED_SUBDIRS[@]}"; do
-        if [ -e "$BACKUP_INSTALL_DIR/$sub" ] && [ ! -e "$INSTALL_DIR/$sub" ]; then
-            restore_previous_install 1
-            return $?
+        if [ -e "$BACKUP_INSTALL_DIR/$sub" ] || [ -L "$BACKUP_INSTALL_DIR/$sub" ]; then
+            has_managed=1
+            break
         fi
     done
+    if [ "$has_managed" -eq 0 ]; then
+        return 0
+    fi
+    mkdir -p "$INSTALL_DIR" || return 1
+    has_remaining=0
+    for entry in "$BACKUP_INSTALL_DIR"/* "$BACKUP_INSTALL_DIR"/.[!.]* "$BACKUP_INSTALL_DIR"/..?*; do
+        [ -e "$entry" ] || [ -L "$entry" ] || continue
+        base="${entry##*/}"
+        skip_managed=0
+        for sub in "${MANAGED_SUBDIRS[@]}"; do
+            if [ "$base" = "$sub" ]; then
+                skip_managed=1
+                break
+            fi
+        done
+        [ "$skip_managed" -eq 1 ] && continue
+        if [ ! -e "$INSTALL_DIR/$base" ] && [ ! -L "$INSTALL_DIR/$base" ]; then
+            mv "$entry" "$INSTALL_DIR/$base" || return 1
+        else
+            has_remaining=1
+        fi
+    done
+    for sub in "${MANAGED_SUBDIRS[@]}"; do
+        if [ -e "$BACKUP_INSTALL_DIR/$sub" ] || [ -L "$BACKUP_INSTALL_DIR/$sub" ]; then
+            if [ ! -e "$INSTALL_DIR/$sub" ] && [ ! -L "$INSTALL_DIR/$sub" ]; then
+                mv "$BACKUP_INSTALL_DIR/$sub" "$INSTALL_DIR/$sub" || return 1
+            elif [ "$has_remaining" -eq 0 ]; then
+                rm -rf "$BACKUP_INSTALL_DIR/$sub" || {
+                    echo "ERROR: Failed to remove superseded $BACKUP_INSTALL_DIR/$sub during recovery." >&2
+                    return 1
+                }
+            fi
+        fi
+    done
+    for entry in "$BACKUP_INSTALL_DIR"/* "$BACKUP_INSTALL_DIR"/.[!.]* "$BACKUP_INSTALL_DIR"/..?*; do
+        if [ -e "$entry" ] || [ -L "$entry" ]; then
+            echo "ERROR: Refusing recursive cleanup of backup directory $BACKUP_INSTALL_DIR because remaining entries exist (e.g. $entry)" >&2
+            return 1
+        fi
+    done
+    rm -rf "$BACKUP_INSTALL_DIR" || {
+        echo "ERROR: Failed to remove recovered backup directory $BACKUP_INSTALL_DIR" >&2
+        return 1
+    }
+    if [ -e "$BACKUP_INSTALL_DIR" ] || [ -L "$BACKUP_INSTALL_DIR" ]; then
+        echo "ERROR: Backup directory still exists after recovery cleanup: $BACKUP_INSTALL_DIR" >&2
+        return 1
+    fi
     return 0
 }
 
@@ -262,14 +329,24 @@ _verify_native_asset() {
 }
 
 commit_staged_install() {
-    local sub marker_path
+    local sub marker_path entry
     recover_incomplete_prior_activation || return 1
-    if [ -e "$BACKUP_INSTALL_DIR" ]; then
+    if [ -e "$BACKUP_INSTALL_DIR" ] || [ -L "$BACKUP_INSTALL_DIR" ]; then
+        if [ ! -d "$BACKUP_INSTALL_DIR" ] || [ -L "$BACKUP_INSTALL_DIR" ]; then
+            echo "ERROR: Refusing activation because backup path is not a directory: $BACKUP_INSTALL_DIR" >&2
+            return 1
+        fi
+        for entry in "$BACKUP_INSTALL_DIR"/* "$BACKUP_INSTALL_DIR"/.[!.]* "$BACKUP_INSTALL_DIR"/..?*; do
+            if [ -e "$entry" ] || [ -L "$entry" ]; then
+                echo "ERROR: Refusing recursive cleanup of non-empty backup directory $BACKUP_INSTALL_DIR (remaining entry: $entry)" >&2
+                return 1
+            fi
+        done
         rm -rf "$BACKUP_INSTALL_DIR" || {
             echo "ERROR: Failed to remove previous backup directory $BACKUP_INSTALL_DIR" >&2
             return 1
         }
-        if [ -e "$BACKUP_INSTALL_DIR" ]; then
+        if [ -e "$BACKUP_INSTALL_DIR" ] || [ -L "$BACKUP_INSTALL_DIR" ]; then
             echo "ERROR: Failed to remove previous backup directory $BACKUP_INSTALL_DIR" >&2
             return 1
         fi
@@ -311,12 +388,30 @@ commit_staged_install() {
     ACTIVATION_COMMITTED=1
     ACTIVATION_IN_PROGRESS=0
     ACTIVATION_PROMOTION_STARTED=0
-    if [ -e "$BACKUP_INSTALL_DIR" ]; then
+    if [ -e "$BACKUP_INSTALL_DIR" ] || [ -L "$BACKUP_INSTALL_DIR" ]; then
+        if [ ! -d "$BACKUP_INSTALL_DIR" ] || [ -L "$BACKUP_INSTALL_DIR" ]; then
+            echo "ERROR: New installation committed to $INSTALL_DIR, but backup path is not a directory: $BACKUP_INSTALL_DIR" >&2
+            return 1
+        fi
+        for sub in "${MANAGED_SUBDIRS[@]}"; do
+            if [ -e "$BACKUP_INSTALL_DIR/$sub" ] || [ -L "$BACKUP_INSTALL_DIR/$sub" ]; then
+                rm -rf "$BACKUP_INSTALL_DIR/$sub" || {
+                    echo "ERROR: New installation committed to $INSTALL_DIR, but failed to remove $BACKUP_INSTALL_DIR/$sub" >&2
+                    return 1
+                }
+            fi
+        done
+        for entry in "$BACKUP_INSTALL_DIR"/* "$BACKUP_INSTALL_DIR"/.[!.]* "$BACKUP_INSTALL_DIR"/..?*; do
+            if [ -e "$entry" ] || [ -L "$entry" ]; then
+                echo "ERROR: New installation committed to $INSTALL_DIR, but refusing recursive cleanup of non-empty backup directory $BACKUP_INSTALL_DIR (remaining entry: $entry)" >&2
+                return 1
+            fi
+        done
         rm -rf "$BACKUP_INSTALL_DIR" || {
             echo "ERROR: New installation committed to $INSTALL_DIR, but failed to remove backup directory $BACKUP_INSTALL_DIR" >&2
             return 1
         }
-        if [ -e "$BACKUP_INSTALL_DIR" ]; then
+        if [ -e "$BACKUP_INSTALL_DIR" ] || [ -L "$BACKUP_INSTALL_DIR" ]; then
             echo "ERROR: New installation committed to $INSTALL_DIR, but backup directory still exists: $BACKUP_INSTALL_DIR" >&2
             return 1
         fi

@@ -693,8 +693,12 @@ function Restore-PreviousManagedInstall {
     )
 
     $managedSubdirs = @(".venv", "bin")
-    if (!(Test-Path -LiteralPath $backupInstallDir)) {
+    $backupItem = Get-Item -LiteralPath $backupInstallDir -Force -ErrorAction SilentlyContinue
+    if ($null -eq $backupItem) {
         return
+    }
+    if (-not $backupItem.PSIsContainer -or (($backupItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+        throw "Refusing rollback because backup path is not a directory: $backupInstallDir"
     }
     if (!(Test-Path -LiteralPath $installDir)) {
         New-Item -ItemType Directory -Path $installDir -Force -ErrorAction Stop | Out-Null
@@ -719,7 +723,15 @@ function Restore-PreviousManagedInstall {
             }
         }
     }
-    Remove-Item -LiteralPath $backupInstallDir -Recurse -Force -ErrorAction Stop
+    $markerPath = Join-Path $backupInstallDir ".tg-activation-in-progress"
+    if (Test-Path -LiteralPath $markerPath) {
+        Remove-Item -LiteralPath $markerPath -Force -ErrorAction Stop
+    }
+    $remaining = @(Get-ChildItem -LiteralPath $backupInstallDir -Force -ErrorAction Stop)
+    if ($remaining.Count -gt 0) {
+        throw "Refusing recursive cleanup of non-empty backup directory '$backupInstallDir' (remaining: $($remaining[0].Name))"
+    }
+    Remove-Item -LiteralPath $backupInstallDir -Force -ErrorAction Stop
     if (Test-Path -LiteralPath $backupInstallDir) {
         throw "Failed to remove backup directory after rollback: $backupInstallDir"
     }
@@ -731,8 +743,12 @@ function Recover-IncompleteManagedActivation {
         [Parameter(Mandatory = $true)][string]$backupInstallDir
     )
 
-    if (!(Test-Path -LiteralPath $backupInstallDir)) {
+    $backupItem = Get-Item -LiteralPath $backupInstallDir -Force -ErrorAction SilentlyContinue
+    if ($null -eq $backupItem) {
         return
+    }
+    if (-not $backupItem.PSIsContainer -or (($backupItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+        throw "Refusing recovery because backup path is not a directory: $backupInstallDir"
     }
     $managedSubdirs = @(".venv", "bin")
     $activationMarkerName = ".tg-activation-in-progress"
@@ -747,13 +763,47 @@ function Recover-IncompleteManagedActivation {
         }
         return
     }
+    $hasManaged = $false
+    foreach ($sub in $managedSubdirs) {
+        if (Test-Path -LiteralPath (Join-Path $backupInstallDir $sub)) {
+            $hasManaged = $true
+            break
+        }
+    }
+    if (-not $hasManaged) {
+        return
+    }
+    if (!(Test-Path -LiteralPath $installDir)) {
+        New-Item -ItemType Directory -Path $installDir -Force -ErrorAction Stop | Out-Null
+    }
+    $hasRemaining = $false
+    foreach ($entry in @(Get-ChildItem -LiteralPath $backupInstallDir -Force -ErrorAction Stop)) {
+        if ($entry.Name -in $managedSubdirs) { continue }
+        $destPath = Join-Path $installDir $entry.Name
+        if (!(Test-Path -LiteralPath $destPath)) {
+            Move-Item -LiteralPath $entry.FullName -Destination $destPath -ErrorAction Stop
+        } else {
+            $hasRemaining = $true
+        }
+    }
     foreach ($sub in $managedSubdirs) {
         $backupSub = Join-Path $backupInstallDir $sub
         $targetSub = Join-Path $installDir $sub
-        if ((Test-Path -LiteralPath $backupSub) -and !(Test-Path -LiteralPath $targetSub)) {
-            Restore-PreviousManagedInstall -installDir $installDir -backupInstallDir $backupInstallDir -PreserveUnbacked
-            return
+        if (Test-Path -LiteralPath $backupSub) {
+            if (!(Test-Path -LiteralPath $targetSub)) {
+                Move-Item -LiteralPath $backupSub -Destination $targetSub -Force -ErrorAction Stop
+            } elseif (-not $hasRemaining) {
+                Remove-Item -LiteralPath $backupSub -Recurse -Force -ErrorAction Stop
+            }
         }
+    }
+    $remaining = @(Get-ChildItem -LiteralPath $backupInstallDir -Force -ErrorAction Stop)
+    if ($remaining.Count -gt 0) {
+        throw "Refusing recursive cleanup of backup directory '$backupInstallDir' because remaining entries exist (e.g. $($remaining[0].Name))"
+    }
+    Remove-Item -LiteralPath $backupInstallDir -Force -ErrorAction Stop
+    if (Test-Path -LiteralPath $backupInstallDir) {
+        throw "Failed to remove recovered backup directory: $backupInstallDir"
     }
 }
 
@@ -767,8 +817,16 @@ function Commit-StagedManagedInstall {
     $managedSubdirs = @(".venv", "bin")
     $activationMarkerName = ".tg-activation-in-progress"
     Recover-IncompleteManagedActivation -installDir $installDir -backupInstallDir $backupInstallDir
-    if (Test-Path -LiteralPath $backupInstallDir) {
-        Remove-Item -LiteralPath $backupInstallDir -Recurse -Force -ErrorAction Stop
+    $backupItem = Get-Item -LiteralPath $backupInstallDir -Force -ErrorAction SilentlyContinue
+    if ($null -ne $backupItem) {
+        if (-not $backupItem.PSIsContainer -or (($backupItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+            throw "Refusing activation because backup path is not a directory: $backupInstallDir"
+        }
+        $remaining = @(Get-ChildItem -LiteralPath $backupInstallDir -Force -ErrorAction Stop)
+        if ($remaining.Count -gt 0) {
+            throw "Refusing recursive cleanup of non-empty backup directory '$backupInstallDir' (remaining: $($remaining[0].Name))"
+        }
+        Remove-Item -LiteralPath $backupInstallDir -Force -ErrorAction Stop
     }
     if (Test-Path -LiteralPath $backupInstallDir) {
         throw "Refusing to activate staged install because previous backup directory could not be removed: $backupInstallDir"
@@ -820,7 +878,17 @@ function Commit-StagedManagedInstall {
         }
     }
     if (Test-Path -LiteralPath $backupInstallDir) {
-        Remove-Item -LiteralPath $backupInstallDir -Recurse -Force -ErrorAction Stop
+        foreach ($sub in $managedSubdirs) {
+            $backupSub = Join-Path $backupInstallDir $sub
+            if (Test-Path -LiteralPath $backupSub) {
+                Remove-Item -LiteralPath $backupSub -Recurse -Force -ErrorAction Stop
+            }
+        }
+        $remaining = @(Get-ChildItem -LiteralPath $backupInstallDir -Force -ErrorAction Stop)
+        if ($remaining.Count -gt 0) {
+            throw "Installation committed to $installDir, but refusing recursive cleanup of non-empty backup directory '$backupInstallDir' (remaining: $($remaining[0].Name))"
+        }
+        Remove-Item -LiteralPath $backupInstallDir -Force -ErrorAction Stop
     }
     if (Test-Path -LiteralPath $backupInstallDir) {
         throw "Installation committed to $installDir, but failed to remove backup directory: $backupInstallDir"
