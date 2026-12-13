@@ -1161,3 +1161,93 @@ def test_c2_b4_r12_annotated_chained_globals_eval_exec_and_class_name_mangling(
         "__fresh__",
     )
     assert "return __fresh__()" in applied_dunder["demo.py"]
+
+
+def test_c2_b4_r13_closed_world_dynamic_reflection_rejects_deep_aliases_nonconst_getattr_and_compile(
+    tmp_path: Path,
+) -> None:
+    reject_cases = [
+        (
+            "four_hop_rotate_globals",
+            {
+                "demo.py": (
+                    "def old():\n    return 1\n\n"
+                    "a = b = c = d = lambda: {}\n"
+                    "def rotate():\n"
+                    "    global a, b, c, d\n"
+                    "    a = b\n    b = c\n    c = d\n    d = globals\n"
+                    "for _ in range(4):\n    rotate()\n"
+                    'a()["old"]()\nold()\n'
+                )
+            },
+            ("demo.py", 0, 4),
+        ),
+        (
+            "nested_walrus_globals",
+            {
+                "demo.py": (
+                    'def old():\n    return 1\n\n(a := (b := globals))\na()["old"]()\nold()\n'
+                )
+            },
+            ("demo.py", 0, 4),
+        ),
+        (
+            "nonconst_getattr_on_imported_module",
+            {
+                "demo.py": "def old():\n    return 1\n",
+                "use.py": 'import demo\nname = "old"\nvalue = getattr(demo, name)()\n',
+            },
+            ("demo.py", 0, 4),
+        ),
+        (
+            "reflective_builtins_eval",
+            {
+                "demo.py": (
+                    "import builtins\n\ndef old():\n    return 1\n\n"
+                    'runner = getattr(builtins, "eval")\nrunner("old")()\nold()\n'
+                )
+            },
+            ("demo.py", 2, 4),
+        ),
+        (
+            "reflective_builtins_globals",
+            {
+                "demo.py": (
+                    "import builtins\n\ndef old():\n    return 1\n\n"
+                    'g = getattr(builtins, "globals")\ng()["old"]()\nold()\n'
+                )
+            },
+            ("demo.py", 2, 4),
+        ),
+        (
+            "compile_reordered_kwargs",
+            {
+                "demo.py": (
+                    "import sys\nimport types\n\ndef old():\n    return 1\n\n"
+                    "runner = types.FunctionType(\n"
+                    '    compile(filename="<x>", mode="eval", source="old()"),\n'
+                    "    sys.modules[__name__].__dict__,\n)\nrunner()\nold()\n"
+                )
+            },
+            ("demo.py", 3, 4),
+        ),
+    ]
+    for name, files, at in reject_cases:
+        ws = tmp_path / name
+        ws.mkdir()
+        assert _rename_raw(ws, files, at, "fresh") is None, name
+
+    # Positive control: constant unrelated getattr on an object stays allowed.
+    ws_ok = tmp_path / "const_unrelated_getattr"
+    ws_ok.mkdir()
+    applied = _rename(
+        ws_ok,
+        {
+            "demo.py": 'def old(obj):\n    return getattr(obj, "other", None)\n\nval = old(object())\n'
+        },
+        ("demo.py", 0, 4),
+        "fresh",
+    )
+    assert applied["demo.py"] == (
+        'def fresh(obj):\n    return getattr(obj, "other", None)\n\nval = fresh(object())\n'
+    )
