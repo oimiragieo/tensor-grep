@@ -850,14 +850,18 @@ def tg_search(
                         payload["rank_fallback_reason"] = all_results.rank_fallback_reason
                     # M14: the no-match structured envelope crossed the wire un-stamped.
                     return _self._inject_mcp_contract_fields(json.dumps(payload, indent=2))
-                capped_note = (
-                    f"\nScan capped at {normalized_max_repo_files} files; results may be incomplete."
-                    if empty_scan_capped
-                    else ""
-                )
-                return (
-                    f"No matches found for '{search_pattern}' in {path}.\n{_routing_summary(all_results)}"
-                    f"{capped_note}"
+                plain_lines = [
+                    f"No matches found for '{search_pattern}' in {path}.",
+                    _routing_summary(all_results),
+                ]
+                if empty_scan_capped:
+                    plain_lines.append(
+                        f"\nScan capped at {normalized_max_repo_files} files; results may be incomplete."
+                    )
+                return _bounds.emit_mcp_plain_search_output(
+                    plain_lines,
+                    result_incomplete=all_results.result_incomplete,
+                    incomplete_reason=all_results.incomplete_reason,
                 )
 
             if count_matches:
@@ -887,14 +891,18 @@ def tg_search(
                         count_payload["rank_fallback_reason"] = all_results.rank_fallback_reason
                     # M14: the count envelope crossed the wire un-stamped.
                     return _self._inject_mcp_contract_fields(json.dumps(count_payload, indent=2))
-                capped_note = (
-                    f"\nScan capped at {normalized_max_repo_files} files; results may be incomplete."
-                    if empty_scan_capped
-                    else ""
-                )
-                return (
-                    f"Found a total of {all_results.total_matches} matches across {all_results.total_files} files in {path}.\n"
-                    f"{_routing_summary(all_results)}{capped_note}"
+                plain_lines = [
+                    f"Found a total of {all_results.total_matches} matches across {all_results.total_files} files in {path}.",
+                    _routing_summary(all_results),
+                ]
+                if empty_scan_capped:
+                    plain_lines.append(
+                        f"\nScan capped at {normalized_max_repo_files} files; results may be incomplete."
+                    )
+                return _bounds.emit_mcp_plain_search_output(
+                    plain_lines,
+                    result_incomplete=all_results.result_incomplete,
+                    incomplete_reason=all_results.incomplete_reason,
                 )
 
             by_file: dict[str, list[Any]] = {}

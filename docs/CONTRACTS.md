@@ -385,7 +385,10 @@ The JSON schemas emitted by `tensor-grep search --json`, `tensor-grep search --n
   `omitted_matches`, and `omitted_files` count actual matches only (never context lines),
   context rows carry additive `"kind": "context"` while actual match rows remain unchanged
   (no `"kind"` key), plain-text context lines render as `  {line}- {text}`, and tight byte caps
-  drop context rows before actual matches.
+  drop context rows before actual matches. Plain-text empty and count-mode search responses also
+  route through `emit_mcp_plain_search_output` so backend timeouts and incompleteness are appended
+  (falling back to `"Search result is incomplete; results may be partial."` when no reason is
+  provided) and detected by `tg_batch` even when zero rows arrive.
 
 - **Native & supply-chain hardening (`v2.1.12`)**:
   - Native mmap trigram caches, `SWHForest` (`SWHF2`) caches, and `.tg_cache/ast/project_data_v6.json`

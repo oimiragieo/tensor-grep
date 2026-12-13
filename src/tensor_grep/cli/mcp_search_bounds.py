@@ -30,12 +30,16 @@ def emit_mcp_plain_search_output(
     result_incomplete: bool,
     incomplete_reason: str | None,
 ) -> str:
-    if (
-        result_incomplete
-        and incomplete_reason
-        and not any(incomplete_reason in line for line in lines)
-    ):
-        lines.append(f"\n{incomplete_reason}")
+    if result_incomplete:
+        raw_reason = (incomplete_reason or "").strip()
+        if not raw_reason:
+            reason = "Search result is incomplete; results may be partial."
+        elif mcp_plain_search_output_is_incomplete(raw_reason):
+            reason = raw_reason
+        else:
+            reason = f"Search result is incomplete: {raw_reason}"
+        if not any(reason in line for line in lines):
+            lines = [*lines, f"\n{reason}"]
     return "\n".join(_cap_output_lines(lines))
 
 
@@ -48,6 +52,8 @@ def mcp_plain_search_output_is_incomplete(output: str) -> bool:
         or (line.startswith("... and ") and line.endswith(" more files."))
         or "exceeded the wall-clock deadline" in line
         or "timeout and was stopped" in line
+        or "timed out; returning the partial " in line
+        or "Search result is incomplete" in line
         or ("rg exit 2" in line and "partial results" in line)
         for line in output.splitlines()
     )

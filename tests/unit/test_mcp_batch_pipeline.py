@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import subprocess
 import threading
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -577,3 +580,116 @@ def test_tg_batch_search_context_with_max_results_one_keeps_actual_match(
     assert "  1- before" in plain_item
     assert "  3- after" in plain_item
     assert "output truncated" not in plain_item
+
+
+def test_tg_batch_plain_empty_and_count_timeouts_mark_item_and_batch_incomplete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensor_grep.backends import ripgrep_backend as rg_mod
+    from tensor_grep.backends.ripgrep_backend import RipgrepBackend
+
+    sample = tmp_path / "sample.txt"
+    sample.write_text("needle\n", encoding="utf-8")
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+
+    backend = RipgrepBackend()
+    monkeypatch.setattr(backend, "_get_binary_name", lambda: "rg")
+
+    def fake_run_subprocess(cmd, **_kwargs):
+        if "timeout_empty" in cmd:
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=1.0, output=b"")
+        if "timeout_count_zero" in cmd:
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=1.0, output=b"")
+        if "timeout_count_one" in cmd:
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=1.0, output=b"1\n")
+        return subprocess.CompletedProcess(args=cmd, returncode=1, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(rg_mod, "run_subprocess", fake_run_subprocess)
+
+    pipeline = MagicMock()
+    pipeline.get_backend.return_value = backend
+    pipeline.selected_backend_name = "RipgrepBackend"
+    pipeline.selected_backend_reason = "rg_json"
+    pipeline.fallback_reason = None
+    pipeline.selected_gpu_device_ids = []
+    pipeline.selected_gpu_chunk_plan_mb = []
+    monkeypatch.setattr(mcp_server, "Pipeline", lambda **_kwargs: pipeline)
+
+    def fake_worker(request: dict[str, object], item_end: float, cancel_event=None) -> WorkerRun:
+        del item_end, cancel_event
+        item = dict(request["item"])  # type: ignore[arg-type]
+        return _make_worker_run(mcp_batch_tools._run_item(mcp_server, item, str(request["path"])))
+
+    @contextlib.contextmanager
+    def fake_parent_admission():
+        yield lambda: None
+
+    monkeypatch.setattr(mcp_batch_tools, "snapshot_admission", fake_parent_admission)
+    monkeypatch.setattr(mcp_batch_tools, "run_contained_worker", fake_worker)
+
+    timeout_payload = json.loads(
+        mcp_batch_tools.run_tg_batch(
+            mcp_server,
+            [
+                {
+                    "id": "empty_timeout",
+                    "kind": "search",
+                    "pattern": "timeout_empty",
+                    "path": str(sample),
+                    "structured_json": False,
+                    "count_matches": False,
+                },
+                {
+                    "id": "count_zero_timeout",
+                    "kind": "search",
+                    "pattern": "timeout_count_zero",
+                    "path": str(sample),
+                    "structured_json": False,
+                    "count_matches": True,
+                },
+                {
+                    "id": "count_one_timeout",
+                    "kind": "search",
+                    "pattern": "timeout_count_one",
+                    "path": str(sample),
+                    "structured_json": False,
+                    "count_matches": True,
+                },
+            ],
+            path=str(tmp_path),
+        )
+    )
+    assert timeout_payload["result_incomplete"] is True
+    for item_result in timeout_payload["results"]:
+        assert item_result.get("result_incomplete") is True
+    assert "timeout and was stopped" in timeout_payload["results"][0]["result"]
+    assert (
+        "rg count search timed out; returning the partial tally"
+        in timeout_payload["results"][1]["result"]
+    )
+    assert (
+        "rg count search timed out; returning the partial tally"
+        in timeout_payload["results"][2]["result"]
+    )
+
+    clean_payload = json.loads(
+        mcp_batch_tools.run_tg_batch(
+            mcp_server,
+            [
+                {
+                    "id": "clean_miss",
+                    "kind": "search",
+                    "pattern": "clean_miss",
+                    "path": str(sample),
+                    "structured_json": False,
+                    "count_matches": False,
+                }
+            ],
+            path=str(tmp_path),
+        )
+    )
+    assert clean_payload["result_incomplete"] is False
+    assert clean_payload["results"][0].get("result_incomplete") is not True
+    assert clean_payload["results"][0]["result"].startswith(
+        f"No matches found for 'clean_miss' in {sample}."
+    )

@@ -1,6 +1,7 @@
 """Meta text searches retain default-scope guards after path confinement."""
 
 import json
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
@@ -8,7 +9,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from tensor_grep.cli import mcp_search_scope, mcp_server
+from tensor_grep.cli import mcp_search_bounds, mcp_search_scope, mcp_server
 from tensor_grep.core.result import MatchLine, SearchResult
 
 
@@ -211,3 +212,141 @@ def test_tg_query_text_context_with_max_results_one_keeps_actual_match(tmp_path,
     assert "kind" not in needle_rows[0]
     assert len(context_rows) == 2
     assert all(row.get("kind") == "context" for row in context_rows)
+
+
+def _setup_ripgrep_backend(tmp_path, monkeypatch, *, run_subprocess_fn=None, search_fn=None):
+    from tensor_grep.backends import ripgrep_backend as rg_mod
+    from tensor_grep.backends.ripgrep_backend import RipgrepBackend
+
+    sample = tmp_path / "sample.txt"
+    sample.write_text("needle\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+
+    backend = RipgrepBackend()
+    monkeypatch.setattr(backend, "_get_binary_name", lambda: "rg")
+    if run_subprocess_fn is not None:
+        monkeypatch.setattr(rg_mod, "run_subprocess", run_subprocess_fn)
+    if search_fn is not None:
+        monkeypatch.setattr(backend, "search", search_fn)
+
+    pipeline = MagicMock()
+    pipeline.get_backend.return_value = backend
+    pipeline.selected_backend_name = "RipgrepBackend"
+    pipeline.selected_backend_reason = "rg_json"
+    pipeline.fallback_reason = None
+    pipeline.selected_gpu_device_ids = []
+    pipeline.selected_gpu_chunk_plan_mb = []
+    monkeypatch.setattr(mcp_server, "Pipeline", lambda **_kwargs: pipeline)
+    return sample
+
+
+def test_plain_empty_timeout_discloses_incompleteness(tmp_path, monkeypatch):
+    def timeout_subprocess(*_args, **_kwargs):
+        raise subprocess.TimeoutExpired(cmd=["rg"], timeout=1.0, output=b"")
+
+    sample = _setup_ripgrep_backend(tmp_path, monkeypatch, run_subprocess_fn=timeout_subprocess)
+    out = mcp_server.tg_search(
+        pattern="needle",
+        path=str(sample),
+        structured_json=False,
+        count_matches=False,
+    )
+    assert out.startswith(f"No matches found for 'needle' in {sample}.")
+    assert "timeout and was stopped" in out
+    assert mcp_search_bounds.mcp_plain_search_output_is_incomplete(out) is True
+
+
+def test_plain_match_timeout_with_flushed_line_discloses_incompleteness(tmp_path, monkeypatch):
+    def timeout_subprocess(*_args, **_kwargs):
+        line = (
+            json.dumps({
+                "type": "match",
+                "data": {
+                    "path": {"text": "sample.txt"},
+                    "lines": {"text": "needle\n"},
+                    "line_number": 1,
+                    "submatches": [{"match": {"text": "needle"}, "start": 0, "end": 6}],
+                },
+            })
+            + "\n"
+        )
+        raise subprocess.TimeoutExpired(cmd=["rg"], timeout=1.0, output=line.encode("utf-8"))
+
+    sample = _setup_ripgrep_backend(tmp_path, monkeypatch, run_subprocess_fn=timeout_subprocess)
+    out = mcp_server.tg_search(
+        pattern="needle",
+        path=str(sample),
+        structured_json=False,
+        count_matches=False,
+    )
+    assert "  1: needle" in out
+    assert "timeout and was stopped" in out
+    assert mcp_search_bounds.mcp_plain_search_output_is_incomplete(out) is True
+
+
+@pytest.mark.parametrize("flushed_stdout", [b"", b"1\n"])
+def test_plain_count_timeout_discloses_incompleteness(tmp_path, monkeypatch, flushed_stdout):
+    def timeout_subprocess(*_args, **_kwargs):
+        raise subprocess.TimeoutExpired(cmd=["rg"], timeout=1.0, output=flushed_stdout)
+
+    sample = _setup_ripgrep_backend(tmp_path, monkeypatch, run_subprocess_fn=timeout_subprocess)
+    out = mcp_server.tg_search(
+        pattern="needle",
+        path=str(sample),
+        structured_json=False,
+        count_matches=True,
+    )
+    assert "rg count search timed out; returning the partial tally" in out
+    assert mcp_search_bounds.mcp_plain_search_output_is_incomplete(out) is True
+
+
+@pytest.mark.parametrize(
+    ("count_matches", "total_matches"),
+    [(False, 0), (True, 0), (True, 1)],
+)
+def test_plain_reasonless_incomplete_emits_fallback(
+    tmp_path, monkeypatch, count_matches, total_matches
+):
+    sample = _setup_ripgrep_backend(
+        tmp_path,
+        monkeypatch,
+        search_fn=lambda *_args, **_kwargs: SearchResult(
+            matches=[],
+            matched_file_paths=[],
+            match_counts_by_file={},
+            total_files=total_matches,
+            total_matches=total_matches,
+            routing_backend="RipgrepBackend",
+            routing_reason="rg_json",
+            result_incomplete=True,
+            incomplete_reason=None,
+        ),
+    )
+    out = mcp_server.tg_search(
+        pattern="needle",
+        path=str(sample),
+        structured_json=False,
+        count_matches=count_matches,
+    )
+    assert "Search result is incomplete; results may be partial." in out
+    assert mcp_search_bounds.mcp_plain_search_output_is_incomplete(out) is True
+
+
+def test_plain_clean_status_one_search_is_byte_identical_and_complete(tmp_path, monkeypatch):
+    def clean_miss_subprocess(cmd, **_kwargs):
+        return subprocess.CompletedProcess(args=cmd, returncode=1, stdout=b"", stderr=b"")
+
+    sample = _setup_ripgrep_backend(tmp_path, monkeypatch, run_subprocess_fn=clean_miss_subprocess)
+    out = mcp_server.tg_search(
+        pattern="needle",
+        path=str(sample),
+        structured_json=False,
+        count_matches=False,
+    )
+    assert out == (
+        f"No matches found for 'needle' in {sample}.\n"
+        "Routing: backend=RipgrepBackend reason=rg_json gpu_device_ids=[] "
+        "gpu_chunk_plan_mb=[] distributed=False workers=1"
+    )
+    assert mcp_search_bounds.mcp_plain_search_output_is_incomplete(out) is False
