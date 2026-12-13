@@ -49,6 +49,30 @@ from pygls.lsp.server import LanguageServer
 
 from tensor_grep.cli import lsp_rename_spans, repo_map
 from tensor_grep.cli.lsp_external_provider import ExternalLSPProviderManager, LSPTransportError
+from tensor_grep.cli.lsp_position_encoding import (
+    _LSP_EOL_RE as _LSP_EOL_RE,
+)
+from tensor_grep.cli.lsp_position_encoding import (
+    _codepoint_col_to_utf8 as _codepoint_col_to_utf8,
+)
+from tensor_grep.cli.lsp_position_encoding import (
+    _codepoint_col_to_utf16 as _codepoint_col_to_utf16,
+)
+from tensor_grep.cli.lsp_position_encoding import (
+    _utf8_col_to_codepoint as _utf8_col_to_codepoint,
+)
+from tensor_grep.cli.lsp_position_encoding import (
+    _utf16_col_to_codepoint as _utf16_col_to_codepoint,
+)
+from tensor_grep.cli.lsp_position_encoding import (
+    codepoint_to_col as _encoding_codepoint_to_col,
+)
+from tensor_grep.cli.lsp_position_encoding import (
+    col_to_codepoint as _encoding_col_to_codepoint,
+)
+from tensor_grep.cli.lsp_position_encoding import (
+    position_to_offset as _encoding_position_to_offset,
+)
 from tensor_grep.cli.lsp_rename_spans import ConfinedDocument, NativeRenamePlan
 
 # audit I3: max entries per LRU cache dict.
@@ -406,74 +430,15 @@ def _infer_language(uri: str) -> str:
     return "python"
 
 
-# audit B13: position encoding conversion helpers.
-def _utf16_col_to_codepoint(line_text: str, utf16_col: int) -> int:
-    """Convert a UTF-16 column offset to a Unicode codepoint (str index) offset.
-
-    The LSP specification §3.17 defaults to UTF-16 for ``character`` fields.
-    Python strings are codepoint-indexed, so when the client sends UTF-16
-    offsets we must convert before indexing into the line.
-    """
-    cp = 0
-    utf16_units = 0
-    for ch in line_text:
-        if utf16_units >= utf16_col:
-            break
-        ordinal = ord(ch)
-        utf16_units += 2 if ordinal > 0xFFFF else 1
-        cp += 1
-    return cp
-
-
-def _codepoint_col_to_utf16(line_text: str, cp_col: int) -> int:
-    """Convert a codepoint (str index) column offset to UTF-16 units."""
-    utf16_units = 0
-    for ch in line_text[:cp_col]:
-        ordinal = ord(ch)
-        utf16_units += 2 if ordinal > 0xFFFF else 1
-    return utf16_units
-
-
-def _utf8_col_to_codepoint(line_text: str, utf8_col: int) -> int:
-    """Convert a UTF-8 byte-offset column to a Unicode codepoint (str index) offset.
-
-    audit B13: a client that negotiates ``positionEncoding: "utf-8"`` sends
-    ``character`` as a count of UTF-8 code *units* (bytes) — a single codepoint
-    is 1-4 UTF-8 bytes, so (unlike UTF-32) a UTF-8 offset is NOT already a
-    codepoint index and needs the same kind of conversion as UTF-16.
-    """
-    cp = 0
-    utf8_units = 0
-    for ch in line_text:
-        if utf8_units >= utf8_col:
-            break
-        utf8_units += len(ch.encode("utf-8"))
-        cp += 1
-    return cp
-
-
-def _codepoint_col_to_utf8(line_text: str, cp_col: int) -> int:
-    """Convert a codepoint (str index) column offset to UTF-8 byte units."""
-    return len(line_text[:cp_col].encode("utf-8"))
-
-
+# audit B13: thin wrappers delegating position encoding conversions.
 def _to_cp_col(ls: TensorGrepLSPServer, line_text: str, col: int) -> int:
     """Convert *col* from the client's position encoding to a codepoint index."""
-    if ls._position_encoding == "utf-16":
-        return _utf16_col_to_codepoint(line_text, col)
-    if ls._position_encoding == "utf-8":
-        return _utf8_col_to_codepoint(line_text, col)
-    # "utf-32" — already a codepoint count; Python str indexing is correct as-is.
-    return col
+    return _encoding_col_to_codepoint(ls._position_encoding, line_text, col)
 
 
 def _from_cp_col(ls: TensorGrepLSPServer, line_text: str, cp_col: int) -> int:
     """Convert a codepoint column index to the client's position encoding."""
-    if ls._position_encoding == "utf-16":
-        return _codepoint_col_to_utf16(line_text, cp_col)
-    if ls._position_encoding == "utf-8":
-        return _codepoint_col_to_utf8(line_text, cp_col)
-    return cp_col
+    return _encoding_codepoint_to_col(ls._position_encoding, line_text, cp_col)
 
 
 def _word_cp_span_at_position(
@@ -1093,19 +1058,8 @@ def did_close(ls: TensorGrepLSPServer, params: DidCloseTextDocumentParams) -> No
                 pass
 
 
-_LSP_EOL_RE = re.compile(r"\r\n|\r|\n")
-
-
 def _position_to_offset(ls: TensorGrepLSPServer, text: str, position: Any) -> int:
-    starts = [0]
-    starts.extend(m.end() for m in _LSP_EOL_RE.finditer(text))
-    line = max(0, int(position.line))
-    if line >= len(starts):
-        return len(text)
-    end = starts[line + 1] if line + 1 < len(starts) else len(text)
-    body = text[starts[line] : end].rstrip("\r\n")
-    col = min(_to_cp_col(ls, body, max(0, int(position.character))), len(body))
-    return starts[line] + col
+    return _encoding_position_to_offset(ls._position_encoding, text, position)
 
 
 def _apply_content_changes(ls: TensorGrepLSPServer, text: str | None, changes: Any) -> str | None:
