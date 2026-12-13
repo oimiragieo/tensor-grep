@@ -529,3 +529,217 @@ class TestCybertBackend:
             assert len(subword_calls) == 1
             assert subword_calls[0][1] == str(vocab_file)
             assert file_tokens == {"input_ids": [[42, 43]]}
+
+    @patch.dict("sys.modules", {"tritonclient": MagicMock(), "tritonclient.http": MagicMock()})
+    def test_search_preserves_line_number_when_earlier_row_filtered_by_negative_logits(
+        self, tmp_path
+    ):
+        import tritonclient.http as httpclient
+
+        mock_client = MagicMock()
+        mock_client.is_server_live.return_value = True
+        mock_client.is_server_ready.return_value = True
+        mock_client.is_model_ready.return_value = True
+        mock_result = MagicMock()
+        mock_result.as_numpy.return_value = np.array([
+            [-3.0, -2.0, -1.0],
+            [0.0, 0.0, 0.9],
+        ])
+        mock_client.infer.return_value = mock_result
+        httpclient.InferenceServerClient.return_value = mock_client
+
+        log_path = tmp_path / "filtered.log"
+        log_path.write_text("first\nsecond\n", encoding="utf-8")
+
+        from tensor_grep.backends.cybert_backend import CybertBackend
+        from tensor_grep.core.config import SearchConfig
+
+        result = CybertBackend().search(str(log_path), "error", config=SearchConfig())
+
+        assert result.total_matches == 1
+        assert result.matches[0].line_number == 2
+        assert "second" in result.matches[0].text
+        assert "first" not in result.matches[0].text
+
+    @patch.dict("sys.modules", {"tritonclient": MagicMock(), "tritonclient.http": MagicMock()})
+    def test_search_preserves_line_numbers_when_middle_row_filtered(self, tmp_path):
+        import tritonclient.http as httpclient
+
+        mock_client = MagicMock()
+        mock_client.is_server_live.return_value = True
+        mock_client.is_server_ready.return_value = True
+        mock_client.is_model_ready.return_value = True
+        mock_result = MagicMock()
+        mock_result.as_numpy.return_value = np.array([
+            [0.9, 0.0, 0.0],
+            [-3.0, -2.0, -1.0],
+            [0.0, 0.0, 0.8],
+        ])
+        mock_client.infer.return_value = mock_result
+        httpclient.InferenceServerClient.return_value = mock_client
+
+        log_path = tmp_path / "three_lines.log"
+        log_path.write_text("first\nsecond\nthird\n", encoding="utf-8")
+
+        from tensor_grep.backends.cybert_backend import CybertBackend
+        from tensor_grep.core.config import SearchConfig
+
+        result = CybertBackend().search(str(log_path), "error", config=SearchConfig())
+
+        assert result.total_matches == 2
+        assert [m.line_number for m in result.matches] == [1, 3]
+        assert "first" in result.matches[0].text
+        assert "third" in result.matches[1].text
+
+    @patch.dict("sys.modules", {"tritonclient": MagicMock(), "tritonclient.http": MagicMock()})
+    def test_positive_nlp_threshold_filtering_first_row_attaches_to_line_two(self, tmp_path):
+        import tritonclient.http as httpclient
+
+        mock_client = MagicMock()
+        mock_client.is_server_live.return_value = True
+        mock_client.is_server_ready.return_value = True
+        mock_client.is_model_ready.return_value = True
+        mock_result = MagicMock()
+        mock_result.as_numpy.return_value = np.array([
+            [0.1, 0.2, 0.3],
+            [0.1, 0.8, 0.1],
+        ])
+        mock_client.infer.return_value = mock_result
+        httpclient.InferenceServerClient.return_value = mock_client
+
+        from tensor_grep.backends.cybert_backend import CybertBackend
+        from tensor_grep.core.config import SearchConfig
+
+        config = SearchConfig(nlp_threshold=0.5)
+        classified = CybertBackend().classify(["first\n", "second\n"], config=config)
+        assert len(classified) == 1
+        assert classified[0]["line_index"] == 1
+        assert classified[0]["label"] == "warn"
+        assert classified[0]["confidence"] == 0.8
+
+        log_path = tmp_path / "threshold.log"
+        log_path.write_text("first\nsecond\n", encoding="utf-8")
+        result = CybertBackend().search(str(log_path), "warn", config=config)
+        assert result.total_matches == 1
+        assert result.matches[0].line_number == 2
+        assert "second" in result.matches[0].text
+
+    @patch.dict("sys.modules", {"tritonclient": MagicMock(), "tritonclient.http": MagicMock()})
+    def test_entirely_filtered_batch_returns_empty_without_crash(self, tmp_path):
+        import tritonclient.http as httpclient
+
+        mock_client = MagicMock()
+        mock_client.is_server_live.return_value = True
+        mock_client.is_server_ready.return_value = True
+        mock_client.is_model_ready.return_value = True
+        mock_result = MagicMock()
+        mock_result.as_numpy.return_value = np.array([
+            [-3.0, -2.0, -1.0],
+            [-4.0, -5.0, -6.0],
+        ])
+        mock_client.infer.return_value = mock_result
+        httpclient.InferenceServerClient.return_value = mock_client
+
+        from tensor_grep.backends.cybert_backend import CybertBackend
+        from tensor_grep.core.config import SearchConfig
+
+        backend = CybertBackend()
+        assert backend.classify(["first\n", "second\n"]) == []
+        results, meta = backend.classify_with_metadata(["first\n", "second\n"])
+        assert results == []
+        assert meta["provider_status"] == "provider"
+
+        log_path = tmp_path / "empty_matches.log"
+        log_path.write_text("first\nsecond\n", encoding="utf-8")
+        search_res = backend.search(str(log_path), "error", config=SearchConfig())
+        assert search_res.total_matches == 0
+        assert search_res.matches == []
+
+    @pytest.mark.parametrize(
+        "bad_logits",
+        [
+            pytest.param(np.array([[0.1, 0.8, 0.1]]), id="fewer-rows-than-lines"),
+            pytest.param(
+                np.array([[0.1, 0.8, 0.1], [0.2, 0.7, 0.1], [0.3, 0.6, 0.1]]),
+                id="more-rows-than-lines",
+            ),
+            pytest.param(np.array([0.1, 0.8, 0.1]), id="1d-logits"),
+            pytest.param(
+                np.array([[np.nan, 0.8, 0.1], [0.1, 0.7, 0.2]]),
+                id="nan-logits",
+            ),
+        ],
+    )
+    @patch.dict("sys.modules", {"tritonclient": MagicMock(), "tritonclient.http": MagicMock()})
+    def test_malformed_triton_logits_fail_closed_or_fallback(self, bad_logits):
+        import tritonclient.http as httpclient
+
+        mock_client = MagicMock()
+        mock_client.is_server_live.return_value = True
+        mock_client.is_server_ready.return_value = True
+        mock_client.is_model_ready.return_value = True
+        mock_result = MagicMock()
+        mock_result.as_numpy.return_value = bad_logits
+        mock_client.infer.return_value = mock_result
+        httpclient.InferenceServerClient.return_value = mock_client
+
+        from tensor_grep.backends.cybert_backend import CybertBackend
+
+        backend = CybertBackend()
+        lines = ["INFO ok\n", "ERROR db down\n"]
+
+        with pytest.raises(RuntimeError):
+            backend.classify(lines)
+
+        results, metadata = backend.classify_with_metadata(lines)
+        assert metadata["provider_used"] == "heuristic"
+        assert metadata["provider_status"] == "fallback"
+        assert metadata["fallback_reason"]
+        assert [r["label"] for r in results] == ["info", "error"]
+
+    def test_search_fails_closed_on_unindexed_cardinality_mismatch(self, tmp_path):
+        from tensor_grep.backends.base import BackendExecutionError
+        from tensor_grep.backends.cybert_backend import CybertBackend
+        from tensor_grep.core.config import SearchConfig
+
+        log_path = tmp_path / "mismatch.log"
+        log_path.write_text("first\nsecond\n", encoding="utf-8")
+
+        backend = CybertBackend()
+        with patch.object(
+            backend,
+            "classify_with_metadata",
+            return_value=(
+                [{"label": "error", "confidence": 0.9}],
+                {"provider_used": "cybert", "provider_status": "provider", "fallback_reason": None},
+            ),
+        ):
+            with pytest.raises(BackendExecutionError, match="does not match"):
+                backend.search(str(log_path), "error", config=SearchConfig())
+
+    @patch.dict("sys.modules", {"tritonclient": MagicMock(), "tritonclient.http": MagicMock()})
+    def test_empty_lines_and_none_logits_behave_cleanly(self):
+        import tritonclient.http as httpclient
+
+        mock_client = MagicMock()
+        mock_client.is_server_live.return_value = True
+        mock_client.is_server_ready.return_value = True
+        mock_client.is_model_ready.return_value = True
+        mock_result = MagicMock()
+        mock_result.as_numpy.return_value = None
+        mock_client.infer.return_value = mock_result
+        httpclient.InferenceServerClient.return_value = mock_client
+
+        from tensor_grep.backends.cybert_backend import CybertBackend, _validate_cybert_logits
+
+        backend = CybertBackend()
+        assert backend.classify([]) == []
+        empty_res, empty_meta = backend.classify_with_metadata([])
+        assert empty_res == []
+        assert empty_meta["provider_status"] == "provider"
+
+        arr, reason = _validate_cybert_logits(None, expected_rows=1, expected_labels=3)
+        assert arr is None
+        assert reason is not None
+        with pytest.raises(RuntimeError):
+            backend.classify(["one line\n"])

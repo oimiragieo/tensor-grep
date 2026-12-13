@@ -203,25 +203,12 @@ def _enrich_classifications(
     source_path: str | None = None,
     typicality_report: Any = None,
 ) -> list[dict[str, Any]]:
-    resolved_path = _resolved_source_path(source_path)
-    if typicality_report is None:
-        from tensor_grep.cli.log_typicality import score_log_typicality
-
-        typicality_report = score_log_typicality(lines)
-    scores = typicality_report.scores if typicality_report is not None else ()
-    enriched: list[dict[str, Any]] = []
-    for index, result in enumerate(results):
-        snippet = lines[index] if index < len(lines) else ""
-        item = dict(result)
-        item["file"] = resolved_path
-        item["path"] = resolved_path
-        item["line"] = index + 1
-        item["snippet"] = snippet.rstrip("\r\n")
-        if index < len(scores):
-            item["anomaly_score"] = scores[index].anomaly_score
-            item["typicality"] = scores[index].typicality
-        enriched.append(item)
-    return enriched
+    return _enrich_classifications_impl(
+        results,
+        lines,
+        source_path=source_path,
+        typicality_report=typicality_report,
+    )
 
 
 def _classify_payload(args: Sequence[str], payload: dict[str, Any] | None) -> tuple[str, str, int]:
@@ -612,6 +599,48 @@ def main() -> int:
     sys.stdout.write(json.dumps(response))
     sys.stdout.flush()
     return 0
+
+
+def _enrich_classifications_impl(
+    results: list[dict[str, Any]],
+    lines: list[str],
+    *,
+    source_path: str | None = None,
+    typicality_report: Any = None,
+) -> list[dict[str, Any]]:
+    has_indexed = any("line_index" in result for result in results)
+    if has_indexed and not all("line_index" in result for result in results):
+        raise ValueError("Classification entries must either all include line_index or all omit it")
+    if results and not has_indexed and len(results) > len(lines):
+        raise ValueError("Classification result count exceeds input line count")
+    resolved_path = _resolved_source_path(source_path)
+    if typicality_report is None:
+        from tensor_grep.cli.log_typicality import score_log_typicality
+
+        typicality_report = score_log_typicality(lines)
+    scores = typicality_report.scores if typicality_report is not None else ()
+    enriched: list[dict[str, Any]] = []
+    for fallback_idx, result in enumerate(results):
+        item = dict(result)
+        raw_idx = item.pop("line_index", fallback_idx)
+        if (
+            isinstance(raw_idx, bool)
+            or not isinstance(raw_idx, int)
+            or not (0 <= raw_idx < len(lines))
+        ):
+            raise ValueError(
+                f"Classification line_index {raw_idx!r} out of range for {len(lines)} lines"
+            )
+        snippet = lines[raw_idx]
+        item["file"] = resolved_path
+        item["path"] = resolved_path
+        item["line"] = raw_idx + 1
+        item["snippet"] = snippet.rstrip("\r\n")
+        if raw_idx < len(scores):
+            item["anomaly_score"] = scores[raw_idx].anomaly_score
+            item["typicality"] = scores[raw_idx].typicality
+        enriched.append(item)
+    return enriched
 
 
 if __name__ == "__main__":

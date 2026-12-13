@@ -521,3 +521,121 @@ def test_sidecar_heuristic_avoids_terror_false_positive_and_handles_end_of_optio
     assert exit_code == 0
     payload = json.loads(stdout)
     assert payload["classifications"][0]["label"] == "info"
+
+
+def test_sidecar_and_human_fmt_preserve_line_alignment_after_cybert_filtering(
+    monkeypatch, tmp_path
+) -> None:
+    from unittest.mock import MagicMock
+
+    import numpy as np
+
+    from tensor_grep.cli.formatters.human_fmt import format_classify_human
+    from tensor_grep.sidecar import _classify_payload, _enrich_classifications
+
+    mock_client = MagicMock()
+    mock_client.is_server_live.return_value = True
+    mock_client.is_server_ready.return_value = True
+    mock_client.is_model_ready.return_value = True
+    mock_result = MagicMock()
+    mock_result.as_numpy.return_value = np.array([
+        [-3.0, -2.0, -1.0],
+        [0.0, 0.0, 0.9],
+    ])
+    mock_client.infer.return_value = mock_result
+
+    fake_triton_http = types.ModuleType("tritonclient.http")
+    fake_triton_http.InferenceServerClient = MagicMock(return_value=mock_client)  # type: ignore[attr-defined]
+    fake_triton_http.InferInput = MagicMock()  # type: ignore[attr-defined]
+    fake_triton = types.ModuleType("tritonclient")
+    fake_triton.http = fake_triton_http  # type: ignore[attr-defined]
+
+    monkeypatch.setenv("TENSOR_GREP_CLASSIFY_PROVIDER", "cybert")
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "missing-hf-cache"))
+    monkeypatch.setitem(sys.modules, "tritonclient", fake_triton)
+    monkeypatch.setitem(sys.modules, "tritonclient.http", fake_triton_http)
+
+    # JSON output via _classify_payload: line 2 ("second"), no "line_index" leaked
+    stdout, stderr, exit_code = _classify_payload(
+        ["--format=json"],
+        {"content": "first\nsecond\n"},
+    )
+    assert stderr == ""
+    assert exit_code == 0
+    payload = json.loads(stdout)
+    assert len(payload["classifications"]) == 1
+    item = payload["classifications"][0]
+    assert item["line"] == 2
+    assert item["snippet"] == "second"
+    assert "line_index" not in item
+    assert set(item.keys()) == {
+        "label",
+        "confidence",
+        "file",
+        "path",
+        "line",
+        "snippet",
+        "anomaly_score",
+        "typicality",
+    }
+
+    # Human format via _classify_payload: L2 ... second (NOT L1 ... first)
+    human_stdout, human_stderr, human_exit = _classify_payload(
+        ["--format=text"],
+        {"content": "first\nsecond\n"},
+    )
+    assert human_stderr == ""
+    assert human_exit == 0
+    assert "L2:" in human_stdout
+    assert "second" in human_stdout
+    assert "L1:" not in human_stdout
+    assert "first" not in human_stdout
+
+    # Direct _enrich_classifications and format_classify_human with middle row filtered
+    lines_3 = ["first\n", "second\n", "third\n"]
+    sparse_results = [
+        {"label": "info", "confidence": 0.9, "line_index": 0},
+        {"label": "error", "confidence": 0.8, "line_index": 2},
+    ]
+    enriched_3 = _enrich_classifications(sparse_results, lines_3)
+    assert [(entry["line"], entry["snippet"]) for entry in enriched_3] == [
+        (1, "first"),
+        (3, "third"),
+    ]
+    assert all("line_index" not in entry for entry in enriched_3)
+
+    human_3 = format_classify_human(
+        sparse_results,
+        lines_3,
+        {"truncated": False, "omitted_lines": 0},
+    )
+    assert "L1:" in human_3 and "first" in human_3
+    assert "L3:" in human_3 and "third" in human_3
+    assert "L2:" not in human_3 and "second" not in human_3
+
+    # Entirely filtered batch -> []
+    assert _enrich_classifications([], ["first\n", "second\n"]) == []
+    assert (
+        format_classify_human([], ["first\n", "second\n"], {"truncated": False, "omitted_lines": 0})
+        == ""
+    )
+
+    # Fail closed on out-of-range line_index or unindexed excess count
+    import pytest
+
+    with pytest.raises(ValueError, match="exceeds input line count"):
+        _enrich_classifications(
+            [{"label": "info", "confidence": 0.9}, {"label": "warn", "confidence": 0.8}],
+            ["only one\n"],
+        )
+    with pytest.raises(ValueError, match="out of range"):
+        _enrich_classifications(
+            [{"label": "info", "confidence": 0.9, "line_index": 5}],
+            ["only one\n"],
+        )
+    with pytest.raises(ValueError, match="out of range"):
+        format_classify_human(
+            [{"label": "info", "confidence": 0.9, "line_index": True}],
+            ["only one\n"],
+            {"truncated": False, "omitted_lines": 0},
+        )

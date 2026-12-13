@@ -1561,7 +1561,7 @@
   },
   {
     "module": "backends/cybert_backend.py",
-    "lineno": 333,
+    "lineno": 354,
     "enclosing_symbol": "_classify_impl",
     "handler_index_within_symbol": 0,
     "category": "LOGGED-DEGRADE",
@@ -1571,7 +1571,7 @@
   },
   {
     "module": "backends/cybert_backend.py",
-    "lineno": 355,
+    "lineno": 382,
     "enclosing_symbol": "_classify_impl",
     "handler_index_within_symbol": 1,
     "category": "LOGGED-DEGRADE",
@@ -1581,7 +1581,7 @@
   },
   {
     "module": "backends/cybert_backend.py",
-    "lineno": 377,
+    "lineno": 404,
     "enclosing_symbol": "_classify_impl",
     "handler_index_within_symbol": 2,
     "category": "LOGGED-DEGRADE",
@@ -1591,7 +1591,7 @@
   },
   {
     "module": "backends/cybert_backend.py",
-    "lineno": 385,
+    "lineno": 412,
     "enclosing_symbol": "_classify_impl",
     "handler_index_within_symbol": 3,
     "category": "LOGGED-DEGRADE",
