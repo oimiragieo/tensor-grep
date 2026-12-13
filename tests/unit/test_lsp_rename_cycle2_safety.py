@@ -865,3 +865,229 @@ def test_c2_f7_allows_safe_positive_controls(tmp_path: Path) -> None:
         ws = tmp_path / case_name
         ws.mkdir()
         assert _rename_raw(ws, files, at, new_name) is not None, case_name
+
+
+def _apply_and_verify_python(
+    tmp_path: Path,
+    files: dict[str, str],
+    at: tuple[str, int, int],
+    new_name: str,
+    check_code: str,
+) -> dict[str, str]:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='demo'\nversion='0.1.0'\n", "utf-8")
+    paths = {name: tmp_path / name for name in files}
+    for name, text in files.items():
+        paths[name].parent.mkdir(parents=True, exist_ok=True)
+        paths[name].write_text(text, encoding="utf-8")
+    server = TensorGrepLSPServer("test", "v1")
+    uris: dict[str, str] = {}
+    for name, path in paths.items():
+        uri = path.resolve().as_uri()
+        did_open(
+            server,
+            DidOpenTextDocumentParams(
+                text_document=TextDocumentItem(
+                    uri=uri,
+                    language_id="python",
+                    version=1,
+                    text=path.read_text(encoding="utf-8"),
+                )
+            ),
+        )
+        uris[name] = uri
+    target_name, line, character = at
+    edit = rename(
+        server,
+        RenameParams(
+            text_document=TextDocumentIdentifier(uri=uris[target_name]),
+            position=Position(line=line, character=character),
+            new_name=new_name,
+        ),
+    )
+    assert edit is not None, f"expected WorkspaceEdit for {at} in {tmp_path.name}"
+    applied_uris = _apply_workspace_edit(edit, {uris[name]: text for name, text in files.items()})
+    applied = {name: applied_uris[uris[name]] for name in files}
+    run_dir = tmp_path.parent / f"{tmp_path.name}_run"
+    run_dir.mkdir(exist_ok=True)
+    _write_applied_and_run_python(run_dir, applied, check_code)
+    return applied
+
+
+def test_c2_f8_updates_transitive_reexports_and_package_init_consumers(tmp_path: Path) -> None:
+    chain_files = {
+        "demo.py": "def old(): return 1\n",
+        "b.py": "from demo import old\n",
+        "c.py": "from b import old\n",
+        "consumer.py": "from c import old\nval = old()\n",
+        "b_consumer.py": "from b import old\nval = old()\n",
+        "attr_consumer.py": "import b\nval = b.old()\n",
+        "other.py": "old = lambda: 99\n",
+        "other_consumer.py": "from other import old\nval = old()\n",
+    }
+    chain_check = (
+        "import demo, b, c, consumer, b_consumer, attr_consumer, other_consumer\n"
+        "assert demo.fresh() == 1\n"
+        "assert not hasattr(demo, 'old')\n"
+        "assert b.fresh() == 1 and not hasattr(b, 'old')\n"
+        "assert c.fresh() == 1 and not hasattr(c, 'old')\n"
+        "assert consumer.val == 1\n"
+        "assert b_consumer.val == 1\n"
+        "assert attr_consumer.val == 1\n"
+        "assert other_consumer.val == 99\n"
+    )
+    applied_chain = _apply_and_verify_python(
+        tmp_path / "chain_def",
+        chain_files,
+        ("demo.py", 0, 4),
+        "fresh",
+        chain_check,
+    )
+    assert applied_chain["other.py"] == chain_files["other.py"]
+    assert applied_chain["other_consumer.py"] == chain_files["other_consumer.py"]
+
+    # Cursor initiated on `old()` inside transitive consumer.py.
+    _apply_and_verify_python(
+        tmp_path / "chain_cursor",
+        chain_files,
+        ("consumer.py", 1, 6),
+        "fresh",
+        chain_check,
+    )
+
+    pkg_files = {
+        "pkg/__init__.py": "from .impl import old\n",
+        "pkg/impl.py": "def old(): return 2\n",
+        "consumer.py": "from pkg import old\nval = old()\n",
+        "attr_consumer.py": "import pkg\nval = pkg.old()\n",
+    }
+    pkg_check = (
+        "import pkg, consumer, attr_consumer\n"
+        "assert pkg.fresh() == 2 and not hasattr(pkg, 'old')\n"
+        "assert consumer.val == 2\n"
+        "assert attr_consumer.val == 2\n"
+    )
+    _apply_and_verify_python(
+        tmp_path / "pkg_def", pkg_files, ("pkg/impl.py", 0, 4), "fresh", pkg_check
+    )
+    _apply_and_verify_python(
+        tmp_path / "pkg_cursor", pkg_files, ("consumer.py", 1, 6), "fresh", pkg_check
+    )
+
+    wildcard_files = {
+        "demo.py": "def old(): return 3\n",
+        "b.py": "from demo import *\n",
+        "consumer.py": "from b import old\nval = old()\n",
+        "attr_consumer.py": "import b\nval = b.old()\n",
+    }
+    _apply_and_verify_python(
+        tmp_path / "wildcard",
+        wildcard_files,
+        ("demo.py", 0, 4),
+        "fresh",
+        (
+            "import b, consumer, attr_consumer\n"
+            "assert b.fresh() == 3 and not hasattr(b, 'old')\n"
+            "assert consumer.val == 3\n"
+            "assert attr_consumer.val == 3\n"
+        ),
+    )
+
+    cycle_files = {
+        "demo.py": "def old(): return 4\n",
+        "b.py": "from demo import old\nfrom c import *\n",
+        "c.py": "from b import *\n",
+        "consumer.py": "from c import old\nval = old()\n",
+    }
+    _apply_and_verify_python(
+        tmp_path / "cycle",
+        cycle_files,
+        ("demo.py", 0, 4),
+        "fresh",
+        (
+            "import b, c, consumer\n"
+            "assert b.fresh() == 4 and c.fresh() == 4\n"
+            "assert consumer.val == 4\n"
+        ),
+    )
+
+
+def test_c2_f8_preserves_aliased_reexport_and_fails_closed_on_conditional_or_dunder_all(
+    tmp_path: Path,
+) -> None:
+    alias_files = {
+        "demo.py": "def old(): return 5\n",
+        "b.py": "from demo import old as pub\n",
+        "consumer.py": "from b import pub\nval = pub()\n",
+    }
+    applied_alias = _apply_and_verify_python(
+        tmp_path / "aliased",
+        alias_files,
+        ("demo.py", 0, 4),
+        "fresh",
+        "import b, consumer\nassert b.pub() == 5\nassert consumer.val == 5\n",
+    )
+    assert applied_alias["b.py"] == "from demo import fresh as pub\n"
+    assert applied_alias["consumer.py"] == alias_files["consumer.py"]
+
+    fail_closed_cases: list[tuple[str, dict[str, str]]] = [
+        (
+            "conditional_reexport_from",
+            {
+                "demo.py": "def old(): return 1\n",
+                "b.py": "if True:\n    from demo import old\n",
+                "consumer.py": "from b import old\nval = old()\n",
+            },
+        ),
+        (
+            "conditional_reexport_attr",
+            {
+                "demo.py": "def old(): return 1\n",
+                "b.py": "if True:\n    from demo import old\n",
+                "consumer.py": "import b\nval = b.old()\n",
+            },
+        ),
+        (
+            "conditional_wildcard_reexport",
+            {
+                "demo.py": "def old(): return 1\n",
+                "b.py": "if True:\n    from demo import *\n",
+                "consumer.py": "from b import old\nval = old()\n",
+            },
+        ),
+        (
+            "dunder_all_in_demo",
+            {
+                "demo.py": '__all__ = ["old"]\ndef old(): return 1\n',
+                "consumer.py": "from demo import old\nval = old()\n",
+            },
+        ),
+        (
+            "dunder_all_in_reexporter",
+            {
+                "demo.py": "def old(): return 1\n",
+                "b.py": 'from demo import old\n__all__ = ["old"]\n',
+                "consumer.py": "from b import old\nval = old()\n",
+            },
+        ),
+        (
+            "intermediate_destination_collision",
+            {
+                "demo.py": "def old(): return 1\n",
+                "b.py": "from demo import old\nfresh = 1\n",
+                "consumer.py": "from b import old\nval = old()\n",
+            },
+        ),
+    ]
+    for case_name, files in fail_closed_cases:
+        ws = tmp_path / case_name
+        ws.mkdir()
+        assert (
+            _rename_raw(
+                ws,
+                files,
+                ("demo.py", 0, 4) if "dunder_all_in_demo" not in case_name else ("demo.py", 1, 4),
+                "fresh",
+            )
+            is None
+        ), case_name

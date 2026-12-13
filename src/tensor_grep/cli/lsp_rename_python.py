@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from tensor_grep.cli.diff_impact_refs import (
+    _attribute_path,
     _import_module,
     _origin_modules,
 )
@@ -46,6 +47,17 @@ class ConfinedDocument:
     uri: str
     text: str
     raw_bytes: int | None = None
+
+
+@dataclass(frozen=True)
+class _ParsedPythonDoc:
+    key: str
+    doc: ConfinedDocument
+    tree: ast.Module
+    tokens: list[tuple[int, str, tuple[int, int], tuple[int, int]]]
+    lines: list[str]
+    name_tokens_by_line: dict[int, set[tuple[int, int]]]
+    origin_modules: set[str]
 
 
 def _is_confined_path(candidate: Path, root_resolved: Path) -> bool:
@@ -436,6 +448,137 @@ def _uses_attr_on_names(tree: ast.Module, names: set[str], symbol: str) -> bool:
     )
 
 
+def _has_unsafe_dunder_all(tree: ast.Module, symbol: str) -> bool:
+    stack: list[ast.AST] = list(tree.body)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if node.name == "__all__":
+                return True
+            stack.extend(node.decorator_list)
+            continue
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            if any((a.asname or a.name.split(".")[0]) == "__all__" for a in node.names):
+                return True
+            continue
+        tgt = (
+            node.targets[0]
+            if isinstance(node, ast.Assign) and len(node.targets) == 1
+            else (node.target if isinstance(node, ast.AnnAssign) else None)
+        )
+        if getattr(tgt, "id", None) == "__all__":
+            val = getattr(node, "value", None)
+            if val is not None and (
+                not isinstance(val, (ast.List, ast.Tuple))
+                or any(
+                    not isinstance(e, ast.Constant)
+                    or not isinstance(e.value, str)
+                    or e.value == symbol
+                    for e in val.elts
+                )
+            ):
+                return True
+            continue
+        if isinstance(node, ast.Name):
+            if node.id == "__all__" and isinstance(node.ctx, (ast.Store, ast.Del)):
+                return True
+        elif isinstance(node, ast.Attribute):
+            if node.attr == "__all__" or getattr(node.value, "id", None) == "__all__":
+                return True
+        elif isinstance(node, ast.Subscript):
+            if getattr(node.value, "id", None) == "__all__" and isinstance(
+                node.ctx, (ast.Store, ast.Del)
+            ):
+                return True
+        elif getattr(node, "name", None) == "__all__" or getattr(node, "rest", None) == "__all__":
+            return True
+        stack.extend(ast.iter_child_nodes(node))
+    return False
+
+
+def _expand_reexport_modules(
+    parsed_docs: list[_ParsedPythonDoc],
+    target_key: str,
+    target_modules: set[str],
+    broken_modules: set[str],
+    root_resolved: Path,
+    symbol: str,
+) -> set[str] | None:
+    export_modules = set(target_modules)
+    conditional: set[str] = set()
+    for _ in range(len(parsed_docs) + 1):
+        changed = False
+        for pdoc in parsed_docs:
+            if pdoc.key == target_key or not pdoc.origin_modules:
+                continue
+            direct_ids = {id(stmt) for stmt in pdoc.tree.body}
+            for stmt in _iter_module_level_stmts(pdoc.tree):
+                if not isinstance(stmt, ast.ImportFrom):
+                    continue
+                try:
+                    mod = _import_module(stmt, pdoc.doc.resolved_path, root_resolved)
+                except ValueError:
+                    return None
+                if mod is None or not any(
+                    (a.name == symbol and a.asname is None) or a.name == "*" for a in stmt.names
+                ):
+                    continue
+                dest = (
+                    (export_modules if id(stmt) in direct_ids else conditional)
+                    if mod in export_modules
+                    else (conditional if mod in conditional or mod in broken_modules else None)
+                )
+                if dest is not None and not pdoc.origin_modules <= dest:
+                    dest.update(pdoc.origin_modules)
+                    changed = True
+        if not changed:
+            break
+
+    unsafe = conditional | broken_modules
+    for pdoc in parsed_docs:
+        if (pdoc.origin_modules & export_modules) and _has_unsafe_dunder_all(pdoc.tree, symbol):
+            return None
+        if not unsafe:
+            continue
+        aliases: set[str] = set()
+        dotted: set[tuple[str, ...]] = set()
+        for node in ast.walk(pdoc.tree):
+            if isinstance(node, ast.ImportFrom):
+                try:
+                    mod = _import_module(node, pdoc.doc.resolved_path, root_resolved)
+                except ValueError:
+                    return None
+                if mod in unsafe and any(
+                    a.name == symbol or (a.name == "*" and pdoc.name_tokens_by_line)
+                    for a in node.names
+                ):
+                    return None
+                if mod is not None:
+                    aliases.update(
+                        a.asname or a.name
+                        for a in node.names
+                        if a.name != "*" and (f"{mod}.{a.name}" if mod else a.name) in unsafe
+                    )
+            elif isinstance(node, ast.Import):
+                for a in node.names:
+                    if a.name in unsafe:
+                        if a.asname is None and "." in a.name:
+                            dotted.add(tuple(a.name.split(".")))
+                        else:
+                            aliases.add(a.asname or a.name.split(".")[0])
+        if (aliases and _uses_attr_on_names(pdoc.tree, aliases, symbol)) or (
+            dotted
+            and any(
+                isinstance(n, ast.Attribute)
+                and n.attr == symbol
+                and _attribute_path(n.value) in dotted
+                for n in ast.walk(pdoc.tree)
+            )
+        ):
+            return None
+    return export_modules
+
+
 def plan_python_workspace_rename(
     *,
     workspace_root: Path,
@@ -462,11 +605,11 @@ def plan_python_workspace_rename(
         return None
 
     candidate_modules: set[str] = set()
-    for doc in candidate_docs.values():
-        candidate_modules.update(_normalize_origin_modules(root_resolved, doc.resolved_path))
-
-    spans_by_file: dict[str, dict[int, list[tuple[int, int]]]] = {}
+    parsed_docs: list[_ParsedPythonDoc] = []
+    broken_modules: set[str] = set()
     for current_key, doc in sorted(candidate_docs.items()):
+        origin_modules = _normalize_origin_modules(root_resolved, doc.resolved_path)
+        candidate_modules.update(origin_modules)
         tokens = _python_token_stream(doc.text)
         try:
             tree = ast.parse(doc.text)
@@ -479,16 +622,30 @@ def plan_python_workspace_rename(
                 or current_key == target_key
             ):
                 return None
+            broken_modules.update(origin_modules)
             continue
-
         lines = doc.text.split("\n")
-        name_tokens_by_line = _name_token_spans_by_line(tokens, symbol)
+        ntbl = _name_token_spans_by_line(tokens, symbol)
+        parsed_docs.append(
+            _ParsedPythonDoc(current_key, doc, tree, tokens, lines, ntbl, origin_modules)
+        )
+
+    export_modules = _expand_reexport_modules(
+        parsed_docs, target_key, target_modules, broken_modules, root_resolved, symbol
+    )
+    if export_modules is None:
+        return None
+
+    spans_by_file: dict[str, dict[int, list[tuple[int, int]]]] = {}
+    for pdoc in parsed_docs:
+        current_key, doc, tree = pdoc.key, pdoc.doc, pdoc.tree
+        tokens, lines, name_tokens_by_line = pdoc.tokens, pdoc.lines, pdoc.name_tokens_by_line
         is_target_file = current_key == target_key
         binding = _analyze_module_bindings(
             tree,
             current_path=doc.resolved_path,
             root_resolved=root_resolved,
-            target_modules=target_modules,
+            target_modules=export_modules,
             candidate_modules=candidate_modules,
             lines=lines,
             name_tokens_by_line=name_tokens_by_line,
