@@ -1556,7 +1556,7 @@ function Get-ChildItem {{
     )
     $target = if ($LiteralPath) {{ $LiteralPath }} else {{ $Path }}
     $res = Microsoft.PowerShell.Management\\Get-ChildItem @PSBoundParameters
-    if ($script:noopRemoveTarget -and $script:noopOnlyAfterCommit -and ($target -eq $script:noopRemoveTarget) -and @($res).Count -eq 0 -and -not (Test-Path -LiteralPath (Join-Path $target '.tg-activation-in-progress'))) {{
+    if ($script:noopRemoveTarget -and $script:noopOnlyAfterCommit -and ($target -like "$($script:noopRemoveTarget)*") -and @($res).Count -eq 0 -and -not (Test-Path -LiteralPath (Join-Path $target '.tg-activation-in-progress'))) {{
         Set-Content -LiteralPath (Join-Path $target 'blocked.txt') -Value 'keep' -NoNewline
     }}
     return $res
@@ -1938,7 +1938,7 @@ set +e
 bash -c '
 source "$1"; INSTALL_DIR="$2"; STAGING_INSTALL_DIR="$3"; BACKUP_INSTALL_DIR="$4"
 rm() {{ for arg in "$@"; do [ "$arg" = "$BACKUP_INSTALL_DIR" ] && [ ! -e "$BACKUP_INSTALL_DIR/.tg-activation-in-progress" ] && return 1; done; command rm "$@"; }}
-rmdir() {{ for arg in "$@"; do [ "$arg" = "$BACKUP_INSTALL_DIR" ] && [ ! -e "$BACKUP_INSTALL_DIR/.tg-activation-in-progress" ] && return 1; done; command rmdir "$@"; }}
+rmdir() {{ for arg in "$@"; do case "$arg" in "$BACKUP_INSTALL_DIR"*) [ ! -e "$arg/.tg-activation-in-progress" ] && return 1 ;; esac; done; command rmdir "$@"; }}
 commit_staged_install
 ' _ "$PREAMBLE_FILE" "$E_INST" "$E_STG" "$E_BAK"
 [ "$?" -ne 0 ] || {{ echo "FAIL E: expected post-commit backup rm failure" >&2; exit 1; }}

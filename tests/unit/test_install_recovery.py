@@ -1053,10 +1053,12 @@ rm() {
 }
 rmdir() {
     for arg in "$@"; do
-        if [ "$arg" = "$BACKUP_INSTALL_DIR" ]; then
-            printf 'do-not-delete' > "$BACKUP_INSTALL_DIR/raced.txt"
-            break
-        fi
+        case "$arg" in
+            "$BACKUP_INSTALL_DIR"*)
+                printf 'do-not-delete' > "$arg/raced.txt"
+                break
+                ;;
+        esac
     done
     command rmdir "$@"
 }
@@ -1090,10 +1092,12 @@ rm() {
 }
 rmdir() {
     for arg in "$@"; do
-        if [ "$arg" = "$BACKUP_INSTALL_DIR" ]; then
-            printf 'do-not-delete' > "$BACKUP_INSTALL_DIR/raced.txt"
-            break
-        fi
+        case "$arg" in
+            "$BACKUP_INSTALL_DIR"*)
+                printf 'do-not-delete' > "$arg/raced.txt"
+                break
+                ;;
+        esac
     done
     command rmdir "$@"
 }
@@ -1152,3 +1156,176 @@ if ($errMsg -notmatch 'not empty') {{ throw "Expected atomic Directory.Delete no
     )
     assert (bak / "raced.txt").read_text(encoding="utf-8") == "do-not-delete"
     assert (inst / ".venv" / "old.txt").read_text(encoding="utf-8") == "v1-venv"
+
+
+def test_install_sh_marker_updates_do_not_write_through_swapped_hardlink() -> None:
+    proc = _run_sh_snippet("""
+OUTSIDE="$WORK_ROOT/outside_secret.txt"
+printf 'DO-NOT-CLOBBER' > "$OUTSIDE"
+
+INSTALL_DIR="$WORK_ROOT/.tensor-grep"
+STAGING_INSTALL_DIR="$INSTALL_DIR.installing"
+BACKUP_INSTALL_DIR="$INSTALL_DIR.previous"
+mkdir -p "$INSTALL_DIR/.venv" "$INSTALL_DIR/bin"
+printf 'v1-venv' > "$INSTALL_DIR/.venv/old.txt"
+printf 'v1-bin' > "$INSTALL_DIR/bin/old.txt"
+seed_staging "$STAGING_INSTALL_DIR" "v2"
+
+mv() {
+    command mv "$@"
+    if [ "$1" = "$INSTALL_DIR/bin" ] && [ "$2" = "$BACKUP_INSTALL_DIR/bin" ]; then
+        command rm -f "$BACKUP_INSTALL_DIR/$ACTIVATION_MARKER_NAME"
+        ln "$OUTSIDE" "$BACKUP_INSTALL_DIR/$ACTIVATION_MARKER_NAME"
+    fi
+}
+commit_staged_install || true
+unset -f mv
+
+[ "$(cat "$OUTSIDE")" = "DO-NOT-CLOBBER" ] || {
+    echo "FAIL: marker update wrote through swapped hardlink into external file" >&2
+    exit 1
+}
+""")
+    _assert_sh_ok(proc)
+
+
+def test_install_sh_post_commit_cleanup_claims_and_revalidates_swapped_backup_symlink() -> None:
+    proc = _run_sh_snippet("""
+VICTIM="$WORK_ROOT/outside_victim"
+mkdir -p "$VICTIM/.venv"
+printf 'KEEP-ME' > "$VICTIM/.venv/precious.txt"
+
+INSTALL_DIR="$WORK_ROOT/.tensor-grep"
+STAGING_INSTALL_DIR="$INSTALL_DIR.installing"
+BACKUP_INSTALL_DIR="$INSTALL_DIR.previous"
+mkdir -p "$INSTALL_DIR/.venv" "$INSTALL_DIR/bin"
+printf 'v1-venv' > "$INSTALL_DIR/.venv/old.txt"
+printf 'v1-bin' > "$INSTALL_DIR/bin/old.txt"
+seed_staging "$STAGING_INSTALL_DIR" "v2"
+
+SWAPPED=0
+mv() {
+    if [ "$SWAPPED" -eq 0 ] && [ "$1" = "$BACKUP_INSTALL_DIR" ]; then
+        SWAPPED=1
+        command mv "$BACKUP_INSTALL_DIR" "$BACKUP_INSTALL_DIR.real"
+        MSYS=winsymlinks:nativestrict ln -s "$VICTIM" "$BACKUP_INSTALL_DIR" 2>/dev/null || ln -s "$VICTIM" "$BACKUP_INSTALL_DIR"
+    fi
+    command mv "$@"
+}
+rm() {
+    if [ "$SWAPPED" -eq 0 ] && [ "$1" = "-rf" ] && [ "$2" = "$BACKUP_INSTALL_DIR/.venv" ]; then
+        SWAPPED=1
+        command mv "$BACKUP_INSTALL_DIR" "$BACKUP_INSTALL_DIR.real"
+        MSYS=winsymlinks:nativestrict ln -s "$VICTIM" "$BACKUP_INSTALL_DIR" 2>/dev/null || ln -s "$VICTIM" "$BACKUP_INSTALL_DIR"
+    fi
+    command rm "$@"
+}
+if commit_staged_install; then
+    echo "FAIL: post-commit cleanup succeeded after backup dir was swapped for a symlink" >&2
+    exit 1
+fi
+unset -f mv rm
+
+[ "$(cat "$VICTIM/.venv/precious.txt" 2>/dev/null || true)" = "KEEP-ME" ] || {
+    echo "FAIL: post-commit cleanup recursively deleted external symlink target" >&2
+    exit 1
+}
+""")
+    _assert_sh_ok(proc)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows PowerShell execution")
+def test_install_ps1_marker_updates_do_not_write_through_swapped_hardlink(
+    tmp_path: Path,
+) -> None:
+    outside = tmp_path / "outside_secret.txt"
+    outside.write_text("DO-NOT-CLOBBER", encoding="utf-8")
+
+    inst = tmp_path / ".tensor-grep"
+    stg = tmp_path / ".tensor-grep.installing"
+    bak = tmp_path / ".tensor-grep.previous"
+    _seed_tree(inst, {".venv/old.txt": "v1-venv", "bin/old.txt": "v1-bin"})
+    _seed_tree(stg, {".venv/new.txt": "v2-venv", "bin/new.txt": "v2-bin"})
+
+    proc = _run_ps1_harness(
+        tmp_path,
+        f"""
+function Move-Item {{
+    [CmdletBinding()]
+    param(
+        [Parameter(ValueFromPipelineByPropertyName=$true)][string]$LiteralPath,
+        [Parameter(ValueFromPipelineByPropertyName=$true)][string]$Path,
+        [string]$Destination,
+        [switch]$Force
+    )
+    $src = if ($LiteralPath) {{ $LiteralPath }} else {{ $Path }}
+    Microsoft.PowerShell.Management\\Move-Item @PSBoundParameters
+    if ($src -eq '{inst}\\bin' -and $Destination -eq '{bak}\\bin') {{
+        $mp = Join-Path '{bak}' '.tg-activation-in-progress'
+        Microsoft.PowerShell.Management\\Remove-Item -LiteralPath $mp -Force
+        New-Item -ItemType HardLink -Path $mp -Target '{outside}' | Out-Null
+    }}
+}}
+try {{
+    Commit-StagedManagedInstall -installDir '{inst}' -stagingInstallDir '{stg}' -backupInstallDir '{bak}'
+}} catch {{
+    # Refusing the hardlink marker is also an acceptable fail-closed outcome.
+}}
+""",
+    )
+    assert proc.returncode == 0, (
+        f"pwsh failed (rc={proc.returncode}):\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    )
+    assert outside.read_text(encoding="utf-8") == "DO-NOT-CLOBBER"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows PowerShell execution")
+def test_install_ps1_post_commit_cleanup_claims_and_revalidates_swapped_backup_junction(
+    tmp_path: Path,
+) -> None:
+    victim = tmp_path / "outside_victim"
+    _seed_tree(victim, {".venv/precious.txt": "KEEP-ME"})
+
+    inst = tmp_path / ".tensor-grep"
+    stg = tmp_path / ".tensor-grep.installing"
+    bak = tmp_path / ".tensor-grep.previous"
+    bak_real = tmp_path / ".tensor-grep.previous.real"
+    _seed_tree(inst, {".venv/old.txt": "v1-venv", "bin/old.txt": "v1-bin"})
+    _seed_tree(stg, {".venv/new.txt": "v2-venv", "bin/new.txt": "v2-bin"})
+
+    proc = _run_ps1_harness(
+        tmp_path,
+        f"""
+$script:swapped = $false
+function Get-Item {{
+    [CmdletBinding()]
+    param(
+        [Parameter(ValueFromPipelineByPropertyName=$true)][string]$LiteralPath,
+        [Parameter(ValueFromPipelineByPropertyName=$true)][string]$Path,
+        [switch]$Force
+    )
+    $target = if ($LiteralPath) {{ $LiteralPath }} else {{ $Path }}
+    $res = Microsoft.PowerShell.Management\\Get-Item @PSBoundParameters
+    if (-not $script:swapped -and $target -eq '{bak}' -and $null -ne $res -and -not (Test-Path -LiteralPath (Join-Path '{bak}' '.tg-activation-in-progress')) -and (Test-Path -LiteralPath '{inst}\\.venv\\new.txt')) {{
+        $script:swapped = $true
+        [IO.Directory]::Move('{bak}', '{bak_real}')
+        New-Item -ItemType Junction -Path '{bak}' -Target '{victim}' | Out-Null
+    }}
+    return $res
+}}
+$failed = $false
+try {{
+    Commit-StagedManagedInstall -installDir '{inst}' -stagingInstallDir '{stg}' -backupInstallDir '{bak}'
+}} catch {{
+    $failed = $true
+}}
+if (-not $script:swapped) {{ throw "Test harness did not trigger post-commit backup junction swap" }}
+if (-not $failed) {{ throw "Post-commit cleanup succeeded after backup dir was swapped for a junction" }}
+""",
+    )
+    if bak.exists() or bak.is_symlink():
+        subprocess.run(["cmd", "/c", "rmdir", str(bak)], capture_output=True)
+    assert proc.returncode == 0, (
+        f"pwsh failed (rc={proc.returncode}):\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    )
+    assert (victim / ".venv" / "precious.txt").read_text(encoding="utf-8") == "KEEP-ME"
