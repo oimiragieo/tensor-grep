@@ -406,3 +406,109 @@ fn test_c3_f2_no_ignore_index_remains_fresh_after_ignore_rule_added() {
     assert_eq!(matches_mmap.len(), 1);
     assert!(matches_mmap[0].file.ends_with("a.txt"));
 }
+
+#[test]
+fn test_c3_f25_indexed_search_matches_lossy_utf8_identically_to_full_scan() {
+    let dir = tempdir().unwrap();
+    let bad_path = dir.path().join("bad.txt");
+    let literal_fffd_path = dir.path().join("literal_fffd.txt");
+    let clean_path = dir.path().join("clean.txt");
+    fs::write(&bad_path, b"a\xffb\n").unwrap();
+    fs::write(&literal_fffd_path, "a\u{FFFD}b\n".as_bytes()).unwrap();
+    fs::write(&clean_path, b"a_clean_b\n").unwrap();
+
+    let canonical_dir = fs::canonicalize(dir.path()).unwrap();
+    let mut scan_files = vec![
+        canonical_dir.join("bad.txt"),
+        canonical_dir.join("clean.txt"),
+        canonical_dir.join("literal_fffd.txt"),
+    ];
+    scan_files.sort();
+
+    let index_path = dir.path().join(".tg_index");
+    let mmap_path = mmap_index_path(&index_path);
+    let idx = TrigramIndex::build(dir.path()).unwrap();
+    idx.save(&index_path).unwrap();
+    let anchored_dir = ensure_dir_anchored(dir.path()).unwrap();
+    MmapIndex::save_from_trigram_index_anchored(
+        &idx,
+        &anchored_dir,
+        mmap_path.file_name().unwrap(),
+    )
+    .unwrap();
+    let mmap_idx = MmapIndex::open_confined(&mmap_path).unwrap();
+
+    let collect_full_scan = |pattern: &str, ignore_case: bool, fixed_strings: bool| {
+        let matcher = query::SearchMatcher::new(pattern, ignore_case, fixed_strings).unwrap();
+        let binary_matcher =
+            crate::native_search::index_binary_matcher(pattern, ignore_case, fixed_strings);
+        let mut expected = Vec::new();
+        for path in &scan_files {
+            let (file_matches, _) =
+                query::collect_matches(path, None, &matcher, &binary_matcher).unwrap();
+            for m in file_matches {
+                expected.push((m.file, m.line, m.text));
+            }
+        }
+        expected.sort();
+        expected
+    };
+
+    for (ignore_case, fixed_strings) in [(false, true), (true, true), (false, false), (true, false)]
+    {
+        let expected = collect_full_scan("a\u{FFFD}b", ignore_case, fixed_strings);
+        assert_eq!(expected.len(), 2);
+        assert!(expected.iter().any(|(f, _, _)| f.ends_with("bad.txt")));
+        assert!(expected
+            .iter()
+            .any(|(f, _, _)| f.ends_with("literal_fffd.txt")));
+        assert!(!expected.iter().any(|(f, _, _)| f.ends_with("clean.txt")));
+
+        let mut actual_idx: Vec<_> = idx
+            .search("a\u{FFFD}b", ignore_case, fixed_strings)
+            .unwrap()
+            .into_iter()
+            .map(|m| (m.file, m.line, m.text))
+            .collect();
+        actual_idx.sort();
+        assert_eq!(
+            actual_idx, expected,
+            "TrigramIndex mismatch for ignore_case={ignore_case}, fixed_strings={fixed_strings}"
+        );
+
+        let (mmap_matches, _) = mmap_idx
+            .search_with_binary_matches("a\u{FFFD}b", ignore_case, fixed_strings)
+            .unwrap();
+        let mut actual_mmap: Vec<_> = mmap_matches
+            .into_iter()
+            .map(|m| (m.file, m.line, m.text))
+            .collect();
+        actual_mmap.sort();
+        assert_eq!(
+            actual_mmap, expected,
+            "MmapIndex mismatch for ignore_case={ignore_case}, fixed_strings={fixed_strings}"
+        );
+    }
+
+    // Positive control: valid ASCII literal matches only clean.txt.
+    let expected_clean = collect_full_scan("a_clean_b", false, true);
+    assert_eq!(expected_clean.len(), 1);
+    assert!(expected_clean[0].0.ends_with("clean.txt"));
+
+    let actual_clean_idx: Vec<_> = idx
+        .search("a_clean_b", false, true)
+        .unwrap()
+        .into_iter()
+        .map(|m| (m.file, m.line, m.text))
+        .collect();
+    assert_eq!(actual_clean_idx, expected_clean);
+
+    let (clean_mmap, _) = mmap_idx
+        .search_with_binary_matches("a_clean_b", false, true)
+        .unwrap();
+    let actual_clean_mmap: Vec<_> = clean_mmap
+        .into_iter()
+        .map(|m| (m.file, m.line, m.text))
+        .collect();
+    assert_eq!(actual_clean_mmap, expected_clean);
+}

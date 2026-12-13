@@ -17,6 +17,13 @@ pub(crate) fn ascii_byte_has_non_ascii_simple_fold(byte: u8) -> bool {
 }
 
 pub(crate) fn safe_prefilter_trigrams(literal: &[u8], ignore_case: bool) -> Option<Vec<[u8; 3]>> {
+    // Raw-byte postings lack U+FFFD UTF-8 trigrams for lossy-decoded invalid UTF-8 lines.
+    let Ok(text) = std::str::from_utf8(literal) else {
+        return None;
+    };
+    if text.contains('\u{FFFD}') {
+        return None;
+    }
     if !ignore_case {
         if literal.len() < super::TRIGRAM_LEN {
             return None;

@@ -94,3 +94,14 @@ fn search_matcher_fixed_ignore_case_uses_unicode_simple_case_folding() {
     let cafe_ci = SearchMatcher::new("café", true, true).unwrap();
     assert!(cafe_ci.is_match("Bienvenue au CAFÉ"));
 }
+
+#[test]
+fn test_c3_f25_prefilter_disables_trigrams_for_replacement_char_literals() {
+    assert_eq!(fixed_string_prefilter_trigrams("a\u{FFFD}b", false), None);
+    assert_eq!(fixed_string_prefilter_trigrams("\u{FFFD}", false), None);
+    assert_eq!(fixed_string_prefilter_trigrams("a\u{FFFD}b", true), None);
+    assert_eq!(safe_prefilter_trigrams(b"a\xffb", false), None);
+
+    assert!(fixed_string_prefilter_trigrams("needle", false).is_some());
+    assert!(fixed_string_prefilter_trigrams("caf\u{00E9}", false).is_some());
+}
