@@ -308,14 +308,14 @@ def _spec_for_path_ensured(file_path: str) -> lang_registry.LanguageSpec | None:
 
 
 def _ts_inside_non_code(node: Any) -> bool:
-    parent = getattr(node, "parent", None)
-    while parent is not None:
-        parent_type = str(getattr(parent, "type", ""))
-        if parent_type in _TS_INTERPOLATION_ANCESTORS:
+    cur: Any = node
+    while cur is not None:
+        cur_type = str(getattr(cur, "type", ""))
+        if cur_type in _TS_INTERPOLATION_ANCESTORS:
             return False
-        if parent_type in _TS_NON_CODE_ANCESTORS:
+        if cur_type in _TS_NON_CODE_ANCESTORS:
             return True
-        parent = getattr(parent, "parent", None)
+        cur = getattr(cur, "parent", None)
     return False
 
 
@@ -451,7 +451,7 @@ def _iter_ts_code_leaves(
     root: Any,
     source_bytes: bytes,
     lines: list[str],
-    node_types: frozenset[str],
+    node_types: frozenset[str] | None = None,
 ) -> list[tuple[Any, str, str, int, int, int]] | None:
     leaves: list[tuple[Any, str, str, int, int, int]] = []
     stack: list[Any] = [root]
@@ -461,7 +461,7 @@ def _iter_ts_code_leaves(
             stack.extend(reversed(node.children))
             continue
         node_type = str(node.type)
-        if node_type not in node_types:
+        if node_types is not None and node_type not in node_types:
             continue
         start_row, start_byte_col = node.start_point
         end_row, end_byte_col = node.end_point
@@ -548,7 +548,7 @@ def _classify_tree_sitter_symbol(
         return _TreeSitterClassification({}, {}, True)
 
     lines = source_text.split("\n")
-    leaves = _iter_ts_code_leaves(tree.root_node, source_bytes, lines, _TS_NODE_TYPES)
+    leaves = _iter_ts_code_leaves(tree.root_node, source_bytes, lines, None)
     if leaves is None:
         return None
     binding_spans: dict[int, list[tuple[int, int]]] = {}
@@ -556,10 +556,12 @@ def _classify_tree_sitter_symbol(
     declaration_count, ambiguous = 0, False
     for node, node_type, text, start_row, start_byte_col, end_byte_col in leaves:
         leaf_key = text.lower() if case_insensitive else text
+        if leaf_key != sym_key and not (check_new and leaf_key == new_key):
+            continue
         parent = getattr(node, "parent", None)
         parent_type = str(getattr(parent, "type", "")) if parent is not None else ""
         if _TS_AMBIGUOUS_SHORTHAND_NODE_TYPES & {node_type, parent_type}:
-            ambiguous = ambiguous or leaf_key == sym_key or (check_new and leaf_key == new_key)
+            ambiguous = True
             continue
         is_jsx = (
             parent is not None
@@ -571,7 +573,9 @@ def _classify_tree_sitter_symbol(
             if is_jsx and leaf_key == sym_key and text[:1].isupper() and not new_name[:1].isupper():
                 ambiguous = True
                 continue
-            if leaf_key == new_key and not is_member and node_type in _TS_BINDING_NODE_TYPES:
+            if leaf_key == new_key and (
+                not is_member or _ts_is_global_member(parent, source_bytes)
+            ):
                 ambiguous = True
                 continue
         if leaf_key != sym_key:
@@ -596,6 +600,8 @@ def _classify_tree_sitter_symbol(
                 binding_spans.setdefault(start_row, []).append((start_cp, end_cp))
             else:
                 ambiguous = True
+        else:
+            ambiguous = True
     if (
         check_new
         and not ambiguous

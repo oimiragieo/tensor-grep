@@ -1873,3 +1873,62 @@ def test_c2_b4_r5_closed_world_rejects_non_generic_binders_across_languages(tmp_
     ws_ok.mkdir()
     applied = _rename(ws_ok, {"app.ts": ts_ok}, ("app.ts", 0, 6), "fresh", language_id="javascript")
     assert applied["app.ts"] == "class fresh {}\nconst x: fresh = new fresh();\n"
+
+
+def test_c2_b4_r6_closed_world_leaves_reject_implicit_parameter_and_namespace_collisions(
+    tmp_path: Path,
+) -> None:
+    cs_capture = (
+        "class A {\n"
+        "  static int old() => 1;\n"
+        "  void F() {\n"
+        "    System.Func<int,int> q = fresh => old();\n"
+        "    System.Console.WriteLine(old());\n"
+        "  }\n"
+        "}\n"
+    )
+    cs_entries = [
+        {"line": 2, "kind": "function"},
+        {"line": 4, "kind": "reference"},
+        {"line": 5, "kind": "reference"},
+    ]
+    assert (
+        lsp_rename_spans.extract_verified_file_symbol_spans(
+            cs_capture, str(tmp_path / "A.cs"), "old", cs_entries, new_name="fresh"
+        )
+        is None
+    )
+
+    cs_shadow = (
+        "class A {\n"
+        "  static int old() => 1;\n"
+        "  void F() {\n"
+        "    System.Func<int,int> q = old => old + 1;\n"
+        "    System.Console.WriteLine(old());\n"
+        "  }\n"
+        "}\n"
+    )
+    assert (
+        lsp_rename_spans.extract_verified_file_symbol_spans(
+            cs_shadow, str(tmp_path / "B.cs"), "old", cs_entries, new_name="fresh"
+        )
+        is None
+    )
+
+    cpp_ns = "namespace fresh { int x; }\nint old() { return 1; }\nint g() { return old(); }\n"
+    cpp_entries = [{"line": 2, "kind": "function"}, {"line": 3, "kind": "reference"}]
+    assert (
+        lsp_rename_spans.extract_verified_file_symbol_spans(
+            cpp_ns, str(tmp_path / "a.cpp"), "old", cpp_entries, new_name="fresh"
+        )
+        is None
+    )
+
+    # Positive control: property access `obj.fresh` does not collide with renaming function `old -> fresh`.
+    js_ok = "function old() { return 1; }\nconst o = { fresh: 2 };\nconst v = o.fresh + old();\n"
+    ws_ok = tmp_path / "js_prop_ok"
+    ws_ok.mkdir()
+    applied = _rename(ws_ok, {"app.js": js_ok}, ("app.js", 0, 9), "fresh", language_id="javascript")
+    assert applied["app.js"] == (
+        "function fresh() { return 1; }\nconst o = { fresh: 2 };\nconst v = o.fresh + fresh();\n"
+    )
