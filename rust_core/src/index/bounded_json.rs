@@ -748,6 +748,7 @@ pub(super) fn from_serializable(
         root: PathBuf::new(),
         canonical_root: PathBuf::new(),
         tree_fingerprint: 0,
+        sampled_file_hashes: HashMap::new(),
         files: s.files,
         file_trigrams,
         postings,

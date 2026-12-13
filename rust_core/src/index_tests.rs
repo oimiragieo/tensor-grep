@@ -1132,7 +1132,7 @@ fn test_m17_f2_load_rejects_unconfined_entry_paths() {
     // postings section (trigram_count = 0) that the success path requires.
     let (mut buf, _) = craft_v6_index_header(1);
     append_crafted_entry(&mut buf, b"sub/a.txt");
-    buf.extend_from_slice(&0u32.to_le_bytes()); // trigram_count = 0
+    buf.extend_from_slice(&[0u8; 8]); // trigram_count = 0, sampled_count = 0
     fs::write(&index_path, &buf).unwrap();
     let loaded = TrigramIndex::load(&index_path).unwrap();
     assert_eq!(loaded.file_count(), 1);

@@ -126,6 +126,26 @@ pub(super) fn bincode_serialize(index: &TrigramIndex) -> Result<Vec<u8>> {
         }
     }
 
+    let mut sampled_entries: Vec<(&PathBuf, u64)> = index
+        .sampled_file_hashes
+        .iter()
+        .map(|(path, &hash)| (path, hash))
+        .collect();
+    sampled_entries.sort_by_key(|(a, _)| *a);
+    buf.extend_from_slice(&(sampled_entries.len() as u32).to_le_bytes());
+    for (rel_path, hash) in sampled_entries {
+        let path_str = rel_path.to_str().ok_or_else(|| {
+            anyhow::anyhow!(
+                "sampled file hash path is not valid UTF-8: {}",
+                rel_path.display()
+            )
+        })?;
+        let path_bytes = path_str.as_bytes();
+        buf.extend_from_slice(&(path_bytes.len() as u32).to_le_bytes());
+        buf.extend_from_slice(path_bytes);
+        buf.extend_from_slice(&hash.to_le_bytes());
+    }
+
     Ok(buf)
 }
 
@@ -247,6 +267,33 @@ pub(super) fn bincode_deserialize_with_budget(
         postings.insert(trigram, entries);
     }
 
+    let mut sampled_file_hashes = HashMap::new();
+    let sampled_count = read_u32_le(data, &mut pos)? as usize;
+    if sampled_count > TREE_FINGERPRINT_TOP_LEVEL_CAP {
+        anyhow::bail!(
+            "sampled file hash count {} exceeds cap {}",
+            sampled_count,
+            TREE_FINGERPRINT_TOP_LEVEL_CAP
+        );
+    }
+    bounded_json::ensure_count_fits(sampled_count, 12, data, pos, "sampled file hashes")?;
+    for _ in 0..sampled_count {
+        let path_len = read_u32_le(data, &mut pos)? as usize;
+        let path_str = std::str::from_utf8(read_exact(data, &mut pos, path_len)?)
+            .with_context(|| "sampled file hash path is not valid UTF-8")?;
+        budget.charge(
+            path_str.len().saturating_add(1).saturating_mul(2),
+            "sampled file hash paths",
+        )?;
+        let path = PathBuf::from(path_str);
+        validate_entry_rel_path(&path)?;
+        let hash = read_u64_le(data, &mut pos)?;
+        budget.reserve_hash_entry(&mut sampled_file_hashes, "sampled file hash map")?;
+        if sampled_file_hashes.insert(path, hash).is_some() {
+            anyhow::bail!("duplicate sampled file hash entry in binary index");
+        }
+    }
+
     if pos != data.len() {
         anyhow::bail!("index file contains trailing data");
     }
@@ -259,6 +306,7 @@ pub(super) fn bincode_deserialize_with_budget(
         root: canonical_root.clone(),
         canonical_root,
         tree_fingerprint,
+        sampled_file_hashes,
         files,
         file_trigrams,
         postings,

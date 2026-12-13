@@ -1119,3 +1119,86 @@ fn test_m17_f3_index_output_uses_query_root_spelling() {
         "the canonical absolute tree path must not leak into output: stdout={stdout}"
     );
 }
+
+#[test]
+fn test_c3_f1_cli_index_search_matches_after_metadata_preserving_swap() {
+    let dir = tempdir().unwrap();
+    let a_path = dir.path().join("a.txt");
+    let keep_path = dir.path().join("keep.txt");
+    fs::write(&a_path, "alpha\n").unwrap();
+    fs::write(&keep_path, "steady\n").unwrap();
+    let orig_mtime = fs::metadata(&a_path).unwrap().modified().unwrap();
+
+    let build = tg()
+        .arg("search")
+        .arg("--index")
+        .arg("-F")
+        .arg("alpha")
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "initial build failed: stderr={}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    assert!(String::from_utf8_lossy(&build.stdout).contains("alpha"));
+
+    // Metadata-preserving swap: identical size & mtime
+    fs::write(&a_path, "bravo\n").unwrap();
+    let file = fs::OpenOptions::new().write(true).open(&a_path).unwrap();
+    file.set_times(fs::FileTimes::new().set_modified(orig_mtime))
+        .unwrap();
+    drop(file);
+
+    // Query 1: triggers incremental rebuild
+    let query1 = tg()
+        .arg("search")
+        .arg("--index")
+        .arg("-F")
+        .arg("bravo")
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        query1.status.success(),
+        "first post-swap search must exit 0: stderr={} stdout={}",
+        String::from_utf8_lossy(&query1.stderr),
+        String::from_utf8_lossy(&query1.stdout)
+    );
+    assert!(String::from_utf8_lossy(&query1.stdout).contains("bravo"));
+
+    // Query 2: warm mmap reload
+    let query2 = tg()
+        .arg("search")
+        .arg("--index")
+        .arg("-F")
+        .arg("bravo")
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        query2.status.success(),
+        "warm post-swap search must exit 0: stderr={} stdout={}",
+        String::from_utf8_lossy(&query2.stderr),
+        String::from_utf8_lossy(&query2.stdout)
+    );
+    assert!(String::from_utf8_lossy(&query2.stdout).contains("bravo"));
+
+    // Old needle must no longer match
+    let old_query = tg()
+        .arg("search")
+        .arg("--index")
+        .arg("-F")
+        .arg("alpha")
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        old_query.status.code(),
+        Some(1),
+        "stale alpha must exit 1: stdout={} stderr={}",
+        String::from_utf8_lossy(&old_query.stdout),
+        String::from_utf8_lossy(&old_query.stderr)
+    );
+}

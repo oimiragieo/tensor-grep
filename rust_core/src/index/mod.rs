@@ -134,6 +134,8 @@ pub struct TrigramIndex {
     canonical_root: PathBuf,
     /// Fingerprint of sampled root files, catching content swaps that preserve metadata.
     tree_fingerprint: u64,
+    /// Per-sampled-file 64-bit content hashes so incremental rebuilds invalidate swapped files.
+    sampled_file_hashes: HashMap<PathBuf, u64>,
     files: Vec<FileEntry>,
     file_trigrams: Vec<FileTrigramHits>,
     postings: HashMap<[u8; 3], Vec<PostingEntry>>,
@@ -171,9 +173,11 @@ impl TrigramIndex {
 }
 
 const INDEX_MAGIC: &[u8; 4] = b"TGI\x00";
-// Bumped 6 -> 7 (F3 CRLF parity): trigram extraction no longer strips `\r` before `\n`,
-// matching cold native search (`strip_native_line_terminator`) and `rg` so `\r` is preserved
-// in line trigrams and matched line text. Any v6 index fails the version gate and rebuilds
+// Bumped 7 -> 8 (C3-F1): persist per-sampled-file 64-bit content hashes after postings
+// so incremental rebuilds invalidate metadata-preserving content swaps instead of reusing
+// stale postings. Previous bump 6 -> 7 (F3 CRLF parity): trigram extraction no longer strips
+// `\r` before `\n`, matching cold native search (`strip_native_line_terminator`) and `rg` so `\r` is preserved
+// in line trigrams and matched line text. Any v7/v6 index fails the version gate and rebuilds
 // automatically. Previous bump 5 -> 6 (audit M17 gate): the wire no longer carries the
 // build-spelling `root` (loaded indices carry only the canonical root -- M17 F2), adds the
 // `tree_fingerprint` u64 (F1), and the canonical root is strict UTF-8 in both directions (F5).
@@ -184,7 +188,7 @@ const INDEX_MAGIC: &[u8; 4] = b"TGI\x00";
 // added the no_ignore byte.
 // pub so the wire-format tests (tests/test_index.rs) pin the CURRENT version, not a stale
 // hardcoded literal that silently goes wrong on the next bump (A27-twin / provenance rules).
-pub const INDEX_FORMAT_VERSION: u8 = 7;
+pub const INDEX_FORMAT_VERSION: u8 = 8;
 
 mod codec;
 use codec::*;
@@ -344,7 +348,15 @@ pub(crate) fn metadata_mtime_ns(meta: &fs::Metadata, path: &Path) -> Result<u128
 }
 
 pub(crate) fn compute_tree_fingerprint(canonical_root: &Path, no_ignore: bool) -> Result<u64> {
+    compute_tree_fingerprint_details(canonical_root, no_ignore).map(|(fp, _)| fp)
+}
+
+pub(crate) fn compute_tree_fingerprint_details(
+    canonical_root: &Path,
+    no_ignore: bool,
+) -> Result<(u64, HashMap<PathBuf, u64>)> {
     let mut hasher = Sha256::new();
+    let mut sampled_hashes = HashMap::new();
     let mut builder = index_walker(canonical_root, no_ignore);
     builder.max_depth(Some(1));
     let mut names: Vec<PathBuf> = file_paths_from_walk(canonical_root, builder.build())?
@@ -372,13 +384,17 @@ pub(crate) fn compute_tree_fingerprint(canonical_root: &Path, no_ignore: bool) -
         hasher.update(meta.len().to_le_bytes());
         hasher.update(metadata_mtime_ns(&meta, &entry)?.to_le_bytes());
         // Content hashing detects sampled edits that preserve size and mtime.
+        let mut file_hasher = Sha256::new();
         let mut file = File::open(&entry)
             .with_context(|| format!("failed to open fingerprint file {}", entry.display()))?;
         let mut chunk = [0u8; 64 * 1024];
         loop {
             match file.read(&mut chunk) {
                 Ok(0) => break,
-                Ok(n) => hasher.update(&chunk[..n]),
+                Ok(n) => {
+                    hasher.update(&chunk[..n]);
+                    file_hasher.update(&chunk[..n]);
+                }
                 Err(error) => {
                     return Err(error).with_context(|| {
                         format!("failed to read fingerprint file {}", entry.display())
@@ -386,13 +402,22 @@ pub(crate) fn compute_tree_fingerprint(canonical_root: &Path, no_ignore: bool) -
                 }
             }
         }
+        let rel_path = relativize_entry(&entry, canonical_root)?;
+        let file_digest = file_hasher.finalize();
+        let file_hash = u64::from_le_bytes(
+            file_digest[..8]
+                .try_into()
+                .expect("SHA-256 digest has >= 8 bytes"),
+        );
+        sampled_hashes.insert(rel_path, file_hash);
     }
     let digest = hasher.finalize();
-    Ok(u64::from_le_bytes(
+    let fingerprint = u64::from_le_bytes(
         digest[..8]
             .try_into()
             .expect("SHA-256 digest has >= 8 bytes"),
-    ))
+    );
+    Ok((fingerprint, sampled_hashes))
 }
 
 impl TrigramIndex {
@@ -452,12 +477,14 @@ impl TrigramIndex {
         }
         normalize_postings(&mut postings);
 
-        let tree_fingerprint = compute_tree_fingerprint(&canonical_root, no_ignore)?;
+        let (tree_fingerprint, sampled_file_hashes) =
+            compute_tree_fingerprint_details(&canonical_root, no_ignore)?;
 
         Ok(Self {
             root: canonical_root.clone(),
             canonical_root,
             tree_fingerprint,
+            sampled_file_hashes,
             files: file_entries,
             file_trigrams,
             postings,
@@ -498,6 +525,8 @@ impl TrigramIndex {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        let (new_tree_fingerprint, new_sampled_hashes) =
+            compute_tree_fingerprint_details(&canonical_root, no_ignore)?;
         let current_paths: HashMap<&Path, &FileEntry> = current_entries
             .iter()
             .map(|entry| (entry.path.as_path(), entry))
@@ -518,7 +547,17 @@ impl TrigramIndex {
             match active_files.get(entry.path.as_path()) {
                 Some(&file_id) => {
                     let existing = &self.files[file_id];
-                    if existing.mtime_ns == entry.mtime_ns && existing.size == entry.size {
+                    let metadata_matches =
+                        existing.mtime_ns == entry.mtime_ns && existing.size == entry.size;
+                    let content_valid = if !metadata_matches {
+                        false
+                    } else if let Some(&new_hash) = new_sampled_hashes.get(&entry.path) {
+                        self.sampled_file_hashes.get(&entry.path) == Some(&new_hash)
+                    } else {
+                        !(self.sampled_file_hashes.is_empty()
+                            && new_tree_fingerprint != self.tree_fingerprint)
+                    };
+                    if content_valid {
                         stats.reused_files += 1;
                     } else {
                         stats.modified_files += 1;
@@ -610,7 +649,8 @@ impl TrigramIndex {
         normalize_affected_postings(&mut self.postings, &affected_trigrams);
         self.root = canonical_root.clone();
         self.canonical_root = canonical_root;
-        self.tree_fingerprint = compute_tree_fingerprint(&self.canonical_root, no_ignore)?;
+        self.tree_fingerprint = new_tree_fingerprint;
+        self.sampled_file_hashes = new_sampled_hashes;
         self.no_ignore = no_ignore;
 
         Ok(IncrementalUpdateResult { index: self, stats })
@@ -1308,3 +1348,7 @@ pub(crate) fn extract_trigrams(pattern: &[u8]) -> Vec<[u8; 3]> {
 #[cfg(test)]
 #[path = "../index_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../index_freshness_tests.rs"]
+mod freshness_tests;
