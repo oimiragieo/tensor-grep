@@ -326,6 +326,17 @@ fn strip_native_line_terminator(line: &[u8]) -> &[u8] {
     line.strip_suffix(b"\n").unwrap_or(line)
 }
 
+fn strip_native_line_terminator_for_config<'a>(
+    config: &NativeSearchConfig,
+    line: &'a [u8],
+) -> &'a [u8] {
+    if config.null_data {
+        line.strip_suffix(b"\0").unwrap_or(line)
+    } else {
+        strip_native_line_terminator(line)
+    }
+}
+
 /// Produce the exact bytes to write for a matched line using a precompiled `RegexMatcher`,
 /// applying `--replace` only when the line is valid UTF-8. A line that is not valid UTF-8
 /// passes through completely unmodified -- `--replace` combined with binary/Latin-1 content has
@@ -603,7 +614,7 @@ impl ParallelWalkWorker {
         let output_buffer = &mut self.output_buffer;
         let matcher = &self.matcher;
         let mut sink = BinaryAwareSink::new(Bytes(|line_number, line| {
-            let trimmed_line = strip_native_line_terminator(line);
+            let trimmed_line = strip_native_line_terminator_for_config(&self.config, line);
             let rendered_bytes = render_native_matched_line_bytes_with_matcher(
                 matcher,
                 self.config.replace.as_deref(),
@@ -667,12 +678,20 @@ impl ParallelWalkWorker {
         let path_buf = path.to_path_buf();
         let search_path = self.search_path.clone();
         let output_buffer = &mut self.output_buffer;
+        let matcher = &self.matcher;
         let mut sink = BinaryAwareSink::new(Bytes(|line_number, line| {
-            let trimmed_line = strip_native_line_terminator(line);
+            let trimmed_line = strip_native_line_terminator_for_config(&self.config, line);
+            let rendered_bytes = render_native_matched_line_bytes_with_matcher(
+                matcher,
+                self.config.replace.as_deref(),
+                trimmed_line,
+            )
+            .map_err(sink_io_error)?
+            .into_owned();
             let matched = NativeSearchMatch {
                 path: path_buf.clone(),
                 line_number: Some(line_number),
-                raw: trimmed_line.to_vec(),
+                raw: rendered_bytes,
             };
             append_ndjson_match_bytes(output_buffer, &self.config, &search_path, &matched)
                 .map_err(sink_io_error)?;
@@ -789,14 +808,16 @@ impl Drop for ParallelWalkWorker {
 struct CollectingSink<S> {
     inner: S,
     path: PathBuf,
+    null_data: bool,
     matches: Vec<NativeSearchMatch>,
 }
 
 impl<S> CollectingSink<S> {
-    fn new(inner: S, path: PathBuf) -> Self {
+    fn new(inner: S, path: PathBuf, null_data: bool) -> Self {
         Self {
             inner,
             path,
+            null_data,
             matches: Vec::new(),
         }
     }
@@ -814,7 +835,8 @@ where
 
     fn matched(&mut self, searcher: &Searcher, mat: &SinkMatch<'_>) -> Result<bool, Self::Error> {
         let keep_going = self.inner.matched(searcher, mat)?;
-        self.matches.push(native_match_from_sink(&self.path, mat));
+        self.matches
+            .push(native_match_from_sink(&self.path, mat, self.null_data));
         Ok(keep_going)
     }
 

@@ -38,7 +38,9 @@ fn build_pattern_attribution_matchers(
             builder.case_insensitive(case_insensitive);
             builder.fixed_strings(config.fixed_strings);
             builder.word(config.word_boundary);
-            if config.crlf {
+            if config.null_data {
+                builder.line_terminator(Some(b'\0'));
+            } else if config.crlf {
                 builder.crlf(true);
             }
             builder.build(pattern).map_err(|err| anyhow::anyhow!(err))
@@ -688,5 +690,87 @@ mod tests {
         assert_eq!(matches[1].line, 2);
         assert_eq!(matches[1].text.as_deref(), Some("  X>ok</p>"));
         assert_eq!(matches[1].pattern_id, Some(1));
+    }
+
+    #[test]
+    fn multi_pattern_null_data_strips_nul_terminator_for_replace_and_attribution() {
+        let dir = tempfile::tempdir().expect("fixture directory must be created");
+        let path = dir.path().join("records.dat");
+        std::fs::write(&path, b"header\0Google\0trailer\0").expect("fixture must be written");
+        let config = NativeSearchConfig {
+            pattern: "^Google$".to_string(),
+            paths: vec![path],
+            null_data: true,
+            replace: Some("X".to_string()),
+            json: true,
+            ..NativeSearchConfig::default()
+        };
+
+        let (matches, incomplete_paths, binary_match_files) = collect_native_multi_pattern_matches(
+            &["^Google$".to_string(), "^Other$".to_string()],
+            config,
+        )
+        .expect("multi-pattern null-data search must complete");
+
+        assert_eq!(incomplete_paths, Some(0));
+        assert_eq!(binary_match_files, 0);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].line, 2);
+        assert_eq!(matches[0].text.as_deref(), Some("X"));
+        assert_eq!(matches[0].pattern_id, Some(0));
+    }
+
+    #[test]
+    fn native_search_config_for_command_copies_null_data_and_executes_without_binary_quit() {
+        use crate::cli_app::{native_search_config_for_command, CommandCli, Commands};
+        use clap::Parser as _;
+        use tensor_grep_rs::routing::{BackendSelection, RoutingDecision};
+
+        let dir = tempfile::tempdir().expect("fixture directory must be created");
+        let path = dir.path().join("records.dat");
+        std::fs::write(&path, b"header\0Google\0trailer\0").expect("fixture must be written");
+        let path_str = path.to_string_lossy().to_string();
+        let parsed = CommandCli::try_parse_from([
+            "tg",
+            "search",
+            "--cpu",
+            "--json",
+            "--null-data",
+            "--replace",
+            "X",
+            "^Google$",
+            &path_str,
+        ])
+        .expect("SearchArgs should parse --null-data");
+        let Commands::Search(args) = parsed.command else {
+            panic!("expected Search command");
+        };
+        let mut config = native_search_config_for_command(
+            &args,
+            "^Google$",
+            std::slice::from_ref(&path_str),
+            false,
+            RoutingDecision {
+                selection: BackendSelection::NativeCpu,
+                reason: "force_cpu",
+                allow_rg_fallback: false,
+            },
+        );
+        assert!(
+            config.null_data,
+            "native_search_config_for_command must preserve null_data"
+        );
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        config.output_target = NativeOutputTarget::Buffer(Arc::clone(&buffer));
+
+        let stats = tensor_grep_rs::native_search::run_native_search(config)
+            .expect("native null-data search must succeed");
+        let payload: serde_json::Value =
+            serde_json::from_slice(&buffer.lock().expect("buffer lock")).expect("valid json");
+
+        assert_eq!(stats.skipped_binary_files, 0);
+        assert_eq!(stats.total_matches, 1);
+        assert_eq!(payload["matches"][0]["line"], serde_json::json!(2));
+        assert_eq!(payload["matches"][0]["text"], serde_json::json!("X"));
     }
 }

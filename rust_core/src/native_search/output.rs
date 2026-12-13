@@ -10,7 +10,7 @@ pub(super) fn search_file_collect_matches_with_searcher(
     let path_buf = path.to_path_buf();
     let mut matches = Vec::new();
     let mut sink = BinaryAwareSink::new(Bytes(|line_number, line| {
-        let trimmed_line = strip_native_line_terminator(line);
+        let trimmed_line = strip_native_line_terminator_for_config(config, line);
         let rendered_bytes = render_native_matched_line_bytes_with_matcher(
             matcher,
             config.replace.as_deref(),
@@ -54,7 +54,7 @@ pub(super) fn search_file_ndjson_with_searcher(
     let path_buf = path.to_path_buf();
     let search_path = display_search_path(&config.paths);
     let mut sink = BinaryAwareSink::new(Bytes(|line_number, line| {
-        let trimmed_line = strip_native_line_terminator(line);
+        let trimmed_line = strip_native_line_terminator_for_config(config, line);
         let rendered_bytes = render_native_matched_line_bytes_with_matcher(
             matcher,
             config.replace.as_deref(),
@@ -210,15 +210,27 @@ pub(super) fn append_standard_match_bytes(
         write!(bytes, "{line_number}:")?;
     }
     bytes.extend_from_slice(text);
-    bytes.push(b'\n');
+    bytes.push(if config.null_data { b'\0' } else { b'\n' });
     Ok(())
 }
 
-pub(super) fn native_match_from_sink(path: &Path, mat: &SinkMatch<'_>) -> NativeSearchMatch {
+pub(super) fn native_match_from_sink(
+    path: &Path,
+    mat: &SinkMatch<'_>,
+    null_data: bool,
+) -> NativeSearchMatch {
+    let raw = if null_data {
+        mat.bytes()
+            .strip_suffix(b"\0")
+            .unwrap_or(mat.bytes())
+            .to_vec()
+    } else {
+        strip_native_line_terminator(mat.bytes()).to_vec()
+    };
     NativeSearchMatch {
         path: path.to_path_buf(),
         line_number: mat.line_number(),
-        raw: strip_native_line_terminator(mat.bytes()).to_vec(),
+        raw,
     }
 }
 

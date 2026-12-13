@@ -298,7 +298,11 @@ pub(super) fn search_file_streaming_standard_sequential(
     let mut printer = builder.build_no_color(writer);
     let mut searcher = build_searcher(config, config.line_number);
     let (matches, binary_detected, binary_byte_offset) = {
-        let sink = CollectingSink::new(printer.sink_with_path(matcher, path), path.to_path_buf());
+        let sink = CollectingSink::new(
+            printer.sink_with_path(matcher, path),
+            path.to_path_buf(),
+            config.null_data,
+        );
         let mut sink = BinaryAwareSink::new(sink);
         search_opened_path(
             &mut searcher,
@@ -353,7 +357,7 @@ pub(super) fn search_file_streaming_plain_sequential(
     let path_display = path.display().to_string();
     let mut searcher = build_searcher(config, true);
     let mut sink = BinaryAwareSink::new(Bytes(|line_number, line| {
-        let trimmed_line = strip_native_line_terminator(line);
+        let trimmed_line = strip_native_line_terminator_for_config(config, line);
         let rendered_bytes = render_native_matched_line_bytes_with_matcher(
             matcher,
             config.replace.as_deref(),
@@ -554,7 +558,7 @@ pub(super) fn build_searcher(config: &NativeSearchConfig, line_number: bool) -> 
     builder.before_context(config.before_context);
     builder.after_context(config.after_context);
     builder.max_matches(config.max_count);
-    if config.text {
+    if config.text || config.null_data {
         builder.binary_detection(BinaryDetection::none());
     } else {
         builder.binary_detection(BinaryDetection::quit(b'\x00'));
@@ -804,7 +808,7 @@ pub(super) fn configured_chunk_parallelism_threads(config: &NativeSearchConfig) 
 /// binary content the serial path would miss for the same file, which is its own divergent-
 /// detection bug.
 pub(super) fn detect_binary_prefix(config: &NativeSearchConfig, contents: &[u8]) -> Option<u64> {
-    if config.text {
+    if config.text || config.null_data {
         return None;
     }
     let prefix_len = contents.len().min(BINARY_DETECTION_PREFIX_BYTES);
@@ -1026,7 +1030,7 @@ pub(super) fn search_chunk(
             matcher,
             contents,
             Bytes(|line_number, line| {
-                let trimmed_line = strip_native_line_terminator(line);
+                let trimmed_line = strip_native_line_terminator_for_config(config, line);
                 let rendered_bytes = render_native_matched_line_bytes_with_matcher(
                     matcher,
                     config.replace.as_deref(),

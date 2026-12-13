@@ -1227,6 +1227,7 @@ pub(crate) fn native_search_config_for_command(
         ndjson: args.ndjson,
         verbose: args.verbose,
         text: args.text,
+        null_data: args.null_data,
         line_number: args.line_number && !args.no_line_number,
         only_matching: args.only_matching,
         replace: args.replace.clone(),

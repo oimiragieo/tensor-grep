@@ -1279,3 +1279,31 @@ fn native_replace_preserves_non_utf8_bytes_unmodified() {
 
     assert_eq!(rendered.as_ref(), raw);
 }
+
+#[test]
+fn native_null_data_searches_nul_records_without_binary_quit_and_applies_replace() {
+    let dir = tempfile::tempdir().expect("fixture directory must be created");
+    let path = write_fixture(dir.path(), "records.dat", b"header\0Google\0trailer\0");
+    let buffer = Arc::new(Mutex::new(Vec::new()));
+    let config = NativeSearchConfig {
+        pattern: "^Google$".to_string(),
+        paths: vec![path],
+        null_data: true,
+        replace: Some("X".to_string()),
+        json: true,
+        output_target: NativeOutputTarget::Buffer(Arc::clone(&buffer)),
+        ..NativeSearchConfig::default()
+    };
+
+    let stats = run_native_search(config).expect("null-data search must complete");
+    let output = buffer.lock().expect("buffer lock").clone();
+    let envelope: serde_json::Value = serde_json::from_slice(&output).expect("valid JSON output");
+
+    assert_eq!(
+        stats.skipped_binary_files, 0,
+        "NUL delimiter must not trigger binary quit"
+    );
+    assert_eq!(stats.total_matches, 1);
+    assert_eq!(envelope["matches"][0]["line"], serde_json::json!(2));
+    assert_eq!(envelope["matches"][0]["text"], serde_json::json!("X"));
+}

@@ -3,6 +3,7 @@ use super::{
     BINARY_DETECTION_PREFIX_BYTES,
 };
 use anyhow::{Context, Result};
+use grep_matcher::Matcher as _;
 use grep_regex::RegexMatcher;
 use grep_searcher::sinks::Bytes;
 use std::io::Write;
@@ -64,6 +65,22 @@ pub(super) fn binary_file_matches_pattern_with_config(
     path: &Path,
     binary_detected: bool,
 ) -> Result<bool> {
+    binary_file_matches_pattern_with_limit(
+        config,
+        matcher,
+        path,
+        binary_detected,
+        MAX_BINARY_PROBE_BYTES,
+    )
+}
+
+fn binary_file_matches_pattern_with_limit(
+    config: &NativeSearchConfig,
+    matcher: &RegexMatcher,
+    path: &Path,
+    binary_detected: bool,
+    max_probe_bytes: u64,
+) -> Result<bool> {
     if !binary_detected || config.max_count == Some(0) {
         return Ok(false);
     }
@@ -71,15 +88,7 @@ pub(super) fn binary_file_matches_pattern_with_config(
     use std::io::Read;
 
     let file = open_binary_candidate(path)?;
-    let max_read = file
-        .metadata()
-        .with_context(|| format!("failed to stat binary candidate {}", path.display()))?
-        .len()
-        .min(MAX_BINARY_PROBE_BYTES);
-    let mut contents = Vec::new();
-    file.take(max_read)
-        .read_to_end(&mut contents)
-        .with_context(|| format!("failed to read binary candidate {}", path.display()))?;
+    let terminator = if config.null_data { b'\0' } else { b'\n' };
 
     let mut builder = grep_searcher::SearcherBuilder::new();
     builder
@@ -93,28 +102,74 @@ pub(super) fn binary_file_matches_pattern_with_config(
     }
     let mut searcher = builder.build();
 
-    struct BinaryMatchProbeSink {
+    struct BinaryMatchProbeSink<'a> {
+        matcher: &'a RegexMatcher,
+        invert_match: bool,
+        max_probe_bytes: u64,
+        terminator: u8,
         matched: bool,
+        boundary_match: bool,
+        boundary_ended_with_cr: bool,
     }
 
-    impl grep_searcher::Sink for BinaryMatchProbeSink {
+    impl grep_searcher::Sink for BinaryMatchProbeSink<'_> {
         type Error = std::io::Error;
 
         fn matched(
             &mut self,
             _searcher: &grep_searcher::Searcher,
-            _mat: &grep_searcher::SinkMatch<'_>,
+            mat: &grep_searcher::SinkMatch<'_>,
         ) -> std::result::Result<bool, Self::Error> {
+            let bytes = mat.bytes();
+            let end_offset = mat
+                .absolute_byte_offset()
+                .saturating_add(bytes.len() as u64);
+            if end_offset >= self.max_probe_bytes && !bytes.ends_with(&[self.terminator]) {
+                if !self.invert_match {
+                    let strictly_before_cutoff = self
+                        .matcher
+                        .find(bytes)
+                        .map_err(std::io::Error::other)?
+                        .is_some_and(|span| span.end() < bytes.len());
+                    if strictly_before_cutoff {
+                        self.matched = true;
+                        return Ok(false);
+                    }
+                }
+                self.boundary_match = true;
+                self.boundary_ended_with_cr = bytes.ends_with(b"\r");
+                return Ok(false);
+            }
             self.matched = true;
             Ok(false)
         }
     }
 
-    let mut sink = BinaryMatchProbeSink { matched: false };
+    let mut sink = BinaryMatchProbeSink {
+        matcher,
+        invert_match: config.invert_match,
+        max_probe_bytes,
+        terminator,
+        matched: false,
+        boundary_match: false,
+        boundary_ended_with_cr: false,
+    };
     searcher
-        .search_slice(matcher, &contents, &mut sink)
+        .search_reader(matcher, (&file).take(max_probe_bytes), &mut sink)
         .with_context(|| format!("failed to match binary candidate {}", path.display()))?;
-    Ok(sink.matched)
+    if sink.matched {
+        return Ok(true);
+    }
+    if sink.boundary_match {
+        let mut next = [0u8; 1];
+        let has_more = (&file)
+            .read(&mut next)
+            .with_context(|| format!("failed to probe boundary byte for {}", path.display()))?
+            > 0;
+        let split_crlf = config.crlf && sink.boundary_ended_with_cr && has_more && next[0] == b'\n';
+        return Ok(!has_more || next[0] == terminator || split_crlf);
+    }
+    Ok(false)
 }
 
 pub(crate) fn binary_file_matches_pattern(
@@ -256,6 +311,72 @@ mod tests {
             &nul_matcher,
             &nul_path,
             true
+        )
+        .unwrap());
+    }
+
+    #[test]
+    fn bounded_binary_probe_does_not_fabricate_end_of_record_at_cutoff() {
+        let root = tempfile::tempdir().unwrap();
+
+        // 16-byte cutoff falls right after "marker", while real record continues with "x\n".
+        let continued = root.path().join("continued.bin");
+        std::fs::write(&continued, b"\x00header\n12markerx\n").unwrap();
+        let anchored_cfg = NativeSearchConfig {
+            pattern: "marker$".to_string(),
+            ..NativeSearchConfig::default()
+        };
+        let anchored_matcher = build_matcher(&anchored_cfg).unwrap();
+        assert!(
+            !binary_file_matches_pattern_with_limit(
+                &anchored_cfg,
+                &anchored_matcher,
+                &continued,
+                true,
+                16
+            )
+            .unwrap(),
+            "cutoff inside markerx must not fabricate a false end-of-record boundary"
+        );
+
+        // When byte 16 is the genuine '\n' terminator, marker$ must still match.
+        let terminated = root.path().join("terminated.bin");
+        std::fs::write(&terminated, b"\x00header\n12marker\nmore").unwrap();
+        assert!(binary_file_matches_pattern_with_limit(
+            &anchored_cfg,
+            &anchored_matcher,
+            &terminated,
+            true,
+            16
+        )
+        .unwrap());
+
+        // When the file genuinely ends at byte 16 without trailing newline, marker$ matches.
+        let exact_eof = root.path().join("exact_eof.bin");
+        std::fs::write(&exact_eof, b"\x00header\n12marker").unwrap();
+        assert!(binary_file_matches_pattern_with_limit(
+            &anchored_cfg,
+            &anchored_matcher,
+            &exact_eof,
+            true,
+            16
+        )
+        .unwrap());
+
+        // Unanchored match strictly before the cutoff in a newline-less binary file still matches.
+        let newline_less = root.path().join("newline_less.bin");
+        std::fs::write(&newline_less, b"\x00abneedle1234567890").unwrap();
+        let unanchored_cfg = NativeSearchConfig {
+            pattern: "needle".to_string(),
+            ..NativeSearchConfig::default()
+        };
+        let unanchored_matcher = build_matcher(&unanchored_cfg).unwrap();
+        assert!(binary_file_matches_pattern_with_limit(
+            &unanchored_cfg,
+            &unanchored_matcher,
+            &newline_less,
+            true,
+            16
         )
         .unwrap());
     }
