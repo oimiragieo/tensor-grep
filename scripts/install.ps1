@@ -686,7 +686,7 @@ function Clear-TensorGrepUvCache {
 }
 
 function Restore-PreviousManagedInstall {
-    param([Parameter(Mandatory = $true)][string]$installDir, [Parameter(Mandatory = $true)][string]$backupInstallDir, [switch]$PreserveUnbacked)
+    param([Parameter(Mandatory = $true)][string]$installDir, [Parameter(Mandatory = $true)][string]$backupInstallDir, [switch]$PreserveUnbacked, [switch]$RequireMarker)
     $managedSubdirs = @(".venv", "bin")
     $backupItem = Get-Item -LiteralPath $backupInstallDir -Force -ErrorAction SilentlyContinue
     if ($null -eq $backupItem) { return }
@@ -703,6 +703,8 @@ function Restore-PreviousManagedInstall {
             if ($markerItem.PSIsContainer -or (($markerItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) -or $markerItem.LinkType) { throw "Refusing rollback because activation marker is not a regular file: $markerPath" }
             $rawPhase = Get-Content -LiteralPath $markerPath -Raw -ErrorAction Stop
             if ($null -eq $rawPhase -or $rawPhase.Trim() -ne "promote") { $preserve = $true }
+        } elseif ($RequireMarker) {
+            throw "Refusing rollback because expected activation marker disappeared: $markerPath"
         }
         if (!(Test-Path -LiteralPath $installDir)) { New-Item -ItemType Directory -Path $installDir -Force -ErrorAction Stop | Out-Null }
         if (-not $preserve) {
@@ -749,12 +751,20 @@ function Recover-IncompleteManagedActivation {
     if (-not $backupItem.PSIsContainer -or (($backupItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) { throw "Refusing recovery because backup path is not a directory: $backupInstallDir" }
     $managedSubdirs = @(".venv", "bin"); $activationMarkerName = ".tg-activation-in-progress"
     $markerPath = Join-Path $backupInstallDir $activationMarkerName
-    $markerItem = Get-Item -LiteralPath $markerPath -Force -ErrorAction SilentlyContinue
-    if ($null -ne $markerItem) {
-        if ($markerItem.PSIsContainer -or (($markerItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) -or $markerItem.LinkType) { throw "Refusing recovery because activation marker is not a regular file: $markerPath" }
-        $rawPhase = Get-Content -LiteralPath $markerPath -Raw -ErrorAction Stop
-        if ($null -ne $rawPhase -and $rawPhase.Trim() -eq "promote") { Restore-PreviousManagedInstall -installDir $installDir -backupInstallDir $backupInstallDir }
-        else { Restore-PreviousManagedInstall -installDir $installDir -backupInstallDir $backupInstallDir -PreserveUnbacked }
+    $hasMarker = $false
+    $origCwd = [Environment]::CurrentDirectory
+    try {
+        [Environment]::CurrentDirectory = $backupInstallDir
+        $pinned = Get-Item -LiteralPath $backupInstallDir -Force -ErrorAction Stop
+        if (-not $pinned.PSIsContainer -or (($pinned.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) -or ([IO.Path]::GetFullPath($pinned.FullName).TrimEnd('\') -ne [Environment]::CurrentDirectory.TrimEnd('\'))) { throw "Refusing recovery because backup directory identity changed: $backupInstallDir" }
+        $markerItem = Get-Item -LiteralPath $markerPath -Force -ErrorAction SilentlyContinue
+        if ($null -ne $markerItem) {
+            if ($markerItem.PSIsContainer -or (($markerItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) -or $markerItem.LinkType) { throw "Refusing recovery because activation marker is not a regular file: $markerPath" }
+            $hasMarker = $true
+        }
+    } finally { [Environment]::CurrentDirectory = $origCwd }
+    if ($hasMarker) {
+        Restore-PreviousManagedInstall -installDir $installDir -backupInstallDir $backupInstallDir -RequireMarker
         return
     }
     $claimParent = "$backupInstallDir.claim." + [guid]::NewGuid().ToString("N")

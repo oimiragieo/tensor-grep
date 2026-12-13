@@ -602,7 +602,7 @@ mv() {
     if [ "$1" = "$STAGING_INSTALL_DIR/bin" ] && [ "$2" = "$INSTALL_DIR/bin" ]; then
         return 1
     fi
-    if [ "$1" = "$BACKUP_INSTALL_DIR/bin" ] && [ "$2" = "$INSTALL_DIR/bin" ]; then
+    if { [ "$1" = "$BACKUP_INSTALL_DIR/bin" ] || [ "$1" = "./bin" ]; } && [ "$2" = "$INSTALL_DIR/bin" ]; then
         return 1
     fi
     command mv "$@"
@@ -1347,18 +1347,28 @@ printf 'v1-venv' > "$INSTALL_DIR/.venv/old.txt"
 printf 'v1-bin' > "$INSTALL_DIR/bin/old.txt"
 seed_staging "$STAGING_INSTALL_DIR" "v2"
 
+SWAP_BLOCKED=0
+SWAPPED=0
 mv() {
     command mv "$@"
     if [ "$1" = "$INSTALL_DIR/bin" ] && [ "$2" = "$BACKUP_INSTALL_DIR/bin" ]; then
-        command mv "$BACKUP_INSTALL_DIR" "$BACKUP_INSTALL_DIR.real"
-        MSYS=winsymlinks:nativestrict ln -s "$OUTSIDE" "$BACKUP_INSTALL_DIR" 2>/dev/null || ln -s "$OUTSIDE" "$BACKUP_INSTALL_DIR"
+        if command mv "$BACKUP_INSTALL_DIR" "$BACKUP_INSTALL_DIR.real" 2>/dev/null; then
+            SWAPPED=1
+            MSYS=winsymlinks:nativestrict ln -s "$OUTSIDE" "$BACKUP_INSTALL_DIR" 2>/dev/null || ln -s "$OUTSIDE" "$BACKUP_INSTALL_DIR"
+        else
+            SWAP_BLOCKED=1
+        fi
     fi
 }
-if commit_staged_install; then
-    echo "FAIL: commit succeeded after backup parent was swapped for a symlink" >&2
-    exit 1
-fi
+rc=0
+commit_staged_install || rc=$?
 unset -f mv
+
+if [ "$SWAPPED" -eq 1 ]; then
+    [ "$rc" -ne 0 ] || { echo "FAIL: commit succeeded after backup parent was swapped for a symlink" >&2; exit 1; }
+else
+    [ "$SWAP_BLOCKED" -eq 1 ] || { echo "FAIL: parent-swap hook did not execute" >&2; exit 1; }
+fi
 
 [ "$(tr -d '\\r\\n' < "$OUTSIDE/$ACTIVATION_MARKER_NAME")" = "ORIGINAL-OUTSIDE" ] || {
     echo "FAIL: marker staging wrote into swapped symlink target directory" >&2
@@ -1474,3 +1484,104 @@ Commit-StagedManagedInstall -installDir '{inst51}' -stagingInstallDir '{stg51}' 
         assert p51.returncode == 0, f"PS 5.1 failed:\n{p51.stdout}\n{p51.stderr}"
         assert (inst51 / ".venv" / "new.txt").read_text(encoding="utf-8") == "v2-venv"
         assert not bak51.exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows PowerShell execution")
+def test_install_ps1_recovery_does_not_trust_unlocked_marker_preread_for_preserve_unbacked(
+    tmp_path: Path,
+) -> None:
+    inst = tmp_path / ".tensor-grep"
+    bak = tmp_path / ".tensor-grep.previous"
+    _seed_tree(inst, {".venv/new.txt": "v2-venv", "bin/new.txt": "v2-bin"})
+    _seed_tree(bak, {".venv/old.txt": "v1-venv", ".tg-activation-in-progress": "promote"})
+
+    proc = _run_ps1_harness(
+        tmp_path,
+        f"""
+$script:markerReads = 0
+function Get-Content {{
+    [CmdletBinding()]
+    param(
+        [Parameter(ValueFromPipelineByPropertyName=$true)][string]$LiteralPath,
+        [Parameter(ValueFromPipelineByPropertyName=$true)][string]$Path,
+        [switch]$Raw
+    )
+    $target = if ($LiteralPath) {{ $LiteralPath }} else {{ $Path }}
+    if ($target -like '*.tg-activation-in-progress') {{
+        $script:markerReads++
+        if ($script:markerReads -eq 1 -and ([Environment]::CurrentDirectory.TrimEnd('\\') -ne '{bak}'.TrimEnd('\\'))) {{
+            return "rollback"
+        }}
+    }}
+    Microsoft.PowerShell.Management\\Get-Content @PSBoundParameters
+}}
+Recover-IncompleteManagedActivation -installDir '{inst}' -backupInstallDir '{bak}'
+""",
+    )
+    assert proc.returncode == 0, (
+        f"pwsh failed (rc={proc.returncode}):\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    )
+    assert (inst / ".venv" / "old.txt").read_text(encoding="utf-8") == "v1-venv"
+    assert not (inst / "bin").exists(), "unbacked promoted bin survived due to unlocked marker read"
+    assert not bak.exists()
+
+
+def test_install_sh_commit_keeps_pinned_cwd_with_inode_identity_check() -> None:
+    content = _read_script("scripts/install.sh")
+    commit_fn = _extract_sh_function(content, "commit_staged_install")
+    restore_fn = _extract_sh_function(content, "restore_previous_install")
+    assert '[ "." -ef "$BACKUP_INSTALL_DIR" ]' in commit_fn
+    assert '[ "." -ef "$BACKUP_INSTALL_DIR" ]' in restore_fn
+
+    proc = _run_sh_snippet("""
+INSTALL_DIR="$WORK_ROOT/.tensor-grep"
+STAGING_INSTALL_DIR="$INSTALL_DIR.installing"
+BACKUP_INSTALL_DIR="$INSTALL_DIR.previous"
+mkdir -p "$INSTALL_DIR/.venv" "$INSTALL_DIR/bin"
+printf 'v1-venv' > "$INSTALL_DIR/.venv/old.txt"
+printf 'v1-bin' > "$INSTALL_DIR/bin/old.txt"
+seed_staging "$STAGING_INSTALL_DIR" "v2"
+
+SWAP_BLOCKED=0
+DECOY_CREATED=0
+mv() {
+    command mv "$@"
+    if [ "$1" = "$INSTALL_DIR/bin" ] && [ "$2" = "$BACKUP_INSTALL_DIR/bin" ]; then
+        if command mv "$BACKUP_INSTALL_DIR" "$BACKUP_INSTALL_DIR.real" 2>/dev/null; then
+            DECOY_CREATED=1
+            mkdir -p "$BACKUP_INSTALL_DIR"
+            printf 'backup\\n' > "$BACKUP_INSTALL_DIR/$ACTIVATION_MARKER_NAME"
+        else
+            SWAP_BLOCKED=1
+        fi
+    fi
+}
+rc=0
+commit_staged_install || rc=$?
+unset -f mv
+
+if [ "$DECOY_CREATED" -eq 1 ]; then
+    [ "$rc" -ne 0 ] || { echo "FAIL: commit succeeded against decoy backup directory" >&2; exit 1; }
+    [ "$(tr -d '\\r\\n' < "$BACKUP_INSTALL_DIR/$ACTIVATION_MARKER_NAME")" = "backup" ] || {
+        echo "FAIL: decoy marker was updated to promote" >&2
+        exit 1
+    }
+    [ ! -e "$INSTALL_DIR/.venv/new.txt" ] && [ ! -e "$INSTALL_DIR/bin/new.txt" ] || {
+        echo "FAIL: v2 staged content was promoted after decoy swap" >&2
+        exit 1
+    }
+    # On POSIX kernels with inode-backed CWD, v1 is restored directly into $INSTALL_DIR;
+    # on MSYS2 path-based CWD, v1 remains safely preserved in $BACKUP_INSTALL_DIR.real.
+    [ "$(cat "$INSTALL_DIR/.venv/old.txt" 2>/dev/null || true)" = "v1-venv" ] || [ "$(cat "$BACKUP_INSTALL_DIR.real/.venv/old.txt" 2>/dev/null || true)" = "v1-venv" ] || {
+        echo "FAIL: real backup .venv was lost after decoy swap" >&2
+        exit 1
+    }
+    [ "$(cat "$INSTALL_DIR/bin/old.txt" 2>/dev/null || true)" = "v1-bin" ] || [ "$(cat "$BACKUP_INSTALL_DIR.real/bin/old.txt" 2>/dev/null || true)" = "v1-bin" ] || {
+        echo "FAIL: real backup bin was lost after decoy swap" >&2
+        exit 1
+    }
+else
+    [ "$SWAP_BLOCKED" -eq 1 ] || { echo "FAIL: swap hook did not run" >&2; exit 1; }
+fi
+""")
+    _assert_sh_ok(proc)
