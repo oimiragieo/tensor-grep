@@ -443,3 +443,203 @@ def test_native_rename_javascript_preserves_strings_and_comments(tmp_path: Path)
     assert out["app.js"] == (
         'function create(x = "issue") { // issue\n  return create("issue");\n}\n'
     )
+
+
+def test_native_rename_honors_noncanonical_uppercase_open_buffer_uri(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='demo'\nversion='0.1.0'\n", "utf-8")
+    service_path = tmp_path / "service.py"
+    consumer_path = tmp_path / "consumer.py"
+    service_path.write_text(SERVICE, encoding="utf-8")
+    # Disk content has imports/calls on lines 0 and 2, while unsaved buffer shifts them down.
+    consumer_path.write_text(CONSUMER, encoding="utf-8")
+    unsaved_consumer = "\n\nfrom service import create_invoice\n\nresult = create_invoice(3)\n"
+
+    server = TensorGrepLSPServer("test", "v1")
+    service_uri = _open(server, service_path)
+    canonical_consumer_uri = consumer_path.resolve().as_uri()
+    assert canonical_consumer_uri.startswith("file://")
+    uppercase_consumer_uri = "FILE://" + canonical_consumer_uri[len("file://") :]
+    did_open(
+        server,
+        DidOpenTextDocumentParams(
+            text_document=TextDocumentItem(
+                uri=uppercase_consumer_uri,
+                language_id="python",
+                version=1,
+                text=unsaved_consumer,
+            )
+        ),
+    )
+
+    edit = rename(
+        server,
+        RenameParams(
+            text_document=TextDocumentIdentifier(uri=service_uri),
+            position=Position(line=0, character=6),
+            new_name="issue_invoice",
+        ),
+    )
+    assert edit is not None
+    change_uris = [change.text_document.uri for change in (edit.document_changes or [])]
+    assert uppercase_consumer_uri in change_uris
+    assert canonical_consumer_uri not in change_uris
+
+    applied = _apply(
+        edit,
+        {
+            service_uri: SERVICE,
+            uppercase_consumer_uri: unsaved_consumer,
+        },
+    )
+    assert applied[uppercase_consumer_uri] == (
+        "\n\nfrom service import issue_invoice\n\nresult = issue_invoice(3)\n"
+    )
+    _write_applied_and_run_python(
+        tmp_path,
+        {
+            "service.py": applied[service_uri],
+            "consumer.py": applied[uppercase_consumer_uri],
+        },
+        (
+            "import sys; "
+            f"sys.path.insert(0, {str(tmp_path)!r}); "
+            "import consumer; assert consumer.result == 4"
+        ),
+    )
+
+
+def test_native_rename_handles_import_mod_as_alias_and_disjoint_wildcard(
+    tmp_path: Path,
+) -> None:
+    other = "value = lambda x: x + 10\n"
+    mixed = (
+        "from other import value as create_invoice\n"
+        "import service as svc\n"
+        "x = create_invoice(1)\n"
+        "y = svc.create_invoice(2)\n"
+    )
+    wildcard_other = "from other import *\nz = create_invoice(1)\n"
+    other_attr = "import other\nw = other.create_invoice(1)\n"
+    out = _rename(
+        tmp_path,
+        {
+            "service.py": SERVICE,
+            "other.py": other,
+            "mixed.py": mixed,
+            "wildcard_other.py": wildcard_other,
+            "other_attr.py": other_attr,
+        },
+        ("service.py", 0, 6),
+        "issue_invoice",
+    )
+
+    assert out["service.py"] == "def issue_invoice(total: int) -> int:\n    return total + 1\n"
+    assert out["mixed.py"] == (
+        "from other import value as create_invoice\n"
+        "import service as svc\n"
+        "x = create_invoice(1)\n"
+        "y = svc.issue_invoice(2)\n"
+    )
+    assert out["wildcard_other.py"] == wildcard_other
+    assert out["other_attr.py"] == other_attr
+
+
+def test_native_rename_preserves_shadowed_parameter_local_and_unrelated_attribute(
+    tmp_path: Path,
+) -> None:
+    src = (
+        "def issue(x):\n"
+        "    return x + 1\n"
+        "def wrapper(issue):\n"
+        "    return issue(1)\n"
+        "def local_shadow():\n"
+        "    issue = lambda v: v\n"
+        "    return issue(2)\n"
+        "def attr_user(obj):\n"
+        "    return obj.issue(3)\n"
+        "result = issue(4)\n"
+    )
+    out = _rename(
+        tmp_path,
+        {"service.py": src},
+        ("service.py", 0, 4),
+        "create",
+    )
+
+    assert out["service.py"] == (
+        "def create(x):\n"
+        "    return x + 1\n"
+        "def wrapper(issue):\n"
+        "    return issue(1)\n"
+        "def local_shadow():\n"
+        "    issue = lambda v: v\n"
+        "    return issue(2)\n"
+        "def attr_user(obj):\n"
+        "    return obj.issue(3)\n"
+        "result = create(4)\n"
+    )
+
+
+def test_native_rename_refuses_two_definitions_in_same_python_file_fail_closed(
+    tmp_path: Path,
+) -> None:
+    src = (
+        "def create_invoice(x):\n"
+        "    return x\n\n"
+        "class Billing:\n"
+        "    def create_invoice(self, x):\n"
+        "        return x + 1\n"
+    )
+    edit = _rename_raw(
+        tmp_path,
+        {"service.py": src},
+        ("service.py", 0, 4),
+        "issue_invoice",
+    )
+    assert edit is None
+
+
+def test_native_rename_refuses_syntax_broken_file_with_bare_reference_fail_closed(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='demo'\nversion='0.1.0'\n", "utf-8")
+    service = tmp_path / "service.py"
+    broken = tmp_path / "broken.py"
+    service.write_text("def create_invoice(x):\n    return x\n", encoding="utf-8")
+    # Syntax-broken file on disk with a bare reference and NO `import` keyword.
+    broken.write_text("value = create_invoice(\n", encoding="utf-8")
+
+    server = TensorGrepLSPServer("test", "v1")
+    service_uri = _open(server, service)
+
+    edit = rename(
+        server,
+        RenameParams(
+            text_document=TextDocumentIdentifier(uri=service_uri),
+            position=Position(line=0, character=4),
+            new_name="issue_invoice",
+        ),
+    )
+    assert edit is None
+
+
+def test_read_confined_file_text_rejects_escaped_opened_handle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensor_grep.cli import lsp_rename_spans
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    inside = root / "mod.py"
+    inside.write_text("x = 1\n", encoding="utf-8")
+    outside = tmp_path / "outside.py"
+    outside.write_text("secret = 2\n", encoding="utf-8")
+
+    positive = lsp_rename_spans.read_confined_file_text(inside, root.resolve())
+    assert positive == (inside.resolve(), "x = 1\n")
+
+    monkeypatch.setattr(lsp_rename_spans, "_opened_file_path", lambda _fd, _p: outside.resolve())
+    assert lsp_rename_spans.read_confined_file_text(inside, root.resolve()) is None

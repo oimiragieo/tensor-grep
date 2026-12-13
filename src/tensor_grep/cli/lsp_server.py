@@ -46,9 +46,8 @@ from lsprotocol.types import (
 )
 from pygls.lsp.server import LanguageServer
 
-from tensor_grep.cli import repo_map
+from tensor_grep.cli import lsp_rename_spans, repo_map
 from tensor_grep.cli.lsp_external_provider import ExternalLSPProviderManager, LSPTransportError
-from tensor_grep.cli.lsp_rename_spans import extract_verified_file_symbol_spans
 
 # audit I3: max entries per LRU cache dict.
 _DOCUMENTS_CACHE_MAX = 512
@@ -977,70 +976,59 @@ def _workspace_edit_for_symbol(
                         return get_converter().structure(result, WorkspaceEdit)
                     except Exception:
                         pass
-    from tensor_grep.cli import lsp_rename_spans
-
     current_repo_map = _get_repo_map(ls, uri)
     defs_payload = repo_map.build_symbol_defs_from_map(current_repo_map, symbol)
     refs_payload = repo_map.build_symbol_refs_from_map(current_repo_map, symbol)
-    python_defs, non_python_defs = _partition_workspace_definitions(
-        defs_payload, workspace_root, lsp_rename_spans._PYTHON_SUFFIXES
+    open_buffers = lsp_rename_spans.collect_open_buffers(
+        list(ls.documents_cache.items()), _uri_to_path, workspace_root
     )
-    if len(python_defs) > 1 or (python_defs and non_python_defs):
+    rename_plan = lsp_rename_spans.build_native_rename_plan(
+        workspace_root=workspace_root,
+        current_repo_map=current_repo_map,
+        defs_payload=defs_payload,
+        refs_payload=refs_payload,
+        symbol=symbol,
+        open_buffers=open_buffers,
+    )
+    if rename_plan is None:
         return None
-    import_plan = _resolve_python_import_plan(
-        ls, workspace_root, current_repo_map, python_defs, defs_payload, refs_payload, symbol
-    )
-    if len(python_defs) == 1 and import_plan is None:
-        return None
-    excluded_refs = import_plan.excluded_ref_files if import_plan is not None else frozenset()
-    import_spans = import_plan.import_spans_by_file if import_plan is not None else {}
-    entries_by_file = _group_rename_entries(
-        defs_payload, refs_payload, workspace_root, excluded_refs
-    )
-    return _assemble_workspace_edit(
-        ls, workspace_root, symbol, new_name, entries_by_file, import_spans
-    )
+    return _build_workspace_edit_from_plan(ls, rename_plan, new_name)
 
 
-def _build_file_rename_edits(
+def _build_workspace_edit_from_plan(
     ls: TensorGrepLSPServer,
-    current_file: str,
-    symbol: str,
+    rename_plan: lsp_rename_spans.NativeRenamePlan,
     new_name: str,
-    entries: list[dict[str, Any]],
-    *,
-    extra_spans_by_line: dict[int, list[tuple[int, int]]] | None = None,
-) -> list[TextEdit] | None:
-    """Build parser-verified rename TextEdits for *current_file*, failing closed on any gap."""
-    source_text = _document_text(ls, _path_to_uri(current_file))
-    lines = source_text.split("\n")
-    edits: list[TextEdit] = []
-    seen_ranges: set[tuple[int, int, int, int]] = set()
-    if entries:
-        spans_by_line = extract_verified_file_symbol_spans(
-            source_text, current_file, symbol, entries
-        )
-        if spans_by_line is None:
+) -> WorkspaceEdit | None:
+    """Build WorkspaceEdit directly from single-open ConfinedDocument snapshots."""
+    document_changes: list[TextDocumentEdit] = []
+    for current_key, spans_by_line in sorted(rename_plan.spans_by_file.items()):
+        doc = rename_plan.docs_by_resolved.get(current_key)
+        if doc is None:
             return None
-        for entry in sorted(
-            entries, key=lambda item: (int(item.get("line", 0)), str(item.get("text", "")))
-        ):
-            line_no = int(entry.get("line", 1)) - 1
-            columns = spans_by_line.get(line_no, []) if 0 <= line_no < len(lines) else []
-            if not columns:
-                return None
-            edits.extend(
-                _line_rename_edits(ls, line_no, lines[line_no], columns, new_name, seen_ranges)
-            )
-    if extra_spans_by_line:
-        for line_no, columns in sorted(extra_spans_by_line.items()):
+        lines = doc.text.split("\n")
+        edits: list[TextEdit] = []
+        seen_ranges: set[tuple[int, int, int, int]] = set()
+        for line_no, columns in sorted(spans_by_line.items()):
             if not (0 <= line_no < len(lines)) or not columns:
                 return None
             edits.extend(
                 _line_rename_edits(ls, line_no, lines[line_no], columns, new_name, seen_ranges)
             )
-    edits.sort(key=lambda edit: (edit.range.start.line, edit.range.start.character))
-    return edits
+        edits.sort(key=lambda edit: (edit.range.start.line, edit.range.start.character))
+        if edits:
+            document_changes.append(
+                TextDocumentEdit(
+                    text_document=OptionalVersionedTextDocumentIdentifier(
+                        uri=doc.uri,
+                        version=None,
+                    ),
+                    edits=edits,
+                )
+            )
+    if not document_changes:
+        return None
+    return WorkspaceEdit(document_changes=document_changes)
 
 
 @server.feature(TEXT_DOCUMENT_DID_OPEN)  # type: ignore
@@ -1263,158 +1251,6 @@ def run_lsp() -> None:
     """Start the pygls language server on standard IO."""
     server.provider_mode = os.environ.get("TG_LSP_PROVIDER", "native").strip().lower() or "native"
     server.start_io()
-
-
-def _partition_workspace_definitions(
-    defs_payload: dict[str, Any],
-    workspace_root: Path,
-    python_suffixes: frozenset[str],
-) -> tuple[set[str], set[str]]:
-    python_defs: set[str] = set()
-    non_python_defs: set[str] = set()
-    for current in defs_payload.get("definitions", []):
-        raw_file = str(current["file"])
-        if not _path_within_root(raw_file, workspace_root):
-            continue
-        resolved_file = str(Path(raw_file).resolve())
-        if Path(resolved_file).suffix.lower() in python_suffixes:
-            python_defs.add(resolved_file)
-        else:
-            non_python_defs.add(resolved_file)
-    return python_defs, non_python_defs
-
-
-def _resolve_python_import_plan(
-    ls: TensorGrepLSPServer,
-    workspace_root: Path,
-    current_repo_map: dict[str, Any],
-    python_defs: set[str],
-    defs_payload: dict[str, Any],
-    refs_payload: dict[str, Any],
-    symbol: str,
-) -> Any:
-    if len(python_defs) != 1:
-        return None
-    from tensor_grep.cli import lsp_rename_spans
-
-    target_def_file = next(iter(python_defs))
-    ref_files = {
-        str(Path(str(current["file"])).resolve())
-        for current in [*defs_payload.get("definitions", []), *refs_payload.get("references", [])]
-        if _path_within_root(str(current["file"]), workspace_root)
-    }
-    candidate_sources = _collect_python_candidate_sources(
-        ls, workspace_root, current_repo_map, ref_files, lsp_rename_spans._PYTHON_SUFFIXES
-    )
-    return lsp_rename_spans.collect_python_import_rename_plan(
-        workspace_root=workspace_root,
-        target_def_file=Path(target_def_file),
-        symbol=symbol,
-        candidate_sources=candidate_sources,
-        ref_files=ref_files,
-    )
-
-
-def _group_rename_entries(
-    defs_payload: dict[str, Any],
-    refs_payload: dict[str, Any],
-    workspace_root: Path,
-    excluded_refs: frozenset[str],
-) -> dict[str, list[dict[str, Any]]]:
-    entries_by_file: dict[str, list[dict[str, Any]]] = {}
-    for current in defs_payload.get("definitions", []):
-        raw_file = str(current["file"])
-        if _path_within_root(raw_file, workspace_root):
-            entries_by_file.setdefault(str(Path(raw_file).resolve()), []).append(dict(current))
-    for current in refs_payload.get("references", []):
-        raw_file = str(current["file"])
-        if not _path_within_root(raw_file, workspace_root):
-            continue
-        resolved_file = str(Path(raw_file).resolve())
-        if resolved_file not in excluded_refs:
-            entries_by_file.setdefault(resolved_file, []).append(dict(current))
-    return entries_by_file
-
-
-def _assemble_workspace_edit(
-    ls: TensorGrepLSPServer,
-    workspace_root: Path,
-    symbol: str,
-    new_name: str,
-    entries_by_file: dict[str, list[dict[str, Any]]],
-    import_spans: dict[str, dict[int, list[tuple[int, int]]]],
-) -> WorkspaceEdit | None:
-    document_changes: list[TextDocumentEdit] = []
-    for current_file in sorted(set(entries_by_file) | set(import_spans)):
-        if not _path_within_root(current_file, workspace_root):
-            continue
-        edits = _build_file_rename_edits(
-            ls,
-            current_file,
-            symbol,
-            new_name,
-            entries_by_file.get(current_file, []),
-            extra_spans_by_line=import_spans.get(current_file),
-        )
-        if edits is None:
-            return None
-        if edits:
-            document_changes.append(
-                TextDocumentEdit(
-                    text_document=OptionalVersionedTextDocumentIdentifier(
-                        uri=_path_to_uri(current_file),
-                        version=None,
-                    ),
-                    edits=edits,
-                )
-            )
-    if not document_changes:
-        return None
-    return WorkspaceEdit(document_changes=document_changes)
-
-
-def _collect_python_candidate_sources(
-    ls: TensorGrepLSPServer,
-    workspace_root: Path,
-    current_repo_map: dict[str, Any],
-    extra_files: set[str],
-    python_suffixes: frozenset[str],
-) -> dict[str, str]:
-    sources: dict[str, str] = {}
-    for cached_uri in list(ls.documents_cache):
-        try:
-            cached_path = _uri_to_path(cached_uri)
-        except (OSError, ValueError):
-            continue
-        if cached_path.suffix.lower() in python_suffixes and _path_within_root(
-            cached_path, workspace_root
-        ):
-            cached_text = _lru_get(ls.documents_cache, cached_uri)
-            if cached_text is not None:
-                sources[str(cached_path)] = cast(str, cached_text)
-
-    candidate_paths: list[Path] = []
-    for raw_file in [
-        *current_repo_map.get("files", []),
-        *current_repo_map.get("tests", []),
-        *sorted(extra_files),
-    ]:
-        candidate = Path(str(raw_file))
-        if not candidate.is_absolute():
-            candidate = workspace_root / candidate
-        candidate_paths.append(candidate)
-
-    for candidate in candidate_paths:
-        if candidate.suffix.lower() not in python_suffixes:
-            continue
-        if not _path_within_root(candidate, workspace_root):
-            continue
-        resolved = candidate.resolve()
-        key = str(resolved)
-        if key in sources or not resolved.is_file():
-            continue
-        sources[key] = _document_text(ls, _path_to_uri(resolved))
-    return sources
 
 
 if __name__ == "__main__":
