@@ -631,7 +631,7 @@ def test_read_confined_file_text_rejects_escaped_opened_handle(
 ) -> None:
     from tensor_grep.cli import lsp_rename_spans
 
-    root = tmp_path / "repo"
+    root = (tmp_path / "repo").resolve()
     root.mkdir()
     inside = root / "mod.py"
     inside.write_text("x = 1\n", encoding="utf-8")
@@ -799,7 +799,7 @@ def test_read_confined_file_text_and_rename_enforce_byte_limits(
     assert lsp_rename_spans.MAX_RENAME_FILE_BYTES == 2 * 1024 * 1024
     assert lsp_rename_spans.MAX_RENAME_TOTAL_BYTES == 32 * 1024 * 1024
 
-    root = tmp_path / "repo"
+    root = (tmp_path / "repo").resolve()
     root.mkdir()
     small_file = root / "small.py"
     small_file.write_text("x = 1\n" * 4, encoding="utf-8")
@@ -974,7 +974,7 @@ def test_read_confined_file_text_rejects_in_root_reparse_parent(
 
     from tensor_grep.cli import lsp_rename_spans
 
-    root = tmp_path / "repo"
+    root = (tmp_path / "repo").resolve()
     real_dir = root / "real_pkg"
     real_dir.mkdir(parents=True)
     target = real_dir / "mod.py"
@@ -1016,3 +1016,59 @@ def test_read_confined_file_text_rejects_in_root_reparse_parent(
             os.rmdir(link_dir)
         else:
             link_dir.unlink()
+
+
+def test_native_rename_handles_sequential_class_body_rebinding(
+    tmp_path: Path,
+) -> None:
+    ws_seq = tmp_path / "ws_class_seq"
+    ws_seq.mkdir()
+    out = _rename(
+        ws_seq,
+        {
+            "service.py": "def issue():\n    return 1\n",
+            "consumer.py": (
+                "from service import issue\n\n"
+                "class C:\n"
+                "    before = issue()\n"
+                "    issue = staticmethod(lambda: 2)\n"
+                "    after = issue()\n"
+            ),
+        },
+        ("service.py", 0, 4),
+        "create",
+    )
+    assert out["service.py"] == "def create():\n    return 1\n"
+    assert out["consumer.py"] == (
+        "from service import create\n\n"
+        "class C:\n"
+        "    before = create()\n"
+        "    issue = staticmethod(lambda: 2)\n"
+        "    after = issue()\n"
+    )
+    _write_applied_and_run_python(
+        ws_seq,
+        out,
+        "import consumer; assert consumer.C.before == 1; assert consumer.C.after == 2",
+    )
+
+    ws_cond = tmp_path / "ws_class_cond"
+    ws_cond.mkdir()
+    assert (
+        _rename_raw(
+            ws_cond,
+            {
+                "service.py": "def issue():\n    return 1\n",
+                "consumer.py": (
+                    "from service import issue\n\n"
+                    "class C:\n"
+                    "    if True:\n"
+                    "        issue = staticmethod(lambda: 2)\n"
+                    "    value = issue()\n"
+                ),
+            },
+            ("service.py", 0, 4),
+            "create",
+        )
+        is None
+    )

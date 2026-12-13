@@ -26,6 +26,10 @@ _TRY_TYPES: tuple[type[Any], ...] = (
     (ast.Try, ast.TryStar) if hasattr(ast, "TryStar") else (ast.Try,)
 )
 _MATCH_TYPE: tuple[type[Any], ...] = (ast.Match,) if hasattr(ast, "Match") else ()
+_TYPE_ALIAS_ATTR = getattr(ast, "TypeAlias", None)
+_TYPE_ALIAS_TYPE: tuple[type[Any], ...] = (
+    (_TYPE_ALIAS_ATTR,) if _TYPE_ALIAS_ATTR is not None else ()
+)
 
 
 @dataclass(frozen=True)
@@ -326,6 +330,66 @@ def _arg_names(args: ast.arguments) -> set[str]:
     if args.kwarg is not None:
         names.add(args.kwarg.arg)
     return names
+
+
+def _direct_unconditional_class_bindings(stmt: ast.stmt) -> set[str]:
+    """Return names unconditionally bound into the class namespace by *stmt*."""
+    bound: set[str] = set()
+    if isinstance(stmt, ast.Assign):
+        for target in stmt.targets:
+            bound.update(_target_names(target))
+    elif isinstance(stmt, ast.AnnAssign):
+        if stmt.value is not None:
+            bound.update(_target_names(stmt.target))
+    elif isinstance(stmt, ast.AugAssign):
+        bound.update(_target_names(stmt.target))
+    elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        bound.add(stmt.name)
+    elif isinstance(stmt, ast.Import):
+        for alias in stmt.names:
+            bound.add(alias.asname if alias.asname is not None else alias.name.split(".")[0])
+    elif isinstance(stmt, ast.ImportFrom):
+        for alias in stmt.names:
+            if alias.name != "*":
+                bound.add(alias.asname if alias.asname is not None else alias.name)
+    elif _TYPE_ALIAS_TYPE and isinstance(stmt, _TYPE_ALIAS_TYPE):
+        name_node = getattr(stmt, "name", None)
+        if isinstance(name_node, ast.Name):
+            bound.add(name_node.id)
+    return bound
+
+
+def _collect_class_stmt_named_exprs(stmt: ast.stmt) -> set[str]:
+    """Collect walrus targets evaluated in a class body statement (including def/class headers)."""
+    named: set[str] = set()
+    if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        for dec in stmt.decorator_list:
+            _collect_named_exprs(dec, named)
+        for default in (*stmt.args.defaults, *stmt.args.kw_defaults):
+            if default is not None:
+                _collect_named_exprs(default, named)
+        for arg in (
+            *stmt.args.posonlyargs,
+            *stmt.args.args,
+            *stmt.args.kwonlyargs,
+            stmt.args.vararg,
+            stmt.args.kwarg,
+        ):
+            if arg is not None and arg.annotation is not None:
+                _collect_named_exprs(arg.annotation, named)
+        if stmt.returns is not None:
+            _collect_named_exprs(stmt.returns, named)
+        return named
+    if isinstance(stmt, ast.ClassDef):
+        for dec in stmt.decorator_list:
+            _collect_named_exprs(dec, named)
+        for base in stmt.bases:
+            _collect_named_exprs(base, named)
+        for kw in stmt.keywords:
+            _collect_named_exprs(kw.value, named)
+        return named
+    _collect_named_exprs(stmt, named)
+    return named
 
 
 def _collect_direct_body_bindings(
@@ -916,6 +980,14 @@ class _ScopedPythonSpanCollector:
             in_class_body=False,
         )
 
+    def _tracked_names(self) -> set[str]:
+        tracked = set(self.binding.target_module_aliases) | {
+            parts[0] for parts in self.binding.target_dotted_modules if parts
+        }
+        if self.binding.target_bare_bound:
+            tracked.add(self.symbol)
+        return tracked
+
     def _walk_class_def(
         self,
         node: ast.ClassDef,
@@ -942,18 +1014,51 @@ class _ScopedPythonSpanCollector:
         for kw in node.keywords:
             self._walk_expr(kw.value, eval_shadowed, enclosing_shadowed)
 
-        class_bindings, class_globals = _collect_direct_body_bindings(
-            node.body, include_imports=True
-        )
-        # Python class scopes do NOT enclose methods, lambdas, or comprehension bodies.
-        class_body_shadowed = (enclosing_shadowed | class_bindings) - class_globals
-        self._walk_stmt_list(
-            node.body,
-            expr_shadowed=class_body_shadowed,
-            def_enclosing_shadowed=enclosing_shadowed,
-            at_module_level=False,
-            in_class_body=True,
-        )
+        # Python class bodies execute sequentially (names shadow only AFTER binding) and do NOT
+        # enclose methods, lambdas, or comprehension bodies.
+        tracked = self._tracked_names()
+        current_class_bindings: set[str] = set()
+        for stmt in node.body:
+            if self.failed:
+                return
+            if _collect_class_stmt_named_exprs(stmt) & tracked:
+                self.failed = True
+                return
+            if isinstance(stmt, ast.Delete):
+                deleted: set[str] = set()
+                for target in stmt.targets:
+                    deleted.update(_target_names(target))
+                if deleted & tracked:
+                    self.failed = True
+                    return
+            elif isinstance(stmt, ast.AugAssign):
+                if set(_target_names(stmt.target)) & tracked:
+                    self.failed = True
+                    return
+            elif isinstance(stmt, ast.ImportFrom) and any(
+                alias.name == "*" for alias in stmt.names
+            ):
+                self.failed = True
+                return
+            elif isinstance(
+                stmt,
+                (ast.If, ast.While, ast.For, ast.AsyncFor, ast.With, ast.AsyncWith, *_TRY_TYPES),
+            ) or (_MATCH_TYPE and isinstance(stmt, _MATCH_TYPE)):
+                branch_bound, _ = _collect_direct_body_bindings([stmt], include_imports=True)
+                if branch_bound & tracked:
+                    self.failed = True
+                    return
+
+            self._walk_stmt(
+                stmt,
+                expr_shadowed=enclosing_shadowed | current_class_bindings,
+                def_enclosing_shadowed=enclosing_shadowed,
+                at_module_level=False,
+                in_class_body=True,
+            )
+            if self.failed:
+                return
+            current_class_bindings.update(_direct_unconditional_class_bindings(stmt))
 
     def _walk_arguments_outside(
         self,
@@ -1018,7 +1123,8 @@ class _ScopedPythonSpanCollector:
             return
         if isinstance(node, ast.Name):
             if (
-                node.id == self.symbol
+                isinstance(node.ctx, ast.Load)
+                and node.id == self.symbol
                 and self.binding.target_bare_bound
                 and self.symbol not in shadowed
             ):

@@ -66,20 +66,6 @@ class NativeRenamePlan:
     spans_by_file: dict[str, dict[int, list[tuple[int, int]]]]
 
 
-def _path_has_link_component(path: Path) -> bool:
-    """Return True if *path* or any of its parents is a symlink or Windows reparse point."""
-    current = Path(path.anchor) if path.anchor else Path(".")
-    for part in path.parts[1:] if path.anchor else path.parts:
-        current = current / part
-        try:
-            st = current.lstat()
-        except OSError:
-            return True
-        if current.is_symlink() or (getattr(st, "st_file_attributes", 0) & 0x400):
-            return True
-    return False
-
-
 def _rebase_confined_candidate(
     raw_path: str | Path,
     root_resolved: Path,
@@ -117,17 +103,6 @@ def _rebase_confined_candidate(
             prefix_matches = raw_parts[: len(base_parts)] == base_parts
         if prefix_matches:
             return root_resolved.joinpath(*raw_parts[len(base_parts) :])
-
-    # Windows 8.3 short-name aliases above the root (e.g. RUNNER~1) have no reparse points.
-    if os.name == "nt" and len(raw_parts) > 1:
-        prefix = Path(raw_parts[0])
-        for idx in range(1, len(raw_parts) - 1):
-            prefix = prefix / raw_parts[idx]
-            try:
-                if not _path_has_link_component(prefix) and prefix.resolve() == root_resolved:
-                    return root_resolved.joinpath(*raw_parts[idx + 1 :])
-            except (OSError, RuntimeError, ValueError):
-                return None
     return None
 
 
