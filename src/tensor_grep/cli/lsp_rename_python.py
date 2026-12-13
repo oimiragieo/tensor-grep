@@ -332,6 +332,14 @@ def _arg_names(args: ast.arguments) -> set[str]:
     return names
 
 
+def _type_param_names(node: ast.AST) -> frozenset[str]:
+    """Return PEP 695 type parameter names declared on a def/class/type-alias node."""
+    params = getattr(node, "type_params", None)
+    if not params:
+        return frozenset()
+    return frozenset(name for tp in params if isinstance(name := getattr(tp, "name", None), str))
+
+
 def _direct_unconditional_class_bindings(stmt: ast.stmt) -> set[str]:
     """Return names unconditionally bound into the class namespace by *stmt*."""
     bound: set[str] = set()
@@ -466,6 +474,10 @@ def _collect_direct_body_bindings(
                 if case.guard is not None:
                     _collect_named_exprs(case.guard, bound)
                 pending.extend(case.body)
+        elif _TYPE_ALIAS_TYPE and isinstance(stmt, _TYPE_ALIAS_TYPE):
+            name_node = getattr(stmt, "name", None)
+            if isinstance(name_node, ast.Name):
+                bound.add(name_node.id)
         else:
             _collect_named_exprs(stmt, bound)
     return bound, globals_declared
@@ -911,6 +923,17 @@ class _ScopedPythonSpanCollector:
                     in_class_body=in_class_body,
                 )
             return
+        if _TYPE_ALIAS_TYPE and isinstance(stmt, _TYPE_ALIAS_TYPE):
+            tp_names = _type_param_names(stmt)
+            alias_shadowed = def_enclosing_shadowed | tp_names
+            for tp in getattr(stmt, "type_params", ()):
+                for child in ast.iter_child_nodes(tp):
+                    if isinstance(child, ast.expr):
+                        self._walk_expr(child, alias_shadowed, alias_shadowed)
+            alias_value = getattr(stmt, "value", None)
+            if isinstance(alias_value, ast.expr):
+                self._walk_expr(alias_value, alias_shadowed, alias_shadowed)
+            return
         for child in ast.iter_child_nodes(stmt):
             if isinstance(child, ast.expr):
                 self._walk_expr(child, expr_shadowed, def_enclosing_shadowed)
@@ -961,17 +984,29 @@ class _ScopedPythonSpanCollector:
             self._add_span(*resolved)
             self.def_count += 1
 
+        tp_names = _type_param_names(node)
+        tp_enclosing = enclosing_shadowed | tp_names
         for dec in node.decorator_list:
             self._walk_expr(dec, eval_shadowed, enclosing_shadowed)
-        self._walk_arguments_outside(node.args, eval_shadowed, enclosing_shadowed)
+        for tp in getattr(node, "type_params", ()):
+            for child in ast.iter_child_nodes(tp):
+                if isinstance(child, ast.expr):
+                    self._walk_expr(child, tp_enclosing, tp_enclosing)
+        self._walk_arguments_outside(
+            node.args,
+            eval_shadowed,
+            enclosing_shadowed,
+            annotation_shadowed=tp_enclosing if tp_names else eval_shadowed,
+        )
         if node.returns is not None:
-            self._walk_expr(node.returns, eval_shadowed, enclosing_shadowed)
+            ret_shadowed = tp_enclosing if tp_names else eval_shadowed
+            self._walk_expr(node.returns, ret_shadowed, tp_enclosing)
 
         local_bindings, global_names = _collect_direct_body_bindings(
             node.body, include_imports=True
         )
         local_bindings |= _arg_names(node.args)
-        body_shadowed = (enclosing_shadowed | local_bindings) - global_names
+        body_shadowed = (tp_enclosing | local_bindings) - global_names
         self._walk_stmt_list(
             node.body,
             expr_shadowed=body_shadowed,
@@ -1007,12 +1042,19 @@ class _ScopedPythonSpanCollector:
             self._add_span(*resolved)
             self.def_count += 1
 
+        tp_names = _type_param_names(node)
+        class_enclosing = enclosing_shadowed | tp_names
         for dec in node.decorator_list:
             self._walk_expr(dec, eval_shadowed, enclosing_shadowed)
+        for tp in getattr(node, "type_params", ()):
+            for child in ast.iter_child_nodes(tp):
+                if isinstance(child, ast.expr):
+                    self._walk_expr(child, class_enclosing, class_enclosing)
+        base_shadowed = (eval_shadowed | tp_names) if tp_names else eval_shadowed
         for base in node.bases:
-            self._walk_expr(base, eval_shadowed, enclosing_shadowed)
+            self._walk_expr(base, base_shadowed, class_enclosing)
         for kw in node.keywords:
-            self._walk_expr(kw.value, eval_shadowed, enclosing_shadowed)
+            self._walk_expr(kw.value, base_shadowed, class_enclosing)
 
         # Python class bodies execute sequentially (names shadow only AFTER binding) and do NOT
         # enclose methods, lambdas, or comprehension bodies.
@@ -1051,8 +1093,8 @@ class _ScopedPythonSpanCollector:
 
             self._walk_stmt(
                 stmt,
-                expr_shadowed=enclosing_shadowed | current_class_bindings,
-                def_enclosing_shadowed=enclosing_shadowed,
+                expr_shadowed=class_enclosing | current_class_bindings,
+                def_enclosing_shadowed=class_enclosing,
                 at_module_level=False,
                 in_class_body=True,
             )
@@ -1065,13 +1107,16 @@ class _ScopedPythonSpanCollector:
         args: ast.arguments,
         shadowed: frozenset[str],
         enclosing_shadowed: frozenset[str] | None = None,
+        *,
+        annotation_shadowed: frozenset[str] | None = None,
     ) -> None:
+        ann_shadowed = shadowed if annotation_shadowed is None else annotation_shadowed
         for default in (*args.defaults, *args.kw_defaults):
             if default is not None:
                 self._walk_expr(default, shadowed, enclosing_shadowed)
         for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg):
             if arg is not None and arg.annotation is not None:
-                self._walk_expr(arg.annotation, shadowed, enclosing_shadowed)
+                self._walk_expr(arg.annotation, ann_shadowed, enclosing_shadowed)
 
     def _walk_comprehension(
         self,

@@ -1072,3 +1072,37 @@ def test_native_rename_handles_sequential_class_body_rebinding(
         )
         is None
     )
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="PEP 695 type syntax requires Python 3.12+")
+def test_native_rename_treats_pep695_type_alias_and_type_params_as_shadows(
+    tmp_path: Path,
+) -> None:
+    out = _rename(
+        tmp_path,
+        {
+            "service.py": "def issue():\n    return 1\n",
+            "consumer.py": (
+                "from service import issue\n\n"
+                "def f():\n"
+                "    type issue = int\n"
+                "    return issue\n\n"
+                "def g[issue](x: issue) -> issue:\n"
+                "    return x\n\n"
+                "type Alias[issue] = list[issue]\n\n"
+                "result = issue()\n"
+            ),
+        },
+        ("service.py", 0, 4),
+        "create",
+    )
+    assert out["consumer.py"] == (
+        "from service import create\n\n"
+        "def f():\n"
+        "    type issue = int\n"
+        "    return issue\n\n"
+        "def g[issue](x: issue) -> issue:\n"
+        "    return x\n\n"
+        "type Alias[issue] = list[issue]\n\n"
+        "result = create()\n"
+    )
