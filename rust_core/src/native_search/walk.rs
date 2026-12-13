@@ -476,7 +476,9 @@ pub(super) fn build_matcher(config: &NativeSearchConfig) -> Result<RegexMatcher>
     ));
     builder.fixed_strings(config.fixed_strings);
     builder.word(config.word_boundary);
-    if config.crlf {
+    if config.null_data {
+        builder.line_terminator(Some(b'\0'));
+    } else if config.crlf {
         builder.crlf(true);
     }
     if patterns.len() == 1 {

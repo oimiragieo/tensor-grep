@@ -624,4 +624,28 @@ mod tests {
         );
         assert_eq!(lines, vec![1, 3]);
     }
+
+    #[test]
+    fn multi_pattern_json_anchored_pattern_counts_matching_binary_file() {
+        let dir = tempfile::tempdir().expect("fixture directory must be created");
+        let bin = dir.path().join("anchored.bin");
+        std::fs::write(&bin, b"\xff\xd8\x00hdr\nGoogle line\n")
+            .expect("binary fixture must be written");
+        let config = NativeSearchConfig {
+            pattern: "^Google".to_string(),
+            paths: vec![bin],
+            json: true,
+            ..NativeSearchConfig::default()
+        };
+
+        let (matches, incomplete_paths, binary_match_files) = collect_native_multi_pattern_matches(
+            &["^Google".to_string(), "NotHere".to_string()],
+            config,
+        )
+        .expect("multi-pattern search must complete");
+
+        assert!(matches.is_empty());
+        assert_eq!(incomplete_paths, Some(0));
+        assert_eq!(binary_match_files, 1);
+    }
 }

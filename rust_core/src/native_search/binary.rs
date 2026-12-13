@@ -3,7 +3,6 @@ use super::{
     BINARY_DETECTION_PREFIX_BYTES,
 };
 use anyhow::{Context, Result};
-use grep_matcher::Matcher;
 use grep_regex::RegexMatcher;
 use grep_searcher::sinks::Bytes;
 use std::io::Write;
@@ -81,34 +80,41 @@ pub(super) fn binary_file_matches_pattern_with_config(
     file.take(max_read)
         .read_to_end(&mut contents)
         .with_context(|| format!("failed to read binary candidate {}", path.display()))?;
-    if !config.invert_match {
-        return matcher
-            .is_match(&contents)
-            .with_context(|| format!("failed to match binary candidate {}", path.display()));
-    }
 
     let mut builder = grep_searcher::SearcherBuilder::new();
     builder
-        .invert_match(true)
-        .binary_detection(grep_searcher::BinaryDetection::none());
+        .invert_match(config.invert_match)
+        .binary_detection(grep_searcher::BinaryDetection::none())
+        .line_number(false);
     if config.null_data {
         builder.line_terminator(grep_matcher::LineTerminator::byte(b'\0'));
     } else if config.crlf {
         builder.line_terminator(grep_matcher::LineTerminator::crlf());
     }
     let mut searcher = builder.build();
-    let mut matched = false;
+
+    struct BinaryMatchProbeSink {
+        matched: bool,
+    }
+
+    impl grep_searcher::Sink for BinaryMatchProbeSink {
+        type Error = std::io::Error;
+
+        fn matched(
+            &mut self,
+            _searcher: &grep_searcher::Searcher,
+            _mat: &grep_searcher::SinkMatch<'_>,
+        ) -> std::result::Result<bool, Self::Error> {
+            self.matched = true;
+            Ok(false)
+        }
+    }
+
+    let mut sink = BinaryMatchProbeSink { matched: false };
     searcher
-        .search_slice(
-            matcher,
-            &contents,
-            Bytes(|_, _| {
-                matched = true;
-                Ok(false)
-            }),
-        )
+        .search_slice(matcher, &contents, &mut sink)
         .with_context(|| format!("failed to match binary candidate {}", path.display()))?;
-    Ok(matched)
+    Ok(sink.matched)
 }
 
 pub(crate) fn binary_file_matches_pattern(
@@ -185,5 +191,72 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let error = open_binary_candidate(&root.path().join("missing")).unwrap_err();
         assert!(super::super::is_native_search_open_failure(&error));
+    }
+
+    #[test]
+    fn positive_binary_probe_matches_start_and_end_anchored_records() {
+        let root = tempfile::tempdir().unwrap();
+        let bin_path = root.path().join("sample.bin");
+        std::fs::write(&bin_path, b"\xff\xd8\x00header\nGoogle payload\ntrailer\n").unwrap();
+
+        for (pattern, expected) in [("^Google", true), ("^NotHere", false), ("payload$", true)] {
+            let config = NativeSearchConfig {
+                pattern: pattern.to_string(),
+                ..NativeSearchConfig::default()
+            };
+            let matcher = build_matcher(&config).unwrap();
+            let matched =
+                binary_file_matches_pattern_with_config(&config, &matcher, &bin_path, true)
+                    .unwrap();
+            assert_eq!(matched, expected, "pattern {pattern} mismatch");
+        }
+
+        let neg_path = root.path().join("negative.bin");
+        std::fs::write(&neg_path, b"\x00header\nnot Google\n").unwrap();
+        let config = NativeSearchConfig {
+            pattern: "^Google".to_string(),
+            ..NativeSearchConfig::default()
+        };
+        let matcher = build_matcher(&config).unwrap();
+        let matched =
+            binary_file_matches_pattern_with_config(&config, &matcher, &neg_path, true).unwrap();
+        assert!(!matched, "mid-line Google must not match ^Google");
+    }
+
+    #[test]
+    fn positive_binary_probe_honors_crlf_and_null_data_terminators() {
+        let root = tempfile::tempdir().unwrap();
+
+        let crlf_path = root.path().join("crlf.bin");
+        std::fs::write(&crlf_path, b"\x00header\r\nGoogle\r\n").unwrap();
+        let crlf_config = NativeSearchConfig {
+            pattern: "^Google$".to_string(),
+            crlf: true,
+            ..NativeSearchConfig::default()
+        };
+        let crlf_matcher = build_matcher(&crlf_config).unwrap();
+        assert!(binary_file_matches_pattern_with_config(
+            &crlf_config,
+            &crlf_matcher,
+            &crlf_path,
+            true
+        )
+        .unwrap());
+
+        let nul_path = root.path().join("nul.bin");
+        std::fs::write(&nul_path, b"header\0Google\0").unwrap();
+        let nul_config = NativeSearchConfig {
+            pattern: "^Google$".to_string(),
+            null_data: true,
+            ..NativeSearchConfig::default()
+        };
+        let nul_matcher = build_matcher(&nul_config).unwrap();
+        assert!(binary_file_matches_pattern_with_config(
+            &nul_config,
+            &nul_matcher,
+            &nul_path,
+            true
+        )
+        .unwrap());
     }
 }
