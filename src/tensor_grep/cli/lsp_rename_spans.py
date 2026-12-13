@@ -112,10 +112,17 @@ _TS_DECL_NAME_PARENTS = frozenset(
     "parameter_declaration variadic_parameter_declaration method_declaration function_definition "
     "const_element simple_parameter variadic_parameter local_function_statement "
     "formal_parameter spread_parameter catch_formal_parameter enhanced_for_statement "
-    "for_each_statement".split()
+    "for_each_statement struct_specifier enum_specifier union_specifier class_specifier "
+    "namespace_definition".split()
 )
 _TS_DECL_DECLARATOR_PARENTS = frozenset(
-    "function_declarator parameter_declaration init_declarator".split()
+    "function_declarator parameter_declaration optional_parameter_declaration "
+    "variadic_parameter_declaration init_declarator declaration field_declaration "
+    "type_definition".split()
+)
+_TS_DECLARATOR_WRAPPERS = frozenset(
+    "pointer_declarator reference_declarator array_declarator parenthesized_declarator "
+    "attributed_declarator structured_binding_declarator".split()
 )
 _TS_PARAM_PAT_PARENTS = frozenset(
     "required_parameter optional_parameter parameter let_declaration for_expression "
@@ -128,7 +135,7 @@ _TS_PATTERN_CONTAINERS = frozenset(
 _TS_USE_NODES = frozenset({"use_list", "scoped_use_list", "use_as_clause"})
 _TS_MEMBER_PARENTS = frozenset(
     "method_invocation member_access_expression member_call_expression "
-    "nullsafe_member_call_expression nullsafe_member_access_expression".split()
+    "nullsafe_member_call_expression nullsafe_member_access_expression argument".split()
 )
 _TS_JSX_TAG_PARENTS = frozenset(
     "jsx_opening_element jsx_closing_element jsx_self_closing_element".split()
@@ -282,6 +289,8 @@ def _ts_is_member_node(node: Any, parent: Any, parent_type: str) -> bool:
         return True
     if parent is None:
         return False
+    if parent_type in {"variable_name", "jsx_namespace_name"}:
+        return True
     if parent_type == "field_access":
         return bool(parent.child_by_field_name("field") == node)
     if parent_type == "method_invocation" and parent.child_by_field_name("object") is None:
@@ -315,11 +324,9 @@ def _ts_is_declaration_site(node: Any) -> bool:
                 pt in {"arrow_function", "catch_clause"}
                 and parent.child_by_field_name("parameter") == cur
             )
-            or (
-                pt in _TS_DECL_DECLARATOR_PARENTS
-                and parent.child_by_field_name("declarator") == cur
-            )
         ):
+            return True
+        if pt in _TS_DECL_DECLARATOR_PARENTS and cur in parent.children_by_field_name("declarator"):
             return True
         if pt in {"formal_parameters", "closure_parameters", "inferred_parameters"}:
             return True
@@ -335,6 +342,7 @@ def _ts_is_declaration_site(node: Any) -> bool:
             return bool(parent.child_by_field_name(fld) == cur)
         if (
             pt in _TS_PATTERN_CONTAINERS
+            or pt in _TS_DECLARATOR_WRAPPERS
             or (pt == "assignment_pattern" and parent.child_by_field_name("left") == cur)
             or (pt == "pair_pattern" and parent.child_by_field_name("value") == cur)
         ):

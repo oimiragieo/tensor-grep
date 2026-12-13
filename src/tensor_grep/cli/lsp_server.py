@@ -944,17 +944,17 @@ def _resolve_target_rename_snapshot(
         return None
     workspace_root = _resolve_repo_root(target_path)
     to_path = partial(_uri_to_path, resolve=False)
+    _lru_get(ls.documents_cache, uri)
     open_buffers = lsp_rename_spans.collect_open_buffers(
         list(ls.documents_cache.items()), to_path, workspace_root
     )
-    cached_text = _lru_get(ls.documents_cache, uri)
-    if cached_text is not None:
-        target_open = lsp_rename_spans.collect_open_buffers(
-            [(uri, cast(str, cached_text))], to_path, workspace_root
-        )
-        if not target_open:
-            return None
-        target_doc = next(iter(target_open.values()))
+    target_probe = lsp_rename_spans.collect_open_buffers([(uri, "")], to_path, workspace_root)
+    target_key = next(iter(target_probe), None)
+    if target_key is None:
+        return None
+    if target_key in open_buffers:
+        target_doc = open_buffers[target_key]
+        _lru_get(ls.documents_cache, target_doc.uri)
     elif (loaded := lsp_rename_spans.read_confined_document(target_path, workspace_root)) is None:
         return None
     else:

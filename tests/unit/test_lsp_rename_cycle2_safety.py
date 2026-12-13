@@ -1539,3 +1539,111 @@ def test_c2_b4_r1_prepare_rename_rejects_comment_string_shadow_and_member_cursor
     )
     assert isinstance(js_ok, PrepareRenamePlaceholder)
     assert js_ok.placeholder == "old"
+
+
+def test_c2_b4_r2_php_rename_preserves_variables_and_named_args(tmp_path: Path) -> None:
+    src = "<?php\nfunction old() { return 1; }\n$old = 2;\necho $old;\nfoo(old: 1);\nold();\n"
+    ws = tmp_path / "php_var"
+    ws.mkdir()
+    applied = _rename(ws, {"app.php": src}, ("app.php", 1, 9), "fresh", language_id="php")
+    assert applied["app.php"] == (
+        "<?php\nfunction fresh() { return 1; }\n$old = 2;\necho $old;\nfoo(old: 1);\nfresh();\n"
+    )
+    ws2 = tmp_path / "php_var_cur"
+    ws2.mkdir()
+    assert _rename_raw(ws2, {"app.php": src}, ("app.php", 2, 1), "fresh", language_id="php") is None
+
+
+def test_c2_b4_r2_c_bare_and_wrapped_local_declarations_rejected(tmp_path: Path) -> None:
+    cases = [
+        "int old(void) { return 1; }\nint f(void) {\n    int old;\n    old = 2;\n    return old;\n}\nint main(void) { return old(); }\n",
+        "int old(void) { return 1; }\nint f(void) {\n    int *old;\n    return 0;\n}\nint main(void) { return old(); }\n",
+        "int old(void) { return 1; }\nint f(void) {\n    int a, old;\n    return old;\n}\nint main(void) { return old(); }\n",
+    ]
+    for idx, src in enumerate(cases):
+        entries = [
+            {"line": line_no, "kind": "function" if line_no == 1 else "reference"}
+            for line_no, line in enumerate(src.splitlines(), start=1)
+            if "old" in line
+        ]
+        assert (
+            lsp_rename_spans.extract_verified_file_symbol_spans(
+                src, str(tmp_path / f"case_{idx}.c"), "old", entries, new_name="fresh"
+            )
+            is None
+        ), f"expected None for C shadow case {idx}"
+    clean_c = "int old(void) { return 1; }\nint main(void) { return old(); }\n"
+    clean_entries = [{"line": 1, "kind": "function"}, {"line": 2, "kind": "reference"}]
+    assert lsp_rename_spans.extract_verified_file_symbol_spans(
+        clean_c, str(tmp_path / "clean.c"), "old", clean_entries, new_name="fresh"
+    ) == {0: [(4, 7)], 1: [(24, 27)]}
+
+
+def test_c2_b4_r2_windows_request_uri_casing_reuses_cached_unsaved_buffer(tmp_path: Path) -> None:
+    if os.name != "nt":
+        pytest.skip("Windows case-insensitive URI lookup test")
+    ws = tmp_path / "case_req_ws"
+    sub = ws / "src"
+    sub.mkdir(parents=True)
+    (ws / "pyproject.toml").write_text("[project]\nname='demo'\nversion='0.1.0'\n", "utf-8")
+    mod = sub / "demo.py"
+    disk_text = "def old():\n    return 1\n"
+    unsaved_text = "def old():\n    return 999\n\nval = old()\n"
+    mod.write_text(disk_text, encoding="utf-8")
+
+    server = TensorGrepLSPServer("test", "v1")
+    lower_uri = mod.resolve().as_uri()
+    upper_uri = lower_uri.replace("/src/demo.py", "/SRC/DEMO.PY")
+    assert upper_uri != lower_uri
+    did_open(
+        server,
+        DidOpenTextDocumentParams(
+            text_document=TextDocumentItem(
+                uri=lower_uri, language_id="python", version=1, text=unsaved_text
+            )
+        ),
+    )
+
+    edit = rename(
+        server,
+        RenameParams(
+            text_document=TextDocumentIdentifier(uri=upper_uri),
+            position=Position(line=3, character=6),
+            new_name="fresh",
+        ),
+    )
+    assert edit is not None
+    assert edit.document_changes is not None
+    by_uri = {change.text_document.uri: change.edits for change in edit.document_changes}
+    assert lower_uri in by_uri
+    assert _apply_workspace_edit(edit, {lower_uri: unsaved_text})[lower_uri] == (
+        "def fresh():\n    return 999\n\nval = fresh()\n"
+    )
+
+
+def test_c2_b4_r2_jsx_namespaced_tags_preserved(tmp_path: Path) -> None:
+    src = (
+        "function old() {}\n"
+        "const a = <old:tag />;\n"
+        "const b = <ns:old />;\n"
+        "const c = <old:tag></old:tag>;\n"
+        "const d = <Comp old:x={1} />;\n"
+        "old();\n"
+    )
+    ws = tmp_path / "jsx_ns"
+    ws.mkdir()
+    applied = _rename(ws, {"app.jsx": src}, ("app.jsx", 0, 9), "fresh", language_id="javascript")
+    assert applied["app.jsx"] == (
+        "function fresh() {}\n"
+        "const a = <old:tag />;\n"
+        "const b = <ns:old />;\n"
+        "const c = <old:tag></old:tag>;\n"
+        "const d = <Comp old:x={1} />;\n"
+        "fresh();\n"
+    )
+    ws2 = tmp_path / "jsx_ns_cur"
+    ws2.mkdir()
+    assert (
+        _rename_raw(ws2, {"app.jsx": src}, ("app.jsx", 1, 11), "fresh", language_id="javascript")
+        is None
+    )
