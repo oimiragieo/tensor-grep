@@ -1,12 +1,15 @@
 import base64
 import binascii
+import gzip
 import importlib.util
 import logging
 import os
 import re
 import sys
 import urllib.parse
+import zlib
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 from tensor_grep.backends.base import BackendExecutionError, ComputeBackend
@@ -230,8 +233,7 @@ class CybertBackend(ComputeBackend):
         self, file_path: str, pattern: str, config: SearchConfig | None = None
     ) -> SearchResult:
         _ = pattern
-        reader = FallbackReader()
-        lines = list(reader.read_lines(file_path))
+        lines = _read_cybert_lines(file_path)
         if not lines:
             return SearchResult(
                 matches=[],
@@ -512,3 +514,18 @@ def _validate_cybert_logits(
     except (TypeError, ValueError) as exc:
         return None, f"CyBERT model returned non-numeric logits: {exc}"
     return arr, None
+
+
+def _read_cybert_lines(file_path: str) -> list[str]:
+    target_path = Path(file_path)
+    try:
+        if not target_path.exists():
+            raise FileNotFoundError(f"No such file or directory: '{file_path}'")
+        if target_path.is_dir():
+            raise IsADirectoryError(f"Is a directory: '{file_path}'")
+        if not target_path.is_file():
+            raise OSError(f"Not a regular file: '{file_path}'")
+        reader = FallbackReader()
+        return list(reader.read_lines(file_path))
+    except (gzip.BadGzipFile, zlib.error, EOFError, OSError) as exc:
+        raise BackendExecutionError(f"CyBERT failed to read input '{file_path}': {exc}") from exc
