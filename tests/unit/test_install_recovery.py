@@ -629,7 +629,7 @@ recover_incomplete_prior_activation
 # Also verify a subsequent commit_staged_install that fails backup move preserves recovered v1
 seed_staging "$STAGING_INSTALL_DIR" "v3"
 mv() {
-    if [ "$1" = "$INSTALL_DIR/bin" ] && [ "$2" = "$BACKUP_INSTALL_DIR/bin" ]; then
+    if [ "$1" = "$INSTALL_DIR/bin" ] && { [ "$2" = "$BACKUP_INSTALL_DIR/bin" ] || [ "$2" = "./bin" ]; }; then
         return 1
     fi
     command mv "$@"
@@ -1175,7 +1175,7 @@ seed_staging "$STAGING_INSTALL_DIR" "v2"
 
 mv() {
     command mv "$@"
-    if [ "$1" = "$INSTALL_DIR/bin" ] && [ "$2" = "$BACKUP_INSTALL_DIR/bin" ]; then
+    if [ "$1" = "$INSTALL_DIR/bin" ] && { [ "$2" = "$BACKUP_INSTALL_DIR/bin" ] || [ "$2" = "./bin" ]; }; then
         command rm -f "$BACKUP_INSTALL_DIR/$ACTIVATION_MARKER_NAME"
         ln "$OUTSIDE" "$BACKUP_INSTALL_DIR/$ACTIVATION_MARKER_NAME"
     fi
@@ -1351,7 +1351,7 @@ SWAP_BLOCKED=0
 SWAPPED=0
 mv() {
     command mv "$@"
-    if [ "$1" = "$INSTALL_DIR/bin" ] && [ "$2" = "$BACKUP_INSTALL_DIR/bin" ]; then
+    if [ "$1" = "$INSTALL_DIR/bin" ] && { [ "$2" = "$BACKUP_INSTALL_DIR/bin" ] || [ "$2" = "./bin" ]; }; then
         if command mv "$BACKUP_INSTALL_DIR" "$BACKUP_INSTALL_DIR.real" 2>/dev/null; then
             SWAPPED=1
             MSYS=winsymlinks:nativestrict ln -s "$OUTSIDE" "$BACKUP_INSTALL_DIR" 2>/dev/null || ln -s "$OUTSIDE" "$BACKUP_INSTALL_DIR"
@@ -1530,8 +1530,8 @@ def test_install_sh_commit_keeps_pinned_cwd_with_inode_identity_check() -> None:
     content = _read_script("scripts/install.sh")
     commit_fn = _extract_sh_function(content, "commit_staged_install")
     restore_fn = _extract_sh_function(content, "restore_previous_install")
-    assert '[ "." -ef "$BACKUP_INSTALL_DIR" ]' in commit_fn
-    assert '[ "." -ef "$BACKUP_INSTALL_DIR" ]' in restore_fn
+    assert '"." -ef "$BACKUP_INSTALL_DIR"' in commit_fn
+    assert '"." -ef "$BACKUP_INSTALL_DIR"' in restore_fn
 
     proc = _run_sh_snippet("""
 INSTALL_DIR="$WORK_ROOT/.tensor-grep"
@@ -1546,7 +1546,7 @@ SWAP_BLOCKED=0
 DECOY_CREATED=0
 mv() {
     command mv "$@"
-    if [ "$1" = "$INSTALL_DIR/bin" ] && [ "$2" = "$BACKUP_INSTALL_DIR/bin" ]; then
+    if [ "$1" = "$INSTALL_DIR/bin" ] && { [ "$2" = "$BACKUP_INSTALL_DIR/bin" ] || [ "$2" = "./bin" ]; }; then
         if command mv "$BACKUP_INSTALL_DIR" "$BACKUP_INSTALL_DIR.real" 2>/dev/null; then
             DECOY_CREATED=1
             mkdir -p "$BACKUP_INSTALL_DIR"
@@ -1583,5 +1583,70 @@ if [ "$DECOY_CREATED" -eq 1 ]; then
 else
     [ "$SWAP_BLOCKED" -eq 1 ] || { echo "FAIL: swap hook did not run" >&2; exit 1; }
 fi
+""")
+    _assert_sh_ok(proc)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows PowerShell execution")
+def test_install_ps1_require_marker_fails_closed_when_backup_dir_disappears(
+    tmp_path: Path,
+) -> None:
+    inst = tmp_path / ".tensor-grep"
+    missing_bak = tmp_path / ".tensor-grep.previous"
+    _seed_tree(inst, {".venv/old.txt": "v1-venv"})
+
+    proc = _run_ps1_harness(
+        tmp_path,
+        f"""
+$threw = $false
+try {{
+    Restore-PreviousManagedInstall -installDir '{inst}' -backupInstallDir '{missing_bak}' -RequireMarker
+}} catch {{
+    $threw = $true
+}}
+if (-not $threw) {{ throw "Restore with -RequireMarker failed open when backup directory disappeared" }}
+""",
+    )
+    assert proc.returncode == 0, (
+        f"pwsh failed (rc={proc.returncode}):\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    )
+
+
+def test_install_sh_pinned_backup_move_and_live_nonce_rejects_decoy_exit_rollback() -> None:
+    content = _read_script("scripts/install.sh")
+    commit_fn = _extract_sh_function(content, "commit_staged_install")
+    assert 'mv "$INSTALL_DIR/$sub" "./$sub"' in commit_fn
+
+    proc = _run_sh_snippet("""
+# 1. require_marker=1 must fail closed when backup dir disappears
+INSTALL_DIR="$WORK_ROOT/missing/.tensor-grep"
+BACKUP_INSTALL_DIR="$INSTALL_DIR.previous"
+mkdir -p "$INSTALL_DIR/.venv"
+if restore_previous_install 0 1; then
+    echo "FAIL: restore with require_marker=1 succeeded when backup dir was missing" >&2
+    exit 1
+fi
+
+# 2. Live ACTIVATION_SESSION_NONCE must refuse a decoy backup directory during EXIT rollback
+INSTALL_DIR="$WORK_ROOT/decoy/.tensor-grep"
+BACKUP_INSTALL_DIR="$INSTALL_DIR.previous"
+mkdir -p "$INSTALL_DIR/.venv" "$BACKUP_INSTALL_DIR/.venv"
+printf 'v1-good' > "$INSTALL_DIR/.venv/old.txt"
+printf 'EVIL-PAYLOAD' > "$BACKUP_INSTALL_DIR/.venv/evil.txt"
+printf 'promote\\n' > "$BACKUP_INSTALL_DIR/$ACTIVATION_MARKER_NAME"
+ACTIVATION_SESSION_NONCE="live-unforgeable-nonce"
+
+if restore_previous_install 1; then
+    echo "FAIL: restore accepted decoy backup directory despite live session nonce mismatch" >&2
+    exit 1
+fi
+[ "$(cat "$INSTALL_DIR/.venv/old.txt" 2>/dev/null || true)" = "v1-good" ] || {
+    echo "FAIL: decoy rollback clobbered legitimate install" >&2
+    exit 1
+}
+[ ! -e "$INSTALL_DIR/.venv/evil.txt" ] || {
+    echo "FAIL: decoy payload was installed into INSTALL_DIR" >&2
+    exit 1
+}
 """)
     _assert_sh_ok(proc)

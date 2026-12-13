@@ -703,7 +703,7 @@ def test_install_sh_should_stage_install_before_replacing_existing_managed_dir()
     assert 'cd "$STAGING_INSTALL_DIR"' in content
     assert 'cd "$HOME"' in content
     assert 'MANAGED_SUBDIRS=(".venv" "bin")' in content
-    assert 'mv "$INSTALL_DIR/$sub" "$BACKUP_INSTALL_DIR/$sub"' in content
+    assert 'mv "$INSTALL_DIR/$sub" "./$sub"' in content
     assert 'mv "$STAGING_INSTALL_DIR/$sub" "$INSTALL_DIR/$sub"' in content
     assert 'mv "$INSTALL_DIR" "$BACKUP_INSTALL_DIR"' not in content
     assert 'mv "$STAGING_INSTALL_DIR" "$INSTALL_DIR"' not in content
@@ -1788,7 +1788,7 @@ BACKUP_INSTALL_DIR="$INSTALL_DIR.previous"
 seed_existing "$INSTALL_DIR"
 seed_staging "$STAGING_INSTALL_DIR"
 FAIL_MOVE_SRC="$INSTALL_DIR/bin"
-FAIL_MOVE_DST="$BACKUP_INSTALL_DIR/bin"
+FAIL_MOVE_DST="./bin"
 if commit_staged_install; then
     echo "FAIL: expected backup failure" >&2
     exit 1
@@ -1875,7 +1875,7 @@ seed_v1 "$A_INST"; seed_v2 "$A_STG"
 set +e
 bash -c '
 source "$1"; INSTALL_DIR="$2"; STAGING_INSTALL_DIR="$3"; BACKUP_INSTALL_DIR="$4"
-mv() {{ [ "$1" = "$INSTALL_DIR/bin" ] && [ "$2" = "$BACKUP_INSTALL_DIR/bin" ] && kill -INT $$; command mv "$@"; }}
+mv() {{ [ "$1" = "$INSTALL_DIR/bin" ] && {{ [ "$2" = "$BACKUP_INSTALL_DIR/bin" ] || [ "$2" = "./bin" ]; }} && kill -INT $$; command mv "$@"; }}
 commit_staged_install
 ' _ "$PREAMBLE_FILE" "$A_INST" "$A_STG" "$A_BAK"
 [ "$?" -ne 0 ] || {{ echo "FAIL A: expected non-zero rc" >&2; exit 1; }}
@@ -1910,7 +1910,7 @@ seed_v2 "$C_STG"
 set +e
 bash -c '
 source "$1"; INSTALL_DIR="$2"; STAGING_INSTALL_DIR="$3"; BACKUP_INSTALL_DIR="$4"
-mv() {{ [ "$1" = "$INSTALL_DIR/bin" ] && [ "$2" = "$BACKUP_INSTALL_DIR/bin" ] && return 1; command mv "$@"; }}
+mv() {{ [ "$1" = "$INSTALL_DIR/bin" ] && {{ [ "$2" = "$BACKUP_INSTALL_DIR/bin" ] || [ "$2" = "./bin" ]; }} && return 1; command mv "$@"; }}
 commit_staged_install
 ' _ "$PREAMBLE_FILE" "$C_INST" "$C_STG" "$C_BAK"
 [ "$?" -ne 0 ] || {{ echo "FAIL C: expected failure on backup move" >&2; exit 1; }}

@@ -12,6 +12,7 @@ ACTIVATION_IN_PROGRESS=0
 ACTIVATION_PROMOTION_STARTED=0
 ACTIVATION_COMMITTED=0
 ACTIVATION_MARKER_NAME=".tg-activation-in-progress"
+ACTIVATION_SESSION_NONCE=""
 
 show_help() {
     cat << 'EOF'
@@ -122,32 +123,50 @@ MANAGED_SUBDIRS=(".venv" "bin")
 restore_previous_install() {
     local preserve_unbacked="${1:-0}"
     local require_marker="${2:-0}"
-    local sub entry marker_path phase bak_clean expected_parent expected_dir orig_pwd tmp_marker
-    if [ ! -e "$BACKUP_INSTALL_DIR" ] && [ ! -L "$BACKUP_INSTALL_DIR" ]; then
-        return 0
-    fi
-    if [ ! -d "$BACKUP_INSTALL_DIR" ] || [ -L "$BACKUP_INSTALL_DIR" ]; then
-        echo "ERROR: Refusing rollback because backup path is not a directory: $BACKUP_INSTALL_DIR" >&2
-        return 1
-    fi
+    local sub entry marker_path phase bak_clean expected_parent expected_dir orig_pwd tmp_marker pinned_in_place
+    pinned_in_place=0
     bak_clean="${BACKUP_INSTALL_DIR%/}"
-    expected_parent="$(cd -P "$(dirname "$bak_clean")" && pwd -P)" || return 1
-    expected_dir="$expected_parent/$(basename "$bak_clean")"
-    marker_path="$BACKUP_INSTALL_DIR/$ACTIVATION_MARKER_NAME"
-    if [ "." -ef "$BACKUP_INSTALL_DIR" ]; then
+    if [ -n "${ACTIVATION_SESSION_NONCE:-}" ] && [ ! -L "./.tg-activation-session" ] && [ -f "./.tg-activation-session" ] && [ "$(tr -d '\r\n' < "./.tg-activation-session" 2>/dev/null || true)" = "$ACTIVATION_SESSION_NONCE" ]; then
+        pinned_in_place=1
+        expected_parent="$(cd -P "$(dirname "$bak_clean")" && pwd -P)" || return 1
         orig_pwd="$expected_parent"
     else
-        orig_pwd="$(pwd)"
+        if [ ! -e "$BACKUP_INSTALL_DIR" ] && [ ! -L "$BACKUP_INSTALL_DIR" ]; then
+            if [ "$require_marker" = "1" ] || [ -n "${ACTIVATION_SESSION_NONCE:-}" ]; then
+                echo "ERROR: Refusing rollback because expected backup directory disappeared: $BACKUP_INSTALL_DIR" >&2
+                return 1
+            fi
+            return 0
+        fi
+        if [ ! -d "$BACKUP_INSTALL_DIR" ] || [ -L "$BACKUP_INSTALL_DIR" ]; then
+            echo "ERROR: Refusing rollback because backup path is not a directory: $BACKUP_INSTALL_DIR" >&2
+            return 1
+        fi
+        expected_parent="$(cd -P "$(dirname "$bak_clean")" && pwd -P)" || return 1
+        expected_dir="$expected_parent/$(basename "$bak_clean")"
+        if [ "." -ef "$BACKUP_INSTALL_DIR" ]; then
+            orig_pwd="$expected_parent"
+        else
+            orig_pwd="$(pwd)"
+        fi
+        if ! cd "$BACKUP_INSTALL_DIR"; then
+            echo "ERROR: Failed to enter backup directory for rollback: $BACKUP_INSTALL_DIR" >&2
+            return 1
+        fi
+        if [ "$(pwd -P)" != "$expected_dir" ] || [ -L "$BACKUP_INSTALL_DIR" ] || [ ! "." -ef "$BACKUP_INSTALL_DIR" ]; then
+            cd "$orig_pwd" 2>/dev/null || true
+            echo "ERROR: Refusing rollback because backup directory identity could not be verified: $BACKUP_INSTALL_DIR" >&2
+            return 1
+        fi
+        if [ -n "${ACTIVATION_SESSION_NONCE:-}" ]; then
+            if [ -L "./.tg-activation-session" ] || [ ! -f "./.tg-activation-session" ] || [ "$(tr -d '\r\n' < "./.tg-activation-session" 2>/dev/null || true)" != "$ACTIVATION_SESSION_NONCE" ]; then
+                cd "$orig_pwd" 2>/dev/null || true
+                echo "ERROR: Refusing rollback because backup directory session nonce does not match live activation: $BACKUP_INSTALL_DIR" >&2
+                return 1
+            fi
+        fi
     fi
-    if ! cd "$BACKUP_INSTALL_DIR"; then
-        echo "ERROR: Failed to enter backup directory for rollback: $BACKUP_INSTALL_DIR" >&2
-        return 1
-    fi
-    if [ "$(pwd -P)" != "$expected_dir" ] || [ -L "$BACKUP_INSTALL_DIR" ] || [ ! "." -ef "$BACKUP_INSTALL_DIR" ]; then
-        cd "$orig_pwd" 2>/dev/null || true
-        echo "ERROR: Refusing rollback because backup directory identity could not be verified: $BACKUP_INSTALL_DIR" >&2
-        return 1
-    fi
+    marker_path="$BACKUP_INSTALL_DIR/$ACTIVATION_MARKER_NAME"
     if [ -L "./$ACTIVATION_MARKER_NAME" ] || { [ -e "./$ACTIVATION_MARKER_NAME" ] && [ ! -f "./$ACTIVATION_MARKER_NAME" ]; }; then
         cd "$orig_pwd" 2>/dev/null || true
         echo "ERROR: Refusing rollback because activation marker is not a regular file: $marker_path" >&2
@@ -247,10 +266,12 @@ restore_previous_install() {
     done
     if [ -L "$BACKUP_INSTALL_DIR" ] || [ ! "." -ef "$BACKUP_INSTALL_DIR" ]; then
         cd "$orig_pwd" 2>/dev/null || true
+        ACTIVATION_SESSION_NONCE=""
         echo "ERROR: Refusing rollback directory removal because backup directory identity changed: $BACKUP_INSTALL_DIR" >&2
         return 1
     fi
     cd "$orig_pwd" || return 1
+    ACTIVATION_SESSION_NONCE=""
     rmdir "$BACKUP_INSTALL_DIR" || {
         echo "ERROR: Failed to remove backup directory $BACKUP_INSTALL_DIR after rollback." >&2
         return 1
@@ -539,43 +560,25 @@ commit_staged_install() {
         cd "$orig_pwd" 2>/dev/null || true
         return 1
     fi
+    ACTIVATION_SESSION_NONCE="$activation_nonce"
     ACTIVATION_IN_PROGRESS=1
     ACTIVATION_PROMOTION_STARTED=0
     ACTIVATION_COMMITTED=0
     for sub in "${MANAGED_SUBDIRS[@]}"; do
         if [ -e "$INSTALL_DIR/$sub" ]; then
             if [ -L "$BACKUP_INSTALL_DIR" ] || [ ! "." -ef "$BACKUP_INSTALL_DIR" ] || [ "$(pwd -P)" != "$expected_dir" ] || [ -L "$BACKUP_INSTALL_DIR/.tg-activation-session" ] || [ ! -f "$BACKUP_INSTALL_DIR/.tg-activation-session" ] || [ "$(tr -d '\r\n' < "$BACKUP_INSTALL_DIR/.tg-activation-session" 2>/dev/null || true)" != "$activation_nonce" ]; then
-                if [ ! "." -ef "$BACKUP_INSTALL_DIR" ] && [ ! -L "./.tg-activation-session" ] && [ -f "./.tg-activation-session" ] && [ "$(tr -d '\r\n' < "./.tg-activation-session" 2>/dev/null || true)" = "$activation_nonce" ]; then
-                    for s in "${MANAGED_SUBDIRS[@]}"; do
-                        if [ -e "./$s" ] || [ -L "./$s" ]; then
-                            rm -rf "$INSTALL_DIR/$s" 2>/dev/null || true
-                            mv "./$s" "$INSTALL_DIR/$s" 2>/dev/null || true
-                        fi
-                    done
-                    rm -f "./$ACTIVATION_MARKER_NAME" "./.tg-activation-session" 2>/dev/null || true
-                fi
+                restore_previous_install 1 || true
                 cd "$orig_pwd" 2>/dev/null || true
+                ACTIVATION_SESSION_NONCE=""
                 ACTIVATION_IN_PROGRESS=0
                 ACTIVATION_PROMOTION_STARTED=0
                 echo "ERROR: Refusing activation because backup directory identity changed: $BACKUP_INSTALL_DIR" >&2
                 return 1
             fi
-            if ! mv "$INSTALL_DIR/$sub" "$BACKUP_INSTALL_DIR/$sub"; then
-                if [ ! -L "$BACKUP_INSTALL_DIR" ] && [ "." -ef "$BACKUP_INSTALL_DIR" ] && [ "$(pwd -P)" = "$expected_dir" ] && [ ! -L "$BACKUP_INSTALL_DIR/.tg-activation-session" ] && [ -f "$BACKUP_INSTALL_DIR/.tg-activation-session" ] && [ "$(tr -d '\r\n' < "$BACKUP_INSTALL_DIR/.tg-activation-session" 2>/dev/null || true)" = "$activation_nonce" ]; then
-                    cd "$orig_pwd" 2>/dev/null || true
-                    restore_previous_install 1 || true
-                else
-                    if [ ! "." -ef "$BACKUP_INSTALL_DIR" ] && [ ! -L "./.tg-activation-session" ] && [ -f "./.tg-activation-session" ] && [ "$(tr -d '\r\n' < "./.tg-activation-session" 2>/dev/null || true)" = "$activation_nonce" ]; then
-                        for s in "${MANAGED_SUBDIRS[@]}"; do
-                            if [ -e "./$s" ] || [ -L "./$s" ]; then
-                                rm -rf "$INSTALL_DIR/$s" 2>/dev/null || true
-                                mv "./$s" "$INSTALL_DIR/$s" 2>/dev/null || true
-                            fi
-                        done
-                        rm -f "./$ACTIVATION_MARKER_NAME" "./.tg-activation-session" 2>/dev/null || true
-                    fi
-                    cd "$orig_pwd" 2>/dev/null || true
-                fi
+            if ! mv "$INSTALL_DIR/$sub" "./$sub"; then
+                restore_previous_install 1 || true
+                cd "$orig_pwd" 2>/dev/null || true
+                ACTIVATION_SESSION_NONCE=""
                 ACTIVATION_IN_PROGRESS=0
                 ACTIVATION_PROMOTION_STARTED=0
                 return 1
@@ -584,36 +587,28 @@ commit_staged_install() {
     done
     if [ -L "$BACKUP_INSTALL_DIR" ] || [ ! "." -ef "$BACKUP_INSTALL_DIR" ] || [ "$(pwd -P)" != "$expected_dir" ] || [ -L "$BACKUP_INSTALL_DIR/.tg-activation-session" ] || [ ! -f "$BACKUP_INSTALL_DIR/.tg-activation-session" ] || [ "$(tr -d '\r\n' < "$BACKUP_INSTALL_DIR/.tg-activation-session" 2>/dev/null || true)" != "$activation_nonce" ] || [ -L "./$ACTIVATION_MARKER_NAME" ] || [ ! -f "./$ACTIVATION_MARKER_NAME" ]; then
         echo "ERROR: Refusing promotion because backup directory identity or activation marker changed: $marker_path" >&2
-        if [ ! -L "$BACKUP_INSTALL_DIR" ] && [ "." -ef "$BACKUP_INSTALL_DIR" ] && [ "$(pwd -P)" = "$expected_dir" ] && [ ! -L "$BACKUP_INSTALL_DIR/.tg-activation-session" ] && [ -f "$BACKUP_INSTALL_DIR/.tg-activation-session" ] && [ "$(tr -d '\r\n' < "$BACKUP_INSTALL_DIR/.tg-activation-session" 2>/dev/null || true)" = "$activation_nonce" ]; then
-            cd "$orig_pwd" 2>/dev/null || true
+        if [ ! -L "./.tg-activation-session" ] && [ -f "./.tg-activation-session" ] && [ "$(tr -d '\r\n' < "./.tg-activation-session" 2>/dev/null || true)" = "$activation_nonce" ]; then
             restore_previous_install 1 || true
-        else
-            if [ ! "." -ef "$BACKUP_INSTALL_DIR" ] && [ ! -L "./.tg-activation-session" ] && [ -f "./.tg-activation-session" ] && [ "$(tr -d '\r\n' < "./.tg-activation-session" 2>/dev/null || true)" = "$activation_nonce" ]; then
-                for s in "${MANAGED_SUBDIRS[@]}"; do
-                    if [ -e "./$s" ] || [ -L "./$s" ]; then
-                        rm -rf "$INSTALL_DIR/$s" 2>/dev/null || true
-                        mv "./$s" "$INSTALL_DIR/$s" 2>/dev/null || true
-                    fi
-                done
-                rm -f "./$ACTIVATION_MARKER_NAME" "./.tg-activation-session" 2>/dev/null || true
-            fi
-            cd "$orig_pwd" 2>/dev/null || true
         fi
+        cd "$orig_pwd" 2>/dev/null || true
+        ACTIVATION_SESSION_NONCE=""
         ACTIVATION_IN_PROGRESS=0
         ACTIVATION_PROMOTION_STARTED=0
         return 1
     fi
     tmp_marker="$(mktemp ./.tg-activation-tmp.XXXXXX)" || {
-        cd "$orig_pwd" 2>/dev/null || true
         restore_previous_install 1 || true
+        cd "$orig_pwd" 2>/dev/null || true
+        ACTIVATION_SESSION_NONCE=""
         ACTIVATION_IN_PROGRESS=0
         ACTIVATION_PROMOTION_STARTED=0
         return 1
     }
     if ! printf 'promote\n' > "$tmp_marker" || ! mv -f "$tmp_marker" "./$ACTIVATION_MARKER_NAME"; then
         rm -f "$tmp_marker" 2>/dev/null || true
-        cd "$orig_pwd" 2>/dev/null || true
         restore_previous_install 1 || true
+        cd "$orig_pwd" 2>/dev/null || true
+        ACTIVATION_SESSION_NONCE=""
         ACTIVATION_IN_PROGRESS=0
         ACTIVATION_PROMOTION_STARTED=0
         return 1
@@ -622,21 +617,9 @@ commit_staged_install() {
     for sub in "${MANAGED_SUBDIRS[@]}"; do
         if [ -e "$STAGING_INSTALL_DIR/$sub" ]; then
             if ! mv "$STAGING_INSTALL_DIR/$sub" "$INSTALL_DIR/$sub"; then
-                if [ ! -L "$BACKUP_INSTALL_DIR" ] && [ "." -ef "$BACKUP_INSTALL_DIR" ] && [ "$(pwd -P)" = "$expected_dir" ] && [ ! -L "$BACKUP_INSTALL_DIR/.tg-activation-session" ] && [ -f "$BACKUP_INSTALL_DIR/.tg-activation-session" ] && [ "$(tr -d '\r\n' < "$BACKUP_INSTALL_DIR/.tg-activation-session" 2>/dev/null || true)" = "$activation_nonce" ]; then
-                    cd "$orig_pwd" 2>/dev/null || true
-                    restore_previous_install 0 || true
-                else
-                    if [ ! "." -ef "$BACKUP_INSTALL_DIR" ] && [ ! -L "./.tg-activation-session" ] && [ -f "./.tg-activation-session" ] && [ "$(tr -d '\r\n' < "./.tg-activation-session" 2>/dev/null || true)" = "$activation_nonce" ]; then
-                        for s in "${MANAGED_SUBDIRS[@]}"; do
-                            rm -rf "$INSTALL_DIR/$s" 2>/dev/null || true
-                            if [ -e "./$s" ] || [ -L "./$s" ]; then
-                                mv "./$s" "$INSTALL_DIR/$s" 2>/dev/null || true
-                            fi
-                        done
-                        rm -f "./$ACTIVATION_MARKER_NAME" "./.tg-activation-session" 2>/dev/null || true
-                    fi
-                    cd "$orig_pwd" 2>/dev/null || true
-                fi
+                restore_previous_install 0 || true
+                cd "$orig_pwd" 2>/dev/null || true
+                ACTIVATION_SESSION_NONCE=""
                 ACTIVATION_IN_PROGRESS=0
                 ACTIVATION_PROMOTION_STARTED=0
                 return 1
@@ -645,14 +628,17 @@ commit_staged_install() {
     done
     if [ -L "$BACKUP_INSTALL_DIR" ] || [ ! "." -ef "$BACKUP_INSTALL_DIR" ] || [ "$(pwd -P)" != "$expected_dir" ] || [ -L "$BACKUP_INSTALL_DIR/.tg-activation-session" ] || [ ! -f "$BACKUP_INSTALL_DIR/.tg-activation-session" ] || [ "$(tr -d '\r\n' < "$BACKUP_INSTALL_DIR/.tg-activation-session" 2>/dev/null || true)" != "$activation_nonce" ] || [ -L "./$ACTIVATION_MARKER_NAME" ] || [ ! -f "./$ACTIVATION_MARKER_NAME" ] || ! rm -f "./$ACTIVATION_MARKER_NAME"; then
         cd "$orig_pwd" 2>/dev/null || true
+        ACTIVATION_SESSION_NONCE=""
         echo "ERROR: Refusing commit because activation marker could not be removed safely: $marker_path" >&2
         return 1
     fi
     rm -f "./.tg-activation-session" || {
         cd "$orig_pwd" 2>/dev/null || true
+        ACTIVATION_SESSION_NONCE=""
         echo "ERROR: New installation committed to $INSTALL_DIR, but failed to remove activation session token." >&2
         return 1
     }
+    ACTIVATION_SESSION_NONCE=""
     ACTIVATION_COMMITTED=1
     ACTIVATION_IN_PROGRESS=0
     ACTIVATION_PROMOTION_STARTED=0

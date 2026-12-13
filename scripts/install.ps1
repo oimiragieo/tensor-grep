@@ -689,7 +689,10 @@ function Restore-PreviousManagedInstall {
     param([Parameter(Mandatory = $true)][string]$installDir, [Parameter(Mandatory = $true)][string]$backupInstallDir, [switch]$PreserveUnbacked, [switch]$RequireMarker)
     $managedSubdirs = @(".venv", "bin")
     $backupItem = Get-Item -LiteralPath $backupInstallDir -Force -ErrorAction SilentlyContinue
-    if ($null -eq $backupItem) { return }
+    if ($null -eq $backupItem) {
+        if ($RequireMarker) { throw "Refusing rollback because expected backup directory disappeared: $backupInstallDir" }
+        return
+    }
     if (-not $backupItem.PSIsContainer -or (($backupItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) { throw "Refusing rollback because backup path is not a directory: $backupInstallDir" }
     $markerPath = Join-Path $backupInstallDir ".tg-activation-in-progress"
     $preserve = [bool]$PreserveUnbacked
