@@ -582,4 +582,77 @@ fn test_c3_f12_index_and_gpu_with_files_refused_and_cancelled_column_accepted() 
         String::from_utf8_lossy(&gpu_col.stderr)
     );
     assert!(String::from_utf8_lossy(&gpu_col.stdout).contains("needle"));
+
+    // 5. `--gpu-device-ids 0 --pcre2` must fail closed (never silently drop explicit GPU to rg).
+    for args in [
+        vec![
+            "search",
+            "--gpu-device-ids",
+            "0",
+            "--pcre2",
+            "--verbose",
+            "needle",
+            &dir_str,
+        ],
+        vec!["--gpu-device-ids", "0", "--pcre2", "needle", &dir_str],
+    ] {
+        let out = run_tg(&args, dir.path());
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {args:?}; stdout={}; stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_never_ripgrep_passthrough(&out, &format!("{args:?}"));
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            combined.contains("--pcre2"),
+            "refusal for {args:?} must name --pcre2; combined={combined}"
+        );
+    }
+
+    // 6. `--files` with native structured `--json`/`--ndjson` must fail closed instead of
+    // silently falling through into content search.
+    for extra in [
+        &["--json"][..],
+        &["--ndjson"][..],
+        &["--format", "rg", "--ndjson"][..],
+    ] {
+        let mut args = vec!["search", "--files"];
+        args.extend_from_slice(extra);
+        args.push("needle");
+        args.push(&dir_str);
+        let out = run_tg(&args, dir.path());
+        assert_refused(&out, &["--files"]);
+    }
+
+    // Positive control: `--files --sort path` (non-native-files flag) lists files via ripgrep
+    // rather than treating the path as a content-search pattern.
+    if Command::new("rg").arg("--version").output().is_ok() {
+        let out = run_tg(
+            &["search", "--files", "--sort", "path", &dir_str],
+            dir.path(),
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "expected --files --sort path to list files; stdout={}; stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("a.txt"),
+            "expected a.txt in file list; stdout={stdout}"
+        );
+        assert!(
+            !stdout.contains("needle"),
+            "must list filenames, not file contents; stdout={stdout}"
+        );
+    }
 }

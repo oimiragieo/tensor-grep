@@ -77,8 +77,8 @@ pub(super) fn bincode_serialize(index: &TrigramIndex) -> Result<Vec<u8>> {
     buf.extend_from_slice(&(canonical_root_bytes.len() as u32).to_le_bytes());
     buf.extend_from_slice(&canonical_root_bytes);
 
-    // M17 F1: representative-set tree identity (u64 digest).
-    buf.extend_from_slice(&index.tree_fingerprint.to_le_bytes());
+    // M17 F1 / C3-F1: representative-set tree identity (full 256-bit SHA-256 digest).
+    buf.extend_from_slice(&index.tree_fingerprint);
 
     let files_count = index.files.len() as u32;
     buf.extend_from_slice(&files_count.to_le_bytes());
@@ -126,7 +126,7 @@ pub(super) fn bincode_serialize(index: &TrigramIndex) -> Result<Vec<u8>> {
         }
     }
 
-    let mut sampled_entries: Vec<(&PathBuf, u64)> = index
+    let mut sampled_entries: Vec<(&PathBuf, [u8; 32])> = index
         .sampled_file_hashes
         .iter()
         .map(|(path, &hash)| (path, hash))
@@ -143,7 +143,7 @@ pub(super) fn bincode_serialize(index: &TrigramIndex) -> Result<Vec<u8>> {
         let path_bytes = path_str.as_bytes();
         buf.extend_from_slice(&(path_bytes.len() as u32).to_le_bytes());
         buf.extend_from_slice(path_bytes);
-        buf.extend_from_slice(&hash.to_le_bytes());
+        buf.extend_from_slice(&hash);
     }
 
     Ok(buf)
@@ -193,7 +193,7 @@ pub(super) fn bincode_deserialize_with_budget(
     )?;
     let canonical_root = PathBuf::from(canonical_root_str);
 
-    let tree_fingerprint = read_u64_le(data, &mut pos)?;
+    let tree_fingerprint: [u8; 32] = read_exact(data, &mut pos, 32)?.try_into()?;
 
     let files_count = read_u32_le(data, &mut pos)? as usize;
     bounded_json::ensure_count_fits(files_count, 29, data, pos, "file entries")?;
@@ -276,7 +276,7 @@ pub(super) fn bincode_deserialize_with_budget(
             TREE_FINGERPRINT_TOP_LEVEL_CAP
         );
     }
-    bounded_json::ensure_count_fits(sampled_count, 12, data, pos, "sampled file hashes")?;
+    bounded_json::ensure_count_fits(sampled_count, 36, data, pos, "sampled file hashes")?;
     for _ in 0..sampled_count {
         let path_len = read_u32_le(data, &mut pos)? as usize;
         let path_str = std::str::from_utf8(read_exact(data, &mut pos, path_len)?)
@@ -287,7 +287,7 @@ pub(super) fn bincode_deserialize_with_budget(
         )?;
         let path = PathBuf::from(path_str);
         validate_entry_rel_path(&path)?;
-        let hash = read_u64_le(data, &mut pos)?;
+        let hash: [u8; 32] = read_exact(data, &mut pos, 32)?.try_into()?;
         budget.reserve_hash_entry(&mut sampled_file_hashes, "sampled file hash map")?;
         if sampled_file_hashes.insert(path, hash).is_some() {
             anyhow::bail!("duplicate sampled file hash entry in binary index");

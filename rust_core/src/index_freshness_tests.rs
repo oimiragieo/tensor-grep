@@ -651,3 +651,89 @@ fn test_c3_f1_incremental_rebuild_binds_fingerprint_to_extracted_bytes_under_aba
     assert!(healed.search("tempval2", false, true).unwrap().is_empty());
     assert!(healed.staleness_reason(false).is_none());
 }
+
+#[test]
+fn test_c3_f1_file_rooted_index_fingerprints_and_invalidates_metadata_preserving_swap() {
+    let dir = tempdir().unwrap();
+    let target = dir.path().join("single.txt");
+    fs::write(&target, "alpha_one\n").unwrap();
+    let orig_mtime = fs::metadata(&target).unwrap().modified().unwrap();
+
+    let index_path = dir.path().join(".tg_index");
+    let mmap_path = mmap_index_path(&index_path);
+    let idx = TrigramIndex::build(&target).unwrap();
+    assert_eq!(idx.sampled_file_hashes.len(), 1);
+    assert!(idx.sampled_file_hashes.contains_key(Path::new("")));
+    idx.save(&index_path).unwrap();
+    let anchored_dir = ensure_dir_anchored(dir.path()).unwrap();
+    MmapIndex::save_from_trigram_index_anchored(
+        &idx,
+        &anchored_dir,
+        mmap_path.file_name().unwrap(),
+    )
+    .unwrap();
+
+    // Same-size, restored-mtime content swap on the directly indexed single file.
+    fs::write(&target, "bravo_two\n").unwrap();
+    set_modified_time(&target, orig_mtime);
+
+    let loaded_idx = TrigramIndex::load(&index_path).unwrap();
+    let loaded_mmap = MmapIndex::open_confined(&mmap_path).unwrap();
+    assert!(
+        loaded_idx.staleness_reason(false).is_some(),
+        "file-rooted TrigramIndex must detect metadata-preserving swap"
+    );
+    assert!(
+        loaded_mmap.staleness_reason(false).is_some(),
+        "file-rooted MmapIndex must detect metadata-preserving swap"
+    );
+
+    let rebuilt = loaded_idx
+        .rebuild_incremental_with_options(&target, false)
+        .unwrap();
+    assert_eq!(rebuilt.stats.modified_files, 1);
+    assert_eq!(
+        rebuilt
+            .index
+            .search("bravo_two", false, true)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(rebuilt
+        .index
+        .search("alpha_one", false, true)
+        .unwrap()
+        .is_empty());
+    assert!(rebuilt.index.staleness_reason(false).is_none());
+}
+
+#[test]
+fn test_c3_f1_oversized_file_shrinking_before_stream_extracts_postings() {
+    let dir = tempdir().unwrap();
+    let big_meta_source = dir.path().join("oversized.bin");
+    {
+        let file = fs::File::create(&big_meta_source).unwrap();
+        file.set_len(MAX_INDEXED_FILE_BYTES + 1024).unwrap();
+    }
+    let big_meta = fs::metadata(&big_meta_source).unwrap();
+    fs::remove_file(&big_meta_source).unwrap();
+
+    let small_target = dir.path().join("shrunk.txt");
+    fs::write(&small_target, "shrunk_needle\n").unwrap();
+
+    // Simulate a file whose pre-read metadata reported > MAX_INDEXED_FILE_BYTES but
+    // shrank to a small file before streaming: extraction must populate postings so
+    // `size <= MAX_INDEXED_FILE_BYTES` never coexists with missing postings.
+    let idx =
+        TrigramIndex::build_with_operations(dir.path(), false, collect_file_entries, |path| {
+            extract_file_trigrams_with(
+                path,
+                |_| Ok(big_meta.clone()),
+                |_| unreachable!("oversized metadata branch streams instead of mapping"),
+            )
+        })
+        .unwrap();
+
+    assert_eq!(idx.search("shrunk_needle", false, true).unwrap().len(), 1);
+}

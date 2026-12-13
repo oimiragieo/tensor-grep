@@ -28,7 +28,7 @@ fn bincode_deserialize_rejects_hostile_length_prefix_without_oom() {
     data.push(INDEX_FORMAT_VERSION);
     data.push(0); // no_ignore
     data.extend_from_slice(&0u32.to_le_bytes()); // canonical root length = 0
-    data.extend_from_slice(&0u64.to_le_bytes()); // tree fingerprint
+    data.extend_from_slice(&[0u8; 32]); // tree fingerprint
     data.extend_from_slice(&u32::MAX.to_le_bytes()); // hostile files_count; no file data follows
 
     let result = bincode_deserialize(&data);
@@ -1073,7 +1073,7 @@ fn craft_v6_index_header(canonical_root_len: u32) -> (Vec<u8>, usize) {
     buf.extend_from_slice(&canonical_root_len.to_le_bytes());
     let root_pos = buf.len();
     buf.extend_from_slice(b"X"); // canonical root placeholder byte
-    buf.extend_from_slice(&0u64.to_le_bytes()); // tree_fingerprint = 0
+    buf.extend_from_slice(&[0u8; 32]); // tree_fingerprint = [0; 32]
     buf.extend_from_slice(&1u32.to_le_bytes()); // files_count = 1
     (buf, root_pos)
 }

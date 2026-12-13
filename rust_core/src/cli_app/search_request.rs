@@ -975,6 +975,9 @@ pub(crate) fn native_structured_dropped_search_flags(args: &SearchArgs) -> Vec<&
     if args.count_matches {
         dropped.push("--count-matches");
     }
+    if args.files {
+        dropped.push("--files");
+    }
     if args.files_with_matches {
         dropped.push("--files-with-matches");
     }
@@ -1097,6 +1100,7 @@ pub(crate) fn rg_passthrough_gpu_dropped_search_flags(args: &SearchArgs) -> Vec<
             "--format rg",
             args.json && args.format.as_deref() == Some("rg"),
         ),
+        ("--pcre2", args.pcre2),
         ("--files", args.files),
         ("--count-matches", args.count_matches),
         ("--files-with-matches", args.files_with_matches),

@@ -408,9 +408,50 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
         if !args.gpu_device_ids.is_empty() {
             exit_gpu_dropped_on_rg_passthrough(&["--files"], args.json, args.ndjson);
         }
+        if args.ndjson || (args.json && args.format.as_deref() != Some("rg")) {
+            exit_native_structured_flag_dropped(&["--files"], true);
+        }
         if search_files::supports_native_files_search(&args) {
             return search_files::run_native_files_search(&args);
         }
+        let rg_available = ripgrep_is_available();
+        require_ripgrep_or_exit(rg_available, "--files");
+        let mut explicit_paths = Vec::new();
+        if let Some(first) = args.pattern.as_ref() {
+            explicit_paths.push(first.clone());
+        }
+        explicit_paths.extend(args.path.iter().cloned());
+        let path_was_implicit = explicit_paths.is_empty();
+        let guard_paths = if path_was_implicit {
+            vec![".".to_string()]
+        } else {
+            explicit_paths.clone()
+        };
+        if !args.allow_broad_generated_scan && !search_args_have_generated_scan_bound(&args) {
+            let hidden = args.hidden && !args.no_hidden;
+            let check_nested =
+                hidden || args.no_ignore || args.no_ignore_files || args.no_ignore_vcs;
+            let generated_dirs = generated_scan_dir_names(&guard_paths, check_nested);
+            if !generated_dirs.is_empty() {
+                eprintln!("{}", format_broad_generated_scan_error(&generated_dirs));
+                std::process::exit(2);
+            }
+        }
+        let files_request = ResolvedSearchRequest {
+            patterns: Vec::new(),
+            paths: explicit_paths,
+            path_was_implicit,
+        };
+        let mut rg_args = command_ripgrep_args(&args, &files_request);
+        rg_args.files = true;
+        if args.verbose {
+            emit_verbose_metadata(RoutingDecision::ripgrep());
+        }
+        let exit_code = execute_ripgrep_search(&rg_args)?;
+        if exit_code != 0 {
+            std::process::exit(exit_code.max(1));
+        }
+        return Ok(());
     }
 
     let request = resolve_search_request(&args)?;
@@ -437,6 +478,9 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
     // support PCRE2 syntax) when no rg is present. Checked before route_search, whose `config.pcre2
     // && config.rg_available` gate otherwise falls through to NativeCpu/"rg_unavailable" with no
     // signal that PCRE2 semantics were dropped (audit #81 #9).
+    if !args.index && !args.gpu_device_ids.is_empty() && args.pcre2 {
+        exit_gpu_dropped_on_rg_passthrough(&["--pcre2"], args.json, args.ndjson);
+    }
     if args.pcre2 {
         require_ripgrep_or_exit(rg_available, "--pcre2");
     }
