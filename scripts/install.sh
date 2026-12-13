@@ -121,7 +121,7 @@ MANAGED_SUBDIRS=(".venv" "bin")
 
 restore_previous_install() {
     local preserve_unbacked="${1:-0}"
-    local sub entry marker_path phase tmp_marker
+    local sub entry marker_path phase bak_clean expected_parent expected_dir
     if [ ! -e "$BACKUP_INSTALL_DIR" ] && [ ! -L "$BACKUP_INSTALL_DIR" ]; then
         return 0
     fi
@@ -129,17 +129,33 @@ restore_previous_install() {
         echo "ERROR: Refusing rollback because backup path is not a directory: $BACKUP_INSTALL_DIR" >&2
         return 1
     fi
+    bak_clean="${BACKUP_INSTALL_DIR%/}"
+    expected_parent="$(cd -P "$(dirname "$bak_clean")" && pwd -P)" || return 1
+    expected_dir="$expected_parent/$(basename "$bak_clean")"
     marker_path="$BACKUP_INSTALL_DIR/$ACTIVATION_MARKER_NAME"
-    if [ -L "$marker_path" ] || { [ -e "$marker_path" ] && [ ! -f "$marker_path" ]; }; then
-        echo "ERROR: Refusing rollback because activation marker is not a regular file: $marker_path" >&2
-        return 1
-    fi
-    if [ -f "$marker_path" ]; then
-        phase="$(tr -d '\r\n' < "$marker_path" 2>/dev/null || true)"
-        if [ "$phase" != "promote" ]; then
-            preserve_unbacked=1
+    phase="$(
+        cd "$BACKUP_INSTALL_DIR" || exit 1
+        [ "$(pwd -P)" = "$expected_dir" ] || exit 1
+        if [ -L "./$ACTIVATION_MARKER_NAME" ] || { [ -e "./$ACTIVATION_MARKER_NAME" ] && [ ! -f "./$ACTIVATION_MARKER_NAME" ]; }; then
+            exit 2
         fi
-    fi
+        if [ -f "./$ACTIVATION_MARKER_NAME" ]; then
+            printf 'FOUND:'
+            tr -d '\r\n' < "./$ACTIVATION_MARKER_NAME" 2>/dev/null || true
+        else
+            printf 'NONE'
+        fi
+    )" || {
+        echo "ERROR: Refusing rollback because backup directory or activation marker is unsafe: $marker_path" >&2
+        return 1
+    }
+    case "$phase" in
+        FOUND:*)
+            if [ "${phase#FOUND:}" != "promote" ]; then
+                preserve_unbacked=1
+            fi
+            ;;
+    esac
     mkdir -p "$INSTALL_DIR" || return 1
     if [ "$preserve_unbacked" != "1" ]; then
         for sub in "${MANAGED_SUBDIRS[@]}"; do
@@ -154,22 +170,28 @@ restore_previous_install() {
                 return 1
             fi
         done
-        if [ -L "$marker_path" ] || { [ -e "$marker_path" ] && [ ! -f "$marker_path" ]; }; then
-            echo "ERROR: Refusing rollback because activation marker is not a regular file: $marker_path" >&2
-            return 1
-        fi
-        tmp_marker="$(mktemp "$BACKUP_INSTALL_DIR/.tg-activation-tmp.XXXXXX")" || {
-            echo "ERROR: Failed to stage rollback phase marker in $BACKUP_INSTALL_DIR" >&2
-            return 1
-        }
-        if ! printf 'rollback\n' > "$tmp_marker" || ! mv -f "$tmp_marker" "$marker_path"; then
-            rm -f "$tmp_marker" 2>/dev/null || true
+        (
+            cd "$BACKUP_INSTALL_DIR" || exit 1
+            [ "$(pwd -P)" = "$expected_dir" ] || exit 1
+            if [ -L "./$ACTIVATION_MARKER_NAME" ] || { [ -e "./$ACTIVATION_MARKER_NAME" ] && [ ! -f "./$ACTIVATION_MARKER_NAME" ]; }; then
+                exit 1
+            fi
+            tmp_marker="$(mktemp ./.tg-activation-tmp.XXXXXX)" || exit 1
+            if ! printf 'rollback\n' > "$tmp_marker" || ! mv -f "$tmp_marker" "./$ACTIVATION_MARKER_NAME"; then
+                rm -f "$tmp_marker" 2>/dev/null || true
+                exit 1
+            fi
+        ) || {
             echo "ERROR: Failed to record rollback phase in $marker_path" >&2
             return 1
-        fi
+        }
         ACTIVATION_PROMOTION_STARTED=0
     fi
     for sub in "${MANAGED_SUBDIRS[@]}"; do
+        if [ -L "$BACKUP_INSTALL_DIR" ] || [ ! -d "$BACKUP_INSTALL_DIR" ] || [ "$(cd "$BACKUP_INSTALL_DIR" && pwd -P)" != "$expected_dir" ]; then
+            echo "ERROR: Refusing rollback because backup directory identity changed: $BACKUP_INSTALL_DIR" >&2
+            return 1
+        fi
         if [ -e "$BACKUP_INSTALL_DIR/$sub" ] || [ -L "$BACKUP_INSTALL_DIR/$sub" ]; then
             if [ -e "$INSTALL_DIR/$sub" ] || [ -L "$INSTALL_DIR/$sub" ]; then
                 rm -rf "$INSTALL_DIR/$sub" || {
@@ -184,16 +206,19 @@ restore_previous_install() {
             mv "$BACKUP_INSTALL_DIR/$sub" "$INSTALL_DIR/$sub" || return 1
         fi
     done
-    if [ -L "$marker_path" ] || { [ -e "$marker_path" ] && [ ! -f "$marker_path" ]; }; then
-        echo "ERROR: Refusing rollback cleanup because activation marker is not a regular file: $marker_path" >&2
+    (
+        cd "$BACKUP_INSTALL_DIR" || exit 1
+        [ "$(pwd -P)" = "$expected_dir" ] || exit 1
+        if [ -L "./$ACTIVATION_MARKER_NAME" ] || { [ -e "./$ACTIVATION_MARKER_NAME" ] && [ ! -f "./$ACTIVATION_MARKER_NAME" ]; }; then
+            exit 1
+        fi
+        if [ -f "./$ACTIVATION_MARKER_NAME" ]; then
+            rm -f "./$ACTIVATION_MARKER_NAME" || exit 1
+        fi
+    ) || {
+        echo "ERROR: Failed to remove activation marker in $BACKUP_INSTALL_DIR after rollback." >&2
         return 1
-    fi
-    if [ -f "$marker_path" ]; then
-        rm -f "$marker_path" || {
-            echo "ERROR: Failed to remove activation marker in $BACKUP_INSTALL_DIR after rollback." >&2
-            return 1
-        }
-    fi
+    }
     for entry in "$BACKUP_INSTALL_DIR"/* "$BACKUP_INSTALL_DIR"/.[!.]* "$BACKUP_INSTALL_DIR"/..?*; do
         if [ -e "$entry" ] || [ -L "$entry" ]; then
             echo "ERROR: Refusing recursive cleanup of non-empty backup directory $BACKUP_INSTALL_DIR (remaining entry: $entry)" >&2
@@ -212,7 +237,7 @@ restore_previous_install() {
 }
 
 recover_incomplete_prior_activation() {
-    local marker_path phase sub entry base skip_managed has_remaining has_managed claimed_backup
+    local marker_path phase sub entry base skip_managed has_remaining has_managed claim_parent claimed_backup bak_clean expected_parent expected_dir
     if [ ! -e "$BACKUP_INSTALL_DIR" ] && [ ! -L "$BACKUP_INSTALL_DIR" ]; then
         return 0
     fi
@@ -220,32 +245,56 @@ recover_incomplete_prior_activation() {
         echo "ERROR: Refusing recovery because backup path is not a directory: $BACKUP_INSTALL_DIR" >&2
         return 1
     fi
+    bak_clean="${BACKUP_INSTALL_DIR%/}"
+    expected_parent="$(cd -P "$(dirname "$bak_clean")" && pwd -P)" || return 1
+    expected_dir="$expected_parent/$(basename "$bak_clean")"
     marker_path="$BACKUP_INSTALL_DIR/$ACTIVATION_MARKER_NAME"
-    if [ -L "$marker_path" ] || { [ -e "$marker_path" ] && [ ! -f "$marker_path" ]; }; then
-        echo "ERROR: Refusing recovery because activation marker is not a regular file: $marker_path" >&2
-        return 1
-    fi
-    if [ -f "$marker_path" ]; then
-        phase="$(tr -d '\r\n' < "$marker_path" 2>/dev/null || true)"
-        if [ "$phase" = "promote" ]; then
-            restore_previous_install 0
-        else
-            restore_previous_install 1
+    phase="$(
+        cd "$BACKUP_INSTALL_DIR" || exit 1
+        [ "$(pwd -P)" = "$expected_dir" ] || exit 1
+        if [ -L "./$ACTIVATION_MARKER_NAME" ] || { [ -e "./$ACTIVATION_MARKER_NAME" ] && [ ! -f "./$ACTIVATION_MARKER_NAME" ]; }; then
+            exit 2
         fi
-        return $?
-    fi
-    claimed_backup="${BACKUP_INSTALL_DIR}.recover.$$.${RANDOM:-0}"
-    if [ -e "$claimed_backup" ] || [ -L "$claimed_backup" ] || ! mv "$BACKUP_INSTALL_DIR" "$claimed_backup"; then
+        if [ -f "./$ACTIVATION_MARKER_NAME" ]; then
+            printf 'FOUND:'
+            tr -d '\r\n' < "./$ACTIVATION_MARKER_NAME" 2>/dev/null || true
+        else
+            printf 'NONE'
+        fi
+    )" || {
+        echo "ERROR: Refusing recovery because backup directory or activation marker is unsafe: $marker_path" >&2
+        return 1
+    }
+    case "$phase" in
+        FOUND:promote)
+            restore_previous_install 0
+            return $?
+            ;;
+        FOUND:*)
+            restore_previous_install 1
+            return $?
+            ;;
+    esac
+    claim_parent="$(mktemp -d "${bak_clean}.claim.XXXXXX")" || {
+        echo "ERROR: Refusing recovery because private claim parent could not be created for $BACKUP_INSTALL_DIR" >&2
+        return 1
+    }
+    chmod 700 "$claim_parent" 2>/dev/null || true
+    claimed_backup="$claim_parent/backup"
+    if ! mv "$BACKUP_INSTALL_DIR" "$claimed_backup"; then
+        rmdir "$claim_parent" 2>/dev/null || true
         echo "ERROR: Refusing recovery because backup directory could not be claimed: $BACKUP_INSTALL_DIR" >&2
         return 1
     fi
     if [ ! -d "$claimed_backup" ] || [ -L "$claimed_backup" ]; then
         [ ! -e "$BACKUP_INSTALL_DIR" ] && [ ! -L "$BACKUP_INSTALL_DIR" ] && mv "$claimed_backup" "$BACKUP_INSTALL_DIR" 2>/dev/null || true
+        rmdir "$claim_parent" 2>/dev/null || true
         echo "ERROR: Refusing recovery because claimed backup path is not a directory: $BACKUP_INSTALL_DIR" >&2
         return 1
     fi
     if [ -e "$claimed_backup/$ACTIVATION_MARKER_NAME" ] || [ -L "$claimed_backup/$ACTIVATION_MARKER_NAME" ]; then
         [ ! -e "$BACKUP_INSTALL_DIR" ] && [ ! -L "$BACKUP_INSTALL_DIR" ] && mv "$claimed_backup" "$BACKUP_INSTALL_DIR" 2>/dev/null || true
+        rmdir "$claim_parent" 2>/dev/null || true
         echo "ERROR: Refusing markerless recovery because activation marker appeared during claim: $BACKUP_INSTALL_DIR" >&2
         return 1
     fi
@@ -257,11 +306,16 @@ recover_incomplete_prior_activation() {
         fi
     done
     if [ "$has_managed" -eq 0 ]; then
-        mv "$claimed_backup" "$BACKUP_INSTALL_DIR" || return 1
+        if ! mv "$claimed_backup" "$BACKUP_INSTALL_DIR"; then
+            rmdir "$claim_parent" 2>/dev/null || true
+            return 1
+        fi
+        rmdir "$claim_parent" 2>/dev/null || true
         return 0
     fi
     mkdir -p "$INSTALL_DIR" || {
         [ ! -e "$BACKUP_INSTALL_DIR" ] && [ ! -L "$BACKUP_INSTALL_DIR" ] && mv "$claimed_backup" "$BACKUP_INSTALL_DIR" 2>/dev/null || true
+        rmdir "$claim_parent" 2>/dev/null || true
         return 1
     }
     has_remaining=0
@@ -279,6 +333,7 @@ recover_incomplete_prior_activation() {
         if [ ! -e "$INSTALL_DIR/$base" ] && [ ! -L "$INSTALL_DIR/$base" ]; then
             if ! mv "$entry" "$INSTALL_DIR/$base"; then
                 [ ! -e "$BACKUP_INSTALL_DIR" ] && [ ! -L "$BACKUP_INSTALL_DIR" ] && mv "$claimed_backup" "$BACKUP_INSTALL_DIR" 2>/dev/null || true
+                rmdir "$claim_parent" 2>/dev/null || true
                 return 1
             fi
         else
@@ -290,16 +345,19 @@ recover_incomplete_prior_activation() {
             if [ ! -e "$INSTALL_DIR/$sub" ] && [ ! -L "$INSTALL_DIR/$sub" ]; then
                 if ! mv "$claimed_backup/$sub" "$INSTALL_DIR/$sub"; then
                     [ ! -e "$BACKUP_INSTALL_DIR" ] && [ ! -L "$BACKUP_INSTALL_DIR" ] && mv "$claimed_backup" "$BACKUP_INSTALL_DIR" 2>/dev/null || true
+                    rmdir "$claim_parent" 2>/dev/null || true
                     return 1
                 fi
             elif [ "$has_remaining" -eq 0 ]; then
                 if [ -L "$claimed_backup/$sub" ]; then
                     [ ! -e "$BACKUP_INSTALL_DIR" ] && [ ! -L "$BACKUP_INSTALL_DIR" ] && mv "$claimed_backup" "$BACKUP_INSTALL_DIR" 2>/dev/null || true
+                    rmdir "$claim_parent" 2>/dev/null || true
                     echo "ERROR: Refusing recursive removal of symlinked managed subdir $BACKUP_INSTALL_DIR/$sub during recovery." >&2
                     return 1
                 fi
                 if ! rm -rf "$claimed_backup/$sub"; then
                     [ ! -e "$BACKUP_INSTALL_DIR" ] && [ ! -L "$BACKUP_INSTALL_DIR" ] && mv "$claimed_backup" "$BACKUP_INSTALL_DIR" 2>/dev/null || true
+                    rmdir "$claim_parent" 2>/dev/null || true
                     echo "ERROR: Failed to remove superseded $BACKUP_INSTALL_DIR/$sub during recovery." >&2
                     return 1
                 fi
@@ -309,15 +367,18 @@ recover_incomplete_prior_activation() {
     for entry in "$claimed_backup"/* "$claimed_backup"/.[!.]* "$claimed_backup"/..?*; do
         if [ -e "$entry" ] || [ -L "$entry" ]; then
             [ ! -e "$BACKUP_INSTALL_DIR" ] && [ ! -L "$BACKUP_INSTALL_DIR" ] && mv "$claimed_backup" "$BACKUP_INSTALL_DIR" 2>/dev/null || true
+            rmdir "$claim_parent" 2>/dev/null || true
             echo "ERROR: Refusing recursive cleanup of backup directory $BACKUP_INSTALL_DIR because remaining entries exist (e.g. $entry)" >&2
             return 1
         fi
     done
     if ! rmdir "$claimed_backup"; then
         [ ! -e "$BACKUP_INSTALL_DIR" ] && [ ! -L "$BACKUP_INSTALL_DIR" ] && mv "$claimed_backup" "$BACKUP_INSTALL_DIR" 2>/dev/null || true
+        rmdir "$claim_parent" 2>/dev/null || true
         echo "ERROR: Failed to remove recovered backup directory $BACKUP_INSTALL_DIR" >&2
         return 1
     fi
+    rmdir "$claim_parent" 2>/dev/null || true
     if [ -e "$claimed_backup" ] || [ -L "$claimed_backup" ] || [ -e "$BACKUP_INSTALL_DIR" ] || [ -L "$BACKUP_INSTALL_DIR" ]; then
         echo "ERROR: Backup directory still exists after recovery cleanup: $BACKUP_INSTALL_DIR" >&2
         return 1
@@ -400,7 +461,7 @@ _verify_native_asset() {
 }
 
 commit_staged_install() {
-    local sub marker_path entry tmp_marker claimed_backup
+    local sub marker_path entry claim_parent claimed_backup bak_clean expected_parent expected_dir
     recover_incomplete_prior_activation || return 1
     if [ -e "$BACKUP_INSTALL_DIR" ] || [ -L "$BACKUP_INSTALL_DIR" ]; then
         if [ ! -d "$BACKUP_INSTALL_DIR" ] || [ -L "$BACKUP_INSTALL_DIR" ]; then
@@ -422,23 +483,36 @@ commit_staged_install() {
             return 1
         fi
     fi
-    mkdir -p "$INSTALL_DIR" "$BACKUP_INSTALL_DIR" || return 1
+    bak_clean="${BACKUP_INSTALL_DIR%/}"
+    mkdir -p "$INSTALL_DIR" "$(dirname "$bak_clean")" || return 1
+    mkdir "$BACKUP_INSTALL_DIR" || {
+        echo "ERROR: Refusing activation because backup directory could not be created exclusively: $BACKUP_INSTALL_DIR" >&2
+        return 1
+    }
+    expected_parent="$(cd -P "$(dirname "$bak_clean")" && pwd -P)" || return 1
+    expected_dir="$expected_parent/$(basename "$bak_clean")"
     marker_path="$BACKUP_INSTALL_DIR/$ACTIVATION_MARKER_NAME"
-    if [ -L "$BACKUP_INSTALL_DIR" ] || [ ! -d "$BACKUP_INSTALL_DIR" ] || [ -L "$marker_path" ] || { [ -e "$marker_path" ] && [ ! -f "$marker_path" ]; }; then
+    (
+        cd "$BACKUP_INSTALL_DIR" || exit 1
+        [ "$(pwd -P)" = "$expected_dir" ] || exit 1
+        if [ -L "./$ACTIVATION_MARKER_NAME" ] || [ -e "./$ACTIVATION_MARKER_NAME" ]; then
+            exit 1
+        fi
+        tmp_marker="$(mktemp ./.tg-activation-tmp.XXXXXX)" || exit 1
+        if ! printf 'backup\n' > "$tmp_marker" || ! mv -f "$tmp_marker" "./$ACTIVATION_MARKER_NAME"; then
+            rm -f "$tmp_marker" 2>/dev/null || true
+            exit 1
+        fi
+    ) || {
         echo "ERROR: Refusing activation because backup directory or marker path is unsafe: $marker_path" >&2
         return 1
-    fi
-    tmp_marker="$(mktemp "$BACKUP_INSTALL_DIR/.tg-activation-tmp.XXXXXX")" || return 1
-    if ! printf 'backup\n' > "$tmp_marker" || ! mv -f "$tmp_marker" "$marker_path"; then
-        rm -f "$tmp_marker" 2>/dev/null || true
-        return 1
-    fi
+    }
     ACTIVATION_IN_PROGRESS=1
     ACTIVATION_PROMOTION_STARTED=0
     ACTIVATION_COMMITTED=0
     for sub in "${MANAGED_SUBDIRS[@]}"; do
         if [ -e "$INSTALL_DIR/$sub" ]; then
-            if ! mv "$INSTALL_DIR/$sub" "$BACKUP_INSTALL_DIR/$sub"; then
+            if [ -L "$BACKUP_INSTALL_DIR" ] || [ ! -d "$BACKUP_INSTALL_DIR" ] || [ "$(cd "$BACKUP_INSTALL_DIR" && pwd -P)" != "$expected_dir" ] || ! mv "$INSTALL_DIR/$sub" "$BACKUP_INSTALL_DIR/$sub"; then
                 restore_previous_install 1 || true
                 ACTIVATION_IN_PROGRESS=0
                 ACTIVATION_PROMOTION_STARTED=0
@@ -446,21 +520,19 @@ commit_staged_install() {
             fi
         fi
     done
-    if [ -L "$marker_path" ] || [ ! -f "$marker_path" ]; then
-        echo "ERROR: Refusing promotion because activation marker is not a regular file: $marker_path" >&2
-        restore_previous_install 1 || true
-        ACTIVATION_IN_PROGRESS=0
-        ACTIVATION_PROMOTION_STARTED=0
-        return 1
-    fi
-    tmp_marker="$(mktemp "$BACKUP_INSTALL_DIR/.tg-activation-tmp.XXXXXX")" || {
-        restore_previous_install 1 || true
-        ACTIVATION_IN_PROGRESS=0
-        ACTIVATION_PROMOTION_STARTED=0
-        return 1
-    }
-    if ! printf 'promote\n' > "$tmp_marker" || ! mv -f "$tmp_marker" "$marker_path"; then
-        rm -f "$tmp_marker" 2>/dev/null || true
+    if ! (
+        cd "$BACKUP_INSTALL_DIR" || exit 1
+        [ "$(pwd -P)" = "$expected_dir" ] || exit 1
+        if [ -L "./$ACTIVATION_MARKER_NAME" ] || [ ! -f "./$ACTIVATION_MARKER_NAME" ]; then
+            exit 1
+        fi
+        tmp_marker="$(mktemp ./.tg-activation-tmp.XXXXXX)" || exit 1
+        if ! printf 'promote\n' > "$tmp_marker" || ! mv -f "$tmp_marker" "./$ACTIVATION_MARKER_NAME"; then
+            rm -f "$tmp_marker" 2>/dev/null || true
+            exit 1
+        fi
+    ); then
+        echo "ERROR: Refusing promotion because backup directory or activation marker is unsafe: $marker_path" >&2
         restore_previous_install 1 || true
         ACTIVATION_IN_PROGRESS=0
         ACTIVATION_PROMOTION_STARTED=0
@@ -477,11 +549,17 @@ commit_staged_install() {
             fi
         fi
     done
-    if [ -L "$marker_path" ] || [ ! -f "$marker_path" ]; then
-        echo "ERROR: Refusing commit because activation marker is not a regular file: $marker_path" >&2
+    if ! (
+        cd "$BACKUP_INSTALL_DIR" || exit 1
+        [ "$(pwd -P)" = "$expected_dir" ] || exit 1
+        if [ -L "./$ACTIVATION_MARKER_NAME" ] || [ ! -f "./$ACTIVATION_MARKER_NAME" ]; then
+            exit 1
+        fi
+        rm -f "./$ACTIVATION_MARKER_NAME" || exit 1
+    ); then
+        echo "ERROR: Refusing commit because backup directory or activation marker is unsafe: $marker_path" >&2
         return 1
     fi
-    rm -f "$marker_path" || return 1
     ACTIVATION_COMMITTED=1
     ACTIVATION_IN_PROGRESS=0
     ACTIVATION_PROMOTION_STARTED=0
@@ -490,25 +568,34 @@ commit_staged_install() {
             echo "ERROR: New installation committed to $INSTALL_DIR, but backup path is not a directory: $BACKUP_INSTALL_DIR" >&2
             return 1
         fi
-        claimed_backup="${BACKUP_INSTALL_DIR}.cleanup.$$.${RANDOM:-0}"
-        if [ -e "$claimed_backup" ] || [ -L "$claimed_backup" ] || ! mv "$BACKUP_INSTALL_DIR" "$claimed_backup"; then
+        claim_parent="$(mktemp -d "${bak_clean}.claim.XXXXXX")" || {
+            echo "ERROR: New installation committed to $INSTALL_DIR, but failed to create private claim parent for $BACKUP_INSTALL_DIR" >&2
+            return 1
+        }
+        chmod 700 "$claim_parent" 2>/dev/null || true
+        claimed_backup="$claim_parent/backup"
+        if ! mv "$BACKUP_INSTALL_DIR" "$claimed_backup"; then
+            rmdir "$claim_parent" 2>/dev/null || true
             echo "ERROR: New installation committed to $INSTALL_DIR, but failed to claim backup directory $BACKUP_INSTALL_DIR" >&2
             return 1
         fi
         if [ ! -d "$claimed_backup" ] || [ -L "$claimed_backup" ]; then
             [ ! -e "$BACKUP_INSTALL_DIR" ] && [ ! -L "$BACKUP_INSTALL_DIR" ] && mv "$claimed_backup" "$BACKUP_INSTALL_DIR" 2>/dev/null || true
+            rmdir "$claim_parent" 2>/dev/null || true
             echo "ERROR: New installation committed to $INSTALL_DIR, but claimed backup path is not a directory: $BACKUP_INSTALL_DIR" >&2
             return 1
         fi
         for sub in "${MANAGED_SUBDIRS[@]}"; do
             if [ -L "$claimed_backup/$sub" ]; then
                 [ ! -e "$BACKUP_INSTALL_DIR" ] && [ ! -L "$BACKUP_INSTALL_DIR" ] && mv "$claimed_backup" "$BACKUP_INSTALL_DIR" 2>/dev/null || true
+                rmdir "$claim_parent" 2>/dev/null || true
                 echo "ERROR: New installation committed to $INSTALL_DIR, but refusing recursive cleanup of symlinked $BACKUP_INSTALL_DIR/$sub" >&2
                 return 1
             fi
             if [ -e "$claimed_backup/$sub" ]; then
                 if ! rm -rf "$claimed_backup/$sub"; then
                     [ ! -e "$BACKUP_INSTALL_DIR" ] && [ ! -L "$BACKUP_INSTALL_DIR" ] && mv "$claimed_backup" "$BACKUP_INSTALL_DIR" 2>/dev/null || true
+                    rmdir "$claim_parent" 2>/dev/null || true
                     echo "ERROR: New installation committed to $INSTALL_DIR, but failed to remove $BACKUP_INSTALL_DIR/$sub" >&2
                     return 1
                 fi
@@ -517,15 +604,18 @@ commit_staged_install() {
         for entry in "$claimed_backup"/* "$claimed_backup"/.[!.]* "$claimed_backup"/..?*; do
             if [ -e "$entry" ] || [ -L "$entry" ]; then
                 [ ! -e "$BACKUP_INSTALL_DIR" ] && [ ! -L "$BACKUP_INSTALL_DIR" ] && mv "$claimed_backup" "$BACKUP_INSTALL_DIR" 2>/dev/null || true
+                rmdir "$claim_parent" 2>/dev/null || true
                 echo "ERROR: New installation committed to $INSTALL_DIR, but refusing recursive cleanup of non-empty backup directory $BACKUP_INSTALL_DIR (remaining entry: $entry)" >&2
                 return 1
             fi
         done
         if ! rmdir "$claimed_backup"; then
             [ ! -e "$BACKUP_INSTALL_DIR" ] && [ ! -L "$BACKUP_INSTALL_DIR" ] && mv "$claimed_backup" "$BACKUP_INSTALL_DIR" 2>/dev/null || true
+            rmdir "$claim_parent" 2>/dev/null || true
             echo "ERROR: New installation committed to $INSTALL_DIR, but failed to remove backup directory $BACKUP_INSTALL_DIR" >&2
             return 1
         fi
+        rmdir "$claim_parent" 2>/dev/null || true
         if [ -e "$claimed_backup" ] || [ -L "$claimed_backup" ] || [ -e "$BACKUP_INSTALL_DIR" ] || [ -L "$BACKUP_INSTALL_DIR" ]; then
             echo "ERROR: New installation committed to $INSTALL_DIR, but backup directory still exists: $BACKUP_INSTALL_DIR" >&2
             return 1

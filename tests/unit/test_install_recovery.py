@@ -792,9 +792,11 @@ mv() {
 }
 rm() {
     for arg in "$@"; do
-        if [ "$arg" = "$BACKUP_INSTALL_DIR/$ACTIVATION_MARKER_NAME" ]; then
-            return 1
-        fi
+        case "$arg" in
+            *"$ACTIVATION_MARKER_NAME")
+                return 1
+                ;;
+        esac
     done
     command rm "$@"
 }
@@ -1054,7 +1056,7 @@ rm() {
 rmdir() {
     for arg in "$@"; do
         case "$arg" in
-            "$BACKUP_INSTALL_DIR"*)
+            "$BACKUP_INSTALL_DIR"|"$BACKUP_INSTALL_DIR".claim.*/backup)
                 printf 'do-not-delete' > "$arg/raced.txt"
                 break
                 ;;
@@ -1093,7 +1095,7 @@ rm() {
 rmdir() {
     for arg in "$@"; do
         case "$arg" in
-            "$BACKUP_INSTALL_DIR"*)
+            "$BACKUP_INSTALL_DIR"|"$BACKUP_INSTALL_DIR".claim.*/backup)
                 printf 'do-not-delete' > "$arg/raced.txt"
                 break
                 ;;
@@ -1329,3 +1331,146 @@ if (-not $failed) {{ throw "Post-commit cleanup succeeded after backup dir was s
         f"pwsh failed (rc={proc.returncode}):\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
     )
     assert (victim / ".venv" / "precious.txt").read_text(encoding="utf-8") == "KEEP-ME"
+
+
+def test_install_sh_marker_staging_refuses_swapped_backup_parent_symlink() -> None:
+    proc = _run_sh_snippet("""
+OUTSIDE="$WORK_ROOT/outside_target"
+mkdir -p "$OUTSIDE"
+printf 'ORIGINAL-OUTSIDE\\n' > "$OUTSIDE/$ACTIVATION_MARKER_NAME"
+
+INSTALL_DIR="$WORK_ROOT/.tensor-grep"
+STAGING_INSTALL_DIR="$INSTALL_DIR.installing"
+BACKUP_INSTALL_DIR="$INSTALL_DIR.previous"
+mkdir -p "$INSTALL_DIR/.venv" "$INSTALL_DIR/bin"
+printf 'v1-venv' > "$INSTALL_DIR/.venv/old.txt"
+printf 'v1-bin' > "$INSTALL_DIR/bin/old.txt"
+seed_staging "$STAGING_INSTALL_DIR" "v2"
+
+mv() {
+    command mv "$@"
+    if [ "$1" = "$INSTALL_DIR/bin" ] && [ "$2" = "$BACKUP_INSTALL_DIR/bin" ]; then
+        command mv "$BACKUP_INSTALL_DIR" "$BACKUP_INSTALL_DIR.real"
+        MSYS=winsymlinks:nativestrict ln -s "$OUTSIDE" "$BACKUP_INSTALL_DIR" 2>/dev/null || ln -s "$OUTSIDE" "$BACKUP_INSTALL_DIR"
+    fi
+}
+if commit_staged_install; then
+    echo "FAIL: commit succeeded after backup parent was swapped for a symlink" >&2
+    exit 1
+fi
+unset -f mv
+
+[ "$(tr -d '\\r\\n' < "$OUTSIDE/$ACTIVATION_MARKER_NAME")" = "ORIGINAL-OUTSIDE" ] || {
+    echo "FAIL: marker staging wrote into swapped symlink target directory" >&2
+    exit 1
+}
+for stray in "$OUTSIDE"/.tg-activation-tmp.*; do
+    if [ -e "$stray" ]; then
+        echo "FAIL: staged temp marker leaked into outside directory: $stray" >&2
+        exit 1
+    fi
+done
+""")
+    _assert_sh_ok(proc)
+
+
+def test_install_sh_claim_uses_private_mktemp_dir_preventing_mv_nesting() -> None:
+    content = _read_script("scripts/install.sh")
+    recover_fn = _extract_sh_function(content, "recover_incomplete_prior_activation")
+    commit_fn = _extract_sh_function(content, "commit_staged_install")
+    assert 'claim_parent="$(mktemp -d ' in recover_fn
+    assert 'claim_parent="$(mktemp -d ' in commit_fn
+    assert 'claimed_backup="$claim_parent/backup"' in recover_fn
+    assert 'claimed_backup="$claim_parent/backup"' in commit_fn
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows PowerShell execution")
+def test_install_ps1_pins_backup_dir_against_parent_swap_and_uses_atomic_replace_on_ps51(
+    tmp_path: Path,
+) -> None:
+    outside = tmp_path / "outside_target"
+    _seed_tree(outside, {".tg-activation-in-progress": "ORIGINAL-OUTSIDE"})
+
+    inst = tmp_path / ".tensor-grep"
+    stg = tmp_path / ".tensor-grep.installing"
+    bak = tmp_path / ".tensor-grep.previous"
+    bak_real = tmp_path / ".tensor-grep.previous.real"
+    _seed_tree(inst, {".venv/old.txt": "v1-venv", "bin/old.txt": "v1-bin"})
+    _seed_tree(stg, {".venv/new.txt": "v2-venv", "bin/new.txt": "v2-bin"})
+
+    proc = _run_ps1_harness(
+        tmp_path,
+        f"""
+$script:renameBlocked = $false
+function Move-Item {{
+    [CmdletBinding()]
+    param(
+        [Parameter(ValueFromPipelineByPropertyName=$true)][string]$LiteralPath,
+        [Parameter(ValueFromPipelineByPropertyName=$true)][string]$Path,
+        [string]$Destination,
+        [switch]$Force
+    )
+    $src = if ($LiteralPath) {{ $LiteralPath }} else {{ $Path }}
+    Microsoft.PowerShell.Management\\Move-Item @PSBoundParameters
+    if ($src -eq '{inst}\\bin' -and $Destination -eq '{bak}\\bin') {{
+        try {{
+            [IO.Directory]::Move('{bak}', '{bak_real}')
+            New-Item -ItemType Junction -Path '{bak}' -Target '{outside}' | Out-Null
+        }} catch {{
+            $script:renameBlocked = $true
+        }}
+    }}
+}}
+try {{
+    Commit-StagedManagedInstall -installDir '{inst}' -stagingInstallDir '{stg}' -backupInstallDir '{bak}'
+}} catch {{
+    # Failure on parent swap is also fail-closed; renameBlocked verifies kernel lock.
+}}
+if (-not $script:renameBlocked) {{
+    throw "Backup directory was not pinned against concurrent parent rename/swap"
+}}
+""",
+    )
+    if bak.exists() or bak.is_symlink():
+        subprocess.run(["cmd", "/c", "rmdir", str(bak)], capture_output=True)
+    assert proc.returncode == 0, (
+        f"pwsh failed (rc={proc.returncode}):\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    )
+    assert (outside / ".tg-activation-in-progress").read_text(encoding="utf-8") == (
+        "ORIGINAL-OUTSIDE"
+    )
+    ps1_text = _read_script("scripts/install.ps1")
+    assert "[IO.File]::Replace(" in ps1_text
+    assert "Move-Item -LiteralPath $tmpM" not in ps1_text
+
+    # Also verify full commit succeeds in Windows PowerShell 5.1 if available
+    ps51 = shutil.which("powershell.exe")
+    if ps51:
+        inst51 = tmp_path / "ps51" / ".tensor-grep"
+        stg51 = tmp_path / "ps51" / ".tensor-grep.installing"
+        bak51 = tmp_path / "ps51" / ".tensor-grep.previous"
+        _seed_tree(inst51, {".venv/old.txt": "v1-venv", "bin/old.txt": "v1-bin"})
+        _seed_tree(stg51, {".venv/new.txt": "v2-venv", "bin/new.txt": "v2-bin"})
+        install_ps1 = ROOT / "scripts" / "install.ps1"
+        harness51 = tmp_path / "ps51_harness.ps1"
+        harness51.write_text(
+            f"""
+$ErrorActionPreference = 'Stop'
+$tokens = $null; $errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile('{install_ps1}', [ref]$tokens, [ref]$errors)
+if ($errors -and $errors.Count -gt 0) {{ throw $errors[0].Message }}
+$fns = $ast.FindAll({{ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Restore-PreviousManagedInstall', 'Recover-IncompleteManagedActivation', 'Commit-StagedManagedInstall') }}, $true)
+foreach ($fn in $fns) {{ . ([scriptblock]::Create($fn.Extent.Text)) }}
+Commit-StagedManagedInstall -installDir '{inst51}' -stagingInstallDir '{stg51}' -backupInstallDir '{bak51}'
+""",
+            encoding="utf-8",
+        )
+        p51 = subprocess.run(
+            [ps51, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(harness51)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert p51.returncode == 0, f"PS 5.1 failed:\n{p51.stdout}\n{p51.stderr}"
+        assert (inst51 / ".venv" / "new.txt").read_text(encoding="utf-8") == "v2-venv"
+        assert not bak51.exists()
