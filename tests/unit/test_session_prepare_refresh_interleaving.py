@@ -228,6 +228,59 @@ def test_c2_f10_refresh_does_not_resurrect_pruned_session_when_unlink_fails_with
     assert cache.get(session_a, str(tmp_path)) is None
 
 
+def test_c2_f10_refresh_paused_before_initial_index_read_cannot_resurrect_pruned_session(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    monkeypatch.setenv("TG_SESSION_MAX", "1")
+    session_a = open_session(str(tmp_path)).session_id
+    root = session_store._resolve_root(tmp_path)
+    path_a = session_store._session_payload_path(root, session_a)
+    session_a_bytes = path_a.read_bytes()
+
+    main = threading.current_thread()
+    entered, resume = threading.Event(), threading.Event()
+    real_clear = session_store._clear_all_source_caches
+    real_unlink = session_store._unlink_session_payload
+
+    def gate_clear() -> None:
+        real_clear()
+        if threading.current_thread() is not main and not entered.is_set():
+            entered.set()
+            assert resume.wait(_TIMEOUT_S), "concurrent open_session never finished"
+
+    def keep_a(root_arg: Path, path: Path, *, parent_fd: int | None = None) -> None:
+        if path == path_a:
+            raise PermissionError("locked")
+        real_unlink(root_arg, path, parent_fd=parent_fd)
+
+    monkeypatch.setattr(session_store, "_clear_all_source_caches", gate_clear)
+    monkeypatch.setattr(session_store, "_unlink_session_payload", keep_a)
+
+    refresh_result: dict[str, Exception | None] = {"error": None}
+
+    def run_refresh() -> None:
+        try:
+            refresh_session(session_a, str(tmp_path))
+        except Exception as exc:
+            refresh_result["error"] = exc
+
+    t = threading.Thread(target=run_refresh)
+    t.start()
+    assert entered.wait(_TIMEOUT_S), "refresh_session never paused before initial index read"
+    session_b = open_session(str(tmp_path)).session_id
+    path_b = session_store._session_payload_path(root, session_b)
+    resume.set()
+    t.join(_TIMEOUT_S)
+    assert not t.is_alive()
+
+    assert isinstance(refresh_result["error"], FileNotFoundError)
+    assert [r.session_id for r in list_sessions(str(tmp_path))] == [session_b]
+    assert path_b.exists()
+    assert path_a.read_bytes() == session_a_bytes
+
+
 def test_refresh_index_repair_enforces_tg_session_max(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

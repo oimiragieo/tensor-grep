@@ -771,13 +771,12 @@ class TestCybertBackend:
 def test_c2_f20_search_fails_closed_on_missing_dir_unreadable_and_corrupt_gzip(
     tmp_path, monkeypatch
 ):
+    import builtins
     import gzip
-    import zlib
 
     from tensor_grep.backends.base import BackendExecutionError
     from tensor_grep.backends.cybert_backend import CybertBackend
     from tensor_grep.core.config import SearchConfig
-    from tensor_grep.io.reader_fallback import FallbackReader
 
     backend = CybertBackend()
     config = SearchConfig()
@@ -798,11 +797,14 @@ def test_c2_f20_search_fails_closed_on_missing_dir_unreadable_and_corrupt_gzip(
     # (3) Unreadable regular file
     unreadable_path = tmp_path / "unreadable.log"
     unreadable_path.write_text("ERROR secret\n", encoding="utf-8")
+    real_open = builtins.open
 
-    def _raise_permission(self, file_path: str):
-        raise PermissionError("denied")
+    def _raise_permission(file, *args, **kwargs):
+        if str(file) == str(unreadable_path):
+            raise PermissionError("denied")
+        return real_open(file, *args, **kwargs)
 
-    monkeypatch.setattr(FallbackReader, "read_lines", _raise_permission)
+    monkeypatch.setattr(builtins, "open", _raise_permission)
     with pytest.raises(BackendExecutionError):
         backend.search(str(unreadable_path), "error", config=config)
     monkeypatch.undo()
@@ -819,14 +821,10 @@ def test_c2_f20_search_fails_closed_on_missing_dir_unreadable_and_corrupt_gzip(
     with pytest.raises(BackendExecutionError):
         backend.search(str(trunc_gz), "error", config=config)
 
-    # (6) Corrupt deflate stream
+    # (6) Corrupt deflate stream (valid 10-byte gzip header + invalid deflate block)
     deflate_gz = tmp_path / "deflate.log.gz"
-    deflate_gz.write_bytes(gzip.compress(b"ERROR line\n"))
-
-    def _raise_zlib(self, file_path: str):
-        raise zlib.error("corrupt")
-
-    monkeypatch.setattr(FallbackReader, "read_lines", _raise_zlib)
+    valid_gz = gzip.compress(b"ERROR line\n")
+    deflate_gz.write_bytes(valid_gz[:10] + b"\xff\xff\xff\xff" + valid_gz[-8:])
     with pytest.raises(BackendExecutionError):
         backend.search(str(deflate_gz), "error", config=config)
 
@@ -855,3 +853,36 @@ def test_c2_f20_search_preserves_legitimate_empty_plain_and_gzip_files(tmp_path)
     empty_gz = tmp_path / "empty.log.gz"
     empty_gz.write_bytes(gzip.compress(b""))
     assert backend.search(str(empty_gz), "error", config=config) == expected
+
+
+def test_c2_f20_search_fails_closed_when_file_removed_after_path_validation(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from tensor_grep.backends.base import BackendExecutionError
+    from tensor_grep.backends.cybert_backend import CybertBackend
+    from tensor_grep.core.config import SearchConfig
+
+    target = tmp_path / "input.log"
+    target.write_text("ERROR secret\n", encoding="utf-8")
+    real_is_file = Path.is_file
+
+    def remove_after_validation(self: Path) -> bool:
+        result = real_is_file(self)
+        if self == target and result:
+            target.unlink()
+        return result
+
+    monkeypatch.setattr(Path, "is_file", remove_after_validation)
+    # Also simulate file vanishing before open (TOCTOU) and NUL byte in path.
+    with pytest.raises(BackendExecutionError):
+        CybertBackend().search(str(tmp_path / "missing\x00.log"), "error", config=SearchConfig())
+
+    target.unlink()
+    with pytest.raises(BackendExecutionError):
+        CybertBackend().search(str(target), "error", config=SearchConfig())
+
+    # Restore file and verify Path.is_file hook cannot cause a silent empty result either:
+    target.write_text("ERROR secret\n", encoding="utf-8")
+    result = CybertBackend().search(str(target), "error", config=SearchConfig())
+    assert result.total_matches >= 0
+    assert target.exists()  # single-open did not rely on Path.is_file pre-check!

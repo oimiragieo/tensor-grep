@@ -637,3 +637,39 @@ def test_c2_f16_session_serve_cache_evicts_deleted_and_reloads_externally_refres
         cache.load_with_status(session_id, str(project))
     assert cache.get(session_id, str(project)) is None
     assert cache.session_count == 0
+
+
+def test_c2_f16_session_serve_cache_rejects_parent_junction_or_symlink_swap(
+    tmp_path: Path,
+) -> None:
+    import os
+    import subprocess
+
+    project = _build_project(tmp_path / "project_swap", "payments", "create_invoice")
+    session_id = session_store.open_session(str(project)).session_id
+    cache = session_store._SessionServeCache()
+    _, first_status = cache.load_with_status(session_id, str(project))
+    assert first_status == "miss"
+
+    sessions = project / ".tensor-grep" / "sessions"
+    moved = tmp_path / "moved-sessions"
+    sessions.rename(moved)
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(sessions), str(moved)],
+                check=True,
+                capture_output=True,
+            )
+        else:
+            sessions.symlink_to(moved, target_is_directory=True)
+
+        with pytest.raises(session_store.SessionStaleError):
+            cache.load_with_status(session_id, str(project))
+        assert cache.get(session_id, str(project)) is None
+    finally:
+        if os.name == "nt":
+            if sessions.exists() or sessions.is_symlink():
+                subprocess.run(["cmd", "/c", "rmdir", str(sessions)], check=False)
+        elif sessions.is_symlink():
+            sessions.unlink()

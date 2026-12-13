@@ -177,6 +177,7 @@ from tensor_grep.core.config import configured_positive_int
 from tensor_grep.io.confined import (
     pin_confined_directory,
     prepare_directory,
+    stat_confined,
     unlink_confined,
     unlink_confined_at,
 )
@@ -557,16 +558,18 @@ def _prune_session_records(
 def _unlink_session_records(
     root: Path, records: list[SessionRecord], *, parent_fd: int | None = None
 ) -> None:
+    failed_ids: list[str] = []
     for dropped in records:
         try:
             _unlink_session_payload(
-                root,
-                _session_payload_path(root, dropped.session_id),
-                parent_fd=parent_fd,
+                root, _session_payload_path(root, dropped.session_id), parent_fd=parent_fd
             )
-        except (OSError, ValueError):
-            # ValueError: a locally-tampered index record with a traversal-shaped id is refused.
-            pass
+        except ValueError:
+            pass  # Locally-tampered traversal-shaped id is refused.
+        except OSError:
+            failed_ids.append(dropped.session_id)
+    if failed_ids:
+        _record_pruned_session_ids(root, failed_ids, parent_fd=parent_fd)
 
 
 def _unlink_session_payload(root: Path, path: Path, *, parent_fd: int | None = None) -> None:
@@ -1159,7 +1162,11 @@ def refresh_session(
     ) as parent_fd:
         records = _load_index(root, parent_fd=parent_fd)
         is_indexed_now = any(record.session_id == session_id for record in records)
-        if was_indexed_initially and not is_indexed_now:
+        try:
+            pruned_ids = _load_pruned_session_ids(root, parent_fd=parent_fd)
+        except (OSError, ValueError) as exc:
+            raise SessionStaleError(f"session pruned tombstones unreadable: {exc}") from exc
+        if not is_indexed_now and (was_indexed_initially or session_id in pruned_ids):
             if payload_cache is not None:
                 payload_cache.evict(session_id, str(root))
             raise FileNotFoundError(f"Session not found: {session_id}") from None
@@ -1263,11 +1270,23 @@ def list_sessions_with_discovery(path: str = ".") -> tuple[list[SessionRecord], 
 
 def _get_session_unverified(session_id: str, path: str = ".") -> dict[str, Any]:
     root = _session_root_for_payload(session_id, path)
-    session_path = _session_payload_path(root, session_id)
-    if not session_path.exists():
-        raise FileNotFoundError(f"Session not found: {session_id}")
+    _session_payload_path(root, session_id)
+    raw_session_path = _sessions_dir(root) / f"{session_id}.json"
     try:
-        payload = read_session_payload(root, session_path)
+        pruned_ids = _load_pruned_session_ids(root)
+    except (OSError, ValueError) as exc:
+        raise SessionStaleError(f"session pruned tombstones unreadable: {exc}") from exc
+    if session_id in pruned_ids:
+        try:
+            indexed = any(r.session_id == session_id for r in _load_index(root))
+        except (OSError, ValueError):
+            indexed = False
+        if not indexed:
+            raise FileNotFoundError(f"Session not found: {session_id}")
+    try:
+        payload = read_session_payload(root, raw_session_path)
+    except FileNotFoundError:
+        raise FileNotFoundError(f"Session not found: {session_id}") from None
     except SessionPayloadError as exc:
         raise SessionStaleError(str(exc)) from exc
     # audit S9: verify the payload was written for the directory we loaded it from, so a
@@ -1299,20 +1318,62 @@ def get_session(session_id: str, path: str = ".") -> dict[str, Any]:
     return payload
 
 
-def _session_payload_identity(root: Path, session_id: str) -> tuple[int, int, int, int, int] | None:
+_PRUNED_FILE = "pruned.json"
+_SESSION_PRUNED_MAX_IDS = 256
+
+
+def _pruned_path(root: Path) -> Path:
+    return _sessions_dir(root) / _PRUNED_FILE
+
+
+def _load_pruned_session_ids(root: Path, *, parent_fd: int | None = None) -> set[str]:
     try:
-        session_path = _session_payload_path(root, session_id)
-    except ValueError:
-        return None
+        raw = read_confined(
+            root,
+            _pruned_path(root),
+            _SESSION_INDEX_MAX_BYTES,
+            require_single_link=True,
+            parent_fd=parent_fd,
+        )
+    except FileNotFoundError:
+        return set()
+    payload = json.loads(raw.decode("utf-8"))
+    if not isinstance(payload, list) or not all(isinstance(item, str) for item in payload):
+        raise ValueError("session pruned tombstones must be a JSON array of strings")
+    return set(payload)
+
+
+def _record_pruned_session_ids(
+    root: Path, failed_ids: list[str], *, parent_fd: int | None = None
+) -> None:
     try:
-        for ancestor in (session_path.parent.parent, session_path.parent):
-            anc_info = ancestor.lstat()
-            if not stat.S_ISDIR(anc_info.st_mode) or (
-                getattr(anc_info, "st_file_attributes", 0) & 0x400
-            ):
-                return None
-        info = session_path.lstat()
+        existing = list(_load_pruned_session_ids(root, parent_fd=parent_fd))
+    except (OSError, ValueError):
+        existing = []
+    merged = list(dict.fromkeys([*existing, *failed_ids]))[-_SESSION_PRUNED_MAX_IDS:]
+    try:
+        _write_session_json(root, _pruned_path(root), merged, parent_fd=parent_fd)
     except OSError:
+        pass
+
+
+def _session_payload_identity(root: Path, session_id: str) -> tuple[int, int, int, int, int] | None:
+    candidate = Path(session_id)
+    if (
+        not session_id
+        or candidate.is_absolute()
+        or len(candidate.parts) != 1
+        or candidate.parts[0] in {".", ".."}
+        or "/" in session_id
+        or "\\" in session_id
+    ):
+        return None
+    raw_path = _sessions_dir(root) / f"{session_id}.json"
+    try:
+        info = stat_confined(root, raw_path)
+        if session_id in _load_pruned_session_ids(root):
+            return None
+    except (OSError, ValueError):
         return None
     if (
         not stat.S_ISREG(info.st_mode)

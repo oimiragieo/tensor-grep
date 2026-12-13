@@ -2,20 +2,20 @@ import base64
 import binascii
 import gzip
 import importlib.util
+import io
 import logging
 import os
 import re
+import stat
 import sys
 import urllib.parse
 import zlib
 from dataclasses import replace
-from pathlib import Path
 from typing import Any
 
 from tensor_grep.backends.base import BackendExecutionError, ComputeBackend
 from tensor_grep.core.config import SearchConfig
 from tensor_grep.core.result import MatchLine, SearchResult
-from tensor_grep.io.reader_fallback import FallbackReader
 
 logger = logging.getLogger(__name__)
 
@@ -517,15 +517,29 @@ def _validate_cybert_logits(
 
 
 def _read_cybert_lines(file_path: str) -> list[str]:
-    target_path = Path(file_path)
     try:
-        if not target_path.exists():
-            raise FileNotFoundError(f"No such file or directory: '{file_path}'")
-        if target_path.is_dir():
-            raise IsADirectoryError(f"Is a directory: '{file_path}'")
-        if not target_path.is_file():
-            raise OSError(f"Not a regular file: '{file_path}'")
-        reader = FallbackReader()
-        return list(reader.read_lines(file_path))
-    except (gzip.BadGzipFile, zlib.error, EOFError, OSError) as exc:
+        with open(file_path, "rb") as raw_fh:
+            info = os.fstat(raw_fh.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise OSError(f"Not a regular file: '{file_path}'")
+            if file_path.lower().endswith(".gz"):
+                with gzip.GzipFile(fileobj=raw_fh, mode="rb") as gz_fh:
+                    raw = gz_fh.read()
+            else:
+                raw = raw_fh.read()
+    except PermissionError as exc:
+        if os.path.isdir(file_path):
+            dir_exc = IsADirectoryError(f"Is a directory: '{file_path}'")
+            raise BackendExecutionError(
+                f"CyBERT failed to read input '{file_path}': {dir_exc}"
+            ) from dir_exc
         raise BackendExecutionError(f"CyBERT failed to read input '{file_path}': {exc}") from exc
+    except (gzip.BadGzipFile, zlib.error, EOFError, OSError, ValueError) as exc:
+        raise BackendExecutionError(f"CyBERT failed to read input '{file_path}': {exc}") from exc
+    if not raw:
+        return []
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        text = raw.decode("latin-1")
+    return list(io.StringIO(text, newline=None))
