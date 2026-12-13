@@ -1202,3 +1202,88 @@ fn test_c3_f1_cli_index_search_matches_after_metadata_preserving_swap() {
         String::from_utf8_lossy(&old_query.stderr)
     );
 }
+
+#[test]
+fn test_c3_f2_cli_warm_index_matches_cold_search_after_ignore_update() {
+    let dir = tempdir().unwrap();
+    let ignore_path = dir.path().join(".ignore");
+    let src_dir = dir.path().join("src");
+    fs::create_dir(&src_dir).unwrap();
+    fs::write(&ignore_path, "").unwrap();
+    fs::write(src_dir.join("a.txt"), "needle_value\n").unwrap();
+    fs::write(src_dir.join("keep.txt"), "other_value\n").unwrap();
+
+    let build = tg()
+        .args(["search", "--index", "-F", "needle_value"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "initial build failed: stderr={}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    assert!(String::from_utf8_lossy(&build.stdout).contains("needle_value"));
+
+    fs::write(&ignore_path, "src/a.txt\n").unwrap();
+
+    // Warm auto-routed search must detect the newly ignored file and omit src/a.txt.
+    let warm = tg()
+        .args(["search", "-F", "needle_value"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        warm.status.code(),
+        Some(1),
+        "warm auto-routed search must omit newly ignored src/a.txt: stdout={} stderr={}",
+        String::from_utf8_lossy(&warm.stdout),
+        String::from_utf8_lossy(&warm.stderr)
+    );
+
+    // Explicit --index search must also omit src/a.txt.
+    let explicit_idx = tg()
+        .args(["search", "--index", "-F", "needle_value"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        explicit_idx.status.code(),
+        Some(1),
+        "explicit --index search must omit newly ignored src/a.txt: stdout={} stderr={}",
+        String::from_utf8_lossy(&explicit_idx.stdout),
+        String::from_utf8_lossy(&explicit_idx.stderr)
+    );
+
+    // Cold --cpu search must match and omit src/a.txt.
+    let cold_cpu = tg()
+        .args(["search", "--cpu", "-F", "needle_value"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        cold_cpu.status.code(),
+        Some(1),
+        "cold --cpu search must omit newly ignored src/a.txt: stdout={} stderr={}",
+        String::from_utf8_lossy(&cold_cpu.stdout),
+        String::from_utf8_lossy(&cold_cpu.stderr)
+    );
+
+    // Positive control: --no-ignore --index still finds src/a.txt.
+    let no_ignore = tg()
+        .args(["search", "--no-ignore", "--index", "-F", "needle_value"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        no_ignore.status.success(),
+        "--no-ignore --index must still find src/a.txt: stdout={} stderr={}",
+        String::from_utf8_lossy(&no_ignore.stdout),
+        String::from_utf8_lossy(&no_ignore.stderr)
+    );
+    let no_ignore_stdout = String::from_utf8_lossy(&no_ignore.stdout);
+    assert!(
+        no_ignore_stdout.contains("a.txt") && no_ignore_stdout.contains("needle_value"),
+        "expected src/a.txt match with --no-ignore --index, got: {no_ignore_stdout}"
+    );
+}

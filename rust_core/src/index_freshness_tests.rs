@@ -241,3 +241,168 @@ fn test_c3_f1_corrupt_oversized_sampled_count_fails_closed() {
         "expected oversized sampled count error, got: {msg}"
     );
 }
+
+#[test]
+fn test_c3_f2_staleness_detects_newly_ignored_nested_file_in_memory_and_mmap() {
+    let dir = tempdir().unwrap();
+    let ignore_path = dir.path().join(".ignore");
+    let src_dir = dir.path().join("src");
+    fs::create_dir(&src_dir).unwrap();
+    let a_path = src_dir.join("a.txt");
+    let keep_path = src_dir.join("keep.txt");
+    fs::write(&ignore_path, "").unwrap();
+    fs::write(&a_path, "needle_value\n").unwrap();
+    fs::write(&keep_path, "other_value\n").unwrap();
+
+    let index_path = dir.path().join(".tg_index");
+    let mmap_path = mmap_index_path(&index_path);
+    let idx = TrigramIndex::build(dir.path()).unwrap();
+    idx.save(&index_path).unwrap();
+    let anchored_dir = ensure_dir_anchored(dir.path()).unwrap();
+    MmapIndex::save_from_trigram_index_anchored(
+        &idx,
+        &anchored_dir,
+        mmap_path.file_name().unwrap(),
+    )
+    .unwrap();
+
+    // Newly exclude src/a.txt via .ignore while leaving src/a.txt untouched on disk.
+    fs::write(&ignore_path, "src/a.txt\n").unwrap();
+
+    let loaded_idx = TrigramIndex::load(&index_path).unwrap();
+    let loaded_mmap = MmapIndex::open_confined(&mmap_path).unwrap();
+    let idx_reason = loaded_idx
+        .staleness_reason(false)
+        .expect("in-memory index must detect newly ignored nested file");
+    assert!(
+        idx_reason.contains("no longer eligible"),
+        "unexpected in-memory staleness reason: {idx_reason}"
+    );
+    let mmap_reason = loaded_mmap
+        .staleness_reason(false)
+        .expect("mmap index must detect newly ignored nested file");
+    assert!(
+        mmap_reason.contains("no longer eligible"),
+        "unexpected mmap staleness reason: {mmap_reason}"
+    );
+
+    let update = loaded_idx
+        .rebuild_incremental_with_options(dir.path(), false)
+        .unwrap();
+    assert_eq!(update.stats.deleted_files, 1);
+    update.index.save(&index_path).unwrap();
+    MmapIndex::save_from_trigram_index_anchored(
+        &update.index,
+        &anchored_dir,
+        mmap_path.file_name().unwrap(),
+    )
+    .unwrap();
+
+    let reloaded_idx = TrigramIndex::load(&index_path).unwrap();
+    let reloaded_mmap = MmapIndex::open_confined(&mmap_path).unwrap();
+    assert!(reloaded_idx.staleness_reason(false).is_none());
+    assert!(reloaded_mmap.staleness_reason(false).is_none());
+
+    assert!(reloaded_idx
+        .search("needle_value", false, true)
+        .unwrap()
+        .is_empty());
+    let (needle_mmap, _) = reloaded_mmap
+        .search_with_binary_matches("needle_value", false, true)
+        .unwrap();
+    assert!(needle_mmap.is_empty());
+
+    let keep_idx = reloaded_idx.search("other_value", false, true).unwrap();
+    assert_eq!(keep_idx.len(), 1);
+    assert!(keep_idx[0].file.ends_with("keep.txt"));
+    let (keep_mmap, _) = reloaded_mmap
+        .search_with_binary_matches("other_value", false, true)
+        .unwrap();
+    assert_eq!(keep_mmap.len(), 1);
+    assert!(keep_mmap[0].file.ends_with("keep.txt"));
+
+    // Clearing .ignore restores eligibility -> stale ("new file") and rebuild restores matches.
+    fs::write(&ignore_path, "").unwrap();
+    let idx_readd_reason = reloaded_idx
+        .staleness_reason(false)
+        .expect("in-memory index must detect un-ignored file");
+    assert!(
+        idx_readd_reason.contains("new file"),
+        "unexpected in-memory un-ignore reason: {idx_readd_reason}"
+    );
+    let mmap_readd_reason = reloaded_mmap
+        .staleness_reason(false)
+        .expect("mmap index must detect un-ignored file");
+    assert!(
+        mmap_readd_reason.contains("new file"),
+        "unexpected mmap un-ignore reason: {mmap_readd_reason}"
+    );
+
+    let restored = reloaded_idx
+        .rebuild_incremental_with_options(dir.path(), false)
+        .unwrap();
+    assert_eq!(restored.stats.added_files, 1);
+    restored.index.save(&index_path).unwrap();
+    MmapIndex::save_from_trigram_index_anchored(
+        &restored.index,
+        &anchored_dir,
+        mmap_path.file_name().unwrap(),
+    )
+    .unwrap();
+
+    let final_idx = TrigramIndex::load(&index_path).unwrap();
+    let final_mmap = MmapIndex::open_confined(&mmap_path).unwrap();
+    let restored_idx = final_idx.search("needle_value", false, true).unwrap();
+    assert_eq!(restored_idx.len(), 1);
+    assert!(restored_idx[0].file.ends_with("a.txt"));
+    let (restored_mmap, _) = final_mmap
+        .search_with_binary_matches("needle_value", false, true)
+        .unwrap();
+    assert_eq!(restored_mmap.len(), 1);
+    assert!(restored_mmap[0].file.ends_with("a.txt"));
+}
+
+#[test]
+fn test_c3_f2_no_ignore_index_remains_fresh_after_ignore_rule_added() {
+    let dir = tempdir().unwrap();
+    let ignore_path = dir.path().join(".ignore");
+    let src_dir = dir.path().join("src");
+    fs::create_dir(&src_dir).unwrap();
+    fs::write(&ignore_path, "").unwrap();
+    fs::write(src_dir.join("a.txt"), "needle_value\n").unwrap();
+    fs::write(src_dir.join("keep.txt"), "other_value\n").unwrap();
+
+    let index_path = dir.path().join(".tg_index");
+    let mmap_path = mmap_index_path(&index_path);
+    let idx = TrigramIndex::build_with_options(dir.path(), true).unwrap();
+    idx.save(&index_path).unwrap();
+    let anchored_dir = ensure_dir_anchored(dir.path()).unwrap();
+    MmapIndex::save_from_trigram_index_anchored(
+        &idx,
+        &anchored_dir,
+        mmap_path.file_name().unwrap(),
+    )
+    .unwrap();
+
+    fs::write(&ignore_path, "src/a.txt\n").unwrap();
+
+    let loaded_idx = TrigramIndex::load(&index_path).unwrap();
+    let loaded_mmap = MmapIndex::open_confined(&mmap_path).unwrap();
+    assert!(
+        loaded_idx.staleness_reason(true).is_none(),
+        "no_ignore=true in-memory index must stay fresh when .ignore rule is added"
+    );
+    assert!(
+        loaded_mmap.staleness_reason(true).is_none(),
+        "no_ignore=true mmap index must stay fresh when .ignore rule is added"
+    );
+
+    let matches_idx = loaded_idx.search("needle_value", false, true).unwrap();
+    assert_eq!(matches_idx.len(), 1);
+    assert!(matches_idx[0].file.ends_with("a.txt"));
+    let (matches_mmap, _) = loaded_mmap
+        .search_with_binary_matches("needle_value", false, true)
+        .unwrap();
+    assert_eq!(matches_mmap.len(), 1);
+    assert!(matches_mmap[0].file.ends_with("a.txt"));
+}

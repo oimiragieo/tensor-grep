@@ -860,6 +860,7 @@ impl TrigramIndex {
                 Ok(files) => files,
                 Err(error) => return Some(format!("index traversal failed: {error:#}")),
             };
+            let mut remaining_indexed = indexed_paths.clone();
             for file in files {
                 let rel = match relativize_entry(&file, &self.canonical_root) {
                     Ok(rel) => rel,
@@ -868,6 +869,13 @@ impl TrigramIndex {
                 if !indexed_paths.contains(rel.as_path()) {
                     return Some(format!("new file: {}", file.display()));
                 }
+                remaining_indexed.remove(rel.as_path());
+            }
+            if let Some(excluded) = remaining_indexed.into_iter().min() {
+                return Some(format!(
+                    "indexed file no longer eligible: {}",
+                    self.deref_path(excluded).display()
+                ));
             }
         }
 

@@ -10,10 +10,11 @@ use ignore::WalkState;
 use memmap2::{Mmap, MmapOptions};
 use rayon::prelude::*;
 use sha2::Sha256;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 const MMAP_INDEX_MAGIC: &[u8; 4] = b"TGMM";
@@ -446,17 +447,26 @@ impl MmapIndex {
         }
 
         if self.canonical_root.is_dir() {
-            let indexed_paths: HashSet<&Path> = self
+            let active_paths: Vec<&Path> = self
                 .files
                 .iter()
                 .filter(|entry| !entry.deleted)
                 .map(|entry| entry.path.as_path())
+                .collect();
+            let indexed_paths: HashMap<&Path, usize> = active_paths
+                .iter()
+                .enumerate()
+                .map(|(idx, &path)| (path, idx))
+                .collect();
+            let seen: Vec<AtomicBool> = (0..active_paths.len())
+                .map(|_| AtomicBool::new(false))
                 .collect();
             let new_file_err: Mutex<Option<String>> = Mutex::new(None);
             let mut builder = index_walker(&self.canonical_root, self.no_ignore);
             builder.threads(0);
             builder.build_parallel().run(|| {
                 let indexed_paths = &indexed_paths;
+                let seen = &seen;
                 let new_file_err = &new_file_err;
                 let canonical_root = &self.canonical_root;
                 Box::new(move |entry| {
@@ -478,7 +488,9 @@ impl MmapIndex {
                     let path = entry.path();
                     match relativize_entry(path, canonical_root) {
                         Ok(rel) => {
-                            if !indexed_paths.contains(rel.as_path()) {
+                            if let Some(&idx) = indexed_paths.get(rel.as_path()) {
+                                seen[idx].store(true, Ordering::Relaxed);
+                            } else {
                                 if let Ok(mut guard) = new_file_err.lock() {
                                     *guard = Some(format!("new file: {}", path.display()));
                                 }
@@ -500,6 +512,18 @@ impl MmapIndex {
                     return Some(reason);
                 }
             };
+            if let Some(excluded) = active_paths
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| !seen[*idx].load(Ordering::Relaxed))
+                .map(|(_, &path)| path)
+                .min()
+            {
+                return Some(format!(
+                    "indexed file no longer eligible: {}",
+                    self.canonical_root.join(excluded).display()
+                ));
+            }
         }
 
         match compute_tree_fingerprint(&self.canonical_root, self.no_ignore) {
