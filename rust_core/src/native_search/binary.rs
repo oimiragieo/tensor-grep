@@ -102,17 +102,14 @@ fn binary_file_matches_pattern_with_limit(
     }
     let mut searcher = builder.build();
 
-    struct BinaryMatchProbeSink<'a> {
-        matcher: &'a RegexMatcher,
-        invert_match: bool,
+    struct BinaryMatchProbeSink {
         max_probe_bytes: u64,
         terminator: u8,
         matched: bool,
-        boundary_match: bool,
-        boundary_ended_with_cr: bool,
+        boundary_record: Option<Vec<u8>>,
     }
 
-    impl grep_searcher::Sink for BinaryMatchProbeSink<'_> {
+    impl grep_searcher::Sink for BinaryMatchProbeSink {
         type Error = std::io::Error;
 
         fn matched(
@@ -125,19 +122,7 @@ fn binary_file_matches_pattern_with_limit(
                 .absolute_byte_offset()
                 .saturating_add(bytes.len() as u64);
             if end_offset >= self.max_probe_bytes && !bytes.ends_with(&[self.terminator]) {
-                if !self.invert_match {
-                    let strictly_before_cutoff = self
-                        .matcher
-                        .find(bytes)
-                        .map_err(std::io::Error::other)?
-                        .is_some_and(|span| span.end() < bytes.len());
-                    if strictly_before_cutoff {
-                        self.matched = true;
-                        return Ok(false);
-                    }
-                }
-                self.boundary_match = true;
-                self.boundary_ended_with_cr = bytes.ends_with(b"\r");
+                self.boundary_record = Some(bytes.to_vec());
                 return Ok(false);
             }
             self.matched = true;
@@ -146,13 +131,10 @@ fn binary_file_matches_pattern_with_limit(
     }
 
     let mut sink = BinaryMatchProbeSink {
-        matcher,
-        invert_match: config.invert_match,
         max_probe_bytes,
         terminator,
         matched: false,
-        boundary_match: false,
-        boundary_ended_with_cr: false,
+        boundary_record: None,
     };
     searcher
         .search_reader(matcher, (&file).take(max_probe_bytes), &mut sink)
@@ -160,14 +142,47 @@ fn binary_file_matches_pattern_with_limit(
     if sink.matched {
         return Ok(true);
     }
-    if sink.boundary_match {
-        let mut next = [0u8; 1];
-        let has_more = (&file)
-            .read(&mut next)
-            .with_context(|| format!("failed to probe boundary byte for {}", path.display()))?
-            > 0;
-        let split_crlf = config.crlf && sink.boundary_ended_with_cr && has_more && next[0] == b'\n';
-        return Ok(!has_more || next[0] == terminator || split_crlf);
+    if let Some(mut boundary_bytes) = sink.boundary_record {
+        let mut next = [0u8; 2];
+        let mut read_len = 0usize;
+        while read_len < next.len() {
+            let n = (&file).read(&mut next[read_len..]).with_context(|| {
+                format!("failed to probe boundary bytes for {}", path.display())
+            })?;
+            if n == 0 {
+                break;
+            }
+            read_len += n;
+        }
+        let ended_with_cr = boundary_bytes.ends_with(b"\r");
+        let genuine_terminator = read_len == 0
+            || next[0] == terminator
+            || (config.crlf
+                && ((ended_with_cr && next[0] == b'\n')
+                    || (read_len >= 2 && next[0] == b'\r' && next[1] == b'\n')));
+        if genuine_terminator {
+            return Ok(true);
+        }
+        if !config.invert_match {
+            let orig_len = boundary_bytes.len();
+            boundary_bytes.push(next[0]);
+            let mut valid_pre_cutoff = false;
+            if let Some(span) = matcher.find_at(&boundary_bytes, 0).with_context(|| {
+                format!("failed to verify boundary match for {}", path.display())
+            })? {
+                if span.end() < orig_len {
+                    valid_pre_cutoff = true;
+                } else if span.start() == 0 && orig_len > 1 {
+                    valid_pre_cutoff = matcher
+                        .find_at(&boundary_bytes, 1)
+                        .with_context(|| {
+                            format!("failed to verify boundary match for {}", path.display())
+                        })?
+                        .is_some_and(|next_span| next_span.end() < orig_len);
+                }
+            }
+            return Ok(valid_pre_cutoff);
+        }
     }
     Ok(false)
 }
@@ -375,6 +390,57 @@ mod tests {
             &unanchored_cfg,
             &unanchored_matcher,
             &newline_less,
+            true,
+            16
+        )
+        .unwrap());
+
+        // CRLF starting right at byte 16 must match marker$ under crlf=true.
+        let crlf_at_cutoff = root.path().join("crlf_at_cutoff.bin");
+        std::fs::write(&crlf_at_cutoff, b"\x00header\n12marker\r\nmore").unwrap();
+        let crlf_cfg = NativeSearchConfig {
+            pattern: "marker$".to_string(),
+            crlf: true,
+            ..NativeSearchConfig::default()
+        };
+        let crlf_matcher = build_matcher(&crlf_cfg).unwrap();
+        assert!(
+            binary_file_matches_pattern_with_limit(
+                &crlf_cfg,
+                &crlf_matcher,
+                &crlf_at_cutoff,
+                true,
+                16
+            )
+            .unwrap(),
+            "CRLF starting exactly at the probe cutoff must still match marker$"
+        );
+
+        // Artificial-EOF anchored alternative must not hide a valid pre-cutoff match.
+        let alt_file = root.path().join("alt_cutoff.bin");
+        std::fs::write(&alt_file, b"\x00\nprefixneedle..x\n").unwrap();
+        let alt_cfg = NativeSearchConfig {
+            pattern: "^prefix[^x]*$|needle".to_string(),
+            ..NativeSearchConfig::default()
+        };
+        let alt_matcher = build_matcher(&alt_cfg).unwrap();
+        assert!(
+            binary_file_matches_pattern_with_limit(&alt_cfg, &alt_matcher, &alt_file, true, 16)
+                .unwrap(),
+            "artificial EOF on first alternative must not hide valid pre-cutoff needle match"
+        );
+
+        let alt_delayed = root.path().join("alt_delayed.bin");
+        std::fs::write(&alt_delayed, b"\x00\nprefixneedle..zy\n").unwrap();
+        let alt_delayed_cfg = NativeSearchConfig {
+            pattern: "^prefix[^y]*$|needle".to_string(),
+            ..NativeSearchConfig::default()
+        };
+        let alt_delayed_matcher = build_matcher(&alt_delayed_cfg).unwrap();
+        assert!(binary_file_matches_pattern_with_limit(
+            &alt_delayed_cfg,
+            &alt_delayed_matcher,
+            &alt_delayed,
             true,
             16
         )
