@@ -185,7 +185,7 @@ _TS_SAFE_REF_BY_FIELD: dict[str, str] = {
 }
 _TS_NODE_TYPES = _TS_BINDING_NODE_TYPES | _TS_MEMBER_NODE_TYPES | _TS_AMBIGUOUS_SHORTHAND_NODE_TYPES
 _JS_TS_IDENT_RE = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*")
-_TS_UNICODE_ESC_RE = re.compile(r"\\u\{([0-9A-Fa-f]+)\}|\\u([0-9A-Fa-f]{4})|\\U([0-9A-Fa-f]{8})")
+_TS_UNICODE_ESC_RE = re.compile(r"\\u\{([0-9A-Fa-f]+)\}|\\u+([0-9A-Fa-f]{4})|\\U([0-9A-Fa-f]{8})")
 _TS_INTERPOLATION_ANCESTORS = frozenset(
     "template_substitution interpolation embedded_expression".split()
 )
@@ -463,7 +463,14 @@ def _canonical_ts_ident(text: str, suffix: str) -> str:
 def _text_may_mention_ts_symbol(text: str, symbol: str, def_suffix: str, other_suffix: str) -> bool:
     is_php = def_suffix in {".php", ".phtml"} or other_suffix in {".php", ".phtml"}
     flags = re.IGNORECASE if is_php else 0
-    sym_re = re.compile(rf"\b{re.escape(symbol)}\b", flags)
+    variants = {
+        symbol,
+        unicodedata.normalize("NFC", symbol),
+        _canonical_ts_ident(symbol, def_suffix),
+    }
+    sym_re = re.compile(
+        r"\b(?:" + "|".join(re.escape(v) for v in sorted(variants) if v) + r")\b", flags
+    )
     if sym_re.search(text):
         return True
     decoded = _TS_UNICODE_ESC_RE.sub(_decode_ts_unicode_escape, text) if "\\" in text else text
@@ -976,12 +983,20 @@ def build_native_rename_plan(
     if doc is None:
         return None
     def_suffix = doc.resolved_path.suffix.lower()
-    if any(
-        k != def_key
-        and _text_may_mention_ts_symbol(d.text, symbol, def_suffix, d.resolved_path.suffix.lower())
-        for k, d in open_buffers.items()
-    ):
-        return None
+    for k, d in sorted(open_buffers.items()):
+        if k == def_key:
+            continue
+        if k not in docs_by_resolved:
+            if not _consume_doc_budget(
+                d.text,
+                file_limit=file_limit,
+                remaining_bytes=remaining_bytes,
+                raw_bytes=d.raw_bytes,
+            ):
+                return None
+            docs_by_resolved[k] = d
+        if _text_may_mention_ts_symbol(d.text, symbol, def_suffix, d.resolved_path.suffix.lower()):
+            return None
     classification = _classify_tree_sitter_symbol(
         doc.text, str(doc.resolved_path), symbol, new_name=new_name
     )

@@ -825,3 +825,96 @@ def test_c2_b4_r8_nfkc_broken_file_canonical_target_validation_and_escaped_open_
         new_name="fresh",
     )
     assert plan is None
+
+
+def test_c2_b4_r9_nfc_symbol_java_multi_u_escape_and_open_buffer_byte_budget(
+    tmp_path: Path,
+) -> None:
+    # 1. Rust NFC-equivalent symbol U+212A (KELVIN SIGN) vs unsaved `K()`.
+    ws_rs = tmp_path / "rs_nfc"
+    ws_rs.mkdir()
+    a_rs, b_rs = ws_rs / "A.rs", ws_rs / "B.rs"
+    a_rs_text = "fn \u212a() {}\nfn main() { \u212a(); }\n"
+    b_rs_text = "fn use_it() { K(); }\n"
+    a_rs.write_text(a_rs_text, encoding="utf-8")
+    b_rs.write_text("", encoding="utf-8")
+    rs_bufs = {
+        lsp_rename_spans.doc_key(a_rs.resolve()): lsp_rename_spans.ConfinedDocument(
+            a_rs.resolve(), a_rs.resolve().as_uri(), a_rs_text
+        ),
+        lsp_rename_spans.doc_key(b_rs.resolve()): lsp_rename_spans.ConfinedDocument(
+            b_rs.resolve(), b_rs.resolve().as_uri(), b_rs_text
+        ),
+    }
+    assert (
+        lsp_rename_spans.build_native_rename_plan(
+            workspace_root=ws_rs,
+            current_repo_map={"files": [str(a_rs), str(b_rs)], "tests": []},
+            defs_payload={"definitions": [{"file": str(a_rs), "line": 1, "kind": "function"}]},
+            refs_payload={"references": [{"file": str(a_rs), "line": 2, "kind": "reference"}]},
+            symbol="\u212a",
+            open_buffers=rs_bufs,
+            new_name="fresh",
+        )
+        is None
+    )
+
+    # 2. Java multi-`u` Unicode escape `\uuuu006fld` in unsaved buffer.
+    ws_java = tmp_path / "java_multi_u"
+    ws_java.mkdir()
+    a_java, b_java = ws_java / "A.java", ws_java / "B.java"
+    a_java_text = "class old { }\n"
+    b_java_text = "class Use { \\uuuu006fld field; }\n"
+    a_java.write_text(a_java_text, encoding="utf-8")
+    b_java.write_text("class Use { }\n", encoding="utf-8")
+    java_bufs = {
+        lsp_rename_spans.doc_key(a_java.resolve()): lsp_rename_spans.ConfinedDocument(
+            a_java.resolve(), a_java.resolve().as_uri(), a_java_text
+        ),
+        lsp_rename_spans.doc_key(b_java.resolve()): lsp_rename_spans.ConfinedDocument(
+            b_java.resolve(), b_java.resolve().as_uri(), b_java_text
+        ),
+    }
+    assert (
+        lsp_rename_spans.build_native_rename_plan(
+            workspace_root=ws_java,
+            current_repo_map={"files": [str(a_java), str(b_java)], "tests": []},
+            defs_payload={"definitions": [{"file": str(a_java), "line": 1, "kind": "class"}]},
+            refs_payload={"references": []},
+            symbol="old",
+            open_buffers=java_bufs,
+            new_name="fresh",
+        )
+        is None
+    )
+
+    # 3. Other live open buffer bytes must be charged against max_file_bytes / max_total_bytes.
+    ws_budget = tmp_path / "java_budget"
+    ws_budget.mkdir()
+    a_b, b_b = ws_budget / "A.java", ws_budget / "B.java"
+    a_b_text = "class old { }\n"
+    b_b_text = "class Other { " + ("x" * 1000) + " }\n"
+    a_b.write_text(a_b_text, encoding="utf-8")
+    b_b.write_text("class Other { }\n", encoding="utf-8")
+    budget_bufs = {
+        lsp_rename_spans.doc_key(a_b.resolve()): lsp_rename_spans.ConfinedDocument(
+            a_b.resolve(), a_b.resolve().as_uri(), a_b_text
+        ),
+        lsp_rename_spans.doc_key(b_b.resolve()): lsp_rename_spans.ConfinedDocument(
+            b_b.resolve(), b_b.resolve().as_uri(), b_b_text
+        ),
+    }
+    assert (
+        lsp_rename_spans.build_native_rename_plan(
+            workspace_root=ws_budget,
+            current_repo_map={"files": [str(a_b), str(b_b)], "tests": []},
+            defs_payload={"definitions": [{"file": str(a_b), "line": 1, "kind": "class"}]},
+            refs_payload={"references": []},
+            symbol="old",
+            open_buffers=budget_bufs,
+            new_name="fresh",
+            max_file_bytes=len(a_b_text),
+            max_total_bytes=len(a_b_text),
+        )
+        is None
+    )
