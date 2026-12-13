@@ -33,14 +33,14 @@ from lsprotocol.types import (
 from tensor_grep.cli.lsp_server import TensorGrepLSPServer, did_open, rename
 
 
-def _open(server: TensorGrepLSPServer, path: Path) -> str:
+def _open(server: TensorGrepLSPServer, path: Path, language_id: str = "python") -> str:
     uri = path.resolve().as_uri()
     did_open(
         server,
         DidOpenTextDocumentParams(
             text_document=TextDocumentItem(
                 uri=uri,
-                language_id="python",
+                language_id=language_id,
                 version=1,
                 text=path.read_text(encoding="utf-8"),
             )
@@ -80,14 +80,24 @@ def _apply(edit: WorkspaceEdit, originals: dict[str, str]) -> dict[str, str]:
 
 
 def _rename(
-    tmp_path: Path, files: dict[str, str], at: tuple[str, int, int], new: str
+    tmp_path: Path,
+    files: dict[str, str],
+    at: tuple[str, int, int],
+    new: str,
+    *,
+    language_id: str = "python",
 ) -> dict[str, str]:
-    (tmp_path / "pyproject.toml").write_text("[project]\nname='demo'\nversion='0.1.0'\n", "utf-8")
+    if language_id == "javascript":
+        (tmp_path / "package.json").write_text('{"name": "demo", "version": "0.1.0"}\n', "utf-8")
+    else:
+        (tmp_path / "pyproject.toml").write_text(
+            "[project]\nname='demo'\nversion='0.1.0'\n", "utf-8"
+        )
     paths = {name: tmp_path / name for name in files}
     for name, text in files.items():
         paths[name].write_text(text, encoding="utf-8")
     server = TensorGrepLSPServer("test", "v1")
-    uris = {name: _open(server, path) for name, path in paths.items()}
+    uris = {name: _open(server, path, language_id=language_id) for name, path in paths.items()}
     name, line, character = at
     edit = rename(
         server,
@@ -155,3 +165,110 @@ def test_native_rename_with_non_ascii_text_before_the_symbol_keeps_the_line_inta
     )
 
     assert "label = '\U0001f600'; result = issue_invoice(3)" in out["consumer.py"]
+
+
+def test_native_rename_preserves_string_literals_and_comments_on_definition_and_call_lines(
+    tmp_path: Path,
+) -> None:
+    src = (
+        'def issue(label="issue"):  # issue\n'
+        '    text = "issue"\n'
+        '    return issue("issue") + issue(label)  # issue\n'
+    )
+    out = _rename(
+        tmp_path,
+        {"app.py": src},
+        ("app.py", 0, 4),
+        "create",
+    )
+
+    assert (
+        out["app.py"] == 'def create(label="issue"):  # issue\n'
+        '    text = "issue"\n'
+        '    return create("issue") + create(label)  # issue\n'
+    )
+
+
+def test_native_rename_preserves_non_ascii_prefix_and_strings_together(
+    tmp_path: Path,
+) -> None:
+    src = (
+        "def issue(x):\n"
+        "    return x\n"
+        'tag = "\U0001f600"; msg = "issue"; out = issue("issue") + issue(tag)  # issue\n'
+    )
+    out = _rename(
+        tmp_path,
+        {"app.py": src},
+        ("app.py", 0, 4),
+        "create",
+    )
+
+    assert (
+        out["app.py"] == "def create(x):\n"
+        "    return x\n"
+        'tag = "\U0001f600"; msg = "issue"; out = create("issue") + create(tag)  # issue\n'
+    )
+
+
+def test_native_rename_refuses_syntax_error_file_fail_closed(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='demo'\nversion='0.1.0'\n", "utf-8")
+    service = tmp_path / "service.py"
+    broken = tmp_path / "broken.py"
+    service.write_text("def issue(x):\n    return x\n", encoding="utf-8")
+    broken.write_text("def broken():\n    return issue(1)\n", encoding="utf-8")
+
+    server = TensorGrepLSPServer("test", "v1")
+    service_uri = _open(server, service)
+    broken_uri = broken.resolve().as_uri()
+    did_open(
+        server,
+        DidOpenTextDocumentParams(
+            text_document=TextDocumentItem(
+                uri=broken_uri,
+                language_id="python",
+                version=1,
+                text="def broken(:\n    return issue(1)\n",
+            )
+        ),
+    )
+
+    edit = rename(
+        server,
+        RenameParams(
+            text_document=TextDocumentIdentifier(uri=service_uri),
+            position=Position(line=0, character=4),
+            new_name="create",
+        ),
+    )
+    assert edit is None
+
+
+def test_native_rename_refuses_unparsed_language_fail_closed() -> None:
+    from tensor_grep.cli.lsp_rename_spans import extract_verified_file_symbol_spans
+
+    assert (
+        extract_verified_file_symbol_spans(
+            "issue something\n",
+            "notes.txt",
+            "issue",
+            [{"line": 1, "text": "issue something"}],
+        )
+        is None
+    )
+
+
+def test_native_rename_javascript_preserves_strings_and_comments(tmp_path: Path) -> None:
+    pytest.importorskip("tree_sitter_javascript")
+    src = 'function issue(x = "issue") { // issue\n  return issue("issue");\n}\n'
+    out = _rename(
+        tmp_path,
+        {"app.js": src},
+        ("app.js", 0, 9),
+        "create",
+        language_id="javascript",
+    )
+
+    assert out["app.js"] == (
+        'function create(x = "issue") { // issue\n  return create("issue");\n}\n'
+    )

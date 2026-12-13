@@ -48,6 +48,7 @@ from pygls.lsp.server import LanguageServer
 
 from tensor_grep.cli import repo_map
 from tensor_grep.cli.lsp_external_provider import ExternalLSPProviderManager, LSPTransportError
+from tensor_grep.cli.lsp_rename_spans import extract_verified_file_symbol_spans
 
 # audit I3: max entries per LRU cache dict.
 _DOCUMENTS_CACHE_MAX = 512
@@ -559,22 +560,26 @@ def _kind_to_symbol_kind(kind: str) -> SymbolKind:
     return SymbolKind.Object
 
 
-def _symbol_columns(line_text: str, symbol: str) -> list[tuple[int, int]]:
-    """Codepoint ``(start, end)`` of each whole-identifier occurrence of ``symbol`` in the line.
-
-    Uses the same identifier rule as ``_word_range_at_position`` (alnum or ``_``), so
-    ``create_invoice`` is not found inside ``create_invoice_total``.
-    """
-    found: list[tuple[int, int]] = []
-    at = line_text.find(symbol) if symbol else -1
-    while at != -1:
-        end = at + len(symbol)
-        before_ok = at == 0 or not (line_text[at - 1].isalnum() or line_text[at - 1] == "_")
-        after_ok = end == len(line_text) or not (line_text[end].isalnum() or line_text[end] == "_")
-        if before_ok and after_ok:
-            found.append((at, end))
-        at = line_text.find(symbol, at + 1)
-    return found
+def _line_rename_edits(
+    ls: TensorGrepLSPServer,
+    line_no: int,
+    line_text: str,
+    columns: list[tuple[int, int]],
+    new_name: str,
+    seen_ranges: set[tuple[int, int, int, int]],
+) -> list[TextEdit]:
+    edits: list[TextEdit] = []
+    for start_cp, end_cp in columns:
+        start_col = _from_cp_col(ls, line_text, start_cp)
+        end_col = _from_cp_col(ls, line_text, end_cp)
+        current_range = (line_no, start_col, line_no, end_col)
+        if current_range in seen_ranges:
+            continue
+        seen_ranges.add(current_range)
+        pos_start = Position(line=line_no, character=start_col)
+        pos_end = Position(line=line_no, character=end_col)
+        edits.append(TextEdit(range=Range(start=pos_start, end=pos_end), new_text=new_name))
+    return edits
 
 
 def _location_from_entry(entry: dict[str, Any]) -> Location:
@@ -983,39 +988,9 @@ def _workspace_edit_for_symbol(
     for current_file, entries in sorted(entries_by_file.items()):
         if not _path_within_root(current_file, workspace_root):
             continue  # never emit an edit for a file outside the workspace root
-        edits: list[TextEdit] = []
-        seen_ranges: set[tuple[int, int, int, int]] = set()
-        lines = _document_text(ls, _path_to_uri(current_file)).split("\n")
-        for entry in sorted(
-            entries, key=lambda item: (int(item.get("line", 0)), str(item.get("text", "")))
-        ):
-            # Edit ONLY the symbol's own columns. `_location_from_entry` is a NAVIGATION range
-            # (col 0..len(line.strip()), or a definition's whole body) and, used here with
-            # `new_text=new_name`, replaced the entire statement. All-or-nothing: an entry whose
-            # line does not contain the symbol would leave a half-renamed program, so refuse.
-            line_no = int(entry.get("line", 1)) - 1
-            columns = _symbol_columns(lines[line_no], symbol) if 0 <= line_no < len(lines) else []
-            if not columns:
-                return None
-            for start_cp, end_cp in columns:
-                current_range = (
-                    line_no,
-                    _from_cp_col(ls, lines[line_no], start_cp),
-                    line_no,
-                    _from_cp_col(ls, lines[line_no], end_cp),
-                )
-                if current_range in seen_ranges:
-                    continue
-                seen_ranges.add(current_range)
-                edits.append(
-                    TextEdit(
-                        range=Range(
-                            start=Position(line=current_range[0], character=current_range[1]),
-                            end=Position(line=current_range[2], character=current_range[3]),
-                        ),
-                        new_text=new_name,
-                    )
-                )
+        edits = _build_file_rename_edits(ls, current_file, symbol, new_name, entries)
+        if edits is None:
+            return None
         if edits:
             document_changes.append(
                 TextDocumentEdit(
@@ -1030,6 +1005,34 @@ def _workspace_edit_for_symbol(
     if not document_changes:
         return None
     return WorkspaceEdit(document_changes=document_changes)
+
+
+def _build_file_rename_edits(
+    ls: TensorGrepLSPServer,
+    current_file: str,
+    symbol: str,
+    new_name: str,
+    entries: list[dict[str, Any]],
+) -> list[TextEdit] | None:
+    """Build parser-verified rename TextEdits for *current_file*, failing closed on any gap."""
+    source_text = _document_text(ls, _path_to_uri(current_file))
+    spans_by_line = extract_verified_file_symbol_spans(source_text, current_file, symbol, entries)
+    if spans_by_line is None:
+        return None
+    edits: list[TextEdit] = []
+    seen_ranges: set[tuple[int, int, int, int]] = set()
+    lines = source_text.split("\n")
+    for entry in sorted(
+        entries, key=lambda item: (int(item.get("line", 0)), str(item.get("text", "")))
+    ):
+        line_no = int(entry.get("line", 1)) - 1
+        columns = spans_by_line.get(line_no, []) if 0 <= line_no < len(lines) else []
+        if not columns:
+            return None
+        edits.extend(
+            _line_rename_edits(ls, line_no, lines[line_no], columns, new_name, seen_ranges)
+        )
+    return edits
 
 
 @server.feature(TEXT_DOCUMENT_DID_OPEN)  # type: ignore
