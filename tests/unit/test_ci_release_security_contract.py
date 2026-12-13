@@ -74,11 +74,11 @@ uv pip sync --python .sbom-python-tools/bin/python --require-hashes \\
 --github-output \"$GITHUB_OUTPUT\"""",
         "Verify SLSA provenance": """uv run --no-project --python 3.12 -- python scripts/verify_release_subject_attestations.py \\
 --artifacts-dir artifacts --expected-profile \"$RELEASE_NATIVE_ASSET_PROFILE\" \\
---repository \"$GITHUB_REPOSITORY\"""",
+--repository \"$GITHUB_REPOSITORY\" --source-digest \"$GITHUB_SHA\"""",
         "Verify GitHub release asset coverage": """uv run --no-project --python 3.12 -- python scripts/verify_github_release_assets.py \\
 --repo "$GITHUB_REPOSITORY" --tag "v${{ needs.release.outputs.release_version }}" \\
 --token "${{ secrets.GITHUB_TOKEN }}" \\
---local-artifacts-dir artifacts --expected-profile \"$RELEASE_NATIVE_ASSET_PROFILE\" \\
+--draft-id "${{ steps.draft.outputs.id }}" --local-artifacts-dir artifacts --expected-profile \"$RELEASE_NATIVE_ASSET_PROFILE\" \\
 --wait-seconds 120 --poll-interval-seconds 5""",
     }
     for step in steps:
@@ -134,9 +134,11 @@ uv pip sync --python .sbom-python-tools/bin/python --require-hashes \\
     upload_index = step_names.index("Upload GitHub release assets")
     steps[upload_index] = {
         "name": step_names[upload_index],
+        "id": "draft",
         "uses": "softprops/action-gh-release@v3",
         "with": {
             "tag_name": "v${{ needs.release.outputs.release_version }}",
+            "draft": True,
             "fail_on_unmatched_files": True,
             "files": "\n".join([
                 "${{ steps.release_paths.outputs.upload_files }}",
@@ -151,8 +153,15 @@ uv pip sync --python .sbom-python-tools/bin/python --require-hashes \\
         "jobs": {
             "publisher": {
                 "name": "publish-github-release-assets",
+                "outputs": {"draft_id": "${{ steps.draft.outputs.id }}"},
+                "timeout-minutes": 30,
                 "if": "needs.release.outputs.released == 'true'",
-                "needs": ["release", "build-release-native-assets", "build-wheels-pypi"],
+                "needs": [
+                    "release",
+                    "build-release-native-assets",
+                    "build-wheels-pypi",
+                    "validate-pypi-artifacts",
+                ],
                 "runs-on": "ubuntu-latest",
                 "permissions": {"contents": "write", "id-token": "write", "attestations": "write"},
                 "env": {

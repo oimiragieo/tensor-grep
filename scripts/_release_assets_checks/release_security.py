@@ -13,7 +13,8 @@ from .helpers import _normalize_pinned_actions
 _AUTHORITATIVE_PUBLISHER = ".github/workflows/ci.yml"
 _RELEASE_WRITE_PERMISSIONS = {"contents", "packages", "id-token"}
 _CI_WRITE_AUTHORITY = {
-    "release": {"contents", "id-token"},
+    "release": {"contents"},
+    "finalize-release": {"contents"},
     "publish-github-release-assets": {"contents", "id-token"},
     "publish-pypi": {"id-token"},
 }
@@ -201,6 +202,14 @@ def validate_ci_release_security_contract(*, ci_workflow: str) -> list[str]:
     if publisher.get("name") != "publish-github-release-assets":
         errors.append("CI release publisher must keep its authoritative job name")
     expected_job_keys = {"name", "needs", "if", "runs-on", "permissions", "env", "steps"}
+    expected_job_keys.update({"outputs", "timeout-minutes"})
+    if (
+        publisher.get("outputs") != {"draft_id": "${{ steps.draft.outputs.id }}"}
+        or publisher.get("timeout-minutes") != 30
+    ):
+        errors.append(
+            "CI release publisher must expose its verified draft ID and bound its runtime"
+        )
     if set(publisher) != expected_job_keys:
         errors.append("CI release publisher job must use only its sealed configuration")
     if publisher.get("runs-on") != "ubuntu-latest":
@@ -213,7 +222,12 @@ def validate_ci_release_security_contract(*, ci_workflow: str) -> list[str]:
         errors.append("CI release publisher must bind its release environment exactly")
     needs = publisher.get("needs", [])
     needs = [needs] if isinstance(needs, str) else needs if isinstance(needs, list) else []
-    if needs != ["release", "build-release-native-assets", "build-wheels-pypi"]:
+    if needs != [
+        "release",
+        "build-release-native-assets",
+        "build-wheels-pypi",
+        "validate-pypi-artifacts",
+    ]:
         errors.append(
             "CI release publisher must depend on semantic release, native assets, and the tag-matched Python wheel"
         )
@@ -485,6 +499,8 @@ def validate_ci_release_security_contract(*, ci_workflow: str) -> list[str]:
                 "$RELEASE_NATIVE_ASSET_PROFILE",
                 "--repository",
                 "$GITHUB_REPOSITORY",
+                "--source-digest",
+                "$GITHUB_SHA",
             ),
         ),
         "Verify GitHub release asset coverage": (
@@ -503,6 +519,8 @@ def validate_ci_release_security_contract(*, ci_workflow: str) -> list[str]:
                 "v${{ needs.release.outputs.release_version }}",
                 "--token",
                 "${{ secrets.GITHUB_TOKEN }}",
+                "--draft-id",
+                "${{ steps.draft.outputs.id }}",
                 "--local-artifacts-dir",
                 "artifacts",
                 "--expected-profile",
@@ -568,7 +586,7 @@ def validate_ci_release_security_contract(*, ci_workflow: str) -> list[str]:
         errors.append("CI release Sigstore step must use only its sealed configuration")
 
     upload = named["Upload GitHub release assets"]
-    if set(upload) != {"name", "uses", "with"}:
+    if upload.get("id") != "draft" or set(upload) != {"name", "uses", "with", "id"}:
         errors.append("CI release upload step must use only its sealed fields")
     if upload.get("uses") != "softprops/action-gh-release@v3":
         errors.append("CI release publisher must use the pinned GitHub release action")
@@ -593,7 +611,12 @@ def validate_ci_release_security_contract(*, ci_workflow: str) -> list[str]:
         errors.append(
             "CI release upload must contain exactly the managed assets and signing bundles"
         )
-    if set(upload_with) != {"tag_name", "fail_on_unmatched_files", "files"}:
+    if upload_with.get("draft") is not True or set(upload_with) != {
+        "tag_name",
+        "fail_on_unmatched_files",
+        "files",
+        "draft",
+    }:
         errors.append("CI release upload must use only its sealed configuration")
     return errors
 
@@ -650,6 +673,14 @@ def validate_release_publisher_census(*, workflows: dict[str, str]) -> list[str]
                     f"Release write authority is only allowed in {_AUTHORITATIVE_PUBLISHER}; "
                     f"found {filename}: {names}"
                 )
+        if filename == _AUTHORITATIVE_PUBLISHER:
+            for step in jobs.get("release", {}).get("steps", []):
+                if (
+                    step.get("uses") == "actions/create-github-app-token@v2"
+                    and step.get("with", {}).get("private-key")
+                    == "${{ secrets.RELEASE_APP_PRIVATE_KEY }}"
+                ):
+                    del step["with"]["private-key"]
         if _has_unapproved_secret(parsed):
             errors.append(
                 f"Workflow publisher census found unapproved secret context in {filename}"
@@ -658,6 +689,37 @@ def validate_release_publisher_census(*, workflows: dict[str, str]) -> list[str]
             if not isinstance(job, dict):
                 continue
             if "uses" in job:
+                if (
+                    filename == _AUTHORITATIVE_PUBLISHER
+                    and job_name in {"build-wheels-pypi", "build-sdist-pypi"}
+                    and (
+                        job.get("uses") == "./.github/workflows/build-distribution.yml"
+                        and ".github/workflows/build-distribution.yml" in workflows
+                        and job.get("permissions") == {"contents": "read"}
+                        and "secrets" not in job
+                        and job.get("with")
+                        == {
+                            "os": "${{ matrix.os }}"
+                            if job_name == "build-wheels-pypi"
+                            else "ubuntu-latest",
+                            "command": "build" if job_name == "build-wheels-pypi" else "sdist",
+                            "version": "${{ needs.release.outputs.release_version }}",
+                        }
+                    )
+                ):
+                    continue
+                if (
+                    filename == _AUTHORITATIVE_PUBLISHER
+                    and job_name == "landing-audit"
+                    and job
+                    == {
+                        "uses": "./.github/workflows/audit.yml",
+                        "if": "github.event_name == 'push'",
+                        "permissions": {"contents": "read", "issues": "write"},
+                    }
+                    and ".github/workflows/audit.yml" in workflows
+                ):
+                    continue
                 errors.append(
                     f"Workflow publisher census forbids opaque reusable job {filename}:{job_name}"
                 )

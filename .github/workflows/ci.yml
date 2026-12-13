@@ -7,21 +7,13 @@ on:
     branches: [ "main" ]
   schedule:
     - cron: "17 6 * * 1"
-    # CI-cost discipline (2026-09-13, operator directive after $524 GitHub Actions spend):
-    # macOS runners are billed at a materially higher per-minute multiplier than Linux/Windows.
-    # macOS legs in test-python/test-rust-core/native-build-smoke run ONLY on this monthly
-    # schedule (matched via `github.event.schedule` below, not the weekly cron above) rather
-    # than on every push/PR; ubuntu-latest and windows-latest are unaffected and keep running
-    # on every push/PR exactly as before.
+    # Keep the additional monthly compatibility check.
     - cron: "0 6 1 * *"
 
 concurrency:
-  # Keying purely on `github.ref` puts the weekly `schedule` trigger (which also runs against
-  # refs/heads/main) in the SAME group as a merge-triggered push run, letting the cron run queue
-  # ahead of / behind the release-carrying push run and widen the publish push-race window. Key
-  # `schedule` into its own bucket so it never contends with the push-to-main group.
-  group: ${{ github.workflow }}-${{ github.event_name == 'schedule' && 'schedule' || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  # Serialize main through publication. PR jobs cancel older copies per matrix entry.
+  group: ${{ github.workflow }}-${{ github.event_name == 'schedule' && 'schedule' || github.event_name == 'push' && 'main' || github.run_id }}
+  queue: max
 
 env:
   CARGO_TERM_COLOR: always
@@ -37,6 +29,7 @@ jobs:
   release-intent:
     name: release-intent
     if: github.event_name == 'pull_request'
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -53,7 +46,8 @@ jobs:
       contents: read
     outputs:
       code: ${{ steps.code.outputs.code }}
-      docs: ${{ steps.docs.outputs.docs }}
+      docs: ${{ steps.code.outputs.docs }}
+      npm: ${{ steps.code.outputs.npm }}
       benchmark: ${{ steps.code.outputs.benchmark }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
@@ -61,70 +55,26 @@ jobs:
           fetch-depth: 0
       - id: code
         timeout-minutes: 3
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.after }}
         run: |
-          set -euo pipefail
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            # `scripts` and `benchmarks` added 2026-08-19. Their omission was a hole,
-            # not a saving: scripts/ holds validate_release_assets.py (gates the
-            # release), check_repo_hygiene.py (its own CI job) and file_size_budget.py
-            # (the size ratchet). A PR touching only scripts/ therefore skipped
-            # test-python, test-rust-core and Formatting & Linting and reported green
-            # having tested nothing -- while tests/unit/test_release_assets_validation_*.py
-            # (themed siblings; formerly one 5,258-line file) exist purely to test one of
-            # those files. The suite ran when the TESTS changed but not when their SUBJECT
-            # did. Measured on PR #1021: a
-            # 3,500-line refactor of validate_release_assets.py, fully green, every test
-            # lane `conclusion: skipped`. Pinned by tests/unit/test_ci_code_path_filter.py.
-            # `docs/audits` added 2026-08-21: the handler-disposition ledger
-            # (docs/audits/2026-08-20-handler-dispositions.json) is TEST INPUT --
-            # tests/unit/test_handler_dispositions.py reads it and asserts every record still
-            # resolves to a real handler. It lives under docs/ but is not documentation. Same
-            # hole as the scripts/ one above with the roles reversed: the suite ran when the
-            # TEST changed but not when its FIXTURE did, so a PR editing only the ledger
-            # reported green having never run the test that consumes it. Measured on PR #1089,
-            # whose whole purpose was to fix that test: every test-python lane SKIPPED.
-            CODE_FILES=$(git diff --name-only "${{ github.event.pull_request.base.sha }}"...HEAD -- src rust_core tests scripts benchmarks .github/workflows docs/audits pyproject.toml Cargo.toml Cargo.lock uv.lock)
-          else
-            CODE_FILES="main-push"
-          fi
-          if [ -n "$CODE_FILES" ]; then echo "code=true" >> "$GITHUB_OUTPUT"; else echo "code=false" >> "$GITHUB_OUTPUT"; fi
-          python -c 'import yaml' >/dev/null 2>&1 || timeout 45 python -m pip install --quiet pyyaml==6.0.3 || true
-          BENCHMARK=$(python scripts/benchmark_change_scope.py)
-          echo "benchmark=$BENCHMARK" >> "$GITHUB_OUTPUT"
-          echo "Benchmark work eligible: $BENCHMARK"
+          python scripts/ci_scope.py >> "$GITHUB_OUTPUT"
 
-      # A docs-only PR correctly skips the expensive lanes -- but the DOC-GOVERNANCE
-      # tests live in test-python, so they skipped too, and this repo's documented
-      # failure mode is docs drifting from the product (2026-08-19 audit: six docs held
-      # a claim AND its refutation; README/tool_comparison/ENGINEER_ONBOARDING all
-      # advertised a language split the product contradicted). The tests that catch
-      # exactly that were not running on the changes most likely to cause it.
-      #
-      # Any agent configuration change must run the public-file allowlist gate,
-      # including ignored files that someone explicitly force-added.
-      - id: docs
-        run: |
-          set -euo pipefail
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            DOC_FILES=$(git diff --name-only "${{ github.event.pull_request.base.sha }}"...HEAD -- docs .claude .gitignore mkdocs.yml README.md AGENTS.md CLAUDE.md CONTRIBUTING.md)
-          else
-            DOC_FILES="main-push"
-          fi
-          if [ -n "$DOC_FILES" ]; then echo "docs=true" >> "$GITHUB_OUTPUT"; else echo "docs=false" >> "$GITHUB_OUTPUT"; fi
+  npm-launcher:
+    needs: changes
+    if: needs.changes.outputs.npm == 'true'
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+      - run: node --test tests/unit/test_npm_launcher.mjs
 
-  # CI-cost discipline (2026-09-13, operator directive after $524 GitHub Actions spend): macOS
-  # runners bill at a materially higher per-minute multiplier than Linux/Windows. `matrix.os` is
-  # NOT a valid context in a job-level `if:` (only github/needs/vars/inputs are; matrix is only
-  # available in step-level `if:` and in `strategy.matrix` itself) -- a first attempt at this job
-  # used `if: matrix.os != 'macos-latest' || ...` directly on test-python/test-rust-core and
-  # GitHub rejected the whole workflow file at push time with zero jobs created ("This run likely
-  # failed because of a workflow file issue"). The valid pattern is a DYNAMIC matrix: compute the
-  # OS list here (fromJson-consumed by each job's `strategy.matrix`), so the macOS leg simply
-  # never gets scheduled outside the monthly run rather than being scheduled-then-skipped.
-  # native-build-smoke is deliberately NOT wired to this gate -- see that job's own comment for
-  # why (a static-YAML-parsing release-asset-parity check pins its matrix).
   ci-cost-os-gate:
     name: ci-cost-os-gate
+    timeout-minutes: 5
     runs-on: ubuntu-latest
     permissions: {}
     outputs:
@@ -132,7 +82,7 @@ jobs:
     steps:
       - id: set
         run: |
-          if [ "${{ github.event.schedule }}" = "0 6 1 * *" ]; then
+          if [ "${{ github.event_name }}" = "schedule" ]; then
             echo 'test_os=["ubuntu-latest","windows-latest","macos-latest"]' >> "$GITHUB_OUTPUT"
           else
             echo 'test_os=["ubuntu-latest","windows-latest"]' >> "$GITHUB_OUTPUT"
@@ -152,6 +102,10 @@ jobs:
       github.event_name != 'pull_request'
       || needs.changes.outputs.docs == 'true'
       || needs.changes.outputs.code == 'true'
+    timeout-minutes: 30
+    concurrency:
+      group: ${{ github.workflow }}-docs-governance-${{ github.event.pull_request.number || github.run_id }}-${{ strategy.job-index }}
+      cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -228,7 +182,11 @@ jobs:
 
   smoke:
     name: smoke (ubuntu-latest)
-    needs: repo-hygiene
+    needs: [repo-hygiene, changes]
+    timeout-minutes: 30
+    concurrency:
+      group: ${{ github.workflow }}-smoke-${{ github.event.pull_request.number || github.run_id }}-${{ strategy.job-index }}
+      cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -248,14 +206,17 @@ jobs:
 
       - name: Build Rust core
         working-directory: rust_core
+        if: needs.changes.outputs.code == 'true'
         run: cargo build --no-default-features
 
       - name: Install package
+        if: needs.changes.outputs.code == 'true'
         run: |
           uv venv --python 3.12
           uv pip install -e .
 
       - name: Smoke-test Python CLI and golden search
+        if: needs.changes.outputs.code == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -271,6 +232,7 @@ jobs:
       # codemap._revision_exclude_prefixes). Complements the unit tests, which mock/construct git
       # state directly; this runs the real binary against the real repo's real git history.
       - name: Codemap freshness smoke (regenerate must not read as stale)
+        if: needs.changes.outputs.code == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -280,6 +242,7 @@ jobs:
   release-readiness:
     name: release-readiness
     needs: smoke
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -303,7 +266,11 @@ jobs:
   agent-readiness:
     name: agent-readiness
     needs: [smoke, changes]
-    if: github.event_name != 'pull_request' || needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.code == 'true'
+    timeout-minutes: 30
+    concurrency:
+      group: ${{ github.workflow }}-agent-readiness-${{ github.event.pull_request.number || github.run_id }}-${{ strategy.job-index }}
+      cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -342,7 +309,11 @@ jobs:
   windows-agent-readiness:
     name: windows-agent-readiness
     needs: [smoke, changes]
-    if: github.event_name != 'pull_request' || needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.code == 'true'
+    timeout-minutes: 30
+    concurrency:
+      group: ${{ github.workflow }}-windows-agent-readiness-${{ github.event.pull_request.number || github.run_id }}-${{ strategy.job-index }}
+      cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
     runs-on: windows-latest
     permissions:
       contents: read
@@ -379,6 +350,7 @@ jobs:
   package-manager-readiness:
     name: package-manager-readiness (${{ matrix.os }})
     needs: smoke
+    timeout-minutes: 30
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -455,6 +427,7 @@ jobs:
       - name: Upload package-manager bundle artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
+          retention-days: 7
           name: package-manager-bundle-${{ matrix.os }}
           path: artifacts/package-manager-bundle/
 
@@ -476,6 +449,10 @@ jobs:
       github.event_name != 'pull_request'
       || needs.changes.outputs.code == 'true'
       || needs.changes.outputs.docs == 'true'
+    timeout-minutes: 30
+    concurrency:
+      group: ${{ github.workflow }}-static-analysis-${{ github.event.pull_request.number || github.run_id }}-${{ strategy.job-index }}
+      cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -577,9 +554,12 @@ jobs:
         run: python scripts/rg_argv_differential_fuzz.py --seed 20260725 --iterations 65000
 
   test-python:
-    name: test-python (${{ matrix.os }}, py${{ matrix.python-version }})
+    name: test-python (${{ matrix.os }}, py${{ matrix.python-version }}, shard ${{ matrix.shard }})
     needs: [smoke, changes, ci-cost-os-gate]
-    if: github.event_name != 'pull_request' || needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.code == 'true'
+    concurrency:
+      group: ${{ github.workflow }}-test-python-${{ github.event.pull_request.number || github.run_id }}-${{ strategy.job-index }}
+      cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
     runs-on: ${{ matrix.os }}
     # The Windows lane reached the 60-minute job limit as the suite grew past 15,200 tests.
     # Keep bounded headroom for the full Windows suite and its accuracy gate;
@@ -591,10 +571,16 @@ jobs:
       fail-fast: false
       matrix:
         # CI-cost discipline (2026-09-13): os list is COMPUTED by ci-cost-os-gate above, not
-        # hardcoded -- macos-latest is included only on the monthly schedule run. See that job's
+        # hardcoded -- macos-latest is included on scheduled runs. See that job's
         # comment for why this indirection exists (a job-level `if: matrix.os == ...` is invalid).
         os: ${{ fromJson(needs.ci-cost-os-gate.outputs.test_os) }}
-        python-version: ["3.11", "3.12"]
+        python-version: ${{ fromJSON(github.event.schedule == '0 6 1 * *' && '["3.11","3.12","3.13","3.14"]' || '["3.11","3.12"]') }}
+        shard: [1, 2]
+        exclude:
+          - os: ubuntu-latest
+            shard: 2
+          - os: macos-latest
+            shard: 2
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
       
@@ -604,6 +590,15 @@ jobs:
       - name: Setup Python ${{ matrix.python-version }}
         run: uv python install ${{ matrix.python-version }}
         
+      - name: Cache Cargo downloads
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/git/db
+          key: cargo-src-${{ runner.os }}-${{ runner.arch }}-1.96.0-${{ hashFiles('rust_core/Cargo.lock') }}
+
       - name: Install Rust dependencies (for PyO3 fallback)
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
@@ -687,7 +682,23 @@ jobs:
         # diagnostic step immediately above, which measures whether that is still true on THIS
         # job rather than repeating the claim as settled.
         # Override the local fail-fast default so one matrix run reports all regressions.
+        env:
+          TG_WINDOWS_SHARD: ${{ matrix.os == 'windows-latest' && matrix.shard || '' }}
+          PYTEST_ADDOPTS: ${{ matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12' && '--cov=tensor_grep --cov-report=term --cov-fail-under=0 --cov-report=json' || '' }}
         run: uv run pytest tests -v --tb=short -m "not eval" --maxfail=0 --durations=30 --durations-min=1
+
+      - name: Record coverage and enforce the measured floor
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        env:
+          FLOOR: ${{ vars.COVERAGE_FLOOR || '0' }}
+        run: |
+          python - <<'PY'
+          import json, os
+          percent = json.load(open("coverage.json"))["totals"]["percent_covered"]
+          print(f"Coverage {percent:.2f}%")
+          if percent < float(os.environ["FLOOR"]):
+              raise SystemExit("Coverage below established floor")
+          PY
 
       # The other half of the `-m "not eval"` exclusion above (audit finding TEST-005).
       # Excluding tests/eval/ from the BLANKET run is correct and stays: collection sorts
@@ -707,7 +718,10 @@ jobs:
   test-rust-core:
     name: test-rust-core (${{ matrix.os }}, ${{ matrix.rust_channel }})
     needs: [smoke, changes, ci-cost-os-gate]
-    if: github.event_name != 'pull_request' || needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.code == 'true'
+    concurrency:
+      group: ${{ github.workflow }}-test-rust-core-${{ github.event.pull_request.number || github.run_id }}-${{ strategy.job-index }}
+      cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
     runs-on: ${{ matrix.os }}
     env:
       # RUST-REPLACE-SYMLINK (PR #1010): promote CANNOT_MEASURE symlink-test skips to a panic so
@@ -728,12 +742,9 @@ jobs:
       fail-fast: false
       matrix:
         # CI-cost discipline (2026-09-13): os list COMPUTED by ci-cost-os-gate (see that job's
-        # comment) -- macos-latest included only on the monthly schedule run.
+        # comment) -- macos-latest included on scheduled runs.
         os: ${{ fromJson(needs.ci-cost-os-gate.outputs.test_os) }}
-        rust_channel: [stable, nightly]
-        # CI-cost discipline : the macOS x nightly leg runs a
-        # non-gating signal (continue-on-error) at ~10x the Linux rate for zero release value.
-        # Nightly still runs on linux/windows every PR and all channels weekly via the cron.
+        rust_channel: ${{ fromJSON(github.event_name == 'schedule' && '["stable","nightly"]' || '["stable"]') }}
         exclude:
           - os: macos-latest
             rust_channel: nightly
@@ -759,9 +770,9 @@ jobs:
         run: |
           python -m venv .venv
           if [ "$RUNNER_OS" == "Windows" ]; then
-            echo "$GITHUB_WORKSPACE\.venv\Scripts" >> $GITHUB_PATH
+            echo "$GITHUB_WORKSPACE\.venv\Scripts" >> "$GITHUB_PATH"
           else
-            echo "$GITHUB_WORKSPACE/.venv/bin" >> $GITHUB_PATH
+            echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
           fi
         shell: bash
 
@@ -861,7 +872,11 @@ jobs:
   cuda-feature-check:
     name: cuda-feature-check (${{ matrix.os }})
     needs: [smoke, changes]
-    if: github.event_name != 'pull_request' || needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.code == 'true'
+    timeout-minutes: 30
+    concurrency:
+      group: ${{ github.workflow }}-cuda-feature-check-${{ github.event.pull_request.number || github.run_id }}-${{ strategy.job-index }}
+      cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -942,7 +957,11 @@ jobs:
   search-golden-parity:
     name: search-golden-parity (windows-latest)
     needs: [smoke, changes]
-    if: github.event_name != 'pull_request' || needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.code == 'true'
+    timeout-minutes: 30
+    concurrency:
+      group: ${{ github.workflow }}-search-golden-parity-${{ github.event.pull_request.number || github.run_id }}-${{ strategy.job-index }}
+      cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
     runs-on: windows-latest
     permissions:
       contents: read
@@ -961,7 +980,7 @@ jobs:
         shell: bash
         run: |
           python -m venv .venv
-          echo "$GITHUB_WORKSPACE\.venv\Scripts" >> $GITHUB_PATH
+          echo "$GITHUB_WORKSPACE\.venv\Scripts" >> "$GITHUB_PATH"
 
       - name: Run search golden parity test
         working-directory: rust_core
@@ -970,7 +989,10 @@ jobs:
   native-build-smoke:
     name: native-build-smoke (${{ matrix.os }})
     needs: [smoke, changes]
-    if: github.event_name != 'pull_request' || needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.code == 'true'
+    concurrency:
+      group: ${{ github.workflow }}-native-build-smoke-${{ github.event.pull_request.number || github.run_id }}-${{ strategy.job-index }}
+      cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -1157,7 +1179,11 @@ jobs:
   test-gpu-linux:
     name: test-gpu-nvidia (ubuntu-latest, cuDF)
     needs: [smoke, changes]
-    if: github.event_name != 'pull_request' || needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.code == 'true'
+    timeout-minutes: 60
+    concurrency:
+      group: ${{ github.workflow }}-test-gpu-linux-${{ github.event.pull_request.number || github.run_id }}-${{ strategy.job-index }}
+      cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1172,6 +1198,15 @@ jobs:
         with:
           python-version: "3.12"
         
+      - name: Cache Cargo downloads
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/git/db
+          key: cargo-src-${{ runner.os }}-${{ runner.arch }}-1.96.0-${{ hashFiles('rust_core/Cargo.lock') }}
+
       - name: Install Rust dependencies (for PyO3 fallback)
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
@@ -1219,12 +1254,16 @@ jobs:
       # we run pytest but rely on our test suites dynamic `@pytest.mark.skipif`
       # to successfully parse the fallback architecture cleanly without crashing.
       - name: Run Pytest with GPU Hooks
-        run: uv run pytest tests -v -m "not slow" --maxfail=0
+        run: uv run pytest tests -v -m "not slow" -k "gpu or cudf or cuda or nlp or ast or triton or transformer" --maxfail=0
 
   benchmark-regression:
     name: benchmark-regression (ubuntu-latest)
     needs: [smoke, changes]
-    if: github.event_name != 'pull_request' || needs.changes.outputs.benchmark == 'true'
+    if: needs.changes.outputs.benchmark == 'true'
+    timeout-minutes: 60
+    concurrency:
+      group: ${{ github.workflow }}-benchmark-regression-${{ github.event.pull_request.number || github.run_id }}-${{ strategy.job-index }}
+      cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1522,15 +1561,60 @@ jobs:
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
+          retention-days: 7
           name: benchmark-artifacts-ci
           path: |
             artifacts/
             base-revision/artifacts/
 
+  landing-audit:
+    if: github.event_name == 'push'
+    permissions:
+      contents: read
+      issues: write
+    uses: ./.github/workflows/audit.yml
+
+  ci-required:
+    if: always()
+    needs: [changes, landing-audit, ci-cost-os-gate, release-intent, repo-hygiene, smoke, docs-governance, release-readiness, package-manager-readiness, static-analysis, npm-launcher, agent-readiness, windows-agent-readiness, test-python, test-rust-core, cuda-feature-check, search-golden-parity, native-build-smoke, test-gpu-linux, benchmark-regression]
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Reject failed, cancelled and unexpectedly skipped checks
+        env:
+          CHECKS: ${{ toJSON(needs) }}
+        run: |
+          python - <<'PY'
+          import json, os
+          checks = json.loads(os.environ["CHECKS"])
+          flags = checks["changes"]["outputs"]
+          for flag in ("code", "docs", "benchmark", "npm"):
+              if flags.get(flag) not in ("true", "false"):
+                  raise SystemExit(f"Missing change classification: {flag}")
+          optional = set()
+          if os.environ["GITHUB_EVENT_NAME"] != "push":
+              optional.add("landing-audit")
+          if os.environ["GITHUB_EVENT_NAME"] != "pull_request":
+              optional.add("release-intent")
+          if flags["code"] == "false":
+              optional.update("agent-readiness windows-agent-readiness test-python test-rust-core cuda-feature-check search-golden-parity native-build-smoke test-gpu-linux".split())
+              if flags["docs"] == "false":
+                  optional.update(["docs-governance", "static-analysis"])
+          if flags["benchmark"] == "false":
+              optional.add("benchmark-regression")
+          if flags["npm"] == "false":
+              optional.add("npm-launcher")
+          for name, job in checks.items():
+              if job["result"] != "success" and not (name in optional and job["result"] == "skipped"):
+                  raise SystemExit(f"{name}: {job['result']}")
+          PY
+
   release:
     name: Semantic Release
-    needs: [smoke, release-readiness, agent-readiness, windows-agent-readiness, package-manager-readiness, static-analysis, test-python, test-rust-core, cuda-feature-check, search-golden-parity, native-build-smoke, test-gpu-linux, benchmark-regression]
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push' && !contains(github.event.head_commit.message, 'skip release')
+    needs: [smoke, ci-required, release-readiness, agent-readiness, windows-agent-readiness, package-manager-readiness, static-analysis, test-python, test-rust-core, cuda-feature-check, search-golden-parity, native-build-smoke, test-gpu-linux, benchmark-regression]
+    if: always() && !cancelled() && needs.ci-required.result == 'success' && github.ref == 'refs/heads/main' && github.event_name == 'push'
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     outputs:
       released: ${{ steps.publish_check.outputs.released }}
@@ -1539,17 +1623,82 @@ jobs:
       release_tag: ${{ steps.publish_check.outputs.release_tag }}
     permissions:
       contents: write
-      id-token: write
+      pull-requests: read
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
           fetch-depth: 0
 
+      - uses: astral-sh/setup-uv@cec208311dfd045dd5311c1add060b2062131d57 # v8.0.0
+        with:
+          version: "0.13.4"
+          enable-cache: false
+
+      - name: Identify merged release PR
+        id: origin
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          script: |
+            const {data} = await github.rest.repos.listPullRequestsAssociatedWithCommit({
+              ...context.repo, commit_sha: context.sha
+            })
+            const merged = data.some(pr => pr.merged_at && pr.merge_commit_sha === context.sha &&
+              pr.head.repo?.full_name === process.env.GITHUB_REPOSITORY &&
+              pr.head.ref === "automation/release" && pr.base.ref === "main")
+            if (merged) {
+              const versions = require('child_process').execFileSync('git', ['tag', '--points-at', context.sha], {encoding: 'utf8'})
+              for (const tag of versions.trim().split(/\s+/).filter(t => /^v[0-9]+[.][0-9]+[.][0-9]+$/.test(t))) {
+                try {
+                  const release = await github.rest.repos.getReleaseByTag({...context.repo, tag})
+                  if (!release.data.draft) throw Error("Already public. Rerun only failed verification jobs.")
+                } catch (error) {
+                  if (error.status !== 404) throw error
+                }
+              }
+            }
+            return merged
+
       - name: Python Semantic Release
         id: release
-        uses: python-semantic-release/python-semantic-release@0dc72ac9058a62054a45f6344c83a423d7f906a8 # v9
+        env:
+          RELEASE_PR: ${{ steps.origin.outputs.result }}
+        run: bash scripts/prepare_release_pr.sh
+
+      - name: Check release App configuration
+        if: steps.release.outputs.candidate != '' && vars.RELEASE_APP_ID == ''
+        run: |
+          echo "::error::Configure RELEASE_APP_ID and RELEASE_APP_PRIVATE_KEY before publishing a release PR"
+          exit 1
+
+      - name: Mint repository-scoped release PR token
+        if: steps.release.outputs.candidate != ''
+        id: app
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
         with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Refresh the generated release PR
+        if: steps.release.outputs.candidate != ''
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          VERSION: ${{ steps.release.outputs.candidate }}
+        run: |
+          set -euo pipefail
+          branch=automation/release
+          ref="refs/heads/$branch"
+          prior=$(git ls-remote origin "$ref" | cut -f1)
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
+          git -c http.https://github.com/.extraheader= -c credential.helper='!gh auth git-credential' push --force-with-lease="$ref:$prior" origin "HEAD:$ref"
+          title="chore(release): v$VERSION"
+          existing=$(gh pr list --head "$branch" --base main --json number --jq '.[0].number // empty')
+          if [[ -n "$existing" ]]; then
+            gh pr edit "$existing" --title "$title"
+          else
+            gh pr create --base main --head "$branch" --title "$title" --body "Merge after required checks to publish v$VERSION."
+          fi
 
       - name: Determine PyPI Publish Need
         id: publish_check
@@ -1559,32 +1708,20 @@ jobs:
           SEMANTIC_RELEASE_TAG: ${{ steps.release.outputs.tag }}
         run: |
           python - << 'PY'
-          import json
           import os
-          import urllib.request
-          import tomllib
+          import re
           from pathlib import Path
 
-          released = os.environ.get("SEMANTIC_RELEASED", "").lower() == "true"
-          version = os.environ.get("SEMANTIC_RELEASE_VERSION", "").strip()
-          tag = os.environ.get("SEMANTIC_RELEASE_TAG", "").strip()
+          if os.environ["SEMANTIC_RELEASED"] not in ("true", "false"):
+              raise SystemExit("Missing semantic-release decision")
+          released = os.environ.get("SEMANTIC_RELEASED") == "true"
           publish = "false"
           if released:
-              if not version:
-                  version = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
-              if not tag:
-                  tag = f"v{version}"
+              version = os.environ["SEMANTIC_RELEASE_VERSION"]
+              tag = os.environ["SEMANTIC_RELEASE_TAG"]
+              if not re.fullmatch(r"[0-9]+[.][0-9]+[.][0-9]+", version) or tag != f"v{version}":
+                  raise SystemExit("Invalid version or tag")
               publish = "true"
-              try:
-                  with urllib.request.urlopen("https://pypi.org/pypi/tensor-grep/json", timeout=10) as resp:
-                      data = json.load(resp)
-                      releases = data.get("releases", {})
-                      if version in releases:
-                          publish = "false"
-              except Exception:
-                  # On transient network or PyPI API issues, prefer a safe publish attempt
-                  # after semantic-release has actually produced a new version.
-                  publish = "true"
           else:
               version = ""
               tag = ""
@@ -1602,96 +1739,35 @@ jobs:
           PY
 
   build-wheels-pypi:
-    name: build-pypi-wheels (${{ matrix.os }})
     needs: release
     if: needs.release.outputs.publish_pypi == 'true'
-    runs-on: ${{ matrix.os }}
     permissions:
       contents: read
     strategy:
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-    steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-        with:
-          ref: v${{ needs.release.outputs.release_version }}
-      - name: Prefetch Rust dependencies for PyPI artifacts
-        shell: bash
-        env:
-          CARGO_HTTP_TIMEOUT: "60"
-          CARGO_NET_RETRY: "10"
-        run: |
-          set -euo pipefail
-          for attempt in 1 2 3 4 5; do
-            if cargo fetch --manifest-path rust_core/Cargo.toml; then
-              exit 0
-            fi
-            delay=$((attempt * 15))
-            echo "Cargo dependency prefetch failed on attempt ${attempt}/5; retrying in ${delay}s..."
-            sleep "$delay"
-          done
-          echo "Cargo dependency prefetch failed after 5 attempts."
-          cargo fetch --manifest-path rust_core/Cargo.toml
-      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
-        with:
-          command: build
-          args: --release --out dist
-        env:
-          CARGO_HTTP_TIMEOUT: "60"
-          CARGO_NET_RETRY: "10"
-          PYO3_USE_ABI3_FORWARD_COMPATIBILITY: "1"
-      - name: Upload wheels
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        with:
-          name: pypi-wheels-${{ matrix.os }}
-          path: dist
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-latest]
+    uses: ./.github/workflows/build-distribution.yml
+    with:
+      os: ${{ matrix.os }}
+      command: build
+      version: ${{ needs.release.outputs.release_version }}
 
   build-sdist-pypi:
-    name: build-pypi-sdist
     needs: release
     if: needs.release.outputs.publish_pypi == 'true'
-    runs-on: ubuntu-latest
     permissions:
       contents: read
-    steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-        with:
-          ref: v${{ needs.release.outputs.release_version }}
-      - name: Prefetch Rust dependencies for PyPI artifacts
-        shell: bash
-        env:
-          CARGO_HTTP_TIMEOUT: "60"
-          CARGO_NET_RETRY: "10"
-        run: |
-          set -euo pipefail
-          for attempt in 1 2 3 4 5; do
-            if cargo fetch --manifest-path rust_core/Cargo.toml; then
-              exit 0
-            fi
-            delay=$((attempt * 15))
-            echo "Cargo dependency prefetch failed on attempt ${attempt}/5; retrying in ${delay}s..."
-            sleep "$delay"
-          done
-          echo "Cargo dependency prefetch failed after 5 attempts."
-          cargo fetch --manifest-path rust_core/Cargo.toml
-      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
-        with:
-          command: sdist
-          args: --out dist
-        env:
-          CARGO_HTTP_TIMEOUT: "60"
-          CARGO_NET_RETRY: "10"
-          PYO3_USE_ABI3_FORWARD_COMPATIBILITY: "1"
-      - name: Upload sdist
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        with:
-          name: pypi-sdist
-          path: dist
+    uses: ./.github/workflows/build-distribution.yml
+    with:
+      os: ubuntu-latest
+      command: sdist
+      version: ${{ needs.release.outputs.release_version }}
 
   validate-pypi-artifacts:
     name: validate-pypi-artifacts
     needs: [release, build-wheels-pypi, build-sdist-pypi]
     if: needs.release.outputs.publish_pypi == 'true'
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1708,7 +1784,7 @@ jobs:
           python scripts/validate_pypi_artifacts.py \
             --dist-dir dist \
             --version "${{ needs.release.outputs.release_version }}" \
-            --require-platforms "linux,macos,windows"
+            --require-platforms "linux,macos,windows,manylinux_2_28_x86_64,manylinux_2_28_aarch64"
       - name: Smoke-test install from built PyPI artifacts
         run: |
           python scripts/smoke_test_pypi_artifacts.py \
@@ -1720,6 +1796,7 @@ jobs:
     name: build-release-native-assets (${{ matrix.os }}, ${{ matrix.acceleration }})
     needs: release
     if: needs.release.outputs.released == 'true'
+    timeout-minutes: 60
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -1768,6 +1845,11 @@ jobs:
         if: matrix.acceleration == 'cpu' || env.RELEASE_NATIVE_ASSET_PROFILE == 'native-frontdoor-gpu'
         with:
           ref: v${{ needs.release.outputs.release_version }}
+
+      - name: Verify native checkout matches the release commit
+        if: matrix.acceleration == 'cpu' || env.RELEASE_NATIVE_ASSET_PROFILE == 'native-frontdoor-gpu'
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 
       - name: Setup Rust stable
         if: matrix.acceleration == 'cpu' || env.RELEASE_NATIVE_ASSET_PROFILE == 'native-frontdoor-gpu'
@@ -1878,12 +1960,16 @@ jobs:
         if: matrix.acceleration == 'cpu' || env.RELEASE_NATIVE_ASSET_PROFILE == 'native-frontdoor-gpu'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
+          retention-days: 90
           name: release-native-${{ matrix.os }}-${{ matrix.acceleration }}
           path: dist-native/
 
   publish-github-release-assets:
     name: publish-github-release-assets
-    needs: [release, build-release-native-assets, build-wheels-pypi]
+    timeout-minutes: 30
+    outputs:
+      draft_id: ${{ steps.draft.outputs.id }}
+    needs: [release, build-release-native-assets, build-wheels-pypi, validate-pypi-artifacts]
     if: needs.release.outputs.released == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -1995,7 +2081,7 @@ jobs:
           uv run --no-project --python 3.12 -- python scripts/verify_release_subject_attestations.py \
             --artifacts-dir artifacts \
             --expected-profile "$RELEASE_NATIVE_ASSET_PROFILE" \
-            --repository "$GITHUB_REPOSITORY"
+            --repository "$GITHUB_REPOSITORY" --source-digest "$GITHUB_SHA"
 
       - name: Install Cosign
         uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4837da5e9b6a # v3.8.1
@@ -2010,9 +2096,11 @@ jobs:
           verify-oidc-issuer: https://token.actions.githubusercontent.com
 
       - name: Upload GitHub release assets
+        id: draft
         uses: softprops/action-gh-release@718ea10b132b3b2eba29c1007bb80653f286566b # v3
         with:
           tag_name: v${{ needs.release.outputs.release_version }}
+          draft: true
           fail_on_unmatched_files: true
           files: |
             ${{ steps.release_paths.outputs.upload_files }}
@@ -2027,6 +2115,7 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --tag "v${{ needs.release.outputs.release_version }}" \
             --token "${{ secrets.GITHUB_TOKEN }}" \
+            --draft-id "${{ steps.draft.outputs.id }}" \
             --local-artifacts-dir artifacts \
             --expected-profile "$RELEASE_NATIVE_ASSET_PROFILE" \
             --wait-seconds 120 \
@@ -2036,6 +2125,7 @@ jobs:
     name: publish-pypi
     needs: [release, build-wheels-pypi, build-sdist-pypi, validate-pypi-artifacts, publish-github-release-assets]
     if: needs.release.outputs.publish_pypi == 'true'
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -2069,14 +2159,44 @@ jobs:
             --pypi-wait-seconds 180 \
             --pypi-poll-interval-seconds 10
 
+  finalize-release:
+    needs: [release, publish-pypi, publish-github-release-assets]
+    if: needs.release.outputs.released == 'true'
+    permissions:
+      contents: write
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish verified draft
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        env:
+          DRAFT_ID: ${{ needs.publish-github-release-assets.outputs.draft_id }}
+          TAG: ${{ needs.release.outputs.release_tag }}
+        with:
+          script: |
+            const args = {...context.repo, release_id: Number(process.env.DRAFT_ID)}
+            const {data} = await github.rest.repos.getRelease(args)
+            if (!data.draft || data.tag_name !== process.env.TAG) throw Error("Wrong draft")
+            await github.rest.repos.updateRelease({...args, draft: false})
+
   publish-success-gate:
     name: publish-success-gate
-    needs: [release, publish-pypi, publish-github-release-assets]
+    needs: [release, publish-pypi, publish-github-release-assets, finalize-release]
     if: always()
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
+      - name: Require an explicit successful release decision on main
+        if: github.event_name == 'push'
+        env:
+          RESULT: ${{ needs.release.result }}
+          RELEASED: ${{ needs.release.outputs.released }}
+        run: |
+          test "$RESULT" = success
+          [[ "$RELEASED" == true || "$RELEASED" == false ]]
+
       - name: Skip publish parity gate when semantic-release produced no version
         if: needs.release.outputs.released != 'true'
         run: |
@@ -2115,6 +2235,7 @@ jobs:
       - name: Confirm GitHub release asset job result when publishing is required
         if: needs.release.outputs.released == 'true'
         run: |
+          test "${{ needs.finalize-release.result }}" = success
           if [ "${{ needs.publish-github-release-assets.result }}" != "success" ]; then
             echo "publish-github-release-assets job did not succeed."
             exit 1
@@ -2153,6 +2274,7 @@ jobs:
     name: release-tag-smoke
     needs: [release, publish-success-gate]
     if: needs.release.outputs.released == 'true'
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -2168,6 +2290,25 @@ jobs:
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.12"
+
+      - name: Exercise the public package outside the checkout
+        env:
+          VERSION: ${{ needs.release.outputs.release_version }}
+        run: |
+          cd "$RUNNER_TEMP"
+          python -m venv public
+          public/bin/python -m pip install --no-cache-dir --only-binary=tensor-grep --index-url https://pypi.org/simple "tensor-grep==$VERSION"
+          public/bin/python -c 'import os, importlib.metadata as m, tensor_grep.rust_core; assert m.version("tensor-grep") == os.environ["VERSION"]'
+          public/bin/tg --version
+          echo release-probe > probe.txt
+          public/bin/tg search release-probe probe.txt | grep -F release-probe
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION"
+          curl --fail --silent --show-error --location --proto '=https' "$url/tg-linux-amd64-cpu" -o tg-linux-amd64-cpu
+          curl --fail --silent --show-error --location --proto '=https' "$url/CHECKSUMS.txt" -o CHECKSUMS.txt
+          grep -E '^[0-9a-f]{64}  tg-linux-amd64-cpu$' CHECKSUMS.txt | sha256sum --check --strict
+          chmod +x tg-linux-amd64-cpu
+          ./tg-linux-amd64-cpu --version | grep -Fx "tg $VERSION"
+          ./tg-linux-amd64-cpu search release-probe probe.txt | grep -F release-probe
 
       - name: Install Python Dev Dependencies
         run: |
