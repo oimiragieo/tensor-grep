@@ -4,8 +4,6 @@ from pathlib import Path
 
 import pytest
 
-from scripts.ci_scope import requires_code
-
 CI_WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml"
 
 
@@ -24,7 +22,10 @@ CI_WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml"
         "mkdocs.yml",
     ],
 )
-def test_filter_watches_path(path):
+def test_filter_watches_path(path, monkeypatch):
+    monkeypatch.syspath_prepend(str(CI_WORKFLOW.parents[2] / "scripts"))
+    from ci_scope import requires_code
+
     assert requires_code([path + "/example.md"])
 
 

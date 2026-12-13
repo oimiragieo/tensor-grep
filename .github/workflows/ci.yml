@@ -59,6 +59,7 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.after }}
         run: |
+          python -c 'import yaml' 2>/dev/null || timeout 45 python -m pip install --quiet pyyaml==6.0.3 || echo "Use conservative benchmark scope"
           python scripts/ci_scope.py >> "$GITHUB_OUTPUT"
 
   npm-launcher:
@@ -1664,14 +1665,8 @@ jobs:
           RELEASE_PR: ${{ steps.origin.outputs.result }}
         run: bash scripts/prepare_release_pr.sh
 
-      - name: Check release App configuration
-        if: steps.release.outputs.candidate != '' && vars.RELEASE_APP_ID == ''
-        run: |
-          echo "::error::Configure RELEASE_APP_ID and RELEASE_APP_PRIVATE_KEY before publishing a release PR"
-          exit 1
-
       - name: Mint repository-scoped release PR token
-        if: steps.release.outputs.candidate != ''
+        if: steps.release.outputs.candidate != '' && vars.RELEASE_APP_ID != ''
         id: app
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
         with:
@@ -1683,7 +1678,8 @@ jobs:
       - name: Refresh the generated release PR
         if: steps.release.outputs.candidate != ''
         env:
-          GH_TOKEN: ${{ steps.app.outputs.token }}
+          GH_TOKEN: ${{ steps.app.outputs.token || secrets.GITHUB_TOKEN }}
+          APP_ID: ${{ vars.RELEASE_APP_ID }}
           VERSION: ${{ steps.release.outputs.candidate }}
         run: |
           set -euo pipefail
@@ -1694,7 +1690,15 @@ jobs:
           git -c http.https://github.com/.extraheader= -c credential.helper='!gh auth git-credential' push --force-with-lease="$ref:$prior" origin "HEAD:$ref"
           title="chore(release): v$VERSION"
           existing=$(gh pr list --head "$branch" --base main --json number --jq '.[0].number // empty')
-          if [[ -n "$existing" ]]; then
+          if [[ -z "$APP_ID" ]]; then
+            url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/main...$branch?expand=1"
+            if [[ -n "$existing" ]]; then
+              url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/pull/$existing"
+            fi
+            echo "::notice::Review the prepared release branch and open or refresh its PR at $url"
+            echo "### [$title]($url)" >> "$GITHUB_STEP_SUMMARY"
+            echo "Open or refresh this PR and confirm the checks run on $(git rev-parse HEAD) before merging." >> "$GITHUB_STEP_SUMMARY"
+          elif [[ -n "$existing" ]]; then
             gh pr edit "$existing" --title "$title"
           else
             gh pr create --base main --head "$branch" --title "$title" --body "Merge after required checks to publish v$VERSION."
@@ -2176,7 +2180,8 @@ jobs:
           script: |
             const args = {...context.repo, release_id: Number(process.env.DRAFT_ID)}
             const {data} = await github.rest.repos.getRelease(args)
-            if (!data.draft || data.tag_name !== process.env.TAG) throw Error("Wrong draft")
+            if (data.id !== args.release_id || data.tag_name !== process.env.TAG) throw Error("Wrong release")
+            if (!data.draft) return
             await github.rest.repos.updateRelease({...args, draft: false})
 
   publish-success-gate:

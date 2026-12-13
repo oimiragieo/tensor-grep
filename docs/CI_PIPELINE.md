@@ -278,7 +278,10 @@ Raise it only after consistent results. The default of zero collects the baselin
 
 ### Release setup
 
-1. Install a GitHub App on this repository with contents and pull requests write access.
+1. Without an App, CI pushes the stamped commit to `automation/release` and links the
+   PR form from the job summary. Open the PR with the suggested title, or refresh the existing
+   one. Confirm checks ran on the new commit. For automatic PR creation, install a GitHub
+   App on this repository with contents and pull requests write access.
    Give it no branch protection bypass. Set repository variable `RELEASE_APP_ID` and Actions
    secret `RELEASE_APP_PRIVATE_KEY`. Reserve `automation/release` for generated commits.
 2. After the first green PR, protect main, require a current PR branch, conversation resolution,

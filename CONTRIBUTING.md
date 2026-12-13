@@ -59,7 +59,8 @@ New and edited public issues are classified by a deterministic triage workflow. 
   - `docs: ...`, `test: ...`, `chore: ...`, `ci: ...`, `build: ...` => no release
 - Use **Squash and merge** for release-bearing PRs so the validated PR title becomes the commit subject on `main`. A single-commit PR squashes with that commit's own subject instead, so give that commit the intended `feat:`/`fix:`/`chore:` subject; semantic-release parses the commit on `main`, never the PR title.
 - Do not manually create release tags while semantic-release is active.
-- Merge the generated `automation/release` PR after its version and lockfile checks pass.
+- Follow the CI summary to open the `automation/release` PR if the release App is absent.
+  Merge it after its version and lockfile checks pass.
   Publication uses that merge commit. See [CI setup and recovery](docs/CI_PIPELINE.md#release-setup).
 - A branch push or open PR starts PR CI only. It is not a release, not a released version, and not complete release state.
 - Release versioning starts only after a release-bearing PR is squash-merged to `main`.
