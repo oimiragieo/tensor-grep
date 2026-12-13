@@ -5,6 +5,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from tensor_grep.backends.base import BackendExecutionError, ComputeBackend
 from tensor_grep.backends.rg_json_render import (
@@ -270,14 +271,8 @@ class RipgrepBackend(ComputeBackend):
             # Parse-first, THEN branch on the exit code. rg exit 2 = a SOFT per-file error (e.g.
             # one unreadable/missing path among many); if it still emitted matches for the readable
             # files, KEEP them + flag incomplete so we exit 2 like rg AND surface a "suppression !=
-            # absence" marker. Only a genuine total failure (exit >2, or exit 2 with nothing parsed)
-            # stays fail-closed with the byte-identical BackendExecutionError message.
-            partial = result.returncode == 2 and total_matches > 0
-            if result.returncode > 1 and not partial:
-                stderr = decode_diagnostic_output(result.stderr).strip()
-                raise BackendExecutionError(
-                    f"rg failed with exit code {result.returncode}: {stderr or 'no stderr output'}"
-                )
+            # absence" marker. Negative signal exits and exit > 2 always fail closed.
+            partial = self._classify_rg_returncode(result, has_partial_output=total_matches > 0)
             search_result = SearchResult(
                 matches=matches,
                 matched_file_paths=matched_file_paths,
@@ -293,17 +288,7 @@ class RipgrepBackend(ComputeBackend):
                 rg_exit_zero=render_cfg is not None and result.returncode == 0,
             )
             if partial:
-                reason = (
-                    decode_diagnostic_output(result.stderr).strip() or "rg exit 2 (partial results)"
-                )
-                sys.stderr.write(f"tg: rg exited 2, keeping partial results: {reason}\n")
-                search_result.result_incomplete = True
-                search_result.incomplete_reason = reason
-                # Task #276 slice 1: rg's own exit-2-with-partial-output soft error is always a
-                # per-path access problem (missing/permission-denied/etc among the searched
-                # paths) -- rg has no notion of "scan_limit"/"deadline" in its own exit code, so
-                # "unreadable_path" is the correct class for every occurrence of this branch.
-                search_result.incomplete_reason_class = "unreadable_path"
+                self._mark_partial_rg_exit_2(search_result, result.stderr)
             return search_result
 
         except subprocess.TimeoutExpired as e:
@@ -547,6 +532,38 @@ class RipgrepBackend(ComputeBackend):
 
         return matches, matched_file_paths, match_counts_by_file, total_matches
 
+    @staticmethod
+    def _classify_rg_returncode(
+        result: subprocess.CompletedProcess[Any], *, has_partial_output: bool
+    ) -> bool:
+        """Classify rg's exit code as complete (False), soft partial exit-2 (True), or fatal error."""
+        if result.returncode in (0, 1):
+            return False
+        if result.returncode == 2 and has_partial_output:
+            return True
+        stderr = decode_diagnostic_output(result.stderr).strip()
+        if result.returncode < 0:
+            raise BackendExecutionError(
+                f"rg failed with exit code {result.returncode} "
+                f"(terminated by signal {-result.returncode}): {stderr or 'no stderr output'}"
+            )
+        raise BackendExecutionError(
+            f"rg failed with exit code {result.returncode}: {stderr or 'no stderr output'}"
+        )
+
+    @staticmethod
+    def _mark_partial_rg_exit_2(
+        search_result: SearchResult, stderr_output: bytes | str | None
+    ) -> None:
+        """Flag an rg exit-2 partial result with its unreadable-path diagnostic."""
+        reason = decode_diagnostic_output(stderr_output).strip() or "rg exit 2 (partial results)"
+        sys.stderr.write(f"tg: rg exited 2, keeping partial results: {reason}\n")
+        search_result.result_incomplete = True
+        search_result.incomplete_reason = reason
+        # Task #276 slice 1: rg's own exit-2-with-partial-output soft error is always a
+        # per-path access problem (missing/permission-denied/etc among the searched paths).
+        search_result.incomplete_reason_class = "unreadable_path"
+
     def _search_files_with_matches(
         self, file_path: str | list[str], pattern: str, config: SearchConfig
     ) -> SearchResult:
@@ -570,12 +587,9 @@ class RipgrepBackend(ComputeBackend):
                     path for path in stdout.split(separator.decode("ascii")) if path
                 ]
             # rg exit 2 with some matched files = soft partial error: keep them, flag incomplete.
-            partial = result.returncode == 2 and bool(matched_file_paths)
-            if result.returncode > 1 and not partial:
-                stderr = decode_diagnostic_output(result.stderr).strip()
-                raise BackendExecutionError(
-                    f"rg failed with exit code {result.returncode}: {stderr or 'no stderr output'}"
-                )
+            partial = self._classify_rg_returncode(
+                result, has_partial_output=bool(matched_file_paths)
+            )
             search_result = SearchResult(
                 matches=[],
                 matched_file_paths=matched_file_paths,
@@ -588,13 +602,7 @@ class RipgrepBackend(ComputeBackend):
                 routing_worker_count=1,
             )
             if partial:
-                reason = (
-                    decode_diagnostic_output(result.stderr).strip() or "rg exit 2 (partial results)"
-                )
-                sys.stderr.write(f"tg: rg exited 2, keeping partial results: {reason}\n")
-                search_result.result_incomplete = True
-                search_result.incomplete_reason = reason
-                search_result.incomplete_reason_class = "unreadable_path"
+                self._mark_partial_rg_exit_2(search_result, result.stderr)
             return search_result
         except subprocess.TimeoutExpired as e:
             # L7: rg timed out mid-scan -> recover the file list it already flushed instead of
@@ -736,12 +744,7 @@ class RipgrepBackend(ComputeBackend):
                 self._parse_count_stdout(result.stdout, config, file_path)
             )
 
-            partial = result.returncode == 2 and total_matches > 0
-            if result.returncode > 1 and not partial:
-                stderr = decode_diagnostic_output(result.stderr).strip()
-                raise BackendExecutionError(
-                    f"rg failed with exit code {result.returncode}: {stderr or 'no stderr output'}"
-                )
+            partial = self._classify_rg_returncode(result, has_partial_output=total_matches > 0)
             routing_reason = "rg_count_matches" if config.count_matches else "rg_count"
             search_result = SearchResult(
                 matches=[],
@@ -755,13 +758,7 @@ class RipgrepBackend(ComputeBackend):
                 routing_worker_count=1,
             )
             if partial:
-                reason = (
-                    decode_diagnostic_output(result.stderr).strip() or "rg exit 2 (partial results)"
-                )
-                sys.stderr.write(f"tg: rg exited 2, keeping partial results: {reason}\n")
-                search_result.result_incomplete = True
-                search_result.incomplete_reason = reason
-                search_result.incomplete_reason_class = "unreadable_path"
+                self._mark_partial_rg_exit_2(search_result, result.stderr)
             return search_result
         except subprocess.TimeoutExpired as e:
             # L7: recover the partial tally rg had flushed before the timeout instead of
