@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 import re
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -892,6 +892,137 @@ def _cursor_matches_plan(
     return request_span in spans_by_file.get(doc_key(request_doc_key), {}).get(request_line, ())
 
 
+_INCOMPLETE_LIMIT_FLAGS: dict[str, str] = {
+    "scan_limit": "possibly_truncated",
+    "caller_scan_limit": "possibly_truncated",
+    "deadline_limit": "deadline_exceeded",
+}
+
+
+def merge_rename_payload(
+    base: dict[str, Any], alt: Mapping[str, Any], list_key: str
+) -> dict[str, Any]:
+    """Merge *alt* symbol-lookup entries and completeness metadata into *base*."""
+    merged = dict(base)
+    merged[list_key] = [*base.get(list_key, []), *alt.get(list_key, [])]
+    for flag_key in ("result_incomplete", "partial"):
+        if base.get(flag_key) or alt.get(flag_key):
+            merged[flag_key] = True
+    for limit_key, limit_flag in _INCOMPLETE_LIMIT_FLAGS.items():
+        alt_limit = alt.get(limit_key)
+        if isinstance(alt_limit, Mapping):
+            base_limit = merged.get(limit_key)
+            if isinstance(base_limit, Mapping):
+                combined = {**base_limit, **alt_limit}
+                if base_limit.get(limit_flag) or alt_limit.get(limit_flag):
+                    combined[limit_flag] = True
+                merged[limit_key] = combined
+            else:
+                merged[limit_key] = dict(alt_limit)
+    alt_unreadable = alt.get("unreadable_paths")
+    if alt_unreadable:
+        base_unreadable = merged.get("unreadable_paths")
+        if not base_unreadable:
+            merged["unreadable_paths"] = (
+                dict(alt_unreadable)
+                if isinstance(alt_unreadable, Mapping)
+                else list(alt_unreadable)
+                if isinstance(alt_unreadable, list)
+                else alt_unreadable
+            )
+        elif isinstance(base_unreadable, list) and isinstance(alt_unreadable, list):
+            merged["unreadable_paths"] = [*base_unreadable, *alt_unreadable]
+        elif isinstance(base_unreadable, Mapping) and isinstance(alt_unreadable, Mapping):
+            combined_up = {**base_unreadable, **alt_unreadable}
+            if "count" in base_unreadable or "count" in alt_unreadable:
+                combined_up["count"] = int(base_unreadable.get("count") or 0) + int(
+                    alt_unreadable.get("count") or 0
+                )
+            if "sample" in base_unreadable or "sample" in alt_unreadable:
+                combined_up["sample"] = [
+                    *(base_unreadable.get("sample") or []),
+                    *(alt_unreadable.get("sample") or []),
+                ]
+            merged["unreadable_paths"] = combined_up
+        elif isinstance(base_unreadable, Mapping):
+            sample = list(base_unreadable.get("sample") or [])
+            extra = (
+                list(alt_unreadable) if isinstance(alt_unreadable, list) else [str(alt_unreadable)]
+            )
+            merged["unreadable_paths"] = {
+                **base_unreadable,
+                "count": max(int(base_unreadable.get("count") or 0), len(sample) + len(extra)),
+                "sample": [*sample, *extra],
+            }
+        elif isinstance(base_unreadable, list) and isinstance(alt_unreadable, Mapping):
+            merged["unreadable_paths"] = [*base_unreadable, *(alt_unreadable.get("sample") or [])]
+    alt_uc = alt.get("unreadable_path_count")
+    if isinstance(alt_uc, int) and not isinstance(alt_uc, bool):
+        base_uc = merged.get("unreadable_path_count")
+        base_int = base_uc if isinstance(base_uc, int) and not isinstance(base_uc, bool) else 0
+        merged["unreadable_path_count"] = max(base_int, alt_uc)
+    for gap_key in ("resolution_gaps", "coverage_gaps"):
+        alt_gaps = alt.get(gap_key)
+        if isinstance(alt_gaps, list) and alt_gaps:
+            base_gaps = merged.get(gap_key)
+            merged[gap_key] = [*(base_gaps if isinstance(base_gaps, list) else []), *alt_gaps]
+    return merged
+
+
+def _payload_has_hard_incompleteness(payload: Mapping[str, Any]) -> bool:
+    if payload.get("result_incomplete") or payload.get("partial"):
+        return True
+    for limit_key, limit_flag in _INCOMPLETE_LIMIT_FLAGS.items():
+        limit_val = payload.get(limit_key)
+        if isinstance(limit_val, Mapping) and limit_val.get(limit_flag):
+            return True
+    unreadable = payload.get("unreadable_paths")
+    if isinstance(unreadable, Mapping):
+        if "count" in unreadable or "sample" in unreadable:
+            count = unreadable.get("count")
+            if (isinstance(count, int) and not isinstance(count, bool) and count > 0) or bool(
+                unreadable.get("sample")
+            ):
+                return True
+        elif unreadable:
+            return True
+    elif unreadable:
+        return True
+    uc = payload.get("unreadable_path_count")
+    return isinstance(uc, int) and not isinstance(uc, bool) and uc > 0
+
+
+def _relevant_languages_for_path(file_path: str) -> set[str]:
+    spec = _spec_for_path_ensured(file_path)
+    if spec is None:
+        suffix = Path(file_path).suffix.lstrip(".").lower()
+        return {suffix} if suffix else set()
+    lang_id = spec.language_id.lower()
+    if lang_id in {"javascript", "typescript", "tsx"}:
+        return {"javascript", "typescript", "tsx"}
+    if lang_id in {"c", "cpp"}:
+        return {"c", "cpp"}
+    return {lang_id}
+
+
+def _payload_has_blocking_coverage_gap(
+    payload: Mapping[str, Any], relevant_languages: set[str]
+) -> bool:
+    for gap_key in ("resolution_gaps", "coverage_gaps"):
+        gaps = payload.get(gap_key)
+        if not isinstance(gaps, list):
+            continue
+        for gap in gaps:
+            if not isinstance(gap, Mapping):
+                continue
+            if str(gap.get("affects_completeness") or "never") == "never":
+                continue
+            gap_lang = str(gap.get("language", "")).lower()
+            if not gap_lang or gap_lang in relevant_languages:
+                return True
+    return False
+
+
 def build_native_rename_plan(
     *,
     workspace_root: Path,
@@ -909,6 +1040,11 @@ def build_native_rename_plan(
 ) -> NativeRenamePlan | None:
     """Construct a single-open, TOCTOU-free, binding-sound, byte-bounded native rename plan."""
     if not symbol:
+        return None
+    if any(
+        _payload_has_hard_incompleteness(payload)
+        for payload in (current_repo_map, defs_payload, refs_payload)
+    ):
         return None
     file_limit = MAX_RENAME_FILE_BYTES if max_file_bytes is None else max_file_bytes
     total_limit = MAX_RENAME_TOTAL_BYTES if max_total_bytes is None else max_total_bytes
@@ -990,6 +1126,12 @@ def build_native_rename_plan(
     doc = docs_by_resolved.get(def_key)
     if doc is None:
         return None
+    relevant_languages = _relevant_languages_for_path(str(doc.resolved_path))
+    if any(
+        _payload_has_blocking_coverage_gap(payload, relevant_languages)
+        for payload in (current_repo_map, defs_payload, refs_payload)
+    ):
+        return None
     def_suffix = doc.resolved_path.suffix.lower()
     for k, d in sorted(norm_open_buffers.items()):
         if k == def_key:
@@ -1043,6 +1185,7 @@ __all__ = [
     "collect_open_buffers",
     "doc_key",
     "extract_verified_file_symbol_spans",
+    "merge_rename_payload",
     "plan_python_workspace_rename",
     "read_confined_document",
     "read_confined_file_text",

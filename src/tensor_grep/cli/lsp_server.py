@@ -1335,18 +1335,13 @@ def _resolve_native_rename_plan(
                 lookup_symbols.append(sym_name)
     defs_payload = repo_map.build_symbol_defs_from_map(current_repo_map, symbol)
     refs_payload = repo_map.build_symbol_refs_from_map(current_repo_map, symbol)
-    if len(lookup_symbols) > 1:
-        defs_list = list(defs_payload.get("definitions", []))
-        refs_list = list(refs_payload.get("references", []))
-        for alt in lookup_symbols[1:]:
-            defs_list.extend(
-                repo_map.build_symbol_defs_from_map(current_repo_map, alt).get("definitions", [])
-            )
-            refs_list.extend(
-                repo_map.build_symbol_refs_from_map(current_repo_map, alt).get("references", [])
-            )
-        defs_payload = {**defs_payload, "definitions": defs_list}
-        refs_payload = {**refs_payload, "references": refs_list}
+    for alt in lookup_symbols[1:]:
+        defs_payload = lsp_rename_spans.merge_rename_payload(
+            defs_payload, repo_map.build_symbol_defs_from_map(current_repo_map, alt), "definitions"
+        )
+        refs_payload = lsp_rename_spans.merge_rename_payload(
+            refs_payload, repo_map.build_symbol_refs_from_map(current_repo_map, alt), "references"
+        )
     rename_plan = lsp_rename_spans.build_native_rename_plan(
         workspace_root=workspace_root,
         current_repo_map=current_repo_map,
