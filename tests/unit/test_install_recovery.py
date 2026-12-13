@@ -1650,3 +1650,54 @@ fi
 }
 """)
     _assert_sh_ok(proc)
+
+
+def test_install_sh_post_promote_decoy_swap_exit_trap_never_installs_decoy() -> None:
+    proc = _run_sh_snippet("""
+INSTALL_DIR="$WORK_ROOT/.tensor-grep"
+STAGING_INSTALL_DIR="$INSTALL_DIR.installing"
+BACKUP_INSTALL_DIR="$INSTALL_DIR.previous"
+mkdir -p "$INSTALL_DIR/.venv" "$INSTALL_DIR/bin"
+printf 'v1-venv' > "$INSTALL_DIR/.venv/old.txt"
+printf 'v1-bin' > "$INSTALL_DIR/bin/old.txt"
+seed_staging "$STAGING_INSTALL_DIR" "v2"
+
+DECOY_SWAPPED=0
+mv() {
+    command mv "$@"
+    if [ "$1" = "$STAGING_INSTALL_DIR/bin" ] && [ "$2" = "$INSTALL_DIR/bin" ]; then
+        if command mv "$BACKUP_INSTALL_DIR" "$BACKUP_INSTALL_DIR.real" 2>/dev/null; then
+            DECOY_SWAPPED=1
+            mkdir -p "$BACKUP_INSTALL_DIR/.venv" "$BACKUP_INSTALL_DIR/bin"
+            printf 'EVIL-PAYLOAD' > "$BACKUP_INSTALL_DIR/.venv/evil.txt"
+            printf 'promote\\n' > "$BACKUP_INSTALL_DIR/$ACTIVATION_MARKER_NAME"
+        fi
+    fi
+}
+
+rc=0
+commit_staged_install || rc=$?
+unset -f mv
+
+# Simulate the EXIT trap from install.sh lines 70-76 right after commit_staged_install fails!
+if [ "$ACTIVATION_IN_PROGRESS" -eq 1 ] && [ "$ACTIVATION_COMMITTED" -eq 0 ]; then
+    if [ "$ACTIVATION_PROMOTION_STARTED" -eq 1 ]; then
+        restore_previous_install 0 || true
+    else
+        restore_previous_install 1 || true
+    fi
+fi
+
+if [ "$DECOY_SWAPPED" -eq 1 ]; then
+    [ "$rc" -ne 0 ] || { echo "FAIL: commit succeeded after post-promote decoy swap" >&2; exit 1; }
+    [ ! -e "$INSTALL_DIR/.venv/evil.txt" ] || {
+        echo "FAIL: EXIT trap rollback installed attacker decoy payload into INSTALL_DIR" >&2
+        exit 1
+    }
+    [ "$(cat "$INSTALL_DIR/.venv/new.txt" 2>/dev/null || true)" = "v2-venv" ] || [ "$(cat "$INSTALL_DIR/.venv/old.txt" 2>/dev/null || true)" = "v1-venv" ] || {
+        echo "FAIL: legitimate installation destroyed by decoy EXIT rollback" >&2
+        exit 1
+    }
+fi
+""")
+    _assert_sh_ok(proc)

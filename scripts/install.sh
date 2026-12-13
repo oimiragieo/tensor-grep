@@ -627,11 +627,12 @@ commit_staged_install() {
         fi
     done
     if [ -L "$BACKUP_INSTALL_DIR" ] || [ ! "." -ef "$BACKUP_INSTALL_DIR" ] || [ "$(pwd -P)" != "$expected_dir" ] || [ -L "$BACKUP_INSTALL_DIR/.tg-activation-session" ] || [ ! -f "$BACKUP_INSTALL_DIR/.tg-activation-session" ] || [ "$(tr -d '\r\n' < "$BACKUP_INSTALL_DIR/.tg-activation-session" 2>/dev/null || true)" != "$activation_nonce" ] || [ -L "./$ACTIVATION_MARKER_NAME" ] || [ ! -f "./$ACTIVATION_MARKER_NAME" ] || ! rm -f "./$ACTIVATION_MARKER_NAME"; then
-        cd "$orig_pwd" 2>/dev/null || true
-        ACTIVATION_SESSION_NONCE=""
         echo "ERROR: Refusing commit because activation marker could not be removed safely: $marker_path" >&2
         return 1
     fi
+    ACTIVATION_COMMITTED=1
+    ACTIVATION_IN_PROGRESS=0
+    ACTIVATION_PROMOTION_STARTED=0
     rm -f "./.tg-activation-session" || {
         cd "$orig_pwd" 2>/dev/null || true
         ACTIVATION_SESSION_NONCE=""
@@ -639,9 +640,6 @@ commit_staged_install() {
         return 1
     }
     ACTIVATION_SESSION_NONCE=""
-    ACTIVATION_COMMITTED=1
-    ACTIVATION_IN_PROGRESS=0
-    ACTIVATION_PROMOTION_STARTED=0
     cd "$orig_pwd" || return 1
     if [ -e "$BACKUP_INSTALL_DIR" ] || [ -L "$BACKUP_INSTALL_DIR" ]; then
         if [ ! -d "$BACKUP_INSTALL_DIR" ] || [ -L "$BACKUP_INSTALL_DIR" ]; then
