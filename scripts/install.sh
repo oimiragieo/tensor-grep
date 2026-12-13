@@ -130,6 +130,10 @@ restore_previous_install() {
         return 1
     fi
     marker_path="$BACKUP_INSTALL_DIR/$ACTIVATION_MARKER_NAME"
+    if [ -L "$marker_path" ] || { [ -e "$marker_path" ] && [ ! -f "$marker_path" ]; }; then
+        echo "ERROR: Refusing rollback because activation marker is not a regular file: $marker_path" >&2
+        return 1
+    fi
     if [ -f "$marker_path" ]; then
         phase="$(tr -d '\r\n' < "$marker_path" 2>/dev/null || true)"
         if [ "$phase" != "promote" ]; then
@@ -150,6 +154,10 @@ restore_previous_install() {
                 return 1
             fi
         done
+        if [ -L "$marker_path" ] || { [ -e "$marker_path" ] && [ ! -f "$marker_path" ]; }; then
+            echo "ERROR: Refusing rollback because activation marker is not a regular file: $marker_path" >&2
+            return 1
+        fi
         printf 'rollback\n' > "$marker_path" || {
             echo "ERROR: Failed to record rollback phase in $marker_path" >&2
             return 1
@@ -171,17 +179,23 @@ restore_previous_install() {
             mv "$BACKUP_INSTALL_DIR/$sub" "$INSTALL_DIR/$sub" || return 1
         fi
     done
-    rm -f "$marker_path" || {
-        echo "ERROR: Failed to remove activation marker in $BACKUP_INSTALL_DIR after rollback." >&2
+    if [ -L "$marker_path" ] || { [ -e "$marker_path" ] && [ ! -f "$marker_path" ]; }; then
+        echo "ERROR: Refusing rollback cleanup because activation marker is not a regular file: $marker_path" >&2
         return 1
-    }
+    fi
+    if [ -f "$marker_path" ]; then
+        rm -f "$marker_path" || {
+            echo "ERROR: Failed to remove activation marker in $BACKUP_INSTALL_DIR after rollback." >&2
+            return 1
+        }
+    fi
     for entry in "$BACKUP_INSTALL_DIR"/* "$BACKUP_INSTALL_DIR"/.[!.]* "$BACKUP_INSTALL_DIR"/..?*; do
         if [ -e "$entry" ] || [ -L "$entry" ]; then
             echo "ERROR: Refusing recursive cleanup of non-empty backup directory $BACKUP_INSTALL_DIR (remaining entry: $entry)" >&2
             return 1
         fi
     done
-    rm -rf "$BACKUP_INSTALL_DIR" || {
+    rmdir "$BACKUP_INSTALL_DIR" || {
         echo "ERROR: Failed to remove backup directory $BACKUP_INSTALL_DIR after rollback." >&2
         return 1
     }
@@ -202,6 +216,10 @@ recover_incomplete_prior_activation() {
         return 1
     fi
     marker_path="$BACKUP_INSTALL_DIR/$ACTIVATION_MARKER_NAME"
+    if [ -L "$marker_path" ] || { [ -e "$marker_path" ] && [ ! -f "$marker_path" ]; }; then
+        echo "ERROR: Refusing recovery because activation marker is not a regular file: $marker_path" >&2
+        return 1
+    fi
     if [ -f "$marker_path" ]; then
         phase="$(tr -d '\r\n' < "$marker_path" 2>/dev/null || true)"
         if [ "$phase" = "promote" ]; then
@@ -258,7 +276,7 @@ recover_incomplete_prior_activation() {
             return 1
         fi
     done
-    rm -rf "$BACKUP_INSTALL_DIR" || {
+    rmdir "$BACKUP_INSTALL_DIR" || {
         echo "ERROR: Failed to remove recovered backup directory $BACKUP_INSTALL_DIR" >&2
         return 1
     }
@@ -357,7 +375,7 @@ commit_staged_install() {
                 return 1
             fi
         done
-        rm -rf "$BACKUP_INSTALL_DIR" || {
+        rmdir "$BACKUP_INSTALL_DIR" || {
             echo "ERROR: Failed to remove previous backup directory $BACKUP_INSTALL_DIR" >&2
             return 1
         }
@@ -368,6 +386,10 @@ commit_staged_install() {
     fi
     mkdir -p "$INSTALL_DIR" "$BACKUP_INSTALL_DIR" || return 1
     marker_path="$BACKUP_INSTALL_DIR/$ACTIVATION_MARKER_NAME"
+    if [ -L "$BACKUP_INSTALL_DIR" ] || [ ! -d "$BACKUP_INSTALL_DIR" ] || [ -L "$marker_path" ] || { [ -e "$marker_path" ] && [ ! -f "$marker_path" ]; }; then
+        echo "ERROR: Refusing activation because backup directory or marker path is unsafe: $marker_path" >&2
+        return 1
+    fi
     printf 'backup\n' > "$marker_path" || return 1
     ACTIVATION_IN_PROGRESS=1
     ACTIVATION_PROMOTION_STARTED=0
@@ -382,6 +404,13 @@ commit_staged_install() {
             fi
         fi
     done
+    if [ -L "$marker_path" ] || [ ! -f "$marker_path" ]; then
+        echo "ERROR: Refusing promotion because activation marker is not a regular file: $marker_path" >&2
+        restore_previous_install 1 || true
+        ACTIVATION_IN_PROGRESS=0
+        ACTIVATION_PROMOTION_STARTED=0
+        return 1
+    fi
     if ! printf 'promote\n' > "$marker_path"; then
         restore_previous_install 1 || true
         ACTIVATION_IN_PROGRESS=0
@@ -399,7 +428,11 @@ commit_staged_install() {
             fi
         fi
     done
-    rm -f "$BACKUP_INSTALL_DIR/$ACTIVATION_MARKER_NAME" || return 1
+    if [ -L "$marker_path" ] || [ ! -f "$marker_path" ]; then
+        echo "ERROR: Refusing commit because activation marker is not a regular file: $marker_path" >&2
+        return 1
+    fi
+    rm -f "$marker_path" || return 1
     ACTIVATION_COMMITTED=1
     ACTIVATION_IN_PROGRESS=0
     ACTIVATION_PROMOTION_STARTED=0
@@ -422,7 +455,7 @@ commit_staged_install() {
                 return 1
             fi
         done
-        rm -rf "$BACKUP_INSTALL_DIR" || {
+        rmdir "$BACKUP_INSTALL_DIR" || {
             echo "ERROR: New installation committed to $INSTALL_DIR, but failed to remove backup directory $BACKUP_INSTALL_DIR" >&2
             return 1
         }

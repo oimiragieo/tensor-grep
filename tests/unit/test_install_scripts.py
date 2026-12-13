@@ -1547,6 +1547,20 @@ function Remove-Item {{
     }}
     Microsoft.PowerShell.Management\\Remove-Item @PSBoundParameters
 }}
+function Get-ChildItem {{
+    [CmdletBinding()]
+    param(
+        [Parameter(ValueFromPipelineByPropertyName=$true)][string]$LiteralPath,
+        [Parameter(ValueFromPipelineByPropertyName=$true)][string]$Path,
+        [switch]$Force
+    )
+    $target = if ($LiteralPath) {{ $LiteralPath }} else {{ $Path }}
+    $res = Microsoft.PowerShell.Management\\Get-ChildItem @PSBoundParameters
+    if ($script:noopRemoveTarget -and $script:noopOnlyAfterCommit -and ($target -eq $script:noopRemoveTarget) -and @($res).Count -eq 0 -and -not (Test-Path -LiteralPath (Join-Path $target '.tg-activation-in-progress'))) {{
+        Set-Content -LiteralPath (Join-Path $target 'blocked.txt') -Value 'keep' -NoNewline
+    }}
+    return $res
+}}
 
 # A: break (bypassing catch) during backup phase
 $script:breakSourceSuffix = '*\\bin'
@@ -1924,6 +1938,7 @@ set +e
 bash -c '
 source "$1"; INSTALL_DIR="$2"; STAGING_INSTALL_DIR="$3"; BACKUP_INSTALL_DIR="$4"
 rm() {{ for arg in "$@"; do [ "$arg" = "$BACKUP_INSTALL_DIR" ] && [ ! -e "$BACKUP_INSTALL_DIR/.tg-activation-in-progress" ] && return 1; done; command rm "$@"; }}
+rmdir() {{ for arg in "$@"; do [ "$arg" = "$BACKUP_INSTALL_DIR" ] && [ ! -e "$BACKUP_INSTALL_DIR/.tg-activation-in-progress" ] && return 1; done; command rmdir "$@"; }}
 commit_staged_install
 ' _ "$PREAMBLE_FILE" "$E_INST" "$E_STG" "$E_BAK"
 [ "$?" -ne 0 ] || {{ echo "FAIL E: expected post-commit backup rm failure" >&2; exit 1; }}

@@ -928,3 +928,227 @@ def test_install_ps1_calling_restore_without_preserve_on_rollback_marker_preserv
     assert (inst / ".venv" / "old.txt").read_text(encoding="utf-8") == "v1-venv"
     assert (inst / "bin" / "old.txt").read_text(encoding="utf-8") == "v1-bin"
     assert not bak.exists()
+
+
+def test_install_sh_rejects_symlink_and_directory_activation_markers_without_overwriting_target() -> (
+    None
+):
+    proc = _run_sh_snippet("""
+OUTSIDE="$WORK_ROOT/outside.txt"
+printf 'promote\\n' > "$OUTSIDE"
+
+INSTALL_DIR="$WORK_ROOT/sym/.tensor-grep"
+BACKUP_INSTALL_DIR="$INSTALL_DIR.previous"
+mkdir -p "$INSTALL_DIR/.venv" "$BACKUP_INSTALL_DIR/.venv"
+printf 'v1-venv' > "$INSTALL_DIR/.venv/old.txt"
+printf 'v1-venv' > "$BACKUP_INSTALL_DIR/.venv/old.txt"
+MSYS=winsymlinks:nativestrict ln -s "$OUTSIDE" "$BACKUP_INSTALL_DIR/$ACTIVATION_MARKER_NAME" 2>/dev/null || ln -s "$OUTSIDE" "$BACKUP_INSTALL_DIR/$ACTIVATION_MARKER_NAME"
+[ -L "$BACKUP_INSTALL_DIR/$ACTIVATION_MARKER_NAME" ] || { echo "FAIL: symlink test fixture unsupported" >&2; exit 1; }
+
+if recover_incomplete_prior_activation; then
+    echo "FAIL: recover accepted symlink activation marker" >&2
+    exit 1
+fi
+if restore_previous_install 0; then
+    echo "FAIL: restore accepted symlink activation marker" >&2
+    exit 1
+fi
+[ "$(tr -d '\\r\\n' < "$OUTSIDE")" = "promote" ] || { echo "FAIL: external symlink target was overwritten" >&2; exit 1; }
+[ "$(cat "$INSTALL_DIR/.venv/old.txt")" = "v1-venv" ] || { echo "FAIL: install .venv damaged on symlink marker" >&2; exit 1; }
+[ -L "$BACKUP_INSTALL_DIR/$ACTIVATION_MARKER_NAME" ] || { echo "FAIL: symlink marker unexpectedly removed" >&2; exit 1; }
+
+INSTALL_DIR="$WORK_ROOT/dir/.tensor-grep"
+BACKUP_INSTALL_DIR="$INSTALL_DIR.previous"
+mkdir -p "$INSTALL_DIR/.venv" "$BACKUP_INSTALL_DIR/.venv" "$BACKUP_INSTALL_DIR/$ACTIVATION_MARKER_NAME"
+printf 'keep' > "$BACKUP_INSTALL_DIR/$ACTIVATION_MARKER_NAME/child.txt"
+printf 'v1-venv' > "$INSTALL_DIR/.venv/old.txt"
+
+if recover_incomplete_prior_activation; then
+    echo "FAIL: recover accepted directory activation marker" >&2
+    exit 1
+fi
+if restore_previous_install 0; then
+    echo "FAIL: restore accepted directory activation marker" >&2
+    exit 1
+fi
+[ ! -e "$INSTALL_DIR/$ACTIVATION_MARKER_NAME" ] || { echo "FAIL: directory marker moved into install dir" >&2; exit 1; }
+[ "$(cat "$BACKUP_INSTALL_DIR/$ACTIVATION_MARKER_NAME/child.txt")" = "keep" ] || { echo "FAIL: directory marker content lost" >&2; exit 1; }
+""")
+    _assert_sh_ok(proc)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows PowerShell execution")
+def test_install_ps1_rejects_symlink_and_directory_activation_markers_without_overwriting_target(
+    tmp_path: Path,
+) -> None:
+    outside = tmp_path / "outside.txt"
+    outside.write_text("promote", encoding="utf-8")
+
+    sym_inst = tmp_path / "sym" / ".tensor-grep"
+    sym_bak = tmp_path / "sym" / ".tensor-grep.previous"
+    _seed_tree(sym_inst, {".venv/old.txt": "v1-venv"})
+    _seed_tree(sym_bak, {".venv/old.txt": "v1-venv"})
+    sym_marker = sym_bak / ".tg-activation-in-progress"
+    try:
+        sym_marker.symlink_to(outside)
+    except OSError as exc:
+        pytest.skip(f"file symlinks unavailable in this environment: {exc}")
+
+    dir_inst = tmp_path / "dir" / ".tensor-grep"
+    dir_bak = tmp_path / "dir" / ".tensor-grep.previous"
+    _seed_tree(dir_inst, {".venv/old.txt": "v1-venv"})
+    _seed_tree(
+        dir_bak, {".venv/old.txt": "v1-venv", ".tg-activation-in-progress/child.txt": "keep"}
+    )
+
+    proc = _run_ps1_harness(
+        tmp_path,
+        f"""
+$symRecoverFailed = $false
+try {{ Recover-IncompleteManagedActivation -installDir '{sym_inst}' -backupInstallDir '{sym_bak}' }} catch {{ $symRecoverFailed = $true }}
+if (-not $symRecoverFailed) {{ throw "Recover accepted symlink activation marker" }}
+
+$symRestoreFailed = $false
+try {{ Restore-PreviousManagedInstall -installDir '{sym_inst}' -backupInstallDir '{sym_bak}' }} catch {{ $symRestoreFailed = $true }}
+if (-not $symRestoreFailed) {{ throw "Restore accepted symlink activation marker" }}
+
+$dirRecoverFailed = $false
+try {{ Recover-IncompleteManagedActivation -installDir '{dir_inst}' -backupInstallDir '{dir_bak}' }} catch {{ $dirRecoverFailed = $true }}
+if (-not $dirRecoverFailed) {{ throw "Recover accepted directory activation marker" }}
+
+$dirRestoreFailed = $false
+try {{ Restore-PreviousManagedInstall -installDir '{dir_inst}' -backupInstallDir '{dir_bak}' }} catch {{ $dirRestoreFailed = $true }}
+if (-not $dirRestoreFailed) {{ throw "Restore accepted directory activation marker" }}
+""",
+    )
+    assert proc.returncode == 0, (
+        f"pwsh failed (rc={proc.returncode}):\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    )
+    assert outside.read_text(encoding="utf-8") == "promote"
+    assert (sym_inst / ".venv" / "old.txt").read_text(encoding="utf-8") == "v1-venv"
+    assert sym_marker.is_symlink()
+    assert not (dir_inst / ".tg-activation-in-progress").exists()
+    assert (dir_bak / ".tg-activation-in-progress" / "child.txt").read_text(
+        encoding="utf-8"
+    ) == "keep"
+
+
+def test_install_sh_backup_cleanup_uses_atomic_rmdir_and_preserves_racing_file() -> None:
+    proc = _run_sh_snippet("""
+# 1. Restore TOCTOU race
+INSTALL_DIR="$WORK_ROOT/restore/.tensor-grep"
+BACKUP_INSTALL_DIR="$INSTALL_DIR.previous"
+mkdir -p "$INSTALL_DIR" "$BACKUP_INSTALL_DIR/.venv"
+printf 'v1-venv' > "$BACKUP_INSTALL_DIR/.venv/old.txt"
+printf 'backup\\n' > "$BACKUP_INSTALL_DIR/$ACTIVATION_MARKER_NAME"
+
+rm() {
+    for arg in "$@"; do
+        if [ "$arg" = "$BACKUP_INSTALL_DIR" ]; then
+            printf 'do-not-delete' > "$BACKUP_INSTALL_DIR/raced.txt"
+            break
+        fi
+    done
+    command rm "$@"
+}
+rmdir() {
+    for arg in "$@"; do
+        if [ "$arg" = "$BACKUP_INSTALL_DIR" ]; then
+            printf 'do-not-delete' > "$BACKUP_INSTALL_DIR/raced.txt"
+            break
+        fi
+    done
+    command rmdir "$@"
+}
+if restore_previous_install 1; then
+    echo "FAIL: restore deleted non-empty backup dir under TOCTOU race" >&2
+    exit 1
+fi
+unset -f rm rmdir
+[ "$(cat "$BACKUP_INSTALL_DIR/raced.txt" 2>/dev/null || true)" = "do-not-delete" ] || {
+    echo "FAIL: racing file in restore backup dir was deleted" >&2
+    exit 1
+}
+
+# 2. Post-commit TOCTOU race
+INSTALL_DIR="$WORK_ROOT/commit/.tensor-grep"
+STAGING_INSTALL_DIR="$INSTALL_DIR.installing"
+BACKUP_INSTALL_DIR="$INSTALL_DIR.previous"
+mkdir -p "$INSTALL_DIR/.venv" "$INSTALL_DIR/bin"
+printf 'v1-venv' > "$INSTALL_DIR/.venv/old.txt"
+printf 'v1-bin' > "$INSTALL_DIR/bin/old.txt"
+seed_staging "$STAGING_INSTALL_DIR" "v2"
+
+rm() {
+    for arg in "$@"; do
+        if [ "$arg" = "$BACKUP_INSTALL_DIR" ]; then
+            printf 'do-not-delete' > "$BACKUP_INSTALL_DIR/raced.txt"
+            break
+        fi
+    done
+    command rm "$@"
+}
+rmdir() {
+    for arg in "$@"; do
+        if [ "$arg" = "$BACKUP_INSTALL_DIR" ]; then
+            printf 'do-not-delete' > "$BACKUP_INSTALL_DIR/raced.txt"
+            break
+        fi
+    done
+    command rmdir "$@"
+}
+if commit_staged_install; then
+    echo "FAIL: post-commit deleted non-empty backup dir under TOCTOU race" >&2
+    exit 1
+fi
+unset -f rm rmdir
+[ "$(cat "$BACKUP_INSTALL_DIR/raced.txt" 2>/dev/null || true)" = "do-not-delete" ] || {
+    echo "FAIL: racing file in post-commit backup dir was deleted" >&2
+    exit 1
+}
+[ "$(cat "$INSTALL_DIR/.venv/new.txt")" = "v2-venv" ] || { echo "FAIL: committed v2 lost" >&2; exit 1; }
+""")
+    _assert_sh_ok(proc)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows PowerShell execution")
+def test_install_ps1_backup_cleanup_uses_atomic_directory_delete_and_preserves_racing_file(
+    tmp_path: Path,
+) -> None:
+    inst = tmp_path / ".tensor-grep"
+    bak = tmp_path / ".tensor-grep.previous"
+    _seed_tree(bak, {".venv/old.txt": "v1-venv", ".tg-activation-in-progress": "backup"})
+
+    proc = _run_ps1_harness(
+        tmp_path,
+        f"""
+function Get-ChildItem {{
+    [CmdletBinding()]
+    param(
+        [Parameter(ValueFromPipelineByPropertyName=$true)][string]$LiteralPath,
+        [Parameter(ValueFromPipelineByPropertyName=$true)][string]$Path,
+        [switch]$Force
+    )
+    $target = if ($LiteralPath) {{ $LiteralPath }} else {{ $Path }}
+    $res = Microsoft.PowerShell.Management\\Get-ChildItem @PSBoundParameters
+    if ($target -eq '{bak}' -and @($res).Count -eq 0) {{
+        Set-Content -LiteralPath (Join-Path '{bak}' 'raced.txt') -Value 'do-not-delete' -NoNewline
+    }}
+    return $res
+}}
+
+$errMsg = ""
+try {{
+    Restore-PreviousManagedInstall -installDir '{inst}' -backupInstallDir '{bak}' -PreserveUnbacked
+}} catch {{
+    $errMsg = $_.Exception.Message
+}}
+if (-not $errMsg) {{ throw "Restore deleted non-empty backup dir under TOCTOU race" }}
+if ($errMsg -notmatch 'not empty') {{ throw "Expected atomic Directory.Delete non-empty error, got: $errMsg" }}
+""",
+    )
+    assert proc.returncode == 0, (
+        f"pwsh failed (rc={proc.returncode}):\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    )
+    assert (bak / "raced.txt").read_text(encoding="utf-8") == "do-not-delete"
+    assert (inst / ".venv" / "old.txt").read_text(encoding="utf-8") == "v1-venv"
