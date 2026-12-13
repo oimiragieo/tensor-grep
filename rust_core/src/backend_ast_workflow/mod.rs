@@ -268,7 +268,7 @@ pub fn execute_ast_scan_core(
     writeln!(
         writer,
         "Scanning project using adaptive AST routing based on {}...",
-        orchestrator.config_path.display()
+        crate::clean_windows_extended_path(&orchestrator.config_path)
     )?;
 
     if data.rule_specs.is_empty() {
@@ -416,10 +416,11 @@ pub fn execute_ast_test_core(
     let mut rule_case_groups: HashMap<(String, String), Vec<BatchTestSnippet>> = HashMap::new();
 
     for test_file_entry in &data.test_data {
-        let test_file_path = test_file_entry
+        let raw_test_file_path = test_file_entry
             .get("file")
             .and_then(|v| v.as_str())
             .unwrap_or("test");
+        let test_file_path = crate::clean_windows_extended_path(Path::new(raw_test_file_path));
         let cases = test_file_entry.get("cases").and_then(|v| v.as_array());
 
         if let Some(cases) = cases {
@@ -555,7 +556,7 @@ pub fn execute_ast_test_core(
         } else {
             backends_str
         },
-        orchestrator.config_path.display()
+        crate::clean_windows_extended_path(&orchestrator.config_path)
     )?;
 
     if !failures.is_empty() {
