@@ -454,6 +454,19 @@ def collect_open_buffers(
     return open_buffers
 
 
+def _cursor_matches_plan(
+    spans_by_file: dict[str, dict[int, list[tuple[int, int]]]],
+    request_doc_key: str | None,
+    request_line: int | None,
+    request_span: tuple[int, int] | None,
+) -> bool:
+    if request_doc_key is None and request_line is None and request_span is None:
+        return True
+    if request_doc_key is None or request_line is None or request_span is None:
+        return False
+    return request_span in spans_by_file.get(request_doc_key, {}).get(request_line, ())
+
+
 def build_native_rename_plan(
     *,
     workspace_root: Path,
@@ -464,6 +477,9 @@ def build_native_rename_plan(
     open_buffers: dict[str, ConfinedDocument],
     max_file_bytes: int | None = None,
     max_total_bytes: int | None = None,
+    request_doc_key: str | None = None,
+    request_line: int | None = None,
+    request_span: tuple[int, int] | None = None,
 ) -> NativeRenamePlan | None:
     """Construct a single-open, TOCTOU-free, binding-sound, byte-bounded native rename plan."""
     if not symbol:
@@ -562,6 +578,8 @@ def build_native_rename_plan(
         )
         if spans_by_file is None:
             return None
+        if not _cursor_matches_plan(spans_by_file, request_doc_key, request_line, request_span):
+            return None
         return NativeRenamePlan(docs_by_resolved=python_docs, spans_by_file=spans_by_file)
 
     non_python_spans: dict[str, dict[int, list[tuple[int, int]]]] = {}
@@ -577,6 +595,8 @@ def build_native_rename_plan(
         if file_spans:
             non_python_spans[key] = file_spans
     if not non_python_spans:
+        return None
+    if not _cursor_matches_plan(non_python_spans, request_doc_key, request_line, request_span):
         return None
     return NativeRenamePlan(docs_by_resolved=docs_by_resolved, spans_by_file=non_python_spans)
 

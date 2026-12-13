@@ -474,58 +474,60 @@ def _from_cp_col(ls: TensorGrepLSPServer, line_text: str, cp_col: int) -> int:
     return cp_col
 
 
-def _word_range_at_position(
+def _word_cp_span_at_position(
     text: str,
     position: Position,
     ls: TensorGrepLSPServer | None = None,
-) -> tuple[str, Range] | None:
-    # audit B13: convert the incoming column from the client's encoding to a
-    # codepoint index before indexing into the Python string.
+) -> tuple[str, int, tuple[int, int]] | None:
+    # audit B13: convert incoming wire column to codepoint offset before indexing.
     lines = text.splitlines()
     if position.line < 0 or position.line >= len(lines):
         return None
     line = lines[position.line]
     if not line:
         return None
-    # Convert the wire column to a codepoint offset.
     raw_col = int(position.character)
     character = _to_cp_col(ls, line, raw_col) if ls is not None else raw_col
     character = max(0, min(character, len(line)))
-    start = character
-    end = character
-
-    def _is_symbol_char(current: str) -> bool:
-        return current.isalnum() or current == "_"
+    start, end = character, character
 
     if start == len(line) and start > 0:
         start -= 1
         end = start + 1
-    elif start < len(line) and not _is_symbol_char(line[start]) and start > 0:
+    elif start < len(line) and not (line[start].isalnum() or line[start] == "_") and start > 0:
         start -= 1
         end = start + 1
     elif end < len(line):
         end += 1
 
-    if start < 0 or start >= len(line) or not _is_symbol_char(line[start]):
+    if start < 0 or start >= len(line) or not (line[start].isalnum() or line[start] == "_"):
         return None
-
-    while start > 0 and _is_symbol_char(line[start - 1]):
+    while start > 0 and (line[start - 1].isalnum() or line[start - 1] == "_"):
         start -= 1
-    while end < len(line) and _is_symbol_char(line[end]):
+    while end < len(line) and (line[end].isalnum() or line[end] == "_"):
         end += 1
-
     symbol = line[start:end]
-    if not symbol:
+    return (symbol, position.line, (start, end)) if symbol else None
+
+
+def _word_range_at_position(
+    text: str,
+    position: Position,
+    ls: TensorGrepLSPServer | None = None,
+) -> tuple[str, Range] | None:
+    resolved = _word_cp_span_at_position(text, position, ls)
+    if resolved is None:
         return None
-    # audit B13: convert the codepoint columns back to the client encoding for
-    # the returned Range so that clients receive correct character offsets.
+    symbol, line_no, (start, end) = resolved
+    line = text.splitlines()[line_no]
+    # audit B13: convert codepoint columns back to the client encoding.
     wire_start = _from_cp_col(ls, line, start) if ls is not None else start
     wire_end = _from_cp_col(ls, line, end) if ls is not None else end
     return (
         symbol,
         Range(
-            start=Position(line=position.line, character=wire_start),
-            end=Position(line=position.line, character=wire_end),
+            start=Position(line=line_no, character=wire_start),
+            end=Position(line=line_no, character=wire_end),
         ),
     )
 
@@ -966,12 +968,12 @@ def _workspace_edit_for_symbol(
             return None
         open_buffers[str(target_doc.resolved_path)] = target_doc
     try:
-        resolved = _word_range_at_position(target_doc.text, position, ls)
+        resolved = _word_cp_span_at_position(target_doc.text, position, ls)
     except UnicodeEncodeError:
         return None
     if resolved is None:
         return None
-    symbol, _ = resolved
+    symbol, req_line, req_span = resolved
     if ls.provider_mode != "native":
         deadline_monotonic = repo_map._lsp_operation_deadline()
         client = _external_client_for_uri(ls, uri, deadline_monotonic=deadline_monotonic)
@@ -1015,6 +1017,9 @@ def _workspace_edit_for_symbol(
         refs_payload=refs_payload,
         symbol=symbol,
         open_buffers=open_buffers,
+        request_doc_key=str(target_doc.resolved_path),
+        request_line=req_line,
+        request_span=req_span,
     )
     if rename_plan is None:
         return None
