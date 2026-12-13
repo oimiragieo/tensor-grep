@@ -380,6 +380,14 @@ def _stmt_maybe_class_bindings(stmt: ast.stmt) -> set[str]:
     return bound
 
 
+_DYN_UNCONDITIONAL_NAMES = frozenset({
+    "__builtins__",
+    "__import__",
+    "import_module",
+    "eval",
+    "exec",
+})
+_DYN_UNCONDITIONAL_ATTRS = frozenset({"__builtins__", "__import__", "import_module"})
 _DYN_BUILTIN_HARD = frozenset({
     "globals",
     "locals",
@@ -504,9 +512,20 @@ def _has_unsafe_dynamic_reflection(
 ) -> bool:
     """Closed-world check rejecting unanalyzable dynamic reflection or metaprogramming."""
     parents: dict[int, ast.AST] = {}
+    rel_tokens = targets | export_modules
+    file_relevant = touches_target
+    has_sys_modules = False
     for parent in ast.walk(tree):
         for child in ast.iter_child_nodes(parent):
             parents[id(child)] = parent
+        if isinstance(parent, ast.Attribute) and parent.attr in targets:
+            file_relevant = True
+        elif (
+            isinstance(parent, ast.expr)
+            and (folded := _const_str(parent)) is not None
+            and any(t in folded for t in rel_tokens)
+        ):
+            file_relevant = True
         if isinstance(parent, ast.Import):
             for alias in parent.names:
                 root_mod = alias.name.split(".")[0]
@@ -518,16 +537,18 @@ def _has_unsafe_dynamic_reflection(
             if root_mod in _DYN_HARD_MODULES:
                 return True
             for alias in parent.names:
-                if alias.name == "*" and mod in {"operator", "unittest.mock", "unittest"}:
+                if alias.name == "*" and mod in {"operator", "unittest.mock", "unittest", "sys"}:
                     return True
-                if (
-                    alias.name
-                    in _DYN_BUILTIN_HARD | _DYN_DUNDER_ATTRS | _DYN_ATTR_FUNCS | {"import_module"}
-                    and touches_target
-                ):
+                if alias.name in (
+                    _DYN_BUILTIN_HARD | _DYN_DUNDER_ATTRS | _DYN_ATTR_FUNCS | {"import_module"}
+                ) and not (alias.name == "compile" and root_mod == "re"):
                     return True
+                if alias.name == "modules" and root_mod == "sys":
+                    has_sys_modules = True
                 if alias.name in _DYN_PATCH_FUNCS and alias.asname is not None:
                     return True
+    if has_sys_modules and file_relevant:
+        return True
 
     for node in ast.walk(tree):
         node_parent = parents.get(id(node))
@@ -542,15 +563,26 @@ def _has_unsafe_dynamic_reflection(
             ):
                 return True
         if isinstance(node, ast.Name):
-            if node.id in _DYN_BUILTIN_HARD and touches_target:
+            if node.id in _DYN_UNCONDITIONAL_NAMES:
                 return True
-            if node.id == "import_module":
+            if node.id in _DYN_BUILTIN_HARD and file_relevant:
                 return True
-            if node.id in _DYN_ATTR_FUNCS and touches_target:
-                if not (
+            if node.id in _DYN_ATTR_FUNCS:
+                safe_call = (
                     isinstance(node_parent, ast.Call)
                     and node_parent.func is node
                     and _is_safe_attr_builtin_call(node_parent, targets)
+                )
+                if not safe_call and (
+                    file_relevant
+                    or (
+                        isinstance(node_parent, ast.Call)
+                        and node_parent.func is node
+                        and any(
+                            (s := _const_str(e)) in _DYN_ALL_NAMES
+                            for e in (*node_parent.args, *(kw.value for kw in node_parent.keywords))
+                        )
+                    )
                 ):
                     return True
             if node.id in _DYN_PATCH_FUNCS and not _is_safe_patch_call(
@@ -558,15 +590,17 @@ def _has_unsafe_dynamic_reflection(
             ):
                 return True
         elif isinstance(node, ast.Attribute):
-            if node.attr in _DYN_DUNDER_ATTRS and touches_target:
+            if node.attr in _DYN_UNCONDITIONAL_ATTRS:
                 return True
-            if node.attr == "import_module":
+            if node.attr == "modules" and file_relevant:
+                return True
+            if node.attr in _DYN_DUNDER_ATTRS and file_relevant:
                 return True
             if node.attr in _DYN_PATCH_FUNCS and not _is_safe_patch_call(
                 node, node.attr, parents, targets
             ):
                 return True
-            if node.attr in {"setattr", "delattr"} and touches_target:
+            if node.attr in {"setattr", "delattr"} and file_relevant:
                 if not (
                     isinstance(node_parent, ast.Call)
                     and node_parent.func is node

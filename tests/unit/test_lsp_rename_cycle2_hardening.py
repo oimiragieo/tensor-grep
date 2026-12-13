@@ -1333,3 +1333,74 @@ def test_c2_b4_r14_builtins_alias_dunder_import_attr_patch_methodcaller_and_js_d
         )
         is None
     )
+
+
+def test_c2_b4_r15_unconditional_dunder_builtins_import_and_js_dollar_word_resolution(
+    tmp_path: Path,
+) -> None:
+    from tensor_grep.cli.lsp_server import _word_cp_span_at_position
+
+    # 1. `from os import __builtins__ as b` / `os.__builtins__` / `sys.modules` in a file
+    # without static `import demo` must fail closed.
+    py_cases = [
+        (
+            "os_dunder_builtins_import",
+            {
+                "demo.py": "def old():\n    return 1\n",
+                "use.py": 'from os import __builtins__ as b\nvalue = b["__import__"]("demo").old()\n',
+            },
+        ),
+        (
+            "os_dunder_builtins_attr",
+            {
+                "demo.py": "def old():\n    return 1\n",
+                "use.py": 'import os\nvalue = os.__builtins__["__import__"]("demo").old()\n',
+            },
+        ),
+        (
+            "sys_modules_dynamic",
+            {
+                "demo.py": "def old():\n    return 1\n",
+                "use.py": 'import sys\nvalue = sys.modules["demo"].old()\n',
+            },
+        ),
+    ]
+    for name, files in py_cases:
+        ws = tmp_path / name
+        ws.mkdir()
+        assert _rename_raw(ws, files, ("demo.py", 0, 4), "fresh") is None, name
+
+    # 2. JS identifier containing `$` resolves identically from `$` or following letter,
+    # and end-to-end prepareRename/rename respects both single-file rename and sibling guard.
+    text = "function $foo() { return 1; }"
+    assert _word_cp_span_at_position(text, Position(line=0, character=9)) == ("$foo", 0, (9, 13))
+    assert _word_cp_span_at_position(text, Position(line=0, character=10)) == ("$foo", 0, (9, 13))
+    ws_js_ok = tmp_path / "js_dollar_e2e_ok"
+    ws_js_ok.mkdir()
+    ok_edit = _rename_raw(
+        ws_js_ok,
+        {"def.js": "function $foo() { return 1; }\n$foo();\n"},
+        ("def.js", 0, 9),
+        "$bar",
+    )
+    assert ok_edit is not None
+    ws_js_sib = tmp_path / "js_dollar_e2e_sib"
+    ws_js_sib.mkdir()
+    def_js, use_js = ws_js_sib / "def.js", ws_js_sib / "use.js"
+    def_js.write_text("function $foo() { return 1; }\n$foo();\n", encoding="utf-8")
+    use_js.write_text("console.log(1);\n", encoding="utf-8")
+    ls_js = TensorGrepLSPServer("tensor-grep-test", "0.1")
+    ls_js.provider_mode = "native"
+    ls_js.documents_cache[def_js.resolve().as_uri()] = "function $foo() { return 1; }\n$foo();\n"
+    ls_js.documents_cache[use_js.resolve().as_uri()] = "console.log($foo());\n"
+    assert (
+        rename(
+            ls_js,
+            RenameParams(
+                text_document=TextDocumentIdentifier(uri=def_js.resolve().as_uri()),
+                position=Position(line=0, character=9),
+                new_name="$bar",
+            ),
+        )
+        is None
+    )

@@ -984,7 +984,7 @@ def build_native_rename_plan(
     if doc is None:
         return None
     def_suffix = doc.resolved_path.suffix.lower()
-    for k, d in sorted(open_buffers.items()):
+    for k, d in sorted(norm_open_buffers.items()):
         if k == def_key:
             continue
         if k not in docs_by_resolved:
@@ -1008,7 +1008,7 @@ def build_native_rename_plan(
         or not classification.binding_spans
     ):
         return None
-    if def_key not in open_buffers:
+    if def_key not in norm_open_buffers:
         doc_lines = doc.text.split("\n")
         for entry in entries_by_file[def_key]:
             line_no = int(entry.get("line", 1)) - 1

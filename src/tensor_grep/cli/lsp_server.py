@@ -496,17 +496,17 @@ def _word_cp_span_at_position(
     if start == len(line) and start > 0:
         start -= 1
         end = start + 1
-    elif start < len(line) and not (line[start].isalnum() or line[start] == "_") and start > 0:
+    elif start < len(line) and not (line[start].isalnum() or line[start] in "_$") and start > 0:
         start -= 1
         end = start + 1
     elif end < len(line):
         end += 1
 
-    if start < 0 or start >= len(line) or not (line[start].isalnum() or line[start] == "_"):
+    if start < 0 or start >= len(line) or not (line[start].isalnum() or line[start] in "_$"):
         return None
-    while start > 0 and (line[start - 1].isalnum() or line[start - 1] == "_"):
+    while start > 0 and (line[start - 1].isalnum() or line[start - 1] in "_$"):
         start -= 1
-    while end < len(line) and (line[end].isalnum() or line[end] == "_"):
+    while end < len(line) and (line[end].isalnum() or line[end] in "_$"):
         end += 1
     symbol = line[start:end]
     return (symbol, position.line, (start, end)) if symbol else None
