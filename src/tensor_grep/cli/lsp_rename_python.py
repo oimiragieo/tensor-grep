@@ -206,11 +206,15 @@ def _syntax_broken_mentions_symbol(
     source_text: str,
     symbol: str,
 ) -> bool:
+    norm_symbol = unicodedata.normalize("NFKC", symbol)
     if tokens is not None:
         return any(
-            tok_type == tokenize.NAME and tok_str == symbol for tok_type, tok_str, _, _ in tokens
+            tok_type == tokenize.NAME and unicodedata.normalize("NFKC", tok_str) == norm_symbol
+            for tok_type, tok_str, _, _ in tokens
         )
-    return bool(re.search(rf"\b{re.escape(symbol)}\b", source_text))
+    return bool(
+        re.search(rf"\b{re.escape(norm_symbol)}\b", unicodedata.normalize("NFKC", source_text))
+    )
 
 
 def _analyze_import_from(

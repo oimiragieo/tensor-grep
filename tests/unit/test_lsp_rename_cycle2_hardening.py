@@ -1,0 +1,827 @@
+"""Cycle 2 adversarial hardening regression tests for native LSP rename."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import pytest
+
+pytest.importorskip("lsprotocol.types")
+pytest.importorskip("pygls.lsp.server")
+
+from lsprotocol.types import (
+    DidOpenTextDocumentParams,
+    Position,
+    PrepareRenameParams,
+    PrepareRenamePlaceholder,
+    RenameParams,
+    TextDocumentEdit,
+    TextDocumentIdentifier,
+    TextDocumentItem,
+)
+
+from tensor_grep.cli import lsp_rename_spans
+from tensor_grep.cli.lsp_server import (
+    TensorGrepLSPServer,
+    did_open,
+    prepare_rename,
+    rename,
+)
+from tests.unit.test_lsp_rename_cycle2_safety import (
+    _apply_workspace_edit,
+    _rename,
+    _rename_raw,
+)
+
+
+def test_c2_b4_r1_rejects_non_js_language_keywords(tmp_path: Path) -> None:
+    pytest.importorskip("tree_sitter_go")
+    pytest.importorskip("tree_sitter_rust")
+    pytest.importorskip("tree_sitter_php")
+
+    go_src = "package main\nfunc old() {}\nfunc main() { old() }\n"
+    rs_src = "fn old() -> i32 { 1 }\nfn main() { old(); }\n"
+    php_src = "<?php\nfunction old() { return 1; }\nold();\n"
+
+    bad_cases = [
+        ("go_for", {"main.go": go_src}, ("main.go", 1, 5), "for", "go"),
+        ("rust_fn", {"main.rs": rs_src}, ("main.rs", 0, 3), "fn", "rust"),
+        ("rust_self", {"main.rs": rs_src}, ("main.rs", 0, 3), "self", "rust"),
+        ("php_function", {"app.php": php_src}, ("app.php", 1, 9), "function", "php"),
+    ]
+    for case_name, files, at, new_name, language_id in bad_cases:
+        ws = tmp_path / case_name
+        ws.mkdir()
+        assert _rename_raw(ws, files, at, new_name, language_id=language_id) is None, case_name
+
+    ws_go = tmp_path / "go_ok"
+    ws_go.mkdir()
+    assert (
+        _rename(ws_go, {"main.go": go_src}, ("main.go", 1, 5), "fresh", language_id="go")["main.go"]
+        == "package main\nfunc fresh() {}\nfunc main() { fresh() }\n"
+    )
+
+    ws_rs = tmp_path / "rs_ok"
+    ws_rs.mkdir()
+    assert (
+        _rename(ws_rs, {"main.rs": rs_src}, ("main.rs", 0, 3), "fresh", language_id="rust")[
+            "main.rs"
+        ]
+        == "fn fresh() -> i32 { 1 }\nfn main() { fresh(); }\n"
+    )
+
+    ws_php = tmp_path / "php_ok"
+    ws_php.mkdir()
+    assert (
+        _rename(ws_php, {"app.php": php_src}, ("app.php", 1, 9), "fresh", language_id="php")[
+            "app.php"
+        ]
+        == "<?php\nfunction fresh() { return 1; }\nfresh();\n"
+    )
+
+
+def test_c2_b4_r1_php_qualified_calls_fail_closed(tmp_path: Path) -> None:
+    pytest.importorskip("tree_sitter_php")
+
+    ws_ns = tmp_path / "php_ns"
+    ws_ns.mkdir()
+    assert (
+        _rename_raw(
+            ws_ns,
+            {"app.php": "<?php\nfunction old() { return 1; }\nOther\\old();\n"},
+            ("app.php", 1, 9),
+            "fresh",
+            language_id="php",
+        )
+        is None
+    )
+
+    ws_root = tmp_path / "php_root"
+    ws_root.mkdir()
+    assert (
+        _rename_raw(
+            ws_root,
+            {"app.php": "<?php\nfunction old() { return 1; }\n\\old();\n"},
+            ("app.php", 1, 9),
+            "fresh",
+            language_id="php",
+        )
+        is None
+    )
+
+    ws_ok = tmp_path / "php_member_ok"
+    ws_ok.mkdir()
+    out = _rename(
+        ws_ok,
+        {"app.php": "<?php\nfunction old() { return 1; }\nold();\n$a->old();\n"},
+        ("app.php", 1, 9),
+        "fresh",
+        language_id="php",
+    )
+    assert out["app.php"] == "<?php\nfunction fresh() { return 1; }\nfresh();\n$a->old();\n"
+
+
+def test_c2_b4_r1_jsx_lowercase_intrinsic_tags_preserved(tmp_path: Path) -> None:
+    pytest.importorskip("tree_sitter_javascript")
+
+    jsx_src = "function old() {}\nconst x = <old />;\nconst y = <old></old>;\nold();\n"
+    ws_ok = tmp_path / "jsx_ok"
+    ws_ok.mkdir()
+    out = _rename(
+        ws_ok,
+        {"app.jsx": jsx_src},
+        ("app.jsx", 0, 9),
+        "fresh",
+        language_id="javascript",
+    )
+    assert (
+        out["app.jsx"]
+        == "function fresh() {}\nconst x = <old />;\nconst y = <old></old>;\nfresh();\n"
+    )
+
+    ws_cursor = tmp_path / "jsx_cursor"
+    ws_cursor.mkdir()
+    assert (
+        _rename_raw(
+            ws_cursor,
+            {"app.jsx": jsx_src},
+            ("app.jsx", 1, 11),
+            "fresh",
+            language_id="javascript",
+        )
+        is None
+    )
+
+
+def test_c2_b4_r1_go_short_var_and_param_shadowing_rejected(tmp_path: Path) -> None:
+    pytest.importorskip("tree_sitter_go")
+
+    ws_short = tmp_path / "go_short"
+    ws_short.mkdir()
+    assert (
+        _rename_raw(
+            ws_short,
+            {
+                "main.go": (
+                    "package main\nfunc old() {}\n"
+                    "func f() { old := 1; _ = old }\nfunc main() { old() }\n"
+                )
+            },
+            ("main.go", 1, 5),
+            "fresh",
+            language_id="go",
+        )
+        is None
+    )
+
+    ws_param = tmp_path / "go_param"
+    ws_param.mkdir()
+    assert (
+        _rename_raw(
+            ws_param,
+            {
+                "main.go": (
+                    "package main\nfunc old() {}\n"
+                    "func g(a, old int) { _ = old }\nfunc main() { old() }\n"
+                )
+            },
+            ("main.go", 1, 5),
+            "fresh",
+            language_id="go",
+        )
+        is None
+    )
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows case-insensitive filesystem only")
+def test_c2_b4_r1_windows_case_mismatched_open_buffer_reuses_snapshot(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='demo'\nversion='0.1.0'\n", "utf-8")
+    disk_path = tmp_path / "demo.py"
+    disk_path.write_text("def old(): return 1\n", encoding="utf-8")
+
+    upper_uri = disk_path.resolve().with_name("DEMO.PY").as_uri()
+    unsaved_text = "def old(): return 1\nval = old()\n"
+    server = TensorGrepLSPServer("test", "v1")
+    did_open(
+        server,
+        DidOpenTextDocumentParams(
+            text_document=TextDocumentItem(
+                uri=upper_uri,
+                language_id="python",
+                version=1,
+                text=unsaved_text,
+            )
+        ),
+    )
+
+    edit = rename(
+        server,
+        RenameParams(
+            text_document=TextDocumentIdentifier(uri=upper_uri),
+            position=Position(line=0, character=4),
+            new_name="fresh",
+        ),
+    )
+    assert edit is not None
+    assert edit.document_changes is not None and len(edit.document_changes) == 1
+    doc_change = edit.document_changes[0]
+    assert isinstance(doc_change, TextDocumentEdit)
+    assert doc_change.text_document.uri == upper_uri
+    assert [(e.range.start.line, e.range.start.character) for e in doc_change.edits] == [
+        (0, 4),
+        (1, 6),
+    ]
+
+
+def test_c2_b4_r1_prepare_rename_rejects_comment_string_shadow_and_member_cursor(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("tree_sitter_javascript")
+
+    py_ws = tmp_path / "py_ws"
+    py_ws.mkdir()
+    (py_ws / "pyproject.toml").write_text("[project]\nname='demo'\nversion='0.1.0'\n", "utf-8")
+    py_file = py_ws / "service.py"
+    py_text = (
+        "def old(): return 1\n"
+        "def use(old): return old()\n"
+        "# old\n"
+        'text = "old"\n'
+        "def attr(obj): return obj.old()\n"
+        "val = old()\n"
+    )
+    py_file.write_text(py_text, encoding="utf-8")
+    py_server = TensorGrepLSPServer("test", "v1")
+    py_uri = py_file.resolve().as_uri()
+    did_open(
+        py_server,
+        DidOpenTextDocumentParams(
+            text_document=TextDocumentItem(
+                uri=py_uri, language_id="python", version=1, text=py_text
+            )
+        ),
+    )
+
+    for line, char in [(1, 8), (1, 21), (2, 2), (3, 8), (4, 26)]:
+        assert (
+            prepare_rename(
+                py_server,
+                PrepareRenameParams(
+                    text_document=TextDocumentIdentifier(uri=py_uri),
+                    position=Position(line=line, character=char),
+                ),
+            )
+            is None
+        ), f"expected None at ({line}, {char})"
+
+    py_ok = prepare_rename(
+        py_server,
+        PrepareRenameParams(
+            text_document=TextDocumentIdentifier(uri=py_uri),
+            position=Position(line=5, character=6),
+        ),
+    )
+    assert isinstance(py_ok, PrepareRenamePlaceholder)
+    assert py_ok.placeholder == "old"
+    assert py_ok.range.start == Position(line=5, character=6)
+    assert py_ok.range.end == Position(line=5, character=9)
+
+    js_ws = tmp_path / "js_ws"
+    js_ws.mkdir()
+    (js_ws / "package.json").write_text('{"name": "demo", "version": "0.1.0"}\n', "utf-8")
+    js_file = js_ws / "app.js"
+    js_text = "function old(){return 1;}\nold();\nobj.old();\n"
+    js_file.write_text(js_text, encoding="utf-8")
+    js_server = TensorGrepLSPServer("test", "v1")
+    js_uri = js_file.resolve().as_uri()
+    did_open(
+        js_server,
+        DidOpenTextDocumentParams(
+            text_document=TextDocumentItem(
+                uri=js_uri, language_id="javascript", version=1, text=js_text
+            )
+        ),
+    )
+    assert (
+        prepare_rename(
+            js_server,
+            PrepareRenameParams(
+                text_document=TextDocumentIdentifier(uri=js_uri),
+                position=Position(line=2, character=4),
+            ),
+        )
+        is None
+    )
+    js_ok = prepare_rename(
+        js_server,
+        PrepareRenameParams(
+            text_document=TextDocumentIdentifier(uri=js_uri),
+            position=Position(line=1, character=0),
+        ),
+    )
+    assert isinstance(js_ok, PrepareRenamePlaceholder)
+    assert js_ok.placeholder == "old"
+
+
+def test_c2_b4_r2_php_rename_preserves_variables_and_named_args(tmp_path: Path) -> None:
+    src = "<?php\nfunction old() { return 1; }\n$old = 2;\necho $old;\nfoo(old: 1);\nold();\n"
+    ws = tmp_path / "php_var"
+    ws.mkdir()
+    applied = _rename(ws, {"app.php": src}, ("app.php", 1, 9), "fresh", language_id="php")
+    assert applied["app.php"] == (
+        "<?php\nfunction fresh() { return 1; }\n$old = 2;\necho $old;\nfoo(old: 1);\nfresh();\n"
+    )
+    ws2 = tmp_path / "php_var_cur"
+    ws2.mkdir()
+    assert _rename_raw(ws2, {"app.php": src}, ("app.php", 2, 1), "fresh", language_id="php") is None
+
+
+def test_c2_b4_r2_c_bare_and_wrapped_local_declarations_rejected(tmp_path: Path) -> None:
+    cases = [
+        "int old(void) { return 1; }\nint f(void) {\n    int old;\n    old = 2;\n    return old;\n}\nint main(void) { return old(); }\n",
+        "int old(void) { return 1; }\nint f(void) {\n    int *old;\n    return 0;\n}\nint main(void) { return old(); }\n",
+        "int old(void) { return 1; }\nint f(void) {\n    int a, old;\n    return old;\n}\nint main(void) { return old(); }\n",
+    ]
+    for idx, src in enumerate(cases):
+        entries = [
+            {"line": line_no, "kind": "function" if line_no == 1 else "reference"}
+            for line_no, line in enumerate(src.splitlines(), start=1)
+            if "old" in line
+        ]
+        assert (
+            lsp_rename_spans.extract_verified_file_symbol_spans(
+                src, str(tmp_path / f"case_{idx}.c"), "old", entries, new_name="fresh"
+            )
+            is None
+        ), f"expected None for C shadow case {idx}"
+    clean_c = "int old(void) { return 1; }\nint main(void) { return old(); }\n"
+    clean_entries = [{"line": 1, "kind": "function"}, {"line": 2, "kind": "reference"}]
+    assert lsp_rename_spans.extract_verified_file_symbol_spans(
+        clean_c, str(tmp_path / "clean.c"), "old", clean_entries, new_name="fresh"
+    ) == {0: [(4, 7)], 1: [(24, 27)]}
+
+
+def test_c2_b4_r2_windows_request_uri_casing_reuses_cached_unsaved_buffer(tmp_path: Path) -> None:
+    if os.name != "nt":
+        pytest.skip("Windows case-insensitive URI lookup test")
+    ws = tmp_path / "case_req_ws"
+    sub = ws / "src"
+    sub.mkdir(parents=True)
+    (ws / "pyproject.toml").write_text("[project]\nname='demo'\nversion='0.1.0'\n", "utf-8")
+    mod = sub / "demo.py"
+    disk_text = "def old():\n    return 1\n"
+    unsaved_text = "def old():\n    return 999\n\nval = old()\n"
+    mod.write_text(disk_text, encoding="utf-8")
+
+    server = TensorGrepLSPServer("test", "v1")
+    lower_uri = mod.resolve().as_uri()
+    upper_uri = lower_uri.replace("/src/demo.py", "/SRC/DEMO.PY")
+    assert upper_uri != lower_uri
+    did_open(
+        server,
+        DidOpenTextDocumentParams(
+            text_document=TextDocumentItem(
+                uri=lower_uri, language_id="python", version=1, text=unsaved_text
+            )
+        ),
+    )
+
+    edit = rename(
+        server,
+        RenameParams(
+            text_document=TextDocumentIdentifier(uri=upper_uri),
+            position=Position(line=3, character=6),
+            new_name="fresh",
+        ),
+    )
+    assert edit is not None
+    assert edit.document_changes is not None
+    by_uri = {change.text_document.uri: change.edits for change in edit.document_changes}
+    assert lower_uri in by_uri
+    assert _apply_workspace_edit(edit, {lower_uri: unsaved_text})[lower_uri] == (
+        "def fresh():\n    return 999\n\nval = fresh()\n"
+    )
+
+
+def test_c2_b4_r2_jsx_namespaced_tags_preserved(tmp_path: Path) -> None:
+    src = (
+        "function old() {}\n"
+        "const a = <old:tag />;\n"
+        "const b = <ns:old />;\n"
+        "const c = <old:tag></old:tag>;\n"
+        "const d = <Comp old:x={1} />;\n"
+        "old();\n"
+    )
+    ws = tmp_path / "jsx_ns"
+    ws.mkdir()
+    applied = _rename(ws, {"app.jsx": src}, ("app.jsx", 0, 9), "fresh", language_id="javascript")
+    assert applied["app.jsx"] == (
+        "function fresh() {}\n"
+        "const a = <old:tag />;\n"
+        "const b = <ns:old />;\n"
+        "const c = <old:tag></old:tag>;\n"
+        "const d = <Comp old:x={1} />;\n"
+        "fresh();\n"
+    )
+    ws2 = tmp_path / "jsx_ns_cur"
+    ws2.mkdir()
+    assert (
+        _rename_raw(ws2, {"app.jsx": src}, ("app.jsx", 1, 11), "fresh", language_id="javascript")
+        is None
+    )
+
+
+def test_c2_b4_r3_non_python_unsaved_buffer_includes_new_reference_lines(tmp_path: Path) -> None:
+    ws = tmp_path / "js_unsaved"
+    ws.mkdir()
+    (ws / "package.json").write_text('{"name": "demo", "version": "0.1.0"}\n', "utf-8")
+    app = ws / "app.js"
+    disk_text = (
+        "function calculateTotal(items) {\n"
+        "  return items.length;\n"
+        "}\n"
+        "\n"
+        "const total = calculateTotal([1]);\n"
+    )
+    unsaved_text = disk_text + "const again = calculateTotal([2]);\n"
+    app.write_text(disk_text, encoding="utf-8")
+
+    server = TensorGrepLSPServer("test", "v1")
+    uri = app.resolve().as_uri()
+    did_open(
+        server,
+        DidOpenTextDocumentParams(
+            text_document=TextDocumentItem(
+                uri=uri, language_id="javascript", version=1, text=unsaved_text
+            )
+        ),
+    )
+
+    edit = rename(
+        server,
+        RenameParams(
+            text_document=TextDocumentIdentifier(uri=uri),
+            position=Position(line=0, character=9),
+            new_name="computeSum",
+        ),
+    )
+    assert edit is not None
+    updated = _apply_workspace_edit(edit, {uri: unsaved_text})[uri]
+    assert updated == (
+        "function computeSum(items) {\n"
+        "  return items.length;\n"
+        "}\n"
+        "\n"
+        "const total = computeSum([1]);\n"
+        "const again = computeSum([2]);\n"
+    )
+
+
+def test_c2_b4_r3_cpp_enumerators_and_initialized_lambda_captures_rejected(tmp_path: Path) -> None:
+    cases = [
+        "int old() { return 1; }\nint f() { enum E { old }; return old; }\nint main() { return old(); }\n",
+        "int old() { return 1; }\nint f(int x) { auto q = [old = x]() { return old; }; return q(); }\nint main() { return old(); }\n",
+    ]
+    for idx, src in enumerate(cases):
+        entries = [
+            {"line": line_no, "kind": "function" if line_no == 1 else "reference"}
+            for line_no, line in enumerate(src.splitlines(), start=1)
+            if "old" in line
+        ]
+        assert (
+            lsp_rename_spans.extract_verified_file_symbol_spans(
+                src, str(tmp_path / f"cpp_{idx}.cpp"), "old", entries, new_name="fresh"
+            )
+            is None
+        ), f"expected None for C++ shadow case {idx}"
+
+
+def test_c2_b4_r3_php_case_insensitive_calls_and_collisions(tmp_path: Path) -> None:
+    src = "<?php\nfunction old() { return 1; }\nOLD();\nold();\n"
+    ws = tmp_path / "php_ci"
+    ws.mkdir()
+    applied = _rename(ws, {"app.php": src}, ("app.php", 1, 9), "fresh", language_id="php")
+    assert applied["app.php"] == "<?php\nfunction fresh() { return 1; }\nfresh();\nfresh();\n"
+
+    collision_src = "<?php\nfunction old() { return 1; }\nfunction FRESH() { return 2; }\nold();\n"
+    ws2 = tmp_path / "php_ci_col"
+    ws2.mkdir()
+    assert (
+        _rename_raw(ws2, {"app.php": collision_src}, ("app.php", 1, 9), "fresh", language_id="php")
+        is None
+    )
+
+
+def test_c2_b4_r4_type_parameter_shadows_rejected_across_ts_rust_java_cs(tmp_path: Path) -> None:
+    ts_src = "function old() {}\nfunction f<old>(x: old): old { return x; }\nold();\n"
+    ws_ts = tmp_path / "ts_tp"
+    ws_ts.mkdir()
+    assert (
+        _rename_raw(ws_ts, {"app.ts": ts_src}, ("app.ts", 0, 9), "fresh", language_id="javascript")
+        is None
+    )
+
+    rs_src = "fn old() {}\nfn f<old>(x: old) -> old { x }\nfn main() { old(); }\n"
+    ws_rs = tmp_path / "rs_tp"
+    ws_rs.mkdir()
+    assert (
+        _rename_raw(ws_rs, {"main.rs": rs_src}, ("main.rs", 0, 3), "fresh", language_id="rust")
+        is None
+    )
+
+    java_src = "class A {\n  static void old() {}\n  <old> old f(old x) { return x; }\n}\n"
+    java_entries = [{"line": 2, "kind": "function"}, {"line": 3, "kind": "reference"}]
+    assert (
+        lsp_rename_spans.extract_verified_file_symbol_spans(
+            java_src, str(tmp_path / "A.java"), "old", java_entries, new_name="fresh"
+        )
+        is None
+    )
+
+    cs_src = "class A {\n  static void old() {}\n  old f<old>(old x) => x;\n}\n"
+    cs_entries = [{"line": 2, "kind": "function"}, {"line": 3, "kind": "reference"}]
+    assert (
+        lsp_rename_spans.extract_verified_file_symbol_spans(
+            cs_src, str(tmp_path / "A.cs"), "old", cs_entries, new_name="fresh"
+        )
+        is None
+    )
+
+    # Positive control: referencing `old` inside a generic function with a different type parameter succeeds.
+    ts_ok = "function old() { return 1; }\nfunction f<T>(x: T): number { return old(); }\n"
+    ws_ok = tmp_path / "ts_tp_ok"
+    ws_ok.mkdir()
+    applied = _rename(ws_ok, {"app.ts": ts_ok}, ("app.ts", 0, 9), "fresh", language_id="javascript")
+    assert applied["app.ts"] == (
+        "function fresh() { return 1; }\nfunction f<T>(x: T): number { return fresh(); }\n"
+    )
+
+
+def test_c2_b4_r4_php_rename_and_prepare_from_differently_cased_call(tmp_path: Path) -> None:
+    src = "<?php\nfunction old() { return 1; }\nOLD();\nold();\n"
+    ws = tmp_path / "php_upper_cur"
+    ws.mkdir()
+    applied = _rename(ws, {"app.php": src}, ("app.php", 2, 1), "fresh", language_id="php")
+    assert applied["app.php"] == "<?php\nfunction fresh() { return 1; }\nfresh();\nfresh();\n"
+
+    app = ws / "app.php"
+    server = TensorGrepLSPServer("test", "v1")
+    uri = app.resolve().as_uri()
+    did_open(
+        server,
+        DidOpenTextDocumentParams(
+            text_document=TextDocumentItem(uri=uri, language_id="php", version=1, text=src)
+        ),
+    )
+    prepared = prepare_rename(
+        server,
+        PrepareRenameParams(
+            text_document=TextDocumentIdentifier(uri=uri),
+            position=Position(line=2, character=1),
+        ),
+    )
+    assert isinstance(prepared, PrepareRenamePlaceholder)
+    assert prepared.placeholder == "OLD"
+
+
+def test_c2_b4_r5_closed_world_rejects_non_generic_binders_across_languages(tmp_path: Path) -> None:
+    cases = [
+        (
+            "ts_mapped.ts",
+            "class old {}\ntype X<T> = { [old in keyof T]: T[old] };\nconst x = new old();\n",
+            [
+                {"line": 1, "kind": "class"},
+                {"line": 2, "kind": "reference"},
+                {"line": 3, "kind": "reference"},
+            ],
+        ),
+        (
+            "ts_infer.ts",
+            "class old {}\ntype Y<T> = T extends infer old ? old : never;\nconst x = new old();\n",
+            [
+                {"line": 1, "kind": "class"},
+                {"line": 2, "kind": "reference"},
+                {"line": 3, "kind": "reference"},
+            ],
+        ),
+        (
+            "JavaInst.java",
+            "class A {\n  static void old() {}\n  void f(Object x) {\n    if (x instanceof String old) { System.out.println(old); }\n    old();\n  }\n}\n",
+            [
+                {"line": 2, "kind": "function"},
+                {"line": 4, "kind": "reference"},
+                {"line": 5, "kind": "reference"},
+            ],
+        ),
+        (
+            "CsCatch.cs",
+            "class A {\n  static void old() {}\n  void F() {\n    try {} catch (System.Exception old) { System.Console.WriteLine(old); }\n    old();\n  }\n}\n",
+            [
+                {"line": 2, "kind": "function"},
+                {"line": 4, "kind": "reference"},
+                {"line": 5, "kind": "reference"},
+            ],
+        ),
+        (
+            "CsDeclPat.cs",
+            "class A {\n  static void old() {}\n  void F(object x) {\n    if (x is string old) { System.Console.WriteLine(old); }\n    old();\n  }\n}\n",
+            [
+                {"line": 2, "kind": "function"},
+                {"line": 4, "kind": "reference"},
+                {"line": 5, "kind": "reference"},
+            ],
+        ),
+        (
+            "go_switch.go",
+            "package p\nfunc old() {}\nfunc f(x any) {\n    switch old := x.(type) { case int: _ = old }\n    old()\n}\n",
+            [
+                {"line": 2, "kind": "function"},
+                {"line": 4, "kind": "reference"},
+                {"line": 5, "kind": "reference"},
+            ],
+        ),
+    ]
+    for filename, src, entries in cases:
+        assert (
+            lsp_rename_spans.extract_verified_file_symbol_spans(
+                src, str(tmp_path / filename), "old", entries, new_name="fresh"
+            )
+            is None
+        ), f"expected None for non-generic binder case {filename}"
+
+    # Positive control: valid TS class rename with type annotation and `new` construction succeeds.
+    ts_ok = "class old {}\nconst x: old = new old();\n"
+    ws_ok = tmp_path / "ts_cls_ok"
+    ws_ok.mkdir()
+    applied = _rename(ws_ok, {"app.ts": ts_ok}, ("app.ts", 0, 6), "fresh", language_id="javascript")
+    assert applied["app.ts"] == "class fresh {}\nconst x: fresh = new fresh();\n"
+
+
+def test_c2_b4_r6_closed_world_leaves_reject_implicit_parameter_and_namespace_collisions(
+    tmp_path: Path,
+) -> None:
+    cs_capture = (
+        "class A {\n"
+        "  static int old() => 1;\n"
+        "  void F() {\n"
+        "    System.Func<int,int> q = fresh => old();\n"
+        "    System.Console.WriteLine(old());\n"
+        "  }\n"
+        "}\n"
+    )
+    cs_entries = [
+        {"line": 2, "kind": "function"},
+        {"line": 4, "kind": "reference"},
+        {"line": 5, "kind": "reference"},
+    ]
+    assert (
+        lsp_rename_spans.extract_verified_file_symbol_spans(
+            cs_capture, str(tmp_path / "A.cs"), "old", cs_entries, new_name="fresh"
+        )
+        is None
+    )
+
+    cs_shadow = (
+        "class A {\n"
+        "  static int old() => 1;\n"
+        "  void F() {\n"
+        "    System.Func<int,int> q = old => old + 1;\n"
+        "    System.Console.WriteLine(old());\n"
+        "  }\n"
+        "}\n"
+    )
+    assert (
+        lsp_rename_spans.extract_verified_file_symbol_spans(
+            cs_shadow, str(tmp_path / "B.cs"), "old", cs_entries, new_name="fresh"
+        )
+        is None
+    )
+
+    cpp_ns = "namespace fresh { int x; }\nint old() { return 1; }\nint g() { return old(); }\n"
+    cpp_entries = [{"line": 2, "kind": "function"}, {"line": 3, "kind": "reference"}]
+    assert (
+        lsp_rename_spans.extract_verified_file_symbol_spans(
+            cpp_ns, str(tmp_path / "a.cpp"), "old", cpp_entries, new_name="fresh"
+        )
+        is None
+    )
+
+    # Positive control: property access `obj.fresh` does not collide with renaming function `old -> fresh`.
+    js_ok = "function old() { return 1; }\nconst o = { fresh: 2 };\nconst v = o.fresh + old();\n"
+    ws_ok = tmp_path / "js_prop_ok"
+    ws_ok.mkdir()
+    applied = _rename(ws_ok, {"app.js": js_ok}, ("app.js", 0, 9), "fresh", language_id="javascript")
+    assert applied["app.js"] == (
+        "function fresh() { return 1; }\nconst o = { fresh: 2 };\nconst v = o.fresh + fresh();\n"
+    )
+
+
+def test_c2_b4_r7_nfkc_python_and_escaped_ts_identifier_collisions_rejected(tmp_path: Path) -> None:
+    # 1. Python NFKC destination capture: U+212A KELVIN SIGN normalizes to 'K'.
+    py_src = "def old():\n    return 1\n\ndef g():\n    K = 2\n    return old()\n"
+    ws_py = tmp_path / "py_nfkc"
+    ws_py.mkdir()
+    assert _rename_raw(ws_py, {"demo.py": py_src}, ("demo.py", 0, 4), "\u212a") is None
+
+    # Python NFKC source spelling of target symbol also fails closed rather than dropping a call.
+    py_src_kelvin = "def K():\n    return 1\n\nx = \u212a()\n"
+    ws_py2 = tmp_path / "py_nfkc_src"
+    ws_py2.mkdir()
+    assert _rename_raw(ws_py2, {"demo.py": py_src_kelvin}, ("demo.py", 0, 4), "fresh") is None
+
+    # 2. C# verbatim identifier `@fresh` collision.
+    cs_src = (
+        "class A {\n"
+        "  static int old() => 1;\n"
+        "  static int @fresh() => 2;\n"
+        "  static int g() => old();\n"
+        "}\n"
+    )
+    cs_entries = [{"line": 2, "kind": "function"}, {"line": 4, "kind": "reference"}]
+    assert (
+        lsp_rename_spans.extract_verified_file_symbol_spans(
+            cs_src, str(tmp_path / "A.cs"), "old", cs_entries, new_name="fresh"
+        )
+        is None
+    )
+
+    # 3. Rust raw identifier `r#fresh` collision.
+    rs_src = "fn old() -> i32 { 1 }\nfn r#fresh() -> i32 { 2 }\nfn g() -> i32 { old() }\n"
+    ws_rs = tmp_path / "rs_raw"
+    ws_rs.mkdir()
+    assert (
+        _rename_raw(ws_rs, {"main.rs": rs_src}, ("main.rs", 0, 3), "fresh", language_id="rust")
+        is None
+    )
+
+    # 4. JS unicode-escaped identifier `fr\u0065sh` and `fr\u{65}sh` capture.
+    for idx, var_spelling in enumerate((r"fr\u0065sh", r"fr\u{65}sh")):
+        js_src = f"function old() {{ return 1; }}\nfunction g() {{\n  let {var_spelling} = 2;\n  return old();\n}}\n"
+        ws_js = tmp_path / f"js_esc_{idx}"
+        ws_js.mkdir()
+        assert (
+            _rename_raw(
+                ws_js, {"app.js": js_src}, ("app.js", 0, 9), "fresh", language_id="javascript"
+            )
+            is None
+        )
+
+
+def test_c2_b4_r8_nfkc_broken_file_canonical_target_validation_and_escaped_open_buffer(
+    tmp_path: Path,
+) -> None:
+    # 1. Syntax-broken sibling Python file referencing NFKC-equivalent `\u212a` fails closed.
+    ws_py = tmp_path / "py_nfkc_broken"
+    ws_py.mkdir()
+    assert (
+        _rename_raw(
+            ws_py,
+            {"a.py": "def K():\n    return 1\n", "b.py": "x = \u212a()\nif True print(1)\n"},
+            ("a.py", 0, 4),
+            "fresh",
+        )
+        is None
+    )
+
+    # 2. Target name canonicalizing to `symbol` (e.g. `\U0000006Fld`) must still fail validation.
+    ws_js = tmp_path / "js_esc_target"
+    ws_js.mkdir()
+    assert (
+        _rename_raw(
+            ws_js,
+            {"app.js": "function old() { return 1; }\nold();\n"},
+            ("app.js", 0, 9),
+            r"\U0000006Fld",
+            language_id="javascript",
+        )
+        is None
+    )
+
+    # 3. Unsaved other non-Python buffer referencing escaped `\u006fld` fails closed.
+    ws_cs = tmp_path / "cs_other_buf"
+    ws_cs.mkdir()
+    a_cs = ws_cs / "A.cs"
+    b_cs = ws_cs / "B.cs"
+    a_text = "class old { }\n"
+    b_text = "class Use { \\u006fld field; }\n"
+    a_cs.write_text(a_text, encoding="utf-8")
+    b_cs.write_text("class Use { }\n", encoding="utf-8")
+    open_buffers = {
+        lsp_rename_spans.doc_key(a_cs.resolve()): lsp_rename_spans.ConfinedDocument(
+            a_cs.resolve(), a_cs.resolve().as_uri(), a_text
+        ),
+        lsp_rename_spans.doc_key(b_cs.resolve()): lsp_rename_spans.ConfinedDocument(
+            b_cs.resolve(), b_cs.resolve().as_uri(), b_text
+        ),
+    }
+    plan = lsp_rename_spans.build_native_rename_plan(
+        workspace_root=ws_cs,
+        current_repo_map={"files": [str(a_cs), str(b_cs)], "tests": []},
+        defs_payload={"definitions": [{"file": str(a_cs), "line": 1, "kind": "class"}]},
+        refs_payload={"references": []},
+        symbol="old",
+        open_buffers=open_buffers,
+        new_name="fresh",
+    )
+    assert plan is None

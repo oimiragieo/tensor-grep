@@ -460,6 +460,23 @@ def _canonical_ts_ident(text: str, suffix: str) -> str:
     return decoded.lower() if suffix in {".php", ".phtml"} else decoded
 
 
+def _text_may_mention_ts_symbol(text: str, symbol: str, def_suffix: str, other_suffix: str) -> bool:
+    is_php = def_suffix in {".php", ".phtml"} or other_suffix in {".php", ".phtml"}
+    flags = re.IGNORECASE if is_php else 0
+    sym_re = re.compile(rf"\b{re.escape(symbol)}\b", flags)
+    if sym_re.search(text):
+        return True
+    decoded = _TS_UNICODE_ESC_RE.sub(_decode_ts_unicode_escape, text) if "\\" in text else text
+    normalized = unicodedata.normalize("NFC", decoded)
+    if other_suffix == ".rs":
+        normalized = normalized.replace("r#", "")
+    elif other_suffix == ".cs":
+        normalized = normalized.replace("@", "")
+    elif other_suffix in {".kt", ".kts", ".swift"}:
+        normalized = normalized.replace("`", "")
+    return bool(sym_re.search(normalized))
+
+
 def _is_valid_ts_target_name(file_path: str, new_name: str) -> bool:
     if not new_name or any(ch.isspace() for ch in new_name):
         return False
@@ -572,9 +589,9 @@ def _classify_tree_sitter_symbol(
     case_insensitive = suffix in {".php", ".phtml"}
     sym_key = _canonical_ts_ident(symbol, suffix)
     new_key = _canonical_ts_ident(new_name, suffix) if new_name is not None else None
-    check_new = new_name is not None and new_key != sym_key
-    if check_new and new_name is not None and not _is_valid_ts_target_name(file_path, new_name):
+    if new_name is not None and not _is_valid_ts_target_name(file_path, new_name):
         return _TreeSitterClassification({}, {}, True)
+    check_new = new_name is not None and new_key != sym_key
 
     lines = source_text.split("\n")
     leaves = _iter_ts_code_leaves(tree.root_node, source_bytes, lines, None)
@@ -639,10 +656,10 @@ def _classify_tree_sitter_symbol(
         else:
             ambiguous = True
     if (
-        check_new
+        new_name is not None
+        and new_name != symbol
         and not ambiguous
         and binding_spans
-        and new_name is not None
         and not _verify_ts_substitution_parses_cleanly(parser, source_text, binding_spans, new_name)
     ):
         ambiguous = True
@@ -958,9 +975,12 @@ def build_native_rename_plan(
     doc = docs_by_resolved.get(def_key)
     if doc is None:
         return None
-    is_php = doc.resolved_path.suffix.lower() in {".php", ".phtml"}
-    other_ref_re = re.compile(rf"\b{re.escape(symbol)}\b", re.IGNORECASE if is_php else 0)
-    if any(k != def_key and other_ref_re.search(d.text) for k, d in open_buffers.items()):
+    def_suffix = doc.resolved_path.suffix.lower()
+    if any(
+        k != def_key
+        and _text_may_mention_ts_symbol(d.text, symbol, def_suffix, d.resolved_path.suffix.lower())
+        for k, d in open_buffers.items()
+    ):
         return None
     classification = _classify_tree_sitter_symbol(
         doc.text, str(doc.resolved_path), symbol, new_name=new_name
