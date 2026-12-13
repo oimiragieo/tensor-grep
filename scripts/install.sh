@@ -121,7 +121,7 @@ MANAGED_SUBDIRS=(".venv" "bin")
 
 restore_previous_install() {
     local preserve_unbacked="${1:-0}"
-    local sub entry
+    local sub entry marker_path phase
     if [ ! -e "$BACKUP_INSTALL_DIR" ] && [ ! -L "$BACKUP_INSTALL_DIR" ]; then
         return 0
     fi
@@ -129,7 +129,33 @@ restore_previous_install() {
         echo "ERROR: Refusing rollback because backup path is not a directory: $BACKUP_INSTALL_DIR" >&2
         return 1
     fi
+    marker_path="$BACKUP_INSTALL_DIR/$ACTIVATION_MARKER_NAME"
+    if [ -f "$marker_path" ]; then
+        phase="$(tr -d '\r\n' < "$marker_path" 2>/dev/null || true)"
+        if [ "$phase" != "promote" ]; then
+            preserve_unbacked=1
+        fi
+    fi
     mkdir -p "$INSTALL_DIR" || return 1
+    if [ "$preserve_unbacked" != "1" ]; then
+        for sub in "${MANAGED_SUBDIRS[@]}"; do
+            if [ -e "$INSTALL_DIR/$sub" ] || [ -L "$INSTALL_DIR/$sub" ]; then
+                rm -rf "$INSTALL_DIR/$sub" || {
+                    echo "ERROR: Failed to remove $INSTALL_DIR/$sub during rollback." >&2
+                    return 1
+                }
+            fi
+            if [ -e "$INSTALL_DIR/$sub" ] || [ -L "$INSTALL_DIR/$sub" ]; then
+                echo "ERROR: Failed to remove $INSTALL_DIR/$sub during rollback." >&2
+                return 1
+            fi
+        done
+        printf 'rollback\n' > "$marker_path" || {
+            echo "ERROR: Failed to record rollback phase in $marker_path" >&2
+            return 1
+        }
+        ACTIVATION_PROMOTION_STARTED=0
+    fi
     for sub in "${MANAGED_SUBDIRS[@]}"; do
         if [ -e "$BACKUP_INSTALL_DIR/$sub" ] || [ -L "$BACKUP_INSTALL_DIR/$sub" ]; then
             if [ -e "$INSTALL_DIR/$sub" ] || [ -L "$INSTALL_DIR/$sub" ]; then
@@ -143,20 +169,9 @@ restore_previous_install() {
                 return 1
             fi
             mv "$BACKUP_INSTALL_DIR/$sub" "$INSTALL_DIR/$sub" || return 1
-        elif [ "$preserve_unbacked" != "1" ]; then
-            if [ -e "$INSTALL_DIR/$sub" ] || [ -L "$INSTALL_DIR/$sub" ]; then
-                rm -rf "$INSTALL_DIR/$sub" || {
-                    echo "ERROR: Failed to remove $INSTALL_DIR/$sub during rollback." >&2
-                    return 1
-                }
-            fi
-            if [ -e "$INSTALL_DIR/$sub" ] || [ -L "$INSTALL_DIR/$sub" ]; then
-                echo "ERROR: Failed to remove $INSTALL_DIR/$sub during rollback." >&2
-                return 1
-            fi
         fi
     done
-    rm -f "$BACKUP_INSTALL_DIR/$ACTIVATION_MARKER_NAME" || {
+    rm -f "$marker_path" || {
         echo "ERROR: Failed to remove activation marker in $BACKUP_INSTALL_DIR after rollback." >&2
         return 1
     }

@@ -584,3 +584,347 @@ def test_install_ps1_retry_after_post_commit_cleanup_failure_succeeds(tmp_path: 
         encoding="utf-8"
     ) == "PRIVATE-KEY-BYTES"
     assert not bak.exists()
+
+
+def test_install_sh_interrupted_rollback_after_venv_restore_is_restart_safe() -> None:
+    proc = _run_sh_snippet("""
+INSTALL_DIR="$WORK_ROOT/.tensor-grep"
+STAGING_INSTALL_DIR="$INSTALL_DIR.installing"
+BACKUP_INSTALL_DIR="$INSTALL_DIR.previous"
+
+mkdir -p "$INSTALL_DIR/.venv" "$INSTALL_DIR/bin" "$INSTALL_DIR/keys"
+printf 'v1-venv' > "$INSTALL_DIR/.venv/old.txt"
+printf 'v1-bin' > "$INSTALL_DIR/bin/old.txt"
+printf 'PRIVATE-KEY-BYTES' > "$INSTALL_DIR/keys/evidence_ed25519.key"
+seed_staging "$STAGING_INSTALL_DIR" "v2"
+
+mv() {
+    if [ "$1" = "$STAGING_INSTALL_DIR/bin" ] && [ "$2" = "$INSTALL_DIR/bin" ]; then
+        return 1
+    fi
+    if [ "$1" = "$BACKUP_INSTALL_DIR/bin" ] && [ "$2" = "$INSTALL_DIR/bin" ]; then
+        return 1
+    fi
+    command mv "$@"
+}
+if commit_staged_install; then
+    echo "FAIL: expected interrupted rollback to fail" >&2
+    exit 1
+fi
+unset -f mv
+
+[ "$(cat "$INSTALL_DIR/.venv/old.txt")" = "v1-venv" ] || { echo "FAIL: .venv not restored before interruption" >&2; exit 1; }
+[ ! -e "$BACKUP_INSTALL_DIR/.venv" ] || { echo "FAIL: backup .venv still exists" >&2; exit 1; }
+[ "$(cat "$BACKUP_INSTALL_DIR/bin/old.txt")" = "v1-bin" ] || { echo "FAIL: backup bin missing" >&2; exit 1; }
+marker_val="$(tr -d '\\r\\n' < "$BACKUP_INSTALL_DIR/$ACTIVATION_MARKER_NAME")"
+[ "$marker_val" = "rollback" ] || { echo "FAIL: expected marker=rollback, got $marker_val" >&2; exit 1; }
+
+recover_incomplete_prior_activation
+
+[ "$(cat "$INSTALL_DIR/.venv/old.txt")" = "v1-venv" ] || { echo "FAIL: .venv deleted during restart recovery" >&2; exit 1; }
+[ "$(cat "$INSTALL_DIR/bin/old.txt")" = "v1-bin" ] || { echo "FAIL: bin not restored during restart recovery" >&2; exit 1; }
+[ "$(cat "$INSTALL_DIR/keys/evidence_ed25519.key")" = "PRIVATE-KEY-BYTES" ] || { echo "FAIL: key lost" >&2; exit 1; }
+[ ! -e "$BACKUP_INSTALL_DIR" ] || { echo "FAIL: backup dir still exists" >&2; exit 1; }
+
+# Also verify a subsequent commit_staged_install that fails backup move preserves recovered v1
+seed_staging "$STAGING_INSTALL_DIR" "v3"
+mv() {
+    if [ "$1" = "$INSTALL_DIR/bin" ] && [ "$2" = "$BACKUP_INSTALL_DIR/bin" ]; then
+        return 1
+    fi
+    command mv "$@"
+}
+if commit_staged_install; then
+    echo "FAIL: expected backup move failure" >&2
+    exit 1
+fi
+unset -f mv
+[ "$(cat "$INSTALL_DIR/.venv/old.txt")" = "v1-venv" ] || { echo "FAIL: .venv lost on subsequent backup fail" >&2; exit 1; }
+[ "$(cat "$INSTALL_DIR/bin/old.txt")" = "v1-bin" ] || { echo "FAIL: bin lost on subsequent backup fail" >&2; exit 1; }
+[ ! -e "$BACKUP_INSTALL_DIR" ] || { echo "FAIL: backup dir left behind on subsequent backup fail" >&2; exit 1; }
+""")
+    _assert_sh_ok(proc)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows PowerShell execution")
+def test_install_ps1_interrupted_rollback_after_venv_restore_is_restart_safe(
+    tmp_path: Path,
+) -> None:
+    inst = tmp_path / ".tensor-grep"
+    stg = tmp_path / ".tensor-grep.installing"
+    bak = tmp_path / ".tensor-grep.previous"
+
+    _seed_tree(
+        inst,
+        {
+            ".venv/old.txt": "v1-venv",
+            "bin/old.txt": "v1-bin",
+            "keys/evidence_ed25519.key": "PRIVATE-KEY-BYTES",
+        },
+    )
+    _seed_tree(stg, {".venv/new.txt": "v2-venv", "bin/new.txt": "v2-bin"})
+
+    proc = _run_ps1_harness(
+        tmp_path,
+        f"""
+$script:failRules = @(
+    @{{ src = '*.installing\\bin'; dst = '*\\.tensor-grep\\bin' }},
+    @{{ src = '*.previous\\bin'; dst = '*\\.tensor-grep\\bin' }}
+)
+function Move-Item {{
+    [CmdletBinding()]
+    param(
+        [Parameter(ValueFromPipelineByPropertyName=$true)][string]$LiteralPath,
+        [Parameter(ValueFromPipelineByPropertyName=$true)][string]$Path,
+        [string]$Destination,
+        [switch]$Force
+    )
+    $src = if ($LiteralPath) {{ $LiteralPath }} else {{ $Path }}
+    foreach ($rule in $script:failRules) {{
+        if (($src -like $rule.src) -and ($Destination -like $rule.dst)) {{
+            throw "Simulated move failure: $src -> $Destination"
+        }}
+    }}
+    Microsoft.PowerShell.Management\\Move-Item @PSBoundParameters
+}}
+
+$firstFailed = $false
+try {{
+    Commit-StagedManagedInstall -installDir '{inst}' -stagingInstallDir '{stg}' -backupInstallDir '{bak}'
+}} catch {{
+    $firstFailed = $true
+}}
+if (-not $firstFailed) {{ throw "Expected interrupted rollback failure" }}
+
+$marker = (Get-Content -LiteralPath (Join-Path '{bak}' '.tg-activation-in-progress') -Raw).Trim()
+if ($marker -ne 'rollback') {{ throw "Expected marker=rollback, got '$marker'" }}
+if ((Get-Content -LiteralPath '{inst}\\.venv\\old.txt' -Raw) -ne 'v1-venv') {{ throw "Missing restored .venv" }}
+if (Test-Path -LiteralPath '{bak}\\.venv') {{ throw "Backup .venv still exists" }}
+if ((Get-Content -LiteralPath '{bak}\\bin\\old.txt' -Raw) -ne 'v1-bin') {{ throw "Backup bin missing" }}
+
+$script:failRules = @()
+Recover-IncompleteManagedActivation -installDir '{inst}' -backupInstallDir '{bak}'
+
+if ((Get-Content -LiteralPath '{inst}\\.venv\\old.txt' -Raw) -ne 'v1-venv') {{ throw ".venv deleted by recovery" }}
+if ((Get-Content -LiteralPath '{inst}\\bin\\old.txt' -Raw) -ne 'v1-bin') {{ throw "bin not restored by recovery" }}
+if ((Get-Content -LiteralPath '{inst}\\keys\\evidence_ed25519.key' -Raw) -ne 'PRIVATE-KEY-BYTES') {{ throw "key lost" }}
+if (Test-Path -LiteralPath '{bak}') {{ throw "Backup dir still exists" }}
+
+# Also verify subsequent commit failing on backup move preserves v1
+New-Item -ItemType Directory -Path '{stg}\\.venv' -Force | Out-Null
+New-Item -ItemType Directory -Path '{stg}\\bin' -Force | Out-Null
+Set-Content -LiteralPath '{stg}\\.venv\\new.txt' -Value 'v3-venv' -NoNewline
+Set-Content -LiteralPath '{stg}\\bin\\new.txt' -Value 'v3-bin' -NoNewline
+$script:failRules = @(
+    @{{ src = '*\\.tensor-grep\\bin'; dst = '*.previous\\bin' }}
+)
+$secondFailed = $false
+try {{
+    Commit-StagedManagedInstall -installDir '{inst}' -stagingInstallDir '{stg}' -backupInstallDir '{bak}'
+}} catch {{
+    $secondFailed = $true
+}}
+if (-not $secondFailed) {{ throw "Expected backup failure" }}
+if ((Get-Content -LiteralPath '{inst}\\.venv\\old.txt' -Raw) -ne 'v1-venv') {{ throw ".venv lost on backup failure" }}
+if ((Get-Content -LiteralPath '{inst}\\bin\\old.txt' -Raw) -ne 'v1-bin') {{ throw "bin lost on backup failure" }}
+if (Test-Path -LiteralPath '{bak}') {{ throw "Backup dir left behind on backup failure" }}
+""",
+    )
+    assert proc.returncode == 0, (
+        f"pwsh failed (rc={proc.returncode}):\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    )
+
+
+def test_install_sh_fresh_install_promote_interruption_cleans_unbacked_staged_dirs() -> None:
+    proc = _run_sh_snippet("""
+INSTALL_DIR="$WORK_ROOT/.tensor-grep"
+BACKUP_INSTALL_DIR="$INSTALL_DIR.previous"
+
+mkdir -p "$INSTALL_DIR/.venv" "$BACKUP_INSTALL_DIR"
+printf 'v2-venv' > "$INSTALL_DIR/.venv/new.txt"
+printf 'promote\\n' > "$BACKUP_INSTALL_DIR/$ACTIVATION_MARKER_NAME"
+
+recover_incomplete_prior_activation
+
+[ ! -e "$INSTALL_DIR/.venv" ] || { echo "FAIL: staged v2 .venv not cleaned" >&2; exit 1; }
+[ ! -e "$BACKUP_INSTALL_DIR" ] || { echo "FAIL: backup dir still exists" >&2; exit 1; }
+""")
+    _assert_sh_ok(proc)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows PowerShell execution")
+def test_install_ps1_fresh_install_promote_interruption_cleans_unbacked_staged_dirs(
+    tmp_path: Path,
+) -> None:
+    inst = tmp_path / ".tensor-grep"
+    bak = tmp_path / ".tensor-grep.previous"
+    _seed_tree(inst, {".venv/new.txt": "v2-venv"})
+    _seed_tree(bak, {".tg-activation-in-progress": "promote"})
+
+    proc = _run_ps1_harness(
+        tmp_path,
+        f"Recover-IncompleteManagedActivation -installDir '{inst}' -backupInstallDir '{bak}'",
+    )
+    assert proc.returncode == 0, (
+        f"pwsh failed (rc={proc.returncode}):\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    )
+    assert not (inst / ".venv").exists()
+    assert not bak.exists()
+
+
+def test_install_sh_partial_v1_interrupted_rollback_preserves_restored_venv_and_drops_unbacked_bin() -> (
+    None
+):
+    proc = _run_sh_snippet("""
+INSTALL_DIR="$WORK_ROOT/.tensor-grep"
+STAGING_INSTALL_DIR="$INSTALL_DIR.installing"
+BACKUP_INSTALL_DIR="$INSTALL_DIR.previous"
+
+mkdir -p "$INSTALL_DIR/.venv"
+printf 'v1-venv' > "$INSTALL_DIR/.venv/old.txt"
+seed_staging "$STAGING_INSTALL_DIR" "v2"
+
+mv() {
+    if [ "$1" = "$STAGING_INSTALL_DIR/bin" ] && [ "$2" = "$INSTALL_DIR/bin" ]; then
+        return 1
+    fi
+    command mv "$@"
+}
+rm() {
+    for arg in "$@"; do
+        if [ "$arg" = "$BACKUP_INSTALL_DIR/$ACTIVATION_MARKER_NAME" ]; then
+            return 1
+        fi
+    done
+    command rm "$@"
+}
+if commit_staged_install; then
+    echo "FAIL: expected interrupted rollback cleanup failure" >&2
+    exit 1
+fi
+unset -f mv rm
+
+[ "$(cat "$INSTALL_DIR/.venv/old.txt")" = "v1-venv" ] || { echo "FAIL: .venv not restored" >&2; exit 1; }
+[ ! -e "$INSTALL_DIR/bin" ] || { echo "FAIL: unbacked v2 bin not dropped" >&2; exit 1; }
+marker_val="$(tr -d '\\r\\n' < "$BACKUP_INSTALL_DIR/$ACTIVATION_MARKER_NAME")"
+[ "$marker_val" = "rollback" ] || { echo "FAIL: expected marker=rollback, got $marker_val" >&2; exit 1; }
+
+recover_incomplete_prior_activation
+
+[ "$(cat "$INSTALL_DIR/.venv/old.txt")" = "v1-venv" ] || { echo "FAIL: .venv deleted on restart recovery" >&2; exit 1; }
+[ ! -e "$INSTALL_DIR/bin" ] || { echo "FAIL: bin appeared" >&2; exit 1; }
+[ ! -e "$BACKUP_INSTALL_DIR" ] || { echo "FAIL: backup dir still exists" >&2; exit 1; }
+""")
+    _assert_sh_ok(proc)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows PowerShell execution")
+def test_install_ps1_partial_v1_interrupted_rollback_preserves_restored_venv_and_drops_unbacked_bin(
+    tmp_path: Path,
+) -> None:
+    inst = tmp_path / ".tensor-grep"
+    stg = tmp_path / ".tensor-grep.installing"
+    bak = tmp_path / ".tensor-grep.previous"
+
+    _seed_tree(inst, {".venv/old.txt": "v1-venv"})
+    _seed_tree(stg, {".venv/new.txt": "v2-venv", "bin/new.txt": "v2-bin"})
+
+    proc = _run_ps1_harness(
+        tmp_path,
+        f"""
+$script:failMove = $true
+$script:failMarkerRm = $true
+function Move-Item {{
+    [CmdletBinding()]
+    param(
+        [Parameter(ValueFromPipelineByPropertyName=$true)][string]$LiteralPath,
+        [Parameter(ValueFromPipelineByPropertyName=$true)][string]$Path,
+        [string]$Destination,
+        [switch]$Force
+    )
+    $src = if ($LiteralPath) {{ $LiteralPath }} else {{ $Path }}
+    if ($script:failMove -and ($src -like '*.installing\\bin') -and ($Destination -like '*\\.tensor-grep\\bin')) {{
+        throw "Simulated promote failure"
+    }}
+    Microsoft.PowerShell.Management\\Move-Item @PSBoundParameters
+}}
+function Remove-Item {{
+    [CmdletBinding()]
+    param(
+        [Parameter(ValueFromPipelineByPropertyName=$true)][string]$LiteralPath,
+        [Parameter(ValueFromPipelineByPropertyName=$true)][string]$Path,
+        [switch]$Recurse,
+        [switch]$Force
+    )
+    $target = if ($LiteralPath) {{ $LiteralPath }} else {{ $Path }}
+    if ($script:failMarkerRm -and ($target -like '*.tg-activation-in-progress')) {{
+        throw "Simulated interruption before marker removal"
+    }}
+    Microsoft.PowerShell.Management\\Remove-Item @PSBoundParameters
+}}
+
+$failed = $false
+try {{
+    Commit-StagedManagedInstall -installDir '{inst}' -stagingInstallDir '{stg}' -backupInstallDir '{bak}'
+}} catch {{
+    $failed = $true
+}}
+if (-not $failed) {{ throw "Expected interrupted rollback failure" }}
+
+$marker = (Get-Content -LiteralPath (Join-Path '{bak}' '.tg-activation-in-progress') -Raw).Trim()
+if ($marker -ne 'rollback') {{ throw "Expected marker=rollback, got '$marker'" }}
+if ((Get-Content -LiteralPath '{inst}\\.venv\\old.txt' -Raw) -ne 'v1-venv') {{ throw ".venv not restored" }}
+if (Test-Path -LiteralPath '{inst}\\bin') {{ throw "unbacked v2 bin not dropped" }}
+
+$script:failMove = $false
+$script:failMarkerRm = $false
+Recover-IncompleteManagedActivation -installDir '{inst}' -backupInstallDir '{bak}'
+
+if ((Get-Content -LiteralPath '{inst}\\.venv\\old.txt' -Raw) -ne 'v1-venv') {{ throw ".venv lost on recovery" }}
+if (Test-Path -LiteralPath '{inst}\\bin') {{ throw "bin should remain absent" }}
+if (Test-Path -LiteralPath '{bak}') {{ throw "Backup dir still exists" }}
+""",
+    )
+    assert proc.returncode == 0, (
+        f"pwsh failed (rc={proc.returncode}):\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    )
+
+
+def test_install_sh_calling_restore_0_on_rollback_marker_preserves_restored_venv() -> None:
+    proc = _run_sh_snippet("""
+INSTALL_DIR="$WORK_ROOT/.tensor-grep"
+BACKUP_INSTALL_DIR="$INSTALL_DIR.previous"
+
+mkdir -p "$INSTALL_DIR/.venv" "$BACKUP_INSTALL_DIR/bin"
+printf 'v1-venv' > "$INSTALL_DIR/.venv/old.txt"
+printf 'v1-bin' > "$BACKUP_INSTALL_DIR/bin/old.txt"
+printf 'rollback\\n' > "$BACKUP_INSTALL_DIR/$ACTIVATION_MARKER_NAME"
+
+restore_previous_install 0
+
+[ "$(cat "$INSTALL_DIR/.venv/old.txt")" = "v1-venv" ] || { echo "FAIL: .venv deleted despite rollback marker" >&2; exit 1; }
+[ "$(cat "$INSTALL_DIR/bin/old.txt")" = "v1-bin" ] || { echo "FAIL: bin not restored" >&2; exit 1; }
+[ ! -e "$BACKUP_INSTALL_DIR" ] || { echo "FAIL: backup dir still exists" >&2; exit 1; }
+""")
+    _assert_sh_ok(proc)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows PowerShell execution")
+def test_install_ps1_calling_restore_without_preserve_on_rollback_marker_preserves_restored_venv(
+    tmp_path: Path,
+) -> None:
+    inst = tmp_path / ".tensor-grep"
+    bak = tmp_path / ".tensor-grep.previous"
+    _seed_tree(inst, {".venv/old.txt": "v1-venv"})
+    _seed_tree(bak, {"bin/old.txt": "v1-bin", ".tg-activation-in-progress": "rollback"})
+
+    proc = _run_ps1_harness(
+        tmp_path,
+        f"Restore-PreviousManagedInstall -installDir '{inst}' -backupInstallDir '{bak}'",
+    )
+    assert proc.returncode == 0, (
+        f"pwsh failed (rc={proc.returncode}):\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    )
+    assert (inst / ".venv" / "old.txt").read_text(encoding="utf-8") == "v1-venv"
+    assert (inst / "bin" / "old.txt").read_text(encoding="utf-8") == "v1-bin"
+    assert not bak.exists()

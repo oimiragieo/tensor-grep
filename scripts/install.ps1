@@ -700,8 +700,28 @@ function Restore-PreviousManagedInstall {
     if (-not $backupItem.PSIsContainer -or (($backupItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
         throw "Refusing rollback because backup path is not a directory: $backupInstallDir"
     }
+    $markerPath = Join-Path $backupInstallDir ".tg-activation-in-progress"
+    $preserve = [bool]$PreserveUnbacked
+    if (Test-Path -LiteralPath $markerPath) {
+        $rawPhase = Get-Content -LiteralPath $markerPath -Raw -ErrorAction Stop
+        $phase = if ($null -ne $rawPhase) { $rawPhase.Trim() } else { "" }
+        if ($phase -ne "promote") { $preserve = $true }
+    }
     if (!(Test-Path -LiteralPath $installDir)) {
         New-Item -ItemType Directory -Path $installDir -Force -ErrorAction Stop | Out-Null
+    }
+    if (-not $preserve) {
+        foreach ($sub in $managedSubdirs) {
+            $targetSub = Join-Path $installDir $sub
+            if (Test-Path -LiteralPath $targetSub) {
+                Remove-Item -LiteralPath $targetSub -Recurse -Force -ErrorAction Stop
+            }
+            if (Test-Path -LiteralPath $targetSub) {
+                throw "Failed to remove unbacked $targetSub during rollback"
+            }
+        }
+        Set-Content -LiteralPath $markerPath -Value "rollback" -NoNewline -ErrorAction Stop
+        $script:activationPromotionStarted = $false
     }
     foreach ($sub in $managedSubdirs) {
         $targetSub = Join-Path $installDir $sub
@@ -714,16 +734,8 @@ function Restore-PreviousManagedInstall {
                 throw "Failed to remove $targetSub before restoring previous install"
             }
             Move-Item -LiteralPath $backupSub -Destination $targetSub -Force -ErrorAction Stop
-        } elseif (-not $PreserveUnbacked) {
-            if (Test-Path -LiteralPath $targetSub) {
-                Remove-Item -LiteralPath $targetSub -Recurse -Force -ErrorAction Stop
-            }
-            if (Test-Path -LiteralPath $targetSub) {
-                throw "Failed to remove unbacked $targetSub during rollback"
-            }
         }
     }
-    $markerPath = Join-Path $backupInstallDir ".tg-activation-in-progress"
     if (Test-Path -LiteralPath $markerPath) {
         Remove-Item -LiteralPath $markerPath -Force -ErrorAction Stop
     }
