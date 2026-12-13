@@ -886,3 +886,50 @@ def test_c3_f20_refuses_unmappable_or_colliding_quoted_annotations(
 ) -> None:
     files = {"provider.py": f"class widget: pass\n{ann_code}"}
     assert _rename_raw(tmp_path / case_name, files, ("provider.py", 0, 6), "renewed") is None
+
+
+def test_c3_f21_refuses_nfkc_fstring_identifier_and_renames_ascii_fstring(tmp_path: Path) -> None:
+    nfkc_ws = tmp_path / "nfkc_bare"
+    nfkc_ws.mkdir(parents=True, exist_ok=True)
+    (nfkc_ws / "pyproject.toml").write_text("[project]\nname='demo'\nversion='0.1.0'\n", "utf-8")
+    mod_path = nfkc_ws / "mod.py"
+    nfkc_src = 'def widget():\n    return 1\nmsg = f"{\uff57idget()}"\n'
+    mod_path.write_text(nfkc_src, encoding="utf-8")
+    server = TensorGrepLSPServer("test", "v1")
+    mod_uri, _ = _open_js_or_lang_doc(server, mod_path, "python")
+    assert (
+        prepare_rename(
+            server,
+            PrepareRenameParams(
+                text_document=TextDocumentIdentifier(uri=mod_uri),
+                position=Position(line=0, character=4),
+            ),
+        )
+        is None
+    )
+    assert (
+        _rename_raw(
+            tmp_path / "nfkc_bare_rename", {"mod.py": nfkc_src}, ("mod.py", 0, 4), "renewed"
+        )
+        is None
+    )
+
+    attr_files = {
+        "provider.py": "def widget():\n    return 1\n",
+        "consumer.py": 'import provider as p\nmsg = f"{p.\uff57idget()}"\n',
+    }
+    assert _rename_raw(tmp_path / "nfkc_attr", attr_files, ("provider.py", 0, 4), "renewed") is None
+
+    ascii_src = 'def widget():\n    return 1\nval = widget()\nmsg = f"{widget()}"\n'
+    ascii_ws = tmp_path / "ascii_ok"
+    edit = _rename_raw(ascii_ws, {"mod.py": ascii_src}, ("mod.py", 0, 4), "renewed")
+    assert edit is not None
+    applied = _apply_workspace_edit_text(edit, {"mod.py": ascii_src}, ascii_ws)
+    assert applied["mod.py"] == (
+        'def renewed():\n    return 1\nval = renewed()\nmsg = f"{renewed()}"\n'
+    )
+    _run_python_check(
+        tmp_path / "ascii_run",
+        applied,
+        'import mod\nassert mod.val == 1 and mod.msg == "1"\n',
+    )

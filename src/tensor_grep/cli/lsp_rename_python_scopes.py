@@ -1424,18 +1424,26 @@ class _ScopedPythonSpanCollector:
                         self.failed = True
                         return
                     line_no = node.lineno - 1
-                    if not (0 <= line_no < len(self.lines)):
+                    if (
+                        not (0 <= line_no < len(self.lines))
+                        or node.lineno != node.end_lineno
+                        or node.end_col_offset is None
+                    ):
                         self.failed = True
                         return
                     start_cp = _utf8_byte_col_to_cp(self.lines[line_no], node.col_offset)
-                    if start_cp is None:
+                    end_cp = _utf8_byte_col_to_cp(self.lines[line_no], node.end_col_offset)
+                    if start_cp is None or end_cp is None:
                         self.failed = True
                         return
-                    span = (start_cp, start_cp + len(self.symbol))
+                    span = (start_cp, end_cp)
                     if span in self.name_tokens_by_line.get(line_no, ()) or (
                         self.lines[line_no][span[0] : span[1]] == self.symbol
                     ):
                         self._add_span(line_no, span)
+                    else:
+                        self.failed = True
+                        return
             if (
                 isinstance(node.ctx, ast.Load)
                 and node.id in self.binding.target_module_aliases

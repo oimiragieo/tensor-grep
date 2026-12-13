@@ -126,14 +126,23 @@ def _collect_python_spans(
                     def_spans.setdefault(line_no, []).append(span)
         elif isinstance(node, ast.Name) and node.id == symbol:
             line_no = node.lineno - 1
-            if 0 <= line_no < len(lines):
-                start_cp = _utf8_byte_col_to_cp(lines[line_no], node.col_offset)
-                if start_cp is not None:
-                    end_cp = start_cp + len(symbol)
-                    if (start_cp, end_cp) in name_tokens_by_line.get(line_no, ()) or lines[line_no][
-                        start_cp:end_cp
-                    ] == symbol:
-                        ref_spans.setdefault(line_no, []).append((start_cp, end_cp))
+            if (
+                not (0 <= line_no < len(lines))
+                or node.lineno != node.end_lineno
+                or node.end_col_offset is None
+            ):
+                return None
+            start_cp = _utf8_byte_col_to_cp(lines[line_no], node.col_offset)
+            end_cp = _utf8_byte_col_to_cp(lines[line_no], node.end_col_offset)
+            if start_cp is None or end_cp is None:
+                return None
+            span = (start_cp, end_cp)
+            if span in name_tokens_by_line.get(line_no, ()) or (
+                lines[line_no][span[0] : span[1]] == symbol
+            ):
+                ref_spans.setdefault(line_no, []).append(span)
+            else:
+                return None
         elif isinstance(node, ast.Attribute) and node.attr == symbol:
             resolved = _find_python_attr_name_span(node, lines, tokens, symbol)
             if resolved is not None:
