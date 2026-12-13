@@ -433,7 +433,7 @@ pub fn execute_ast_test_core(
         .orchestration_hints
         .get("backend_hints")
         .and_then(|v| v.as_object());
-    let empty_rule_ids = workflow_rules::empty_rule_ids(data);
+    let empty_rule_ids = workflow_rules::empty_rule_ids(&orchestrator.root_dir, data)?;
 
     let mut rule_case_groups: HashMap<(Vec<String>, String), Vec<BatchTestSnippet>> =
         HashMap::new();

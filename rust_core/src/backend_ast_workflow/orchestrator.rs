@@ -320,11 +320,9 @@ impl AstWorkflowOrchestrator {
                 continue;
             }
 
-            let mtime = entry.metadata()?.modified()?;
-            let ns = mtime.duration_since(SystemTime::UNIX_EPOCH)?.as_nanos() as u64;
+            let (content, ns) = read_confined_yaml_under_root(&self.root_dir, path)?;
             meta.insert(path.to_string_lossy().to_string(), ns);
 
-            let content = fs::read_to_string(path)?;
             let mut payload: serde_yaml::Value = serde_yaml::from_str(&content)?;
             payload.apply_merge()?;
 
@@ -533,11 +531,9 @@ impl AstWorkflowOrchestrator {
                 continue;
             }
 
-            let mtime = entry.metadata()?.modified()?;
-            let ns = mtime.duration_since(SystemTime::UNIX_EPOCH)?.as_nanos() as u64;
+            let (content, ns) = read_confined_yaml_under_root(&self.root_dir, path)?;
             meta.insert(path.to_string_lossy().to_string(), ns);
 
-            let content = fs::read_to_string(path)?;
             let payload: serde_yaml::Value = serde_yaml::from_str(&content)?;
 
             let raw_cases = payload
@@ -880,6 +876,92 @@ fn collect_any_member_patterns_json(any_arr: &[serde_json::Value]) -> Option<Vec
     (!out.is_empty()).then_some(out)
 }
 
+const MAX_CONFINED_YAML_BYTES: u64 = 16 * 1024 * 1024;
+
+pub(super) fn read_confined_yaml_under_root(root_dir: &Path, path: &Path) -> Result<(String, u64)> {
+    use std::io::Read as _;
+    use std::path::Component;
+
+    let canonical_root = fs::canonicalize(root_dir)
+        .with_context(|| format!("Failed to canonicalize project root {}", root_dir.display()))?;
+    let clean_root = PathBuf::from(crate::clean_windows_extended_path(&canonical_root));
+
+    let rel = if path.is_absolute() {
+        let clean_path = PathBuf::from(crate::clean_windows_extended_path(path));
+        clean_path
+            .strip_prefix(&clean_root)
+            .or_else(|_| path.strip_prefix(&canonical_root))
+            .or_else(|_| path.strip_prefix(root_dir))
+            .map(Path::to_path_buf)
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "Refusing YAML read outside project root {}: {}",
+                    canonical_root.display(),
+                    path.display()
+                )
+            })?
+    } else {
+        path.to_path_buf()
+    };
+
+    let mut normal_parts: Vec<&std::ffi::OsStr> = Vec::new();
+    for component in rel.components() {
+        match component {
+            Component::Normal(part) => normal_parts.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                anyhow::bail!(
+                    "Refusing escaping YAML path under project root {}: {}",
+                    canonical_root.display(),
+                    path.display()
+                );
+            }
+        }
+    }
+    let Some((file_name, parent_parts)) = normal_parts.split_last() else {
+        anyhow::bail!(
+            "Refusing empty YAML file path under {}",
+            canonical_root.display()
+        );
+    };
+
+    let mut dir = crate::safe_write::AnchoredDirectory::open(&canonical_root)?;
+    for part in parent_parts {
+        dir = dir.open_child(part).with_context(|| {
+            format!(
+                "Refusing symlink/junction or inaccessible parent directory while reading {}",
+                path.display()
+            )
+        })?;
+    }
+    let file = dir.open_regular_file(file_name).with_context(|| {
+        format!(
+            "Refusing symlink/non-regular or inaccessible YAML file {}",
+            path.display()
+        )
+    })?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("Failed to stat opened YAML file {}", path.display()))?;
+    let mtime_ns = meta
+        .modified()?
+        .duration_since(SystemTime::UNIX_EPOCH)?
+        .as_nanos() as u64;
+    let mut bytes = Vec::new();
+    file.take(MAX_CONFINED_YAML_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("Failed to read YAML file {}", path.display()))?;
+    if bytes.len() as u64 > MAX_CONFINED_YAML_BYTES {
+        anyhow::bail!(
+            "YAML file exceeds {MAX_CONFINED_YAML_BYTES} byte limit: {}",
+            path.display()
+        );
+    }
+    let content = String::from_utf8(bytes)
+        .with_context(|| format!("Invalid UTF-8 in YAML file {}", path.display()))?;
+    Ok((content, mtime_ns))
+}
+
 /// The member patterns a rule must be matched against. For a composite rule
 /// (`patterns` non-empty) the members are authoritative and `pattern` is the
 /// first member; a single-pattern rule yields exactly one member.
@@ -976,4 +1058,111 @@ fn verify_authenticated_project_cache(content: &[u8], mac_key: &[u8; 32]) -> Opt
     mac.update(&payload_bytes);
     mac.verify_slice(&expected).ok()?;
     Some(envelope.payload)
+}
+
+#[cfg(test)]
+mod confined_yaml_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn swap_dir_with_external_link(target: &Path, outside: &Path) -> bool {
+        fs::remove_dir_all(target).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside, target).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            std::process::Command::new("cmd")
+                .args([
+                    "/c",
+                    "mklink",
+                    "/J",
+                    &target.to_string_lossy(),
+                    &outside.to_string_lossy(),
+                ])
+                .output()
+                .is_ok_and(|o| o.status.success())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (target, outside);
+            false
+        }
+    }
+
+    fn cleanup_external_link(target: &Path) {
+        #[cfg(windows)]
+        let _ = std::process::Command::new("cmd")
+            .args(["/c", "rmdir", &target.to_string_lossy()])
+            .output();
+        #[cfg(unix)]
+        let _ = fs::remove_file(target);
+    }
+
+    #[test]
+    fn discover_rules_and_tests_from_entries_refuse_post_enumeration_parent_swap() {
+        let dir = tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(
+            outside.join("r1.yml"),
+            "id: escaped-rule\nlanguage: python\npattern: secret(x)\n",
+        )
+        .unwrap();
+        fs::write(
+            outside.join("t1.yml"),
+            "id: escaped-test\nruleId: escaped-rule\ninvalid:\n  - secret(1)\n",
+        )
+        .unwrap();
+
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(repo.join("rules")).unwrap();
+        fs::create_dir_all(repo.join("tests")).unwrap();
+        let cfg_path = repo.join("sgconfig.yml");
+        fs::write(
+            &cfg_path,
+            "ruleDirs: [rules]\ntestDirs: [tests]\nlanguage: python\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("rules/r1.yml"),
+            "id: r1\nlanguage: python\npattern: alpha\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("tests/t1.yml"),
+            "id: t1\nruleId: r1\ninvalid:\n  - alpha\n",
+        )
+        .unwrap();
+
+        let orch = AstWorkflowOrchestrator::new_from(None, &repo).unwrap();
+        let cfg = orch.load_config().unwrap();
+        let rule_entries: Vec<_> = walkdir::WalkDir::new(repo.join("rules"))
+            .into_iter()
+            .map(|e| e.map_err(anyhow::Error::from))
+            .collect();
+        let test_entries: Vec<_> = walkdir::WalkDir::new(repo.join("tests"))
+            .into_iter()
+            .map(|e| e.map_err(anyhow::Error::from))
+            .collect();
+
+        if !swap_dir_with_external_link(&repo.join("rules"), &outside) {
+            return;
+        }
+        let rule_err = orch
+            .discover_rules_from_entries(&cfg, rule_entries)
+            .expect_err("discover_rules_from_entries must refuse swapped parent link");
+        cleanup_external_link(&repo.join("rules"));
+        assert!(format!("{rule_err:#}").contains("Refusing"));
+
+        if !swap_dir_with_external_link(&repo.join("tests"), &outside) {
+            return;
+        }
+        let test_err = orch
+            .discover_tests_from_entries(test_entries)
+            .expect_err("discover_tests_from_entries must refuse swapped parent link");
+        cleanup_external_link(&repo.join("tests"));
+        assert!(format!("{test_err:#}").contains("Refusing"));
+    }
 }

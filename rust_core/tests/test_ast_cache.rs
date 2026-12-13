@@ -601,3 +601,77 @@ fn test_c3_f9_discover_tests_fails_closed_on_non_json_yaml_key_without_writing_c
         "partial project cache must not be written when test conversion fails"
     );
 }
+
+#[test]
+fn test_c3_f9_native_empty_rule_ids_and_yaml_discovery_refuse_post_enumeration_parent_swap() {
+    use tensor_grep_rs::backend_ast_workflow::{execute_ast_test_core, AstWorkflowOrchestrator};
+
+    let dir = tempdir().unwrap();
+    let outside = dir.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(
+        outside.join("empty.yml"),
+        "id: escaped-empty\nlanguage: python\npattern: \"\"\n",
+    )
+    .unwrap();
+
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(repo.join("rules")).unwrap();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    let cfg = repo.join("sgconfig.yml");
+    fs::write(
+        &cfg,
+        "ruleDirs: [rules]\ntestDirs: [tests]\nlanguage: python\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("rules/empty.yml"),
+        "id: local-empty\nlanguage: python\npattern: \"\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/t1.yml"),
+        "id: t1\nruleId: escaped-empty\ninvalid:\n  - alpha\n",
+    )
+    .unwrap();
+
+    let cfg_str = cfg.to_string_lossy().to_string();
+    let orch = AstWorkflowOrchestrator::new(Some(&cfg_str)).unwrap();
+    let data = orch.load_project_data().unwrap();
+
+    // Swap `repo/rules` AFTER discovery with a symlink or Windows NTFS junction to `outside`.
+    let rules_dir = repo.join("rules");
+    fs::remove_dir_all(&rules_dir).unwrap();
+    #[cfg(unix)]
+    let swapped = std::os::unix::fs::symlink(&outside, &rules_dir).is_ok();
+    #[cfg(windows)]
+    let swapped = std::process::Command::new("cmd")
+        .args([
+            "/c",
+            "mklink",
+            "/J",
+            &rules_dir.to_string_lossy(),
+            &outside.to_string_lossy(),
+        ])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !swapped {
+        return;
+    }
+
+    let backend = tensor_grep_rs::backend_ast::AstBackend::new();
+    let mut out = Vec::new();
+    let err = execute_ast_test_core(&orch, &data, &backend, &mut out)
+        .expect_err("execute_ast_test_core / empty_rule_ids must refuse swapped parent junction");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("symlink") || msg.contains("junction") || msg.contains("Refusing"),
+        "unexpected error: {msg}"
+    );
+
+    // Cleanup junction cleanly on Windows before tempdir drop.
+    #[cfg(windows)]
+    let _ = std::process::Command::new("cmd")
+        .args(["/c", "rmdir", &rules_dir.to_string_lossy()])
+        .output();
+}
