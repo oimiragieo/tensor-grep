@@ -6,7 +6,8 @@ use grep_matcher::Matcher as _;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use std::sync::{Arc, Mutex};
 use tensor_grep_rs::native_search::{
-    effective_ignore_case_many, render_native_matched_line_bytes,
+    build_native_matcher, effective_ignore_case_many,
+    render_native_matched_line_bytes_with_matcher,
     run_native_fixed_multi_pattern_search_with_stats, NativeOutputTarget,
 };
 
@@ -92,8 +93,10 @@ pub(super) fn collect_native_multi_pattern_matches(
     combined_config.track_binary_match_paths = structured_output;
     combined_config.output_target = NativeOutputTarget::Buffer(Arc::new(Mutex::new(Vec::new())));
     let original_replace = combined_config.replace.take();
-    let mut replace_config = combined_config.clone();
-    replace_config.replace = original_replace.clone();
+    let replace_matcher = original_replace
+        .as_ref()
+        .map(|_| build_native_matcher(&combined_config))
+        .transpose()?;
 
     let stats = execute_native_search(combined_config.clone()).map_err(|err| {
         exit_on_native_multi_pattern_ceiling_refusal(err, json_output, &refusal_path)
@@ -117,8 +120,13 @@ pub(super) fn collect_native_multi_pattern_matches(
                     .position(|matcher| matcher.is_match(&matched.raw).unwrap_or(false))
             });
             let pattern_text = pattern_id.map(|id| patterns[id].clone());
-            let rendered_raw = if original_replace.is_some() {
-                render_native_matched_line_bytes(&replace_config, &matched.raw)?.into_owned()
+            let rendered_raw = if let Some(matcher) = replace_matcher.as_ref() {
+                render_native_matched_line_bytes_with_matcher(
+                    matcher,
+                    original_replace.as_deref(),
+                    &matched.raw,
+                )?
+                .into_owned()
             } else {
                 matched.raw
             };
@@ -647,5 +655,38 @@ mod tests {
         assert!(matches.is_empty());
         assert_eq!(incomplete_paths, Some(0));
         assert_eq!(binary_match_files, 1);
+    }
+
+    #[test]
+    fn multi_pattern_word_boundary_replace_matches_non_word_leading_patterns() {
+        let dir = tempfile::tempdir().expect("fixture directory must be created");
+        let text = dir.path().join("tags.html");
+        std::fs::write(
+            &text,
+            b"  <img src=\"a.png\">\n  <p>ok</p>\n  a<img src=\"b.png\">\n  <imgx>\n",
+        )
+        .expect("text fixture must be written");
+        let config = NativeSearchConfig {
+            pattern: "<img".to_string(),
+            paths: vec![text],
+            word_boundary: true,
+            replace: Some("X".to_string()),
+            json: true,
+            ..NativeSearchConfig::default()
+        };
+
+        let (matches, incomplete_paths, binary_match_files) =
+            collect_native_multi_pattern_matches(&["<img".to_string(), "<p".to_string()], config)
+                .expect("multi-pattern word-boundary replace search must complete");
+
+        assert_eq!(incomplete_paths, Some(0));
+        assert_eq!(binary_match_files, 0);
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0].line, 1);
+        assert_eq!(matches[0].text.as_deref(), Some("  X src=\"a.png\">"));
+        assert_eq!(matches[0].pattern_id, Some(0));
+        assert_eq!(matches[1].line, 2);
+        assert_eq!(matches[1].text.as_deref(), Some("  X>ok</p>"));
+        assert_eq!(matches[1].pattern_id, Some(1));
     }
 }

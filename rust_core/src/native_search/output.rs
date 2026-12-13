@@ -11,9 +11,13 @@ pub(super) fn search_file_collect_matches_with_searcher(
     let mut matches = Vec::new();
     let mut sink = BinaryAwareSink::new(Bytes(|line_number, line| {
         let trimmed_line = strip_native_line_terminator(line);
-        let rendered_bytes = render_matched_line_bytes(config, trimmed_line)
-            .map_err(sink_io_error)?
-            .into_owned();
+        let rendered_bytes = render_native_matched_line_bytes_with_matcher(
+            matcher,
+            config.replace.as_deref(),
+            trimmed_line,
+        )
+        .map_err(sink_io_error)?
+        .into_owned();
         matches.push(NativeSearchMatch {
             path: path_buf.clone(),
             line_number: Some(line_number),
@@ -51,9 +55,13 @@ pub(super) fn search_file_ndjson_with_searcher(
     let search_path = display_search_path(&config.paths);
     let mut sink = BinaryAwareSink::new(Bytes(|line_number, line| {
         let trimmed_line = strip_native_line_terminator(line);
-        let rendered_bytes = render_matched_line_bytes(config, trimmed_line)
-            .map_err(sink_io_error)?
-            .into_owned();
+        let rendered_bytes = render_native_matched_line_bytes_with_matcher(
+            matcher,
+            config.replace.as_deref(),
+            trimmed_line,
+        )
+        .map_err(sink_io_error)?
+        .into_owned();
         let matched = NativeSearchMatch {
             path: path_buf.clone(),
             line_number: Some(line_number),

@@ -291,6 +291,9 @@ pub(super) fn search_file_streaming_standard_sequential(
     let mut builder = StandardBuilder::new();
     builder.path(config.with_filename);
     builder.only_matching(config.only_matching);
+    if let Some(replace) = &config.replace {
+        builder.replacement(Some(replace.as_bytes().to_vec()));
+    }
 
     let mut printer = builder.build_no_color(writer);
     let mut searcher = build_searcher(config, config.line_number);
@@ -351,9 +354,13 @@ pub(super) fn search_file_streaming_plain_sequential(
     let mut searcher = build_searcher(config, true);
     let mut sink = BinaryAwareSink::new(Bytes(|line_number, line| {
         let trimmed_line = strip_native_line_terminator(line);
-        let rendered_bytes = render_matched_line_bytes(config, trimmed_line)
-            .map_err(sink_io_error)?
-            .into_owned();
+        let rendered_bytes = render_native_matched_line_bytes_with_matcher(
+            matcher,
+            config.replace.as_deref(),
+            trimmed_line,
+        )
+        .map_err(sink_io_error)?
+        .into_owned();
         append_standard_match_bytes(
             &mut pending_output,
             config,
@@ -1020,9 +1027,13 @@ pub(super) fn search_chunk(
             contents,
             Bytes(|line_number, line| {
                 let trimmed_line = strip_native_line_terminator(line);
-                let rendered_bytes = render_matched_line_bytes(config, trimmed_line)
-                    .map_err(sink_io_error)?
-                    .into_owned();
+                let rendered_bytes = render_native_matched_line_bytes_with_matcher(
+                    matcher,
+                    config.replace.as_deref(),
+                    trimmed_line,
+                )
+                .map_err(sink_io_error)?
+                .into_owned();
                 matches.push(NativeSearchMatch {
                     path: path_buf.clone(),
                     line_number: Some(first_line_number + line_number - 1),

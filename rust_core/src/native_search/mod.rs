@@ -2,7 +2,7 @@ use aho_corasick::{AhoCorasick, MatchKind};
 use anyhow::{anyhow, Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
-use grep_matcher::LineTerminator;
+use grep_matcher::{Captures as _, LineTerminator, Matcher as _};
 use grep_printer::StandardBuilder;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::sinks::Bytes;
@@ -14,7 +14,6 @@ use ignore::{overrides::OverrideBuilder, WalkBuilder, WalkState};
 use memchr::{memchr, memchr_iter};
 use memmap2::MmapOptions;
 use rayon::prelude::*;
-use regex::RegexBuilder as OutputRegexBuilder;
 use serde::Serialize;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -312,52 +311,8 @@ fn search_path_error_is_broken_pipe(err: &anyhow::Error) -> bool {
         .any(|io_err| io_err.kind() == io::ErrorKind::BrokenPipe)
 }
 
-fn render_output_text<'a>(config: &NativeSearchConfig, text: &'a str) -> Result<Cow<'a, str>> {
-    let Some(replacement) = &config.replace else {
-        return Ok(Cow::Borrowed(text));
-    };
-
-    let patterns = effective_patterns(config);
-    let mut pattern = if patterns.len() == 1 {
-        if config.fixed_strings {
-            regex::escape(patterns[0])
-        } else {
-            patterns[0].to_string()
-        }
-    } else {
-        patterns
-            .iter()
-            .map(|pat| {
-                if config.fixed_strings {
-                    regex::escape(pat)
-                } else {
-                    format!("(?:{pat})")
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("|")
-    };
-    if config.word_boundary {
-        pattern = format!(r"\b(?:{pattern})\b");
-    }
-
-    let regex = OutputRegexBuilder::new(&pattern)
-        .case_insensitive(effective_ignore_case_many(
-            &patterns,
-            config.ignore_case,
-            config.smart_case,
-        ))
-        .build()
-        .with_context(|| {
-            format!(
-                "failed to compile native replace pattern '{}'",
-                config.pattern
-            )
-        })?;
-
-    Ok(Cow::Owned(
-        regex.replace_all(text, replacement.as_str()).into_owned(),
-    ))
+pub fn build_native_matcher(config: &NativeSearchConfig) -> Result<RegexMatcher> {
+    build_matcher(config)
 }
 
 /// Strip AT MOST the single trailing `\n` line terminator from a raw matched line's bytes --
@@ -371,34 +326,49 @@ fn strip_native_line_terminator(line: &[u8]) -> &[u8] {
     line.strip_suffix(b"\n").unwrap_or(line)
 }
 
-/// Produce the exact bytes to write for a matched line in plain-text (non-JSON) output,
-/// applying `--replace` only when the line is valid UTF-8 (the regex substitution machinery in
-/// `render_output_text` is `str`-based). A line that is not valid UTF-8 passes through
-/// completely unmodified -- `--replace` combined with binary/Latin-1 content has no
-/// well-defined substitution semantics, and the pre-fix code path lossily corrupted that
-/// content before a replacement was ever attempted, so there is no existing byte-identical
-/// contract this narrows.
-fn render_matched_line_bytes<'a>(
-    config: &NativeSearchConfig,
+/// Produce the exact bytes to write for a matched line using a precompiled `RegexMatcher`,
+/// applying `--replace` only when the line is valid UTF-8. A line that is not valid UTF-8
+/// passes through completely unmodified -- `--replace` combined with binary/Latin-1 content has
+/// no well-defined substitution semantics.
+pub fn render_native_matched_line_bytes_with_matcher<'a>(
+    matcher: &RegexMatcher,
+    replacement: Option<&str>,
     raw: &'a [u8],
 ) -> Result<Cow<'a, [u8]>> {
-    if config.replace.is_none() {
+    let Some(replacement) = replacement else {
+        return Ok(Cow::Borrowed(raw));
+    };
+    if std::str::from_utf8(raw).is_err() {
         return Ok(Cow::Borrowed(raw));
     }
-    match std::str::from_utf8(raw) {
-        Ok(text) => match render_output_text(config, text)? {
-            Cow::Borrowed(_) => Ok(Cow::Borrowed(raw)),
-            Cow::Owned(owned) => Ok(Cow::Owned(owned.into_bytes())),
-        },
-        Err(_) => Ok(Cow::Borrowed(raw)),
-    }
+
+    let mut caps = matcher
+        .new_captures()
+        .context("failed to allocate native replace captures")?;
+    let mut dst = Vec::with_capacity(raw.len());
+    matcher
+        .replace_with_captures(raw, &mut caps, &mut dst, |caps, dst| {
+            caps.interpolate(
+                |name| matcher.capture_index(name),
+                raw,
+                replacement.as_bytes(),
+                dst,
+            );
+            true
+        })
+        .context("failed to apply native replacement")?;
+    Ok(Cow::Owned(dst))
 }
 
 pub fn render_native_matched_line_bytes<'a>(
     config: &NativeSearchConfig,
     raw: &'a [u8],
 ) -> Result<Cow<'a, [u8]>> {
-    render_matched_line_bytes(config, raw)
+    if config.replace.is_none() {
+        return Ok(Cow::Borrowed(raw));
+    }
+    let matcher = build_matcher(config)?;
+    render_native_matched_line_bytes_with_matcher(&matcher, config.replace.as_deref(), raw)
 }
 
 /// Render matched line bytes for JSON/NDJSON output the same way real `rg --json` does
@@ -631,11 +601,16 @@ impl ParallelWalkWorker {
         let path_buf = path.to_path_buf();
         let path_display = path.display().to_string();
         let output_buffer = &mut self.output_buffer;
+        let matcher = &self.matcher;
         let mut sink = BinaryAwareSink::new(Bytes(|line_number, line| {
             let trimmed_line = strip_native_line_terminator(line);
-            let rendered_bytes = render_matched_line_bytes(&self.config, trimmed_line)
-                .map_err(sink_io_error)?
-                .into_owned();
+            let rendered_bytes = render_native_matched_line_bytes_with_matcher(
+                matcher,
+                self.config.replace.as_deref(),
+                trimmed_line,
+            )
+            .map_err(sink_io_error)?
+            .into_owned();
             append_standard_match_bytes(
                 output_buffer,
                 &self.config,
