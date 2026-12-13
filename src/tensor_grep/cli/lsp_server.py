@@ -936,13 +936,30 @@ def _workspace_edit_for_symbol(
     position: Position,
     new_name: str,
 ) -> WorkspaceEdit | None:
-    resolved = _symbol_and_range_for_position(ls, uri, position)
+    # Audit MED (edit-outside-workspace): confine every rename edit — external provider OR
+    # native — to the resolved workspace root, so a rename can never write to a file outside it.
+    try:
+        target_path = _uri_to_path(uri)
+    except (OSError, ValueError):
+        return None
+    workspace_root = _resolve_repo_root(target_path)
+    open_buffers = lsp_rename_spans.collect_open_buffers(
+        list(ls.documents_cache.items()), _uri_to_path, workspace_root
+    )
+    cached_text = _lru_get(ls.documents_cache, uri)
+    if cached_text is not None:
+        try:
+            resolved = _word_range_at_position(cast(str, cached_text), position, ls)
+        except UnicodeEncodeError:
+            return None
+    else:
+        confined_read = lsp_rename_spans.read_confined_file_text(target_path, workspace_root)
+        if confined_read is None:
+            return None
+        resolved = _word_range_at_position(confined_read[1], position, ls)
     if resolved is None:
         return None
     symbol, _ = resolved
-    # Audit MED (edit-outside-workspace): confine every rename edit — external provider OR
-    # native — to the resolved workspace root, so a rename can never write to a file outside it.
-    workspace_root = _resolve_repo_root(_uri_to_path(uri))
     if ls.provider_mode != "native":
         deadline_monotonic = repo_map._lsp_operation_deadline()
         client = _external_client_for_uri(ls, uri, deadline_monotonic=deadline_monotonic)
@@ -979,9 +996,6 @@ def _workspace_edit_for_symbol(
     current_repo_map = _get_repo_map(ls, uri)
     defs_payload = repo_map.build_symbol_defs_from_map(current_repo_map, symbol)
     refs_payload = repo_map.build_symbol_refs_from_map(current_repo_map, symbol)
-    open_buffers = lsp_rename_spans.collect_open_buffers(
-        list(ls.documents_cache.items()), _uri_to_path, workspace_root
-    )
     rename_plan = lsp_rename_spans.build_native_rename_plan(
         workspace_root=workspace_root,
         current_repo_map=current_repo_map,

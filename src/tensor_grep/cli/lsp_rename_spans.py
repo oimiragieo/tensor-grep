@@ -67,13 +67,13 @@ class NativeRenamePlan:
     spans_by_file: dict[str, dict[int, list[tuple[int, int]]]]
 
 
-def read_confined_file_text(
+def _read_confined_file_text_with_raw_size(
     raw_path: str | Path,
     root_resolved: Path,
     *,
     max_bytes: int | None = None,
-) -> tuple[Path, str] | None:
-    """Open *raw_path* once without symlink following, enforcing confinement and byte caps."""
+) -> tuple[Path, str, int] | None:
+    """Open *raw_path* once without symlink following, returning ``(opened, text, raw_bytes)``."""
     byte_limit = MAX_RENAME_FILE_BYTES if max_bytes is None else max_bytes
     if byte_limit < 0:
         return None
@@ -101,11 +101,25 @@ def read_confined_file_text(
         if len(raw_bytes) > byte_limit:
             return None
         text = raw_bytes.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
-        return (opened, text)
+        return (opened, text, len(raw_bytes))
     except (OSError, UnicodeDecodeError, ValueError):
         return None
     finally:
         os.close(fd)
+
+
+def read_confined_file_text(
+    raw_path: str | Path,
+    root_resolved: Path,
+    *,
+    max_bytes: int | None = None,
+) -> tuple[Path, str] | None:
+    """Open *raw_path* once without symlink following, enforcing confinement and byte caps."""
+    result = _read_confined_file_text_with_raw_size(raw_path, root_resolved, max_bytes=max_bytes)
+    if result is None:
+        return None
+    opened, text, _raw_size = result
+    return (opened, text)
 
 
 def _is_definition_entry(entry: dict[str, Any]) -> bool:
@@ -146,7 +160,10 @@ def _collect_tree_sitter_spans(
     if parser is None:
         return None
 
-    source_bytes = source_text.encode("utf-8")
+    try:
+        source_bytes = source_text.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
     tree = parser.parse(source_bytes)
     if tree is None or tree.root_node is None or tree.root_node.has_error:
         return None
@@ -282,8 +299,13 @@ def _consume_doc_budget(
     *,
     file_limit: int,
     remaining_bytes: list[int],
+    raw_bytes: int | None = None,
 ) -> bool:
-    doc_bytes = len(text.encode("utf-8"))
+    try:
+        encoded_bytes = len(text.encode("utf-8"))
+    except UnicodeEncodeError:
+        return False
+    doc_bytes = max(raw_bytes, encoded_bytes) if raw_bytes is not None else encoded_bytes
     if doc_bytes > file_limit or doc_bytes > remaining_bytes[0]:
         return False
     remaining_bytes[0] -= doc_bytes
@@ -329,11 +351,15 @@ def _load_confined_doc(
     if remaining_bytes[0] < 0:
         return None, True
     read_limit = min(file_limit, remaining_bytes[0])
-    read_result = read_confined_file_text(pre_resolved, root_resolved, max_bytes=read_limit)
+    read_result = _read_confined_file_text_with_raw_size(
+        pre_resolved, root_resolved, max_bytes=read_limit
+    )
     if read_result is None:
         return None, True
-    opened, text = read_result
-    if not _consume_doc_budget(text, file_limit=file_limit, remaining_bytes=remaining_bytes):
+    opened, text, raw_size = read_result
+    if not _consume_doc_budget(
+        text, file_limit=file_limit, remaining_bytes=remaining_bytes, raw_bytes=raw_size
+    ):
         return None, True
     doc = ConfinedDocument(resolved_path=opened, uri=opened.as_uri(), text=text)
     docs_by_resolved[str(opened)] = doc

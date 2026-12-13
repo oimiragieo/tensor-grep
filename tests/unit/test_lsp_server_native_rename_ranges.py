@@ -843,3 +843,122 @@ def test_read_confined_file_text_and_rename_enforce_byte_limits(
         )
         is None
     )
+
+
+def test_native_rename_refuses_global_with_local_import_or_match_capture_fail_closed(
+    tmp_path: Path,
+) -> None:
+    ws_import = tmp_path / "ws_global_import"
+    ws_import.mkdir()
+    assert (
+        _rename_raw(
+            ws_import,
+            {
+                "service.py": (
+                    "def issue(x):\n"
+                    "    return x + 1\n\n"
+                    "def mutate():\n"
+                    "    global issue\n"
+                    "    import math as issue\n"
+                    "    return issue\n"
+                ),
+            },
+            ("service.py", 0, 4),
+            "create",
+        )
+        is None
+    )
+
+    ws_match = tmp_path / "ws_global_match"
+    ws_match.mkdir()
+    assert (
+        _rename_raw(
+            ws_match,
+            {
+                "service.py": (
+                    "def issue(x):\n"
+                    "    return x + 1\n\n"
+                    "def mutate(val):\n"
+                    "    global issue\n"
+                    "    match val:\n"
+                    "        case issue:\n"
+                    "            return issue\n"
+                ),
+            },
+            ("service.py", 0, 4),
+            "create",
+        )
+        is None
+    )
+
+
+def test_native_rename_enforces_aggregate_limit_on_raw_crlf_disk_bytes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensor_grep.cli import lsp_rename_spans
+
+    ws = tmp_path / "ws_crlf_budget"
+    ws.mkdir()
+    (ws / "pyproject.toml").write_text("[project]\nname='demo'\nversion='0.1.0'\n", "utf-8")
+    # Two CRLF files whose raw disk bytes sum to 93 (> 92) while LF-normalized bytes sum to 88 (<= 92).
+    # Pre-fix: file 1 deducts 31 LF bytes (leaving 61 >= 60 raw bytes for file 2), so 93 raw bytes pass!
+    svc_raw = b"def issue(x):\r\n    return x + 1\r\n"  # 33 raw bytes, 31 LF bytes
+    cons_raw = (
+        b"from service import issue\r\nresult = issue(1)\r\n# pad1234567\r\n"  # 60 raw, 57 LF
+    )
+    assert len(svc_raw) + len(cons_raw) == 93
+    assert len(svc_raw.replace(b"\r\n", b"\n")) + len(cons_raw.replace(b"\r\n", b"\n")) == 88
+    svc_path = ws / "service.py"
+    cons_path = ws / "consumer.py"
+    svc_path.write_bytes(svc_raw)
+    cons_path.write_bytes(cons_raw)
+
+    monkeypatch.setattr(lsp_rename_spans, "MAX_RENAME_FILE_BYTES", 256)
+    monkeypatch.setattr(lsp_rename_spans, "MAX_RENAME_TOTAL_BYTES", 92)
+
+    server = TensorGrepLSPServer("test", "v1")
+    svc_uri = svc_path.resolve().as_uri()
+    edit = rename(
+        server,
+        RenameParams(
+            text_document=TextDocumentIdentifier(uri=svc_uri),
+            position=Position(line=0, character=4),
+            new_name="create",
+        ),
+    )
+    assert edit is None
+
+
+def test_native_rename_fails_closed_on_unpaired_surrogate_in_open_buffer(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='demo'\nversion='0.1.0'\n", "utf-8")
+    svc_path = tmp_path / "service.py"
+    svc_path.write_text("def issue(x):\n    return x + 1\n", encoding="utf-8")
+    bad_path = tmp_path / "bad_buf.py"
+    bad_path.write_text("x = 1\n", encoding="utf-8")
+
+    server = TensorGrepLSPServer("test", "v1")
+    svc_uri = _open(server, svc_path)
+    did_open(
+        server,
+        DidOpenTextDocumentParams(
+            text_document=TextDocumentItem(
+                uri=bad_path.resolve().as_uri(),
+                language_id="python",
+                version=1,
+                text="def helper():\n    return '\ud800'\n",
+            )
+        ),
+    )
+
+    edit = rename(
+        server,
+        RenameParams(
+            text_document=TextDocumentIdentifier(uri=svc_uri),
+            position=Position(line=0, character=4),
+            new_name="create",
+        ),
+    )
+    assert edit is None

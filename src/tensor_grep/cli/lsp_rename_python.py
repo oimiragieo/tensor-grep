@@ -42,7 +42,10 @@ def _is_confined_path(candidate: Path, root_resolved: Path) -> bool:
 
 
 def _utf8_byte_col_to_cp(line_text: str, byte_col: int) -> int | None:
-    line_bytes = line_text.encode("utf-8")
+    try:
+        line_bytes = line_text.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
     if byte_col < 0 or byte_col > len(line_bytes):
         return None
     try:
@@ -507,7 +510,7 @@ def _analyze_import_from(
                     return False
                 line_no, span = resolved_span
                 state.import_spans.setdefault(line_no, []).append(span)
-                if alias.asname is None or alias.asname == symbol:
+                if alias.asname is None:
                     state.target_bare_bound = True
             else:
                 if not _workspace_module_exists(
@@ -786,8 +789,13 @@ class _ScopedPythonSpanCollector:
             )
             return
         if isinstance(stmt, ast.Global):
-            if self.binding.target_bare_bound and self.symbol in stmt.names:
-                self._collect_global_name_spans(stmt)
+            tracked_globals = set(self.binding.target_module_aliases) | {
+                parts[0] for parts in self.binding.target_dotted_modules if parts
+            }
+            if self.binding.target_bare_bound:
+                tracked_globals.add(self.symbol)
+            if any(name in tracked_globals for name in stmt.names):
+                self.failed = True
             return
         if isinstance(
             stmt, (ast.Import, ast.ImportFrom, ast.Nonlocal, ast.Pass, ast.Break, ast.Continue)
@@ -1047,34 +1055,6 @@ class _ScopedPythonSpanCollector:
         if attr_path is not None and attr_path in self.binding.target_dotted_modules:
             return attr_path[0] not in shadowed
         return False
-
-    def _collect_global_name_spans(self, stmt: ast.Global) -> None:
-        if stmt.end_lineno is None or stmt.end_col_offset is None:
-            self.failed = True
-            return
-        start_line = stmt.lineno - 1
-        end_line = stmt.end_lineno - 1
-        if not (0 <= start_line < len(self.lines) and 0 <= end_line < len(self.lines)):
-            self.failed = True
-            return
-        start_cp = _utf8_byte_col_to_cp(self.lines[start_line], stmt.col_offset)
-        end_cp = _utf8_byte_col_to_cp(self.lines[end_line], stmt.end_col_offset)
-        if start_cp is None or end_cp is None:
-            self.failed = True
-            return
-        stmt_start = (stmt.lineno, start_cp)
-        stmt_end = (stmt.end_lineno, end_cp)
-        matched = False
-        for tok_type, tok_str, tok_start, tok_end in self.tokens:
-            if tok_start < stmt_start:
-                continue
-            if tok_end > stmt_end:
-                break
-            if tok_type == tokenize.NAME and tok_str == self.symbol and tok_start[0] == tok_end[0]:
-                self._add_span(tok_start[0] - 1, (tok_start[1], tok_end[1]))
-                matched = True
-        if not matched:
-            self.failed = True
 
 
 def plan_python_workspace_rename(
