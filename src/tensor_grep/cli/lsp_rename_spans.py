@@ -52,7 +52,7 @@ _JS_TS_KEYWORDS = frozenset(
     "package private protected public".split()
 )
 _TS_KW_RAW = """
-.rs: as async await break const continue crate dyn else enum extern false fn for if impl in let loop
+.rs: as async await break const continue crate dyn else enum extern false fn for gen if impl in let loop
 match mod move mut pub ref return self Self static struct super trait true type unsafe use where
 while abstract become box do final macro override priv try typeof unsized virtual yield
 .go: break case chan const continue default defer else fallthrough for func go goto if import

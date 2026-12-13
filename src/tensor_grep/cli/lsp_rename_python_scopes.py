@@ -380,6 +380,23 @@ def _stmt_maybe_class_bindings(stmt: ast.stmt) -> set[str]:
     return bound
 
 
+def _is_dynamic_namespace_expr(expr: ast.expr) -> bool:
+    if isinstance(expr, ast.Attribute) and expr.attr == "__dict__":
+        return True
+    if isinstance(expr, ast.Call):
+        if isinstance(expr.func, ast.Name) and expr.func.id in {"globals", "locals", "vars"}:
+            return True
+        if isinstance(expr.func, ast.Attribute) and expr.func.attr in {"globals", "locals", "vars"}:
+            return True
+    return False
+
+
+def _const_str(node: ast.expr) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    return None
+
+
 @dataclass
 class _ModuleBindingState:
     import_spans: dict[int, list[tuple[int, int]]]
@@ -863,8 +880,49 @@ class _ScopedPythonSpanCollector:
                 self._add_span(*resolved)
             self._walk_expr(node.value, shadowed, base_enclosing)
             return
+        if isinstance(node, ast.Subscript):
+            key = _const_str(node.slice)
+            if (
+                key is not None
+                and key in {self.symbol, self._check_new_name}
+                and _is_dynamic_namespace_expr(node.value)
+            ):
+                self.failed = True
+                return
+        elif isinstance(node, ast.Call) and self._is_dynamic_symbol_call(node):
+            self.failed = True
+            return
         for child in ast.iter_child_nodes(node):
             self._walk_expr(child, shadowed, base_enclosing)
+
+    def _is_dynamic_symbol_call(self, node: ast.Call) -> bool:
+        targets = {self.symbol}
+        if self._check_new_name is not None:
+            targets.add(self._check_new_name)
+        func_name = (
+            node.func.id
+            if isinstance(node.func, ast.Name)
+            else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
+        )
+        if func_name in {"getattr", "hasattr", "setattr", "delattr"} and len(node.args) >= 2:
+            if _const_str(node.args[1]) in targets:
+                return True
+        if (
+            isinstance(node.func, ast.Attribute)
+            and func_name in {"get", "pop", "setdefault", "__getitem__"}
+            and _is_dynamic_namespace_expr(node.func.value)
+            and node.args
+            and _const_str(node.args[0]) in targets
+        ):
+            return True
+        if func_name in {"patch", "object", "setattr", "attrgetter"}:
+            for arg in node.args:
+                val = _const_str(arg)
+                if val is not None and (
+                    val in targets or any(val.endswith(f".{t}") for t in targets)
+                ):
+                    return True
+        return False
 
     def _is_verified_target_attr(self, value: ast.expr, shadowed: frozenset[str]) -> bool:
         if isinstance(value, ast.Name):

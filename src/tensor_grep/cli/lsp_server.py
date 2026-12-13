@@ -1187,6 +1187,7 @@ def _resolve_native_rename_plan(
     if snap is None:
         return None
     workspace_root, open_buffers, target_doc, symbol, req_line, req_span = snap
+    _invalidate_repo_map_cache(ls, uri)
     current_repo_map = _get_repo_map(ls, uri)
     lookup_symbols = [symbol]
     if target_doc.resolved_path.suffix.lower() in {".php", ".phtml"}:

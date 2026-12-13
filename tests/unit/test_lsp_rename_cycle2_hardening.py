@@ -918,3 +918,102 @@ def test_c2_b4_r9_nfc_symbol_java_multi_u_escape_and_open_buffer_byte_budget(
         )
         is None
     )
+
+
+def test_c2_b4_r10_dynamic_globals_lookup_stale_repo_map_and_rust_2024_gen(tmp_path: Path) -> None:
+    # 1. Dynamic string reflection lookups (`globals()["old"]()`, `getattr(mod, "old")`) fail closed,
+    # while ordinary string literals remain preserved.
+    ws_dyn = tmp_path / "py_globals"
+    ws_dyn.mkdir()
+    assert (
+        _rename_raw(
+            ws_dyn,
+            {"demo.py": 'def old():\n    return 1\n\nval = globals()["old"]()\n'},
+            ("demo.py", 0, 4),
+            "fresh",
+        )
+        is None
+    )
+    ws_getattr = tmp_path / "py_getattr"
+    ws_getattr.mkdir()
+    assert (
+        _rename_raw(
+            ws_getattr,
+            {
+                "demo.py": "def old():\n    return 1\n",
+                "use.py": 'import demo\nval = getattr(demo, "old")()\n',
+            },
+            ("demo.py", 0, 4),
+            "fresh",
+        )
+        is None
+    )
+    ws_str_ok = tmp_path / "py_plain_str"
+    ws_str_ok.mkdir()
+    applied = _rename(
+        ws_str_ok,
+        {"demo.py": 'def old():\n    return "old"\n\nval = old()\n'},
+        ("demo.py", 0, 4),
+        "fresh",
+    )
+    assert applied["demo.py"] == 'def fresh():\n    return "old"\n\nval = fresh()\n'
+
+    # 2. Newly created unopened consumer file on disk after caching repo_map must be included.
+    ws_stale = tmp_path / "stale_map"
+    ws_stale.mkdir()
+    (ws_stale / "pyproject.toml").write_text("[project]\nname='demo'\nversion='0.1.0'\n", "utf-8")
+    svc = ws_stale / "service.py"
+    svc_text = "def old():\n    return 1\n"
+    svc.write_text(svc_text, encoding="utf-8")
+
+    server = TensorGrepLSPServer("test", "v1")
+    svc_uri = svc.resolve().as_uri()
+    did_open(
+        server,
+        DidOpenTextDocumentParams(
+            text_document=TextDocumentItem(
+                uri=svc_uri, language_id="python", version=1, text=svc_text
+            )
+        ),
+    )
+    # Prime the repo_map cache with only service.py.
+    prepare_rename(
+        server,
+        PrepareRenameParams(
+            text_document=TextDocumentIdentifier(uri=svc_uri),
+            position=Position(line=0, character=4),
+        ),
+    )
+    # Create an unopened consumer.py on disk after the cache was primed.
+    consumer = ws_stale / "consumer.py"
+    consumer_text = "from service import old\nval = old()\n"
+    consumer.write_text(consumer_text, encoding="utf-8")
+
+    edit = rename(
+        server,
+        RenameParams(
+            text_document=TextDocumentIdentifier(uri=svc_uri),
+            position=Position(line=0, character=4),
+            new_name="fresh",
+        ),
+    )
+    assert edit is not None
+    updated = _apply_workspace_edit(
+        edit, {svc_uri: svc_text, consumer.resolve().as_uri(): consumer_text}
+    )
+    assert updated[svc_uri] == "def fresh():\n    return 1\n"
+    assert updated[consumer.resolve().as_uri()] == "from service import fresh\nval = fresh()\n"
+
+    # 3. Rust 2024 reserved keyword `gen` must be rejected.
+    ws_rs = tmp_path / "rs_gen"
+    ws_rs.mkdir()
+    assert (
+        _rename_raw(
+            ws_rs,
+            {"main.rs": "fn old() {}\nfn main() { old(); }\n"},
+            ("main.rs", 0, 3),
+            "gen",
+            language_id="rust",
+        )
+        is None
+    )
