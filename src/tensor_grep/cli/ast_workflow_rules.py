@@ -21,6 +21,7 @@ without a partial-initialization ImportError.
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import os
 import re
@@ -90,7 +91,11 @@ def _load_ast_project_data(
 
     root_dir = resolved_config.parent
     cache_dir = ast_workflows._get_cache_dir(root_dir)
-    cache_file = cache_dir / "project_data_v6.json"
+    if resolved_config.name == "sgconfig.yml":
+        cache_file = cache_dir / "project_data_v6.json"
+    else:
+        config_hash = hashlib.sha256(str(resolved_config).encode("utf-8")).hexdigest()[:16]
+        cache_file = cache_dir / f"project_data_v6_{config_hash}.json"
 
     # Check unified cache
     if cache_file.exists():
@@ -112,6 +117,63 @@ def _load_ast_project_data(
                     != ast_workflows._PROJECT_DATA_CACHE_SCHEMA_VERSION
                 ):
                     still_valid = False
+
+                if still_valid:
+                    cached_cfg_path = cached_data.get("config_path")
+                    try:
+                        resolved_cached_path = (
+                            Path(cached_cfg_path).resolve()
+                            if isinstance(cached_cfg_path, str) and cached_cfg_path
+                            else None
+                        )
+                    except (OSError, ValueError, TypeError):
+                        resolved_cached_path = None
+                    if resolved_cached_path is None or os.path.normcase(
+                        str(resolved_cached_path)
+                    ) != os.path.normcase(str(resolved_config)):
+                        still_valid = False
+
+                if still_valid:
+                    current_sha256 = hashlib.sha256(resolved_config.read_bytes()).hexdigest()
+                    if cached_data.get("config_sha256") != current_sha256:
+                        still_valid = False
+
+                if still_valid:
+                    cached_project_cfg = cached_data.get("project_cfg")
+                    if not isinstance(cached_project_cfg, dict):
+                        still_valid = False
+                    else:
+                        raw_cfg = ast_workflows._load_yaml_dict(resolved_config)
+                        current_rule_dirs = ast_workflows._normalize_string_list(
+                            raw_cfg.get("ruleDirs"), ["rules"]
+                        )
+                        current_test_dirs = ast_workflows._normalize_string_list(
+                            raw_cfg.get("testDirs"), ["tests"]
+                        )
+                        current_language = normalize_ast_language(
+                            raw_cfg.get("language") or "python"
+                        )
+                        cached_rule_dirs = ast_workflows._normalize_string_list(
+                            cached_project_cfg["ruleDirs"]
+                            if "ruleDirs" in cached_project_cfg
+                            else cached_project_cfg.get("rule_dirs"),
+                            ["rules"],
+                        )
+                        cached_test_dirs = ast_workflows._normalize_string_list(
+                            cached_project_cfg["testDirs"]
+                            if "testDirs" in cached_project_cfg
+                            else cached_project_cfg.get("test_dirs"),
+                            ["tests"],
+                        )
+                        cached_language = normalize_ast_language(
+                            cached_project_cfg.get("language") or "python"
+                        )
+                        if (
+                            cached_rule_dirs != current_rule_dirs
+                            or cached_test_dirs != current_test_dirs
+                            or cached_language != current_language
+                        ):
+                            still_valid = False
 
                 # Validation 2: Rule files
                 rule_files = validation.get("rule_files", {})

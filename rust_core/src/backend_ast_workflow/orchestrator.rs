@@ -50,17 +50,48 @@ impl AstWorkflowOrchestrator {
         })
     }
 
-    pub fn load_config(&self) -> Result<AstProjectConfig> {
-        let content =
-            fs::read_to_string(&self.config_path).context("Failed to read sgconfig.yml")?;
+    fn canonical_config_path_string(&self) -> Result<String> {
+        let canonical = fs::canonicalize(&self.config_path)
+            .with_context(|| format!("Failed to canonicalize config {:?}", self.config_path))?;
+        Ok(crate::clean_windows_extended_path(&canonical))
+    }
+
+    fn cache_filename(&self) -> String {
+        use sha2::{Digest, Sha256};
+
+        let canonical = self
+            .canonical_config_path_string()
+            .unwrap_or_else(|_| crate::clean_windows_extended_path(&self.config_path));
+        if Path::new(&canonical)
+            .file_name()
+            .and_then(|name| name.to_str())
+            == Some("sgconfig.yml")
+        {
+            return "project_data_v6.json".to_string();
+        }
+        let digest = format!("{:x}", Sha256::digest(canonical.as_bytes()));
+        format!("project_data_v6_{}.json", &digest[..16])
+    }
+
+    pub fn load_config_with_identity(&self) -> Result<(AstProjectConfig, String, String)> {
+        use sha2::{Digest, Sha256};
+
+        let raw_bytes = fs::read(&self.config_path).context("Failed to read sgconfig.yml")?;
+        let canonical_config_path = self.canonical_config_path_string()?;
+        let config_sha256 = format!("{:x}", Sha256::digest(&raw_bytes));
+        let content = std::str::from_utf8(&raw_bytes).context("Failed to read sgconfig.yml")?;
         let mut value: serde_yaml::Value =
-            serde_yaml::from_str(&content).context("Failed to parse sgconfig.yml")?;
+            serde_yaml::from_str(content).context("Failed to parse sgconfig.yml")?;
         value
             .apply_merge()
             .context("Failed to parse sgconfig.yml")?;
         let config: AstProjectConfig =
             serde_yaml::from_value(value).context("Failed to parse sgconfig.yml")?;
-        Ok(config)
+        Ok((config, canonical_config_path, config_sha256))
+    }
+
+    pub fn load_config(&self) -> Result<AstProjectConfig> {
+        Ok(self.load_config_with_identity()?.0)
     }
 
     pub fn get_cache_dir(&self) -> PathBuf {
@@ -68,7 +99,7 @@ impl AstWorkflowOrchestrator {
     }
 
     pub fn get_cache_file(&self) -> PathBuf {
-        self.get_cache_dir().join("project_data_v6.json")
+        self.get_cache_dir().join(self.cache_filename())
     }
 
     fn confine_subdir(&self, rel: &str) -> Result<PathBuf> {
@@ -135,6 +166,16 @@ impl AstWorkflowOrchestrator {
         // members and severity/message. Rebuild from source (callers treat
         // Ok(None) as a cache miss).
         if data.cache_schema_version != PROJECT_DATA_V6_SCHEMA_VERSION {
+            return Ok(None);
+        }
+
+        let (current_cfg, current_config_path, current_config_sha256) =
+            self.load_config_with_identity()?;
+        let current_project_cfg = serde_json::to_value(&current_cfg)?;
+        if data.config_path != current_config_path
+            || data.config_sha256 != current_config_sha256
+            || data.project_cfg != current_project_cfg
+        {
             return Ok(None);
         }
 
@@ -364,10 +405,11 @@ impl AstWorkflowOrchestrator {
             crate::machine_key::derive_domain_mac_key(&canonical_root, b"ast-project-cache-v6")
                 .ok_or_else(|| anyhow::anyhow!("machine HMAC key unavailable for AST cache"))?;
         let content = serialize_authenticated_project_cache(data, &mac_key)?;
+        let cache_filename = self.cache_filename();
         crate::safe_write::AnchoredDirectory::open(&self.root_dir)?
             .open_or_create_child(std::ffi::OsStr::new(".tg_cache"))?
             .open_or_create_child(std::ffi::OsStr::new("ast"))?
-            .target(std::ffi::OsStr::new("project_data_v6.json"))?
+            .target(std::ffi::OsStr::new(&cache_filename))?
             .publish_atomic(&content)
             .map_err(|failure| failure.error)?;
         Ok(())
@@ -449,7 +491,7 @@ impl AstWorkflowOrchestrator {
             return Ok(cached);
         }
 
-        let config = self.load_config()?;
+        let (config, config_path, config_sha256) = self.load_config_with_identity()?;
         let (rule_specs, rule_files_meta) = self.discover_rules(&config)?;
         let (test_data, test_files_meta) = self.discover_tests(&config)?;
         let (candidate_files, tree_dirs_meta) = self.discover_files(&config)?;
@@ -468,6 +510,8 @@ impl AstWorkflowOrchestrator {
                 tree_dirs: tree_dirs_meta,
             },
             cache_schema_version: PROJECT_DATA_V6_SCHEMA_VERSION,
+            config_path,
+            config_sha256,
         };
 
         self.save_cache(&data)?;

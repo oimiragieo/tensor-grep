@@ -37,14 +37,11 @@ fn default_language() -> String {
 }
 
 /// Schema discriminator for the persisted project cache
-/// (`.tg_cache/ast/project_data_v6.json`). Bumped to 2 by M16: a legacy cache
-/// carries `AstRuleSpec` records WITHOUT `patterns`/`severity`/`message`
-/// (composites were dropped at discovery and metadata never survived), so an
-/// mtime-fresh legacy cache would keep serving rule truths that disagree with
-/// the source YAML. Any cache whose discriminator is absent/old is REBUILT from
-/// source (`load_cache` returns None -> `load_project_data` rediscovers),
-/// following the index.rs INDEX_FORMAT_VERSION bump precedent (format 4 -> 5).
-const PROJECT_DATA_V6_SCHEMA_VERSION: u32 = 2;
+/// (`.tg_cache/ast/project_data_v6*.json`). Bumped to 3 by C3-F3: caches now
+/// carry `config_path` and `config_sha256` identity so alternate configs never
+/// cross-contaminate. Any cache whose discriminator is absent/old is REBUILT
+/// from source (`load_cache` returns None -> `load_project_data` rediscovers).
+const PROJECT_DATA_V6_SCHEMA_VERSION: u32 = 3;
 
 /// Version of caches written before the M16 schema bump (or by anything that
 /// omits the field). Deliberately NOT the current version, so a legacy cache
@@ -97,6 +94,12 @@ pub struct ProjectDataV6 {
     /// Cache schema discriminator; see `PROJECT_DATA_V6_SCHEMA_VERSION`.
     #[serde(default = "default_project_data_schema_version")]
     pub cache_schema_version: u32,
+    /// Canonicalized config path cleaned via `clean_windows_extended_path`.
+    #[serde(default)]
+    pub config_path: String,
+    /// Lowercase hex SHA-256 of the raw config file bytes.
+    #[serde(default)]
+    pub config_sha256: String,
 }
 
 pub struct AstWorkflowOrchestrator {
@@ -207,9 +210,21 @@ impl ResidentAstWorker {
             self.orchestrator = Some(orchestrator);
         } else {
             let orch = self.orchestrator.as_ref().unwrap();
-            if orch.load_cache()?.is_none() {
-                let data = orch.load_project_data()?;
-                self.update_data(data);
+            match orch.load_cache()? {
+                Some(cached) => {
+                    let in_memory_matches = self.data.as_ref().is_some_and(|current| {
+                        current.config_path == cached.config_path
+                            && current.config_sha256 == cached.config_sha256
+                            && current.project_cfg == cached.project_cfg
+                    });
+                    if !in_memory_matches {
+                        self.update_data(cached);
+                    }
+                }
+                None => {
+                    let data = orch.load_project_data()?;
+                    self.update_data(data);
+                }
             }
         }
 

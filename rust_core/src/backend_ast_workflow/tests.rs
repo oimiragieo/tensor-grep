@@ -261,6 +261,8 @@ mod tests {
                 tree_dirs: HashMap::new(),
             },
             cache_schema_version: PROJECT_DATA_V6_SCHEMA_VERSION,
+            config_path: String::new(),
+            config_sha256: String::new(),
         };
         let mut lang_to_files: HashMap<String, Vec<PathBuf>> = HashMap::new();
         lang_to_files.insert("python".to_string(), vec![file_path]);
@@ -343,6 +345,8 @@ mod tests {
                 tree_dirs: HashMap::new(),
             },
             cache_schema_version: PROJECT_DATA_V6_SCHEMA_VERSION,
+            config_path: String::new(),
+            config_sha256: String::new(),
         };
         let mut lang_to_files: HashMap<String, Vec<PathBuf>> = HashMap::new();
         lang_to_files.insert("python".to_string(), vec![file_path]);
@@ -407,8 +411,10 @@ mod tests {
             root_dir: dir.path().to_path_buf(),
             config_path,
         };
+        let (current_cfg, canonical_config_path, config_sha256) =
+            orchestrator.load_config_with_identity().unwrap();
         let data = ProjectDataV6 {
-            project_cfg: serde_json::json!({"language": "python"}),
+            project_cfg: serde_json::to_value(&current_cfg).unwrap(),
             rule_specs: vec![AstRuleSpec {
                 id: "r1".to_string(),
                 pattern: "foo(x)".to_string(),
@@ -426,8 +432,14 @@ mod tests {
                 tree_dirs: HashMap::new(),
             },
             cache_schema_version: PROJECT_DATA_V6_SCHEMA_VERSION,
+            config_path: canonical_config_path,
+            config_sha256,
         };
         let cache_file = orchestrator.get_cache_file();
+        assert_eq!(
+            cache_file.file_name().and_then(|s| s.to_str()),
+            Some("project_data_v6.json")
+        );
         fs::create_dir_all(cache_file.parent().unwrap()).unwrap();
         // Raw unauthenticated JSON must be rejected as a cache miss.
         fs::write(&cache_file, serde_json::to_string(&data).unwrap()).unwrap();
@@ -441,6 +453,23 @@ mod tests {
         assert_eq!(loaded.rule_specs[0].patterns.len(), 2);
         assert_eq!(loaded.rule_specs[0].severity, "high");
         assert_eq!(loaded.rule_specs[0].message, "custom message");
+
+        // Same-mtime in-place edit of sgconfig.yml must be rejected by config_sha256 / project_cfg.
+        let orig_mtime = fs::metadata(&orchestrator.config_path)
+            .unwrap()
+            .modified()
+            .unwrap();
+        fs::write(&orchestrator.config_path, "language: rust\n").unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&orchestrator.config_path)
+            .unwrap()
+            .set_modified(orig_mtime)
+            .unwrap();
+        assert!(
+            orchestrator.load_cache().unwrap().is_none(),
+            "same-mtime edit to sgconfig.yml must invalidate cache"
+        );
     }
 
     /// F4 RED (pre-fix of THIS commit): `as_str()` discarded truthy non-string
@@ -584,6 +613,8 @@ mod tests {
                 tree_dirs: HashMap::new(),
             },
             cache_schema_version: PROJECT_DATA_V6_SCHEMA_VERSION,
+            config_path: String::new(),
+            config_sha256: String::new(),
         }
     }
 
@@ -856,6 +887,202 @@ mod tests {
         assert!(
             output.contains("Scan completed. rules=1 matched_rules=1 total_matches=1"),
             "expected scan summary missing: {output}"
+        );
+    }
+
+    #[test]
+    fn test_c3_f3_alternate_configs_with_identical_mtime_never_cross_contaminate_cache() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("rules_a")).unwrap();
+        fs::create_dir(root.join("rules_b")).unwrap();
+        fs::write(
+            root.join("rules_a").join("rule_a.yml"),
+            "id: rule-a\nlanguage: python\npattern: alpha(1)\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("rules_b").join("rule_b.yml"),
+            "id: rule-b\nlanguage: python\npattern: beta(2)\n",
+        )
+        .unwrap();
+        fs::write(root.join("sample.py"), "alpha(1)\nbeta(2)\n").unwrap();
+
+        let a_cfg = root.join("a.yml");
+        let b_cfg = root.join("b.yml");
+        fs::write(
+            &a_cfg,
+            "ruleDirs: [rules_a]\ntestDirs: []\nlanguage: python\n",
+        )
+        .unwrap();
+        fs::write(
+            &b_cfg,
+            "ruleDirs: [rules_b]\ntestDirs: []\nlanguage: python\n",
+        )
+        .unwrap();
+
+        let shared_mtime = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&a_cfg)
+            .unwrap()
+            .set_modified(shared_mtime)
+            .unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&b_cfg)
+            .unwrap()
+            .set_modified(shared_mtime)
+            .unwrap();
+
+        let run_scan = |cfg_name: &str| -> (AstWorkflowOrchestrator, String) {
+            let orch = AstWorkflowOrchestrator::new_from(Some(cfg_name), root).unwrap();
+            let data = orch.load_project_data().unwrap();
+            let mut lang_to_files: HashMap<String, Vec<PathBuf>> = HashMap::new();
+            for path_str in &data.candidate_files {
+                let path = PathBuf::from(path_str);
+                for lang in &["python", "javascript", "typescript", "rust"] {
+                    if file_matches_language(&path, lang) {
+                        lang_to_files
+                            .entry((*lang).to_string())
+                            .or_default()
+                            .push(path.clone());
+                    }
+                }
+            }
+            let backend = AstBackend::new();
+            let mut out = Vec::new();
+            let ok =
+                execute_ast_scan_core(&orch, &data, &backend, &lang_to_files, &mut out).unwrap();
+            assert!(ok);
+            (orch, String::from_utf8(out).unwrap())
+        };
+
+        // First run creates `.tg_cache/ast`; stabilize root mtime before A -> B -> A check.
+        let (orch_a0, out_a0) = run_scan("a.yml");
+        assert!(
+            out_a0.contains("[scan] rule=rule-a lang=python matches=1 files=1"),
+            "run A0 unexpected: {out_a0}"
+        );
+        let a_cache = orch_a0.get_cache_file();
+        let (_, out_a1) = run_scan("a.yml");
+        assert!(
+            out_a1.contains("[scan] rule=rule-a lang=python matches=1 files=1"),
+            "run A1 unexpected: {out_a1}"
+        );
+        let a_cache_mtime1 = fs::metadata(&a_cache).unwrap().modified().unwrap();
+
+        let (orch_b, out_b) = run_scan("b.yml");
+        assert!(
+            out_b.contains("[scan] rule=rule-b lang=python matches=1 files=1"),
+            "run B must execute rule-b, not cached rule-a: {out_b}"
+        );
+        assert!(
+            !out_b.contains("rule=rule-a"),
+            "run B must not execute rule-a: {out_b}"
+        );
+        let b_cache = orch_b.get_cache_file();
+        assert_ne!(
+            a_cache, b_cache,
+            "a.yml and b.yml must use distinct cache files"
+        );
+
+        let (orch_a2, out_a2) = run_scan("a.yml");
+        assert!(
+            out_a2.contains("[scan] rule=rule-a lang=python matches=1 files=1"),
+            "run A2 unexpected: {out_a2}"
+        );
+        let a_cache_mtime2 = fs::metadata(&a_cache).unwrap().modified().unwrap();
+        assert_eq!(
+            a_cache_mtime1, a_cache_mtime2,
+            "run A2 should hit warm cache"
+        );
+        assert!(orch_a2.load_cache().unwrap().is_some());
+
+        let a_bytes = fs::read(&a_cache).unwrap();
+        fs::write(&b_cache, a_bytes).unwrap();
+        assert!(
+            orch_b.load_cache().unwrap().is_none(),
+            "copying a.yml cache onto b.yml cache path must be rejected"
+        );
+    }
+
+    #[test]
+    fn test_c3_f3_resident_worker_switches_and_reloads_same_mtime_configs() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("rules_a")).unwrap();
+        fs::create_dir(root.join("rules_b")).unwrap();
+        fs::write(
+            root.join("rules_a").join("rule_a.yml"),
+            "id: rule-a\nlanguage: python\npattern: alpha(1)\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("rules_b").join("rule_b.yml"),
+            "id: rule-b\nlanguage: python\npattern: beta(2)\n",
+        )
+        .unwrap();
+        fs::write(root.join("sample.py"), "alpha(1)\nbeta(2)\n").unwrap();
+
+        let a_cfg = root.join("a.yml");
+        let b_cfg = root.join("b.yml");
+        fs::write(
+            &a_cfg,
+            "ruleDirs: [rules_a]\ntestDirs: []\nlanguage: python\n",
+        )
+        .unwrap();
+        fs::write(
+            &b_cfg,
+            "ruleDirs: [rules_b]\ntestDirs: []\nlanguage: python\n",
+        )
+        .unwrap();
+
+        let shared_mtime = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        for cfg in [&a_cfg, &b_cfg] {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(cfg)
+                .unwrap()
+                .set_modified(shared_mtime)
+                .unwrap();
+        }
+
+        let mut worker = ResidentAstWorker::new();
+        worker
+            .ensure_project(Some(a_cfg.to_str().unwrap()))
+            .unwrap();
+        assert_eq!(worker.data.as_ref().unwrap().rule_specs[0].id, "rule-a");
+
+        worker
+            .ensure_project(Some(b_cfg.to_str().unwrap()))
+            .unwrap();
+        assert_eq!(worker.data.as_ref().unwrap().rule_specs[0].id, "rule-b");
+
+        worker
+            .ensure_project(Some(a_cfg.to_str().unwrap()))
+            .unwrap();
+        assert_eq!(worker.data.as_ref().unwrap().rule_specs[0].id, "rule-a");
+
+        // Same-mtime in-place edit of a.yml to point to rules_b must invalidate worker state too.
+        fs::write(
+            &a_cfg,
+            "ruleDirs: [rules_b]\ntestDirs: []\nlanguage: python\n",
+        )
+        .unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&a_cfg)
+            .unwrap()
+            .set_modified(shared_mtime)
+            .unwrap();
+        worker
+            .ensure_project(Some(a_cfg.to_str().unwrap()))
+            .unwrap();
+        assert_eq!(
+            worker.data.as_ref().unwrap().rule_specs[0].id,
+            "rule-b",
+            "same-mtime edit to a.yml must refresh ResidentAstWorker data"
         );
     }
 }

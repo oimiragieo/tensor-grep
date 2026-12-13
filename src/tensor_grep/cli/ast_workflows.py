@@ -207,7 +207,7 @@ def _get_cache_dir(root_dir: Path) -> Path:
 # `rule_specs` WITHOUT composite members and severity/message even when
 # mtime-fresh, so both sides reject (rebuild from source) on mismatch. Bump
 # BOTH constants together whenever the persisted rule-spec schema changes.
-_PROJECT_DATA_CACHE_SCHEMA_VERSION = 2
+_PROJECT_DATA_CACHE_SCHEMA_VERSION = 3
 
 
 def _ast_search_backend_error(

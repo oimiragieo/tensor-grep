@@ -153,8 +153,8 @@ def _write_cache_payload(root: Path, extra: dict[str, object]) -> None:
         "project_cfg": {
             "config_path": str(root / "sgconfig.yml"),
             "root_dir": str(root),
-            "rule_dirs": [],
-            "test_dirs": [],
+            "rule_dirs": ["rules"],
+            "test_dirs": ["tests"],
             "language": "python",
         },
         "rule_specs": [
@@ -176,26 +176,101 @@ def _write_cache_payload(root: Path, extra: dict[str, object]) -> None:
 
 
 @pytest.mark.parametrize(
-    "extra, expected_severity",
+    "extra_builder, expected_severity",
     [
-        # Legacy schema (no cache_schema_version): REBUILT from source, so the
-        # fresh severity wins over the stale cache value. RED (pre-fix): the
-        # mtime-fresh legacy cache was served with "stale".
-        ({}, "high"),
-        # Current schema: served (mtime-fresh, version matches), so "stale" wins.
-        ({"cache_schema_version": 2}, "stale"),
+        # Legacy schemas (no cache_schema_version, or v2): REBUILT from source,
+        # so the fresh severity wins over the stale cache value.
+        (lambda _cfg: {}, "high"),
+        (lambda _cfg: {"cache_schema_version": 2}, "high"),
+        # Current v3 schema with matching identity: served, so "stale" wins.
+        (
+            lambda cfg: {
+                "cache_schema_version": 3,
+                "config_path": str(cfg.resolve()),
+                "config_sha256": __import__("hashlib").sha256(cfg.read_bytes()).hexdigest(),
+            },
+            "stale",
+        ),
     ],
 )
 def test_load_ast_project_data_schema_gate(
-    tmp_path: Path, extra: dict[str, object], expected_severity: str
+    tmp_path: Path, extra_builder, expected_severity: str
 ) -> None:
     _write_project(tmp_path, _RULE_WITH_SEVERITY)
-    _write_cache_payload(tmp_path, extra)
+    cfg = tmp_path / "sgconfig.yml"
+    _write_cache_payload(tmp_path, extra_builder(cfg))
 
     _project_cfg, rule_specs, _files, _test_data, _hints = ast_workflows._load_ast_project_data(
-        str(tmp_path / "sgconfig.yml")
+        str(cfg)
     )
     assert rule_specs[0]["severity"] == expected_severity
+
+
+def test_c3_f3_python_load_ast_project_data_isolates_alternate_configs(tmp_path: Path) -> None:
+    import hashlib
+    import os
+
+    a_cfg = tmp_path / "a.yml"
+    b_cfg = tmp_path / "b.yml"
+    a_cfg.write_text("ruleDirs:\n  - rules_a\ntestDirs: []\nlanguage: python\n", encoding="utf-8")
+    b_cfg.write_text("ruleDirs:\n  - rules_b\ntestDirs: []\nlanguage: python\n", encoding="utf-8")
+    (tmp_path / "rules_a").mkdir()
+    (tmp_path / "rules_b").mkdir()
+    (tmp_path / "rules_a" / "r.yml").write_text(
+        "id: rule-a-real\nlanguage: python\npattern: alpha(1)\n", encoding="utf-8"
+    )
+    (tmp_path / "rules_b" / "r.yml").write_text(
+        "id: rule-b-real\nlanguage: python\npattern: beta(2)\n", encoding="utf-8"
+    )
+    (tmp_path / "sample.py").write_text("alpha(1)\nbeta(2)\n", encoding="utf-8")
+
+    shared_ns = 1_700_000_000_000_000_000
+    os.utime(a_cfg, ns=(shared_ns, shared_ns))
+    os.utime(b_cfg, ns=(shared_ns, shared_ns))
+
+    a_resolved = a_cfg.resolve()
+    b_resolved = b_cfg.resolve()
+    a_hash = hashlib.sha256(str(a_resolved).encode("utf-8")).hexdigest()[:16]
+    b_hash = hashlib.sha256(str(b_resolved).encode("utf-8")).hexdigest()[:16]
+
+    cache_dir = tmp_path / ".tg_cache" / "ast"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    a_payload = {
+        "cache_schema_version": 3,
+        "config_path": str(a_resolved),
+        "config_sha256": hashlib.sha256(a_resolved.read_bytes()).hexdigest(),
+        "project_cfg": {
+            "config_path": str(a_resolved),
+            "root_dir": str(tmp_path),
+            "rule_dirs": ["rules_a"],
+            "test_dirs": [],
+            "language": "python",
+        },
+        "rule_specs": [
+            {
+                "id": "rule-a-cached",
+                "pattern": "alpha(1)",
+                "language": "python",
+                "severity": "warning",
+                "message": "",
+            }
+        ],
+        "candidate_files": [],
+        "test_data": [],
+        "orchestration_hints": {},
+        "validation_metadata": {},
+    }
+    a_bytes = json.dumps(a_payload).encode("utf-8")
+    (cache_dir / f"project_data_v6_{a_hash}.json").write_bytes(a_bytes)
+    (cache_dir / f"project_data_v6_{b_hash}.json").write_bytes(a_bytes)
+
+    _a_cfg_out, a_rules, _files, _tests, _hints = ast_workflows._load_ast_project_data(str(a_cfg))
+    assert a_rules[0]["id"] == "rule-a-cached"
+
+    _b_cfg_out, b_rules, _files_b, _tests_b, _hints_b = ast_workflows._load_ast_project_data(
+        str(b_cfg)
+    )
+    assert b_rules[0]["id"] == "rule-b-real"
 
 
 def test_load_ast_project_data_rebuild_produces_composite_members(tmp_path: Path) -> None:
