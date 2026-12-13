@@ -51,6 +51,7 @@ _JS_TS_KEYWORDS = frozenset(
     "super switch this throw true try typeof var void while with yield implements interface "
     "package private protected public".split()
 )
+_JS_TS_RESTRICTED_BINDING_NAMES = frozenset({"arguments", "eval"})
 _TS_KW_RAW = """
 .rs: as async await break const continue crate dyn else enum extern false fn for gen if impl in let loop
 match mod move mut pub ref return self Self static struct super trait true type unsafe use where
@@ -490,7 +491,11 @@ def _is_valid_ts_target_name(file_path: str, new_name: str) -> bool:
         return False
     suffix = Path(file_path).suffix.lower()
     if suffix in _JS_TS_SUFFIXES:
-        return bool(_JS_TS_IDENT_RE.fullmatch(new_name) and new_name not in _JS_TS_KEYWORDS)
+        return bool(
+            _JS_TS_IDENT_RE.fullmatch(new_name)
+            and new_name not in _JS_TS_KEYWORDS
+            and new_name not in _JS_TS_RESTRICTED_BINDING_NAMES
+        )
     if not new_name.isidentifier():
         return False
     kw_set = _TS_KEYWORDS_BY_SUFFIX.get(suffix)

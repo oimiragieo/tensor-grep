@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -978,3 +979,45 @@ def test_c3_f22_rejects_python_reserved_compiler_binding_destinations(tmp_path: 
         ns: dict[str, Any] = {}
         exec(compile(applied["mod.py"], "mod.py", "exec"), ns)
         assert ns["Box"]().call() == 42
+
+
+def test_c3_f23_rejects_strict_mode_restricted_js_ts_binding_names(tmp_path: Path) -> None:
+    pytest.importorskip("tree_sitter_javascript")
+    pytest.importorskip("tree_sitter_typescript")
+
+    cases = (
+        ("mod.mjs", "export function widget() { return 1; }\nwidget();\n", (0, 16)),
+        ("mod.js", '"use strict";\nfunction widget() { return 1; }\nwidget();\n', (1, 9)),
+        ("mod.ts", "export function widget(): number { return 1; }\nwidget();\n", (0, 16)),
+    )
+    for filename, src, (line, col) in cases:
+        for bad_name in ("arguments", "eval"):
+            assert (
+                _rename_raw(
+                    tmp_path / f"bad_{filename}_{bad_name}",
+                    {filename: src},
+                    (filename, line, col),
+                    bad_name,
+                )
+                is None
+            ), f"{filename} -> {bad_name}"
+
+        ok_ws = tmp_path / f"ok_{filename}"
+        edit = _rename_raw(ok_ws, {filename: src}, (filename, line, col), "renewed")
+        assert edit is not None, filename
+        applied = _apply_workspace_edit_text(edit, {filename: src}, ok_ws)
+        assert "function renewed(" in applied[filename]
+        assert "renewed();" in applied[filename]
+        if filename.endswith((".mjs", ".js")) and shutil.which("node"):
+            out_file = ok_ws / f"checked_{filename}"
+            out_file.write_text(applied[filename], encoding="utf-8")
+            proc = subprocess.run(
+                ["node", "--check", str(out_file)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode == 0, proc.stderr
+
+    assert lsp_rename_spans._is_valid_ts_target_name("mod.go", "arguments") is True
+    assert lsp_rename_spans._is_valid_ts_target_name("lib.rs", "arguments") is True
