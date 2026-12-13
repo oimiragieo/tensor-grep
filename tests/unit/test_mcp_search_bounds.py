@@ -1000,3 +1000,29 @@ def test_select_bounded_matches_attaches_after_context_without_next_match_before
         assert actual_count == 1
         assert file_count == 1
         assert [m.text for m in selected_by_file["a.txt"]] == ["before_1", "needle_1", "after_1"]
+
+
+def test_emit_mcp_plain_search_output_preserves_incomplete_reason_under_byte_cap(monkeypatch):
+    from tensor_grep.cli import mcp_search_bounds
+
+    monkeypatch.setattr(mcp_search_bounds, "_MCP_MATCHES_MAX_BYTES", 260)
+    lines = [
+        "Found 3 matches across 1 files:",
+        "Routing: backend=RipgrepBackend",
+        "\na.txt:",
+        "  1: " + ("x" * 120),
+        "  2: " + ("y" * 120),
+        "  3: " + ("z" * 120),
+    ]
+    out = mcp_search_bounds.emit_mcp_plain_search_output(
+        lines,
+        result_incomplete=True,
+        incomplete_reason=(
+            "rg aggregate search exceeded the 10.0s timeout and was stopped; "
+            "returning partial results."
+        ),
+    )
+    assert len(out.encode("utf-8")) <= 260
+    assert mcp_search_bounds._MCP_OUTPUT_TRUNCATED_NOTICE in out
+    assert "timeout and was stopped" in out
+    assert mcp_search_bounds.mcp_plain_search_output_is_incomplete(out) is True

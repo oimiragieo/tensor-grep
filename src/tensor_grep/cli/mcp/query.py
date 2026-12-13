@@ -965,14 +965,15 @@ def tg_search(
                 _routing_summary(all_results),
             ]
 
-            if rendered_by_file:
-                rendered_match_count, rendered_file_count, plain_capped = _bounds._render_plain(
-                    output, rendered_by_file
-                )
-                if plain_capped:
-                    omitted_matches = max(0, all_results.total_matches - rendered_match_count)
-                    omitted_files = max(0, all_results.total_files - rendered_file_count)
-                    truncated = True
+            if by_file:
+                if rendered_by_file:
+                    rendered_match_count, rendered_file_count, plain_capped = _bounds._render_plain(
+                        output, rendered_by_file
+                    )
+                    if plain_capped:
+                        omitted_matches = max(0, all_results.total_matches - rendered_match_count)
+                        omitted_files = max(0, all_results.total_files - rendered_file_count)
+                        truncated = True
 
                 if truncated:
                     output.append(
@@ -996,6 +997,10 @@ def tg_search(
                 )
                 if omitted_count_files:
                     output.append(f"\n... and {omitted_count_files} more files.")
+                if scan_capped:
+                    output.append(
+                        f"\nScan capped at {normalized_max_repo_files} files; results may be incomplete."
+                    )
             elif all_results.matched_file_paths:
                 rendered_paths = all_results.matched_file_paths[:rendered_file_limit]
                 for filepath in rendered_paths:
@@ -1005,6 +1010,10 @@ def tg_search(
                 )
                 if omitted_path_files:
                     output.append(f"\n... and {omitted_path_files} more files.")
+                if scan_capped:
+                    output.append(
+                        f"\nScan capped at {normalized_max_repo_files} files; results may be incomplete."
+                    )
 
             return _bounds.emit_mcp_plain_search_output(
                 output,
