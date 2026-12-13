@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import subprocess
 import sys
 from pathlib import Path
@@ -19,7 +20,11 @@ from lsprotocol.types import (
     WorkspaceEdit,
 )
 
-from tensor_grep.cli import lsp_rename_spans
+from tensor_grep.cli import (
+    lsp_rename_python,
+    lsp_rename_python_scopes,
+    lsp_rename_spans,
+)
 from tensor_grep.cli.lsp_server import TensorGrepLSPServer, _get_repo_map, rename
 
 
@@ -452,3 +457,193 @@ def test_c2_f14_nested_def_class_and_lambda_header_walrus_shadows_enclosing_scop
         ),
     )
     assert rebind_edit is None
+
+
+def test_c2_f13_class_scoped_type_alias_preserves_class_namespace_py311_synthetic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FakeTypeVar(ast.AST):
+        _fields = ("name", "bound")
+
+    class _FakeTypeAlias(ast.stmt):
+        _fields = ("name", "type_params", "value")
+
+    monkeypatch.setattr(lsp_rename_python_scopes, "_TYPE_ALIAS_TYPE", (_FakeTypeAlias,))
+
+    source = "\n".join([
+        "from demo import old",  # 0
+        "class C:",  # 1
+        "    old = int",  # 2
+        "    A = old",  # 3: C.A -> NOT collected
+        "    B = (lambda: old)",  # 4: C.B lambda -> collected
+        "class C2:",  # 5
+        "    A = old",  # 6: forward binding C2.A -> NOT collected
+        "    old = int",  # 7
+        "class C3:",  # 8
+        "    old = int",  # 9
+        "    A_bound = old",  # 10: C3.A[T: old] bound -> NOT collected
+        "class Outer:",  # 11
+        "    old = int",  # 12
+        "    class Inner:",  # 13
+        "        A = old",  # 14: Inner.A skips Outer -> collected
+        "class C6:",  # 15
+        "    old = int",  # 16
+        "    m_bound = old",  # 17: C6.m[T: old] bound -> NOT collected
+        "    def m(self, x: old) -> old:",  # 18: x: old, -> old -> NOT collected
+        "        return old()",  # 19: body old() -> collected
+    ])
+    tree = ast.parse(source)
+
+    def _to_alias(stmt: ast.stmt, type_params: list[_FakeTypeVar] | None = None) -> _FakeTypeAlias:
+        assert isinstance(stmt, ast.Assign)
+        target = stmt.targets[0]
+        assert isinstance(target, ast.Name)
+        return _FakeTypeAlias(
+            name=target,
+            type_params=type_params or [],
+            value=stmt.value,
+            lineno=stmt.lineno,
+            col_offset=stmt.col_offset,
+        )
+
+    c_cls, c2_cls, c3_cls, outer_cls, c6_cls = tree.body[1:6]
+    assert isinstance(c_cls, ast.ClassDef)
+    assert isinstance(c2_cls, ast.ClassDef)
+    assert isinstance(c3_cls, ast.ClassDef)
+    assert isinstance(outer_cls, ast.ClassDef)
+    assert isinstance(c6_cls, ast.ClassDef)
+
+    c_cls.body[1] = _to_alias(c_cls.body[1])
+    c_cls.body[2] = _to_alias(c_cls.body[2])
+    c2_cls.body[0] = _to_alias(c2_cls.body[0])
+
+    c3_assign = c3_cls.body[1]
+    assert isinstance(c3_assign, ast.Assign)
+    c3_cls.body[1] = _FakeTypeAlias(
+        name=ast.Name(id="A", ctx=ast.Store(), lineno=c3_assign.lineno, col_offset=4),
+        type_params=[_FakeTypeVar(name="T", bound=c3_assign.value)],
+        value=ast.Name(id="list", ctx=ast.Load(), lineno=c3_assign.lineno, col_offset=4),
+        lineno=c3_assign.lineno,
+        col_offset=c3_assign.col_offset,
+    )
+
+    inner_cls = outer_cls.body[1]
+    assert isinstance(inner_cls, ast.ClassDef)
+    inner_cls.body[0] = _to_alias(inner_cls.body[0])
+
+    c6_bound_assign = c6_cls.body.pop(1)
+    assert isinstance(c6_bound_assign, ast.Assign)
+    c6_m = c6_cls.body[1]
+    assert isinstance(c6_m, ast.FunctionDef)
+    c6_m.type_params = [_FakeTypeVar(name="T", bound=c6_bound_assign.value)]  # type: ignore[attr-defined]
+
+    tokens = lsp_rename_python._python_token_stream(source)
+    assert tokens is not None
+    lines = source.split("\n")
+    name_tokens_by_line = lsp_rename_python._name_token_spans_by_line(tokens, "old")
+    binding = lsp_rename_python_scopes._ModuleBindingState(
+        import_spans={0: [(17, 20)]},
+        target_bare_bound=True,
+        disjoint_bare_bound=False,
+        has_disjoint_wildcard=False,
+        target_module_aliases=set(),
+        target_dotted_modules=set(),
+        disjoint_module_aliases=set(),
+        ambiguous_module_aliases=set(),
+    )
+    collector = lsp_rename_python_scopes._ScopedPythonSpanCollector(
+        lines=lines,
+        tokens=tokens,
+        name_tokens_by_line=name_tokens_by_line,
+        symbol="old",
+        is_target_file=False,
+        binding=binding,
+    )
+    spans = collector.collect(tree)
+    assert spans == {
+        0: [(17, 20)],
+        4: [(17, 20)],
+        14: [(12, 15)],
+        19: [(15, 18)],
+    }
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="PEP 695 requires Python 3.12+")
+def test_c2_f13_pep695_class_scoped_type_aliases_py312_plus(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "pyproject.toml").write_text("[project]\nname='demo'\nversion='0.1.0'\n", "utf-8")
+    demo_path = ws / "demo.py"
+    demo_text = "def old(): return 1\n"
+    demo_path.write_text(demo_text, encoding="utf-8")
+
+    consumer_path = ws / "consumer.py"
+    consumer_text = (
+        "from demo import old\n"
+        "class C:\n"
+        "    old = int\n"
+        "    type A = old\n"
+        "class C2:\n"
+        "    type A = old\n"
+        "    old = int\n"
+        "class C3:\n"
+        "    old = int\n"
+        "    type A[T: old] = list[T]\n"
+        "class C4:\n"
+        "    old = int\n"
+        "    class Inner:\n"
+        "        type A = old\n"
+        "class C5:\n"
+        "    old = int\n"
+        "    type A = (lambda: old)\n"
+        "class C6:\n"
+        "    old = int\n"
+        "    def m[T: old](self, x: old) -> old:\n"
+        "        return old()\n"
+    )
+    consumer_path.write_text(consumer_text, encoding="utf-8")
+
+    server = TensorGrepLSPServer("test", "v1")
+    demo_uri = demo_path.resolve().as_uri()
+    consumer_uri = consumer_path.resolve().as_uri()
+    _get_repo_map(server, demo_uri)
+
+    edit = rename(
+        server,
+        RenameParams(
+            text_document=TextDocumentIdentifier(uri=demo_uri),
+            position=Position(line=0, character=4),
+            new_name="fresh",
+        ),
+    )
+    assert edit is not None
+    applied = _apply_workspace_edit(edit, {demo_uri: demo_text, consumer_uri: consumer_text})
+    new_demo = applied[demo_uri]
+    new_consumer = applied[consumer_uri]
+
+    assert "def fresh(): return 1" in new_demo
+    assert "from demo import fresh" in new_consumer
+    assert "    type A = old\n" in new_consumer
+    assert "    type A[T: old] = list[T]\n" in new_consumer
+    assert "        type A = fresh\n" in new_consumer
+    assert "    type A = (lambda: fresh)\n" in new_consumer
+    assert "    def m[T: old](self, x: old) -> old:\n" in new_consumer
+    assert "        return fresh()\n" in new_consumer
+
+    run_dir = tmp_path / "run_ws"
+    run_dir.mkdir()
+    (run_dir / "pyproject.toml").write_text("[project]\nname='demo'\nversion='0.1.0'\n", "utf-8")
+    _write_applied_and_run_python(
+        run_dir,
+        {"demo.py": new_demo, "consumer.py": new_consumer},
+        (
+            "import consumer, demo\n"
+            "assert consumer.C.A.__value__ is int\n"
+            "assert consumer.C2.A.__value__ is int\n"
+            "assert consumer.C3.A.__type_params__[0].__bound__ is int\n"
+            "assert consumer.C4.Inner.A.__value__ is demo.fresh\n"
+            "assert consumer.C5.A.__value__() is demo.fresh\n"
+            "assert consumer.C6.m.__annotations__ == {'x': int, 'return': int}\n"
+            "assert consumer.C6().m(0) == demo.fresh()\n"
+        ),
+    )

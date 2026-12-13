@@ -425,6 +425,7 @@ class _ScopedPythonSpanCollector:
         def_enclosing_shadowed: frozenset[str],
         at_module_level: bool,
         in_class_body: bool,
+        class_annotation_shadowed: frozenset[str] | None = None,
     ) -> None:
         for stmt in stmts:
             if self.failed:
@@ -435,6 +436,7 @@ class _ScopedPythonSpanCollector:
                 def_enclosing_shadowed=def_enclosing_shadowed,
                 at_module_level=at_module_level,
                 in_class_body=in_class_body,
+                class_annotation_shadowed=class_annotation_shadowed,
             )
 
     def _walk_stmt(
@@ -445,6 +447,7 @@ class _ScopedPythonSpanCollector:
         def_enclosing_shadowed: frozenset[str],
         at_module_level: bool,
         in_class_body: bool,
+        class_annotation_shadowed: frozenset[str] | None = None,
     ) -> None:
         def walk_body(stmts: list[ast.stmt]) -> None:
             self._walk_stmt_list(
@@ -453,6 +456,7 @@ class _ScopedPythonSpanCollector:
                 def_enclosing_shadowed=def_enclosing_shadowed,
                 at_module_level=at_module_level,
                 in_class_body=in_class_body,
+                class_annotation_shadowed=class_annotation_shadowed,
             )
 
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -461,6 +465,7 @@ class _ScopedPythonSpanCollector:
                 eval_shadowed=expr_shadowed,
                 enclosing_shadowed=def_enclosing_shadowed,
                 at_module_level=at_module_level,
+                class_annotation_shadowed=class_annotation_shadowed,
             )
             return
         if isinstance(stmt, ast.ClassDef):
@@ -469,6 +474,7 @@ class _ScopedPythonSpanCollector:
                 eval_shadowed=expr_shadowed,
                 enclosing_shadowed=def_enclosing_shadowed,
                 at_module_level=at_module_level,
+                class_annotation_shadowed=class_annotation_shadowed,
             )
             return
         if isinstance(stmt, ast.Global):
@@ -528,22 +534,32 @@ class _ScopedPythonSpanCollector:
                     def_enclosing_shadowed=case_def_shadowed,
                     at_module_level=at_module_level,
                     in_class_body=in_class_body,
+                    class_annotation_shadowed=class_annotation_shadowed,
                 )
             return
         if _TYPE_ALIAS_TYPE and isinstance(stmt, _TYPE_ALIAS_TYPE):
-            tp_names = _type_param_names(stmt)
-            alias_shadowed = def_enclosing_shadowed | tp_names
-            for tp in getattr(stmt, "type_params", ()):
-                for child in ast.iter_child_nodes(tp):
-                    if isinstance(child, ast.expr):
-                        self._walk_expr(child, alias_shadowed, alias_shadowed)
+            _, direct, nested = self._walk_type_params(
+                stmt, def_enclosing_shadowed, class_annotation_shadowed
+            )
             alias_value = getattr(stmt, "value", None)
             if isinstance(alias_value, ast.expr):
-                self._walk_expr(alias_value, alias_shadowed, alias_shadowed)
+                self._walk_expr(alias_value, direct, nested)
             return
         for child in ast.iter_child_nodes(stmt):
             if isinstance(child, ast.expr):
                 self._walk_expr(child, expr_shadowed, def_enclosing_shadowed)
+
+    def _walk_type_params(
+        self, node: ast.AST, enclosing: frozenset[str], class_ann: frozenset[str] | None
+    ) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
+        tp_names = _type_param_names(node)
+        tp_enclosing = enclosing | tp_names
+        tp_direct = (enclosing if class_ann is None else class_ann) | tp_names
+        for tp in getattr(node, "type_params", ()):
+            for child in ast.iter_child_nodes(tp):
+                if isinstance(child, ast.expr):
+                    self._walk_expr(child, tp_direct, tp_enclosing)
+        return tp_names, tp_direct, tp_enclosing
 
     def _walk_pattern_exprs(
         self,
@@ -579,6 +595,7 @@ class _ScopedPythonSpanCollector:
         eval_shadowed: frozenset[str],
         enclosing_shadowed: frozenset[str],
         at_module_level: bool,
+        class_annotation_shadowed: frozenset[str] | None = None,
     ) -> None:
         if node.name == self.symbol and self.is_target_file:
             if not at_module_level:
@@ -591,24 +608,21 @@ class _ScopedPythonSpanCollector:
             self._add_span(*resolved)
             self.def_count += 1
 
-        tp_names = _type_param_names(node)
-        tp_enclosing = enclosing_shadowed | tp_names
         for dec in node.decorator_list:
             self._walk_expr(dec, eval_shadowed, enclosing_shadowed)
-        for tp in getattr(node, "type_params", ()):
-            for child in ast.iter_child_nodes(tp):
-                if isinstance(child, ast.expr):
-                    self._walk_expr(child, tp_enclosing, tp_enclosing)
+        tp_names, _, tp_enclosing = self._walk_type_params(
+            node, enclosing_shadowed, class_annotation_shadowed
+        )
+        ann_shadowed = (eval_shadowed | tp_names) if tp_names else eval_shadowed
         self._walk_arguments_outside(
             node.args,
             eval_shadowed,
             enclosing_shadowed,
-            annotation_shadowed=tp_enclosing if tp_names else eval_shadowed,
+            annotation_shadowed=ann_shadowed,
             annotation_enclosing=tp_enclosing if tp_names else enclosing_shadowed,
         )
         if node.returns is not None:
-            ret_shadowed = tp_enclosing if tp_names else eval_shadowed
-            self._walk_expr(node.returns, ret_shadowed, tp_enclosing)
+            self._walk_expr(node.returns, ann_shadowed, tp_enclosing)
 
         local_bindings, global_names = _collect_direct_body_bindings(
             node.body, include_imports=True
@@ -638,6 +652,7 @@ class _ScopedPythonSpanCollector:
         eval_shadowed: frozenset[str],
         enclosing_shadowed: frozenset[str],
         at_module_level: bool,
+        class_annotation_shadowed: frozenset[str] | None = None,
     ) -> None:
         if node.name == self.symbol and self.is_target_file:
             if not at_module_level:
@@ -650,14 +665,11 @@ class _ScopedPythonSpanCollector:
             self._add_span(*resolved)
             self.def_count += 1
 
-        tp_names = _type_param_names(node)
-        class_enclosing = enclosing_shadowed | tp_names
         for dec in node.decorator_list:
             self._walk_expr(dec, eval_shadowed, enclosing_shadowed)
-        for tp in getattr(node, "type_params", ()):
-            for child in ast.iter_child_nodes(tp):
-                if isinstance(child, ast.expr):
-                    self._walk_expr(child, class_enclosing, class_enclosing)
+        tp_names, _, class_enclosing = self._walk_type_params(
+            node, enclosing_shadowed, class_annotation_shadowed
+        )
         base_shadowed = (eval_shadowed | tp_names) if tp_names else eval_shadowed
         for base in node.bases:
             self._walk_expr(base, base_shadowed, class_enclosing)
@@ -667,6 +679,10 @@ class _ScopedPythonSpanCollector:
         # Python class bodies execute sequentially (names shadow only AFTER binding) and do NOT
         # enclose methods, lambdas, or comprehension bodies.
         tracked = self._tracked_names()
+        all_class_bindings: frozenset[str] = frozenset[str]().union(
+            *(_direct_unconditional_class_bindings(s) for s in node.body)
+        )
+        inner_annotation_shadowed = class_enclosing | all_class_bindings
         current_class_bindings: set[str] = set()
         for stmt in node.body:
             if self.failed:
@@ -705,6 +721,7 @@ class _ScopedPythonSpanCollector:
                 def_enclosing_shadowed=class_enclosing,
                 at_module_level=False,
                 in_class_body=True,
+                class_annotation_shadowed=inner_annotation_shadowed,
             )
             if self.failed:
                 return
