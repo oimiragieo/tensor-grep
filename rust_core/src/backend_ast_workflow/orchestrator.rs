@@ -118,8 +118,14 @@ impl AstWorkflowOrchestrator {
         }
 
         let joined = self.root_dir.join(relative);
-        if !joined.exists() {
-            return Ok(joined);
+        match fs::symlink_metadata(&joined) {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(joined),
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("Failed to inspect configured directory {:?}", joined)
+                });
+            }
         }
         let canonical_root = fs::canonicalize(&self.root_dir)?;
         let canonical = fs::canonicalize(&joined)?;
@@ -257,6 +263,17 @@ impl AstWorkflowOrchestrator {
         canonical.starts_with(canonical_root).then_some(canonical)
     }
 
+    fn resolve_optional_subdir(&self, rel: &str, kind: &str) -> Result<Option<PathBuf>> {
+        let dir = self.confine_subdir(rel)?;
+        match fs::metadata(&dir) {
+            Ok(_) => Ok(Some(dir)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => {
+                Err(err).with_context(|| format!("Failed to access {kind} directory {:?}", dir))
+            }
+        }
+    }
+
     pub fn discover_rules(
         &self,
         config: &AstProjectConfig,
@@ -265,43 +282,62 @@ impl AstWorkflowOrchestrator {
         let mut meta = HashMap::new();
 
         for rule_dir_rel in &config.rule_dirs {
-            let rule_dir = self.confine_subdir(rule_dir_rel)?;
-            if !rule_dir.exists() {
+            let Some(rule_dir) = self.resolve_optional_subdir(rule_dir_rel, "rule")? else {
+                continue;
+            };
+
+            let entries = walkdir::WalkDir::new(&rule_dir)
+                .into_iter()
+                .map(|entry| entry.map_err(anyhow::Error::from));
+            let (dir_specs, dir_meta) = self.discover_rules_from_entries(config, entries)?;
+            specs.extend(dir_specs);
+            meta.extend(dir_meta);
+        }
+
+        Ok((specs, meta))
+    }
+
+    pub(super) fn discover_rules_from_entries<I>(
+        &self,
+        config: &AstProjectConfig,
+        entries: I,
+    ) -> Result<(Vec<AstRuleSpec>, HashMap<String, u64>)>
+    where
+        I: IntoIterator<Item = Result<walkdir::DirEntry>>,
+    {
+        let mut specs = Vec::new();
+        let mut meta = HashMap::new();
+
+        for entry_res in entries {
+            let entry = entry_res.context("Failed to traverse rule directory")?;
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+            if ext != "yml" && ext != "yaml" {
                 continue;
             }
 
-            for entry in walkdir::WalkDir::new(rule_dir)
-                .into_iter()
-                .filter_map(|e| e.ok())
-                .filter(|e| e.file_type().is_file())
-            {
-                let path = entry.path();
-                let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
-                if ext != "yml" && ext != "yaml" {
-                    continue;
-                }
+            let mtime = entry.metadata()?.modified()?;
+            let ns = mtime.duration_since(SystemTime::UNIX_EPOCH)?.as_nanos() as u64;
+            meta.insert(path.to_string_lossy().to_string(), ns);
 
-                let mtime = entry.metadata()?.modified()?;
-                let ns = mtime.duration_since(SystemTime::UNIX_EPOCH)?.as_nanos() as u64;
-                meta.insert(path.to_string_lossy().to_string(), ns);
+            let content = fs::read_to_string(path)?;
+            let mut payload: serde_yaml::Value = serde_yaml::from_str(&content)?;
+            payload.apply_merge()?;
 
-                let content = fs::read_to_string(path)?;
-                let mut payload: serde_yaml::Value = serde_yaml::from_str(&content)?;
-                payload.apply_merge()?;
-
-                if let Some(rules) = payload.get("rules").and_then(|v| v.as_sequence()) {
-                    for (idx, item) in rules.iter().enumerate() {
-                        if let Some(spec) =
-                            self.parse_rule_item(item, &payload, config, path, Some(idx))
-                        {
-                            specs.push(spec);
-                        }
+            if let Some(rules) = payload.get("rules").and_then(|v| v.as_sequence()) {
+                for (idx, item) in rules.iter().enumerate() {
+                    if let Some(spec) =
+                        self.parse_rule_item(item, &payload, config, path, Some(idx))
+                    {
+                        specs.push(spec);
                     }
-                } else if let Some(spec) =
-                    self.parse_rule_item(&payload, &payload, config, path, None)
-                {
-                    specs.push(spec);
                 }
+            } else if let Some(spec) = self.parse_rule_item(&payload, &payload, config, path, None)
+            {
+                specs.push(spec);
             }
         }
 
@@ -363,8 +399,6 @@ impl AstWorkflowOrchestrator {
         _config: &AstProjectConfig,
     ) -> Result<(Vec<String>, HashMap<String, u64>)> {
         use ignore::WalkBuilder;
-        let mut files = Vec::new();
-        let mut dir_meta = HashMap::new();
 
         let walker = WalkBuilder::new(&self.root_dir)
             .hidden(true)
@@ -375,7 +409,24 @@ impl AstWorkflowOrchestrator {
             .build();
 
         let canonical_root = fs::canonicalize(&self.root_dir)?;
-        for entry in walker.filter_map(|e| e.ok()) {
+        self.discover_files_with(&canonical_root, walker, |path| fs::canonicalize(path))
+    }
+
+    pub(super) fn discover_files_with<I, F>(
+        &self,
+        canonical_root: &Path,
+        entries: I,
+        canonicalize_fn: F,
+    ) -> Result<(Vec<String>, HashMap<String, u64>)>
+    where
+        I: IntoIterator<Item = std::result::Result<ignore::DirEntry, ignore::Error>>,
+        F: Fn(&Path) -> std::io::Result<PathBuf>,
+    {
+        let mut files = Vec::new();
+        let mut dir_meta = HashMap::new();
+
+        for entry_res in entries {
+            let entry = entry_res.context("Failed to traverse project directory")?;
             let path = entry.path();
             let Some(ft) = entry.file_type() else {
                 continue;
@@ -388,10 +439,11 @@ impl AstWorkflowOrchestrator {
                 let ns = mtime.duration_since(SystemTime::UNIX_EPOCH)?.as_nanos() as u64;
                 dir_meta.insert(path.to_string_lossy().to_string(), ns);
             } else if ft.is_file() {
-                if let Ok(canon) = fs::canonicalize(path) {
-                    if canon.starts_with(&canonical_root) {
-                        files.push(canon.to_string_lossy().into_owned());
-                    }
+                let canon = canonicalize_fn(path).with_context(|| {
+                    format!("Failed to canonicalize discovered file {:?}", path)
+                })?;
+                if canon.starts_with(canonical_root) {
+                    files.push(canon.to_string_lossy().into_owned());
                 }
             }
         }
@@ -434,67 +486,104 @@ impl AstWorkflowOrchestrator {
         let mut meta = HashMap::new();
 
         for test_dir_rel in &config.test_dirs {
-            let test_dir = self.confine_subdir(test_dir_rel)?;
-            if !test_dir.exists() {
+            let Some(test_dir) = self.resolve_optional_subdir(test_dir_rel, "test")? else {
+                continue;
+            };
+
+            let entries = walkdir::WalkDir::new(&test_dir)
+                .into_iter()
+                .map(|entry| entry.map_err(anyhow::Error::from));
+            let (dir_tests, dir_meta) = self.discover_tests_from_entries(entries)?;
+            test_data.extend(dir_tests);
+            meta.extend(dir_meta);
+        }
+
+        Ok((test_data, meta))
+    }
+
+    pub(super) fn discover_tests_from_entries<I>(
+        &self,
+        entries: I,
+    ) -> Result<(Vec<serde_json::Value>, HashMap<String, u64>)>
+    where
+        I: IntoIterator<Item = Result<walkdir::DirEntry>>,
+    {
+        let mut test_data = Vec::new();
+        let mut meta = HashMap::new();
+
+        for entry_res in entries {
+            let entry = entry_res.context("Failed to traverse test directory")?;
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+            if ext != "yml" && ext != "yaml" {
                 continue;
             }
 
-            for entry in walkdir::WalkDir::new(test_dir)
-                .into_iter()
-                .filter_map(|e| e.ok())
-                .filter(|e| e.file_type().is_file())
-            {
-                let path = entry.path();
-                let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
-                if ext != "yml" && ext != "yaml" {
-                    continue;
-                }
+            let mtime = entry.metadata()?.modified()?;
+            let ns = mtime.duration_since(SystemTime::UNIX_EPOCH)?.as_nanos() as u64;
+            meta.insert(path.to_string_lossy().to_string(), ns);
 
-                let mtime = entry.metadata()?.modified()?;
-                let ns = mtime.duration_since(SystemTime::UNIX_EPOCH)?.as_nanos() as u64;
-                meta.insert(path.to_string_lossy().to_string(), ns);
+            let content = fs::read_to_string(path)?;
+            let payload: serde_yaml::Value = serde_yaml::from_str(&content)?;
 
-                let content = fs::read_to_string(path)?;
-                let payload: serde_yaml::Value = serde_yaml::from_str(&content)?;
+            let raw_cases = payload
+                .get("tests")
+                .and_then(|v| v.as_sequence())
+                .cloned()
+                .unwrap_or_else(|| {
+                    if payload.is_mapping() {
+                        vec![payload.clone()]
+                    } else {
+                        Vec::new()
+                    }
+                });
 
-                let raw_cases = payload
-                    .get("tests")
-                    .and_then(|v| v.as_sequence())
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        if payload.is_mapping() {
-                            vec![payload.clone()]
-                        } else {
-                            Vec::new()
-                        }
-                    });
+            let cases: Vec<serde_json::Value> = raw_cases
+                .iter()
+                .filter_map(|v| serde_json::to_value(v).ok())
+                .filter(|v| v.is_object())
+                .collect();
 
-                let cases: Vec<serde_json::Value> = raw_cases
-                    .iter()
-                    .filter_map(|v| serde_json::to_value(v).ok())
-                    .filter(|v| v.is_object())
-                    .collect();
-
-                test_data.push(serde_json::json!({
-                    "file": path.to_string_lossy().to_string(),
-                    "stem": path.file_stem().and_then(|s| s.to_str()).unwrap_or("test"),
-                    "cases": cases,
-                }));
-            }
+            test_data.push(serde_json::json!({
+                "file": path.to_string_lossy().to_string(),
+                "stem": path.file_stem().and_then(|s| s.to_str()).unwrap_or("test"),
+                "cases": cases,
+            }));
         }
 
         Ok((test_data, meta))
     }
 
     pub fn load_project_data(&self) -> Result<ProjectDataV6> {
+        self.load_project_data_with(
+            |cfg| self.discover_rules(cfg),
+            |cfg| self.discover_tests(cfg),
+            |cfg| self.discover_files(cfg),
+        )
+    }
+
+    pub(super) fn load_project_data_with<FR, FT, FF>(
+        &self,
+        discover_rules_fn: FR,
+        discover_tests_fn: FT,
+        discover_files_fn: FF,
+    ) -> Result<ProjectDataV6>
+    where
+        FR: FnOnce(&AstProjectConfig) -> Result<(Vec<AstRuleSpec>, HashMap<String, u64>)>,
+        FT: FnOnce(&AstProjectConfig) -> Result<(Vec<serde_json::Value>, HashMap<String, u64>)>,
+        FF: FnOnce(&AstProjectConfig) -> Result<(Vec<String>, HashMap<String, u64>)>,
+    {
         if let Some(cached) = self.load_cache().ok().flatten() {
             return Ok(cached);
         }
 
         let (config, config_path, config_sha256) = self.load_config_with_identity()?;
-        let (rule_specs, rule_files_meta) = self.discover_rules(&config)?;
-        let (test_data, test_files_meta) = self.discover_tests(&config)?;
-        let (candidate_files, tree_dirs_meta) = self.discover_files(&config)?;
+        let (rule_specs, rule_files_meta) = discover_rules_fn(&config)?;
+        let (test_data, test_files_meta) = discover_tests_fn(&config)?;
+        let (candidate_files, tree_dirs_meta) = discover_files_fn(&config)?;
 
         let orchestration_hints = self.precompute_orchestration_hints(&rule_specs);
 

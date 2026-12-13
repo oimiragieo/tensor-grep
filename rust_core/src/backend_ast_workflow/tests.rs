@@ -1085,6 +1085,233 @@ mod tests {
             "same-mtime edit to a.yml must refresh ResidentAstWorker data"
         );
     }
+
+    #[test]
+    fn test_c3_f9_discover_rules_tests_and_files_propagate_walker_and_canonicalize_errors() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("rules")).unwrap();
+        fs::create_dir(root.join("tests")).unwrap();
+        fs::write(
+            root.join("sgconfig.yml"),
+            "ruleDirs: [rules]\ntestDirs: [tests]\nlanguage: python\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("rules").join("rule1.yml"),
+            "id: rule1\nlanguage: python\npattern: danger\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests").join("test1.yml"),
+            "id: test1\nruleId: rule1\ninvalid: ['danger(1)']\n",
+        )
+        .unwrap();
+        fs::write(root.join("a_sample.py"), "danger(1)\n").unwrap();
+        fs::write(root.join("b_sample.py"), "safe(2)\n").unwrap();
+
+        let orchestrator = AstWorkflowOrchestrator::new_from(None, root).unwrap();
+        let config = orchestrator.load_config().unwrap();
+        let canonical_root = fs::canonicalize(root).unwrap();
+
+        let rule_entries = walkdir::WalkDir::new(root.join("rules"))
+            .into_iter()
+            .map(|r| r.map_err(anyhow::Error::from))
+            .chain(std::iter::once(Err(anyhow::anyhow!(
+                "injected rule walker error"
+            ))));
+        assert!(orchestrator
+            .discover_rules_from_entries(&config, rule_entries)
+            .is_err());
+
+        let test_entries = walkdir::WalkDir::new(root.join("tests"))
+            .into_iter()
+            .map(|r| r.map_err(anyhow::Error::from))
+            .chain(std::iter::once(Err(anyhow::anyhow!(
+                "injected test walker error"
+            ))));
+        assert!(orchestrator
+            .discover_tests_from_entries(test_entries)
+            .is_err());
+
+        let build_file_walker = || {
+            ignore::WalkBuilder::new(root)
+                .hidden(true)
+                .git_ignore(true)
+                .parents(true)
+                .ignore(true)
+                .filter_entry(|e| e.file_name() != ".tg_cache")
+                .build()
+        };
+        let walker_err = || {
+            ignore::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "injected file walker error",
+            ))
+        };
+        assert!(orchestrator
+            .discover_files_with(
+                &canonical_root,
+                build_file_walker().chain(std::iter::once(Err(walker_err()))),
+                |path| fs::canonicalize(path),
+            )
+            .is_err());
+
+        let seen_py = std::sync::atomic::AtomicUsize::new(0);
+        let vanish_after_one = |path: &Path| {
+            if path.extension().and_then(|s| s.to_str()) == Some("py")
+                && seen_py.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 1
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "candidate file vanished",
+                ));
+            }
+            fs::canonicalize(path)
+        };
+        assert!(orchestrator
+            .discover_files_with(&canonical_root, build_file_walker(), vanish_after_one)
+            .is_err());
+
+        let assert_no_cache = || {
+            let cache_dir = orchestrator.get_cache_dir();
+            if cache_dir.exists() {
+                let has_json = fs::read_dir(&cache_dir)
+                    .unwrap()
+                    .filter_map(|e| e.ok())
+                    .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json"));
+                assert!(!has_json, "no cache file may be written on discovery error");
+            }
+        };
+
+        assert!(orchestrator
+            .load_project_data_with(
+                |cfg| {
+                    let entries = walkdir::WalkDir::new(root.join("rules"))
+                        .into_iter()
+                        .map(|r| r.map_err(anyhow::Error::from))
+                        .chain(std::iter::once(Err(anyhow::anyhow!("injected rule err"))));
+                    orchestrator.discover_rules_from_entries(cfg, entries)
+                },
+                |cfg| orchestrator.discover_tests(cfg),
+                |cfg| orchestrator.discover_files(cfg),
+            )
+            .is_err());
+        assert_no_cache();
+
+        assert!(orchestrator
+            .load_project_data_with(
+                |cfg| orchestrator.discover_rules(cfg),
+                |cfg| orchestrator.discover_tests(cfg),
+                |_| {
+                    orchestrator.discover_files_with(
+                        &canonical_root,
+                        build_file_walker().chain(std::iter::once(Err(walker_err()))),
+                        |path| fs::canonicalize(path),
+                    )
+                },
+            )
+            .is_err());
+        assert_no_cache();
+
+        // Positive control: clean discovery succeeds, writes cache, and scans cleanly.
+        let data = orchestrator.load_project_data().unwrap();
+        assert_eq!(data.rule_specs.len(), 1);
+        assert_eq!(data.test_data.len(), 1);
+        assert!(data.candidate_files.len() >= 2);
+        assert!(orchestrator.get_cache_file().exists());
+
+        let mut lang_to_files: HashMap<String, Vec<PathBuf>> = HashMap::new();
+        let py_files = data
+            .candidate_files
+            .iter()
+            .map(PathBuf::from)
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("py"))
+            .collect();
+        lang_to_files.insert("python".to_string(), py_files);
+        let mut out = Vec::new();
+        assert!(execute_ast_scan_core(
+            &orchestrator,
+            &data,
+            &AstBackend::new(),
+            &lang_to_files,
+            &mut out
+        )
+        .unwrap());
+        let stdout = String::from_utf8(out).unwrap();
+        assert!(
+            stdout.contains("[scan] rule=rule1 lang=python matches=1 files=1"),
+            "unexpected scan output: {stdout}"
+        );
+
+        // Edge cases: missing optional rule/test dirs skip cleanly; symlinked file in tree skips cleanly.
+        let missing_cfg = AstProjectConfig {
+            rule_dirs: vec!["missing_rules".into()],
+            test_dirs: vec!["missing_tests".into()],
+            language: "python".into(),
+        };
+        assert_eq!(
+            orchestrator.discover_rules(&missing_cfg).unwrap().0.len(),
+            0
+        );
+        assert_eq!(
+            orchestrator.discover_tests(&missing_cfg).unwrap().0.len(),
+            0
+        );
+
+        let link_path = root.join("link_sample.py");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(root.join("a_sample.py"), &link_path).is_ok();
+        #[cfg(windows)]
+        let linked =
+            std::os::windows::fs::symlink_file(root.join("a_sample.py"), &link_path).is_ok();
+        if linked {
+            let (files, _) = orchestrator.discover_files(&config).unwrap();
+            assert!(!files.iter().any(|f| f.ends_with("link_sample.py")));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_c3_f9_unix_unreadable_subdir_propagates_and_writes_no_cache() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let rules_dir = root.join("rules");
+        let locked_dir = root.join("src").join("locked");
+        fs::create_dir(&rules_dir).unwrap();
+        fs::create_dir_all(&locked_dir).unwrap();
+        fs::write(
+            root.join("sgconfig.yml"),
+            "ruleDirs: [rules]\ntestDirs: []\nlanguage: python\n",
+        )
+        .unwrap();
+        fs::write(
+            rules_dir.join("rule1.yml"),
+            "id: rule1\nlanguage: python\npattern: danger(x)\n",
+        )
+        .unwrap();
+        fs::write(locked_dir.join("secret.py"), "danger(1)\n").unwrap();
+
+        let orchestrator = AstWorkflowOrchestrator::new_from(None, root).unwrap();
+        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        let result = orchestrator.load_project_data();
+        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(
+            result.is_err(),
+            "unreadable source subdir must fail discovery"
+        );
+        assert!(
+            !orchestrator.get_cache_file().exists(),
+            "cache file must not be created on discovery error"
+        );
+    }
 }
 
 #[cfg(test)]
