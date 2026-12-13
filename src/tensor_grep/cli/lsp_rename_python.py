@@ -40,6 +40,7 @@ from tensor_grep.cli.lsp_rename_python_scopes import (
 )
 
 _PYTHON_SUFFIXES = frozenset({".py", ".pyi"})
+_PYTHON_RESERVED_DEST_NAMES = frozenset({"__debug__", "__class__"})
 
 
 @dataclass(frozen=True)
@@ -698,6 +699,7 @@ def plan_python_workspace_rename(
             or keyword.iskeyword(new_name)
             or not norm_new.isidentifier()
             or keyword.iskeyword(norm_new)
+            or norm_new in _PYTHON_RESERVED_DEST_NAMES
         ):
             return None
         if norm_new != norm_symbol:

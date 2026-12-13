@@ -933,3 +933,48 @@ def test_c3_f21_refuses_nfkc_fstring_identifier_and_renames_ascii_fstring(tmp_pa
         applied,
         'import mod\nassert mod.val == 1 and mod.msg == "1"\n',
     )
+
+
+def test_c3_f22_rejects_python_reserved_compiler_binding_destinations(tmp_path: Path) -> None:
+    src = (
+        "def widget():\n    return 42\n\nclass Box:\n    def call(self):\n        return widget()\n"
+    )
+    ws = tmp_path / "prep"
+    ws.mkdir(parents=True, exist_ok=True)
+    (ws / "pyproject.toml").write_text("[project]\nname='demo'\nversion='0.1.0'\n", "utf-8")
+    mod_path = ws / "mod.py"
+    mod_path.write_text(src, encoding="utf-8")
+    server = TensorGrepLSPServer("test", "v1")
+    mod_uri, _ = _open_js_or_lang_doc(server, mod_path, "python")
+    assert (
+        prepare_rename(
+            server,
+            PrepareRenameParams(
+                text_document=TextDocumentIdentifier(uri=mod_uri),
+                position=Position(line=0, character=4),
+            ),
+        )
+        is not None
+    )
+
+    for bad_name, label in (
+        ("__debug__", "debug"),
+        ("\uff3f_debug__", "debug_nfkc"),
+        ("__class__", "class"),
+        ("\uff3f_class__", "class_nfkc"),
+    ):
+        assert (
+            _rename_raw(tmp_path / f"bad_{label}", {"mod.py": src}, ("mod.py", 0, 4), bad_name)
+            is None
+        ), bad_name
+
+    for ok_name in ("renewed", "_helper"):
+        ok_ws = tmp_path / f"ok_{ok_name}"
+        edit = _rename_raw(ok_ws, {"mod.py": src}, ("mod.py", 0, 4), ok_name)
+        assert edit is not None
+        applied = _apply_workspace_edit_text(edit, {"mod.py": src}, ok_ws)
+        assert f"def {ok_name}():" in applied["mod.py"]
+        assert f"return {ok_name}()" in applied["mod.py"]
+        ns: dict[str, Any] = {}
+        exec(compile(applied["mod.py"], "mod.py", "exec"), ns)
+        assert ns["Box"]().call() == 42
