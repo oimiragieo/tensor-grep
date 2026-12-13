@@ -113,7 +113,8 @@ _TS_DECL_NAME_PARENTS = frozenset(
     "const_element simple_parameter variadic_parameter local_function_statement "
     "formal_parameter spread_parameter catch_formal_parameter enhanced_for_statement "
     "for_each_statement struct_specifier enum_specifier union_specifier class_specifier "
-    "namespace_definition enumerator preproc_def preproc_function_def alias_declaration".split()
+    "namespace_definition enumerator preproc_def preproc_function_def alias_declaration "
+    "optional_type_parameter_declaration const_parameter".split()
 )
 _TS_DECL_DECLARATOR_PARENTS = frozenset(
     "function_declarator parameter_declaration optional_parameter_declaration "
@@ -334,6 +335,7 @@ def _ts_is_declaration_site(node: Any) -> bool:
             "closure_parameters",
             "inferred_parameters",
             "type_parameter_declaration",
+            "type_parameter",
         }:
             return True
         if pt == "expression_list":

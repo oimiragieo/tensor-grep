@@ -1728,3 +1728,75 @@ def test_c2_b4_r3_php_case_insensitive_calls_and_collisions(tmp_path: Path) -> N
         _rename_raw(ws2, {"app.php": collision_src}, ("app.php", 1, 9), "fresh", language_id="php")
         is None
     )
+
+
+def test_c2_b4_r4_type_parameter_shadows_rejected_across_ts_rust_java_cs(tmp_path: Path) -> None:
+    ts_src = "function old() {}\nfunction f<old>(x: old): old { return x; }\nold();\n"
+    ws_ts = tmp_path / "ts_tp"
+    ws_ts.mkdir()
+    assert (
+        _rename_raw(ws_ts, {"app.ts": ts_src}, ("app.ts", 0, 9), "fresh", language_id="javascript")
+        is None
+    )
+
+    rs_src = "fn old() {}\nfn f<old>(x: old) -> old { x }\nfn main() { old(); }\n"
+    ws_rs = tmp_path / "rs_tp"
+    ws_rs.mkdir()
+    assert (
+        _rename_raw(ws_rs, {"main.rs": rs_src}, ("main.rs", 0, 3), "fresh", language_id="rust")
+        is None
+    )
+
+    java_src = "class A {\n  static void old() {}\n  <old> old f(old x) { return x; }\n}\n"
+    java_entries = [{"line": 2, "kind": "function"}, {"line": 3, "kind": "reference"}]
+    assert (
+        lsp_rename_spans.extract_verified_file_symbol_spans(
+            java_src, str(tmp_path / "A.java"), "old", java_entries, new_name="fresh"
+        )
+        is None
+    )
+
+    cs_src = "class A {\n  static void old() {}\n  old f<old>(old x) => x;\n}\n"
+    cs_entries = [{"line": 2, "kind": "function"}, {"line": 3, "kind": "reference"}]
+    assert (
+        lsp_rename_spans.extract_verified_file_symbol_spans(
+            cs_src, str(tmp_path / "A.cs"), "old", cs_entries, new_name="fresh"
+        )
+        is None
+    )
+
+    # Positive control: referencing `old` inside a generic function with a different type parameter succeeds.
+    ts_ok = "function old() { return 1; }\nfunction f<T>(x: T): number { return old(); }\n"
+    ws_ok = tmp_path / "ts_tp_ok"
+    ws_ok.mkdir()
+    applied = _rename(ws_ok, {"app.ts": ts_ok}, ("app.ts", 0, 9), "fresh", language_id="javascript")
+    assert applied["app.ts"] == (
+        "function fresh() { return 1; }\nfunction f<T>(x: T): number { return fresh(); }\n"
+    )
+
+
+def test_c2_b4_r4_php_rename_and_prepare_from_differently_cased_call(tmp_path: Path) -> None:
+    src = "<?php\nfunction old() { return 1; }\nOLD();\nold();\n"
+    ws = tmp_path / "php_upper_cur"
+    ws.mkdir()
+    applied = _rename(ws, {"app.php": src}, ("app.php", 2, 1), "fresh", language_id="php")
+    assert applied["app.php"] == "<?php\nfunction fresh() { return 1; }\nfresh();\nfresh();\n"
+
+    app = ws / "app.php"
+    server = TensorGrepLSPServer("test", "v1")
+    uri = app.resolve().as_uri()
+    did_open(
+        server,
+        DidOpenTextDocumentParams(
+            text_document=TextDocumentItem(uri=uri, language_id="php", version=1, text=src)
+        ),
+    )
+    prepared = prepare_rename(
+        server,
+        PrepareRenameParams(
+            text_document=TextDocumentIdentifier(uri=uri),
+            position=Position(line=2, character=1),
+        ),
+    )
+    assert isinstance(prepared, PrepareRenamePlaceholder)
+    assert prepared.placeholder == "OLD"

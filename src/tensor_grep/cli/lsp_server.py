@@ -1188,11 +1188,33 @@ def _resolve_native_rename_plan(
         return None
     workspace_root, open_buffers, target_doc, symbol, req_line, req_span = snap
     current_repo_map = _get_repo_map(ls, uri)
+    lookup_symbols = [symbol]
+    if target_doc.resolved_path.suffix.lower() in {".php", ".phtml"}:
+        seen_syms = {symbol}
+        for current in current_repo_map.get("symbols", []):
+            sym_name = str(current.get("name", ""))
+            if sym_name and sym_name.lower() == symbol.lower() and sym_name not in seen_syms:
+                seen_syms.add(sym_name)
+                lookup_symbols.append(sym_name)
+    defs_payload = repo_map.build_symbol_defs_from_map(current_repo_map, symbol)
+    refs_payload = repo_map.build_symbol_refs_from_map(current_repo_map, symbol)
+    if len(lookup_symbols) > 1:
+        defs_list = list(defs_payload.get("definitions", []))
+        refs_list = list(refs_payload.get("references", []))
+        for alt in lookup_symbols[1:]:
+            defs_list.extend(
+                repo_map.build_symbol_defs_from_map(current_repo_map, alt).get("definitions", [])
+            )
+            refs_list.extend(
+                repo_map.build_symbol_refs_from_map(current_repo_map, alt).get("references", [])
+            )
+        defs_payload = {**defs_payload, "definitions": defs_list}
+        refs_payload = {**refs_payload, "references": refs_list}
     rename_plan = lsp_rename_spans.build_native_rename_plan(
         workspace_root=workspace_root,
         current_repo_map=current_repo_map,
-        defs_payload=repo_map.build_symbol_defs_from_map(current_repo_map, symbol),
-        refs_payload=repo_map.build_symbol_refs_from_map(current_repo_map, symbol),
+        defs_payload=defs_payload,
+        refs_payload=refs_payload,
         symbol=symbol,
         open_buffers=open_buffers,
         new_name=new_name,
