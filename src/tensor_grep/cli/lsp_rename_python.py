@@ -246,6 +246,7 @@ def _analyze_import_from(
             if not in_module_scope:
                 return False
             state.target_bare_bound = True
+            state.target_wildcard_bound = True
         else:
             if (
                 not _workspace_module_exists(root_resolved, resolved_mod, candidate_modules)
@@ -573,8 +574,9 @@ def _expand_reexport_modules(
     broken_modules: set[str],
     root_resolved: Path,
     symbol: str,
-) -> set[str] | None:
+) -> tuple[set[str], set[str]] | None:
     export_modules = set(target_modules)
+    explicit_export_modules = set(target_modules)
     conditional: set[str] = set()
     for _ in range(len(parsed_docs) + 1):
         changed = False
@@ -589,17 +591,28 @@ def _expand_reexport_modules(
                     mod = _import_module(stmt, pdoc.doc.resolved_path, root_resolved)
                 except ValueError:
                     return None
-                if mod is None or not any(
-                    (a.name == symbol and a.asname is None) or a.name == "*" for a in stmt.names
-                ):
+                has_explicit = any(a.name == symbol and a.asname is None for a in stmt.names)
+                has_wildcard = any(a.name == "*" for a in stmt.names)
+                if mod is None or not (has_explicit or has_wildcard):
                     continue
-                dest = (
-                    (export_modules if id(stmt) in direct_ids else conditional)
-                    if mod in export_modules
-                    else (conditional if mod in conditional or mod in broken_modules else None)
-                )
-                if dest is not None and not pdoc.origin_modules <= dest:
-                    dest.update(pdoc.origin_modules)
+                is_direct = id(stmt) in direct_ids
+                if mod in export_modules:
+                    dest = export_modules if is_direct else conditional
+                    if not pdoc.origin_modules <= dest:
+                        dest.update(pdoc.origin_modules)
+                        changed = True
+                    if (
+                        is_direct
+                        and has_explicit
+                        and mod in explicit_export_modules
+                        and not pdoc.origin_modules <= explicit_export_modules
+                    ):
+                        explicit_export_modules.update(pdoc.origin_modules)
+                        changed = True
+                elif (
+                    mod in conditional or mod in broken_modules
+                ) and not pdoc.origin_modules <= conditional:
+                    conditional.update(pdoc.origin_modules)
                     changed = True
         if not changed:
             break
@@ -646,7 +659,7 @@ def _expand_reexport_modules(
             )
         ):
             return None
-    return export_modules
+    return export_modules, export_modules - explicit_export_modules
 
 
 def plan_python_workspace_rename(
@@ -723,10 +736,16 @@ def plan_python_workspace_rename(
             _ParsedPythonDoc(current_key, doc, tree, tokens, lines, ntbl, origin_modules)
         )
 
-    export_modules = _expand_reexport_modules(
+    expanded = _expand_reexport_modules(
         parsed_docs, target_key, target_modules, broken_modules, root_resolved, symbol
     )
-    if export_modules is None:
+    if expanded is None:
+        return None
+    export_modules, wildcard_export_modules = expanded
+    visibility_change = check_new_name is not None and (
+        symbol.startswith("_") != check_new_name.startswith("_")
+    )
+    if visibility_change and wildcard_export_modules:
         return None
 
     spans_by_file: dict[str, dict[int, list[tuple[int, int]]]] = {}
@@ -747,6 +766,8 @@ def plan_python_workspace_rename(
             is_ref_file=current_key in norm_ref_keys,
         )
         if binding is None:
+            return None
+        if visibility_change and binding.target_wildcard_bound:
             return None
         if check_new_name is not None and binding.target_bare_bound:
             all_module_bound, _ = _collect_direct_body_bindings(tree.body, include_imports=True)

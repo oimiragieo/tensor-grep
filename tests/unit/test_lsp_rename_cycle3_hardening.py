@@ -663,3 +663,144 @@ def test_c3_f8_refuses_reassigned_conditional_local_or_escaped_module_aliases(
         files = {"provider.py": "def widget(): return 1\n", "consumer.py": snippet}
         at = ("provider.py", 0, 4)
     assert _rename_raw(tmp_path / case_name, files, at, "renewed") is None
+
+
+def test_c3_f19_refuses_visibility_change_across_direct_and_transitive_wildcard_imports(
+    tmp_path: Path,
+) -> None:
+    direct_ws = tmp_path / "direct"
+    direct_files = {
+        "provider.py": "def widget(): return 1\n",
+        "consumer.py": "from provider import *\nval = widget()\n",
+    }
+    direct_ws.mkdir(parents=True, exist_ok=True)
+    (direct_ws / "pyproject.toml").write_text("[project]\nname='demo'\nversion='0.1.0'\n", "utf-8")
+    server = TensorGrepLSPServer("test", "v1")
+    uris: dict[str, str] = {}
+    for name, text in direct_files.items():
+        path = direct_ws / name
+        path.write_text(text, encoding="utf-8")
+        uris[name], _ = _open_js_or_lang_doc(server, path, "python")
+    prep = prepare_rename(
+        server,
+        PrepareRenameParams(
+            text_document=TextDocumentIdentifier(uri=uris["provider.py"]),
+            position=Position(line=0, character=4),
+        ),
+    )
+    assert prep is not None
+    assert prep.placeholder == "widget"
+    assert (
+        rename(
+            server,
+            RenameParams(
+                text_document=TextDocumentIdentifier(uri=uris["provider.py"]),
+                position=Position(line=0, character=4),
+                new_name="_hidden",
+            ),
+        )
+        is None
+    )
+
+    transitive_explicit = {
+        "provider.py": "def widget(): return 1\n",
+        "reexport.py": "from provider import *\n",
+        "consumer.py": "from reexport import widget\nval = widget()\n",
+    }
+    assert (
+        _rename_raw(
+            tmp_path / "trans_explicit", transitive_explicit, ("provider.py", 0, 4), "_hidden"
+        )
+        is None
+    )
+
+    transitive_attr = {
+        "provider.py": "def widget(): return 1\n",
+        "reexport.py": "from provider import *\n",
+        "consumer.py": "import reexport\nval = reexport.widget()\n",
+    }
+    assert (
+        _rename_raw(tmp_path / "trans_attr", transitive_attr, ("provider.py", 0, 4), "_hidden")
+        is None
+    )
+
+    downstream_wildcard = {
+        "provider.py": "def widget(): return 1\n",
+        "reexport.py": "from provider import widget\n",
+        "consumer.py": "from reexport import *\nval = widget()\n",
+    }
+    assert (
+        _rename_raw(
+            tmp_path / "downstream_wild", downstream_wildcard, ("provider.py", 0, 4), "_hidden"
+        )
+        is None
+    )
+
+    reverse_visibility = {
+        "provider.py": "def _secret(): return 1\n",
+        "consumer.py": "from provider import *\n",
+    }
+    assert (
+        _rename_raw(tmp_path / "reverse", reverse_visibility, ("provider.py", 0, 4), "public_fn")
+        is None
+    )
+
+
+def test_c3_f19_allows_explicit_import_to_private_and_wildcard_public_to_public(
+    tmp_path: Path,
+) -> None:
+    explicit_ws = tmp_path / "explicit_private"
+    explicit_files = {
+        "provider.py": "def widget(): return 1\n",
+        "consumer.py": "from provider import widget\nval = widget()\n",
+    }
+    explicit_edit = _rename_raw(explicit_ws, explicit_files, ("provider.py", 0, 4), "_hidden")
+    assert explicit_edit is not None
+    explicit_applied = _apply_workspace_edit_text(explicit_edit, explicit_files, explicit_ws)
+    assert "def _hidden(): return 1" in explicit_applied["provider.py"]
+    assert "from provider import _hidden\nval = _hidden()" in explicit_applied["consumer.py"]
+    _run_python_check(
+        tmp_path / "explicit_run",
+        explicit_applied,
+        "import provider, consumer\nassert provider._hidden() == 1 and consumer.val == 1\n",
+    )
+
+    wild_direct_ws = tmp_path / "wild_direct"
+    wild_direct_files = {
+        "provider.py": "def widget(): return 1\n",
+        "consumer.py": "from provider import *\nval = widget()\n",
+    }
+    wild_direct_edit = _rename_raw(
+        wild_direct_ws, wild_direct_files, ("provider.py", 0, 4), "renewed"
+    )
+    assert wild_direct_edit is not None
+    wild_direct_applied = _apply_workspace_edit_text(
+        wild_direct_edit, wild_direct_files, wild_direct_ws
+    )
+    assert "def renewed(): return 1" in wild_direct_applied["provider.py"]
+    assert "val = renewed()" in wild_direct_applied["consumer.py"]
+    _run_python_check(
+        tmp_path / "wild_direct_run",
+        wild_direct_applied,
+        "import provider, consumer\nassert provider.renewed() == 1 and consumer.val == 1\n",
+    )
+
+    wild_trans_ws = tmp_path / "wild_trans"
+    wild_trans_files = {
+        "provider.py": "def widget(): return 1\n",
+        "reexport.py": "from provider import *\n",
+        "consumer.py": "from reexport import *\nval = widget()\n",
+    }
+    wild_trans_edit = _rename_raw(wild_trans_ws, wild_trans_files, ("provider.py", 0, 4), "renewed")
+    assert wild_trans_edit is not None
+    wild_trans_applied = _apply_workspace_edit_text(
+        wild_trans_edit, wild_trans_files, wild_trans_ws
+    )
+    assert "def renewed(): return 1" in wild_trans_applied["provider.py"]
+    assert "val = renewed()" in wild_trans_applied["consumer.py"]
+    _run_python_check(
+        tmp_path / "wild_trans_run",
+        wild_trans_applied,
+        "import provider, reexport, consumer\n"
+        "assert provider.renewed() == 1 and reexport.renewed() == 1 and consumer.val == 1\n",
+    )

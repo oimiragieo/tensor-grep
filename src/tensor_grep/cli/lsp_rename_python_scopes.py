@@ -663,6 +663,7 @@ class _ModuleBindingState:
     disjoint_module_aliases: set[str]
     ambiguous_module_aliases: set[str]
     tracked_alias_copy_rhs_ids: set[int] = field(default_factory=set)
+    target_wildcard_bound: bool = False
 
 
 class _ScopedPythonSpanCollector:
