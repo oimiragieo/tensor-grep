@@ -84,3 +84,71 @@ def test_tg_classify_logs_detects_untagged_typicality_anomalies(
     plain = mcp_server.tg_classify_logs(text=raw, structured_json=False)
     assert "Structural Typicality Anomalies (K^4)" in plain
     assert "L19:" in plain
+
+
+@pytest.mark.parametrize("mode", ["text", "file_path"])
+def test_tg_classify_logs_plain_text_truncated_inline_and_file_do_not_claim_all_nominal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("TENSOR_GREP_CLASSIFY_PROVIDER", raising=False)
+    raw = "INFO ready\n" * 501 + "ERROR failed\n"
+
+    if mode == "text":
+        out = mcp_server.tg_classify_logs(text=raw, structured_json=False)
+    else:
+        log_file = tmp_path / "hidden_tail.log"
+        log_file.write_text(raw, encoding="utf-8")
+        out = mcp_server.tg_classify_logs(file_path=str(log_file), structured_json=False)
+
+    assert "500" in out
+    assert "truncated" in out.lower()
+    assert "not examined" in out.lower()
+    assert "All logs appear nominal" not in out
+
+
+def test_tg_classify_logs_plain_text_exact_500_lines_not_truncated_and_501_lines_truncated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("TENSOR_GREP_CLASSIFY_PROVIDER", raising=False)
+
+    exact_500 = "INFO ready\n" * 500
+    out_500 = mcp_server.tg_classify_logs(text=exact_500, structured_json=False)
+    assert "examined all 500 lines" in out_500
+    assert "truncated=false" in out_500
+    assert "All examined lines appear nominal" in out_500
+
+    over_501 = "INFO ready\n" * 501
+    out_501 = mcp_server.tg_classify_logs(text=over_501, structured_json=False)
+    assert "500" in out_501
+    assert "truncated" in out_501.lower()
+    assert "not examined" in out_501.lower()
+    assert "All logs appear nominal" not in out_501
+
+
+def test_tg_classify_logs_plain_text_anomalies_with_truncation_discloses_unexamined_tail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("TENSOR_GREP_CLASSIFY_PROVIDER", raising=False)
+    raw = "ERROR boom\n" + "INFO ready\n" * 550
+
+    out = mcp_server.tg_classify_logs(text=raw, structured_json=False)
+    assert "Detected 1 High-Confidence Anomalies:" in out
+    assert "examined=500 lines" in out
+    assert "truncated" in out.lower()
+    assert "not examined" in out.lower()
+    assert "500/501" not in out
+
+
+def test_tg_classify_logs_plain_text_anomalies_without_truncation_reports_exact_examined_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("TENSOR_GREP_CLASSIFY_PROVIDER", raising=False)
+    raw = "ERROR boom\nINFO ready\n"
+
+    out = mcp_server.tg_classify_logs(text=raw, structured_json=False)
+    assert "Detected 1 High-Confidence Anomalies:" in out
+    assert "examined=2/2 lines (truncated=false)" in out

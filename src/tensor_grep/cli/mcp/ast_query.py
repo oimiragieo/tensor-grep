@@ -726,18 +726,21 @@ def tg_classify_logs(
                 for entry in typicality.anomalies[:20]
             ]
 
+            examined_lines = line_budget["emitted_lines"]
+            is_truncated = examined_lines < line_budget["total_lines"]
+
             if structured_json:
                 # M14: the success envelope crossed the wire un-stamped.
                 payload: dict[str, Any] = {
                     "provider": provider_used,
                     "provider_status": provider_status,
-                    "sample_lines": line_budget["emitted_lines"],
+                    "sample_lines": examined_lines,
                     "total_lines": line_budget["total_lines"],
                     # Round-3 audit finding: sample_lines/total_lines are numeric
                     # fields a client must compare itself; stamp the same explicit
                     # top-level truncated boolean every other capped tool already
                     # carries, so unified_incomplete_envelope's generic check works.
-                    "truncated": line_budget["emitted_lines"] < line_budget["total_lines"],
+                    "truncated": is_truncated,
                     "anomaly_count": len(warnings_or_errors),
                     "anomalies": [
                         {
@@ -758,13 +761,29 @@ def tg_classify_logs(
                 return _self._inject_mcp_contract_fields(json.dumps(payload, indent=2))
 
             if not warnings_or_errors and not typicality.anomalies:
-                return f"No severe anomalies detected in {target_label}. All logs appear nominal."
+                if is_truncated:
+                    return (
+                        f"No severe anomalies detected in the first {examined_lines} examined lines of "
+                        f"{target_label} (truncated; additional lines beyond {examined_lines} were not "
+                        "examined; nominal status applies only to the examined sample)."
+                    )
+                return (
+                    f"No severe anomalies detected in {target_label} "
+                    f"(examined all {examined_lines} lines; truncated=false). "
+                    "All examined lines appear nominal."
+                )
 
+            sample_summary = (
+                f"examined={examined_lines} lines "
+                f"(truncated; additional lines beyond {examined_lines} were not examined)"
+                if is_truncated
+                else f"examined={examined_lines}/{examined_lines} lines (truncated=false)"
+            )
             output = [
                 (
                     f"Log Classification for {target_label} "
                     f"(provider={provider_used}, status={provider_status}, "
-                    f"sample={line_budget['emitted_lines']}/{line_budget['total_lines']} lines):"
+                    f"{sample_summary}):"
                 )
             ]
             if warnings_or_errors:
