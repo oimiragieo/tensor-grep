@@ -466,12 +466,18 @@ fn test_c3_f12_index_and_gpu_with_files_refused_and_cancelled_column_accepted() 
     std::fs::write(dir.path().join("a.txt"), "needle\n").unwrap();
     let dir_str = dir.path().to_string_lossy().to_string();
 
-    // 1. `--index --files` must fail closed (exit 2 naming `--files`), never list files silently.
-    for mode in ["", "--json", "--ndjson"] {
+    // 1. `--index --files` must fail closed (exit 2 naming `--files`), emitting structured
+    // JSON/NDJSON for native structured modes (including `--format rg --ndjson`) and clean
+    // stderr for plain / `--format rg --json` modes.
+    for (extra, expect_structured_ndjson, expect_structured_json) in [
+        (&[][..], false, false),
+        (&["--json"][..], false, true),
+        (&["--ndjson"][..], true, false),
+        (&["--format", "rg", "--ndjson"][..], true, false),
+        (&["--format", "rg", "--json"][..], false, false),
+    ] {
         let mut args = vec!["search", "--index", "--files"];
-        if !mode.is_empty() {
-            args.push(mode);
-        }
+        args.extend_from_slice(extra);
         args.push(&dir_str);
         let out = run_tg(&args, dir.path());
         assert_eq!(
@@ -481,15 +487,37 @@ fn test_c3_f12_index_and_gpu_with_files_refused_and_cancelled_column_accepted() 
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
-        let combined = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let combined = format!("{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
         assert!(
             combined.contains("--files"),
             "refusal for {args:?} must name --files; combined={combined}"
         );
+        if expect_structured_ndjson || expect_structured_json {
+            let parsed: serde_json::Value =
+                serde_json::from_str(stdout.trim()).unwrap_or_else(|e| {
+                    panic!(
+                        "expected structured JSON/NDJSON error for {args:?}, got stdout={stdout}: {e}"
+                    )
+                });
+            assert_eq!(parsed["version"], 1);
+            if expect_structured_ndjson {
+                assert_eq!(parsed["type"], "error");
+            } else {
+                assert_eq!(parsed["ok"], false);
+            }
+            assert!(
+                parsed["detail"]
+                    .as_str()
+                    .is_some_and(|d| d.contains("--files")),
+                "structured refusal detail for {args:?} must name --files; parsed={parsed}"
+            );
+        } else {
+            assert!(
+                stdout.trim().is_empty(),
+                "plain / --format rg --json refusal for {args:?} must not emit tg JSON stdout={stdout}"
+            );
+        }
     }
 
     // 2. `--gpu-device-ids 0 --files` must fail closed (exit 2 naming `--files`).

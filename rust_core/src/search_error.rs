@@ -104,7 +104,7 @@ pub fn handle_search_runtime_error(
     if crate::broken_pipe::error_chain_has_broken_pipe(&err) {
         return Err(err);
     }
-    if (json || ndjson) && !explicit_rg_format {
+    if ndjson || (json && !explicit_rg_format) {
         exit_json_search_runtime_error_if_needed(json, ndjson, &err);
         std::process::exit(2);
     }

@@ -36,6 +36,14 @@ const MAX_REGEX_PREFILTER_LITERALS: usize = 64;
 const TREE_FINGERPRINT_TOP_LEVEL_CAP: usize = 32;
 
 type FileTrigramHits = Vec<([u8; 3], u32)>;
+type SampledFileFingerprint = (PathBuf, u64, u128, [u8; 32]);
+
+struct ExtractedFile {
+    hits: FileTrigramHits,
+    content_digest: [u8; 32],
+    size: u64,
+    mtime_ns: u128,
+}
 pub(crate) type MmapIndexParts<'a> = (
     &'a Path,
     u64,
@@ -347,15 +355,25 @@ pub(crate) fn metadata_mtime_ns(meta: &fs::Metadata, path: &Path) -> Result<u128
         .as_nanos())
 }
 
-fn hash_single_file(path: &Path) -> Result<u64> {
+fn digest_to_u64(digest: &[u8; 32]) -> u64 {
+    u64::from_le_bytes(
+        digest[..8]
+            .try_into()
+            .expect("SHA-256 digest has >= 8 bytes"),
+    )
+}
+
+fn hash_file_stream(file: &mut File, path: &Path) -> Result<([u8; 32], u64)> {
     let mut file_hasher = Sha256::new();
-    let mut file = File::open(path)
-        .with_context(|| format!("failed to open fingerprint file {}", path.display()))?;
     let mut chunk = [0u8; 64 * 1024];
+    let mut total_bytes = 0u64;
     loop {
         match file.read(&mut chunk) {
             Ok(0) => break,
-            Ok(n) => file_hasher.update(&chunk[..n]),
+            Ok(n) => {
+                total_bytes += n as u64;
+                file_hasher.update(&chunk[..n]);
+            }
             Err(error) => {
                 return Err(error).with_context(|| {
                     format!("failed to read fingerprint file {}", path.display())
@@ -363,24 +381,47 @@ fn hash_single_file(path: &Path) -> Result<u64> {
             }
         }
     }
-    let digest = file_hasher.finalize();
-    Ok(u64::from_le_bytes(
-        digest[..8]
-            .try_into()
-            .expect("SHA-256 digest has >= 8 bytes"),
-    ))
+    Ok((file_hasher.finalize().into(), total_bytes))
 }
 
-pub(crate) fn compute_tree_fingerprint(canonical_root: &Path, no_ignore: bool) -> Result<u64> {
-    compute_tree_fingerprint_details(canonical_root, no_ignore).map(|(fp, _)| fp)
+fn hash_single_file(path: &Path) -> Result<u64> {
+    let mut file = File::open(path)
+        .with_context(|| format!("failed to open fingerprint file {}", path.display()))?;
+    let (digest, _) = hash_file_stream(&mut file, path)?;
+    Ok(digest_to_u64(&digest))
 }
 
-pub(crate) fn compute_tree_fingerprint_details(
-    canonical_root: &Path,
-    no_ignore: bool,
-) -> Result<(u64, HashMap<PathBuf, u64>)> {
+fn is_top_level_sampled_rel_path(rel_path: &Path) -> bool {
+    !rel_path.as_os_str().is_empty()
+        && rel_path.parent() == Some(Path::new(""))
+        && !rel_path.file_name().is_some_and(is_tg_index_owned_entry)
+}
+
+fn aggregate_tree_fingerprint(
+    sampled: &mut [SampledFileFingerprint],
+) -> (u64, HashMap<PathBuf, u64>) {
+    sampled.sort_by(|a, b| a.0.cmp(&b.0));
     let mut hasher = Sha256::new();
     let mut sampled_hashes = HashMap::new();
+    for (rel_path, size, mtime_ns, content_digest) in
+        sampled.iter().take(TREE_FINGERPRINT_TOP_LEVEL_CAP)
+    {
+        if let Some(name) = rel_path.file_name() {
+            hasher.update(name.to_string_lossy().as_bytes());
+        }
+        hasher.update(size.to_le_bytes());
+        hasher.update(mtime_ns.to_le_bytes());
+        hasher.update(content_digest);
+        sampled_hashes.insert(rel_path.clone(), digest_to_u64(content_digest));
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    (digest_to_u64(&digest), sampled_hashes)
+}
+
+fn compute_tree_fingerprint_entries(
+    canonical_root: &Path,
+    no_ignore: bool,
+) -> Result<Vec<SampledFileFingerprint>> {
     let mut builder = index_walker(canonical_root, no_ignore);
     builder.max_depth(Some(1));
     let mut names: Vec<PathBuf> = file_paths_from_walk(canonical_root, builder.build())?
@@ -388,15 +429,15 @@ pub(crate) fn compute_tree_fingerprint_details(
         .filter(|path| path.parent() == Some(canonical_root))
         .collect();
     names.sort();
+    let mut sampled = Vec::new();
     for entry in names
         .into_iter()
         .filter(|path| !path.file_name().is_some_and(is_tg_index_owned_entry))
         .take(TREE_FINGERPRINT_TOP_LEVEL_CAP)
     {
-        if let Some(name) = entry.file_name() {
-            hasher.update(name.to_string_lossy().as_bytes());
-        }
-        let meta = fs::metadata(&entry).with_context(|| {
+        let mut file = File::open(&entry)
+            .with_context(|| format!("failed to open fingerprint file {}", entry.display()))?;
+        let meta = file.metadata().with_context(|| {
             format!(
                 "failed to read fingerprint metadata for {}",
                 entry.display()
@@ -405,43 +446,18 @@ pub(crate) fn compute_tree_fingerprint_details(
         if !meta.is_file() {
             anyhow::bail!("fingerprinted entry changed type: {}", entry.display());
         }
-        hasher.update(meta.len().to_le_bytes());
-        hasher.update(metadata_mtime_ns(&meta, &entry)?.to_le_bytes());
+        let mtime_ns = metadata_mtime_ns(&meta, &entry)?;
         // Content hashing detects sampled edits that preserve size and mtime.
-        let mut file_hasher = Sha256::new();
-        let mut file = File::open(&entry)
-            .with_context(|| format!("failed to open fingerprint file {}", entry.display()))?;
-        let mut chunk = [0u8; 64 * 1024];
-        loop {
-            match file.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => {
-                    hasher.update(&chunk[..n]);
-                    file_hasher.update(&chunk[..n]);
-                }
-                Err(error) => {
-                    return Err(error).with_context(|| {
-                        format!("failed to read fingerprint file {}", entry.display())
-                    });
-                }
-            }
-        }
+        let (content_digest, size) = hash_file_stream(&mut file, &entry)?;
         let rel_path = relativize_entry(&entry, canonical_root)?;
-        let file_digest = file_hasher.finalize();
-        let file_hash = u64::from_le_bytes(
-            file_digest[..8]
-                .try_into()
-                .expect("SHA-256 digest has >= 8 bytes"),
-        );
-        sampled_hashes.insert(rel_path, file_hash);
+        sampled.push((rel_path, size, mtime_ns, content_digest));
     }
-    let digest = hasher.finalize();
-    let fingerprint = u64::from_le_bytes(
-        digest[..8]
-            .try_into()
-            .expect("SHA-256 digest has >= 8 bytes"),
-    );
-    Ok((fingerprint, sampled_hashes))
+    Ok(sampled)
+}
+
+pub(crate) fn compute_tree_fingerprint(canonical_root: &Path, no_ignore: bool) -> Result<u64> {
+    let mut sampled = compute_tree_fingerprint_entries(canonical_root, no_ignore)?;
+    Ok(aggregate_tree_fingerprint(&mut sampled).0)
 }
 
 impl TrigramIndex {
@@ -457,12 +473,12 @@ impl TrigramIndex {
         root: &Path,
         no_ignore: bool,
         collect: impl Fn(&Path, bool) -> Result<Vec<FileEntry>>,
-        extract: impl Fn(&Path) -> Result<FileTrigramHits> + Sync,
+        extract: impl Fn(&Path) -> Result<ExtractedFile> + Sync,
     ) -> Result<Self> {
         let canonical_root = canonical_root_of(root)?;
         let file_entries = collect(&canonical_root, no_ignore)?;
 
-        let file_entries: Vec<FileEntry> = file_entries
+        let mut file_entries: Vec<FileEntry> = file_entries
             .iter()
             .map(|entry| {
                 Ok(FileEntry {
@@ -474,10 +490,7 @@ impl TrigramIndex {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let (tree_fingerprint, sampled_file_hashes) =
-            compute_tree_fingerprint_details(&canonical_root, no_ignore)?;
-
-        let per_file: Vec<(u32, FileTrigramHits)> = file_entries
+        let per_file: Vec<(u32, ExtractedFile)> = file_entries
             .par_iter()
             .enumerate()
             .map(|(file_id, entry)| {
@@ -493,15 +506,29 @@ impl TrigramIndex {
 
         let mut file_trigrams = vec![Vec::new(); file_entries.len()];
         let mut postings: HashMap<[u8; 3], Vec<PostingEntry>> = HashMap::new();
-        for (file_id, hits) in per_file {
-            for (trigram, line) in &hits {
+        let mut sampled_entries: Vec<SampledFileFingerprint> = Vec::new();
+        for (file_id, extracted) in per_file {
+            let entry = &mut file_entries[file_id as usize];
+            entry.size = extracted.size;
+            entry.mtime_ns = extracted.mtime_ns;
+            if is_top_level_sampled_rel_path(&entry.path) {
+                sampled_entries.push((
+                    entry.path.clone(),
+                    extracted.size,
+                    extracted.mtime_ns,
+                    extracted.content_digest,
+                ));
+            }
+            for (trigram, line) in &extracted.hits {
                 postings.entry(*trigram).or_default().push(PostingEntry {
                     file_id,
                     line: *line,
                 });
             }
-            file_trigrams[file_id as usize] = hits;
+            file_trigrams[file_id as usize] = extracted.hits;
         }
+        let (tree_fingerprint, sampled_file_hashes) =
+            aggregate_tree_fingerprint(&mut sampled_entries);
         normalize_postings(&mut postings);
 
         Ok(Self {
@@ -534,7 +561,7 @@ impl TrigramIndex {
         root: &Path,
         no_ignore: bool,
         collect: impl Fn(&Path, bool) -> Result<Vec<FileEntry>>,
-        extract: impl Fn(&Path) -> Result<FileTrigramHits> + Sync,
+        extract: impl Fn(&Path) -> Result<ExtractedFile> + Sync,
     ) -> Result<IncrementalUpdateResult> {
         let canonical_root = canonical_root_of(root)?;
         let current_entries = collect(&canonical_root, no_ignore)?;
@@ -549,8 +576,10 @@ impl TrigramIndex {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        let mut probe_sampled_entries =
+            compute_tree_fingerprint_entries(&canonical_root, no_ignore)?;
         let (new_tree_fingerprint, new_sampled_hashes) =
-            compute_tree_fingerprint_details(&canonical_root, no_ignore)?;
+            aggregate_tree_fingerprint(&mut probe_sampled_entries);
         let current_paths: HashMap<&Path, &FileEntry> = current_entries
             .iter()
             .map(|entry| (entry.path.as_path(), entry))
@@ -608,6 +637,12 @@ impl TrigramIndex {
             .collect();
         stats.deleted_files = deleted_file_ids.len();
 
+        let mut sampled_by_path: HashMap<PathBuf, (u64, u128, [u8; 32])> = probe_sampled_entries
+            .into_iter()
+            .filter(|(rel_path, _, _, _)| current_paths.contains_key(rel_path.as_path()))
+            .map(|(rel_path, size, mtime_ns, digest)| (rel_path, (size, mtime_ns, digest)))
+            .collect();
+
         let mut affected_trigrams = std::collections::HashSet::new();
 
         for file_id in deleted_file_ids {
@@ -621,7 +656,7 @@ impl TrigramIndex {
             self.files[file_id].deleted = true;
         }
 
-        let changed_postings: Vec<(usize, FileEntry, FileTrigramHits)> = modified_entries
+        let changed_postings: Vec<(usize, FileEntry, ExtractedFile)> = modified_entries
             .par_iter()
             .map(|(file_id, entry)| {
                 let path = canonical_root.join(&entry.path);
@@ -635,7 +670,15 @@ impl TrigramIndex {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        for (file_id, entry, hits) in changed_postings {
+        for (file_id, mut entry, extracted) in changed_postings {
+            entry.size = extracted.size;
+            entry.mtime_ns = extracted.mtime_ns;
+            if is_top_level_sampled_rel_path(&entry.path) {
+                sampled_by_path.insert(
+                    entry.path.clone(),
+                    (extracted.size, extracted.mtime_ns, extracted.content_digest),
+                );
+            }
             remove_file_postings(
                 &mut self.postings,
                 file_id as u32,
@@ -645,14 +688,14 @@ impl TrigramIndex {
             add_file_postings(
                 &mut self.postings,
                 file_id as u32,
-                &hits,
+                &extracted.hits,
                 &mut affected_trigrams,
             );
             self.files[file_id] = entry;
-            self.file_trigrams[file_id] = hits;
+            self.file_trigrams[file_id] = extracted.hits;
         }
 
-        let new_postings: Vec<(FileEntry, FileTrigramHits)> = added_entries
+        let new_postings: Vec<(FileEntry, ExtractedFile)> = added_entries
             .par_iter()
             .map(|entry| {
                 let path = canonical_root.join(&entry.path);
@@ -665,18 +708,38 @@ impl TrigramIndex {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        for (entry, hits) in new_postings {
+        for (mut entry, extracted) in new_postings {
+            entry.size = extracted.size;
+            entry.mtime_ns = extracted.mtime_ns;
+            if is_top_level_sampled_rel_path(&entry.path) {
+                sampled_by_path.insert(
+                    entry.path.clone(),
+                    (extracted.size, extracted.mtime_ns, extracted.content_digest),
+                );
+            }
             let file_id = self.files.len() as u32;
-            add_file_postings(&mut self.postings, file_id, &hits, &mut affected_trigrams);
+            add_file_postings(
+                &mut self.postings,
+                file_id,
+                &extracted.hits,
+                &mut affected_trigrams,
+            );
             self.files.push(entry);
-            self.file_trigrams.push(hits);
+            self.file_trigrams.push(extracted.hits);
         }
+
+        let mut final_sampled: Vec<SampledFileFingerprint> = sampled_by_path
+            .into_iter()
+            .map(|(rel_path, (size, mtime_ns, digest))| (rel_path, size, mtime_ns, digest))
+            .collect();
+        let (final_tree_fingerprint, final_sampled_hashes) =
+            aggregate_tree_fingerprint(&mut final_sampled);
 
         normalize_affected_postings(&mut self.postings, &affected_trigrams);
         self.root = canonical_root.clone();
         self.canonical_root = canonical_root;
-        self.tree_fingerprint = new_tree_fingerprint;
-        self.sampled_file_hashes = new_sampled_hashes;
+        self.tree_fingerprint = final_tree_fingerprint;
+        self.sampled_file_hashes = final_sampled_hashes;
         self.no_ignore = no_ignore;
 
         Ok(IncrementalUpdateResult { index: self, stats })
@@ -1232,7 +1295,7 @@ fn normalize_affected_postings(
 /// TG-006: files above this size carry no postings, so `search` scans them directly.
 pub(crate) const MAX_INDEXED_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
-fn extract_file_trigrams(path: &Path) -> Result<Vec<([u8; 3], u32)>> {
+fn extract_file_trigrams(path: &Path) -> Result<ExtractedFile> {
     extract_file_trigrams_with(
         path,
         |file| file.metadata(),
@@ -1244,17 +1307,34 @@ fn extract_file_trigrams_with(
     path: &Path,
     metadata: impl FnOnce(&File) -> io::Result<fs::Metadata>,
     map: impl FnOnce(&File) -> io::Result<memmap2::Mmap>,
-) -> Result<Vec<([u8; 3], u32)>> {
-    let file = File::open(path)
+) -> Result<ExtractedFile> {
+    let mut file = File::open(path)
         .with_context(|| format!("failed to open index file {}", path.display()))?;
     let meta = metadata(&file)
         .with_context(|| format!("failed to read index file metadata for {}", path.display()))?;
-    if meta.len() == 0 || meta.len() > MAX_INDEXED_FILE_BYTES {
-        return Ok(Vec::new());
+    let mtime_ns = metadata_mtime_ns(&meta, path)?;
+    if meta.len() == 0 {
+        return Ok(ExtractedFile {
+            hits: Vec::new(),
+            content_digest: Sha256::digest(b"").into(),
+            size: 0,
+            mtime_ns,
+        });
+    }
+    if meta.len() > MAX_INDEXED_FILE_BYTES {
+        let (content_digest, size) = hash_file_stream(&mut file, path)?;
+        return Ok(ExtractedFile {
+            hits: Vec::new(),
+            content_digest,
+            size,
+            mtime_ns,
+        });
     }
 
     let mmap =
         map(&file).with_context(|| format!("failed to map index file {}", path.display()))?;
+    let content_digest: [u8; 32] = Sha256::digest(&mmap[..]).into();
+    let size = mmap.len() as u64;
     let mut trigrams = Vec::new();
 
     for (line_num, line) in (1_u32..).zip(mmap.split(|&b| b == b'\n')) {
@@ -1270,7 +1350,12 @@ fn extract_file_trigrams_with(
         }
     }
 
-    Ok(trigrams)
+    Ok(ExtractedFile {
+        hits: trigrams,
+        content_digest,
+        size,
+        mtime_ns,
+    })
 }
 
 /// Safe regex acceleration is intentionally conservative.

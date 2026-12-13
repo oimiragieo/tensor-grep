@@ -26,7 +26,7 @@ fn collect_with_failure(root: &Path, no_ignore: bool, failure: Failure) -> Resul
     }
 }
 
-fn extract_with_failure(path: &Path, failure: Failure) -> Result<FileTrigramHits> {
+fn extract_with_failure(path: &Path, failure: Failure) -> Result<ExtractedFile> {
     match failure {
         Failure::Open => extract_file_trigrams(&path.with_file_name("missing.txt")),
         Failure::MmapMetadata => extract_file_trigrams_with(

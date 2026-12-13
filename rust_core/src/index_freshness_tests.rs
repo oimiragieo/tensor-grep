@@ -574,3 +574,80 @@ fn test_c3_f1_build_captures_fingerprint_before_extraction() {
     assert_eq!(rebuilt.search("newtoken", false, true).unwrap().len(), 1);
     assert!(rebuilt.staleness_reason(false).is_none());
 }
+
+#[test]
+fn test_c3_f1_build_binds_fingerprint_to_extracted_bytes_under_aba_swap() {
+    let dir = tempdir().unwrap();
+    let target = dir.path().join("a.txt");
+    fs::write(&target, "oldtoken\n").unwrap();
+    let orig_mtime = fs::metadata(&target).unwrap().modified().unwrap();
+
+    let idx =
+        TrigramIndex::build_with_operations(dir.path(), false, collect_file_entries, |path| {
+            if path.file_name().and_then(|n| n.to_str()) == Some("a.txt") {
+                fs::write(path, "newtoken\n")?;
+                set_modified_time(path, orig_mtime);
+                let extracted = extract_file_trigrams(path)?;
+                fs::write(path, "oldtoken\n")?;
+                set_modified_time(path, orig_mtime);
+                return Ok(extracted);
+            }
+            extract_file_trigrams(path)
+        })
+        .unwrap();
+
+    // Extracted postings hold `newtoken`; disk was restored to `oldtoken` with identical mtime.
+    // Because the fingerprint is derived from the exact extracted bytes, staleness MUST detect it!
+    assert!(
+        idx.staleness_reason(false).is_some(),
+        "ABA swap during extraction must be detected as stale against restored disk bytes"
+    );
+    let rebuilt = idx
+        .rebuild_incremental_with_options(dir.path(), false)
+        .unwrap()
+        .index;
+    assert_eq!(rebuilt.search("oldtoken", false, true).unwrap().len(), 1);
+    assert!(rebuilt.search("newtoken", false, true).unwrap().is_empty());
+    assert!(rebuilt.staleness_reason(false).is_none());
+}
+
+#[test]
+fn test_c3_f1_incremental_rebuild_binds_fingerprint_to_extracted_bytes_under_aba_swap() {
+    let dir = tempdir().unwrap();
+    let target = dir.path().join("a.txt");
+    fs::write(&target, "initval1\n").unwrap();
+    let orig_mtime = fs::metadata(&target).unwrap().modified().unwrap();
+    let initial = TrigramIndex::build(dir.path()).unwrap();
+
+    // Mutate disk to trigger incremental re-extraction of `a.txt`, then perform an ABA swap
+    // during extraction so extracted postings hold `tempval2` while disk is restored to `finalvl3`.
+    fs::write(&target, "finalvl3\n").unwrap();
+    set_modified_time(&target, orig_mtime);
+
+    let updated = initial
+        .rebuild_incremental_with_operations(dir.path(), false, collect_file_entries, |path| {
+            if path.file_name().and_then(|n| n.to_str()) == Some("a.txt") {
+                fs::write(path, "tempval2\n")?;
+                set_modified_time(path, orig_mtime);
+                let extracted = extract_file_trigrams(path)?;
+                fs::write(path, "finalvl3\n")?;
+                set_modified_time(path, orig_mtime);
+                return Ok(extracted);
+            }
+            extract_file_trigrams(path)
+        })
+        .unwrap()
+        .index;
+
+    assert!(
+        updated.staleness_reason(false).is_some(),
+        "incremental ABA swap during extraction must be detected as stale against disk bytes"
+    );
+    let healed = updated
+        .rebuild_incremental_with_options(dir.path(), false)
+        .unwrap()
+        .index;
+    assert_eq!(healed.search("finalvl3", false, true).unwrap().len(), 1);
+    assert!(healed.search("tempval2", false, true).unwrap().is_empty());
+    assert!(healed.staleness_reason(false).is_none());
+}
