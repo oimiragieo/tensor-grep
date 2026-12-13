@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -15,6 +16,8 @@ pytest.importorskip("pygls.lsp.server")
 from lsprotocol.types import (
     DidOpenTextDocumentParams,
     Position,
+    PrepareRenameParams,
+    PrepareRenamePlaceholder,
     RenameParams,
     TextDocumentEdit,
     TextDocumentIdentifier,
@@ -27,7 +30,13 @@ from tensor_grep.cli import (
     lsp_rename_python_scopes,
     lsp_rename_spans,
 )
-from tensor_grep.cli.lsp_server import TensorGrepLSPServer, _get_repo_map, did_open, rename
+from tensor_grep.cli.lsp_server import (
+    TensorGrepLSPServer,
+    _get_repo_map,
+    did_open,
+    prepare_rename,
+    rename,
+)
 
 
 def test_c2_f15_uncached_rename_reads_target_once_and_keeps_snapshot_consistent(
@@ -1241,3 +1250,292 @@ def test_c2_f9_non_python_rename_fails_closed_on_ambiguous_constructs_and_member
         ws = tmp_path / case_name
         ws.mkdir()
         assert _rename_raw(ws, files, at, new_name, language_id=language_id) is None, case_name
+
+
+def test_c2_b4_r1_rejects_non_js_language_keywords(tmp_path: Path) -> None:
+    pytest.importorskip("tree_sitter_go")
+    pytest.importorskip("tree_sitter_rust")
+    pytest.importorskip("tree_sitter_php")
+
+    go_src = "package main\nfunc old() {}\nfunc main() { old() }\n"
+    rs_src = "fn old() -> i32 { 1 }\nfn main() { old(); }\n"
+    php_src = "<?php\nfunction old() { return 1; }\nold();\n"
+
+    bad_cases = [
+        ("go_for", {"main.go": go_src}, ("main.go", 1, 5), "for", "go"),
+        ("rust_fn", {"main.rs": rs_src}, ("main.rs", 0, 3), "fn", "rust"),
+        ("rust_self", {"main.rs": rs_src}, ("main.rs", 0, 3), "self", "rust"),
+        ("php_function", {"app.php": php_src}, ("app.php", 1, 9), "function", "php"),
+    ]
+    for case_name, files, at, new_name, language_id in bad_cases:
+        ws = tmp_path / case_name
+        ws.mkdir()
+        assert _rename_raw(ws, files, at, new_name, language_id=language_id) is None, case_name
+
+    ws_go = tmp_path / "go_ok"
+    ws_go.mkdir()
+    assert (
+        _rename(ws_go, {"main.go": go_src}, ("main.go", 1, 5), "fresh", language_id="go")["main.go"]
+        == "package main\nfunc fresh() {}\nfunc main() { fresh() }\n"
+    )
+
+    ws_rs = tmp_path / "rs_ok"
+    ws_rs.mkdir()
+    assert (
+        _rename(ws_rs, {"main.rs": rs_src}, ("main.rs", 0, 3), "fresh", language_id="rust")[
+            "main.rs"
+        ]
+        == "fn fresh() -> i32 { 1 }\nfn main() { fresh(); }\n"
+    )
+
+    ws_php = tmp_path / "php_ok"
+    ws_php.mkdir()
+    assert (
+        _rename(ws_php, {"app.php": php_src}, ("app.php", 1, 9), "fresh", language_id="php")[
+            "app.php"
+        ]
+        == "<?php\nfunction fresh() { return 1; }\nfresh();\n"
+    )
+
+
+def test_c2_b4_r1_php_qualified_calls_fail_closed(tmp_path: Path) -> None:
+    pytest.importorskip("tree_sitter_php")
+
+    ws_ns = tmp_path / "php_ns"
+    ws_ns.mkdir()
+    assert (
+        _rename_raw(
+            ws_ns,
+            {"app.php": "<?php\nfunction old() { return 1; }\nOther\\old();\n"},
+            ("app.php", 1, 9),
+            "fresh",
+            language_id="php",
+        )
+        is None
+    )
+
+    ws_root = tmp_path / "php_root"
+    ws_root.mkdir()
+    assert (
+        _rename_raw(
+            ws_root,
+            {"app.php": "<?php\nfunction old() { return 1; }\n\\old();\n"},
+            ("app.php", 1, 9),
+            "fresh",
+            language_id="php",
+        )
+        is None
+    )
+
+    ws_ok = tmp_path / "php_member_ok"
+    ws_ok.mkdir()
+    out = _rename(
+        ws_ok,
+        {"app.php": "<?php\nfunction old() { return 1; }\nold();\n$a->old();\n"},
+        ("app.php", 1, 9),
+        "fresh",
+        language_id="php",
+    )
+    assert out["app.php"] == "<?php\nfunction fresh() { return 1; }\nfresh();\n$a->old();\n"
+
+
+def test_c2_b4_r1_jsx_lowercase_intrinsic_tags_preserved(tmp_path: Path) -> None:
+    pytest.importorskip("tree_sitter_javascript")
+
+    jsx_src = "function old() {}\nconst x = <old />;\nconst y = <old></old>;\nold();\n"
+    ws_ok = tmp_path / "jsx_ok"
+    ws_ok.mkdir()
+    out = _rename(
+        ws_ok,
+        {"app.jsx": jsx_src},
+        ("app.jsx", 0, 9),
+        "fresh",
+        language_id="javascript",
+    )
+    assert (
+        out["app.jsx"]
+        == "function fresh() {}\nconst x = <old />;\nconst y = <old></old>;\nfresh();\n"
+    )
+
+    ws_cursor = tmp_path / "jsx_cursor"
+    ws_cursor.mkdir()
+    assert (
+        _rename_raw(
+            ws_cursor,
+            {"app.jsx": jsx_src},
+            ("app.jsx", 1, 11),
+            "fresh",
+            language_id="javascript",
+        )
+        is None
+    )
+
+
+def test_c2_b4_r1_go_short_var_and_param_shadowing_rejected(tmp_path: Path) -> None:
+    pytest.importorskip("tree_sitter_go")
+
+    ws_short = tmp_path / "go_short"
+    ws_short.mkdir()
+    assert (
+        _rename_raw(
+            ws_short,
+            {
+                "main.go": (
+                    "package main\nfunc old() {}\n"
+                    "func f() { old := 1; _ = old }\nfunc main() { old() }\n"
+                )
+            },
+            ("main.go", 1, 5),
+            "fresh",
+            language_id="go",
+        )
+        is None
+    )
+
+    ws_param = tmp_path / "go_param"
+    ws_param.mkdir()
+    assert (
+        _rename_raw(
+            ws_param,
+            {
+                "main.go": (
+                    "package main\nfunc old() {}\n"
+                    "func g(a, old int) { _ = old }\nfunc main() { old() }\n"
+                )
+            },
+            ("main.go", 1, 5),
+            "fresh",
+            language_id="go",
+        )
+        is None
+    )
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows case-insensitive filesystem only")
+def test_c2_b4_r1_windows_case_mismatched_open_buffer_reuses_snapshot(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='demo'\nversion='0.1.0'\n", "utf-8")
+    disk_path = tmp_path / "demo.py"
+    disk_path.write_text("def old(): return 1\n", encoding="utf-8")
+
+    upper_uri = disk_path.resolve().with_name("DEMO.PY").as_uri()
+    unsaved_text = "def old(): return 1\nval = old()\n"
+    server = TensorGrepLSPServer("test", "v1")
+    did_open(
+        server,
+        DidOpenTextDocumentParams(
+            text_document=TextDocumentItem(
+                uri=upper_uri,
+                language_id="python",
+                version=1,
+                text=unsaved_text,
+            )
+        ),
+    )
+
+    edit = rename(
+        server,
+        RenameParams(
+            text_document=TextDocumentIdentifier(uri=upper_uri),
+            position=Position(line=0, character=4),
+            new_name="fresh",
+        ),
+    )
+    assert edit is not None
+    assert edit.document_changes is not None and len(edit.document_changes) == 1
+    doc_change = edit.document_changes[0]
+    assert isinstance(doc_change, TextDocumentEdit)
+    assert doc_change.text_document.uri == upper_uri
+    assert [(e.range.start.line, e.range.start.character) for e in doc_change.edits] == [
+        (0, 4),
+        (1, 6),
+    ]
+
+
+def test_c2_b4_r1_prepare_rename_rejects_comment_string_shadow_and_member_cursor(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("tree_sitter_javascript")
+
+    py_ws = tmp_path / "py_ws"
+    py_ws.mkdir()
+    (py_ws / "pyproject.toml").write_text("[project]\nname='demo'\nversion='0.1.0'\n", "utf-8")
+    py_file = py_ws / "service.py"
+    py_text = (
+        "def old(): return 1\n"
+        "def use(old): return old()\n"
+        "# old\n"
+        'text = "old"\n'
+        "def attr(obj): return obj.old()\n"
+        "val = old()\n"
+    )
+    py_file.write_text(py_text, encoding="utf-8")
+    py_server = TensorGrepLSPServer("test", "v1")
+    py_uri = py_file.resolve().as_uri()
+    did_open(
+        py_server,
+        DidOpenTextDocumentParams(
+            text_document=TextDocumentItem(
+                uri=py_uri, language_id="python", version=1, text=py_text
+            )
+        ),
+    )
+
+    for line, char in [(1, 8), (1, 21), (2, 2), (3, 8), (4, 26)]:
+        assert (
+            prepare_rename(
+                py_server,
+                PrepareRenameParams(
+                    text_document=TextDocumentIdentifier(uri=py_uri),
+                    position=Position(line=line, character=char),
+                ),
+            )
+            is None
+        ), f"expected None at ({line}, {char})"
+
+    py_ok = prepare_rename(
+        py_server,
+        PrepareRenameParams(
+            text_document=TextDocumentIdentifier(uri=py_uri),
+            position=Position(line=5, character=6),
+        ),
+    )
+    assert isinstance(py_ok, PrepareRenamePlaceholder)
+    assert py_ok.placeholder == "old"
+    assert py_ok.range.start == Position(line=5, character=6)
+    assert py_ok.range.end == Position(line=5, character=9)
+
+    js_ws = tmp_path / "js_ws"
+    js_ws.mkdir()
+    (js_ws / "package.json").write_text('{"name": "demo", "version": "0.1.0"}\n', "utf-8")
+    js_file = js_ws / "app.js"
+    js_text = "function old(){return 1;}\nold();\nobj.old();\n"
+    js_file.write_text(js_text, encoding="utf-8")
+    js_server = TensorGrepLSPServer("test", "v1")
+    js_uri = js_file.resolve().as_uri()
+    did_open(
+        js_server,
+        DidOpenTextDocumentParams(
+            text_document=TextDocumentItem(
+                uri=js_uri, language_id="javascript", version=1, text=js_text
+            )
+        ),
+    )
+    assert (
+        prepare_rename(
+            js_server,
+            PrepareRenameParams(
+                text_document=TextDocumentIdentifier(uri=js_uri),
+                position=Position(line=2, character=4),
+            ),
+        )
+        is None
+    )
+    js_ok = prepare_rename(
+        js_server,
+        PrepareRenameParams(
+            text_document=TextDocumentIdentifier(uri=js_uri),
+            position=Position(line=1, character=0),
+        ),
+    )
+    assert isinstance(js_ok, PrepareRenamePlaceholder)
+    assert js_ok.placeholder == "old"

@@ -4,6 +4,7 @@ import os
 import re
 from collections import OrderedDict
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import unquote, urlparse
@@ -48,6 +49,7 @@ from pygls.lsp.server import LanguageServer
 
 from tensor_grep.cli import lsp_rename_spans, repo_map
 from tensor_grep.cli.lsp_external_provider import ExternalLSPProviderManager, LSPTransportError
+from tensor_grep.cli.lsp_rename_spans import ConfinedDocument, NativeRenamePlan
 
 # audit I3: max entries per LRU cache dict.
 _DOCUMENTS_CACHE_MAX = 512
@@ -933,6 +935,38 @@ def _references_for_position(
     return list(deduped.values())
 
 
+def _resolve_target_rename_snapshot(
+    ls: TensorGrepLSPServer, uri: str, position: Position
+) -> tuple[Path, dict[str, ConfinedDocument], ConfinedDocument, str, int, tuple[int, int]] | None:
+    try:
+        target_path = _uri_to_path(uri, resolve=False)
+    except (OSError, ValueError):
+        return None
+    workspace_root = _resolve_repo_root(target_path)
+    to_path = partial(_uri_to_path, resolve=False)
+    open_buffers = lsp_rename_spans.collect_open_buffers(
+        list(ls.documents_cache.items()), to_path, workspace_root
+    )
+    cached_text = _lru_get(ls.documents_cache, uri)
+    if cached_text is not None:
+        target_open = lsp_rename_spans.collect_open_buffers(
+            [(uri, cast(str, cached_text))], to_path, workspace_root
+        )
+        if not target_open:
+            return None
+        target_doc = next(iter(target_open.values()))
+    elif (loaded := lsp_rename_spans.read_confined_document(target_path, workspace_root)) is None:
+        return None
+    else:
+        target_doc = loaded
+        open_buffers[lsp_rename_spans.doc_key(loaded.resolved_path)] = loaded
+    try:
+        resolved = _word_cp_span_at_position(target_doc.text, position, ls)
+    except UnicodeEncodeError:
+        return None
+    return None if resolved is None else (workspace_root, open_buffers, target_doc, *resolved)
+
+
 def _workspace_edit_for_symbol(
     ls: TensorGrepLSPServer,
     uri: str,
@@ -941,39 +975,10 @@ def _workspace_edit_for_symbol(
 ) -> WorkspaceEdit | None:
     # Audit MED (edit-outside-workspace): confine every rename edit — external provider OR
     # native — to the resolved workspace root, so a rename can never write to a file outside it.
-    try:
-        target_path = _uri_to_path(uri, resolve=False)
-    except (OSError, ValueError):
+    snapshot = _resolve_target_rename_snapshot(ls, uri, position)
+    if snapshot is None:
         return None
-    workspace_root = _resolve_repo_root(target_path)
-
-    def _lexical_uri_to_path(raw_uri: str) -> Path:
-        return _uri_to_path(raw_uri, resolve=False)
-
-    open_buffers = lsp_rename_spans.collect_open_buffers(
-        list(ls.documents_cache.items()), _lexical_uri_to_path, workspace_root
-    )
-    cached_text = _lru_get(ls.documents_cache, uri)
-    target_doc: lsp_rename_spans.ConfinedDocument | None
-    if cached_text is not None:
-        target_open = lsp_rename_spans.collect_open_buffers(
-            [(uri, cast(str, cached_text))], _lexical_uri_to_path, workspace_root
-        )
-        if not target_open:
-            return None
-        target_doc = next(iter(target_open.values()))
-    else:
-        target_doc = lsp_rename_spans.read_confined_document(target_path, workspace_root)
-        if target_doc is None:
-            return None
-        open_buffers[str(target_doc.resolved_path)] = target_doc
-    try:
-        resolved = _word_cp_span_at_position(target_doc.text, position, ls)
-    except UnicodeEncodeError:
-        return None
-    if resolved is None:
-        return None
-    symbol, req_line, req_span = resolved
+    workspace_root = snapshot[0]
     if ls.provider_mode != "native":
         deadline_monotonic = repo_map._lsp_operation_deadline()
         client = _external_client_for_uri(ls, uri, deadline_monotonic=deadline_monotonic)
@@ -985,10 +990,7 @@ def _workspace_edit_for_symbol(
                         "textDocument/rename",
                         {
                             "textDocument": {"uri": uri},
-                            "position": {
-                                "line": position.line,
-                                "character": position.character,
-                            },
+                            "position": {"line": position.line, "character": position.character},
                             "newName": new_name,
                         },
                     ),
@@ -1007,24 +1009,12 @@ def _workspace_edit_for_symbol(
                         return get_converter().structure(result, WorkspaceEdit)
                     except Exception:
                         pass
-    current_repo_map = _get_repo_map(ls, uri)
-    defs_payload = repo_map.build_symbol_defs_from_map(current_repo_map, symbol)
-    refs_payload = repo_map.build_symbol_refs_from_map(current_repo_map, symbol)
-    rename_plan = lsp_rename_spans.build_native_rename_plan(
-        workspace_root=workspace_root,
-        current_repo_map=current_repo_map,
-        defs_payload=defs_payload,
-        refs_payload=refs_payload,
-        symbol=symbol,
-        open_buffers=open_buffers,
-        new_name=new_name,
-        request_doc_key=str(target_doc.resolved_path),
-        request_line=req_line,
-        request_span=req_span,
+    resolved_plan = _resolve_native_rename_plan(
+        ls, uri, position, new_name=new_name, snapshot=snapshot
     )
-    if rename_plan is None:
+    if resolved_plan is None:
         return None
-    return _build_workspace_edit_from_plan(ls, rename_plan, new_name)
+    return _build_workspace_edit_from_plan(ls, resolved_plan[0], new_name)
 
 
 def _build_workspace_edit_from_plan(
@@ -1186,17 +1176,58 @@ def references(ls: TensorGrepLSPServer, params: ReferenceParams) -> list[Locatio
     return _references_for_position(ls, params.text_document.uri, params.position)
 
 
+def _resolve_native_rename_plan(
+    ls: TensorGrepLSPServer,
+    uri: str,
+    position: Position,
+    new_name: str | None = None,
+    snapshot: tuple[Any, ...] | None = None,
+) -> tuple[NativeRenamePlan, ConfinedDocument, str, int, tuple[int, int]] | None:
+    snap = snapshot or _resolve_target_rename_snapshot(ls, uri, position)
+    if snap is None:
+        return None
+    workspace_root, open_buffers, target_doc, symbol, req_line, req_span = snap
+    current_repo_map = _get_repo_map(ls, uri)
+    rename_plan = lsp_rename_spans.build_native_rename_plan(
+        workspace_root=workspace_root,
+        current_repo_map=current_repo_map,
+        defs_payload=repo_map.build_symbol_defs_from_map(current_repo_map, symbol),
+        refs_payload=repo_map.build_symbol_refs_from_map(current_repo_map, symbol),
+        symbol=symbol,
+        open_buffers=open_buffers,
+        new_name=new_name,
+        request_doc_key=lsp_rename_spans.doc_key(target_doc.resolved_path),
+        request_line=req_line,
+        request_span=req_span,
+    )
+    return None if rename_plan is None else (rename_plan, target_doc, symbol, req_line, req_span)
+
+
 @server.feature(TEXT_DOCUMENT_PREPARE_RENAME)  # type: ignore
 def prepare_rename(
     ls: TensorGrepLSPServer,
     params: PrepareRenameParams,
 ) -> PrepareRenamePlaceholder | None:
     """Return the renamable symbol range under the cursor."""
-    resolved = _symbol_and_range_for_position(ls, params.text_document.uri, params.position)
-    if resolved is None:
+    if ls.provider_mode != "native":
+        resolved = _symbol_and_range_for_position(ls, params.text_document.uri, params.position)
+        if resolved is None:
+            return None
+        return PrepareRenamePlaceholder(range=resolved[1], placeholder=resolved[0])
+    resolved_plan = _resolve_native_rename_plan(ls, params.text_document.uri, params.position)
+    if resolved_plan is None:
         return None
-    symbol, current_range = resolved
-    return PrepareRenamePlaceholder(range=current_range, placeholder=symbol)
+    _plan, target_doc, symbol, req_line, (start_cp, end_cp) = resolved_plan
+    lines = target_doc.text.splitlines()
+    if not (0 <= req_line < len(lines)):
+        return None
+    return PrepareRenamePlaceholder(
+        range=Range(
+            start=Position(line=req_line, character=_from_cp_col(ls, lines[req_line], start_cp)),
+            end=Position(line=req_line, character=_from_cp_col(ls, lines[req_line], end_cp)),
+        ),
+        placeholder=symbol,
+    )
 
 
 @server.feature(TEXT_DOCUMENT_RENAME)  # type: ignore

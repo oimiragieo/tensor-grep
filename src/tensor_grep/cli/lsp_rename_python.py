@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 import io
 import keyword
+import os
 import re
 import tokenize
 from dataclasses import dataclass
@@ -599,15 +600,19 @@ def plan_python_workspace_rename(
         return None
     check_new_name = new_name if (new_name is not None and new_name != symbol) else None
     root_resolved = workspace_root.resolve()
-    target_key = str(target_def_doc.resolved_path)
+    target_key = os.path.normcase(str(target_def_doc.resolved_path))
     target_modules = _normalize_origin_modules(root_resolved, target_def_doc.resolved_path)
     if not target_modules:
         return None
 
+    norm_ref_keys = {os.path.normcase(k) for k in ref_entries_by_file}
+    orig_key_by_norm: dict[str, str] = {}
     candidate_modules: set[str] = set()
     parsed_docs: list[_ParsedPythonDoc] = []
     broken_modules: set[str] = set()
-    for current_key, doc in sorted(candidate_docs.items()):
+    for orig_key, doc in sorted(candidate_docs.items()):
+        current_key = os.path.normcase(orig_key)
+        orig_key_by_norm.setdefault(current_key, orig_key)
         origin_modules = _normalize_origin_modules(root_resolved, doc.resolved_path)
         candidate_modules.update(origin_modules)
         tokens = _python_token_stream(doc.text)
@@ -618,7 +623,7 @@ def plan_python_workspace_rename(
         if tree is None or tokens is None:
             if (
                 _syntax_broken_mentions_symbol(tokens, doc.text, symbol)
-                or current_key in ref_entries_by_file
+                or current_key in norm_ref_keys
                 or current_key == target_key
             ):
                 return None
@@ -651,7 +656,7 @@ def plan_python_workspace_rename(
             name_tokens_by_line=name_tokens_by_line,
             symbol=symbol,
             is_target_file=is_target_file,
-            is_ref_file=current_key in ref_entries_by_file,
+            is_ref_file=current_key in norm_ref_keys,
         )
         if binding is None:
             return None
@@ -680,4 +685,4 @@ def plan_python_workspace_rename(
 
     if target_key not in spans_by_file or not spans_by_file[target_key]:
         return None
-    return spans_by_file
+    return {orig_key_by_norm.get(key, key): spans for key, spans in spans_by_file.items()}

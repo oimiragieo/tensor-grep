@@ -38,7 +38,9 @@ _TS_AMBIGUOUS_SHORTHAND_NODE_TYPES = frozenset(
 _TS_AMBIGUOUS_PARENT_TYPES = frozenset(
     "import_specifier export_specifier namespace_import scoped_identifier "
     "qualified_identifier use_declaration labeled_statement goto_statement "
-    "break_statement continue_statement with_statement".split()
+    "break_statement continue_statement with_statement qualified_name "
+    "namespace_use_clause namespace_use_declaration namespace_aliasing_clause "
+    "scoped_call_expression class_constant_access_expression import_clause".split()
 )
 _TS_GLOBAL_RECEIVERS = frozenset({"globalThis", "window", "self", "exports", "module"})
 _JS_TS_SUFFIXES = frozenset({".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"})
@@ -48,44 +50,103 @@ _JS_TS_KEYWORDS = frozenset(
     "super switch this throw true try typeof var void while with yield implements interface "
     "package private protected public".split()
 )
+_TS_KW_RAW = """
+.rs: as async await break const continue crate dyn else enum extern false fn for if impl in let loop
+match mod move mut pub ref return self Self static struct super trait true type unsafe use where
+while abstract become box do final macro override priv try typeof unsized virtual yield
+.go: break case chan const continue default defer else fallthrough for func go goto if import
+interface map package range return select struct switch type var
+.php .phtml: abstract and array as break callable case catch class clone const continue declare
+default do echo else elseif empty enddeclare endfor endforeach endif endswitch endwhile enum eval
+exit extends final finally fn for foreach function global goto if implements include include_once
+instanceof insteadof interface isset list match namespace new or print private protected public
+readonly require require_once return static switch throw trait try unset use var while xor yield
+.java: abstract assert boolean break byte case catch char class const continue default do double
+else enum extends final finally float for goto if implements import instanceof int interface long
+native new package private protected public return short static strictfp super switch synchronized
+this throw throws transient try void volatile while true false null
+.c .h .cpp .cc .cxx .hpp .hh .hxx: alignas alignof and and_eq asm auto bitand bitor bool break case
+catch char char8_t char16_t char32_t class compl concept const consteval constexpr constinit
+const_cast continue co_await co_return co_yield decltype default delete do double dynamic_cast else
+enum explicit export extern false float for friend goto if inline int long mutable namespace new
+noexcept not not_eq nullptr operator or or_eq private protected public register reinterpret_cast
+requires return short signed sizeof static static_assert static_cast struct switch template this
+thread_local throw true try typedef typeid typename union unsigned using virtual void volatile
+wchar_t while xor xor_eq
+.cs: abstract as base bool break byte case catch char checked class const continue decimal default
+delegate do double else enum event explicit extern false finally fixed float for foreach goto if
+implicit in int interface internal is lock long namespace new null object operator out override params
+private protected public readonly ref return sbyte sealed short sizeof stackalloc static string
+struct switch this throw true try typeof uint ulong unchecked unsafe ushort using virtual void
+volatile while
+.rb: BEGIN END __ENCODING__ __END__ __FILE__ __LINE__ alias and begin break case class def defined?
+do else elsif end ensure false for if in module next nil not or redo rescue retry return self super
+then true undef unless until when while yield
+.kt .kts: as break class continue do else false for fun if in interface is null object package return
+super this throw true try typealias typeof val var when while
+.swift: associatedtype class deinit enum extension fileprivate func import init inout internal let
+open operator private precedencegroup protocol public rethrows static struct subscript typealias var
+break case continue default defer do else fallthrough for guard if in repeat return switch where
+while as Any catch false is nil self Self super throw throws true try
+"""
+
+
+def _build_ts_keywords_by_suffix() -> dict[str, frozenset[str]]:
+    buckets, cur = {}, set()
+    for line in _TS_KW_RAW.strip().splitlines():
+        if ":" in line:
+            exts, words = line.split(":", 1)
+            cur = set(words.split())
+            for ext in exts.split():
+                buckets[ext] = cur
+        else:
+            cur.update(line.split())
+    return {ext: frozenset(words) for ext, words in buckets.items()}
+
+
+_TS_KEYWORDS_BY_SUFFIX = _build_ts_keywords_by_suffix()
 _TS_DECL_NAME_PARENTS = frozenset(
-    "function_declaration function_expression class_declaration type_alias_declaration "
-    "interface_declaration function_item struct_item enum_item trait_item const_item "
-    "static_item method_declaration formal_parameter".split()
+    "function_declaration generator_function_declaration function_expression class_declaration "
+    "type_alias_declaration interface_declaration enum_declaration function_item struct_item "
+    "enum_item trait_item type_item const_item static_item var_spec const_spec type_spec "
+    "parameter_declaration variadic_parameter_declaration method_declaration function_definition "
+    "const_element simple_parameter variadic_parameter local_function_statement "
+    "formal_parameter spread_parameter catch_formal_parameter enhanced_for_statement "
+    "for_each_statement".split()
 )
 _TS_DECL_DECLARATOR_PARENTS = frozenset(
     "function_declarator parameter_declaration init_declarator".split()
 )
 _TS_PARAM_PAT_PARENTS = frozenset(
-    "required_parameter optional_parameter parameter let_declaration".split()
+    "required_parameter optional_parameter parameter let_declaration for_expression "
+    "let_condition match_arm".split()
 )
 _TS_PATTERN_CONTAINERS = frozenset(
-    "rest_pattern array_pattern object_pattern tuple_struct_pattern tuple_pattern".split()
+    "rest_pattern array_pattern object_pattern tuple_struct_pattern tuple_pattern "
+    "match_pattern".split()
 )
 _TS_USE_NODES = frozenset({"use_list", "scoped_use_list", "use_as_clause"})
 _TS_MEMBER_PARENTS = frozenset(
-    "method_invocation member_access_expression member_call_expression".split()
+    "method_invocation member_access_expression member_call_expression "
+    "nullsafe_member_call_expression nullsafe_member_access_expression".split()
+)
+_TS_JSX_TAG_PARENTS = frozenset(
+    "jsx_opening_element jsx_closing_element jsx_self_closing_element".split()
 )
 _TS_NODE_TYPES = _TS_BINDING_NODE_TYPES | _TS_MEMBER_NODE_TYPES | _TS_AMBIGUOUS_SHORTHAND_NODE_TYPES
 _JS_TS_IDENT_RE = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*")
+_TS_INTERPOLATION_ANCESTORS = frozenset(
+    "template_substitution interpolation embedded_expression".split()
+)
+_TS_NON_CODE_ANCESTORS = frozenset(
+    "comment line_comment block_comment string string_literal raw_string_literal "
+    "template_string interpreted_string_literal char_literal".split()
+)
 
-_TS_INTERPOLATION_ANCESTORS = frozenset({
-    "template_substitution",
-    "interpolation",
-    "embedded_expression",
-})
 
-_TS_NON_CODE_ANCESTORS = frozenset({
-    "comment",
-    "line_comment",
-    "block_comment",
-    "string",
-    "string_literal",
-    "raw_string_literal",
-    "template_string",
-    "interpreted_string_literal",
-    "char_literal",
-})
+def doc_key(path: Path | str) -> str:
+    """Return a canonical lookup key for *path* (case-normalized on Windows)."""
+    return os.path.normcase(str(path))
 
 
 @dataclass(frozen=True)
@@ -107,9 +168,7 @@ def _rebase_confined_candidate(
         return None
     if not raw.is_absolute():
         rel_parts = tuple(part for part in raw.parts if part not in ("", "."))
-        if not rel_parts:
-            return None
-        return root_resolved.joinpath(*rel_parts)
+        return root_resolved.joinpath(*rel_parts) if rel_parts else None
 
     abs_raw = Path(os.path.normpath(str(raw)))
     if ".." in abs_raw.parts:
@@ -125,13 +184,13 @@ def _rebase_confined_candidate(
         if len(raw_parts) <= len(base_parts):
             continue
         if os.name == "nt":
-            prefix_matches = all(
+            prefix = all(
                 os.path.normcase(a) == os.path.normcase(b)
                 for a, b in zip(raw_parts[: len(base_parts)], base_parts, strict=True)
             )
         else:
-            prefix_matches = raw_parts[: len(base_parts)] == base_parts
-        if prefix_matches:
+            prefix = raw_parts[: len(base_parts)] == base_parts
+        if prefix:
             return root_resolved.joinpath(*raw_parts[len(base_parts) :])
     return None
 
@@ -149,36 +208,24 @@ def _read_confined_file_text_with_raw_size(
         return None
     try:
         root = root_resolved.resolve()
-    except (OSError, RuntimeError, ValueError):
-        return None
-    candidate = _rebase_confined_candidate(raw_path, root, workspace_root=workspace_root)
-    if candidate is None:
-        return None
-    try:
+        candidate = _rebase_confined_candidate(raw_path, root, workspace_root=workspace_root)
+        if candidate is None:
+            return None
         raw_bytes = read_confined(root, candidate, byte_limit)
-    except (OSError, ValueError):
-        return None
-    if len(raw_bytes) > byte_limit:
-        return None
-    try:
+        if len(raw_bytes) > byte_limit:
+            return None
         text = raw_bytes.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
-    except UnicodeDecodeError:
+    except (OSError, RuntimeError, UnicodeDecodeError, ValueError):
         return None
     return (candidate, text, len(raw_bytes))
 
 
 def read_confined_file_text(
-    raw_path: str | Path,
-    root_resolved: Path,
-    *,
-    max_bytes: int | None = None,
+    raw_path: str | Path, root_resolved: Path, *, max_bytes: int | None = None
 ) -> tuple[Path, str] | None:
     """Open *raw_path* once without symlink following, enforcing confinement and byte caps."""
-    result = _read_confined_file_text_with_raw_size(raw_path, root_resolved, max_bytes=max_bytes)
-    if result is None:
-        return None
-    opened, text, _raw_size = result
-    return (opened, text)
+    res = _read_confined_file_text_with_raw_size(raw_path, root_resolved, max_bytes=max_bytes)
+    return None if res is None else (res[0], res[1])
 
 
 def read_confined_document(
@@ -189,12 +236,12 @@ def read_confined_document(
     workspace_root: Path | None = None,
 ) -> ConfinedDocument | None:
     """Open *raw_path* once without symlink following, returning a confined document snapshot."""
-    result = _read_confined_file_text_with_raw_size(
+    res = _read_confined_file_text_with_raw_size(
         raw_path, root_resolved, max_bytes=max_bytes, workspace_root=workspace_root
     )
-    if result is None:
+    if res is None:
         return None
-    opened, text, raw_size = result
+    opened, text, raw_size = res
     return ConfinedDocument(
         resolved_path=opened, uri=opened.as_uri(), text=text, raw_bytes=raw_size
     )
@@ -263,7 +310,7 @@ def _ts_is_declaration_site(node: Any) -> bool:
     while parent is not None:
         pt = str(getattr(parent, "type", ""))
         if cur is node and (
-            (pt in _TS_DECL_NAME_PARENTS and parent.child_by_field_name("name") == cur)
+            (pt in _TS_DECL_NAME_PARENTS and cur in parent.children_by_field_name("name"))
             or (
                 pt in {"arrow_function", "catch_clause"}
                 and parent.child_by_field_name("parameter") == cur
@@ -274,8 +321,15 @@ def _ts_is_declaration_site(node: Any) -> bool:
             )
         ):
             return True
-        if pt == "formal_parameters":
+        if pt in {"formal_parameters", "closure_parameters", "inferred_parameters"}:
             return True
+        if pt == "expression_list":
+            gp = getattr(parent, "parent", None)
+            gp_type = str(getattr(gp, "type", "")) if gp is not None else ""
+            if gp is not None and gp_type in {"short_var_declaration", "range_clause"}:
+                return bool(gp.child_by_field_name("left") == parent)
+        if pt == "for_in_statement":
+            return bool(parent.child_by_field_name("left") == cur)
         if pt in _TS_PARAM_PAT_PARENTS or pt == "variable_declarator":
             fld = "pattern" if pt in _TS_PARAM_PAT_PARENTS else "name"
             return bool(parent.child_by_field_name(fld) == cur)
@@ -288,6 +342,96 @@ def _ts_is_declaration_site(node: Any) -> bool:
             continue
         break
     return False
+
+
+def _is_valid_ts_target_name(file_path: str, new_name: str) -> bool:
+    if not new_name or any(ch.isspace() for ch in new_name):
+        return False
+    suffix = Path(file_path).suffix.lower()
+    if suffix in _JS_TS_SUFFIXES:
+        return bool(_JS_TS_IDENT_RE.fullmatch(new_name) and new_name not in _JS_TS_KEYWORDS)
+    if not new_name.isidentifier():
+        return False
+    kw_set = _TS_KEYWORDS_BY_SUFFIX.get(suffix)
+    if kw_set is None:
+        return True
+    token = new_name.lower() if suffix in {".php", ".phtml"} else new_name
+    return token not in kw_set
+
+
+def _iter_ts_code_leaves(
+    root: Any,
+    source_bytes: bytes,
+    lines: list[str],
+    node_types: frozenset[str],
+) -> list[tuple[Any, str, str, int, int, int]] | None:
+    leaves: list[tuple[Any, str, str, int, int, int]] = []
+    stack: list[Any] = [root]
+    while stack:
+        node = stack.pop()
+        if node.child_count > 0:
+            stack.extend(reversed(node.children))
+            continue
+        node_type = str(node.type)
+        if node_type not in node_types:
+            continue
+        start_row, start_byte_col = node.start_point
+        end_row, end_byte_col = node.end_point
+        if start_row != end_row or not (0 <= start_row < len(lines)) or _ts_inside_non_code(node):
+            continue
+        try:
+            text = source_bytes[node.start_byte : node.end_byte].decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+        leaves.append((node, node_type, text, start_row, start_byte_col, end_byte_col))
+    return leaves
+
+
+def _verify_ts_substitution_parses_cleanly(
+    parser: Any,
+    source_text: str,
+    binding_spans: dict[int, list[tuple[int, int]]],
+    new_name: str,
+) -> bool:
+    expected: set[tuple[int, int, int]] = set()
+    new_lines: list[str] = []
+    new_len = len(new_name)
+    for row, line in enumerate(source_text.split("\n")):
+        spans = sorted(binding_spans.get(row, ()))
+        if not spans:
+            new_lines.append(line)
+            continue
+        parts: list[str] = []
+        cursor = delta = 0
+        for start_cp, end_cp in spans:
+            parts.extend((line[cursor:start_cp], new_name))
+            expected.add((row, start_cp + delta, start_cp + delta + new_len))
+            delta += new_len - (end_cp - start_cp)
+            cursor = end_cp
+        new_lines.append("".join((*parts, line[cursor:])))
+    if not expected:
+        return True
+    rewritten = "\n".join(new_lines)
+    try:
+        rewritten_bytes = rewritten.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    rewritten_tree = parser.parse(rewritten_bytes)
+    if not rewritten_tree or not rewritten_tree.root_node or rewritten_tree.root_node.has_error:
+        return False
+    rewritten_lines = rewritten.split("\n")
+    leaves = _iter_ts_code_leaves(
+        rewritten_tree.root_node, rewritten_bytes, rewritten_lines, _TS_BINDING_NODE_TYPES
+    )
+    if leaves is None:
+        return False
+    return expected <= {
+        (row, scp, ecp)
+        for _n, _nt, text, row, sb, eb in leaves
+        if text == new_name
+        and (scp := _utf8_byte_col_to_cp(rewritten_lines[row], sb)) is not None
+        and (ecp := _utf8_byte_col_to_cp(rewritten_lines[row], eb)) is not None
+    }
 
 
 def _classify_tree_sitter_symbol(
@@ -309,50 +453,35 @@ def _classify_tree_sitter_symbol(
     if tree is None or tree.root_node is None or tree.root_node.has_error:
         return None
     check_new = new_name is not None and new_name != symbol
-    if check_new:
-        assert new_name is not None
-        if not new_name or any(ch.isspace() for ch in new_name):
-            return _TreeSitterClassification({}, {}, True)
-        valid_id = (
-            bool(_JS_TS_IDENT_RE.fullmatch(new_name) and new_name not in _JS_TS_KEYWORDS)
-            if Path(file_path).suffix.lower() in _JS_TS_SUFFIXES
-            else new_name.isidentifier()
-        )
-        if not valid_id:
-            return _TreeSitterClassification({}, {}, True)
+    if check_new and new_name is not None and not _is_valid_ts_target_name(file_path, new_name):
+        return _TreeSitterClassification({}, {}, True)
 
     lines = source_text.split("\n")
+    leaves = _iter_ts_code_leaves(tree.root_node, source_bytes, lines, _TS_NODE_TYPES)
+    if leaves is None:
+        return None
     binding_spans: dict[int, list[tuple[int, int]]] = {}
     member_spans: dict[int, list[tuple[int, int]]] = {}
     declaration_count, ambiguous = 0, False
-    stack: list[Any] = [tree.root_node]
-    while stack:
-        node = stack.pop()
-        if node.child_count > 0:
-            stack.extend(reversed(node.children))
-            continue
-        node_type = str(node.type)
-        if node_type not in _TS_NODE_TYPES:
-            continue
-        start_row, start_byte_col = node.start_point
-        end_row, end_byte_col = node.end_point
-        if start_row != end_row or not (0 <= start_row < len(lines)):
-            continue
-        try:
-            text = source_bytes[node.start_byte : node.end_byte].decode("utf-8")
-        except UnicodeDecodeError:
-            return None
-        if _ts_inside_non_code(node):
-            continue
+    for node, node_type, text, start_row, start_byte_col, end_byte_col in leaves:
         parent = getattr(node, "parent", None)
         parent_type = str(getattr(parent, "type", "")) if parent is not None else ""
         if _TS_AMBIGUOUS_SHORTHAND_NODE_TYPES & {node_type, parent_type}:
             ambiguous = ambiguous or text == symbol or (check_new and text == new_name)
             continue
-        is_member = _ts_is_member_node(node, parent, parent_type)
-        if check_new and text == new_name and not is_member and node_type in _TS_BINDING_NODE_TYPES:
-            ambiguous = True
-            continue
+        is_jsx = (
+            parent is not None
+            and parent_type in _TS_JSX_TAG_PARENTS
+            and parent.child_by_field_name("name") == node
+        )
+        is_member = _ts_is_member_node(node, parent, parent_type) or (is_jsx and text[:1].islower())
+        if check_new and new_name is not None:
+            if is_jsx and text == symbol and text[:1].isupper() and not new_name[:1].isupper():
+                ambiguous = True
+                continue
+            if text == new_name and not is_member and node_type in _TS_BINDING_NODE_TYPES:
+                ambiguous = True
+                continue
         if text != symbol:
             continue
         start_cp = _utf8_byte_col_to_cp(lines[start_row], start_byte_col)
@@ -371,6 +500,14 @@ def _classify_tree_sitter_symbol(
             if _ts_is_declaration_site(node):
                 declaration_count += 1
                 ambiguous = ambiguous or declaration_count > 1
+    if (
+        check_new
+        and not ambiguous
+        and binding_spans
+        and new_name is not None
+        and not _verify_ts_substitution_parses_cleanly(parser, source_text, binding_spans, new_name)
+    ):
+        ambiguous = True
     return _TreeSitterClassification(binding_spans, member_spans, ambiguous)
 
 
@@ -438,40 +575,31 @@ def extract_verified_file_symbol_spans(
 
 
 def verified_symbol_spans_for_entry(
-    source_text: str,
-    file_path: str,
-    symbol: str,
-    entry: dict[str, Any],
+    source_text: str, file_path: str, symbol: str, entry: dict[str, Any]
 ) -> list[tuple[int, int]] | None:
     """Return verified ``[(start_cp, end_cp), ...]`` spans for a single entry, or ``None``."""
     spans_by_line = extract_verified_file_symbol_spans(source_text, file_path, symbol, [entry])
     if spans_by_line is None:
         return None
-    line_no = int(entry.get("line", 1)) - 1
-    spans = spans_by_line.get(line_no)
-    return spans if spans else None
+    spans = spans_by_line.get(int(entry.get("line", 1)) - 1)
+    return spans or None
 
 
 def _partition_workspace_definitions(
-    defs_payload: dict[str, Any],
-    root_resolved: Path,
-    workspace_root: Path,
+    defs_payload: dict[str, Any], root_resolved: Path, workspace_root: Path
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     python_defs: list[dict[str, Any]] = []
     non_python_defs: list[dict[str, Any]] = []
     for current in defs_payload.get("definitions", []):
-        raw_file = str(current["file"])
         candidate = _rebase_confined_candidate(
-            raw_file, root_resolved, workspace_root=workspace_root
+            str(current["file"]), root_resolved, workspace_root=workspace_root
         )
         if candidate is None:
             continue
-        record = dict(current)
-        record["resolved_file"] = str(candidate)
-        if candidate.suffix.lower() in _PYTHON_SUFFIXES:
-            python_defs.append(record)
-        else:
-            non_python_defs.append(record)
+        record = {**current, "resolved_file": doc_key(candidate)}
+        (python_defs if candidate.suffix.lower() in _PYTHON_SUFFIXES else non_python_defs).append(
+            record
+        )
     return python_defs, non_python_defs
 
 
@@ -505,62 +633,55 @@ def _load_confined_doc(
 ) -> tuple[ConfinedDocument | None, bool]:
     """Load a confined document snapshot once. Returns ``(doc, failed_in_root)``."""
     raw_obj = Path(raw_path)
-    confined_candidate = _rebase_confined_candidate(
-        raw_obj, root_resolved, workspace_root=workspace_root
-    )
-    if confined_candidate is None:
+    candidate = _rebase_confined_candidate(raw_obj, root_resolved, workspace_root=workspace_root)
+    if candidate is None:
         # Outside-root entries are ignored; parent-traversal entries resolving inside root fail closed.
-        if ".." in raw_obj.parts:
-            try:
-                lexical = Path(
-                    os.path.abspath(
-                        raw_obj if raw_obj.is_absolute() else (workspace_root / raw_obj)
-                    )
-                )
-            except (OSError, RuntimeError, ValueError):
-                return None, True
-            return None, _is_confined_path(lexical, root_resolved)
-        return None, False
+        if ".." not in raw_obj.parts:
+            return None, False
+        try:
+            lexical = Path(
+                os.path.abspath(raw_obj if raw_obj.is_absolute() else (workspace_root / raw_obj))
+            )
+        except (OSError, RuntimeError, ValueError):
+            return None, True
+        return None, _is_confined_path(lexical, root_resolved)
 
-    key = str(confined_candidate)
+    key = doc_key(candidate)
     if key in docs_by_resolved:
         return docs_by_resolved[key], False
     if key in open_buffers:
-        buf_doc = open_buffers[key]
+        buf = open_buffers[key]
         if not _consume_doc_budget(
-            buf_doc.text,
+            buf.text,
             file_limit=file_limit,
             remaining_bytes=remaining_bytes,
-            raw_bytes=buf_doc.raw_bytes,
+            raw_bytes=buf.raw_bytes,
         ):
             return None, True
-        docs_by_resolved[key] = buf_doc
-        return buf_doc, False
+        docs_by_resolved[key] = buf
+        return buf, False
     if remaining_bytes[0] < 0:
         return None, True
-    read_limit = min(file_limit, remaining_bytes[0])
-    read_result = _read_confined_file_text_with_raw_size(
-        confined_candidate,
+    res = _read_confined_file_text_with_raw_size(
+        candidate,
         root_resolved,
-        max_bytes=read_limit,
+        max_bytes=min(file_limit, remaining_bytes[0]),
         workspace_root=workspace_root,
     )
-    if read_result is None:
+    if res is None:
         return None, True
-    opened, text, raw_size = read_result
+    opened, text, raw_size = res
     if not _consume_doc_budget(
         text, file_limit=file_limit, remaining_bytes=remaining_bytes, raw_bytes=raw_size
     ):
         return None, True
     doc = ConfinedDocument(resolved_path=opened, uri=opened.as_uri(), text=text, raw_bytes=raw_size)
-    docs_by_resolved[str(opened)] = doc
+    docs_by_resolved[doc_key(opened)] = doc
     return doc, False
 
 
 def collect_open_buffers(
-    cached_items: list[tuple[str, str]],
-    uri_to_path: Callable[[str], Path],
-    workspace_root: Path,
+    cached_items: list[tuple[str, str]], uri_to_path: Callable[[str], Path], workspace_root: Path
 ) -> dict[str, ConfinedDocument]:
     """Build confined ``resolved_path_str -> ConfinedDocument`` preserving exact client URIs."""
     root_resolved = workspace_root.resolve()
@@ -579,10 +700,8 @@ def collect_open_buffers(
             validate_confined_path(root_resolved, candidate, allow_missing=True)
         except (OSError, ValueError):
             continue
-        open_buffers[str(candidate)] = ConfinedDocument(
-            resolved_path=candidate,
-            uri=cached_uri,
-            text=cached_text,
+        open_buffers[doc_key(candidate)] = ConfinedDocument(
+            resolved_path=candidate, uri=cached_uri, text=cached_text
         )
     return open_buffers
 
@@ -597,7 +716,7 @@ def _cursor_matches_plan(
         return True
     if request_doc_key is None or request_line is None or request_span is None:
         return False
-    return request_span in spans_by_file.get(request_doc_key, {}).get(request_line, ())
+    return request_span in spans_by_file.get(doc_key(request_doc_key), {}).get(request_line, ())
 
 
 def build_native_rename_plan(
@@ -624,6 +743,7 @@ def build_native_rename_plan(
         return None
     remaining_bytes = [total_limit]
 
+    norm_open_buffers = {doc_key(key): doc for key, doc in open_buffers.items()}
     root_resolved = workspace_root.resolve()
     python_def_records, non_python_def_records = _partition_workspace_definitions(
         defs_payload, root_resolved, workspace_root
@@ -632,76 +752,47 @@ def build_native_rename_plan(
         return None
 
     docs_by_resolved: dict[str, ConfinedDocument] = {}
+
+    def _load(path: str | Path) -> tuple[ConfinedDocument | None, bool]:
+        return _load_confined_doc(
+            path,
+            workspace_root=workspace_root,
+            root_resolved=root_resolved,
+            open_buffers=norm_open_buffers,
+            docs_by_resolved=docs_by_resolved,
+            file_limit=file_limit,
+            remaining_bytes=remaining_bytes,
+        )
+
     entries_by_file: dict[str, list[dict[str, Any]]] = {}
     for current in [*defs_payload.get("definitions", []), *refs_payload.get("references", [])]:
-        raw_file = str(current["file"])
-        doc, failed_in_root = _load_confined_doc(
-            raw_file,
-            workspace_root=workspace_root,
-            root_resolved=root_resolved,
-            open_buffers=open_buffers,
-            docs_by_resolved=docs_by_resolved,
-            file_limit=file_limit,
-            remaining_bytes=remaining_bytes,
-        )
+        doc, failed_in_root = _load(str(current["file"]))
         if failed_in_root:
             return None
-        if doc is None:
-            continue
-        entries_by_file.setdefault(str(doc.resolved_path), []).append(dict(current))
+        if doc is not None:
+            entries_by_file.setdefault(doc_key(doc.resolved_path), []).append(dict(current))
 
     if python_def_records:
-        target_def_doc, failed_target = _load_confined_doc(
-            str(python_def_records[0]["file"]),
-            workspace_root=workspace_root,
-            root_resolved=root_resolved,
-            open_buffers=open_buffers,
-            docs_by_resolved=docs_by_resolved,
-            file_limit=file_limit,
-            remaining_bytes=remaining_bytes,
-        )
+        target_def_doc, failed_target = _load(str(python_def_records[0]["file"]))
         if failed_target or target_def_doc is None:
             return None
 
         python_docs: dict[str, ConfinedDocument] = {}
-        for key, doc in open_buffers.items():
-            if doc.resolved_path.suffix.lower() not in _PYTHON_SUFFIXES:
-                continue
-            if key not in docs_by_resolved:
-                if not _consume_doc_budget(
-                    doc.text,
-                    file_limit=file_limit,
-                    remaining_bytes=remaining_bytes,
-                    raw_bytes=doc.raw_bytes,
-                ):
-                    return None
-                docs_by_resolved[key] = doc
-            python_docs[key] = docs_by_resolved[key]
-
-        for key, doc in docs_by_resolved.items():
-            if doc.resolved_path.suffix.lower() in _PYTHON_SUFFIXES:
-                python_docs.setdefault(key, doc)
-
-        for raw_file in [
-            *current_repo_map.get("files", []),
-            *current_repo_map.get("tests", []),
+        repo_paths = [*current_repo_map.get("files", []), *current_repo_map.get("tests", [])]
+        for candidate in [
+            *(d.resolved_path for d in norm_open_buffers.values()),
+            *(Path(str(raw_file)) for raw_file in repo_paths),
         ]:
-            candidate = Path(str(raw_file))
             if candidate.suffix.lower() not in _PYTHON_SUFFIXES:
                 continue
-            doc, failed_in_root = _load_confined_doc(
-                candidate,
-                workspace_root=workspace_root,
-                root_resolved=root_resolved,
-                open_buffers=open_buffers,
-                docs_by_resolved=docs_by_resolved,
-                file_limit=file_limit,
-                remaining_bytes=remaining_bytes,
-            )
+            doc, failed_in_root = _load(candidate)
             if failed_in_root:
                 return None
             if doc is not None:
-                python_docs.setdefault(str(doc.resolved_path), doc)
+                python_docs.setdefault(doc_key(doc.resolved_path), doc)
+        for key, doc in docs_by_resolved.items():
+            if doc.resolved_path.suffix.lower() in _PYTHON_SUFFIXES:
+                python_docs.setdefault(key, doc)
 
         spans_by_file = plan_python_workspace_rename(
             workspace_root=root_resolved,
@@ -711,9 +802,9 @@ def build_native_rename_plan(
             ref_entries_by_file=entries_by_file,
             new_name=new_name,
         )
-        if spans_by_file is None:
-            return None
-        if not _cursor_matches_plan(spans_by_file, request_doc_key, request_line, request_span):
+        if spans_by_file is None or not _cursor_matches_plan(
+            spans_by_file, request_doc_key, request_line, request_span
+        ):
             return None
         return NativeRenamePlan(docs_by_resolved=python_docs, spans_by_file=spans_by_file)
 
@@ -734,9 +825,9 @@ def build_native_rename_plan(
             return None
         if file_spans:
             non_python_spans[key] = file_spans
-    if not non_python_spans:
-        return None
-    if not _cursor_matches_plan(non_python_spans, request_doc_key, request_line, request_span):
+    if not non_python_spans or not _cursor_matches_plan(
+        non_python_spans, request_doc_key, request_line, request_span
+    ):
         return None
     return NativeRenamePlan(docs_by_resolved=docs_by_resolved, spans_by_file=non_python_spans)
 
@@ -748,6 +839,7 @@ __all__ = [
     "NativeRenamePlan",
     "build_native_rename_plan",
     "collect_open_buffers",
+    "doc_key",
     "extract_verified_file_symbol_spans",
     "plan_python_workspace_rename",
     "read_confined_document",
