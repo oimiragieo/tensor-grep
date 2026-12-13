@@ -552,11 +552,18 @@ impl AstWorkflowOrchestrator {
                     }
                 });
 
-            let cases: Vec<serde_json::Value> = raw_cases
-                .iter()
-                .filter_map(|v| serde_json::to_value(v).ok())
-                .filter(|v| v.is_object())
-                .collect();
+            let mut cases: Vec<serde_json::Value> = Vec::with_capacity(raw_cases.len());
+            for raw_case in &raw_cases {
+                let value = serde_json::to_value(raw_case).with_context(|| {
+                    format!(
+                        "failed to convert YAML test case to JSON in {}",
+                        path.display()
+                    )
+                })?;
+                if value.is_object() {
+                    cases.push(value);
+                }
+            }
 
             test_data.push(serde_json::json!({
                 "file": path.to_string_lossy().to_string(),

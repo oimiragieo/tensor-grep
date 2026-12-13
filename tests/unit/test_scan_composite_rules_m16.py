@@ -146,15 +146,31 @@ _RULE_WITH_SEVERITY = (
 )
 
 
-def _write_cache_payload(root: Path, extra: dict[str, object]) -> None:
+_TEST_RUST_AST_MAC_KEY = b"\x5a" * 32
+
+
+def _sign_project_cache_payload(payload: dict[str, object], mac_key: bytes) -> dict[str, object]:
+    import hashlib
+    import hmac
+
+    unsigned = {k: v for k, v in payload.items() if k != "cache_mac_hex"}
+    canonical = json.dumps(
+        unsigned, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    signed = dict(unsigned)
+    signed["cache_mac_hex"] = hmac.new(mac_key, canonical, hashlib.sha256).hexdigest()
+    return signed
+
+
+def _write_cache_payload(
+    root: Path, extra: dict[str, object], *, sign_key: bytes | None = None
+) -> None:
     cache_dir = root / ".tg_cache" / "ast"
     cache_dir.mkdir(parents=True, exist_ok=True)
-    payload = {
+    payload: dict[str, object] = {
         "project_cfg": {
-            "config_path": str(root / "sgconfig.yml"),
-            "root_dir": str(root),
-            "rule_dirs": ["rules"],
-            "test_dirs": ["tests"],
+            "ruleDirs": ["rules"],
+            "testDirs": ["tests"],
             "language": "python",
         },
         "rule_specs": [
@@ -172,43 +188,164 @@ def _write_cache_payload(root: Path, extra: dict[str, object]) -> None:
         "validation_metadata": {},
     }
     payload.update(extra)
+    if sign_key is not None:
+        payload = _sign_project_cache_payload(payload, sign_key)
     (cache_dir / "project_data_v6.json").write_text(json.dumps(payload), encoding="utf-8")
 
 
 @pytest.mark.parametrize(
-    "extra_builder, expected_severity",
+    "extra_builder, sign_cache, expected_severity",
     [
         # Legacy schemas (no cache_schema_version, or v2): REBUILT from source,
         # so the fresh severity wins over the stale cache value.
-        (lambda _cfg: {}, "high"),
-        (lambda _cfg: {"cache_schema_version": 2}, "high"),
-        # Current v3 schema with matching identity: served, so "stale" wins.
+        (lambda _cfg: {}, True, "high"),
+        (lambda _cfg: {"cache_schema_version": 2}, True, "high"),
+        # Unsigned v3 cache must fail closed and rebuild from source.
         (
             lambda cfg: {
                 "cache_schema_version": 3,
                 "config_path": str(cfg.resolve()),
                 "config_sha256": __import__("hashlib").sha256(cfg.read_bytes()).hexdigest(),
             },
+            False,
+            "high",
+        ),
+        # Authenticated v3 schema with Rust project_cfg shape and matching identity:
+        # served cleanly without KeyError, so "stale" wins.
+        (
+            lambda cfg: {
+                "cache_schema_version": 3,
+                "config_path": str(cfg.resolve()),
+                "config_sha256": __import__("hashlib").sha256(cfg.read_bytes()).hexdigest(),
+            },
+            True,
             "stale",
         ),
     ],
 )
 def test_load_ast_project_data_schema_gate(
-    tmp_path: Path, extra_builder, expected_severity: str
+    tmp_path: Path, monkeypatch, extra_builder, sign_cache: bool, expected_severity: str
 ) -> None:
+    from tensor_grep.cli import symbols_cache_auth
+
+    monkeypatch.setattr(
+        symbols_cache_auth,
+        "load_rust_domain_mac_key",
+        lambda _checkout, _domain: _TEST_RUST_AST_MAC_KEY,
+    )
     _write_project(tmp_path, _RULE_WITH_SEVERITY)
     cfg = tmp_path / "sgconfig.yml"
-    _write_cache_payload(tmp_path, extra_builder(cfg))
+    _write_cache_payload(
+        tmp_path,
+        extra_builder(cfg),
+        sign_key=_TEST_RUST_AST_MAC_KEY if sign_cache else None,
+    )
 
-    _project_cfg, rule_specs, _files, _test_data, _hints = ast_workflows._load_ast_project_data(
+    project_cfg, rule_specs, _files, _test_data, _hints = ast_workflows._load_ast_project_data(
         str(cfg)
     )
     assert rule_specs[0]["severity"] == expected_severity
+    assert Path(project_cfg["config_path"]).resolve() == cfg.resolve()
+    assert Path(project_cfg["root_dir"]).resolve() == tmp_path.resolve()
 
 
-def test_c3_f3_python_load_ast_project_data_isolates_alternate_configs(tmp_path: Path) -> None:
+def test_c3_f3_python_rejects_unsigned_and_unconfined_project_caches(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import hashlib
+
+    from tensor_grep.cli import symbols_cache_auth
+
+    monkeypatch.setattr(
+        symbols_cache_auth,
+        "load_rust_domain_mac_key",
+        lambda _checkout, _domain: _TEST_RUST_AST_MAC_KEY,
+    )
+    outside = tmp_path / "outside.py"
+    outside.write_text("danger(1)\n", encoding="utf-8")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _write_project(repo, _RULE_WITH_SEVERITY)
+    cfg = repo / "sgconfig.yml"
+
+    # Even with a valid HMAC, an unconfined candidate path outside root_dir must be rejected.
+    _write_cache_payload(
+        repo,
+        {
+            "cache_schema_version": 3,
+            "config_path": str(cfg.resolve()),
+            "config_sha256": hashlib.sha256(cfg.read_bytes()).hexdigest(),
+            "candidate_files": [str(outside.resolve())],
+        },
+        sign_key=_TEST_RUST_AST_MAC_KEY,
+    )
+    project_cfg, rule_specs, candidate_files, _tests, _hints = ast_workflows._load_ast_project_data(
+        str(cfg)
+    )
+    assert rule_specs[0]["severity"] == "high"
+    assert str(outside.resolve()) not in candidate_files
+    assert Path(project_cfg["root_dir"]).resolve() == repo.resolve()
+
+
+def test_c3_f3_python_consumes_real_rust_written_authenticated_cache(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import subprocess
+
+    from tensor_grep.cli import ast_workflow_rules
+
+    tg_bin = (
+        Path(__file__).resolve().parents[2]
+        / "rust_core"
+        / "target"
+        / "debug"
+        / ("tg.exe" if __import__("sys").platform == "win32" else "tg")
+    )
+    if not tg_bin.exists():
+        pytest.skip(f"native binary not built at {tg_bin}")
+
+    _write_project(tmp_path, _RULE_WITH_SEVERITY)
+    cfg = tmp_path / "sgconfig.yml"
+    # First scan creates `.tg_cache/ast` (bumping tmp_path dir mtime); second scan warms
+    # the steady-state Rust-signed cache whose tree_dirs mtimes match disk.
+    for _ in range(2):
+        run = subprocess.run(
+            [str(tg_bin), "scan", "--config", str(cfg)],
+            cwd=str(tmp_path),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert run.returncode == 0, run.stdout + run.stderr
+    assert (tmp_path / ".tg_cache" / "ast" / "project_data_v6.json").exists()
+
+    def _fail_rediscovery(*_args, **_kwargs):
+        raise AssertionError("Python reader must hit real Rust-written HMAC cache")
+
+    monkeypatch.setattr(ast_workflow_rules, "_load_rule_specs_and_meta", _fail_rediscovery)
+    project_cfg, rule_specs, candidate_files, _tests, _hints = ast_workflows._load_ast_project_data(
+        str(cfg)
+    )
+    assert Path(project_cfg["config_path"]).resolve() == cfg.resolve()
+    assert Path(project_cfg["root_dir"]).resolve() == tmp_path.resolve()
+    assert rule_specs[0]["id"] == "r1"
+    assert rule_specs[0]["severity"] == "high"
+    assert any(Path(f).name == "a.py" for f in candidate_files)
+
+
+def test_c3_f3_python_load_ast_project_data_isolates_alternate_configs(
+    tmp_path: Path, monkeypatch
+) -> None:
     import hashlib
     import os
+
+    from tensor_grep.cli import symbols_cache_auth
+
+    monkeypatch.setattr(
+        symbols_cache_auth,
+        "load_rust_domain_mac_key",
+        lambda _checkout, _domain: _TEST_RUST_AST_MAC_KEY,
+    )
 
     a_cfg = tmp_path / "a.yml"
     b_cfg = tmp_path / "b.yml"
@@ -235,31 +372,32 @@ def test_c3_f3_python_load_ast_project_data_isolates_alternate_configs(tmp_path:
 
     cache_dir = tmp_path / ".tg_cache" / "ast"
     cache_dir.mkdir(parents=True, exist_ok=True)
-    a_payload = {
-        "cache_schema_version": 3,
-        "config_path": str(a_resolved),
-        "config_sha256": hashlib.sha256(a_resolved.read_bytes()).hexdigest(),
-        "project_cfg": {
+    a_payload = _sign_project_cache_payload(
+        {
+            "cache_schema_version": 3,
             "config_path": str(a_resolved),
-            "root_dir": str(tmp_path),
-            "rule_dirs": ["rules_a"],
-            "test_dirs": [],
-            "language": "python",
-        },
-        "rule_specs": [
-            {
-                "id": "rule-a-cached",
-                "pattern": "alpha(1)",
+            "config_sha256": hashlib.sha256(a_resolved.read_bytes()).hexdigest(),
+            "project_cfg": {
+                "ruleDirs": ["rules_a"],
+                "testDirs": [],
                 "language": "python",
-                "severity": "warning",
-                "message": "",
-            }
-        ],
-        "candidate_files": [],
-        "test_data": [],
-        "orchestration_hints": {},
-        "validation_metadata": {},
-    }
+            },
+            "rule_specs": [
+                {
+                    "id": "rule-a-cached",
+                    "pattern": "alpha(1)",
+                    "language": "python",
+                    "severity": "warning",
+                    "message": "",
+                }
+            ],
+            "candidate_files": [],
+            "test_data": [],
+            "orchestration_hints": {},
+            "validation_metadata": {},
+        },
+        _TEST_RUST_AST_MAC_KEY,
+    )
     a_bytes = json.dumps(a_payload).encode("utf-8")
     (cache_dir / f"project_data_v6_{a_hash}.json").write_bytes(a_bytes)
     (cache_dir / f"project_data_v6_{b_hash}.json").write_bytes(a_bytes)

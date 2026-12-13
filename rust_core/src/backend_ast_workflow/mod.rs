@@ -50,7 +50,7 @@ fn default_project_data_schema_version() -> u32 {
     1
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct AstRuleSpec {
     pub id: String,
     /// Primary member pattern. For a composite (multi-pattern `any`-of) rule
@@ -76,14 +76,14 @@ fn default_rule_severity() -> String {
     "warning".to_string()
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct ValidationMetadata {
     pub rule_files: HashMap<String, u64>,
     pub test_files: HashMap<String, u64>,
     pub tree_dirs: HashMap<String, u64>,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct ProjectDataV6 {
     pub project_cfg: serde_json::Value,
     pub rule_specs: Vec<AstRuleSpec>,
@@ -212,11 +212,8 @@ impl ResidentAstWorker {
             let orch = self.orchestrator.as_ref().unwrap();
             match orch.load_cache()? {
                 Some(cached) => {
-                    let in_memory_matches = self.data.as_ref().is_some_and(|current| {
-                        current.config_path == cached.config_path
-                            && current.config_sha256 == cached.config_sha256
-                            && current.project_cfg == cached.project_cfg
-                    });
+                    let in_memory_matches =
+                        self.data.as_ref().is_some_and(|current| current == &cached);
                     if !in_memory_matches {
                         self.update_data(cached);
                     }

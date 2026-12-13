@@ -74,6 +74,69 @@ def _stamp_ast_scan_incompleteness(payload: dict[str, Any], result: SearchResult
         payload["remediation"] = remediation
 
 
+_AST_PROJECT_CACHE_HMAC_DOMAIN = b"ast-project-cache-v6"
+_HEX_64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _verify_authenticated_project_cache(cached_data: object, root_dir: Path) -> bool:
+    import hmac
+
+    from tensor_grep.cli.symbols_cache_auth import load_rust_domain_mac_key
+
+    if not isinstance(cached_data, dict):
+        return False
+    cache_mac_hex = cached_data.get("cache_mac_hex")
+    if not isinstance(cache_mac_hex, str) or not _HEX_64_RE.match(cache_mac_hex):
+        return False
+    mac_key = load_rust_domain_mac_key(root_dir, _AST_PROJECT_CACHE_HMAC_DOMAIN)
+    if mac_key is None:
+        return False
+    payload_without_mac = {k: v for k, v in cached_data.items() if k != "cache_mac_hex"}
+    try:
+        canonical_bytes = json.dumps(
+            payload_without_mac, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+    except (TypeError, ValueError):
+        return False
+    expected_mac = hmac.new(mac_key, canonical_bytes, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected_mac, cache_mac_hex)
+
+
+def _strip_windows_extended_prefix(path_str: str) -> str:
+    if path_str.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + path_str[8:]
+    if path_str.startswith("\\\\?\\"):
+        return path_str[4:]
+    return path_str
+
+
+def _path_confined_to_root(path_value: object, resolved_root: Path) -> bool:
+    if not isinstance(path_value, str) or not path_value:
+        return False
+    try:
+        cleaned = _strip_windows_extended_prefix(path_value)
+        candidate = Path(cleaned)
+        if not candidate.is_absolute():
+            candidate = resolved_root / candidate
+        resolved_candidate = Path(
+            _strip_windows_extended_prefix(str(candidate.resolve(strict=False)))
+        )
+        norm_root = Path(_strip_windows_extended_prefix(str(resolved_root)))
+        return resolved_candidate.is_relative_to(norm_root)
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+def _relative_subdir_confined_to_root(subdir: str, resolved_root: Path) -> bool:
+    try:
+        rel = Path(subdir)
+        if rel.is_absolute() or ".." in rel.parts:
+            return False
+        return (resolved_root / rel).resolve(strict=False).is_relative_to(resolved_root)
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
 def _load_ast_project_data(
     config_path: str | None,
 ) -> tuple[dict[str, Any], list[dict[str, str]], list[str], list[dict[str, Any]], dict[str, Any]]:
@@ -97,22 +160,31 @@ def _load_ast_project_data(
         config_hash = hashlib.sha256(str(resolved_config).encode("utf-8")).hexdigest()[:16]
         cache_file = cache_dir / f"project_data_v6_{config_hash}.json"
 
-    # Check unified cache
-    if cache_file.exists():
+    # Check unified cache (refuse symlink/unconfined cache file)
+    if (
+        cache_file.exists()
+        and not cache_file.is_symlink()
+        and _path_confined_to_root(str(cache_file), root_dir)
+    ):
         try:
             cache_mtime_ns = os.stat(cache_file).st_mtime_ns
 
-            # Validation 1: Config file itself
+            # Validation 1: Config file itself + HMAC authentication
             if cache_mtime_ns >= os.stat(resolved_config).st_mtime_ns:
                 cached_data = json.loads(cache_file.read_text(encoding="utf-8"))
-                validation = cached_data.get("validation_metadata", {})
-                still_valid = True
+                still_valid = _verify_authenticated_project_cache(cached_data, root_dir)
+                validation = cached_data.get("validation_metadata", {}) if still_valid else {}
+                if still_valid and not isinstance(validation, dict):
+                    still_valid = False
+                cached_rule_dirs: list[str] = []
+                cached_test_dirs: list[str] = []
+                cached_language = "python"
 
                 # Validation 1a (M16/F3): reject legacy-schema caches. Their
                 # rule_specs lack composite members and severity/message even
                 # when mtime-fresh; treat as a cache miss and rebuild from
                 # source (same gate as the Rust writer, which owns this file).
-                if (
+                if still_valid and (
                     cached_data.get("cache_schema_version")
                     != ast_workflows._PROJECT_DATA_CACHE_SCHEMA_VERSION
                 ):
@@ -172,47 +244,74 @@ def _load_ast_project_data(
                             cached_rule_dirs != current_rule_dirs
                             or cached_test_dirs != current_test_dirs
                             or cached_language != current_language
+                            or not all(
+                                _relative_subdir_confined_to_root(rd, root_dir)
+                                for rd in cached_rule_dirs
+                            )
+                            or not all(
+                                _relative_subdir_confined_to_root(td, root_dir)
+                                for td in cached_test_dirs
+                            )
                         ):
                             still_valid = False
 
-                # Validation 2: Rule files
-                rule_files = validation.get("rule_files", {})
-                for rf_str, rf_mtime in rule_files.items():
-                    try:
-                        if os.stat(rf_str).st_mtime_ns > int(rf_mtime):
-                            still_valid = False
-                            break
-                    except (OSError, ValueError, TypeError):
+                if still_valid:
+                    # Validation 2: Rule files (confined to root_dir)
+                    rule_files = validation.get("rule_files", {})
+                    if not isinstance(rule_files, dict):
                         still_valid = False
-                        break
+                    else:
+                        for rf_str, rf_mtime in rule_files.items():
+                            if not _path_confined_to_root(rf_str, root_dir):
+                                still_valid = False
+                                break
+                            try:
+                                if os.stat(rf_str).st_mtime_ns > int(rf_mtime):
+                                    still_valid = False
+                                    break
+                            except (OSError, ValueError, TypeError):
+                                still_valid = False
+                                break
 
                 if still_valid:
-                    # Validation 3: Test files
+                    # Validation 3: Test files (confined to root_dir)
                     test_files = validation.get("test_files", {})
-                    for tf_str, tf_mtime in test_files.items():
-                        try:
-                            if os.stat(tf_str).st_mtime_ns > int(tf_mtime):
+                    if not isinstance(test_files, dict):
+                        still_valid = False
+                    else:
+                        for tf_str, tf_mtime in test_files.items():
+                            if not _path_confined_to_root(tf_str, root_dir):
                                 still_valid = False
                                 break
-                        except (OSError, ValueError, TypeError):
-                            still_valid = False
-                            break
+                            try:
+                                if os.stat(tf_str).st_mtime_ns > int(tf_mtime):
+                                    still_valid = False
+                                    break
+                            except (OSError, ValueError, TypeError):
+                                still_valid = False
+                                break
 
                 if still_valid:
-                    # Validation 4: Traversed directory mtimes (tree-wide)
+                    # Validation 4: Traversed directory mtimes (tree-wide, confined to root_dir)
                     tree_dirs = validation.get("tree_dirs", {})
-                    for td_str, td_mtime in tree_dirs.items():
-                        try:
-                            if os.stat(td_str).st_mtime_ns > int(td_mtime):
+                    if not isinstance(tree_dirs, dict):
+                        still_valid = False
+                    else:
+                        for td_str, td_mtime in tree_dirs.items():
+                            if not _path_confined_to_root(td_str, root_dir):
                                 still_valid = False
                                 break
-                        except (OSError, ValueError, TypeError):
-                            still_valid = False
-                            break
+                            try:
+                                if os.stat(td_str).st_mtime_ns > int(td_mtime):
+                                    still_valid = False
+                                    break
+                            except (OSError, ValueError, TypeError):
+                                still_valid = False
+                                break
 
                 if still_valid:
                     # Validation 5: Rule/Test directory mtimes (explicit config)
-                    for rd in cached_data["project_cfg"].get("rule_dirs", []):
+                    for rd in cached_rule_dirs:
                         rd_path = os.path.join(str(root_dir), rd)
                         try:
                             if os.stat(rd_path).st_mtime_ns > cache_mtime_ns:
@@ -221,7 +320,7 @@ def _load_ast_project_data(
                         except OSError:
                             pass
                     if still_valid:
-                        for td in cached_data["project_cfg"].get("test_dirs", []):
+                        for td in cached_test_dirs:
                             td_path = os.path.join(str(root_dir), td)
                             try:
                                 if os.stat(td_path).st_mtime_ns > cache_mtime_ns:
@@ -231,17 +330,38 @@ def _load_ast_project_data(
                                 pass
 
                 if still_valid:
-                    # Convert paths back to Path objects where needed
-                    cached_data["project_cfg"]["config_path"] = Path(
-                        cached_data["project_cfg"]["config_path"]
-                    )
-                    cached_data["project_cfg"]["root_dir"] = Path(
-                        cached_data["project_cfg"]["root_dir"]
-                    )
+                    cached_candidates = cached_data.get("candidate_files", [])
+                    cached_tests = cached_data.get("test_data", [])
+                    cached_rules = cached_data.get("rule_specs")
+                    cached_hints = cached_data.get("orchestration_hints", {})
+                    if (
+                        not isinstance(cached_rules, list)
+                        or not isinstance(cached_candidates, list)
+                        or not isinstance(cached_tests, list)
+                        or not isinstance(cached_hints, dict)
+                        or not all(_path_confined_to_root(c, root_dir) for c in cached_candidates)
+                        or not all(
+                            isinstance(td, dict)
+                            and (
+                                "file" not in td or _path_confined_to_root(td.get("file"), root_dir)
+                            )
+                            for td in cached_tests
+                        )
+                    ):
+                        still_valid = False
+
+                if still_valid:
+                    normalized_project_cfg: dict[str, Any] = {
+                        "config_path": resolved_config,
+                        "root_dir": root_dir,
+                        "rule_dirs": cached_rule_dirs,
+                        "test_dirs": cached_test_dirs,
+                        "language": cached_language,
+                    }
                     return (
-                        cached_data["project_cfg"],
+                        normalized_project_cfg,
                         cached_data["rule_specs"],
-                        cached_data.get("candidate_files", []),
+                        [_strip_windows_extended_prefix(c) for c in cached_candidates],
                         cached_data.get("test_data", []),
                         cached_data.get("orchestration_hints", {}),
                     )

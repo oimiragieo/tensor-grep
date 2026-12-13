@@ -1604,3 +1604,48 @@ class TestAstBackend:
         assert not backend._get_result_cache_path(
             str(sample), "python", "function_definition"
         ).exists()
+
+    @pytest.mark.parametrize("cache_enabled", ["0", "1"])
+    def test_c3_f10_inplace_same_size_restored_mtime_rewrite_invalidates_all_caches(
+        self, tmp_path, monkeypatch, cache_enabled: str
+    ):
+        from tensor_grep.backends.ast_backend import AstBackend
+        from tensor_grep.core.config import SearchConfig
+
+        AstBackend._clear_shared_caches()
+        monkeypatch.setenv("TENSOR_GREP_AST_CACHE", cache_enabled)
+        monkeypatch.setenv("TENSOR_GREP_AST_CACHE_DIR", str(tmp_path / "ast-cache"))
+
+        sample = tmp_path / "inplace.py"
+        original_content = "def foo():\n    pass\n"
+        replacement_content = "x = 123456789012345\n"
+        assert len(original_content.encode("utf-8")) == len(replacement_content.encode("utf-8"))
+        sample.write_bytes(original_content.encode("utf-8"))
+        orig_stat = sample.stat()
+
+        backend = AstBackend()
+        if not backend.is_available():
+            pytest.skip("tree-sitter grammars not available")
+
+        first = backend.search(str(sample), "function_definition", SearchConfig(ast=True))
+        assert first.total_matches == 1
+        sig_before = backend._build_file_signature(str(sample))
+
+        # Overwrite IN PLACE (no unlink!) with equal-length content and restore exact mtime.
+        # On Windows st_dev, st_ino, st_mtime_ns, st_ctime_ns, and st_size all stay identical!
+        with open(sample, "wb") as handle:
+            handle.write(replacement_content.encode("utf-8"))
+        os.utime(sample, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+        sig_after = backend._build_file_signature(str(sample))
+        assert sig_after[2] == sig_before[2]
+        assert sig_after[4] == sig_before[4]
+        assert sig_after != sig_before, "content SHA-256 must distinguish in-place rewrite"
+
+        warm = backend.search(str(sample), "function_definition", SearchConfig(ast=True))
+        assert warm.total_matches == 0
+        assert warm.matches == []
+
+        AstBackend._clear_shared_caches()
+        cold = backend.search(str(sample), "function_definition", SearchConfig(ast=True))
+        assert cold.total_matches == 0
+        assert cold.matches == []

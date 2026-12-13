@@ -49,7 +49,7 @@ def _decode_source_lines(source_bytes: bytes) -> list[str]:
     return [ln[:-1] if ln.endswith("\r") else ln for ln in split_source_lines(text)]
 
 
-FileSignature = tuple[int, int, int, int, int]
+FileSignature = tuple[int, int, int, int, int, str]
 ParsedSourceCacheEntry = tuple[FileSignature, bytes, list[str], Any, int]
 NodeTypeIndexCacheEntry = tuple[FileSignature, dict[str, list[NodeSpan]]]
 
@@ -242,17 +242,23 @@ class AstBackend(ComputeBackend):
         return Path.home() / ".cache" / "tensor-grep" / "ast-cache"
 
     @staticmethod
-    def _signature_from_stat(stat_result: os.stat_result) -> FileSignature:
+    def _signature_from_stat(stat_result: os.stat_result, content_sha256: str) -> FileSignature:
         return (
             stat_result.st_dev,
             stat_result.st_ino,
             stat_result.st_mtime_ns,
             getattr(stat_result, "st_ctime_ns", int(stat_result.st_ctime * 1_000_000_000)),
             stat_result.st_size,
+            content_sha256,
         )
 
     def _build_file_signature(self, file_path: str) -> FileSignature:
-        return self._signature_from_stat(os.stat(file_path))
+        with open(file_path, "rb") as handle:
+            stat_result = os.fstat(handle.fileno())
+            digest = hashlib.sha256()
+            while chunk := handle.read(65536):
+                digest.update(chunk)
+        return self._signature_from_stat(stat_result, digest.hexdigest())
 
     def _get_parsed_source_cache_limit_bytes(self) -> int:
         raw_limit = os.environ.get("TENSOR_GREP_AST_PARSED_SOURCE_CACHE_MAX_BYTES")
@@ -792,16 +798,21 @@ class AstBackend(ComputeBackend):
         pre_sig = self._build_file_signature(file_path)
         fd_sig_matches = True
         with open(file_path, "rb") as f:
+            source_bytes = f.read()
+            content_sha256 = hashlib.sha256(source_bytes).hexdigest()
             try:
                 fd_no = f.fileno()
             except (AttributeError, OSError, ValueError):
                 fd_no = None
             if fd_no is not None:
                 try:
-                    fd_sig_matches = self._signature_from_stat(os.fstat(fd_no)) == pre_sig
+                    fd_sig_matches = (
+                        self._signature_from_stat(os.fstat(fd_no), content_sha256) == pre_sig
+                    )
                 except OSError:
                     fd_sig_matches = False
-            source_bytes = f.read()
+            else:
+                fd_sig_matches = content_sha256 == pre_sig[5]
 
         tree = parser.parse(source_bytes)
         lines = _decode_source_lines(source_bytes)
@@ -848,11 +859,18 @@ class AstBackend(ComputeBackend):
         if cached_entry is not None:
             return cached_entry[2] if cached_entry[0] == expected_signature else None
         try:
-            raw_bytes = Path(file_path).read_bytes()
+            with open(file_path, "rb") as f:
+                raw_bytes = f.read()
+                content_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+                fd_sig = self._signature_from_stat(os.fstat(f.fileno()), content_sha256)
             post_read_sig = self._build_file_signature(file_path)
         except OSError:
             return None
-        return _decode_source_lines(raw_bytes) if post_read_sig == expected_signature else None
+        return (
+            _decode_source_lines(raw_bytes)
+            if fd_sig == expected_signature and post_read_sig == expected_signature
+            else None
+        )
 
     def search(
         self, file_path: str, pattern: str, config: SearchConfig | None = None

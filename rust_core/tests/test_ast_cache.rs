@@ -500,3 +500,104 @@ fn test_c3_f17_cli_scan_and_test_accept_py_js_ts_rs_aliases_and_reject_cobol() {
     let (empty_code, _, _) = run_scan(edge_root);
     assert_ne!(empty_code, 0, "empty config language must fail closed");
 }
+
+#[test]
+fn test_c3_f3_resident_worker_reloads_when_external_process_rebuilds_cache() {
+    use tensor_grep_rs::backend_ast_workflow::{
+        execute_ast_scan_core, AstWorkflowOrchestrator, ResidentAstWorker,
+    };
+
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("rules")).unwrap();
+    let cfg = root.join("sgconfig.yml");
+    fs::write(&cfg, "ruleDirs: [rules]\ntestDirs: []\nlanguage: python\n").unwrap();
+    let rule_path = root.join("rules/r1.yml");
+    fs::write(&rule_path, "id: rule-a\nlanguage: python\npattern: alpha\n").unwrap();
+    fs::write(root.join("sample.py"), "alpha\nbeta\n").unwrap();
+
+    let cfg_str = cfg.to_string_lossy().to_string();
+    let mut worker = ResidentAstWorker::new();
+    worker.ensure_project(Some(&cfg_str)).unwrap();
+    let mut out_a = Vec::new();
+    execute_ast_scan_core(
+        worker.orchestrator.as_ref().unwrap(),
+        worker.data.as_ref().unwrap(),
+        &worker.backend,
+        &worker.lang_to_files,
+        &mut out_a,
+    )
+    .unwrap();
+    let scan_a = String::from_utf8(out_a).unwrap();
+    assert!(
+        scan_a.contains("rule=rule-a"),
+        "expected initial rule-a scan, got: {scan_a}"
+    );
+
+    // Modify the rule file (keeping sgconfig.yml completely unchanged) and rebuild the
+    // authenticated cache via a separate orchestrator (simulating another process).
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    fs::write(&rule_path, "id: rule-b\nlanguage: python\npattern: beta\n").unwrap();
+    let other_orch = AstWorkflowOrchestrator::new(Some(&cfg_str)).unwrap();
+    let rebuilt = other_orch.load_project_data().unwrap();
+    assert_eq!(rebuilt.rule_specs[0].id, "rule-b");
+
+    // Resident worker calls ensure_project with unchanged config: load_cache hits the
+    // newly rebuilt cache and MUST refresh in-memory data from rule-a to rule-b!
+    worker.ensure_project(Some(&cfg_str)).unwrap();
+    let mut out_b = Vec::new();
+    execute_ast_scan_core(
+        worker.orchestrator.as_ref().unwrap(),
+        worker.data.as_ref().unwrap(),
+        &worker.backend,
+        &worker.lang_to_files,
+        &mut out_b,
+    )
+    .unwrap();
+    let scan_b = String::from_utf8(out_b).unwrap();
+    assert!(
+        scan_b.contains("rule=rule-b") && !scan_b.contains("rule=rule-a"),
+        "resident worker must refresh when external process updates cache: {scan_b}"
+    );
+}
+
+#[test]
+fn test_c3_f9_discover_tests_fails_closed_on_non_json_yaml_key_without_writing_cache() {
+    use tensor_grep_rs::backend_ast_workflow::AstWorkflowOrchestrator;
+
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("rules")).unwrap();
+    fs::create_dir(root.join("tests")).unwrap();
+    let cfg = root.join("sgconfig.yml");
+    fs::write(
+        &cfg,
+        "ruleDirs: [rules]\ntestDirs: [tests]\nlanguage: python\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("rules/r1.yml"),
+        "id: r1\nlanguage: python\npattern: alpha\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/bad_key.yml"),
+        "id: t1\nruleId: r1\n? [non, string]\n: ignored\ninvalid:\n  - alpha\n",
+    )
+    .unwrap();
+
+    let cfg_str = cfg.to_string_lossy().to_string();
+    let orch = AstWorkflowOrchestrator::new(Some(&cfg_str)).unwrap();
+    let err = orch
+        .load_project_data()
+        .expect_err("non-JSON-representable YAML test case must fail closed");
+    assert!(
+        err.to_string()
+            .contains("failed to convert YAML test case to JSON"),
+        "unexpected error: {err:#}"
+    );
+    assert!(
+        !orch.get_cache_file().exists(),
+        "partial project cache must not be written when test conversion fails"
+    );
+}
