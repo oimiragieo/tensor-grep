@@ -1731,40 +1731,41 @@ def test_c3_b3_r3_f2_deeply_wrapped_js_ts_global_receivers_fail_closed(tmp_path:
         )
 
 
+def _c3_b3_direct_plan(ws: Path, files: dict[str, str]) -> lsp_rename_spans.NativeRenamePlan | None:
+    ws.mkdir(parents=True, exist_ok=True)
+    (ws / "pyproject.toml").write_text("[project]\nname='demo'\nversion='0.1.0'\n", "utf-8")
+    docs: dict[str, lsp_rename_spans.ConfinedDocument] = {}
+    file_paths: list[str] = []
+    for name, text in files.items():
+        p = (ws / name).resolve()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+        file_paths.append(str(p))
+        docs[lsp_rename_spans.doc_key(p)] = lsp_rename_spans.ConfinedDocument(
+            resolved_path=p, uri=p.as_uri(), text=text, raw_bytes=len(text.encode("utf-8"))
+        )
+    prov = (ws / "provider.py").resolve()
+    return lsp_rename_spans.build_native_rename_plan(
+        workspace_root=ws,
+        current_repo_map={"path": str(ws), "files": file_paths, "tests": []},
+        defs_payload={
+            "symbol": "widget",
+            "definitions": [{"name": "widget", "kind": "function", "file": str(prov), "line": 1}],
+        },
+        refs_payload={"symbol": "widget", "definitions": [], "references": []},
+        symbol="widget",
+        open_buffers=docs,
+        new_name="renewed",
+        request_doc_key=lsp_rename_spans.doc_key(prov),
+        request_line=0,
+        request_span=(4, 10),
+    )
+
+
 def test_c3_b3_r4_dotted_import_suppresses_overwritten_parent_package_alias(
     tmp_path: Path,
 ) -> None:
-    def _direct_plan(ws: Path, files: dict[str, str]) -> lsp_rename_spans.NativeRenamePlan | None:
-        ws.mkdir(parents=True, exist_ok=True)
-        (ws / "pyproject.toml").write_text("[project]\nname='demo'\nversion='0.1.0'\n", "utf-8")
-        docs: dict[str, lsp_rename_spans.ConfinedDocument] = {}
-        file_paths: list[str] = []
-        for name, text in files.items():
-            p = (ws / name).resolve()
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(text, encoding="utf-8")
-            file_paths.append(str(p))
-            docs[lsp_rename_spans.doc_key(p)] = lsp_rename_spans.ConfinedDocument(
-                resolved_path=p, uri=p.as_uri(), text=text, raw_bytes=len(text.encode("utf-8"))
-            )
-        prov = (ws / "provider.py").resolve()
-        return lsp_rename_spans.build_native_rename_plan(
-            workspace_root=ws,
-            current_repo_map={"path": str(ws), "files": file_paths, "tests": []},
-            defs_payload={
-                "symbol": "widget",
-                "definitions": [
-                    {"name": "widget", "kind": "function", "file": str(prov), "line": 1}
-                ],
-            },
-            refs_payload={"symbol": "widget", "definitions": [], "references": []},
-            symbol="widget",
-            open_buffers=docs,
-            new_name="renewed",
-            request_doc_key=lsp_rename_spans.doc_key(prov),
-            request_line=0,
-            request_span=(4, 10),
-        )
+    _direct_plan = _c3_b3_direct_plan
 
     provider_src = "def widget(): return 1\n"
     child_def_src = "def widget(): return 2\n"
@@ -1879,3 +1880,94 @@ def test_c3_b3_r4_dotted_import_suppresses_overwritten_parent_package_alias(
         )
         is None
     )
+
+
+def test_c3_b3_r5_module_wide_submodule_overwrite_suppression(tmp_path: Path) -> None:
+    prov_src = "def widget(): return 1\n"
+    child_def = "extra = 1\ndef widget(): return 2\n"
+    child_lam = "extra = 1\nwidget = lambda: 2\n"
+    pkg_init = "import provider as child\nimport provider as q\n"
+    positive_cases = (
+        (
+            "case_a_alias",
+            "import pkg\nimport pkg.child as real_child\nval_real = pkg.child.widget()\nval_alias = pkg.q.widget()\n",
+            "import pkg\nimport pkg.child as real_child\nval_real = pkg.child.widget()\nval_alias = pkg.q.renewed()\n",
+            "import consumer; assert consumer.val_real == 2 and consumer.val_alias == 1",
+        ),
+        (
+            "case_b_fwd",
+            "import pkg\nimport pkg.child\nval_real = pkg.child.widget()\nval_alias = pkg.q.widget()\n",
+            "import pkg\nimport pkg.child\nval_real = pkg.child.widget()\nval_alias = pkg.q.renewed()\n",
+            "import consumer; assert consumer.val_real == 2 and consumer.val_alias == 1",
+        ),
+        (
+            "case_b_rev",
+            "import pkg.child\nimport pkg\nval_real = pkg.child.widget()\nval_alias = pkg.q.widget()\n",
+            "import pkg.child\nimport pkg\nval_real = pkg.child.widget()\nval_alias = pkg.q.renewed()\n",
+            "import consumer; assert consumer.val_real == 2 and consumer.val_alias == 1",
+        ),
+        (
+            "case_c_pkg_alias",
+            "import pkg as p\nimport pkg.child as real_child\nval_real = p.child.widget()\nval_alias = p.q.widget()\n",
+            "import pkg as p\nimport pkg.child as real_child\nval_real = p.child.widget()\nval_alias = p.q.renewed()\n",
+            "import consumer; assert consumer.val_real == 2 and consumer.val_alias == 1",
+        ),
+        (
+            "case_from_submod",
+            "import pkg\nfrom pkg.child import extra\nval_real = pkg.child.widget()\nval_alias = pkg.q.widget()\n",
+            "import pkg\nfrom pkg.child import extra\nval_real = pkg.child.widget()\nval_alias = pkg.q.renewed()\n",
+            "import consumer; assert consumer.val_real == 2 and consumer.val_alias == 1",
+        ),
+    )
+    for label, cons_src, expected_cons, py_check in positive_cases:
+        files = {
+            "provider.py": prov_src,
+            "pkg/__init__.py": pkg_init,
+            "pkg/child.py": child_def,
+            "consumer.py": cons_src,
+        }
+        plan = _c3_b3_direct_plan(tmp_path / f"{label}_plan", files)
+        assert plan is not None, label
+        cons_key = lsp_rename_spans.doc_key((tmp_path / f"{label}_plan" / "consumer.py").resolve())
+        assert set(plan.spans_by_file[cons_key]) == {3}, label
+        lsp_files = {**files, "pkg/child.py": child_lam}
+        edit = _rename_raw(tmp_path / f"{label}_lsp", lsp_files, ("provider.py", 0, 4), "renewed")
+        assert edit is not None, label
+        applied = _apply_workspace_edit_text(edit, lsp_files, tmp_path / f"{label}_lsp")
+        assert applied["consumer.py"] == expected_cons, label
+        _run_python_check(tmp_path / f"{label}_exec", applied, py_check)
+
+    fail_closed_cases = (
+        (
+            "case_d_pre_use",
+            pkg_init,
+            "import pkg\nval1 = pkg.child.widget()\nimport pkg.child\nval2 = pkg.child.widget()\n",
+        ),
+        (
+            "case_e_cond_ow",
+            pkg_init,
+            "import pkg\nflag = True\nif flag:\n    import pkg.child\nval = pkg.child.widget()\n",
+        ),
+        (
+            "broken_pkg_init",
+            "import provider as q\n(\n",
+            "import pkg\nimport pkg.child as real_child\nval = pkg.q.widget()\n",
+        ),
+    )
+    for label, init_src, cons_src in fail_closed_cases:
+        files = {
+            "provider.py": prov_src,
+            "pkg/__init__.py": init_src,
+            "pkg/child.py": child_def,
+            "consumer.py": cons_src,
+        }
+        assert _c3_b3_direct_plan(tmp_path / f"{label}_plan", files) is None, label
+        assert (
+            _rename_raw(
+                tmp_path / f"{label}_lsp",
+                {**files, "pkg/child.py": child_lam},
+                ("provider.py", 0, 4),
+                "renewed",
+            )
+            is None
+        ), label
