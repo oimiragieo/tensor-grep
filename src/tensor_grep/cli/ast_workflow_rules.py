@@ -1031,3 +1031,158 @@ def _emit_ast_run_search_results(
         _emit_ast_run_remediation(pattern, lang)
     _emit_ast_run_advisory_hints(advisory_hints)
     return 1 if result.total_matches == 0 else 0
+
+
+def main_entry(argv: list[str] | None = None) -> None:
+    from tensor_grep.cli import ast_workflows
+
+    # Manual fast path for scan and test to avoid argparse overhead
+    if argv and len(argv) >= 1:
+        # Check for --help or -h anywhere in the arguments
+        if "--help" in argv or "-h" in argv:
+            # Fall through to argparse for help display
+            pass
+        elif argv[0] == "scan" and (
+            len(argv) == 1 or (len(argv) == 3 and argv[1] in ("--config", "-c"))
+        ):
+            config = "sgconfig.yml"
+            if len(argv) >= 3:
+                config = argv[2]
+            raise SystemExit(ast_workflows.scan_command(config=config))
+        elif argv[0] == "test" and (
+            len(argv) == 1 or (len(argv) == 3 and argv[1] in ("--config", "-c"))
+        ):
+            config = "sgconfig.yml"
+            if len(argv) >= 3:
+                config = argv[2]
+            raise SystemExit(ast_workflows.test_command(config=config))
+
+    import argparse
+
+    parser = argparse.ArgumentParser(add_help=True, prog="tg")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    run_parser = subparsers.add_parser("run")
+    run_parser.add_argument("positionals", nargs="*")
+    run_parser.add_argument("--pattern", "-p", dest="pattern_option", default=None)
+    run_parser.add_argument("--rewrite", "-r", default=None)
+    run_parser.add_argument("--lang", "-l", default=None)
+    run_parser.add_argument("--apply", action="store_true")
+    run_parser.add_argument("--verify", action="store_true")
+    run_parser.add_argument("--json", action="store_true")
+    run_parser.add_argument("--checkpoint", action="store_true")
+    run_parser.add_argument("--audit-manifest", default=None)
+    run_parser.add_argument("--audit-signing-key", default=None)
+    run_parser.add_argument("--lint-cmd", default=None)
+    run_parser.add_argument("--test-cmd", default=None)
+    run_parser.add_argument("--policy", default=None)
+    run_parser.add_argument("--interactive", "-i", action="store_true")
+    run_parser.add_argument("--filter", dest="filter_regex", default=None)
+    run_parser.add_argument("--files-with-matches", action="store_true")
+    run_parser.add_argument("--selector", default=None)
+    run_parser.add_argument("--strictness", default=None)
+    run_parser.add_argument("--stdin", action="store_true")
+    run_parser.add_argument("--globs", action="append", default=None)
+    run_parser.add_argument("--verbose", "-v", action="store_true")
+
+    scan_parser = subparsers.add_parser("scan")
+    scan_parser.add_argument("path", nargs="?", default=".")
+    scan_parser.add_argument("--config", "-c", default="sgconfig.yml")
+    scan_parser.add_argument("--ruleset", default=None)
+    scan_parser.add_argument("--inline-rules", default=None)
+    scan_parser.add_argument("--json", action="store_true")
+    scan_parser.add_argument("--include-evidence-snippets", action="store_true")
+    scan_parser.add_argument("--max-evidence-snippets-per-file", type=int, default=1)
+    scan_parser.add_argument("--max-evidence-snippet-chars", type=int, default=120)
+    scan_parser.add_argument("--glob", "-g", action="append", default=None)
+    scan_parser.add_argument("--type", "-t", dest="file_type", action="append", default=None)
+    scan_parser.add_argument("--max-depth", type=int, default=None)
+    scan_parser.add_argument("--allow-broad-generated-scan", action="store_true")
+
+    test_parser = subparsers.add_parser("test")
+    test_parser.add_argument("--config", "-c", default="sgconfig.yml")
+
+    new_parser = subparsers.add_parser("new")
+    new_parser.add_argument("--config", "-c", default="sgconfig.yml")
+
+    args = parser.parse_args(argv)
+    if args.command == "run":
+        positionals = list(args.positionals or [])
+        if args.pattern_option:
+            if len(positionals) > 1:
+                parser.error("run --pattern accepts at most one positional PATH argument")
+            pattern = args.pattern_option
+            path = positionals[0] if positionals else None
+        else:
+            if len(positionals) > 2:
+                parser.error("run accepts at most PATTERN and PATH positionals")
+            pattern = positionals[0] if positionals else None
+            path = positionals[1] if len(positionals) > 1 else None
+        if not pattern:
+            parser.error("run requires --pattern <PATTERN> or positional PATTERN")
+        raise SystemExit(
+            ast_workflows.run_command(
+                pattern,
+                path,
+                rewrite=args.rewrite,
+                lang=args.lang,
+                apply=args.apply,
+                verify=args.verify,
+                json_mode=args.json,
+                checkpoint=args.checkpoint,
+                audit_manifest=args.audit_manifest,
+                audit_signing_key=args.audit_signing_key,
+                lint_cmd=args.lint_cmd,
+                test_cmd=args.test_cmd,
+                policy=args.policy,
+                interactive=args.interactive,
+                filter_regex=args.filter_regex,
+                files_with_matches=args.files_with_matches,
+                selector=args.selector,
+                strictness=args.strictness,
+                stdin=args.stdin,
+                globs=args.globs,
+                verbose=args.verbose,
+            )
+        )
+    if args.command == "scan":
+        raise SystemExit(
+            ast_workflows.scan_command(
+                config=args.config,
+                ruleset=getattr(args, "ruleset", None),
+                inline_rules=getattr(args, "inline_rules", None),
+                path=getattr(args, "path", None),
+                json_mode=getattr(args, "json", False),
+                include_evidence=getattr(args, "include_evidence_snippets", False),
+                max_evidence_snippets_per_file=getattr(args, "max_evidence_snippets_per_file", 1),
+                max_evidence_snippet_chars=getattr(args, "max_evidence_snippet_chars", 120),
+                glob=getattr(args, "glob", None),
+                file_type=getattr(args, "file_type", None),
+                max_depth=getattr(args, "max_depth", None),
+                allow_broad_generated_scan=getattr(args, "allow_broad_generated_scan", False),
+            )
+        )
+    if args.command == "test":
+        raise SystemExit(ast_workflows.test_command(config=args.config))
+    if args.command == "new":
+        # 'new' is handled by the full Typer CLI for now as it's not perf-critical
+        from tensor_grep.cli.main import main_entry as full_main_entry
+
+        full_main_entry()
+    raise SystemExit(2)
+
+
+def ast_info_command(*, json_output: bool = False) -> None:
+    """List supported AST language identifiers."""
+    import typer
+
+    from tensor_grep.backends.ast_backend import get_supported_languages
+
+    languages = get_supported_languages()
+    if json_output:
+        typer.echo(json.dumps({"languages": languages}))
+        return
+
+    typer.echo("Supported AST Languages:")
+    for lang in languages:
+        typer.echo(f"- {lang}")
