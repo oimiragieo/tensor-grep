@@ -700,6 +700,7 @@ def plan_python_workspace_rename(
             is_target_file=is_target_file,
             binding=binding,
             new_name=check_new_name,
+            export_modules=frozenset(export_modules),
         )
         file_spans = collector.collect(tree)
         if file_spans is None or (is_target_file and not file_spans):

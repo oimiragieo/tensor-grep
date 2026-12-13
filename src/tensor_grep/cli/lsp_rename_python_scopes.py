@@ -380,21 +380,92 @@ def _stmt_maybe_class_bindings(stmt: ast.stmt) -> set[str]:
     return bound
 
 
-def _is_dynamic_namespace_expr(expr: ast.expr) -> bool:
+_DYN_NS_FUNCS = frozenset({"globals", "locals", "vars"})
+_DYN_ATTR_FUNCS = frozenset({"getattr", "hasattr", "setattr", "delattr"})
+_DYN_PATCH_FUNCS = frozenset({"patch", "object", "setattr", "attrgetter"})
+
+
+def _const_str(node: ast.expr, depth: int = 0) -> str | None:
+    if depth > 16:
+        return None
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _const_str(node.left, depth + 1)
+        right = _const_str(node.right, depth + 1)
+        return None if left is None or right is None else (left + right)
+    if isinstance(node, ast.JoinedStr):
+        parts: list[str] = []
+        for val in node.values:
+            if isinstance(val, ast.Constant) and isinstance(val.value, str):
+                parts.append(val.value)
+            elif (
+                isinstance(val, ast.FormattedValue)
+                and val.format_spec is None
+                and val.conversion == -1
+            ):
+                inner = _const_str(val.value, depth + 1)
+                if inner is None:
+                    return None
+                parts.append(inner)
+            else:
+                return None
+        return "".join(parts)
+    return None
+
+
+def _is_dynamic_namespace_expr(expr: ast.expr, ns_funcs: set[str], ns_vars: set[str]) -> bool:
+    if isinstance(expr, ast.Name) and expr.id in ns_vars:
+        return True
     if isinstance(expr, ast.Attribute) and expr.attr == "__dict__":
         return True
     if isinstance(expr, ast.Call):
-        if isinstance(expr.func, ast.Name) and expr.func.id in {"globals", "locals", "vars"}:
+        if isinstance(expr.func, ast.Name) and expr.func.id in ns_funcs:
             return True
-        if isinstance(expr.func, ast.Attribute) and expr.func.attr in {"globals", "locals", "vars"}:
+        if isinstance(expr.func, ast.Attribute) and expr.func.attr in ns_funcs:
             return True
     return False
 
 
-def _const_str(node: ast.expr) -> str | None:
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return node.value
-    return None
+def _collect_dynamic_aliases(
+    tree: ast.Module,
+) -> tuple[set[str], set[str], set[str], set[str]]:
+    ns_funcs = set(_DYN_NS_FUNCS)
+    attr_funcs = set(_DYN_ATTR_FUNCS)
+    patch_funcs = set(_DYN_PATCH_FUNCS)
+    ns_vars: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                local = alias.asname or alias.name
+                if alias.name in _DYN_NS_FUNCS:
+                    ns_funcs.add(local)
+                if alias.name in _DYN_ATTR_FUNCS:
+                    attr_funcs.add(local)
+                if alias.name in _DYN_PATCH_FUNCS:
+                    patch_funcs.add(local)
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+        ):
+            lhs = node.targets[0].id
+            rhs = node.value
+            rhs_name = (
+                rhs.id
+                if isinstance(rhs, ast.Name)
+                else (rhs.attr if isinstance(rhs, ast.Attribute) else "")
+            )
+            if rhs_name in ns_funcs:
+                ns_funcs.add(lhs)
+            if rhs_name in attr_funcs:
+                attr_funcs.add(lhs)
+            if rhs_name in patch_funcs:
+                patch_funcs.add(lhs)
+            if _is_dynamic_namespace_expr(rhs, ns_funcs, ns_vars):
+                ns_vars.add(lhs)
+    return ns_funcs, ns_vars, attr_funcs, patch_funcs
 
 
 @dataclass
@@ -422,6 +493,7 @@ class _ScopedPythonSpanCollector:
         is_target_file: bool,
         binding: _ModuleBindingState,
         new_name: str | None = None,
+        export_modules: frozenset[str] = frozenset(),
     ) -> None:
         self.lines = lines
         self.tokens = tokens
@@ -430,6 +502,11 @@ class _ScopedPythonSpanCollector:
         self.is_target_file = is_target_file
         self.binding = binding
         self._check_new_name = new_name if (new_name is not None and new_name != symbol) else None
+        self._export_modules = export_modules
+        self._ns_funcs: set[str] = set(_DYN_NS_FUNCS)
+        self._ns_vars: set[str] = set()
+        self._attr_funcs: set[str] = set(_DYN_ATTR_FUNCS)
+        self._patch_funcs: set[str] = set(_DYN_PATCH_FUNCS)
         self._class_capture_hazard: frozenset[str] = frozenset()
         self._class_ann_capture_hazard: frozenset[str] = frozenset()
         self.spans: dict[int, list[tuple[int, int]]] = {
@@ -439,6 +516,9 @@ class _ScopedPythonSpanCollector:
         self.failed = False
 
     def collect(self, tree: ast.Module) -> dict[int, list[tuple[int, int]]] | None:
+        self._ns_funcs, self._ns_vars, self._attr_funcs, self._patch_funcs = (
+            _collect_dynamic_aliases(tree)
+        )
         self._walk_stmt_list(
             tree.body,
             expr_shadowed=frozenset(),
@@ -881,14 +961,11 @@ class _ScopedPythonSpanCollector:
             self._walk_expr(node.value, shadowed, base_enclosing)
             return
         if isinstance(node, ast.Subscript):
-            key = _const_str(node.slice)
-            if (
-                key is not None
-                and key in {self.symbol, self._check_new_name}
-                and _is_dynamic_namespace_expr(node.value)
-            ):
-                self.failed = True
-                return
+            if _is_dynamic_namespace_expr(node.value, self._ns_funcs, self._ns_vars):
+                key = _const_str(node.slice)
+                if key is None or key in {self.symbol, self._check_new_name}:
+                    self.failed = True
+                    return
         elif isinstance(node, ast.Call) and self._is_dynamic_symbol_call(node):
             self.failed = True
             return
@@ -899,29 +976,35 @@ class _ScopedPythonSpanCollector:
         targets = {self.symbol}
         if self._check_new_name is not None:
             targets.add(self._check_new_name)
+        all_arg_exprs = [*node.args, *(kw.value for kw in node.keywords)]
+        folded_strs = [s for expr in all_arg_exprs if (s := _const_str(expr)) is not None]
+        if self._export_modules and any(
+            s == f"{mod}.{t}" or s.endswith(f".{mod}.{t}")
+            for s in folded_strs
+            for mod in self._export_modules
+            for t in targets
+        ):
+            return True
         func_name = (
             node.func.id
             if isinstance(node.func, ast.Name)
             else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
         )
-        if func_name in {"getattr", "hasattr", "setattr", "delattr"} and len(node.args) >= 2:
-            if _const_str(node.args[1]) in targets:
-                return True
+        if func_name in self._attr_funcs and any(s in targets for s in folded_strs):
+            return True
         if (
             isinstance(node.func, ast.Attribute)
             and func_name in {"get", "pop", "setdefault", "__getitem__"}
-            and _is_dynamic_namespace_expr(node.func.value)
-            and node.args
-            and _const_str(node.args[0]) in targets
+            and _is_dynamic_namespace_expr(node.func.value, self._ns_funcs, self._ns_vars)
+            and all_arg_exprs
+        ):
+            first = _const_str(all_arg_exprs[0])
+            if first is None or first in targets:
+                return True
+        if func_name in self._patch_funcs and any(
+            s in targets or any(s.endswith(f".{t}") for t in targets) for s in folded_strs
         ):
             return True
-        if func_name in {"patch", "object", "setattr", "attrgetter"}:
-            for arg in node.args:
-                val = _const_str(arg)
-                if val is not None and (
-                    val in targets or any(val.endswith(f".{t}") for t in targets)
-                ):
-                    return True
         return False
 
     def _is_verified_target_attr(self, value: ast.expr, shadowed: frozenset[str]) -> bool:

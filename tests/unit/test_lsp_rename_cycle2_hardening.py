@@ -1017,3 +1017,62 @@ def test_c2_b4_r10_dynamic_globals_lookup_stale_repo_map_and_rust_2024_gen(tmp_p
         )
         is None
     )
+
+
+def test_c2_b4_r11_aliased_dynamic_calls_kwargs_and_folded_strings_fail_closed(
+    tmp_path: Path,
+) -> None:
+    cases = [
+        (
+            "aliased_patch",
+            {
+                "review_probe.py": (
+                    "from unittest.mock import patch as p\n\n"
+                    "def old():\n    return 1\n\n"
+                    'handle = p("review_probe.old")\n'
+                )
+            },
+            ("review_probe.py", 2, 4),
+        ),
+        (
+            "patch_kwarg",
+            {
+                "review_probe.py": (
+                    "from unittest.mock import patch\n\n"
+                    "def old():\n    return 1\n\n"
+                    'handle = patch(target="review_probe.old")\n'
+                )
+            },
+            ("review_probe.py", 2, 4),
+        ),
+        (
+            "aliased_attrgetter",
+            {
+                "demo.py": (
+                    "from operator import attrgetter as ag\n\n"
+                    "def old():\n    return 1\n\n"
+                    'getter = ag("old")\n'
+                )
+            },
+            ("demo.py", 2, 4),
+        ),
+        (
+            "globals_concat",
+            {"demo.py": 'def old():\n    return 1\n\nval = globals()["o" + "ld"]()\n'},
+            ("demo.py", 0, 4),
+        ),
+        (
+            "globals_fstring",
+            {"demo.py": "def old():\n    return 1\n\nval = globals()[f\"o{'ld'}\"]()\n"},
+            ("demo.py", 0, 4),
+        ),
+        (
+            "globals_var_alias",
+            {"demo.py": 'def old():\n    return 1\n\nns = globals()\nval = ns["old"]()\n'},
+            ("demo.py", 0, 4),
+        ),
+    ]
+    for name, files, at in cases:
+        ws = tmp_path / name
+        ws.mkdir()
+        assert _rename_raw(ws, files, at, "fresh") is None, name
