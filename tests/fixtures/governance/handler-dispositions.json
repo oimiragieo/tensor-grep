@@ -1311,7 +1311,7 @@
   },
   {
     "module": "backends/ast_backend.py",
-    "lineno": 674,
+    "lineno": 754,
     "enclosing_symbol": "_get_parser",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1321,7 +1321,7 @@
   },
   {
     "module": "backends/ast_backend.py",
-    "lineno": 816,
+    "lineno": 953,
     "enclosing_symbol": "search",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
