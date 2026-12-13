@@ -113,3 +113,50 @@ def test_explicit_health_missing_payload_does_not_create_implicit_session(
     response = json.loads(handler.wfile.getvalue())
     assert response["error"]["code"] == "invalid_request"
     assert not calls, "explicit health request unexpectedly created an implicit session"
+
+
+def test_c2_f16_warm_daemon_health_rejects_externally_pruned_cached_session(
+    owned_daemon, monkeypatch
+):
+    from tensor_grep.cli import session_daemon_deadlines, session_store
+
+    monkeypatch.setattr(
+        sd,
+        "_load_payload_with_status_retry",
+        session_daemon_deadlines._load_payload_with_status_retry,
+    )
+    opened = session_store.open_session(str(owned_daemon.root))
+    session_id = opened.session_id
+
+    def send_health() -> dict[str, object]:
+        handler = sd._SessionDaemonHandler.__new__(sd._SessionDaemonHandler)
+        handler.server = owned_daemon.server
+        handler.connection = SimpleNamespace(settimeout=lambda value: None, close=lambda: None)
+        handler.rfile = io.BytesIO(
+            (
+                json.dumps({
+                    "command": "health",
+                    "session_id": session_id,
+                    "path": str(owned_daemon.root),
+                    "token": "owned-token",
+                })
+                + "\n"
+            ).encode()
+        )
+        handler.wfile = io.BytesIO()
+        sd._SessionDaemonHandler.handle(handler)
+        return json.loads(handler.wfile.getvalue())
+
+    first = send_health()
+    assert first["ok"] is True
+    assert first["serve_cache"]["status"] == "miss"
+
+    second = send_health()
+    assert second["ok"] is True
+    assert second["serve_cache"]["status"] == "hit"
+
+    session_store._session_payload_path(owned_daemon.root.resolve(), session_id).unlink()
+
+    third = send_health()
+    assert third["error"]["code"] == "invalid_request"
+    assert owned_daemon.server.payload_cache.get(session_id, str(owned_daemon.root)) is None

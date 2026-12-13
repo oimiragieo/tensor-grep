@@ -6,6 +6,8 @@ import time
 from io import BytesIO, StringIO
 from pathlib import Path
 
+import pytest
+
 import tensor_grep.cli.session_daemon as session_daemon_module
 from tensor_grep.cli import session_store
 from tensor_grep.cli.session_daemon import _SessionDaemonHandler, _ThreadedSessionDaemon
@@ -608,3 +610,30 @@ def test_daemon_served_symbol_commands_thread_requested_provider(monkeypatch) ->
         assert recorded.get("provider") == "lsp", (
             f"{command} dropped semantic_provider (forced native)"
         )
+
+
+def test_c2_f16_session_serve_cache_evicts_deleted_and_reloads_externally_refreshed_payload(
+    tmp_path: Path,
+) -> None:
+    project = _build_project(tmp_path / "project", "payments", "create_invoice")
+    session_id = session_store.open_session(str(project)).session_id
+    cache = session_store._SessionServeCache()
+
+    _, first_status = cache.load_with_status(session_id, str(project))
+    _, second_status = cache.load_with_status(session_id, str(project))
+    assert (first_status, second_status) == ("miss", "hit")
+
+    _write_python_file(
+        project / "src" / "refunds.py",
+        "def issue_refund():\n    return 'issue_refund'\n",
+    )
+    refreshed = session_store.refresh_session(session_id, str(project))
+    third_payload, third_status = cache.load_with_status(session_id, str(project))
+    assert third_status == "miss"
+    assert third_payload["refreshed_at"] == refreshed.refreshed_at
+
+    session_store._session_payload_path(project.resolve(), session_id).unlink()
+    with pytest.raises(FileNotFoundError):
+        cache.load_with_status(session_id, str(project))
+    assert cache.get(session_id, str(project)) is None
+    assert cache.session_count == 0

@@ -272,6 +272,7 @@ class SessionStaleError(RuntimeError):
 class _SessionServeCacheEntry:
     payload: dict[str, Any]
     size_bytes: int
+    file_identity: tuple[int, int, int, int, int] | None = None
 
 
 _configured_positive_int = configured_positive_int
@@ -307,7 +308,13 @@ class _SessionServeCache:
     def _key(self, session_id: str, path: str) -> tuple[str, str]:
         return (str(_session_root_for_payload(session_id, path)), session_id)
 
-    def _insert_locked(self, key: tuple[str, str], payload: dict[str, Any]) -> dict[str, Any]:
+    def _insert_locked(
+        self,
+        key: tuple[str, str],
+        payload: dict[str, Any],
+        *,
+        file_identity: tuple[int, int, int, int, int] | None = None,
+    ) -> dict[str, Any]:
         previous = self._entries.pop(key, None)
         if previous is not None:
             self._size_bytes -= previous.size_bytes
@@ -315,6 +322,7 @@ class _SessionServeCache:
         entry = _SessionServeCacheEntry(
             payload=payload,
             size_bytes=_json_size_bytes(payload),
+            file_identity=file_identity,
         )
         if entry.size_bytes > self._max_size_bytes:
             return payload
@@ -342,7 +350,8 @@ class _SessionServeCache:
         key = self._key(session_id, path)
         with self._lock:
             self._mutation_epoch += 1
-            return self._insert_locked(key, payload)
+            file_identity = _session_payload_identity(Path(key[0]), session_id)
+            return self._insert_locked(key, payload, file_identity=file_identity)
 
     def evict(self, session_id: str, path: str) -> None:
         key = self._key(session_id, path)
@@ -352,39 +361,54 @@ class _SessionServeCache:
             if previous is not None:
                 self._size_bytes -= previous.size_bytes
 
-    def _load_locked_or_epoch(self, key: tuple[str, str]) -> tuple[dict[str, Any] | None, int]:
-        with self._lock:
-            entry = self._entries.pop(key, None)
-            if entry is None:
-                self._misses += 1
-                return None, self._mutation_epoch
-            self._hits += 1
-            self._entries[key] = entry
-            return entry.payload, self._mutation_epoch
-
     def _put_if_epoch(
-        self, key: tuple[str, str], payload: dict[str, Any], expected_epoch: int
+        self,
+        key: tuple[str, str],
+        payload: dict[str, Any],
+        expected_epoch: int,
+        *,
+        file_identity: tuple[int, int, int, int, int] | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             if self._mutation_epoch != expected_epoch:
                 return payload
-            return self._insert_locked(key, payload)
+            return self._insert_locked(key, payload, file_identity=file_identity)
+
+    def _load_validated(self, session_id: str, path: str) -> tuple[dict[str, Any], str]:
+        key = self._key(session_id, path)
+        root = Path(key[0])
+        with self._lock:
+            entry = self._entries.get(key)
+            current_identity = _session_payload_identity(root, session_id)
+            if (
+                entry is not None
+                and entry.file_identity is not None
+                and current_identity is not None
+                and entry.file_identity == current_identity
+            ):
+                self._entries.move_to_end(key)
+                self._hits += 1
+                return entry.payload, "hit"
+            if entry is not None:
+                self._entries.pop(key)
+                self._size_bytes -= entry.size_bytes
+                self._mutation_epoch += 1
+            self._misses += 1
+            observed_epoch = self._mutation_epoch
+
+        identity_before = _session_payload_identity(root, session_id)
+        payload = get_session(session_id, path)
+        identity_after = _session_payload_identity(root, session_id)
+        if identity_before is not None and identity_before == identity_after:
+            payload = self._put_if_epoch(key, payload, observed_epoch, file_identity=identity_after)
+        return payload, "miss"
 
     def load(self, session_id: str, path: str) -> dict[str, Any]:
-        key = self._key(session_id, path)
-        cached, observed_epoch = self._load_locked_or_epoch(key)
-        if cached is not None:
-            return cached
-        payload = get_session(session_id, path)
-        return self._put_if_epoch(key, payload, observed_epoch)
+        payload, _ = self._load_validated(session_id, path)
+        return payload
 
     def load_with_status(self, session_id: str, path: str) -> tuple[dict[str, Any], str]:
-        key = self._key(session_id, path)
-        cached, observed_epoch = self._load_locked_or_epoch(key)
-        if cached is not None:
-            return cached, "hit"
-        payload = get_session(session_id, path)
-        return self._put_if_epoch(key, payload, observed_epoch), "miss"
+        return self._load_validated(session_id, path)
 
     def record_refresh(self) -> None:
         with self._lock:
@@ -1273,6 +1297,30 @@ def get_session(session_id: str, path: str = ".") -> dict[str, Any]:
             "run tg session refresh before reuse (unsigned legacy sessions require refresh)"
         )
     return payload
+
+
+def _session_payload_identity(root: Path, session_id: str) -> tuple[int, int, int, int, int] | None:
+    try:
+        session_path = _session_payload_path(root, session_id)
+    except ValueError:
+        return None
+    try:
+        for ancestor in (session_path.parent.parent, session_path.parent):
+            anc_info = ancestor.lstat()
+            if not stat.S_ISDIR(anc_info.st_mode) or (
+                getattr(anc_info, "st_file_attributes", 0) & 0x400
+            ):
+                return None
+        info = session_path.lstat()
+    except OSError:
+        return None
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or (getattr(info, "st_file_attributes", 0) & 0x400)
+        or info.st_nlink > 1
+    ):
+        return None
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
 def _load_session_payload(
