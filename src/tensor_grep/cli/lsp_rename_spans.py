@@ -113,12 +113,12 @@ _TS_DECL_NAME_PARENTS = frozenset(
     "const_element simple_parameter variadic_parameter local_function_statement "
     "formal_parameter spread_parameter catch_formal_parameter enhanced_for_statement "
     "for_each_statement struct_specifier enum_specifier union_specifier class_specifier "
-    "namespace_definition".split()
+    "namespace_definition enumerator preproc_def preproc_function_def alias_declaration".split()
 )
 _TS_DECL_DECLARATOR_PARENTS = frozenset(
     "function_declarator parameter_declaration optional_parameter_declaration "
     "variadic_parameter_declaration init_declarator declaration field_declaration "
-    "type_definition".split()
+    "type_definition for_range_loop".split()
 )
 _TS_DECLARATOR_WRAPPERS = frozenset(
     "pointer_declarator reference_declarator array_declarator parenthesized_declarator "
@@ -282,6 +282,7 @@ class _TreeSitterClassification:
     binding_spans: dict[int, list[tuple[int, int]]]
     member_spans: dict[int, list[tuple[int, int]]]
     ambiguous: bool
+    declaration_count: int = 0
 
 
 def _ts_is_member_node(node: Any, parent: Any, parent_type: str) -> bool:
@@ -328,14 +329,19 @@ def _ts_is_declaration_site(node: Any) -> bool:
             return True
         if pt in _TS_DECL_DECLARATOR_PARENTS and cur in parent.children_by_field_name("declarator"):
             return True
-        if pt in {"formal_parameters", "closure_parameters", "inferred_parameters"}:
+        if pt in {
+            "formal_parameters",
+            "closure_parameters",
+            "inferred_parameters",
+            "type_parameter_declaration",
+        }:
             return True
         if pt == "expression_list":
             gp = getattr(parent, "parent", None)
             gp_type = str(getattr(gp, "type", "")) if gp is not None else ""
             if gp is not None and gp_type in {"short_var_declaration", "range_clause"}:
                 return bool(gp.child_by_field_name("left") == parent)
-        if pt == "for_in_statement":
+        if pt in {"for_in_statement", "lambda_capture_initializer"}:
             return bool(parent.child_by_field_name("left") == cur)
         if pt in _TS_PARAM_PAT_PARENTS or pt == "variable_declarator":
             fld = "pattern" if pt in _TS_PARAM_PAT_PARENTS else "name"
@@ -460,7 +466,10 @@ def _classify_tree_sitter_symbol(
     tree = parser.parse(source_bytes)
     if tree is None or tree.root_node is None or tree.root_node.has_error:
         return None
-    check_new = new_name is not None and new_name != symbol
+    case_insensitive = Path(file_path).suffix.lower() in {".php", ".phtml"}
+    sym_key = symbol.lower() if case_insensitive else symbol
+    new_key = new_name.lower() if (case_insensitive and new_name is not None) else new_name
+    check_new = new_name is not None and new_key != sym_key
     if check_new and new_name is not None and not _is_valid_ts_target_name(file_path, new_name):
         return _TreeSitterClassification({}, {}, True)
 
@@ -472,10 +481,11 @@ def _classify_tree_sitter_symbol(
     member_spans: dict[int, list[tuple[int, int]]] = {}
     declaration_count, ambiguous = 0, False
     for node, node_type, text, start_row, start_byte_col, end_byte_col in leaves:
+        leaf_key = text.lower() if case_insensitive else text
         parent = getattr(node, "parent", None)
         parent_type = str(getattr(parent, "type", "")) if parent is not None else ""
         if _TS_AMBIGUOUS_SHORTHAND_NODE_TYPES & {node_type, parent_type}:
-            ambiguous = ambiguous or text == symbol or (check_new and text == new_name)
+            ambiguous = ambiguous or leaf_key == sym_key or (check_new and leaf_key == new_key)
             continue
         is_jsx = (
             parent is not None
@@ -484,13 +494,13 @@ def _classify_tree_sitter_symbol(
         )
         is_member = _ts_is_member_node(node, parent, parent_type) or (is_jsx and text[:1].islower())
         if check_new and new_name is not None:
-            if is_jsx and text == symbol and text[:1].isupper() and not new_name[:1].isupper():
+            if is_jsx and leaf_key == sym_key and text[:1].isupper() and not new_name[:1].isupper():
                 ambiguous = True
                 continue
-            if text == new_name and not is_member and node_type in _TS_BINDING_NODE_TYPES:
+            if leaf_key == new_key and not is_member and node_type in _TS_BINDING_NODE_TYPES:
                 ambiguous = True
                 continue
-        if text != symbol:
+        if leaf_key != sym_key:
             continue
         start_cp = _utf8_byte_col_to_cp(lines[start_row], start_byte_col)
         end_cp = _utf8_byte_col_to_cp(lines[start_row], end_byte_col)
@@ -516,7 +526,7 @@ def _classify_tree_sitter_symbol(
         and not _verify_ts_substitution_parses_cleanly(parser, source_text, binding_spans, new_name)
     ):
         ambiguous = True
-    return _TreeSitterClassification(binding_spans, member_spans, ambiguous)
+    return _TreeSitterClassification(binding_spans, member_spans, ambiguous, declaration_count)
 
 
 def extract_verified_file_symbol_spans(
@@ -579,6 +589,9 @@ def extract_verified_file_symbol_spans(
             continue
         else:
             return None
+    if suffix in {".php", ".phtml"}:
+        for row, cols in classification.binding_spans.items():
+            selected_ts[row] = _merge_sorted_spans([*selected_ts.get(row, []), *cols])
     return selected_ts or None
 
 
@@ -819,23 +832,41 @@ def build_native_rename_plan(
     def_rec = non_python_def_records[0] if len(non_python_def_records) == 1 else None
     if def_rec is None or str(def_rec.get("kind", "")).lower() in {"method", "field", "property"}:
         return None
-    if len(entries_by_file) != 1 or next(iter(entries_by_file)) != def_rec["resolved_file"]:
+    def_key = def_rec["resolved_file"]
+    if len(entries_by_file) != 1 or next(iter(entries_by_file)) != def_key:
         return None
-    non_python_spans: dict[str, dict[int, list[tuple[int, int]]]] = {}
-    for key, entries in sorted(entries_by_file.items()):
-        doc = docs_by_resolved.get(key)
-        if doc is None:
-            return None
-        file_spans = extract_verified_file_symbol_spans(
-            doc.text, str(doc.resolved_path), symbol, entries, new_name=new_name
-        )
-        if file_spans is None:
-            return None
-        if file_spans:
-            non_python_spans[key] = file_spans
-    if not non_python_spans or not _cursor_matches_plan(
-        non_python_spans, request_doc_key, request_line, request_span
+    doc = docs_by_resolved.get(def_key)
+    if doc is None:
+        return None
+    is_php = doc.resolved_path.suffix.lower() in {".php", ".phtml"}
+    other_ref_re = re.compile(rf"\b{re.escape(symbol)}\b", re.IGNORECASE if is_php else 0)
+    if any(k != def_key and other_ref_re.search(d.text) for k, d in open_buffers.items()):
+        return None
+    classification = _classify_tree_sitter_symbol(
+        doc.text, str(doc.resolved_path), symbol, new_name=new_name
+    )
+    if (
+        classification is None
+        or classification.ambiguous
+        or classification.declaration_count != 1
+        or not classification.binding_spans
     ):
+        return None
+    if def_key not in open_buffers:
+        doc_lines = doc.text.split("\n")
+        for entry in entries_by_file[def_key]:
+            line_no = int(entry.get("line", 1)) - 1
+            if not (0 <= line_no < len(doc_lines)) or not (
+                classification.binding_spans.get(line_no)
+                or (classification.member_spans.get(line_no) and not _is_definition_entry(entry))
+            ):
+                return None
+    non_python_spans: dict[str, dict[int, list[tuple[int, int]]]] = {
+        def_key: {
+            row: _merge_sorted_spans(cols) for row, cols in classification.binding_spans.items()
+        }
+    }
+    if not _cursor_matches_plan(non_python_spans, request_doc_key, request_line, request_span):
         return None
     return NativeRenamePlan(docs_by_resolved=docs_by_resolved, spans_by_file=non_python_spans)
 

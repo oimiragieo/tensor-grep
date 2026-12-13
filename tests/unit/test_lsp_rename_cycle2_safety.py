@@ -1647,3 +1647,84 @@ def test_c2_b4_r2_jsx_namespaced_tags_preserved(tmp_path: Path) -> None:
         _rename_raw(ws2, {"app.jsx": src}, ("app.jsx", 1, 11), "fresh", language_id="javascript")
         is None
     )
+
+
+def test_c2_b4_r3_non_python_unsaved_buffer_includes_new_reference_lines(tmp_path: Path) -> None:
+    ws = tmp_path / "js_unsaved"
+    ws.mkdir()
+    (ws / "package.json").write_text('{"name": "demo", "version": "0.1.0"}\n', "utf-8")
+    app = ws / "app.js"
+    disk_text = (
+        "function calculateTotal(items) {\n"
+        "  return items.length;\n"
+        "}\n"
+        "\n"
+        "const total = calculateTotal([1]);\n"
+    )
+    unsaved_text = disk_text + "const again = calculateTotal([2]);\n"
+    app.write_text(disk_text, encoding="utf-8")
+
+    server = TensorGrepLSPServer("test", "v1")
+    uri = app.resolve().as_uri()
+    did_open(
+        server,
+        DidOpenTextDocumentParams(
+            text_document=TextDocumentItem(
+                uri=uri, language_id="javascript", version=1, text=unsaved_text
+            )
+        ),
+    )
+
+    edit = rename(
+        server,
+        RenameParams(
+            text_document=TextDocumentIdentifier(uri=uri),
+            position=Position(line=0, character=9),
+            new_name="computeSum",
+        ),
+    )
+    assert edit is not None
+    updated = _apply_workspace_edit(edit, {uri: unsaved_text})[uri]
+    assert updated == (
+        "function computeSum(items) {\n"
+        "  return items.length;\n"
+        "}\n"
+        "\n"
+        "const total = computeSum([1]);\n"
+        "const again = computeSum([2]);\n"
+    )
+
+
+def test_c2_b4_r3_cpp_enumerators_and_initialized_lambda_captures_rejected(tmp_path: Path) -> None:
+    cases = [
+        "int old() { return 1; }\nint f() { enum E { old }; return old; }\nint main() { return old(); }\n",
+        "int old() { return 1; }\nint f(int x) { auto q = [old = x]() { return old; }; return q(); }\nint main() { return old(); }\n",
+    ]
+    for idx, src in enumerate(cases):
+        entries = [
+            {"line": line_no, "kind": "function" if line_no == 1 else "reference"}
+            for line_no, line in enumerate(src.splitlines(), start=1)
+            if "old" in line
+        ]
+        assert (
+            lsp_rename_spans.extract_verified_file_symbol_spans(
+                src, str(tmp_path / f"cpp_{idx}.cpp"), "old", entries, new_name="fresh"
+            )
+            is None
+        ), f"expected None for C++ shadow case {idx}"
+
+
+def test_c2_b4_r3_php_case_insensitive_calls_and_collisions(tmp_path: Path) -> None:
+    src = "<?php\nfunction old() { return 1; }\nOLD();\nold();\n"
+    ws = tmp_path / "php_ci"
+    ws.mkdir()
+    applied = _rename(ws, {"app.php": src}, ("app.php", 1, 9), "fresh", language_id="php")
+    assert applied["app.php"] == "<?php\nfunction fresh() { return 1; }\nfresh();\nfresh();\n"
+
+    collision_src = "<?php\nfunction old() { return 1; }\nfunction FRESH() { return 2; }\nold();\n"
+    ws2 = tmp_path / "php_ci_col"
+    ws2.mkdir()
+    assert (
+        _rename_raw(ws2, {"app.php": collision_src}, ("app.php", 1, 9), "fresh", language_id="php")
+        is None
+    )
