@@ -1667,3 +1667,128 @@ def test_python_fallback_regex_engine_failure_is_not_clean_no_match(tmp_path):
         # source_lines / prefilter arm: literal extractable pattern, not fixed_strings.
         with pytest.raises(RuntimeError, match="CPU backend search failed"):
             backend.search(str(target), "ERROR", config=SearchConfig())
+
+
+def test_word_regexp_parity_with_ripgrep_fixed_strings_alternation_and_non_word_tokens(
+    tmp_path,
+):
+    corpus = tmp_path / "corpus.txt"
+    corpus.write_text(
+        'tensor-grep\n  <img src="logo.png">\n  a<img src="x">\n  <imgx>\n'
+        "use a+b here\nza+b\na+bz\naab\n",
+        encoding="utf-8",
+    )
+    backend = CPUBackend()
+
+    def _lines(pattern: str, **cfg_kwargs) -> list[int]:
+        res = backend.search(str(corpus), pattern, config=SearchConfig(**cfg_kwargs))
+        return [m.line_number for m in res.matches]
+
+    assert _lines("tenso", fixed_strings=True, word_regexp=True) == []
+    assert _lines("tensor", fixed_strings=True, word_regexp=True) == [1]
+    assert _lines("tenso|unlikelypattern", fixed_strings=False, word_regexp=True) == []
+    assert _lines("<img", fixed_strings=False, word_regexp=True) == [2]
+    assert _lines("<img", fixed_strings=True, word_regexp=True) == [2]
+    assert _lines("a+b", fixed_strings=True, word_regexp=True) == [5]
+
+    alt_file = tmp_path / "alt.txt"
+    alt_file.write_text("alpha_1\nbeta\n", encoding="utf-8")
+    assert [
+        m.line_number
+        for m in backend.search(
+            str(alt_file), "alpha|beta", config=SearchConfig(fixed_strings=False, word_regexp=True)
+        ).matches
+    ] == [2]
+
+    ic_file = tmp_path / "ic.txt"
+    ic_file.write_text("  <img src=1>\n", encoding="utf-8")
+    assert [
+        m.line_number
+        for m in backend.search(
+            str(ic_file), "<IMG", config=SearchConfig(word_regexp=True, ignore_case=True)
+        ).matches
+    ] == [1]
+
+    inv_file = tmp_path / "inv.txt"
+    inv_file.write_text("tensor\ntenso\n", encoding="utf-8")
+    assert [
+        m.line_number
+        for m in backend.search(
+            str(inv_file), "tenso", config=SearchConfig(word_regexp=True, invert_match=True)
+        ).matches
+    ] == [1]
+
+
+def test_fixed_strings_with_line_regexp_escapes_metacharacters_and_preserves_crlf(tmp_path):
+    target = tmp_path / "crlf.txt"
+    target.write_bytes(b"a+b\r\naab\r\na+b extra\r\n")
+    backend = CPUBackend()
+
+    res = backend.search(
+        str(target), "a+b", config=SearchConfig(fixed_strings=True, line_regexp=True)
+    )
+    assert [m.line_number for m in res.matches] == [1]
+
+    # Consistency of pure-Python _compile_regexes helper
+    regex_word, _ = CPUBackend._compile_regexes(
+        "<img", 0, SearchConfig(fixed_strings=True, word_regexp=True)
+    )
+    assert regex_word.search('  <img src="logo.png">') is not None
+    assert regex_word.search('  a<img src="x">') is None
+    assert regex_word.search("  <imgx>") is None
+
+    regex_line, _ = CPUBackend._compile_regexes(
+        "a+b", 0, SearchConfig(fixed_strings=True, line_regexp=True)
+    )
+    assert regex_line.search("a+b") is not None
+    assert regex_line.search("a+b\r") is not None
+    assert regex_line.search("aab") is None
+    assert regex_line.search("a+b extra") is None
+
+
+def test_word_regexp_and_fixed_strings_mcp_cpu_fallback_parity(tmp_path, monkeypatch):
+    import json
+    import shutil
+
+    if shutil.which("rg") is None:
+        pytest.skip("ripgrep (rg) is not installed on PATH")
+
+    from tensor_grep.backends.ripgrep_backend import RipgrepBackend
+    from tensor_grep.cli.mcp_server import tg_search
+
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    corpus = tmp_path / "audit.txt"
+    corpus.write_text(
+        'tensor-grep\n  <img src="logo.png">\n  a<img src="x">\n  <imgx>\ntensor\n',
+        encoding="utf-8",
+    )
+
+    matrix = [
+        ("tenso", True),
+        ("tenso|unlikelypattern", False),
+        ("<img", False),
+        ("tensor", True),
+    ]
+    for pattern, fixed in matrix:
+        rg_payload = json.loads(
+            tg_search(
+                pattern=pattern,
+                path=str(corpus),
+                fixed_strings=fixed,
+                word_regexp=True,
+                structured_json=True,
+            )
+        )
+        with patch.object(RipgrepBackend, "is_available", return_value=False):
+            cpu_payload = json.loads(
+                tg_search(
+                    pattern=pattern,
+                    path=str(corpus),
+                    fixed_strings=fixed,
+                    word_regexp=True,
+                    structured_json=True,
+                )
+            )
+        assert cpu_payload["total_matches"] == rg_payload["total_matches"], (
+            f"pattern={pattern!r} fixed={fixed}: cpu={cpu_payload} vs rg={rg_payload}"
+        )
