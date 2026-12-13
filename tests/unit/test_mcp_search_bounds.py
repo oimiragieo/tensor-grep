@@ -1026,3 +1026,127 @@ def test_emit_mcp_plain_search_output_preserves_incomplete_reason_under_byte_cap
     assert mcp_search_bounds._MCP_OUTPUT_TRUNCATED_NOTICE in out
     assert "timeout and was stopped" in out
     assert mcp_search_bounds.mcp_plain_search_output_is_incomplete(out) is True
+
+
+def test_tg_search_cpu_fallback_context_with_max_results_one_keeps_actual_match(
+    tmp_path, monkeypatch
+):
+    from tensor_grep.backends.ripgrep_backend import RipgrepBackend
+    from tensor_grep.cli import mcp_server
+
+    fixture = tmp_path / "sample.html"
+    fixture.write_text(
+        '<div align="center">\n'
+        '<img src="logo.png">\n'
+        "</div>\n"
+        "line 4\n"
+        "line 5\n"
+        "line 6\n"
+        "line 7\n"
+        "line 8\n"
+        "before second\n"
+        '<img src="second.png">\n'
+        "after second\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(RipgrepBackend, "is_available", lambda self: False)
+
+    payload = json.loads(
+        mcp_server.tg_search("<img", str(fixture), context=1, max_results=1, structured_json=True)
+    )
+    assert payload["routing"]["backend"] == "CPUBackend"
+    assert payload["total_matches"] == 2
+    assert payload["rendered_match_count"] == 1
+    assert payload["omitted_matches"] == 1
+    assert payload["truncated"] is True
+    assert [(row["line_number"], row["text"]) for row in payload["matches"]] == [
+        (1, '<div align="center">'),
+        (2, '<img src="logo.png">'),
+        (3, "</div>"),
+    ]
+    assert payload["matches"][0]["kind"] == "context"
+    assert "kind" not in payload["matches"][1]
+    assert payload["matches"][2]["kind"] == "context"
+
+    plain = mcp_server.tg_search(
+        "<img", str(fixture), context=1, max_results=1, structured_json=False
+    )
+    assert '  2: <img src="logo.png">' in plain
+    assert '  1- <div align="center">' in plain
+    assert "  3- </div>" in plain
+    assert '  10: <img src="second.png">' not in plain
+    assert "  9- before second" not in plain
+
+
+def test_is_context_item_classification_matrix():
+    from tensor_grep.cli import mcp_search_bounds
+
+    assert mcp_search_bounds._is_context_item({"kind": "context"}) is True
+    assert mcp_search_bounds._is_context_item({"kind": "match"}) is False
+    assert mcp_search_bounds._is_context_item({}) is False
+    assert (
+        mcp_search_bounds._is_context_item(
+            MatchLine(line_number=1, text="ctx", file="a.txt", rg_kind="context")
+        )
+        is True
+    )
+    assert (
+        mcp_search_bounds._is_context_item(
+            MatchLine(
+                line_number=2,
+                text="hit",
+                file="a.txt",
+                rg_kind="match",
+                citation_matched=False,
+            )
+        )
+        is False
+    )
+    assert (
+        mcp_search_bounds._is_context_item(
+            MatchLine(
+                line_number=2,
+                text="inv",
+                file="a.txt",
+                rg_kind="inverted",
+                citation_matched=False,
+            )
+        )
+        is False
+    )
+    assert (
+        mcp_search_bounds._is_context_item(
+            MatchLine(
+                line_number=1,
+                text="cpu ctx",
+                file="a.txt",
+                rg_kind=None,
+                citation_matched=False,
+            )
+        )
+        is True
+    )
+    assert (
+        mcp_search_bounds._is_context_item(
+            MatchLine(
+                line_number=2,
+                text="cpu hit",
+                file="a.txt",
+                rg_kind=None,
+                citation_matched=True,
+            )
+        )
+        is False
+    )
+    assert (
+        mcp_search_bounds._is_context_item(
+            MatchLine(
+                line_number=2,
+                text="generic",
+                file="a.txt",
+                rg_kind=None,
+                citation_matched=None,
+            )
+        )
+        is False
+    )

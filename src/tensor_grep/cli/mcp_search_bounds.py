@@ -183,7 +183,10 @@ def _clip_match_text(match: Any) -> tuple[str, int]:
 def _is_context_item(item: Any) -> bool:
     if isinstance(item, dict):
         return item.get("kind") == "context"
-    return getattr(item, "rg_kind", None) == "context"
+    rg_kind = getattr(item, "rg_kind", None)
+    if rg_kind is not None:
+        return bool(rg_kind == "context")
+    return getattr(item, "citation_matched", None) is False
 
 
 def _actual_match_rows(rows: list[Any]) -> list[dict[str, Any]]:
