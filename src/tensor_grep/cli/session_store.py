@@ -339,6 +339,13 @@ class _SessionServeCache:
 
             return payload
 
+    def evict(self, session_id: str, path: str) -> None:
+        key = self._key(session_id, path)
+        with self._lock:
+            previous = self._entries.pop(key, None)
+            if previous is not None:
+                self._size_bytes -= previous.size_bytes
+
     def load(self, session_id: str, path: str) -> dict[str, Any]:
         cached = self.get(session_id, path)
         if cached is not None:
@@ -1097,6 +1104,10 @@ def refresh_session(
         current_on_disk = existing
         try:
             current_on_disk = read_session_payload(root, session_path, parent_fd=parent_fd)
+        except FileNotFoundError:
+            if payload_cache is not None:
+                payload_cache.evict(session_id, str(root))
+            raise FileNotFoundError(f"Session not found: {session_id}") from None
         except (OSError, SessionPayloadError):
             # Payload unreadable at this instant (e.g. mid-write elsewhere); fall back to
             # the pre-lock snapshot rather than failing the refresh outright.
@@ -1112,34 +1123,40 @@ def refresh_session(
             payload["last_prepare"] = _carry_last_prepare(carried, _snapshot_generation(snapshot))
         seal_session(payload, root)
         _write_session_json(root, session_path, payload, parent_fd=parent_fd)
-        if payload_cache is not None:
-            payload_cache.put(session_id, str(root), payload)
 
+        updated_record = SessionRecord(
+            version=_SESSION_VERSION,
+            session_id=session_id,
+            root=str(root),
+            created_at=created_at,
+            file_count=len(repo_map["files"]),
+            symbol_count=len(repo_map["symbols"]),
+        )
         records = _load_index(root, parent_fd=parent_fd)
+        dropped_records: list[SessionRecord] = []
         for index, record in enumerate(records):
             if record.session_id == session_id:
-                records[index] = SessionRecord(
-                    version=_SESSION_VERSION,
-                    session_id=session_id,
-                    root=str(root),
-                    created_at=created_at,
-                    file_count=len(repo_map["files"]),
-                    symbol_count=len(repo_map["symbols"]),
-                )
+                records[index] = updated_record
                 break
         else:
-            records.insert(
-                0,
-                SessionRecord(
-                    version=_SESSION_VERSION,
-                    session_id=session_id,
-                    root=str(root),
-                    created_at=created_at,
-                    file_count=len(repo_map["files"]),
-                    symbol_count=len(repo_map["symbols"]),
-                ),
+            records.insert(0, updated_record)
+            candidates = list(records)
+            records = _prune_session_records(
+                root,
+                records,
+                preserve_id=session_id,
+                unlink_dropped=False,
             )
+            retained_ids = {record.session_id for record in records}
+            dropped_records = [
+                record for record in candidates if record.session_id not in retained_ids
+            ]
         _write_index(root, records, parent_fd=parent_fd)
+        _unlink_session_records(root, dropped_records, parent_fd=parent_fd)
+        if payload_cache is not None:
+            for dropped in dropped_records:
+                payload_cache.evict(dropped.session_id, str(root))
+            payload_cache.put(session_id, str(root), payload)
 
     return SessionRefreshResult(
         session_id=session_id,

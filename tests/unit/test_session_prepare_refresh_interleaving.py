@@ -4,12 +4,13 @@ import json
 import threading
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from tensor_grep.cli import session_store
 from tensor_grep.cli.main import app
 from tensor_grep.cli.session_resume_service import session_prepare
-from tensor_grep.cli.session_store import refresh_session
+from tensor_grep.cli.session_store import list_sessions, open_session, refresh_session
 
 runner = CliRunner()
 
@@ -86,3 +87,109 @@ def test_refresh_does_not_clobber_a_prepare_that_races_in_after_its_initial_read
         "refresh clobbered the newer decision with the stale pre-lock snapshot it read before "
         f"acquiring its publication lock: got {last_prepare!r}"
     )
+
+
+def test_refresh_does_not_resurrect_session_pruned_under_tg_session_max_1(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    f1 = tmp_path / "calc.py"
+    f1.write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+
+    monkeypatch.setenv("TG_SESSION_MAX", "1")
+    session_a = open_session(str(tmp_path)).session_id
+    root = session_store._resolve_root(tmp_path)
+    session_a_path = session_store._session_payload_path(root, session_a)
+    assert session_a_path.exists()
+
+    cache = session_store._SessionServeCache()
+    cache.load(session_a, str(tmp_path))
+    assert cache.get(session_a, str(tmp_path)) is not None
+
+    f2 = tmp_path / "extra.py"
+    f2.write_text("def noop():\n    pass\n", encoding="utf-8")
+
+    refresh_pre_lock_ready = threading.Event()
+    concurrent_open_done = threading.Event()
+    gate_fired = threading.Event()
+    main_thread = threading.current_thread()
+    real_capture_snapshot = session_store._capture_snapshot
+
+    def gated_capture_snapshot(*args: object, **kwargs: object) -> list[dict[str, object]]:
+        result = real_capture_snapshot(*args, **kwargs)  # type: ignore[arg-type]
+        if threading.current_thread() is not main_thread and not gate_fired.is_set():
+            gate_fired.set()
+            refresh_pre_lock_ready.set()
+            assert concurrent_open_done.wait(_TIMEOUT_S), "concurrent open_session never finished"
+        return result  # type: ignore[return-value]
+
+    monkeypatch.setattr(session_store, "_capture_snapshot", gated_capture_snapshot)
+    refresh_result: dict[str, Exception | None] = {"error": None}
+
+    def run_refresh() -> None:
+        try:
+            refresh_session(session_a, str(tmp_path), payload_cache=cache)
+        except Exception as exc:
+            refresh_result["error"] = exc
+
+    refresh_thread = threading.Thread(target=run_refresh)
+    refresh_thread.start()
+
+    assert refresh_pre_lock_ready.wait(_TIMEOUT_S), (
+        "refresh_session never reached its pre-lock snapshot gate"
+    )
+    session_b = open_session(str(tmp_path)).session_id
+    assert [record.session_id for record in list_sessions(str(tmp_path))] == [session_b]
+    assert not session_a_path.exists()
+
+    concurrent_open_done.set()
+    refresh_thread.join(_TIMEOUT_S)
+    assert not refresh_thread.is_alive(), "refresh_session did not finish within timeout"
+
+    assert isinstance(refresh_result["error"], FileNotFoundError)
+    assert f"Session not found: {session_a}" in str(refresh_result["error"])
+    assert [record.session_id for record in list_sessions(str(tmp_path))] == [session_b]
+    assert not session_a_path.exists()
+    assert cache.get(session_a, str(tmp_path)) is None
+
+
+def test_refresh_index_repair_enforces_tg_session_max(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    f1 = tmp_path / "calc.py"
+    f1.write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+
+    monkeypatch.setenv("TG_SESSION_MAX", "2")
+    session_a = open_session(str(tmp_path)).session_id
+    session_b = open_session(str(tmp_path)).session_id
+
+    root = session_store._resolve_root(tmp_path)
+    session_a_path = session_store._session_payload_path(root, session_a)
+    session_b_path = session_store._session_payload_path(root, session_b)
+    assert session_a_path.exists()
+    assert session_b_path.exists()
+
+    cache = session_store._SessionServeCache()
+    cache.load(session_b, str(tmp_path))
+    assert cache.get(session_b, str(tmp_path)) is not None
+
+    # Drop session_a from index.json while leaving its valid signed payload on disk.
+    index_path = session_store._index_path(root)
+    records = json.loads(index_path.read_text(encoding="utf-8"))
+    index_path.write_text(
+        json.dumps([record for record in records if record["session_id"] == session_b], indent=2),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("TG_SESSION_MAX", "1")
+    assert [record.session_id for record in list_sessions(str(tmp_path))] == [session_b]
+
+    refresh_session(session_a, str(tmp_path), payload_cache=cache)
+
+    retained = list_sessions(str(tmp_path))
+    assert [record.session_id for record in retained] == [session_a]
+    assert session_a_path.exists()
+    assert not session_b_path.exists()
+    assert cache.get(session_b, str(tmp_path)) is None
+    assert cache.get(session_a, str(tmp_path)) is not None
