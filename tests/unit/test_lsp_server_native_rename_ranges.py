@@ -643,3 +643,203 @@ def test_read_confined_file_text_rejects_escaped_opened_handle(
 
     monkeypatch.setattr(lsp_rename_spans, "_opened_file_path", lambda _fd, _p: outside.resolve())
     assert lsp_rename_spans.read_confined_file_text(inside, root.resolve()) is None
+
+
+def test_native_rename_refuses_function_local_target_module_import_fail_closed(
+    tmp_path: Path,
+) -> None:
+    consumer = "def run():\n    import service as svc\n    return svc.issue(2)\n"
+    edit = _rename_raw(
+        tmp_path,
+        {
+            "service.py": "def issue(x):\n    return x + 1\n",
+            "consumer.py": consumer,
+        },
+        ("service.py", 0, 4),
+        "create",
+    )
+    assert edit is None
+
+
+def test_native_rename_renames_global_in_class_body_comprehension(
+    tmp_path: Path,
+) -> None:
+    src = (
+        "def issue(x):\n"
+        "    return x + 1\n\n"
+        "class Box:\n"
+        "    issue = 99\n"
+        "    values = [issue(x) for x in [0, 1]]\n"
+        "    fn = lambda x: issue(x)\n"
+    )
+    out = _rename(
+        tmp_path,
+        {"service.py": src},
+        ("service.py", 0, 4),
+        "create",
+    )
+
+    assert out["service.py"] == (
+        "def create(x):\n"
+        "    return x + 1\n\n"
+        "class Box:\n"
+        "    issue = 99\n"
+        "    values = [create(x) for x in [0, 1]]\n"
+        "    fn = lambda x: create(x)\n"
+    )
+    _write_applied_and_run_python(
+        tmp_path,
+        out,
+        (
+            "import sys; "
+            f"sys.path.insert(0, {str(tmp_path)!r}); "
+            "import service; "
+            "assert service.Box.issue == 99; "
+            "assert service.Box.values == [1, 2]; "
+            "assert service.Box.fn(4) == 5"
+        ),
+    )
+
+
+def test_native_rename_preserves_match_case_pattern_captures_and_guards(
+    tmp_path: Path,
+) -> None:
+    src = (
+        "class issue:\n"
+        "    def __init__(self, x):\n"
+        "        self.x = x\n\n"
+        "def match_class(val):\n"
+        "    match val:\n"
+        "        case issue(x=v):\n"
+        "            return v\n"
+        "    return 0\n\n"
+        "def inspect_val(val):\n"
+        "    match val:\n"
+        "        case issue if issue > 0:\n"
+        "            result = issue\n"
+        "            return result\n"
+        "    return 0\n\n"
+        "out = issue(10).x\n"
+    )
+    out = _rename(
+        tmp_path,
+        {"service.py": src},
+        ("service.py", 0, 6),
+        "create",
+    )
+
+    assert out["service.py"] == (
+        "class create:\n"
+        "    def __init__(self, x):\n"
+        "        self.x = x\n\n"
+        "def match_class(val):\n"
+        "    match val:\n"
+        "        case create(x=v):\n"
+        "            return v\n"
+        "    return 0\n\n"
+        "def inspect_val(val):\n"
+        "    match val:\n"
+        "        case issue if issue > 0:\n"
+        "            result = issue\n"
+        "            return result\n"
+        "    return 0\n\n"
+        "out = create(10).x\n"
+    )
+    _write_applied_and_run_python(
+        tmp_path,
+        out,
+        (
+            "import sys; "
+            f"sys.path.insert(0, {str(tmp_path)!r}); "
+            "import service; "
+            "assert service.match_class(service.create(7)) == 7; "
+            "assert service.inspect_val(1) == 1; "
+            "assert service.out == 10"
+        ),
+    )
+
+
+def test_native_rename_preserves_walrus_bound_lambda_local(
+    tmp_path: Path,
+) -> None:
+    src = "def issue(x):\n    return x + 1\n\nfn = lambda x: (issue := x) + issue\nout = issue(5)\n"
+    out = _rename(
+        tmp_path,
+        {"service.py": src},
+        ("service.py", 0, 4),
+        "create",
+    )
+
+    assert out["service.py"] == (
+        "def create(x):\n    return x + 1\n\nfn = lambda x: (issue := x) + issue\nout = create(5)\n"
+    )
+    _write_applied_and_run_python(
+        tmp_path,
+        out,
+        (
+            "import sys; "
+            f"sys.path.insert(0, {str(tmp_path)!r}); "
+            "import service; "
+            "assert 'issue' in service.fn.__code__.co_varnames; "
+            "assert service.fn(3) == 6; "
+            "assert service.out == 6"
+        ),
+    )
+
+
+def test_read_confined_file_text_and_rename_enforce_byte_limits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensor_grep.cli import lsp_rename_spans
+
+    assert lsp_rename_spans.MAX_RENAME_FILE_BYTES == 2 * 1024 * 1024
+    assert lsp_rename_spans.MAX_RENAME_TOTAL_BYTES == 32 * 1024 * 1024
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    small_file = root / "small.py"
+    small_file.write_text("x = 1\n" * 4, encoding="utf-8")
+    large_file = root / "large.py"
+    large_file.write_text("x = 1\n" * 30, encoding="utf-8")
+
+    assert lsp_rename_spans.read_confined_file_text(small_file, root.resolve(), max_bytes=64) == (
+        small_file.resolve(),
+        "x = 1\n" * 4,
+    )
+    assert (
+        lsp_rename_spans.read_confined_file_text(large_file, root.resolve(), max_bytes=64) is None
+    )
+
+    ws_file_cap = tmp_path / "ws_file_cap"
+    ws_file_cap.mkdir()
+    monkeypatch.setattr(lsp_rename_spans, "MAX_RENAME_FILE_BYTES", 256)
+    assert (
+        _rename_raw(
+            ws_file_cap,
+            {
+                "service.py": "def issue(x):\n    return x + 1\n",
+                "huge.py": "# " + ("a" * 300) + "\n",
+            },
+            ("service.py", 0, 4),
+            "create",
+        )
+        is None
+    )
+
+    ws_total_cap = tmp_path / "ws_total_cap"
+    ws_total_cap.mkdir()
+    monkeypatch.setattr(lsp_rename_spans, "MAX_RENAME_FILE_BYTES", 256)
+    monkeypatch.setattr(lsp_rename_spans, "MAX_RENAME_TOTAL_BYTES", 150)
+    assert (
+        _rename_raw(
+            ws_total_cap,
+            {
+                "service.py": "def issue(x):\n    return x + 1\n" + ("# " + ("a" * 60) + "\n"),
+                "consumer.py": "from service import issue\n" + ("# " + ("b" * 70) + "\n"),
+            },
+            ("service.py", 0, 4),
+            "create",
+        )
+        is None
+    )
