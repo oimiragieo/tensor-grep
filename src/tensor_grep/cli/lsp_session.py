@@ -144,6 +144,7 @@ class ProviderSession:
         self.unusable = False
         self.writer: Any = None  # DeadlineWriter bound to THIS process's stdin
         self.capabilities: dict[str, Any] = {}
+        self.position_encoding: str = "utf-16"
         self.initialized = False
         self.lsp_provider_response = False
         self.opened_documents: OrderedDict[str, None] = OrderedDict()
@@ -198,6 +199,7 @@ def reset_after_stop(session: ProviderSession, closed_sentinel: Any) -> None:
     session.unusable = True
     session.process = session.containment = None
     session.capabilities = {}
+    session.position_encoding = "utf-16"
     session.initialized = False
     session.lsp_provider_response = False
     session.opened_documents.clear()
@@ -236,6 +238,7 @@ class SessionBackedState:
     _containment = session_field("containment")
     _writer = session_field("writer")
     capabilities = session_field("capabilities")
+    position_encoding = session_field("position_encoding")
     initialized = session_field("initialized")
     lsp_provider_response = session_field("lsp_provider_response")
     _opened_documents = session_field("opened_documents")
