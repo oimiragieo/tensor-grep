@@ -328,6 +328,53 @@ def test_c2_f10_tombstone_write_failure_aborts_before_index_publication(
     assert [r.session_id for r in list_sessions(str(tmp_path))] == [session_b]
 
 
+def test_c2_f10_tombstones_retain_all_present_payloads_and_gc_unlinked_ones(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    monkeypatch.setenv("TG_SESSION_MAX", "1")
+    session_a = open_session(str(tmp_path)).session_id
+    root = session_store._resolve_root(tmp_path)
+    path_a = session_store._session_payload_path(root, session_a)
+    sessions_dir = session_store._sessions_dir(root)
+
+    # Prune A while keeping A.json on disk (unlink blocked).
+    real_unlink = session_store._unlink_session_payload
+    monkeypatch.setattr(
+        session_store,
+        "_unlink_session_payload",
+        lambda r, p, **kw: (
+            (_ for _ in ()).throw(PermissionError("locked"))
+            if p == path_a
+            else real_unlink(r, p, **kw)
+        ),
+    )
+    session_b = open_session(str(tmp_path)).session_id
+    monkeypatch.undo()
+    assert path_a.exists()
+
+    # Simulate 260 additional locked orphan payloads recorded as pruned.
+    extra_locked = [f"session-20260101000000000000-p-{i:08x}" for i in range(260)]
+    for sid in extra_locked:
+        (sessions_dir / f"{sid}.json").write_text("{}", encoding="utf-8")
+    session_store._record_pruned_session_ids(root, extra_locked)
+
+    # A's payload is still on disk -> A's tombstone must NOT be evicted!
+    pruned_now = session_store._load_pruned_session_ids(root)
+    assert session_a in pruned_now
+    assert len(pruned_now) == 261
+    with pytest.raises(FileNotFoundError):
+        refresh_session(session_a, str(tmp_path))
+    assert [r.session_id for r in list_sessions(str(tmp_path))] == [session_b]
+
+    # Once those 260 extra payloads are unlinked, the next tombstone write GCs them cleanly.
+    for sid in extra_locked:
+        (sessions_dir / f"{sid}.json").unlink()
+    session_store._record_pruned_session_ids(root, [])
+    assert session_store._load_pruned_session_ids(root) == {session_a}
+
+
 def test_refresh_index_repair_enforces_tg_session_max(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

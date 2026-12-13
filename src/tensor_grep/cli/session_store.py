@@ -1322,7 +1322,6 @@ def get_session(session_id: str, path: str = ".") -> dict[str, Any]:
 
 
 _PRUNED_FILE = "pruned.json"
-_SESSION_PRUNED_MAX_IDS = 256
 
 
 def _pruned_path(root: Path) -> Path:
@@ -1349,8 +1348,27 @@ def _load_pruned_session_ids(root: Path, *, parent_fd: int | None = None) -> set
 def _record_pruned_session_ids(
     root: Path, pruned_ids: list[str], *, parent_fd: int | None = None
 ) -> None:
-    existing = list(_load_pruned_session_ids(root, parent_fd=parent_fd))
-    merged = list(dict.fromkeys([*existing, *pruned_ids]))[-_SESSION_PRUNED_MAX_IDS:]
+    existing = _load_pruned_session_ids(root, parent_fd=parent_fd)
+    sessions = _sessions_dir(root)
+    live_existing: list[str] = []
+    for sid in sorted(existing):
+        if not sid or "/" in sid or "\\" in sid or sid in {".", ".."}:
+            continue
+        try:
+            if parent_fd is not None:
+                os.stat(f"{sid}.json", dir_fd=parent_fd, follow_symlinks=False)
+            else:
+                stat_confined(root, sessions / f"{sid}.json")
+            live_existing.append(sid)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            live_existing.append(sid)
+    merged = list(dict.fromkeys([*live_existing, *pruned_ids]))
+    if len(json.dumps(merged, indent=2).encode("utf-8")) > _SESSION_INDEX_MAX_BYTES:
+        raise OSError(
+            "session pruned tombstone log exceeds maximum size; clean up locked session payloads"
+        )
     _write_session_json(root, _pruned_path(root), merged, parent_fd=parent_fd)
 
 
