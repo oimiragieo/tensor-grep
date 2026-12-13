@@ -1021,3 +1021,90 @@ def test_c3_f23_rejects_strict_mode_restricted_js_ts_binding_names(tmp_path: Pat
 
     assert lsp_rename_spans._is_valid_ts_target_name("mod.go", "arguments") is True
     assert lsp_rename_spans._is_valid_ts_target_name("lib.rs", "arguments") is True
+
+
+@pytest.mark.parametrize(
+    ("expr", "is_collision"),
+    [
+        ('globalThis["widget"]()', False),
+        ("globalThis[`widget`]()", False),
+        ('global["widget"]()', False),
+        ('window["wid" + "get"]()', False),
+        ('(globalThis)["widget"]()', False),
+        ('globalThis?.["widget"]()', False),
+        ('globalThis.window["widget"]()', False),
+        ('globalThis["\\u0077idget"]()', False),
+        ('globalThis["\\u{77}idget"]()', False),
+        ('globalThis[`wid${"get"}`]()', False),
+        ('globalThis["renewed"]()', True),
+        ("(globalThis).widget()", False),
+        ("global.widget()", False),
+    ],
+)
+def test_c3_f24_refuses_computed_global_references_and_collisions_in_js_and_ts(
+    tmp_path: Path, expr: str, is_collision: bool
+) -> None:
+    pytest.importorskip("tree_sitter_javascript")
+    pytest.importorskip("tree_sitter_typescript")
+
+    fixtures: list[tuple[str, str, str]] = [
+        ("mod.js", "javascript", f"function widget() {{ return 1; }}\n{expr};\n"),
+        ("mod.ts", "typescript", f"function widget() {{ return 1; }}\n{expr};\n"),
+    ]
+    if expr == 'globalThis["widget"]()':
+        fixtures.append((
+            "mod_as.ts",
+            "typescript",
+            'function widget() { return 1; }\n(globalThis as any)["widget"]();\n',
+        ))
+
+    for idx, (filename, lang_id, src) in enumerate(fixtures):
+        ws = tmp_path / f"case_{idx}"
+        ws.mkdir(parents=True, exist_ok=True)
+        (ws / "package.json").write_text('{"name": "demo", "version": "0.1.0"}\n', "utf-8")
+        mod_path = ws / filename
+        mod_path.write_text(src, encoding="utf-8")
+        if not is_collision:
+            server = TensorGrepLSPServer("test", "v1")
+            mod_uri, _ = _open_js_or_lang_doc(server, mod_path, lang_id)
+            assert (
+                prepare_rename(
+                    server,
+                    PrepareRenameParams(
+                        text_document=TextDocumentIdentifier(uri=mod_uri),
+                        position=Position(line=0, character=9),
+                    ),
+                )
+                is None
+            ), f"{filename}: {expr}"
+        assert _rename_raw(ws / "rename", {filename: src}, (filename, 0, 9), "renewed") is None, (
+            f"{filename}: {expr}"
+        )
+
+
+def test_c3_f24_allows_plain_string_literals_and_non_global_subscripts(tmp_path: Path) -> None:
+    pytest.importorskip("tree_sitter_javascript")
+    pytest.importorskip("tree_sitter_typescript")
+
+    src = (
+        "function widget() { return 1; }\n"
+        'const label = "widget";\n'
+        'const v = obj["widget"]();\n'
+        'const opt = other?.["widget"]();\n'
+        'const g = globalThis["other"]();\n'
+        "const r = widget();\n"
+    )
+    expected = (
+        "function renewed() { return 1; }\n"
+        'const label = "widget";\n'
+        'const v = obj["widget"]();\n'
+        'const opt = other?.["widget"]();\n'
+        'const g = globalThis["other"]();\n'
+        "const r = renewed();\n"
+    )
+    for filename in ("mod.js", "mod.ts"):
+        ws = tmp_path / f"ok_{filename}"
+        edit = _rename_raw(ws, {filename: src}, (filename, 0, 9), "renewed")
+        assert edit is not None, filename
+        applied = _apply_workspace_edit_text(edit, {filename: src}, ws)
+        assert applied[filename] == expected

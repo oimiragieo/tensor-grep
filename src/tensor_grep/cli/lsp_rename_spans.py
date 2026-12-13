@@ -43,7 +43,7 @@ _TS_AMBIGUOUS_PARENT_TYPES = frozenset(
     "namespace_use_clause namespace_use_declaration namespace_aliasing_clause "
     "scoped_call_expression class_constant_access_expression import_clause".split()
 )
-_TS_GLOBAL_RECEIVERS = frozenset({"globalThis", "window", "self", "exports", "module"})
+_TS_GLOBAL_RECEIVERS = frozenset({"globalThis", "window", "self", "global", "exports", "module"})
 _JS_TS_SUFFIXES = frozenset({".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"})
 _JS_TS_KEYWORDS = frozenset(
     "await break case catch class const continue debugger default delete do else enum export "
@@ -344,20 +344,142 @@ def _ts_is_member_node(node: Any, parent: Any, parent_type: str) -> bool:
     return parent_type in _TS_MEMBER_PARENTS and bool(parent.child_by_field_name("name") == node)
 
 
-def _ts_is_global_member(parent: Any, source_bytes: bytes) -> bool:
-    recv = (
-        parent.child_by_field_name("object")
-        if str(getattr(parent, "type", "")) == "member_expression"
-        else None
-    )
-    while recv is not None and str(getattr(recv, "type", "")) == "member_expression":
-        recv = recv.child_by_field_name("object")
-    if recv is None or recv.child_count != 0:
+_JS_SIMPLE_ESCAPES: dict[str, str] = {
+    "\\n": "\n",
+    "\\r": "\r",
+    "\\t": "\t",
+    "\\b": "\b",
+    "\\f": "\f",
+    "\\v": "\v",
+    "\\0": "\0",
+    "\\'": "'",
+    '\\"': '"',
+    "\\\\": "\\",
+}
+_JS_LINE_CONTINUATIONS = frozenset({"\\\r\n", "\\\n", "\\\r", "\\\u2028", "\\\u2029"})
+
+
+def _ts_unwrap_expr(node: Any, *, include_member_object: bool = False) -> Any:
+    for _ in range(33):
+        if node is None:
+            return None
+        nt = str(getattr(node, "type", ""))
+        named = list(getattr(node, "named_children", ()))
+        if nt in {"parenthesized_expression", "non_null_expression"}:
+            node = named[0] if named else None
+        elif nt in {"as_expression", "satisfies_expression"}:
+            expr = node.child_by_field_name("expression")
+            node = expr if expr is not None else (named[0] if named else None)
+        elif nt == "type_assertion":
+            val = node.child_by_field_name("value")
+            node = val if val is not None else (named[-1] if len(named) >= 2 else None)
+        elif include_member_object and nt in {"member_expression", "subscript_expression"}:
+            node = node.child_by_field_name("object")
+        else:
+            return node
+    return None
+
+
+def _ts_is_global_receiver(node: Any, source_bytes: bytes) -> bool:
+    leaf = _ts_unwrap_expr(node, include_member_object=True)
+    if leaf is None or leaf.child_count != 0:
         return False
-    return (
-        source_bytes[recv.start_byte : recv.end_byte].decode("utf-8", "ignore")
-        in _TS_GLOBAL_RECEIVERS
-    )
+    try:
+        name = source_bytes[leaf.start_byte : leaf.end_byte].decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return name in _TS_GLOBAL_RECEIVERS
+
+
+def _ts_is_global_member(parent: Any, source_bytes: bytes) -> bool:
+    if str(getattr(parent, "type", "")) != "member_expression":
+        return False
+    return _ts_is_global_receiver(parent.child_by_field_name("object"), source_bytes)
+
+
+def _ts_decode_js_escape(raw: str) -> str | None:
+    if raw in _JS_LINE_CONTINUATIONS:
+        return ""
+    if raw in _JS_SIMPLE_ESCAPES:
+        return _JS_SIMPLE_ESCAPES[raw]
+    if raw.startswith("\\x") and len(raw) == 4:
+        try:
+            return chr(int(raw[2:], 16))
+        except ValueError:
+            return None
+    if raw.startswith("\\u{") and raw.endswith("}") and len(raw) > 4:
+        try:
+            cp = int(raw[3:-1], 16)
+        except ValueError:
+            return None
+        return None if cp > 0x10FFFF or 0xD800 <= cp <= 0xDFFF else chr(cp)
+    if raw.startswith("\\u") and len(raw) == 6:
+        try:
+            cp = int(raw[2:], 16)
+        except ValueError:
+            return None
+        return None if 0xD800 <= cp <= 0xDFFF else chr(cp)
+    if len(raw) == 2 and raw.startswith("\\"):
+        return raw[1]
+    return None
+
+
+def _ts_static_js_string(node: Any, source_bytes: bytes, depth: int = 0) -> str | None:
+    if node is None or depth > 16:
+        return None
+    node = _ts_unwrap_expr(node, include_member_object=False)
+    if node is None or getattr(node, "has_error", False):
+        return None
+    nt = str(getattr(node, "type", ""))
+    if nt in {"string", "template_string"}:
+        children = list(getattr(node, "children", ()))
+        quotes = {'"', "'"} if nt == "string" else {"`"}
+        if (
+            len(children) < 2
+            or str(children[0].type) not in quotes
+            or children[0].type != children[-1].type
+        ):
+            return None
+        parts: list[str] = []
+        for child in children[1:-1]:
+            ct = str(child.type)
+            if nt == "template_string" and ct == "template_substitution":
+                named = list(getattr(child, "named_children", ()))
+                sub = (
+                    _ts_static_js_string(named[0], source_bytes, depth + 1)
+                    if len(named) == 1
+                    else None
+                )
+                if sub is None:
+                    return None
+                parts.append(sub)
+                continue
+            try:
+                raw = source_bytes[child.start_byte : child.end_byte].decode("utf-8")
+            except UnicodeDecodeError:
+                return None
+            if ct == "string_fragment":
+                parts.append(raw)
+            elif ct == "escape_sequence":
+                decoded = _ts_decode_js_escape(raw)
+                if decoded is None:
+                    return None
+                parts.append(decoded)
+            else:
+                return None
+        return "".join(parts)
+    if nt == "binary_expression":
+        op = node.child_by_field_name("operator")
+        if op is None or source_bytes[op.start_byte : op.end_byte] != b"+":
+            return None
+        left = _ts_static_js_string(node.child_by_field_name("left"), source_bytes, depth + 1)
+        if left is None:
+            return None
+        right = _ts_static_js_string(node.child_by_field_name("right"), source_bytes, depth + 1)
+        if right is None:
+            return None
+        return left + right
+    return None
 
 
 def _ts_is_declaration_site(node: Any) -> bool:
@@ -668,6 +790,22 @@ def _classify_tree_sitter_symbol(
                 ambiguous = True
         else:
             ambiguous = True
+    if suffix in _JS_TS_SUFFIXES and not ambiguous:
+        stack: list[Any] = [tree.root_node]
+        while stack:
+            sub_node = stack.pop()
+            if str(getattr(sub_node, "type", "")) == "subscript_expression":
+                obj = sub_node.child_by_field_name("object")
+                idx = sub_node.child_by_field_name("index")
+                if _ts_is_global_receiver(obj, source_bytes):
+                    static_key = _ts_static_js_string(idx, source_bytes)
+                    if static_key is not None:
+                        norm_key = unicodedata.normalize("NFC", static_key)
+                        if norm_key == sym_key or (check_new and norm_key == new_key):
+                            ambiguous = True
+                            break
+            if sub_node.child_count > 0:
+                stack.extend(reversed(sub_node.children))
     if (
         new_name is not None
         and new_name != symbol
