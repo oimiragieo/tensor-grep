@@ -119,7 +119,12 @@ def _target_names(target: ast.expr) -> list[str]:
 
 
 def _collect_named_exprs(node: ast.AST, out: set[str]) -> None:
-    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+    if isinstance(node, ast.Lambda):
+        for default in (*node.args.defaults, *node.args.kw_defaults):
+            if default is not None:
+                _collect_named_exprs(default, out)
+        return
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
         return
     if isinstance(node, ast.NamedExpr) and isinstance(node.target, ast.Name):
         out.add(node.target.id)
@@ -211,34 +216,40 @@ def _direct_unconditional_class_bindings(stmt: ast.stmt) -> set[str]:
     return bound
 
 
+def _collect_def_or_class_header_named_exprs(
+    stmt: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef,
+    out: set[str],
+) -> None:
+    """Collect walrus targets evaluated in a def/class header (bound in enclosing scope)."""
+    for dec in stmt.decorator_list:
+        _collect_named_exprs(dec, out)
+    if isinstance(stmt, ast.ClassDef):
+        for base in stmt.bases:
+            _collect_named_exprs(base, out)
+        for kw in stmt.keywords:
+            _collect_named_exprs(kw.value, out)
+        return
+    for default in (*stmt.args.defaults, *stmt.args.kw_defaults):
+        if default is not None:
+            _collect_named_exprs(default, out)
+    for arg in (
+        *stmt.args.posonlyargs,
+        *stmt.args.args,
+        *stmt.args.kwonlyargs,
+        stmt.args.vararg,
+        stmt.args.kwarg,
+    ):
+        if arg is not None and arg.annotation is not None:
+            _collect_named_exprs(arg.annotation, out)
+    if stmt.returns is not None:
+        _collect_named_exprs(stmt.returns, out)
+
+
 def _collect_class_stmt_named_exprs(stmt: ast.stmt) -> set[str]:
     """Collect walrus targets evaluated in a class body statement (including def/class headers)."""
     named: set[str] = set()
-    if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-        for dec in stmt.decorator_list:
-            _collect_named_exprs(dec, named)
-        for default in (*stmt.args.defaults, *stmt.args.kw_defaults):
-            if default is not None:
-                _collect_named_exprs(default, named)
-        for arg in (
-            *stmt.args.posonlyargs,
-            *stmt.args.args,
-            *stmt.args.kwonlyargs,
-            stmt.args.vararg,
-            stmt.args.kwarg,
-        ):
-            if arg is not None and arg.annotation is not None:
-                _collect_named_exprs(arg.annotation, named)
-        if stmt.returns is not None:
-            _collect_named_exprs(stmt.returns, named)
-        return named
-    if isinstance(stmt, ast.ClassDef):
-        for dec in stmt.decorator_list:
-            _collect_named_exprs(dec, named)
-        for base in stmt.bases:
-            _collect_named_exprs(base, named)
-        for kw in stmt.keywords:
-            _collect_named_exprs(kw.value, named)
+    if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        _collect_def_or_class_header_named_exprs(stmt, named)
         return named
     _collect_named_exprs(stmt, named)
     return named
@@ -259,6 +270,7 @@ def _collect_direct_body_bindings(
         if isinstance(stmt, ast.Global):
             globals_declared.update(stmt.names)
         elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            _collect_def_or_class_header_named_exprs(stmt, bound)
             if include_defs:
                 bound.add(stmt.name)
         elif isinstance(stmt, ast.Assign):

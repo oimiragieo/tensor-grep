@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -14,6 +16,7 @@ from lsprotocol.types import (
     RenameParams,
     TextDocumentEdit,
     TextDocumentIdentifier,
+    WorkspaceEdit,
 )
 
 from tensor_grep.cli import lsp_rename_spans
@@ -281,3 +284,171 @@ def test_c2_f6_import_alias_and_non_python_cursor_verification(tmp_path: Path) -
         ),
     )
     assert js_edit is not None
+
+
+def _utf16_to_cp(line: str, utf16_col: int) -> int:
+    units = 0
+    for index, char in enumerate(line):
+        if units >= utf16_col:
+            return index
+        units += len(char.encode("utf-16-le")) // 2
+    return len(line)
+
+
+def _apply_workspace_edit(edit: WorkspaceEdit, originals: dict[str, str]) -> dict[str, str]:
+    results = dict(originals)
+    for change in edit.document_changes or []:
+        assert isinstance(change, TextDocumentEdit)
+        uri = change.text_document.uri
+        lines = results[uri].split("\n")
+        edits = sorted(
+            change.edits,
+            key=lambda e: (e.range.start.line, e.range.start.character),
+            reverse=True,
+        )
+        for current in edits:
+            start, end = current.range.start, current.range.end
+            head = lines[start.line][: _utf16_to_cp(lines[start.line], start.character)]
+            tail = lines[end.line][_utf16_to_cp(lines[end.line], end.character) :]
+            lines[start.line : end.line + 1] = [head + current.new_text + tail]
+        results[uri] = "\n".join(lines)
+    return results
+
+
+def _write_applied_and_run_python(tmp_path: Path, files: dict[str, str], code: str) -> None:
+    for name, text in files.items():
+        target = tmp_path / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", code],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"python execution failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
+    )
+
+
+def test_c2_f14_nested_def_class_and_lambda_header_walrus_shadows_enclosing_scope(
+    tmp_path: Path,
+) -> None:
+    ws1 = tmp_path / "ws1"
+    ws1.mkdir()
+    (ws1 / "pyproject.toml").write_text("[project]\nname='demo'\nversion='0.1.0'\n", "utf-8")
+    demo_path = ws1 / "demo.py"
+    demo_text = "def old(): return 1\n"
+    demo_path.write_text(demo_text, encoding="utf-8")
+
+    consumer_path = ws1 / "consumer.py"
+    consumer_text = (
+        "from demo import old\n"
+        "def use_default():\n"
+        "    def f(x=(old := int)): pass\n"
+        '    return old("3")\n'
+        "def use_kw_default():\n"
+        "    def f(*, x=(old := int)): pass\n"
+        '    return old("4")\n'
+        "def use_decorator():\n"
+        "    @(lambda fn, _=(old := int): fn)\n"
+        "    def f(): pass\n"
+        '    return old("6")\n'
+        "def use_class_base():\n"
+        "    class Sub((old := object)): pass\n"
+        "    return old\n"
+        "def use_lambda_default():\n"
+        "    fn = lambda x=(old := int): x\n"
+        '    return old("5")\n'
+        "def use_annotation():\n"
+        "    def f(x: (old := int)) -> (old2 := float): pass\n"
+        '    return old("7")\n'
+        "def use_class_kw():\n"
+        "    class Sub(metaclass=(old := type)): pass\n"
+        "    return old is type\n"
+        "def use_if_nested_def():\n"
+        "    if True:\n"
+        "        def f(x=(old := int)): pass\n"
+        '    return old("8")\n'
+        "def use_nested_body_positive():\n"
+        "    def f():\n"
+        "        (old := int)\n"
+        "        return old\n"
+        "    return old()\n"
+    )
+    consumer_path.write_text(consumer_text, encoding="utf-8")
+
+    server = TensorGrepLSPServer("test", "v1")
+    demo_uri = demo_path.resolve().as_uri()
+    consumer_uri = consumer_path.resolve().as_uri()
+    _get_repo_map(server, demo_uri)
+
+    edit = rename(
+        server,
+        RenameParams(
+            text_document=TextDocumentIdentifier(uri=demo_uri),
+            position=Position(line=0, character=4),
+            new_name="fresh",
+        ),
+    )
+    assert edit is not None
+    applied = _apply_workspace_edit(
+        edit,
+        {demo_uri: demo_text, consumer_uri: consumer_text},
+    )
+    new_demo = applied[demo_uri]
+    new_consumer = applied[consumer_uri]
+
+    assert "def fresh(): return 1" in new_demo
+    assert "from demo import fresh" in new_consumer
+    assert '    return old("3")' in new_consumer
+    assert '    return old("4")' in new_consumer
+    assert '    return old("6")' in new_consumer
+    assert "    return old\n" in new_consumer
+    assert '    return old("5")' in new_consumer
+    assert '    return old("7")' in new_consumer
+    assert "    return old is type" in new_consumer
+    assert '    return old("8")' in new_consumer
+    assert "    return fresh()\n" in new_consumer
+
+    run_dir = tmp_path / "run_ws1"
+    run_dir.mkdir()
+    (run_dir / "pyproject.toml").write_text("[project]\nname='demo'\nversion='0.1.0'\n", "utf-8")
+    _write_applied_and_run_python(
+        run_dir,
+        {"demo.py": new_demo, "consumer.py": new_consumer},
+        (
+            "import consumer\n"
+            "assert consumer.use_default() == 3\n"
+            "assert consumer.use_kw_default() == 4\n"
+            "assert consumer.use_decorator() == 6\n"
+            "assert consumer.use_class_base() is object\n"
+            "assert consumer.use_lambda_default() == 5\n"
+            "assert consumer.use_annotation() == 7\n"
+            "assert consumer.use_class_kw() is True\n"
+            "assert consumer.use_if_nested_def() == 8\n"
+            "assert consumer.use_nested_body_positive() == 1\n"
+        ),
+    )
+
+    ws_rebind = tmp_path / "ws_rebind"
+    ws_rebind.mkdir()
+    (ws_rebind / "pyproject.toml").write_text(
+        "[project]\nname='rebind'\nversion='0.1.0'\n", "utf-8"
+    )
+    rebind_path = ws_rebind / "mod.py"
+    rebind_path.write_text("def old(): return 1\ndef f(x=(old := int)): pass\n", encoding="utf-8")
+
+    server_rebind = TensorGrepLSPServer("test", "v1")
+    rebind_uri = rebind_path.resolve().as_uri()
+    _get_repo_map(server_rebind, rebind_uri)
+    rebind_edit = rename(
+        server_rebind,
+        RenameParams(
+            text_document=TextDocumentIdentifier(uri=rebind_uri),
+            position=Position(line=0, character=4),
+            new_name="fresh",
+        ),
+    )
+    assert rebind_edit is None
