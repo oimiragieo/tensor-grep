@@ -322,3 +322,181 @@ fn test_c3_f3_cli_scan_and_test_alternate_configs_a_b_a() {
         "test B unexpected: {tout_b}"
     );
 }
+
+#[test]
+fn test_c3_f17_cli_scan_and_test_accept_py_js_ts_rs_aliases_and_reject_cobol() {
+    for (canonical, alias, ext, bad_code, good_code) in [
+        ("python", "py", "py", "alpha(1)\n", "other(1)\n"),
+        ("javascript", "js", "js", "alpha(1);\n", "other(1);\n"),
+        ("typescript", "ts", "ts", "alpha(1);\n", "other(1);\n"),
+        (
+            "rust",
+            "rs",
+            "rs",
+            "fn main() { alpha(1); }\n",
+            "fn main() { other(1); }\n",
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("rules")).unwrap();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(
+            root.join("sgconfig.yml"),
+            format!("ruleDirs: [rules]\ntestDirs: [tests]\nlanguage: {alias}\n"),
+        )
+        .unwrap();
+        fs::write(
+            root.join("rules/r1.yml"),
+            format!("id: r1\nlanguage: {alias}\npattern: alpha\n"),
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/t1.yml"),
+            format!(
+                "id: t1\nruleId: r1\nvalid:\n  - {:?}\ninvalid:\n  - {:?}\n",
+                good_code.trim(),
+                bad_code.trim()
+            ),
+        )
+        .unwrap();
+        fs::write(root.join(format!("sample.{ext}")), bad_code).unwrap();
+
+        let (scan_code, scan_out, scan_err) = run_scan(root);
+        assert_eq!(
+            scan_code, 0,
+            "scan failed for {alias}: {scan_out}{scan_err}"
+        );
+        assert!(
+            scan_out.contains(&format!(
+                "[scan] rule=r1 lang={canonical} matches=1 files=1"
+            )),
+            "unexpected scan output for {alias}: {scan_out}"
+        );
+
+        let test_output = tg()
+            .current_dir(root)
+            .arg("test")
+            .env("TG_SIDECAR_PYTHON", repo_python())
+            .output()
+            .unwrap();
+        let test_code = test_output.status.code().unwrap_or(-1);
+        let test_out = String::from_utf8_lossy(&test_output.stdout);
+        let test_err = String::from_utf8_lossy(&test_output.stderr);
+        assert_eq!(
+            test_code, 0,
+            "test failed for {alias}: {test_out}{test_err}"
+        );
+        assert!(
+            test_out.contains("All tests passed. cases=2"),
+            "unexpected test output for {alias}: {test_out}"
+        );
+    }
+
+    let bad_dir = tempdir().unwrap();
+    let bad_root = bad_dir.path();
+    fs::create_dir_all(bad_root.join("rules")).unwrap();
+    fs::create_dir_all(bad_root.join("tests")).unwrap();
+    fs::write(
+        bad_root.join("sgconfig.yml"),
+        "ruleDirs: [rules]\ntestDirs: [tests]\nlanguage: cobol\n",
+    )
+    .unwrap();
+    fs::write(
+        bad_root.join("rules/r1.yml"),
+        "id: r1\nlanguage: cobol\npattern: alpha\n",
+    )
+    .unwrap();
+    fs::write(
+        bad_root.join("tests/t1.yml"),
+        "id: t1\nruleId: r1\ninvalid: ['alpha']\n",
+    )
+    .unwrap();
+
+    let (bad_scan_code, bad_scan_out, bad_scan_err) = run_scan(bad_root);
+    assert_ne!(
+        bad_scan_code, 0,
+        "cobol scan must fail closed: {bad_scan_out}{bad_scan_err}"
+    );
+    assert!(
+        format!("{bad_scan_out}{bad_scan_err}").contains("cobol"),
+        "cobol scan error must mention cobol: {bad_scan_out}{bad_scan_err}"
+    );
+
+    let bad_test_output = tg()
+        .current_dir(bad_root)
+        .arg("test")
+        .env("TG_SIDECAR_PYTHON", repo_python())
+        .output()
+        .unwrap();
+    let bad_test_code = bad_test_output.status.code().unwrap_or(-1);
+    let bad_test_out = String::from_utf8_lossy(&bad_test_output.stdout);
+    let bad_test_err = String::from_utf8_lossy(&bad_test_output.stderr);
+    assert_ne!(
+        bad_test_code, 0,
+        "cobol test must fail closed: {bad_test_out}{bad_test_err}"
+    );
+    assert!(
+        format!("{bad_test_out}{bad_test_err}").contains("cobol"),
+        "cobol test error must mention cobol: {bad_test_out}{bad_test_err}"
+    );
+
+    // Case/whitespace variations, zero-file py project, case-level cobol, empty language, and non-4-lang go test.
+    let edge_dir = tempdir().unwrap();
+    let edge_root = edge_dir.path();
+    fs::create_dir_all(edge_root.join("rules")).unwrap();
+    fs::create_dir_all(edge_root.join("tests")).unwrap();
+    fs::write(
+        edge_root.join("sgconfig.yml"),
+        "ruleDirs: [rules]\ntestDirs: [tests]\nlanguage: \" PY \"\n",
+    )
+    .unwrap();
+    fs::write(
+        edge_root.join("rules/r1.yml"),
+        "id: r1\nlanguage: \"Ts\"\npattern: alpha\n",
+    )
+    .unwrap();
+    fs::write(
+        edge_root.join("tests/t1.yml"),
+        "id: t1\nlanguage: \" golang \"\nrule: {pattern: alpha}\nvalid: ['func f() { other() }']\ninvalid: ['func f() { alpha() }']\n",
+    )
+    .unwrap();
+    let (edge_scan_code, edge_scan_out, edge_scan_err) = run_scan(edge_root);
+    assert_eq!(edge_scan_code, 0, "{edge_scan_out}{edge_scan_err}");
+    assert!(
+        edge_scan_out.contains("[scan] rule=r1 lang=typescript matches=0 files=0"),
+        "zero-file scan unexpected: {edge_scan_out}"
+    );
+    let edge_test = tg()
+        .current_dir(edge_root)
+        .arg("test")
+        .env("TG_SIDECAR_PYTHON", repo_python())
+        .output()
+        .unwrap();
+    assert_eq!(
+        edge_test.status.code(),
+        Some(0),
+        "{}{}",
+        String::from_utf8_lossy(&edge_test.stdout),
+        String::from_utf8_lossy(&edge_test.stderr)
+    );
+    fs::write(
+        edge_root.join("tests/t1.yml"),
+        "id: t1\nlanguage: cobol\nrule: {pattern: alpha}\ninvalid: ['alpha']\n",
+    )
+    .unwrap();
+    let bad_case_test = tg()
+        .current_dir(edge_root)
+        .arg("test")
+        .env("TG_SIDECAR_PYTHON", repo_python())
+        .output()
+        .unwrap();
+    assert_ne!(bad_case_test.status.code(), Some(0));
+    fs::write(
+        edge_root.join("sgconfig.yml"),
+        "ruleDirs: [rules]\ntestDirs: [tests]\nlanguage: \"\"\n",
+    )
+    .unwrap();
+    let (empty_code, _, _) = run_scan(edge_root);
+    assert_ne!(empty_code, 0, "empty config language must fail closed");
+}

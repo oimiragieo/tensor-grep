@@ -61,6 +61,7 @@ mod tests {
                 Path::new("no-print.yml"),
                 Some(0),
             )
+            .unwrap()
             .expect("composite any-of rule must be parsed, not dropped");
         assert_eq!(spec.id, "no-print");
         assert_eq!(spec.pattern, "print($A)");
@@ -90,6 +91,7 @@ mod tests {
                 Path::new("multi-pattern.yml"),
                 Some(0),
             )
+            .unwrap()
             .expect("pattern-list rule must be parsed, not dropped");
         assert_eq!(spec.id, "multi-pattern");
         assert_eq!(spec.pattern, "alpha(x)");
@@ -120,6 +122,7 @@ mod tests {
                 Path::new("sev-msg.yml"),
                 Some(0),
             )
+            .unwrap()
             .expect("rule with severity/message must be parsed");
         assert_eq!(spec.severity, "error");
         assert_eq!(spec.message, "Custom message text.");
@@ -150,6 +153,7 @@ mod tests {
                 Path::new("top.yml"),
                 None,
             )
+            .unwrap()
             .expect("payload-level metadata must apply to bare rule items");
         assert_eq!(spec.severity, "critical");
         assert_eq!(spec.message, "Payload message.");
@@ -169,6 +173,7 @@ mod tests {
                 Path::new("no-meta.yml"),
                 None,
             )
+            .unwrap()
             .expect("metadata-less rule must still parse");
         assert_eq!(defaulted.severity, "warning");
         assert_eq!(defaulted.message, "");
@@ -200,6 +205,7 @@ mod tests {
                     Path::new("all-only.yml"),
                     Some(0),
                 )
+                .unwrap()
                 .is_none(),
             "all:-only composite rules must be dropped, never under-matched"
         );
@@ -497,6 +503,7 @@ mod tests {
                 Path::new("nummeta.yml"),
                 None,
             )
+            .unwrap()
             .expect("numeric severity must parse");
         assert_eq!(spec.severity, "5");
 
@@ -516,6 +523,7 @@ mod tests {
                 Path::new("boolmeta.yml"),
                 None,
             )
+            .unwrap()
             .expect("boolean severity must parse");
         assert_eq!(spec.severity, "True");
 
@@ -536,6 +544,7 @@ mod tests {
                 Path::new("falsymeta.yml"),
                 None,
             )
+            .unwrap()
             .expect("falsy metadata must still parse");
         assert_eq!(spec.severity, "warning");
         assert_eq!(spec.message, "7");
@@ -561,6 +570,7 @@ mod tests {
             let payload = item.clone();
             let spec = orch
                 .parse_rule_item(&item, &payload, &cfg, Path::new("floatmeta.yml"), None)
+                .unwrap()
                 .expect("non-finite float severity must parse");
             assert_eq!(spec.severity, expected);
         }
@@ -1268,6 +1278,86 @@ mod tests {
         if linked {
             let (files, _) = orchestrator.discover_files(&config).unwrap();
             assert!(!files.iter().any(|f| f.ends_with("link_sample.py")));
+        }
+    }
+
+    #[test]
+    fn test_c3_f17_alias_languages_match_canonical_in_scan_and_test() {
+        let cases = [
+            ("python", "py", "py", "alpha(1)", "other(1)"),
+            ("javascript", "js", "js", "alpha(1);", "other(1);"),
+            ("typescript", "ts", "ts", "alpha(1);", "other(1);"),
+            ("rust", "rs", "rs", "fn f(){alpha(1);}", "fn f(){other(1);}"),
+        ];
+        for (canon, alias, ext, bad, good) in cases {
+            let mut outs = Vec::new();
+            for lang in [canon, alias] {
+                for cfg_lvl in [false, true] {
+                    let dir = tempdir().unwrap();
+                    let r = dir.path();
+                    fs::create_dir_all(r.join("rules")).unwrap();
+                    fs::create_dir_all(r.join("tests")).unwrap();
+                    let w = |p: &str, c: String| fs::write(r.join(p), c).unwrap();
+                    let cl = if cfg_lvl { lang } else { "python" };
+                    let mut rl = String::new();
+                    if !cfg_lvl {
+                        rl = format!("language: {lang}\n");
+                    }
+                    let cy = format!("ruleDirs: [rules]\ntestDirs: [tests]\nlanguage: {cl}\n");
+                    let ty = format!("id: t1\nruleId: r1\nvalid: [{good:?}]\ninvalid: [{bad:?}]\n");
+                    w("sgconfig.yml", cy);
+                    w("rules/r1.yml", format!("id: r1\n{rl}pattern: alpha\n"));
+                    w("tests/t1.yml", ty);
+                    w(&format!("sample.{ext}"), format!("{bad}\n"));
+                    let orch = AstWorkflowOrchestrator::new_from(None, r).unwrap();
+                    let rs = orch.discover_rules(&orch.load_config().unwrap()).unwrap().0;
+                    assert_eq!(rs[0].language, canon);
+                    let data = orch.load_project_data().unwrap();
+                    let l2f =
+                        HashMap::from([(canon.into(), vec![r.join(format!("sample.{ext}"))])]);
+                    let (mut so, mut to, b) = (Vec::new(), Vec::new(), AstBackend::new());
+                    assert!(execute_ast_scan_core(&orch, &data, &b, &l2f, &mut so).unwrap());
+                    assert!(execute_ast_test_core(&orch, &data, &b, &mut to).unwrap());
+                    let p = crate::clean_windows_extended_path(&orch.config_path);
+                    let ss = String::from_utf8(so).unwrap().replace(&p, "<C>");
+                    let ts = String::from_utf8(to).unwrap().replace(&p, "<C>");
+                    assert!(ss.contains(&format!("[scan] rule=r1 lang={canon} matches=1 files=1")));
+                    assert!(ts.contains("All tests passed. cases=2"));
+                    outs.push((ss, ts));
+                }
+            }
+            assert_eq!(outs[0], outs[2]);
+            assert_eq!(outs[1], outs[3]);
+        }
+    }
+
+    #[test]
+    fn test_c3_f17_unsupported_language_fails_closed() {
+        let chk = |e: anyhow::Error| assert!(e.to_string().contains("Unsupported AST language"));
+        for bad in ["cobol", "dart"] {
+            let dir = tempdir().unwrap();
+            let cfg_p = dir.path().join("sgconfig.yml");
+            fs::write(&cfg_p, "language: python\n").unwrap();
+            let orch = AstWorkflowOrchestrator::new_from(None, dir.path()).unwrap();
+            let mut data = orch.load_project_data().unwrap();
+            fs::write(&cfg_p, format!("language: {bad}\n")).unwrap();
+            chk(orch.load_config().unwrap_err());
+            let raw = format!("id: r1\nlanguage: {bad}\npattern: alpha\n");
+            let yml: serde_yaml::Value = serde_yaml::from_str(&raw).unwrap();
+            let c = config_for_tests();
+            let r = orch.parse_rule_item(&yml, &yml, &c, Path::new("b.yml"), None);
+            chk(r.unwrap_err());
+            let spec_v = serde_json::json!({"id":"r1","pattern":"alpha","language":bad});
+            data.rule_specs = vec![serde_json::from_value(spec_v).unwrap()];
+            let (b, mut out, empty) = (AstBackend::new(), Vec::new(), HashMap::new());
+            chk(execute_ast_scan_core(&orch, &data, &b, &empty, &mut out).unwrap_err());
+            let (tmp, k, s) = (tempdir().unwrap(), "k".into(), "alpha".into());
+            let bts = BatchTestSnippet {
+                case_key: k,
+                snippet: s,
+                expected_match: true,
+            };
+            chk(execute_batched_tests(&b, &tmp, "alpha", bad, &[bts]).unwrap_err());
         }
     }
 

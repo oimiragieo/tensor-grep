@@ -304,10 +304,20 @@ pub fn execute_ast_scan_core(
         .and_then(|v| v.as_object());
 
     for rule in &data.rule_specs {
+        let canonical_lang = scaffold::canonicalize_ast_language(&rule.language)?;
         let backend_name = backend_hints
             .and_then(|h| h.get(&rule.id))
             .and_then(|v| v.as_str())
             .unwrap_or("AstBackend");
+
+        if backend_name == "AstBackend"
+            && !matches!(
+                canonical_lang,
+                "python" | "javascript" | "typescript" | "rust"
+            )
+        {
+            crate::backend_ast::resolve_language(canonical_lang)?;
+        }
 
         backends_used.insert(backend_name.to_string());
 
@@ -327,14 +337,14 @@ pub fn execute_ast_scan_core(
 
         for member_pattern in members {
             let file_matches = if backend_name == "AstBackend" {
-                if let Some(files) = lang_to_files.get(&rule.language.to_lowercase()) {
-                    backend.search_many_for_cli(&member_pattern, &rule.language, files)?
+                if let Some(files) = lang_to_files.get(canonical_lang) {
+                    backend.search_many_for_cli(&member_pattern, canonical_lang, files)?
                 } else {
                     Vec::new()
                 }
             } else {
                 let root_dir_str = orchestrator.root_dir.to_string_lossy().into_owned();
-                backend.search_for_cli(&member_pattern, &rule.language, &root_dir_str)?
+                backend.search_for_cli(&member_pattern, canonical_lang, &root_dir_str)?
             };
 
             for file_match in file_matches {
@@ -365,7 +375,7 @@ pub fn execute_ast_scan_core(
         writeln!(
             writer,
             "[scan] rule={} lang={} matches={} files={}",
-            rule.id, rule.language, rule_matches_count, matched_files_count
+            rule.id, canonical_lang, rule_matches_count, matched_files_count
         )?;
     }
 
@@ -393,11 +403,11 @@ fn file_matches_language(path: &Path, lang: &str) -> bool {
         .unwrap_or("")
         .to_lowercase();
     match lang.to_lowercase().as_str() {
-        "python" | "py" => matches!(extension.as_str(), "py" | "py3" | "pyi" | "pyw" | "bzl"),
-        "javascript" | "js" => matches!(extension.as_str(), "js" | "jsx" | "cjs" | "mjs"),
-        "typescript" | "ts" => matches!(extension.as_str(), "ts" | "tsx" | "cts" | "mts"),
-        "rust" | "rs" => extension == "rs",
-        _ => true,
+        "python" => matches!(extension.as_str(), "py" | "py3" | "pyi" | "pyw" | "bzl"),
+        "javascript" => matches!(extension.as_str(), "js" | "jsx" | "cjs" | "mjs"),
+        "typescript" => matches!(extension.as_str(), "ts" | "tsx" | "cts" | "mts"),
+        "rust" => extension == "rs",
+        _ => false,
     }
 }
 
@@ -444,17 +454,22 @@ pub fn execute_ast_test_core(
                 let linked_rule_id = case.get("ruleId").and_then(|v| v.as_str());
 
                 let mut pattern = orchestrator.extract_rule_pattern_json(case);
-                let mut language = case
+                let case_lang = case
                     .get("language")
                     .and_then(|v| v.as_str())
-                    .unwrap_or(data.project_cfg["language"].as_str().unwrap_or("python"))
-                    .to_string();
+                    .map(scaffold::canonicalize_ast_language)
+                    .transpose()?;
+                let fallback_lang = scaffold::canonicalize_ast_language(
+                    data.project_cfg["language"].as_str().unwrap_or("python"),
+                )?;
+                let mut language = case_lang.unwrap_or(fallback_lang).to_string();
 
                 if pattern.is_none() {
                     if let Some(rid) = linked_rule_id {
                         if let Some(rule) = data.rule_specs.iter().find(|r| r.id == rid) {
                             pattern = Some(rule.pattern.clone());
-                            language = rule.language.clone();
+                            language =
+                                scaffold::canonicalize_ast_language(&rule.language)?.to_string();
                         }
                     }
                 }
@@ -598,18 +613,20 @@ fn execute_batched_tests(
     language: &str,
     snippets: &[BatchTestSnippet],
 ) -> Result<Vec<bool>> {
-    if !matches!(language, "python" | "javascript" | "typescript" | "rust") {
+    let canonical = scaffold::canonicalize_ast_language(language)?;
+    if !matches!(canonical, "python" | "javascript" | "typescript" | "rust") {
         let sources = snippets
             .iter()
             .map(|snippet| snippet.snippet.clone())
             .collect::<Vec<_>>();
-        return scaffold::match_test_snippets(pattern, language, &sources);
+        return scaffold::match_test_snippets(pattern, canonical, &sources);
     }
-    let suffix = match language.to_lowercase().as_str() {
-        "python" | "py" => ".py",
-        "javascript" | "js" => ".js",
-        "typescript" | "ts" => ".ts",
-        _ => ".py",
+    let suffix = match canonical {
+        "python" => ".py",
+        "javascript" => ".js",
+        "typescript" => ".ts",
+        "rust" => ".rs",
+        _ => unreachable!(),
     };
 
     let mut snippet_paths = Vec::new();
@@ -619,7 +636,7 @@ fn execute_batched_tests(
         snippet_paths.push(path);
     }
 
-    let file_matches = backend.search_many_for_cli(pattern, language, &snippet_paths)?;
+    let file_matches = backend.search_many_for_cli(pattern, canonical, &snippet_paths)?;
     let matched_paths: HashSet<String> = file_matches
         .into_iter()
         .filter(|m| !m.matches.is_empty())

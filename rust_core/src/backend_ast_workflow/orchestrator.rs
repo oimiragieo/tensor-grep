@@ -85,8 +85,9 @@ impl AstWorkflowOrchestrator {
         value
             .apply_merge()
             .context("Failed to parse sgconfig.yml")?;
-        let config: AstProjectConfig =
+        let mut config: AstProjectConfig =
             serde_yaml::from_value(value).context("Failed to parse sgconfig.yml")?;
+        config.language = scaffold::canonicalize_ast_language(&config.language)?.to_string();
         Ok((config, canonical_config_path, config_sha256))
     }
 
@@ -330,12 +331,13 @@ impl AstWorkflowOrchestrator {
             if let Some(rules) = payload.get("rules").and_then(|v| v.as_sequence()) {
                 for (idx, item) in rules.iter().enumerate() {
                     if let Some(spec) =
-                        self.parse_rule_item(item, &payload, config, path, Some(idx))
+                        self.parse_rule_item(item, &payload, config, path, Some(idx))?
                     {
                         specs.push(spec);
                     }
                 }
-            } else if let Some(spec) = self.parse_rule_item(&payload, &payload, config, path, None)
+            } else if let Some(spec) =
+                self.parse_rule_item(&payload, &payload, config, path, None)?
             {
                 specs.push(spec);
             }
@@ -351,8 +353,10 @@ impl AstWorkflowOrchestrator {
         config: &AstProjectConfig,
         path: &Path,
         idx: Option<usize>,
-    ) -> Option<AstRuleSpec> {
-        let members = self.extract_rule_member_patterns(item)?;
+    ) -> Result<Option<AstRuleSpec>> {
+        let Some(members) = self.extract_rule_member_patterns(item) else {
+            return Ok(None);
+        };
         let id = item
             .get("id")
             .and_then(|v| v.as_str())
@@ -365,12 +369,13 @@ impl AstWorkflowOrchestrator {
                 }
             });
 
-        let language = item
+        let raw_language = item
             .get("language")
             .and_then(|v| v.as_str())
             .or_else(|| payload.get("language").and_then(|v| v.as_str()))
             .map(|s| s.to_string())
             .unwrap_or_else(|| config.language.clone());
+        let language = scaffold::canonicalize_ast_language(&raw_language)?.to_string();
 
         // Item -> payload -> default fallback, mirroring the Python project-scan
         // twin (`cli/ast_workflows.py:328-329`: `item.get(...) or payload.get(...)
@@ -380,7 +385,7 @@ impl AstWorkflowOrchestrator {
             rule_metadata_string(item, payload, "severity").unwrap_or_else(default_rule_severity);
         let message = rule_metadata_string(item, payload, "message").unwrap_or_default();
 
-        Some(AstRuleSpec {
+        Ok(Some(AstRuleSpec {
             id,
             pattern: members[0].clone(),
             patterns: if members.len() > 1 {
@@ -391,7 +396,7 @@ impl AstWorkflowOrchestrator {
             severity,
             message,
             language,
-        })
+        }))
     }
 
     pub fn discover_files(

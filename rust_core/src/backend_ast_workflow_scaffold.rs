@@ -211,9 +211,8 @@ pub(super) fn write_test(
     Ok(())
 }
 
-fn normalize_language(language: &str) -> Result<&'static str> {
-    validate_language_arg(language)?;
-    let normalized = language.trim().to_lowercase();
+fn canonicalize_ast_language_inner(language: &str) -> Option<&'static str> {
+    let normalized = language.trim().to_ascii_lowercase();
     let canonical = match normalized.as_str() {
         "bash" | "sh" => "bash",
         "c" => "c",
@@ -241,9 +240,26 @@ fn normalize_language(language: &str) -> Result<&'static str> {
         "typescript" | "ts" => "typescript",
         "tsx" => "tsx",
         "yaml" | "yml" => "yaml",
-        _ => anyhow::bail!("Cannot scaffold AST rule for language {language:?}; run `tg ast-info` for supported languages."),
+        _ => return None,
     };
-    Ok(canonical)
+    Some(canonical)
+}
+
+pub(super) fn canonicalize_ast_language(language: &str) -> Result<&'static str> {
+    canonicalize_ast_language_inner(language).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Unsupported AST language {language:?}; run `tg ast-info` for supported languages."
+        )
+    })
+}
+
+fn normalize_language(language: &str) -> Result<&'static str> {
+    validate_language_arg(language)?;
+    canonicalize_ast_language_inner(language).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Cannot scaffold AST rule for language {language:?}; run `tg ast-info` for supported languages."
+        )
+    })
 }
 
 fn rule_examples(language: &str) -> Result<(&'static str, &'static str, &'static str)> {
