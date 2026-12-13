@@ -355,6 +355,91 @@ def test_c3_f3_python_live_fallback_confines_rule_and_test_dirs(tmp_path: Path) 
     assert [r["id"] for r in rules_ok] == ["ok"]
 
 
+def test_c3_f3_python_rule_and_test_loaders_refuse_post_enumeration_parent_swap(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import shutil
+    import subprocess
+    import sys
+
+    from tensor_grep.cli import ast_workflow_rules
+
+    outside_dir = tmp_path / "outside_swap"
+    outside_dir.mkdir()
+    (outside_dir / "ok.yml").write_text(
+        "id: escaped-after-enum\nlanguage: python\npattern: secret(x)\n", encoding="utf-8"
+    )
+    (outside_dir / "t1.yml").write_text(
+        "id: escaped-test\nruleId: escaped-after-enum\ninvalid:\n  - secret(1)\n",
+        encoding="utf-8",
+    )
+
+    repo = tmp_path / "repo"
+    (repo / "rules").mkdir(parents=True)
+    (repo / "tests").mkdir(parents=True)
+    rule_path = repo / "rules" / "ok.yml"
+    test_path = repo / "tests" / "t1.yml"
+    rule_path.write_text("id: ok\nlanguage: python\npattern: alpha\n", encoding="utf-8")
+    test_path.write_text("id: t1\nruleId: ok\ninvalid:\n  - alpha\n", encoding="utf-8")
+
+    def _swap_dir_with_link(target_dir: Path) -> bool:
+        shutil.rmtree(target_dir)
+        try:
+            target_dir.symlink_to(outside_dir, target_is_directory=True)
+            return True
+        except OSError:
+            if sys.platform == "win32":
+                res = subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", str(target_dir), str(outside_dir)],
+                    capture_output=True,
+                    check=False,
+                )
+                return res.returncode == 0
+            return False
+
+    def _cleanup_link(target_dir: Path) -> None:
+        if sys.platform == "win32" and target_dir.exists():
+            subprocess.run(["cmd", "/c", "rmdir", str(target_dir)], check=False)
+        elif target_dir.is_symlink():
+            target_dir.unlink()
+
+    real_iter = ast_workflow_rules._iter_yaml_files
+
+    def _iter_then_swap_rules(base_dir: Path, rel_dirs: list[str]) -> list[Path]:
+        paths = real_iter(base_dir, rel_dirs)
+        if not _swap_dir_with_link(repo / "rules"):
+            pytest.skip("neither symlink nor junction creation available")
+        return paths
+
+    monkeypatch.setattr(ast_workflow_rules, "_iter_yaml_files", _iter_then_swap_rules)
+    try:
+        with pytest.raises(ValueError, match="confined read"):
+            ast_workflow_rules._load_rule_specs_and_meta({
+                "root_dir": str(repo),
+                "rule_dirs": ["rules"],
+                "language": "python",
+            })
+    finally:
+        _cleanup_link(repo / "rules")
+
+    def _iter_then_swap_tests(base_dir: Path, rel_dirs: list[str]) -> list[Path]:
+        paths = real_iter(base_dir, rel_dirs)
+        if not _swap_dir_with_link(repo / "tests"):
+            pytest.skip("neither symlink nor junction creation available")
+        return paths
+
+    monkeypatch.setattr(ast_workflow_rules, "_iter_yaml_files", _iter_then_swap_tests)
+    try:
+        with pytest.raises(ValueError, match="confined read"):
+            ast_workflow_rules._load_test_data_and_meta({
+                "root_dir": str(repo),
+                "test_dirs": ["tests"],
+                "language": "python",
+            })
+    finally:
+        _cleanup_link(repo / "tests")
+
+
 def test_c3_f3_python_consumes_real_rust_written_authenticated_cache(
     tmp_path: Path, monkeypatch
 ) -> None:

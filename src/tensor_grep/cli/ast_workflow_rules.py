@@ -155,6 +155,31 @@ def _confine_configured_subdir(base_dir: Path, rel_dir: str, kind: str) -> Path:
     return resolved_target
 
 
+_MAX_CONFINED_YAML_BYTES = 16 * 1024 * 1024
+_MAX_CONFINED_PROJECT_CACHE_BYTES = 64 * 1024 * 1024
+
+
+def _load_confined_yaml_dict(root_dir: Path, path: Path) -> tuple[dict[str, object], int]:
+    """Read and stat a YAML file via anchored, no-follow confinement under `root_dir`."""
+    from tensor_grep.cli import ast_workflows
+    from tensor_grep.io.confined import read_confined, stat_confined
+
+    norm_root = Path(_strip_windows_extended_prefix(str(root_dir.resolve())))
+    norm_path = Path(_strip_windows_extended_prefix(str(path)))
+    try:
+        st = stat_confined(norm_root, norm_path)
+        raw_bytes = read_confined(norm_root, norm_path, _MAX_CONFINED_YAML_BYTES)
+    except (OSError, ValueError) as exc:
+        raise ValueError(
+            f"Configured rule/test file failed confined read under project root: {path}"
+        ) from exc
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"Invalid UTF-8 in YAML file {path}: {exc}") from exc
+    return ast_workflows._parse_yaml_dict_text(text, norm_path), st.st_mtime_ns
+
+
 def _load_ast_project_data(
     config_path: str | None,
 ) -> tuple[dict[str, Any], list[dict[str, str]], list[str], list[dict[str, Any]], dict[str, Any]]:
@@ -178,18 +203,23 @@ def _load_ast_project_data(
         config_hash = hashlib.sha256(str(resolved_config).encode("utf-8")).hexdigest()[:16]
         cache_file = cache_dir / f"project_data_v6_{config_hash}.json"
 
-    # Check unified cache (refuse symlink/unconfined cache file)
+    # Check unified cache via anchored no-follow read/stat (refuse symlink/junction swap)
     if (
         cache_file.exists()
         and not cache_file.is_symlink()
         and _path_confined_to_root(str(cache_file), root_dir)
     ):
         try:
-            cache_mtime_ns = os.stat(cache_file).st_mtime_ns
+            from tensor_grep.io.confined import read_confined, stat_confined
+
+            cache_mtime_ns = stat_confined(root_dir, cache_file).st_mtime_ns
 
             # Validation 1: Config file itself + HMAC authentication
             if cache_mtime_ns >= os.stat(resolved_config).st_mtime_ns:
-                cached_data = json.loads(cache_file.read_text(encoding="utf-8"))
+                cached_bytes = read_confined(
+                    root_dir, cache_file, _MAX_CONFINED_PROJECT_CACHE_BYTES
+                )
+                cached_data = json.loads(cached_bytes.decode("utf-8"))
                 still_valid = _verify_authenticated_project_cache(cached_data, root_dir)
                 validation = cached_data.get("validation_metadata", {}) if still_valid else {}
                 if still_valid and not isinstance(validation, dict):
@@ -524,8 +554,8 @@ def _load_rule_specs_and_meta(
     specs: list[dict[str, str]] = []
     meta: dict[str, int] = {}
     for rule_file in _iter_yaml_files(root_dir, rule_dirs):
-        meta[str(rule_file)] = os.stat(rule_file).st_mtime_ns
-        payload = ast_workflows._load_yaml_dict(rule_file)
+        payload, mtime_ns = _load_confined_yaml_dict(root_dir, rule_file)
+        meta[str(rule_file)] = mtime_ns
 
         raw_rules = payload.get("rules")
         if isinstance(raw_rules, list):
@@ -598,8 +628,8 @@ def _load_test_data_and_meta(
     test_data = []
     meta: dict[str, int] = {}
     for test_file in _iter_yaml_files(root_dir, test_dirs):
-        meta[str(test_file)] = os.stat(test_file).st_mtime_ns
-        payload = ast_workflows._load_yaml_dict(test_file)
+        payload, mtime_ns = _load_confined_yaml_dict(root_dir, test_file)
+        meta[str(test_file)] = mtime_ns
         raw_cases = payload.get("tests")
         cases = (
             [case for case in raw_cases if isinstance(case, dict)]

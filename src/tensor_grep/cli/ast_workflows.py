@@ -167,6 +167,27 @@ def _reset_yaml_cache() -> None:
     _YAML_LOADER = None
 
 
+def _parse_yaml_dict_text(text: str, path: Path) -> dict[str, object]:
+    import io
+
+    yaml_mod, loader = _get_yaml()
+    handle = io.StringIO(text)
+    try:
+        loaded = yaml_mod.load(handle, Loader=loader) or {}
+    except yaml_mod.YAMLError:
+        _reset_yaml_cache()
+        yaml_mod, _loader = _get_yaml()
+        handle.seek(0)
+        try:
+            loaded = yaml_mod.safe_load(handle) or {}
+        except yaml_mod.YAMLError as exc:
+            detail = str(exc).splitlines()[0] if str(exc).strip() else "parse error"
+            raise ValueError(f"Invalid YAML in {path}: {detail}") from exc
+    if not isinstance(loaded, dict):
+        raise ValueError(f"YAML in {path} must be a mapping.")
+    return loaded
+
+
 def _load_yaml_dict(path: Path) -> dict[str, object]:
     yaml_mod, loader = _get_yaml()
     with path.open(encoding="utf-8") as handle:
