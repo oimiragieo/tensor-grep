@@ -656,8 +656,19 @@ def _rename_raw(
     files: dict[str, str],
     at: tuple[str, int, int],
     new_name: str,
+    *,
+    language_id: str = "python",
 ) -> WorkspaceEdit | None:
-    (tmp_path / "pyproject.toml").write_text("[project]\nname='demo'\nversion='0.1.0'\n", "utf-8")
+    if language_id == "javascript":
+        (tmp_path / "package.json").write_text('{"name": "demo", "version": "0.1.0"}\n', "utf-8")
+    elif language_id == "rust":
+        (tmp_path / "Cargo.toml").write_text(
+            '[package]\nname = "demo"\nversion = "0.1.0"\n', "utf-8"
+        )
+    else:
+        (tmp_path / "pyproject.toml").write_text(
+            "[project]\nname='demo'\nversion='0.1.0'\n", "utf-8"
+        )
     paths = {name: tmp_path / name for name in files}
     for name, text in files.items():
         paths[name].parent.mkdir(parents=True, exist_ok=True)
@@ -671,7 +682,7 @@ def _rename_raw(
             DidOpenTextDocumentParams(
                 text_document=TextDocumentItem(
                     uri=uri,
-                    language_id="python",
+                    language_id=language_id,
                     version=1,
                     text=path.read_text(encoding="utf-8"),
                 )
@@ -687,6 +698,21 @@ def _rename_raw(
             new_name=new_name,
         ),
     )
+
+
+def _rename(
+    tmp_path: Path,
+    files: dict[str, str],
+    at: tuple[str, int, int],
+    new_name: str,
+    *,
+    language_id: str = "python",
+) -> dict[str, str]:
+    edit = _rename_raw(tmp_path, files, at, new_name, language_id=language_id)
+    assert edit is not None
+    uris = {name: (tmp_path / name).resolve().as_uri() for name in files}
+    applied = _apply_workspace_edit(edit, {uris[name]: text for name, text in files.items()})
+    return {name: applied[uris[name]] for name in files}
 
 
 @pytest.mark.parametrize(
@@ -1091,3 +1117,127 @@ def test_c2_f8_preserves_aliased_reexport_and_fails_closed_on_conditional_or_dun
             )
             is None
         ), case_name
+
+
+def test_c2_f9_js_rename_preserves_member_properties_and_object_keys(tmp_path: Path) -> None:
+    pytest.importorskip("tree_sitter_javascript")
+    pytest.importorskip("tree_sitter_rust")
+
+    repro = "function old(){return 1;} old(); obj.old();"
+    spans = lsp_rename_spans.extract_verified_file_symbol_spans(
+        repro,
+        "app.js",
+        "old",
+        [{"line": 1, "kind": "function"}],
+    )
+    assert spans == {0: [(9, 12), (26, 29)]}
+
+    ws_repro = tmp_path / "js_repro"
+    ws_repro.mkdir()
+    out_repro = _rename(
+        ws_repro,
+        {"app.js": repro},
+        ("app.js", 0, 9),
+        "fresh",
+        language_id="javascript",
+    )
+    assert out_repro["app.js"] == "function fresh(){return 1;} fresh(); obj.old();"
+
+    js_lines = "function old() { return 1; }\nold();\nobj.old();\nconst o = { old: 1 };\n"
+    ws_lines = tmp_path / "js_lines"
+    ws_lines.mkdir()
+    out_lines = _rename(
+        ws_lines,
+        {"app.js": js_lines},
+        ("app.js", 0, 9),
+        "fresh",
+        language_id="javascript",
+    )
+    assert out_lines["app.js"] == (
+        "function fresh() { return 1; }\nfresh();\nobj.old();\nconst o = { old: 1 };\n"
+    )
+
+    rs_src = "fn old() -> i32 { 1 }\nfn main() { old(); s.old(); }\n"
+    ws_rs = tmp_path / "rs_single"
+    ws_rs.mkdir()
+    out_rs = _rename(
+        ws_rs,
+        {"main.rs": rs_src},
+        ("main.rs", 0, 3),
+        "fresh",
+        language_id="rust",
+    )
+    assert out_rs["main.rs"] == "fn fresh() -> i32 { 1 }\nfn main() { fresh(); s.old(); }\n"
+
+
+def test_c2_f9_non_python_rename_fails_closed_on_ambiguous_constructs_and_member_cursor(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("tree_sitter_javascript")
+    pytest.importorskip("tree_sitter_rust")
+
+    cases: list[tuple[str, dict[str, str], tuple[str, int, int], str, str]] = [
+        (
+            "member_cursor",
+            {"app.js": "function old(){return 1;}\nold();\nobj.old();\n"},
+            ("app.js", 2, 4),
+            "fresh",
+            "javascript",
+        ),
+        (
+            "shorthand_object_literal",
+            {"app.js": "function old(){return 1;}\nconst o = { old };\n"},
+            ("app.js", 0, 9),
+            "fresh",
+            "javascript",
+        ),
+        (
+            "shorthand_destructuring",
+            {"app.js": "function old(){return 1;}\nconst { old } = x;\n"},
+            ("app.js", 0, 9),
+            "fresh",
+            "javascript",
+        ),
+        (
+            "globalthis_property",
+            {"app.js": "function old(){return 1;}\nglobalThis.old();\n"},
+            ("app.js", 0, 9),
+            "fresh",
+            "javascript",
+        ),
+        (
+            "param_shadowing",
+            {"app.js": "function old(){return 1;}\nfunction use(old) { return old(); }\n"},
+            ("app.js", 0, 9),
+            "fresh",
+            "javascript",
+        ),
+        (
+            "destination_collision",
+            {"app.js": "function old(){return 1;}\nfunction use(fresh) { return old(); }\n"},
+            ("app.js", 0, 9),
+            "fresh",
+            "javascript",
+        ),
+        (
+            "cross_file_js",
+            {
+                "a.js": "export function old(){return 1;}\n",
+                "b.js": 'import { old } from "./a"; old();\n',
+            },
+            ("a.js", 0, 16),
+            "fresh",
+            "javascript",
+        ),
+        (
+            "rust_scoped_identifier",
+            {"main.rs": "fn old() -> i32 { 1 }\nfn main() { mod_a::old(); }\n"},
+            ("main.rs", 0, 3),
+            "fresh",
+            "rust",
+        ),
+    ]
+    for case_name, files, at, new_name, language_id in cases:
+        ws = tmp_path / case_name
+        ws.mkdir()
+        assert _rename_raw(ws, files, at, new_name, language_id=language_id) is None, case_name

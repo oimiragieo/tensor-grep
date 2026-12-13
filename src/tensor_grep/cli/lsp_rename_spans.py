@@ -8,6 +8,7 @@ files fail closed (`None`) instead of producing partial or heuristic edits.
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,16 +29,45 @@ from tensor_grep.io.confined import read_confined, validate_confined_path
 MAX_RENAME_FILE_BYTES = 2 * 1024 * 1024
 MAX_RENAME_TOTAL_BYTES = 32 * 1024 * 1024
 
-_TS_IDENTIFIER_NODE_TYPES = frozenset({
-    "identifier",
-    "property_identifier",
-    "field_identifier",
-    "type_identifier",
-    "shorthand_property_identifier",
-    "shorthand_property_identifier_pattern",
-    "constant",
-    "name",
-})
+_TS_BINDING_NODE_TYPES = frozenset({"identifier", "type_identifier", "constant", "name"})
+_TS_MEMBER_NODE_TYPES = frozenset({"property_identifier", "field_identifier"})
+_TS_AMBIGUOUS_SHORTHAND_NODE_TYPES = frozenset(
+    "shorthand_property_identifier shorthand_property_identifier_pattern "
+    "shorthand_field_initializer shorthand_field_identifier".split()
+)
+_TS_AMBIGUOUS_PARENT_TYPES = frozenset(
+    "import_specifier export_specifier namespace_import scoped_identifier "
+    "qualified_identifier use_declaration labeled_statement goto_statement "
+    "break_statement continue_statement with_statement".split()
+)
+_TS_GLOBAL_RECEIVERS = frozenset({"globalThis", "window", "self", "exports", "module"})
+_JS_TS_SUFFIXES = frozenset({".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"})
+_JS_TS_KEYWORDS = frozenset(
+    "await break case catch class const continue debugger default delete do else enum export "
+    "extends false finally for function if import in instanceof let new null return static "
+    "super switch this throw true try typeof var void while with yield implements interface "
+    "package private protected public".split()
+)
+_TS_DECL_NAME_PARENTS = frozenset(
+    "function_declaration function_expression class_declaration type_alias_declaration "
+    "interface_declaration function_item struct_item enum_item trait_item const_item "
+    "static_item method_declaration formal_parameter".split()
+)
+_TS_DECL_DECLARATOR_PARENTS = frozenset(
+    "function_declarator parameter_declaration init_declarator".split()
+)
+_TS_PARAM_PAT_PARENTS = frozenset(
+    "required_parameter optional_parameter parameter let_declaration".split()
+)
+_TS_PATTERN_CONTAINERS = frozenset(
+    "rest_pattern array_pattern object_pattern tuple_struct_pattern tuple_pattern".split()
+)
+_TS_USE_NODES = frozenset({"use_list", "scoped_use_list", "use_as_clause"})
+_TS_MEMBER_PARENTS = frozenset(
+    "method_invocation member_access_expression member_call_expression".split()
+)
+_TS_NODE_TYPES = _TS_BINDING_NODE_TYPES | _TS_MEMBER_NODE_TYPES | _TS_AMBIGUOUS_SHORTHAND_NODE_TYPES
+_JS_TS_IDENT_RE = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*")
 
 _TS_INTERPOLATION_ANCESTORS = frozenset({
     "template_substitution",
@@ -193,56 +223,155 @@ def _ts_inside_non_code(node: Any) -> bool:
     return False
 
 
-def _collect_tree_sitter_spans(
+@dataclass(frozen=True)
+class _TreeSitterClassification:
+    binding_spans: dict[int, list[tuple[int, int]]]
+    member_spans: dict[int, list[tuple[int, int]]]
+    ambiguous: bool
+
+
+def _ts_is_member_node(node: Any, parent: Any, parent_type: str) -> bool:
+    if str(node.type) in _TS_MEMBER_NODE_TYPES:
+        return True
+    if parent is None:
+        return False
+    if parent_type == "field_access":
+        return bool(parent.child_by_field_name("field") == node)
+    if parent_type == "method_invocation" and parent.child_by_field_name("object") is None:
+        return False
+    return parent_type in _TS_MEMBER_PARENTS and bool(parent.child_by_field_name("name") == node)
+
+
+def _ts_is_global_member(parent: Any, source_bytes: bytes) -> bool:
+    recv = (
+        parent.child_by_field_name("object")
+        if str(getattr(parent, "type", "")) == "member_expression"
+        else None
+    )
+    while recv is not None and str(getattr(recv, "type", "")) == "member_expression":
+        recv = recv.child_by_field_name("object")
+    if recv is None or recv.child_count != 0:
+        return False
+    return (
+        source_bytes[recv.start_byte : recv.end_byte].decode("utf-8", "ignore")
+        in _TS_GLOBAL_RECEIVERS
+    )
+
+
+def _ts_is_declaration_site(node: Any) -> bool:
+    cur, parent = node, getattr(node, "parent", None)
+    while parent is not None:
+        pt = str(getattr(parent, "type", ""))
+        if cur is node and (
+            (pt in _TS_DECL_NAME_PARENTS and parent.child_by_field_name("name") == cur)
+            or (
+                pt in {"arrow_function", "catch_clause"}
+                and parent.child_by_field_name("parameter") == cur
+            )
+            or (
+                pt in _TS_DECL_DECLARATOR_PARENTS
+                and parent.child_by_field_name("declarator") == cur
+            )
+        ):
+            return True
+        if pt == "formal_parameters":
+            return True
+        if pt in _TS_PARAM_PAT_PARENTS or pt == "variable_declarator":
+            fld = "pattern" if pt in _TS_PARAM_PAT_PARENTS else "name"
+            return bool(parent.child_by_field_name(fld) == cur)
+        if (
+            pt in _TS_PATTERN_CONTAINERS
+            or (pt == "assignment_pattern" and parent.child_by_field_name("left") == cur)
+            or (pt == "pair_pattern" and parent.child_by_field_name("value") == cur)
+        ):
+            cur, parent = parent, getattr(parent, "parent", None)
+            continue
+        break
+    return False
+
+
+def _classify_tree_sitter_symbol(
     source_text: str,
     file_path: str,
     symbol: str,
-) -> dict[int, list[tuple[int, int]]] | None:
-    spec = _spec_for_path_ensured(file_path)
-    if spec is None or spec.parser_for_path is None:
-        return None
+    *,
+    new_name: str | None = None,
+) -> _TreeSitterClassification | None:
     try:
-        parser = spec.parser_for_path(Path(file_path))
-    except (ImportError, OSError, ValueError):
+        spec = _spec_for_path_ensured(file_path)
+        parser = spec.parser_for_path(Path(file_path)) if spec and spec.parser_for_path else None
+        source_bytes = source_text.encode("utf-8")
+    except (ImportError, OSError, UnicodeEncodeError, ValueError):
         return None
     if parser is None:
-        return None
-
-    try:
-        source_bytes = source_text.encode("utf-8")
-    except UnicodeEncodeError:
         return None
     tree = parser.parse(source_bytes)
     if tree is None or tree.root_node is None or tree.root_node.has_error:
         return None
+    check_new = new_name is not None and new_name != symbol
+    if check_new:
+        assert new_name is not None
+        if not new_name or any(ch.isspace() for ch in new_name):
+            return _TreeSitterClassification({}, {}, True)
+        valid_id = (
+            bool(_JS_TS_IDENT_RE.fullmatch(new_name) and new_name not in _JS_TS_KEYWORDS)
+            if Path(file_path).suffix.lower() in _JS_TS_SUFFIXES
+            else new_name.isidentifier()
+        )
+        if not valid_id:
+            return _TreeSitterClassification({}, {}, True)
 
     lines = source_text.split("\n")
-    spans_by_line: dict[int, list[tuple[int, int]]] = {}
+    binding_spans: dict[int, list[tuple[int, int]]] = {}
+    member_spans: dict[int, list[tuple[int, int]]] = {}
+    declaration_count, ambiguous = 0, False
     stack: list[Any] = [tree.root_node]
     while stack:
         node = stack.pop()
-        if node.child_count == 0:
-            if str(node.type) not in _TS_IDENTIFIER_NODE_TYPES:
-                continue
-            start_row, start_byte_col = node.start_point
-            end_row, end_byte_col = node.end_point
-            if start_row != end_row or not (0 <= start_row < len(lines)):
-                continue
-            try:
-                text = source_bytes[node.start_byte : node.end_byte].decode("utf-8")
-            except UnicodeDecodeError:
-                return None
-            if text != symbol or _ts_inside_non_code(node):
-                continue
-            start_cp = _utf8_byte_col_to_cp(lines[start_row], start_byte_col)
-            end_cp = _utf8_byte_col_to_cp(lines[start_row], end_byte_col)
-            if start_cp is None or end_cp is None or end_cp <= start_cp:
-                return None
-            spans_by_line.setdefault(start_row, []).append((start_cp, end_cp))
-        else:
+        if node.child_count > 0:
             stack.extend(reversed(node.children))
-
-    return spans_by_line
+            continue
+        node_type = str(node.type)
+        if node_type not in _TS_NODE_TYPES:
+            continue
+        start_row, start_byte_col = node.start_point
+        end_row, end_byte_col = node.end_point
+        if start_row != end_row or not (0 <= start_row < len(lines)):
+            continue
+        try:
+            text = source_bytes[node.start_byte : node.end_byte].decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+        if _ts_inside_non_code(node):
+            continue
+        parent = getattr(node, "parent", None)
+        parent_type = str(getattr(parent, "type", "")) if parent is not None else ""
+        if _TS_AMBIGUOUS_SHORTHAND_NODE_TYPES & {node_type, parent_type}:
+            ambiguous = ambiguous or text == symbol or (check_new and text == new_name)
+            continue
+        is_member = _ts_is_member_node(node, parent, parent_type)
+        if check_new and text == new_name and not is_member and node_type in _TS_BINDING_NODE_TYPES:
+            ambiguous = True
+            continue
+        if text != symbol:
+            continue
+        start_cp = _utf8_byte_col_to_cp(lines[start_row], start_byte_col)
+        end_cp = _utf8_byte_col_to_cp(lines[start_row], end_byte_col)
+        if start_cp is None or end_cp is None or end_cp <= start_cp:
+            return None
+        if is_member:
+            if _ts_is_global_member(parent, source_bytes):
+                ambiguous = True
+            else:
+                member_spans.setdefault(start_row, []).append((start_cp, end_cp))
+        elif parent_type in _TS_AMBIGUOUS_PARENT_TYPES or parent_type in _TS_USE_NODES:
+            ambiguous = True
+        elif node_type in _TS_BINDING_NODE_TYPES:
+            binding_spans.setdefault(start_row, []).append((start_cp, end_cp))
+            if _ts_is_declaration_site(node):
+                declaration_count += 1
+                ambiguous = ambiguous or declaration_count > 1
+    return _TreeSitterClassification(binding_spans, member_spans, ambiguous)
 
 
 def extract_verified_file_symbol_spans(
@@ -250,6 +379,8 @@ def extract_verified_file_symbol_spans(
     file_path: str,
     symbol: str,
     entries: list[dict[str, Any]],
+    *,
+    new_name: str | None = None,
 ) -> dict[int, list[tuple[int, int]]] | None:
     """Return verified ``line_no -> [(start_cp, end_cp), ...]`` spans for all *entries*.
 
@@ -286,22 +417,24 @@ def extract_verified_file_symbol_spans(
             ])
         return selected_by_line
 
-    ts_spans = _collect_tree_sitter_spans(source_text, file_path, symbol)
-    if ts_spans is None:
+    classification = _classify_tree_sitter_symbol(source_text, file_path, symbol, new_name=new_name)
+    if classification is None or classification.ambiguous:
         return None
     selected_ts: dict[int, list[tuple[int, int]]] = {}
     for entry in entries:
         line_no = int(entry.get("line", 1)) - 1
         if not (0 <= line_no < len(lines)):
             return None
-        line_spans = ts_spans.get(line_no, [])
-        if not line_spans:
+        if ts_line_spans := classification.binding_spans.get(line_no):
+            selected_ts[line_no] = _merge_sorted_spans([
+                *selected_ts.get(line_no, []),
+                *ts_line_spans,
+            ])
+        elif classification.member_spans.get(line_no) and not _is_definition_entry(entry):
+            continue
+        else:
             return None
-        selected_ts[line_no] = _merge_sorted_spans([
-            *selected_ts.get(line_no, []),
-            *line_spans,
-        ])
-    return selected_ts
+    return selected_ts or None
 
 
 def verified_symbol_spans_for_entry(
@@ -584,13 +717,18 @@ def build_native_rename_plan(
             return None
         return NativeRenamePlan(docs_by_resolved=python_docs, spans_by_file=spans_by_file)
 
+    def_rec = non_python_def_records[0] if len(non_python_def_records) == 1 else None
+    if def_rec is None or str(def_rec.get("kind", "")).lower() in {"method", "field", "property"}:
+        return None
+    if len(entries_by_file) != 1 or next(iter(entries_by_file)) != def_rec["resolved_file"]:
+        return None
     non_python_spans: dict[str, dict[int, list[tuple[int, int]]]] = {}
     for key, entries in sorted(entries_by_file.items()):
         doc = docs_by_resolved.get(key)
         if doc is None:
             return None
         file_spans = extract_verified_file_symbol_spans(
-            doc.text, str(doc.resolved_path), symbol, entries
+            doc.text, str(doc.resolved_path), symbol, entries, new_name=new_name
         )
         if file_spans is None:
             return None
