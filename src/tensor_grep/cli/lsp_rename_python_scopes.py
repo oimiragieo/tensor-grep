@@ -363,6 +363,23 @@ def _iter_module_level_stmts(tree: ast.Module) -> list[ast.stmt]:
     return collected
 
 
+def _stmt_maybe_class_bindings(stmt: ast.stmt) -> set[str]:
+    """Return names conditionally, dynamically, or destructively bound by a class-body stmt."""
+    bound = _collect_class_stmt_named_exprs(stmt)
+    if isinstance(stmt, ast.Delete):
+        for target in stmt.targets:
+            bound.update(_target_names(target))
+    elif isinstance(stmt, ast.AugAssign):
+        bound.update(_target_names(stmt.target))
+    elif isinstance(
+        stmt,
+        (ast.If, ast.While, ast.For, ast.AsyncFor, ast.With, ast.AsyncWith, *_TRY_TYPES),
+    ) or (_MATCH_TYPE and isinstance(stmt, _MATCH_TYPE)):
+        branch_bound, _ = _collect_direct_body_bindings([stmt], include_imports=True)
+        bound.update(branch_bound)
+    return bound
+
+
 @dataclass
 class _ModuleBindingState:
     import_spans: dict[int, list[tuple[int, int]]]
@@ -387,6 +404,7 @@ class _ScopedPythonSpanCollector:
         symbol: str,
         is_target_file: bool,
         binding: _ModuleBindingState,
+        new_name: str | None = None,
     ) -> None:
         self.lines = lines
         self.tokens = tokens
@@ -394,6 +412,9 @@ class _ScopedPythonSpanCollector:
         self.symbol = symbol
         self.is_target_file = is_target_file
         self.binding = binding
+        self._check_new_name = new_name if (new_name is not None and new_name != symbol) else None
+        self._class_capture_hazard: frozenset[str] = frozenset()
+        self._class_ann_capture_hazard: frozenset[str] = frozenset()
         self.spans: dict[int, list[tuple[int, int]]] = {
             line_no: list(cols) for line_no, cols in binding.import_spans.items()
         }
@@ -538,12 +559,16 @@ class _ScopedPythonSpanCollector:
                 )
             return
         if _TYPE_ALIAS_TYPE and isinstance(stmt, _TYPE_ALIAS_TYPE):
+            prev_cap = self._class_capture_hazard
+            if self._class_ann_capture_hazard:
+                self._class_capture_hazard = self._class_ann_capture_hazard
             _, direct, nested = self._walk_type_params(
                 stmt, def_enclosing_shadowed, class_annotation_shadowed
             )
             alias_value = getattr(stmt, "value", None)
             if isinstance(alias_value, ast.expr):
                 self._walk_expr(alias_value, direct, nested)
+            self._class_capture_hazard = prev_cap
             return
         for child in ast.iter_child_nodes(stmt):
             if isinstance(child, ast.expr):
@@ -555,10 +580,14 @@ class _ScopedPythonSpanCollector:
         tp_names = _type_param_names(node)
         tp_enclosing = enclosing | tp_names
         tp_direct = (enclosing if class_ann is None else class_ann) | tp_names
+        prev_cap = self._class_capture_hazard
+        if class_ann is not None and self._class_ann_capture_hazard:
+            self._class_capture_hazard = self._class_ann_capture_hazard
         for tp in getattr(node, "type_params", ()):
             for child in ast.iter_child_nodes(tp):
                 if isinstance(child, ast.expr):
                     self._walk_expr(child, tp_direct, tp_enclosing)
+        self._class_capture_hazard = prev_cap
         return tp_names, tp_direct, tp_enclosing
 
     def _walk_pattern_exprs(
@@ -629,6 +658,8 @@ class _ScopedPythonSpanCollector:
         )
         local_bindings |= _arg_names(node.args)
         body_shadowed = (tp_enclosing | local_bindings) - global_names
+        prev_hazards = (self._class_capture_hazard, self._class_ann_capture_hazard)
+        self._class_capture_hazard = self._class_ann_capture_hazard = frozenset()
         self._walk_stmt_list(
             node.body,
             expr_shadowed=body_shadowed,
@@ -636,6 +667,7 @@ class _ScopedPythonSpanCollector:
             at_module_level=False,
             in_class_body=False,
         )
+        self._class_capture_hazard, self._class_ann_capture_hazard = prev_hazards
 
     def _tracked_names(self) -> set[str]:
         tracked = set(self.binding.target_module_aliases) | {
@@ -684,36 +716,27 @@ class _ScopedPythonSpanCollector:
         )
         inner_annotation_shadowed = class_enclosing | all_class_bindings
         current_class_bindings: set[str] = set()
+        maybe_class_bindings: set[str] = set()
+        prev_hazards = (self._class_capture_hazard, self._class_ann_capture_hazard)
+        self._class_ann_capture_hazard = (
+            frozenset[str]().union(*(_stmt_maybe_class_bindings(s) for s in node.body))
+            if self.binding.target_bare_bound
+            else frozenset()
+        )
+        self._class_capture_hazard = frozenset()
         for stmt in node.body:
             if self.failed:
-                return
-            if _collect_class_stmt_named_exprs(stmt) & tracked:
+                break
+            if isinstance(stmt, ast.ImportFrom) and any(alias.name == "*" for alias in stmt.names):
                 self.failed = True
-                return
-            if isinstance(stmt, ast.Delete):
-                deleted: set[str] = set()
-                for target in stmt.targets:
-                    deleted.update(_target_names(target))
-                if deleted & tracked:
-                    self.failed = True
-                    return
-            elif isinstance(stmt, ast.AugAssign):
-                if set(_target_names(stmt.target)) & tracked:
-                    self.failed = True
-                    return
-            elif isinstance(stmt, ast.ImportFrom) and any(
-                alias.name == "*" for alias in stmt.names
-            ):
+                break
+            stmt_maybe = _stmt_maybe_class_bindings(stmt)
+            if stmt_maybe & tracked:
                 self.failed = True
-                return
-            elif isinstance(
-                stmt,
-                (ast.If, ast.While, ast.For, ast.AsyncFor, ast.With, ast.AsyncWith, *_TRY_TYPES),
-            ) or (_MATCH_TYPE and isinstance(stmt, _MATCH_TYPE)):
-                branch_bound, _ = _collect_direct_body_bindings([stmt], include_imports=True)
-                if branch_bound & tracked:
-                    self.failed = True
-                    return
+                break
+            if self.binding.target_bare_bound and stmt_maybe:
+                maybe_class_bindings.update(stmt_maybe)
+                self._class_capture_hazard = frozenset(maybe_class_bindings)
 
             self._walk_stmt(
                 stmt,
@@ -724,8 +747,9 @@ class _ScopedPythonSpanCollector:
                 class_annotation_shadowed=inner_annotation_shadowed,
             )
             if self.failed:
-                return
+                break
             current_class_bindings.update(_direct_unconditional_class_bindings(stmt))
+        self._class_capture_hazard, self._class_ann_capture_hazard = prev_hazards
 
     def _walk_arguments_outside(
         self,
@@ -752,9 +776,11 @@ class _ScopedPythonSpanCollector:
         base_enclosing: frozenset[str],
     ) -> None:
         comp_shadowed = set(base_enclosing)
+        prev_hazards = (self._class_capture_hazard, self._class_ann_capture_hazard)
         if node.generators:
             first_gen = node.generators[0]
             self._walk_expr(first_gen.iter, shadowed, base_enclosing)
+            self._class_capture_hazard = self._class_ann_capture_hazard = frozenset()
             comp_shadowed.update(_target_names(first_gen.target))
             for if_expr in first_gen.ifs:
                 frozen = frozenset(comp_shadowed)
@@ -766,12 +792,15 @@ class _ScopedPythonSpanCollector:
                 for if_expr in gen.ifs:
                     frozen = frozenset(comp_shadowed)
                     self._walk_expr(if_expr, frozen, frozen)
+        else:
+            self._class_capture_hazard = self._class_ann_capture_hazard = frozenset()
         body_shadowed = frozenset(comp_shadowed)
         if isinstance(node, ast.DictComp):
             self._walk_expr(node.key, body_shadowed, body_shadowed)
             self._walk_expr(node.value, body_shadowed, body_shadowed)
         else:
             self._walk_expr(node.elt, body_shadowed, body_shadowed)
+        self._class_capture_hazard, self._class_ann_capture_hazard = prev_hazards
 
     def _walk_expr(
         self,
@@ -788,31 +817,42 @@ class _ScopedPythonSpanCollector:
             body_shadowed = (
                 base_enclosing | _arg_names(node.args) | _collect_lambda_walrus_names(node.body)
             )
+            prev_hazards = (self._class_capture_hazard, self._class_ann_capture_hazard)
+            self._class_capture_hazard = self._class_ann_capture_hazard = frozenset()
             self._walk_expr(node.body, body_shadowed, body_shadowed)
+            self._class_capture_hazard, self._class_ann_capture_hazard = prev_hazards
             return
         if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
             self._walk_comprehension(node, shadowed, base_enclosing)
             return
         if isinstance(node, ast.Name):
-            if (
-                isinstance(node.ctx, ast.Load)
-                and node.id == self.symbol
-                and self.binding.target_bare_bound
-                and self.symbol not in shadowed
-            ):
-                line_no = node.lineno - 1
-                if not (0 <= line_no < len(self.lines)):
-                    self.failed = True
-                    return
-                start_cp = _utf8_byte_col_to_cp(self.lines[line_no], node.col_offset)
-                if start_cp is None:
-                    self.failed = True
-                    return
-                span = (start_cp, start_cp + len(self.symbol))
-                if span in self.name_tokens_by_line.get(line_no, ()) or (
-                    self.lines[line_no][span[0] : span[1]] == self.symbol
+            if isinstance(node.ctx, ast.Load) and self.binding.target_bare_bound:
+                if (
+                    self._check_new_name is not None
+                    and node.id == self._check_new_name
+                    and self._check_new_name not in shadowed
                 ):
-                    self._add_span(line_no, span)
+                    self.failed = True
+                    return
+                if node.id == self.symbol and self.symbol not in shadowed:
+                    if self._check_new_name is not None and self._check_new_name in (
+                        shadowed | self._class_capture_hazard
+                    ):
+                        self.failed = True
+                        return
+                    line_no = node.lineno - 1
+                    if not (0 <= line_no < len(self.lines)):
+                        self.failed = True
+                        return
+                    start_cp = _utf8_byte_col_to_cp(self.lines[line_no], node.col_offset)
+                    if start_cp is None:
+                        self.failed = True
+                        return
+                    span = (start_cp, start_cp + len(self.symbol))
+                    if span in self.name_tokens_by_line.get(line_no, ()) or (
+                        self.lines[line_no][span[0] : span[1]] == self.symbol
+                    ):
+                        self._add_span(line_no, span)
             return
         if isinstance(node, ast.Attribute):
             if node.attr == self.symbol and self._is_verified_target_attr(node.value, shadowed):

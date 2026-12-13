@@ -13,10 +13,12 @@ pytest.importorskip("lsprotocol.types")
 pytest.importorskip("pygls.lsp.server")
 
 from lsprotocol.types import (
+    DidOpenTextDocumentParams,
     Position,
     RenameParams,
     TextDocumentEdit,
     TextDocumentIdentifier,
+    TextDocumentItem,
     WorkspaceEdit,
 )
 
@@ -25,7 +27,7 @@ from tensor_grep.cli import (
     lsp_rename_python_scopes,
     lsp_rename_spans,
 )
-from tensor_grep.cli.lsp_server import TensorGrepLSPServer, _get_repo_map, rename
+from tensor_grep.cli.lsp_server import TensorGrepLSPServer, _get_repo_map, did_open, rename
 
 
 def test_c2_f15_uncached_rename_reads_target_once_and_keeps_snapshot_consistent(
@@ -647,3 +649,219 @@ def test_c2_f13_pep695_class_scoped_type_aliases_py312_plus(tmp_path: Path) -> N
             "assert consumer.C6().m(0) == demo.fresh()\n"
         ),
     )
+
+
+def _rename_raw(
+    tmp_path: Path,
+    files: dict[str, str],
+    at: tuple[str, int, int],
+    new_name: str,
+) -> WorkspaceEdit | None:
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='demo'\nversion='0.1.0'\n", "utf-8")
+    paths = {name: tmp_path / name for name in files}
+    for name, text in files.items():
+        paths[name].parent.mkdir(parents=True, exist_ok=True)
+        paths[name].write_text(text, encoding="utf-8")
+    server = TensorGrepLSPServer("test", "v1")
+    uris: dict[str, str] = {}
+    for name, path in paths.items():
+        uri = path.resolve().as_uri()
+        did_open(
+            server,
+            DidOpenTextDocumentParams(
+                text_document=TextDocumentItem(
+                    uri=uri,
+                    language_id="python",
+                    version=1,
+                    text=path.read_text(encoding="utf-8"),
+                )
+            ),
+        )
+        uris[name] = uri
+    target_name, line, character = at
+    return rename(
+        server,
+        RenameParams(
+            text_document=TextDocumentIdentifier(uri=uris[target_name]),
+            position=Position(line=line, character=character),
+            new_name=new_name,
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("case_name", "files", "at", "new_name"),
+    [
+        (
+            "param_capture",
+            {"mod.py": "def old(): return 1\ndef use(fresh): return old()\n"},
+            ("mod.py", 0, 4),
+            "fresh",
+        ),
+        (
+            "later_local_assignment",
+            {
+                "mod.py": (
+                    "def old(): return 1\n"
+                    "def use():\n"
+                    "    x = old()\n"
+                    "    fresh = 2\n"
+                    "    return x + fresh\n"
+                )
+            },
+            ("mod.py", 0, 4),
+            "fresh",
+        ),
+        (
+            "enclosing_closure",
+            {
+                "mod.py": (
+                    "def old(): return 1\n"
+                    "def outer(fresh):\n"
+                    "    def inner(): return old()\n"
+                    "    return inner()\n"
+                )
+            },
+            ("mod.py", 0, 4),
+            "fresh",
+        ),
+        (
+            "comprehension_target",
+            {"mod.py": "def old(): return 1\nxs = [old() for fresh in [1]]\n"},
+            ("mod.py", 0, 4),
+            "fresh",
+        ),
+        (
+            "same_module_collision",
+            {"mod.py": "def old(): return 1\ndef fresh(): return 2\n"},
+            ("mod.py", 0, 4),
+            "fresh",
+        ),
+        (
+            "same_module_conditional_collision",
+            {"mod.py": "FLAG = True\ndef old(): return 1\nif FLAG:\n    fresh = 2\n"},
+            ("mod.py", 1, 4),
+            "fresh",
+        ),
+        (
+            "same_module_global_declaration",
+            {"mod.py": "def old(): return 1\ndef f():\n    global fresh\n    fresh = 2\n"},
+            ("mod.py", 0, 4),
+            "fresh",
+        ),
+        (
+            "consumer_module_collision",
+            {
+                "demo.py": "def old(): return 1\n",
+                "consumer.py": "from demo import old\nfresh = 9\nval = old()\n",
+            },
+            ("demo.py", 0, 4),
+            "fresh",
+        ),
+        (
+            "builtin_reverse_capture",
+            {"mod.py": "def old(x): return len(x)\n"},
+            ("mod.py", 0, 4),
+            "len",
+        ),
+        (
+            "class_body_unconditional_capture",
+            {"mod.py": "def old(): return 1\nclass C:\n    fresh = 1\n    x = old()\n"},
+            ("mod.py", 0, 4),
+            "fresh",
+        ),
+        (
+            "class_body_conditional_capture",
+            {
+                "mod.py": (
+                    "def old(): return 1\n"
+                    "class C:\n"
+                    "    if True:\n"
+                    "        fresh = 1\n"
+                    "    x = old()\n"
+                )
+            },
+            ("mod.py", 0, 4),
+            "fresh",
+        ),
+        (
+            "invalid_keyword",
+            {"mod.py": "def old(): return 1\n"},
+            ("mod.py", 0, 4),
+            "class",
+        ),
+        (
+            "invalid_digit_prefix",
+            {"mod.py": "def old(): return 1\n"},
+            ("mod.py", 0, 4),
+            "123bad",
+        ),
+        (
+            "invalid_empty",
+            {"mod.py": "def old(): return 1\n"},
+            ("mod.py", 0, 4),
+            "",
+        ),
+    ],
+)
+def test_c2_f7_rejects_destination_capture_collisions_reverse_capture_and_invalid_names(
+    tmp_path: Path,
+    case_name: str,
+    files: dict[str, str],
+    at: tuple[str, int, int],
+    new_name: str,
+) -> None:
+    ws = tmp_path / case_name
+    ws.mkdir()
+    assert _rename_raw(ws, files, at, new_name) is None
+
+
+def test_c2_f7_allows_safe_positive_controls(tmp_path: Path) -> None:
+    controls: list[tuple[str, dict[str, str], tuple[str, int, int], str]] = [
+        (
+            "aliased_import_with_local_fresh",
+            {
+                "service.py": "def old(): return 1\n",
+                "consumer.py": "from service import old as make_inv\ndef use(fresh): return make_inv()\n",
+            },
+            ("service.py", 0, 4),
+            "fresh",
+        ),
+        (
+            "module_qualified_attr",
+            {
+                "demo.py": "def old(): return 1\n",
+                "consumer.py": "import demo as d\ndef use(fresh): return d.old()\n",
+            },
+            ("demo.py", 0, 4),
+            "fresh",
+        ),
+        (
+            "unrelated_function_param",
+            {"mod.py": "def old(): return 1\ndef other(fresh): return fresh + 1\n"},
+            ("mod.py", 0, 4),
+            "fresh",
+        ),
+        (
+            "attribute_access_new_name",
+            {"mod.py": "def old(): return 1\ndef use(obj): return obj.fresh + old()\n"},
+            ("mod.py", 0, 4),
+            "fresh",
+        ),
+        (
+            "unrelated_conditional_class_body",
+            {"mod.py": ("def old(): return 1\nclass D:\n    if True:\n        fresh = 1\n")},
+            ("mod.py", 0, 4),
+            "fresh",
+        ),
+        (
+            "same_name_noop",
+            {"mod.py": "def old(): return 1\n"},
+            ("mod.py", 0, 4),
+            "old",
+        ),
+    ]
+    for case_name, files, at, new_name in controls:
+        ws = tmp_path / case_name
+        ws.mkdir()
+        assert _rename_raw(ws, files, at, new_name) is not None, case_name

@@ -1017,6 +1017,7 @@ def _workspace_edit_for_symbol(
         refs_payload=refs_payload,
         symbol=symbol,
         open_buffers=open_buffers,
+        new_name=new_name,
         request_doc_key=str(target_doc.resolved_path),
         request_line=req_line,
         request_span=req_span,

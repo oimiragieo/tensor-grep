@@ -475,6 +475,7 @@ def build_native_rename_plan(
     refs_payload: dict[str, Any],
     symbol: str,
     open_buffers: dict[str, ConfinedDocument],
+    new_name: str | None = None,
     max_file_bytes: int | None = None,
     max_total_bytes: int | None = None,
     request_doc_key: str | None = None,
@@ -575,6 +576,7 @@ def build_native_rename_plan(
             symbol=symbol,
             candidate_docs=python_docs,
             ref_entries_by_file=entries_by_file,
+            new_name=new_name,
         )
         if spans_by_file is None:
             return None

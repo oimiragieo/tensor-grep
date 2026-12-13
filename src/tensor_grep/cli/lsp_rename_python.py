@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import io
+import keyword
 import re
 import tokenize
 from dataclasses import dataclass
@@ -442,6 +443,7 @@ def plan_python_workspace_rename(
     symbol: str,
     candidate_docs: dict[str, ConfinedDocument],
     ref_entries_by_file: dict[str, list[dict[str, Any]]],
+    new_name: str | None = None,
 ) -> dict[str, dict[int, list[tuple[int, int]]]] | None:
     """Plan binding-sound, lexically-scoped Python rename spans across *candidate_docs*.
 
@@ -450,6 +452,9 @@ def plan_python_workspace_rename(
     """
     if not symbol:
         return None
+    if new_name is not None and (not new_name.isidentifier() or keyword.iskeyword(new_name)):
+        return None
+    check_new_name = new_name if (new_name is not None and new_name != symbol) else None
     root_resolved = workspace_root.resolve()
     target_key = str(target_def_doc.resolved_path)
     target_modules = _normalize_origin_modules(root_resolved, target_def_doc.resolved_path)
@@ -493,6 +498,13 @@ def plan_python_workspace_rename(
         )
         if binding is None:
             return None
+        if check_new_name is not None and binding.target_bare_bound:
+            all_module_bound, _ = _collect_direct_body_bindings(tree.body, include_imports=True)
+            if check_new_name in all_module_bound or any(
+                isinstance(node, ast.Global) and check_new_name in node.names
+                for node in ast.walk(tree)
+            ):
+                return None
 
         collector = _ScopedPythonSpanCollector(
             lines=lines,
@@ -501,6 +513,7 @@ def plan_python_workspace_rename(
             symbol=symbol,
             is_target_file=is_target_file,
             binding=binding,
+            new_name=check_new_name,
         )
         file_spans = collector.collect(tree)
         if file_spans is None or (is_target_file and not file_spans):
