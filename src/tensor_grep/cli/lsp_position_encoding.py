@@ -6,7 +6,19 @@ import re
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from lsprotocol.types import (
+    DocumentSymbol,
+    Location,
+    Position,
+    PrepareRenameDefaultBehavior,
+    PrepareRenamePlaceholder,
+    Range,
+    SymbolInformation,
+    SymbolKind,
+)
+
 SUPPORTED_POSITION_ENCODINGS = frozenset({"utf-16", "utf-8", "utf-32"})
+_SYMBOL_KIND_BY_VALUE: dict[int, SymbolKind] = {member.value: member for member in SymbolKind}
 
 _LSP_EOL_RE = re.compile(r"\r\n|\r|\n")
 
@@ -275,14 +287,12 @@ def translate_workspace_edit(
     dst_encoding: str,
     load_text: Callable[[str], str | None],
 ) -> dict[str, Any] | None:
-    """Translate all TextEdit ranges in a WorkspaceEdit from *src_encoding* to *dst_encoding*."""
+    """Translate and validate all TextEdit ranges in a WorkspaceEdit."""
     if (
         src_encoding not in SUPPORTED_POSITION_ENCODINGS
         or dst_encoding not in SUPPORTED_POSITION_ENCODINGS
     ):
         return None
-    if src_encoding == dst_encoding:
-        return dict(result)
     loaded_texts: dict[str, str | None] = {}
 
     def _text_for(target_uri: str) -> str | None:
@@ -338,3 +348,369 @@ def translate_workspace_edit(
             new_doc_changes.append(new_entry)
         translated["documentChanges"] = new_doc_changes
     return translated
+
+
+def _range_from_dict(payload: Mapping[str, Any]) -> Range:
+    start = payload["start"]
+    end = payload["end"]
+    return Range(
+        start=Position(line=start["line"], character=start["character"]),
+        end=Position(line=end["line"], character=end["character"]),
+    )
+
+
+def _range_contains(outer: Mapping[str, Any], inner: Mapping[str, Any]) -> bool:
+    outer_start = (outer["start"]["line"], outer["start"]["character"])
+    outer_end = (outer["end"]["line"], outer["end"]["character"])
+    inner_start = (inner["start"]["line"], inner["start"]["character"])
+    inner_end = (inner["end"]["line"], inner["end"]["character"])
+    return bool(outer_start <= inner_start and inner_end <= outer_end)
+
+
+def parse_external_symbol_kind(raw_kind: Any) -> SymbolKind | None:
+    """Validate an external numeric LSP ``SymbolKind`` (1..26), or return ``None``."""
+    if isinstance(raw_kind, bool) or not isinstance(raw_kind, int):
+        return None
+    return _SYMBOL_KIND_BY_VALUE.get(raw_kind)
+
+
+def translate_prepare_rename_result(
+    result: Any,
+    text: str,
+    *,
+    src_encoding: str,
+    dst_encoding: str,
+) -> Range | PrepareRenamePlaceholder | PrepareRenameDefaultBehavior | None:
+    """Validate and translate an external ``textDocument/prepareRename`` response."""
+    if (
+        src_encoding not in SUPPORTED_POSITION_ENCODINGS
+        or dst_encoding not in SUPPORTED_POSITION_ENCODINGS
+    ):
+        return None
+    if not isinstance(result, Mapping):
+        return None
+    if "defaultBehavior" in result:
+        if any(key in result for key in ("range", "placeholder", "start", "end")):
+            return None
+        default_behavior = result["defaultBehavior"]
+        if not isinstance(default_behavior, bool):
+            return None
+        return PrepareRenameDefaultBehavior(default_behavior=True) if default_behavior else None
+    if "range" in result and "placeholder" in result:
+        if any(key in result for key in ("defaultBehavior", "start", "end")):
+            return None
+        placeholder = result["placeholder"]
+        if not isinstance(placeholder, str):
+            return None
+        translated_range = translate_range_dict(
+            result["range"], text, src_encoding=src_encoding, dst_encoding=dst_encoding
+        )
+        if translated_range is None:
+            return None
+        return PrepareRenamePlaceholder(
+            range=_range_from_dict(translated_range),
+            placeholder=placeholder,
+        )
+    if "start" in result and "end" in result:
+        if any(key in result for key in ("defaultBehavior", "range", "placeholder")):
+            return None
+        translated_range = translate_range_dict(
+            result, text, src_encoding=src_encoding, dst_encoding=dst_encoding
+        )
+        if translated_range is None:
+            return None
+        return _range_from_dict(translated_range)
+    return None
+
+
+def location_from_external_payload(
+    entry: Any,
+    *,
+    src_encoding: str,
+    dst_encoding: str,
+    load_text: Callable[[str], str | None] | None,
+) -> Location | None:
+    """Validate and translate an external ``Location`` or ``LocationLink`` payload."""
+    if (
+        src_encoding not in SUPPORTED_POSITION_ENCODINGS
+        or dst_encoding not in SUPPORTED_POSITION_ENCODINGS
+        or load_text is None
+        or not isinstance(entry, Mapping)
+    ):
+        return None
+    has_location_keys = "uri" in entry or "range" in entry
+    has_link_keys = any(
+        key in entry
+        for key in ("targetUri", "targetRange", "targetSelectionRange", "originSelectionRange")
+    )
+    if has_location_keys and has_link_keys:
+        return None
+    if has_location_keys:
+        uri = entry.get("uri")
+        raw_range = entry.get("range")
+        if not isinstance(uri, str) or not isinstance(raw_range, Mapping):
+            return None
+        text = load_text(uri)
+        if text is None:
+            return None
+        translated = translate_range_dict(
+            raw_range, text, src_encoding=src_encoding, dst_encoding=dst_encoding
+        )
+        if translated is None:
+            return None
+        return Location(uri=uri, range=_range_from_dict(translated))
+    if has_link_keys:
+        target_uri = entry.get("targetUri")
+        target_range = entry.get("targetRange")
+        target_selection_range = entry.get("targetSelectionRange")
+        if (
+            not isinstance(target_uri, str)
+            or not isinstance(target_range, Mapping)
+            or not isinstance(target_selection_range, Mapping)
+        ):
+            return None
+        text = load_text(target_uri)
+        if text is None:
+            return None
+        translated_target = translate_range_dict(
+            target_range, text, src_encoding=src_encoding, dst_encoding=dst_encoding
+        )
+        translated_selection = translate_range_dict(
+            target_selection_range, text, src_encoding=src_encoding, dst_encoding=dst_encoding
+        )
+        if translated_target is None or translated_selection is None:
+            return None
+        if not _range_contains(translated_target, translated_selection):
+            return None
+        return Location(uri=target_uri, range=_range_from_dict(translated_selection))
+    return None
+
+
+def locations_from_external_payload(
+    result: Any,
+    *,
+    src_encoding: str,
+    dst_encoding: str,
+    load_text: Callable[[str], str | None] | None,
+) -> list[Location] | None:
+    """Atomically convert an external ``Location | Location[] | LocationLink[] | null`` payload."""
+    if (
+        src_encoding not in SUPPORTED_POSITION_ENCODINGS
+        or dst_encoding not in SUPPORTED_POSITION_ENCODINGS
+        or load_text is None
+    ):
+        return None
+    if result is None:
+        return []
+    if isinstance(result, Mapping):
+        loc = location_from_external_payload(
+            result, src_encoding=src_encoding, dst_encoding=dst_encoding, load_text=load_text
+        )
+        return None if loc is None else [loc]
+    if not isinstance(result, list):
+        return None
+    locations: list[Location] = []
+    for item in result:
+        loc = location_from_external_payload(
+            item, src_encoding=src_encoding, dst_encoding=dst_encoding, load_text=load_text
+        )
+        if loc is None:
+            return None
+        locations.append(loc)
+    return locations
+
+
+def _symbol_information_from_external_payload(
+    item: Any,
+    *,
+    src_encoding: str,
+    dst_encoding: str,
+    load_text: Callable[[str], str | None],
+) -> SymbolInformation | None:
+    if not isinstance(item, Mapping):
+        return None
+    if any(key in item for key in ("range", "selectionRange", "children")):
+        return None
+    name = item.get("name")
+    kind = parse_external_symbol_kind(item.get("kind"))
+    container_name = item.get("containerName")
+    if (
+        not isinstance(name, str)
+        or kind is None
+        or (container_name is not None and not isinstance(container_name, str))
+    ):
+        return None
+    location_payload = item.get("location")
+    # SymbolInformation.location must be a standard Location (not LocationLink).
+    if not isinstance(location_payload, Mapping) or "targetUri" in location_payload:
+        return None
+    resolved = location_from_external_payload(
+        location_payload,
+        src_encoding=src_encoding,
+        dst_encoding=dst_encoding,
+        load_text=load_text,
+    )
+    if resolved is None:
+        return None
+    return SymbolInformation(
+        name=name,
+        kind=kind,
+        location=resolved,
+        container_name=container_name or None,
+    )
+
+
+def _document_symbol_from_external_payload(
+    item: Any,
+    *,
+    text: str,
+    src_encoding: str,
+    dst_encoding: str,
+) -> DocumentSymbol | None:
+    if not isinstance(item, Mapping) or "location" in item:
+        return None
+    name = item.get("name")
+    kind = parse_external_symbol_kind(item.get("kind"))
+    detail = item.get("detail")
+    raw_range = item.get("range")
+    raw_selection = item.get("selectionRange")
+    if (
+        not isinstance(name, str)
+        or kind is None
+        or (detail is not None and not isinstance(detail, str))
+        or not isinstance(raw_range, Mapping)
+        or not isinstance(raw_selection, Mapping)
+    ):
+        return None
+    translated_range = translate_range_dict(
+        raw_range, text, src_encoding=src_encoding, dst_encoding=dst_encoding
+    )
+    translated_selection = translate_range_dict(
+        raw_selection, text, src_encoding=src_encoding, dst_encoding=dst_encoding
+    )
+    if translated_range is None or translated_selection is None:
+        return None
+    if not _range_contains(translated_range, translated_selection):
+        return None
+    children: list[DocumentSymbol] | None = None
+    if "children" in item and item["children"] is not None:
+        raw_children = item["children"]
+        if not isinstance(raw_children, list):
+            return None
+        converted_children: list[DocumentSymbol] = []
+        for child in raw_children:
+            converted = _document_symbol_from_external_payload(
+                child,
+                text=text,
+                src_encoding=src_encoding,
+                dst_encoding=dst_encoding,
+            )
+            if converted is None:
+                return None
+            converted_children.append(converted)
+        children = converted_children or None
+    return DocumentSymbol(
+        name=name,
+        kind=kind,
+        range=_range_from_dict(translated_range),
+        selection_range=_range_from_dict(translated_selection),
+        detail=detail or None,
+        children=children,
+    )
+
+
+def document_symbols_from_external_payload(
+    result: Any,
+    *,
+    uri: str,
+    src_encoding: str,
+    dst_encoding: str,
+    load_text: Callable[[str], str | None] | None,
+) -> list[DocumentSymbol | SymbolInformation] | None:
+    """Atomically convert external ``DocumentSymbol[]`` / ``SymbolInformation[]`` responses."""
+    if (
+        src_encoding not in SUPPORTED_POSITION_ENCODINGS
+        or dst_encoding not in SUPPORTED_POSITION_ENCODINGS
+        or load_text is None
+    ):
+        return None
+    if result is None:
+        return []
+    if not isinstance(result, list):
+        return None
+    if not result:
+        return []
+    loaded_texts: dict[str, str | None] = {}
+
+    def _cached_load(target_uri: str) -> str | None:
+        if target_uri not in loaded_texts:
+            loaded_texts[target_uri] = load_text(target_uri)
+        return loaded_texts[target_uri]
+
+    symbols: list[DocumentSymbol | SymbolInformation] = []
+    for item in result:
+        if not isinstance(item, Mapping):
+            return None
+        if "location" in item:
+            flat_symbol = _symbol_information_from_external_payload(
+                item,
+                src_encoding=src_encoding,
+                dst_encoding=dst_encoding,
+                load_text=_cached_load,
+            )
+            if flat_symbol is None:
+                return None
+            symbols.append(flat_symbol)
+        else:
+            doc_text = _cached_load(uri)
+            if doc_text is None:
+                return None
+            hier_symbol = _document_symbol_from_external_payload(
+                item,
+                text=doc_text,
+                src_encoding=src_encoding,
+                dst_encoding=dst_encoding,
+            )
+            if hier_symbol is None:
+                return None
+            symbols.append(hier_symbol)
+    return symbols
+
+
+def workspace_symbols_from_external_payload(
+    result: Any,
+    *,
+    src_encoding: str,
+    dst_encoding: str,
+    load_text: Callable[[str], str | None] | None,
+) -> list[SymbolInformation] | None:
+    """Atomically convert external ``workspace/symbol`` ``SymbolInformation[]`` responses."""
+    if (
+        src_encoding not in SUPPORTED_POSITION_ENCODINGS
+        or dst_encoding not in SUPPORTED_POSITION_ENCODINGS
+        or load_text is None
+    ):
+        return None
+    if result is None:
+        return []
+    if not isinstance(result, list):
+        return None
+    loaded_texts: dict[str, str | None] = {}
+
+    def _cached_load(target_uri: str) -> str | None:
+        if target_uri not in loaded_texts:
+            loaded_texts[target_uri] = load_text(target_uri)
+        return loaded_texts[target_uri]
+
+    symbols: list[SymbolInformation] = []
+    for item in result:
+        converted = _symbol_information_from_external_payload(
+            item,
+            src_encoding=src_encoding,
+            dst_encoding=dst_encoding,
+            load_text=_cached_load,
+        )
+        if converted is None:
+            return None
+        symbols.append(converted)
+    return symbols

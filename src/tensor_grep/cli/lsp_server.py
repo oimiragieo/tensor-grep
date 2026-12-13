@@ -33,6 +33,7 @@ from lsprotocol.types import (
     Location,
     OptionalVersionedTextDocumentIdentifier,
     Position,
+    PrepareRenameDefaultBehavior,
     PrepareRenameParams,
     PrepareRenamePlaceholder,
     Range,
@@ -54,10 +55,13 @@ from tensor_grep.cli.lsp_position_encoding import (
 )
 from tensor_grep.cli.lsp_position_encoding import (
     SUPPORTED_POSITION_ENCODINGS,
+    document_symbols_from_external_payload,
+    locations_from_external_payload,
     provider_position_encoding,
     translate_position,
-    translate_range_dict,
+    translate_prepare_rename_result,
     translate_workspace_edit,
+    workspace_symbols_from_external_payload,
 )
 from tensor_grep.cli.lsp_position_encoding import (
     _codepoint_col_to_utf8 as _codepoint_col_to_utf8,
@@ -509,15 +513,6 @@ def _word_range_at_position(
     )
 
 
-def _symbol_and_range_for_position(
-    ls: TensorGrepLSPServer,
-    uri: str,
-    position: Position,
-) -> tuple[str, Range] | None:
-    # audit B13: pass ls so that position encoding is honoured.
-    return _word_range_at_position(_document_text(ls, uri), position, ls)
-
-
 def _kind_to_symbol_kind(kind: str) -> SymbolKind:
     normalized = kind.lower()
     if normalized == "class":
@@ -623,122 +618,6 @@ def _external_document_text_loader(
     return _load
 
 
-def _location_from_external_payload(
-    entry: dict[str, Any],
-    *,
-    src_encoding: str | None = None,
-    dst_encoding: str | None = None,
-    load_text: Callable[[str], str | None] | None = None,
-) -> Location | None:
-    try:
-        uri = str(entry["uri"])
-        payload_range = dict(entry["range"])
-        if src_encoding is not None and dst_encoding is not None:
-            if (
-                src_encoding not in SUPPORTED_POSITION_ENCODINGS
-                or dst_encoding not in SUPPORTED_POSITION_ENCODINGS
-            ):
-                return None
-            if src_encoding != dst_encoding:
-                if load_text is None:
-                    return None
-                text = load_text(uri)
-                if text is None:
-                    return None
-                translated = translate_range_dict(
-                    payload_range, text, src_encoding=src_encoding, dst_encoding=dst_encoding
-                )
-                if translated is None:
-                    return None
-                payload_range = translated
-        payload_start = dict(payload_range["start"])
-        payload_end = dict(payload_range["end"])
-        return Location(
-            uri=uri,
-            range=Range(
-                start=Position(
-                    line=int(payload_start["line"]), character=int(payload_start["character"])
-                ),
-                end=Position(
-                    line=int(payload_end["line"]), character=int(payload_end["character"])
-                ),
-            ),
-        )
-    except Exception:
-        return None
-
-
-def _document_symbol_from_external_payload(
-    current: Any,
-    *,
-    text: str | None,
-    src_encoding: str,
-    dst_encoding: str,
-) -> DocumentSymbol | None:
-    if not isinstance(current, dict):
-        return None
-    raw_range = current.get("range")
-    raw_selection = current.get("selectionRange")
-    if not isinstance(raw_range, dict) or not isinstance(raw_selection, dict):
-        return None
-    if src_encoding != dst_encoding:
-        if text is None:
-            return None
-        payload_range = translate_range_dict(
-            raw_range, text, src_encoding=src_encoding, dst_encoding=dst_encoding
-        )
-        payload_selection = translate_range_dict(
-            raw_selection, text, src_encoding=src_encoding, dst_encoding=dst_encoding
-        )
-        if payload_range is None or payload_selection is None:
-            return None
-    else:
-        payload_range = dict(raw_range)
-        payload_selection = dict(raw_selection)
-    start_pos = payload_range.get("start")
-    end_pos = payload_range.get("end")
-    sel_start = payload_selection.get("start")
-    sel_end = payload_selection.get("end")
-    if not (
-        isinstance(start_pos, dict)
-        and isinstance(end_pos, dict)
-        and isinstance(sel_start, dict)
-        and isinstance(sel_end, dict)
-    ):
-        return None
-    raw_children = current.get("children")
-    children: list[DocumentSymbol] | None = None
-    if isinstance(raw_children, list) and raw_children:
-        converted_children = [
-            converted
-            for child in raw_children
-            if (
-                converted := _document_symbol_from_external_payload(
-                    child,
-                    text=text,
-                    src_encoding=src_encoding,
-                    dst_encoding=dst_encoding,
-                )
-            )
-            is not None
-        ]
-        children = converted_children or None
-    return DocumentSymbol(
-        name=str(current.get("name", "")),
-        kind=_kind_to_symbol_kind(str(current.get("kind", "symbol"))),
-        range=Range(
-            start=Position(line=int(start_pos["line"]), character=int(start_pos["character"])),
-            end=Position(line=int(end_pos["line"]), character=int(end_pos["character"])),
-        ),
-        selection_range=Range(
-            start=Position(line=int(sel_start["line"]), character=int(sel_start["character"])),
-            end=Position(line=int(sel_end["line"]), character=int(sel_end["character"])),
-        ),
-        detail=str(current.get("detail", "")) or None,
-        children=children,
-    )
-
-
 def _run_external_lsp_operation(
     client: Any,
     operation: Callable[[], Any],
@@ -754,48 +633,42 @@ def _run_external_lsp_operation(
     )
 
 
-def _document_symbols_for_uri(ls: TensorGrepLSPServer, uri: str) -> list[DocumentSymbol]:
+def _document_symbols_for_uri(
+    ls: TensorGrepLSPServer, uri: str
+) -> list[DocumentSymbol | SymbolInformation]:
     if ls.provider_mode != "native":
         deadline_monotonic = repo_map._lsp_operation_deadline()
         client = _external_client_for_uri(ls, uri, deadline_monotonic=deadline_monotonic)
-        provider_enc = provider_position_encoding(client) if client is not None else None
-        dst_encoding = ls._position_encoding
-        if (
-            client is not None
-            and provider_enc is not None
-            and dst_encoding in SUPPORTED_POSITION_ENCODINGS
-        ):
-            try:
-                external_result = _run_external_lsp_operation(
-                    client,
-                    lambda: client.request(
-                        "textDocument/documentSymbol", {"textDocument": {"uri": uri}}
-                    ),
-                    deadline_monotonic=deadline_monotonic,
-                )
-            except LSPTransportError:
-                external_result = None
-            if isinstance(external_result, list):
-                doc_text: str | None = None
-                if provider_enc != dst_encoding:
-                    doc_text = _external_document_text_loader(ls, _resolve_workspace_root(ls, uri))(
-                        uri
+        if client is not None:
+            provider_enc = provider_position_encoding(client)
+            dst_encoding = ls._position_encoding
+            if provider_enc is None or dst_encoding not in SUPPORTED_POSITION_ENCODINGS:
+                if ls.provider_mode == "lsp":
+                    return []
+            else:
+                try:
+                    external_result = _run_external_lsp_operation(
+                        client,
+                        lambda: client.request(
+                            "textDocument/documentSymbol", {"textDocument": {"uri": uri}}
+                        ),
+                        deadline_monotonic=deadline_monotonic,
                     )
-                if provider_enc == dst_encoding or doc_text is not None:
-                    external_symbols = [
-                        converted
-                        for current in external_result
-                        if (
-                            converted := _document_symbol_from_external_payload(
-                                current,
-                                text=doc_text,
-                                src_encoding=provider_enc,
-                                dst_encoding=dst_encoding,
-                            )
-                        )
-                        is not None
-                    ]
-                    if external_symbols:
+                except LSPTransportError:
+                    external_result = None
+                else:
+                    load_text = _external_document_text_loader(ls, _resolve_workspace_root(ls, uri))
+                    external_symbols = document_symbols_from_external_payload(
+                        external_result,
+                        uri=uri,
+                        src_encoding=provider_enc,
+                        dst_encoding=dst_encoding,
+                        load_text=load_text,
+                    )
+                    if external_symbols is None:
+                        if ls.provider_mode == "lsp":
+                            return []
+                    elif external_symbols:
                         return external_symbols
     path = _uri_to_path(uri)
     current_repo_map = _get_repo_map(ls, uri)
@@ -805,7 +678,7 @@ def _document_symbols_for_uri(ls: TensorGrepLSPServer, uri: str) -> list[Documen
         if str(Path(str(current.get("file", ""))).resolve()) == str(path)
     ]
     symbols.sort(key=lambda item: (int(item.get("line", 0)), str(item.get("name", ""))))
-    native_symbols: list[DocumentSymbol] = []
+    native_symbols: list[DocumentSymbol | SymbolInformation] = []
     for current in symbols:
         location = _location_from_entry(current)
         native_symbols.append(
@@ -864,50 +737,36 @@ def _workspace_symbols(
             client = _external_client_for_uri(
                 ls, effective_hint, deadline_monotonic=deadline_monotonic
             )
-            provider_enc = provider_position_encoding(client) if client is not None else None
-            dst_encoding = ls._position_encoding
-            if (
-                client is not None
-                and provider_enc is not None
-                and dst_encoding in SUPPORTED_POSITION_ENCODINGS
-            ):
-                try:
-                    result = _run_external_lsp_operation(
-                        client,
-                        lambda: client.request("workspace/symbol", {"query": query}),
-                        deadline_monotonic=deadline_monotonic,
-                    )
-                except LSPTransportError:
-                    result = None
-                if isinstance(result, list):
-                    load_text = _external_document_text_loader(
-                        ls, _resolve_workspace_root(ls, effective_hint)
-                    )
-                    external_symbols: list[SymbolInformation] = []
-                    for current in result:
-                        if not isinstance(current, dict):
-                            continue
-                        location_payload = current.get("location")
-                        if not isinstance(location_payload, dict):
-                            continue
-                        resolved = _location_from_external_payload(
-                            location_payload,
+            if client is not None:
+                provider_enc = provider_position_encoding(client)
+                dst_encoding = ls._position_encoding
+                if provider_enc is None or dst_encoding not in SUPPORTED_POSITION_ENCODINGS:
+                    if ls.provider_mode == "lsp":
+                        return []
+                else:
+                    try:
+                        result = _run_external_lsp_operation(
+                            client,
+                            lambda: client.request("workspace/symbol", {"query": query}),
+                            deadline_monotonic=deadline_monotonic,
+                        )
+                    except LSPTransportError:
+                        result = None
+                    else:
+                        load_text = _external_document_text_loader(
+                            ls, _resolve_workspace_root(ls, effective_hint)
+                        )
+                        external_symbols = workspace_symbols_from_external_payload(
+                            result,
                             src_encoding=provider_enc,
                             dst_encoding=dst_encoding,
                             load_text=load_text,
                         )
-                        if resolved is None:
-                            continue
-                        external_symbols.append(
-                            SymbolInformation(
-                                name=str(current.get("name", "")),
-                                kind=_kind_to_symbol_kind(str(current.get("kind", "symbol"))),
-                                location=resolved,
-                                container_name=str(current.get("containerName", "")) or None,
-                            )
-                        )
-                    if external_symbols:
-                        return external_symbols
+                        if external_symbols is None:
+                            if ls.provider_mode == "lsp":
+                                return []
+                        elif external_symbols:
+                            return external_symbols
     repo_root = _resolve_workspace_root(ls, path_hint)
     if repo_root is None:
         return []
@@ -970,7 +829,7 @@ def _external_locations_for_position(
         else None
     )
     if provider_enc is None or outgoing_pos is None:
-        return native_locations
+        return [] if ls.provider_mode == "lsp" else native_locations
     params: dict[str, Any] = {
         "textDocument": {"uri": uri},
         "position": {"line": outgoing_pos[0], "character": outgoing_pos[1]},
@@ -985,18 +844,14 @@ def _external_locations_for_position(
     except LSPTransportError:
         return native_locations
     load_text = _external_document_text_loader(ls, _resolve_workspace_root(ls, uri))
-    entries = [result] if isinstance(result, dict) else result if isinstance(result, list) else []
-    external_locations = [
-        loc
-        for current in entries
-        if isinstance(current, dict)
-        and (
-            loc := _location_from_external_payload(
-                current, src_encoding=provider_enc, dst_encoding=dst_encoding, load_text=load_text
-            )
-        )
-        is not None
-    ]
+    external_locations = locations_from_external_payload(
+        result,
+        src_encoding=provider_enc,
+        dst_encoding=dst_encoding,
+        load_text=load_text,
+    )
+    if external_locations is None:
+        return [] if ls.provider_mode == "lsp" else native_locations
     if ls.provider_mode == "lsp":
         return external_locations or native_locations
     deduped: dict[tuple[str, int, int, int, int], Location] = {}
@@ -1361,14 +1216,57 @@ def _resolve_native_rename_plan(
 def prepare_rename(
     ls: TensorGrepLSPServer,
     params: PrepareRenameParams,
-) -> PrepareRenamePlaceholder | None:
+) -> Range | PrepareRenamePlaceholder | PrepareRenameDefaultBehavior | None:
     """Return the renamable symbol range under the cursor."""
+    snapshot: (
+        tuple[Path, dict[str, ConfinedDocument], ConfinedDocument, str, int, tuple[int, int]] | None
+    ) = None
     if ls.provider_mode != "native":
-        resolved = _symbol_and_range_for_position(ls, params.text_document.uri, params.position)
-        if resolved is None:
+        snapshot = _resolve_target_rename_snapshot(ls, params.text_document.uri, params.position)
+        if snapshot is None:
             return None
-        return PrepareRenamePlaceholder(range=resolved[1], placeholder=resolved[0])
-    resolved_plan = _resolve_native_rename_plan(ls, params.text_document.uri, params.position)
+        deadline_monotonic = repo_map._lsp_operation_deadline()
+        client = _external_client_for_uri(
+            ls, params.text_document.uri, deadline_monotonic=deadline_monotonic
+        )
+        if client is not None:
+            provider_enc = provider_position_encoding(client)
+            outgoing_pos = (
+                translate_position(
+                    snapshot[2].text,
+                    params.position.line,
+                    params.position.character,
+                    src_encoding=ls._position_encoding,
+                    dst_encoding=provider_enc,
+                )
+                if provider_enc is not None
+                else None
+            )
+            if provider_enc is None or outgoing_pos is None:
+                return None
+            try:
+                result = _run_external_lsp_operation(
+                    client,
+                    lambda: client.request(
+                        "textDocument/prepareRename",
+                        {
+                            "textDocument": {"uri": params.text_document.uri},
+                            "position": {"line": outgoing_pos[0], "character": outgoing_pos[1]},
+                        },
+                    ),
+                    deadline_monotonic=deadline_monotonic,
+                )
+            except LSPTransportError:
+                return None
+            return translate_prepare_rename_result(
+                result,
+                snapshot[2].text,
+                src_encoding=provider_enc,
+                dst_encoding=ls._position_encoding,
+            )
+    resolved_plan = _resolve_native_rename_plan(
+        ls, params.text_document.uri, params.position, snapshot=snapshot
+    )
     if resolved_plan is None:
         return None
     _plan, target_doc, symbol, req_line, (start_cp, end_cp) = resolved_plan
@@ -1393,7 +1291,9 @@ def rename(ls: TensorGrepLSPServer, params: RenameParams) -> WorkspaceEdit | Non
 
 
 @server.feature(TEXT_DOCUMENT_DOCUMENT_SYMBOL)  # type: ignore
-def document_symbol(ls: TensorGrepLSPServer, params: DocumentSymbolParams) -> list[DocumentSymbol]:
+def document_symbol(
+    ls: TensorGrepLSPServer, params: DocumentSymbolParams
+) -> list[DocumentSymbol | SymbolInformation]:
     """Return document symbols for the current file."""
     return _document_symbols_for_uri(ls, params.text_document.uri)
 
