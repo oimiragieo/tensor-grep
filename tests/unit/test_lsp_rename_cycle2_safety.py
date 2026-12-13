@@ -1800,3 +1800,76 @@ def test_c2_b4_r4_php_rename_and_prepare_from_differently_cased_call(tmp_path: P
     )
     assert isinstance(prepared, PrepareRenamePlaceholder)
     assert prepared.placeholder == "OLD"
+
+
+def test_c2_b4_r5_closed_world_rejects_non_generic_binders_across_languages(tmp_path: Path) -> None:
+    cases = [
+        (
+            "ts_mapped.ts",
+            "class old {}\ntype X<T> = { [old in keyof T]: T[old] };\nconst x = new old();\n",
+            [
+                {"line": 1, "kind": "class"},
+                {"line": 2, "kind": "reference"},
+                {"line": 3, "kind": "reference"},
+            ],
+        ),
+        (
+            "ts_infer.ts",
+            "class old {}\ntype Y<T> = T extends infer old ? old : never;\nconst x = new old();\n",
+            [
+                {"line": 1, "kind": "class"},
+                {"line": 2, "kind": "reference"},
+                {"line": 3, "kind": "reference"},
+            ],
+        ),
+        (
+            "JavaInst.java",
+            "class A {\n  static void old() {}\n  void f(Object x) {\n    if (x instanceof String old) { System.out.println(old); }\n    old();\n  }\n}\n",
+            [
+                {"line": 2, "kind": "function"},
+                {"line": 4, "kind": "reference"},
+                {"line": 5, "kind": "reference"},
+            ],
+        ),
+        (
+            "CsCatch.cs",
+            "class A {\n  static void old() {}\n  void F() {\n    try {} catch (System.Exception old) { System.Console.WriteLine(old); }\n    old();\n  }\n}\n",
+            [
+                {"line": 2, "kind": "function"},
+                {"line": 4, "kind": "reference"},
+                {"line": 5, "kind": "reference"},
+            ],
+        ),
+        (
+            "CsDeclPat.cs",
+            "class A {\n  static void old() {}\n  void F(object x) {\n    if (x is string old) { System.Console.WriteLine(old); }\n    old();\n  }\n}\n",
+            [
+                {"line": 2, "kind": "function"},
+                {"line": 4, "kind": "reference"},
+                {"line": 5, "kind": "reference"},
+            ],
+        ),
+        (
+            "go_switch.go",
+            "package p\nfunc old() {}\nfunc f(x any) {\n    switch old := x.(type) { case int: _ = old }\n    old()\n}\n",
+            [
+                {"line": 2, "kind": "function"},
+                {"line": 4, "kind": "reference"},
+                {"line": 5, "kind": "reference"},
+            ],
+        ),
+    ]
+    for filename, src, entries in cases:
+        assert (
+            lsp_rename_spans.extract_verified_file_symbol_spans(
+                src, str(tmp_path / filename), "old", entries, new_name="fresh"
+            )
+            is None
+        ), f"expected None for non-generic binder case {filename}"
+
+    # Positive control: valid TS class rename with type annotation and `new` construction succeeds.
+    ts_ok = "class old {}\nconst x: old = new old();\n"
+    ws_ok = tmp_path / "ts_cls_ok"
+    ws_ok.mkdir()
+    applied = _rename(ws_ok, {"app.ts": ts_ok}, ("app.ts", 0, 6), "fresh", language_id="javascript")
+    assert applied["app.ts"] == "class fresh {}\nconst x: fresh = new fresh();\n"

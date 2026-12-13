@@ -141,6 +141,47 @@ _TS_MEMBER_PARENTS = frozenset(
 _TS_JSX_TAG_PARENTS = frozenset(
     "jsx_opening_element jsx_closing_element jsx_self_closing_element".split()
 )
+_TS_SAFE_REF_PARENTS = frozenset(
+    "arguments argument_list expression_statement return_statement yield_expression "
+    "await_expression throw_statement parenthesized_expression unary_expression "
+    "binary_expression logical_expression conditional_expression ternary_expression "
+    "array array_initializer tuple_expression sequence_expression spread_element "
+    "template_substitution interpolation embedded_expression subscript_expression "
+    "index_expression type_annotation type_arguments extends_clause implements_clause "
+    "superclass super_interfaces type_bound constraint default_type type_constraint "
+    "trait_bounds block".split()
+)
+_TS_SAFE_REF_BY_FIELD: dict[str, str] = {
+    "call_expression": "function",
+    "function_call_expression": "function",
+    "invocation_expression": "function",
+    "new_expression": "constructor",
+    "object_creation_expression": "type",
+    "variable_declarator": "value",
+    "init_declarator": "value",
+    "let_declaration": "value",
+    "pair": "value",
+    "field_initializer": "value",
+    "assignment_expression": "right",
+    "augmented_assignment_expression": "right",
+    "assignment_pattern": "right",
+    "member_expression": "object",
+    "field_expression": "value",
+    "selector_expression": "operand",
+    "field_access": "object",
+    "member_access_expression": "expression",
+    "arrow_function": "body",
+    "closure_expression": "body",
+    "if_statement": "condition",
+    "while_statement": "condition",
+    "for_in_statement": "right",
+    "for_expression": "value",
+    "for_range_loop": "right",
+    "cast_expression": "value",
+    "generic_type": "type",
+    "pointer_expression": "argument",
+    "reference_expression": "value",
+}
 _TS_NODE_TYPES = _TS_BINDING_NODE_TYPES | _TS_MEMBER_NODE_TYPES | _TS_AMBIGUOUS_SHORTHAND_NODE_TYPES
 _JS_TS_IDENT_RE = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*")
 _TS_INTERPOLATION_ANCESTORS = frozenset(
@@ -360,6 +401,37 @@ def _ts_is_declaration_site(node: Any) -> bool:
     return False
 
 
+def _ts_is_safe_ref_site(node: Any, parent: Any, parent_type: str) -> bool:
+    """Closed-world allowlist of unambiguous value/type reference positions (fail closed otherwise)."""
+    if parent is None:
+        return False
+    if parent_type in _TS_SAFE_REF_PARENTS:
+        return True
+    if parent_type == "argument":
+        return bool(parent.child_by_field_name("name") != node)
+    if parent_type == "method_invocation":
+        return bool(
+            parent.child_by_field_name("object") is None
+            and parent.child_by_field_name("name") == node
+        )
+    if parent_type in _TS_JSX_TAG_PARENTS:
+        return bool(parent.child_by_field_name("name") == node)
+    if parent_type == "expression_list":
+        gp = getattr(parent, "parent", None)
+        gp_type = str(getattr(gp, "type", "")) if gp is not None else ""
+        if gp is None:
+            return False
+        if gp_type == "return_statement":
+            return True
+        if gp_type in {"assignment_statement", "short_var_declaration"}:
+            return bool(gp.child_by_field_name("right") == parent)
+        if gp_type in {"var_spec", "const_spec"}:
+            return bool(gp.child_by_field_name("value") == parent)
+        return False
+    req_field = _TS_SAFE_REF_BY_FIELD.get(parent_type)
+    return req_field is not None and node in parent.children_by_field_name(req_field)
+
+
 def _is_valid_ts_target_name(file_path: str, new_name: str) -> bool:
     if not new_name or any(ch.isspace() for ch in new_name):
         return False
@@ -516,10 +588,14 @@ def _classify_tree_sitter_symbol(
         elif parent_type in _TS_AMBIGUOUS_PARENT_TYPES or parent_type in _TS_USE_NODES:
             ambiguous = True
         elif node_type in _TS_BINDING_NODE_TYPES:
-            binding_spans.setdefault(start_row, []).append((start_cp, end_cp))
             if _ts_is_declaration_site(node):
                 declaration_count += 1
                 ambiguous = ambiguous or declaration_count > 1
+                binding_spans.setdefault(start_row, []).append((start_cp, end_cp))
+            elif _ts_is_safe_ref_site(node, parent, parent_type):
+                binding_spans.setdefault(start_row, []).append((start_cp, end_cp))
+            else:
+                ambiguous = True
     if (
         check_new
         and not ambiguous
