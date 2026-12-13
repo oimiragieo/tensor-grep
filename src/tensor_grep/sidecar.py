@@ -282,10 +282,12 @@ def _classify_payload(args: Sequence[str], payload: dict[str, Any] | None) -> tu
                 raise IsADirectoryError(f"Is a directory: '{source_path}'")
             if not target_path.is_file():
                 raise OSError(f"Not a regular file: '{source_path}'")
+            is_gzip = str(target_path).lower().endswith(".gz")
+            reader = FallbackReader(max_bytes=_CLASSIFY_MAX_DECOMPRESSED_BYTES if is_gzip else None)
             budgeted_lines, line_budget = _read_budgeted_classify_lines(
-                FallbackReader().read_lines(str(target_path)),
+                reader.read_lines(str(target_path)),
                 max_lines,
-                is_gzip=str(target_path).lower().endswith(".gz"),
+                is_gzip=is_gzip,
             )
         except (gzip.BadGzipFile, zlib.error, EOFError, OSError) as exc:
             return "", f"failed to read classify input: {exc}\n", 1

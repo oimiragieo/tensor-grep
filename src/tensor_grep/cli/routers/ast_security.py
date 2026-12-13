@@ -174,6 +174,7 @@ def classify(
     """Run log classification with local heuristics or an explicit cyBERT provider."""
     import json
 
+    from tensor_grep import sidecar as _sidecar
     from tensor_grep.io.reader_fallback import FallbackReader
     from tensor_grep.sidecar import (
         _apply_classify_line_budget,
@@ -238,7 +239,10 @@ def classify(
             raise typer.Exit(1)
 
         source_path = file_path
-        reader = FallbackReader()
+        is_gzip = str(classify_path).lower().endswith(".gz")
+        reader = FallbackReader(
+            max_bytes=_sidecar._CLASSIFY_MAX_DECOMPRESSED_BYTES if is_gzip else None
+        )
         try:
             if classify_path.is_dir():
                 raise IsADirectoryError(f"Is a directory: '{file_path}'")
@@ -247,7 +251,7 @@ def classify(
             budgeted_lines, line_budget = _read_budgeted_classify_lines(
                 reader.read_lines(str(classify_path)),
                 max_lines,
-                is_gzip=str(classify_path).lower().endswith(".gz"),
+                is_gzip=is_gzip,
             )
         except (gzip.BadGzipFile, zlib.error, EOFError, OSError) as exc:
             typer.echo(f"failed to read classify input: {exc}", err=True)

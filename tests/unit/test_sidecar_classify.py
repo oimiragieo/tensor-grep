@@ -857,3 +857,49 @@ def test_sidecar_and_cli_classify_tilde_expansion_and_empty_file_parity(
     cli_empty = CliRunner().invoke(app, ["classify", "--format", "json", "--", str(empty_file)])
     assert cli_empty.exit_code == 1
     assert "no content to classify (input is empty)" in cli_empty.stderr
+
+
+def test_sidecar_and_cli_classify_bounds_raw_gzip_bytes_before_line_materialization(
+    monkeypatch, tmp_path
+) -> None:
+    import gzip
+
+    from tensor_grep import sidecar
+    from tensor_grep.cli.main import app
+
+    monkeypatch.delenv("TENSOR_GREP_CLASSIFY_PROVIDER", raising=False)
+    monkeypatch.setattr(sidecar, "_CLASSIFY_MAX_DECOMPRESSED_BYTES", 1024)
+
+    # Positive control: 1020 raw CRLF bytes (<= 1024) succeeds.
+    ok_gz = tmp_path / "ok_crlf.log.gz"
+    ok_gz.write_bytes(gzip.compress(b"A\r\n" * 340))
+    ok_out, ok_err, ok_rc = sidecar._classify_payload(
+        ["--format=json", "--max-lines=0", "--", str(ok_gz)],
+        None,
+    )
+    assert ok_rc == 0, ok_err
+    assert len(json.loads(ok_out)["classifications"]) == 340
+
+    # No-newline gzip (2048 raw bytes > 1024) must fail before materializing the full line.
+    single_line_gz = tmp_path / "single_line.log.gz"
+    single_line_gz.write_bytes(gzip.compress(b"A" * 2048))
+    # CRLF gzip (1050 raw bytes > 1024, even though LF-normalized is 700 bytes <= 1024).
+    crlf_over_gz = tmp_path / "crlf_over.log.gz"
+    crlf_over_gz.write_bytes(gzip.compress(b"A\r\n" * 350))
+
+    for bad_gz in (single_line_gz, crlf_over_gz):
+        sc_out, sc_err, sc_rc = sidecar._classify_payload(
+            ["--format=json", "--max-lines=0", "--", str(bad_gz)],
+            None,
+        )
+        assert sc_out == ""
+        assert sc_rc == 1
+        assert sc_err.startswith("failed to read classify input:")
+        assert "1024 bytes" in sc_err
+
+        cli_res = CliRunner().invoke(
+            app, ["classify", "--format", "json", "--max-lines", "0", "--", str(bad_gz)]
+        )
+        assert cli_res.exit_code == 1
+        assert cli_res.stderr.startswith("failed to read classify input:")
+        assert "1024 bytes" in cli_res.stderr

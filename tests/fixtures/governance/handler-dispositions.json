@@ -2601,7 +2601,7 @@
   },
   {
     "module": "sidecar.py",
-    "lineno": 160,
+    "lineno": 163,
     "enclosing_symbol": "_classify_lines_with_metadata",
     "handler_index_within_symbol": 0,
     "category": "LOGGED-DEGRADE",
@@ -2611,7 +2611,7 @@
   },
   {
     "module": "sidecar.py",
-    "lineno": 530,
+    "lineno": 537,
     "enclosing_symbol": "_gpu_search",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2621,7 +2621,7 @@
   },
   {
     "module": "sidecar.py",
-    "lineno": 601,
+    "lineno": 608,
     "enclosing_symbol": "main",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
