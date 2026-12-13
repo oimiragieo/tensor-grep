@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import ast
 import tokenize
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, field
 from typing import Any
 
 from tensor_grep.cli.diff_impact_refs import _attribute_path
@@ -255,6 +256,89 @@ def _collect_class_stmt_named_exprs(stmt: ast.stmt) -> set[str]:
     return named
 
 
+def _collect_stmt_own_bindings(
+    stmt: ast.stmt,
+    *,
+    include_imports: bool,
+    include_defs: bool = True,
+) -> tuple[list[str], set[str], list[ast.stmt]]:
+    """Return (bound_names, globals_declared, child_stmts) for one statement."""
+    names: list[str] = []
+    walrus: set[str] = set()
+    globals_declared: set[str] = set()
+    children: list[ast.stmt] = []
+    if isinstance(stmt, ast.Global):
+        globals_declared.update(stmt.names)
+    elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        _collect_def_or_class_header_named_exprs(stmt, walrus)
+        if include_defs:
+            names.append(stmt.name)
+    elif isinstance(stmt, ast.Assign):
+        for target in stmt.targets:
+            names.extend(_target_names(target))
+        _collect_named_exprs(stmt.value, walrus)
+    elif isinstance(stmt, ast.AnnAssign):
+        names.extend(_target_names(stmt.target))
+        _collect_named_exprs(stmt.annotation, walrus)
+        if stmt.value is not None:
+            _collect_named_exprs(stmt.value, walrus)
+    elif isinstance(stmt, ast.AugAssign):
+        names.extend(_target_names(stmt.target))
+        _collect_named_exprs(stmt.value, walrus)
+    elif isinstance(stmt, ast.Delete):
+        for target in stmt.targets:
+            names.extend(_target_names(target))
+    elif isinstance(stmt, ast.Import):
+        if include_imports:
+            for alias in stmt.names:
+                names.append(alias.asname if alias.asname is not None else alias.name.split(".")[0])
+    elif isinstance(stmt, ast.ImportFrom):
+        if include_imports:
+            for alias in stmt.names:
+                if alias.name != "*":
+                    names.append(alias.asname if alias.asname is not None else alias.name)
+    elif isinstance(stmt, (ast.If, ast.While)):
+        _collect_named_exprs(stmt.test, walrus)
+        children.extend(stmt.body)
+        children.extend(stmt.orelse)
+    elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+        names.extend(_target_names(stmt.target))
+        _collect_named_exprs(stmt.iter, walrus)
+        children.extend(stmt.body)
+        children.extend(stmt.orelse)
+    elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+        for item in stmt.items:
+            _collect_named_exprs(item.context_expr, walrus)
+            if item.optional_vars is not None:
+                names.extend(_target_names(item.optional_vars))
+        children.extend(stmt.body)
+    elif isinstance(stmt, _TRY_TYPES):
+        children.extend(stmt.body)
+        children.extend(stmt.orelse)
+        children.extend(stmt.finalbody)
+        for handler in stmt.handlers:
+            if handler.name:
+                names.append(handler.name)
+            if handler.type is not None:
+                _collect_named_exprs(handler.type, walrus)
+            children.extend(handler.body)
+    elif _MATCH_TYPE and isinstance(stmt, _MATCH_TYPE):
+        _collect_named_exprs(stmt.subject, walrus)
+        for case in stmt.cases:
+            names.extend(_pattern_capture_names(case.pattern))
+            if case.guard is not None:
+                _collect_named_exprs(case.guard, walrus)
+            children.extend(case.body)
+    elif _TYPE_ALIAS_TYPE and isinstance(stmt, _TYPE_ALIAS_TYPE):
+        name_node = getattr(stmt, "name", None)
+        if isinstance(name_node, ast.Name):
+            names.append(name_node.id)
+    else:
+        _collect_named_exprs(stmt, walrus)
+    names.extend(walrus)
+    return names, globals_declared, children
+
+
 def _collect_direct_body_bindings(
     stmts: list[ast.stmt],
     *,
@@ -267,76 +351,30 @@ def _collect_direct_body_bindings(
     pending: list[ast.stmt] = list(stmts)
     while pending:
         stmt = pending.pop()
-        if isinstance(stmt, ast.Global):
-            globals_declared.update(stmt.names)
-        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            _collect_def_or_class_header_named_exprs(stmt, bound)
-            if include_defs:
-                bound.add(stmt.name)
-        elif isinstance(stmt, ast.Assign):
-            for target in stmt.targets:
-                bound.update(_target_names(target))
-            _collect_named_exprs(stmt.value, bound)
-        elif isinstance(stmt, ast.AnnAssign):
-            bound.update(_target_names(stmt.target))
-            if stmt.value is not None:
-                _collect_named_exprs(stmt.value, bound)
-        elif isinstance(stmt, ast.AugAssign):
-            bound.update(_target_names(stmt.target))
-            _collect_named_exprs(stmt.value, bound)
-        elif isinstance(stmt, ast.Delete):
-            for target in stmt.targets:
-                bound.update(_target_names(target))
-        elif isinstance(stmt, ast.Import):
-            if include_imports:
-                for alias in stmt.names:
-                    bound.add(
-                        alias.asname if alias.asname is not None else alias.name.split(".")[0]
-                    )
-        elif isinstance(stmt, ast.ImportFrom):
-            if include_imports:
-                for alias in stmt.names:
-                    if alias.name != "*":
-                        bound.add(alias.asname if alias.asname is not None else alias.name)
-        elif isinstance(stmt, (ast.If, ast.While)):
-            _collect_named_exprs(stmt.test, bound)
-            pending.extend(stmt.body)
-            pending.extend(stmt.orelse)
-        elif isinstance(stmt, (ast.For, ast.AsyncFor)):
-            bound.update(_target_names(stmt.target))
-            _collect_named_exprs(stmt.iter, bound)
-            pending.extend(stmt.body)
-            pending.extend(stmt.orelse)
-        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
-            for item in stmt.items:
-                _collect_named_exprs(item.context_expr, bound)
-                if item.optional_vars is not None:
-                    bound.update(_target_names(item.optional_vars))
-            pending.extend(stmt.body)
-        elif isinstance(stmt, _TRY_TYPES):
-            pending.extend(stmt.body)
-            pending.extend(stmt.orelse)
-            pending.extend(stmt.finalbody)
-            for handler in stmt.handlers:
-                if handler.name:
-                    bound.add(handler.name)
-                if handler.type is not None:
-                    _collect_named_exprs(handler.type, bound)
-                pending.extend(handler.body)
-        elif _MATCH_TYPE and isinstance(stmt, _MATCH_TYPE):
-            _collect_named_exprs(stmt.subject, bound)
-            for case in stmt.cases:
-                bound.update(_pattern_capture_names(case.pattern))
-                if case.guard is not None:
-                    _collect_named_exprs(case.guard, bound)
-                pending.extend(case.body)
-        elif _TYPE_ALIAS_TYPE and isinstance(stmt, _TYPE_ALIAS_TYPE):
-            name_node = getattr(stmt, "name", None)
-            if isinstance(name_node, ast.Name):
-                bound.add(name_node.id)
-        else:
-            _collect_named_exprs(stmt, bound)
+        names, stmt_globals, children = _collect_stmt_own_bindings(
+            stmt, include_imports=include_imports, include_defs=include_defs
+        )
+        bound.update(names)
+        globals_declared.update(stmt_globals)
+        pending.extend(children)
     return bound, globals_declared
+
+
+def _collect_module_binding_counts(tree: ast.Module) -> tuple[Counter[str], set[str]]:
+    """Count module-level binding occurrences per name and collect module-level imports."""
+    counts: Counter[str] = Counter()
+    imported: set[str] = set()
+    pending: list[ast.stmt] = list(tree.body)
+    while pending:
+        stmt = pending.pop()
+        names, _, children = _collect_stmt_own_bindings(
+            stmt, include_imports=True, include_defs=True
+        )
+        counts.update(names)
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            imported.update(names)
+        pending.extend(children)
+    return counts, imported
 
 
 def _iter_module_level_stmts(tree: ast.Module) -> list[ast.stmt]:
@@ -624,6 +662,7 @@ class _ModuleBindingState:
     target_dotted_modules: set[tuple[str, ...]]
     disjoint_module_aliases: set[str]
     ambiguous_module_aliases: set[str]
+    tracked_alias_copy_rhs_ids: set[int] = field(default_factory=set)
 
 
 class _ScopedPythonSpanCollector:
@@ -1117,14 +1156,33 @@ class _ScopedPythonSpanCollector:
                         self.lines[line_no][span[0] : span[1]] == self.symbol
                     ):
                         self._add_span(line_no, span)
+            if (
+                isinstance(node.ctx, ast.Load)
+                and node.id in self.binding.target_module_aliases
+                and node.id not in shadowed
+                and id(node) not in self.binding.tracked_alias_copy_rhs_ids
+            ):
+                self.failed = True
             return
         if isinstance(node, ast.Attribute):
-            if node.attr == self.symbol and self._is_verified_target_attr(node.value, shadowed):
-                resolved = _find_python_attr_name_span(node, self.lines, self.tokens, self.symbol)
-                if resolved is None:
+            if (
+                (attr_path := _attribute_path(node)) is not None
+                and attr_path in self.binding.target_dotted_modules
+                and attr_path[0] not in shadowed
+            ):
+                if id(node) not in self.binding.tracked_alias_copy_rhs_ids:
                     self.failed = True
-                    return
-                self._add_span(*resolved)
+                return
+            if self._is_verified_target_attr(node.value, shadowed):
+                if node.attr == self.symbol:
+                    resolved = _find_python_attr_name_span(
+                        node, self.lines, self.tokens, self.symbol
+                    )
+                    if resolved is None:
+                        self.failed = True
+                        return
+                    self._add_span(*resolved)
+                return
             self._walk_expr(node.value, shadowed, base_enclosing)
             return
         for child in ast.iter_child_nodes(node):

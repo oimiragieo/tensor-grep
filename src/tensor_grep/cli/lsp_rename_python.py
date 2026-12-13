@@ -25,6 +25,7 @@ from tensor_grep.cli.diff_impact_refs import (
 )
 from tensor_grep.cli.lsp_rename_python_scopes import (
     _collect_direct_body_bindings,
+    _collect_module_binding_counts,
     _find_python_attr_name_span,
     _find_python_def_name_span,
     _iter_module_level_stmts,
@@ -359,6 +360,63 @@ def _analyze_import_stmt(
     return True
 
 
+def _propagate_module_alias_copies(
+    tree: ast.Module,
+    state: _ModuleBindingState,
+    symbol: str,
+) -> set[str]:
+    if not (state.target_module_aliases or state.target_dotted_modules):
+        return set()
+    binding_counts, imported_names = _collect_module_binding_counts(tree)
+    all_imported = (
+        imported_names
+        | state.target_module_aliases
+        | state.disjoint_module_aliases
+        | state.ambiguous_module_aliases
+    )
+    eligible: list[tuple[list[str], ast.expr]] = []
+    for stmt in tree.body:
+        names: list[str] | None = None
+        value: ast.expr | None = None
+        if isinstance(stmt, ast.Assign) and all(isinstance(t, ast.Name) for t in stmt.targets):
+            names = [t.id for t in stmt.targets if isinstance(t, ast.Name)]
+            value = stmt.value
+        elif (
+            isinstance(stmt, ast.AnnAssign)
+            and isinstance(stmt.target, ast.Name)
+            and stmt.value is not None
+        ):
+            names = [stmt.target.id]
+            value = stmt.value
+        if (
+            names
+            and value is not None
+            and all(n != symbol and n not in all_imported and binding_counts[n] == 1 for n in names)
+        ):
+            eligible.append((names, value))
+
+    alias_copy_target_names: set[str] = set()
+    while True:
+        changed = False
+        for names, value in eligible:
+            if all(n in state.target_module_aliases for n in names):
+                continue
+            is_alias_rhs = isinstance(value, ast.Name) and value.id in state.target_module_aliases
+            is_dotted_rhs = (
+                isinstance(value, ast.Attribute)
+                and (attr_path := _attribute_path(value)) is not None
+                and attr_path in state.target_dotted_modules
+            )
+            if is_alias_rhs or is_dotted_rhs:
+                state.target_module_aliases.update(names)
+                alias_copy_target_names.update(names)
+                state.tracked_alias_copy_rhs_ids.add(id(value))
+                changed = True
+        if not changed:
+            break
+    return alias_copy_target_names
+
+
 def _analyze_module_bindings(
     tree: ast.Module,
     *,
@@ -429,11 +487,17 @@ def _analyze_module_bindings(
         if symbol in non_def_bound:
             return None
 
+    alias_copy_target_names = _propagate_module_alias_copies(tree, state, symbol)
+
     if state.target_bare_bound and (state.disjoint_bare_bound or state.has_disjoint_wildcard):
         return None
     if state.target_module_aliases & state.disjoint_module_aliases:
         return None
-    if state.target_module_aliases & module_bound_names:
+    if (state.target_module_aliases - alias_copy_target_names) & module_bound_names:
+        return None
+    if alias_copy_target_names & (state.disjoint_module_aliases | state.ambiguous_module_aliases):
+        return None
+    if {parts[0] for parts in state.target_dotted_modules if parts} & module_bound_names:
         return None
     if state.ambiguous_module_aliases and _uses_attr_on_names(
         tree, state.ambiguous_module_aliases, symbol

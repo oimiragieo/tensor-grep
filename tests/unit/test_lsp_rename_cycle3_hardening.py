@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +20,7 @@ from lsprotocol.types import (
     TextDocumentEdit,
     TextDocumentIdentifier,
     TextDocumentItem,
+    WorkspaceEdit,
 )
 
 from tensor_grep.cli import lsp_rename_spans, repo_map
@@ -478,3 +481,185 @@ def test_c3_f7_positive_controls_allow_never_gaps_and_unrelated_language_gaps(
     assert edit_go is not None and edit_go.document_changes is not None
     assert isinstance(edit_go.document_changes[0], TextDocumentEdit)
     assert len(edit_go.document_changes[0].edits) == 2
+
+
+def _rename_raw(
+    tmp_path: Path,
+    files: dict[str, str],
+    at: tuple[str, int, int],
+    new_name: str,
+) -> WorkspaceEdit | None:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='demo'\nversion='0.1.0'\n", "utf-8")
+    server = TensorGrepLSPServer("test", "v1")
+    uris: dict[str, str] = {}
+    for name, text in files.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        uris[name], _ = _open_js_or_lang_doc(server, path, "python")
+    target_name, line, character = at
+    return rename(
+        server,
+        RenameParams(
+            text_document=TextDocumentIdentifier(uri=uris[target_name]),
+            position=Position(line=line, character=character),
+            new_name=new_name,
+        ),
+    )
+
+
+def _apply_workspace_edit_text(
+    edit: WorkspaceEdit, files: dict[str, str], tmp_path: Path
+) -> dict[str, str]:
+    uri_to_name = {(tmp_path / name).resolve().as_uri(): name for name in files}
+    results = dict(files)
+    for change in edit.document_changes or []:
+        assert isinstance(change, TextDocumentEdit)
+        name = uri_to_name[change.text_document.uri]
+        lines = results[name].split("\n")
+        for current in sorted(
+            change.edits,
+            key=lambda e: (e.range.start.line, e.range.start.character),
+            reverse=True,
+        ):
+            s, e = current.range.start, current.range.end
+            lines[s.line : e.line + 1] = [
+                lines[s.line][: s.character] + current.new_text + lines[e.line][e.character :]
+            ]
+        results[name] = "\n".join(lines)
+    return results
+
+
+def _run_python_check(run_dir: Path, files: dict[str, str], code: str) -> None:
+    run_dir.mkdir(parents=True, exist_ok=True)
+    for name, text in files.items():
+        target = run_dir / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", code],
+        cwd=str(run_dir),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_c3_f8_tracks_direct_copied_chained_multitarget_annotated_and_dotted_module_aliases(
+    tmp_path: Path,
+) -> None:
+    flat_files = {
+        "provider.py": "def widget(): return 1\ndef other(): return 2\n",
+        "c_copy.py": (
+            "import provider as p\n"
+            "q = p\n"
+            "r = q\n"
+            "def local(q):\n"
+            "    return q.widget()\n"
+            "def run():\n"
+            "    return p.widget() + q.widget() + r.widget() + p.other() + q.other()\n"
+        ),
+        "c_multi.py": (
+            "import provider as p\na = b = p\ndef run():\n    return a.widget() + b.widget()\n"
+        ),
+        "c_ann.py": (
+            "import provider as p\nq: object = p\ndef run():\n    return q.widget() + q.other()\n"
+        ),
+    }
+    flat_ws = tmp_path / "flat"
+    flat_edit = _rename_raw(flat_ws, flat_files, ("provider.py", 0, 4), "renewed")
+    assert flat_edit is not None
+    flat_applied = _apply_workspace_edit_text(flat_edit, flat_files, flat_ws)
+    assert "def renewed(): return 1" in flat_applied["provider.py"]
+    assert (
+        "p.renewed() + q.renewed() + r.renewed() + p.other() + q.other()"
+        in flat_applied["c_copy.py"]
+    )
+    assert "def local(q):\n    return q.widget()" in flat_applied["c_copy.py"]
+    assert "a.renewed() + b.renewed()" in flat_applied["c_multi.py"]
+    assert "q.renewed() + q.other()" in flat_applied["c_ann.py"]
+    _run_python_check(
+        tmp_path / "flat_run",
+        flat_applied,
+        (
+            "import provider, c_copy, c_multi, c_ann\n"
+            "dummy = type('D', (), {'widget': staticmethod(lambda: 99)})()\n"
+            "assert provider.renewed() == 1 and not hasattr(provider, 'widget')\n"
+            "assert c_copy.local(dummy) == 99 and c_copy.run() == 7\n"
+            "assert c_multi.run() == 2 and c_ann.run() == 3\n"
+        ),
+    )
+
+    dotted_files = {
+        "pkg/__init__.py": "",
+        "pkg/provider.py": "def widget(): return 1\ndef other(): return 2\n",
+        "c_dotted.py": (
+            "import pkg.provider\n"
+            "q = pkg.provider\n"
+            "def local(q):\n"
+            "    return q.widget()\n"
+            "def run():\n"
+            "    return pkg.provider.widget() + q.widget() + pkg.provider.other() + q.other()\n"
+        ),
+    }
+    dotted_ws = tmp_path / "dotted"
+    dotted_edit = _rename_raw(dotted_ws, dotted_files, ("pkg/provider.py", 0, 4), "renewed")
+    assert dotted_edit is not None
+    dotted_applied = _apply_workspace_edit_text(dotted_edit, dotted_files, dotted_ws)
+    assert (
+        "pkg.provider.renewed() + q.renewed() + pkg.provider.other() + q.other()"
+        in dotted_applied["c_dotted.py"]
+    )
+    assert "def local(q):\n    return q.widget()" in dotted_applied["c_dotted.py"]
+    _run_python_check(
+        tmp_path / "dotted_run",
+        dotted_applied,
+        (
+            "import c_dotted, pkg.provider\n"
+            "dummy = type('D', (), {'widget': staticmethod(lambda: 99)})()\n"
+            "assert pkg.provider.renewed() == 1 and not hasattr(pkg.provider, 'widget')\n"
+            "assert c_dotted.local(dummy) == 99 and c_dotted.run() == 6\n"
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("case_name", "snippet", "is_dotted"),
+    [
+        ("reassigned", "import provider as p\nq = p\nq = object()\nq.widget()\n", False),
+        ("conditional", "import provider as p\nif True:\n    q = p\nq.widget()\n", False),
+        (
+            "local_alias",
+            "import provider as p\ndef f():\n    q = p\n    return q.widget()\n",
+            False,
+        ),
+        ("container", "import provider as p\nitems = [p]\n", False),
+        ("returned", "import provider as p\ndef f():\n    return p\n", False),
+        ("dotted_escape", "import pkg.provider\ndef use(x): return x\nuse(pkg.provider)\n", True),
+        ("deleted", "import provider as p\nq = p\ndel q\n", False),
+        (
+            "global_alias",
+            "import provider as p\nq = p\ndef f():\n    global q\n    return q.widget()\n",
+            False,
+        ),
+    ],
+)
+def test_c3_f8_refuses_reassigned_conditional_local_or_escaped_module_aliases(
+    tmp_path: Path,
+    case_name: str,
+    snippet: str,
+    is_dotted: bool,
+) -> None:
+    if is_dotted:
+        files = {
+            "pkg/__init__.py": "",
+            "pkg/provider.py": "def widget(): return 1\n",
+            "consumer.py": snippet,
+        }
+        at = ("pkg/provider.py", 0, 4)
+    else:
+        files = {"provider.py": "def widget(): return 1\n", "consumer.py": snippet}
+        at = ("provider.py", 0, 4)
+    assert _rename_raw(tmp_path / case_name, files, at, "renewed") is None
