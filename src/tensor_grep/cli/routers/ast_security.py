@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import sys
+import zlib
 from pathlib import Path
 from typing import cast
 
@@ -234,7 +236,15 @@ def classify(
 
         source_path = file_path
         reader = FallbackReader()
-        lines = list(reader.read_lines(file_path))
+        try:
+            if classify_path.is_dir():
+                raise IsADirectoryError(f"Is a directory: '{file_path}'")
+            if not classify_path.is_file():
+                raise OSError(f"Not a regular file: '{file_path}'")
+            lines = list(reader.read_lines(str(classify_path)))
+        except (gzip.BadGzipFile, zlib.error, EOFError, OSError) as exc:
+            typer.echo(f"failed to read classify input: {exc}", err=True)
+            raise typer.Exit(1) from None
         if not lines:
             sys.exit(1)
 

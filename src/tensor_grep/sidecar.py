@@ -1,17 +1,20 @@
 from __future__ import annotations
 
 import contextlib
+import gzip
 import io
 import json
 import os
 import re
 import sys
 import traceback
+import zlib
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 from tensor_grep.cli.formatters.json_fmt import JSON_OUTPUT_VERSION
+from tensor_grep.io.reader_fallback import FallbackReader
 
 _CLASSIFY_PROVIDER_ENV = "TENSOR_GREP_CLASSIFY_PROVIDER"
 _CYBERT_CLASSIFY_PROVIDERS = {"cybert", "triton"}
@@ -256,18 +259,26 @@ def _classify_payload(args: Sequence[str], payload: dict[str, Any] | None) -> tu
         if isinstance(raw_source_path, str):
             source_path = raw_source_path
 
-    if not isinstance(content, str):
+    if isinstance(content, str):
+        lines = content.splitlines(keepends=True)
+        if content and not lines:
+            lines = [content]
+    else:
         if len(positional_args) != 1:
             return _dispatch_cli("classify", list(args))
         source_path = positional_args[0]
+        target_path = Path(source_path)
         try:
-            content = Path(source_path).read_text(encoding="utf-8", errors="replace")
-        except OSError as exc:
+            if not target_path.exists():
+                raise FileNotFoundError(f"No such file or directory: '{source_path}'")
+            if target_path.is_dir():
+                raise IsADirectoryError(f"Is a directory: '{source_path}'")
+            if not target_path.is_file():
+                raise OSError(f"Not a regular file: '{source_path}'")
+            lines = list(FallbackReader().read_lines(source_path))
+        except (gzip.BadGzipFile, zlib.error, EOFError, OSError) as exc:
             return "", f"failed to read classify input: {exc}\n", 1
 
-    lines = content.splitlines(keepends=True)
-    if content and not lines:
-        lines = [content]
     if not lines:
         # Audit MED: this branch (empty content, e.g. a zero-byte file) previously returned
         # exit 1 with NO stdout AND no stderr — a silent failure, unlike every other

@@ -1,3 +1,4 @@
+import gzip
 import json
 import sys
 import types
@@ -639,3 +640,101 @@ def test_sidecar_and_human_fmt_preserve_line_alignment_after_cybert_filtering(
             ["only one\n"],
             {"truncated": False, "omitted_lines": 0},
         )
+
+
+def test_sidecar_and_python_cli_classify_gzip_parity(monkeypatch, tmp_path) -> None:
+    from tensor_grep.cli.main import app
+    from tensor_grep.sidecar import DEFAULT_CLASSIFY_MAX_LINES, _classify_payload
+
+    monkeypatch.delenv("TENSOR_GREP_CLASSIFY_PROVIDER", raising=False)
+    plain_path = tmp_path / "plain.log"
+    gz_path = tmp_path / "plain.log.gz"
+    plain_path.write_text("ERROR hello world\n", encoding="utf-8")
+    gz_path.write_bytes(gzip.compress(b"ERROR hello world\n"))
+
+    plain_stdout, plain_stderr, plain_exit = _classify_payload(
+        ["--format=json", "--", str(plain_path)],
+        None,
+    )
+    gz_stdout, gz_stderr, gz_exit = _classify_payload(
+        ["--format=json", "--", str(gz_path)],
+        None,
+    )
+
+    assert plain_exit == 0 and plain_stderr == ""
+    assert gz_exit == 0 and gz_stderr == ""
+
+    plain_payload = json.loads(plain_stdout)
+    gz_payload = json.loads(gz_stdout)
+    expected_budget = {
+        "max_lines": DEFAULT_CLASSIFY_MAX_LINES,
+        "total_lines": 1,
+        "emitted_lines": 1,
+        "omitted_lines": 0,
+        "truncated": False,
+    }
+    assert plain_payload["line_budget"] == expected_budget
+    assert gz_payload["line_budget"] == expected_budget
+    assert len(gz_payload["classifications"]) == 1
+    assert gz_payload["classifications"][0]["line"] == 1
+    assert gz_payload["classifications"][0]["snippet"] == "ERROR hello world"
+    assert gz_payload["classifications"][0]["label"] == "error"
+    assert gz_payload["classifications"][0]["label"] == plain_payload["classifications"][0]["label"]
+    assert (
+        gz_payload["classifications"][0]["snippet"]
+        == plain_payload["classifications"][0]["snippet"]
+    )
+
+    cli_result = CliRunner().invoke(app, ["classify", "--format", "json", "--", str(gz_path)])
+    assert cli_result.exit_code == 0, cli_result.stderr
+    cli_payload = json.loads(cli_result.stdout)
+    assert cli_payload["line_budget"] == expected_budget
+    assert len(cli_payload["classifications"]) == 1
+    assert cli_payload["classifications"][0]["line"] == 1
+    assert cli_payload["classifications"][0]["snippet"] == "ERROR hello world"
+    assert cli_payload["classifications"][0]["label"] == "error"
+
+
+def test_sidecar_and_cli_classify_malformed_gzip_fails_cleanly(monkeypatch, tmp_path) -> None:
+    from tensor_grep.cli.main import app
+    from tensor_grep.sidecar import _classify_payload
+
+    monkeypatch.delenv("TENSOR_GREP_CLASSIFY_PROVIDER", raising=False)
+    corrupt_path = tmp_path / "corrupt.log.gz"
+    corrupt_path.write_bytes(b"\x1f\x8bnot-valid-gzip")
+
+    stdout, stderr, exit_code = _classify_payload(
+        ["--format=json", "--", str(corrupt_path)],
+        None,
+    )
+    assert stdout == ""
+    assert exit_code == 1
+    assert stderr.startswith("failed to read classify input:")
+
+    cli_result = CliRunner().invoke(app, ["classify", "--format", "json", "--", str(corrupt_path)])
+    assert cli_result.exit_code == 1
+    assert cli_result.exception is None or isinstance(cli_result.exception, SystemExit)
+    assert cli_result.stderr.startswith("failed to read classify input:")
+
+
+def test_sidecar_and_cli_classify_missing_and_directory_fail_cleanly(monkeypatch, tmp_path) -> None:
+    from tensor_grep.cli.main import app
+    from tensor_grep.sidecar import _classify_payload
+
+    monkeypatch.delenv("TENSOR_GREP_CLASSIFY_PROVIDER", raising=False)
+    missing_path = tmp_path / "missing.log"
+    dir_path = tmp_path / "subdir"
+    dir_path.mkdir()
+
+    for bad_path in (missing_path, dir_path):
+        stdout, stderr, exit_code = _classify_payload(
+            ["--format=json", "--", str(bad_path)],
+            None,
+        )
+        assert stdout == ""
+        assert exit_code == 1
+        assert stderr.startswith("failed to read classify input:")
+
+    cli_dir = CliRunner().invoke(app, ["classify", "--format", "json", "--", str(dir_path)])
+    assert cli_dir.exit_code == 1
+    assert cli_dir.stderr.startswith("failed to read classify input:")
