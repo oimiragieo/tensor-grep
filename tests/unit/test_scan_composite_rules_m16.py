@@ -287,6 +287,74 @@ def test_c3_f3_python_rejects_unsigned_and_unconfined_project_caches(
     assert Path(project_cfg["root_dir"]).resolve() == repo.resolve()
 
 
+def test_c3_f3_python_live_fallback_confines_rule_and_test_dirs(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    from tensor_grep.cli import ast_workflow_rules
+
+    outside_dir = tmp_path / "outside_rules"
+    outside_dir.mkdir()
+    outside_rule = outside_dir / "escape.yml"
+    outside_rule.write_text("id: escape\nlanguage: python\npattern: danger(x)\n", encoding="utf-8")
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "rules" / "nested").mkdir(parents=True)
+    in_root_rule = repo / "rules" / "nested" / "ok.yml"
+    in_root_rule.write_text("id: ok\nlanguage: python\npattern: alpha\n", encoding="utf-8")
+    (repo / "a.py").write_text("alpha\n", encoding="utf-8")
+
+    # 1. Parent traversal in ruleDirs / testDirs and direct _iter_yaml_files must fail closed.
+    cfg = repo / "sgconfig.yml"
+    cfg.write_text("ruleDirs:\n  - ../outside_rules\nlanguage: python\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="escapes project root"):
+        ast_workflows._load_ast_project_data(str(cfg))
+    with pytest.raises(ValueError, match="escapes project root"):
+        ast_workflow_rules._iter_yaml_files(repo, ["../outside_rules/escape.yml"])
+
+    cfg.write_text(
+        f"ruleDirs:\n  - rules\ntestDirs:\n  - {outside_dir.resolve().as_posix()}\nlanguage: python\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="escapes project root"):
+        ast_workflows._load_ast_project_data(str(cfg))
+
+    # 2. Directory symlink or Windows NTFS junction escaping repo root must fail closed.
+    link_dir = repo / "linked_rules"
+    linked = False
+    try:
+        link_dir.symlink_to(outside_dir, target_is_directory=True)
+        linked = True
+    except OSError:
+        if sys.platform == "win32":
+            res = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(link_dir), str(outside_dir)],
+                capture_output=True,
+                check=False,
+            )
+            linked = res.returncode == 0
+    if linked:
+        try:
+            cfg.write_text("ruleDirs:\n  - linked_rules\nlanguage: python\n", encoding="utf-8")
+            with pytest.raises(ValueError, match="escapes project root"):
+                ast_workflows._load_ast_project_data(str(cfg))
+            with pytest.raises(ValueError, match="escapes project root"):
+                ast_workflow_rules._iter_yaml_files(repo, ["linked_rules"])
+        finally:
+            if sys.platform == "win32" and link_dir.exists():
+                subprocess.run(["cmd", "/c", "rmdir", str(link_dir)], check=False)
+            elif link_dir.is_symlink():
+                link_dir.unlink()
+
+    # 3. Positive control: in-root nested subdir succeeds cleanly.
+    cfg.write_text(
+        "ruleDirs:\n  - rules/nested\ntestDirs: []\nlanguage: python\n", encoding="utf-8"
+    )
+    _pcfg, rules_ok, _cands, _tests, _hints = ast_workflows._load_ast_project_data(str(cfg))
+    assert [r["id"] for r in rules_ok] == ["ok"]
+
+
 def test_c3_f3_python_consumes_real_rust_written_authenticated_cache(
     tmp_path: Path, monkeypatch
 ) -> None:

@@ -130,11 +130,29 @@ def _path_confined_to_root(path_value: object, resolved_root: Path) -> bool:
 def _relative_subdir_confined_to_root(subdir: str, resolved_root: Path) -> bool:
     try:
         rel = Path(subdir)
-        if rel.is_absolute() or ".." in rel.parts:
+        if not subdir.strip() or rel.is_absolute() or rel.drive or rel.root or ".." in rel.parts:
             return False
-        return (resolved_root / rel).resolve(strict=False).is_relative_to(resolved_root)
+        norm_root = Path(_strip_windows_extended_prefix(str(resolved_root.resolve())))
+        resolved_target = Path(
+            _strip_windows_extended_prefix(str((norm_root / rel).resolve(strict=False)))
+        )
+        return resolved_target.is_relative_to(norm_root)
     except (OSError, ValueError, RuntimeError):
         return False
+
+
+def _confine_configured_subdir(base_dir: Path, rel_dir: str, kind: str) -> Path:
+    """Resolve a configured rule/test subdirectory and fail closed if it escapes `base_dir`."""
+    rel = Path(rel_dir)
+    if not rel_dir.strip() or rel.is_absolute() or rel.drive or rel.root or ".." in rel.parts:
+        raise ValueError(f"Configured {kind} directory escapes project root: {rel_dir!r}")
+    norm_base = Path(_strip_windows_extended_prefix(str(base_dir.resolve())))
+    resolved_target = Path(
+        _strip_windows_extended_prefix(str((norm_base / rel).resolve(strict=False)))
+    )
+    if not resolved_target.is_relative_to(norm_base):
+        raise ValueError(f"Configured {kind} directory escapes project root: {rel_dir!r}")
+    return resolved_target
 
 
 def _load_ast_project_data(
@@ -370,11 +388,17 @@ def _load_ast_project_data(
 
     # Cache miss: load project config
     raw_cfg = ast_workflows._load_yaml_dict(resolved_config)
+    rule_dirs = ast_workflows._normalize_string_list(raw_cfg.get("ruleDirs"), ["rules"])
+    test_dirs = ast_workflows._normalize_string_list(raw_cfg.get("testDirs"), ["tests"])
+    for rd in rule_dirs:
+        _confine_configured_subdir(root_dir, rd, "rule")
+    for td in test_dirs:
+        _confine_configured_subdir(root_dir, td, "test")
     project_cfg: dict[str, Any] = {
         "config_path": str(resolved_config),
         "root_dir": str(root_dir),
-        "rule_dirs": ast_workflows._normalize_string_list(raw_cfg.get("ruleDirs"), ["rules"]),
-        "test_dirs": ast_workflows._normalize_string_list(raw_cfg.get("testDirs"), ["tests"]),
+        "rule_dirs": rule_dirs,
+        "test_dirs": test_dirs,
         "language": normalize_ast_language(raw_cfg.get("language") or "python"),
     }
 
@@ -587,16 +611,36 @@ def _load_test_data_and_meta(
 
 
 def _iter_yaml_files(base_dir: Path, rel_dirs: list[str]) -> list[Path]:
+    norm_base = Path(_strip_windows_extended_prefix(str(base_dir.resolve())))
     candidates: list[Path] = []
     for rel_dir in rel_dirs:
-        target = (base_dir / rel_dir).resolve()
+        target = _confine_configured_subdir(norm_base, rel_dir, "rule/test")
         if target.is_file() and target.suffix.lower() in {".yml", ".yaml"}:
             candidates.append(target)
             continue
         if not target.is_dir():
             continue
-        for ext in ("*.yml", "*.yaml"):
-            candidates.extend(target.rglob(ext))
+        for current_root, dirnames, filenames in os.walk(target, followlinks=False):
+            current_root_path = Path(current_root)
+            for dirname in list(dirnames):
+                sub_path = current_root_path / dirname
+                resolved_sub = Path(
+                    _strip_windows_extended_prefix(str(sub_path.resolve(strict=False)))
+                )
+                if not resolved_sub.is_relative_to(norm_base):
+                    raise ValueError(
+                        f"Configured rule/test subdirectory escapes project root: {sub_path}"
+                    )
+            for filename in filenames:
+                if not filename.lower().endswith((".yml", ".yaml")):
+                    continue
+                file_path = current_root_path / filename
+                resolved_file = Path(
+                    _strip_windows_extended_prefix(str(file_path.resolve(strict=False)))
+                )
+                if not resolved_file.is_relative_to(norm_base):
+                    raise ValueError(f"Configured rule/test file escapes project root: {file_path}")
+                candidates.append(resolved_file)
     return sorted(set(candidates))
 
 
