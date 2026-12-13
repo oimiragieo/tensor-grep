@@ -1572,3 +1572,160 @@ def test_c3_b3_r2_f2_tristate_js_static_key_depth_wrapping_primitives_and_dynami
         assert "const r = renewed();" in applied[f"mod.{ext}"]
         assert "globalThis[dynamicKey]()" in applied[f"mod.{ext}"]
         assert 'globalThis["prefix_" + dynamicKey]()' in applied[f"mod.{ext}"]
+
+
+def test_c3_b3_r3_f1_dotted_import_propagates_broken_and_clean_package_parent_taint(
+    tmp_path: Path,
+) -> None:
+    def _direct_plan(ws: Path, files: dict[str, str]) -> lsp_rename_spans.NativeRenamePlan | None:
+        ws.mkdir(parents=True, exist_ok=True)
+        (ws / "pyproject.toml").write_text("[project]\nname='demo'\nversion='0.1.0'\n", "utf-8")
+        docs: dict[str, lsp_rename_spans.ConfinedDocument] = {}
+        file_paths: list[str] = []
+        for name, text in files.items():
+            p = (ws / name).resolve()
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(text, encoding="utf-8")
+            file_paths.append(str(p))
+            docs[lsp_rename_spans.doc_key(p)] = lsp_rename_spans.ConfinedDocument(
+                resolved_path=p, uri=p.as_uri(), text=text, raw_bytes=len(text.encode("utf-8"))
+            )
+        prov = (ws / "provider.py").resolve()
+        return lsp_rename_spans.build_native_rename_plan(
+            workspace_root=ws,
+            current_repo_map={"path": str(ws), "files": file_paths, "tests": []},
+            defs_payload={
+                "symbol": "widget",
+                "definitions": [
+                    {"name": "widget", "kind": "function", "file": str(prov), "line": 1}
+                ],
+            },
+            refs_payload={"symbol": "widget", "definitions": [], "references": []},
+            symbol="widget",
+            open_buffers=docs,
+            new_name="renewed",
+            request_doc_key=lsp_rename_spans.doc_key(prov),
+            request_line=0,
+            request_span=(4, 10),
+        )
+
+    provider_src = "def widget(): return 1\nvalue = widget()\n"
+    broken_init = "import provider as p\nq = p\n(\n"
+    fail_cases = {
+        "direct_pkg": {
+            "provider.py": provider_src,
+            "pkg/__init__.py": broken_init,
+            "pkg/child.py": "value = 1\n",
+            "consumer.py": "import pkg.child\nvalue = pkg.q.widget()\n",
+        },
+        "nested_pkg": {
+            "provider.py": provider_src,
+            "a/__init__.py": broken_init,
+            "a/b/__init__.py": "other = 1\n",
+            "a/b/child.py": "value = 1\n",
+            "consumer.py": "import a.b.child\nvalue = a.q.widget()\n",
+        },
+        "transitive_pkg": {
+            "provider.py": provider_src,
+            "pkg/__init__.py": broken_init,
+            "pkg/child.py": "value = 1\n",
+            "mid.py": "import pkg.child\nr = pkg.q\n",
+            "consumer.py": "from mid import r\nvalue = r.widget()\n",
+        },
+    }
+    for name, files in fail_cases.items():
+        assert _direct_plan(tmp_path / f"{name}_plan", files) is None, name
+        assert (
+            _rename_raw(tmp_path / f"{name}_lsp", files, ("provider.py", 0, 4), "renewed") is None
+        ), name
+
+    clean_files = {
+        "provider.py": provider_src,
+        "pkg/__init__.py": "import provider as p\nq = p\n",
+        "pkg/child.py": "value = 1\n",
+        "consumer.py": "import pkg.child\nvalue = pkg.q.widget()\n",
+    }
+    clean_plan = _direct_plan(tmp_path / "clean_plan", clean_files)
+    assert clean_plan is not None
+    assert set(clean_plan.spans_by_file) == {
+        lsp_rename_spans.doc_key((tmp_path / "clean_plan" / "provider.py").resolve()),
+        lsp_rename_spans.doc_key((tmp_path / "clean_plan" / "consumer.py").resolve()),
+    }
+    clean_edit = _rename_raw(tmp_path / "clean_lsp", clean_files, ("provider.py", 0, 4), "renewed")
+    assert clean_edit is not None
+    clean_applied = _apply_workspace_edit_text(clean_edit, clean_files, tmp_path / "clean_lsp")
+    assert clean_applied["provider.py"] == "def renewed(): return 1\nvalue = renewed()\n"
+    assert clean_applied["consumer.py"] == "import pkg.child\nvalue = pkg.q.renewed()\n"
+
+    ok_files = {
+        "provider.py": provider_src,
+        "unrelated_pkg/__init__.py": "x = 1\n(\n",
+        "unrelated_pkg/child.py": "value = 1\n",
+        "consumer.py": "import unrelated_pkg.child\nunrelated_pkg.helper.bar()\n",
+    }
+    assert _direct_plan(tmp_path / "ok_plan", ok_files) is not None
+    ok_edit = _rename_raw(tmp_path / "ok_lsp", ok_files, ("provider.py", 0, 4), "renewed")
+    assert ok_edit is not None
+    ok_applied = _apply_workspace_edit_text(ok_edit, ok_files, tmp_path / "ok_lsp")
+    assert ok_applied["provider.py"] == "def renewed(): return 1\nvalue = renewed()\n"
+
+
+def test_c3_b3_r3_f2_deeply_wrapped_js_ts_global_receivers_fail_closed(tmp_path: Path) -> None:
+    pytest.importorskip("tree_sitter_javascript")
+    pytest.importorskip("tree_sitter_typescript")
+
+    wrapped = f"{'(' * 40}globalThis{')' * 40}"
+    fail_exprs = (
+        ("sub_widget", f'{wrapped}["widget"]()'),
+        ("mem_widget", f"{wrapped}.widget()"),
+        ("sub_renewed", f'{wrapped}["renewed"]()'),
+        ("mem_renewed", f"{wrapped}.renewed()"),
+    )
+    for ext in ("js", "ts"):
+        for label, expr in fail_exprs:
+            src = f"function widget() {{ return 1; }}\n{expr};\nwidget();\n"
+            ws = tmp_path / f"{ext}_{label}"
+            ws.mkdir(parents=True, exist_ok=True)
+            (ws / "package.json").write_text('{"name":"demo","version":"0.1.0"}\n', "utf-8")
+            mod_path = (ws / f"mod.{ext}").resolve()
+            mod_path.write_text(src, encoding="utf-8")
+            doc = lsp_rename_spans.ConfinedDocument(
+                resolved_path=mod_path,
+                uri=mod_path.as_uri(),
+                text=src,
+                raw_bytes=len(src.encode("utf-8")),
+            )
+            cls = lsp_rename_spans._classify_tree_sitter_symbol(
+                src, str(mod_path), "widget", new_name="renewed"
+            )
+            assert cls is not None and cls.ambiguous is True, f"{ext}:{label}"
+            plan = lsp_rename_spans.build_native_rename_plan(
+                workspace_root=ws,
+                current_repo_map={"path": str(ws), "files": [str(mod_path)], "tests": []},
+                defs_payload={
+                    "symbol": "widget",
+                    "definitions": [
+                        {"name": "widget", "kind": "function", "file": str(mod_path), "line": 1}
+                    ],
+                },
+                refs_payload={"symbol": "widget", "definitions": [], "references": []},
+                symbol="widget",
+                open_buffers={lsp_rename_spans.doc_key(mod_path): doc},
+                new_name="renewed",
+                request_doc_key=lsp_rename_spans.doc_key(mod_path),
+                request_line=0,
+                request_span=(9, 15),
+            )
+            assert plan is None, f"{ext}:{label}"
+            assert _rename_raw(ws, {f"mod.{ext}": src}, (f"mod.{ext}", 0, 9), "renewed") is None, (
+                f"{ext}:{label}"
+            )
+
+        ok_src = 'function widget() { return 1; }\nobj.widget();\nobj["widget"]();\nwidget();\n'
+        ok_ws = tmp_path / f"ok_{ext}"
+        ok_edit = _rename_raw(ok_ws, {f"mod.{ext}": ok_src}, (f"mod.{ext}", 0, 9), "renewed")
+        assert ok_edit is not None, ext
+        ok_applied = _apply_workspace_edit_text(ok_edit, {f"mod.{ext}": ok_src}, ok_ws)
+        assert ok_applied[f"mod.{ext}"] == (
+            'function renewed() { return 1; }\nobj.widget();\nobj["widget"]();\nrenewed();\n'
+        )

@@ -57,21 +57,29 @@ def _ts_unwrap_expr(node: Any, *, include_member_object: bool = False) -> Any:
     return _UNWRAP_EXHAUSTED
 
 
-def _ts_is_global_receiver(node: Any, source_bytes: bytes) -> bool:
+def classify_ts_global_receiver(
+    node: Any, source_bytes: bytes
+) -> Literal["global", "exhausted", "other"]:
     leaf = _ts_unwrap_expr(node, include_member_object=True)
-    if leaf is None or leaf is _UNWRAP_EXHAUSTED or leaf.child_count != 0:
-        return False
+    if leaf is _UNWRAP_EXHAUSTED:
+        return "exhausted"
+    if leaf is None or leaf.child_count != 0:
+        return "other"
     try:
         name = source_bytes[leaf.start_byte : leaf.end_byte].decode("utf-8")
     except UnicodeDecodeError:
-        return False
-    return name in _TS_GLOBAL_RECEIVERS
+        return "other"
+    return "global" if name in _TS_GLOBAL_RECEIVERS else "other"
+
+
+def _ts_is_global_receiver(node: Any, source_bytes: bytes) -> bool:
+    return classify_ts_global_receiver(node, source_bytes) in {"global", "exhausted"}
 
 
 def _ts_is_global_member(parent: Any, source_bytes: bytes) -> bool:
-    return str(getattr(parent, "type", "")) == "member_expression" and _ts_is_global_receiver(
+    return str(getattr(parent, "type", "")) == "member_expression" and classify_ts_global_receiver(
         parent.child_by_field_name("object"), source_bytes
-    )
+    ) in {"global", "exhausted"}
 
 
 def _append_cp_utf16(units: list[int], cp: int) -> None:

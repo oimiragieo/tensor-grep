@@ -20,9 +20,9 @@ from tensor_grep.cli.lsp_rename_js_utils import (
     _JS_TS_KEYWORDS,
     _JS_TS_RESTRICTED_BINDING_NAMES,
     _ts_is_global_member,
-    _ts_is_global_receiver,
     _ts_js_node_in_non_arrow_function,
     _ts_js_node_is_strict,
+    classify_ts_global_receiver,
     eval_ts_js_global_key,
 )
 from tensor_grep.cli.lsp_rename_python import (
@@ -681,7 +681,8 @@ def _classify_tree_sitter_symbol(
             if str(getattr(sub_node, "type", "")) == "subscript_expression":
                 obj = sub_node.child_by_field_name("object")
                 idx = sub_node.child_by_field_name("index")
-                if _ts_is_global_receiver(obj, source_bytes):
+                recv_state = classify_ts_global_receiver(obj, source_bytes)
+                if recv_state in {"global", "exhausted"}:
                     sub_strict = _ts_js_node_is_strict(
                         sub_node, tree.root_node, source_bytes, always_strict=always_strict
                     )
