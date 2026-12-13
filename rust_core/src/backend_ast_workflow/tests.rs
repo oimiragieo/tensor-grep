@@ -1357,7 +1357,7 @@ mod tests {
                 snippet: s,
                 expected_match: true,
             };
-            chk(execute_batched_tests(&b, &tmp, "alpha", bad, &[bts]).unwrap_err());
+            chk(execute_batched_tests(&b, &tmp, &["alpha".into()], bad, &[bts]).unwrap_err());
         }
     }
 
@@ -1401,6 +1401,66 @@ mod tests {
             !orchestrator.get_cache_file().exists(),
             "cache file must not be created on discovery error"
         );
+    }
+
+    #[test]
+    fn test_c3_f4_composite_rule_test_evaluates_all_any_members_with_logical_or() {
+        let dir = tempdir().unwrap();
+        let r = dir.path();
+        fs::create_dir_all(r.join("rules")).unwrap();
+        fs::create_dir_all(r.join("tests")).unwrap();
+        fs::write(
+            r.join("sgconfig.yml"),
+            "ruleDirs: [rules]\ntestDirs: [tests]\nlanguage: python\n",
+        )
+        .unwrap();
+        fs::write(
+            r.join("rules/calls.yml"),
+            "id: calls\nlanguage: python\nrule:\n  any:\n    - pattern: 'alpha()'\n    - pattern: 'beta()'\n",
+        )
+        .unwrap();
+        fs::write(
+            r.join("tests/t1.yml"),
+            "id: t1\nruleId: calls\nvalid: ['gamma()']\ninvalid: ['alpha()', 'beta()', 'alpha()\\nbeta()']\n",
+        )
+        .unwrap();
+
+        let orch = AstWorkflowOrchestrator::new_from(None, r).unwrap();
+        let data = orch.load_project_data().unwrap();
+        let backend = AstBackend::new();
+        let mut out = Vec::new();
+        let ok = execute_ast_test_core(&orch, &data, &backend, &mut out).unwrap();
+        let stdout = String::from_utf8(out).unwrap();
+        assert!(ok, "Case A must pass: {stdout}");
+        assert!(stdout.contains("All tests passed. cases=4"), "{stdout}");
+
+        fs::write(
+            r.join("tests/t1.yml"),
+            "id: t1\nruleId: calls\nvalid: ['beta()']\n",
+        )
+        .unwrap();
+        let data_b = orch.load_project_data().unwrap();
+        let mut out_b = Vec::new();
+        let ok_b = execute_ast_test_core(&orch, &data_b, &backend, &mut out_b).unwrap();
+        let stdout_b = String::from_utf8(out_b).unwrap();
+        assert!(!ok_b, "Case B must fail: {stdout_b}");
+        assert!(
+            stdout_b.contains("[test] FAIL")
+                && stdout_b.contains("expected no match, got match for snippet \"beta()\""),
+            "{stdout_b}"
+        );
+        assert!(stdout_b.contains("cases=1 failures=1"), "{stdout_b}");
+
+        let mixed = AstRuleSpec {
+            id: "mixed".into(),
+            pattern: "alpha".into(),
+            patterns: vec!["alpha".into(), "beta(1)".into()],
+            severity: "warning".into(),
+            message: String::new(),
+            language: "python".into(),
+        };
+        let hints = orch.precompute_orchestration_hints(&[mixed]);
+        assert_eq!(hints["backend_hints"]["mixed"], "AstGrepWrapperBackend");
     }
 }
 

@@ -438,7 +438,8 @@ pub fn execute_ast_test_core(
         .and_then(|v| v.as_object());
     let empty_rule_ids = workflow_rules::empty_rule_ids(data);
 
-    let mut rule_case_groups: HashMap<(String, String), Vec<BatchTestSnippet>> = HashMap::new();
+    let mut rule_case_groups: HashMap<(Vec<String>, String), Vec<BatchTestSnippet>> =
+        HashMap::new();
 
     for test_file_entry in &data.test_data {
         let raw_test_file_path = test_file_entry
@@ -453,7 +454,7 @@ pub fn execute_ast_test_core(
                 let case_id = case.get("id").and_then(|v| v.as_str()).unwrap_or("test");
                 let linked_rule_id = case.get("ruleId").and_then(|v| v.as_str());
 
-                let mut pattern = orchestrator.extract_rule_pattern_json(case);
+                let mut patterns = orchestrator.extract_rule_member_patterns_json(case);
                 let case_lang = case
                     .get("language")
                     .and_then(|v| v.as_str())
@@ -464,17 +465,20 @@ pub fn execute_ast_test_core(
                 )?;
                 let mut language = case_lang.unwrap_or(fallback_lang).to_string();
 
-                if pattern.is_none() {
+                if patterns.is_none() {
                     if let Some(rid) = linked_rule_id {
                         if let Some(rule) = data.rule_specs.iter().find(|r| r.id == rid) {
-                            pattern = Some(rule.pattern.clone());
+                            let members = ast_rule_member_patterns(rule);
+                            if !members.is_empty() && members.iter().all(|m| !m.trim().is_empty()) {
+                                patterns = Some(members);
+                            }
                             language =
                                 scaffold::canonicalize_ast_language(&rule.language)?.to_string();
                         }
                     }
                 }
 
-                if pattern.is_none() {
+                if patterns.is_none() {
                     if let Some(rid) = linked_rule_id.filter(|rid| empty_rule_ids.contains(*rid)) {
                         failures.push(format!(
                             "{}:{}: rule {} has an empty pattern",
@@ -484,7 +488,7 @@ pub fn execute_ast_test_core(
                     }
                 }
 
-                let pattern = match pattern {
+                let patterns = match patterns {
                     Some(p) => p,
                     None => {
                         failures.push(format!(
@@ -514,9 +518,7 @@ pub fn execute_ast_test_core(
 
                 total_cases += valid_snippets.len() + invalid_snippets.len();
 
-                let group = rule_case_groups
-                    .entry((pattern.clone(), language.clone()))
-                    .or_default();
+                let group = rule_case_groups.entry((patterns, language)).or_default();
                 let case_key = format!("{}:{}", test_file_path, case_id);
 
                 for snip in valid_snippets {
@@ -546,9 +548,9 @@ pub fn execute_ast_test_core(
         .prefix(".tg_test_session_")
         .tempdir_in(&orchestrator.root_dir)?;
 
-    for ((pattern, language), snippets) in rule_case_groups {
+    for ((patterns, language), snippets) in rule_case_groups {
         let results =
-            execute_batched_tests(backend, &session_temp, &pattern, &language, &snippets)?;
+            execute_batched_tests(backend, &session_temp, &patterns, &language, &snippets)?;
         for (snippet_info, has_match) in snippets.iter().zip(results) {
             if has_match != snippet_info.expected_match {
                 let expectation = if snippet_info.expected_match {
@@ -567,10 +569,23 @@ pub fn execute_ast_test_core(
         let backend_name = if let Some(hints) = backend_hints {
             data.rule_specs
                 .iter()
-                .find(|r| r.pattern == pattern)
+                .find(|r| ast_rule_member_patterns(r) == patterns)
                 .and_then(|r| hints.get(&r.id))
                 .and_then(|v| v.as_str())
-                .unwrap_or("AstBackend")
+                .unwrap_or_else(|| {
+                    if patterns.iter().any(|member| {
+                        orchestrator.select_ast_backend_name_for_pattern(member)
+                            == "AstGrepWrapperBackend"
+                    }) {
+                        "AstGrepWrapperBackend"
+                    } else {
+                        "AstBackend"
+                    }
+                })
+        } else if patterns.iter().any(|member| {
+            orchestrator.select_ast_backend_name_for_pattern(member) == "AstGrepWrapperBackend"
+        }) {
+            "AstGrepWrapperBackend"
         } else {
             "AstBackend"
         };
@@ -609,17 +624,24 @@ pub fn execute_ast_test_core(
 fn execute_batched_tests(
     backend: &AstBackend,
     temp_dir: &tempfile::TempDir,
-    pattern: &str,
+    patterns: &[String],
     language: &str,
     snippets: &[BatchTestSnippet],
 ) -> Result<Vec<bool>> {
     let canonical = scaffold::canonicalize_ast_language(language)?;
+    let mut combined = vec![false; snippets.len()];
     if !matches!(canonical, "python" | "javascript" | "typescript" | "rust") {
         let sources = snippets
             .iter()
             .map(|snippet| snippet.snippet.clone())
             .collect::<Vec<_>>();
-        return scaffold::match_test_snippets(pattern, canonical, &sources);
+        for pattern in patterns {
+            let matched = scaffold::match_test_snippets(pattern, canonical, &sources)?;
+            for (acc, m) in combined.iter_mut().zip(matched) {
+                *acc |= m;
+            }
+        }
+        return Ok(combined);
     }
     let suffix = match canonical {
         "python" => ".py",
@@ -629,26 +651,27 @@ fn execute_batched_tests(
         _ => unreachable!(),
     };
 
-    let mut snippet_paths = Vec::new();
+    let mut snippet_paths = Vec::with_capacity(snippets.len());
     for (idx, snip) in snippets.iter().enumerate() {
         let path = temp_dir.path().join(format!("snip_{}{}", idx, suffix));
         fs::write(&path, &snip.snippet)?;
         snippet_paths.push(path);
     }
 
-    let file_matches = backend.search_many_for_cli(pattern, canonical, &snippet_paths)?;
-    let matched_paths: HashSet<String> = file_matches
-        .into_iter()
-        .filter(|m| !m.matches.is_empty())
-        .map(|m| m.file.to_string_lossy().to_string())
-        .collect();
+    for pattern in patterns {
+        let file_matches = backend.search_many_for_cli(pattern, canonical, &snippet_paths)?;
+        let matched_paths: HashSet<String> = file_matches
+            .into_iter()
+            .filter(|m| !m.matches.is_empty())
+            .map(|m| m.file.to_string_lossy().to_string())
+            .collect();
 
-    let mut results = Vec::new();
-    for path in snippet_paths {
-        results.push(matched_paths.contains(&path.to_string_lossy().to_string()));
+        for (acc, path) in combined.iter_mut().zip(&snippet_paths) {
+            *acc |= matched_paths.contains(&path.to_string_lossy().to_string());
+        }
     }
 
-    Ok(results)
+    Ok(combined)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

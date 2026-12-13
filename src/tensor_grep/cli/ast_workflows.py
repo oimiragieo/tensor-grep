@@ -20,7 +20,6 @@ from tensor_grep.cli.ast_workflow_rules import (
     _describe_ast_backend_mode,
     _describe_ast_backend_modes,
     _emit_ast_run_search_results,
-    _extract_rule_pattern,
     _inject_run_json_fields,
     _load_test_rule_index,
     _rule_needs_ast_grep_wrapper,
@@ -1204,7 +1203,7 @@ def test_command(config: str | None = "sgconfig.yml", *, json_output: bool = Fal
 
     cfg = SearchConfig(ast=True, ast_prefer_native=True, lang=cast(str, project_cfg["language"]))
     backend_names_used: set[str] = set()
-    rule_case_groups: dict[tuple[int, str, str], dict[str, Any]] = {}
+    rule_case_groups: dict[tuple[int, tuple[str, ...], str], dict[str, Any]] = {}
     backend_cache: dict[tuple[str | None, str, bool, bool], Any] = {}
 
     total_cases = 0
@@ -1224,18 +1223,25 @@ def test_command(config: str | None = "sgconfig.yml", *, json_output: bool = Fal
             for case in cases:
                 case_id = str(case.get("id") or test_file_entry["stem"])
                 linked_rule = case.get("ruleId")
-                pattern = _extract_rule_pattern(case)
+                member_patterns = _extract_rule_member_patterns(case)
                 try:
                     language = normalize_ast_language(case.get("language") or cfg.lang or "python")
-                    if not pattern and isinstance(linked_rule, str) and linked_rule in rules_by_id:
-                        pattern = rules_by_id[linked_rule]["pattern"]
+                    if (
+                        not member_patterns
+                        and isinstance(linked_rule, str)
+                        and linked_rule in rules_by_id
+                    ):
+                        linked_spec = rules_by_id[linked_rule]
+                        raw_members = _rule_member_patterns(linked_spec)
+                        if all(p.strip() for p in raw_members):
+                            member_patterns = raw_members
                         language = normalize_ast_language(
-                            case.get("language") or rules_by_id[linked_rule]["language"]
+                            case.get("language") or linked_spec["language"]
                         )
                 except ValueError as exc:
                     failures.append(f"{test_file}:{case_id}: {exc}")
                     continue
-                if not pattern:
+                if not member_patterns:
                     _append_test_pattern_failure(
                         linked_rule, rules_by_id, test_file, case_id, failures
                     )
@@ -1249,21 +1255,26 @@ def test_command(config: str | None = "sgconfig.yml", *, json_output: bool = Fal
                 total_cases += len(valid_snippets) + len(invalid_snippets)
                 case_cfg = cfg if language == cfg.lang else replace(cfg, lang=language)
                 # Use orchestration hint if available
-                backend = _select_ast_backend_for_pattern(
-                    case_cfg, pattern, backend_cache=backend_cache
+                rule_payload: dict[str, object] = {
+                    "pattern": member_patterns[0],
+                    "patterns": member_patterns,
+                }
+                backend = _select_ast_backend_for_rule(
+                    case_cfg, rule_payload, backend_cache=backend_cache
                 )
 
                 backend_names_used.add(type(backend).__name__)
 
                 # Unified batching for all backends that support search_many
                 if hasattr(backend, "search_many"):
-                    batch_key = (id(backend), pattern, language)
+                    patterns_key = tuple(member_patterns)
+                    batch_key = (id(backend), patterns_key, language)
                     batch = rule_case_groups.setdefault(
                         batch_key,
                         {
                             "backend": backend,
                             "case_cfg": case_cfg,
-                            "pattern": pattern,
+                            "patterns": patterns_key,
                             "language": language,
                             "items": [],
                         },
@@ -1290,12 +1301,18 @@ def test_command(config: str | None = "sgconfig.yml", *, json_output: bool = Fal
                                     temp_name_str = str(temp_name)
                                     snippet_cache[cache_key] = temp_name_str
 
-                                result = backend.search(temp_name_str, pattern, config=case_cfg)
-                                has_match = bool(
-                                    result.total_files > 0
-                                    or result.total_matches > 0
-                                    or result.matched_file_paths
-                                )
+                                has_match = False
+                                for member_pattern in member_patterns:
+                                    result = backend.search(
+                                        temp_name_str, member_pattern, config=case_cfg
+                                    )
+                                    if (
+                                        result.total_files > 0
+                                        or result.total_matches > 0
+                                        or result.matched_file_paths
+                                    ):
+                                        has_match = True
+                                        break
                                 if has_match != expected_match:
                                     failures.append(
                                         f"{test_file}:{case_id}: expected {'match' if expected_match else 'no match'}, got {'match' if has_match else 'no match'} for snippet {snippet!r}"
@@ -1308,18 +1325,23 @@ def test_command(config: str | None = "sgconfig.yml", *, json_output: bool = Fal
             for batch in rule_case_groups.values():
                 items = cast("list[tuple[str, str, bool]]", batch["items"])
                 try:
-                    match_results = _batch_search_snippets(
-                        batch["backend"],
-                        temp_dir_path=session_temp_path,
-                        case_cfg=cast("SearchConfig", batch["case_cfg"]),
-                        pattern=cast(str, batch["pattern"]),
-                        language=cast(str, batch["language"]),
-                        snippets=[snippet for _, snippet, _ in items],
-                        snippet_cache=snippet_cache,
-                    )
+                    batch_patterns = cast("tuple[str, ...]", batch["patterns"])
+                    snippets = [snippet for _, snippet, _ in items]
+                    combined = [False] * len(items)
+                    for member_pattern in batch_patterns:
+                        member_results = _batch_search_snippets(
+                            batch["backend"],
+                            temp_dir_path=session_temp_path,
+                            case_cfg=cast("SearchConfig", batch["case_cfg"]),
+                            pattern=member_pattern,
+                            language=cast(str, batch["language"]),
+                            snippets=snippets,
+                            snippet_cache=snippet_cache,
+                        )
+                        combined = [a or b for a, b in zip(combined, member_results, strict=True)]
 
                     for (case_key, snippet, expected_match), has_match in zip(
-                        items, match_results, strict=True
+                        items, combined, strict=True
                     ):
                         if has_match != expected_match:
                             failures.append(

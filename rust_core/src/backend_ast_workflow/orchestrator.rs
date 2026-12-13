@@ -475,7 +475,13 @@ impl AstWorkflowOrchestrator {
     pub fn precompute_orchestration_hints(&self, rule_specs: &[AstRuleSpec]) -> serde_json::Value {
         let mut backend_hints = HashMap::new();
         for rule in rule_specs {
-            let backend_name = self.select_ast_backend_name_for_pattern(&rule.pattern);
+            let backend_name = if ast_rule_member_patterns(rule).iter().any(|member| {
+                self.select_ast_backend_name_for_pattern(member) == "AstGrepWrapperBackend"
+            }) {
+                "AstGrepWrapperBackend"
+            } else {
+                "AstBackend"
+            };
             backend_hints.insert(rule.id.clone(), backend_name);
         }
         serde_json::json!({
@@ -691,16 +697,34 @@ impl AstWorkflowOrchestrator {
     }
 
     pub fn extract_rule_pattern_json(&self, item: &serde_json::Value) -> Option<String> {
-        if let Some(p) = item.get("pattern").and_then(|v| v.as_str()) {
-            if !p.trim().is_empty() {
-                return Some(p.trim().to_string());
+        self.extract_rule_member_patterns_json(item)
+            .map(|mut members| members.swap_remove(0))
+    }
+
+    pub fn extract_rule_member_patterns_json(
+        &self,
+        item: &serde_json::Value,
+    ) -> Option<Vec<String>> {
+        if let Some(p) = item.get("pattern") {
+            if let Some(s) = p.as_str() {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return Some(vec![trimmed.to_string()]);
+                }
+            } else if let Some(arr) = p.as_array() {
+                return collect_pattern_strings_json(arr);
             }
         }
         if let Some(rule) = item.get("rule").and_then(|v| v.as_object()) {
-            if let Some(p) = rule.get("pattern").and_then(|v| v.as_str()) {
-                if !p.trim().is_empty() {
-                    return Some(p.trim().to_string());
-                }
+            if let Some(s) = rule
+                .get("pattern")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                return Some(vec![s.trim().to_string()]);
+            }
+            if let Some(any_arr) = rule.get("any").and_then(|v| v.as_array()) {
+                return collect_any_member_patterns_json(any_arr);
             }
         }
         None
@@ -816,6 +840,37 @@ fn collect_any_member_patterns(any_seq: &[serde_yaml::Value]) -> Option<Vec<Stri
         return None;
     }
     Some(out)
+}
+
+fn collect_pattern_strings_json(arr: &[serde_json::Value]) -> Option<Vec<String>> {
+    let mut out = Vec::with_capacity(arr.len());
+    for v in arr {
+        let trimmed = v.as_str()?.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        out.push(trimmed.to_string());
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn collect_any_member_patterns_json(any_arr: &[serde_json::Value]) -> Option<Vec<String>> {
+    let mut out = Vec::with_capacity(any_arr.len());
+    for member in any_arr {
+        let m = member.as_object()?;
+        let pattern_value = m.get("pattern").and_then(|v| v.as_str()).or_else(|| {
+            m.get("rule")
+                .and_then(|v| v.as_object())
+                .and_then(|r| r.get("pattern"))
+                .and_then(|v| v.as_str())
+        });
+        let trimmed = pattern_value?.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        out.push(trimmed.to_string());
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 /// The member patterns a rule must be matched against. For a composite rule

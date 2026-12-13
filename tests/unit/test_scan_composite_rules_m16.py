@@ -672,3 +672,99 @@ def test_scan_project_composite_any_rule_json_carries_severity_and_message(
     assert finding["severity"] == "high"
     assert finding["message"] == "avoid both"
     assert finding["files"] == ["a.py"]
+
+
+def test_c3_f4_python_test_command_evaluates_composite_rule_members_batched_and_unbatched(
+    monkeypatch, tmp_path: Path, capsys
+) -> None:
+    class _BatchedFakeWrapper(_SpanFakeWrapperBackend):
+        search_many_calls = 0
+
+        def search_many(self, file_paths, pattern, config=None) -> SearchResult:
+            type(self).search_many_calls += 1
+            return super().search_many(file_paths, pattern, config=config)
+
+    _BatchedFakeWrapper.__name__ = "AstGrepWrapperBackend"
+
+    class _UnbatchedFakeWrapper(_SpanFakeAstBackend):
+        def is_available(self) -> bool:
+            return True
+
+    _UnbatchedFakeWrapper.__name__ = "AstGrepWrapperBackend"
+
+    def _run_mode(wrapper_cls, mode_dir: Path) -> None:
+        monkeypatch.setattr(
+            "tensor_grep.backends.ast_wrapper_backend.AstGrepWrapperBackend", wrapper_cls
+        )
+        mode_dir.mkdir(parents=True, exist_ok=True)
+        (mode_dir / "sgconfig.yml").write_text(
+            "ruleDirs:\n  - rules\ntestDirs:\n  - tests\nlanguage: python\n",
+            encoding="utf-8",
+        )
+        (mode_dir / "rules").mkdir()
+        (mode_dir / "tests").mkdir()
+        (mode_dir / "rules" / "calls.yml").write_text(
+            "id: calls\n"
+            "language: python\n"
+            "rule:\n"
+            "  any:\n"
+            "    - pattern: 'alpha()'\n"
+            "    - pattern: 'beta()'\n",
+            encoding="utf-8",
+        )
+        (mode_dir / "tests" / "t1.yml").write_text(
+            "id: t1\n"
+            "ruleId: calls\n"
+            "valid:\n  - 'gamma()'\n"
+            "invalid:\n  - 'alpha()'\n  - 'beta()'\n  - |\n    alpha()\n    beta()\n",
+            encoding="utf-8",
+        )
+        code = ast_workflows.test_command(str(mode_dir / "sgconfig.yml"))
+        cap = capsys.readouterr()
+        assert code == 0, cap.out + cap.err
+        assert "All tests passed. cases=4" in cap.out
+
+        (mode_dir / "tests" / "t1.yml").write_text(
+            "id: t1\nruleId: calls\nvalid:\n  - 'beta()'\n",
+            encoding="utf-8",
+        )
+        code_fail = ast_workflows.test_command(str(mode_dir / "sgconfig.yml"))
+        cap_fail = capsys.readouterr()
+        assert code_fail == 1
+        assert "expected no match, got match" in cap_fail.err
+        assert "cases=1 failures=1" in cap_fail.err
+
+    _run_mode(_BatchedFakeWrapper, tmp_path / "batched")
+    _run_mode(_UnbatchedFakeWrapper, tmp_path / "unbatched")
+
+    # Positive controls: single-pattern rule uses 1 search_many call; empty-pattern rule fails cleanly.
+    ctrl = tmp_path / "control"
+    ctrl.mkdir()
+    (ctrl / "sgconfig.yml").write_text(
+        "ruleDirs: [rules]\ntestDirs: [tests]\nlanguage: python\n", encoding="utf-8"
+    )
+    (ctrl / "rules").mkdir()
+    (ctrl / "tests").mkdir()
+    (ctrl / "rules" / "single.yml").write_text(
+        "id: single\nlanguage: python\nrule:\n  pattern: 'alpha()'\n", encoding="utf-8"
+    )
+    (ctrl / "rules" / "empty.yml").write_text(
+        "id: empty-rule\nlanguage: python\nrule:\n  pattern: ''\n", encoding="utf-8"
+    )
+    (ctrl / "tests" / "single.yml").write_text(
+        "id: t-single\nruleId: single\nvalid: ['gamma()']\ninvalid: ['alpha()']\n",
+        encoding="utf-8",
+    )
+    _BatchedFakeWrapper.search_many_calls = 0
+    monkeypatch.setattr(
+        "tensor_grep.backends.ast_wrapper_backend.AstGrepWrapperBackend", _BatchedFakeWrapper
+    )
+    assert ast_workflows.test_command(str(ctrl / "sgconfig.yml")) == 0
+    _ = capsys.readouterr()
+    assert _BatchedFakeWrapper.search_many_calls == 1
+
+    (ctrl / "tests" / "empty.yml").write_text(
+        "id: t-empty\nruleId: empty-rule\nvalid: ['gamma()']\n", encoding="utf-8"
+    )
+    assert ast_workflows.test_command(str(ctrl / "sgconfig.yml")) == 1
+    assert "rule empty-rule has an empty pattern" in capsys.readouterr().err
