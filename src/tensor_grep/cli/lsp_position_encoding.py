@@ -78,6 +78,11 @@ def codepoint_to_col(encoding: str, line_text: str, cp_col: int) -> int:
     return cp_col
 
 
+def split_lsp_lines(text: str) -> list[str]:
+    """Split *text* strictly on LSP §3.17 line breaks (``\\r\\n``, ``\\r``, ``\\n``)."""
+    return _LSP_EOL_RE.split(text)
+
+
 def position_to_offset(encoding: str, text: str, position: Any) -> int:
     """Convert an LSP Position in *encoding* coordinates to a Python str offset."""
     starts = [0]

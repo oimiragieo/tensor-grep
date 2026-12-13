@@ -73,6 +73,9 @@ from tensor_grep.cli.lsp_position_encoding import (
 from tensor_grep.cli.lsp_position_encoding import (
     position_to_offset as _encoding_position_to_offset,
 )
+from tensor_grep.cli.lsp_position_encoding import (
+    split_lsp_lines as split_lsp_lines,
+)
 from tensor_grep.cli.lsp_rename_spans import ConfinedDocument, NativeRenamePlan
 
 # audit I3: max entries per LRU cache dict.
@@ -447,7 +450,7 @@ def _word_cp_span_at_position(
     ls: TensorGrepLSPServer | None = None,
 ) -> tuple[str, int, tuple[int, int]] | None:
     # audit B13: convert incoming wire column to codepoint offset before indexing.
-    lines = text.splitlines()
+    lines = split_lsp_lines(text)
     if position.line < 0 or position.line >= len(lines):
         return None
     line = lines[position.line]
@@ -486,7 +489,7 @@ def _word_range_at_position(
     if resolved is None:
         return None
     symbol, line_no, (start, end) = resolved
-    line = text.splitlines()[line_no]
+    line = split_lsp_lines(text)[line_no]
     # audit B13: convert codepoint columns back to the client encoding.
     wire_start = _from_cp_col(ls, line, start) if ls is not None else start
     wire_end = _from_cp_col(ls, line, end) if ls is not None else end
@@ -993,7 +996,7 @@ def _build_workspace_edit_from_plan(
         doc = rename_plan.docs_by_resolved.get(current_key)
         if doc is None:
             return None
-        lines = doc.text.split("\n")
+        lines = split_lsp_lines(doc.text)
         edits: list[TextEdit] = []
         seen_ranges: set[tuple[int, int, int, int]] = set()
         for line_no, columns in sorted(spans_by_line.items()):
@@ -1195,7 +1198,7 @@ def prepare_rename(
     if resolved_plan is None:
         return None
     _plan, target_doc, symbol, req_line, (start_cp, end_cp) = resolved_plan
-    lines = target_doc.text.splitlines()
+    lines = split_lsp_lines(target_doc.text)
     if not (0 <= req_line < len(lines)):
         return None
     return PrepareRenamePlaceholder(

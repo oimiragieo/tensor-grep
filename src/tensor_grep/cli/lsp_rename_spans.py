@@ -866,8 +866,15 @@ def collect_open_buffers(
             validate_confined_path(root_resolved, candidate, allow_missing=True)
         except (OSError, ValueError):
             continue
+        try:
+            raw_bytes: int | None = len(cached_text.encode("utf-8"))
+        except UnicodeEncodeError:
+            raw_bytes = None
         open_buffers[doc_key(candidate)] = ConfinedDocument(
-            resolved_path=candidate, uri=cached_uri, text=cached_text
+            resolved_path=candidate,
+            uri=cached_uri,
+            text=cached_text.replace("\r\n", "\n").replace("\r", "\n"),
+            raw_bytes=raw_bytes,
         )
     return open_buffers
 
