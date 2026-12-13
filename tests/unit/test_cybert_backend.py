@@ -743,3 +743,26 @@ class TestCybertBackend:
         assert reason is not None
         with pytest.raises(RuntimeError):
             backend.classify(["one line\n"])
+
+    def test_search_rejects_duplicate_line_index_fail_closed(self, tmp_path):
+        from tensor_grep.backends.base import BackendExecutionError
+        from tensor_grep.backends.cybert_backend import CybertBackend
+        from tensor_grep.core.config import SearchConfig
+
+        log_path = tmp_path / "dup.log"
+        log_path.write_text("first\nsecond\n", encoding="utf-8")
+
+        backend = CybertBackend()
+        with patch.object(
+            backend,
+            "classify_with_metadata",
+            return_value=(
+                [
+                    {"label": "error", "confidence": 0.9, "line_index": 0},
+                    {"label": "warn", "confidence": 0.8, "line_index": 0},
+                ],
+                {"provider_used": "cybert", "provider_status": "provider", "fallback_reason": None},
+            ),
+        ):
+            with pytest.raises(BackendExecutionError, match="duplicate"):
+                backend.search(str(log_path), "error", config=SearchConfig())

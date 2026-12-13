@@ -179,6 +179,7 @@ def classify(
         _apply_classify_line_budget,
         _classify_lines_with_metadata,
         _enrich_classifications,
+        _read_budgeted_classify_lines,
     )
 
     if stdin_flag and text is not None:
@@ -211,6 +212,7 @@ def classify(
         if not lines:
             typer.echo("no content to classify (input is empty)", err=True)
             raise typer.Exit(1)
+        budgeted_lines, line_budget = _apply_classify_line_budget(lines, max_lines)
     elif text is not None:
         lines = text.splitlines(keepends=True)
         if text and not lines:
@@ -218,6 +220,7 @@ def classify(
         if not lines:
             typer.echo("no content to classify (input is empty)", err=True)
             raise typer.Exit(1)
+        budgeted_lines, line_budget = _apply_classify_line_budget(lines, max_lines)
     else:
         if file_path is None:
             typer.echo(
@@ -241,14 +244,18 @@ def classify(
                 raise IsADirectoryError(f"Is a directory: '{file_path}'")
             if not classify_path.is_file():
                 raise OSError(f"Not a regular file: '{file_path}'")
-            lines = list(reader.read_lines(str(classify_path)))
+            budgeted_lines, line_budget = _read_budgeted_classify_lines(
+                reader.read_lines(str(classify_path)),
+                max_lines,
+                is_gzip=str(classify_path).lower().endswith(".gz"),
+            )
         except (gzip.BadGzipFile, zlib.error, EOFError, OSError) as exc:
             typer.echo(f"failed to read classify input: {exc}", err=True)
             raise typer.Exit(1) from None
-        if not lines:
-            sys.exit(1)
+        if not budgeted_lines:
+            typer.echo("no content to classify (input is empty)", err=True)
+            raise typer.Exit(1)
 
-    budgeted_lines, line_budget = _apply_classify_line_budget(lines, max_lines)
     results, classification_backend = _classify_lines_with_metadata(budgeted_lines)
     from tensor_grep.cli.log_typicality import score_log_typicality
 

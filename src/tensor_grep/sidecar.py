@@ -193,10 +193,11 @@ def _apply_classify_line_budget(
 def _resolved_source_path(source_path: str | None) -> str | None:
     if not source_path:
         return None
+    expanded = Path(source_path).expanduser()
     try:
-        return str(Path(source_path).resolve())
+        return str(expanded.resolve())
     except OSError:
-        return str(Path(source_path))
+        return str(expanded)
 
 
 def _enrich_classifications(
@@ -260,14 +261,20 @@ def _classify_payload(args: Sequence[str], payload: dict[str, Any] | None) -> tu
             source_path = raw_source_path
 
     if isinstance(content, str):
-        lines = content.splitlines(keepends=True)
-        if content and not lines:
-            lines = [content]
+        raw_lines = content.splitlines(keepends=True)
+        if content and not raw_lines:
+            raw_lines = [content]
+        if not raw_lines:
+            # Audit MED: this branch (empty content, e.g. a zero-byte file) previously returned
+            # exit 1 with NO stdout AND no stderr — a silent failure, unlike every other
+            # early-return in this function. Populate stderr with an explanatory message.
+            return "", "no content to classify (input is empty)\n", 1
+        budgeted_lines, line_budget = _apply_classify_line_budget(raw_lines, max_lines)
     else:
         if len(positional_args) != 1:
             return _dispatch_cli("classify", list(args))
         source_path = positional_args[0]
-        target_path = Path(source_path)
+        target_path = Path(source_path).expanduser()
         try:
             if not target_path.exists():
                 raise FileNotFoundError(f"No such file or directory: '{source_path}'")
@@ -275,17 +282,15 @@ def _classify_payload(args: Sequence[str], payload: dict[str, Any] | None) -> tu
                 raise IsADirectoryError(f"Is a directory: '{source_path}'")
             if not target_path.is_file():
                 raise OSError(f"Not a regular file: '{source_path}'")
-            lines = list(FallbackReader().read_lines(source_path))
+            budgeted_lines, line_budget = _read_budgeted_classify_lines(
+                FallbackReader().read_lines(str(target_path)),
+                max_lines,
+                is_gzip=str(target_path).lower().endswith(".gz"),
+            )
         except (gzip.BadGzipFile, zlib.error, EOFError, OSError) as exc:
             return "", f"failed to read classify input: {exc}\n", 1
-
-    if not lines:
-        # Audit MED: this branch (empty content, e.g. a zero-byte file) previously returned
-        # exit 1 with NO stdout AND no stderr — a silent failure, unlike every other
-        # early-return in this function. Populate stderr with an explanatory message.
-        return "", "no content to classify (input is empty)\n", 1
-
-    budgeted_lines, line_budget = _apply_classify_line_budget(lines, max_lines)
+        if not budgeted_lines:
+            return "", "no content to classify (input is empty)\n", 1
     results, classification_backend = _classify_lines_with_metadata(budgeted_lines)
     from tensor_grep.cli.log_typicality import score_log_typicality
 
@@ -622,8 +627,11 @@ def _enrich_classifications_impl(
     has_indexed = any("line_index" in result for result in results)
     if has_indexed and not all("line_index" in result for result in results):
         raise ValueError("Classification entries must either all include line_index or all omit it")
-    if results and not has_indexed and len(results) > len(lines):
-        raise ValueError("Classification result count exceeds input line count")
+    if results and not has_indexed and len(results) != len(lines):
+        raise ValueError(
+            f"Classification result count ({len(results)}) does not match "
+            f"input line count ({len(lines)})"
+        )
     resolved_path = _resolved_source_path(source_path)
     if typicality_report is None:
         from tensor_grep.cli.log_typicality import score_log_typicality
@@ -631,6 +639,7 @@ def _enrich_classifications_impl(
         typicality_report = score_log_typicality(lines)
     scores = typicality_report.scores if typicality_report is not None else ()
     enriched: list[dict[str, Any]] = []
+    seen_indices: set[int] = set()
     for fallback_idx, result in enumerate(results):
         item = dict(result)
         raw_idx = item.pop("line_index", fallback_idx)
@@ -642,6 +651,9 @@ def _enrich_classifications_impl(
             raise ValueError(
                 f"Classification line_index {raw_idx!r} out of range for {len(lines)} lines"
             )
+        if raw_idx in seen_indices:
+            raise ValueError(f"Classification contains duplicate line_index {raw_idx}")
+        seen_indices.add(raw_idx)
         snippet = lines[raw_idx]
         item["file"] = resolved_path
         item["path"] = resolved_path
@@ -652,6 +664,37 @@ def _enrich_classifications_impl(
             item["typicality"] = scores[raw_idx].typicality
         enriched.append(item)
     return enriched
+
+
+_CLASSIFY_MAX_DECOMPRESSED_BYTES = 32 * 1024 * 1024
+_CLASSIFY_PLAIN_OMITTED_COUNT_CAP = 1000
+
+
+def _read_budgeted_classify_lines(
+    line_iter: Any,
+    max_lines: int | None = DEFAULT_CLASSIFY_MAX_LINES,
+    *,
+    is_gzip: bool = False,
+) -> tuple[list[str], dict[str, Any]]:
+    """Stream classify lines without materializing unbounded input beyond *max_lines*."""
+    effective_max = None if max_lines is None or max_lines <= 0 else max_lines
+    kept: list[str] = []
+    total_lines = 0
+    streamed_bytes = 0
+    omitted_cap = 1 if is_gzip else _CLASSIFY_PLAIN_OMITTED_COUNT_CAP
+    for line in line_iter:
+        if is_gzip:
+            streamed_bytes += len(line.encode("utf-8", errors="replace"))
+            if streamed_bytes > _CLASSIFY_MAX_DECOMPRESSED_BYTES:
+                raise OSError(
+                    f"decompressed input exceeds {_CLASSIFY_MAX_DECOMPRESSED_BYTES} bytes"
+                )
+        total_lines += 1
+        if effective_max is None or len(kept) < effective_max:
+            kept.append(line)
+        if effective_max is not None and total_lines >= effective_max + omitted_cap:
+            break
+    return kept, _classify_line_budget(total_lines, max_lines)
 
 
 if __name__ == "__main__":

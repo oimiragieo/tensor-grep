@@ -298,6 +298,7 @@ class _SessionServeCache:
         )
         self._entries: OrderedDict[tuple[str, str], _SessionServeCacheEntry] = OrderedDict()
         self._size_bytes = 0
+        self._mutation_epoch = 0
         self._hits = 0
         self._misses = 0
         self._refreshes = 0
@@ -305,6 +306,26 @@ class _SessionServeCache:
 
     def _key(self, session_id: str, path: str) -> tuple[str, str]:
         return (str(_session_root_for_payload(session_id, path)), session_id)
+
+    def _insert_locked(self, key: tuple[str, str], payload: dict[str, Any]) -> dict[str, Any]:
+        previous = self._entries.pop(key, None)
+        if previous is not None:
+            self._size_bytes -= previous.size_bytes
+
+        entry = _SessionServeCacheEntry(
+            payload=payload,
+            size_bytes=_json_size_bytes(payload),
+        )
+        if entry.size_bytes > self._max_size_bytes:
+            return payload
+        self._entries[key] = entry
+        self._size_bytes += entry.size_bytes
+
+        while len(self._entries) > self._max_entries or self._size_bytes > self._max_size_bytes:
+            _, evicted = self._entries.popitem(last=False)
+            self._size_bytes -= evicted.size_bytes
+
+        return payload
 
     def get(self, session_id: str, path: str) -> dict[str, Any] | None:
         key = self._key(session_id, path)
@@ -320,43 +341,50 @@ class _SessionServeCache:
     def put(self, session_id: str, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         key = self._key(session_id, path)
         with self._lock:
-            previous = self._entries.pop(key, None)
-            if previous is not None:
-                self._size_bytes -= previous.size_bytes
-
-            entry = _SessionServeCacheEntry(
-                payload=payload,
-                size_bytes=_json_size_bytes(payload),
-            )
-            if entry.size_bytes > self._max_size_bytes:
-                return payload
-            self._entries[key] = entry
-            self._size_bytes += entry.size_bytes
-
-            while len(self._entries) > self._max_entries or self._size_bytes > self._max_size_bytes:
-                _, evicted = self._entries.popitem(last=False)
-                self._size_bytes -= evicted.size_bytes
-
-            return payload
+            self._mutation_epoch += 1
+            return self._insert_locked(key, payload)
 
     def evict(self, session_id: str, path: str) -> None:
         key = self._key(session_id, path)
         with self._lock:
+            self._mutation_epoch += 1
             previous = self._entries.pop(key, None)
             if previous is not None:
                 self._size_bytes -= previous.size_bytes
 
+    def _load_locked_or_epoch(self, key: tuple[str, str]) -> tuple[dict[str, Any] | None, int]:
+        with self._lock:
+            entry = self._entries.pop(key, None)
+            if entry is None:
+                self._misses += 1
+                return None, self._mutation_epoch
+            self._hits += 1
+            self._entries[key] = entry
+            return entry.payload, self._mutation_epoch
+
+    def _put_if_epoch(
+        self, key: tuple[str, str], payload: dict[str, Any], expected_epoch: int
+    ) -> dict[str, Any]:
+        with self._lock:
+            if self._mutation_epoch != expected_epoch:
+                return payload
+            return self._insert_locked(key, payload)
+
     def load(self, session_id: str, path: str) -> dict[str, Any]:
-        cached = self.get(session_id, path)
+        key = self._key(session_id, path)
+        cached, observed_epoch = self._load_locked_or_epoch(key)
         if cached is not None:
             return cached
-        return self.put(session_id, path, get_session(session_id, path))
+        payload = get_session(session_id, path)
+        return self._put_if_epoch(key, payload, observed_epoch)
 
     def load_with_status(self, session_id: str, path: str) -> tuple[dict[str, Any], str]:
-        cached = self.get(session_id, path)
+        key = self._key(session_id, path)
+        cached, observed_epoch = self._load_locked_or_epoch(key)
         if cached is not None:
             return cached, "hit"
-        return self.put(session_id, path, get_session(session_id, path)), "miss"
+        payload = get_session(session_id, path)
+        return self._put_if_epoch(key, payload, observed_epoch), "miss"
 
     def record_refresh(self) -> None:
         with self._lock:

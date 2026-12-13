@@ -11,7 +11,7 @@ class FallbackReader(IOBackend):
         if not os.path.isfile(file_path):
             return
 
-        is_gzip = file_path.endswith(".gz")
+        is_gzip = file_path.lower().endswith(".gz")
         open_func = gzip.open if is_gzip else open
         mode = "rt"
 

@@ -673,14 +673,41 @@ def tg_classify_logs(
             provider_used = backend_metadata.get("provider_used", "heuristic")
             provider_status = backend_metadata.get("provider_status", "local")
 
+            has_indexed = any("line_index" in r for r in results)
+            if has_indexed and not all("line_index" in r for r in results):
+                raise ValueError(
+                    "Classification entries must either all include line_index or all omit it"
+                )
+            if results and not has_indexed and len(results) != len(budgeted_lines):
+                raise ValueError(
+                    f"Classification result count ({len(results)}) does not match "
+                    f"input line count ({len(budgeted_lines)})"
+                )
+
             warnings_or_errors = []
-            for i, r in enumerate(results):
+            results_by_index: dict[int, dict[str, Any]] = {}
+            for fallback_idx, r in enumerate(results):
+                raw_idx = r.get("line_index", fallback_idx)
+                if (
+                    isinstance(raw_idx, bool)
+                    or not isinstance(raw_idx, int)
+                    or not (0 <= raw_idx < len(budgeted_lines))
+                ):
+                    raise ValueError(
+                        f"Classification line_index {raw_idx!r} out of range for "
+                        f"{len(budgeted_lines)} lines"
+                    )
+                if raw_idx in results_by_index:
+                    raise ValueError(f"Classification contains duplicate line_index {raw_idx}")
+                results_by_index[raw_idx] = r
                 if r["label"] in ("warn", "error", "critical") and r["confidence"] > 0.8:
-                    line_text = budgeted_lines[i].strip()
+                    line_text = budgeted_lines[raw_idx].strip()
                     if len(line_text) > _CLASSIFY_ANOMALY_LINE_MAX_CHARS:
                         line_text = line_text[: _CLASSIFY_ANOMALY_LINE_MAX_CHARS - 3] + "..."
                     a_score = (
-                        typicality.scores[i].anomaly_score if i < len(typicality.scores) else 0.0
+                        typicality.scores[raw_idx].anomaly_score
+                        if raw_idx < len(typicality.scores)
+                        else 0.0
                     )
                     warnings_or_errors.append((
                         line_text,
@@ -692,8 +719,8 @@ def tg_classify_logs(
             typicality_entries = [
                 {
                     **entry.to_dict(max_chars=_CLASSIFY_ANOMALY_LINE_MAX_CHARS),
-                    "label": results[entry.line - 1]["label"]
-                    if entry.line - 1 < len(results)
+                    "label": results_by_index[entry.line - 1]["label"]
+                    if (entry.line - 1) in results_by_index
                     else "info",
                 }
                 for entry in typicality.anomalies[:20]

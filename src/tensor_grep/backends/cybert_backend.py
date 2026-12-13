@@ -274,6 +274,7 @@ class CybertBackend(ComputeBackend):
             )
 
         matches: list[MatchLine] = []
+        seen_indices: set[int] = set()
         for fallback_idx, classification in enumerate(classifications):
             raw_idx = classification.get("line_index", fallback_idx)
             if (
@@ -285,6 +286,11 @@ class CybertBackend(ComputeBackend):
                     f"CyBERT classification line_index {raw_idx!r} out of range for "
                     f"{len(lines)} input lines"
                 )
+            if raw_idx in seen_indices:
+                raise BackendExecutionError(
+                    f"CyBERT classification contains duplicate line_index {raw_idx}"
+                )
+            seen_indices.add(raw_idx)
             confidence = float(classification.get("confidence", 0.0))
             if confidence < threshold:
                 continue

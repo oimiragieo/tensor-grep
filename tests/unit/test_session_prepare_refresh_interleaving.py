@@ -193,3 +193,46 @@ def test_refresh_index_repair_enforces_tg_session_max(
     assert not session_b_path.exists()
     assert cache.get(session_b, str(tmp_path)) is None
     assert cache.get(session_a, str(tmp_path)) is not None
+
+
+def test_session_serve_cache_eviction_is_linearizable_with_concurrent_load(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    monkeypatch.setenv("TG_SESSION_MAX", "1")
+    session_a = open_session(str(tmp_path)).session_id
+    cache = session_store._SessionServeCache()
+
+    read_done = threading.Event()
+    evict_done = threading.Event()
+    real_get_session = session_store.get_session
+
+    def gated_get_session(sid: str, path: str = ".") -> dict[str, object]:
+        payload = real_get_session(sid, path)
+        if sid == session_a:
+            read_done.set()
+            assert evict_done.wait(_TIMEOUT_S), "eviction never finished"
+        return payload
+
+    monkeypatch.setattr(session_store, "get_session", gated_get_session)
+    load_error: dict[str, Exception | None] = {"error": None}
+
+    def run_load() -> None:
+        try:
+            cache.load(session_a, str(tmp_path))
+        except Exception as exc:
+            load_error["error"] = exc
+
+    loader = threading.Thread(target=run_load)
+    loader.start()
+
+    assert read_done.wait(_TIMEOUT_S), "loader never finished reading pre-eviction payload"
+    open_session(str(tmp_path))
+    cache.evict(session_a, str(tmp_path))
+    evict_done.set()
+
+    loader.join(_TIMEOUT_S)
+    assert not loader.is_alive(), "loader did not finish within timeout"
+    assert load_error["error"] is None
+    assert cache.get(session_a, str(tmp_path)) is None

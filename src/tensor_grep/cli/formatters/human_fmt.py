@@ -44,6 +44,12 @@ def format_classify_human(
     has_indexed = any("line_index" in entry for entry in results)
     if has_indexed and not all("line_index" in entry for entry in results):
         raise ValueError("Classification entries must either all include line_index or all omit it")
+    if results and not has_indexed and len(results) != len(budgeted_lines):
+        raise ValueError(
+            f"Classification result count ({len(results)}) does not match "
+            f"input line count ({len(budgeted_lines)})"
+        )
+    seen_indices: set[int] = set()
     for fallback_idx, entry in enumerate(results):
         raw_idx = entry.get("line_index", fallback_idx)
         if (
@@ -55,6 +61,9 @@ def format_classify_human(
                 f"Classification line_index {raw_idx!r} out of range for "
                 f"{len(budgeted_lines)} lines"
             )
+        if raw_idx in seen_indices:
+            raise ValueError(f"Classification contains duplicate line_index {raw_idx}")
+        seen_indices.add(raw_idx)
         source_idx = raw_idx
         snippet = budgeted_lines[source_idx].strip()
         if len(snippet) > 120:
