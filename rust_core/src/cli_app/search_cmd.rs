@@ -398,8 +398,19 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
         }
         return Ok(());
     }
-    if args.files && search_files::supports_native_files_search(&args) {
-        return search_files::run_native_files_search(&args);
+    if args.files {
+        if args.index {
+            anyhow::bail!(
+                "--index does not support --files yet; rerun without --index (or without the \
+                 flag(s) above) to search without the trigram index accelerator"
+            );
+        }
+        if !args.gpu_device_ids.is_empty() {
+            exit_gpu_dropped_on_rg_passthrough(&["--files"], args.json, args.ndjson);
+        }
+        if search_files::supports_native_files_search(&args) {
+            return search_files::run_native_files_search(&args);
+        }
     }
 
     let request = resolve_search_request(&args)?;

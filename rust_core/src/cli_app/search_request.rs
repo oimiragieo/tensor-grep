@@ -218,13 +218,13 @@ pub(crate) fn index_flag_violations(
         fixed_strings: _,    // Honor: threaded into TrigramIndex::search.
         no_fixed_strings: _, // PassthroughSafe: restates the `fixed_strings` default (false).
         invert_match,
-        no_invert_match: _, // PassthroughSafe: restates the `invert_match` default (false).
-        count: _,           // Honor: aggregate len(unique_line_matches).
+        no_invert_match,
+        count: _, // Honor: aggregate len(unique_line_matches).
         count_matches,
         line_number: _, // Honor: threaded as `line_number && !no_line_number` (fold-in b).
         no_line_number: _, // Honor: see line_number.
         column,
-        no_column: _, // PassthroughSafe: the index path never emits column offsets.
+        no_column,
         replace,
         format,
         sort,
@@ -250,9 +250,7 @@ pub(crate) fn index_flag_violations(
         no_ignore_global,
         no_ignore_parent,
         hidden,
-        no_hidden: _, // PassthroughSafe: the index build walker hardcodes hidden-file exclusion
-        // (`WalkBuilder::hidden(true)` in index.rs) regardless of query flags, so
-        // this restates what already happens.
+        no_hidden,
         follow,
         text,
         files_with_matches,
@@ -292,7 +290,7 @@ pub(crate) fn index_flag_violations(
         violations.push("--files");
     }
 
-    if *invert_match {
+    if *invert_match && !*no_invert_match {
         violations.push("-v/--invert-match");
     }
     if search_has_context(args) {
@@ -313,7 +311,7 @@ pub(crate) fn index_flag_violations(
     if *count_matches {
         violations.push("--count-matches");
     }
-    if *column {
+    if *column && !*no_column {
         violations.push("--column");
     }
     if replace.is_some() {
@@ -361,7 +359,7 @@ pub(crate) fn index_flag_violations(
     if *no_ignore_parent {
         violations.push("--no-ignore-parent");
     }
-    if *hidden {
+    if *hidden && !*no_hidden {
         violations.push("-./--hidden");
     }
     if *follow {
@@ -1099,10 +1097,11 @@ pub(crate) fn rg_passthrough_gpu_dropped_search_flags(args: &SearchArgs) -> Vec<
             "--format rg",
             args.json && args.format.as_deref() == Some("rg"),
         ),
+        ("--files", args.files),
         ("--count-matches", args.count_matches),
         ("--files-with-matches", args.files_with_matches),
         ("--files-without-match", args.files_without_match),
-        ("--column", args.column),
+        ("--column", args.column && !args.no_column),
         ("--follow", args.follow),
         ("--passthru", args.passthru),
         ("--auto-hybrid-regex", args.auto_hybrid_regex),

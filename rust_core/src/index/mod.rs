@@ -347,6 +347,30 @@ pub(crate) fn metadata_mtime_ns(meta: &fs::Metadata, path: &Path) -> Result<u128
         .as_nanos())
 }
 
+fn hash_single_file(path: &Path) -> Result<u64> {
+    let mut file_hasher = Sha256::new();
+    let mut file = File::open(path)
+        .with_context(|| format!("failed to open fingerprint file {}", path.display()))?;
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => file_hasher.update(&chunk[..n]),
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("failed to read fingerprint file {}", path.display())
+                });
+            }
+        }
+    }
+    let digest = file_hasher.finalize();
+    Ok(u64::from_le_bytes(
+        digest[..8]
+            .try_into()
+            .expect("SHA-256 digest has >= 8 bytes"),
+    ))
+}
+
 pub(crate) fn compute_tree_fingerprint(canonical_root: &Path, no_ignore: bool) -> Result<u64> {
     compute_tree_fingerprint_details(canonical_root, no_ignore).map(|(fp, _)| fp)
 }
@@ -450,6 +474,9 @@ impl TrigramIndex {
             })
             .collect::<Result<Vec<_>>>()?;
 
+        let (tree_fingerprint, sampled_file_hashes) =
+            compute_tree_fingerprint_details(&canonical_root, no_ignore)?;
+
         let per_file: Vec<(u32, FileTrigramHits)> = file_entries
             .par_iter()
             .enumerate()
@@ -476,9 +503,6 @@ impl TrigramIndex {
             file_trigrams[file_id as usize] = hits;
         }
         normalize_postings(&mut postings);
-
-        let (tree_fingerprint, sampled_file_hashes) =
-            compute_tree_fingerprint_details(&canonical_root, no_ignore)?;
 
         Ok(Self {
             root: canonical_root.clone(),
@@ -553,6 +577,8 @@ impl TrigramIndex {
                         false
                     } else if let Some(&new_hash) = new_sampled_hashes.get(&entry.path) {
                         self.sampled_file_hashes.get(&entry.path) == Some(&new_hash)
+                    } else if let Some(&old_hash) = self.sampled_file_hashes.get(&entry.path) {
+                        hash_single_file(&canonical_root.join(&entry.path))? == old_hash
                     } else {
                         !(self.sampled_file_hashes.is_empty()
                             && new_tree_fingerprint != self.tree_fingerprint)

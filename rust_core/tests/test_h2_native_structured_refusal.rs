@@ -459,3 +459,99 @@ fn test_c3_f12_gpu_with_max_depth_routes_consistently_and_refuses_unhonored_flag
         );
     }
 }
+
+#[test]
+fn test_c3_f12_index_and_gpu_with_files_refused_and_cancelled_column_accepted() {
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "needle\n").unwrap();
+    let dir_str = dir.path().to_string_lossy().to_string();
+
+    // 1. `--index --files` must fail closed (exit 2 naming `--files`), never list files silently.
+    for mode in ["", "--json", "--ndjson"] {
+        let mut args = vec!["search", "--index", "--files"];
+        if !mode.is_empty() {
+            args.push(mode);
+        }
+        args.push(&dir_str);
+        let out = run_tg(&args, dir.path());
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {args:?}; stdout={}; stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            combined.contains("--files"),
+            "refusal for {args:?} must name --files; combined={combined}"
+        );
+    }
+
+    // 2. `--gpu-device-ids 0 --files` must fail closed (exit 2 naming `--files`).
+    let gpu_files = run_tg(
+        &["search", "--gpu-device-ids", "0", "--files", &dir_str],
+        dir.path(),
+    );
+    assert_eq!(
+        gpu_files.status.code(),
+        Some(2),
+        "expected exit 2 for --gpu-device-ids --files; stdout={}; stderr={}",
+        String::from_utf8_lossy(&gpu_files.stdout),
+        String::from_utf8_lossy(&gpu_files.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&gpu_files.stderr).contains("--files"),
+        "expected --files in stderr"
+    );
+
+    // 3. `--index --column --no-column` cancels `--column` and performs valid indexed search.
+    let idx_col = run_tg(
+        &[
+            "search",
+            "--index",
+            "--column",
+            "--no-column",
+            "-F",
+            "needle",
+            &dir_str,
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        idx_col.status.code(),
+        Some(0),
+        "cancelled --column --no-column must succeed with --index; stdout={}; stderr={}",
+        String::from_utf8_lossy(&idx_col.stdout),
+        String::from_utf8_lossy(&idx_col.stderr)
+    );
+    assert!(String::from_utf8_lossy(&idx_col.stdout).contains("needle"));
+
+    // 4. `--gpu-device-ids 0 --column --no-column` must NOT fail on `--column`.
+    let gpu_col = run_tg(
+        &[
+            "search",
+            "--gpu-device-ids",
+            "0",
+            "--column",
+            "--no-column",
+            "--verbose",
+            "needle",
+            &dir_str,
+        ],
+        dir.path(),
+    );
+    assert_never_ripgrep_passthrough(&gpu_col, "--gpu-device-ids 0 --column --no-column");
+    assert_eq!(
+        gpu_col.status.code(),
+        Some(0),
+        "cancelled --column --no-column must succeed with --gpu-device-ids; stdout={}; stderr={}",
+        String::from_utf8_lossy(&gpu_col.stdout),
+        String::from_utf8_lossy(&gpu_col.stderr)
+    );
+    assert!(String::from_utf8_lossy(&gpu_col.stdout).contains("needle"));
+}

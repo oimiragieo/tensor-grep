@@ -512,3 +512,65 @@ fn test_c3_f25_indexed_search_matches_lossy_utf8_identically_to_full_scan() {
         .collect();
     assert_eq!(actual_clean_mmap, expected_clean);
 }
+
+#[test]
+fn test_c3_f1_top32_shift_invalidates_swapped_32nd_file() {
+    let dir = tempdir().unwrap();
+    for i in 0..32 {
+        let name = format!("b{i:02}.txt");
+        let content = if i == 31 { "oldtoken\n" } else { "filler00\n" };
+        fs::write(dir.path().join(name), content).unwrap();
+    }
+    let idx = TrigramIndex::build(dir.path()).unwrap();
+    let b31 = dir.path().join("b31.txt");
+    let orig_mtime = fs::metadata(&b31).unwrap().modified().unwrap();
+    fs::write(&b31, "newtoken\n").unwrap();
+    set_modified_time(&b31, orig_mtime);
+    // Adding a.txt pushes b31.txt from position 32 to unsampled position 33.
+    fs::write(dir.path().join("a.txt"), "added000\n").unwrap();
+
+    let updated = idx
+        .rebuild_incremental_with_options(dir.path(), false)
+        .unwrap()
+        .index;
+    let matches = updated.search("newtoken", false, true).unwrap();
+    assert_eq!(
+        matches.len(),
+        1,
+        "swapped 32nd file shifted out of top-32 must be re-extracted"
+    );
+    assert!(matches[0].file.ends_with("b31.txt"));
+    assert!(updated.search("oldtoken", false, true).unwrap().is_empty());
+}
+
+#[test]
+fn test_c3_f1_build_captures_fingerprint_before_extraction() {
+    let dir = tempdir().unwrap();
+    let target = dir.path().join("a.txt");
+    fs::write(&target, "oldtoken\n").unwrap();
+    let orig_mtime = fs::metadata(&target).unwrap().modified().unwrap();
+
+    let idx =
+        TrigramIndex::build_with_operations(dir.path(), false, collect_file_entries, |path| {
+            let hits = extract_file_trigrams(path)?;
+            if path.file_name().and_then(|n| n.to_str()) == Some("a.txt") {
+                fs::write(path, "newtoken\n")?;
+                set_modified_time(path, orig_mtime);
+            }
+            Ok(hits)
+        })
+        .unwrap();
+
+    // Fingerprint captured before extraction matches the extracted oldtoken postings, so
+    // disk's post-extraction newtoken swap MUST be detected as stale instead of fresh!
+    assert!(
+        idx.staleness_reason(false).is_some(),
+        "index built before mid-extraction swap must report stale against post-swap disk"
+    );
+    let rebuilt = idx
+        .rebuild_incremental_with_options(dir.path(), false)
+        .unwrap()
+        .index;
+    assert_eq!(rebuilt.search("newtoken", false, true).unwrap().len(), 1);
+    assert!(rebuilt.staleness_reason(false).is_none());
+}

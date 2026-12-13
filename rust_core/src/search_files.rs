@@ -58,6 +58,7 @@ pub(crate) fn supports_native_files_search(args: &SearchArgs) -> bool {
         && args.sort_reverse.is_none()
         && !args.sort_files
         && args.path_separator.is_none()
+        && !args.index
         && args.gpu_device_ids.is_empty()
         && !args.json
         && !args.ndjson
