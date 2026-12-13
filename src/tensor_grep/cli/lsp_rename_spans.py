@@ -52,6 +52,13 @@ _JS_TS_KEYWORDS = frozenset(
     "package private protected public".split()
 )
 _JS_TS_RESTRICTED_BINDING_NAMES = frozenset({"arguments", "eval"})
+_JS_TS_ALWAYS_STRICT_SUFFIXES = frozenset({".mjs", ".ts", ".tsx", ".mts", ".cts"})
+_JS_STRICT_CLASS_NODES = frozenset("class_declaration class class_body class_static_block".split())
+_JS_NON_ARROW_FUNCTION_NODES = frozenset(
+    "function_declaration generator_function_declaration function_expression "
+    "generator_function method_definition".split()
+)
+_JS_FUNCTION_BODY_NODES = _JS_NON_ARROW_FUNCTION_NODES | {"arrow_function"}
 _TS_KW_RAW = """
 .rs: as async await break const continue crate dyn else enum extern false fn for gen if impl in let loop
 match mod move mut pub ref return self Self static struct super trait true type unsafe use where
@@ -185,7 +192,6 @@ _TS_SAFE_REF_BY_FIELD: dict[str, str] = {
     "reference_expression": "value",
 }
 _TS_NODE_TYPES = _TS_BINDING_NODE_TYPES | _TS_MEMBER_NODE_TYPES | _TS_AMBIGUOUS_SHORTHAND_NODE_TYPES
-_JS_TS_IDENT_RE = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*")
 _TS_UNICODE_ESC_RE = re.compile(r"\\u\{([0-9A-Fa-f]+)\}|\\u+([0-9A-Fa-f]{4})|\\U([0-9A-Fa-f]{8})")
 _TS_INTERPOLATION_ANCESTORS = frozenset(
     "template_substitution interpolation embedded_expression".split()
@@ -344,19 +350,9 @@ def _ts_is_member_node(node: Any, parent: Any, parent_type: str) -> bool:
     return parent_type in _TS_MEMBER_PARENTS and bool(parent.child_by_field_name("name") == node)
 
 
-_JS_SIMPLE_ESCAPES: dict[str, str] = {
-    "\\n": "\n",
-    "\\r": "\r",
-    "\\t": "\t",
-    "\\b": "\b",
-    "\\f": "\f",
-    "\\v": "\v",
-    "\\0": "\0",
-    "\\'": "'",
-    '\\"': '"',
-    "\\\\": "\\",
-}
-_JS_LINE_CONTINUATIONS = frozenset({"\\\r\n", "\\\n", "\\\r", "\\\u2028", "\\\u2029"})
+_JS_SIMPLE_ESCAPE_CODES = dict(zip("nrtbfv'\"\\", (10, 13, 9, 8, 12, 11, 39, 34, 92), strict=True))
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+_OCT_DIGITS = frozenset("01234567")
 
 
 def _ts_unwrap_expr(node: Any, *, include_member_object: bool = False) -> Any:
@@ -392,94 +388,242 @@ def _ts_is_global_receiver(node: Any, source_bytes: bytes) -> bool:
 
 
 def _ts_is_global_member(parent: Any, source_bytes: bytes) -> bool:
-    if str(getattr(parent, "type", "")) != "member_expression":
-        return False
-    return _ts_is_global_receiver(parent.child_by_field_name("object"), source_bytes)
+    return str(getattr(parent, "type", "")) == "member_expression" and _ts_is_global_receiver(
+        parent.child_by_field_name("object"), source_bytes
+    )
 
 
-def _ts_decode_js_escape(raw: str) -> str | None:
-    if raw in _JS_LINE_CONTINUATIONS:
-        return ""
-    if raw in _JS_SIMPLE_ESCAPES:
-        return _JS_SIMPLE_ESCAPES[raw]
-    if raw.startswith("\\x") and len(raw) == 4:
-        try:
-            return chr(int(raw[2:], 16))
-        except ValueError:
-            return None
-    if raw.startswith("\\u{") and raw.endswith("}") and len(raw) > 4:
-        try:
-            cp = int(raw[3:-1], 16)
-        except ValueError:
-            return None
-        return None if cp > 0x10FFFF or 0xD800 <= cp <= 0xDFFF else chr(cp)
-    if raw.startswith("\\u") and len(raw) == 6:
-        try:
-            cp = int(raw[2:], 16)
-        except ValueError:
-            return None
-        return None if 0xD800 <= cp <= 0xDFFF else chr(cp)
-    if len(raw) == 2 and raw.startswith("\\"):
-        return raw[1]
-    return None
+def _append_cp_utf16(units: list[int], cp: int) -> None:
+    if cp <= 0xFFFF:
+        units.append(cp)
+    else:
+        u = cp - 0x10000
+        units.extend((0xD800 + (u >> 10), 0xDC00 + (u & 0x3FF)))
 
 
-def _ts_static_js_string(node: Any, source_bytes: bytes, depth: int = 0) -> str | None:
-    if node is None or depth > 16:
-        return None
-    node = _ts_unwrap_expr(node, include_member_object=False)
-    if node is None or getattr(node, "has_error", False):
-        return None
-    nt = str(getattr(node, "type", ""))
-    if nt in {"string", "template_string"}:
-        children = list(getattr(node, "children", ()))
-        quotes = {'"', "'"} if nt == "string" else {"`"}
-        if (
-            len(children) < 2
-            or str(children[0].type) not in quotes
-            or children[0].type != children[-1].type
-        ):
+def _parse_hex(s: str) -> int | None:
+    return int(s, 16) if s and all(c in _HEX_DIGITS for c in s) else None
+
+
+def _decode_js_raw_to_utf16_units(raw: str, *, strict: bool) -> list[int] | None:
+    units: list[int] = []
+    i, n = 0, len(raw)
+    while i < n:
+        bs_idx = raw.find("\\", i)
+        plain_end = n if bs_idx == -1 else bs_idx
+        if plain_end > i:
+            enc = raw[i:plain_end].encode("utf-16-le")
+            units.extend(int.from_bytes(enc[k : k + 2], "little") for k in range(0, len(enc), 2))
+            i = plain_end
+            continue
+        if i + 1 >= n:
             return None
-        parts: list[str] = []
-        for child in children[1:-1]:
-            ct = str(child.type)
-            if nt == "template_string" and ct == "template_substitution":
-                named = list(getattr(child, "named_children", ()))
-                sub = (
-                    _ts_static_js_string(named[0], source_bytes, depth + 1)
-                    if len(named) == 1
-                    else None
-                )
-                if sub is None:
-                    return None
-                parts.append(sub)
-                continue
-            try:
-                raw = source_bytes[child.start_byte : child.end_byte].decode("utf-8")
-            except UnicodeDecodeError:
+        nxt = raw[i + 1]
+        if nxt in "\r\n\u2028\u2029":
+            i += 3 if raw[i + 1 : i + 3] == "\r\n" else 2
+        elif nxt in _JS_SIMPLE_ESCAPE_CODES:
+            units.append(_JS_SIMPLE_ESCAPE_CODES[nxt])
+            i += 2
+        elif nxt == "x":
+            if i + 4 > n or (cp := _parse_hex(raw[i + 2 : i + 4])) is None:
                 return None
-            if ct == "string_fragment":
-                parts.append(raw)
-            elif ct == "escape_sequence":
-                decoded = _ts_decode_js_escape(raw)
-                if decoded is None:
+            units.append(cp)
+            i += 4
+        elif nxt == "u":
+            if i + 2 < n and raw[i + 2] == "{":
+                close = raw.find("}", i + 3)
+                if close == -1 or (cp := _parse_hex(raw[i + 3 : close])) is None or cp > 0x10FFFF:
                     return None
-                parts.append(decoded)
+                _append_cp_utf16(units, cp)
+                i = close + 1
+            elif i + 6 <= n and (cp := _parse_hex(raw[i + 2 : i + 6])) is not None:
+                units.append(cp)
+                i += 6
             else:
                 return None
-        return "".join(parts)
-    if nt == "binary_expression":
-        op = node.child_by_field_name("operator")
-        if op is None or source_bytes[op.start_byte : op.end_byte] != b"+":
+        elif "0" <= nxt <= "9":
+            if strict:
+                if nxt != "0" or (i + 2 < n and "0" <= raw[i + 2] <= "9"):
+                    return None
+                units.append(0)
+                i += 2
+            elif nxt in "89":
+                units.append(ord(nxt))
+                i += 2
+            else:
+                max_end, j = min(n, i + (4 if nxt <= "3" else 3)), i + 2
+                while j < max_end and raw[j] in _OCT_DIGITS:
+                    j += 1
+                units.append(int(raw[i + 1 : j], 8))
+                i = j
+        else:
+            _append_cp_utf16(units, ord(nxt))
+            i += 2
+    return units
+
+
+def _decode_js_slice_utf16(
+    source_bytes: bytes, start_byte: int, end_byte: int, *, strict: bool
+) -> list[int] | None:
+    try:
+        return _decode_js_raw_to_utf16_units(
+            source_bytes[start_byte:end_byte].decode("utf-8"), strict=strict
+        )
+    except UnicodeDecodeError:
+        return None
+
+
+def _compose_utf16_code_units(units: list[int]) -> str | None:
+    chars: list[str] = []
+    i, n = 0, len(units)
+    while i < n:
+        u = units[i]
+        if not (0xD800 <= u <= 0xDFFF):
+            chars.append(chr(u))
+            i += 1
+        elif u <= 0xDBFF and i + 1 < n and 0xDC00 <= units[i + 1] <= 0xDFFF:
+            chars.append(chr(0x10000 + ((u - 0xD800) << 10) + (units[i + 1] - 0xDC00)))
+            i += 2
+        else:
             return None
-        left = _ts_static_js_string(node.child_by_field_name("left"), source_bytes, depth + 1)
+    return "".join(chars)
+
+
+def _ts_plus_operands(node: Any, source_bytes: bytes) -> tuple[Any, Any] | None:
+    op = node.child_by_field_name("operator")
+    if op is None or source_bytes[op.start_byte : op.end_byte] != b"+":
+        return None
+    return (node.child_by_field_name("left"), node.child_by_field_name("right"))
+
+
+def _ts_static_js_code_units(
+    node: Any, source_bytes: bytes, *, strict: bool, depth: int = 0
+) -> list[int] | None:
+    if depth > 16 or (node := _ts_unwrap_expr(node)) is None or getattr(node, "has_error", False):
+        return None
+    nt, children = str(getattr(node, "type", "")), list(getattr(node, "children", ()))
+    if nt == "string":
+        if len(children) < 2 or children[0].type != children[-1].type:
+            return None
+        q = str(children[0].type)
+        if q not in {'"', "'"}:
+            return None
+        return _decode_js_slice_utf16(
+            source_bytes, children[0].end_byte, children[-1].start_byte, strict=strict
+        )
+    if nt == "template_string":
+        if len(children) < 2 or str(children[0].type) != "`" or str(children[-1].type) != "`":
+            return None
+        units: list[int] = []
+        seg_start = children[0].end_byte
+        for child in children[1:-1]:
+            ct = str(child.type)
+            if ct == "template_substitution":
+                seg = _decode_js_slice_utf16(source_bytes, seg_start, child.start_byte, strict=True)
+                named = list(getattr(child, "named_children", ()))
+                sub = (
+                    _ts_static_js_code_units(named[0], source_bytes, strict=strict, depth=depth + 1)
+                    if seg is not None and len(named) == 1
+                    else None
+                )
+                if seg is None or sub is None:
+                    return None
+                units.extend((*seg, *sub))
+                seg_start = child.end_byte
+            elif ct not in {"string_fragment", "escape_sequence"}:
+                return None
+        tail = _decode_js_slice_utf16(source_bytes, seg_start, children[-1].start_byte, strict=True)
+        return None if tail is None else [*units, *tail]
+    if nt == "binary_expression" and (ops := _ts_plus_operands(node, source_bytes)) is not None:
+        left = _ts_static_js_code_units(ops[0], source_bytes, strict=strict, depth=depth + 1)
         if left is None:
             return None
-        right = _ts_static_js_string(node.child_by_field_name("right"), source_bytes, depth + 1)
-        if right is None:
-            return None
-        return left + right
+        right = _ts_static_js_code_units(ops[1], source_bytes, strict=strict, depth=depth + 1)
+        return None if right is None else [*left, *right]
     return None
+
+
+def _ts_static_js_string(
+    node: Any, source_bytes: bytes, *, strict: bool = False, depth: int = 0
+) -> str | None:
+    units = _ts_static_js_code_units(node, source_bytes, strict=strict, depth=depth)
+    return None if units is None else _compose_utf16_code_units(units)
+
+
+def _ts_is_static_like_js_key(node: Any, source_bytes: bytes, depth: int = 0) -> bool:
+    if depth > 16 or (node := _ts_unwrap_expr(node)) is None:
+        return False
+    nt = str(getattr(node, "type", ""))
+    if nt == "string":
+        return True
+    if nt == "template_string":
+        if getattr(node, "has_error", False) or any(
+            getattr(ch, "has_error", False) for ch in getattr(node, "children", ())
+        ):
+            return True
+        return all(
+            len(named := list(getattr(ch, "named_children", ()))) == 1
+            and _ts_is_static_like_js_key(named[0], source_bytes, depth + 1)
+            for ch in getattr(node, "children", ())
+            if str(getattr(ch, "type", "")) == "template_substitution"
+        )
+    if nt == "binary_expression" and (ops := _ts_plus_operands(node, source_bytes)) is not None:
+        return all(_ts_is_static_like_js_key(op, source_bytes, depth + 1) for op in ops)
+    return False
+
+
+def _ts_js_body_has_use_strict(stmts: Any, source_bytes: bytes) -> bool:
+    for stmt in stmts:
+        st = str(getattr(stmt, "type", ""))
+        if st in {"comment", "hash_bang_line"}:
+            continue
+        if st != "expression_statement":
+            break
+        named = list(getattr(stmt, "named_children", ()))
+        if len(named) != 1 or str(getattr(named[0], "type", "")) != "string":
+            break
+        raw = source_bytes[named[0].start_byte : named[0].end_byte]
+        if raw in (b'"use strict"', b"'use strict'"):
+            return True
+    return False
+
+
+def _ts_js_file_is_es_module(root_node: Any) -> bool:
+    return any(
+        str(getattr(ch, "type", "")) in {"import_statement", "export_statement"}
+        for ch in getattr(root_node, "children", ())
+    )
+
+
+def _ts_js_node_is_strict(node: Any, root_node: Any, suffix: str, source_bytes: bytes) -> bool:
+    if (
+        suffix in _JS_TS_ALWAYS_STRICT_SUFFIXES
+        or _ts_js_file_is_es_module(root_node)
+        or _ts_js_body_has_use_strict(getattr(root_node, "named_children", ()), source_bytes)
+    ):
+        return True
+    cur = node
+    while cur is not None and cur != root_node:
+        ct = str(getattr(cur, "type", ""))
+        if ct in _JS_STRICT_CLASS_NODES:
+            return True
+        if ct in _JS_FUNCTION_BODY_NODES:
+            body = cur.child_by_field_name("body")
+            if getattr(body, "type", "") == "statement_block" and _ts_js_body_has_use_strict(
+                body.named_children, source_bytes
+            ):
+                return True
+        cur = getattr(cur, "parent", None)
+    return False
+
+
+def _ts_js_node_in_non_arrow_function(node: Any) -> bool:
+    cur = getattr(node, "parent", None)
+    while cur is not None:
+        if str(getattr(cur, "type", "")) in _JS_NON_ARROW_FUNCTION_NODES:
+            return True
+        cur = getattr(cur, "parent", None)
+    return False
 
 
 def _ts_is_declaration_site(node: Any) -> bool:
@@ -614,9 +758,12 @@ def _is_valid_ts_target_name(file_path: str, new_name: str) -> bool:
     suffix = Path(file_path).suffix.lower()
     if suffix in _JS_TS_SUFFIXES:
         return bool(
-            _JS_TS_IDENT_RE.fullmatch(new_name)
+            new_name.replace("$", "_").isidentifier()
             and new_name not in _JS_TS_KEYWORDS
-            and new_name not in _JS_TS_RESTRICTED_BINDING_NAMES
+            and (
+                suffix not in _JS_TS_ALWAYS_STRICT_SUFFIXES
+                or new_name not in _JS_TS_RESTRICTED_BINDING_NAMES
+            )
         )
     if not new_name.isidentifier():
         return False
@@ -780,7 +927,8 @@ def _classify_tree_sitter_symbol(
         elif parent_type in _TS_AMBIGUOUS_PARENT_TYPES or parent_type in _TS_USE_NODES:
             ambiguous = True
         elif node_type in _TS_BINDING_NODE_TYPES:
-            if _ts_is_declaration_site(node):
+            is_decl = _ts_is_declaration_site(node)
+            if is_decl:
                 declaration_count += 1
                 ambiguous = ambiguous or declaration_count > 1
                 binding_spans.setdefault(start_row, []).append((start_cp, end_cp))
@@ -788,6 +936,16 @@ def _classify_tree_sitter_symbol(
                 binding_spans.setdefault(start_row, []).append((start_cp, end_cp))
             else:
                 ambiguous = True
+            if (
+                not ambiguous
+                and suffix in _JS_TS_SUFFIXES
+                and new_name in _JS_TS_RESTRICTED_BINDING_NAMES
+            ):
+                ambiguous = _ts_js_node_is_strict(node, tree.root_node, suffix, source_bytes) or (
+                    new_name == "arguments"
+                    and not is_decl
+                    and _ts_js_node_in_non_arrow_function(node)
+                )
         else:
             ambiguous = True
     if suffix in _JS_TS_SUFFIXES and not ambiguous:
@@ -798,12 +956,17 @@ def _classify_tree_sitter_symbol(
                 obj = sub_node.child_by_field_name("object")
                 idx = sub_node.child_by_field_name("index")
                 if _ts_is_global_receiver(obj, source_bytes):
-                    static_key = _ts_static_js_string(idx, source_bytes)
-                    if static_key is not None:
+                    sub_strict = _ts_js_node_is_strict(
+                        sub_node, tree.root_node, suffix, source_bytes
+                    )
+                    static_key = _ts_static_js_string(idx, source_bytes, strict=sub_strict)
+                    if static_key is None:
+                        ambiguous = _ts_is_static_like_js_key(idx, source_bytes)
+                    else:
                         norm_key = unicodedata.normalize("NFC", static_key)
-                        if norm_key == sym_key or (check_new and norm_key == new_key):
-                            ambiguous = True
-                            break
+                        ambiguous = norm_key == sym_key or (check_new and norm_key == new_key)
+                    if ambiguous:
+                        break
             if sub_node.child_count > 0:
                 stack.extend(reversed(sub_node.children))
     if (

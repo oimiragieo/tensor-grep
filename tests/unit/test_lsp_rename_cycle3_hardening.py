@@ -988,6 +988,17 @@ def test_c3_f23_rejects_strict_mode_restricted_js_ts_binding_names(tmp_path: Pat
     cases = (
         ("mod.mjs", "export function widget() { return 1; }\nwidget();\n", (0, 16)),
         ("mod.js", '"use strict";\nfunction widget() { return 1; }\nwidget();\n', (1, 9)),
+        ("esm.js", "export function widget() { return 1; }\nwidget();\n", (0, 16)),
+        (
+            "fn_strict.js",
+            'function widget() {\n  "use strict";\n  return 1;\n}\nwidget();\n',
+            (0, 9),
+        ),
+        (
+            "caller_strict.js",
+            'function widget() { return 1; }\nfunction caller() {\n  "use strict";\n  return widget();\n}\n',
+            (0, 9),
+        ),
         ("mod.ts", "export function widget(): number { return 1; }\nwidget();\n", (0, 16)),
     )
     for filename, src, (line, col) in cases:
@@ -1018,6 +1029,37 @@ def test_c3_f23_rejects_strict_mode_restricted_js_ts_binding_names(tmp_path: Pat
                 check=False,
             )
             assert proc.returncode == 0, proc.stderr
+
+    sloppy_src = "function widget() { return 1; }\nconst out = widget();\n"
+    for allowed_name in ("eval", "arguments"):
+        sloppy_ws = tmp_path / f"sloppy_{allowed_name}"
+        edit = _rename_raw(sloppy_ws, {"sloppy.js": sloppy_src}, ("sloppy.js", 0, 9), allowed_name)
+        assert edit is not None, f"sloppy.js -> {allowed_name}"
+        applied = _apply_workspace_edit_text(edit, {"sloppy.js": sloppy_src}, sloppy_ws)
+        assert f"function {allowed_name}()" in applied["sloppy.js"]
+        assert f"const out = {allowed_name}();" in applied["sloppy.js"]
+        if shutil.which("node"):
+            out_file = sloppy_ws / f"checked_{allowed_name}.js"
+            out_file.write_text(applied["sloppy.js"], encoding="utf-8")
+            chk = subprocess.run(
+                ["node", "--check", str(out_file)], capture_output=True, text=True, check=False
+            )
+            assert chk.returncode == 0, chk.stderr
+            run = subprocess.run(
+                ["node", "-e", applied["sloppy.js"] + "\nif (out !== 1) throw new Error('bad');\n"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert run.returncode == 0, run.stderr
+
+    capture_src = "function widget() { return 1; }\nfunction caller() { return widget(); }\n"
+    assert (
+        _rename_raw(
+            tmp_path / "capture_args", {"cap.js": capture_src}, ("cap.js", 0, 9), "arguments"
+        )
+        is None
+    )
 
     assert lsp_rename_spans._is_valid_ts_target_name("mod.go", "arguments") is True
     assert lsp_rename_spans._is_valid_ts_target_name("lib.rs", "arguments") is True
@@ -1227,3 +1269,164 @@ def test_c3_b3_r1_f3_deferred_class_annotations_later_binding_and_capture(
             inspect.get_annotations(ns_post["C"], globals=ns_post, eval_str=True)["field"]
             is ns_post["renewed"]
         )
+
+
+def test_c3_b3_r1_f4_computed_global_octal_surrogate_pair_and_undecodable_static_keys(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("tree_sitter_javascript")
+    pytest.importorskip("tree_sitter_typescript")
+
+    def _assert_refused(case_name: str, filename: str, lang_id: str, src: str) -> None:
+        ws = tmp_path / case_name
+        ws.mkdir(parents=True, exist_ok=True)
+        (ws / "package.json").write_text('{"name": "demo", "version": "0.1.0"}\n', "utf-8")
+        mod_path = ws / filename
+        mod_path.write_text(src, encoding="utf-8")
+        server = TensorGrepLSPServer("test", "v1")
+        mod_uri, _ = _open_js_or_lang_doc(server, mod_path, lang_id)
+        assert (
+            prepare_rename(
+                server,
+                PrepareRenameParams(
+                    text_document=TextDocumentIdentifier(uri=mod_uri),
+                    position=Position(line=0, character=9),
+                ),
+            )
+            is None
+        ), case_name
+        assert _rename_raw(ws / "rename", {filename: src}, (filename, 0, 9), "renewed") is None, (
+            case_name
+        )
+
+    if shutil.which("node"):
+        chk_octal = subprocess.run(
+            ["node", "-e", 'if ("\\167idget" !== "widget") throw new Error("octal mismatch");'],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert chk_octal.returncode == 0, chk_octal.stderr
+        astral_check_file = tmp_path / "astral_check.js"
+        astral_check_file.write_text(
+            'function \U00010400() { return 1; }\nglobalThis["\\uD801\\uDC00"]();\n',
+            encoding="utf-8",
+        )
+        chk_astral_syntax = subprocess.run(
+            ["node", "--check", str(astral_check_file)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert chk_astral_syntax.returncode == 0, chk_astral_syntax.stderr
+        chk_astral_exec = subprocess.run(
+            [
+                "node",
+                "-e",
+                (
+                    "function \U00010400() { return 1; }\n"
+                    'if ("\\uD801\\uDC00" !== "\U00010400" || \U00010400() !== 1) '
+                    'throw new Error("astral mismatch");\n'
+                ),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert chk_astral_exec.returncode == 0, chk_astral_exec.stderr
+
+    # Sloppy .js legacy octal matching widget
+    _assert_refused(
+        "octal_match",
+        "mod.js",
+        "javascript",
+        'function widget() { return 1; }\nglobalThis["\\167idget"]();\n',
+    )
+
+    # Sloppy .js non-matching octal positive control ("\157ther" === "other")
+    octal_ok_src = 'function widget() { return 1; }\nglobalThis["\\157ther"]();\nwidget();\n'
+    octal_ok_ws = tmp_path / "octal_ok"
+    octal_ok_edit = _rename_raw(octal_ok_ws, {"mod.js": octal_ok_src}, ("mod.js", 0, 9), "renewed")
+    assert octal_ok_edit is not None
+    octal_ok_applied = _apply_workspace_edit_text(
+        octal_ok_edit, {"mod.js": octal_ok_src}, octal_ok_ws
+    )
+    assert "function renewed()" in octal_ok_applied["mod.js"]
+    assert "renewed();" in octal_ok_applied["mod.js"]
+
+    # Astral JS & TS surrogate-pair escape and split concat
+    for ext, lang_id in (("js", "javascript"), ("ts", "typescript")):
+        _assert_refused(
+            f"astral_pair_{ext}",
+            f"mod.{ext}",
+            lang_id,
+            'function \U00010400() { return 1; }\nglobalThis["\\uD801\\uDC00"]();\n',
+        )
+        _assert_refused(
+            f"astral_split_{ext}",
+            f"mod.{ext}",
+            lang_id,
+            'function \U00010400() { return 1; }\nglobalThis["\\uD801" + "\\uDC00"]();\n',
+        )
+
+    # Undecodable static global keys (strict octal, lone surrogate) refused
+    _assert_refused(
+        "strict_octal_ts",
+        "mod.ts",
+        "typescript",
+        'function widget() { return 1; }\nglobalThis["\\167idget"]();\n',
+    )
+    _assert_refused(
+        "strict_octal_mjs",
+        "mod.mjs",
+        "javascript",
+        'function widget() { return 1; }\nglobalThis["\\167idget"]();\n',
+    )
+    _assert_refused(
+        "lone_surrogate_js",
+        "mod.js",
+        "javascript",
+        'function widget() { return 1; }\nglobalThis["\\uD801"]();\n',
+    )
+    _assert_refused(
+        "lone_surrogate_ts",
+        "mod.ts",
+        "typescript",
+        'function widget() { return 1; }\nglobalThis["\\uD801"]();\n',
+    )
+
+    # Dynamic non-static key on an unrelated dynamic variable remains allowed
+    dyn_src = (
+        'function widget() { return 1; }\nconst key = "other";\nglobalThis[key]();\nwidget();\n'
+    )
+    for ext in ("js", "ts"):
+        dyn_ws = tmp_path / f"dyn_ok_{ext}"
+        dyn_edit = _rename_raw(dyn_ws, {f"mod.{ext}": dyn_src}, (f"mod.{ext}", 0, 9), "renewed")
+        assert dyn_edit is not None, ext
+        dyn_applied = _apply_workspace_edit_text(dyn_edit, {f"mod.{ext}": dyn_src}, dyn_ws)
+        assert "function renewed()" in dyn_applied[f"mod.{ext}"]
+        assert "renewed();" in dyn_applied[f"mod.{ext}"]
+
+        # Astral identifier target recognition & surrogate-pair new_name collision
+        astral_ok_src = 'function widget() { return 1; }\nglobalThis["other"]();\nwidget();\n'
+        astral_ws = tmp_path / f"astral_target_ok_{ext}"
+        astral_edit = _rename_raw(
+            astral_ws, {f"mod.{ext}": astral_ok_src}, (f"mod.{ext}", 0, 9), "\U00010400"
+        )
+        assert astral_edit is not None, ext
+        astral_applied = _apply_workspace_edit_text(
+            astral_edit, {f"mod.{ext}": astral_ok_src}, astral_ws
+        )
+        assert "function \U00010400()" in astral_applied[f"mod.{ext}"]
+        assert "\U00010400();" in astral_applied[f"mod.{ext}"]
+        assert (
+            _rename_raw(
+                tmp_path / f"astral_col_{ext}",
+                {
+                    f"mod.{ext}": 'function widget() { return 1; }\nglobalThis["\\uD801\\uDC00"]();\n'
+                },
+                (f"mod.{ext}", 0, 9),
+                "\U00010400",
+            )
+            is None
+        ), ext
