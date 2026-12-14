@@ -394,8 +394,10 @@ The JSON schemas emitted by `tensor-grep search --json`, `tensor-grep search --n
 - **MCP contract 1.40.0** discloses recorded backend fallbacks in `tg_search` and
   `tg_query(action="text")` across matches, count, and empty responses: `routing.fallback_reason`
   is added to structured JSON payloads and `fallback_reason=...` is appended on the single
-  `Routing:` header line in plain-text responses only when a fallback occurred (first-wins, with
-  private snapshot paths remapped to the caller's public path), and omitted completely otherwise.
+  `Routing:` header line in plain-text responses only when a fallback occurred (first-wins,
+  strictly closed-set sanitized so captured paths and diagnostic text are removed and only fixed
+  canonical templates plus trusted exception-class enum values may cross the MCP wire), and
+  omitted completely otherwise.
   Additionally, `tg_classify_logs` samples and classifies at most `DEFAULT_CLASSIFY_MAX_LINES` (500)
   lines while counting and reporting the exact `total_lines` across the bounded 2 MiB input in both
   structured JSON and plain-text output (setting `truncated=true` whenever `total_lines > 500`
