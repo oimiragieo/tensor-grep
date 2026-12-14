@@ -150,3 +150,85 @@ def test_c3_f18_sql_preserves_header_h_as_c_and_explicit_language_override(
         {"symbol": "unknownSym", "language": "rb"},
         {"symbol": "upperMjsSym", "language": "javascript"},
     ]
+
+
+def _reject_constant(token: str) -> None:
+    raise AssertionError(f"Non-RFC8259 JSON constant: {token!r}")
+
+
+def _strict_json_loads(raw: str) -> dict[str, object]:
+    return json.loads(raw, parse_constant=_reject_constant)
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT 1e999 AS amount",
+        "SELECT -1e999 AS amount",
+    ],
+    ids=["pos-inf", "neg-inf"],
+)
+def test_c3_f27_sql_json_rejects_nonfinite_floats_with_strict_json_error(
+    tmp_path: Path, query: str
+) -> None:
+    result = CliRunner().invoke(app, ["sql", str(tmp_path), query, "--json"])
+
+    assert result.exit_code == 1, result.output
+    payload = _strict_json_loads(result.stdout)
+    assert isinstance(payload["error"], str)
+    assert "Non-finite" in payload["error"]
+    assert "amount" in payload["error"]
+    assert payload["rows"] == []
+    assert payload["count"] == 0
+    assert payload["truncated"] is False
+    assert payload["result_incomplete"] is True
+    assert payload["incomplete_reason"] == "query_error"
+
+
+def test_c3_f27_sql_plain_text_rejects_nonfinite_without_traceback(tmp_path: Path) -> None:
+    result = CliRunner().invoke(app, ["sql", str(tmp_path), "SELECT 1e999 AS amount"])
+
+    assert result.exit_code == 1, result.output
+    assert result.exception is None or isinstance(result.exception, SystemExit)
+    assert "Non-finite" in result.output
+    assert "amount" in result.output
+    assert "ValueError" not in result.output
+    assert "Traceback" not in result.output
+
+
+def test_c3_f27_sql_json_accepts_finite_floats_and_ignores_nonfinite_beyond_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensor_grep.cli import mcp_server
+
+    finite = CliRunner().invoke(
+        app,
+        ["sql", str(tmp_path), "SELECT 1.5 AS pos, -0.25 AS neg, 0.0 AS zero", "--json"],
+    )
+    assert finite.exit_code == 0, finite.output
+    finite_payload = _strict_json_loads(finite.stdout)
+    assert finite_payload["rows"] == [{"pos": 1.5, "neg": -0.25, "zero": 0.0}]
+
+    beyond_limit = CliRunner().invoke(
+        app,
+        [
+            "sql",
+            str(tmp_path),
+            "SELECT 1.5 AS amount UNION ALL SELECT 1e999 AS amount",
+            "--limit",
+            "1",
+            "--json",
+        ],
+    )
+    assert beyond_limit.exit_code == 2, beyond_limit.output
+    beyond_payload = _strict_json_loads(beyond_limit.stdout)
+    assert beyond_payload["rows"] == [{"amount": 1.5}]
+    assert beyond_payload["truncated"] is True
+
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    mcp_raw = mcp_server.tg_sql("SELECT 1e999 AS amount", str(tmp_path))
+    assert "Infinity" not in mcp_raw
+    mcp_payload = _strict_json_loads(mcp_raw)
+    assert isinstance(mcp_payload["error"], dict)
+    assert "Non-finite" in mcp_payload["error"]["message"]
+    assert "amount" in mcp_payload["error"]["message"]

@@ -7,6 +7,7 @@ completeness helpers are imported from ``main`` at call time (``main`` imports t
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -157,6 +158,13 @@ def _available_tables_schema(conn: Any) -> dict[str, list[str]]:
         return tables
     finally:
         conn.set_authorizer(_sql_read_only_authorizer)
+
+
+def _first_nonfinite_column(row_dict: dict[str, Any]) -> str | None:
+    for col, val in row_dict.items():
+        if isinstance(val, float) and not math.isfinite(val):
+            return col
+    return None
 
 
 def _sql_read_only_authorizer(
@@ -578,14 +586,17 @@ def sql_command(
     def _emit_sql_cli_error(message: str, *, exit_code: int = 2) -> None:
         if json_output:
             typer.echo(
-                json.dumps({
-                    "error": message,
-                    "rows": [],
-                    "count": 0,
-                    "truncated": False,
-                    "result_incomplete": True,
-                    "incomplete_reason": "query_error",
-                })
+                json.dumps(
+                    {
+                        "error": message,
+                        "rows": [],
+                        "count": 0,
+                        "truncated": False,
+                        "result_incomplete": True,
+                        "incomplete_reason": "query_error",
+                    },
+                    allow_nan=False,
+                )
             )
         else:
             typer.echo(message, err=True)
@@ -603,14 +614,17 @@ def sql_command(
         except ValueError as exc:
             if json_output:
                 typer.echo(
-                    json.dumps({
-                        "error": str(exc),
-                        "rows": [],
-                        "count": 0,
-                        "truncated": False,
-                        "result_incomplete": True,
-                        "incomplete_reason": "query_error",
-                    })
+                    json.dumps(
+                        {
+                            "error": str(exc),
+                            "rows": [],
+                            "count": 0,
+                            "truncated": False,
+                            "result_incomplete": True,
+                            "incomplete_reason": "query_error",
+                        },
+                        allow_nan=False,
+                    )
                 )
             else:
                 typer.echo(str(exc), err=True)
@@ -679,6 +693,7 @@ def sql_command(
                         "partial": True,
                     },
                     indent=2,
+                    allow_nan=False,
                 )
             )
         else:
@@ -698,6 +713,7 @@ def sql_command(
                         "incomplete_reason": "query_error",
                     },
                     indent=2,
+                    allow_nan=False,
                 )
             )
         else:
@@ -718,6 +734,7 @@ def sql_command(
                         "incomplete_reason": "query_error",
                     },
                     indent=2,
+                    allow_nan=False,
                 )
             )
         else:
@@ -738,6 +755,7 @@ def sql_command(
                         "incomplete_reason": "query_error",
                     },
                     indent=2,
+                    allow_nan=False,
                 )
             )
         else:
@@ -989,6 +1007,7 @@ def sql_command(
                                     "incomplete_reason": "query_error",
                                 },
                                 indent=2,
+                                allow_nan=False,
                             )
                         )
                     else:
@@ -1007,18 +1026,46 @@ def sql_command(
                 row_tuple = cursor.fetchone()
                 if row_tuple is None:
                     break
-                row_dict = dict(zip(col_names, row_tuple, strict=False))
-                # Bound check using indented serialization overhead to guarantee strict 5MB adherence
-                row_bytes = len(json.dumps(row_dict, indent=4, default=str).encode("utf-8")) + 64
-                if len(rows) < limit:
-                    if accumulated_bytes + row_bytes > MAX_PAYLOAD_BYTES:
-                        output_truncated = True
-                        break
-                    accumulated_bytes += row_bytes
-                    rows.append(row_dict)
-                else:
+                if len(rows) >= limit:
                     output_truncated = True
                     break
+                row_dict = dict(zip(col_names, row_tuple, strict=False))
+                bad_col = _first_nonfinite_column(row_dict)
+                if bad_col is not None:
+                    err_msg = (
+                        f"Non-finite floating-point value in column {bad_col!r} "
+                        "cannot be represented in JSON."
+                    )
+                    if json_output:
+                        typer.echo(
+                            json.dumps(
+                                {
+                                    "error": err_msg,
+                                    "rows": [],
+                                    "count": 0,
+                                    "truncated": False,
+                                    "result_incomplete": True,
+                                    "incomplete_reason": "query_error",
+                                },
+                                indent=2,
+                                allow_nan=False,
+                            )
+                        )
+                    else:
+                        typer.echo(f"SQL error: {err_msg}", err=True)
+                    raise typer.Exit(code=1)
+                # Bound check using indented serialization overhead to guarantee strict 5MB adherence
+                row_bytes = (
+                    len(
+                        json.dumps(row_dict, indent=4, default=str, allow_nan=False).encode("utf-8")
+                    )
+                    + 64
+                )
+                if accumulated_bytes + row_bytes > MAX_PAYLOAD_BYTES:
+                    output_truncated = True
+                    break
+                accumulated_bytes += row_bytes
+                rows.append(row_dict)
 
         except sqlite3.Error as exc:
             is_deadline = (
@@ -1037,7 +1084,7 @@ def sql_command(
                     "truncated": False,
                 }
                 if json_output:
-                    typer.echo(json.dumps(payload, indent=2))
+                    typer.echo(json.dumps(payload, indent=2, allow_nan=False))
                 else:
                     typer.echo(
                         "Error: query deadline exceeded (query took longer than allocated time)",
@@ -1063,7 +1110,7 @@ def sql_command(
                     lower_err = err_msg.lower()
                     if "no such column" in lower_err or "no such table" in lower_err:
                         error_payload["available_tables"] = _available_tables_schema(conn)
-                    typer.echo(json.dumps(error_payload, indent=2))
+                    typer.echo(json.dumps(error_payload, indent=2, allow_nan=False))
                 else:
                     typer.echo(f"SQL error: {err_msg}", err=True)
                 raise typer.Exit(code=1) from exc
@@ -1098,7 +1145,7 @@ def sql_command(
         payload["unreadable_paths_count"] = imports_unreadable_hit.count
 
     if json_output:
-        encoded = json.dumps(payload, indent=2, default=str).encode("utf-8")
+        encoded = json.dumps(payload, indent=2, default=str, allow_nan=False).encode("utf-8")
         while len(encoded) + 1 > MAX_PAYLOAD_BYTES and rows:
             rows.pop()
             output_truncated = True
@@ -1108,7 +1155,7 @@ def sql_command(
             payload["truncated"] = True
             payload["result_incomplete"] = True
             payload["partial"] = True
-            encoded = json.dumps(payload, indent=2, default=str).encode("utf-8")
+            encoded = json.dumps(payload, indent=2, default=str, allow_nan=False).encode("utf-8")
         typer.echo(encoded.decode("utf-8"))
     else:
         # LEADING stdout disclosure (task #329 rule): the table below is partial repository data.
