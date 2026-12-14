@@ -312,3 +312,135 @@ fn test_native_stdin_flags_and_non_utf8_handling() {
     assert!(ctx_text.contains("needle"), "ctx_text={ctx_text}");
     assert!(ctx_text.contains("after"), "ctx_text={ctx_text}");
 }
+
+#[test]
+fn test_literal_json_pattern_after_double_dash_with_heading_succeeds() {
+    let dir = tempdir().unwrap();
+    let fixture = dir.path().join("sample.txt");
+    std::fs::write(&fixture, "before\nuse --json for output\nafter\n").unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_tg"))
+        .current_dir(dir.path())
+        .args([
+            "search",
+            "--heading",
+            "-F",
+            "--",
+            "--json",
+            fixture.to_str().unwrap(),
+        ])
+        .output()
+        .expect("tg binary must run");
+
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "expected exit 0, got {:?}\nstdout={}\nstderr={}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("use --json for output"),
+        "expected literal `--json` match line in stdout, got: {stdout}"
+    );
+}
+
+#[test]
+fn test_literal_json_pattern_via_regexp_flag_with_heading_succeeds() {
+    let dir = tempdir().unwrap();
+    let fixture = dir.path().join("sample.txt");
+    std::fs::write(&fixture, "before\nuse --json for output\nafter\n").unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_tg"))
+        .current_dir(dir.path())
+        .args([
+            "search",
+            "--heading",
+            "-F",
+            "-e",
+            "--json",
+            fixture.to_str().unwrap(),
+        ])
+        .output()
+        .expect("tg binary must run");
+
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "expected exit 0, got {:?}\nstdout={}\nstderr={}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("use --json for output"),
+        "expected literal `--json` match line in stdout, got: {stdout}"
+    );
+}
+
+#[test]
+fn test_real_json_flag_before_double_dash_with_heading_still_rejected() {
+    let dir = tempdir().unwrap();
+    let fixture = dir.path().join("sample.txt");
+    std::fs::write(&fixture, "needle\n").unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_tg"))
+        .current_dir(dir.path())
+        .args([
+            "search",
+            "--json",
+            "--heading",
+            "-F",
+            "--",
+            "needle",
+            fixture.to_str().unwrap(),
+        ])
+        .output()
+        .expect("tg binary must run");
+
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "expected exit 2, got {:?}\nstdout={}\nstderr={}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let payload: Value = serde_json::from_slice(&out.stdout).expect("valid JSON error payload");
+    assert_eq!(payload["error"], "unsupported_flag", "payload={payload}");
+}
+
+#[test]
+fn test_format_rg_after_double_dash_does_not_suppress_real_conflict() {
+    let dir = tempdir().unwrap();
+    let fixture = dir.path().join("sample.txt");
+    std::fs::write(&fixture, "--format rg\n").unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_tg"))
+        .current_dir(dir.path())
+        .args([
+            "search",
+            "--json",
+            "--heading",
+            "--",
+            "--format",
+            "rg",
+            fixture.to_str().unwrap(),
+        ])
+        .output()
+        .expect("tg binary must run");
+
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "expected exit 2, got {:?}\nstdout={}\nstderr={}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let payload: Value = serde_json::from_slice(&out.stdout).expect("valid JSON error payload");
+    assert_eq!(payload["error"], "unsupported_flag", "payload={payload}");
+}

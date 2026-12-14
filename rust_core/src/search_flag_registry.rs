@@ -255,15 +255,28 @@ pub(crate) const SEARCH_PYTHON_PASSTHROUGH_FLAGS: &[&str] = &[
 ];
 
 pub(crate) fn raw_args_contain_any_flag(raw_args: &[OsString], flags: &[&str]) -> bool {
-    raw_args.iter().skip(1).any(|arg| {
-        let token = arg.to_string_lossy();
-        token_matches_any_flag(&token, flags)
-    })
+    let mut index = 1usize;
+    while index < raw_args.len() {
+        let token = raw_args[index].to_string_lossy();
+        if token == "--" {
+            break;
+        }
+        if token_matches_any_flag(&token, flags) {
+            return true;
+        }
+        if token_takes_next_search_arg(&token) {
+            index += 2;
+        } else {
+            index += 1;
+        }
+    }
+    false
 }
 
 pub(crate) fn search_args_contain_any_flag(args: &[String], flags: &[&str]) -> bool {
-    args.iter()
-        .any(|token| token_matches_any_flag(token.as_str(), flags))
+    collect_search_option_tokens(args)
+        .into_iter()
+        .any(|(token, _)| token_matches_any_flag(token, flags))
 }
 
 pub(crate) fn token_matches_any_flag(token: &str, flags: &[&str]) -> bool {
@@ -273,6 +286,90 @@ pub(crate) fn token_matches_any_flag(token: &str, flags: &[&str]) -> bool {
             || (flag.len() == 2 && flag.starts_with('-') && token.starts_with(flag))
                 && token.len() > flag.len()
     })
+}
+
+const SEARCH_VALUE_SHORT_FLAGS: &[char] = &[
+    'A', 'B', 'C', 'E', 'M', 'd', 'e', 'f', 'g', 'j', 'm', 'r', 't', 'T',
+];
+
+const SEARCH_VALUE_LONG_FLAGS: &[&str] = &[
+    "--after-context",
+    "--before-context",
+    "--color",
+    "--colors",
+    "--context",
+    "--context-separator",
+    "--dfa-size-limit",
+    "--encoding",
+    "--engine",
+    "--field-context-separator",
+    "--field-match-separator",
+    "--file",
+    "--format",
+    "--generate",
+    "--glob",
+    "--gpu-device-ids",
+    "--hostname-bin",
+    "--hyperlink-format",
+    "--iglob",
+    "--ignore-file",
+    "--lang",
+    "--max-columns",
+    "--max-count",
+    "--max-depth",
+    "--maxdepth",
+    "--max-filesize",
+    "--path-separator",
+    "--pre",
+    "--pre-glob",
+    "--regex-size-limit",
+    "--regexp",
+    "--replace",
+    "--sort",
+    "--sortr",
+    "--threads",
+    "--type",
+    "--type-add",
+    "--type-clear",
+    "--type-not",
+];
+
+pub(crate) fn token_takes_next_search_arg(token: &str) -> bool {
+    if token.starts_with("--") {
+        return !token.contains('=') && SEARCH_VALUE_LONG_FLAGS.contains(&token);
+    }
+    if !token.starts_with('-') || token.len() <= 1 {
+        return false;
+    }
+    let mut chars = token[1..].chars().peekable();
+    while let Some(ch) = chars.next() {
+        if SEARCH_VALUE_SHORT_FLAGS.contains(&ch) {
+            return chars.peek().is_none();
+        }
+    }
+    false
+}
+
+/// Collect `(token, separate_value)` pairs before the real `--` end-of-options sentinel,
+/// skipping any token consumed as the value of a preceding value-taking option.
+pub(crate) fn collect_search_option_tokens(args: &[String]) -> Vec<(&str, Option<&str>)> {
+    let mut out = Vec::new();
+    let mut index = 0usize;
+    while index < args.len() {
+        let token = args[index].as_str();
+        if token == "--" {
+            break;
+        }
+        if token_takes_next_search_arg(token) {
+            let value = args.get(index + 1).map(String::as_str);
+            out.push((token, value));
+            index += 2;
+        } else {
+            out.push((token, None));
+            index += 1;
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -487,5 +584,52 @@ mod tests {
                 &raw[1..].iter().map(|s| s.to_string()).collect::<Vec<_>>()[..]
             );
         }
+    }
+
+    #[test]
+    fn raw_args_contain_any_flag_ignores_double_dash_and_option_values() {
+        let after_double_dash = ["tg", "needle", "--", "--glob", "*.py"]
+            .iter()
+            .map(OsString::from)
+            .collect::<Vec<_>>();
+        assert!(!raw_args_contain_any_flag(
+            &after_double_dash,
+            SEARCH_OPTION_FIRST_FLAGS
+        ));
+
+        let option_value = ["tg", "-e", "--heading", "src"]
+            .iter()
+            .map(OsString::from)
+            .collect::<Vec<_>>();
+        assert!(!raw_args_contain_any_flag(
+            &option_value,
+            SEARCH_PYTHON_PASSTHROUGH_FLAGS
+        ));
+    }
+
+    #[test]
+    fn search_args_contain_any_flag_ignores_double_dash_and_option_values() {
+        let after_double_dash = vec!["--".to_string(), "--heading".to_string(), "src".to_string()];
+        assert!(!search_args_contain_any_flag(
+            &after_double_dash,
+            SEARCH_PYTHON_PASSTHROUGH_FLAGS
+        ));
+
+        let option_value = vec!["-e".to_string(), "--heading".to_string(), "src".to_string()];
+        assert!(!search_args_contain_any_flag(
+            &option_value,
+            SEARCH_PYTHON_PASSTHROUGH_FLAGS
+        ));
+
+        let double_dash_as_value = vec![
+            "-e".to_string(),
+            "--".to_string(),
+            "--heading".to_string(),
+            "src".to_string(),
+        ];
+        assert!(search_args_contain_any_flag(
+            &double_dash_as_value,
+            SEARCH_PYTHON_PASSTHROUGH_FLAGS
+        ));
     }
 }

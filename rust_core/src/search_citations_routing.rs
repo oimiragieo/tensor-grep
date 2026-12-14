@@ -1,6 +1,8 @@
 use std::ffi::OsString;
 
-use crate::search_flag_registry::{raw_args_contain_any_flag, search_args_contain_any_flag};
+use crate::search_flag_registry::{
+    raw_args_contain_any_flag, search_args_contain_any_flag, token_takes_next_search_arg,
+};
 
 pub(crate) fn search_citations_flag_conflicts(
     normalized_search_flag_tokens: Option<Vec<String>>,
@@ -11,7 +13,7 @@ pub(crate) fn search_citations_flag_conflicts(
     if !search_args_contain_any_flag(&args, &["--citations"]) {
         return false;
     }
-    if args.iter().any(|arg| arg == "--ndjson") {
+    if search_args_contain_any_flag(&args, &["--ndjson"]) {
         return true;
     }
     explicit_rg_format_requested(&args)
@@ -31,15 +33,20 @@ pub(crate) fn search_invocation_requests_citations(
 fn explicit_rg_format_requested(args: &[String]) -> bool {
     let mut index = 0usize;
     while index < args.len() {
-        if args[index] == "--" {
+        let token = args[index].as_str();
+        if token == "--" {
             break;
         }
-        if args[index] == "--format" {
+        if token == "--format" {
             index += 1;
             return args.get(index).map(String::as_str) == Some("rg");
         }
-        if args[index].starts_with("--format=") {
-            return args[index].split_once('=').map(|(_, v)| v) == Some("rg");
+        if let Some(value) = token.strip_prefix("--format=") {
+            return value == "rg";
+        }
+        if token_takes_next_search_arg(token) {
+            index += 2;
+            continue;
         }
         index += 1;
     }
