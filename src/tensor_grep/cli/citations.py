@@ -197,6 +197,7 @@ def citation_envelope(
     result_incomplete: bool = False,
     incomplete_reason: str | None = None,
     omitted: int = 0,
+    resolve_paths: bool = True,
 ) -> dict[str, Any]:
     scope_path = Path(root).expanduser().resolve()
     if scope_path.is_file():
@@ -215,7 +216,7 @@ def citation_envelope(
         file_path = Path(str(raw_path)).expanduser()
         if not file_path.is_absolute():
             file_path = anchor_path / file_path
-        resolved_path = file_path.resolve()
+        resolved_path = file_path.resolve() if resolve_paths else file_path
         try:
             resolved_path.relative_to(root_path)
         except ValueError:
@@ -668,8 +669,10 @@ def serialize_workspace_citations(
     omitted = len(omitted_roots)
 
     def _is_contained(candidate: Path, workspace_path: Path) -> bool:
-        return candidate.is_relative_to(workspace_path) and (
-            anchor is None or candidate.is_relative_to(anchor)
+        return (
+            candidate.is_relative_to(repository_root)
+            and candidate.is_relative_to(workspace_path)
+            and (anchor is None or candidate.is_relative_to(anchor))
         )
 
     for workspace_root, payload in results_by_root.items():
@@ -717,6 +720,7 @@ def serialize_workspace_citations(
             result_incomplete=incomplete,
             incomplete_reason=reason,
             omitted=omitted,
+            resolve_paths=False,
         ),
         indent=2,
     )

@@ -429,6 +429,12 @@ def _supervise_item(
         )
 
 
+def _deadline_exceeded_message(item_end: float, overall_end: float) -> str:
+    return (
+        "overall batch deadline exceeded" if overall_end <= item_end else "item deadline exceeded"
+    )
+
+
 def _worker_outcome_item(
     outcome: WorkerRun,
     item_id: str,
@@ -449,10 +455,11 @@ def _worker_outcome_item(
             item_id, kind, "invalid_input", "tool arguments exceed the batch worker limit"
         )
     if outcome.timed_out or outcome.finished_at >= item_end:
-        is_overall = overall_end is not None and (
-            overall_end <= item_end or outcome.finished_at >= overall_end
+        message = (
+            _deadline_exceeded_message(item_end, overall_end)
+            if overall_end is not None
+            else "item deadline exceeded"
         )
-        message = "overall batch deadline exceeded" if is_overall else "item deadline exceeded"
         return _error_item(item_id, kind, "deadline_exceeded", message)
     if outcome.output_overflow or outcome.exit_code != 0 or outcome.output is None:
         return _error_item(item_id, kind, "internal_error", "tool execution failed")
@@ -614,21 +621,12 @@ def run_tg_batch(
                     continue
                 item_end = item_ends[index]
                 now = time.monotonic()
-                if now >= overall_end:
-                    queued_results[index] = _error_item(
-                        str(items[index]["id"]),
-                        str(items[index]["kind"]),
-                        "deadline_exceeded",
-                        "overall batch deadline exceeded",
-                    )
-                    next_to_schedule += 1
-                    continue
                 if now >= item_end:
                     queued_results[index] = _error_item(
                         str(items[index]["id"]),
                         str(items[index]["kind"]),
                         "deadline_exceeded",
-                        "item deadline exceeded",
+                        _deadline_exceeded_message(item_end, overall_end),
                     )
                     next_to_schedule += 1
                     continue
@@ -655,17 +653,14 @@ def run_tg_batch(
                         continue
                 if slots.acquire(blocking=False):
                     held_slots.add(index)
-                    now_after_acquire = time.monotonic()
-                    if now_after_acquire >= overall_end or now_after_acquire >= item_end:
+                    if time.monotonic() >= item_end:
                         slots.release()
                         held_slots.remove(index)
                         queued_results[index] = _error_item(
                             str(item["id"]),
                             str(item["kind"]),
                             "deadline_exceeded",
-                            "overall batch deadline exceeded"
-                            if now_after_acquire >= overall_end
-                            else "item deadline exceeded",
+                            _deadline_exceeded_message(item_end, overall_end),
                         )
                         next_to_schedule += 1
                         continue
