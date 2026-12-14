@@ -29,6 +29,7 @@ struct RewriteSource {
     bom_len: usize,
     original_source: String,
     planned_mtime_ns: u64,
+    planned_file_sha256: String,
 }
 
 impl RewriteSource {
@@ -132,6 +133,8 @@ pub struct RewriteEdit {
     pub id: String,
     pub file: PathBuf,
     pub planned_mtime_ns: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planned_file_sha256: Option<String>,
     pub line: usize,
     pub byte_range: Range<usize>,
     pub original_text: String,
@@ -728,6 +731,7 @@ impl AstBackend {
         let file_owned = file.to_path_buf();
         let bom_len = rewrite_source.bom_len;
         let planned_mtime_ns = rewrite_source.planned_mtime_ns;
+        let planned_file_sha256 = rewrite_source.planned_file_sha256.clone();
         let edits = {
             let source = rewrite_source.ast_source();
             if source.is_empty() {
@@ -753,6 +757,7 @@ impl AstBackend {
                     id: String::new(),
                     file: file_owned.clone(),
                     planned_mtime_ns,
+                    planned_file_sha256: Some(planned_file_sha256.clone()),
                     line: line_number_for_byte(ls, byte_range.start),
                     byte_range: (byte_range.start + bom_len)..(byte_range.end + bom_len),
                     original_text,
@@ -789,6 +794,7 @@ impl AstBackend {
         let file_owned = file.to_path_buf();
         let bom_len = rewrite_source.bom_len;
         let planned_mtime_ns = rewrite_source.planned_mtime_ns;
+        let planned_file_sha256 = rewrite_source.planned_file_sha256.clone();
         let edits = {
             let source = rewrite_source.ast_source();
             if source.is_empty() {
@@ -815,6 +821,7 @@ impl AstBackend {
                         id: String::new(),
                         file: file_owned.clone(),
                         planned_mtime_ns,
+                        planned_file_sha256: Some(planned_file_sha256.clone()),
                         line: line_number_for_byte(ls, byte_range.start),
                         byte_range: (byte_range.start + bom_len)..(byte_range.end + bom_len),
                         original_text,

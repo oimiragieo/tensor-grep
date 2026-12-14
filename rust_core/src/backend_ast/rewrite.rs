@@ -1,5 +1,10 @@
 #![allow(unused_imports)]
 use super::*;
+use sha2::{Digest, Sha256};
+
+pub(super) fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
 
 pub(super) fn load_rewrite_source(
     file: &Path,
@@ -29,6 +34,7 @@ pub(super) fn load_rewrite_source(
     if has_binary_bytes(&bytes) {
         return Ok(None);
     }
+    let planned_file_sha256 = sha256_hex(&bytes);
     let original_source = String::from_utf8(bytes)
         .map_err(|e| anyhow::anyhow!("invalid UTF-8 in {}: {e}", file.display()))?;
     let bom_len = usize::from(original_source.as_bytes().starts_with(UTF8_BOM)) * UTF8_BOM.len();
@@ -37,6 +43,7 @@ pub(super) fn load_rewrite_source(
         bom_len,
         original_source,
         planned_mtime_ns,
+        planned_file_sha256,
     }))
 }
 
@@ -80,6 +87,16 @@ pub(super) fn rewrite_source_with_edits(
                 file.display(),
                 edit.byte_range.start,
                 cursor
+            );
+        }
+        let actual_slice = &original[edit.byte_range.start..edit.byte_range.end];
+        if actual_slice != edit.original_text.as_str() {
+            anyhow::bail!(
+                "stale file content mismatch in {} at byte range {:?}: expected {:?}, found {:?}",
+                file.display(),
+                edit.byte_range,
+                edit.original_text,
+                actual_slice
             );
         }
         result.push_str(&original[cursor..edit.byte_range.start]);
@@ -271,6 +288,46 @@ pub(super) fn planned_mtime_ns_for_file(file: &Path, edits: &[&RewriteEdit]) -> 
     }
 
     Ok(planned_mtime_ns)
+}
+
+pub(super) fn planned_file_sha256_for_file<'a>(
+    file: &Path,
+    edits: &[&'a RewriteEdit],
+) -> Result<Option<&'a str>> {
+    let mut expected: Option<&'a str> = None;
+    let mut saw_none = false;
+    for edit in edits {
+        match edit.planned_file_sha256.as_deref() {
+            Some(digest) => {
+                if saw_none {
+                    anyhow::bail!(
+                        "inconsistent planned file SHA-256 metadata for {}",
+                        file.display()
+                    );
+                }
+                match expected {
+                    Some(first) if first != digest => {
+                        anyhow::bail!(
+                            "inconsistent planned file SHA-256 metadata for {}",
+                            file.display()
+                        );
+                    }
+                    None => expected = Some(digest),
+                    Some(_) => {}
+                }
+            }
+            None => {
+                if expected.is_some() {
+                    anyhow::bail!(
+                        "inconsistent planned file SHA-256 metadata for {}",
+                        file.display()
+                    );
+                }
+                saw_none = true;
+            }
+        }
+    }
+    Ok(expected)
 }
 
 #[cfg(test)]
