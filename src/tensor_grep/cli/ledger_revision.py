@@ -10,6 +10,7 @@ import os
 import re
 import stat
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -464,6 +465,20 @@ def _validate_regular_leaf_stat(st: os.stat_result, rel_path: str, total_hashed_
         raise _UnavailableError(f"dirty file exceeds hash cap: {rel_path}")
 
 
+def _close_fds_fail_closed(fds: Sequence[int], rel_path: str) -> None:
+    first_error: OSError | None = None
+    for fd in fds:
+        try:
+            os.close(fd)
+        except OSError as exc:
+            if first_error is None:
+                first_error = exc
+    if first_error is not None and sys.exc_info()[0] is None:
+        raise _UnavailableError(
+            f"failed closing descriptor for {rel_path}: {first_error}"
+        ) from first_error
+
+
 def _inspect_worktree_entry_posix(
     toplevel: Path,
     parts: Sequence[str],
@@ -473,8 +488,12 @@ def _inspect_worktree_entry_posix(
     total_hashed_bytes: int,
     deadline_monotonic: float,
 ) -> tuple[tuple[str, str, int, int, str], int]:
-    root_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
-    dir_flags = root_flags | getattr(os, "O_NOFOLLOW", 0)
+    dir_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
     file_flags = (
         os.O_RDONLY
         | getattr(os, "O_NOFOLLOW", 0)
@@ -485,7 +504,7 @@ def _inspect_worktree_entry_posix(
     try:
         _check_deadline(deadline_monotonic)
         try:
-            root_fd = os.open(toplevel, root_flags)
+            root_fd = os.open(toplevel, dir_flags)
         except OSError as exc:
             raise _UnavailableError(f"cannot open repository root for {rel_path}: {exc}") from exc
         dir_fds.append(root_fd)
@@ -573,10 +592,9 @@ def _inspect_worktree_entry_posix(
                 post_verify=_post_verify,
             )
         finally:
-            os.close(fd)
+            _close_fds_fail_closed((fd,), rel_path)
     finally:
-        for dir_fd in reversed(dir_fds):
-            os.close(dir_fd)
+        _close_fds_fail_closed(tuple(reversed(dir_fds)), rel_path)
 
 
 def _inspect_worktree_entry_windows(
@@ -762,7 +780,7 @@ def _inspect_worktree_entry_windows(
                 post_verify=_post_verify,
             )
         finally:
-            os.close(fd)
+            _close_fds_fail_closed((fd,), rel_path)
 
 
 def _inspect_worktree_entry(

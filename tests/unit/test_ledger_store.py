@@ -1889,7 +1889,9 @@ def test_ancestor_redirect_during_worktree_hash_fails_closed(
         ledger_revision._inspect_worktree_entry(
             root, "sub/mod.py", [" M"], 0, deadline_monotonic=time.monotonic() + 5.0
         )
-    assert open_calls[0][1] & _PosixProxy.O_DIRECTORY
+    assert open_calls[0][1] & (_PosixProxy.O_DIRECTORY | _PosixProxy.O_NOFOLLOW) == (
+        _PosixProxy.O_DIRECTORY | _PosixProxy.O_NOFOLLOW
+    )
     assert open_calls[1][0] == "sub"
     assert open_calls[1][2] == 100
     assert open_calls[1][1] & (_PosixProxy.O_DIRECTORY | _PosixProxy.O_NOFOLLOW) == (
@@ -1940,3 +1942,55 @@ def test_normalize_exclude_prefix_rejects_absolute_and_unc_paths(
     assert (
         ledger_revision._normalize_exclude_prefix(r".tensor-grep\ledger") == r".tensor-grep\ledger"
     )
+
+
+def test_close_oserror_fails_closed_without_leaking_remaining_fds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensor_grep.cli import ledger_revision
+
+    root = _make_project(tmp_path)
+    _git_init(root)
+    (root / "mod.py").write_text("x = 2\n", encoding="utf-8")
+    real_read, real_close = os.read, os.close
+    read_fds: set[int] = set()
+
+    def _spy_read(fd: int, n: int) -> bytes:
+        read_fds.add(fd)
+        return real_read(fd, n)
+
+    def _failing_close(fd: int) -> None:
+        real_close(fd)
+        if fd in read_fds:
+            raise InterruptedError("EINTR")
+
+    monkeypatch.setattr(ledger_revision.os, "read", _spy_read)
+    monkeypatch.setattr(ledger_revision.os, "close", _failing_close)
+    excl = (".tensor-grep/ledger",)
+    identity = ledger_revision.ledger_revision_identity(root, exclude_prefixes=excl)
+    assert identity["status"] == "unavailable" and "closing" in identity["reason"].lower()
+
+    closed: list[int] = []
+    fds = iter((200, 201))
+
+    class _PosixCloseProxy:
+        name, sep = "posix", "/"
+        O_RDONLY, O_DIRECTORY, O_NOFOLLOW, O_CLOEXEC = 0, 0x10000, 0x20000, 0x80000
+
+        def open(self, path: Any, flags: int, dir_fd: int | None = None) -> int:
+            return next(fds)
+
+        def stat(self, path: Any, dir_fd: int | None = None, follow_symlinks: bool = True) -> Any:
+            raise FileNotFoundError(path)
+
+        def close(self, fd: int) -> None:
+            closed.append(fd)
+            if fd == 201:
+                raise InterruptedError("EINTR")
+
+    monkeypatch.setattr(ledger_revision, "os", _PosixCloseProxy())
+    with pytest.raises(ledger_revision._UnavailableError, match="closing"):
+        ledger_revision._inspect_worktree_entry(
+            root, "sub/mod.py", [" D"], 0, deadline_monotonic=time.monotonic() + 5.0
+        )
+    assert closed == [201, 200]
