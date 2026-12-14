@@ -194,6 +194,44 @@ def _finalize_aggregate_result(all_results: SearchResult) -> None:
             )
 
 
+def _build_scan_limit_payload(
+    scanner: Any,
+    *,
+    normalized_max_repo_files: int,
+    files_scanned: int,
+    scan_capped: bool,
+) -> tuple[dict[str, Any], bool, bool]:
+    """Build `scan_limit` disclosure dict and fold scanner truncation into `scan_capped`."""
+    # Coerce to a real bool: a mocked scanner in a test can auto-vivify a truthy non-bool.
+    scanner_truncated = bool(getattr(scanner, "scan_truncated", False))
+    effective_scan_capped = scan_capped or scanner_truncated
+    payload: dict[str, Any] = {
+        "max_repo_files": normalized_max_repo_files,
+        "scanned_files": files_scanned,
+        "possibly_truncated": effective_scan_capped,
+    }
+    if scanner_truncated:
+        cause = getattr(scanner, "scan_truncation_cause", None)
+        # Fail closed on unrecognized causes: never advise raising limits for an unknown stop.
+        if cause == "max-scan-entries":
+            payload["truncation_cause"] = "scan_limit"
+            payload["budget_remediable"] = True
+        elif cause == "unreadable_path":
+            payload["truncation_cause"] = "unreadable_path"
+            payload["budget_remediable"] = False
+        else:
+            payload["truncation_cause"] = "unknown"
+            payload["budget_remediable"] = False
+        raw_unreadable = getattr(scanner, "unreadable_path_count", 0)
+        if (
+            isinstance(raw_unreadable, int)
+            and not isinstance(raw_unreadable, bool)
+            and raw_unreadable > 0
+        ):
+            payload["unreadable_path_count"] = raw_unreadable
+    return payload, effective_scan_capped, scanner_truncated
+
+
 def _find_invalid_input(query: str, path: str, message: str) -> str:
     payload = _envelope_base(
         routing_backend=_FIND_ROUTING_BACKEND,
@@ -698,49 +736,12 @@ def tg_search(
                         all_results.total_files += 1
                     _merge_runtime_routing(all_results, result)
                 files_scanned or _av.probe_backend(backend, search_pattern, config)
-                # The 200k-entry DirectoryScanner traversal budget (Q14) is a separate,
-                # coarser defensive cap than max_repo_files -- it can trip first and
-                # truncate the walk below max_repo_files without ever hitting the
-                # per-file counter above, so OR it into possibly_truncated too. Coerce to a
-                # real bool: a mocked scanner in a test can auto-vivify a truthy non-bool.
-                scanner_truncated = bool(getattr(scanner, "scan_truncated", False))
-                scan_capped = scan_capped or scanner_truncated
-                scan_limit_payload = {
-                    "max_repo_files": normalized_max_repo_files,
-                    "scanned_files": files_scanned,
-                    "possibly_truncated": scan_capped,
-                }
-                if scanner_truncated:
-                    # Task #283. The comment above was written when `scan_truncated` could ONLY mean
-                    # a BUDGET cap, which is what made folding it into a `max_repo_files`-shaped
-                    # payload correct. #276 slice 1 (c0c3404) widened it to ALSO mean "the walk hit
-                    # an unreadable path" -- a cause no budget increase can fix. Without the fields
-                    # below, a single permission-denied directory surfaces to an MCP client as
-                    # `scan_limit.possibly_truncated` next to a `max_repo_files` number, i.e. exactly
-                    # the WRONG-KNOB advice that #276 exists to eliminate on the CLI surface,
-                    # recreated one surface over.
-                    #
-                    # `possibly_truncated` stays honest either way (the scan really was truncated);
-                    # these say WHY, and whether spending more budget can help.
-                    cause = getattr(scanner, "scan_truncation_cause", None)
-                    # Fail CLOSED on an unrecognised cause: report it as unknown and do NOT claim it
-                    # is budget-remediable. A new cause the client cannot interpret must never
-                    # default to "raise the limit" -- that is the allow-list rule (AGENTS.md).
-                    if cause == "max-scan-entries":
-                        scan_limit_payload["truncation_cause"] = "scan_limit"
-                        scan_limit_payload["budget_remediable"] = True
-                    elif cause == "unreadable_path":
-                        scan_limit_payload["truncation_cause"] = "unreadable_path"
-                        scan_limit_payload["budget_remediable"] = False
-                    else:
-                        scan_limit_payload["truncation_cause"] = "unknown"
-                        scan_limit_payload["budget_remediable"] = False
-                    unreadable_count = int(getattr(scanner, "unreadable_path_count", 0) or 0)
-                    if unreadable_count:
-                        # Reported even when the cause is the budget cap: the cap can fire AFTER a
-                        # separate unreadable-path truncation, and the count must not go unmentioned
-                        # just because the cap also tripped. Mirrors `search_command`'s CLI clarifier.
-                        scan_limit_payload["unreadable_path_count"] = unreadable_count
+                scan_limit_payload, scan_capped, _scanner_truncated = _build_scan_limit_payload(
+                    scanner,
+                    normalized_max_repo_files=normalized_max_repo_files,
+                    files_scanned=files_scanned,
+                    scan_capped=scan_capped,
+                )
 
             _apply_selected_gpu_defaults(
                 all_results=all_results,

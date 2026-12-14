@@ -25,6 +25,7 @@ from tensor_grep.cli.incompleteness import (
 )
 from tensor_grep.cli.mcp.query import (
     _apply_selected_gpu_defaults,
+    _build_scan_limit_payload,
     _finalize_aggregate_result,
     _mark_workspace_root_receipt_failure,
     _merge_count_metadata,
@@ -232,8 +233,9 @@ def tg_ast_search(
                     _mark_workspace_root_receipt_failure(confined_path)
                 raise PathConfinementError("path") from exc
             snapshot_path_map = snapshot.path_map
+            scanner: Any = None
             if source_is_directory:
-                refusal_message, _scanner, walker = _self._mcp_broad_root_scan_refusal(
+                refusal_message, scanner, walker = _self._mcp_broad_root_scan_refusal(
                     str(snapshot.scan_path),
                     config,
                     normalized_max_repo_files=normalized_max_repo_files,
@@ -254,10 +256,12 @@ def tg_ast_search(
                 )
             files_scanned = 0
             scan_capped = False
+            file_cap_hit = False
             native_walk_deadline = compute_native_walk_deadline()
             for current_file in walker:
                 if files_scanned >= normalized_max_repo_files:
                     scan_capped = True
+                    file_cap_hit = True
                     break
                 if _self.native_walk_deadline_exceeded(native_walk_deadline):
                     scan_capped = True
@@ -311,15 +315,42 @@ def tg_ast_search(
                 if result.total_files > 0 or result.total_matches > 0:
                     all_results.total_files += 1
                 _merge_runtime_routing(all_results, result)
-            # NOTE: unlike `tg_search`, this does NOT OR in `scanner.scan_truncated` -- doing so
-            # was tried and reverted (it broke `test_mcp_ast_search_reports_no_cap_hit_when_under_the_limit`:
-            # a bare `MagicMock()` scanner auto-vivifies a truthy `.scan_truncated` attribute unless a
-            # test explicitly stubs it False, which is out of scope for this fix).
-            scan_limit_payload = {
-                "max_repo_files": normalized_max_repo_files,
-                "scanned_files": files_scanned,
-                "possibly_truncated": scan_capped,
-            }
+            scan_limit_payload, scan_capped, scanner_truncated = _build_scan_limit_payload(
+                scanner,
+                normalized_max_repo_files=normalized_max_repo_files,
+                files_scanned=files_scanned,
+                scan_capped=scan_capped,
+            )
+            if scanner_truncated:
+                all_results.result_incomplete = True
+                trunc_cause = scan_limit_payload.get("truncation_cause")
+                unreadable_count = scan_limit_payload.get("unreadable_path_count", 0)
+                if trunc_cause == "unreadable_path" or unreadable_count:
+                    scan_limit_payload["budget_remediable"] = False
+                    if (
+                        all_results.incomplete_reason is None
+                        or all_results.incomplete_reason_class
+                        in {"scan_limit", "deadline", "timeout"}
+                    ):
+                        all_results.incomplete_reason = (
+                            "AST directory scan encountered unreadable path(s); "
+                            "returning partial results."
+                        )
+                        all_results.incomplete_reason_class = "unreadable_path"
+                elif trunc_cause == "scan_limit":
+                    if all_results.incomplete_reason is None:
+                        all_results.incomplete_reason = (
+                            "AST directory scan stopped at the scanner entry limit "
+                            "(TG_DIR_SCAN_MAX_ENTRIES); returning partial results."
+                        )
+                        all_results.incomplete_reason_class = "scan_limit"
+                    elif all_results.incomplete_reason_class is None:
+                        scan_limit_payload["budget_remediable"] = False
+                else:
+                    if all_results.incomplete_reason is None:
+                        all_results.incomplete_reason = (
+                            "AST directory scan stopped early; returning partial results."
+                        )
 
             _apply_selected_gpu_defaults(
                 all_results=all_results,
@@ -368,11 +399,17 @@ def tg_ast_search(
                             indent=2,
                         )
                     )
-                capped_note = (
-                    f"\nScan capped at {normalized_max_repo_files} files; results may be incomplete."
-                    if scan_capped
-                    else ""
-                )
+                if file_cap_hit:
+                    capped_note = (
+                        f"\nScan capped at {normalized_max_repo_files} files; "
+                        "results may be incomplete."
+                    )
+                elif all_results.result_incomplete and all_results.incomplete_reason:
+                    capped_note = f"\n{all_results.incomplete_reason}"
+                elif scan_capped:
+                    capped_note = "\nAST directory scan stopped early; results may be incomplete."
+                else:
+                    capped_note = ""
                 return (
                     f"No AST matches found for pattern in {path}.\n{_routing_summary(all_results)}"
                     f"{capped_note}"
@@ -432,10 +469,14 @@ def tg_ast_search(
                 f"Found {all_results.total_matches} structural AST matches across {all_results.total_files} files:",
                 _routing_summary(all_results),
             ]
-            if scan_capped:
+            if file_cap_hit:
                 output.append(
                     f"Scan capped at {normalized_max_repo_files} files; results may be incomplete."
                 )
+            elif all_results.result_incomplete and all_results.incomplete_reason:
+                output.append(all_results.incomplete_reason)
+            elif scan_capped:
+                output.append("AST directory scan stopped early; results may be incomplete.")
 
             if by_file:
                 _bounds._render_ast_plain(output, by_file, all_results.total_matches)

@@ -94,6 +94,7 @@ def _run_tg_ast_search_many(count, text, structured_json):
         patch("tensor_grep.cli.mcp_server.DirectoryScanner") as ms,
     ):
         mp.return_value.get_backend.return_value = fake
+        ms.return_value.scan_truncated = False
         ms.return_value.walk.return_value = ["a.py"]
         return mcp_server.tg_ast_search("$A", "python", ".", structured_json=structured_json)
 
@@ -302,6 +303,7 @@ def _run_tg_ast_search_pattern(pattern, hits, warning, structured_json):
         patch("tensor_grep.cli.mcp_server.DirectoryScanner") as ms,
     ):
         mp.return_value.get_backend.return_value = fake
+        ms.return_value.scan_truncated = False
         ms.return_value.walk.return_value = ["a.py"]
         return mcp_server.tg_ast_search(pattern, "python", ".", structured_json=structured_json)
 

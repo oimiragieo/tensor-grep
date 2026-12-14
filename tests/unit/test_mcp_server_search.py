@@ -52,6 +52,7 @@ def test_tg_ast_search_accepts_ast_wrapper_backend():
             pipeline.selected_backend_reason = "ast_grep_json"
             pipeline.selected_gpu_device_ids = []
             pipeline.selected_gpu_chunk_plan_mb = []
+            mock_scanner.return_value.scan_truncated = False
             mock_scanner.return_value.walk.return_value = []
 
             try:
@@ -556,6 +557,7 @@ def test_tg_ast_search_should_render_count_only_file_summary_without_materialize
         pipeline.selected_backend_reason = "ast_grep_json"
         pipeline.selected_gpu_device_ids = []
         pipeline.selected_gpu_chunk_plan_mb = []
+        mock_scanner.return_value.scan_truncated = False
         mock_scanner.return_value.walk.return_value = ["a.py", "b.py"]
 
         out = mcp_server.tg_ast_search("def $A():", "python", ".")
@@ -1057,6 +1059,7 @@ def test_tg_ast_search_backend_execution_error_skips_file_and_keeps_partial_resu
         pipeline.selected_backend_reason = "ast_grep_json"
         pipeline.selected_gpu_device_ids = []
         pipeline.selected_gpu_chunk_plan_mb = []
+        mock_scanner.return_value.scan_truncated = False
         mock_scanner.return_value.walk.return_value = ["a.py", "b.py"]
 
         out = mcp_server.tg_ast_search("def $A():", "python", ".")
@@ -1372,6 +1375,7 @@ def _ast_search_with(tmp_path, monkeypatch, *, matches, warning):
         patch("tensor_grep.cli.mcp_server.DirectoryScanner") as ms,
     ):
         mock_pipeline.return_value.get_backend.return_value = fake
+        ms.return_value.scan_truncated = False
         ms.return_value.walk.return_value = ["a.py"]
         return json.loads(mcp_server.tg_ast_search("def (", "python", ".", structured_json=True))
 
@@ -1525,6 +1529,7 @@ def test_tg_ast_search_language_alias_is_not_rejected(tmp_path, monkeypatch):
         pipeline.selected_backend_reason = "ast_grep_json"
         pipeline.selected_gpu_device_ids = []
         pipeline.selected_gpu_chunk_plan_mb = []
+        scanner_cls.return_value.scan_truncated = False
         scanner_cls.return_value.walk.return_value = []
         payload = json.loads(mcp_server.tg_ast_search("x", "TS", str(tmp_path)))
     assert "error" not in payload

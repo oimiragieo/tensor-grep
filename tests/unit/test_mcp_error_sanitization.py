@@ -120,6 +120,7 @@ def test_tg_ast_search_exception_path_sanitizes_structured_json_error(
         pipeline.selected_backend_reason = "ast_grep_json"
         pipeline.selected_gpu_device_ids = []
         pipeline.selected_gpu_chunk_plan_mb = []
+        mock_scanner.return_value.scan_truncated = False
         mock_scanner.return_value.walk.return_value = ["a.py"]
 
         out = mcp_server.tg_ast_search("def $A():", "python", ".", structured_json=True)
@@ -155,6 +156,7 @@ def test_tg_ast_search_exception_path_sanitizes_plain_text(tmp_path, monkeypatch
         pipeline.selected_backend_reason = "ast_grep_json"
         pipeline.selected_gpu_device_ids = []
         pipeline.selected_gpu_chunk_plan_mb = []
+        mock_scanner.return_value.scan_truncated = False
         mock_scanner.return_value.walk.return_value = ["a.py"]
 
         out = mcp_server.tg_ast_search("def $A():", "python", ".", structured_json=False)
