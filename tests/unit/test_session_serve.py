@@ -388,6 +388,50 @@ def test_session_serve_refresh_on_stale_detects_added_files(tmp_path: Path) -> N
     assert responses[1]["definitions"][0]["name"] == "issue_refund"
 
 
+def test_serve_session_stream_honors_request_level_refresh_on_stale_when_stream_default_false(
+    tmp_path: Path,
+) -> None:
+    project = _build_project(tmp_path / "project", "payments", "create_invoice")
+    session_id = session_store.open_session(str(project)).session_id
+
+    # Make the session stale via a newly added file before line 1.
+    _write_python_file(
+        project / "src" / "refunds.py",
+        "def issue_refund():\n    return 'issue_refund'\n",
+    )
+
+    stdout = StringIO()
+    served = session_store.serve_session_stream(
+        session_id,
+        str(project),
+        refresh_on_stale=False,
+        input_stream=_MutatingRequestStream(
+            [
+                json.dumps({"command": "defs", "symbol": "issue_refund", "refresh_on_stale": True})
+                + "\n",
+                json.dumps({"command": "defs", "refresh_on_stale": True}) + "\n",
+                json.dumps({"command": "stats"}) + "\n",
+            ],
+            before_line_index=1,
+            mutate=lambda: _write_python_file(
+                project / "src" / "payments.py",
+                "def create_invoice():\n    return 'updated'\n",
+            ),
+        ),
+        output_stream=stdout,
+    )
+
+    responses = [json.loads(line) for line in stdout.getvalue().splitlines() if line.strip()]
+    assert served == 3
+    assert len(responses) == 3
+    assert "error" not in responses[0]
+    assert responses[0]["definitions"][0]["name"] == "issue_refund"
+    assert responses[1]["error"]["code"] == "invalid_request"
+    assert responses[2]["ok"] is True
+    assert responses[2]["request_count"] == 3
+    assert responses[2]["refresh_count"] == 2
+
+
 def test_session_daemon_returns_invalid_request_for_malformed_json(tmp_path: Path) -> None:
     # PR-B census (2026-08-01): token="tok" added for uniformity with the rest of this
     # file's constructions. The request itself is malformed JSON, so json.loads() raises

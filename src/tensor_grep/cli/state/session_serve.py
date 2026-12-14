@@ -643,16 +643,24 @@ def serve_session_stream(
         )
         request_session_id = session_id
         request_path = path
+        effective_refresh_on_stale = refresh_on_stale
         response: dict[str, Any]
         try:
             try:
                 request = cast(dict[str, Any], json.loads(line))
+                effective_refresh_on_stale = refresh_on_stale or (
+                    isinstance(request, dict) and bool(request.get("refresh_on_stale", False))
+                )
+                if (
+                    effective_refresh_on_stale
+                    and isinstance(request, dict)
+                    and not bool(request.get("refresh_on_stale", False))
+                ):
+                    request = dict(request)
+                    request["refresh_on_stale"] = True
                 request_session_id, request_path = session_store._resolve_request_session_target(
                     request, session_id, path
                 )
-                if refresh_on_stale and not bool(request.get("refresh_on_stale", False)):
-                    request = dict(request)
-                    request["refresh_on_stale"] = True
                 command = str(request.get("command", "")).strip().lower()
                 if command == "stats":
                     response = {
@@ -755,7 +763,7 @@ def serve_session_stream(
                             "oversized_skips": response_cache.oversized_skips,
                         }
             except session_store.SessionStaleError:
-                if not refresh_on_stale:
+                if not effective_refresh_on_stale:
                     raise
                 session_store.refresh_session(
                     request_session_id,

@@ -517,3 +517,28 @@ def test_normalize_ignore_filters_and_whitespace_round_trip(tmp_path: Path) -> N
     coverage = json.loads((Path(payload["out"]) / "_coverage.json").read_text(encoding="utf-8"))
     assert coverage["ignore"] == ["core.py"]
     assert check_codemap_freshness(repo)["fresh"] is True
+
+
+def test_git_codemap_missing_or_unnormalized_ignore_fails_closed(git_fixture_repo: Path) -> None:
+    payload = build_codemap(git_fixture_repo)
+    assert check_codemap_freshness(git_fixture_repo)["fresh"] is True
+
+    coverage_path = Path(payload["out"]) / "_coverage.json"
+    baseline_coverage = json.loads(coverage_path.read_text(encoding="utf-8"))
+
+    # (a) Missing "ignore" key
+    missing_coverage = dict(baseline_coverage)
+    missing_coverage.pop("ignore", None)
+    coverage_path.write_text(json.dumps(missing_coverage, indent=2) + "\n", encoding="utf-8")
+    missing_result = check_codemap_freshness(git_fixture_repo)
+    assert missing_result["fresh"] is False
+    assert "unverifiable" in missing_result["reason"].lower()
+
+    # (b) Non-list/invalid "ignore" and (c) unnormalized "ignore" lists
+    for bad_ignore in ("bad", [" core.py "], ["core.py", "core.py"], [""]):
+        bad_coverage = dict(baseline_coverage)
+        bad_coverage["ignore"] = bad_ignore
+        coverage_path.write_text(json.dumps(bad_coverage, indent=2) + "\n", encoding="utf-8")
+        bad_result = check_codemap_freshness(git_fixture_repo)
+        assert bad_result["fresh"] is False, f"expected stale for ignore={bad_ignore!r}"
+        assert "unverifiable" in bad_result["reason"].lower()

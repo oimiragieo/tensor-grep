@@ -159,6 +159,22 @@ def verify_freshness(
     get_live_revision: Callable[[], dict[str, Any]],
     get_live_manifest: Callable[[int, tuple[str, ...]], str],
 ) -> tuple[str | None, dict[str, Any] | None]:
+    if "ignore" not in coverage:
+        return None, {
+            "fresh": False,
+            "reason": "no generation ignore filters recorded (unverifiable)",
+        }
+    stamped_ignore = coverage["ignore"]
+    if (
+        not isinstance(stamped_ignore, list)
+        or not all(isinstance(item, str) for item in stamped_ignore)
+        or normalize_ignore_filters(stamped_ignore) != stamped_ignore
+    ):
+        return None, {
+            "fresh": False,
+            "reason": "invalid generation ignore filters recorded (unverifiable)",
+        }
+
     stamped_revision = coverage.get("revision")
     if isinstance(stamped_revision, dict) and stamped_revision.get("status") == "present":
         live_revision = get_live_revision()
@@ -174,20 +190,6 @@ def verify_freshness(
     stamped_manifest = coverage.get("tree_manifest_sha256")
     if not isinstance(stamped_manifest, str) or not stamped_manifest:
         return None, {"fresh": False, "reason": "no tree manifest hash recorded (unverifiable)"}
-
-    if "ignore" not in coverage:
-        return None, {
-            "fresh": False,
-            "reason": "no generation ignore filters recorded (unverifiable)",
-        }
-    stamped_ignore = coverage["ignore"]
-    if not isinstance(stamped_ignore, list) or not all(
-        isinstance(item, str) for item in stamped_ignore
-    ):
-        return None, {
-            "fresh": False,
-            "reason": "invalid generation ignore filters recorded (unverifiable)",
-        }
 
     stamped_cap = coverage.get("max_repo_files")
     walk_cap = int(stamped_cap) if type(stamped_cap) is int and stamped_cap > 0 else max_repo_files
