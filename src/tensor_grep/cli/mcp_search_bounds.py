@@ -22,16 +22,31 @@ _MCP_OUTPUT_TRUNCATED_NOTICE = (
     f"... output truncated at {_MCP_MATCHES_MAX_BYTES} bytes; "
     "narrow the search or lower max_results"
 )
+SNAPSHOT_LIMIT_PLAIN_PREFIX = "Search stopped at snapshot limit:"
 
 
 class _PlainSearchOutput(str):
     """Plain-text MCP search output carrying authenticated incompleteness state."""
 
     is_incomplete: bool
+    error_code: str | None
+    error_message: str | None
+    retryable: bool
 
-    def __new__(cls, value: str, *, is_incomplete: bool = False) -> _PlainSearchOutput:
+    def __new__(
+        cls,
+        value: str,
+        *,
+        is_incomplete: bool = False,
+        error_code: str | None = None,
+        error_message: str | None = None,
+        retryable: bool = False,
+    ) -> _PlainSearchOutput:
         obj = super().__new__(cls, value)
         obj.is_incomplete = bool(is_incomplete)
+        obj.error_code = error_code
+        obj.error_message = error_message
+        obj.retryable = bool(retryable)
         return obj
 
 

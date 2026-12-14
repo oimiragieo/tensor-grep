@@ -1164,7 +1164,13 @@ def tg_search(
                     },
                 }
                 return _self._inject_mcp_contract_fields(json.dumps(payload, indent=2))
-            return f"Search stopped at snapshot limit: {exc}"
+            return _bounds._PlainSearchOutput(
+                f"{_bounds.SNAPSHOT_LIMIT_PLAIN_PREFIX} {exc}",
+                is_incomplete=True,
+                error_code="scan_limit",
+                error_message=str(exc),
+                retryable=False,
+            )
         except PathConfinementError:
             return _search_invalid_input_response(
                 search_pattern,

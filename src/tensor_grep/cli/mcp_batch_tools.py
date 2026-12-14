@@ -25,7 +25,11 @@ from tensor_grep.cli.mcp_batch_supervisor import (
 )
 from tensor_grep.cli.mcp_path_errors import SnapshotAdmissionError
 from tensor_grep.cli.mcp_ruleset_snapshot import snapshot_admission
-from tensor_grep.cli.mcp_search_bounds import mcp_plain_search_output_is_incomplete
+from tensor_grep.cli.mcp_search_bounds import (
+    SNAPSHOT_LIMIT_PLAIN_PREFIX,
+    _PlainSearchOutput,
+    mcp_plain_search_output_is_incomplete,
+)
 
 _KIND_TO_TOOL = {
     "search": "tg_search",
@@ -306,6 +310,22 @@ def _run_item(
     try:
         output = getattr(server, tool_name)(**arguments)
         if kind == "search" and arguments.get("structured_json") is False:
+            if isinstance(output, _PlainSearchOutput) and output.error_code is not None:
+                return _error_item(
+                    item_id,
+                    kind,
+                    output.error_code,
+                    output.error_message or str(output),
+                    retryable=output.retryable,
+                )
+            if output.startswith(SNAPSHOT_LIMIT_PLAIN_PREFIX):
+                return _error_item(
+                    item_id,
+                    kind,
+                    "scan_limit",
+                    output.removeprefix(SNAPSHOT_LIMIT_PLAIN_PREFIX).strip() or output,
+                    retryable=False,
+                )
             if output.startswith("Search failed: semantic backend error"):
                 return _error_item(item_id, kind, "semantic_backend_error", output)
             resource_prefix = "tg_search failed: resource_limit (retryable):"

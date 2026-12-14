@@ -15,6 +15,7 @@ from tensor_grep.cli import (
     mcp_batch_supervisor,
     mcp_batch_tools,
     mcp_batch_worker,
+    mcp_ruleset_snapshot,
     mcp_search_scope,
     mcp_server,
 )
@@ -870,3 +871,125 @@ def test_batch_default_deadline_includes_queue_and_worker_startup(monkeypatch):
 
     assert payload["results"] == [{"id": "default", "kind": "search", "result": {"ok": True}}]
     assert observed == [(110.0, 7.0)]
+
+
+def _inline_batch_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    def run_worker(request, deadline_end, cancel_event=None):
+        del deadline_end, cancel_event
+        item_result = mcp_batch_worker._run({**request, "whole_tree_containment": True})
+        return mcp_batch_supervisor.WorkerRun(
+            exit_code=0,
+            output=json.dumps(item_result).encode("utf-8"),
+            diagnostics=b"",
+            diagnostics_truncated=False,
+            timed_out=False,
+            output_overflow=False,
+            input_too_large=False,
+            tree_reaped=True,
+            cleanup_failed=False,
+            finished_at=time.monotonic(),
+        )
+
+    monkeypatch.setattr(mcp_batch_tools, "run_contained_worker", run_worker)
+
+
+def test_tg_batch_plain_text_search_snapshot_limit_returns_scan_limit_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    sample = tmp_path / "sample.txt"
+    sample.write_text("needle\n" * 20, encoding="utf-8")
+    monkeypatch.setattr(mcp_ruleset_snapshot, "_MCP_RULESET_SNAPSHOT_MAX_FILE_BYTES", 32)
+    _inline_batch_worker(monkeypatch)
+
+    payload = _payload(
+        mcp_server.tg_batch(
+            [
+                {
+                    "id": "snap-limit",
+                    "kind": "search",
+                    "pattern": "needle",
+                    "path": str(sample),
+                    "structured_json": False,
+                }
+            ],
+            path=str(tmp_path),
+            item_deadline=30.0,
+            deadline=60.0,
+        )
+    )
+
+    item = payload["results"][0]
+    assert "result" not in item, item
+    assert item["error"]["code"] == "scan_limit"
+    assert item["error"].get("retryable", False) is False
+    assert "64 MiB" in item["error"]["message"]
+    assert payload["result_incomplete"] is True
+
+
+def test_tg_batch_plain_text_search_snapshot_limit_raw_string_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    (tmp_path / "sample.txt").write_text("needle\n", encoding="utf-8")
+    monkeypatch.setattr(
+        mcp_server,
+        "tg_search",
+        lambda *args, **kwargs: "Search stopped at snapshot limit: raw snapshot limit exceeded",
+    )
+    _inline_batch_worker(monkeypatch)
+
+    payload = _payload(
+        mcp_server.tg_batch(
+            [
+                {
+                    "id": "snap-raw",
+                    "kind": "search",
+                    "pattern": "needle",
+                    "structured_json": False,
+                }
+            ],
+            path=str(tmp_path),
+            item_deadline=30.0,
+            deadline=60.0,
+        )
+    )
+
+    item = payload["results"][0]
+    assert "result" not in item, item
+    assert item["error"]["code"] == "scan_limit"
+    assert item["error"]["message"] == "raw snapshot limit exceeded"
+    assert item["error"].get("retryable", False) is False
+    assert payload["result_incomplete"] is True
+
+
+def test_tg_batch_plain_text_search_under_snapshot_limit_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    sample = tmp_path / "sample.txt"
+    sample.write_text("needle\n", encoding="utf-8")
+    monkeypatch.setattr(mcp_ruleset_snapshot, "_MCP_RULESET_SNAPSHOT_MAX_FILE_BYTES", 4096)
+    _inline_batch_worker(monkeypatch)
+
+    payload = _payload(
+        mcp_server.tg_batch(
+            [
+                {
+                    "id": "under-limit",
+                    "kind": "search",
+                    "pattern": "needle",
+                    "path": str(sample),
+                    "structured_json": False,
+                }
+            ],
+            path=str(tmp_path),
+            item_deadline=30.0,
+            deadline=60.0,
+        )
+    )
+
+    item = payload["results"][0]
+    assert "error" not in item, item
+    assert "needle" in item["result"]
+    assert payload["result_incomplete"] is False
