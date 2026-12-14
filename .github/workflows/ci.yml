@@ -562,10 +562,11 @@ jobs:
       group: ${{ github.workflow }}-test-python-${{ github.event.pull_request.number || github.run_id }}-${{ strategy.job-index }}
       cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
     runs-on: ${{ matrix.os }}
-    # The Windows lane reached the 60-minute job limit as the suite grew past 15,200 tests.
-    # Keep bounded headroom for the full Windows suite and its accuracy gate;
-    # other platforms retain their existing allowance. No matrix expansion.
-    timeout-minutes: ${{ matrix.os == 'windows-latest' && 90 || 45 }}
+    # The Windows lane reached the 60-minute job limit as the suite grew past 15,200 tests,
+    # and the Linux Python 3.12 coverage + eval lane reached the 45-minute limit as the suite
+    # grew past 16,000 tests (run 49363235147 hit 45m00s on tests/eval). Keep bounded headroom
+    # for Windows and the Python 3.12 coverage+eval lane; Python 3.11 retains 45m.
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 90 || (matrix.python-version == '3.12' && 75 || 45) }}
     permissions:
       contents: read
     strategy:

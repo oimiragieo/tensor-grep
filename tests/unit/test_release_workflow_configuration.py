@@ -79,9 +79,12 @@ def test_ci_workflow_should_keep_dependency_install_retry_guards() -> None:
 def test_ci_python_matrix_should_be_timeout_bounded() -> None:
     workflow = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
     python_section = workflow.split("  test-python:", 1)[1].split("  test-rust-core:", 1)[0]
-    # The full Windows suite grew past 15,200 tests and exhausted 60 minutes. Give only
-    # Windows bounded headroom; retain the existing allowance on other platforms.
-    assert "timeout-minutes: ${{ matrix.os == 'windows-latest' && 90 || 45 }}" in python_section
+    # The full Windows suite grew past 15,200 tests (90m) and the Linux py3.12 coverage + eval
+    # lane reached 45m00s as the suite grew past 16,000 tests (75m); py3.11 retains 45m.
+    assert (
+        "timeout-minutes: ${{ matrix.os == 'windows-latest' && 90 || "
+        "(matrix.python-version == '3.12' && 75 || 45) }}" in python_section
+    )
 
 
 def test_ci_gpu_workflow_should_keep_dependency_retry_guards() -> None:
