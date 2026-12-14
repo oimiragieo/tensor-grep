@@ -399,20 +399,19 @@ def tg_ast_search(
                             indent=2,
                         )
                     )
+                plain_lines = [
+                    f"No AST matches found for pattern in {path}.",
+                    _routing_summary(all_results),
+                ]
                 if file_cap_hit:
-                    capped_note = (
-                        f"\nScan capped at {normalized_max_repo_files} files; "
-                        "results may be incomplete."
+                    plain_lines.append(
+                        f"\nScan capped at {normalized_max_repo_files} files; results may be incomplete."
                     )
-                elif all_results.result_incomplete and all_results.incomplete_reason:
-                    capped_note = f"\n{all_results.incomplete_reason}"
-                elif scan_capped:
-                    capped_note = "\nAST directory scan stopped early; results may be incomplete."
-                else:
-                    capped_note = ""
-                return (
-                    f"No AST matches found for pattern in {path}.\n{_routing_summary(all_results)}"
-                    f"{capped_note}"
+                return _bounds.emit_mcp_plain_search_output(
+                    plain_lines,
+                    result_incomplete=all_results.result_incomplete,
+                    incomplete_reason=all_results.incomplete_reason,
+                    truncated=scan_capped,
                 )
 
             # Group by file
@@ -473,10 +472,6 @@ def tg_ast_search(
                 output.append(
                     f"Scan capped at {normalized_max_repo_files} files; results may be incomplete."
                 )
-            elif all_results.result_incomplete and all_results.incomplete_reason:
-                output.append(all_results.incomplete_reason)
-            elif scan_capped:
-                output.append("AST directory scan stopped early; results may be incomplete.")
 
             if by_file:
                 _bounds._render_ast_plain(output, by_file, all_results.total_matches)
@@ -496,7 +491,22 @@ def tg_ast_search(
                         f"\n... and {len(all_results.matched_file_paths) - 15} more files."
                     )
 
-            return "\n".join(_bounds._cap_output_lines(output))
+            plain_truncated = bool(
+                scan_capped
+                or (by_file and (len(by_file) > 15 or any(len(m) > 10 for m in by_file.values())))
+                or (not by_file and len(all_results.match_counts_by_file) > 15)
+                or (
+                    not by_file
+                    and not all_results.match_counts_by_file
+                    and len(all_results.matched_file_paths) > 15
+                )
+            )
+            return _bounds.emit_mcp_plain_search_output(
+                output,
+                result_incomplete=all_results.result_incomplete,
+                incomplete_reason=all_results.incomplete_reason,
+                truncated=plain_truncated,
+            )
 
         except SnapshotAdmissionError as exc:
             if structured_json:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import stat
 import sys
 import tempfile
@@ -140,6 +141,34 @@ def _windows_entry_matches_stat(entry: _WindowsSnapshotEntry, info: os.stat_resu
     )
 
 
+def _remap_embedded_snapshot_paths(text: str, normalized_map: dict[str, str]) -> str:
+    remapped = text
+    for private, public in sorted(
+        normalized_map.items(), key=lambda item: len(item[0]), reverse=True
+    ):
+        if not private:
+            continue
+        variants: list[str] = []
+        for variant in (private, private.replace("\\", "/"), private.replace("/", "\\")):
+            if variant and variant not in variants:
+                variants.append(variant)
+        for variant in variants:
+            if os.name == "nt":
+
+                def _literal_repl(_match: re.Match[str], repl: str = public) -> str:
+                    return repl
+
+                remapped = re.sub(
+                    re.escape(variant),
+                    _literal_repl,
+                    remapped,
+                    flags=re.IGNORECASE,
+                )
+            else:
+                remapped = remapped.replace(variant, public)
+    return remapped
+
+
 def remap_search_result_paths(result: Any, path_map: dict[str, str]) -> Any:
     from dataclasses import replace
 
@@ -167,6 +196,9 @@ def remap_search_result_paths(result: Any, path_map: dict[str, str]) -> Any:
         public_source_path(path, normalized_map): count
         for path, count in result.match_counts_by_file.items()
     }
+    incomplete_reason = getattr(result, "incomplete_reason", None)
+    if isinstance(incomplete_reason, str) and normalized_map:
+        result.incomplete_reason = _remap_embedded_snapshot_paths(incomplete_reason, normalized_map)
     return result
 
 

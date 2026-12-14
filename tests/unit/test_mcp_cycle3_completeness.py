@@ -6,9 +6,11 @@ import json
 from pathlib import Path
 
 from tensor_grep.backends.ast_backend import AstBackend
-from tensor_grep.cli import mcp_server
+from tensor_grep.backends.base import BackendExecutionError
+from tensor_grep.cli import mcp_search_bounds, mcp_server
 from tensor_grep.core.config import SearchConfig
 from tensor_grep.core.pipeline import Pipeline
+from tensor_grep.core.result import MatchLine, SearchResult
 
 
 def _setup_ast_corpus(tmp_path: Path, monkeypatch) -> Path:
@@ -218,3 +220,111 @@ def test_c3_f11_tg_ast_search_scanner_unreadable_path_and_unknown_cause(
     assert unknown_payload["scan_limit"]["truncation_cause"] == "unknown"
     assert unknown_payload["scan_limit"]["budget_remediable"] is False
     assert unknown_payload["incomplete"]["budget_remediable"] is False
+
+
+def test_c3_f14_tg_ast_search_plain_text_discloses_backend_failure_empty_and_partial(
+    tmp_path: Path, monkeypatch
+) -> None:
+    fail_file = tmp_path / "a_fail.py"
+    ok_file = tmp_path / "b_ok.py"
+    fail_file.write_text("def fail():\n    pass\n", encoding="utf-8")
+    ok_file.write_text("def ok(): pass\n", encoding="utf-8")
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    assert AstBackend().is_available() is True
+    monkeypatch.setattr(
+        "tensor_grep.backends.ast_wrapper_backend.AstGrepWrapperBackend.is_available",
+        lambda self: False,
+    )
+
+    for return_ok_match in (False, True):
+
+        def _fake_search(
+            self, file_path: str, pattern: str, config=None, *, _ok_match: bool = return_ok_match
+        ) -> SearchResult:
+            if Path(file_path).name == "a_fail.py":
+                raise BackendExecutionError("boom")
+            if _ok_match:
+                return SearchResult(
+                    matches=[MatchLine(line_number=1, text="def ok(): pass", file=file_path)],
+                    matched_file_paths=[file_path],
+                    total_files=1,
+                    total_matches=1,
+                )
+            return SearchResult(matches=[], total_files=0, total_matches=0)
+
+        with monkeypatch.context() as m:
+            m.setattr(AstBackend, "search", _fake_search)
+            out = mcp_server.tg_ast_search(
+                "function_definition",
+                "python",
+                str(tmp_path),
+                structured_json=False,
+            )
+            assert "Search result is incomplete:" in out
+            assert "AST backend failed" in out
+            assert mcp_search_bounds.mcp_plain_search_output_is_incomplete(out) is True
+            assert str(fail_file) in out
+            assert "tensor-grep-mcp-scan-" not in out
+            if return_ok_match:
+                assert "def ok(): pass" in out
+
+            structured = json.loads(
+                mcp_server.tg_ast_search(
+                    "function_definition",
+                    "python",
+                    str(tmp_path),
+                    structured_json=True,
+                )
+            )
+            assert structured["result_incomplete"] is True
+            assert str(fail_file) in structured["incomplete_reason"]
+            assert "tensor-grep-mcp-scan-" not in structured["incomplete_reason"]
+            if return_ok_match:
+                assert structured["total_matches"] == 1
+
+    with monkeypatch.context() as m:
+        m.setenv("TG_DIR_SCAN_MAX_ENTRIES", "1")
+        early_stop_out = mcp_server.tg_ast_search(
+            "function_definition",
+            "python",
+            str(tmp_path),
+            max_repo_files=100,
+            structured_json=False,
+        )
+        assert "Search result is incomplete:" in early_stop_out
+        assert mcp_search_bounds.mcp_plain_search_output_is_incomplete(early_stop_out) is True
+        assert "Scan capped at" not in early_stop_out
+
+
+def test_c3_f14_tg_ast_search_plain_text_complete_control(tmp_path: Path, monkeypatch) -> None:
+    (tmp_path / "a_fail.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "b_ok.py").write_text("def ok(): pass\n", encoding="utf-8")
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    assert AstBackend().is_available() is True
+    monkeypatch.setattr(
+        "tensor_grep.backends.ast_wrapper_backend.AstGrepWrapperBackend.is_available",
+        lambda self: False,
+    )
+
+    out_empty = mcp_server.tg_ast_search(
+        "class_definition",
+        "python",
+        str(tmp_path),
+        structured_json=False,
+    )
+    assert "No AST matches found for pattern in" in out_empty
+    assert "Search result is incomplete" not in out_empty
+    assert mcp_search_bounds.mcp_plain_search_output_is_incomplete(out_empty) is False
+
+    out_match = mcp_server.tg_ast_search(
+        "function_definition",
+        "python",
+        str(tmp_path),
+        structured_json=False,
+    )
+    assert "Found 1 structural AST matches across 1 files:" in out_match
+    assert "def ok(): pass" in out_match
+    assert "Search result is incomplete" not in out_match
+    assert mcp_search_bounds.mcp_plain_search_output_is_incomplete(out_match) is False
