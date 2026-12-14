@@ -56,10 +56,20 @@ pub(super) fn collect_native_multi_pattern_matches(
     let json_output = base_config.json;
     let structured_output = json_output || base_config.ndjson;
     let refusal_path = native_search_config_path_display(&base_config.paths);
-    let fast_path = run_native_fixed_multi_pattern_search_with_stats(base_config.clone(), patterns)
-        .map_err(|err| {
-            exit_on_native_multi_pattern_ceiling_refusal(err, json_output, &refusal_path)
-        })?;
+    let read_stdin = base_config.read_stdin
+        || base_config
+            .paths
+            .iter()
+            .any(|path| path == std::path::Path::new("-"));
+    // Keep stdin searches on the single-pass RegexMatcher/search_stdin_reader path below so
+    // stdin is never read twice (even if binary content would otherwise fall back from fast_path).
+    let fast_path = if read_stdin {
+        None
+    } else {
+        run_native_fixed_multi_pattern_search_with_stats(base_config.clone(), patterns).map_err(
+            |err| exit_on_native_multi_pattern_ceiling_refusal(err, json_output, &refusal_path),
+        )?
+    };
     if let Some(result) = fast_path {
         return Ok((
             result

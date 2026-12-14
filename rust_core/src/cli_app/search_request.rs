@@ -166,10 +166,14 @@ pub(crate) fn resolve_search_request_with_stdin(
         anyhow::bail!("search requires a pattern or at least one -e/--regexp pattern");
     }
 
+    let search_stdin =
+        (path_was_implicit && stdin_searches_implicit_path) || paths.iter().any(|path| path == "-");
+
     Ok(ResolvedSearchRequest {
         patterns,
         paths,
         path_was_implicit,
+        search_stdin,
     })
 }
 
@@ -556,6 +560,7 @@ pub(crate) fn detect_warm_index_state(
     request: &ResolvedSearchRequest,
 ) -> (IndexRoutingState, Option<LoadedIndex>) {
     if args.index
+        || request.search_stdin
         || request.paths.len() != 1
         || request.patterns.len() != 1
         || request.patterns[0].len() < 3
@@ -1226,6 +1231,7 @@ pub(crate) fn native_search_config_for_positional(
         // substitutes stdin/"." -- empty means the caller gave no explicit path (audit #105,
         // mirrors `positional_ripgrep_args`'s `path_was_implicit: cli.path.is_empty()`).
         path_was_implicit: cli.path.is_empty(),
+        read_stdin: paths.is_empty() || paths.iter().any(|path| path == "-"),
         ..NativeSearchConfig::default()
     }
 }
@@ -1278,6 +1284,7 @@ pub(crate) fn native_search_config_for_command(
         // `--fixed-strings`/rg-unavailable routing, none of which pass through
         // `execute_ripgrep_search`'s #100 gate.
         path_was_implicit,
+        read_stdin: paths.is_empty() || paths.iter().any(|path| path == "-"),
         ..NativeSearchConfig::default()
     }
 }

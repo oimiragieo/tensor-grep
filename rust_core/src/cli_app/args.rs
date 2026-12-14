@@ -1136,6 +1136,7 @@ pub(crate) struct ResolvedSearchRequest {
     pub(crate) patterns: Vec<String>,
     pub(crate) paths: Vec<String>,
     pub(crate) path_was_implicit: bool,
+    pub(crate) search_stdin: bool,
 }
 
 impl ResolvedSearchRequest {
@@ -1153,7 +1154,11 @@ impl ResolvedSearchRequest {
 
     pub(crate) fn path_display(&self) -> String {
         if self.paths.is_empty() {
-            ".".to_string()
+            if self.search_stdin {
+                "<stdin>".to_string()
+            } else {
+                ".".to_string()
+            }
         } else {
             self.paths.join(" ")
         }

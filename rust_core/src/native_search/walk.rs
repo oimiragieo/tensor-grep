@@ -5,13 +5,22 @@ pub(super) fn should_print_with_filename(
     config: &NativeSearchConfig,
     inputs: &SearchInputs,
 ) -> bool {
-    config.with_filename || !inputs.roots.is_empty() || inputs.files.len() > 1
+    config.with_filename
+        || !inputs.roots.is_empty()
+        || (inputs.files.len() + usize::from(inputs.read_stdin)) > 1
 }
 
 pub(super) fn split_search_inputs(config: &NativeSearchConfig) -> Result<SearchInputs> {
-    let mut inputs = SearchInputs::default();
+    let mut inputs = SearchInputs {
+        read_stdin: config.read_stdin,
+        ..SearchInputs::default()
+    };
 
     for path in &config.paths {
+        if path == Path::new("-") {
+            inputs.read_stdin = true;
+            continue;
+        }
         let selected_root = resolve_explicit_search_root(path)?;
         let selected_meta = selected_root.metadata().with_context(|| {
             crate::search_file_open::NativeSearchOpenFailure(path.to_path_buf())
@@ -57,7 +66,7 @@ pub(super) fn check_native_implicit_walk_ceiling(
     config: &NativeSearchConfig,
     roots: &[PathBuf],
 ) -> Option<String> {
-    if !config.path_was_implicit {
+    if !config.path_was_implicit || config.read_stdin {
         return None;
     }
     let probe_roots: Vec<String> = roots

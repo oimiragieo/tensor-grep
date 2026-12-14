@@ -1027,6 +1027,7 @@ fn implicit_search_walk_only_fires_when_path_implicit() {
         patterns: vec!["TODO".to_string()],
         paths: vec![path_str.clone()],
         path_was_implicit: false,
+        search_stdin: false,
     };
     assert!(!request.path_was_implicit);
 

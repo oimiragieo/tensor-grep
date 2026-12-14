@@ -4,12 +4,13 @@ use crate::routing::gpu_proof_fields;
 pub(super) fn should_emit_ndjson_summary(config: &NativeSearchConfig, stats: &SearchStats) -> bool {
     stats.binary_match_files > 0
         || stats.walk_errors > 0
-        || defaulted_scope_fields(
-            config.path_was_implicit,
-            stats.total_matches.saturating_add(stats.binary_match_files),
-        )
-        .0
-        .is_some()
+        || (!config.read_stdin
+            && defaulted_scope_fields(
+                config.path_was_implicit,
+                stats.total_matches.saturating_add(stats.binary_match_files),
+            )
+            .0
+            .is_some())
 }
 
 pub(super) fn emit_ndjson_binary_summary(
@@ -49,10 +50,14 @@ pub(super) fn emit_ndjson_binary_summary(
         summary["incomplete_reason_class"] = "unreadable_path".into();
         summary["incomplete_paths_count"] = stats.walk_errors.into();
     }
-    let (path_was_defaulted, scope_note) = defaulted_scope_fields(
-        config.path_was_implicit,
-        stats.total_matches.saturating_add(stats.binary_match_files),
-    );
+    let (path_was_defaulted, scope_note) = if config.read_stdin {
+        (None, None)
+    } else {
+        defaulted_scope_fields(
+            config.path_was_implicit,
+            stats.total_matches.saturating_add(stats.binary_match_files),
+        )
+    };
     if let Some(path_was_defaulted) = path_was_defaulted {
         summary["path_was_defaulted"] = path_was_defaulted.into();
     }

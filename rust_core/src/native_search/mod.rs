@@ -18,7 +18,7 @@ use serde::Serialize;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -218,6 +218,8 @@ pub struct NativeSearchConfig {
     /// via `NativeSearchConfig::default()` and don't care about this field get deterministic,
     /// non-refusing behavior, mirroring `RipgrepSearchArgs`'s convention.
     pub path_was_implicit: bool,
+    /// Read from standard input (`io::stdin()`) in addition to any explicit file/root paths.
+    pub read_stdin: bool,
     pub text: bool,
     pub null_data: bool,
     pub count: bool,
@@ -272,6 +274,7 @@ impl Default for NativeSearchConfig {
             glob: Vec::new(),
             hidden: false,
             path_was_implicit: false,
+            read_stdin: false,
             text: false,
             null_data: false,
             count: false,
@@ -485,6 +488,7 @@ where
 struct SearchInputs {
     files: Vec<PathBuf>,
     roots: Vec<PathBuf>,
+    read_stdin: bool,
 }
 
 #[derive(Debug)]
@@ -519,7 +523,7 @@ impl ParallelWalkWorker {
             matcher: build_matcher(&config)?,
             searcher_with_line_numbers: build_searcher(&config, true),
             output_buffer: Vec::with_capacity(STREAMING_OUTPUT_FLUSH_BYTES),
-            search_path: display_search_path(&config.paths),
+            search_path: display_search_path_for_config(&config),
             local_stats: SearchStats::default(),
             shared_stats,
             output_write_failed: false,
@@ -1004,14 +1008,33 @@ pub fn run_native_search(config: NativeSearchConfig) -> Result<SearchStats> {
 
     let inputs = split_search_inputs(&config)?;
     let mut effective_config = config;
+    effective_config.read_stdin |= inputs.read_stdin;
     effective_config.track_binary_match_paths |= effective_config.json || effective_config.ndjson;
     effective_config.count &= !(effective_config.json || effective_config.ndjson); // J-06
     effective_config.with_filename = should_print_with_filename(&effective_config, &inputs);
     let matcher = build_matcher(&effective_config)?;
     let mut stats = SearchStats::default();
+    let mut emitted_stream_output = false;
 
-    if !inputs.files.is_empty() {
-        let file_stats = run_native_search_files(&effective_config, &matcher, inputs.files)?;
+    if effective_config.read_stdin {
+        let stdin_stats = run_native_search_stdin(
+            &effective_config,
+            &matcher,
+            io::stdin().lock(),
+            &mut emitted_stream_output,
+        )?;
+        merge_search_stats(&mut stats, stdin_stats);
+    }
+
+    if !inputs.files.is_empty()
+        && !(effective_config.quiet && (stats.matched_files > 0 || stats.binary_match_files > 0))
+    {
+        let file_stats = run_native_search_files_with_stream_state(
+            &effective_config,
+            &matcher,
+            inputs.files,
+            &mut emitted_stream_output,
+        )?;
         merge_search_stats(&mut stats, file_stats);
     }
 
@@ -1071,6 +1094,7 @@ pub fn run_native_fixed_multi_pattern_search_with_stats(
     }
 
     let inputs = split_search_inputs(&config)?;
+    let read_stdin = config.read_stdin || inputs.read_stdin;
     let mut files = inputs.files;
     let mut walk_errors = 0;
     if !inputs.roots.is_empty() {
@@ -1086,6 +1110,22 @@ pub fn run_native_fixed_multi_pattern_search_with_stats(
         .build(patterns)
         .context("failed to build native fixed multi-pattern matcher")?;
     let mut matches = Vec::new();
+    if read_stdin {
+        let mut stdin_bytes = Vec::new();
+        io::stdin()
+            .lock()
+            .read_to_end(&mut stdin_bytes)
+            .context("failed to read native search stdin")?;
+        if (config.text || memchr(0, &stdin_bytes).is_none()) && matcher.is_match(&stdin_bytes) {
+            collect_fixed_multi_pattern_file_matches(
+                &matcher,
+                patterns,
+                Path::new("<stdin>"),
+                &stdin_bytes,
+                &mut matches,
+            );
+        }
+    }
     for file_path in files {
         let file = open_search_file(&file_path)?;
         let mmap = unsafe { MmapOptions::new().map(&file) }.with_context(|| {
@@ -1215,13 +1255,123 @@ fn collect_fixed_multi_pattern_line_matches(
     });
 }
 
+fn record_single_source_search_result(
+    config: &NativeSearchConfig,
+    source_path: &Path,
+    file_result: FileSearchResult,
+    stats: &mut SearchStats,
+    emitted_stream_output: &mut bool,
+) -> Result<bool> {
+    let FileSearchResult {
+        matches,
+        match_count,
+        binary_detected,
+        binary_match_detected,
+        binary_byte_offset,
+        ..
+    } = file_result;
+
+    stats.searched_files += 1;
+    if binary_detected {
+        stats.skipped_binary_files += 1;
+        if binary_match_detected {
+            emit_binary_match_warning(
+                &config.output_target,
+                source_path,
+                binary_byte_offset,
+                config.json || config.ndjson,
+                config.with_filename,
+            )?;
+            stats.binary_match_files += 1;
+            if config.track_binary_match_paths {
+                stats.binary_match_paths.push(source_path.to_path_buf());
+            }
+        }
+        return Ok(config.quiet && binary_match_detected);
+    }
+
+    if match_count > 0 {
+        stats.matched_files += 1;
+        stats.total_matches += match_count;
+        if !matches.is_empty() {
+            stats.matches.extend(matches);
+        }
+        if !config.json && !config.ndjson && !config.count && !config.quiet {
+            *emitted_stream_output = true;
+        }
+    }
+
+    if config.quiet && (match_count > 0 || binary_match_detected) {
+        return Ok(true);
+    }
+
+    if config.count && !config.json && !config.ndjson && !config.quiet {
+        emit_count_output_from_matches(config, source_path, match_count)?;
+    }
+
+    Ok(false)
+}
+
+fn run_native_search_stdin<R: io::Read>(
+    config: &NativeSearchConfig,
+    matcher: &RegexMatcher,
+    reader: R,
+    emitted_stream_output: &mut bool,
+) -> Result<SearchStats> {
+    let mut stats = SearchStats::default();
+    let stdin_path = Path::new("<stdin>");
+    let buffer_standard_context_output = !config.json
+        && !config.ndjson
+        && !config.count
+        && !config.quiet
+        && (config.before_context > 0 || config.after_context > 0);
+    let stdin_result = if buffer_standard_context_output {
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let mut buffered_config = config.clone();
+        buffered_config.output_target = NativeOutputTarget::Buffer(Arc::clone(&buffer));
+        let result = search_stdin_reader(&buffered_config, matcher, reader)?;
+        if result.match_count > 0 {
+            if *emitted_stream_output {
+                config.output_target.write_all(b"--\n")?;
+            }
+            let bytes = buffer
+                .lock()
+                .map_err(|_| anyhow!("failed to read buffered native context output"))?
+                .clone();
+            if !bytes.is_empty() {
+                config.output_target.write_all(&bytes)?;
+            }
+        }
+        result
+    } else {
+        search_stdin_reader(config, matcher, reader)?
+    };
+    let _ = record_single_source_search_result(
+        config,
+        stdin_path,
+        stdin_result,
+        &mut stats,
+        emitted_stream_output,
+    )?;
+    Ok(stats)
+}
+
 fn run_native_search_files(
     config: &NativeSearchConfig,
     matcher: &RegexMatcher,
     files: Vec<PathBuf>,
 ) -> Result<SearchStats> {
-    let mut stats = SearchStats::default();
     let mut emitted_stream_output = false;
+    run_native_search_files_with_stream_state(config, matcher, files, &mut emitted_stream_output)
+}
+
+fn run_native_search_files_with_stream_state(
+    config: &NativeSearchConfig,
+    matcher: &RegexMatcher,
+    files: Vec<PathBuf>,
+    emitted_stream_output: &mut bool,
+) -> Result<SearchStats> {
+    let mut stats = SearchStats::default();
     let buffer_standard_context_output = !config.json
         && !config.ndjson
         && !config.count
@@ -1237,10 +1387,10 @@ fn run_native_search_files(
                 &buffered_config,
                 matcher,
                 &file_path,
-                !emitted_stream_output,
+                !*emitted_stream_output,
             )?;
             if file_result.match_count > 0 {
-                if emitted_stream_output {
+                if *emitted_stream_output {
                     config.output_target.write_all(b"--\n")?;
                 }
                 let bytes = buffer
@@ -1261,58 +1411,17 @@ fn run_native_search_files(
         } else if config.quiet {
             search_file(config, matcher, &file_path)?
         } else {
-            search_file_streaming_standard(config, matcher, &file_path, !emitted_stream_output)?
+            search_file_streaming_standard(config, matcher, &file_path, !*emitted_stream_output)?
         };
 
-        let FileSearchResult {
-            matches,
-            match_count,
-            binary_detected,
-            binary_match_detected,
-            binary_byte_offset,
-            ..
-        } = file_result;
-
-        stats.searched_files += 1;
-        if binary_detected {
-            stats.skipped_binary_files += 1;
-            if binary_match_detected {
-                emit_binary_match_warning(
-                    &config.output_target,
-                    &file_path,
-                    binary_byte_offset,
-                    config.json || config.ndjson,
-                    config.with_filename,
-                )?;
-                stats.binary_match_files += 1;
-                if config.track_binary_match_paths {
-                    stats.binary_match_paths.push(file_path.clone());
-                }
-            }
-            continue;
-        }
-
-        if match_count > 0 {
-            stats.matched_files += 1;
-            stats.total_matches += match_count;
-            if !matches.is_empty() {
-                stats.matches.extend(matches);
-            }
-            if !config.json && !config.ndjson && !config.count && !config.quiet {
-                emitted_stream_output = true;
-            }
-        }
-
-        if config.quiet && (match_count > 0 || binary_match_detected) {
+        if record_single_source_search_result(
+            config,
+            &file_path,
+            file_result,
+            &mut stats,
+            emitted_stream_output,
+        )? {
             break;
-        }
-
-        if config.json || config.ndjson || (!config.count && !config.quiet) {
-            continue;
-        }
-
-        if config.count {
-            emit_count_output_from_matches(config, &file_path, match_count)?;
         }
     }
 

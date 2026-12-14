@@ -399,6 +399,14 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
         return Ok(());
     }
     if args.files {
+        if args.pattern.as_deref() == Some("-") || args.path.iter().any(|p| p == "-") {
+            exit_structured_search_error_if_needed(
+                args.json,
+                args.ndjson,
+                "unsupported_stdin",
+                "--files cannot search stdin",
+            );
+        }
         if args.index {
             anyhow::bail!(
                 "--index does not support --files yet; rerun without --index (or without the \
@@ -441,6 +449,7 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
             patterns: Vec::new(),
             paths: explicit_paths,
             path_was_implicit,
+            search_stdin: false,
         };
         let mut rg_args = command_ripgrep_args(&args, &files_request);
         rg_args.files = true;
@@ -467,6 +476,24 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
         args.ndjson,
         args.format.as_deref() == Some("rg"),
     );
+    if request.search_stdin {
+        if args.index {
+            exit_structured_search_error_if_needed(
+                args.json,
+                args.ndjson,
+                "unsupported_stdin",
+                "--index cannot search stdin",
+            );
+        }
+        if !args.gpu_device_ids.is_empty() {
+            exit_structured_search_error_if_needed(
+                args.json,
+                args.ndjson,
+                "unsupported_stdin",
+                "GPU search cannot search stdin",
+            );
+        }
+    }
     let query = request.query_display();
     let path_display = request.path_display();
     let rg_available = ripgrep_is_available();
@@ -485,7 +512,11 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
         require_ripgrep_or_exit(rg_available, "--pcre2");
     }
 
-    if !args.allow_broad_generated_scan && !search_args_have_generated_scan_bound(&args) {
+    let stdin_only = request.search_stdin && request.paths.iter().all(|p| p == "-");
+    if !stdin_only
+        && !args.allow_broad_generated_scan
+        && !search_args_have_generated_scan_bound(&args)
+    {
         let generated_dirs = generated_scan_dir_names(&request.paths, false);
         if !generated_dirs.is_empty() {
             let msg = format_broad_generated_scan_error(&generated_dirs);
@@ -570,14 +601,17 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
     }
 
     #[cfg(feature = "cuda")]
-    let (corpus_bytes, corpus_bytes_known) =
+    let (corpus_bytes, corpus_bytes_known) = if request.search_stdin {
+        (0u64, false)
+    } else {
         match count_search_corpus_bytes(&request.path_bufs(), args.no_ignore, &args.globs) {
             Ok(bytes) => (bytes, true),
             Err(err) => {
                 eprintln!("warning: corpus size probe failed: {err}");
                 (0, false)
             }
-        };
+        }
+    };
     #[cfg(not(feature = "cuda"))]
     let (corpus_bytes, corpus_bytes_known) = (0u64, false);
 
@@ -591,7 +625,8 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
     let native_plain_text = native_can_serve_plain_text(&plain_text);
 
     #[cfg(feature = "cuda")]
-    let gpu_auto_supported = request.paths.len() == 1
+    let gpu_auto_supported = !request.search_stdin
+        && request.paths.len() == 1
         && gpu_native_fallback_reason(&GpuSearchParams {
             patterns: &request.patterns,
             query: &query,
@@ -627,7 +662,11 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
     let gpu_auto_supported = false;
 
     #[cfg(feature = "cuda")]
-    let calibration = load_search_routing_calibration(Path::new(request.primary_path()));
+    let calibration = if request.search_stdin {
+        None
+    } else {
+        load_search_routing_calibration(Path::new(request.primary_path()))
+    };
     #[cfg(not(feature = "cuda"))]
     let calibration: Option<SearchRoutingCalibration> = None;
 
@@ -768,7 +807,7 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
                         ndjson: args.ndjson,
                         count: args.count,
                         line_number: args.line_number && !args.no_line_number,
-                        path_was_implicit: request.path_was_implicit,
+                        path_was_implicit: request.path_was_implicit && !request.search_stdin,
                     },
                     matches,
                     incomplete_paths,
