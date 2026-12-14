@@ -1669,9 +1669,9 @@ _EXPECTED_HELPER_BACKED = {
         "tensor_grep.cli._index_lock.atomic_write_bytes",
     ),
     ("evidence_signing.py", "generate_keypair", "tensor_grep.cli._index_lock.atomic_write_bytes"),
-    ("ledger_store.py", "_write_findings_index", "tensor_grep.cli._index_lock.atomic_write_json"),
-    ("ledger_store.py", "_write_index", "tensor_grep.cli._index_lock.atomic_write_json"),
-    ("ledger_store.py", "record_finding", "tensor_grep.cli._index_lock.atomic_write_json"),
+    ("ledger_store.py", "_write_findings_index", "tensor_grep.cli._index_lock.atomic_write_bytes"),
+    ("ledger_store.py", "_write_index", "tensor_grep.cli._index_lock.atomic_write_bytes"),
+    ("ledger_store.py", "record_finding", "tensor_grep.cli._index_lock.atomic_write_bytes"),
     ("session_store.py", "_write_json_atomic", "tensor_grep.cli._index_lock.atomic_write_json"),
     (
         "session_store.py",

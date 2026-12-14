@@ -110,7 +110,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, TypeGuard
 from uuid import uuid4
 
-from tensor_grep.cli._index_lock import atomic_write_json, index_lock
+from tensor_grep.cli._index_lock import atomic_write_bytes, index_lock
 from tensor_grep.cli.evidence_receipt import _repo_revision_identity
 from tensor_grep.cli.evidence_signing import receipt_digest, verify_receipt
 from tensor_grep.cli.ledger_revision import finding_revision_matches, ledger_revision_identity
@@ -540,11 +540,34 @@ def _load_index(root: Path) -> list[dict[str, Any]]:
     return [entry for entry in payload if isinstance(entry, dict)]
 
 
+def _serialize_bounded_json(
+    payload: Any,
+    *,
+    max_bytes: int,
+    description: str,
+    error_cls: type[LedgerError],
+) -> bytes:
+    encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    if len(encoded) > max_bytes:
+        raise error_cls(
+            f"{description} serialized size ({len(encoded)} bytes) exceeds the {max_bytes}-byte "
+            "bound."
+        )
+    return encoded
+
+
 def _write_index(root: Path, records: list[dict[str, Any]]) -> None:
-    # atomic_write_json (and, transitively, index_lock's own lock_path.parent.mkdir) is the
+    # atomic_write_bytes (and, transitively, index_lock's own lock_path.parent.mkdir) is the
     # ONLY thing that creates .tensor-grep/ledger/claims/ -- reads never do, which is what
     # keeps a repo default-inert until the first `tg ledger claim`.
-    atomic_write_json(_index_path(root), records)
+    index_path = _index_path(root)
+    encoded = _serialize_bounded_json(
+        records,
+        max_bytes=_MAX_INDEX_FILE_BYTES,
+        description=f"Claims index at {index_path}",
+        error_cls=LedgerIndexTooLargeError,
+    )
+    atomic_write_bytes(index_path, encoded)
 
 
 def _prune_expired(records: list[dict[str, Any]], *, now: datetime) -> list[dict[str, Any]]:
@@ -1019,7 +1042,7 @@ def _parse_artifact_bytes(
     return payload
 
 
-def _read_artifact_file(path: Path) -> dict[str, Any]:
+def _read_artifact_file_with_raw(path: Path) -> tuple[dict[str, Any], bytes]:
     """The caller-supplied `--receipt` file for `record_finding` -- a usage-time input, so
     every failure is `LedgerArtifactError`."""
     raw = _read_bounded_file_bytes(
@@ -1028,9 +1051,17 @@ def _read_artifact_file(path: Path) -> dict[str, Any]:
         description="Evidence artifact",
         error_cls=LedgerArtifactError,
     )
-    return _parse_artifact_bytes(
+    artifact = _parse_artifact_bytes(
         raw, description=f"Evidence artifact at {path}", error_cls=LedgerArtifactError
     )
+    return artifact, raw
+
+
+def _read_artifact_file(path: Path) -> dict[str, Any]:
+    """The caller-supplied `--receipt` file for `record_finding` -- a usage-time input, so
+    every failure is `LedgerArtifactError`."""
+    artifact, _ = _read_artifact_file_with_raw(path)
+    return artifact
 
 
 def _read_blob_artifact(blob_path: Path, finding_id: str) -> dict[str, Any]:
@@ -1085,10 +1116,17 @@ def _load_findings_index(root: Path) -> list[dict[str, Any]]:
 
 
 def _write_findings_index(root: Path, records: list[dict[str, Any]]) -> None:
-    # atomic_write_json (and, transitively, index_lock's own lock_path.parent.mkdir) is the
+    # atomic_write_bytes (and, transitively, index_lock's own lock_path.parent.mkdir) is the
     # ONLY thing that creates .tensor-grep/ledger/findings/ -- `find_findings` never does,
     # keeping a repo default-inert until the first `tg ledger record` (mirrors claims exactly).
-    atomic_write_json(_findings_index_path(root), records)
+    index_path = _findings_index_path(root)
+    encoded = _serialize_bounded_json(
+        records,
+        max_bytes=_MAX_INDEX_FILE_BYTES,
+        description=f"Findings index at {index_path}",
+        error_cls=LedgerIndexTooLargeError,
+    )
+    atomic_write_bytes(index_path, encoded)
 
 
 # ---------------------------------------------------------------------------
@@ -1256,7 +1294,7 @@ def record_finding(
 
     root = _ledger_physical_root(path)
     artifact_file = Path(receipt_path).expanduser().resolve()
-    artifact = _read_artifact_file(artifact_file)
+    artifact, raw_bytes = _read_artifact_file_with_raw(artifact_file)
 
     artifact_sha256 = receipt_digest(artifact)
     signing_block = artifact.get("signing")
@@ -1312,7 +1350,7 @@ def record_finding(
             # not required for correctness. Safe under concurrent writers to the SAME root
             # because this whole block runs under `index_lock`, serializing with every other
             # record/GC on this root.
-            atomic_write_json(blob_path, artifact)
+            atomic_write_bytes(blob_path, raw_bytes)
         existing = _load_findings_index(root)
         live = _prune_expired(existing, now=now)
         live.append(record.to_dict())
