@@ -675,3 +675,292 @@ fn test_c3_f9_native_empty_rule_ids_and_yaml_discovery_refuse_post_enumeration_p
         .args(["/c", "rmdir", &rules_dir.to_string_lossy()])
         .output();
 }
+
+fn overwrite_preserving_dir_with_mtime(
+    path: &Path,
+    contents: &str,
+    modified: std::time::SystemTime,
+) {
+    use std::io::Write;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(path)
+        .unwrap();
+    file.write_all(contents.as_bytes()).unwrap();
+    file.flush().unwrap();
+    file.set_modified(modified).unwrap();
+}
+
+fn canonicalize_json_for_test(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut sorted = std::collections::BTreeMap::new();
+            for (k, v) in map {
+                sorted.insert(k, canonicalize_json_for_test(v));
+            }
+            let mut out = serde_json::Map::new();
+            for (k, v) in sorted {
+                out.insert(k, v);
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.into_iter().map(canonicalize_json_for_test).collect())
+        }
+        other => other,
+    }
+}
+
+fn sign_cache_json_for_test(root: &Path, mut payload: serde_json::Value) -> Vec<u8> {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+
+    if let Some(obj) = payload.as_object_mut() {
+        obj.remove("cache_mac_hex");
+    }
+    let canonical = canonicalize_json_for_test(payload.clone());
+    let canonical_bytes = serde_json::to_vec(&canonical).unwrap();
+    let canonical_root = fs::canonicalize(root).unwrap();
+    let mac_key = tensor_grep_rs::machine_key::derive_domain_mac_key(
+        &canonical_root,
+        b"ast-project-cache-v6",
+    )
+    .unwrap();
+    let mut mac = Hmac::<Sha256>::new_from_slice(&mac_key).unwrap();
+    mac.update(&canonical_bytes);
+    let tag = mac.finalize().into_bytes();
+    let mut mac_hex = String::with_capacity(64);
+    for b in tag {
+        use std::fmt::Write as _;
+        let _ = write!(&mut mac_hex, "{b:02x}");
+    }
+    payload.as_object_mut().unwrap().insert(
+        "cache_mac_hex".to_string(),
+        serde_json::Value::String(mac_hex),
+    );
+    serde_json::to_vec_pretty(&payload).unwrap()
+}
+
+#[test]
+fn test_ast_cache_invalidates_rule_modified_with_older_or_same_mtime() {
+    use tensor_grep_rs::backend_ast_workflow::AstWorkflowOrchestrator;
+
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("rules")).unwrap();
+    fs::create_dir(root.join("tests")).unwrap();
+    let cfg = root.join("sgconfig.yml");
+    fs::write(&cfg, "ruleDirs: [rules]\ntestDirs: []\nlanguage: python\n").unwrap();
+    let rule_path = root.join("rules/rule1.yml");
+    fs::write(
+        &rule_path,
+        "id: rule1\nlanguage: python\npattern: 'alpha(1)'\n",
+    )
+    .unwrap();
+    fs::write(root.join("src.py"), "alpha(1)\nbeta(2)\nbeta(2)\n").unwrap();
+
+    // Two scans warm steady-state cache so tree_dirs mtimes match disk.
+    for _ in 0..2 {
+        let (code, stdout, stderr) = run_scan(root);
+        assert_eq!(code, 0, "warm scan failed: {stdout}{stderr}");
+        assert!(
+            stdout.contains("matches=1 files=1"),
+            "expected alpha(1) match: {stdout}"
+        );
+    }
+    let orch = AstWorkflowOrchestrator::new(Some(cfg.to_str().unwrap())).unwrap();
+    assert!(
+        orch.load_cache().unwrap().is_some(),
+        "warmed cache should hit"
+    );
+
+    // 1. Replace rule content with `beta(2)` and set an OLDER mtime without changing dir mtime.
+    let orig_mtime = fs::metadata(&rule_path).unwrap().modified().unwrap();
+    let older_mtime = orig_mtime - Duration::from_secs(60);
+    overwrite_preserving_dir_with_mtime(
+        &rule_path,
+        "id: rule1\nlanguage: python\npattern: 'beta(2)'\n",
+        older_mtime,
+    );
+    assert!(
+        orch.load_cache().unwrap().is_none(),
+        "rule modified with older mtime must invalidate cache"
+    );
+
+    let (code2, stdout2, stderr2) = run_scan(root);
+    assert_eq!(
+        code2, 0,
+        "scan after older-mtime edit failed: {stdout2}{stderr2}"
+    );
+    assert!(
+        stdout2.contains("matches=2 files=1"),
+        "scan after older-mtime rule edit must find beta(2) (2 matches): {stdout2}"
+    );
+    assert!(
+        orch.load_cache().unwrap().is_some(),
+        "rebuilt cache should hit"
+    );
+
+    // 2. Replace rule content back to `alpha(1)` with the EXACT SAME mtime.
+    let current_mtime = fs::metadata(&rule_path).unwrap().modified().unwrap();
+    overwrite_preserving_dir_with_mtime(
+        &rule_path,
+        "id: rule1\nlanguage: python\npattern: 'alpha(1)'\n",
+        current_mtime,
+    );
+    assert!(
+        orch.load_cache().unwrap().is_none(),
+        "rule modified with identical mtime must invalidate cache"
+    );
+
+    let (code3, stdout3, stderr3) = run_scan(root);
+    assert_eq!(
+        code3, 0,
+        "scan after same-mtime edit failed: {stdout3}{stderr3}"
+    );
+    assert!(
+        stdout3.contains("matches=1 files=1"),
+        "scan after same-mtime rule edit must find alpha(1) (1 match): {stdout3}"
+    );
+}
+
+#[test]
+fn test_ast_cache_invalidates_test_file_modified_with_older_mtime() {
+    use tensor_grep_rs::backend_ast_workflow::AstWorkflowOrchestrator;
+
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("rules")).unwrap();
+    fs::create_dir(root.join("tests")).unwrap();
+    let cfg = root.join("sgconfig.yml");
+    fs::write(
+        &cfg,
+        "ruleDirs: [rules]\ntestDirs: [tests]\nlanguage: python\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("rules/rule1.yml"),
+        "id: rule1\nlanguage: python\npattern: 'alpha(1)'\n",
+    )
+    .unwrap();
+    let test_path = root.join("tests/test1.yml");
+    fs::write(
+        &test_path,
+        "id: test1\nruleId: rule1\nvalid:\n  - 'ok()'\ninvalid:\n  - 'alpha(1)'\n",
+    )
+    .unwrap();
+    fs::write(root.join("src.py"), "alpha(1)\n").unwrap();
+
+    let run_test = || -> (i32, String, String) {
+        let out = tg()
+            .current_dir(root)
+            .arg("test")
+            .env("TG_SIDECAR_PYTHON", repo_python())
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    };
+
+    for _ in 0..2 {
+        let (code, stdout, stderr) = run_scan(root);
+        assert_eq!(code, 0, "warm scan failed: {stdout}{stderr}");
+    }
+    let (tcode, tout, terr) = run_test();
+    assert_eq!(tcode, 0, "initial test failed: {tout}{terr}");
+
+    // Re-warm after tg test (which creates/removes .tg_test_session_* in root_dir).
+    let orch = AstWorkflowOrchestrator::new(Some(cfg.to_str().unwrap())).unwrap();
+    orch.load_project_data().unwrap();
+    assert!(
+        orch.load_cache().unwrap().is_some(),
+        "warmed cache should hit"
+    );
+
+    // Replace test file with failing expectation and set an OLDER mtime.
+    let orig_mtime = fs::metadata(&test_path).unwrap().modified().unwrap();
+    let older_mtime = orig_mtime - Duration::from_secs(60);
+    overwrite_preserving_dir_with_mtime(
+        &test_path,
+        "id: test1\nruleId: rule1\nvalid:\n  - 'alpha(1)'\n",
+        older_mtime,
+    );
+    assert!(
+        orch.load_cache().unwrap().is_none(),
+        "test file modified with older mtime must invalidate cache"
+    );
+
+    let (code_after, stdout_after, stderr_after) = run_test();
+    assert_ne!(
+        code_after, 0,
+        "tg test must reload updated test file and fail: {stdout_after}{stderr_after}"
+    );
+}
+
+#[test]
+fn test_ast_cache_rejects_legacy_v3_timestamp_only_schema() {
+    use tensor_grep_rs::backend_ast_workflow::AstWorkflowOrchestrator;
+
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    setup_mock_project(root);
+    let cfg = root.join("sgconfig.yml");
+    let orch = AstWorkflowOrchestrator::new(Some(cfg.to_str().unwrap())).unwrap();
+    // Call twice so `.tg_cache/ast` creation on first run doesn't leave root_dir mtime stale.
+    orch.load_project_data().unwrap();
+    orch.load_project_data().unwrap();
+    assert!(
+        orch.load_cache().unwrap().is_some(),
+        "pre-tamper cache must hit"
+    );
+
+    let cache_file = orch.get_cache_file();
+    let mut payload: serde_json::Value =
+        serde_json::from_slice(&fs::read(&cache_file).unwrap()).unwrap();
+    payload["cache_schema_version"] = serde_json::json!(3);
+    if let Some(vm) = payload
+        .get_mut("validation_metadata")
+        .and_then(|v| v.as_object_mut())
+    {
+        vm.remove("rule_file_sha256");
+        vm.remove("test_file_sha256");
+    }
+    fs::write(&cache_file, sign_cache_json_for_test(root, payload)).unwrap();
+
+    assert!(
+        orch.load_cache().unwrap().is_none(),
+        "HMAC-signed legacy v3 timestamp-only cache without digests must be rejected"
+    );
+}
+
+#[test]
+fn test_ast_cache_hits_when_rules_and_tests_unchanged() {
+    use tensor_grep_rs::backend_ast_workflow::AstWorkflowOrchestrator;
+
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    setup_mock_project(root);
+    let cfg = root.join("sgconfig.yml");
+
+    for _ in 0..2 {
+        let (code, stdout, stderr) = run_scan(root);
+        assert_eq!(code, 0, "warm scan failed: {stdout}{stderr}");
+    }
+    let orch = AstWorkflowOrchestrator::new(Some(cfg.to_str().unwrap())).unwrap();
+    assert!(
+        orch.load_cache().unwrap().is_some(),
+        "unmodified rules and tests must hit cache"
+    );
+
+    let cache_file = orch.get_cache_file();
+    let mtime1 = fs::metadata(&cache_file).unwrap().modified().unwrap();
+    sleep(Duration::from_millis(100));
+    let (code, stdout, stderr) = run_scan(root);
+    assert_eq!(code, 0, "cached scan failed: {stdout}{stderr}");
+    let mtime2 = fs::metadata(&cache_file).unwrap().modified().unwrap();
+    assert_eq!(mtime1, mtime2, "unchanged project must reuse cache file");
+}

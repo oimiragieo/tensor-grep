@@ -196,27 +196,50 @@ def _write_cache_payload(
 @pytest.mark.parametrize(
     "extra_builder, sign_cache, expected_severity",
     [
-        # Legacy schemas (no cache_schema_version, or v2): REBUILT from source,
-        # so the fresh severity wins over the stale cache value.
+        # Legacy schemas (no cache_schema_version, v2, or v3 timestamp-only): REBUILT from
+        # source, so the fresh severity wins over the stale cache value.
         (lambda _cfg: {}, True, "high"),
         (lambda _cfg: {"cache_schema_version": 2}, True, "high"),
-        # Unsigned v3 cache must fail closed and rebuild from source.
         (
             lambda cfg: {
                 "cache_schema_version": 3,
                 "config_path": str(cfg.resolve()),
                 "config_sha256": __import__("hashlib").sha256(cfg.read_bytes()).hexdigest(),
             },
+            True,
+            "high",
+        ),
+        # Unsigned v4 cache must fail closed and rebuild from source.
+        (
+            lambda cfg: {
+                "cache_schema_version": 4,
+                "config_path": str(cfg.resolve()),
+                "config_sha256": __import__("hashlib").sha256(cfg.read_bytes()).hexdigest(),
+                "validation_metadata": {
+                    "rule_files": {},
+                    "test_files": {},
+                    "tree_dirs": {},
+                    "rule_file_sha256": {},
+                    "test_file_sha256": {},
+                },
+            },
             False,
             "high",
         ),
-        # Authenticated v3 schema with Rust project_cfg shape and matching identity:
+        # Authenticated v4 schema with Rust project_cfg shape and matching identity:
         # served cleanly without KeyError, so "stale" wins.
         (
             lambda cfg: {
-                "cache_schema_version": 3,
+                "cache_schema_version": 4,
                 "config_path": str(cfg.resolve()),
                 "config_sha256": __import__("hashlib").sha256(cfg.read_bytes()).hexdigest(),
+                "validation_metadata": {
+                    "rule_files": {},
+                    "test_files": {},
+                    "tree_dirs": {},
+                    "rule_file_sha256": {},
+                    "test_file_sha256": {},
+                },
             },
             True,
             "stale",
@@ -272,10 +295,17 @@ def test_c3_f3_python_rejects_unsigned_and_unconfined_project_caches(
     _write_cache_payload(
         repo,
         {
-            "cache_schema_version": 3,
+            "cache_schema_version": 4,
             "config_path": str(cfg.resolve()),
             "config_sha256": hashlib.sha256(cfg.read_bytes()).hexdigest(),
             "candidate_files": [str(outside.resolve())],
+            "validation_metadata": {
+                "rule_files": {},
+                "test_files": {},
+                "tree_dirs": {},
+                "rule_file_sha256": {},
+                "test_file_sha256": {},
+            },
         },
         sign_key=_TEST_RUST_AST_MAC_KEY,
     )
@@ -553,7 +583,7 @@ def test_c3_f3_python_load_ast_project_data_isolates_alternate_configs(
     cache_dir.mkdir(parents=True, exist_ok=True)
     a_payload = _sign_project_cache_payload(
         {
-            "cache_schema_version": 3,
+            "cache_schema_version": 4,
             "config_path": str(a_resolved),
             "config_sha256": hashlib.sha256(a_resolved.read_bytes()).hexdigest(),
             "project_cfg": {
@@ -573,7 +603,13 @@ def test_c3_f3_python_load_ast_project_data_isolates_alternate_configs(
             "candidate_files": [],
             "test_data": [],
             "orchestration_hints": {},
-            "validation_metadata": {},
+            "validation_metadata": {
+                "rule_files": {},
+                "test_files": {},
+                "tree_dirs": {},
+                "rule_file_sha256": {},
+                "test_file_sha256": {},
+            },
         },
         _TEST_RUST_AST_MAC_KEY,
     )
@@ -1085,3 +1121,157 @@ def test_c3_f4_python_test_command_evaluates_composite_rule_members_batched_and_
     )
     assert ast_workflows.test_command(str(ctrl / "sgconfig.yml")) == 1
     assert "rule empty-rule has an empty pattern" in capsys.readouterr().err
+
+
+def test_c4_f6_python_rejects_legacy_v3_timestamp_only_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+
+    from tensor_grep.cli import symbols_cache_auth
+
+    monkeypatch.setattr(
+        symbols_cache_auth,
+        "load_rust_domain_mac_key",
+        lambda _checkout, _domain: _TEST_RUST_AST_MAC_KEY,
+    )
+    _write_project(tmp_path, _RULE_WITH_SEVERITY)
+    cfg = tmp_path / "sgconfig.yml"
+    rule_path = tmp_path / "rules" / "r1.yml"
+    _write_cache_payload(
+        tmp_path,
+        {
+            "cache_schema_version": 3,
+            "config_path": str(cfg.resolve()),
+            "config_sha256": hashlib.sha256(cfg.read_bytes()).hexdigest(),
+            "validation_metadata": {
+                "rule_files": {str(rule_path): rule_path.stat().st_mtime_ns},
+                "test_files": {},
+                "tree_dirs": {},
+            },
+        },
+        sign_key=_TEST_RUST_AST_MAC_KEY,
+    )
+
+    _pcfg, rule_specs, _files, _tests, _hints = ast_workflows._load_ast_project_data(str(cfg))
+    assert rule_specs[0]["severity"] == "high"
+
+
+def test_c4_f6_python_invalidates_v4_cache_on_older_or_same_mtime_edit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+    import os
+
+    from tensor_grep.cli import symbols_cache_auth
+
+    monkeypatch.setattr(
+        symbols_cache_auth,
+        "load_rust_domain_mac_key",
+        lambda _checkout, _domain: _TEST_RUST_AST_MAC_KEY,
+    )
+    _write_project(tmp_path, _RULE_WITH_SEVERITY)
+    (tmp_path / "tests").mkdir(exist_ok=True)
+    test_path = tmp_path / "tests" / "t1.yml"
+    orig_test_text = "id: t1\nruleId: r1\ninvalid: ['danger(1)']\n"
+    test_path.write_text(orig_test_text, encoding="utf-8")
+
+    cfg = tmp_path / "sgconfig.yml"
+    cfg.write_text(
+        "ruleDirs:\n  - rules\ntestDirs:\n  - tests\nlanguage: python\n", encoding="utf-8"
+    )
+    (tmp_path / ".tg_cache" / "ast").mkdir(parents=True, exist_ok=True)
+    rule_path = tmp_path / "rules" / "r1.yml"
+
+    def _write_v4_cache() -> tuple[int, int]:
+        r_stat = rule_path.stat()
+        t_stat = test_path.stat()
+        _write_cache_payload(
+            tmp_path,
+            {
+                "cache_schema_version": 4,
+                "config_path": str(cfg.resolve()),
+                "config_sha256": hashlib.sha256(cfg.read_bytes()).hexdigest(),
+                "validation_metadata": {
+                    "rule_files": {str(rule_path): r_stat.st_mtime_ns},
+                    "test_files": {str(test_path): t_stat.st_mtime_ns},
+                    "tree_dirs": {str(tmp_path): tmp_path.stat().st_mtime_ns},
+                    "rule_file_sha256": {
+                        str(rule_path): hashlib.sha256(rule_path.read_bytes()).hexdigest()
+                    },
+                    "test_file_sha256": {
+                        str(test_path): hashlib.sha256(test_path.read_bytes()).hexdigest()
+                    },
+                },
+            },
+            sign_key=_TEST_RUST_AST_MAC_KEY,
+        )
+        return r_stat.st_mtime_ns, t_stat.st_mtime_ns
+
+    orig_rule_ns, orig_test_ns = _write_v4_cache()
+
+    # Positive control: unchanged files hit v4 cache ("stale").
+    _, hit_specs, _, _, _ = ast_workflows._load_ast_project_data(str(cfg))
+    assert hit_specs[0]["severity"] == "stale"
+
+    # 1. Rule file modified with OLDER mtime -> must miss and reload ("high").
+    rule_path.write_text(
+        "id: r1\nlanguage: python\nseverity: high\nmessage: changed\npattern: danger(x)\n",
+        encoding="utf-8",
+    )
+    os.utime(rule_path, ns=(orig_rule_ns - 60_000_000_000, orig_rule_ns - 60_000_000_000))
+    _, miss_older_rule, _, _, _ = ast_workflows._load_ast_project_data(str(cfg))
+    assert miss_older_rule[0]["severity"] == "high"
+
+    # 2. Rule file modified with EXACT SAME mtime -> must miss and reload ("high").
+    os.utime(rule_path, ns=(orig_rule_ns, orig_rule_ns))
+    _, miss_same_rule, _, _, _ = ast_workflows._load_ast_project_data(str(cfg))
+    assert miss_same_rule[0]["severity"] == "high"
+
+    # Restore original rule content+mtime, re-seed v4 cache, then modify test file with OLDER/SAME mtime.
+    rule_path.write_text(_RULE_WITH_SEVERITY, encoding="utf-8")
+    os.utime(rule_path, ns=(orig_rule_ns, orig_rule_ns))
+    _write_v4_cache()
+
+    test_path.write_text("id: t1\nruleId: r1\ninvalid: ['other(1)']\n", encoding="utf-8")
+    os.utime(test_path, ns=(orig_test_ns - 60_000_000_000, orig_test_ns - 60_000_000_000))
+    _, miss_older_test, _, _, _ = ast_workflows._load_ast_project_data(str(cfg))
+    assert miss_older_test[0]["severity"] == "high"
+
+    os.utime(test_path, ns=(orig_test_ns, orig_test_ns))
+    _, miss_same_test, _, _, _ = ast_workflows._load_ast_project_data(str(cfg))
+    assert miss_same_test[0]["severity"] == "high"
+
+    # Restore test file, re-seed v4 cache, and verify older tree_dir mtime also invalidates (!=).
+    test_path.write_text(orig_test_text, encoding="utf-8")
+    os.utime(test_path, ns=(orig_test_ns, orig_test_ns))
+    _write_v4_cache()
+    orig_root_ns = tmp_path.stat().st_mtime_ns
+    os.utime(tmp_path, ns=(orig_root_ns - 60_000_000_000, orig_root_ns - 60_000_000_000))
+    _, miss_older_dir, _, _, _ = ast_workflows._load_ast_project_data(str(cfg))
+    assert miss_older_dir[0]["severity"] == "high"
+    os.utime(tmp_path, ns=(orig_root_ns, orig_root_ns))
+
+    # Missing digest entry in rule_file_sha256 must fail closed and rebuild.
+    r_stat = rule_path.stat()
+    t_stat = test_path.stat()
+    _write_cache_payload(
+        tmp_path,
+        {
+            "cache_schema_version": 4,
+            "config_path": str(cfg.resolve()),
+            "config_sha256": hashlib.sha256(cfg.read_bytes()).hexdigest(),
+            "validation_metadata": {
+                "rule_files": {str(rule_path): r_stat.st_mtime_ns},
+                "test_files": {str(test_path): t_stat.st_mtime_ns},
+                "tree_dirs": {str(tmp_path): tmp_path.stat().st_mtime_ns},
+                "rule_file_sha256": {},
+                "test_file_sha256": {
+                    str(test_path): hashlib.sha256(test_path.read_bytes()).hexdigest()
+                },
+            },
+        },
+        sign_key=_TEST_RUST_AST_MAC_KEY,
+    )
+    _, miss_missing_digest, _, _, _ = ast_workflows._load_ast_project_data(str(cfg))
+    assert miss_missing_digest[0]["severity"] == "high"

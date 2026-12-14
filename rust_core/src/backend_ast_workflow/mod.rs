@@ -37,11 +37,12 @@ fn default_language() -> String {
 }
 
 /// Schema discriminator for the persisted project cache
-/// (`.tg_cache/ast/project_data_v6*.json`). Bumped to 3 by C3-F3: caches now
-/// carry `config_path` and `config_sha256` identity so alternate configs never
-/// cross-contaminate. Any cache whose discriminator is absent/old is REBUILT
-/// from source (`load_cache` returns None -> `load_project_data` rediscovers).
-const PROJECT_DATA_V6_SCHEMA_VERSION: u32 = 3;
+/// (`.tg_cache/ast/project_data_v6*.json`). Bumped to 4 by C4-F6: caches now
+/// carry `rule_file_sha256` and `test_file_sha256` digests and validate exact
+/// mtimes (`!=`) + content hashes instead of `actual > recorded`. Any cache
+/// whose discriminator is absent/old is REBUILT from source (`load_cache`
+/// returns None -> `load_project_data` rediscovers).
+const PROJECT_DATA_V6_SCHEMA_VERSION: u32 = 4;
 
 /// Version of caches written before the M16 schema bump (or by anything that
 /// omits the field). Deliberately NOT the current version, so a legacy cache
@@ -81,6 +82,10 @@ pub struct ValidationMetadata {
     pub rule_files: HashMap<String, u64>,
     pub test_files: HashMap<String, u64>,
     pub tree_dirs: HashMap<String, u64>,
+    #[serde(default)]
+    pub rule_file_sha256: HashMap<String, String>,
+    #[serde(default)]
+    pub test_file_sha256: HashMap<String, String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]

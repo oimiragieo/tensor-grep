@@ -265,6 +265,8 @@ mod tests {
                 rule_files: HashMap::new(),
                 test_files: HashMap::new(),
                 tree_dirs: HashMap::new(),
+                rule_file_sha256: HashMap::new(),
+                test_file_sha256: HashMap::new(),
             },
             cache_schema_version: PROJECT_DATA_V6_SCHEMA_VERSION,
             config_path: String::new(),
@@ -349,6 +351,8 @@ mod tests {
                 rule_files: HashMap::new(),
                 test_files: HashMap::new(),
                 tree_dirs: HashMap::new(),
+                rule_file_sha256: HashMap::new(),
+                test_file_sha256: HashMap::new(),
             },
             cache_schema_version: PROJECT_DATA_V6_SCHEMA_VERSION,
             config_path: String::new(),
@@ -436,6 +440,8 @@ mod tests {
                 rule_files: HashMap::new(),
                 test_files: HashMap::new(),
                 tree_dirs: HashMap::new(),
+                rule_file_sha256: HashMap::new(),
+                test_file_sha256: HashMap::new(),
             },
             cache_schema_version: PROJECT_DATA_V6_SCHEMA_VERSION,
             config_path: canonical_config_path,
@@ -621,6 +627,8 @@ mod tests {
                 rule_files: HashMap::new(),
                 test_files: HashMap::new(),
                 tree_dirs: HashMap::new(),
+                rule_file_sha256: HashMap::new(),
+                test_file_sha256: HashMap::new(),
             },
             cache_schema_version: PROJECT_DATA_V6_SCHEMA_VERSION,
             config_path: String::new(),
@@ -1188,7 +1196,7 @@ mod tests {
             if cache_dir.exists() {
                 let has_json = fs::read_dir(&cache_dir)
                     .unwrap()
-                    .filter_map(|e| e.ok())
+                    .map(|e| e.unwrap())
                     .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json"));
                 assert!(!has_json, "no cache file may be written on discovery error");
             }
@@ -1203,7 +1211,7 @@ mod tests {
                         .chain(std::iter::once(Err(anyhow::anyhow!("injected rule err"))));
                     orchestrator.discover_rules_from_entries(cfg, entries)
                 },
-                |cfg| orchestrator.discover_tests(cfg),
+                |cfg| orchestrator.discover_tests_with_digests(cfg),
                 |cfg| orchestrator.discover_files(cfg),
             )
             .is_err());
@@ -1211,8 +1219,8 @@ mod tests {
 
         assert!(orchestrator
             .load_project_data_with(
-                |cfg| orchestrator.discover_rules(cfg),
-                |cfg| orchestrator.discover_tests(cfg),
+                |cfg| orchestrator.discover_rules_with_digests(cfg),
+                |cfg| orchestrator.discover_tests_with_digests(cfg),
                 |_| {
                     orchestrator.discover_files_with(
                         &canonical_root,

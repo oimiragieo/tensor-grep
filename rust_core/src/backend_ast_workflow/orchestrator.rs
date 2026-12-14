@@ -2,6 +2,8 @@
 use super::*;
 use std::io::Read;
 
+type YamlDiscoveryResult<T> = Result<(T, HashMap<String, u64>, HashMap<String, String>)>;
+
 impl AstWorkflowOrchestrator {
     pub fn new(config_path: Option<&str>) -> Result<Self> {
         let current_dir = std::env::current_dir()?;
@@ -211,30 +213,20 @@ impl AstWorkflowOrchestrator {
             }
         }
 
-        for (path_str, recorded_mtime_ns) in &data.validation_metadata.rule_files {
-            let Some(path) = self.confined_cached_path(path_str, &canonical_root) else {
-                return Ok(None);
-            };
-            let actual_mtime = fs::metadata(&path)?.modified()?;
-            let actual_ns = actual_mtime
-                .duration_since(SystemTime::UNIX_EPOCH)?
-                .as_nanos() as u64;
-            if actual_ns > *recorded_mtime_ns {
-                return Ok(None);
-            }
+        if !self.validate_cached_yaml_entries(
+            &canonical_root,
+            &data.validation_metadata.rule_files,
+            &data.validation_metadata.rule_file_sha256,
+        ) {
+            return Ok(None);
         }
 
-        for (path_str, recorded_mtime_ns) in &data.validation_metadata.test_files {
-            let Some(path) = self.confined_cached_path(path_str, &canonical_root) else {
-                return Ok(None);
-            };
-            let actual_mtime = fs::metadata(&path)?.modified()?;
-            let actual_ns = actual_mtime
-                .duration_since(SystemTime::UNIX_EPOCH)?
-                .as_nanos() as u64;
-            if actual_ns > *recorded_mtime_ns {
-                return Ok(None);
-            }
+        if !self.validate_cached_yaml_entries(
+            &canonical_root,
+            &data.validation_metadata.test_files,
+            &data.validation_metadata.test_file_sha256,
+        ) {
+            return Ok(None);
         }
 
         for (path_str, recorded_mtime_ns) in &data.validation_metadata.tree_dirs {
@@ -245,12 +237,40 @@ impl AstWorkflowOrchestrator {
             let actual_ns = actual_mtime
                 .duration_since(SystemTime::UNIX_EPOCH)?
                 .as_nanos() as u64;
-            if actual_ns > *recorded_mtime_ns {
+            if actual_ns != *recorded_mtime_ns {
                 return Ok(None);
             }
         }
 
         Ok(Some(data))
+    }
+
+    fn validate_cached_yaml_entries(
+        &self,
+        canonical_root: &Path,
+        recorded_mtimes: &HashMap<String, u64>,
+        recorded_sha256: &HashMap<String, String>,
+    ) -> bool {
+        if recorded_sha256.len() != recorded_mtimes.len() {
+            return false;
+        }
+        for (path_str, recorded_mtime_ns) in recorded_mtimes {
+            let Some(expected_sha256) = recorded_sha256.get(path_str) else {
+                return false;
+            };
+            let Some(path) = self.confined_cached_path(path_str, canonical_root) else {
+                return false;
+            };
+            let Ok((_content, actual_ns, actual_sha256)) =
+                read_confined_yaml_under_root(canonical_root, &path)
+            else {
+                return false;
+            };
+            if actual_ns != *recorded_mtime_ns || actual_sha256 != *expected_sha256 {
+                return false;
+            }
+        }
+        true
     }
 
     fn confined_cached_path(&self, path_str: &str, canonical_root: &Path) -> Option<PathBuf> {
@@ -279,8 +299,17 @@ impl AstWorkflowOrchestrator {
         &self,
         config: &AstProjectConfig,
     ) -> Result<(Vec<AstRuleSpec>, HashMap<String, u64>)> {
+        let (specs, meta, _digests) = self.discover_rules_with_digests(config)?;
+        Ok((specs, meta))
+    }
+
+    pub(super) fn discover_rules_with_digests(
+        &self,
+        config: &AstProjectConfig,
+    ) -> YamlDiscoveryResult<Vec<AstRuleSpec>> {
         let mut specs = Vec::new();
         let mut meta = HashMap::new();
+        let mut digests = HashMap::new();
 
         for rule_dir_rel in &config.rule_dirs {
             let Some(rule_dir) = self.resolve_optional_subdir(rule_dir_rel, "rule")? else {
@@ -290,24 +319,27 @@ impl AstWorkflowOrchestrator {
             let entries = walkdir::WalkDir::new(&rule_dir)
                 .into_iter()
                 .map(|entry| entry.map_err(anyhow::Error::from));
-            let (dir_specs, dir_meta) = self.discover_rules_from_entries(config, entries)?;
+            let (dir_specs, dir_meta, dir_digests) =
+                self.discover_rules_from_entries(config, entries)?;
             specs.extend(dir_specs);
             meta.extend(dir_meta);
+            digests.extend(dir_digests);
         }
 
-        Ok((specs, meta))
+        Ok((specs, meta, digests))
     }
 
     pub(super) fn discover_rules_from_entries<I>(
         &self,
         config: &AstProjectConfig,
         entries: I,
-    ) -> Result<(Vec<AstRuleSpec>, HashMap<String, u64>)>
+    ) -> YamlDiscoveryResult<Vec<AstRuleSpec>>
     where
         I: IntoIterator<Item = Result<walkdir::DirEntry>>,
     {
         let mut specs = Vec::new();
         let mut meta = HashMap::new();
+        let mut digests = HashMap::new();
 
         for entry_res in entries {
             let entry = entry_res.context("Failed to traverse rule directory")?;
@@ -320,8 +352,10 @@ impl AstWorkflowOrchestrator {
                 continue;
             }
 
-            let (content, ns) = read_confined_yaml_under_root(&self.root_dir, path)?;
-            meta.insert(path.to_string_lossy().to_string(), ns);
+            let (content, ns, sha256) = read_confined_yaml_under_root(&self.root_dir, path)?;
+            let key = path.to_string_lossy().to_string();
+            meta.insert(key.clone(), ns);
+            digests.insert(key, sha256);
 
             let mut payload: serde_yaml::Value = serde_yaml::from_str(&content)?;
             payload.apply_merge()?;
@@ -341,7 +375,7 @@ impl AstWorkflowOrchestrator {
             }
         }
 
-        Ok((specs, meta))
+        Ok((specs, meta, digests))
     }
 
     pub(super) fn parse_rule_item(
@@ -491,8 +525,17 @@ impl AstWorkflowOrchestrator {
         &self,
         config: &AstProjectConfig,
     ) -> Result<(Vec<serde_json::Value>, HashMap<String, u64>)> {
+        let (test_data, meta, _digests) = self.discover_tests_with_digests(config)?;
+        Ok((test_data, meta))
+    }
+
+    pub(super) fn discover_tests_with_digests(
+        &self,
+        config: &AstProjectConfig,
+    ) -> YamlDiscoveryResult<Vec<serde_json::Value>> {
         let mut test_data = Vec::new();
         let mut meta = HashMap::new();
+        let mut digests = HashMap::new();
 
         for test_dir_rel in &config.test_dirs {
             let Some(test_dir) = self.resolve_optional_subdir(test_dir_rel, "test")? else {
@@ -502,23 +545,25 @@ impl AstWorkflowOrchestrator {
             let entries = walkdir::WalkDir::new(&test_dir)
                 .into_iter()
                 .map(|entry| entry.map_err(anyhow::Error::from));
-            let (dir_tests, dir_meta) = self.discover_tests_from_entries(entries)?;
+            let (dir_tests, dir_meta, dir_digests) = self.discover_tests_from_entries(entries)?;
             test_data.extend(dir_tests);
             meta.extend(dir_meta);
+            digests.extend(dir_digests);
         }
 
-        Ok((test_data, meta))
+        Ok((test_data, meta, digests))
     }
 
     pub(super) fn discover_tests_from_entries<I>(
         &self,
         entries: I,
-    ) -> Result<(Vec<serde_json::Value>, HashMap<String, u64>)>
+    ) -> YamlDiscoveryResult<Vec<serde_json::Value>>
     where
         I: IntoIterator<Item = Result<walkdir::DirEntry>>,
     {
         let mut test_data = Vec::new();
         let mut meta = HashMap::new();
+        let mut digests = HashMap::new();
 
         for entry_res in entries {
             let entry = entry_res.context("Failed to traverse test directory")?;
@@ -531,8 +576,10 @@ impl AstWorkflowOrchestrator {
                 continue;
             }
 
-            let (content, ns) = read_confined_yaml_under_root(&self.root_dir, path)?;
-            meta.insert(path.to_string_lossy().to_string(), ns);
+            let (content, ns, sha256) = read_confined_yaml_under_root(&self.root_dir, path)?;
+            let key = path.to_string_lossy().to_string();
+            meta.insert(key.clone(), ns);
+            digests.insert(key, sha256);
 
             let payload: serde_yaml::Value = serde_yaml::from_str(&content)?;
 
@@ -568,13 +615,13 @@ impl AstWorkflowOrchestrator {
             }));
         }
 
-        Ok((test_data, meta))
+        Ok((test_data, meta, digests))
     }
 
     pub fn load_project_data(&self) -> Result<ProjectDataV6> {
         self.load_project_data_with(
-            |cfg| self.discover_rules(cfg),
-            |cfg| self.discover_tests(cfg),
+            |cfg| self.discover_rules_with_digests(cfg),
+            |cfg| self.discover_tests_with_digests(cfg),
             |cfg| self.discover_files(cfg),
         )
     }
@@ -586,8 +633,8 @@ impl AstWorkflowOrchestrator {
         discover_files_fn: FF,
     ) -> Result<ProjectDataV6>
     where
-        FR: FnOnce(&AstProjectConfig) -> Result<(Vec<AstRuleSpec>, HashMap<String, u64>)>,
-        FT: FnOnce(&AstProjectConfig) -> Result<(Vec<serde_json::Value>, HashMap<String, u64>)>,
+        FR: FnOnce(&AstProjectConfig) -> YamlDiscoveryResult<Vec<AstRuleSpec>>,
+        FT: FnOnce(&AstProjectConfig) -> YamlDiscoveryResult<Vec<serde_json::Value>>,
         FF: FnOnce(&AstProjectConfig) -> Result<(Vec<String>, HashMap<String, u64>)>,
     {
         if let Some(cached) = self.load_cache().ok().flatten() {
@@ -595,8 +642,8 @@ impl AstWorkflowOrchestrator {
         }
 
         let (config, config_path, config_sha256) = self.load_config_with_identity()?;
-        let (rule_specs, rule_files_meta) = discover_rules_fn(&config)?;
-        let (test_data, test_files_meta) = discover_tests_fn(&config)?;
+        let (rule_specs, rule_files_meta, rule_file_sha256) = discover_rules_fn(&config)?;
+        let (test_data, test_files_meta, test_file_sha256) = discover_tests_fn(&config)?;
         let (candidate_files, tree_dirs_meta) = discover_files_fn(&config)?;
 
         let orchestration_hints = self.precompute_orchestration_hints(&rule_specs);
@@ -611,6 +658,8 @@ impl AstWorkflowOrchestrator {
                 rule_files: rule_files_meta,
                 test_files: test_files_meta,
                 tree_dirs: tree_dirs_meta,
+                rule_file_sha256,
+                test_file_sha256,
             },
             cache_schema_version: PROJECT_DATA_V6_SCHEMA_VERSION,
             config_path,
@@ -878,7 +927,11 @@ fn collect_any_member_patterns_json(any_arr: &[serde_json::Value]) -> Option<Vec
 
 const MAX_CONFINED_YAML_BYTES: u64 = 16 * 1024 * 1024;
 
-pub(super) fn read_confined_yaml_under_root(root_dir: &Path, path: &Path) -> Result<(String, u64)> {
+pub(super) fn read_confined_yaml_under_root(
+    root_dir: &Path,
+    path: &Path,
+) -> Result<(String, u64, String)> {
+    use sha2::{Digest, Sha256};
     use std::io::Read as _;
     use std::path::Component;
 
@@ -957,9 +1010,10 @@ pub(super) fn read_confined_yaml_under_root(root_dir: &Path, path: &Path) -> Res
             path.display()
         );
     }
+    let sha256 = format!("{:x}", Sha256::digest(&bytes));
     let content = String::from_utf8(bytes)
         .with_context(|| format!("Invalid UTF-8 in YAML file {}", path.display()))?;
-    Ok((content, mtime_ns))
+    Ok((content, mtime_ns, sha256))
 }
 
 /// The member patterns a rule must be matched against. For a composite rule

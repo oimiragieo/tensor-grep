@@ -221,13 +221,13 @@ def _get_cache_dir(root_dir: Path) -> Path:
     return root_dir / ".tg_cache" / "ast"
 
 
-# M16 (F3): twin of PROJECT_DATA_V6_SCHEMA_VERSION in
-# rust_core/src/backend_ast_workflow.rs. Python is a compatibility READER of the
-# Rust-written `project_data_v6.json` cache; a legacy-schema cache carries
-# `rule_specs` WITHOUT composite members and severity/message even when
-# mtime-fresh, so both sides reject (rebuild from source) on mismatch. Bump
-# BOTH constants together whenever the persisted rule-spec schema changes.
-_PROJECT_DATA_CACHE_SCHEMA_VERSION = 3
+# M16 (F3) / C4 (F6): twin of PROJECT_DATA_V6_SCHEMA_VERSION in
+# rust_core/src/backend_ast_workflow/mod.rs. Python is a compatibility READER of
+# the Rust-written `project_data_v6.json` cache; v4 adds `rule_file_sha256` and
+# `test_file_sha256` digests with exact mtime (`!=`) + content verification so
+# older/same-mtime edits never serve stale caches. Bump BOTH constants together
+# whenever the persisted cache schema changes.
+_PROJECT_DATA_CACHE_SCHEMA_VERSION = 4
 
 
 def _ast_search_backend_error(

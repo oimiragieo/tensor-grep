@@ -180,6 +180,39 @@ def _load_confined_yaml_dict(root_dir: Path, path: Path) -> tuple[dict[str, obje
     return ast_workflows._parse_yaml_dict_text(text, norm_path), st.st_mtime_ns
 
 
+def _validate_cached_yaml_entries(entries: object, digests: object, root_dir: Path) -> bool:
+    if not isinstance(entries, dict) or not isinstance(digests, dict):
+        return False
+    if set(digests) != set(entries):
+        return False
+
+    from tensor_grep.io.confined import read_confined, stat_confined
+
+    norm_root = Path(_strip_windows_extended_prefix(str(root_dir.resolve())))
+    for entry_path, recorded_mtime in entries.items():
+        expected_digest = digests.get(entry_path)
+        if (
+            not isinstance(entry_path, str)
+            or not isinstance(expected_digest, str)
+            or isinstance(recorded_mtime, bool)
+            or not _path_confined_to_root(entry_path, root_dir)
+        ):
+            return False
+        try:
+            recorded_mtime_ns = int(recorded_mtime)
+            raw_candidate = Path(_strip_windows_extended_prefix(entry_path))
+            candidate = raw_candidate if raw_candidate.is_absolute() else norm_root / raw_candidate
+            norm_path = norm_root / candidate.relative_to(norm_root)
+            if stat_confined(norm_root, norm_path).st_mtime_ns != recorded_mtime_ns:
+                return False
+            raw_bytes = read_confined(norm_root, norm_path, _MAX_CONFINED_YAML_BYTES)
+            if hashlib.sha256(raw_bytes).hexdigest() != expected_digest:
+                return False
+        except (OSError, ValueError, TypeError):
+            return False
+    return True
+
+
 def _load_ast_project_data(
     config_path: str | None,
 ) -> tuple[dict[str, Any], list[dict[str, str]], list[str], list[dict[str, Any]], dict[str, Any]]:
@@ -304,40 +337,16 @@ def _load_ast_project_data(
                             still_valid = False
 
                 if still_valid:
-                    # Validation 2: Rule files (confined to root_dir)
-                    rule_files = validation.get("rule_files", {})
-                    if not isinstance(rule_files, dict):
-                        still_valid = False
-                    else:
-                        for rf_str, rf_mtime in rule_files.items():
-                            if not _path_confined_to_root(rf_str, root_dir):
-                                still_valid = False
-                                break
-                            try:
-                                if os.stat(rf_str).st_mtime_ns > int(rf_mtime):
-                                    still_valid = False
-                                    break
-                            except (OSError, ValueError, TypeError):
-                                still_valid = False
-                                break
-
-                if still_valid:
-                    # Validation 3: Test files (confined to root_dir)
-                    test_files = validation.get("test_files", {})
-                    if not isinstance(test_files, dict):
-                        still_valid = False
-                    else:
-                        for tf_str, tf_mtime in test_files.items():
-                            if not _path_confined_to_root(tf_str, root_dir):
-                                still_valid = False
-                                break
-                            try:
-                                if os.stat(tf_str).st_mtime_ns > int(tf_mtime):
-                                    still_valid = False
-                                    break
-                            except (OSError, ValueError, TypeError):
-                                still_valid = False
-                                break
+                    # Validation 2 & 3: Rule and test files (confined, exact mtime + SHA-256)
+                    still_valid = _validate_cached_yaml_entries(
+                        validation.get("rule_files", {}),
+                        validation.get("rule_file_sha256", {}),
+                        root_dir,
+                    ) and _validate_cached_yaml_entries(
+                        validation.get("test_files", {}),
+                        validation.get("test_file_sha256", {}),
+                        root_dir,
+                    )
 
                 if still_valid:
                     # Validation 4: Traversed directory mtimes (tree-wide, confined to root_dir)
@@ -350,7 +359,7 @@ def _load_ast_project_data(
                                 still_valid = False
                                 break
                             try:
-                                if os.stat(td_str).st_mtime_ns > int(td_mtime):
+                                if os.stat(td_str).st_mtime_ns != int(td_mtime):
                                     still_valid = False
                                     break
                             except (OSError, ValueError, TypeError):
