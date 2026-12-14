@@ -174,49 +174,69 @@ where
 
 pub(super) fn verify_rewrite_edits(edits: &[RewriteEdit]) -> Result<VerifyResult> {
     let mut mismatches = Vec::new();
+    let mut verified = 0usize;
 
     for (file, file_edits) in group_edits_by_file(edits) {
         let content = crate::safe_write::read_utf8_regular_file(file, MAX_REWRITE_FILE_BYTES)
             .with_context(|| format!("verify: failed to read {}", file.display()))?;
+        let content_bytes = content.as_bytes();
 
-        let mut byte_offset_delta: isize = 0;
+        let mut byte_offset_delta: i128 = 0;
 
         for edit in file_edits {
-            let adjusted_start = (edit.byte_range.start as isize + byte_offset_delta) as usize;
-            let adjusted_end = adjusted_start + edit.replacement_text.len();
-
-            if adjusted_end > content.len() {
-                mismatches.push(VerifyMismatch {
-                    edit_id: edit.id.clone(),
-                    file: edit.file.clone(),
-                    line: edit.line,
-                    expected: edit.replacement_text.clone(),
-                    actual: format!(
-                        "<out of bounds: file len {}, expected end {}>",
-                        content.len(),
-                        adjusted_end
-                    ),
+            let signed_start = (edit.byte_range.start as i128).checked_add(byte_offset_delta);
+            let adjusted_range = signed_start
+                .and_then(|start| usize::try_from(start).ok())
+                .and_then(|start| {
+                    start
+                        .checked_add(edit.replacement_text.len())
+                        .map(|end| (start, end))
                 });
-                continue;
+
+            match adjusted_range.and_then(|(start, end)| content_bytes.get(start..end)) {
+                Some(actual_bytes) if actual_bytes == edit.replacement_text.as_bytes() => {
+                    verified += 1;
+                }
+                Some(actual_bytes) => {
+                    mismatches.push(VerifyMismatch {
+                        edit_id: edit.id.clone(),
+                        file: edit.file.clone(),
+                        line: edit.line,
+                        expected: edit.replacement_text.clone(),
+                        actual: String::from_utf8_lossy(actual_bytes).into_owned(),
+                    });
+                }
+                None => {
+                    let expected_end = adjusted_range
+                        .map(|(_, end)| end.to_string())
+                        .unwrap_or_else(|| {
+                            signed_start
+                                .and_then(|start| {
+                                    start.checked_add(edit.replacement_text.len() as i128)
+                                })
+                                .map(|end| end.to_string())
+                                .unwrap_or_else(|| "overflow".to_string())
+                        });
+                    mismatches.push(VerifyMismatch {
+                        edit_id: edit.id.clone(),
+                        file: edit.file.clone(),
+                        line: edit.line,
+                        expected: edit.replacement_text.clone(),
+                        actual: format!(
+                            "<out of bounds: file len {}, expected end {}>",
+                            content_bytes.len(),
+                            expected_end
+                        ),
+                    });
+                }
             }
 
-            let actual = &content[adjusted_start..adjusted_end];
-            if actual != edit.replacement_text {
-                mismatches.push(VerifyMismatch {
-                    edit_id: edit.id.clone(),
-                    file: edit.file.clone(),
-                    line: edit.line,
-                    expected: edit.replacement_text.clone(),
-                    actual: actual.to_string(),
-                });
-            }
-
-            byte_offset_delta += edit.replacement_text.len() as isize
-                - (edit.byte_range.end - edit.byte_range.start) as isize;
+            let edit_delta: i128 =
+                (edit.replacement_text.len() as i128) - (edit.byte_range.len() as i128);
+            byte_offset_delta = byte_offset_delta.saturating_add(edit_delta);
         }
     }
 
-    let verified = edits.len() - mismatches.len();
     Ok(VerifyResult {
         total_edits: edits.len(),
         verified,

@@ -191,3 +191,116 @@ fn test_apply_rewrites_succeeds_when_unchanged_including_utf8_bom() {
     expected_bom.extend_from_slice(b"y = baz()\n");
     assert_eq!(fs::read(&bom_path).unwrap(), expected_bom);
 }
+
+#[test]
+fn test_verify_rewrite_edits_handles_non_char_boundary_utf8_without_panic() {
+    let dir = tempdir().unwrap();
+    let a_path = dir.path().join("a.py");
+    fs::write(&a_path, "a\n").unwrap();
+
+    let backend = AstBackend::new();
+    let plan = backend
+        .plan_rewrites("a", "x", "python", a_path.to_str().unwrap())
+        .unwrap();
+    assert_eq!(plan.edits.len(), 1);
+    assert_eq!(plan.edits[0].byte_range, 0..1);
+
+    // Overwrite with 2-byte UTF-8 character 'é' (0xC3 0xA9) so byte index 1 is mid-char.
+    fs::write(&a_path, "é\n").unwrap();
+
+    let result = plan.verify(&backend).unwrap();
+    assert_eq!(result.total_edits, 1);
+    assert_eq!(result.verified, 0);
+    assert_eq!(result.mismatches.len(), 1);
+    assert_eq!(result.mismatches[0].expected, "x");
+    assert_eq!(result.mismatches[0].actual, "\u{FFFD}");
+}
+
+#[test]
+fn test_verify_rewrite_edits_preserves_offset_delta_after_out_of_bounds_or_mismatch() {
+    let dir = tempdir().unwrap();
+    let a_path = dir.path().join("a.py");
+    // Bytes: "xxxxxok\n" (len 8); "ok" is at 5..7.
+    fs::write(&a_path, "xxxxxok\n").unwrap();
+    let planned_mtime_ns = file_mtime_ns(&a_path);
+
+    let plan = RewritePlan {
+        version: 1,
+        routing_backend: "AstBackend",
+        routing_reason: "ast-native",
+        sidecar_used: false,
+        pattern: "p".to_string(),
+        replacement: "r".to_string(),
+        lang: "python".to_string(),
+        total_files_scanned: 1,
+        total_edits: 3,
+        edits: vec![
+            // Edit 1: out of bounds (adjusted_end = 20 > 8), edit_delta = 20 - 100 = -80.
+            RewriteEdit {
+                id: "e1".to_string(),
+                file: a_path.clone(),
+                planned_mtime_ns,
+                planned_file_sha256: None,
+                line: 1,
+                byte_range: 0..100,
+                original_text: "x".repeat(100),
+                replacement_text: "r".repeat(20),
+                metavar_env: HashMap::new(),
+            },
+            // Edit 2: adjusted_start = 75 - 80 = -5 (underflow), edit_delta = 10 - 1 = +9.
+            RewriteEdit {
+                id: "e2".to_string(),
+                file: a_path.clone(),
+                planned_mtime_ns,
+                planned_file_sha256: None,
+                line: 2,
+                byte_range: 75..76,
+                original_text: "y".to_string(),
+                replacement_text: "1234567890".to_string(),
+                metavar_env: HashMap::new(),
+            },
+            // Edit 3: adjusted_start = 76 + (-80 + 9) = 5..7 -> matches "ok".
+            RewriteEdit {
+                id: "e3".to_string(),
+                file: a_path.clone(),
+                planned_mtime_ns,
+                planned_file_sha256: None,
+                line: 3,
+                byte_range: 76..78,
+                original_text: "zz".to_string(),
+                replacement_text: "ok".to_string(),
+                metavar_env: HashMap::new(),
+            },
+        ],
+        rejected_overlaps: Vec::new(),
+    };
+
+    let backend = AstBackend::new();
+    let result = plan.verify(&backend).unwrap();
+    assert_eq!(result.total_edits, 3);
+    assert_eq!(result.verified, 1);
+    assert_eq!(result.mismatches.len(), 2);
+    assert_eq!(result.mismatches[0].edit_id, "e1");
+    assert!(result.mismatches[0].actual.starts_with("<out of bounds:"));
+    assert_eq!(result.mismatches[1].edit_id, "e2");
+    assert!(result.mismatches[1].actual.starts_with("<out of bounds:"));
+}
+
+#[test]
+fn test_verify_rewrite_edits_succeeds_on_multibyte_utf8_match() {
+    let dir = tempdir().unwrap();
+    let a_path = dir.path().join("a.py");
+    fs::write(&a_path, "x = foo()\n").unwrap();
+
+    let backend = AstBackend::new();
+    let plan = backend
+        .plan_and_apply("foo()", "\"é\"", "python", a_path.to_str().unwrap())
+        .unwrap();
+    assert_eq!(plan.edits.len(), 1);
+    assert_eq!(fs::read_to_string(&a_path).unwrap(), "x = \"é\"\n");
+
+    let result = plan.verify(&backend).unwrap();
+    assert_eq!(result.total_edits, 1);
+    assert_eq!(result.verified, 1);
+    assert!(result.mismatches.is_empty());
+}
