@@ -329,9 +329,8 @@ def _run_imports_pass(
     raw extraction comes from `repo_map._imports_with_lines_for_path` (10 supported languages);
     resolution to a target file comes from `repo_map._resolve_raw_import_entry`, which reports
     honestly-unresolved (NULL) rather than guessing. Sol audit round 2, finding 4: resolution
-    itself is memoized per (importing-dir, repo-root, language, module, level, dynamic flags) --
-    the same shape recurs constantly across a repo (every file importing `os`/`json`/a shared
-    internal package).
+    itself is memoized per (importing-file, repo-root, language, module, level, names, dynamic flags) --
+    the same shape recurs constantly across repeated imports in a file.
 
     ``clock`` (Sol audit round 3, tests-only finding): a zero-arg callable returning a float,
     defaulting to `time.monotonic`. Injecting the clock HERE -- scoped to only this pass -- lets a
@@ -353,7 +352,9 @@ def _run_imports_pass(
     if clock is None:
         clock = time.monotonic
 
-    resolve_cache: dict[tuple[str, str, str, str, int, bool, bool], dict[str, Any]] = {}
+    resolve_cache: dict[
+        tuple[str, str, str, str, int, tuple[str, ...], bool, bool], dict[str, Any]
+    ] = {}
     imports_deadline_hit = False
     imports_unsupported_files_hit = False
     imports_parse_errors_hit = False
@@ -419,12 +420,17 @@ def _run_imports_pass(
                 imports_deadline_hit = True
                 file_deadline_hit = True
                 break
+            raw_names = raw_entry.get("names")
+            names_key = (
+                tuple(str(n) for n in raw_names) if isinstance(raw_names, (list, tuple)) else ()
+            )
             cache_key = (
-                str(file_path.parent),
+                norm_path(str(file_path)),
                 str(repo_root),
                 str(spec.language_id),
                 str(raw_entry.get("module", "")),
                 int(raw_entry.get("level", 0) or 0),
+                names_key,
                 bool(raw_entry.get("dynamic", False)),
                 bool(raw_entry.get("dynamic_unresolved", False)),
             )
