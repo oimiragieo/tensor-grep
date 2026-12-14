@@ -741,3 +741,263 @@ def test_read_resident_worker_port_uses_read_confined_4096_limit(
     monkeypatch.setattr(confined, "read_confined", _refuse_confined)
     status = doctor_report._doctor_resident_worker_status(str(repo_root))
     assert status == {"port_file_exists": True, "port": None, "responding": False}
+
+
+def _canonical_custom_cache_name(config_path: Path) -> str:
+    import hashlib
+
+    resolved = str(config_path.resolve(strict=False))
+    if resolved[:8].lower() == "\\\\?\\unc\\":
+        resolved = "\\\\" + resolved[8:]
+    elif resolved.startswith("\\\\?\\") and len(resolved) >= 7 and resolved[5:7] in {":\\", ":/"}:
+        resolved = resolved[4:]
+    digest = hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:16]
+    return f"project_data_v6_{digest}.json"
+
+
+def test_doctor_ast_cache_status_inspects_custom_config_hashed_cache(tmp_path: Path) -> None:
+    import hashlib
+    import json
+    import os
+
+    from tensor_grep.cli import ast_workflows
+
+    sgconfig = tmp_path / "sgconfig.yml"
+    sgconfig.write_text("language: python\n", encoding="utf-8")
+    custom_yml = tmp_path / "custom.yml"
+    custom_bytes = b"language: python\nruleDirs:\n  - rules\n"
+    custom_yml.write_bytes(custom_bytes)
+
+    ast_dir = tmp_path / ".tg_cache" / "ast"
+    ast_dir.mkdir(parents=True)
+    cache_file = ast_dir / _canonical_custom_cache_name(custom_yml)
+    cache_file.write_text(
+        json.dumps({
+            "cache_schema_version": ast_workflows._PROJECT_DATA_CACHE_SCHEMA_VERSION,
+            "config_sha256": hashlib.sha256(custom_bytes).hexdigest(),
+            "validation_metadata": {},
+        }),
+        encoding="utf-8",
+    )
+    cache_mtime = cache_file.stat().st_mtime
+    os.utime(custom_yml, (cache_mtime - 10, cache_mtime - 10))
+
+    result = doctor_report._doctor_ast_cache_status(str(tmp_path), str(custom_yml))
+    assert result["exists"] is True
+    assert result["stale"] is False
+    assert "stale_check_error" not in result
+
+
+def test_doctor_ast_cache_status_isolates_custom_and_default_configs(tmp_path: Path) -> None:
+    import hashlib
+    import json
+    import os
+
+    from tensor_grep.cli import ast_workflows
+
+    rules_dir = tmp_path / "rules"
+    rules_dir.mkdir()
+    default_rule = rules_dir / "default.yml"
+    default_rule_bytes = b"id: default-rule\nlanguage: python\nrule:\n  pattern: foo()\n"
+    default_rule.write_bytes(default_rule_bytes)
+    custom_rule = rules_dir / "custom_rule.yml"
+    custom_rule_bytes = b"id: custom-rule\nlanguage: python\nrule:\n  pattern: bar()\n"
+    custom_rule.write_bytes(custom_rule_bytes)
+
+    sgconfig = tmp_path / "sgconfig.yml"
+    sg_bytes = b"language: python\nruleDirs:\n  - rules\n"
+    sgconfig.write_bytes(sg_bytes)
+    custom_yml = tmp_path / "custom.yml"
+    custom_bytes = b"language: python\nruleDirs:\n  - rules\n"
+    custom_yml.write_bytes(custom_bytes)
+
+    ast_dir = tmp_path / ".tg_cache" / "ast"
+    ast_dir.mkdir(parents=True)
+
+    default_cache = ast_dir / "project_data_v6.json"
+    default_cache.write_text(
+        json.dumps({
+            "cache_schema_version": ast_workflows._PROJECT_DATA_CACHE_SCHEMA_VERSION,
+            "config_sha256": hashlib.sha256(sg_bytes).hexdigest(),
+            "validation_metadata": {
+                "rule_files": {"rules/default.yml": default_rule.stat().st_mtime_ns},
+                "rule_file_sha256": {
+                    "rules/default.yml": hashlib.sha256(default_rule_bytes).hexdigest()
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    custom_cache = ast_dir / _canonical_custom_cache_name(custom_yml)
+    custom_cache.write_text(
+        json.dumps({
+            "cache_schema_version": ast_workflows._PROJECT_DATA_CACHE_SCHEMA_VERSION,
+            "config_sha256": hashlib.sha256(custom_bytes).hexdigest(),
+            "validation_metadata": {
+                "rule_files": {"rules/custom_rule.yml": custom_rule.stat().st_mtime_ns},
+                "rule_file_sha256": {"rules/custom_rule.yml": "0" * 64},
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    default_mtime = default_cache.stat().st_mtime
+    custom_mtime = custom_cache.stat().st_mtime
+    os.utime(sgconfig, (default_mtime - 10, default_mtime - 10))
+    os.utime(custom_yml, (custom_mtime - 10, custom_mtime - 10))
+
+    default_result = doctor_report._doctor_ast_cache_status(str(tmp_path), str(sgconfig))
+    custom_result = doctor_report._doctor_ast_cache_status(str(tmp_path), str(custom_yml))
+    assert default_result["exists"] is True
+    assert default_result["stale"] is False
+    assert custom_result["exists"] is True
+    assert custom_result["stale"] is True
+
+    # Also verify backdated rule mtime_ns is caught via `!=` on the custom config.
+    custom_cache.write_text(
+        json.dumps({
+            "cache_schema_version": ast_workflows._PROJECT_DATA_CACHE_SCHEMA_VERSION,
+            "config_sha256": hashlib.sha256(custom_bytes).hexdigest(),
+            "validation_metadata": {
+                "rule_files": {
+                    "rules/custom_rule.yml": custom_rule.stat().st_mtime_ns + 1_000_000_000
+                },
+                "rule_file_sha256": {
+                    "rules/custom_rule.yml": hashlib.sha256(custom_rule_bytes).hexdigest()
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    os.utime(custom_yml, (custom_cache.stat().st_mtime - 10, custom_cache.stat().st_mtime - 10))
+    backdated_result = doctor_report._doctor_ast_cache_status(str(tmp_path), str(custom_yml))
+    assert backdated_result["exists"] is True
+    assert backdated_result["stale"] is True
+
+
+def test_doctor_ast_cache_status_windows_extended_path_normalization(tmp_path: Path) -> None:
+    import hashlib
+    import os
+
+    from tensor_grep.cli import doctor_ast
+
+    cases = [
+        (r"\\?\C:\repo\custom.yml", r"C:\repo\custom.yml"),
+        (r"\\?\UNC\server\share\custom.yml", r"\\server\share\custom.yml"),
+        (r"\\?\unc\server\share\custom.yml", r"\\server\share\custom.yml"),
+        (r"\\?\GLOBALROOT\Device\Harddisk0", r"\\?\GLOBALROOT\Device\Harddisk0"),
+        (r"\\?\/tmp/demo/custom.yml", r"\\?\/tmp/demo/custom.yml"),
+    ]
+    for raw, expected in cases:
+        assert doctor_ast.clean_windows_extended_path(raw) == expected
+
+    if os.name == "nt":
+        for raw, cleaned in cases[:4]:
+            expected_digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:16]
+            assert doctor_ast.ast_cache_filename(raw) == f"project_data_v6_{expected_digest}.json"
+        assert doctor_ast.ast_cache_filename(r"\\?\C:\repo\sgconfig.yml") == "project_data_v6.json"
+        assert (
+            doctor_ast.ast_cache_filename(r"\\?\UNC\server\share\sgconfig.yml")
+            == "project_data_v6.json"
+        )
+
+    assert doctor_ast.ast_cache_filename("sgconfig.yml", root=tmp_path) == "project_data_v6.json"
+    custom_resolved = doctor_ast.clean_windows_extended_path(
+        str((tmp_path / "custom.yml").resolve(strict=False))
+    )
+    custom_digest = hashlib.sha256(custom_resolved.encode("utf-8")).hexdigest()[:16]
+    assert (
+        doctor_ast.ast_cache_filename("custom.yml", root=tmp_path)
+        == f"project_data_v6_{custom_digest}.json"
+    )
+
+
+def test_doctor_ast_cache_status_flags_v3_legacy_schema_as_stale(tmp_path: Path) -> None:
+    import json
+    import os
+
+    from tensor_grep.cli import ast_workflows
+
+    sgconfig = tmp_path / "sgconfig.yml"
+    sgconfig.write_text("language: python\n", encoding="utf-8")
+    ast_dir = tmp_path / ".tg_cache" / "ast"
+    ast_dir.mkdir(parents=True)
+    cache_file = ast_dir / "project_data_v6.json"
+
+    cache_file.write_text(
+        json.dumps({"cache_schema_version": 3, "validation_metadata": {}}),
+        encoding="utf-8",
+    )
+    os.utime(sgconfig, (cache_file.stat().st_mtime - 10, cache_file.stat().st_mtime - 10))
+    legacy_result = doctor_report._doctor_ast_cache_status(str(tmp_path), str(sgconfig))
+    assert legacy_result["exists"] is True
+    assert legacy_result["stale"] is True
+
+    cache_file.write_text(
+        json.dumps({
+            "cache_schema_version": ast_workflows._PROJECT_DATA_CACHE_SCHEMA_VERSION,
+            "validation_metadata": {},
+        }),
+        encoding="utf-8",
+    )
+    os.utime(sgconfig, (cache_file.stat().st_mtime - 10, cache_file.stat().st_mtime - 10))
+    current_result = doctor_report._doctor_ast_cache_status(str(tmp_path), str(sgconfig))
+    assert current_result["exists"] is True
+    assert current_result["stale"] is False
+
+
+def test_doctor_ast_cache_status_flags_config_sha256_mismatch_and_backdated_rule_mtime(
+    tmp_path: Path,
+) -> None:
+    import hashlib
+    import json
+    import os
+
+    from tensor_grep.cli import ast_workflows
+
+    rules_dir = tmp_path / "rules"
+    rules_dir.mkdir()
+    rule_file = rules_dir / "r1.yml"
+    rule_bytes = b"id: r1\nlanguage: python\nrule:\n  pattern: x\n"
+    rule_file.write_bytes(rule_bytes)
+
+    sgconfig = tmp_path / "sgconfig.yml"
+    sg_bytes = b"language: python\nruleDirs:\n  - rules\n"
+    sgconfig.write_bytes(sg_bytes)
+
+    ast_dir = tmp_path / ".tg_cache" / "ast"
+    ast_dir.mkdir(parents=True)
+    cache_file = ast_dir / "project_data_v6.json"
+
+    # Case 1: matching mtime with changed config_sha256 -> stale is True.
+    cache_file.write_text(
+        json.dumps({
+            "cache_schema_version": ast_workflows._PROJECT_DATA_CACHE_SCHEMA_VERSION,
+            "config_sha256": "f" * 64,
+            "validation_metadata": {},
+        }),
+        encoding="utf-8",
+    )
+    os.utime(sgconfig, (cache_file.stat().st_mtime - 10, cache_file.stat().st_mtime - 10))
+    sha_mismatch = doctor_report._doctor_ast_cache_status(str(tmp_path), str(sgconfig))
+    assert sha_mismatch["exists"] is True
+    assert sha_mismatch["stale"] is True
+
+    # Case 2: matching config_sha256, backdated rule mtime (actual < recorded) -> stale is True.
+    actual_rule_mtime_ns = rule_file.stat().st_mtime_ns
+    cache_file.write_text(
+        json.dumps({
+            "cache_schema_version": ast_workflows._PROJECT_DATA_CACHE_SCHEMA_VERSION,
+            "config_sha256": hashlib.sha256(sg_bytes).hexdigest(),
+            "validation_metadata": {
+                "rule_files": {"rules/r1.yml": actual_rule_mtime_ns + 5_000_000_000},
+                "rule_file_sha256": {"rules/r1.yml": hashlib.sha256(rule_bytes).hexdigest()},
+            },
+        }),
+        encoding="utf-8",
+    )
+    os.utime(sgconfig, (cache_file.stat().st_mtime - 10, cache_file.stat().st_mtime - 10))
+    backdated = doctor_report._doctor_ast_cache_status(str(tmp_path), str(sgconfig))
+    assert backdated["exists"] is True
+    assert backdated["stale"] is True
