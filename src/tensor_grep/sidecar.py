@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from tensor_grep.cli.formatters.json_fmt import JSON_OUTPUT_VERSION
-from tensor_grep.io.reader_fallback import FallbackReader
+from tensor_grep.io.reader_fallback import DEFAULT_MAX_DECOMPRESSED_BYTES, FallbackReader
 
 _CLASSIFY_PROVIDER_ENV = "TENSOR_GREP_CLASSIFY_PROVIDER"
 _CYBERT_CLASSIFY_PROVIDERS = {"cybert", "triton"}
@@ -661,7 +661,7 @@ def _enrich_classifications_impl(
     return enriched
 
 
-_CLASSIFY_MAX_DECOMPRESSED_BYTES = 32 * 1024 * 1024
+_CLASSIFY_MAX_DECOMPRESSED_BYTES = DEFAULT_MAX_DECOMPRESSED_BYTES
 _CLASSIFY_PLAIN_OMITTED_COUNT_CAP = 1000
 
 

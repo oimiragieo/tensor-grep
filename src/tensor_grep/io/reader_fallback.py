@@ -7,6 +7,7 @@ from typing import Protocol
 from tensor_grep.io.base import IOBackend
 
 _BOUNDED_READ_CHUNK_BYTES = 64 * 1024
+DEFAULT_MAX_DECOMPRESSED_BYTES = 32 * 1024 * 1024
 
 
 class _BinaryChunkReader(Protocol):

@@ -16,6 +16,7 @@ from typing import Any
 from tensor_grep.backends.base import BackendExecutionError, ComputeBackend
 from tensor_grep.core.config import SearchConfig
 from tensor_grep.core.result import MatchLine, SearchResult
+from tensor_grep.io import reader_fallback as _reader_fallback
 
 logger = logging.getLogger(__name__)
 
@@ -543,6 +544,9 @@ def _validate_cybert_logits(
     return arr, None
 
 
+_CYBERT_MAX_DECOMPRESSED_BYTES = _reader_fallback.DEFAULT_MAX_DECOMPRESSED_BYTES
+
+
 def _read_cybert_lines(file_path: str) -> list[str]:
     flags = (
         os.O_RDONLY
@@ -562,9 +566,12 @@ def _read_cybert_lines(file_path: str) -> list[str]:
             fd = -1
             if file_path.lower().endswith(".gz"):
                 with gzip.GzipFile(fileobj=raw_fh, mode="rb") as gz_fh:
-                    raw = gz_fh.read()
-            else:
-                raw = raw_fh.read()
+                    return list(
+                        _reader_fallback._iter_bounded_binary_lines(
+                            gz_fh, _CYBERT_MAX_DECOMPRESSED_BYTES
+                        )
+                    )
+            raw = raw_fh.read()
     except PermissionError as exc:
         if os.path.isdir(file_path):
             dir_exc = IsADirectoryError(f"Is a directory: '{file_path}'")

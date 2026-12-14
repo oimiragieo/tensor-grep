@@ -939,3 +939,83 @@ def test_c2_f20_search_opens_nonblocking_and_refuses_non_regular_files(tmp_path,
         os.mkfifo(fifo)
         with pytest.raises(BackendExecutionError):
             _read_cybert_lines(str(fifo))
+
+
+def test_c3_f28_direct_cybert_search_enforces_gzip_decompressed_byte_bound_and_closes_fd(
+    tmp_path, monkeypatch
+):
+    import gzip
+
+    from tensor_grep.backends import cybert_backend
+    from tensor_grep.backends.base import BackendExecutionError
+    from tensor_grep.backends.cybert_backend import CybertBackend
+    from tensor_grep.core.config import SearchConfig
+
+    monkeypatch.setattr(cybert_backend, "_CYBERT_MAX_DECOMPRESSED_BYTES", 128)
+
+    def _stub_classify(self, lines, config=None, raise_on_provider_error=False):
+        _ = (self, config, raise_on_provider_error)
+        return (
+            [{"label": "error", "confidence": 0.99, "line_index": i} for i in range(len(lines))],
+            {"provider_used": "cybert", "provider_status": "provider", "fallback_reason": None},
+        )
+
+    monkeypatch.setattr(CybertBackend, "classify_with_metadata", _stub_classify)
+
+    below_gz = tmp_path / "below_127.log.gz"
+    below_gz.write_bytes(gzip.compress(b"A" * 60 + b"\n" + b"B" * 65 + b"\n"))
+
+    at_limit_gz = tmp_path / "at_128.log.gz"
+    at_limit_gz.write_bytes(gzip.compress(b"err\xe9\r\n" + b"C" * 121 + b"\n"))
+
+    above_gz = tmp_path / "above_129.log.gz"
+    above_gz.write_bytes(gzip.compress(b"D" * 128 + b"\n"))
+
+    bomb_gz = tmp_path / "bomb_64k.log.gz"
+    bomb_gz.write_bytes(gzip.compress(b"A" * 65535 + b"\n"))
+
+    backend = CybertBackend()
+    config = SearchConfig()
+
+    res_below = backend.search(str(below_gz), "error", config=config)
+    assert res_below.total_matches == 2
+    assert res_below.matches[0].text == "[error 0.990] " + "A" * 60
+    assert res_below.matches[1].text == "[error 0.990] " + "B" * 65
+
+    res_at = backend.search(str(at_limit_gz), "error", config=config)
+    assert res_at.total_matches == 2
+    assert res_at.matches[0].text == "[error 0.990] err\xe9"
+    assert res_at.matches[1].text == "[error 0.990] " + "C" * 121
+
+    with pytest.raises(BackendExecutionError, match="exceeds 128 bytes"):
+        backend.search(str(above_gz), "error", config=config)
+
+    real_gzip_read = gzip.GzipFile.read
+    bytes_read = 0
+
+    def _spy_gzip_read(self, size=-1):
+        nonlocal bytes_read
+        chunk = real_gzip_read(self, size)
+        bytes_read += len(chunk)
+        return chunk
+
+    monkeypatch.setattr(gzip.GzipFile, "read", _spy_gzip_read)
+    with pytest.raises(BackendExecutionError, match="exceeds 128 bytes"):
+        backend.search(str(bomb_gz), "error", config=config)
+
+    assert bytes_read <= 129
+    bomb_gz.unlink()
+    assert not bomb_gz.exists()
+
+
+def test_c3_f28_sidecar_and_cybert_share_default_max_decompressed_bytes():
+    from tensor_grep import sidecar
+    from tensor_grep.backends import cybert_backend
+    from tensor_grep.io import reader_fallback
+
+    assert (
+        cybert_backend._CYBERT_MAX_DECOMPRESSED_BYTES
+        == sidecar._CLASSIFY_MAX_DECOMPRESSED_BYTES
+        == reader_fallback.DEFAULT_MAX_DECOMPRESSED_BYTES
+        == 32 * 1024 * 1024
+    )
