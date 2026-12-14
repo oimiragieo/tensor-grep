@@ -74,6 +74,67 @@ def _prune_checkpoint_records(
     return retained
 
 
+def normalized_root_key(root: Path) -> str:
+    """Return a canonical root key (case-folded on Windows) for discovery deduplication."""
+    try:
+        resolved = root.resolve()
+    except OSError:
+        resolved = root
+    return str(resolved).lower() if os.name == "nt" else str(resolved)
+
+
+def commit_rebuilt_index(root: Path, records: list[CheckpointRecord]) -> Path:
+    """Write a rebuilt index under lock only if index.json is still absent, applying retention."""
+    from tensor_grep.cli.checkpoint_store import _index_path, _write_index, index_lock
+
+    index_path = _index_path(root)
+    with index_lock(index_path):
+        if index_path.exists():
+            return index_path
+        retained = _prune_checkpoint_records(root, records)
+        _write_index(root, retained)
+    return index_path
+
+
+def rebuild_missing_indexes_from_metadata(search_root: Path, index_paths: set[Path]) -> None:
+    """Rebuild missing index.json files for discovered roots without touching existing indexes."""
+    from tensor_grep.cli.checkpoint_store import (
+        _CHECKPOINT_DIRNAME,
+        _CHECKPOINTS_SUBDIR,
+        _METADATA_FILE,
+        _index_path,
+        _rebuild_index_from_checkpoint_metadata,
+    )
+
+    indexed_roots = {
+        normalized_root_key(candidate.parent.parent.parent) for candidate in index_paths
+    }
+    seen_roots: set[str] = set()
+    try:
+        for metadata_path in search_root.rglob(_METADATA_FILE):
+            if (
+                metadata_path.parent.parent.name != _CHECKPOINTS_SUBDIR
+                or metadata_path.parent.parent.parent.name != _CHECKPOINT_DIRNAME
+            ):
+                continue
+            root = metadata_path.parent.parent.parent.parent
+            root_key = normalized_root_key(root)
+            if root_key in seen_roots or root_key in indexed_roots:
+                continue
+            seen_roots.add(root_key)
+            candidate_index = _index_path(root)
+            if candidate_index.exists():
+                indexed_roots.add(root_key)
+                index_paths.add(candidate_index)
+                continue
+            rebuilt = _rebuild_index_from_checkpoint_metadata(root)
+            if rebuilt is not None:
+                indexed_roots.add(root_key)
+                index_paths.add(rebuilt)
+    except OSError:
+        pass
+
+
 _configured_positive_int = configured_positive_int
 
 

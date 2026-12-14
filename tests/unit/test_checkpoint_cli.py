@@ -1131,3 +1131,58 @@ def test_create_checkpoint_does_not_skip_tracked_symlink_to_directory(tmp_path: 
     for path in snapshot.rglob("*"):
         if path.is_file() and not path.is_symlink():
             assert "target content" not in path.read_text(encoding="utf-8", errors="ignore")
+
+
+@requires_checkpoint_creation
+def test_full_checkpoint_discovery_does_not_resurrect_retention_evicted_checkpoints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensor_grep.cli import checkpoint_store
+
+    monkeypatch.setenv("TG_CHECKPOINT_MAX", "1")
+    root = tmp_path / "project"
+    root.mkdir()
+    sample = root / "sample.py"
+    sample.write_text("v1 = 1\n", encoding="utf-8")
+
+    ckpt_1 = checkpoint_store.create_checkpoint(str(root))
+    time.sleep(0.02)
+    sample.write_text("v2 = 2\n", encoding="utf-8")
+    ckpt_2 = checkpoint_store.create_checkpoint(str(root))
+
+    assert ckpt_2.created_at > ckpt_1.created_at
+    assert [r.checkpoint_id for r in checkpoint_store._load_index(root)] == [ckpt_2.checkpoint_id]
+
+    scopes = checkpoint_store.discover_checkpoint_scopes(str(root), full=True)
+
+    assert len(scopes) == 1
+    assert [r.checkpoint_id for r in scopes[0].checkpoints] == [ckpt_2.checkpoint_id]
+    assert [r.checkpoint_id for r in checkpoint_store._load_index(root)] == [ckpt_2.checkpoint_id]
+
+
+@requires_checkpoint_creation
+def test_full_checkpoint_discovery_rebuilds_missing_index_respecting_retention_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensor_grep.cli import checkpoint_store
+
+    monkeypatch.setenv("TG_CHECKPOINT_MAX", "1")
+    root = tmp_path / "project"
+    root.mkdir()
+    sample = root / "sample.py"
+    sample.write_text("v1 = 1\n", encoding="utf-8")
+
+    ckpt_1 = checkpoint_store.create_checkpoint(str(root))
+    time.sleep(0.02)
+    sample.write_text("v2 = 2\n", encoding="utf-8")
+    ckpt_2 = checkpoint_store.create_checkpoint(str(root))
+
+    checkpoint_store._index_path(root).unlink()
+    assert not checkpoint_store._index_path(root).exists()
+
+    scopes = checkpoint_store.discover_checkpoint_scopes(str(root), full=True)
+
+    assert len(scopes) == 1
+    assert [r.checkpoint_id for r in scopes[0].checkpoints] == [ckpt_2.checkpoint_id]
+    assert [r.checkpoint_id for r in checkpoint_store._load_index(root)] == [ckpt_2.checkpoint_id]
+    assert checkpoint_store._metadata_path(root, ckpt_1.checkpoint_id).exists()

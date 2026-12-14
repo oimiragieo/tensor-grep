@@ -19,7 +19,9 @@ from tensor_grep.cli._index_lock import (
     atomic_write_bytes_confined,
     atomic_write_json,
     dir_identity,
-    index_lock,
+)
+from tensor_grep.cli._index_lock import (
+    index_lock as index_lock,
 )
 
 # The creation helper reads these through this module so existing monkeypatch seams remain live.
@@ -27,6 +29,8 @@ from tensor_grep.cli.checkpoint_create import filesystem_snapshot_entries
 from tensor_grep.cli.checkpoint_retention import (
     _check_checkpoint_disk_budget,  # noqa: F401
     _select_retained_checkpoints,  # noqa: F401 -- retained module attribute used by tests
+    commit_rebuilt_index,
+    rebuild_missing_indexes_from_metadata,
 )
 from tensor_grep.cli.checkpoint_scope import (
     matches_scoped_paths,
@@ -617,6 +621,9 @@ def _load_index(root: Path) -> list[CheckpointRecord]:
 
 
 def _rebuild_index_from_checkpoint_metadata(root: Path) -> Path | None:
+    index_path = _index_path(root)
+    if index_path.exists():
+        return index_path
     storage_dir = _checkpoint_storage_dir(root)
     if not storage_dir.exists():
         return None
@@ -646,12 +653,7 @@ def _rebuild_index_from_checkpoint_metadata(root: Path) -> Path | None:
     records.sort(key=lambda record: record.created_at, reverse=True)
     if not records:
         return None
-    # q10 RMW race: this is a 4th writer of index.json (reached from the discovery/list path
-    # via _full_checkpoint_index_paths) that can otherwise clobber, or be clobbered by,
-    # create_checkpoint's RMW outside the new lock.
-    with index_lock(_index_path(root)):
-        _write_index(root, records)
-    return _index_path(root)
+    return commit_rebuilt_index(root, records)
 
 
 def _write_index(root: Path, records: list[CheckpointRecord], *, owner: Any | None = None) -> None:
@@ -942,19 +944,7 @@ def _full_checkpoint_index_paths(search_root: Path) -> set[Path]:
         )
     except OSError:
         pass
-    try:
-        for metadata_path in search_root.rglob(_METADATA_FILE):
-            if (
-                metadata_path.parent.parent.name != _CHECKPOINTS_SUBDIR
-                or metadata_path.parent.parent.parent.name != _CHECKPOINT_DIRNAME
-            ):
-                continue
-            root = metadata_path.parent.parent.parent.parent
-            rebuilt = _rebuild_index_from_checkpoint_metadata(root)
-            if rebuilt is not None:
-                index_paths.add(rebuilt)
-    except OSError:
-        pass
+    rebuild_missing_indexes_from_metadata(search_root, index_paths)
     return index_paths
 
 
