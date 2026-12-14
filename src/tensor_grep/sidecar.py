@@ -396,7 +396,10 @@ def _gpu_search(payload: dict[str, Any]) -> tuple[str, str, int]:
     from tensor_grep.core.config import SearchConfig
     from tensor_grep.core.pipeline import ConfigurationError, Pipeline
     from tensor_grep.core.result import SearchResult, merge_runtime_routing
-    from tensor_grep.io.directory_scanner import DirectoryScanner
+    from tensor_grep.io.directory_scanner import (
+        DirectoryScanner,
+        format_scanner_incompleteness,
+    )
 
     pattern = payload.get("pattern", "")
     raw_patterns = payload.get("patterns")
@@ -528,6 +531,17 @@ def _gpu_search(payload: dict[str, Any]) -> tuple[str, str, int]:
     except Exception as exc:
         return "", _gpu_runtime_error(requested_gpu_device_ids, exc), 1
 
+    disclosure = format_scanner_incompleteness(scanner)
+    if disclosure is not None and not all_results.result_incomplete:
+        all_results.incomplete_reason_class, all_results.incomplete_reason = disclosure
+        all_results.result_incomplete = True
+    stderr_msg = (
+        f"tg: {all_results.incomplete_reason or 'search results are incomplete'}\n"
+        if all_results.result_incomplete
+        else ""
+    )
+    exit_code = 2 if all_results.result_incomplete else 0
+
     if payload.get("json"):
         import json as json_mod
 
@@ -543,7 +557,7 @@ def _gpu_search(payload: dict[str, Any]) -> tuple[str, str, int]:
             "total_files": all_results.total_files,
             "matches": serialized_matches,
         }
-        return json_mod.dumps(response) + "\n", "", 0
+        return json_mod.dumps(response) + "\n", stderr_msg, exit_code
 
     lines: list[str] = []
     if config.count:
@@ -561,7 +575,7 @@ def _gpu_search(payload: dict[str, Any]) -> tuple[str, str, int]:
                 continue
             seen_lines.add(key)
             lines.append(f"{key[0]}:{key[1]}:{key[2]}")
-    return "\n".join(lines) + "\n" if lines else "", "", 0
+    return "\n".join(lines) + "\n" if lines else "", stderr_msg, exit_code
 
 
 def _dispatch_request(request: dict[str, Any]) -> tuple[str, str, int]:

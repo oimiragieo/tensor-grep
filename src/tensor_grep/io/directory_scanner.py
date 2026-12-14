@@ -4,7 +4,7 @@ import stat
 import sys
 from collections.abc import Iterator
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from tensor_grep.core.config import SearchConfig, configured_positive_int
 from tensor_grep.io.file_types import TYPE_ALIASES, TYPE_BASENAMES, TYPE_EXTENSIONS
@@ -79,6 +79,53 @@ _MAX_UNREADABLE_PATH_SAMPLE = 5
 
 
 _configured_positive_int = configured_positive_int
+
+
+def format_scanner_incompleteness(scanner: Any) -> tuple[str, str] | None:
+    """Return ``(incomplete_reason_class, incomplete_reason)`` for a truncated walk, else ``None``.
+
+    Reads ``scanner.scan_truncated`` and its companion attributes as BARE attribute reads (never
+    ``getattr(..., default)``) so a stale test double missing the contract raises ``AttributeError``
+    instead of silently reporting a complete scan.
+    """
+    if not scanner.scan_truncated:
+        return None
+    unreadable_count = scanner.unreadable_path_count
+    if scanner.scan_truncation_cause == "max-scan-entries":
+        reason = (
+            "directory scan exceeded its entry budget "
+            f"({scanner.max_scan_entries} entries) and was stopped; returning partial "
+            "results. Scope the search to a smaller path, or raise "
+            "TG_DIR_SCAN_MAX_ENTRIES."
+        )
+        if unreadable_count:
+            # The entry-cap cause unconditionally overwrote an earlier unreadable-path
+            # cause -- do not let the unreadable-path count go unmentioned just because the
+            # cap also fired, or the reader gets wrong-knob advice with no hint that a
+            # bigger budget won't fix the unreadable-path portion of the shortfall.
+            reason += (
+                f" (the scan also skipped {unreadable_count} unreadable path(s) before "
+                "hitting the cap; raising the entry budget will not make those "
+                "readable)."
+            )
+        return ("scan_limit", reason)
+    if scanner.scan_truncation_cause == "unreadable_path":
+        sample = ", ".join(scanner.unreadable_path_sample) or "an unreadable path"
+        reason = (
+            f"directory scan skipped {unreadable_count} unreadable path(s) "
+            f"(e.g. {sample}) and returned partial results. More budget will not fix "
+            "this: the path(s) need to become readable, or scope the search away from "
+            "them."
+        )
+        return ("unreadable_path", reason)
+    # `scanner.scan_truncated=True` and `scan_truncation_cause` is neither `"max-scan-entries"`
+    # nor `"unreadable_path"` -- fail LOUDLY rather than silently mislabeling a future cause into
+    # the documented closed vocabulary (docs/CONTRACTS.md).
+    raise AssertionError(
+        "DirectoryScanner reported scan_truncated=True with an unrecognized "
+        f"scan_truncation_cause={scanner.scan_truncation_cause!r}; add an explicit "
+        "incomplete_reason_class mapping for this cause before shipping it."
+    )
 
 
 class DirectoryScanner:
