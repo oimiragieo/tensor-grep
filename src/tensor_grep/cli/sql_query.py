@@ -803,7 +803,15 @@ def sql_command(
         lang_val = item.get("language")
         if not lang_val:
             ext = Path(file_val).suffix.lower()
-            lang_val = lang_map.get(ext, ext.lstrip(".") or "unknown")
+            if ext == ".h":
+                lang_val = "c"
+            else:
+                spec = lang_registry.spec_for_path(file_val)
+                lang_val = (
+                    spec.language_id
+                    if spec is not None
+                    else lang_map.get(ext, ext.lstrip(".") or "unknown")
+                )
         sig_val = item.get("signature")
         symbol_records.append((
             file_val,
