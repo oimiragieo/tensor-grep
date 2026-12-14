@@ -10,11 +10,49 @@ pub(super) fn should_print_with_filename(
         || (inputs.files.len() + usize::from(inputs.read_stdin)) > 1
 }
 
+fn canonical_search_input_identity(path: &Path) -> PathBuf {
+    let resolved = match fs::canonicalize(path) {
+        Ok(canonical) => canonical,
+        Err(_) => {
+            let mut normalized = PathBuf::new();
+            let absolute = if path.is_absolute() {
+                path.to_path_buf()
+            } else if let Ok(cwd) = std::env::current_dir() {
+                cwd.join(path)
+            } else {
+                path.to_path_buf()
+            };
+            for component in absolute.components() {
+                match component {
+                    std::path::Component::CurDir => {}
+                    std::path::Component::ParentDir => {
+                        if normalized.file_name().is_some() {
+                            normalized.pop();
+                        }
+                    }
+                    other => normalized.push(other.as_os_str()),
+                }
+            }
+            normalized
+        }
+    };
+    #[cfg(windows)]
+    {
+        PathBuf::from(crate::clean_windows_extended_path(&resolved))
+    }
+    #[cfg(not(windows))]
+    {
+        resolved
+    }
+}
+
 pub(super) fn split_search_inputs(config: &NativeSearchConfig) -> Result<SearchInputs> {
     let mut inputs = SearchInputs {
         read_stdin: config.read_stdin,
         ..SearchInputs::default()
     };
+    let mut seen_files = std::collections::BTreeSet::new();
+    let mut seen_roots = std::collections::BTreeSet::new();
 
     for path in &config.paths {
         if path == Path::new("-") {
@@ -25,16 +63,20 @@ pub(super) fn split_search_inputs(config: &NativeSearchConfig) -> Result<SearchI
         let selected_meta = selected_root.metadata().with_context(|| {
             crate::search_file_open::NativeSearchOpenFailure(path.to_path_buf())
         })?;
+        let canonical_key = canonical_search_input_identity(&selected_root);
         if selected_meta.is_file() {
-            inputs.files.push(selected_root);
+            if seen_files.insert(canonical_key) {
+                inputs.files.push(selected_root);
+            }
         } else {
             crate::search_file_open::verify_directory_ancestry_nofollow(&selected_root)?;
-            inputs.roots.push(selected_root);
+            if seen_roots.insert(canonical_key) {
+                inputs.roots.push(selected_root);
+            }
         }
     }
 
     inputs.files.sort_unstable();
-    inputs.files.dedup();
     Ok(inputs)
 }
 
