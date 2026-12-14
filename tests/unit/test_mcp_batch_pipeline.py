@@ -285,10 +285,12 @@ def test_tg_batch_return_final_only_compacts_final_capsule(
         return_final_only=True,
     )
     payload = json.loads(raw)
-    assert payload["result_incomplete"] is False
+    assert payload["result_incomplete"] is True
     assert len(payload["results"]) == 1
     assert payload["results"][0]["id"] == "s1"
+    assert payload["results"][0]["result_incomplete"] is True
     final_res = payload["results"][0]["result"]
+    assert final_res["compact_truncated"] is True
     assert final_res["primary_target"]["file"] == "src/app.py"
     assert "coverage" not in final_res
 
@@ -934,3 +936,76 @@ def test_plain_search_clean_file_containing_incompleteness_phrases_is_not_marked
     assert payload["result_incomplete"] is False
     for item_result in payload["results"]:
         assert item_result.get("result_incomplete") is not True
+
+
+def test_compact_final_batch_response_marks_compacted_json_incomplete_and_keeps_small_complete() -> (
+    None
+):
+    small_slots: list[dict[str, object]] = [
+        {
+            "id": "small",
+            "kind": "search",
+            "result": {"matches": [{"text": "ok"}], "total_matches": 1},
+        }
+    ]
+    small_compacted = mcp_batch_pipeline.compact_final_batch_response(small_slots, max_bytes=4000)
+    assert len(small_compacted) == 1
+    assert "result_incomplete" not in small_compacted[0]
+    assert small_compacted[0]["result"] == small_slots[0]["result"]
+
+    large_slots: list[dict[str, object]] = [
+        {
+            "id": "large",
+            "kind": "search",
+            "result": {
+                "matches": [{"text": f"match-{i}-" + ("x" * 200)} for i in range(20)],
+                "total_matches": 20,
+            },
+        }
+    ]
+    large_compacted = mcp_batch_pipeline.compact_final_batch_response(large_slots, max_bytes=1000)
+    assert len(large_compacted) == 1
+    assert large_compacted[0].get("result_incomplete") is True
+    assert large_compacted[0]["result"]["compact_truncated"] is True  # type: ignore[index]
+
+
+def test_tg_batch_return_final_only_preserves_earlier_step_incompleteness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fake_worker(request: dict[str, object], item_end: float, cancel_event=None) -> WorkerRun:
+        del item_end, cancel_event
+        item = dict(request["item"])  # type: ignore[arg-type]
+        item_id = str(item["id"])
+        kind = str(item["kind"])
+        if item_id == "s0":
+            return _make_worker_run({
+                "id": item_id,
+                "kind": kind,
+                "result": {
+                    "citations": [{"path": "a.py", "start_line": 1, "end_line": 1}],
+                    "omitted": 2,
+                },
+                "result_incomplete": True,
+            })
+        return _make_worker_run({
+            "id": item_id,
+            "kind": kind,
+            "result": {"ok": True},
+        })
+
+    monkeypatch.setattr(mcp_batch_tools, "run_contained_worker", fake_worker)
+
+    raw = mcp_batch_tools.run_tg_batch(
+        mcp_server,
+        [
+            {"id": "s0", "kind": "search", "pattern": "a"},
+            {"id": "s1", "kind": "search", "pattern": "b"},
+        ],
+        path=str(tmp_path),
+        return_final_only=True,
+    )
+    payload = json.loads(raw)
+    assert payload["result_incomplete"] is True
+    assert len(payload["results"]) == 1
+    assert payload["results"][0]["id"] == "s1"
+    assert "result_incomplete" not in payload["results"][0]

@@ -183,6 +183,14 @@ def compact_final_batch_response(
             compact_mcp_json_result(json.dumps(payload), max_bytes=max(128, max_bytes))
         )
         final_slot["result"] = compacted
+        if isinstance(compacted, dict) and (
+            compacted.get("compact_truncated") is True
+            or compacted.get("truncated") is True
+            or compacted.get("output_truncated") is True
+            or compacted.get("result_incomplete") is True
+            or compacted != payload
+        ):
+            final_slot["result_incomplete"] = True
     elif isinstance(payload, str):
         encoded = payload.encode("utf-8")
         if len(encoded) > max_bytes:

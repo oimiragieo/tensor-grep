@@ -253,8 +253,12 @@ def _result_is_incomplete(result: dict[str, object]) -> bool:
     if not isinstance(payload, dict):
         return False
     if any(
-        payload.get(key) is True for key in ("result_incomplete", "truncated", "output_truncated")
+        payload.get(key) is True
+        for key in ("result_incomplete", "truncated", "output_truncated", "compact_truncated")
     ):
+        return True
+    omitted = payload.get("omitted")
+    if isinstance(payload.get("citations"), list) and type(omitted) is int and omitted > 0:
         return True
     incomplete = payload.get("incomplete")
     return isinstance(incomplete, dict) and incomplete.get("status") is True
@@ -701,11 +705,12 @@ def run_tg_batch(
                 slots.release()
                 held_slots.remove(index)
 
-    overall_incomplete = any(_result_is_incomplete(result) for result in result_slots)
+    base_incomplete = any(_result_is_incomplete(result) for result in result_slots)
     final_results = (
         compact_final_batch_response(result_slots) if return_final_only else result_slots
     )
-    payload = _response_payload(server, final_results, result_incomplete=overall_incomplete)
+    final_incomplete = base_incomplete or any(_result_is_incomplete(r) for r in final_results)
+    payload = _response_payload(server, final_results, result_incomplete=final_incomplete)
     response_size = _json_pretty_size(payload, _MAX_BATCH_RESPONSE_BYTES)
     if response_size is None:
         # Defensive fallback for an encoder-accounting defect; all preflight fallback IDs fit.
@@ -719,8 +724,11 @@ def run_tg_batch(
         # Enforce <= 4,000 B total response for return_final_only including outer envelope.
         for inner_budget in (3200, 2400, 1600, 800, 256, 64):
             compacted_results = compact_final_batch_response(result_slots, max_bytes=inner_budget)
+            candidate_incomplete = base_incomplete or any(
+                _result_is_incomplete(r) for r in compacted_results
+            )
             candidate_payload = _response_payload(
-                server, compacted_results, result_incomplete=overall_incomplete
+                server, compacted_results, result_incomplete=candidate_incomplete
             )
             candidate_response = json.dumps(candidate_payload, indent=2)
             if len(candidate_response.encode("utf-8")) <= 4000:

@@ -993,3 +993,125 @@ def test_tg_batch_plain_text_search_under_snapshot_limit_succeeds(
     assert "error" not in item, item
     assert "needle" in item["result"]
     assert payload["result_incomplete"] is False
+
+
+def test_tg_batch_search_citations_positive_omitted_marks_item_and_batch_incomplete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    sample = tmp_path / "two_matches.txt"
+    sample.write_text("needle one\nneedle two\n", encoding="utf-8")
+    _inline_batch_worker(monkeypatch)
+
+    payload = _payload(
+        mcp_server.tg_batch(
+            [
+                {
+                    "id": "cite-capped",
+                    "kind": "search",
+                    "pattern": "needle",
+                    "path": str(sample),
+                    "citations": True,
+                    "max_results": 1,
+                }
+            ],
+            path=str(tmp_path),
+            item_deadline=30.0,
+            deadline=60.0,
+        )
+    )
+
+    item = payload["results"][0]
+    assert item["result"]["omitted"] == 1
+    assert item.get("result_incomplete") is True
+    assert payload["result_incomplete"] is True
+
+
+def test_tg_batch_complete_citations_with_zero_omitted_stays_complete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    sample = tmp_path / "one_match.txt"
+    sample.write_text("needle one\n", encoding="utf-8")
+    _inline_batch_worker(monkeypatch)
+
+    payload = _payload(
+        mcp_server.tg_batch(
+            [
+                {
+                    "id": "cite-complete",
+                    "kind": "search",
+                    "pattern": "needle",
+                    "path": str(sample),
+                    "citations": True,
+                    "max_results": 5,
+                }
+            ],
+            path=str(tmp_path),
+            item_deadline=30.0,
+            deadline=60.0,
+        )
+    )
+
+    item = payload["results"][0]
+    assert item["result"]["omitted"] == 0
+    assert item.get("result_incomplete") is not True
+    assert payload["result_incomplete"] is False
+
+
+def test_tg_batch_return_final_only_plain_text_compaction_marks_batch_incomplete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    sample = tmp_path / "many_plain.txt"
+    sample.write_text(("needle " + ("x" * 70) + "\n") * 80, encoding="utf-8")
+    _inline_batch_worker(monkeypatch)
+
+    raw = mcp_server.tg_batch(
+        [
+            {
+                "id": "plain-large",
+                "kind": "search",
+                "pattern": "needle",
+                "path": str(sample),
+                "structured_json": False,
+            }
+        ],
+        path=str(tmp_path),
+        item_deadline=30.0,
+        deadline=60.0,
+        return_final_only=True,
+    )
+    assert len(raw.encode("utf-8")) <= 4000
+    payload = _payload(raw)
+    assert payload["results"][0].get("result_incomplete") is True
+    assert payload["result_incomplete"] is True
+
+
+def test_tg_batch_return_final_only_json_compaction_marks_batch_incomplete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    sample = tmp_path / "many_json.txt"
+    sample.write_text(("needle " + ("y" * 70) + "\n") * 80, encoding="utf-8")
+    _inline_batch_worker(monkeypatch)
+
+    raw = mcp_server.tg_batch(
+        [
+            {
+                "id": "json-large",
+                "kind": "search",
+                "pattern": "needle",
+                "path": str(sample),
+                "structured_json": True,
+            }
+        ],
+        path=str(tmp_path),
+        item_deadline=30.0,
+        deadline=60.0,
+        return_final_only=True,
+    )
+    assert len(raw.encode("utf-8")) <= 4000
+    payload = _payload(raw)
+    assert payload["results"][0].get("result_incomplete") is True
+    assert payload["result_incomplete"] is True
