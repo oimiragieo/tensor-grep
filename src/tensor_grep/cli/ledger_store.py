@@ -113,6 +113,7 @@ from uuid import uuid4
 from tensor_grep.cli._index_lock import atomic_write_json, index_lock
 from tensor_grep.cli.evidence_receipt import _repo_revision_identity
 from tensor_grep.cli.evidence_signing import receipt_digest, verify_receipt
+from tensor_grep.cli.ledger_revision import finding_revision_matches, ledger_revision_identity
 from tensor_grep.cli.session_root import require_existing_path
 from tensor_grep.cli.session_store import _resolve_literal_dir
 from tensor_grep.core.config import configured_positive_int
@@ -1097,21 +1098,15 @@ def _write_findings_index(root: Path, records: list[dict[str, Any]]) -> None:
 
 def _finding_is_fresh(finding_revision: Any, current_revision: dict[str, Any]) -> bool:
     """True only when BOTH the finding's captured revision and the CURRENT repo revision
-    resolved to a real git identity (``status == "present"``) AND their ``commit_sha`` AND
-    ``dirty_tree_sha256`` both match exactly.
+    resolved to a real v2 git identity (``status == "present"``) AND their ``commit_sha`` AND
+    content-hashed ``revision_digest_sha256`` both match exactly.
 
     Unlike claims' `_revision_matches` (which returns `True`/`False`/`None` -- an honest
     "unknown" is fine there, since overlap reporting is purely advisory), `find`'s exit-code
-    contract needs an unambiguous reuse/no-reuse signal: an unresolvable revision on EITHER
-    side fails closed to `False` -- a finding is never silently served as current when tg
-    cannot actually prove the repo hasn't moved."""
-    if not isinstance(finding_revision, dict) or not isinstance(current_revision, dict):
-        return False
-    if finding_revision.get("status") != "present" or current_revision.get("status") != "present":
-        return False
-    return finding_revision.get("commit_sha") == current_revision.get(
-        "commit_sha"
-    ) and finding_revision.get("dirty_tree_sha256") == current_revision.get("dirty_tree_sha256")
+    contract needs an unambiguous reuse/no-reuse signal: an unresolvable or legacy v1 revision
+    on EITHER side fails closed to `False` -- a finding is never silently served as current when
+    tg cannot actually prove the repo hasn't moved."""
+    return finding_revision_matches(finding_revision, current_revision)
 
 
 def _distinct_blob_bytes(root: Path, records: list[dict[str, Any]]) -> int:
@@ -1301,7 +1296,7 @@ def record_finding(
         blob_relpath=_blob_relpath(artifact_sha256),
         signed=signed,
         key_id=key_id,
-        revision=_repo_revision_identity(root, exclude_prefixes=_LEDGER_EXCLUDE_PREFIXES),
+        revision=ledger_revision_identity(root, exclude_prefixes=_LEDGER_EXCLUDE_PREFIXES),
         created_at=now.isoformat(),
         expires_at=expires_at.isoformat(),
         ttl_seconds=resolved_ttl,
@@ -1412,7 +1407,7 @@ def find_findings(
         and (artifact_kind is None or entry.get("artifact_kind") == artifact_kind)
     ]
 
-    current_revision = _repo_revision_identity(root, exclude_prefixes=_LEDGER_EXCLUDE_PREFIXES)
+    current_revision = ledger_revision_identity(root, exclude_prefixes=_LEDGER_EXCLUDE_PREFIXES)
     to_serve: list[dict[str, Any]] = []
     for entry in matched:
         fresh = _finding_is_fresh(entry.get("revision"), current_revision)

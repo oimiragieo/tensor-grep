@@ -15,6 +15,7 @@ import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -1266,3 +1267,161 @@ def test_findings_and_claims_indices_are_independent(tmp_path: Path) -> None:
     assert ledger_store.list_claims(str(root))["count"] == 1
     assert ledger_store.find_findings(str(root), symbol="value")["count"] == 1
     assert _findings_index_path(root) != ledger_store._index_path(root)
+
+
+# --------------------------------------------------------------------------------------
+# C3-F5: content-hashed dirty & staged freshness (ledger_revision v2)
+# --------------------------------------------------------------------------------------
+
+
+def _cli_find_fresh_only(root: Path, *, symbol: str = "value") -> Any:
+    from typer.testing import CliRunner
+
+    from tensor_grep.cli.main import app
+
+    return CliRunner().invoke(
+        app,
+        ["ledger", "find", str(root), "--symbol", symbol, "--fresh-only", "--json"],
+    )
+
+
+def test_c3_f5_dirty_to_differently_dirty_flips_fresh_false_and_exits_1(tmp_path: Path) -> None:
+    root = _make_project(tmp_path)
+    _git_init(root)
+    artifact = _write_artifact_json(tmp_path, "artifact.json", {"a": 1})
+
+    (root / "mod.py").write_text("def value():\n    return 2\n", encoding="utf-8")
+    recorded = ledger_store.record_finding(str(root), receipt_path=str(artifact), symbol="value")
+    assert recorded["finding"]["revision"]["revision_digest_version"] == 2
+
+    before = ledger_store.find_findings(str(root), symbol="value")
+    assert before["count"] == 1
+    assert before["findings"][0]["fresh"] is True
+    assert before["any_fresh"] is True
+    cli_before = _cli_find_fresh_only(root, symbol="value")
+    assert cli_before.exit_code == 0, cli_before.output
+
+    # Same byte length, still ` M mod.py` in porcelain status.
+    (root / "mod.py").write_text("def value():\n    return 3\n", encoding="utf-8")
+    after = ledger_store.find_findings(str(root), symbol="value")
+    assert after["count"] == 1
+    assert after["findings"][0]["fresh"] is False
+    assert after["any_fresh"] is False
+    cli_after = _cli_find_fresh_only(root, symbol="value")
+    assert cli_after.exit_code == 1, cli_after.output
+
+
+def test_c3_f5_staged_to_differently_staged_and_mm_worktree_edit_flip_fresh_false(
+    tmp_path: Path,
+) -> None:
+    root = _make_project(tmp_path)
+    _git_init(root)
+    artifact = _write_artifact_json(tmp_path, "artifact.json", {"a": 1})
+
+    (root / "mod.py").write_text("def value():\n    return 2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "mod.py"], cwd=root, check=True)
+    ledger_store.record_finding(str(root), receipt_path=str(artifact), symbol="value")
+    assert ledger_store.find_findings(str(root), symbol="value")["findings"][0]["fresh"] is True
+
+    # Edit and re-stage: still `M  mod.py`, but staged blob OID changed.
+    (root / "mod.py").write_text("def value():\n    return 3\n", encoding="utf-8")
+    subprocess.run(["git", "add", "mod.py"], cwd=root, check=True)
+    re_staged = ledger_store.find_findings(str(root), symbol="value")
+    assert re_staged["findings"][0]["fresh"] is False
+    assert re_staged["any_fresh"] is False
+
+    # Record while `M  mod.py`, then edit worktree -> `MM` (record), then edit worktree again.
+    rec_staged = ledger_store.record_finding(str(root), receipt_path=str(artifact), symbol="staged")
+    assert rec_staged["finding"]["revision"]["revision_digest_version"] == 2
+    (root / "mod.py").write_text("def value():\n    return 4\n", encoding="utf-8")
+    assert ledger_store.find_findings(str(root), symbol="staged")["findings"][0]["fresh"] is False
+
+    ledger_store.record_finding(str(root), receipt_path=str(artifact), symbol="mm")
+    assert ledger_store.find_findings(str(root), symbol="mm")["findings"][0]["fresh"] is True
+    (root / "mod.py").write_text("def value():\n    return 5\n", encoding="utf-8")
+    mm_after = ledger_store.find_findings(str(root), symbol="mm")
+    assert mm_after["findings"][0]["fresh"] is False
+    assert mm_after["any_fresh"] is False
+
+
+def test_c3_f5_untracked_file_content_and_nested_dir_changes_flip_fresh_false(
+    tmp_path: Path,
+) -> None:
+    root = _make_project(tmp_path)
+    _git_init(root)
+    artifact = _write_artifact_json(tmp_path, "artifact.json", {"a": 1})
+    untracked_dir = root / "untracked_dir"
+    untracked_dir.mkdir()
+    (untracked_dir / "a.py").write_text("v1\n", encoding="utf-8")
+
+    ledger_store.record_finding(str(root), receipt_path=str(artifact), symbol="value")
+    assert ledger_store.find_findings(str(root), symbol="value")["findings"][0]["fresh"] is True
+
+    # Same byte length edit in an untracked directory.
+    (untracked_dir / "a.py").write_text("v2\n", encoding="utf-8")
+    edited = ledger_store.find_findings(str(root), symbol="value")
+    assert edited["findings"][0]["fresh"] is False
+    assert edited["any_fresh"] is False
+
+    ledger_store.record_finding(str(root), receipt_path=str(artifact), symbol="value2")
+    assert ledger_store.find_findings(str(root), symbol="value2")["findings"][0]["fresh"] is True
+
+    (untracked_dir / "b.py").write_text("new\n", encoding="utf-8")
+    added = ledger_store.find_findings(str(root), symbol="value2")
+    assert added["findings"][0]["fresh"] is False
+    assert added["any_fresh"] is False
+
+
+def test_c3_f5_unchanged_dirty_tree_and_ledger_writes_remain_fresh(tmp_path: Path) -> None:
+    root = _make_project(tmp_path)
+    _git_init(root)
+    (root / "mod.py").write_text("def value():\n    return 2\n", encoding="utf-8")
+    artifact_a = _write_artifact_json(tmp_path, "a.json", {"a": 1})
+    artifact_b = _write_artifact_json(tmp_path, "b.json", {"b": 2})
+
+    ledger_store.record_finding(str(root), receipt_path=str(artifact_a), symbol="alpha")
+    ledger_store.record_finding(str(root), receipt_path=str(artifact_b), symbol="beta")
+    ledger_store.submit_claim(str(root), symbols=["alpha"], agent_id="agent-b")
+
+    res = ledger_store.find_findings(str(root), symbol="alpha")
+    assert res["count"] == 1
+    assert res["findings"][0]["fresh"] is True
+    assert res["any_fresh"] is True
+    cli_res = _cli_find_fresh_only(root, symbol="alpha")
+    assert cli_res.exit_code == 0, cli_res.output
+
+
+def test_c3_f5_unavailable_content_identity_and_legacy_v1_record_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensor_grep.cli import ledger_revision
+
+    root = _make_project(tmp_path)
+    _git_init(root)
+    (root / "mod.py").write_text("def value():\n    return 2\n", encoding="utf-8")
+    artifact = _write_artifact_json(tmp_path, "artifact.json", {"a": 1})
+    ledger_store.record_finding(str(root), receipt_path=str(artifact), symbol="value")
+
+    # 1. Oversized dirty file makes content identity unavailable -> fails closed to fresh=False.
+    monkeypatch.setattr(ledger_revision, "_MAX_HASHED_FILE_BYTES", 4)
+    identity = ledger_revision.ledger_revision_identity(
+        root, exclude_prefixes=(".tensor-grep/ledger",)
+    )
+    assert identity["status"] == "unavailable"
+    oversized = ledger_store.find_findings(str(root), symbol="value")
+    assert oversized["findings"][0]["fresh"] is False
+    assert oversized["any_fresh"] is False
+    cli_res = _cli_find_fresh_only(root, symbol="value")
+    assert cli_res.exit_code == 1, cli_res.output
+
+    # Restore cap and rewrite stored finding record to legacy v1 shape (missing v2 fields).
+    monkeypatch.undo()
+    assert ledger_store.find_findings(str(root), symbol="value")["findings"][0]["fresh"] is True
+    records = json.loads(_findings_index_path(root).read_text(encoding="utf-8"))
+    records[0]["revision"].pop("revision_digest_version", None)
+    records[0]["revision"].pop("revision_digest_sha256", None)
+    _findings_index_path(root).write_text(json.dumps(records), encoding="utf-8")
+
+    legacy = ledger_store.find_findings(str(root), symbol="value")
+    assert legacy["findings"][0]["fresh"] is False
+    assert legacy["any_fresh"] is False
