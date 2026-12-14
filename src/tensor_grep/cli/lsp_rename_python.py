@@ -28,8 +28,10 @@ from tensor_grep.cli.lsp_rename_python_aliases import (
     _attr_root_name,
     _collect_module_submodule_overwrites,
     _collect_tainted_import_from,
+    _collect_workspace_submodule_overwrites,
     _expr_path,
     _import_prefixes,
+    _merge_cond_overwrites,
     _propagate_module_alias_copies,
     _simple_direct_assign,
     _submodule_overwrite_status,
@@ -390,7 +392,9 @@ def _analyze_import_from(
             for exp_name in kept_submod_exports:
                 state.target_dotted_modules.add((bound_name, exp_name))
         if imported_mod in target_modules:
-            if not in_module_scope:
+            if not in_module_scope or _has_submodule_overwrite(
+                direct_ow, cond_ow, imported_mod, symbol
+            ):
                 return False
             state.target_module_aliases.add(bound_name)
         elif not is_exported_alias and not is_exported_submod:
@@ -481,6 +485,8 @@ def _analyze_import_stmt(
         state.target_dotted_modules.update(kept_exported_paths)
         for prefix_mod, prefix_tuple in prefixes:
             if prefix_mod in target_modules:
+                if _has_submodule_overwrite(direct_ow, cond_ow, prefix_mod, symbol):
+                    return False
                 if len(prefix_tuple) == 1:
                     state.target_module_aliases.add(bound_name)
                 else:
@@ -511,11 +517,18 @@ def _analyze_module_bindings(
     tainted_modules: set[str] | None = None,
     tainted_exports: dict[str, set[str]] | None = None,
     check_new_name: str | None = None,
+    overwrites: tuple[dict[str, dict[str, int]], dict[str, set[str]]] | None = None,
 ) -> _ModuleBindingState | None:
-    overwrites = _collect_module_submodule_overwrites(tree, current_path, root_resolved)
-    if overwrites is None:
+    resolved_overwrites = (
+        overwrites
+        if overwrites is not None
+        else _collect_module_submodule_overwrites(
+            tree, current_path, root_resolved, candidate_modules=candidate_modules
+        )
+    )
+    if resolved_overwrites is None:
         return None
-    direct_overwrites, cond_overwrites = overwrites
+    direct_overwrites, cond_overwrites = resolved_overwrites
     has_bare_symbol_name = any(
         isinstance(node, ast.Name) and node.id == symbol for node in ast.walk(tree)
     )
@@ -855,6 +868,8 @@ def _expand_exported_module_aliases(
     broken_modules: set[str],
     root_resolved: Path,
     symbol: str,
+    overwrites_by_doc: dict[str, tuple[dict[str, dict[str, int]], dict[str, set[str]]]]
+    | None = None,
 ) -> (
     tuple[dict[str, set[str]], dict[str, set[str]], set[str], set[str], dict[str, set[str]]] | None
 ):
@@ -882,8 +897,12 @@ def _expand_exported_module_aliases(
     for pdoc in parsed_docs:
         if not pdoc.origin_modules:
             continue
-        overwrites = _collect_module_submodule_overwrites(
-            pdoc.tree, pdoc.doc.resolved_path, root_resolved
+        overwrites = (
+            overwrites_by_doc[pdoc.key]
+            if overwrites_by_doc is not None and pdoc.key in overwrites_by_doc
+            else _collect_module_submodule_overwrites(
+                pdoc.tree, pdoc.doc.resolved_path, root_resolved
+            )
         )
         if overwrites is None:
             return None
@@ -1036,7 +1055,14 @@ def _expand_exported_module_aliases(
                         if alias.name in conditional.get(resolved_mod, ()):
                             changed |= mark_alias(pdoc.origin_modules, bound, False)
                         if submod in export_modules:
-                            changed |= mark_alias(pdoc.origin_modules, bound, clean_name(bound))
+                            changed |= mark_alias(
+                                pdoc.origin_modules,
+                                bound,
+                                clean_name(bound)
+                                and not _has_submodule_overwrite(
+                                    direct_ow, cond_ow, submod, symbol
+                                ),
+                            )
                         if submod in exported:
                             for exp_name in list(exported[submod]):
                                 status = _submodule_overwrite_status(
@@ -1091,14 +1117,17 @@ def _expand_exported_module_aliases(
                                 )
 
                             if prefix_mod in export_modules:
+                                is_clean_target = clean_name(
+                                    bound
+                                ) and not _has_submodule_overwrite(
+                                    direct_ow, cond_ow, prefix_mod, symbol
+                                )
                                 if len(prefix_tuple) == 1:
                                     changed |= mark_alias(
-                                        pdoc.origin_modules, bound, clean_name(bound)
+                                        pdoc.origin_modules, bound, is_clean_target
                                     )
                                 else:
-                                    changed |= mark_dotted(
-                                        pdoc.key, prefix_tuple, clean_name(bound)
-                                    )
+                                    changed |= mark_dotted(pdoc.key, prefix_tuple, is_clean_target)
                             for exp_name in list(exported.get(prefix_mod, ())):
                                 status = _ow_status(exp_name)
                                 if status != "suppress":
@@ -1274,8 +1303,23 @@ def plan_python_workspace_rename(
     if expanded is None:
         return None
     export_modules, wildcard_export_modules = expanded
+    ws_overwrites = _collect_workspace_submodule_overwrites(
+        parsed_docs, root_resolved, candidate_modules, broken_modules
+    )
+    if ws_overwrites is None:
+        return None
+    overwrites_by_doc, workspace_overwrites = ws_overwrites
+    effective_overwrites_by_doc = {
+        key: (local_direct_ow, _merge_cond_overwrites(local_cond_ow, workspace_overwrites))
+        for key, (local_direct_ow, local_cond_ow) in overwrites_by_doc.items()
+    }
     alias_info = _expand_exported_module_aliases(
-        parsed_docs, export_modules, broken_modules, root_resolved, symbol
+        parsed_docs,
+        export_modules,
+        broken_modules,
+        root_resolved,
+        symbol,
+        overwrites_by_doc=effective_overwrites_by_doc,
     )
     if alias_info is None:
         return None
@@ -1314,6 +1358,7 @@ def plan_python_workspace_rename(
             tainted_modules=tainted_modules,
             tainted_exports=tainted_exports,
             check_new_name=check_new_name,
+            overwrites=effective_overwrites_by_doc[current_key],
         )
         if binding is None:
             return None

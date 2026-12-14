@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ast
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 from tensor_grep.cli.diff_impact_refs import _attribute_path, _import_module
 from tensor_grep.cli.lsp_rename_python_scopes import (
@@ -47,6 +49,7 @@ def _collect_module_submodule_overwrites(
     tree: ast.Module,
     file_path: Path,
     root_resolved: Path,
+    candidate_modules: set[str] | None = None,
 ) -> tuple[dict[str, dict[str, int]], dict[str, set[str]]] | None:
     direct: dict[str, dict[str, int]] = {}
     conditional: dict[str, set[str]] = {}
@@ -77,7 +80,58 @@ def _collect_module_submodule_overwrites(
                     return None
                 if mod and "." in mod:
                     _record_parts(mod.split("."), idx)
+                if mod and candidate_modules:
+                    for alias in node.names:
+                        if alias.name != "*" and f"{mod}.{alias.name}" in candidate_modules:
+                            conditional.setdefault(mod, set()).add(alias.name)
     return direct, conditional
+
+
+def _merge_cond_overwrites(
+    local_cond_ow: dict[str, set[str]],
+    workspace_overwrites: dict[str, set[str]],
+) -> dict[str, set[str]]:
+    return {
+        mod: set(local_cond_ow.get(mod, ())) | set(workspace_overwrites.get(mod, ()))
+        for mod in (set(local_cond_ow) | set(workspace_overwrites))
+    }
+
+
+def _collect_workspace_submodule_overwrites(
+    parsed_docs: Sequence[Any],
+    root_resolved: Path,
+    candidate_modules: set[str],
+    broken_modules: set[str],
+) -> (
+    tuple[
+        dict[str, tuple[dict[str, dict[str, int]], dict[str, set[str]]]],
+        dict[str, set[str]],
+    ]
+    | None
+):
+    overwrites_by_doc: dict[str, tuple[dict[str, dict[str, int]], dict[str, set[str]]]] = {}
+    workspace_overwrites: dict[str, set[str]] = {}
+    for pdoc in parsed_docs:
+        overwrites = _collect_module_submodule_overwrites(
+            pdoc.tree,
+            pdoc.doc.resolved_path,
+            root_resolved,
+            candidate_modules=candidate_modules,
+        )
+        if overwrites is None:
+            return None
+        direct_ow, cond_ow = overwrites
+        overwrites_by_doc[pdoc.key] = (direct_ow, cond_ow)
+        for parent_mod, direct_attrs in direct_ow.items():
+            workspace_overwrites.setdefault(parent_mod, set()).update(direct_attrs)
+        for parent_mod, cond_attrs in cond_ow.items():
+            workspace_overwrites.setdefault(parent_mod, set()).update(cond_attrs)
+    if broken_modules:
+        for mod in candidate_modules:
+            parts = mod.split(".")
+            for k in range(1, len(parts)):
+                workspace_overwrites.setdefault(".".join(parts[:k]), set()).add(parts[k])
+    return overwrites_by_doc, workspace_overwrites
 
 
 def _add_tracked_target(

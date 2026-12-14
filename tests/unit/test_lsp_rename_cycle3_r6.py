@@ -629,3 +629,106 @@ def test_c3_b3_r9_wildcard_import_overwrite_conflict_fails_closed(tmp_path: Path
         pos_applied,
         "import consumer; assert consumer.value == 1",
     )
+
+
+def test_c3_b3_r10_transitive_workspace_submodule_overwrite_fails_closed(
+    tmp_path: Path,
+) -> None:
+    prov_src = "def widget(): return 1\n"
+    pkg_init = ""
+    sub_widget_def = "def widget(): return 2\n"
+    sub_widget_lam = "widget = lambda: 2\n"
+
+    reexport_fail_cases: tuple[tuple[str, dict[str, str]], ...] = (
+        (
+            "explicit_transitive_ow",
+            {
+                "pkg/sub/__init__.py": "from provider import widget\n",
+                "pkg/sub/widget.py": sub_widget_def,
+                "helper.py": "import pkg.sub.widget\n",
+                "consumer.py": "import helper\nfrom pkg.sub import widget\nvalue = widget.widget()\n",
+            },
+        ),
+        (
+            "wildcard_transitive_ow",
+            {
+                "pkg/sub/__init__.py": "from provider import widget\n",
+                "pkg/sub/widget.py": sub_widget_def,
+                "helper.py": "import pkg.sub.widget\n",
+                "consumer.py": "import helper\nfrom pkg.sub import *\nvalue = widget.widget()\n",
+            },
+        ),
+        (
+            "dotted_transitive_ow",
+            {
+                "pkg/sub/__init__.py": "from provider import widget\n",
+                "pkg/sub/widget.py": sub_widget_def,
+                "helper.py": "import pkg.sub.widget\n",
+                "consumer.py": "import helper\nimport pkg.sub\nvalue = pkg.sub.widget.widget()\n",
+            },
+        ),
+        (
+            "exported_alias_transitive_ow",
+            {
+                "pkg/sub/__init__.py": "import provider as q\n",
+                "pkg/sub/q.py": sub_widget_def,
+                "helper.py": "import pkg.sub.q\n",
+                "consumer.py": "import helper\nimport pkg.sub\nvalue = pkg.sub.q.widget()\n",
+            },
+        ),
+        (
+            "broken_helper_ow",
+            {
+                "pkg/sub/__init__.py": "from provider import widget\n",
+                "pkg/sub/widget.py": sub_widget_def,
+                "helper.py": "x = (\n",
+                "consumer.py": "import helper\nfrom pkg.sub import widget\nvalue = widget.widget()\n",
+            },
+        ),
+    )
+    for label, extra_files in reexport_fail_cases:
+        files = {
+            "provider.py": prov_src,
+            "pkg/__init__.py": pkg_init,
+            **extra_files,
+        }
+        assert _direct_plan(tmp_path / f"r10_{label}_plan", files) is None, label
+        lsp_files = dict(files)
+        if "pkg/sub/widget.py" in lsp_files:
+            lsp_files["pkg/sub/widget.py"] = sub_widget_lam
+        if "pkg/sub/q.py" in lsp_files:
+            lsp_files["pkg/sub/q.py"] = sub_widget_lam
+        assert (
+            _rename_raw(
+                tmp_path / f"r10_{label}_lsp",
+                lsp_files,
+                ("provider.py", 0, 4),
+                "renewed",
+            )
+            is None
+        ), label
+
+    pos_files = {
+        "provider.py": prov_src,
+        "pkg/__init__.py": pkg_init,
+        "pkg/sub/__init__.py": "from provider import widget\n",
+        "pkg/sub/other.py": "other_val = 2\n",
+        "helper.py": "import pkg.sub.other\n",
+        "consumer.py": "import helper\nfrom pkg.sub import widget\nvalue = widget()\n",
+    }
+    pos_plan = _direct_plan(tmp_path / "r10_pos_plan", pos_files)
+    assert pos_plan is not None
+    pos_cons_key = lsp_rename_spans.doc_key((tmp_path / "r10_pos_plan" / "consumer.py").resolve())
+    assert set(pos_plan.spans_by_file[pos_cons_key]) == {1, 2}
+    pos_edit = _rename_raw(tmp_path / "r10_pos_lsp", pos_files, ("provider.py", 0, 4), "renewed")
+    assert pos_edit is not None
+    pos_applied = _apply_edits(pos_edit, pos_files, tmp_path / "r10_pos_lsp")
+    assert (
+        pos_applied["consumer.py"]
+        == "import helper\nfrom pkg.sub import renewed\nvalue = renewed()\n"
+    )
+    _run_python_check(
+        tmp_path / "r10_pos_exec",
+        pos_applied,
+        "import consumer; assert consumer.value == 1",
+    )
