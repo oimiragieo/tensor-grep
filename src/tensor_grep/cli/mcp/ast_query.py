@@ -175,7 +175,7 @@ def tg_ast_search(
                 "invalid_input", lang_error, pattern, lang, path, structured_json
             )
         normalized_max_repo_files = max(1, int(max_repo_files))
-        config = SearchConfig(ast=True, lang=lang, no_messages=True)
+        config = SearchConfig(ast=True, lang=lang, query_pattern=pattern, no_messages=True)
         try:
             pipeline = _self.Pipeline(config=config)
             backend = pipeline.get_backend()
