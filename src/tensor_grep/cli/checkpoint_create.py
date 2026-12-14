@@ -58,6 +58,7 @@ def create_checkpoint_with_owner(
     from tensor_grep.cli.checkpoint_retention import (
         _configured_checkpoint_max_file_bytes,
         _configured_checkpoint_max_total_bytes,
+        record_evicted_checkpoint_ids,
     )
     from tensor_grep.io.checkpoint_directory import _SnapshotCopyLimitExceededError
 
@@ -148,8 +149,8 @@ def create_checkpoint_with_owner(
         )
 
         # Keep metadata and index publication in the same failure boundary as snapshot copying.
-        with store.index_lock(store._index_path(root)):
-            records = store._load_index(root)
+        with store.index_lock(store._index_path(root), root=root) as parent_fd:
+            records = [r for r in store._load_index(root) if r.checkpoint_id != checkpoint_id]
             records.insert(
                 0,
                 store.CheckpointRecord(
@@ -162,10 +163,17 @@ def create_checkpoint_with_owner(
                     label=normalized_label,
                 ),
             )
+            all_records = list(records)
             records, dropped_dirs = store._select_retained_checkpoints(
                 root, records, preserve_id=checkpoint_id
             )
+            retained_ids = {r.checkpoint_id for r in records}
+            evicted_ids = [
+                r.checkpoint_id for r in all_records if r.checkpoint_id not in retained_ids
+            ]
             store._write_index(root, records, owner=owner)
+            if evicted_ids:
+                record_evicted_checkpoint_ids(root, evicted_ids, parent_fd=parent_fd)
     except BaseException as exc:
         if owner.created_paths:
             retained = owner.created_paths[0]

@@ -1721,6 +1721,16 @@ _EXPECTED_HELPER_BACKED = {
         "_publish_windows_write_target",
         "tensor_grep.cli._index_lock.atomic_write_bytes_confined",
     ),
+    (
+        "checkpoint_retention.py",
+        "commit_rebuilt_index",
+        "tensor_grep.cli._index_lock.atomic_write_bytes_confined",
+    ),
+    (
+        "checkpoint_retention.py",
+        "record_evicted_checkpoint_ids",
+        "tensor_grep.cli._index_lock.atomic_write_bytes_confined",
+    ),
 }
 
 # The complete sanctioned population, by (module, outer_function, operation) identity -- see

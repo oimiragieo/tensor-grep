@@ -1,6 +1,8 @@
 import json
+import os
 import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -1255,3 +1257,247 @@ def test_checkpoint_undo_last_on_discovered_child_scope(tmp_path: Path) -> None:
     assert restored["checkpoint_id"] == checkpoint_id
     assert restored["root"] == str(child_dir.resolve())
     assert target.read_text(encoding="utf-8") == "value = 1\n"
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is required for git checkpoint tests")
+def test_checkpoint_undo_last_file_selects_matching_file_not_newer_sibling(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    a_file = repo_dir / "a.py"
+    b_file = repo_dir / "b.py"
+    a_file.write_text("a = 1\n", encoding="utf-8")
+    b_file.write_text("b = 1\n", encoding="utf-8")
+    _init_git_repo(repo_dir)
+    _git_commit_all(repo_dir, "init")
+
+    runner = CliRunner()
+    create_a = runner.invoke(app, ["checkpoint", "create", str(a_file), "--json"])
+    assert create_a.exit_code == 0, create_a.stdout + create_a.stderr
+    a_ckpt_id = json.loads(create_a.stdout)["checkpoint_id"]
+    time.sleep(0.02)
+
+    create_b = runner.invoke(app, ["checkpoint", "create", str(b_file), "--json"])
+    assert create_b.exit_code == 0, create_b.stdout + create_b.stderr
+
+    a_file.write_text("a = 2\n", encoding="utf-8")
+    b_file.write_text("b = 2\n", encoding="utf-8")
+
+    undo_a = runner.invoke(app, ["checkpoint", "undo", "--last", str(a_file), "--json"])
+    assert undo_a.exit_code == 0, undo_a.stdout + undo_a.stderr
+    undo_a_payload = json.loads(undo_a.stdout)
+    assert undo_a_payload["checkpoint_id"] == a_ckpt_id
+    assert undo_a_payload["mode"] == "filesystem-snapshot"
+    assert a_file.read_text(encoding="utf-8") == "a = 1\n"
+    assert b_file.read_text(encoding="utf-8") == "b = 2\n"
+
+    a_file.write_text("a = 3\n", encoding="utf-8")
+    time.sleep(0.02)
+    create_repo = runner.invoke(app, ["checkpoint", "create", str(repo_dir), "--json"])
+    assert create_repo.exit_code == 0, create_repo.stdout + create_repo.stderr
+    a_file.write_text("a = 4\n", encoding="utf-8")
+
+    undo_a_again = runner.invoke(app, ["checkpoint", "undo", "--last", str(a_file), "--json"])
+    assert undo_a_again.exit_code == 0, undo_a_again.stdout + undo_a_again.stderr
+    undo_a_again_payload = json.loads(undo_a_again.stdout)
+    assert undo_a_again_payload["checkpoint_id"] == a_ckpt_id
+    assert undo_a_again_payload["mode"] == "filesystem-snapshot"
+    assert a_file.read_text(encoding="utf-8") == "a = 1\n"
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is required for git checkpoint tests")
+def test_checkpoint_undo_last_deleted_extensionless_file_in_git_repo(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    makefile = repo_dir / "Makefile"
+    makefile.write_text("all:\n\techo ok\n", encoding="utf-8")
+    _init_git_repo(repo_dir)
+    _git_commit_all(repo_dir, "init")
+
+    runner = CliRunner()
+    create_result = runner.invoke(app, ["checkpoint", "create", str(makefile), "--json"])
+    assert create_result.exit_code == 0, create_result.stdout + create_result.stderr
+    ckpt_id = json.loads(create_result.stdout)["checkpoint_id"]
+
+    time.sleep(0.02)
+    repo_ckpt = runner.invoke(app, ["checkpoint", "create", str(repo_dir), "--json"])
+    assert repo_ckpt.exit_code == 0, repo_ckpt.stdout + repo_ckpt.stderr
+
+    makefile.unlink()
+    assert not makefile.exists()
+
+    undo_result = runner.invoke(app, ["checkpoint", "undo", "--last", str(makefile), "--json"])
+    assert undo_result.exit_code == 0, undo_result.stdout + undo_result.stderr
+    restored = json.loads(undo_result.stdout)
+    assert restored["checkpoint_id"] == ckpt_id
+    assert restored["mode"] == "filesystem-snapshot"
+    assert makefile.read_text(encoding="utf-8") == "all:\n\techo ok\n"
+
+
+def test_rebuild_index_refuses_symlinked_or_junctioned_checkpoints_dir(tmp_path: Path) -> None:
+    from tensor_grep.cli import checkpoint_store
+
+    root = tmp_path / "project"
+    tg_dir = root / ".tensor-grep"
+    tg_dir.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside_ckpt = outside / "ckpt-20260101000000-deadbeef"
+    outside_ckpt.mkdir(parents=True)
+    (outside_ckpt / "metadata.json").write_text(
+        json.dumps({
+            "version": 1,
+            "checkpoint_id": "ckpt-20260101000000-deadbeef",
+            "mode": "filesystem-snapshot",
+            "root": str(root),
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "file_count": 1,
+            "active": True,
+        }),
+        encoding="utf-8",
+    )
+
+    checkpoints_link = tg_dir / "checkpoints"
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(outside), str(checkpoints_link))
+    else:
+        os.symlink(outside, checkpoints_link, target_is_directory=True)
+
+    try:
+        rebuilt = checkpoint_store._rebuild_index_from_checkpoint_metadata(root)
+        assert rebuilt is None
+        assert not (outside / "index.json").exists()
+        assert not (outside / ".index.json.lock").exists()
+        assert not (outside / ".index.json.lock.os").exists()
+    finally:
+        if checkpoints_link.is_symlink():
+            checkpoints_link.unlink()
+        elif os.path.lexists(checkpoints_link):
+            os.rmdir(checkpoints_link)
+
+
+@requires_checkpoint_creation
+def test_missing_index_rebuild_does_not_resurrect_evicted_checkpoint_after_cap_raised(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensor_grep.cli import checkpoint_store
+
+    monkeypatch.setenv("TG_CHECKPOINT_MAX", "1")
+    root = tmp_path / "project"
+    root.mkdir()
+    sample = root / "sample.py"
+    sample.write_text("v1 = 1\n", encoding="utf-8")
+
+    ckpt_1 = checkpoint_store.create_checkpoint(str(root))
+    time.sleep(0.02)
+    sample.write_text("v2 = 2\n", encoding="utf-8")
+    ckpt_2 = checkpoint_store.create_checkpoint(str(root))
+
+    checkpoint_store._index_path(root).unlink()
+    assert not checkpoint_store._index_path(root).exists()
+
+    monkeypatch.setenv("TG_CHECKPOINT_MAX", "10")
+    scopes = checkpoint_store.discover_checkpoint_scopes(str(root), full=True)
+
+    assert len(scopes) == 1
+    assert [r.checkpoint_id for r in scopes[0].checkpoints] == [ckpt_2.checkpoint_id]
+    assert [r.checkpoint_id for r in checkpoint_store._load_index(root)] == [ckpt_2.checkpoint_id]
+    assert ckpt_1.checkpoint_id not in {r.checkpoint_id for r in scopes[0].checkpoints}
+
+
+@requires_checkpoint_creation
+def test_concurrent_rebuild_during_create_does_not_duplicate_checkpoint_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensor_grep.cli import checkpoint_store
+
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "sample.py").write_text("v1 = 1\n", encoding="utf-8")
+
+    real_write_metadata = checkpoint_store._write_checkpoint_metadata
+    rebuild_errors: list[BaseException] = []
+
+    def write_metadata_then_concurrent_rebuild(*args, **kwargs):
+        real_write_metadata(*args, **kwargs)
+        entered = threading.Event()
+
+        def run_rebuild() -> None:
+            entered.set()
+            try:
+                checkpoint_store._rebuild_index_from_checkpoint_metadata(root)
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                rebuild_errors.append(exc)
+
+        worker = threading.Thread(target=run_rebuild, daemon=True)
+        worker.start()
+        assert entered.wait(timeout=5.0)
+        worker.join(timeout=5.0)
+        assert not worker.is_alive()
+
+    monkeypatch.setattr(
+        checkpoint_store, "_write_checkpoint_metadata", write_metadata_then_concurrent_rebuild
+    )
+
+    created = checkpoint_store.create_checkpoint(str(root))
+
+    assert not rebuild_errors
+    records = checkpoint_store._load_index(root)
+    assert [r.checkpoint_id for r in records] == [created.checkpoint_id]
+
+
+@requires_checkpoint_creation
+def test_rebuild_missing_index_does_not_overwrite_index_created_before_lock_acquisition(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensor_grep.cli import checkpoint_store
+
+    root = tmp_path / "project"
+    root.mkdir()
+    sample = root / "sample.py"
+    sample.write_text("v1 = 1\n", encoding="utf-8")
+
+    checkpoint_store.create_checkpoint(str(root))
+    time.sleep(0.02)
+    sample.write_text("v2 = 2\n", encoding="utf-8")
+    ckpt_2 = checkpoint_store.create_checkpoint(str(root))
+    ckpt_2_record = next(
+        r for r in checkpoint_store._load_index(root) if r.checkpoint_id == ckpt_2.checkpoint_id
+    )
+
+    checkpoint_store._index_path(root).unlink()
+    assert not checkpoint_store._index_path(root).exists()
+
+    entered_commit = threading.Event()
+    allow_lock = threading.Event()
+    signaled = [False]
+    worker_errors: list[BaseException] = []
+    real_index_lock = checkpoint_store.index_lock
+
+    def gated_index_lock(*args, **kwargs):
+        if not signaled[0]:
+            signaled[0] = True
+            entered_commit.set()
+            assert allow_lock.wait(timeout=5.0)
+        return real_index_lock(*args, **kwargs)
+
+    monkeypatch.setattr(checkpoint_store, "index_lock", gated_index_lock)
+
+    def run_rebuild() -> None:
+        try:
+            checkpoint_store._rebuild_index_from_checkpoint_metadata(root)
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            worker_errors.append(exc)
+
+    worker = threading.Thread(target=run_rebuild, daemon=True)
+    worker.start()
+    try:
+        assert entered_commit.wait(timeout=5.0)
+        checkpoint_store._write_index(root, [ckpt_2_record])
+    finally:
+        allow_lock.set()
+
+    worker.join(timeout=5.0)
+    assert not worker.is_alive()
+    assert not worker_errors
+    assert [r.checkpoint_id for r in checkpoint_store._load_index(root)] == [ckpt_2.checkpoint_id]

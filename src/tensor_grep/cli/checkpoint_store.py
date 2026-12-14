@@ -30,7 +30,11 @@ from tensor_grep.cli.checkpoint_retention import (
     _check_checkpoint_disk_budget,  # noqa: F401
     _select_retained_checkpoints,  # noqa: F401 -- retained module attribute used by tests
     commit_rebuilt_index,
+    is_confined_metadata_entry,
+    load_evicted_checkpoint_ids,
     rebuild_missing_indexes_from_metadata,
+    resolve_latest_checkpoint_impl,
+    validate_checkpoint_storage_confined,
 )
 from tensor_grep.cli.checkpoint_scope import (
     matches_scoped_paths,
@@ -622,23 +626,30 @@ def _load_index(root: Path) -> list[CheckpointRecord]:
 
 
 def _rebuild_index_from_checkpoint_metadata(root: Path) -> Path | None:
+    if not validate_checkpoint_storage_confined(root):
+        return None
     index_path = _index_path(root)
+    if index_path.is_symlink():
+        return None
     if index_path.exists():
         return index_path
     storage_dir = _checkpoint_storage_dir(root)
     if not storage_dir.exists():
         return None
+    evicted_ids = load_evicted_checkpoint_ids(root)
     records: list[CheckpointRecord] = []
     for metadata_path in sorted(storage_dir.glob(f"*/{_METADATA_FILE}")):
+        if not is_confined_metadata_entry(metadata_path):
+            continue
         try:
             payload = json.loads(metadata_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
             continue
         if not isinstance(payload, dict) or payload.get("active", True) is False:
             continue
         checkpoint_id = str(payload.get("checkpoint_id") or metadata_path.parent.name)
         created_at = str(payload.get("created_at") or "")
-        if not checkpoint_id or not created_at:
+        if not checkpoint_id or not created_at or checkpoint_id in evicted_ids:
             continue
         records.append(
             CheckpointRecord(
@@ -1044,55 +1055,9 @@ def discover_cached_checkpoint_scopes(path: str = ".") -> list[CheckpointScopeRe
 
 
 def resolve_latest_checkpoint(path: str = ".") -> CheckpointLatestResult:
-    scope = describe_checkpoint_scope(path)
-    resolved = Path(path).expanduser().resolve()
-    if scope.checkpoints:
-        record = scope.checkpoints[0]
-        return CheckpointLatestResult(
-            checkpoint_id=record.checkpoint_id,
-            root=scope.root,
-            mode=scope.mode,
-            target_path=str(resolved),
-        )
+    from typing import cast
 
-    search_root = resolved if resolved.is_dir() else resolved.parent
-    discovered = [
-        child_scope
-        for child_scope in [
-            *discover_nearby_checkpoint_scopes(path),
-            *discover_cached_checkpoint_scopes(path),
-        ]
-        if child_scope.checkpoints
-        and _path_is_relative_to(Path(child_scope.root).expanduser().resolve(), search_root)
-    ]
-    deduped: list[CheckpointScopeResult] = []
-    seen_roots: set[str] = set()
-    for child_scope in discovered:
-        key = child_scope.root.lower() if os.name == "nt" else child_scope.root
-        if key in seen_roots:
-            continue
-        seen_roots.add(key)
-        deduped.append(child_scope)
-    discovered = deduped
-    if not discovered:
-        raise CheckpointNotFoundError(f"No checkpoints found under {resolved}.")
-    if len(discovered) > 1:
-        roots = ", ".join(scope.root for scope in discovered[:5])
-        suffix = "" if len(discovered) <= 5 else f", ... ({len(discovered)} total)"
-        raise ValueError(
-            "Multiple checkpoint scopes found under "
-            f"{Path(path).expanduser().resolve()}; pass a narrower PATH or explicit checkpoint id. "
-            f"Scopes: {roots}{suffix}"
-        )
-
-    child_scope = discovered[0]
-    record = child_scope.checkpoints[0]
-    return CheckpointLatestResult(
-        checkpoint_id=record.checkpoint_id,
-        root=child_scope.root,
-        mode=child_scope.mode,
-        target_path=child_scope.root,
-    )
+    return cast(CheckpointLatestResult, resolve_latest_checkpoint_impl(path))
 
 
 def load_checkpoint_metadata(checkpoint_id: str, path: str = ".") -> dict[str, Any]:
@@ -1149,8 +1114,15 @@ def _paths_modified_since_checkpoint(
     return sorted(diverged), sorted(unchecked)
 
 
-def undo_checkpoint(checkpoint_id: str, path: str = ".") -> CheckpointUndoResult:
-    root, mode = _detect_checkpoint_root(Path(path))
+def undo_checkpoint(
+    checkpoint_id: str,
+    path: str = ".",
+    *,
+    _resolved_scope: tuple[Path, str] | None = None,
+) -> CheckpointUndoResult:
+    root, mode = (
+        _resolved_scope if _resolved_scope is not None else _detect_checkpoint_root(Path(path))
+    )
     metadata_path = _existing_metadata_path(root, checkpoint_id)
 
     metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
