@@ -1312,3 +1312,54 @@ def test_build_evidence_receipt_accepts_valid_utf8_cost_file(
 
     assert receipt["caller"]["cost"] == {"cost_usd": 0.12}
     assert "cost_source_error" not in receipt["caller"]
+
+
+def test_build_evidence_receipt_rejects_oversized_optional_json_inputs(
+    git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(evidence_receipt, "_MAX_OPTIONAL_JSON_BYTES", 256, raising=False)
+    cost_path = _write_json(tmp_path / "cost.json", {"cost_usd": 0.12, "note": "x" * 300})
+    manifest_path = _write_json(tmp_path / "manifest.json", _sample_manifest())
+    capsule_path = _write_json(tmp_path / "capsule.json", _sample_capsule())
+
+    receipt = evidence_receipt.build_evidence_receipt(
+        str(git_repo),
+        manifest_path=str(manifest_path),
+        capsule_path=str(capsule_path),
+        cost_json_path=str(cost_path),
+    )
+
+    assert receipt["caller"]["cost"] is None
+    assert "size limit" in receipt["caller"]["cost_source_error"]
+    assert receipt["changes"]["status"] == "unavailable"
+    assert "size limit" in receipt["changes"]["reason"]
+    assert receipt["blast_radius"]["status"] == "unavailable"
+    assert "size limit" in receipt["blast_radius"]["reason"]
+
+
+def test_build_evidence_receipt_accepts_optional_json_at_exact_byte_limit(
+    git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    capsule_path = _write_json(tmp_path / "capsule.json", _sample_capsule())
+    exact_limit = capsule_path.stat().st_size
+    cost_path = _write_json(tmp_path / "cost.json", {"cost_usd": 0.12})
+    cost_bytes = cost_path.read_bytes()
+    cost_path.write_bytes(cost_bytes + b" " * (exact_limit - len(cost_bytes)))
+    manifest_path = _write_json(tmp_path / "manifest.json", _sample_manifest())
+    manifest_bytes = manifest_path.read_bytes()
+    manifest_path.write_bytes(manifest_bytes + b" " * (exact_limit - len(manifest_bytes)))
+
+    assert evidence_receipt._MAX_OPTIONAL_JSON_BYTES == 8 * 1024 * 1024
+    monkeypatch.setattr(evidence_receipt, "_MAX_OPTIONAL_JSON_BYTES", exact_limit)
+
+    receipt = evidence_receipt.build_evidence_receipt(
+        str(git_repo),
+        manifest_path=str(manifest_path),
+        capsule_path=str(capsule_path),
+        cost_json_path=str(cost_path),
+    )
+
+    assert receipt["caller"]["cost"] == {"cost_usd": 0.12}
+    assert "cost_source_error" not in receipt["caller"]
+    assert receipt["changes"]["status"] == "present"
+    assert receipt["blast_radius"]["status"] == "collected"
