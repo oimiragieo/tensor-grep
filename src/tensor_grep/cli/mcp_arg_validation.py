@@ -15,7 +15,6 @@ import logging
 import os
 import re
 import tempfile
-from pathlib import Path
 from typing import Any
 
 from tensor_grep.backends.base import BackendExecutionError
@@ -45,10 +44,6 @@ _RUST_PASSTHROUGH_RAW_LIMIT_RE = re.compile(
 )
 _RUST_PASSTHROUGH_RAW_RE = re.compile(
     r"^native ripgrep passthrough failed \((?P<exc>[A-Za-z_][A-Za-z0-9_]*):[^)]*\).*$"
-)
-_BENIGN_CPU_FALLBACK_RE = re.compile(
-    r"^native backend failed on (?P<path>.+?)"
-    r"(?: \((?P<exc>[A-Za-z_][A-Za-z0-9_]*)\))?; retried on the CPU backend$"
 )
 _ALLOWED_FALLBACK_EXCEPTION_CLASSES: dict[str, str] = {
     name: name
@@ -93,6 +88,7 @@ _ALLOWED_FALLBACK_CONSTANTS: dict[str, str] = {
         "CyBERT tokenization failed",
         "CyBERT inference failed",
         f"{_RUST_PASSTHROUGH_CANONICAL_PREFIX}{_RUST_PASSTHROUGH_CANONICAL_SUFFIX}",
+        "native backend failed; retried on the CPU backend",
         _GENERIC_FALLBACK_REASON,
     )
 }
@@ -132,6 +128,14 @@ _EXCEPTION_FALLBACK_TEMPLATES: tuple[tuple[re.Pattern[str], str, str], ...] = (
         _RUST_PASSTHROUGH_CANONICAL_PREFIX,
         _RUST_PASSTHROUGH_CANONICAL_SUFFIX,
     ),
+    (
+        re.compile(
+            r"^native backend failed(?: on .+?)?"
+            r"(?: \((?P<exc>[A-Za-z_][A-Za-z0-9_]*)\))?; retried on the CPU backend$"
+        ),
+        "native backend failed",
+        "; retried on the CPU backend",
+    ),
 )
 _CANONICAL_FALLBACK_REWRITES: tuple[tuple[re.Pattern[str], str], ...] = (
     (
@@ -151,26 +155,6 @@ _CANONICAL_FALLBACK_REWRITES: tuple[tuple[re.Pattern[str], str], ...] = (
         "CyBERT model returned non-real numeric logits dtype",
     ),
 )
-_DISALLOWED_CPU_FALLBACK_PATH_TOKENS = ("tensor-grep-mcp-scan-", "://", "?", ";", "(", ")")
-
-
-def _is_confined_cpu_fallback_path(matched_path: str) -> bool:
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in matched_path):
-        return False
-    lower = matched_path.lower()
-    if any(token in lower for token in _DISALLOWED_CPU_FALLBACK_PATH_TOKENS):
-        return False
-    if not os.path.isabs(matched_path):
-        return False
-    if ".." in Path(matched_path).parts:
-        return False
-    try:
-        from tensor_grep.cli.mcp.security import _mcp_root
-
-        mcp_root = _mcp_root()
-        return Path(os.path.abspath(matched_path)).is_relative_to(Path(os.path.abspath(mcp_root)))
-    except (OSError, ValueError):
-        return False
 
 
 def _format_trusted_exception_fallback(
@@ -217,25 +201,18 @@ def sanitize_mcp_fallback_reason(value: object) -> str | None:
     for regex, prefix, suffix in _EXCEPTION_FALLBACK_TEMPLATES:
         match = regex.match(normalized)
         if match is not None:
-            return _format_trusted_exception_fallback(
-                prefix, match.group("exc"), suffix, normalized
-            )
+            exc_name = match.group("exc")
+            formatted = _format_trusted_exception_fallback(prefix, exc_name, suffix, normalized)
+            if formatted != normalized and (
+                exc_name is None or exc_name in _ALLOWED_FALLBACK_EXCEPTION_CLASSES
+            ):
+                logger.debug("Canonicalized MCP routing fallback_reason: %s", normalized)
+            return formatted
 
     for regex, canonical in _CANONICAL_FALLBACK_REWRITES:
         if regex.match(normalized) is not None:
             logger.warning("Canonicalized MCP routing fallback_reason: %s", normalized)
             return canonical
-
-    cpu_match = _BENIGN_CPU_FALLBACK_RE.match(normalized)
-    if cpu_match is not None:
-        matched_path = cpu_match.group("path")
-        if _is_confined_cpu_fallback_path(matched_path):
-            return _format_trusted_exception_fallback(
-                f"native backend failed on {matched_path}",
-                cpu_match.group("exc"),
-                "; retried on the CPU backend",
-                normalized,
-            )
 
     logger.warning("Sanitized unrecognized MCP routing fallback_reason: %s", normalized)
     return _GENERIC_FALLBACK_REASON

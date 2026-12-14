@@ -350,7 +350,13 @@ def test_c3_f15_tg_search_discloses_cpu_fallback_reason_across_matches_count_and
 
     class _FailingNativeBackend:
         def search(self, file_path: str, pattern: str, config=None) -> SearchResult:
-            raise BackendExecutionError("native panic")
+            if Path(file_path).name == "a.log":
+                raise BackendExecutionError("native panic")
+            cpu_res = CPUBackend().search(file_path, pattern, config=config)
+            cpu_res.fallback_reason = (
+                f"native backend failed on {file_path} (ValueError); retried on the CPU backend"
+            )
+            return cpu_res
 
     class _StubPipeline:
         def __init__(self, config=None) -> None:
@@ -387,9 +393,9 @@ def test_c3_f15_tg_search_discloses_cpu_fallback_reason_across_matches_count_and
         routing = payload["routing"]
         assert "fallback_reason" in routing, payload
         reason = routing["fallback_reason"]
-        assert "BackendExecutionError" in reason
-        assert "CPU backend" in reason
-        assert str(file_a) in reason
+        assert reason == "native backend failed (BackendExecutionError); retried on the CPU backend"
+        assert "ValueError" not in reason
+        assert str(file_a) not in reason
         assert str(file_b) not in reason
         assert "tensor-grep-mcp-scan-" not in reason
         assert "native panic" not in reason
@@ -403,9 +409,12 @@ def test_c3_f15_tg_search_discloses_cpu_fallback_reason_across_matches_count_and
         routing_lines = [line for line in plain_out.splitlines() if line.startswith("Routing: ")]
         assert len(routing_lines) == 1, plain_out
         routing_line = routing_lines[0]
-        assert "fallback_reason=" in routing_line
-        assert "CPU backend" in routing_line
-        assert str(file_a) in routing_line
+        assert (
+            "fallback_reason=native backend failed (BackendExecutionError); "
+            "retried on the CPU backend" in routing_line
+        )
+        assert "ValueError" not in routing_line
+        assert str(file_a) not in routing_line
         assert str(file_b) not in routing_line
         assert "\n" not in routing_line
         assert "tensor-grep-mcp-scan-" not in routing_line
@@ -1433,22 +1442,20 @@ def test_c3_b4_r3_sanitize_mcp_fallback_reason_fail_closed_allowlist_and_wire(
 
     generic = "backend fallback occurred (see server logs for detail)"
 
-    # 1. Fail-closed on marker-free credential and spoofed/outside CPU-fallback shapes
+    # 1. Fail-closed on marker-free credential; strip untrusted path/credential from CPU-fallback shapes
     assert sanitize_mcp_fallback_reason("tenant alpha credential sk_live_123456789") == generic
-    assert (
-        sanitize_mcp_fallback_reason(
-            "native backend failed on tenant alpha credential sk_live_123456789 "
-            "(RuntimeError); retried on the CPU backend"
-        )
-        == generic
-    )
-    assert (
-        sanitize_mcp_fallback_reason(
-            r"native backend failed on C:\outside\secret.txt "
-            "(RuntimeError); retried on the CPU backend"
-        )
-        == generic
-    )
+    for poisoned_cpu_reason in (
+        "native backend failed on tenant alpha credential sk_live_123456789 "
+        "(RuntimeError); retried on the CPU backend",
+        r"native backend failed on C:\outside\secret.txt "
+        "(RuntimeError); retried on the CPU backend",
+    ):
+        sanitized_cpu = sanitize_mcp_fallback_reason(poisoned_cpu_reason)
+        assert sanitized_cpu == "native backend failed (RuntimeError); retried on the CPU backend"
+        assert "sk_live_123456789" not in sanitized_cpu
+        assert "tenant alpha" not in sanitized_cpu
+        assert "outside" not in sanitized_cpu
+        assert "secret.txt" not in sanitized_cpu
 
     # 2. Documented safe producer strings are preserved verbatim
     safe_reasons = [
@@ -1471,10 +1478,15 @@ def test_c3_b4_r3_sanitize_mcp_fallback_reason_fail_closed_allowlist_and_wire(
         "CyBERT model returned invalid logits (ValueError)",
         "CyBERT model returned non-numeric logits (TypeError)",
         "native ripgrep passthrough failed (RuntimeError); limit/sort flags may not be honored by the Python fallback",
-        f"native backend failed on {sample} (BackendExecutionError); retried on the CPU backend",
     ]
     for reason in safe_reasons:
         assert sanitize_mcp_fallback_reason(reason) == reason
+    assert (
+        sanitize_mcp_fallback_reason(
+            f"native backend failed on {sample} (BackendExecutionError); retried on the CPU backend"
+        )
+        == "native backend failed (BackendExecutionError); retried on the CPU backend"
+    )
 
     for raw_reason, expected_reason in (
         (
@@ -1597,7 +1609,22 @@ def test_c3_b4_r4_sanitize_mcp_fallback_reason_strips_untrusted_captures_and_can
         (
             f"native backend failed on {confined_file} (sk_live_123456789); "
             "retried on the CPU backend",
-            f"native backend failed on {confined_file}; retried on the CPU backend",
+            "native backend failed; retried on the CPU backend",
+        ),
+        (
+            f"native backend failed on {tmp_path / 'sk_live_123456789'} (RuntimeError); "
+            "retried on the CPU backend",
+            "native backend failed (RuntimeError); retried on the CPU backend",
+        ),
+        (
+            "native backend failed on tenant alpha credential sk_live_123456789 "
+            "(RuntimeError); retried on the CPU backend",
+            "native backend failed (RuntimeError); retried on the CPU backend",
+        ),
+        (
+            r"native backend failed on C:\outside\secret.txt "
+            "(RuntimeError); retried on the CPU backend",
+            "native backend failed (RuntimeError); retried on the CPU backend",
         ),
     ]
     for raw_reason, expected in bypass_cases:
@@ -1608,6 +1635,10 @@ def test_c3_b4_r4_sanitize_mcp_fallback_reason_strips_untrusted_captures_and_can
         assert "123456789" not in sanitized
         assert "999999999" not in sanitized
         assert "raw detail" not in sanitized
+        assert str(tmp_path) not in sanitized
+        assert "tenant alpha" not in sanitized
+        assert "outside" not in sanitized
+        assert "secret.txt" not in sanitized
 
     # Positive controls: trusted exception classes reconstruct cleanly
     trusted_cases = [
@@ -1637,21 +1668,20 @@ def test_c3_b4_r4_sanitize_mcp_fallback_reason_strips_untrusted_captures_and_can
         (
             f"native backend failed on {confined_file} (BackendExecutionError); "
             "retried on the CPU backend",
-            f"native backend failed on {confined_file} (BackendExecutionError); "
-            "retried on the CPU backend",
+            "native backend failed (BackendExecutionError); retried on the CPU backend",
         ),
     ]
     for raw_reason, expected in trusted_cases:
         assert sanitize_mcp_fallback_reason(raw_reason) == expected
 
-    # Traversal-bearing path in CPU-fallback reason must fail closed to generic
+    # Traversal-bearing path in CPU-fallback reason must also strip the path completely
     traversal_path = f"{tmp_path}/../{tmp_path.name}/app.log"
-    assert (
-        sanitize_mcp_fallback_reason(
-            f"native backend failed on {traversal_path} (RuntimeError); retried on the CPU backend"
-        )
-        == "backend fallback occurred (see server logs for detail)"
+    sanitized_traversal = sanitize_mcp_fallback_reason(
+        f"native backend failed on {traversal_path} (RuntimeError); retried on the CPU backend"
     )
+    assert sanitized_traversal == "native backend failed (RuntimeError); retried on the CPU backend"
+    assert ".." not in sanitized_traversal
+    assert str(tmp_path) not in sanitized_traversal
 
 
 def test_c3_b4_r4_mcp_wire_strips_allowlist_shaped_fallback_credentials(
@@ -1678,7 +1708,12 @@ def test_c3_b4_r4_mcp_wire_strips_allowlist_shaped_fallback_credentials(
         (
             f"native backend failed on {confined_file} (sk_live_123456789); "
             "retried on the CPU backend",
-            f"native backend failed on {confined_file}; retried on the CPU backend",
+            "native backend failed; retried on the CPU backend",
+        ),
+        (
+            f"native backend failed on {tmp_path / 'sk_live_123456789'} (RuntimeError); "
+            "retried on the CPU backend",
+            "native backend failed (RuntimeError); retried on the CPU backend",
         ),
     ]
 
