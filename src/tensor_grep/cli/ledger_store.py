@@ -99,11 +99,12 @@ this slice -- ``record``/``find`` are explicit-invoke only.
 
 from __future__ import annotations
 
+import contextlib
 import hmac
 import json
 import os
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
@@ -1115,17 +1116,20 @@ def _load_findings_index(root: Path) -> list[dict[str, Any]]:
     return [entry for entry in payload if isinstance(entry, dict)]
 
 
-def _write_findings_index(root: Path, records: list[dict[str, Any]]) -> None:
+def _write_findings_index(
+    root: Path, records: list[dict[str, Any]], *, encoded: bytes | None = None
+) -> None:
     # atomic_write_bytes (and, transitively, index_lock's own lock_path.parent.mkdir) is the
     # ONLY thing that creates .tensor-grep/ledger/findings/ -- `find_findings` never does,
     # keeping a repo default-inert until the first `tg ledger record` (mirrors claims exactly).
     index_path = _findings_index_path(root)
-    encoded = _serialize_bounded_json(
-        records,
-        max_bytes=_MAX_INDEX_FILE_BYTES,
-        description=f"Findings index at {index_path}",
-        error_cls=LedgerIndexTooLargeError,
-    )
+    if encoded is None:
+        encoded = _serialize_bounded_json(
+            records,
+            max_bytes=_MAX_INDEX_FILE_BYTES,
+            description=f"Findings index at {index_path}",
+            error_cls=LedgerIndexTooLargeError,
+        )
     atomic_write_bytes(index_path, encoded)
 
 
@@ -1147,11 +1151,17 @@ def _finding_is_fresh(finding_revision: Any, current_revision: dict[str, Any]) -
     return finding_revision_matches(finding_revision, current_revision)
 
 
-def _distinct_blob_bytes(root: Path, records: list[dict[str, Any]]) -> int:
+def _distinct_blob_bytes(
+    root: Path,
+    records: list[dict[str, Any]],
+    *,
+    pending_blob_sizes: Mapping[str, int] | None = None,
+) -> int:
     """Sum of on-disk sizes for the DISTINCT `receipt_sha256` values referenced by `records` --
     a blob shared (dedup'd) by two findings counts once, not twice. A blob that is referenced
-    but missing/unreadable contributes 0 rather than raising -- eviction accounting must never
-    itself become a fail-closed surface; `find_findings` is what raises on a missing blob.
+    but missing/unreadable contributes 0 (or its pending byte size before write) rather than
+    raising -- eviction accounting must never itself become a fail-closed surface; `find_findings`
+    is what raises on a missing blob.
     Skips (never `.stat()`s) an entry whose `receipt_sha256` is not `_valid_sha256_hex` -- same
     path-traversal concern `_verify_finding_blob` guards against, applied here so a
     hand-tampered index can't redirect this accounting `.stat()` outside `findings/blobs/`
@@ -1172,7 +1182,8 @@ def _distinct_blob_bytes(root: Path, records: list[dict[str, Any]]) -> int:
         try:
             total += _blob_path(root, sha).stat().st_size
         except OSError:
-            pass
+            if pending_blob_sizes is not None and sha in pending_blob_sizes:
+                total += pending_blob_sizes[sha]
     return total
 
 
@@ -1182,6 +1193,7 @@ def _evict_findings_over_cap(
     *,
     max_records: int | None = None,
     max_total_blob_bytes: int | None = None,
+    pending_blob_sizes: Mapping[str, int] | None = None,
 ) -> list[dict[str, Any]]:
     """Oldest-`created_at`-first eviction under TWO independent bounds (mirrors claims'
     `_evict_oldest_over_cap` for the count cap; adds a dedup-aware byte cap on top, since a
@@ -1207,7 +1219,11 @@ def _evict_findings_over_cap(
     ordered = sorted(records, key=lambda entry: str(entry.get("created_at", "")))
     if len(ordered) > effective_max_records:
         ordered = ordered[-effective_max_records:]
-    while ordered and _distinct_blob_bytes(root, ordered) > effective_max_bytes:
+    while (
+        ordered
+        and _distinct_blob_bytes(root, ordered, pending_blob_sizes=pending_blob_sizes)
+        > effective_max_bytes
+    ):
         ordered.pop(0)
     return ordered
 
@@ -1342,20 +1358,32 @@ def record_finding(
 
     index_path = _findings_index_path(root)
     with index_lock(index_path):
-        blob_path = _blob_path(root, artifact_sha256)
-        if not blob_path.exists():
-            # Content-addressed: identical bytes always land at the identical path, so this is
-            # idempotent by construction. The existence check is a pure write-avoidance
-            # optimization (skip a redundant fsync'd rewrite of bytes already on disk); it is
-            # not required for correctness. Safe under concurrent writers to the SAME root
-            # because this whole block runs under `index_lock`, serializing with every other
-            # record/GC on this root.
-            atomic_write_bytes(blob_path, raw_bytes)
         existing = _load_findings_index(root)
         live = _prune_expired(existing, now=now)
         live.append(record.to_dict())
-        live = _evict_findings_over_cap(root, live)
-        _write_findings_index(root, live)
+        live = _evict_findings_over_cap(
+            root, live, pending_blob_sizes={artifact_sha256: len(raw_bytes)}
+        )
+        index_bytes = _serialize_bounded_json(
+            live,
+            max_bytes=_MAX_INDEX_FILE_BYTES,
+            description=f"Findings index at {index_path}",
+            error_cls=LedgerIndexTooLargeError,
+        )
+        blob_path = _blob_path(root, artifact_sha256)
+        blob_created = False
+        if not blob_path.exists() and any(
+            entry.get("receipt_sha256") == artifact_sha256 for entry in live
+        ):
+            atomic_write_bytes(blob_path, raw_bytes)
+            blob_created = True
+        try:
+            _write_findings_index(root, live, encoded=index_bytes)
+        except BaseException:
+            if blob_created:
+                with contextlib.suppress(OSError):
+                    blob_path.unlink(missing_ok=True)
+            raise
         _gc_orphaned_blobs(root, live)
 
     return {"finding": record.to_dict()}
