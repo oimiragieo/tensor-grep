@@ -1006,6 +1006,67 @@ def test_standalone_checkpoint_id_unknown_id_fails_closed(git_repo: Path) -> Non
     assert rollback["reason"]
 
 
+@requires_checkpoint_creation
+def test_build_evidence_receipt_uses_checkpoint_id_fallback_when_manifest_lacks_checkpoint(
+    git_repo: Path, tmp_path: Path
+) -> None:
+    from tensor_grep.cli.checkpoint_store import create_checkpoint
+
+    ckpt = create_checkpoint(str(git_repo))
+    manifest_path = _write_json(
+        tmp_path / "manifest.json",
+        {"files": ["sample.py"], "applied_edit_ids": ["e1"], "plan_total_edits": 1},
+    )
+
+    receipt = evidence_receipt.build_evidence_receipt(
+        git_repo, manifest_path=manifest_path, checkpoint_id=ckpt.checkpoint_id
+    )
+
+    changes = receipt["changes"]
+    assert changes["status"] == "present"
+    assert changes["files"] == ["sample.py"]
+    rollback = changes["rollback"]
+    assert rollback["status"] == "present"
+    assert rollback["checkpoint_id"] == ckpt.checkpoint_id
+    assert rollback["undo_argv"] == ["tg", "checkpoint", "undo", ckpt.checkpoint_id, str(git_repo)]
+
+
+@requires_checkpoint_creation
+def test_build_evidence_receipt_manifest_checkpoint_takes_precedence_over_fallback(
+    git_repo: Path, tmp_path: Path
+) -> None:
+    from tensor_grep.cli.checkpoint_store import create_checkpoint
+
+    ckpt = create_checkpoint(str(git_repo))
+    manifest_path = _write_json(tmp_path / "manifest.json", _sample_manifest())
+
+    receipt = evidence_receipt.build_evidence_receipt(
+        git_repo, manifest_path=manifest_path, checkpoint_id=ckpt.checkpoint_id
+    )
+
+    rollback = receipt["changes"]["rollback"]
+    assert rollback["status"] == "present"
+    assert rollback["checkpoint_id"] == "ckpt-abc123"
+
+
+def test_build_evidence_receipt_missing_fallback_checkpoint_reports_unavailable(
+    git_repo: Path, tmp_path: Path
+) -> None:
+    manifest_path = _write_json(
+        tmp_path / "manifest.json",
+        {"files": ["sample.py"], "applied_edit_ids": ["e1"], "plan_total_edits": 1},
+    )
+
+    receipt = evidence_receipt.build_evidence_receipt(
+        git_repo, manifest_path=manifest_path, checkpoint_id="ckpt-missing"
+    )
+
+    rollback = receipt["changes"]["rollback"]
+    assert rollback["status"] == "unavailable"
+    assert "manifest has no checkpoint block" not in rollback["reason"]
+    assert "ckpt-missing" in rollback["reason"]
+
+
 # ---------------------------------------------------------------------------
 # GAP 2: caller-supplied agent/model/cost metadata -- never invented.
 # ---------------------------------------------------------------------------

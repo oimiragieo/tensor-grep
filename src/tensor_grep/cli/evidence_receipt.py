@@ -798,6 +798,8 @@ def _changes_block(
     checkpoint = _as_dict(manifest.get("checkpoint"))
     if checkpoint is not None:
         block["rollback"] = _rollback_block_from_checkpoint_summary(checkpoint)
+    elif checkpoint_id and checkpoint_id.strip():
+        block["rollback"] = _rollback_block_from_checkpoint_id(checkpoint_id.strip(), root)
     else:
         block["rollback"] = {
             "status": "unavailable",
