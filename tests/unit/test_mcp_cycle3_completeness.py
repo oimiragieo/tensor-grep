@@ -1,13 +1,16 @@
-"""Cycle 3 completeness regression tests for MCP AST routing (C3-F13 / B4.1)."""
+"""Cycle 3 completeness regression tests for MCP AST routing and fallback disclosure (C3-F13 / C3-F15)."""
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
+from unittest.mock import MagicMock
 
 from tensor_grep.backends.ast_backend import AstBackend
 from tensor_grep.backends.base import BackendExecutionError
+from tensor_grep.backends.cpu_backend import CPUBackend
 from tensor_grep.cli import mcp_search_bounds, mcp_server
+from tensor_grep.cli.mcp.query import _merge_runtime_routing
 from tensor_grep.core.config import SearchConfig
 from tensor_grep.core.pipeline import Pipeline
 from tensor_grep.core.result import MatchLine, SearchResult
@@ -328,3 +331,144 @@ def test_c3_f14_tg_ast_search_plain_text_complete_control(tmp_path: Path, monkey
     assert "def ok(): pass" in out_match
     assert "Search result is incomplete" not in out_match
     assert mcp_search_bounds.mcp_plain_search_output_is_incomplete(out_match) is False
+
+
+def test_c3_f15_tg_search_discloses_cpu_fallback_reason_across_matches_count_and_empty(
+    tmp_path: Path, monkeypatch
+) -> None:
+    file_a = tmp_path / "a.log"
+    file_b = tmp_path / "b.log"
+    file_a.write_text("needle one\n", encoding="utf-8")
+    file_b.write_text("needle two\n", encoding="utf-8")
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+    class _FailingNativeBackend:
+        def search(self, file_path: str, pattern: str, config=None) -> SearchResult:
+            raise BackendExecutionError("native panic")
+
+    class _StubPipeline:
+        def __init__(self, config=None) -> None:
+            self.selected_backend_name = "RustCoreBackend"
+            self.selected_backend_reason = "native_cpu_selected"
+            self.selected_gpu_device_ids: list[int] = []
+            self.selected_gpu_chunk_plan_mb: list[tuple[int, int]] = []
+            self.fallback_reason = None
+
+        def get_backend(self) -> _FailingNativeBackend:
+            return _FailingNativeBackend()
+
+    orig_walk = mcp_server.DirectoryScanner.walk
+    monkeypatch.setattr(
+        mcp_server.DirectoryScanner,
+        "walk",
+        lambda self, path_str: iter(sorted(orig_walk(self, path_str))),
+    )
+    monkeypatch.setattr(mcp_server, "Pipeline", _StubPipeline)
+
+    cases = (
+        ("needle", False),
+        ("needle", True),
+        ("absent_pattern", False),
+    )
+    for pattern, count_matches in cases:
+        raw_json = mcp_server.tg_search(
+            pattern,
+            str(tmp_path),
+            count_matches=count_matches,
+            structured_json=True,
+        )
+        payload = json.loads(raw_json)
+        routing = payload["routing"]
+        assert "fallback_reason" in routing, payload
+        reason = routing["fallback_reason"]
+        assert "BackendExecutionError" in reason
+        assert "CPU backend" in reason
+        assert str(file_a) in reason
+        assert str(file_b) not in reason
+        assert "tensor-grep-mcp-scan-" not in reason
+        assert "native panic" not in reason
+
+        plain_out = mcp_server.tg_search(
+            pattern,
+            str(tmp_path),
+            count_matches=count_matches,
+            structured_json=False,
+        )
+        routing_lines = [line for line in plain_out.splitlines() if line.startswith("Routing: ")]
+        assert len(routing_lines) == 1, plain_out
+        routing_line = routing_lines[0]
+        assert "fallback_reason=" in routing_line
+        assert "CPU backend" in routing_line
+        assert str(file_a) in routing_line
+        assert str(file_b) not in routing_line
+        assert "\n" not in routing_line
+        assert "tensor-grep-mcp-scan-" not in routing_line
+        assert "tensor-grep-mcp-scan-" not in plain_out
+
+
+def test_c3_f15_tg_search_non_fallback_omits_fallback_reason_key_and_text(
+    tmp_path: Path, monkeypatch
+) -> None:
+    (tmp_path / "a.log").write_text("needle one\n", encoding="utf-8")
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+    class _CpuOnlyPipeline:
+        def __init__(self, config=None) -> None:
+            self.selected_backend_name = "CPUBackend"
+            self.selected_backend_reason = "cpu_selected"
+            self.selected_gpu_device_ids: list[int] = []
+            self.selected_gpu_chunk_plan_mb: list[tuple[int, int]] = []
+            self.fallback_reason = None
+
+        def get_backend(self) -> CPUBackend:
+            return CPUBackend()
+
+    for use_stub in (True, False):
+        with monkeypatch.context() as m:
+            if use_stub:
+                m.setattr(mcp_server, "Pipeline", _CpuOnlyPipeline)
+            for count_matches in (False, True):
+                for pattern in ("needle", "absent_pattern"):
+                    payload = json.loads(
+                        mcp_server.tg_search(
+                            pattern,
+                            str(tmp_path),
+                            count_matches=count_matches,
+                            structured_json=True,
+                        )
+                    )
+                    assert "fallback_reason" not in payload["routing"], payload
+
+                    plain_out = mcp_server.tg_search(
+                        pattern,
+                        str(tmp_path),
+                        count_matches=count_matches,
+                        structured_json=False,
+                    )
+                    assert "fallback_reason=" not in plain_out, plain_out
+
+
+def test_c3_f15_merge_runtime_routing_preserves_first_fallback_and_ignores_non_str() -> None:
+    all_results = SearchResult(matches=[], total_files=0, total_matches=0)
+    mock_result = SearchResult(matches=[], total_files=0, total_matches=0)
+    mock_result.fallback_reason = MagicMock()  # type: ignore[assignment]
+    _merge_runtime_routing(all_results, mock_result)
+    assert all_results.fallback_reason is None
+
+    first_result = SearchResult(
+        matches=[],
+        total_files=0,
+        total_matches=0,
+        fallback_reason="first fallback reason",
+    )
+    second_result = SearchResult(
+        matches=[],
+        total_files=0,
+        total_matches=0,
+        fallback_reason="second fallback reason",
+    )
+    _merge_runtime_routing(all_results, first_result)
+    _merge_runtime_routing(all_results, second_result)
+    assert all_results.fallback_reason == "first fallback reason"

@@ -161,7 +161,7 @@
   },
   {
     "module": "cli/mcp/query.py",
-    "lineno": 260,
+    "lineno": 342,
     "enclosing_symbol": "tg_find",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -171,7 +171,7 @@
   },
   {
     "module": "cli/mcp/query.py",
-    "lineno": 521,
+    "lineno": 650,
     "enclosing_symbol": "tg_search",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -271,7 +271,7 @@
   },
   {
     "module": "cli/mcp/query.py",
-    "lineno": 1233,
+    "lineno": 1434,
     "enclosing_symbol": "tg_query",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1701,7 +1701,7 @@
   },
   {
     "module": "cli/mcp/query.py",
-    "lineno": 263,
+    "lineno": 394,
     "enclosing_symbol": "tg_find",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1711,7 +1711,7 @@
   },
   {
     "module": "cli/mcp/query.py",
-    "lineno": 526,
+    "lineno": 702,
     "enclosing_symbol": "tg_search",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1781,7 +1781,7 @@
   },
   {
     "module": "cli/mcp/query.py",
-    "lineno": 1336,
+    "lineno": 1438,
     "enclosing_symbol": "tg_query",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
@@ -3251,7 +3251,7 @@
   },
   {
     "module": "cli/mcp/query.py",
-    "lineno": 280,
+    "lineno": 474,
     "enclosing_symbol": "tg_find",
     "handler_index_within_symbol": 2,
     "category": "INTENTIONAL-BOUNDARY",
@@ -3261,7 +3261,7 @@
   },
   {
     "module": "cli/mcp/query.py",
-    "lineno": 586,
+    "lineno": 1134,
     "enclosing_symbol": "tg_search",
     "handler_index_within_symbol": 2,
     "category": "INTENTIONAL-BOUNDARY",
@@ -3271,7 +3271,7 @@
   },
   {
     "module": "cli/mcp/query.py",
-    "lineno": 589,
+    "lineno": 1136,
     "enclosing_symbol": "tg_search",
     "handler_index_within_symbol": 3,
     "category": "INTENTIONAL-BOUNDARY",

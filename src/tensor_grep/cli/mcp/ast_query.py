@@ -30,6 +30,7 @@ from tensor_grep.cli.mcp.query import (
     _mark_workspace_root_receipt_failure,
     _merge_count_metadata,
     _merge_runtime_routing,
+    _normalize_fallback_reason,
     _routing_payload,
     _routing_summary,
     _workspace_root_receipt_for,
@@ -209,7 +210,9 @@ def tg_ast_search(
         all_results.routing_gpu_chunk_plan_mb = list(
             getattr(pipeline, "selected_gpu_chunk_plan_mb", []) or []
         )
-        all_results.fallback_reason = getattr(pipeline, "fallback_reason", None)
+        all_results.fallback_reason = _normalize_fallback_reason(
+            getattr(pipeline, "fallback_reason", None)
+        )
         try:
             # H3: apply tg_search's walk/deadline safeguards to the private copy; no
             # path-based probe is allowed after confinement has released its handles.

@@ -199,6 +199,9 @@ def remap_search_result_paths(result: Any, path_map: dict[str, str]) -> Any:
     incomplete_reason = getattr(result, "incomplete_reason", None)
     if isinstance(incomplete_reason, str) and normalized_map:
         result.incomplete_reason = _remap_embedded_snapshot_paths(incomplete_reason, normalized_map)
+    fallback_reason = getattr(result, "fallback_reason", None)
+    if isinstance(fallback_reason, str) and normalized_map:
+        result.fallback_reason = _remap_embedded_snapshot_paths(fallback_reason, normalized_map)
     return result
 
 

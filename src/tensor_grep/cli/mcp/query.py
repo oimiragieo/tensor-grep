@@ -107,8 +107,15 @@ _FIND_ROUTING_BACKEND = "HybridRank"
 _FIND_ROUTING_REASON = "tg-find"
 
 
+def _normalize_fallback_reason(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    normalized = value.strip()
+    return normalized or None
+
+
 def _routing_summary(result: SearchResult) -> str:
-    return (
+    summary = (
         "Routing: "
         f"backend={result.routing_backend or 'unknown'} "
         f"reason={result.routing_reason or 'unknown'} "
@@ -117,10 +124,15 @@ def _routing_summary(result: SearchResult) -> str:
         f"distributed={result.routing_distributed} "
         f"workers={result.routing_worker_count}"
     )
+    reason = _normalize_fallback_reason(getattr(result, "fallback_reason", None))
+    if reason is not None:
+        single_line = " ".join(reason.splitlines()).strip()
+        summary = f"{summary} fallback_reason={single_line}"
+    return summary
 
 
 def _routing_payload(result: SearchResult) -> dict[str, object]:
-    return {
+    payload: dict[str, object] = {
         "backend": result.routing_backend or "unknown",
         "reason": result.routing_reason or "unknown",
         "gpu_device_ids": result.routing_gpu_device_ids,
@@ -128,6 +140,10 @@ def _routing_payload(result: SearchResult) -> dict[str, object]:
         "distributed": result.routing_distributed,
         "workers": result.routing_worker_count,
     }
+    reason = _normalize_fallback_reason(getattr(result, "fallback_reason", None))
+    if reason is not None:
+        payload["fallback_reason"] = reason
+    return payload
 
 
 def _selected_gpu_execution_defaults(
@@ -144,8 +160,10 @@ def _selected_gpu_execution_defaults(
 
 def _merge_runtime_routing(all_results: SearchResult, result: SearchResult) -> None:
     merge_runtime_routing(all_results, result)
-    if result.fallback_reason is not None:
-        all_results.fallback_reason = result.fallback_reason
+    if _normalize_fallback_reason(all_results.fallback_reason) is None:
+        reason = _normalize_fallback_reason(getattr(result, "fallback_reason", None))
+        if reason is not None:
+            all_results.fallback_reason = reason
 
 
 def _merge_count_metadata(all_results: SearchResult, result: SearchResult) -> None:
@@ -607,7 +625,9 @@ def tg_search(
         all_results.routing_gpu_chunk_plan_mb = list(
             getattr(pipeline, "selected_gpu_chunk_plan_mb", []) or []
         )
-        all_results.fallback_reason = getattr(pipeline, "fallback_reason", None)
+        all_results.fallback_reason = _normalize_fallback_reason(
+            getattr(pipeline, "fallback_reason", None)
+        )
         scan_limit_payload: dict[str, Any] | None = None
         try:
             from tensor_grep.backends.ripgrep_backend import RipgrepBackend
@@ -650,9 +670,14 @@ def tg_search(
                             path=path,
                             structured_json=structured_json,
                         )
+                pipeline_fallback_reason = all_results.fallback_reason
                 all_results = backend.search(str(scan_path), search_pattern, config=config)
                 all_results.routing_backend = all_results.routing_backend or selected_backend_name
                 all_results.routing_reason = all_results.routing_reason or selected_backend_reason
+                all_results.fallback_reason = (
+                    _normalize_fallback_reason(all_results.fallback_reason)
+                    or pipeline_fallback_reason
+                )
             else:
                 # H3 : before PR #400's fix landed here, this walk had
                 # NO per-file wall-clock deadline, no BackendExecutionError fallback, and no
