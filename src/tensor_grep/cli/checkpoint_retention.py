@@ -287,38 +287,22 @@ def resolve_latest_checkpoint_impl(path: str = ".") -> Any:
     )
 
 
-def load_evicted_checkpoint_ids(root: Path) -> set[str]:
-    """Load durable evicted checkpoint IDs, failing closed if storage or tombstone is corrupt."""
+def load_evicted_checkpoint_ids(root: Path, *, parent_fd: int | None = None) -> set[str]:
+    """Load durable evicted checkpoint IDs via confined no-follow I/O; fail closed on errors."""
     from tensor_grep.cli.checkpoint_store import CheckpointCorruptError, _checkpoint_storage_dir
+    from tensor_grep.io.confined import read_confined
 
     if not validate_checkpoint_storage_confined(root):
         raise CheckpointCorruptError(f"checkpoint storage is not confined under {root}")
     tombstone_path = _checkpoint_storage_dir(root) / _EVICTED_TOMBSTONE_FILE
-    if not os.path.lexists(tombstone_path):
-        return set()
     try:
-        info = tombstone_path.lstat()
-        reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or stat.S_ISLNK(info.st_mode)
-            or bool(getattr(info, "st_file_attributes", 0) & reparse)
-        ):
-            raise CheckpointCorruptError(
-                f"eviction tombstone is not a regular confined file: {tombstone_path}"
-            )
-        with tombstone_path.open("rb") as handle:
-            raw = handle.read(_MAX_TOMBSTONE_BYTES + 1)
-    except CheckpointCorruptError:
-        raise
+        raw = read_confined(root, tombstone_path, _MAX_TOMBSTONE_BYTES, parent_fd=parent_fd)
+    except FileNotFoundError:
+        return set()
     except OSError as exc:
         raise CheckpointCorruptError(
-            f"eviction tombstone could not be read: {tombstone_path} ({exc})"
+            f"eviction tombstone could not be read safely: {tombstone_path} ({exc})"
         ) from exc
-    if len(raw) > _MAX_TOMBSTONE_BYTES:
-        raise CheckpointCorruptError(
-            f"eviction tombstone exceeds {_MAX_TOMBSTONE_BYTES}-byte limit: {tombstone_path}"
-        )
     try:
         payload = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -345,7 +329,7 @@ def record_evicted_checkpoint_ids(
         return
     if not validate_checkpoint_storage_confined(root):
         raise OSError(f"checkpoint storage is not confined under {root}")
-    merged = sorted(load_evicted_checkpoint_ids(root) | new_ids)
+    merged = sorted(load_evicted_checkpoint_ids(root, parent_fd=parent_fd) | new_ids)
     tombstone_path = _checkpoint_storage_dir(root) / _EVICTED_TOMBSTONE_FILE
     data = json.dumps(merged, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     if len(data) > _MAX_TOMBSTONE_BYTES:
@@ -358,7 +342,7 @@ def record_evicted_checkpoint_ids(
 def commit_rebuilt_index(root: Path, records: list[CheckpointRecord]) -> Path | None:
     """Write a rebuilt index under lock only if index.json is still absent, applying retention."""
     from tensor_grep.cli._index_lock import atomic_write_bytes_confined
-    from tensor_grep.cli.checkpoint_store import _index_path, index_lock
+    from tensor_grep.cli.checkpoint_store import CheckpointCorruptError, _index_path, index_lock
 
     index_path = _index_path(root)
     with index_lock(index_path, root=root) as parent_fd:
@@ -366,10 +350,19 @@ def commit_rebuilt_index(root: Path, records: list[CheckpointRecord]) -> Path | 
             return None
         if index_path.exists():
             return index_path
-        retained = _prune_checkpoint_records(root, records)
+        try:
+            evicted_before = load_evicted_checkpoint_ids(root, parent_fd=parent_fd)
+        except CheckpointCorruptError:
+            return None
+        live_records = [record for record in records if record.checkpoint_id not in evicted_before]
+        if not live_records:
+            return None
+        retained = _prune_checkpoint_records(root, live_records)
         retained_ids = {record.checkpoint_id for record in retained}
         evicted_ids = [
-            record.checkpoint_id for record in records if record.checkpoint_id not in retained_ids
+            record.checkpoint_id
+            for record in live_records
+            if record.checkpoint_id not in retained_ids
         ]
         if evicted_ids:
             record_evicted_checkpoint_ids(root, evicted_ids, parent_fd=parent_fd)

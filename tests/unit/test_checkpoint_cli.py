@@ -1601,3 +1601,196 @@ def test_tombstone_write_failure_aborts_before_exposing_pruned_index(
 
     assert checkpoint_store._index_path(root).read_bytes() == initial_index_bytes
     assert [r.checkpoint_id for r in checkpoint_store._load_index(root)] == [ckpt_1.checkpoint_id]
+
+
+@requires_checkpoint_creation
+def test_load_evicted_tombstone_fails_closed_on_permission_denied_and_external_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensor_grep.cli import checkpoint_retention, checkpoint_store
+    from tensor_grep.io import confined
+
+    fresh_root = tmp_path / "fresh_project"
+    fresh_root.mkdir()
+    assert checkpoint_retention.load_evicted_checkpoint_ids(fresh_root) == set()
+
+    root = tmp_path / "project"
+    root.mkdir()
+    sample = root / "sample.py"
+    sample.write_text("v1 = 1\n", encoding="utf-8")
+
+    checkpoint_store.create_checkpoint(str(root))
+    checkpoint_store._index_path(root).unlink()
+    tombstone_path = (
+        checkpoint_store._checkpoint_storage_dir(root)
+        / checkpoint_retention._EVICTED_TOMBSTONE_FILE
+    )
+    tombstone_path.write_text('["ckpt-1"]', encoding="utf-8")
+
+    real_lstat = os.lstat
+    real_read_confined = confined.read_confined
+
+    def _deny_lstat(
+        path: os.PathLike[str] | str, *args: object, **kwargs: object
+    ) -> os.stat_result:
+        if Path(path) == tombstone_path:
+            raise PermissionError(13, "Access is denied", str(path))
+        return real_lstat(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    def _deny_read_confined(target_root: Path, path: Path, limit: int, **kwargs: object) -> bytes:
+        if Path(path) == tombstone_path:
+            raise PermissionError(13, "Access is denied", str(path))
+        return real_read_confined(target_root, path, limit, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "lstat", _deny_lstat)
+    monkeypatch.setattr(confined, "read_confined", _deny_read_confined)
+
+    with pytest.raises(checkpoint_store.CheckpointCorruptError):
+        checkpoint_retention.load_evicted_checkpoint_ids(root)
+    assert checkpoint_store._rebuild_index_from_checkpoint_metadata(root) is None
+    assert not checkpoint_store._index_path(root).exists()
+
+    monkeypatch.undo()
+
+    # Simulate a TOCTOU swap / linked tombstone detected by confined no-follow read.
+    tombstone_path.write_text("[]", encoding="utf-8")
+
+    def _linked_read_confined(target_root: Path, path: Path, limit: int, **kwargs: object) -> bytes:
+        if Path(path) == tombstone_path:
+            raise OSError("linked")
+        return real_read_confined(target_root, path, limit, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(confined, "read_confined", _linked_read_confined)
+
+    with pytest.raises(checkpoint_store.CheckpointCorruptError):
+        checkpoint_retention.load_evicted_checkpoint_ids(root)
+    assert checkpoint_store._rebuild_index_from_checkpoint_metadata(root) is None
+    assert not checkpoint_store._index_path(root).exists()
+
+    monkeypatch.undo()
+
+    external = tmp_path / "external_tombstone.json"
+    external.write_text("[]", encoding="utf-8")
+    tombstone_path.unlink()
+    try:
+        os.symlink(external, tombstone_path)
+    except (OSError, NotImplementedError):
+        return
+    with pytest.raises(checkpoint_store.CheckpointCorruptError):
+        checkpoint_retention.load_evicted_checkpoint_ids(root)
+    assert checkpoint_store._rebuild_index_from_checkpoint_metadata(root) is None
+    assert not checkpoint_store._index_path(root).exists()
+
+
+@requires_checkpoint_creation
+def test_commit_rebuilt_index_reloads_tombstones_under_lock_preventing_stale_resurrection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensor_grep.cli import checkpoint_retention, checkpoint_store
+
+    root = tmp_path / "project"
+    root.mkdir()
+    sample = root / "sample.py"
+    sample.write_text("v1 = 1\n", encoding="utf-8")
+
+    ckpt_1 = checkpoint_store.create_checkpoint(str(root))
+    time.sleep(0.02)
+    sample.write_text("v2 = 2\n", encoding="utf-8")
+    ckpt_2 = checkpoint_store.create_checkpoint(str(root))
+
+    checkpoint_store._index_path(root).unlink()
+    assert not checkpoint_store._index_path(root).exists()
+
+    entered_commit = threading.Event()
+    allow_lock = threading.Event()
+    signaled = [False]
+    worker_errors: list[BaseException] = []
+    rebuilt_paths: list[Path | None] = []
+    real_index_lock = checkpoint_store.index_lock
+
+    def gated_index_lock(*args: object, **kwargs: object) -> object:
+        if not signaled[0]:
+            signaled[0] = True
+            entered_commit.set()
+            assert allow_lock.wait(timeout=5.0)
+        return real_index_lock(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(checkpoint_store, "index_lock", gated_index_lock)
+
+    def run_rebuild() -> None:
+        try:
+            rebuilt_paths.append(checkpoint_store._rebuild_index_from_checkpoint_metadata(root))
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            worker_errors.append(exc)
+
+    worker = threading.Thread(target=run_rebuild, daemon=True)
+    worker.start()
+    try:
+        assert entered_commit.wait(timeout=5.0)
+        checkpoint_retention.record_evicted_checkpoint_ids(root, [ckpt_1.checkpoint_id])
+    finally:
+        allow_lock.set()
+
+    worker.join(timeout=5.0)
+    assert not worker.is_alive()
+    assert not worker_errors
+    assert rebuilt_paths == [checkpoint_store._index_path(root)]
+    assert [r.checkpoint_id for r in checkpoint_store._load_index(root)] == [ckpt_2.checkpoint_id]
+
+
+@requires_checkpoint_creation
+def test_commit_rebuilt_index_returns_none_when_all_records_tombstoned_under_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensor_grep.cli import checkpoint_retention, checkpoint_store
+
+    root = tmp_path / "project"
+    root.mkdir()
+    sample = root / "sample.py"
+    sample.write_text("v1 = 1\n", encoding="utf-8")
+
+    ckpt_1 = checkpoint_store.create_checkpoint(str(root))
+    time.sleep(0.02)
+    sample.write_text("v2 = 2\n", encoding="utf-8")
+    ckpt_2 = checkpoint_store.create_checkpoint(str(root))
+
+    checkpoint_store._index_path(root).unlink()
+    assert not checkpoint_store._index_path(root).exists()
+
+    entered_commit = threading.Event()
+    allow_lock = threading.Event()
+    signaled = [False]
+    worker_errors: list[BaseException] = []
+    rebuilt_paths: list[Path | None] = []
+    real_index_lock = checkpoint_store.index_lock
+
+    def gated_index_lock(*args: object, **kwargs: object) -> object:
+        if not signaled[0]:
+            signaled[0] = True
+            entered_commit.set()
+            assert allow_lock.wait(timeout=5.0)
+        return real_index_lock(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(checkpoint_store, "index_lock", gated_index_lock)
+
+    def run_rebuild() -> None:
+        try:
+            rebuilt_paths.append(checkpoint_store._rebuild_index_from_checkpoint_metadata(root))
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            worker_errors.append(exc)
+
+    worker = threading.Thread(target=run_rebuild, daemon=True)
+    worker.start()
+    try:
+        assert entered_commit.wait(timeout=5.0)
+        checkpoint_retention.record_evicted_checkpoint_ids(
+            root, [ckpt_1.checkpoint_id, ckpt_2.checkpoint_id]
+        )
+    finally:
+        allow_lock.set()
+
+    worker.join(timeout=5.0)
+    assert not worker.is_alive()
+    assert not worker_errors
+    assert rebuilt_paths == [None]
+    assert not checkpoint_store._index_path(root).exists()
