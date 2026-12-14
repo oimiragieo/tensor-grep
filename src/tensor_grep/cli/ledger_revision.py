@@ -16,6 +16,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
+from tensor_grep.cli.process_containment import close_streams_bounded, spawn_contained
 from tensor_grep.cli.subprocess_policy import (
     deadline_capped_timeout_seconds,
     decode_diagnostic_output,
@@ -67,83 +68,140 @@ def _read_stream_bounded(
     return b"".join(chunks), overflowed
 
 
+def _check_deadline(deadline_monotonic: float) -> None:
+    if time.monotonic() >= deadline_monotonic:
+        raise _UnavailableError("ledger revision capture deadline exceeded")
+
+
 def _run_git_bytes(
     args: Sequence[str], *, timeout_seconds: float, max_stdout_bytes: int | None = None
 ) -> subprocess.CompletedProcess[bytes]:
     stdout_cap = _MAX_GIT_STDOUT_BYTES if max_stdout_bytes is None else max_stdout_bytes
     if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
         raise subprocess.TimeoutExpired(args, timeout_seconds)
-    proc = subprocess.Popen(
-        args,
+    deadline = time.monotonic() + timeout_seconds
+    cleanup_slice = min(0.25, timeout_seconds * 0.25)
+    exec_deadline = deadline - cleanup_slice
+    proc, containment = spawn_contained(
+        list(args),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        text=False,
     )
-    assert proc.stdout is not None and proc.stderr is not None
+    if proc.stdout is None or proc.stderr is None:
+        try:
+            containment.kill()
+            if proc.poll() is None:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+        finally:
+            containment.release()
+        raise _UnavailableError("contained git subprocess did not expose output pipes")
     stdout_result: list[tuple[bytes, bool]] = []
     stderr_result: list[tuple[bytes, bool]] = []
-    timed_out = False
+    timed_out = threading.Event()
+    stdout_overflow = threading.Event()
+    stderr_overflow = threading.Event()
     kill_lock = threading.Lock()
 
-    def _kill_proc() -> None:
+    def _remaining() -> float:
+        return max(0.0, deadline - time.monotonic())
+
+    def _kill_tree() -> None:
         with kill_lock:
+            containment.kill()
             if proc.poll() is None:
                 with contextlib.suppress(OSError):
                     proc.kill()
 
     def _on_timeout() -> None:
-        nonlocal timed_out
-        timed_out = True
-        _kill_proc()
+        timed_out.set()
+        _kill_tree()
+
+    def _on_stdout_overflow() -> None:
+        stdout_overflow.set()
+        _kill_tree()
+
+    def _on_stderr_overflow() -> None:
+        stderr_overflow.set()
+        _kill_tree()
 
     def _read_stdout() -> None:
-        stdout_result.append(_read_stream_bounded(proc.stdout, stdout_cap, _kill_proc))
+        stdout_result.append(_read_stream_bounded(proc.stdout, stdout_cap, _on_stdout_overflow))
 
     def _read_stderr() -> None:
-        stderr_result.append(_read_stream_bounded(proc.stderr, _MAX_GIT_STDERR_BYTES, _kill_proc))
+        stderr_result.append(
+            _read_stream_bounded(proc.stderr, _MAX_GIT_STDERR_BYTES, _on_stderr_overflow)
+        )
 
     stdout_thread = threading.Thread(target=_read_stdout, daemon=True)
     stderr_thread = threading.Thread(target=_read_stderr, daemon=True)
-    timer = threading.Timer(timeout_seconds, _on_timeout)
+    timer = threading.Timer(max(0.0, exec_deadline - time.monotonic()), _on_timeout)
     timer.daemon = True
-    child_deadline = time.monotonic() + timeout_seconds
     returncode: int | None = None
+    survivor_errors: list[str] = []
+    abandoned_streams: list[str] = []
+    close_errors: list[str] = []
     try:
         timer.start()
         stdout_thread.start()
         stderr_thread.start()
-        stdout_thread.join(timeout=max(0.0, child_deadline - time.monotonic()))
-        stderr_thread.join(timeout=max(0.0, child_deadline - time.monotonic()))
+        stdout_thread.join(timeout=max(0.0, exec_deadline - time.monotonic()))
+        stderr_thread.join(timeout=max(0.0, exec_deadline - time.monotonic()))
         if stdout_thread.is_alive() or stderr_thread.is_alive():
-            timed_out = True
-            _kill_proc()
-        elif not timed_out:
-            try:
-                returncode = proc.wait(timeout=max(0.05, child_deadline - time.monotonic()))
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                _kill_proc()
+            if not stdout_overflow.is_set() and not stderr_overflow.is_set():
+                timed_out.set()
+            _kill_tree()
+        elif not (timed_out.is_set() or stdout_overflow.is_set() or stderr_overflow.is_set()):
+            returncode = proc.poll()
+            if returncode is None:
+                try:
+                    returncode = proc.wait(timeout=max(0.0, exec_deadline - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    timed_out.set()
+                    _kill_tree()
     finally:
         timer.cancel()
-        stdout_overflowed = bool(stdout_result and stdout_result[0][1])
-        stderr_overflowed = bool(stderr_result and stderr_result[0][1])
-        if timed_out or stdout_overflowed or stderr_overflowed or proc.poll() is None:
-            _kill_proc()
-        stdout_thread.join(timeout=1.0)
-        stderr_thread.join(timeout=1.0)
-        with contextlib.suppress(OSError, ValueError):
-            proc.stdout.close()
-        with contextlib.suppress(OSError, ValueError):
-            proc.stderr.close()
-        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-            if returncode is None:
-                returncode = proc.wait(timeout=1.0)
-    if timed_out:
-        raise subprocess.TimeoutExpired(args, timeout_seconds)
-    if stdout_overflowed:
+        if (
+            timed_out.is_set()
+            or stdout_overflow.is_set()
+            or stderr_overflow.is_set()
+            or proc.poll() is None
+            or stdout_thread.is_alive()
+            or stderr_thread.is_alive()
+        ):
+            _kill_tree()
+        else:
+            with kill_lock:
+                containment.kill()
+        survivor_errors = containment.survivors(
+            min(deadline, time.monotonic() + _remaining() * 0.5)
+        )
+        containment.release()
+        stdout_thread.join(timeout=_remaining())
+        stderr_thread.join(timeout=_remaining())
+        abandoned_streams, close_errors = close_streams_bounded(
+            [proc.stdout, proc.stderr], _remaining()
+        )
+        if returncode is None:
+            returncode = proc.poll()
+            if returncode is None and _remaining() > 0:
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                    returncode = proc.wait(timeout=_remaining())
+    if stdout_overflow.is_set() or bool(stdout_result and stdout_result[0][1]):
         raise _UnavailableError(f"git stdout exceeded {stdout_cap} bytes")
-    if stderr_overflowed:
+    if stderr_overflow.is_set() or bool(stderr_result and stderr_result[0][1]):
         raise _UnavailableError(f"git stderr exceeded {_MAX_GIT_STDERR_BYTES} bytes")
+    if timed_out.is_set() or stdout_thread.is_alive() or stderr_thread.is_alive():
+        raise subprocess.TimeoutExpired(args, timeout_seconds)
+    if survivor_errors or abandoned_streams or close_errors:
+        details = [
+            *survivor_errors,
+            *(f"pipe close abandoned ({name})" for name in abandoned_streams),
+            *close_errors,
+        ]
+        raise _UnavailableError("git subprocess cleanup failed: " + "; ".join(details))
     stdout_bytes = stdout_result[0][0] if stdout_result else b""
     stderr_bytes = stderr_result[0][0] if stderr_result else b""
     return subprocess.CompletedProcess(
@@ -188,10 +246,27 @@ def _parse_branch_header(header_text: str) -> str | None:
     return text.split("...", 1)[0].split(" ", 1)[0].strip() or None
 
 
+def _normalize_exclude_prefix(prefix: str) -> str:
+    normalized = prefix.replace("\\", "/") if os.sep == "\\" else prefix
+    return normalized.strip("/")
+
+
+def _is_in_repo_prefix(prefix: str) -> bool:
+    if not prefix or "\x00" in prefix or prefix.startswith("/") or prefix.endswith("/"):
+        return False
+    if os.name == "nt":
+        if "\\" in prefix or Path(prefix).is_absolute() or Path(prefix).drive:
+            return False
+    parts = prefix.split("/")
+    return not any(part in ("", ".", "..") for part in parts)
+
+
 def _path_excluded(path: str, exclude_prefixes: Sequence[str]) -> bool:
-    norm_path = path.replace("\\", "/").strip("/")
+    norm_path = path.strip("/")
+    if not norm_path:
+        return False
     for prefix in exclude_prefixes:
-        norm_prefix = prefix.replace("\\", "/").strip("/")
+        norm_prefix = _normalize_exclude_prefix(prefix)
         if norm_prefix and (norm_path == norm_prefix or norm_path.startswith(norm_prefix + "/")):
             return True
     return False
@@ -305,23 +380,24 @@ def _is_reparse_point(st: os.stat_result) -> bool:
 
 
 def _check_relative_path(rel_path: str) -> list[str]:
-    invalid = (
-        not rel_path
-        or "\x00" in rel_path
-        or rel_path.startswith(("/", "\\"))
-        or rel_path.endswith(("/", "\\"))
-    )
-    candidate = Path(rel_path) if not invalid else None
-    if candidate is None or candidate.is_absolute() or candidate.drive:
+    if not rel_path or "\x00" in rel_path or rel_path.startswith("/") or rel_path.endswith("/"):
         raise _UnavailableError(f"dirty directory or unsafe path cannot be hashed: {rel_path}")
-    parts = rel_path.replace("\\", "/").split("/")
+    if os.name == "nt":
+        if "\\" in rel_path or Path(rel_path).is_absolute() or Path(rel_path).drive:
+            raise _UnavailableError(f"dirty directory or unsafe path cannot be hashed: {rel_path}")
+    parts = rel_path.split("/")
     if any(part in ("", ".", "..") for part in parts):
         raise _UnavailableError(f"dirty directory or unsafe path cannot be hashed: {rel_path}")
     return parts
 
 
 def _hash_regular_file(
-    full_path: Path, rel_path: str, st: os.stat_result, total_hashed_bytes: int
+    full_path: Path,
+    rel_path: str,
+    st: os.stat_result,
+    total_hashed_bytes: int,
+    *,
+    deadline_monotonic: float,
 ) -> tuple[tuple[str, str, int, int, str], int]:
     if (
         st.st_size > _MAX_HASHED_FILE_BYTES
@@ -335,12 +411,15 @@ def _hash_regular_file(
         | getattr(os, "O_BINARY", 0)
         | getattr(os, "O_CLOEXEC", 0)
     )
+    _check_deadline(deadline_monotonic)
     try:
         fd = os.open(full_path, flags)
     except OSError as exc:
         raise _UnavailableError(f"cannot open dirty path {rel_path}: {exc}") from exc
     try:
+        _check_deadline(deadline_monotonic)
         finfo = os.fstat(fd)
+        _check_deadline(deadline_monotonic)
         if (
             not stat.S_ISREG(finfo.st_mode)
             or (finfo.st_dev, finfo.st_ino) != (st.st_dev, st.st_ino)
@@ -348,13 +427,20 @@ def _hash_regular_file(
         ):
             raise _UnavailableError(f"dirty path changed before read: {rel_path}")
         file_hash, file_bytes = hashlib.sha256(), 0
-        while chunk := os.read(fd, _HASH_CHUNK_BYTES):
+        while True:
+            _check_deadline(deadline_monotonic)
+            chunk = os.read(fd, _HASH_CHUNK_BYTES)
+            _check_deadline(deadline_monotonic)
+            if not chunk:
+                break
             file_bytes += len(chunk)
             total_hashed_bytes += len(chunk)
             if file_bytes > _MAX_HASHED_FILE_BYTES or total_hashed_bytes > _MAX_TOTAL_HASHED_BYTES:
                 raise _UnavailableError(f"dirty content exceeds hash cap: {rel_path}")
             file_hash.update(chunk)
+        _check_deadline(deadline_monotonic)
         post_finfo, post_lstat = os.fstat(fd), os.lstat(full_path)
+        _check_deadline(deadline_monotonic)
         if (
             post_finfo.st_size != file_bytes
             or post_finfo.st_mtime_ns != finfo.st_mtime_ns
@@ -371,11 +457,17 @@ def _hash_regular_file(
 
 
 def _check_ancestors(
-    toplevel: Path, parts: Sequence[str], rel_path: str, *, all_deleted: bool
+    toplevel: Path,
+    parts: Sequence[str],
+    rel_path: str,
+    *,
+    all_deleted: bool,
+    deadline_monotonic: float,
 ) -> bool:
     cur = toplevel
     for part in parts[:-1]:
         cur = cur / part
+        _check_deadline(deadline_monotonic)
         try:
             anc_st = os.lstat(cur)
         except FileNotFoundError as exc:
@@ -386,6 +478,7 @@ def _check_ancestors(
             ) from exc
         except OSError as exc:
             raise _UnavailableError(f"cannot stat dirty ancestor for {rel_path}: {exc}") from exc
+        _check_deadline(deadline_monotonic)
         if stat.S_ISLNK(anc_st.st_mode) or _is_reparse_point(anc_st):
             raise _UnavailableError(f"symlink or reparse point ancestor refused: {rel_path}")
         if not stat.S_ISDIR(anc_st.st_mode):
@@ -394,13 +487,26 @@ def _check_ancestors(
 
 
 def _inspect_worktree_entry(
-    toplevel: Path, rel_path: str, statuses: Sequence[str], total_hashed_bytes: int
+    toplevel: Path,
+    rel_path: str,
+    statuses: Sequence[str],
+    total_hashed_bytes: int,
+    *,
+    deadline_monotonic: float,
 ) -> tuple[tuple[str, str, int, int, str], int]:
     parts = _check_relative_path(rel_path)
     all_deleted = all(xy[1] == "D" or xy == "D " for xy in statuses)
-    if _check_ancestors(toplevel, parts, rel_path, all_deleted=all_deleted):
+    _check_deadline(deadline_monotonic)
+    if _check_ancestors(
+        toplevel,
+        parts,
+        rel_path,
+        all_deleted=all_deleted,
+        deadline_monotonic=deadline_monotonic,
+    ):
         return (rel_path, "missing", 0, 0, ""), total_hashed_bytes
-    full_path = toplevel / rel_path
+    full_path = toplevel.joinpath(*parts)
+    _check_deadline(deadline_monotonic)
     try:
         st = os.lstat(full_path)
     except FileNotFoundError as exc:
@@ -409,22 +515,31 @@ def _inspect_worktree_entry(
         raise _UnavailableError(f"dirty path vanished during revision capture: {rel_path}") from exc
     except OSError as exc:
         raise _UnavailableError(f"cannot stat dirty path {rel_path}: {exc}") from exc
+    _check_deadline(deadline_monotonic)
     if stat.S_ISLNK(st.st_mode) or _is_reparse_point(st):
         if stat.S_ISDIR(st.st_mode):
             raise _UnavailableError(
                 f"dirty directory or submodule entry cannot be hashed: {rel_path}"
             )
+        _check_deadline(deadline_monotonic)
         try:
             target_bytes = os.fsencode(os.readlink(full_path))
         except OSError as exc:
             raise _UnavailableError(f"cannot read symlink {rel_path}: {exc}") from exc
+        _check_deadline(deadline_monotonic)
         rec = (rel_path, "symlink", 0, len(target_bytes), hashlib.sha256(target_bytes).hexdigest())
         return rec, total_hashed_bytes
     if stat.S_ISDIR(st.st_mode):
         raise _UnavailableError(f"dirty directory or submodule entry cannot be hashed: {rel_path}")
     if not stat.S_ISREG(st.st_mode):
         raise _UnavailableError(f"dirty non-regular entry cannot be hashed: {rel_path}")
-    return _hash_regular_file(full_path, rel_path, st, total_hashed_bytes)
+    return _hash_regular_file(
+        full_path,
+        rel_path,
+        st,
+        total_hashed_bytes,
+        deadline_monotonic=deadline_monotonic,
+    )
 
 
 def _feed_bytes(hasher: Any, payload: bytes) -> None:
@@ -499,6 +614,7 @@ def _check_no_suppressed_index_entries(
                     f"repository index suppresses worktree tracking for {path} "
                     "(assume-unchanged/skip-worktree)"
                 )
+    _check_deadline(deadline_monotonic)
 
 
 def _capture_revision_identity(
@@ -534,13 +650,10 @@ def _capture_revision_identity(
     if not raw_top:
         raise _UnavailableError("git rev-parse --show-toplevel returned no output")
     toplevel = Path(os.fsdecode(raw_top))
-    normalized_prefixes = [
-        norm for p in exclude_prefixes if (norm := p.replace("\\", "/").strip("/"))
-    ]
     in_repo = [
-        p
-        for p in normalized_prefixes
-        if p and not Path(p).is_absolute() and not Path(p).drive and ".." not in Path(p).parts
+        norm
+        for p in exclude_prefixes
+        if (norm := _normalize_exclude_prefix(p)) and _is_in_repo_prefix(norm)
     ]
     status_args = [
         "git",
@@ -565,14 +678,14 @@ def _capture_revision_identity(
         deadline_monotonic=deadline_monotonic,
         label="git status",
     )
-    branch, entries = _parse_porcelain_z(status_out, normalized_prefixes)
+    branch, entries = _parse_porcelain_z(status_out, in_repo)
     if len(entries) > _MAX_HASHED_ENTRIES:
         raise _UnavailableError(
             f"dirty entry count {len(entries)} exceeds cap {_MAX_HASHED_ENTRIES}"
         )
     _check_no_suppressed_index_entries(
         toplevel,
-        normalized_prefixes,
+        in_repo,
         deadline_monotonic=deadline_monotonic,
         timeout_seconds=timeout_seconds,
     )
@@ -593,15 +706,19 @@ def _capture_revision_identity(
     total_hashed_bytes = 0
     worktree_records: list[tuple[str, str, int, int, str]] = []
     for rel_path in sorted(entries_by_path):
-        if (
-            deadline_capped_timeout_seconds(timeout_seconds, deadline_monotonic=deadline_monotonic)
-            is None
-        ):
-            raise _UnavailableError("ledger revision capture deadline exceeded")
+        _check_deadline(deadline_monotonic)
         rec, total_hashed_bytes = _inspect_worktree_entry(
-            toplevel, rel_path, entries_by_path[rel_path], total_hashed_bytes
+            toplevel,
+            rel_path,
+            entries_by_path[rel_path],
+            total_hashed_bytes,
+            deadline_monotonic=deadline_monotonic,
         )
         worktree_records.append(rec)
+    revision_digest_sha256 = _compute_revision_digest(
+        commit_sha, entries, staged_records, worktree_records
+    )
+    _check_deadline(deadline_monotonic)
     return {
         "status": "present",
         "commit_sha": commit_sha,
@@ -610,9 +727,7 @@ def _capture_revision_identity(
         "dirty_tree_sha256": dirty_tree_sha256,
         "dirty_file_count": len(entries),
         "revision_digest_version": LEDGER_REVISION_DIGEST_VERSION,
-        "revision_digest_sha256": _compute_revision_digest(
-            commit_sha, entries, staged_records, worktree_records
-        ),
+        "revision_digest_sha256": revision_digest_sha256,
     }
 
 
