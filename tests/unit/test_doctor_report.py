@@ -1315,3 +1315,96 @@ def test_doctor_ast_cache_status_flags_missing_or_unconfined_project_data_sectio
     res_test = _sign_and_check(unconfined_test)
     assert res_test["exists"] is True
     assert res_test["stale"] is True
+
+
+def test_doctor_ast_cache_status_flags_invalid_rule_spec_and_backend_hints(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import hashlib
+    import hmac
+    import json
+    import os
+
+    monkeypatch.setattr(
+        "tensor_grep.cli.symbols_cache_auth.load_rust_domain_mac_key",
+        lambda _root, _domain: _TEST_AST_MAC_KEY,
+    )
+
+    rules_dir = tmp_path / "rules"
+    rules_dir.mkdir()
+    rule_file = rules_dir / "r1.yml"
+    rule_bytes = b"id: r1\nlanguage: python\nrule:\n  pattern: x\n"
+    rule_file.write_bytes(rule_bytes)
+
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    test_file = tests_dir / "t1.yml"
+    test_bytes = b"id: r1\nvalid:\n  - x\n"
+    test_file.write_bytes(test_bytes)
+
+    sgconfig = tmp_path / "sgconfig.yml"
+    sg_bytes = b"language: python\nruleDirs:\n  - rules\ntestDirs:\n  - tests\n"
+    sgconfig.write_bytes(sg_bytes)
+
+    ast_dir = tmp_path / ".tg_cache" / "ast"
+    ast_dir.mkdir(parents=True)
+    cache_file = ast_dir / "project_data_v6.json"
+
+    def _sign_and_check(overrides: dict[str, object]) -> dict[str, object]:
+        payload = _build_authenticated_v4_cache_payload(
+            config_path=sgconfig,
+            config_bytes=sg_bytes,
+            rule_files={"rules/r1.yml": rule_file.stat().st_mtime_ns},
+            test_files={"tests/t1.yml": test_file.stat().st_mtime_ns},
+            rule_file_sha256={"rules/r1.yml": hashlib.sha256(rule_bytes).hexdigest()},
+            test_file_sha256={"tests/t1.yml": hashlib.sha256(test_bytes).hexdigest()},
+            sign=False,
+            overrides=overrides,
+        )
+        canonical = json.dumps(
+            payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+        payload["cache_mac_hex"] = hmac.new(
+            _TEST_AST_MAC_KEY, canonical, hashlib.sha256
+        ).hexdigest()
+        cache_file.write_text(json.dumps(payload), encoding="utf-8")
+        os.utime(sgconfig, (cache_file.stat().st_mtime - 10, cache_file.stat().st_mtime - 10))
+        return doctor_report._doctor_ast_cache_status(str(tmp_path), str(sgconfig))
+
+    valid_res = _sign_and_check({
+        "rule_specs": [
+            {
+                "id": "r1",
+                "pattern": "x",
+                "patterns": ["x", "y"],
+                "severity": "warning",
+                "message": "found x",
+                "language": "python",
+            }
+        ],
+        "orchestration_hints": {"backend_hints": {"r1": "AstBackend"}},
+    })
+    assert valid_res["exists"] is True
+    assert valid_res["stale"] is False
+
+    invalid_cases: list[tuple[str, dict[str, object]]] = [
+        ("missing pattern", {"rule_specs": [{"id": "r1", "language": "python"}]}),
+        (
+            "non-str patterns element",
+            {"rule_specs": [{"id": "r1", "language": "python", "pattern": "x", "patterns": [123]}]},
+        ),
+        (
+            "non-str severity",
+            {"rule_specs": [{"id": "r1", "language": "python", "pattern": "x", "severity": 1}]},
+        ),
+        (
+            "non-str message",
+            {"rule_specs": [{"id": "r1", "language": "python", "pattern": "x", "message": 1}]},
+        ),
+        ("non-dict backend_hints", {"orchestration_hints": {"backend_hints": []}}),
+        ("non-str backend_hints value", {"orchestration_hints": {"backend_hints": {"r1": 123}}}),
+    ]
+    for label, overrides in invalid_cases:
+        res = _sign_and_check(overrides)
+        assert res["exists"] is True
+        assert res["stale"] is True, f"{label} must be stale"

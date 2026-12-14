@@ -595,6 +595,20 @@ pub(crate) fn emit_ndjson_search_results(
     Ok(())
 }
 
+fn validated_routed_gpu_device_ids(ids: &[u32]) -> anyhow::Result<Vec<i32>> {
+    ids.iter()
+        .copied()
+        .map(|id| {
+            i32::try_from(id).map_err(|_| {
+                anyhow::anyhow!(
+                    "GPU sidecar returned out-of-range routed GPU device ID {id} (max {})",
+                    i32::MAX
+                )
+            })
+        })
+        .collect()
+}
+
 pub(crate) fn render_gpu_sidecar_ndjson_lines(
     decision: RoutingDecision,
     pattern: &str,
@@ -611,12 +625,7 @@ pub(crate) fn render_gpu_sidecar_ndjson_lines(
         .then_some(payload.incomplete_reason_class)
         .flatten();
     let incomplete_reason = is_incomplete.then_some(payload.incomplete_reason).flatten();
-    let routing_gpu_device_ids = payload
-        .routing_gpu_device_ids
-        .iter()
-        .copied()
-        .filter_map(|id| i32::try_from(id).ok())
-        .collect::<Vec<_>>();
+    let routing_gpu_device_ids = validated_routed_gpu_device_ids(&payload.routing_gpu_device_ids)?;
     // EXEMPT from the raw-bytes/base64-fallback treatment (task #266): `entry`
     // was JSON-deserialized from the Python sidecar's own stdout, which is
     // itself a UTF-8-only wire format -- a non-UTF-8 byte could never have
@@ -674,6 +683,7 @@ pub(crate) fn normalize_gpu_sidecar_json(
     path_was_implicit: bool,
 ) -> anyhow::Result<serde_json::Value> {
     let payload = parse_gpu_sidecar_search_payload(stdout)?;
+    let routing_gpu_device_ids = validated_routed_gpu_device_ids(&payload.routing_gpu_device_ids)?;
     let proof_fields = gpu_proof_fields(
         requested_gpu_device_ids,
         RoutingDecision::gpu_sidecar().routing_backend(),
@@ -713,7 +723,7 @@ pub(crate) fn normalize_gpu_sidecar_json(
         "total_matches": payload.total_matches,
         "total_files": payload.total_files,
         "requested_gpu_device_ids": requested_gpu_device_ids,
-        "routing_gpu_device_ids": payload.routing_gpu_device_ids,
+        "routing_gpu_device_ids": routing_gpu_device_ids,
         "matches": normalized_matches,
     });
     if let Some(gpu_evidence_status) = proof_fields.gpu_evidence_status {
@@ -928,6 +938,35 @@ mod tests {
         assert_eq!(
             summary_line["incomplete_reason"],
             "directory scan exceeded 10 files"
+        );
+    }
+
+    #[test]
+    fn gpu_sidecar_output_rejects_out_of_range_routed_device_ids_in_json_and_ndjson() {
+        let out_of_range_stdout = serde_json::json!({
+            "total_matches": 1,
+            "total_files": 1,
+            "matches": [{"file": "a.log", "line_number": 3, "text": "ERROR hit"}],
+            "routing_gpu_device_ids": [2_147_483_648_u64],
+        })
+        .to_string();
+
+        assert!(
+            render_gpu_sidecar_ndjson_lines(
+                RoutingDecision::gpu_sidecar(),
+                "ERROR",
+                ".",
+                &[0],
+                &out_of_range_stdout,
+                false,
+                false,
+            )
+            .is_err(),
+            "ndjson renderer must reject routed GPU device IDs > i32::MAX"
+        );
+        assert!(
+            normalize_gpu_sidecar_json(&out_of_range_stdout, &[0], false).is_err(),
+            "json normalizer must reject routed GPU device IDs > i32::MAX"
         );
     }
 }

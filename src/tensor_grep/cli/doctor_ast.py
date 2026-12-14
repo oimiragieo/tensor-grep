@@ -258,7 +258,17 @@ def is_ast_cache_stale(root: Path, cache_file: Path, config_path: str, cache_mti
     if not isinstance(rule_specs, list) or not all(
         isinstance(item, dict)
         and isinstance(item.get("id"), str)
+        and isinstance(item.get("pattern"), str)
         and isinstance(item.get("language"), str)
+        and (
+            "patterns" not in item
+            or (
+                isinstance(item["patterns"], list)
+                and all(isinstance(p, str) for p in item["patterns"])
+            )
+        )
+        and ("severity" not in item or isinstance(item["severity"], str))
+        and ("message" not in item or isinstance(item["message"], str))
         for item in rule_specs
     ):
         return True
@@ -283,6 +293,12 @@ def is_ast_cache_stale(root: Path, cache_file: Path, config_path: str, cache_mti
     orchestration_hints = data.get("orchestration_hints")
     if not isinstance(orchestration_hints, dict):
         return True
+    if "backend_hints" in orchestration_hints:
+        backend_hints = orchestration_hints["backend_hints"]
+        if not isinstance(backend_hints, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in backend_hints.items()
+        ):
+            return True
 
     return False
 

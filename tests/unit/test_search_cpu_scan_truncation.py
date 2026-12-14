@@ -217,6 +217,48 @@ class TestCpuRouteUnreadablePath:
                 catch_exceptions=False,
             )
 
+    def test_unreadable_path_outranks_scan_limit_when_both_fire(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        (tmp_path / "hit.py").write_text("needle\n", encoding="utf-8")
+        for i in range(5):
+            sub = tmp_path / f"d{i}"
+            sub.mkdir()
+            (sub / "sub.py").write_text("needle\n", encoding="utf-8")
+
+        import tensor_grep.io.directory_scanner as ds_module
+
+        real_walk = os.walk
+
+        def _fake_walk(top, onerror=None, **kwargs):
+            if onerror is not None:
+                onerror(PermissionError(13, "Permission denied", str(tmp_path / "denied")))
+            yield from real_walk(top, onerror=onerror, **kwargs)
+
+        monkeypatch.setattr(ds_module.os, "walk", _fake_walk)
+        monkeypatch.setenv("TG_DIR_SCAN_MAX_ENTRIES", "3")
+
+        json_result = _invoke_cpu_search(tmp_path, monkeypatch)
+        assert json_result.exit_code == 2, json_result.output
+        payload = _json.loads(json_result.stdout)
+        assert payload["result_incomplete"] is True
+        assert payload["incomplete_reason_class"] == "unreadable_path"
+        reason_lower = payload["incomplete_reason"].lower()
+        assert "unreadable" in reason_lower
+        assert str(tmp_path / "denied") in payload["incomplete_reason"]
+        assert "entry budget" in reason_lower
+
+        files_result = CliRunner().invoke(
+            app,
+            ["search", "--cpu", "--files", str(tmp_path)],
+        )
+        assert files_result.exit_code == 2, files_result.output
+        assert files_result.stderr.startswith("tg: ")
+        stderr_lower = files_result.stderr.lower()
+        assert "unreadable" in stderr_lower
+        assert str(tmp_path / "denied") in files_result.stderr
+        assert "entry budget" in stderr_lower
+
 
 class TestCpuFilesModeIncompleteness:
     def test_search_cpu_files_mode_discloses_scanner_truncation_and_exits_2(

@@ -421,3 +421,76 @@ class TestSidecarGpuSearchDispatch:
                 assert payload["matches"][0]["file"].endswith("a.log")
             else:
                 assert "a.log:1:ERROR boom" in stdout
+
+    def test_gpu_sidecar_search_unreadable_path_outranks_scan_limit_when_both_fire(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        import os
+
+        import tensor_grep.io.directory_scanner as ds_module
+        from tensor_grep import sidecar as sidecar_mod
+        from tensor_grep.core.result import MatchLine, SearchResult
+
+        corpus_dir = tmp_path / "corpus"
+        corpus_dir.mkdir()
+        (corpus_dir / "a.log").write_text("ERROR keep\n", encoding="utf-8")
+        for i in range(5):
+            sub_dir = corpus_dir / f"nested_{i}"
+            sub_dir.mkdir()
+            (sub_dir / "b.log").write_text("ERROR drop\n", encoding="utf-8")
+
+        real_walk = os.walk
+
+        def _fake_walk(top, onerror=None, **kwargs):
+            if onerror is not None:
+                onerror(PermissionError(13, "Permission denied", str(corpus_dir / "denied")))
+            yield from real_walk(top, onerror=onerror, **kwargs)
+
+        class FakeBackend:
+            def search(self, current_file: str, current_pattern: str, config=None):
+                return SearchResult(
+                    matches=[MatchLine(line_number=1, text="ERROR keep", file=current_file)],
+                    total_files=1,
+                    total_matches=1,
+                    match_counts_by_file={current_file: 1},
+                )
+
+        class FakePipeline:
+            def __init__(self, config):
+                self.selected_backend_name = "FakeGpuBackend"
+                self.selected_backend_reason = "gpu-device-ids-explicit"
+                self.selected_gpu_device_ids = [0]
+                self._backend = FakeBackend()
+
+            def get_backend(self):
+                return self._backend
+
+        monkeypatch.setattr(ds_module.os, "walk", _fake_walk)
+        monkeypatch.setattr(sidecar_mod, "_detect_available_gpu_device_ids", lambda: [0])
+        monkeypatch.setattr("tensor_grep.core.pipeline.Pipeline", FakePipeline)
+        monkeypatch.setenv("TG_DIR_SCAN_MAX_ENTRIES", "3")
+
+        for use_json in (True, False):
+            request: dict[str, Any] = {
+                "command": "gpu_search",
+                "args": [],
+                "payload": {
+                    "pattern": "ERROR",
+                    "path": str(corpus_dir),
+                    "gpu_device_ids": [0],
+                    "json": use_json,
+                },
+            }
+            stdout, stderr, exit_code = sidecar_mod._dispatch_request(request)
+            assert exit_code == 2
+            assert stderr.startswith("tg: ")
+            assert "unreadable" in stderr.lower()
+            assert "entry budget" in stderr.lower()
+            if use_json:
+                payload = json.loads(stdout)
+                assert payload["result_incomplete"] is True
+                assert payload["incomplete_reason_class"] == "unreadable_path"
+                reason_lower = payload["incomplete_reason"].lower()
+                assert "unreadable" in reason_lower
+                assert str(corpus_dir / "denied") in payload["incomplete_reason"]
+                assert "entry budget" in reason_lower

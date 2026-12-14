@@ -91,25 +91,17 @@ def format_scanner_incompleteness(scanner: Any) -> tuple[str, str] | None:
     if not scanner.scan_truncated:
         return None
     unreadable_count = scanner.unreadable_path_count
-    if scanner.scan_truncation_cause == "max-scan-entries":
-        reason = (
-            "directory scan exceeded its entry budget "
-            f"({scanner.max_scan_entries} entries) and was stopped; returning partial "
-            "results. Scope the search to a smaller path, or raise "
-            "TG_DIR_SCAN_MAX_ENTRIES."
+    cause = scanner.scan_truncation_cause
+    if cause not in ("max-scan-entries", "unreadable_path"):
+        # `scanner.scan_truncated=True` and `scan_truncation_cause` is neither `"max-scan-entries"`
+        # nor `"unreadable_path"` -- fail LOUDLY rather than silently mislabeling a future cause into
+        # the documented closed vocabulary (docs/CONTRACTS.md).
+        raise AssertionError(
+            "DirectoryScanner reported scan_truncated=True with an unrecognized "
+            f"scan_truncation_cause={cause!r}; add an explicit "
+            "incomplete_reason_class mapping for this cause before shipping it."
         )
-        if unreadable_count:
-            # The entry-cap cause unconditionally overwrote an earlier unreadable-path
-            # cause -- do not let the unreadable-path count go unmentioned just because the
-            # cap also fired, or the reader gets wrong-knob advice with no hint that a
-            # bigger budget won't fix the unreadable-path portion of the shortfall.
-            reason += (
-                f" (the scan also skipped {unreadable_count} unreadable path(s) before "
-                "hitting the cap; raising the entry budget will not make those "
-                "readable)."
-            )
-        return ("scan_limit", reason)
-    if scanner.scan_truncation_cause == "unreadable_path":
+    if unreadable_count > 0 or cause == "unreadable_path":
         sample = ", ".join(scanner.unreadable_path_sample) or "an unreadable path"
         reason = (
             f"directory scan skipped {unreadable_count} unreadable path(s) "
@@ -117,15 +109,20 @@ def format_scanner_incompleteness(scanner: Any) -> tuple[str, str] | None:
             "this: the path(s) need to become readable, or scope the search away from "
             "them."
         )
+        if cause == "max-scan-entries":
+            reason += (
+                f" (the scan also exceeded its entry budget of {scanner.max_scan_entries} "
+                "entries and stopped early; raise TG_DIR_SCAN_MAX_ENTRIES or narrow the "
+                "path after resolving the unreadable path(s))."
+            )
         return ("unreadable_path", reason)
-    # `scanner.scan_truncated=True` and `scan_truncation_cause` is neither `"max-scan-entries"`
-    # nor `"unreadable_path"` -- fail LOUDLY rather than silently mislabeling a future cause into
-    # the documented closed vocabulary (docs/CONTRACTS.md).
-    raise AssertionError(
-        "DirectoryScanner reported scan_truncated=True with an unrecognized "
-        f"scan_truncation_cause={scanner.scan_truncation_cause!r}; add an explicit "
-        "incomplete_reason_class mapping for this cause before shipping it."
+    reason = (
+        "directory scan exceeded its entry budget "
+        f"({scanner.max_scan_entries} entries) and was stopped; returning partial "
+        "results. Scope the search to a smaller path, or raise "
+        "TG_DIR_SCAN_MAX_ENTRIES."
     )
+    return ("scan_limit", reason)
 
 
 class DirectoryScanner:
