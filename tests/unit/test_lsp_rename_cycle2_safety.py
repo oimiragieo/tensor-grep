@@ -600,19 +600,22 @@ def test_c2_f13_pep695_class_scoped_type_aliases_py312_plus(tmp_path: Path) -> N
         "    old = int\n"
         "    class Inner:\n"
         "        type A = old\n"
-        "class C5:\n"
-        "    old = int\n"
-        "    type A = (lambda: old)\n"
         "class C6:\n"
         "    old = int\n"
         "    def m[T: old](self, x: old) -> old:\n"
         "        return old()\n"
     )
     consumer_path.write_text(consumer_text, encoding="utf-8")
+    # CPython 3.12 rejects `lambda` inside a class-scoped annotation scope at compile time,
+    # while `ast.parse` still parses it; test rename semantics in a sibling module without importing it.
+    lambda_path = ws / "consumer_lambda.py"
+    lambda_text = "from demo import old\nclass C5:\n    old = int\n    type A = (lambda: old)\n"
+    lambda_path.write_text(lambda_text, encoding="utf-8")
 
     server = TensorGrepLSPServer("test", "v1")
     demo_uri = demo_path.resolve().as_uri()
     consumer_uri = consumer_path.resolve().as_uri()
+    lambda_uri = lambda_path.resolve().as_uri()
     _get_repo_map(server, demo_uri)
 
     edit = rename(
@@ -624,16 +627,20 @@ def test_c2_f13_pep695_class_scoped_type_aliases_py312_plus(tmp_path: Path) -> N
         ),
     )
     assert edit is not None
-    applied = _apply_workspace_edit(edit, {demo_uri: demo_text, consumer_uri: consumer_text})
+    applied = _apply_workspace_edit(
+        edit,
+        {demo_uri: demo_text, consumer_uri: consumer_text, lambda_uri: lambda_text},
+    )
     new_demo = applied[demo_uri]
     new_consumer = applied[consumer_uri]
+    new_lambda = applied[lambda_uri]
 
     assert "def fresh(): return 1" in new_demo
     assert "from demo import fresh" in new_consumer
     assert "    type A = old\n" in new_consumer
     assert "    type A[T: old] = list[T]\n" in new_consumer
     assert "        type A = fresh\n" in new_consumer
-    assert "    type A = (lambda: fresh)\n" in new_consumer
+    assert "    type A = (lambda: fresh)\n" in new_lambda
     assert "    def m[T: old](self, x: old) -> old:\n" in new_consumer
     assert "        return fresh()\n" in new_consumer
 
@@ -649,7 +656,6 @@ def test_c2_f13_pep695_class_scoped_type_aliases_py312_plus(tmp_path: Path) -> N
             "assert consumer.C2.A.__value__ is int\n"
             "assert consumer.C3.A.__type_params__[0].__bound__ is int\n"
             "assert consumer.C4.Inner.A.__value__ is demo.fresh\n"
-            "assert consumer.C5.A.__value__() is demo.fresh\n"
             "assert consumer.C6.m.__annotations__ == {'x': int, 'return': int}\n"
             "assert consumer.C6().m(0) == demo.fresh()\n"
         ),

@@ -626,9 +626,11 @@ fn test_apply_rewrites_refuses_aliased_paths_to_same_physical_file() {
     let orig_mtime = fs::metadata(&abs_path).unwrap().modified().unwrap();
     let planned_mtime_ns = orig_mtime.duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64;
 
-    // Construct an alias path (`dir/./a.py`) that is lexically distinct from `abs_path`
-    // yet refers to the exact same physical file.
-    let alias_path = dir.path().join(".").join("a.py");
+    // Construct an alias path (`dir/sub/../a.py`) that stays distinct under `PathBuf::eq`
+    // across both POSIX and Windows yet refers to the exact same physical file.
+    let sub = dir.path().join("sub");
+    fs::create_dir(&sub).unwrap();
+    let alias_path = sub.join("..").join("a.py");
     assert_ne!(alias_path, abs_path);
 
     let plan = RewritePlan {

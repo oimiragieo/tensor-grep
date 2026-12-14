@@ -1206,7 +1206,8 @@ def test_c3_b4_r2_tg_search_citations_remaps_undecodable_incomplete_reason_and_s
     assert "bad.bin" in payload["incomplete_reason"]
     assert str(tmp_path / "bad.bin") in payload["incomplete_reason"]
 
-    # Direct mixed-case Windows snapshot path remapping in remap_mcp_snapshot_citations
+    # Direct snapshot path remapping in remap_mcp_snapshot_citations (mixed-case on Windows,
+    # exact-case on POSIX case-sensitive filesystems matching _remap_embedded_snapshot_paths).
     snap_dir = tmp_path / "tensor-grep-mcp-scan-abc123"
     pub_dir = tmp_path / "public_repo"
     snapshot = _ConfinedMcpSnapshot(
@@ -1217,16 +1218,21 @@ def test_c3_b4_r2_tg_search_citations_remaps_undecodable_incomplete_reason_and_s
         },
         is_directory=True,
     )
-    mixed_case_reason = (
-        f"{str(snap_dir / 'bad.bin').upper()} is not valid UTF-8 text; "
-        f"root={str(snap_dir).swapcase()}"
-    )
+    import os
+
+    if os.name == "nt":
+        embedded_reason = (
+            f"{str(snap_dir / 'bad.bin').upper()} is not valid UTF-8 text; "
+            f"root={str(snap_dir).swapcase()}"
+        )
+    else:
+        embedded_reason = f"{snap_dir / 'bad.bin'} is not valid UTF-8 text; root={snap_dir}"
     remapped = remap_mcp_snapshot_citations(
         {
             "version": 1,
             "citations": [{"path": "good.txt", "start_line": 1, "end_line": 1}],
             "result_incomplete": True,
-            "incomplete_reason": mixed_case_reason,
+            "incomplete_reason": embedded_reason,
             "omitted": 0,
         },
         snapshot,

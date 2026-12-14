@@ -480,7 +480,8 @@ fn build_ndjson_search_lines(
     incomplete_reason_class: Option<String>,
     incomplete_paths_count: Option<usize>,
     incomplete_reason: Option<String>,
-    path_was_implicit: bool,
+    path_was_defaulted: Option<bool>,
+    scope_note: Option<&'static str>,
     binary_match_files: Option<usize>,
     include_summary_routing: bool,
 ) -> anyhow::Result<Vec<String>> {
@@ -517,10 +518,6 @@ fn build_ndjson_search_lines(
         lines.push(serde_json::to_string(&payload)?);
     }
 
-    let (path_was_defaulted, scope_note) = defaulted_scope_fields(
-        path_was_implicit,
-        total_matches.saturating_add(binary_match_files.unwrap_or_default()),
-    );
     let emit_summary_routing = include_summary_routing || binary_match_files.is_some();
     let summary_proof_fields = emit_summary_routing.then(|| {
         gpu_proof_fields(
@@ -573,6 +570,12 @@ pub(crate) fn emit_ndjson_search_results(
 ) -> anyhow::Result<()> {
     let (result_incomplete, incomplete_reason_class, incomplete_paths_count) =
         incomplete_envelope_fields(incomplete_paths);
+    let (path_was_defaulted, scope_note) = defaulted_scope_fields(
+        path_was_implicit,
+        matches
+            .len()
+            .saturating_add(binary_match_files.unwrap_or_default()),
+    );
     let lines = build_ndjson_search_lines(
         decision,
         pattern,
@@ -584,7 +587,8 @@ pub(crate) fn emit_ndjson_search_results(
         incomplete_reason_class.map(str::to_string),
         incomplete_paths_count,
         None,
-        path_was_implicit,
+        path_was_defaulted,
+        scope_note,
         binary_match_files,
         false,
     )?;
@@ -630,7 +634,7 @@ pub(crate) fn render_gpu_sidecar_ndjson_lines(
     // was JSON-deserialized from the Python sidecar's own stdout, which is
     // itself a UTF-8-only wire format -- a non-UTF-8 byte could never have
     // survived the sidecar's own JSON encoding to reach this point.
-    let matches = payload
+    let matches: Vec<SearchMatchJson> = payload
         .matches
         .into_iter()
         .map(|entry| {
@@ -648,6 +652,7 @@ pub(crate) fn render_gpu_sidecar_ndjson_lines(
             }
         })
         .collect();
+    let (path_was_defaulted, scope_note) = defaulted_scope_fields(path_was_implicit, matches.len());
     let lines = build_ndjson_search_lines(
         decision,
         pattern,
@@ -659,7 +664,8 @@ pub(crate) fn render_gpu_sidecar_ndjson_lines(
         incomplete_reason_class,
         None,
         incomplete_reason,
-        path_was_implicit,
+        path_was_defaulted,
+        scope_note,
         None,
         true,
     )?;

@@ -1146,6 +1146,7 @@ def tg_search(
                 return _self._inject_mcp_contract_fields(json.dumps(payload, indent=2))
             return _sanitized_tool_error_text("tg_search", exc)
         except _mcp_snapshot._RulesetSnapshotLimitError as exc:
+            detail = str(exc)
             if structured_json:
                 payload = {
                     "pattern": search_pattern,
@@ -1157,21 +1158,17 @@ def tg_search(
                     "matches": [],
                     "truncated": True,
                     "result_incomplete": True,
-                    "incomplete_reason": str(exc),
+                    "incomplete_reason": detail,
                     "incomplete_reason_class": "scan_limit",
-                    "snapshot_limit": str(exc),
-                    "error": {
-                        "code": "scan_limit",
-                        "message": str(exc),
-                        "retryable": False,
-                    },
+                    "snapshot_limit": detail,
+                    "error": {"code": "scan_limit", "message": detail, "retryable": False},
                 }
                 return _self._inject_mcp_contract_fields(json.dumps(payload, indent=2))
             return _bounds._PlainSearchOutput(
-                f"{_bounds.SNAPSHOT_LIMIT_PLAIN_PREFIX} {exc}",
+                f"{_bounds.SNAPSHOT_LIMIT_PLAIN_PREFIX} {detail}",
                 is_incomplete=True,
                 error_code="scan_limit",
-                error_message=str(exc),
+                error_message=detail,
                 retryable=False,
             )
         except PathConfinementError:

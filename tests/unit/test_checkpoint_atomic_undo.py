@@ -936,7 +936,7 @@ def test_filesystem_checkpoint_prunes_unreadable_ignored_dir(
     real_scandir = os.scandir
 
     def _scandir_fail_on_ignored(path: str | os.PathLike[str] = ".") -> object:
-        if Path(path) == ignored_dir:
+        if not isinstance(path, int) and Path(path) == ignored_dir:
             raise PermissionError(13, "Permission denied", str(ignored_dir))
         return real_scandir(path)
 

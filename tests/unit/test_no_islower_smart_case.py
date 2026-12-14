@@ -15,7 +15,12 @@ _SRC = Path(__file__).resolve().parents[2] / "src" / "tensor_grep"
 
 # Unrelated `.islower` uses, keyed by (path relative to src/tensor_grep, enclosing function).
 # Each needs a reason. Empty today: there is no legitimate use in the package.
-_ALLOWED: dict[tuple[str, str], str] = {}
+_ALLOWED: dict[tuple[str, str], str] = {
+    (
+        "cli/lsp_rename_spans.py",
+        "_classify_tree_sitter_symbol",
+    ): "JSX intrinsic HTML tags start with a lowercase letter (e.g. <div> vs <Component>); unrelated to smart-case.",
+}
 
 
 def _islower_references(source: str) -> list[tuple[int, str]]:

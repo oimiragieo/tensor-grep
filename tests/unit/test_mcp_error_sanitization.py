@@ -895,7 +895,7 @@ def test_mcp_wire_str_exc_closed_world_ast_ratchet():
             ("tg_find", "PathConfinementError"): 1,
             ("tg_find", "_RulesetSnapshotLimitError"): 3,
             ("tg_search", "PathConfinementError"): 1,
-            ("tg_search", "_RulesetSnapshotLimitError"): 3,
+            ("tg_search", "_RulesetSnapshotLimitError"): 1,
             ("tg_ast_search", "PathConfinementError"): 1,
             ("tg_ast_search", "_RulesetSnapshotLimitError"): 3,
             ("tg_classify_logs", "PathConfinementError"): 1,
@@ -1008,8 +1008,8 @@ def test_mcp_wire_str_exc_closed_world_ast_ratchet():
         assert actual_counts == expected_sites, (
             f"Counts mismatch in {mod_name}: {actual_counts} vs {expected_sites}"
         )
-    assert total_sites_count == 49, (
-        f"Expected exactly 49 closed-world str(exc) sites across all 4 modules, found {total_sites_count}"
+    assert total_sites_count == 47, (
+        f"Expected exactly 47 closed-world str(exc) sites across all 4 modules, found {total_sites_count}"
     )
 
     # Negative control: assert that mutation with a different exception variable name (e.g. 'err') is caught

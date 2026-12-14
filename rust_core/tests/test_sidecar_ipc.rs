@@ -1178,7 +1178,7 @@ fn test_gpu_search_schema_invalid_json_reports_clear_error() {
         .env("TG_SIDECAR_PYTHON", repo_python())
         .env("TG_SIDECAR_SCRIPT", &mock_script);
 
-    let output = run_with_timeout(tg, Duration::from_secs(5));
+    let output = run_with_timeout(tg, sidecar_test_timeout());
 
     assert_eq!(output.status.code(), Some(2));
     let payload: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -1286,7 +1286,7 @@ fn test_missing_python_reports_actionable_error() {
         .arg(&file_path)
         .env("PATH", "");
     configure_classify_env(&mut tg);
-    let output = run_with_timeout(tg, Duration::from_secs(5));
+    let output = run_with_timeout(tg, sidecar_test_timeout());
 
     assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&output.stderr);

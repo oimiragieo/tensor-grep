@@ -13,6 +13,7 @@ from __future__ import annotations
 import itertools
 import json
 import os
+import stat
 import subprocess
 import sys
 import time
@@ -1670,16 +1671,16 @@ def test_slow_worktree_hash_exceeding_deadline_fails_closed(
     now = [100.0]
     monkeypatch.setattr(ledger_revision.time, "monotonic", lambda: now[0])
 
-    real_read = os.read
-    real_close = os.close
+    real_read, real_fstat, real_close = os.read, os.fstat, os.close
     read_fds: list[int] = []
     closed_fds: list[int] = []
 
     def _spy_read(fd: int, n: int) -> bytes:
-        if fd not in read_fds:
-            read_fds.append(fd)
         chunk = real_read(fd, n)
-        now[0] = 102.0
+        if stat.S_ISREG(real_fstat(fd).st_mode):
+            if fd not in read_fds:
+                read_fds.append(fd)
+            now[0] = 102.0
         return chunk
 
     def _spy_close(fd: int) -> None:
@@ -1776,7 +1777,7 @@ def test_deadline_exhaustion_between_post_fstat_and_lstat_skips_lstat(
     post_read_stat_calls = [0]
 
     def _spy_read(fd: int, n: int) -> bytes:
-        if fd not in read_fds:
+        if stat.S_ISREG(real_fstat(fd).st_mode) and fd not in read_fds:
             read_fds.append(fd)
         return real_read(fd, n)
 
@@ -1952,11 +1953,12 @@ def test_close_oserror_fails_closed_without_leaking_remaining_fds(
     root = _make_project(tmp_path)
     _git_init(root)
     (root / "mod.py").write_text("x = 2\n", encoding="utf-8")
-    real_read, real_close = os.read, os.close
+    real_read, real_fstat, real_close = os.read, os.fstat, os.close
     read_fds: set[int] = set()
 
     def _spy_read(fd: int, n: int) -> bytes:
-        read_fds.add(fd)
+        if stat.S_ISREG(real_fstat(fd).st_mode):
+            read_fds.add(fd)
         return real_read(fd, n)
 
     def _failing_close(fd: int) -> None:
