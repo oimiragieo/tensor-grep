@@ -1214,3 +1214,40 @@ def test_sign_true_with_no_resolvable_key_fails_closed(git_repo: Path, tmp_path:
 
     with pytest.raises(evidence_receipt.evidence_signing.EvidenceSigningError):
         evidence_receipt.build_evidence_receipt(git_repo, sign=True, signing_key_path=missing_key)
+
+
+def test_build_evidence_receipt_records_invalid_utf8_cost_file_error(
+    git_repo: Path, tmp_path: Path
+) -> None:
+    cost_path = tmp_path / "cost.json"
+    cost_path.write_bytes('{"cost_usd": 0.12}'.encode("utf-16"))
+
+    receipt = evidence_receipt.build_evidence_receipt(str(git_repo), cost_json_path=str(cost_path))
+
+    assert receipt["caller"]["cost"] is None
+    assert "UTF-8" in receipt["caller"]["cost_source_error"]
+
+
+def test_build_evidence_receipt_records_invalid_utf8_manifest_error(
+    git_repo: Path, tmp_path: Path
+) -> None:
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_bytes(b"\xff\xfe{}")
+
+    receipt = evidence_receipt.build_evidence_receipt(
+        str(git_repo), manifest_path=str(manifest_path)
+    )
+
+    assert receipt["changes"]["status"] == "unavailable"
+    assert "UTF-8" in receipt["changes"]["reason"]
+
+
+def test_build_evidence_receipt_accepts_valid_utf8_cost_file(
+    git_repo: Path, tmp_path: Path
+) -> None:
+    cost_path = _write_json(tmp_path / "cost.json", {"cost_usd": 0.12})
+
+    receipt = evidence_receipt.build_evidence_receipt(str(git_repo), cost_json_path=str(cost_path))
+
+    assert receipt["caller"]["cost"] == {"cost_usd": 0.12}
+    assert "cost_source_error" not in receipt["caller"]

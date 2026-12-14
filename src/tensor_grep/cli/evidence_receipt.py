@@ -458,6 +458,8 @@ def _read_optional_json_file(
         raw = resolved.read_text(encoding="utf-8")
     except OSError as exc:
         return None, f"{description} could not be read: {exc}"
+    except UnicodeDecodeError as exc:
+        return None, f"{description} is not valid UTF-8: {exc}"
     try:
         payload = json.loads(raw)
     except json.JSONDecodeError as exc:
