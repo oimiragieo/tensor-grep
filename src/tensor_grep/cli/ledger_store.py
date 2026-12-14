@@ -1,123 +1,44 @@
 """``tg ledger`` -- advisory, code-scoped agent-to-agent coordination (Slice 1: claims; Slice 2:
 findings).
 
-Thesis :
-concurrent coding agents working the same repo need a lightweight way to ADVERTISE intent on
-a symbol/file without ever BLOCKING each other. A claim is advisory only -- it is never a
-lock on an edit. ``submit_claim`` always returns normally on success (even when other live
-claims overlap); the caller decides what to do with that information. A dead agent's claim
-simply TTL-expires, so crash-semantics need no special handling.
+Claims (``<root>/.tensor-grep/ledger/claims/index.json``) are advisory, read-modify-written under
+``index_lock``, expired-pruned on writes, and capped at ``_MAX_LIVE_CLAIMS``. ``list_claims`` is a
+pure read (display-only prune, default-inert). Both Slice 1 and Slice 2 canonicalize ``root`` to
+the nearest ``.git`` ancestor via :func:`_ledger_physical_root` (falling back to the literal
+resolved directory outside git repos) while preserving caller ``scope`` on claims.
 
-On-disk layout mirrors ``session_store.py`` / ``checkpoint_store.py`` in SHAPE (same q10
-RMW-race fix, same audit-I2 retention-cap shape, same traversal-refusal contract):
-``<root>/.tensor-grep/ledger/claims/index.json`` -- a single JSON array of claim records,
-read-modify-written under :func:`tensor_grep.cli._index_lock.index_lock` (never a bare
-load->mutate->write), expired-pruned on every WRITE path (``claim``/``release``), and capped
-at :data:`_MAX_LIVE_CLAIMS` live records (oldest ``created_at`` evicted first) -- a DoS bound
-distinct from TTL pruning, since a flood of claims with a long/default TTL would otherwise
-grow the index without limit even though none of them are individually expired yet.
-``list_claims`` is a pure read (mirrors ``session_store.list_sessions``): it prunes expired
-entries for DISPLAY only and never writes, so listing claims cannot itself create
-``.tensor-grep/ledger/`` (default-inert until the first ``claim``).
+Backend Fail-Closed Contract (AGENTS.md): lock timeouts, symlink/junction confinement refusals
+(``OSError``), traversal errors, oversized indices, and corrupt indices/blobs raise and write
+nothing. Live overlapping claims are returned normally in ``overlaps``.
 
-PATH scoping (fix for the v1.92.1 dogfood #1 "PATH-scope footgun" -- this paragraph describes
-the Slice 1 fix as it originally shipped; Slice 2 was migrated onto the SAME helper below, so do
-not read "claims" here as excluding findings -- see :func:`_ledger_physical_root` for the current,
-derived membership):
-unlike every sibling store, ``root`` for ``submit_claim``/``release_claim``/``list_claims`` is
-NOT simply ``session_store._resolve_literal_dir(path)`` (the literal, caller-supplied
-directory) --
-that was the bug. ``claim core/hooks`` and ``list .`` each independently resolved to a
-DIFFERENT physical directory (``core/hooks/.tensor-grep/...`` vs ``./.tensor-grep/...``), so a
-claim filed from one subtree was invisible to a list/release call from another, even within the
-SAME repository, with no error or signal -- "same-PATH-everywhere" was an undocumented sharp
-edge. :func:`_ledger_physical_root` fixes this by canonicalizing to the nearest ``.git``
-ancestor (:func:`_discover_repo_root`) -- git is the one unambiguous, universally-understood
-repo-boundary signal, so every claim/list/release call for the SAME repository now reads and
-writes the SAME physical index regardless of which subtree of it ``path`` names (falls back to
-today's literal-path behavior, unchanged, when no ``.git`` is found -- a non-git working
-directory is not regressed, just not unified). The caller's original ``path`` is preserved
-separately as each claim's ``scope`` (root-relative, POSIX-normalized via
-:func:`_normalize_scope`) rather than being (mis)used as the physical storage location.
-``list_claims`` rolls scope UP: listing a broader/ancestor path shows every live claim scoped to
-it or to any descendant subtree (:func:`_scope_contains`, segment-wise lexical containment --
-never a raw string-prefix test, so ``"core/ho"`` cannot false-match ``"core/hoodie"``);
-``release_claim`` keeps its EXACT ``--claim-id``/``--symbol`` matching semantics unchanged (this
-fix does not add rollup matching to release -- a release call could otherwise silently drop an
-unrelated sibling agent's claim just because it happens to share a symbol name and live under an
-ancestor scope), but when nothing matches, it now names what IS live elsewhere
-(``unmatched_reason``/``live_claims_elsewhere``) instead of a bare, indistinguishable
-``released_count: 0``.
-
-Slice 2 (``record_finding``/``find_findings`` below) originally kept plain
-``session_store._resolve_literal_dir``, deliberately, "per the same footgun it has not (yet) been
-reported for". **It has now been reported** -- twice, in the live external dogfoods of v1.101.7
-and v1.101.9 ("Slice 2 ledger still more path-literal than Slice 1"), so the condition that
-justified leaving it alone has expired and both entry points now use
-:func:`_ledger_physical_root` on the same terms as Slice 1. The symptom was the identical one
-Slice 1 was fixed for: ``record`` from the repo root and ``find`` from a subtree resolved to
-different physical indices, so the lookup returned nothing and the sibling agent recomputed an
-artifact that was already on disk -- silently, since "no finding" and "finding filed elsewhere"
-were indistinguishable. The non-git fallback is unchanged (literal path, not regressed).
-
-Findings recorded by a pre-fix binary under a subtree's own ``.tensor-grep/`` are not migrated.
-That is deliberate and safe: the findings ledger is advisory, TTL-bounded coordination state
-whose worst case on a miss is recomputation, and Slice 1 accepted the identical one-time
-invisibility when it moved. Do NOT add a migration/merge step -- reading a second index would
-reintroduce the two-root ambiguity this removes.
-
-Backend Fail-Closed Contract (AGENTS.md): a lock-acquire timeout
-(:class:`tensor_grep.cli._index_lock.IndexLockTimeoutError`), a symlink at the index
-destination (``OSError`` from :func:`tensor_grep.cli._index_lock.atomic_write_json`), a
-``--files`` entry that escapes the repo root (:class:`LedgerTraversalError`), an oversized
-on-disk index (:class:`LedgerIndexTooLargeError`), or a corrupt index
-(:class:`LedgerCorruptIndexError`) NEVER return a fake success -- every one of these is a
-:class:`LedgerError` (or the sibling ``IndexLockTimeoutError``/``OSError``) that the CLI layer
-maps to exit code 2 with nothing written. A live overlapping claim from another agent is NOT
-one of these failures: it is reported in the normal return value of :func:`submit_claim`.
-
-Slice 2 (findings) extends this module with a SEPARATE subtree, ``<root>/.tensor-grep/ledger/
-findings/`` (``index.json`` + a content-addressed ``blobs/<receipt_sha256>.json`` per distinct
-artifact) -- the "saves on searches / uses contracts" pillar: one agent ``record``s an
-evidence-receipt/blast-radius/context-pack/repo-map artifact it already computed; a sibling
-agent ``find``s it by symbol and reuses the artifact instead of recomputing, PROVIDED it is
-still ``fresh`` (its captured ``revision`` -- ``commit_sha`` AND ``dirty_tree_sha256`` -- matches
-the CURRENT repo state; never silently served as current otherwise) and its blob's content
-still hashes to the recorded ``receipt_sha256`` (:func:`tensor_grep.cli.evidence_signing.
-receipt_digest`, the same content-address/integrity function ``tg evidence`` uses). A tampered
-or unreadable blob raises :class:`LedgerIntegrityError` -- ``find_findings`` never silently
-omits or silently serves unverified data. Both ``record`` and ``find`` capture/recompute the
-repo revision with ``exclude_prefixes=(".tensor-grep/ledger",)`` (mirrors ``evidence_receipt.
-py``'s own ``exclude_prefixes`` param, added for the identical ``tg codemap --check`` self
--dirty false-positive) -- otherwise the ledger's OWN on-disk writes would make every subsequent
-``find`` see the repo as dirty against itself. A wall-clock TTL (default 24h) is a backstop
-bound on top of the revision-primary freshness check, mirroring claims' TTL but far
-longer-lived (a reusable artifact, not a short-lived coordination signal). Default-OFF in the
-sense that matters: nothing in ``tg agent``/``edit-plan`` consults the ledger automatically in
-this slice -- ``record``/``find`` are explicit-invoke only.
+Findings (``<root>/.tensor-grep/ledger/findings/``) store content-addressed blobs under
+``findings/blobs/<receipt_sha256>.json`` with ``exclude_prefixes=(".tensor-grep/ledger",)`` on
+revision capture, wall-clock TTL backstop, count/byte caps, and SHA-256 verification on ``find``.
 """
 
 from __future__ import annotations
 
 import contextlib
 import hmac
+import inspect
 import json
 import os
 import tempfile
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Any, TypeGuard
 from uuid import uuid4
 
-from tensor_grep.cli._index_lock import atomic_write_bytes, index_lock
+from tensor_grep.cli._index_lock import atomic_write_bytes_confined, index_lock
 from tensor_grep.cli.evidence_receipt import _repo_revision_identity
 from tensor_grep.cli.evidence_signing import receipt_digest, verify_receipt
 from tensor_grep.cli.ledger_revision import finding_revision_matches, ledger_revision_identity
 from tensor_grep.cli.session_root import require_existing_path
 from tensor_grep.cli.session_store import _resolve_literal_dir
 from tensor_grep.core.config import configured_positive_int
+from tensor_grep.io.confined import validate_confined_parent_prefix
 
 LEDGER_SCHEMA_VERSION = 1
 
@@ -511,7 +432,16 @@ def _index_path(root: Path) -> Path:
 # ---------------------------------------------------------------------------
 
 
-def _read_index_bytes(index_path: Path) -> bytes:
+def _supports_kwarg(func: Any, name: str) -> bool:
+    params = inspect.signature(func).parameters.values()
+    return any(p.name == name or p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+
+
+def _read_bounded_index_bytes(index_path: Path, *, root: Path | None, label: str) -> bytes:
+    if root is not None:
+        validate_confined_parent_prefix(root, index_path)
+    if os.path.lexists(index_path) and index_path.is_symlink():
+        raise OSError(f"Refusing symlinked {label.lower()} path: {index_path}")
     try:
         with open(index_path, "rb") as handle:
             raw = handle.read(_MAX_INDEX_FILE_BYTES + 1)
@@ -519,15 +449,19 @@ def _read_index_bytes(index_path: Path) -> bytes:
         return b""
     if len(raw) > _MAX_INDEX_FILE_BYTES:
         raise LedgerIndexTooLargeError(
-            f"Claims index at {index_path} exceeds the {_MAX_INDEX_FILE_BYTES}-byte bound; "
+            f"{label} at {index_path} exceeds the {_MAX_INDEX_FILE_BYTES}-byte bound; "
             "refusing to parse an unbounded file."
         )
     return raw
 
 
+def _read_index_bytes(index_path: Path, *, root: Path | None = None) -> bytes:
+    return _read_bounded_index_bytes(index_path, root=root, label="Claims index")
+
+
 def _load_index(root: Path) -> list[dict[str, Any]]:
     index_path = _index_path(root)
-    raw = _read_index_bytes(index_path)
+    raw = _read_index_bytes(index_path, root=root)
     if not raw:
         return []
     try:
@@ -557,10 +491,9 @@ def _serialize_bounded_json(
     return encoded
 
 
-def _write_index(root: Path, records: list[dict[str, Any]]) -> None:
-    # atomic_write_bytes (and, transitively, index_lock's own lock_path.parent.mkdir) is the
-    # ONLY thing that creates .tensor-grep/ledger/claims/ -- reads never do, which is what
-    # keeps a repo default-inert until the first `tg ledger claim`.
+def _write_index(
+    root: Path, records: list[dict[str, Any]], *, parent_fd: int | None = None
+) -> None:
     index_path = _index_path(root)
     encoded = _serialize_bounded_json(
         records,
@@ -568,7 +501,16 @@ def _write_index(root: Path, records: list[dict[str, Any]]) -> None:
         description=f"Claims index at {index_path}",
         error_cls=LedgerIndexTooLargeError,
     )
-    atomic_write_bytes(index_path, encoded)
+    atomic_write_bytes_confined(root, index_path, encoded, parent_fd=parent_fd)
+
+
+def _publish_claims_index(
+    root: Path, records: list[dict[str, Any]], *, parent_fd: int | None
+) -> None:
+    if _supports_kwarg(_write_index, "parent_fd"):
+        _write_index(root, records, parent_fd=parent_fd)
+    else:
+        _write_index(root, records)
 
 
 def _prune_expired(records: list[dict[str, Any]], *, now: datetime) -> list[dict[str, Any]]:
@@ -722,13 +664,13 @@ def submit_claim(
     )
 
     index_path = _index_path(root)
-    with index_lock(index_path):
+    with index_lock(index_path, root=root) as parent_fd:
         existing = _load_index(root)
         live = _prune_expired(existing, now=now)
         overlaps = _find_overlaps(live, record)
         live.append(record.to_dict())
         live = _evict_oldest_over_cap(live)
-        _write_index(root, live)
+        _publish_claims_index(root, live, parent_fd=parent_fd)
 
     return {"claim": record.to_dict(), "overlaps": overlaps}
 
@@ -851,34 +793,21 @@ def release_claim(
     root = _ledger_physical_root(path)
     listed_scope = _normalize_scope(path, root)
     index_path = _index_path(root)
+    validate_confined_parent_prefix(root, index_path)
     if not index_path.exists():
-        # Default-inert fast path: `index_lock` would itself create
-        # `.tensor-grep/ledger/claims/` just by acquiring the lock file (its own
-        # `lock_path.parent.mkdir`), even though there is provably nothing to release when
-        # no index has ever been written. Short-circuit BEFORE the lock so `tg ledger
-        # release` on a repo with no claims never creates ledger state -- mirrors `claim`
-        # legitimately creating it once (there IS something to write) without release ever
-        # doing so for nothing.
+        # Default-inert fast path: `index_lock` would create `.tensor-grep/ledger/claims/`.
         return _release_result([], [], listed_scope=listed_scope)
 
     resolved_agent_id = resolve_agent_id(agent_id)
     now = datetime.now(UTC)
-    with index_lock(index_path):
+    with index_lock(index_path, root=root) as parent_fd:
         existing = _load_index(root)
         live = _prune_expired(existing, now=now)
         remaining: list[dict[str, Any]] = []
         released: list[dict[str, Any]] = []
         for entry in live:
             matches_id = claim_id is not None and entry.get("claim_id") == claim_id
-            # `resolved_agent_id != _DEFAULT_AGENT_ID` is the SAME sentinel guard `_find_overlaps`
-            # carries, for the same reason: symbol scoping uses agent_id equality AS identity, and
-            # `_DEFAULT_AGENT_ID` is the ABSENCE of an identity, not one. Without this conjunct two
-            # zero-config agents both resolve to the sentinel, the equality holds, and agent B's
-            # `release --symbol foo` silently releases agent A's claim -- breaking the guarantee
-            # this function's own docstring states ("a common/guessable symbol name can never
-            # release another agent's claim by accident"). The claim path was fixed for this in the
-            # #845 work; this mirror was missed. An anonymous caller releases via `claim_id`, which
-            # is deliberately identity-independent (the opaque id IS the authorization).
+            # `_DEFAULT_AGENT_ID` is the absence of an identity, not an owner; anonymous symbol release matches nothing.
             matches_symbol = (
                 symbol is not None
                 and resolved_agent_id != _DEFAULT_AGENT_ID
@@ -890,7 +819,7 @@ def release_claim(
             else:
                 remaining.append(entry)
         if len(remaining) != len(existing):
-            _write_index(root, remaining)
+            _publish_claims_index(root, remaining, parent_fd=parent_fd)
 
     return _release_result(
         released,
@@ -1086,23 +1015,13 @@ def _read_blob_artifact(blob_path: Path, finding_id: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _read_findings_index_bytes(index_path: Path) -> bytes:
-    try:
-        with open(index_path, "rb") as handle:
-            raw = handle.read(_MAX_INDEX_FILE_BYTES + 1)
-    except FileNotFoundError:
-        return b""
-    if len(raw) > _MAX_INDEX_FILE_BYTES:
-        raise LedgerIndexTooLargeError(
-            f"Findings index at {index_path} exceeds the {_MAX_INDEX_FILE_BYTES}-byte bound; "
-            "refusing to parse an unbounded file."
-        )
-    return raw
+def _read_findings_index_bytes(index_path: Path, *, root: Path | None = None) -> bytes:
+    return _read_bounded_index_bytes(index_path, root=root, label="Findings index")
 
 
 def _load_findings_index(root: Path) -> list[dict[str, Any]]:
     index_path = _findings_index_path(root)
-    raw = _read_findings_index_bytes(index_path)
+    raw = _read_findings_index_bytes(index_path, root=root)
     if not raw:
         return []
     try:
@@ -1117,11 +1036,13 @@ def _load_findings_index(root: Path) -> list[dict[str, Any]]:
 
 
 def _write_findings_index(
-    root: Path, records: list[dict[str, Any]], *, encoded: bytes | None = None
+    root: Path,
+    records: list[dict[str, Any]],
+    *,
+    encoded: bytes | None = None,
+    parent_fd: int | None = None,
+    after_publish: Callable[[], None] | None = None,
 ) -> None:
-    # atomic_write_bytes (and, transitively, index_lock's own lock_path.parent.mkdir) is the
-    # ONLY thing that creates .tensor-grep/ledger/findings/ -- `find_findings` never does,
-    # keeping a repo default-inert until the first `tg ledger record` (mirrors claims exactly).
     index_path = _findings_index_path(root)
     if encoded is None:
         encoded = _serialize_bounded_json(
@@ -1130,7 +1051,31 @@ def _write_findings_index(
             description=f"Findings index at {index_path}",
             error_cls=LedgerIndexTooLargeError,
         )
-    atomic_write_bytes(index_path, encoded)
+    atomic_write_bytes_confined(
+        root, index_path, encoded, parent_fd=parent_fd, after_publish=after_publish
+    )
+
+
+def _publish_findings_index(
+    root: Path,
+    records: list[dict[str, Any]],
+    *,
+    encoded: bytes,
+    parent_fd: int | None,
+    after_publish: Callable[[], None],
+) -> None:
+    supports_parent = _supports_kwarg(_write_findings_index, "parent_fd")
+    supports_after = _supports_kwarg(_write_findings_index, "after_publish")
+    if supports_parent and supports_after:
+        _write_findings_index(
+            root, records, encoded=encoded, parent_fd=parent_fd, after_publish=after_publish
+        )
+    elif supports_parent:
+        _write_findings_index(root, records, encoded=encoded, parent_fd=parent_fd)
+    elif supports_after:
+        _write_findings_index(root, records, encoded=encoded, after_publish=after_publish)
+    else:
+        _write_findings_index(root, records, encoded=encoded)
 
 
 # ---------------------------------------------------------------------------
@@ -1194,29 +1139,27 @@ def _evict_findings_over_cap(
     max_records: int | None = None,
     max_total_blob_bytes: int | None = None,
     pending_blob_sizes: Mapping[str, int] | None = None,
+    preserve_finding_id: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Oldest-`created_at`-first eviction under TWO independent bounds (mirrors claims'
-    `_evict_oldest_over_cap` for the count cap; adds a dedup-aware byte cap on top, since a
-    flood of small findings could stay under the count cap while still accumulating unbounded
-    disk via a few large artifacts). Both parameters resolve from module constants/env INSIDE
-    the body (not as default argument values) so a test can monkeypatch
-    `_MAX_LIVE_FINDINGS`/`TG_LEDGER_MAX_BLOB_BYTES` and have it take effect -- mirrors
-    `_evict_oldest_over_cap`'s own documented rationale."""
+    """Oldest-`created_at`-first eviction under count and dedup-aware blob byte caps."""
     effective_max_records = _MAX_LIVE_FINDINGS if max_records is None else max_records
+    if preserve_finding_id is not None:
+        effective_max_records = max(1, effective_max_records)
     effective_max_bytes = (
         _configured_max_total_blob_bytes() if max_total_blob_bytes is None else max_total_blob_bytes
     )
-    # Floored at _MAX_ARTIFACT_FILE_BYTES regardless of source (env config or an explicit
-    # override): a byte cap smaller than the largest single artifact tg will ever accept
-    # (_read_artifact_file's own bound) would let the while-loop below evict the record
-    # `record_finding` JUST wrote in the SAME call, before it ever durably persists -- a
-    # "success" response for a finding that was never actually kept. This is a total-DISK
-    # -USAGE bound, not a per-artifact size limit (that is _MAX_ARTIFACT_FILE_BYTES's own job),
-    # so silently flooring a misconfigured value here mirrors _configured_ttl_seconds's own
-    # `max(1, ...)` floor idiom rather than letting it produce silent, user-visible data loss.
     effective_max_bytes = max(effective_max_bytes, _MAX_ARTIFACT_FILE_BYTES)
 
-    ordered = sorted(records, key=lambda entry: str(entry.get("created_at", "")))
+    if preserve_finding_id is not None:
+        ordered = sorted(
+            records,
+            key=lambda entry: (
+                entry.get("finding_id") == preserve_finding_id,
+                str(entry.get("created_at", "")),
+            ),
+        )
+    else:
+        ordered = sorted(records, key=lambda entry: str(entry.get("created_at", "")))
     if len(ordered) > effective_max_records:
         ordered = ordered[-effective_max_records:]
     while (
@@ -1357,13 +1300,18 @@ def record_finding(
     )
 
     index_path = _findings_index_path(root)
-    with index_lock(index_path):
+    with index_lock(index_path, root=root) as parent_fd:
         existing = _load_findings_index(root)
         live = _prune_expired(existing, now=now)
         live.append(record.to_dict())
         live = _evict_findings_over_cap(
-            root, live, pending_blob_sizes={artifact_sha256: len(raw_bytes)}
+            root,
+            live,
+            pending_blob_sizes={artifact_sha256: len(raw_bytes)},
+            preserve_finding_id=record.finding_id,
         )
+        if not any(entry.get("finding_id") == record.finding_id for entry in live):
+            raise LedgerError("Recorded finding could not be retained under current ledger limits.")
         index_bytes = _serialize_bounded_json(
             live,
             max_bytes=_MAX_INDEX_FILE_BYTES,
@@ -1371,18 +1319,55 @@ def record_finding(
             error_cls=LedgerIndexTooLargeError,
         )
         blob_path = _blob_path(root, artifact_sha256)
-        blob_created = False
-        if not blob_path.exists() and any(
-            entry.get("receipt_sha256") == artifact_sha256 for entry in live
-        ):
-            atomic_write_bytes(blob_path, raw_bytes)
-            blob_created = True
+        validate_confined_parent_prefix(root, blob_path)
+        if os.path.lexists(blob_path) and blob_path.is_symlink():
+            raise OSError(f"Refusing symlinked blob path: {blob_path}")
+        blob_existed_before = os.path.lexists(blob_path)
+        blob_published = False
+
+        def _mark_blob_published() -> None:
+            nonlocal blob_published
+            blob_published = True
+
+        if not blob_existed_before:
+            try:
+                atomic_write_bytes_confined(
+                    root, blob_path, raw_bytes, after_publish=_mark_blob_published
+                )
+            except BaseException:
+                if blob_published or os.path.lexists(blob_path):
+                    with contextlib.suppress(OSError):
+                        blob_path.unlink(missing_ok=True)
+                raise
+
+        index_published = False
+
+        def _mark_index_published() -> None:
+            nonlocal index_published
+            index_published = True
+
         try:
-            _write_findings_index(root, live, encoded=index_bytes)
+            _publish_findings_index(
+                root,
+                live,
+                encoded=index_bytes,
+                parent_fd=parent_fd,
+                after_publish=_mark_index_published,
+            )
         except BaseException:
-            if blob_created:
-                with contextlib.suppress(OSError):
-                    blob_path.unlink(missing_ok=True)
+            if blob_published and not index_published:
+                proven_unpublished = False
+                try:
+                    proven_unpublished = (
+                        _read_findings_index_bytes(index_path, root=root) != index_bytes
+                    )
+                except FileNotFoundError:
+                    proven_unpublished = True
+                except (OSError, LedgerIndexTooLargeError):
+                    proven_unpublished = False
+                if proven_unpublished:
+                    with contextlib.suppress(OSError):
+                        blob_path.unlink(missing_ok=True)
             raise
         _gc_orphaned_blobs(root, live)
 

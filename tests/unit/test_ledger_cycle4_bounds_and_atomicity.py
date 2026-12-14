@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -266,3 +268,221 @@ def test_record_finding_pending_blob_size_enforces_total_blob_byte_cap(
     assert {r["symbol"] for r in records} == {"beta"}
     assert not (_findings_blobs_dir(root) / f"{sha_a}.json").exists()
     assert (_findings_blobs_dir(root) / f"{sha_b}.json").exists()
+
+
+def _create_dir_link(target: Path, link_path: Path) -> None:
+    link_path.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link_path))
+    else:
+        os.symlink(target, link_path, target_is_directory=True)
+
+
+def _remove_dir_link(link_path: Path) -> None:
+    if link_path.is_symlink():
+        link_path.unlink()
+    elif os.path.lexists(link_path):
+        os.rmdir(link_path)
+
+
+def test_ledger_writes_reject_symlinked_or_junctioned_storage_dirs(
+    tmp_path: Path,
+) -> None:
+    # 1. Claims dir as symlink/junction pointing outside root -> submit_claim & release_claim fail closed.
+    claims_root = _make_project(tmp_path, "claims_project")
+    outside_claims = tmp_path / "outside_claims"
+    outside_claims.mkdir()
+    claims_link = claims_root / ".tensor-grep" / "ledger" / "claims"
+    _create_dir_link(outside_claims, claims_link)
+    try:
+        with pytest.raises(OSError):
+            ledger_store.submit_claim(str(claims_root), symbols=["alpha"], agent_id="agent-1")
+        assert list(outside_claims.iterdir()) == []
+
+        (outside_claims / "index.json").write_text("[]", encoding="utf-8")
+        with pytest.raises(OSError):
+            ledger_store.release_claim(str(claims_root), claim_id="claim-missing")
+        assert (outside_claims / "index.json").read_text(encoding="utf-8") == "[]"
+        assert not (outside_claims / ".index.json.lock").exists()
+    finally:
+        _remove_dir_link(claims_link)
+
+    artifact = tmp_path / "artifact.json"
+    artifact.write_text(json.dumps({"symbol": "sym_link", "ok": True}), encoding="utf-8")
+
+    # 2. Findings dir as symlink/junction pointing outside root -> record_finding fails closed.
+    findings_root = _make_project(tmp_path, "findings_project")
+    outside_findings = tmp_path / "outside_findings"
+    outside_findings.mkdir()
+    findings_link = findings_root / ".tensor-grep" / "ledger" / "findings"
+    _create_dir_link(outside_findings, findings_link)
+    try:
+        with pytest.raises(OSError):
+            ledger_store.record_finding(
+                str(findings_root), receipt_path=str(artifact), symbol="sym_link"
+            )
+        assert list(outside_findings.iterdir()) == []
+    finally:
+        _remove_dir_link(findings_link)
+
+    # 3. Findings blobs dir as symlink/junction pointing outside root -> record_finding fails closed.
+    blobs_root = _make_project(tmp_path, "blobs_project")
+    outside_blobs = tmp_path / "outside_blobs"
+    outside_blobs.mkdir()
+    blobs_link = _findings_blobs_dir(blobs_root)
+    _create_dir_link(outside_blobs, blobs_link)
+    try:
+        with pytest.raises(OSError):
+            ledger_store.record_finding(
+                str(blobs_root), receipt_path=str(artifact), symbol="sym_link"
+            )
+        assert list(outside_blobs.iterdir()) == []
+    finally:
+        _remove_dir_link(blobs_link)
+
+
+def test_record_finding_post_publish_index_error_keeps_blob_referenced_by_published_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = {"symbol": "post_publish_keep", "ok": True}
+    artifact_path = tmp_path / "artifact.json"
+    artifact_path.write_text(json.dumps(payload), encoding="utf-8")
+    expected_sha = receipt_digest(payload)
+
+    # Case A: index is published AND after_publish fires, then post-publish close/cleanup raises.
+    root_a = _make_project(tmp_path, "post_publish_a")
+
+    def _publish_with_callback_then_fail(
+        root: Path,
+        records: list[dict[str, object]],
+        *,
+        encoded: bytes | None = None,
+        parent_fd: int | None = None,
+        after_publish: Callable[[], None] | None = None,
+    ) -> None:
+        index_path = _findings_index_path(root)
+        index_path.parent.mkdir(parents=True, exist_ok=True)
+        index_path.write_bytes(
+            encoded if encoded is not None else json.dumps(records).encode("utf-8")
+        )
+        if after_publish is not None:
+            after_publish()
+        raise OSError("post-publish close failed")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ledger_store, "_write_findings_index", _publish_with_callback_then_fail)
+        with pytest.raises(OSError, match="post-publish close failed"):
+            ledger_store.record_finding(str(root_a), receipt_path=str(artifact_path))
+
+    blob_a = _findings_blobs_dir(root_a) / f"{expected_sha}.json"
+    assert _findings_index_path(root_a).exists()
+    assert blob_a.exists()
+
+    # Case B: index is published WITHOUT after_publish firing (interrupt right after replace).
+    root_b = _make_project(tmp_path, "post_publish_b")
+
+    def _publish_without_callback_then_fail(
+        root: Path,
+        records: list[dict[str, object]],
+        *,
+        encoded: bytes | None = None,
+        parent_fd: int | None = None,
+        after_publish: Callable[[], None] | None = None,
+    ) -> None:
+        index_path = _findings_index_path(root)
+        index_path.parent.mkdir(parents=True, exist_ok=True)
+        index_path.write_bytes(
+            encoded if encoded is not None else json.dumps(records).encode("utf-8")
+        )
+        raise OSError("post-publish interrupt")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ledger_store, "_write_findings_index", _publish_without_callback_then_fail)
+        with pytest.raises(OSError, match="post-publish interrupt"):
+            ledger_store.record_finding(str(root_b), receipt_path=str(artifact_path))
+
+    blob_b = _findings_blobs_dir(root_b) / f"{expected_sha}.json"
+    assert _findings_index_path(root_b).exists()
+    assert blob_b.exists()
+
+
+def test_record_finding_post_publish_blob_error_cleans_up_orphan_blob(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _make_project(tmp_path, "blob_post_publish_fail")
+    payload = {"symbol": "orphan_blob", "ok": True}
+    artifact_path = tmp_path / "artifact.json"
+    artifact_path.write_text(json.dumps(payload), encoding="utf-8")
+    expected_sha = receipt_digest(payload)
+    blob_path = _findings_blobs_dir(root) / f"{expected_sha}.json"
+
+    def _fail_after_blob_publish(*args: object, **kwargs: object) -> tuple[int, int]:
+        blob_path.parent.mkdir(parents=True, exist_ok=True)
+        blob_path.write_bytes(artifact_path.read_bytes())
+        after_publish = kwargs.get("after_publish")
+        if callable(after_publish):
+            after_publish()
+        raise OSError("post-publish fsync failed")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ledger_store, "atomic_write_bytes_confined", _fail_after_blob_publish)
+        with pytest.raises(OSError, match="post-publish fsync failed"):
+            ledger_store.record_finding(str(root), receipt_path=str(artifact_path))
+
+    assert not blob_path.exists()
+
+
+def test_record_finding_preserves_new_finding_when_existing_entries_have_future_timestamps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _make_project(tmp_path, "future_timestamps")
+    monkeypatch.setattr(ledger_store, "_MAX_LIVE_FINDINGS", 3)
+
+    seeded_records = []
+    for i in range(3):
+        seeded_payload = {"symbol": f"future_{i}", "ok": True}
+        seeded_sha = receipt_digest(seeded_payload)
+        seeded_blob = _findings_blobs_dir(root) / f"{seeded_sha}.json"
+        seeded_blob.parent.mkdir(parents=True, exist_ok=True)
+        seeded_blob.write_text(json.dumps(seeded_payload), encoding="utf-8")
+        seeded_records.append({
+            "ledger_schema_version": ledger_store.LEDGER_SCHEMA_VERSION,
+            "kind": "finding",
+            "finding_id": f"finding-2099010100000{i}-0000000{i}",
+            "agent_id": "agent-future",
+            "artifact_kind": "evidence-receipt",
+            "symbol": f"future_{i}",
+            "receipt_sha256": seeded_sha,
+            "blob_relpath": ledger_store._blob_relpath(seeded_sha),
+            "signed": False,
+            "key_id": None,
+            "revision": {"status": "unavailable", "reason": "non-git"},
+            "created_at": f"2099-01-01T00:00:0{i}+00:00",
+            "expires_at": "2099-01-02T00:00:00+00:00",
+            "ttl_seconds": 86400,
+        })
+
+    index_path = _findings_index_path(root)
+    index_path.parent.mkdir(parents=True, exist_ok=True)
+    index_path.write_text(json.dumps(seeded_records), encoding="utf-8")
+
+    new_payload = {"symbol": "current_finding", "ok": True}
+    artifact_path = tmp_path / "current.json"
+    artifact_path.write_text(json.dumps(new_payload), encoding="utf-8")
+    new_sha = receipt_digest(new_payload)
+
+    recorded = ledger_store.record_finding(
+        str(root), receipt_path=str(artifact_path), symbol="current_finding"
+    )
+    new_finding_id = recorded["finding"]["finding_id"]
+
+    persisted = json.loads(index_path.read_text(encoding="utf-8"))
+    assert len(persisted) == 3
+    assert any(entry["finding_id"] == new_finding_id for entry in persisted)
+    assert (_findings_blobs_dir(root) / f"{new_sha}.json").exists()
+
+    found = ledger_store.find_findings(str(root), symbol="current_finding")
+    assert found["count"] == 1
+    assert found["findings"][0]["finding_id"] == new_finding_id
