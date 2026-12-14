@@ -340,6 +340,25 @@ impl AstWorkflowOrchestrator {
         has_normal.then(|| canonical_root.join(rel))
     }
 
+    fn strip_root_prefix(path: &Path, root: &Path) -> Option<PathBuf> {
+        use std::path::Component;
+
+        let mut path_comps = path.components().filter(|c| *c != Component::CurDir);
+        for root_comp in root.components().filter(|c| *c != Component::CurDir) {
+            let path_comp = path_comps.next()?;
+            #[cfg(windows)]
+            let matches = std::mem::discriminant(&path_comp) == std::mem::discriminant(&root_comp)
+                && path_comp.as_os_str().to_string_lossy().to_lowercase()
+                    == root_comp.as_os_str().to_string_lossy().to_lowercase();
+            #[cfg(not(windows))]
+            let matches = path_comp == root_comp;
+            if !matches {
+                return None;
+            }
+        }
+        Some(path_comps.collect())
+    }
+
     fn normalize_yaml_rel_key(&self, path: &Path, canonical_root: &Path) -> Option<PathBuf> {
         use std::path::Component;
 
@@ -348,16 +367,14 @@ impl AstWorkflowOrchestrator {
             return None;
         }
         let rel = if path.is_absolute() {
-            let clean_root = PathBuf::from(crate::clean_windows_extended_path(canonical_root));
-            let clean_self_root = PathBuf::from(crate::clean_windows_extended_path(&self.root_dir));
             let clean_path = PathBuf::from(crate::clean_windows_extended_path(path));
-            clean_path
-                .strip_prefix(&clean_root)
-                .or_else(|_| path.strip_prefix(canonical_root))
-                .or_else(|_| path.strip_prefix(&self.root_dir))
-                .or_else(|_| clean_path.strip_prefix(&clean_self_root))
-                .ok()?
-                .to_path_buf()
+            [canonical_root, &self.root_dir]
+                .into_iter()
+                .find_map(|root| {
+                    let clean_root = PathBuf::from(crate::clean_windows_extended_path(root));
+                    Self::strip_root_prefix(&clean_path, &clean_root)
+                        .or_else(|| Self::strip_root_prefix(path, root))
+                })?
         } else {
             path.to_path_buf()
         };
@@ -365,12 +382,7 @@ impl AstWorkflowOrchestrator {
         let mut normalized = PathBuf::new();
         for component in rel.components() {
             match component {
-                Component::Normal(part) => {
-                    #[cfg(windows)]
-                    normalized.push(part.to_string_lossy().to_lowercase());
-                    #[cfg(not(windows))]
-                    normalized.push(part);
-                }
+                Component::Normal(part) => normalized.push(part),
                 Component::CurDir => {}
                 Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
             }
@@ -382,15 +394,15 @@ impl AstWorkflowOrchestrator {
         &self,
         keys: I,
         canonical_root: &Path,
-    ) -> Option<std::collections::HashSet<PathBuf>>
+    ) -> Option<std::collections::BTreeSet<PathBuf>>
     where
         I: IntoIterator<Item = &'a String>,
     {
-        let mut out = std::collections::HashSet::new();
-        for key in keys {
-            out.insert(self.normalize_yaml_rel_key(Path::new(key), canonical_root)?);
-        }
-        Some(out)
+        keys.into_iter()
+            .try_fold(std::collections::BTreeSet::new(), |mut out, key| {
+                let rel = self.normalize_yaml_rel_key(Path::new(key), canonical_root)?;
+                out.insert(rel).then_some(out)
+            })
     }
 
     fn enumerate_current_yaml_keys(
@@ -398,8 +410,8 @@ impl AstWorkflowOrchestrator {
         canonical_root: &Path,
         dirs: &[String],
         kind: &str,
-    ) -> Result<Option<std::collections::HashSet<PathBuf>>> {
-        let mut keys = std::collections::HashSet::new();
+    ) -> Result<Option<std::collections::BTreeSet<PathBuf>>> {
+        let mut keys = std::collections::BTreeSet::new();
         for dir_rel in dirs {
             let Ok(dir_opt) = self.resolve_optional_subdir(dir_rel, kind) else {
                 return Ok(None);
@@ -1445,5 +1457,36 @@ mod confined_yaml_tests {
             !valid,
             "validate_cached_yaml_entries must refuse in-root symlink/junction before canonicalizing"
         );
+    }
+
+    #[test]
+    fn normalize_yaml_rel_key_preserves_case_distinct_filenames_on_all_platforms() {
+        let dir = tempdir().unwrap();
+        let orch = AstWorkflowOrchestrator {
+            root_dir: dir.path().to_path_buf(),
+            config_path: dir.path().join("sgconfig.yml"),
+        };
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let norm = |p: &str| orch.normalize_yaml_rel_key(Path::new(p), &root).unwrap();
+        let (lower, upper) = (norm("rules/r1.yml"), norm("rules/R1.yml"));
+        assert_ne!(lower, upper);
+        let rec = ["rules/r1.yml".to_string(), "rules/R1.yml".to_string()];
+        let keys = orch
+            .normalize_recorded_yaml_keys(rec.iter(), &root)
+            .unwrap();
+        assert_eq!(keys.len(), 2);
+        let root_str = crate::clean_windows_extended_path(&root);
+        let mixed = if cfg!(windows) && root_str != root_str.to_lowercase() {
+            root_str.to_lowercase()
+        } else if cfg!(windows) {
+            root_str.to_uppercase()
+        } else {
+            root_str
+        };
+        let stripped = orch
+            .normalize_yaml_rel_key(&PathBuf::from(mixed).join("rules/R1.yml"), &root)
+            .unwrap();
+        assert_eq!(stripped, upper);
+        assert_ne!(stripped, lower);
     }
 }

@@ -118,29 +118,34 @@ def _ast_project_cache_path(resolved_config: Path, cache_dir: Path) -> Path:
     return cache_dir / f"project_data_v6_{config_hash}.json"
 
 
-def _normcase_yaml_set(norm_root: Path, dirs: list[str]) -> set[str]:
-    return {os.path.normcase(str(p)) for p in _iter_yaml_files(norm_root, dirs)}
-
-
 def _raise_walk_error(err: OSError) -> None:
     raise err
 
 
-def _normalize_yaml_path_keys(paths: object, norm_root: Path) -> set[str] | None:
+def _relative_yaml_key(path: Path, norm_root: Path) -> str | None:
+    raw = _strip_windows_extended_prefix(str(path))
+    if not raw or "\0" in raw:
+        return None
+    p = Path(os.path.normpath(raw))
+    if not p.is_absolute():
+        return None if p.drive or p.root or not p.parts or ".." in p.parts else "/".join(p.parts)
+    rp = Path(os.path.normpath(_strip_windows_extended_prefix(str(norm_root)))).parts
+    nc = os.path.normcase
+    if len(p.parts) <= len(rp) or any(nc(a) != nc(b) for a, b in zip(p.parts, rp, strict=False)):
+        return None
+    return None if ".." in (rel := p.parts[len(rp) :]) else "/".join(rel)
+
+
+def _current_yaml_keys(norm_root: Path, dirs: list[str]) -> set[str] | None:
+    keys = [_relative_yaml_key(p, norm_root) for p in _iter_yaml_files(norm_root, dirs)]
+    return None if None in keys else {k for k in keys if k is not None}
+
+
+def _recorded_yaml_keys(paths: object, norm_root: Path) -> set[str] | None:
     if not isinstance(paths, Mapping):
         return None
-    out: set[str] = set()
-    for raw in paths:
-        if not isinstance(raw, str) or not raw:
-            return None
-        p = Path(_strip_windows_extended_prefix(raw))
-        if not p.is_absolute():
-            p = norm_root / p
-        resolved = Path(_strip_windows_extended_prefix(str(p.resolve(strict=False))))
-        if not resolved.is_relative_to(norm_root):
-            return None
-        out.add(os.path.normcase(str(resolved)))
-    return out
+    out = {k for r in paths if isinstance(r, str) and (k := _relative_yaml_key(Path(r), norm_root))}
+    return out if len(out) == len(paths) else None
 
 
 def _path_confined_to_root(path_value: object, resolved_root: Path) -> bool:
@@ -382,16 +387,12 @@ def _load_ast_project_data(
                     )
 
                 if still_valid:
-                    norm_root = Path(_strip_windows_extended_prefix(str(root_dir.resolve())))
-                    rec_rules = _normalize_yaml_path_keys(
-                        validation.get("rule_files", {}), norm_root
-                    )
-                    rec_tests = _normalize_yaml_path_keys(
-                        validation.get("test_files", {}), norm_root
-                    )
-                    cur_rules = _normcase_yaml_set(norm_root, cached_rule_dirs)
-                    cur_tests = _normcase_yaml_set(norm_root, cached_test_dirs)
-                    if rec_rules != cur_rules or rec_tests != cur_tests:
+                    nr = Path(_strip_windows_extended_prefix(str(root_dir.resolve())))
+                    rr = _recorded_yaml_keys(validation.get("rule_files", {}), nr)
+                    rt = _recorded_yaml_keys(validation.get("test_files", {}), nr)
+                    cr = _current_yaml_keys(nr, cached_rule_dirs)
+                    ct = _current_yaml_keys(nr, cached_test_dirs)
+                    if rr is None or rt is None or rr != cr or rt != ct:
                         still_valid = False
 
                 if still_valid:

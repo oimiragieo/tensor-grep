@@ -1429,3 +1429,67 @@ def test_ast_project_cache_path_matches_rust_for_windows_extended_and_unc_paths(
     monkeypatch.setattr(Path, "resolve", _extended_resolve)
     _, hit_specs, _, _, _ = ast_workflows._load_ast_project_data(str(cfg))
     assert hit_specs[0]["severity"] == "stale"
+
+
+def test_c4_f6_python_yaml_inventory_preserves_case_distinct_filenames(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+    import os
+
+    from tensor_grep.cli import ast_workflow_rules, symbols_cache_auth
+
+    monkeypatch.setattr(
+        symbols_cache_auth,
+        "load_rust_domain_mac_key",
+        lambda _checkout, _domain: _TEST_RUST_AST_MAC_KEY,
+    )
+    _write_project(tmp_path, _RULE_WITH_SEVERITY)
+    (tmp_path / ".tg_cache" / "ast").mkdir(parents=True, exist_ok=True)
+    cfg = tmp_path / "sgconfig.yml"
+    rule_path = tmp_path / "rules" / "r1.yml"
+    r_stat = rule_path.stat()
+    _write_cache_payload(
+        tmp_path,
+        {
+            "cache_schema_version": 4,
+            "config_path": str(cfg.resolve()),
+            "config_sha256": hashlib.sha256(cfg.read_bytes()).hexdigest(),
+            "validation_metadata": {
+                "rule_files": {str(rule_path): r_stat.st_mtime_ns},
+                "test_files": {},
+                "tree_dirs": {str(tmp_path): tmp_path.stat().st_mtime_ns},
+                "rule_file_sha256": {
+                    str(rule_path): hashlib.sha256(rule_path.read_bytes()).hexdigest()
+                },
+                "test_file_sha256": {},
+            },
+        },
+        sign_key=_TEST_RUST_AST_MAC_KEY,
+    )
+
+    _, hit_specs, _, _, _ = ast_workflows._load_ast_project_data(str(cfg))
+    assert hit_specs[0]["severity"] == "stale"
+
+    norm_root = Path(ast_workflow_rules._strip_windows_extended_prefix(str(tmp_path.resolve())))
+    upper_rule = norm_root / "rules" / "R1.yml"
+    if not upper_rule.exists():
+        rules_dir = norm_root / "rules"
+        orig_rules_ns = rules_dir.stat().st_mtime_ns
+        upper_rule.write_text(_RULE_WITH_SEVERITY, encoding="utf-8")
+        os.utime(rules_dir, ns=(orig_rules_ns, orig_rules_ns))
+
+    monkeypatch.setattr(
+        ast_workflow_rules,
+        "_iter_yaml_files",
+        lambda _base, dirs: [norm_root / "rules" / "r1.yml", upper_rule] if "rules" in dirs else [],
+    )
+    _, rebuilt_specs, _, _, _ = ast_workflow_rules._load_ast_project_data(str(cfg))
+    assert rebuilt_specs[0]["severity"] == "high"
+
+    assert ast_workflow_rules._recorded_yaml_keys(
+        {"rules/r1.yml": 1, "rules/R1.yml": 2}, norm_root
+    ) == {"rules/r1.yml", "rules/R1.yml"}
+    if os.name == "nt":
+        mixed_upper = Path(str(norm_root).swapcase()) / "rules" / "R1.yml"
+        assert ast_workflow_rules._relative_yaml_key(mixed_upper, norm_root) == "rules/R1.yml"
