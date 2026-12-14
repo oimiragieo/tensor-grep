@@ -108,6 +108,9 @@ pub(crate) fn run_pattern(args: &RunArgs) -> anyhow::Result<&str> {
         }
         return Ok(pattern);
     }
+    if args.positional.len() > 2 {
+        anyhow::bail!("tg run accepts at most PATTERN and PATH positionals");
+    }
     match args.positional.first().map(String::as_str) {
         Some(pattern) => Ok(pattern),
         None => anyhow::bail!(
@@ -238,8 +241,20 @@ pub(crate) fn validate_run_args(args: &RunArgs) -> anyhow::Result<()> {
         || args.strictness.is_some()
         || args.stdin_flag
         || !args.globs.is_empty();
+    if args.rewrite.is_some() && args.batch_rewrite.is_some() {
+        anyhow::bail!("--rewrite cannot be combined with --batch-rewrite");
+    }
     if args.batch_rewrite.is_some() && args.pattern_option.is_some() {
         anyhow::bail!("tg run --batch-rewrite uses the positional argument as PATH and does not accept --pattern");
+    }
+    if args.batch_rewrite.is_some() && args.positional.len() > 1 {
+        anyhow::bail!("tg run --batch-rewrite accepts exactly one PATH argument");
+    }
+    if args.pattern_option.is_some() && args.positional.len() > 1 {
+        anyhow::bail!("tg run --pattern accepts at most one positional PATH argument");
+    }
+    if args.batch_rewrite.is_none() && args.pattern_option.is_none() && args.positional.len() > 2 {
+        anyhow::bail!("tg run accepts at most PATTERN and PATH positionals");
     }
     if args.stdin_flag && run_has_path_arg(args) {
         anyhow::bail!("tg run --stdin cannot be combined with a PATH argument");
@@ -264,20 +279,7 @@ pub(crate) fn validate_run_args(args: &RunArgs) -> anyhow::Result<()> {
             "ast-grep semantic run options are read-only in tg run; use ast-grep directly for semantic rewrites"
         );
     }
-    if args.files_with_matches
-        && (args.rewrite.is_some()
-            || args.batch_rewrite.is_some()
-            || args.apply
-            || args.diff
-            || args.verify
-            || args.checkpoint
-            || args.audit_manifest.is_some()
-            || args.audit_signing_key.is_some()
-            || !args.apply_edit_ids.is_empty()
-            || !args.reject_edit_ids.is_empty()
-            || args.lint_cmd.is_some()
-            || args.test_cmd.is_some())
-    {
+    if args.files_with_matches && run_has_mutating_options(args) {
         anyhow::bail!("tg run --files-with-matches is a read-only search output mode");
     }
     if args.interactive && args.rewrite.is_none() {
@@ -301,7 +303,31 @@ pub(crate) fn validate_run_args(args: &RunArgs) -> anyhow::Result<()> {
     if args.verbose && ast_run_requires_python_passthrough(args) {
         anyhow::bail!("--verbose is not supported with Python-passthrough tg run options");
     }
-    if (args.lint_cmd.is_some() || args.test_cmd.is_some()) && !args.apply && !args.interactive {
+    let has_rewrite = args.rewrite.is_some() || args.batch_rewrite.is_some();
+    let has_apply_mode = args.apply || args.update_all || args.interactive;
+    if (args.apply
+        || args.update_all
+        || args.diff
+        || args.interactive
+        || !args.apply_edit_ids.is_empty()
+        || !args.reject_edit_ids.is_empty())
+        && !has_rewrite
+    {
+        anyhow::bail!(
+            "--apply, --update-all, --diff, --interactive, and edit-id filters require --rewrite or --batch-rewrite"
+        );
+    }
+    if (args.verify || args.audit_manifest.is_some() || args.audit_signing_key.is_some())
+        && !has_apply_mode
+    {
+        anyhow::bail!(
+            "--verify, --audit-manifest, and --audit-signing-key require --apply, --update-all, or --interactive"
+        );
+    }
+    if args.audit_signing_key.is_some() && args.audit_manifest.is_none() {
+        anyhow::bail!("--audit-signing-key requires --audit-manifest");
+    }
+    if (args.lint_cmd.is_some() || args.test_cmd.is_some()) && !has_apply_mode {
         anyhow::bail!("--lint-cmd and --test-cmd require --apply or --interactive");
     }
     #[cfg(not(any(windows, unix)))]
@@ -310,7 +336,7 @@ pub(crate) fn validate_run_args(args: &RunArgs) -> anyhow::Result<()> {
             "native --lint-cmd/--test-cmd apply validation requires Windows process-tree containment"
         );
     }
-    if args.checkpoint && !args.apply && !args.interactive {
+    if args.checkpoint && !has_apply_mode {
         anyhow::bail!("--checkpoint requires --apply or --interactive");
     }
     Ok(())

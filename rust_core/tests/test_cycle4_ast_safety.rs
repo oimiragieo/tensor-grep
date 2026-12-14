@@ -407,3 +407,212 @@ fn test_tg_run_single_and_batch_apply_verify_positive_controls() {
     assert!(out_batch_text.status.success());
     assert!(String::from_utf8_lossy(&out_batch_text.stderr).contains("[verify] 1/1 edits verified"));
 }
+
+#[test]
+fn test_tg_run_rejects_verify_without_apply() {
+    use std::process::Command;
+
+    let dir = tempdir().unwrap();
+    let file_path = dir.path().join("sample.py");
+    fs::write(&file_path, "main()\n").unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_tg"))
+        .args([
+            "run",
+            "--json",
+            "--verify",
+            "main()",
+            file_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "expected exit 2, got {:?}; stdout={}\nstderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--apply"),
+        "expected error mentioning --apply, got stderr={stderr}"
+    );
+}
+
+#[test]
+fn test_tg_run_rejects_extra_positional_path() {
+    use std::process::Command;
+
+    let dir = tempdir().unwrap();
+    let file1 = dir.path().join("one.py");
+    let file2 = dir.path().join("two.py");
+    fs::write(&file1, "main()\n").unwrap();
+    fs::write(&file2, "main()\n").unwrap();
+
+    for args in [
+        vec![
+            "run",
+            "main()",
+            file1.to_str().unwrap(),
+            file2.to_str().unwrap(),
+        ],
+        vec![
+            "run",
+            "--pattern",
+            "main()",
+            file1.to_str().unwrap(),
+            file2.to_str().unwrap(),
+        ],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_tg"))
+            .args(&args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "args={args:?} expected exit 2, got {:?}; stdout={}\nstderr={}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("at most") && stderr.contains("positional"),
+            "args={args:?} expected positional cardinality error, got stderr={stderr}"
+        );
+    }
+}
+
+#[test]
+fn test_tg_run_rejects_apply_diff_interactive_audit_manifest_without_rewrite() {
+    use std::process::Command;
+
+    let dir = tempdir().unwrap();
+    let file_path = dir.path().join("sample.py");
+    let manifest_path = dir.path().join("audit.json");
+    fs::write(&file_path, "main()\n").unwrap();
+
+    let cases: &[&[&str]] = &[
+        &["run", "--apply", "main()", file_path.to_str().unwrap()],
+        &["run", "--diff", "main()", file_path.to_str().unwrap()],
+        &[
+            "run",
+            "--interactive",
+            "main()",
+            file_path.to_str().unwrap(),
+        ],
+        &[
+            "run",
+            "--audit-manifest",
+            manifest_path.to_str().unwrap(),
+            "main()",
+            file_path.to_str().unwrap(),
+        ],
+    ];
+
+    for args in cases {
+        let output = Command::new(env!("CARGO_BIN_EXE_tg"))
+            .args(*args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "args={args:?} expected exit 2, got {:?}; stdout={}\nstderr={}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert!(
+        !manifest_path.exists(),
+        "audit manifest must not be created when validation fails"
+    );
+}
+
+#[test]
+fn test_tg_run_rejects_audit_signing_key_without_audit_manifest() {
+    use std::process::Command;
+
+    let dir = tempdir().unwrap();
+    let file_path = dir.path().join("sample.py");
+    let key_path = dir.path().join("signing.key");
+    fs::write(&file_path, "foo()\n").unwrap();
+    fs::write(&key_path, "secret").unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_tg"))
+        .args([
+            "run",
+            "--rewrite",
+            "bar()",
+            "--apply",
+            "--audit-signing-key",
+            key_path.to_str().unwrap(),
+            "foo()",
+            file_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "expected exit 2, got {:?}; stdout={}\nstderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&file_path).unwrap(),
+        "foo()\n",
+        "source file must remain untouched when validation rejects the command"
+    );
+}
+
+#[test]
+fn test_tg_run_accepts_valid_search_and_rewrite_apply_verify() {
+    use serde_json::Value;
+    use std::process::Command;
+
+    let dir = tempdir().unwrap();
+    let search_file = dir.path().join("search.py");
+    let rewrite_file = dir.path().join("rewrite.py");
+    fs::write(&search_file, "main()\n").unwrap();
+    fs::write(&rewrite_file, "foo()\n").unwrap();
+
+    let search_out = Command::new(env!("CARGO_BIN_EXE_tg"))
+        .args(["run", "--json", "main()", search_file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        search_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&search_out.stderr)
+    );
+    let search_json: Value = serde_json::from_slice(&search_out.stdout).unwrap();
+    assert_eq!(search_json["total_matches"], 1);
+
+    let rewrite_out = Command::new(env!("CARGO_BIN_EXE_tg"))
+        .args([
+            "run",
+            "--rewrite",
+            "bar()",
+            "--apply",
+            "--verify",
+            "foo()",
+            rewrite_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rewrite_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&rewrite_out.stderr)
+    );
+    assert_eq!(fs::read_to_string(&rewrite_file).unwrap(), "bar()\n");
+    assert!(String::from_utf8_lossy(&rewrite_out.stderr).contains("[verify] 1/1 edits verified"));
+}
