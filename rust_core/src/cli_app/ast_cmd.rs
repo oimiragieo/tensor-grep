@@ -40,7 +40,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tensor_grep_rs::backend_ast::{
-    AstBackend, AstMatch, AstMetaVariables, BatchRewritePlan, BatchRewriteRule,
+    AstBackend, AstMatch, AstMetaVariables, BatchRewritePlan, BatchRewriteRule, VerifyResult,
 };
 use tensor_grep_rs::broken_pipe::error_chain_has_broken_pipe;
 use tensor_grep_rs::crossover::{
@@ -976,6 +976,65 @@ pub(crate) fn handle_ast_rewrite(
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    static BEFORE_APPLY_VERIFY_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_before_apply_verify_hook(hook: impl FnOnce() + 'static) {
+    BEFORE_APPLY_VERIFY_HOOK.with(|cell| {
+        *cell.borrow_mut() = Some(Box::new(hook));
+    });
+}
+
+fn verify_applied_edits(
+    enabled: bool,
+    json: bool,
+    verify_fn: impl FnOnce() -> anyhow::Result<VerifyResult>,
+) -> anyhow::Result<Option<VerifyResult>> {
+    if !enabled {
+        return Ok(None);
+    }
+    #[cfg(test)]
+    BEFORE_APPLY_VERIFY_HOOK.with(|cell| {
+        if let Some(hook) = cell.borrow_mut().take() {
+            hook();
+        }
+    });
+    let v = verify_fn()?;
+    if !json {
+        if v.mismatches.is_empty() {
+            eprintln!("[verify] {}/{} edits verified", v.verified, v.total_edits);
+        } else {
+            eprintln!(
+                "[verify] {}/{} edits verified, {} mismatches",
+                v.verified,
+                v.total_edits,
+                v.mismatches.len()
+            );
+        }
+    }
+    Ok(Some(v))
+}
+
+pub(crate) fn ensure_apply_postconditions(
+    verification: Option<&VerifyResult>,
+    validation: Option<&ValidationSummary>,
+) -> anyhow::Result<()> {
+    if validation.is_some_and(|s| !s.success) {
+        anyhow::bail!("post-apply validation failed");
+    }
+    if let Some(v) = verification.filter(|v| !v.mismatches.is_empty()) {
+        anyhow::bail!(
+            "post-apply verification failed: {} mismatch(es)",
+            v.mismatches.len()
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn handle_ast_rewrite_apply(
     backend: &AstBackend,
     args: &RunArgs,
@@ -1075,24 +1134,7 @@ pub(crate) fn handle_ast_rewrite_apply(
         eprintln!("[rewrite] applied {} edit(s)", plan.edits.len(),);
     }
 
-    let verification = if args.verify {
-        let v = plan.verify(backend)?;
-        if !args.json {
-            if v.mismatches.is_empty() {
-                eprintln!("[verify] {}/{} edits verified", v.verified, v.total_edits);
-            } else {
-                eprintln!(
-                    "[verify] {}/{} edits verified, {} mismatches",
-                    v.verified,
-                    v.total_edits,
-                    v.mismatches.len()
-                );
-            }
-        }
-        Some(v)
-    } else {
-        None
-    };
+    let verification = verify_applied_edits(args.verify, args.json, || plan.verify(backend))?;
 
     let validation = run_post_apply_validation(args, path, &plan.edits);
     if !args.json {
@@ -1170,13 +1212,7 @@ pub(crate) fn handle_ast_rewrite_apply(
         println!("{}", serde_json::to_string_pretty(&payload)?);
     }
 
-    if let Some(summary) = &validation {
-        if !summary.success {
-            anyhow::bail!("post-apply validation failed");
-        }
-    }
-
-    Ok(())
+    ensure_apply_postconditions(verification.as_ref(), validation.as_ref())
 }
 
 pub(crate) fn handle_ast_batch_rewrite(
@@ -1351,27 +1387,9 @@ pub(crate) fn handle_ast_batch_rewrite_apply(
         }
     }
 
-    let verification = if config.verify || args.verify {
-        let result = plan.verify(backend)?;
-        if !args.json {
-            if result.mismatches.is_empty() {
-                eprintln!(
-                    "[verify] {}/{} edits verified",
-                    result.verified, result.total_edits
-                );
-            } else {
-                eprintln!(
-                    "[verify] {}/{} edits verified, {} mismatches",
-                    result.verified,
-                    result.total_edits,
-                    result.mismatches.len()
-                );
-            }
-        }
-        Some(result)
-    } else {
-        None
-    };
+    let verification = verify_applied_edits(config.verify || args.verify, args.json, || {
+        plan.verify(backend)
+    })?;
 
     let validation = run_post_apply_validation(args, path, &plan.edits);
     if !args.json {
@@ -1449,11 +1467,5 @@ pub(crate) fn handle_ast_batch_rewrite_apply(
         println!("{}", serde_json::to_string_pretty(&payload)?);
     }
 
-    if let Some(summary) = &validation {
-        if !summary.success {
-            anyhow::bail!("post-apply validation failed");
-        }
-    }
-
-    Ok(())
+    ensure_apply_postconditions(verification.as_ref(), validation.as_ref())
 }

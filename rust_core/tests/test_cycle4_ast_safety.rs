@@ -304,3 +304,106 @@ fn test_verify_rewrite_edits_succeeds_on_multibyte_utf8_match() {
     assert_eq!(result.verified, 1);
     assert!(result.mismatches.is_empty());
 }
+
+#[test]
+fn test_tg_run_single_and_batch_apply_verify_positive_controls() {
+    use serde_json::Value;
+    use std::process::Command;
+
+    let dir = tempdir().unwrap();
+    let single_json = dir.path().join("single_json.py");
+    let single_text = dir.path().join("single_text.py");
+    let batch_json = dir.path().join("batch_json.py");
+    let batch_text = dir.path().join("batch_text.py");
+    for file in [&single_json, &single_text, &batch_json, &batch_text] {
+        fs::write(file, "x = foo()\n").unwrap();
+    }
+    let batch_cfg = dir.path().join("batch.json");
+    fs::write(
+        &batch_cfg,
+        r#"{"verify": true, "rewrites": [{"lang": "python", "pattern": "foo()", "replacement": "baz()"}]}"#,
+    )
+    .unwrap();
+
+    let out_single_json = Command::new(env!("CARGO_BIN_EXE_tg"))
+        .args([
+            "run",
+            "--lang",
+            "python",
+            "--rewrite",
+            "baz()",
+            "--apply",
+            "--verify",
+            "--json",
+            "foo()",
+            single_json.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out_single_json.status.success());
+    let parsed_single: Value = serde_json::from_slice(&out_single_json.stdout).unwrap();
+    assert_eq!(parsed_single["verification"]["verified"], 1);
+    assert_eq!(
+        parsed_single["verification"]["mismatches"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    let out_single_text = Command::new(env!("CARGO_BIN_EXE_tg"))
+        .args([
+            "run",
+            "--lang",
+            "python",
+            "--rewrite",
+            "baz()",
+            "--apply",
+            "--verify",
+            "foo()",
+            single_text.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out_single_text.status.success());
+    assert!(
+        String::from_utf8_lossy(&out_single_text.stderr).contains("[verify] 1/1 edits verified")
+    );
+
+    let out_batch_json = Command::new(env!("CARGO_BIN_EXE_tg"))
+        .args([
+            "run",
+            "--batch-rewrite",
+            batch_cfg.to_str().unwrap(),
+            "--apply",
+            "--verify",
+            "--json",
+            batch_json.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out_batch_json.status.success());
+    let parsed_batch: Value = serde_json::from_slice(&out_batch_json.stdout).unwrap();
+    assert_eq!(parsed_batch["verification"]["verified"], 1);
+    assert_eq!(
+        parsed_batch["verification"]["mismatches"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    let out_batch_text = Command::new(env!("CARGO_BIN_EXE_tg"))
+        .args([
+            "run",
+            "--batch-rewrite",
+            batch_cfg.to_str().unwrap(),
+            "--apply",
+            "--verify",
+            batch_text.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out_batch_text.status.success());
+    assert!(String::from_utf8_lossy(&out_batch_text.stderr).contains("[verify] 1/1 edits verified"));
+}
