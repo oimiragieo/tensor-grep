@@ -673,3 +673,174 @@ def test_c2_f16_session_serve_cache_rejects_parent_junction_or_symlink_swap(
                 subprocess.run(["cmd", "/c", "rmdir", str(sessions)], check=False)
         elif sessions.is_symlink():
             sessions.unlink()
+
+
+def test_serve_session_stream_refresh_on_stale_invalid_request_does_not_terminate_stream(
+    tmp_path: Path,
+) -> None:
+    project = _build_project(tmp_path / "project_stale_invalid", "payments", "create_invoice")
+    module_path = project / "src" / "payments.py"
+    session_id = session_store.open_session(str(project)).session_id
+    _write_python_file(
+        module_path,
+        "def create_invoice():\n    return 'updated'\n",
+    )
+
+    stdout = StringIO()
+    served = session_store.serve_session_stream(
+        session_id,
+        str(project),
+        refresh_on_stale=True,
+        input_stream=StringIO(
+            "\n".join([
+                json.dumps({"command": "defs"}),
+                json.dumps({"command": "stats"}),
+            ])
+            + "\n"
+        ),
+        output_stream=stdout,
+    )
+
+    responses = [json.loads(line) for line in stdout.getvalue().splitlines() if line.strip()]
+    assert served == 2
+    assert len(responses) == 2
+    assert responses[0]["session_id"] == session_id
+    assert responses[0]["error"]["code"] == "invalid_request"
+    assert responses[1]["ok"] is True
+    assert responses[1]["request_count"] == 2
+
+
+def test_serve_session_stream_refresh_on_stale_second_stale_error_emits_stale_session_and_continues(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    project = _build_project(tmp_path / "project_second_stale", "payments", "create_invoice")
+    module_path = project / "src" / "payments.py"
+    session_id = session_store.open_session(str(project)).session_id
+    _write_python_file(
+        module_path,
+        "def create_invoice():\n    return 'updated'\n",
+    )
+
+    original_serve_session_request = session_store.serve_session_request
+    calls = {"count": 0}
+
+    def _stale_on_retry(
+        req_session_id: str,
+        request: dict[str, object],
+        path: str = ".",
+        *,
+        payload: dict[str, object] | None = None,
+        deadline_monotonic: float | None = None,
+    ) -> dict[str, object]:
+        calls["count"] += 1
+        if calls["count"] == 2:
+            raise session_store.SessionStaleError("changed again")
+        return original_serve_session_request(
+            req_session_id,
+            request,
+            path,
+            payload=payload,
+            deadline_monotonic=deadline_monotonic,
+        )
+
+    monkeypatch.setattr(session_store, "serve_session_request", _stale_on_retry)
+
+    stdout = StringIO()
+    served = session_store.serve_session_stream(
+        session_id,
+        str(project),
+        refresh_on_stale=True,
+        input_stream=StringIO(
+            "\n".join([
+                json.dumps({"command": "defs", "symbol": "create_invoice"}),
+                json.dumps({"command": "stats"}),
+            ])
+            + "\n"
+        ),
+        output_stream=stdout,
+    )
+
+    responses = [json.loads(line) for line in stdout.getvalue().splitlines() if line.strip()]
+    assert served == 2
+    assert calls["count"] == 2
+    assert len(responses) == 2
+    assert responses[0]["session_id"] == session_id
+    assert responses[0]["error"] == {"code": "stale_session", "message": "changed again"}
+    assert responses[1]["ok"] is True
+    assert responses[1]["request_count"] == 2
+
+
+def test_serve_session_stream_refresh_on_stale_valid_request_retries_and_succeeds(
+    tmp_path: Path,
+) -> None:
+    project = _build_project(tmp_path / "project_stale_valid", "payments", "create_invoice")
+    module_path = project / "src" / "payments.py"
+    session_id = session_store.open_session(str(project)).session_id
+    _write_python_file(
+        module_path,
+        "def create_invoice():\n    return 'updated'\n",
+    )
+
+    stdout = StringIO()
+    served = session_store.serve_session_stream(
+        session_id,
+        str(project),
+        refresh_on_stale=True,
+        input_stream=StringIO(
+            "\n".join([
+                json.dumps({"command": "defs", "symbol": "create_invoice"}),
+                json.dumps({"command": "stats"}),
+            ])
+            + "\n"
+        ),
+        output_stream=stdout,
+    )
+
+    responses = [json.loads(line) for line in stdout.getvalue().splitlines() if line.strip()]
+    assert served == 2
+    assert len(responses) == 2
+    assert responses[0]["definitions"][0]["name"] == "create_invoice"
+    assert responses[1]["ok"] is True
+    assert responses[1]["refresh_count"] == 1
+
+
+def test_serve_session_stream_refresh_on_stale_refresh_error_does_not_terminate_stream(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    project = _build_project(tmp_path / "project_refresh_oserror", "payments", "create_invoice")
+    module_path = project / "src" / "payments.py"
+    session_id = session_store.open_session(str(project)).session_id
+    _write_python_file(
+        module_path,
+        "def create_invoice():\n    return 'updated'\n",
+    )
+
+    def _failing_refresh(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk read failed")
+
+    monkeypatch.setattr(session_store, "refresh_session", _failing_refresh)
+
+    stdout = StringIO()
+    served = session_store.serve_session_stream(
+        session_id,
+        str(project),
+        refresh_on_stale=True,
+        input_stream=StringIO(
+            "\n".join([
+                json.dumps({"command": "defs", "symbol": "create_invoice"}),
+                json.dumps({"command": "stats"}),
+            ])
+            + "\n"
+        ),
+        output_stream=stdout,
+    )
+
+    responses = [json.loads(line) for line in stdout.getvalue().splitlines() if line.strip()]
+    assert served == 2
+    assert len(responses) == 2
+    assert responses[0]["session_id"] == session_id
+    assert responses[0]["error"] == {"code": "invalid_request", "message": "disk read failed"}
+    assert responses[1]["ok"] is True
+    assert responses[1]["request_count"] == 2
