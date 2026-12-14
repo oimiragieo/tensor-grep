@@ -112,13 +112,17 @@ def _serve_response_cache_key(
         command,
         str(request.get("query", "")).strip(),
         session_store._serve_request_cache_value(request, "max_files", 3),
-        session_store._serve_request_cache_value(request, "max_sources"),
         session_store._serve_request_cache_value(request, "max_tokens"),
-        session_store._serve_request_cache_value(request, "max_repo_files"),
     )
     if command == "context_render":
         return (
             *common,
+            session_store._serve_request_cache_value(request, "max_sources", 5),
+            session_store._serve_request_cache_value(
+                request,
+                "max_repo_files",
+                session_store._DEFAULT_SESSION_CONTEXT_RENDER_REPO_MAP_LIMIT,
+            ),
             session_store._serve_request_cache_value(request, "max_symbols_per_file", 6),
             session_store._serve_request_cache_value(request, "max_render_chars"),
             session_store._serve_request_cache_value(request, "model"),
@@ -128,6 +132,12 @@ def _serve_response_cache_key(
         )
     return (
         *common,
+        session_store._serve_request_cache_value(request, "max_sources"),
+        session_store._serve_request_cache_value(
+            request,
+            "max_repo_files",
+            session_store._DEFAULT_SESSION_EDIT_PLAN_REPO_MAP_LIMIT,
+        ),
         session_store._serve_request_cache_value(request, "max_symbols", 5),
     )
 

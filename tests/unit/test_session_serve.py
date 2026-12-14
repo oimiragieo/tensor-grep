@@ -844,3 +844,115 @@ def test_serve_session_stream_refresh_on_stale_refresh_error_does_not_terminate_
     assert responses[0]["error"] == {"code": "invalid_request", "message": "disk read failed"}
     assert responses[1]["ok"] is True
     assert responses[1]["request_count"] == 2
+
+
+@pytest.mark.parametrize(
+    ("command", "builder_name", "limit_attr"),
+    [
+        (
+            "context_edit_plan",
+            "build_context_edit_plan_from_map",
+            "_DEFAULT_SESSION_EDIT_PLAN_REPO_MAP_LIMIT",
+        ),
+        (
+            "context_render",
+            "build_context_render_from_map",
+            "_DEFAULT_SESSION_CONTEXT_RENDER_REPO_MAP_LIMIT",
+        ),
+    ],
+)
+@pytest.mark.parametrize("omitted_first", [True, False])
+def test_serve_response_cache_distinguishes_omitted_and_null_max_repo_files(
+    tmp_path: Path,
+    monkeypatch,
+    command: str,
+    builder_name: str,
+    limit_attr: str,
+    omitted_first: bool,
+) -> None:
+    project = tmp_path / "project_cache_repo_limit"
+    for name in ("alpha", "beta", "gamma"):
+        _write_python_file(
+            project / "src" / f"{name}.py",
+            f"def {name}_task():\n    return '{name}'\n",
+        )
+    session_id = session_store.open_session(str(project)).session_id
+    monkeypatch.setattr(session_store, limit_attr, 1)
+
+    original_builder = getattr(session_store, builder_name)
+    seen_file_counts: list[int] = []
+
+    def _recording_builder(repo_map: dict[str, object], *args: object, **kwargs: object) -> dict:
+        files = repo_map.get("files")
+        seen_file_counts.append(len(files) if isinstance(files, list) else -1)
+        return original_builder(repo_map, *args, **kwargs)
+
+    monkeypatch.setattr(session_store, builder_name, _recording_builder)
+
+    omitted_req: dict[str, object] = {"command": command, "query": "alpha"}
+    null_req: dict[str, object] = {
+        "command": command,
+        "query": "alpha",
+        "max_repo_files": None,
+    }
+    requests = [omitted_req, null_req] if omitted_first else [null_req, omitted_req]
+    expected_counts = [1, 3] if omitted_first else [3, 1]
+
+    stdout = StringIO()
+    served = session_store.serve_session_stream(
+        session_id,
+        str(project),
+        input_stream=StringIO("\n".join(json.dumps(req) for req in requests) + "\n"),
+        output_stream=stdout,
+    )
+
+    responses = [json.loads(line) for line in stdout.getvalue().splitlines() if line.strip()]
+    assert served == 2
+    assert len(responses) == 2
+    assert responses[0]["serve_response_cache"]["status"] == "miss"
+    assert responses[1]["serve_response_cache"]["status"] == "miss"
+    assert seen_file_counts == expected_counts
+
+
+def test_serve_response_cache_hits_on_omitted_and_explicit_default_max_repo_files(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    project = tmp_path / "project_cache_default_hit"
+    for name in ("alpha", "beta", "gamma"):
+        _write_python_file(
+            project / "src" / f"{name}.py",
+            f"def {name}_task():\n    return '{name}'\n",
+        )
+    session_id = session_store.open_session(str(project)).session_id
+    monkeypatch.setattr(session_store, "_DEFAULT_SESSION_EDIT_PLAN_REPO_MAP_LIMIT", 1)
+    monkeypatch.setattr(session_store, "_DEFAULT_SESSION_CONTEXT_RENDER_REPO_MAP_LIMIT", 1)
+
+    requests = [
+        {"command": "context_edit_plan", "query": "alpha"},
+        {"command": "context_edit_plan", "query": "alpha", "max_repo_files": 1},
+        {"command": "context_render", "query": "alpha"},
+        {"command": "context_render", "query": "alpha", "max_repo_files": 1},
+        {"command": "context_render", "query": "beta"},
+        {"command": "context_render", "query": "beta", "max_sources": 5},
+    ]
+
+    stdout = StringIO()
+    served = session_store.serve_session_stream(
+        session_id,
+        str(project),
+        input_stream=StringIO("\n".join(json.dumps(req) for req in requests) + "\n"),
+        output_stream=stdout,
+    )
+
+    responses = [json.loads(line) for line in stdout.getvalue().splitlines() if line.strip()]
+    assert served == 6
+    assert len(responses) == 6
+    assert [r["serve_response_cache"]["status"] for r in responses] == [
+        "miss",
+        "hit",
+        "miss",
+        "hit",
+        "miss",
+        "hit",
+    ]
