@@ -59,9 +59,10 @@ def _process_chunk_on_device(
     size: int,
     pattern: str,
     config: SearchConfig | None = None,
+    *,
+    configure_env: bool = True,
 ) -> tuple[list[MatchLine], int]:
-
-    local_device_id = _configure_cuda_worker_environment(device_id)
+    local_device_id = _configure_cuda_worker_environment(device_id) if configure_env else device_id
 
     import cudf
     import rmm
@@ -118,11 +119,11 @@ class CuDFBackend(ComputeBackend):
         # parent process the env-var is a no-op.  Use _device_context() for in-process
         # GPU binding, and _configure_cuda_worker_environment() for subprocess workers.
 
-    def _device_context(self) -> Any:
+    def _device_context(self, device_id: int | None = None) -> Any:
         """
-        Return a cupy.cuda.Device context manager for the first configured device (or
-        device 0 when no device IDs are set).  Importing cupy lazily avoids a hard
-        dependency on CUDA.
+        Return a cupy.cuda.Device context manager for the requested device ID (or the
+        first configured device, falling back to device 0 when no device IDs are set).
+        Importing cupy lazily avoids a hard dependency on CUDA.
 
         Note: in-process cupy.cuda.Device is best-effort for single-process paths.
         The subprocess pin via CUDA_VISIBLE_DEVICES in _configure_cuda_worker_environment
@@ -138,9 +139,11 @@ class CuDFBackend(ComputeBackend):
 
             return contextlib.nullcontext()
 
-        device_id = self.device_ids[0] if self.device_ids else 0
+        target_device_id = (
+            device_id if device_id is not None else (self.device_ids[0] if self.device_ids else 0)
+        )
         try:
-            device = cupy.cuda.Device(device_id)
+            device = cupy.cuda.Device(target_device_id)
             # Probe usability: with cupy installed but no usable GPU (e.g. a CI runner reporting
             # cudaErrorInsufficientDriver) creating the Device succeeds, but querying it raises a
             # CUDARuntimeError. Degrade to a no-op rather than crashing every search. With a mocked
@@ -254,14 +257,16 @@ class CuDFBackend(ComputeBackend):
         )
         if len(execution_plan) == 1:
             device_id, chunk_offset, chunk_size = execution_plan[0]
-            single_matches, _ = _process_chunk_on_device(
-                device_id,
-                file_path,
-                chunk_offset,
-                chunk_size,
-                pattern,
-                config,
-            )
+            with self._device_context(device_id=device_id):
+                single_matches, _ = _process_chunk_on_device(
+                    device_id,
+                    file_path,
+                    chunk_offset,
+                    chunk_size,
+                    pattern,
+                    config,
+                    configure_env=False,
+                )
             return sorted(single_matches, key=lambda m: m.line_number), 1
 
         max_workers = min(len(normalized_device_chunks), len(execution_plan))
@@ -269,14 +274,16 @@ class CuDFBackend(ComputeBackend):
             # Avoid process-pool startup overhead when all planned chunks map to one worker.
             cumulative_line_offset = 0
             for device_id, chunk_offset, chunk_size in execution_plan:
-                chunk_matches, chunk_line_count = _process_chunk_on_device(
-                    device_id,
-                    file_path,
-                    chunk_offset,
-                    chunk_size,
-                    pattern,
-                    config,
-                )
+                with self._device_context(device_id=device_id):
+                    chunk_matches, chunk_line_count = _process_chunk_on_device(
+                        device_id,
+                        file_path,
+                        chunk_offset,
+                        chunk_size,
+                        pattern,
+                        config,
+                        configure_env=False,
+                    )
                 for match in chunk_matches:
                     object.__setattr__(
                         match, "line_number", match.line_number + cumulative_line_offset
