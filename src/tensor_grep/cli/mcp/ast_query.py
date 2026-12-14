@@ -23,6 +23,7 @@ from tensor_grep.cli.incompleteness import (
     incomplete_class_fragment as _incomplete_class_fragment,
 )
 from tensor_grep.cli.mcp.query import (
+    _apply_scanner_truncation_to_result,
     _apply_selected_gpu_defaults,
     _build_scan_limit_payload,
     _finalize_aggregate_result,
@@ -197,6 +198,23 @@ def tg_ast_search(
             return _ast_error_result(
                 "unavailable", _AST_UNAVAILABLE, pattern, lang, path, structured_json
             )
+        validate_query = getattr(backend, "validate_query", None)
+        if callable(validate_query):
+            validation_error = validate_query(pattern, config)
+            if (
+                isinstance(validation_error, tuple)
+                and len(validation_error) == 2
+                and isinstance(validation_error[0], str)
+                and isinstance(validation_error[1], str)
+            ):
+                return _ast_error_result(
+                    validation_error[0],
+                    validation_error[1],
+                    pattern,
+                    lang,
+                    path,
+                    structured_json,
+                )
 
         all_results = SearchResult(matches=[], total_files=0, total_matches=0)
         all_results.routing_backend = getattr(
@@ -278,6 +296,17 @@ def tg_ast_search(
                 try:
                     result = backend.search(current_file, pattern, config=config)
                 except BackendExecutionError as exc:
+                    classified = _av.ast_backend_error_classification(exc, lang)
+                    if classified is not None:
+                        _log_tool_exception("tg_ast_search", exc)
+                        return _ast_error_result(
+                            classified[0],
+                            classified[1],
+                            pattern,
+                            lang,
+                            path,
+                            structured_json,
+                        )
                     # Unlike `tg_search`'s regex CPU-fallback, there is no equivalent
                     # same-contract fallback engine for an AST query (CPUBackend does not
                     # understand `config.ast`/`config.lang` and would silently degrade to a
@@ -323,36 +352,12 @@ def tg_ast_search(
                 files_scanned=files_scanned,
                 scan_capped=scan_capped,
             )
-            if scanner_truncated:
-                all_results.result_incomplete = True
-                trunc_cause = scan_limit_payload.get("truncation_cause")
-                unreadable_count = scan_limit_payload.get("unreadable_path_count", 0)
-                if trunc_cause == "unreadable_path" or unreadable_count:
-                    scan_limit_payload["budget_remediable"] = False
-                    if (
-                        all_results.incomplete_reason is None
-                        or all_results.incomplete_reason_class
-                        in {"scan_limit", "deadline", "timeout"}
-                    ):
-                        all_results.incomplete_reason = (
-                            "AST directory scan encountered unreadable path(s); "
-                            "returning partial results."
-                        )
-                        all_results.incomplete_reason_class = "unreadable_path"
-                elif trunc_cause == "scan_limit":
-                    if all_results.incomplete_reason is None:
-                        all_results.incomplete_reason = (
-                            "AST directory scan stopped at the scanner entry limit "
-                            "(TG_DIR_SCAN_MAX_ENTRIES); returning partial results."
-                        )
-                        all_results.incomplete_reason_class = "scan_limit"
-                    elif all_results.incomplete_reason_class is None:
-                        scan_limit_payload["budget_remediable"] = False
-                else:
-                    if all_results.incomplete_reason is None:
-                        all_results.incomplete_reason = (
-                            "AST directory scan stopped early; returning partial results."
-                        )
+            _apply_scanner_truncation_to_result(
+                all_results,
+                scan_limit_payload,
+                scanner_truncated=scanner_truncated,
+                surface_label="AST directory scan",
+            )
 
             _apply_selected_gpu_defaults(
                 all_results=all_results,

@@ -220,8 +220,16 @@ def _build_scan_limit_payload(
     scan_capped: bool,
 ) -> tuple[dict[str, Any], bool, bool]:
     """Build `scan_limit` disclosure dict and fold scanner truncation into `scan_capped`."""
+    raw_unreadable = getattr(scanner, "unreadable_path_count", 0)
+    unreadable_count = (
+        raw_unreadable
+        if isinstance(raw_unreadable, int)
+        and not isinstance(raw_unreadable, bool)
+        and raw_unreadable > 0
+        else 0
+    )
     # Coerce to a real bool: a mocked scanner in a test can auto-vivify a truthy non-bool.
-    scanner_truncated = bool(getattr(scanner, "scan_truncated", False))
+    scanner_truncated = bool(getattr(scanner, "scan_truncated", False)) or unreadable_count > 0
     effective_scan_capped = scan_capped or scanner_truncated
     payload: dict[str, Any] = {
         "max_repo_files": normalized_max_repo_files,
@@ -230,24 +238,55 @@ def _build_scan_limit_payload(
     }
     if scanner_truncated:
         cause = getattr(scanner, "scan_truncation_cause", None)
-        # Fail closed on unrecognized causes: never advise raising limits for an unknown stop.
-        if cause == "max-scan-entries":
-            payload["truncation_cause"] = "scan_limit"
-            payload["budget_remediable"] = True
-        elif cause == "unreadable_path":
+        # Unreadable paths always win over entry limits (raising budgets cannot restore access).
+        if cause == "unreadable_path" or unreadable_count > 0:
             payload["truncation_cause"] = "unreadable_path"
             payload["budget_remediable"] = False
+        elif cause == "max-scan-entries":
+            payload["truncation_cause"] = "scan_limit"
+            payload["budget_remediable"] = True
         else:
             payload["truncation_cause"] = "unknown"
             payload["budget_remediable"] = False
-        raw_unreadable = getattr(scanner, "unreadable_path_count", 0)
-        if (
-            isinstance(raw_unreadable, int)
-            and not isinstance(raw_unreadable, bool)
-            and raw_unreadable > 0
-        ):
-            payload["unreadable_path_count"] = raw_unreadable
+        if unreadable_count > 0:
+            payload["unreadable_path_count"] = unreadable_count
     return payload, effective_scan_capped, scanner_truncated
+
+
+def _apply_scanner_truncation_to_result(
+    all_results: SearchResult,
+    scan_limit_payload: dict[str, Any],
+    *,
+    scanner_truncated: bool,
+    surface_label: str,
+) -> None:
+    if not scanner_truncated:
+        return
+    all_results.result_incomplete = True
+    trunc_cause = scan_limit_payload.get("truncation_cause")
+    unreadable_count = scan_limit_payload.get("unreadable_path_count", 0)
+    if trunc_cause == "unreadable_path" or unreadable_count:
+        scan_limit_payload["budget_remediable"] = False
+        if all_results.incomplete_reason is None or all_results.incomplete_reason_class in {
+            "scan_limit",
+            "deadline",
+            "timeout",
+        }:
+            all_results.incomplete_reason = (
+                f"{surface_label} encountered unreadable path(s); returning partial results."
+            )
+            all_results.incomplete_reason_class = "unreadable_path"
+    elif trunc_cause == "scan_limit":
+        if all_results.incomplete_reason is None:
+            all_results.incomplete_reason = (
+                f"{surface_label} stopped at the scanner entry limit "
+                "(TG_DIR_SCAN_MAX_ENTRIES); returning partial results."
+            )
+            all_results.incomplete_reason_class = "scan_limit"
+        elif all_results.incomplete_reason_class is None:
+            scan_limit_payload["budget_remediable"] = False
+    elif all_results.incomplete_reason is None:
+        all_results.incomplete_reason = f"{surface_label} stopped early; returning partial results."
 
 
 def _find_invalid_input(query: str, path: str, message: str) -> str:
@@ -629,6 +668,7 @@ def tg_search(
             getattr(pipeline, "fallback_reason", None)
         )
         scan_limit_payload: dict[str, Any] | None = None
+        file_cap_hit = False
         try:
             from tensor_grep.backends.ripgrep_backend import RipgrepBackend
 
@@ -732,6 +772,7 @@ def tg_search(
                 for current_file in walker:
                     if files_scanned >= normalized_max_repo_files:
                         scan_capped = True
+                        file_cap_hit = True
                         break
                     if _self.native_walk_deadline_exceeded(native_walk_deadline):
                         scan_capped = True
@@ -761,11 +802,17 @@ def tg_search(
                         all_results.total_files += 1
                     _merge_runtime_routing(all_results, result)
                 files_scanned or _av.probe_backend(backend, search_pattern, config)
-                scan_limit_payload, scan_capped, _scanner_truncated = _build_scan_limit_payload(
+                scan_limit_payload, scan_capped, scanner_truncated = _build_scan_limit_payload(
                     scanner,
                     normalized_max_repo_files=normalized_max_repo_files,
                     files_scanned=files_scanned,
                     scan_capped=scan_capped,
+                )
+                _apply_scanner_truncation_to_result(
+                    all_results,
+                    scan_limit_payload,
+                    scanner_truncated=scanner_truncated,
+                    surface_label="Directory scan",
                 )
 
             _apply_selected_gpu_defaults(
@@ -880,7 +927,7 @@ def tg_search(
                     f"No matches found for '{search_pattern}' in {path}.",
                     _routing_summary(all_results),
                 ]
-                if empty_scan_capped:
+                if file_cap_hit:
                     plain_lines.append(
                         f"\nScan capped at {normalized_max_repo_files} files; results may be incomplete."
                     )
@@ -922,7 +969,7 @@ def tg_search(
                     f"Found a total of {all_results.total_matches} matches across {all_results.total_files} files in {path}.",
                     _routing_summary(all_results),
                 ]
-                if empty_scan_capped:
+                if file_cap_hit:
                     plain_lines.append(
                         f"\nScan capped at {normalized_max_repo_files} files; results may be incomplete."
                     )
@@ -998,15 +1045,17 @@ def tg_search(
                 scan_capped_footer = (
                     f"\nScan capped at {normalized_max_repo_files} files; "
                     "results may be incomplete."
-                    if scan_capped
+                    if file_cap_hit
                     else None
                 )
+                has_omitted_output = omitted_matches > 0 or omitted_files > 0
+                plain_capped = False
                 if rendered_by_file:
                     pass1_omission_footer = (
                         f"\n... output truncated to {rendered_match_count} results across "
                         f"{rendered_file_count} files; omitted {omitted_matches} matches "
                         f"across {omitted_files} files."
-                        if truncated
+                        if has_omitted_output
                         else None
                     )
                     worst_omission_footer = (
@@ -1037,7 +1086,7 @@ def tg_search(
                         omitted_files = max(0, all_results.total_files - rendered_file_count)
                         truncated = True
 
-                if truncated:
+                if has_omitted_output or plain_capped:
                     output.append(
                         f"\n... output truncated to {rendered_match_count} results across "
                         f"{rendered_file_count} files; omitted {omitted_matches} matches "
@@ -1058,7 +1107,7 @@ def tg_search(
                 )
                 if omitted_count_files:
                     output.append(f"\n... and {omitted_count_files} more files.")
-                if scan_capped:
+                if file_cap_hit:
                     output.append(
                         f"\nScan capped at {normalized_max_repo_files} files; results may be incomplete."
                     )
@@ -1072,7 +1121,7 @@ def tg_search(
                 )
                 if omitted_path_files:
                     output.append(f"\n... and {omitted_path_files} more files.")
-                if scan_capped:
+                if file_cap_hit:
                     output.append(
                         f"\nScan capped at {normalized_max_repo_files} files; results may be incomplete."
                     )

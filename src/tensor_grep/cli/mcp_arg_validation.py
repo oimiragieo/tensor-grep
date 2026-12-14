@@ -155,6 +155,22 @@ def unsupported_ast_language_message(lang: str | None) -> str | None:
     return None
 
 
+def ast_backend_error_classification(exc: BaseException, lang: str) -> tuple[str, str] | None:
+    """Classify request-global AstBackend errors into (error_code, message) off the except arm."""
+    text = str(exc).lower()
+    if "explicit ast search requires ast dependencies" in text:
+        return (
+            "unavailable",
+            "AstBackend is not available on this system. Requires ast-grep/tree-sitter.",
+        )
+    if "ast query compilation failed" in text:
+        return (
+            "invalid_input",
+            f"Invalid AST pattern for language {lang!r}: pattern could not be compiled as a native tree-sitter query.",
+        )
+    return None
+
+
 def probe_backend(backend: Any, pattern: str, config: Any) -> bool:
     """Give a zero-file search the verdict a one-file search would have got.
 

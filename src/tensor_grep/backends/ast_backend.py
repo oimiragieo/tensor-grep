@@ -788,6 +788,41 @@ class AstBackend(ComputeBackend):
             self._queries.popitem(last=False)
         return query
 
+    def validate_query(
+        self, pattern: str, config: SearchConfig | None = None
+    ) -> tuple[str, str] | None:
+        """Validate AST pattern compilation up front before scanning any files."""
+        if not self.is_available():
+            return (
+                "unavailable",
+                "AstBackend is not available on this system. Requires ast-grep/tree-sitter.",
+            )
+        if config and getattr(config, "lang", None):
+            try:
+                lang = normalize_ast_language(config.lang)
+            except ValueError:
+                return ("invalid_input", f"Unsupported AST language {config.lang!r}.")
+        else:
+            lang = "python"
+        try:
+            parser = self._get_parser(lang)
+        except RuntimeError:
+            return (
+                "unavailable",
+                "AstBackend is not available on this system. Requires ast-grep/tree-sitter.",
+            )
+        try:
+            self._get_query(parser, lang, pattern)
+        except (ValueError, SyntaxError, TypeError) as exc:
+            if self._is_simple_node_type_pattern(pattern):
+                return (
+                    "unavailable",
+                    "Explicit AST search requires AST dependencies: the ast-grep wrapper backend "
+                    "is required for this pattern.",
+                )
+            return ("invalid_input", f"Invalid AST pattern for language {lang!r}: {exc}")
+        return None
+
     def _get_parsed_source_with_signature(
         self, parser: Any, file_path: str, lang: str
     ) -> tuple[FileSignature | None, bytes, list[str], Any]:

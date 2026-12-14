@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -13,7 +14,8 @@ from tensor_grep.backends.ast_backend import AstBackend
 from tensor_grep.backends.base import BackendExecutionError
 from tensor_grep.backends.cpu_backend import CPUBackend
 from tensor_grep.cli import mcp_search_bounds, mcp_server
-from tensor_grep.cli.mcp.query import _merge_runtime_routing
+from tensor_grep.cli.incompleteness import unified_incomplete_envelope
+from tensor_grep.cli.mcp.query import _build_scan_limit_payload, _merge_runtime_routing
 from tensor_grep.core.config import SearchConfig
 from tensor_grep.core.pipeline import Pipeline
 from tensor_grep.core.result import MatchLine, SearchResult
@@ -547,3 +549,321 @@ def test_c3_f16_tg_classify_logs_plain_text_reports_exact_total_lines(
     assert "800" in anomaly_out
     assert "truncated" in anomaly_out.lower()
     assert "501" not in anomaly_out
+
+
+def test_c3_b4_r1_tg_ast_search_fails_closed_for_parenthesized_metavars_and_invalid_queries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    nonempty_dir = tmp_path / "nonempty"
+    nonempty_dir.mkdir()
+    (nonempty_dir / "sample.py").write_text("def alpha():\n    return 1\n", encoding="utf-8")
+
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    assert AstBackend().is_available() is True
+    monkeypatch.setattr(
+        "tensor_grep.backends.ast_wrapper_backend.AstGrepWrapperBackend.is_available",
+        lambda self: False,
+    )
+
+    for target_dir in (empty_dir, nonempty_dir):
+        for metavar_pattern in ("($A)", "(foo($A, $$$ARGS))", "($$$)"):
+            payload = json.loads(
+                mcp_server.tg_ast_search(
+                    metavar_pattern, "python", str(target_dir), structured_json=True
+                )
+            )
+            assert payload["error"]["code"] == "unavailable", (target_dir, metavar_pattern, payload)
+            plain = mcp_server.tg_ast_search(
+                metavar_pattern, "python", str(target_dir), structured_json=False
+            )
+            assert plain.startswith("Error:"), (target_dir, metavar_pattern, plain)
+
+        for malformed_sexpr in ("(not_a_real_node)", "(function_definition", "()"):
+            payload = json.loads(
+                mcp_server.tg_ast_search(
+                    malformed_sexpr, "python", str(target_dir), structured_json=True
+                )
+            )
+            assert payload["error"]["code"] == "invalid_input", (
+                target_dir,
+                malformed_sexpr,
+                payload,
+            )
+            assert "result_incomplete" not in payload
+            plain = mcp_server.tg_ast_search(
+                malformed_sexpr, "python", str(target_dir), structured_json=False
+            )
+            assert plain.startswith("AST search failed:"), (target_dir, malformed_sexpr, plain)
+
+        for wrapper_only_pattern, lang in (
+            ("calculateTotal", "python"),
+            ("function_declaration", "go"),
+        ):
+            payload = json.loads(
+                mcp_server.tg_ast_search(
+                    wrapper_only_pattern, lang, str(target_dir), structured_json=True
+                )
+            )
+            assert payload["error"]["code"] == "unavailable", (
+                target_dir,
+                wrapper_only_pattern,
+                lang,
+                payload,
+            )
+            plain = mcp_server.tg_ast_search(
+                wrapper_only_pattern, lang, str(target_dir), structured_json=False
+            )
+            assert plain.startswith("Error:"), (target_dir, wrapper_only_pattern, lang, plain)
+
+    valid_quoted = '(function_definition name: (identifier) @name (#match? @name "^alpha$"))'
+    nonempty_valid = json.loads(
+        mcp_server.tg_ast_search(valid_quoted, "python", str(nonempty_dir), structured_json=True)
+    )
+    assert "error" not in nonempty_valid, nonempty_valid
+    assert nonempty_valid["total_matches"] >= 1
+    assert all(m["line_number"] == 1 for m in nonempty_valid["matches"])
+    assert "def alpha():" in nonempty_valid["matches"][0]["text"]
+
+    empty_valid = json.loads(
+        mcp_server.tg_ast_search(valid_quoted, "python", str(empty_dir), structured_json=True)
+    )
+    assert "error" not in empty_valid, empty_valid
+    assert empty_valid["total_matches"] == 0
+    assert empty_valid["result_incomplete"] is False
+
+
+def test_c3_b4_r1_tg_ast_search_defense_in_depth_without_validate_query(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "sample.py").write_text("def alpha():\n    return 1\n", encoding="utf-8")
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+    def _make_stub_backend(exc_msg: str):
+        def _search(self, file_path: str, pattern: str, config=None) -> SearchResult:
+            raise BackendExecutionError(exc_msg)
+
+        return type("AstBackend", (), {"search": _search})()
+
+    class _StubPipeline:
+        def __init__(self, exc_msg: str) -> None:
+            self.selected_backend_name = "AstBackend"
+            self.selected_backend_reason = "ast_backend_available_fallback"
+            self.selected_gpu_device_ids: list[int] = []
+            self.selected_gpu_chunk_plan_mb: list[tuple[int, int]] = []
+            self.fallback_reason = None
+            self._backend = _make_stub_backend(exc_msg)
+
+        def get_backend(self):
+            return self._backend
+
+    with monkeypatch.context() as m:
+        m.setattr(
+            mcp_server,
+            "Pipeline",
+            lambda config=None: _StubPipeline("AST query compilation failed (bad syntax)"),
+        )
+        compile_payload = json.loads(
+            mcp_server.tg_ast_search("(bad_node)", "python", str(tmp_path), structured_json=True)
+        )
+        assert compile_payload["error"]["code"] == "invalid_input", compile_payload
+        assert "result_incomplete" not in compile_payload
+
+    with monkeypatch.context() as m:
+        m.setattr(
+            mcp_server,
+            "Pipeline",
+            lambda config=None: _StubPipeline(
+                "Explicit AST search requires AST dependencies: wrapper needed"
+            ),
+        )
+        deps_payload = json.loads(
+            mcp_server.tg_ast_search(
+                "calculateTotal", "python", str(tmp_path), structured_json=True
+            )
+        )
+        assert deps_payload["error"]["code"] == "unavailable", deps_payload
+
+
+def test_c3_b4_r1_build_scan_limit_payload_unreadable_precedence() -> None:
+    scanner = SimpleNamespace(
+        scan_truncated=True,
+        scan_truncation_cause="max-scan-entries",
+        unreadable_path_count=1,
+    )
+    payload, scan_capped, scanner_truncated = _build_scan_limit_payload(
+        scanner,
+        normalized_max_repo_files=100,
+        files_scanned=3,
+        scan_capped=False,
+    )
+    assert scan_capped is True
+    assert scanner_truncated is True
+    assert payload["truncation_cause"] == "unreadable_path"
+    assert payload["budget_remediable"] is False
+    assert payload["unreadable_path_count"] == 1
+    assert unified_incomplete_envelope({"scan_limit": payload}) == {
+        "status": True,
+        "cause": "unreadable_path",
+        "budget_remediable": False,
+    }
+
+
+def test_c3_b4_r1_tg_search_scanner_truncation_and_file_cap_disclosure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    file_a = tmp_path / "a.log"
+    file_b = tmp_path / "b.log"
+    file_a.write_text("needle one\n", encoding="utf-8")
+    file_b.write_text("needle two\n", encoding="utf-8")
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+    class _CpuOnlyPipeline:
+        def __init__(self, config=None) -> None:
+            self.selected_backend_name = "CPUBackend"
+            self.selected_backend_reason = "cpu_selected"
+            self.selected_gpu_device_ids: list[int] = []
+            self.selected_gpu_chunk_plan_mb: list[tuple[int, int]] = []
+            self.fallback_reason = None
+
+        def get_backend(self) -> CPUBackend:
+            return CPUBackend()
+
+    class _StubScanner:
+        def __init__(self, truncated: bool, cause: str | None, unreadable_count: int) -> None:
+            self.scan_truncated = truncated
+            self.scan_truncation_cause = cause
+            self.unreadable_path_count = unreadable_count
+
+        def walk(self, _path_str: str):
+            yield str(file_a)
+            yield str(file_b)
+
+    monkeypatch.setattr(mcp_server, "Pipeline", _CpuOnlyPipeline)
+
+    search_modes = (
+        ("absent_pattern", False),  # empty
+        ("needle", False),  # matches
+        ("needle", True),  # count_matches=True
+    )
+
+    # 1. Unreadable-only scanner
+    monkeypatch.setattr(
+        mcp_server,
+        "DirectoryScanner",
+        lambda _config=None: _StubScanner(True, "unreadable_path", 2),
+    )
+    for pattern, count_matches in search_modes:
+        payload = json.loads(
+            mcp_server.tg_search(
+                pattern, str(tmp_path), count_matches=count_matches, structured_json=True
+            )
+        )
+        assert payload["result_incomplete"] is True, payload
+        assert payload["incomplete_reason_class"] == "unreadable_path", payload
+        assert payload["scan_limit"]["truncation_cause"] == "unreadable_path", payload
+        assert payload["scan_limit"]["budget_remediable"] is False, payload
+        assert payload["scan_limit"]["unreadable_path_count"] == 2, payload
+        assert payload["incomplete"]["status"] is True, payload
+        assert payload["incomplete"]["budget_remediable"] is False, payload
+
+        plain = mcp_server.tg_search(
+            pattern, str(tmp_path), count_matches=count_matches, structured_json=False
+        )
+        assert "Search result is incomplete:" in plain, plain
+        assert "unreadable path" in plain, plain
+        assert "Scan capped at" not in plain, plain
+        assert mcp_search_bounds.mcp_plain_search_output_is_incomplete(plain) is True
+
+    # 2. Combined max-scan-entries + unreadable_path_count=1 -> unreadable_path wins
+    monkeypatch.setattr(
+        mcp_server,
+        "DirectoryScanner",
+        lambda _config=None: _StubScanner(True, "max-scan-entries", 1),
+    )
+    for pattern, count_matches in search_modes:
+        payload = json.loads(
+            mcp_server.tg_search(
+                pattern, str(tmp_path), count_matches=count_matches, structured_json=True
+            )
+        )
+        assert payload["result_incomplete"] is True, payload
+        assert payload["incomplete_reason_class"] == "unreadable_path", payload
+        assert payload["scan_limit"]["truncation_cause"] == "unreadable_path", payload
+        assert payload["scan_limit"]["budget_remediable"] is False, payload
+        assert payload["scan_limit"]["unreadable_path_count"] == 1, payload
+        assert payload["incomplete"]["budget_remediable"] is False, payload
+
+        plain = mcp_server.tg_search(
+            pattern, str(tmp_path), count_matches=count_matches, structured_json=False
+        )
+        assert "unreadable path" in plain, plain
+        assert "Scan capped at" not in plain, plain
+
+    # 3. max-scan-entries only (unreadable_path_count=0)
+    monkeypatch.setattr(
+        mcp_server,
+        "DirectoryScanner",
+        lambda _config=None: _StubScanner(True, "max-scan-entries", 0),
+    )
+    for pattern, count_matches in search_modes:
+        payload = json.loads(
+            mcp_server.tg_search(
+                pattern, str(tmp_path), count_matches=count_matches, structured_json=True
+            )
+        )
+        assert payload["result_incomplete"] is True, payload
+        assert payload["incomplete_reason_class"] == "scan_limit", payload
+        assert payload["scan_limit"]["truncation_cause"] == "scan_limit", payload
+        assert payload["scan_limit"]["budget_remediable"] is True, payload
+        assert payload["incomplete"]["budget_remediable"] is True, payload
+
+        plain = mcp_server.tg_search(
+            pattern, str(tmp_path), count_matches=count_matches, structured_json=False
+        )
+        assert "TG_DIR_SCAN_MAX_ENTRIES" in plain, plain
+        assert "Scan capped at" not in plain, plain
+
+    # 4. Unknown scanner stop cause
+    monkeypatch.setattr(
+        mcp_server,
+        "DirectoryScanner",
+        lambda _config=None: _StubScanner(True, "future-cause", 0),
+    )
+    for pattern, count_matches in search_modes:
+        payload = json.loads(
+            mcp_server.tg_search(
+                pattern, str(tmp_path), count_matches=count_matches, structured_json=True
+            )
+        )
+        assert payload["result_incomplete"] is True, payload
+        assert "incomplete_reason_class" not in payload, payload
+        assert payload["scan_limit"]["truncation_cause"] == "unknown", payload
+        assert payload["scan_limit"]["budget_remediable"] is False, payload
+        assert payload["incomplete"]["budget_remediable"] is False, payload
+
+        plain = mcp_server.tg_search(
+            pattern, str(tmp_path), count_matches=count_matches, structured_json=False
+        )
+        assert "stopped early" in plain, plain
+        assert "Scan capped at" not in plain, plain
+
+    # 5. File cap (max_repo_files=1, scan_truncated=False)
+    monkeypatch.setattr(
+        mcp_server,
+        "DirectoryScanner",
+        lambda _config=None: _StubScanner(False, None, 0),
+    )
+    for pattern, count_matches in search_modes:
+        plain = mcp_server.tg_search(
+            pattern,
+            str(tmp_path),
+            max_repo_files=1,
+            count_matches=count_matches,
+            structured_json=False,
+        )
+        assert "Scan capped at 1 files; results may be incomplete." in plain, plain

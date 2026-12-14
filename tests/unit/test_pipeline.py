@@ -232,6 +232,54 @@ class TestPipeline:
                     ),
                 )
 
+    def test_supports_native_ast_pattern_rejects_parenthesized_metavariables_and_allows_quoted_dollar(
+        self,
+    ):
+        for metavar_pattern in (
+            "($A)",
+            "(foo($A, $$$ARGS))",
+            "($$$)",
+            "($$OP)",
+            "($_)",
+            "($A + $B)",
+            "(foo); $A",
+            '(foo("$A", $B))',
+        ):
+            config = SearchConfig(ast=True, lang="python", query_pattern=metavar_pattern)
+            assert Pipeline._supports_native_ast_pattern(config) is False, metavar_pattern
+
+        for native_sexpr in (
+            '(function_definition name: (identifier) @name (#match? @name "^test_$"))',
+            '((identifier) @id (#eq? @id "$A"))',
+            r'(string) @s (#match? @s "escaped \" $A")',
+        ):
+            config = SearchConfig(ast=True, lang="python", query_pattern=native_sexpr)
+            assert Pipeline._supports_native_ast_pattern(config) is True, native_sexpr
+
+    @patch("tensor_grep.core.pipeline.RipgrepBackend")
+    @patch("tensor_grep.core.pipeline.RustCoreBackend")
+    @patch("tensor_grep.backends.ast_wrapper_backend.AstGrepWrapperBackend")
+    @patch("tensor_grep.backends.ast_backend.AstBackend")
+    def test_should_reject_parenthesized_metavariable_when_wrapper_is_unavailable(
+        self, mock_ast_backend, mock_ast_wrapper, mock_rust, mock_rg
+    ):
+        mock_rg.return_value.is_available.return_value = True
+        mock_rust.return_value.is_available.return_value = True
+        mock_ast_backend.return_value.is_available.return_value = True
+        mock_ast_wrapper.return_value.is_available.return_value = False
+
+        for prefer_native in (False, True):
+            with pytest.raises(ConfigurationError, match="ast-grep"):
+                Pipeline(
+                    force_cpu=False,
+                    config=SearchConfig(
+                        ast=True,
+                        ast_prefer_native=prefer_native,
+                        lang="python",
+                        query_pattern="($A)",
+                    ),
+                )
+
     @pytest.mark.xfail(
         strict=True,
         reason=(
