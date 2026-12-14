@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal, NoReturn
 
 import typer
 
@@ -97,10 +97,10 @@ _SAFE_SQL_FUNCTIONS = {
 }
 
 
-def _has_multiple_sql_statements(query: str) -> bool:
-    """Detect code after a completed statement in one bounded, linear pass.
+def _classify_sql_statements(query: str) -> Literal["empty", "single", "multiple"]:
+    """Classify a SQL string as empty, a single statement, or multiple statements.
 
-    Empty statements and comments do not establish a second statement. Quoted
+    Empty statements and comments do not establish a statement. Quoted
     strings/identifiers retain their semicolons; SQLite still validates syntax.
     """
     quote: str | None = None
@@ -137,12 +137,16 @@ def _has_multiple_sql_statements(query: str) -> bool:
                 statement_terminated = True
         elif not c.isspace():
             if statement_terminated:
-                return True
+                return "multiple"
             statement_started = True
             if c in ("'", '"', "`", "["):
                 quote = "]" if c == "[" else c
         i += 1
-    return False
+    return "single" if statement_started else "empty"
+
+
+def _has_multiple_sql_statements(query: str) -> bool:
+    return _classify_sql_statements(query) == "multiple"
 
 
 def _available_tables_schema(conn: Any) -> dict[str, list[str]]:
@@ -589,7 +593,7 @@ def sql_command(
         # bucket it belongs in.
         return "path_unreadable"
 
-    def _emit_sql_cli_error(message: str, *, exit_code: int = 2) -> None:
+    def _emit_sql_cli_error(message: str, *, exit_code: int = 2) -> NoReturn:
         if json_output:
             typer.echo(
                 json.dumps(
@@ -644,8 +648,7 @@ def sql_command(
         assert arg1 is not None
         path, query = path_option, arg1
     elif arg1 is None:
-        typer.echo("Provide an inline SQL query or --query-file", err=True)
-        raise typer.Exit(code=2)
+        _emit_sql_cli_error("Provide an inline SQL query or --query-file")
     elif arg2 is None:
         path, query = ".", arg1
     else:
@@ -747,26 +750,13 @@ def sql_command(
             typer.echo(err_msg, err=True)
         raise typer.Exit(code=1)
 
-    if _has_multiple_sql_statements(query):
-        err_msg = "Multiple statements are not permitted. Execute a single query."
-        if json_output:
-            typer.echo(
-                json.dumps(
-                    {
-                        "error": err_msg,
-                        "rows": [],
-                        "count": 0,
-                        "truncated": False,
-                        "result_incomplete": True,
-                        "incomplete_reason": "query_error",
-                    },
-                    indent=2,
-                    allow_nan=False,
-                )
-            )
-        else:
-            typer.echo(err_msg, err=True)
-        raise typer.Exit(code=1)
+    statement_status = _classify_sql_statements(query)
+    if statement_status == "empty":
+        _emit_sql_cli_error("SQL query must contain a statement.", exit_code=1)
+    if statement_status == "multiple":
+        _emit_sql_cli_error(
+            "Multiple statements are not permitted. Execute a single query.", exit_code=1
+        )
 
     deadline_monotonic = time.monotonic() + scan_deadline
     repo_map = build_repo_map(

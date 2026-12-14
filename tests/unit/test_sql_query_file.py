@@ -136,7 +136,7 @@ def test_one_mib_semicolon_heavy_query_file_is_bounded(
     tmp_path: Path, second_statement: bool
 ) -> None:
     prefix = "SELECT 1 AS answer;" if second_statement else ""
-    suffix = "SELECT 2" if second_statement else ""
+    suffix = "SELECT 2" if second_statement else "SELECT 1 AS answer"
     query = tmp_path / "query.sql"
     query.write_text(
         prefix + ";" * (MAX_SQL_QUERY_FILE_BYTES - len(prefix) - len(suffix)) + suffix,
@@ -161,7 +161,7 @@ def test_one_mib_semicolon_heavy_query_file_is_bounded(
         assert "Multiple statements are not permitted" in payload["error"]
     else:
         assert payload["exit"] == 0, payload
-        assert payload["rows"] == []
+        assert payload["rows"] == [{"answer": 1}]
 
 
 @pytest.mark.parametrize(
@@ -250,3 +250,86 @@ def test_sql_command_direct_call_defaults_path_option_to_none(
     monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
     mcp_payload = json.loads(tg_sql(query="SELECT symbol FROM symbols", path=str(tmp_path)))
     assert mcp_payload["rows"] == [{"symbol": "compute_tax"}]
+
+
+def test_sql_missing_query_with_json_emits_structured_error_envelope() -> None:
+    result = CliRunner().invoke(app, ["sql", "--json"])
+
+    assert result.exit_code == 2
+    payload = json.loads(result.stdout)
+    assert "error" in payload
+    assert payload["error"] == "Provide an inline SQL query or --query-file"
+    assert payload["rows"] == []
+    assert payload["count"] == 0
+    assert payload["truncated"] is False
+    assert payload["result_incomplete"] is True
+    assert payload["incomplete_reason"] == "query_error"
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "",
+        "   ",
+        ";",
+        ";;;",
+        "/* comment */",
+        "-- line comment\n",
+        "-- comment without newline",
+        "/* a */; -- b",
+    ],
+)
+def test_sql_rejects_empty_semicolon_and_comment_only_queries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, query: str
+) -> None:
+    calls: list[Path] = []
+
+    def _spy_build_repo_map(root: Path, *_args: object, **_kwargs: object) -> dict[str, object]:
+        calls.append(root)
+        return {"symbols": [], "files": []}
+
+    monkeypatch.setattr("tensor_grep.cli.repo_map.build_repo_map", _spy_build_repo_map)
+
+    inline_res = CliRunner().invoke(app, ["sql", "--json", "--", str(tmp_path), query])
+    assert inline_res.exit_code == 1, inline_res.output
+    assert not calls, "build_repo_map must not be called for empty SQL queries"
+    inline_payload = json.loads(inline_res.stdout)
+    assert "error" in inline_payload
+    assert inline_payload["rows"] == []
+    assert inline_payload["count"] == 0
+    assert inline_payload["truncated"] is False
+    assert inline_payload["result_incomplete"] is True
+    assert inline_payload["incomplete_reason"] == "query_error"
+
+    if query.strip():
+        query_file = tmp_path / "empty_or_comment.sql"
+        query_file.write_text(query, encoding="utf-8")
+        file_res = CliRunner().invoke(
+            app, ["sql", "--json", "--query-file", str(query_file), "--", str(tmp_path)]
+        )
+        assert file_res.exit_code == 1, file_res.output
+        assert not calls, "build_repo_map must not be called for empty SQL query files"
+        file_payload = json.loads(file_res.stdout)
+        assert "error" in file_payload
+        assert file_payload["result_incomplete"] is True
+        assert file_payload["incomplete_reason"] == "query_error"
+
+
+def test_sql_empty_select_result_still_succeeds(tmp_path: Path) -> None:
+    empty_res = CliRunner().invoke(
+        app, ["sql", str(tmp_path), "SELECT symbol FROM symbols WHERE 1 = 0", "--json"]
+    )
+    assert empty_res.exit_code == 0, empty_res.output
+    empty_payload = json.loads(empty_res.stdout)
+    assert empty_payload["rows"] == []
+    assert empty_payload["count"] == 0
+    assert empty_payload["result_incomplete"] is False
+
+    literal_res = CliRunner().invoke(
+        app, ["sql", str(tmp_path), "SELECT '; -- /*' AS literal", "--json"]
+    )
+    assert literal_res.exit_code == 0, literal_res.output
+    literal_payload = json.loads(literal_res.stdout)
+    assert literal_payload["rows"] == [{"literal": "; -- /*"}]
+    assert literal_payload["count"] == 1
+    assert literal_payload["result_incomplete"] is False
