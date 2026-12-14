@@ -513,3 +513,119 @@ def test_c3_b3_r8_sibling_call_before_overwrite_and_from_import_overwrite_confli
         pos_applied,
         "import consumer; assert consumer.sib == 176 and consumer.val_real == 2 and consumer.val_keep == 1",
     )
+
+
+def test_c3_b3_r9_wildcard_import_overwrite_conflict_fails_closed(tmp_path: Path) -> None:
+    prov_src = "def widget(): return 1\n"
+    pkg_init = ""
+    sub_init = "import provider as q\nimport provider as keep\n"
+    q_def = "def widget(): return 2\n"
+    q_lam = "widget = lambda: 2\n"
+
+    fail_cases: tuple[tuple[str, dict[str, str]], ...] = (
+        (
+            "ow_before_star",
+            {
+                "consumer.py": "import pkg.sub.q\nfrom pkg.sub import *\nvalue = q.widget()\n",
+            },
+        ),
+        (
+            "star_before_ow",
+            {
+                "consumer.py": "from pkg.sub import *\nimport pkg.sub.q\nvalue = q.widget()\n",
+            },
+        ),
+        (
+            "star_before_cond_ow",
+            {
+                "consumer.py": (
+                    "flag = True\nfrom pkg.sub import *\nif flag:\n    import pkg.sub.q\nvalue = q.widget()\n"
+                ),
+            },
+        ),
+        (
+            "cond_ow_before_star",
+            {
+                "consumer.py": (
+                    "flag = True\nif flag:\n    import pkg.sub.q\nfrom pkg.sub import *\nvalue = q.widget()\n"
+                ),
+            },
+        ),
+        (
+            "transitive_star_reexport",
+            {
+                "mid.py": "import pkg.sub.q\nfrom pkg.sub import *\n",
+                "consumer.py": "from mid import q\nvalue = q.widget()\n",
+            },
+        ),
+    )
+    for label, extra_files in fail_cases:
+        files = {
+            "provider.py": prov_src,
+            "pkg/__init__.py": pkg_init,
+            "pkg/sub/__init__.py": sub_init,
+            "pkg/sub/q.py": q_def,
+            **extra_files,
+        }
+        assert _direct_plan(tmp_path / f"{label}_plan", files) is None, label
+        assert (
+            _rename_raw(
+                tmp_path / f"{label}_lsp",
+                {**files, "pkg/sub/q.py": q_lam},
+                ("provider.py", 0, 4),
+                "renewed",
+            )
+            is None
+        ), label
+
+    target_mod_fail_cases = (
+        (
+            "target_mod_star_ow",
+            "import pkg.sub.widget\nfrom pkg.sub import *\nvalue = widget()\n",
+        ),
+        (
+            "target_mod_explicit_ow",
+            "import pkg.sub.widget\nfrom pkg.sub import widget\nvalue = widget()\n",
+        ),
+    )
+    for label, cons_src in target_mod_fail_cases:
+        files = {
+            "provider.py": prov_src,
+            "pkg/__init__.py": pkg_init,
+            "pkg/sub/__init__.py": "from provider import widget\n",
+            "pkg/sub/widget.py": "x = 1\n",
+            "consumer.py": cons_src,
+        }
+        assert _direct_plan(tmp_path / f"{label}_plan", files) is None, label
+        assert (
+            _rename_raw(
+                tmp_path / f"{label}_lsp",
+                files,
+                ("provider.py", 0, 4),
+                "renewed",
+            )
+            is None
+        ), label
+
+    pos_cons = "from pkg.sub import *\nvalue = keep.widget()\n"
+    pos_files = {
+        "provider.py": prov_src,
+        "pkg/__init__.py": pkg_init,
+        "pkg/sub/__init__.py": sub_init,
+        "pkg/sub/q.py": q_def,
+        "consumer.py": pos_cons,
+    }
+    pos_plan = _direct_plan(tmp_path / "r9_pos_plan", pos_files)
+    assert pos_plan is not None
+    pos_cons_key = lsp_rename_spans.doc_key((tmp_path / "r9_pos_plan" / "consumer.py").resolve())
+    assert set(pos_plan.spans_by_file[pos_cons_key]) == {1}
+    pos_lsp = {**pos_files, "pkg/sub/q.py": q_lam}
+    pos_edit = _rename_raw(tmp_path / "r9_pos_lsp", pos_lsp, ("provider.py", 0, 4), "renewed")
+    assert pos_edit is not None
+    pos_applied = _apply_edits(pos_edit, pos_lsp, tmp_path / "r9_pos_lsp")
+    assert pos_applied["consumer.py"] == "from pkg.sub import *\nvalue = keep.renewed()\n"
+    _run_python_check(
+        tmp_path / "r9_pos_exec",
+        pos_applied,
+        "import consumer; assert consumer.value == 1",
+    )

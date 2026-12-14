@@ -241,6 +241,15 @@ def _syntax_broken_mentions_symbol(
     )
 
 
+def _has_submodule_overwrite(
+    direct_ow: dict[str, dict[str, int]],
+    cond_ow: dict[str, set[str]],
+    mod: str,
+    name: str,
+) -> bool:
+    return name in direct_ow.get(mod, ()) or name in cond_ow.get(mod, ())
+
+
 def _analyze_import_from(
     node: ast.ImportFrom,
     *,
@@ -277,7 +286,9 @@ def _analyze_import_from(
             if not in_module_scope or has_bare_symbol_name or is_ref_file:
                 return False
         elif resolved_mod in target_modules:
-            if not in_module_scope:
+            if not in_module_scope or _has_submodule_overwrite(
+                direct_ow, cond_ow, resolved_mod, symbol
+            ):
                 return False
             state.target_bare_bound = True
             state.target_wildcard_bound = True
@@ -301,6 +312,8 @@ def _analyze_import_from(
                 return False
             for exp_name in exp_aliases.get(resolved_mod, ()):
                 if not exp_name.startswith("_"):
+                    if _has_submodule_overwrite(direct_ow, cond_ow, resolved_mod, exp_name):
+                        return False
                     state.target_module_aliases.add(exp_name)
 
     for alias in node.names:
@@ -311,7 +324,9 @@ def _analyze_import_from(
             if resolved_mod is None:
                 return False
             if resolved_mod in target_modules:
-                if not in_module_scope:
+                if not in_module_scope or _has_submodule_overwrite(
+                    direct_ow, cond_ow, resolved_mod, symbol
+                ):
                     return False
                 resolved_span = _find_python_import_alias_span(
                     alias, lines, name_tokens_by_line, symbol
@@ -353,9 +368,8 @@ def _analyze_import_from(
             ):
                 return False
         is_exported_alias = alias.name in exp_aliases.get(resolved_mod, ())
-        if is_exported_alias and (
-            alias.name in direct_ow.get(resolved_mod, ())
-            or alias.name in cond_ow.get(resolved_mod, ())
+        if is_exported_alias and _has_submodule_overwrite(
+            direct_ow, cond_ow, resolved_mod, alias.name
         ):
             return False
         kept_submod_exports: list[str] = []
@@ -986,10 +1000,14 @@ def _expand_exported_module_aliases(
                                 )
                                 for exp_name in list(exported.get(resolved_mod, ())):
                                     if not exp_name.startswith("_"):
+                                        has_star_ow = _has_submodule_overwrite(
+                                            direct_ow, cond_ow, resolved_mod, exp_name
+                                        )
                                         changed |= mark_alias(
                                             pdoc.origin_modules,
                                             exp_name,
                                             star_clean
+                                            and not has_star_ow
                                             and exp_name != symbol
                                             and counts[exp_name] == 0
                                             and exp_name not in globals_mutated,
@@ -1006,9 +1024,9 @@ def _expand_exported_module_aliases(
                             continue
                         bound = alias.asname if alias.asname is not None else alias.name
                         submod = f"{resolved_mod}.{alias.name}" if resolved_mod else alias.name
-                        has_alias_ow = alias.name in direct_ow.get(
-                            resolved_mod, ()
-                        ) or alias.name in cond_ow.get(resolved_mod, ())
+                        has_alias_ow = _has_submodule_overwrite(
+                            direct_ow, cond_ow, resolved_mod, alias.name
+                        )
                         if alias.name in exported.get(resolved_mod, ()):
                             changed |= mark_alias(
                                 pdoc.origin_modules,
