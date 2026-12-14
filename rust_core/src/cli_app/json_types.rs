@@ -215,11 +215,9 @@ pub(crate) struct GpuNativeSearchResultJson<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) result_incomplete: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) incomplete_reason_class: Option<String>,
+    pub(crate) incomplete_reason_class: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) incomplete_paths_count: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) incomplete_reason: Option<String>,
     // Task #26, third and last member of the native `--json` envelope population (the others are
     // `SearchResultJson` and `SearchSummaryNdjson`). Enumerated, not sampled: this symptom has
     // taken four fixes precisely because each one closed the route that happened to be reported.

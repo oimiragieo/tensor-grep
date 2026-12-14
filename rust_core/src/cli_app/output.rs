@@ -474,6 +474,7 @@ fn build_ndjson_search_lines(
     pattern: &str,
     path: &str,
     requested_gpu_device_ids: &[i32],
+    routing_gpu_device_ids: &[i32],
     matches: Vec<SearchMatchJson>,
     result_incomplete: Option<bool>,
     incomplete_reason_class: Option<String>,
@@ -481,6 +482,7 @@ fn build_ndjson_search_lines(
     incomplete_reason: Option<String>,
     path_was_implicit: bool,
     binary_match_files: Option<usize>,
+    include_summary_routing: bool,
 ) -> anyhow::Result<Vec<String>> {
     let total_matches = matches.len();
     let mut lines = Vec::with_capacity(total_matches + 1);
@@ -496,7 +498,7 @@ fn build_ndjson_search_lines(
             routing_reason: decision.reason,
             sidecar_used: decision.sidecar_used(),
             requested_gpu_device_ids: requested_gpu_device_ids.to_vec(),
-            routing_gpu_device_ids: Vec::new(),
+            routing_gpu_device_ids: routing_gpu_device_ids.to_vec(),
             gpu_evidence_status: proof_fields.gpu_evidence_status,
             gpu_proof: proof_fields.gpu_proof,
             native_gpu_unavailable: proof_fields.native_gpu_unavailable,
@@ -519,7 +521,8 @@ fn build_ndjson_search_lines(
         path_was_implicit,
         total_matches.saturating_add(binary_match_files.unwrap_or_default()),
     );
-    let summary_proof_fields = binary_match_files.map(|_| {
+    let emit_summary_routing = include_summary_routing || binary_match_files.is_some();
+    let summary_proof_fields = emit_summary_routing.then(|| {
         gpu_proof_fields(
             requested_gpu_device_ids,
             decision.routing_backend(),
@@ -530,11 +533,11 @@ fn build_ndjson_search_lines(
         record_type: "summary",
         version: JSON_OUTPUT_VERSION,
         total_matches,
-        routing_backend: binary_match_files.map(|_| decision.routing_backend()),
-        routing_reason: binary_match_files.map(|_| decision.reason),
-        sidecar_used: binary_match_files.map(|_| decision.sidecar_used()),
-        requested_gpu_device_ids: binary_match_files.map(|_| requested_gpu_device_ids.to_vec()),
-        routing_gpu_device_ids: binary_match_files.map(|_| Vec::new()),
+        routing_backend: emit_summary_routing.then(|| decision.routing_backend()),
+        routing_reason: emit_summary_routing.then_some(decision.reason),
+        sidecar_used: emit_summary_routing.then_some(decision.sidecar_used()),
+        requested_gpu_device_ids: emit_summary_routing.then(|| requested_gpu_device_ids.to_vec()),
+        routing_gpu_device_ids: emit_summary_routing.then(|| routing_gpu_device_ids.to_vec()),
         gpu_evidence_status: summary_proof_fields
             .as_ref()
             .and_then(|fields| fields.gpu_evidence_status),
@@ -575,6 +578,7 @@ pub(crate) fn emit_ndjson_search_results(
         pattern,
         path,
         requested_gpu_device_ids,
+        &[],
         matches,
         result_incomplete,
         incomplete_reason_class.map(str::to_string),
@@ -582,6 +586,7 @@ pub(crate) fn emit_ndjson_search_results(
         None,
         path_was_implicit,
         binary_match_files,
+        false,
     )?;
     for line in lines {
         println!("{line}");
@@ -606,6 +611,12 @@ pub(crate) fn render_gpu_sidecar_ndjson_lines(
         .then_some(payload.incomplete_reason_class)
         .flatten();
     let incomplete_reason = is_incomplete.then_some(payload.incomplete_reason).flatten();
+    let routing_gpu_device_ids = payload
+        .routing_gpu_device_ids
+        .iter()
+        .copied()
+        .filter_map(|id| i32::try_from(id).ok())
+        .collect::<Vec<_>>();
     // EXEMPT from the raw-bytes/base64-fallback treatment (task #266): `entry`
     // was JSON-deserialized from the Python sidecar's own stdout, which is
     // itself a UTF-8-only wire format -- a non-UTF-8 byte could never have
@@ -633,6 +644,7 @@ pub(crate) fn render_gpu_sidecar_ndjson_lines(
         pattern,
         path,
         requested_gpu_device_ids,
+        &routing_gpu_device_ids,
         matches,
         result_incomplete,
         incomplete_reason_class,
@@ -640,6 +652,7 @@ pub(crate) fn render_gpu_sidecar_ndjson_lines(
         incomplete_reason,
         path_was_implicit,
         None,
+        true,
     )?;
     Ok((lines, is_incomplete))
 }
@@ -847,10 +860,69 @@ mod tests {
         assert_eq!(match_line["file"], "a.log");
         assert_eq!(match_line["line"], 3);
         assert_eq!(match_line["text"], "ERROR hit");
+        assert_eq!(match_line["routing_gpu_device_ids"], serde_json::json!([0]));
 
         let summary_line: serde_json::Value = serde_json::from_str(&lines[1]).unwrap();
         assert_eq!(summary_line["type"], "summary");
         assert_eq!(summary_line["total_matches"], 1);
+        assert_eq!(summary_line["result_incomplete"], true);
+        assert_eq!(summary_line["incomplete_reason_class"], "scan_limit");
+        assert_eq!(
+            summary_line["incomplete_reason"],
+            "directory scan exceeded 10 files"
+        );
+    }
+
+    #[test]
+    fn render_gpu_sidecar_ndjson_lines_zero_match_exit2_emits_routing_and_proof_fields() {
+        let zero_match_stdout = serde_json::json!({
+            "total_matches": 0,
+            "total_files": 0,
+            "matches": [],
+            "routing_gpu_device_ids": [0],
+            "result_incomplete": true,
+            "incomplete_reason_class": "scan_limit",
+            "incomplete_reason": "directory scan exceeded 10 files",
+        })
+        .to_string();
+
+        let (lines, is_incomplete) = render_gpu_sidecar_ndjson_lines(
+            RoutingDecision::gpu_sidecar(),
+            "ERROR",
+            ".",
+            &[0],
+            &zero_match_stdout,
+            false,
+            true,
+        )
+        .expect("zero-match incomplete sidecar ndjson must render");
+        assert!(is_incomplete);
+        assert_eq!(lines.len(), 1);
+
+        let summary_line: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(summary_line["type"], "summary");
+        assert_eq!(summary_line["total_matches"], 0);
+        assert_eq!(
+            summary_line["routing_backend"],
+            RoutingDecision::gpu_sidecar().routing_backend()
+        );
+        assert_eq!(
+            summary_line["routing_reason"],
+            RoutingDecision::gpu_sidecar().reason
+        );
+        assert_eq!(summary_line["sidecar_used"], true);
+        assert_eq!(
+            summary_line["requested_gpu_device_ids"],
+            serde_json::json!([0])
+        );
+        assert_eq!(
+            summary_line["routing_gpu_device_ids"],
+            serde_json::json!([0])
+        );
+        assert_eq!(summary_line["gpu_evidence_status"], "unsupported");
+        assert_eq!(summary_line["gpu_proof"], false);
+        assert_eq!(summary_line["native_gpu_unavailable"], true);
+        assert!(summary_line["not_gpu_proof_reason"].is_string());
         assert_eq!(summary_line["result_incomplete"], true);
         assert_eq!(summary_line["incomplete_reason_class"], "scan_limit");
         assert_eq!(

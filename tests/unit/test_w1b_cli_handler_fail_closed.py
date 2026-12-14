@@ -183,6 +183,10 @@ def test_ast_cache_status_healthy_cache_is_unchanged(
             "testDirs": ["tests"],
             "language": "python",
         },
+        "rule_specs": [],
+        "candidate_files": [],
+        "test_data": [],
+        "orchestration_hints": {},
         "validation_metadata": {
             "rule_files": {},
             "test_files": {},

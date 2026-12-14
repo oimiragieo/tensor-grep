@@ -254,6 +254,36 @@ def is_ast_cache_stale(root: Path, cache_file: Path, config_path: str, cache_mti
         if not p.exists() or p.is_symlink() or p.lstat().st_mtime_ns != recorded_mtime_ns:
             return True
 
+    rule_specs = data.get("rule_specs")
+    if not isinstance(rule_specs, list) or not all(
+        isinstance(item, dict)
+        and isinstance(item.get("id"), str)
+        and isinstance(item.get("language"), str)
+        for item in rule_specs
+    ):
+        return True
+
+    candidate_files = data.get("candidate_files")
+    if not isinstance(candidate_files, list) or not all(
+        isinstance(c, str) and ast_workflow_rules._path_confined_to_root(c, norm_root)
+        for c in candidate_files
+    ):
+        return True
+
+    test_data = data.get("test_data")
+    if not isinstance(test_data, list) or not all(
+        isinstance(td, dict)
+        and (
+            "file" not in td or ast_workflow_rules._path_confined_to_root(td.get("file"), norm_root)
+        )
+        for td in test_data
+    ):
+        return True
+
+    orchestration_hints = data.get("orchestration_hints")
+    if not isinstance(orchestration_hints, dict):
+        return True
+
     return False
 
 

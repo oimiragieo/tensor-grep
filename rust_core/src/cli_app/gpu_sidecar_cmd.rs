@@ -1386,12 +1386,67 @@ mod tests {
         assert_eq!(lines.len(), 2);
         let first: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
         assert!(first.get("matches").is_none());
+        assert_eq!(first["routing_gpu_device_ids"], serde_json::json!([0]));
         let summary: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
         assert_eq!(summary["type"], "summary");
+        assert_eq!(
+            summary["routing_backend"],
+            RoutingDecision::gpu_sidecar().routing_backend()
+        );
+        assert_eq!(
+            summary["routing_reason"],
+            RoutingDecision::gpu_sidecar().reason
+        );
+        assert_eq!(summary["sidecar_used"], true);
+        assert_eq!(summary["requested_gpu_device_ids"], serde_json::json!([0]));
+        assert_eq!(summary["routing_gpu_device_ids"], serde_json::json!([0]));
+        assert_eq!(summary["gpu_evidence_status"], "unsupported");
+        assert_eq!(summary["gpu_proof"], false);
+        assert_eq!(summary["native_gpu_unavailable"], true);
+        assert!(summary["not_gpu_proof_reason"].is_string());
         assert_eq!(summary["result_incomplete"], true);
         assert_eq!(summary["incomplete_reason_class"], "scan_limit");
         assert_eq!(
             summary["incomplete_reason"],
+            "directory scan exceeded 10 files"
+        );
+
+        let zero_match_incomplete_stdout = serde_json::json!({
+            "total_matches": 0,
+            "total_files": 0,
+            "matches": [],
+            "routing_gpu_device_ids": [0],
+            "result_incomplete": true,
+            "incomplete_reason_class": "scan_limit",
+            "incomplete_reason": "directory scan exceeded 10 files",
+        })
+        .to_string();
+        let (zero_ndjson_out, zero_ndjson_exit) =
+            format_gpu_sidecar_result_output(&ndjson_params, &zero_match_incomplete_stdout, 2)
+                .expect("zero-match incomplete ndjson should format");
+        assert_eq!(zero_ndjson_exit, 2);
+        let zero_lines: Vec<&str> = zero_ndjson_out.lines().collect();
+        assert_eq!(zero_lines.len(), 1);
+        let zero_summary: serde_json::Value = serde_json::from_str(zero_lines[0]).unwrap();
+        assert_eq!(zero_summary["type"], "summary");
+        assert_eq!(zero_summary["total_matches"], 0);
+        assert_eq!(zero_summary["sidecar_used"], true);
+        assert_eq!(
+            zero_summary["requested_gpu_device_ids"],
+            serde_json::json!([0])
+        );
+        assert_eq!(
+            zero_summary["routing_gpu_device_ids"],
+            serde_json::json!([0])
+        );
+        assert_eq!(zero_summary["gpu_evidence_status"], "unsupported");
+        assert_eq!(zero_summary["gpu_proof"], false);
+        assert_eq!(zero_summary["native_gpu_unavailable"], true);
+        assert!(zero_summary["not_gpu_proof_reason"].is_string());
+        assert_eq!(zero_summary["result_incomplete"], true);
+        assert_eq!(zero_summary["incomplete_reason_class"], "scan_limit");
+        assert_eq!(
+            zero_summary["incomplete_reason"],
             "directory scan exceeded 10 files"
         );
 

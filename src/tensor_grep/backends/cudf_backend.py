@@ -70,13 +70,6 @@ def _resolve_in_process_cuda_device_id(device_id: int) -> int:
             f"CUDA device {device_id} is not visible under CUDA_VISIBLE_DEVICES={raw!r}"
         )
 
-    if all(token.upper().startswith(("GPU-", "MIG-")) for token in tokens):
-        if 0 <= device_id < len(tokens):
-            return device_id
-        raise BackendExecutionError(
-            f"CUDA device {device_id} is not visible under CUDA_VISIBLE_DEVICES={raw!r}"
-        )
-
     raise BackendExecutionError(
         f"CUDA device {device_id} is not visible under CUDA_VISIBLE_DEVICES={raw!r}"
     )
@@ -200,10 +193,13 @@ class CuDFBackend(ComputeBackend):
 
         try:
             import cupy
-        except ImportError:
-            # No cupy/CUDA in this environment (CPU-only, tests, or the distributed path that pins
-            # the device out-of-process via CUDA_VISIBLE_DEVICES). Nothing to bind in-process, so
-            # the wrapper degrades to a no-op rather than forcing a cupy dependency on every path.
+        except ImportError as exc:
+            if strict:
+                raise BackendExecutionError(
+                    f"CuPy is required to bind CUDA device {target_device_id} in-process: {exc}"
+                ) from exc
+            # No cupy/CUDA in this environment (CPU-only or availability probe).
+            # Non-strict availability checks degrade to a no-op rather than forcing cupy.
             import contextlib
 
             return contextlib.nullcontext()
@@ -456,7 +452,7 @@ class CuDFBackend(ComputeBackend):
         if file_size <= total_capacity_bytes and len(self.chunk_sizes_mb) == 1:
             # PHASE 3: Zero-Copy ingestion via PyCapsule if tensor-grep rust core is available.
             # Scoped device context: covers only in-process cuDF allocations; no fork happens here.
-            with self._device_context():
+            with self._device_context(strict=True):
                 import cudf
 
                 try:
@@ -606,7 +602,7 @@ class CuDFBackend(ComputeBackend):
                 # Scoped device context: covers only in-process cuDF chunk allocations.
                 # The fallback _search_distributed call below runs OUTSIDE this context
                 # to avoid the CUDA-fork hazard.
-                with self._device_context():
+                with self._device_context(strict=True):
                     import cudf
 
                     line_offset = 0
@@ -655,6 +651,8 @@ class CuDFBackend(ComputeBackend):
 
                 chunked_processing_succeeded = True
 
+            except BackendExecutionError:
+                raise
             except ImportError:
                 # Fallback to pure Python multi-processing CPU mapping
                 logger.debug(

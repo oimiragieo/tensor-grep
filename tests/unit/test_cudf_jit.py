@@ -12,7 +12,7 @@ def backend():
 
 
 @patch("tensor_grep.backends.cudf_backend.cudf", create=True)
-@patch.dict("sys.modules", {"cudf": MagicMock()})
+@patch.dict("sys.modules", {"cudf": MagicMock(), "cupy": MagicMock()})
 @patch("os.path.getsize", return_value=1000)
 def test_cudf_backend_jit_routing(mock_getsize, mock_cudf, backend):
     # Setup mock dataframe and column

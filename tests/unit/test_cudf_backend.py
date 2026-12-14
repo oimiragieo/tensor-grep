@@ -18,7 +18,7 @@ WINDOWS_ONLY_WORKER_ISOLATION = pytest.mark.skipif(
 class TestCuDFBackend:
     """Unit tests: mock cuDF so no GPU needed."""
 
-    @patch.dict("sys.modules", {"cudf": MagicMock()})
+    @patch.dict("sys.modules", {"cudf": MagicMock(), "cupy": MagicMock()})
     @patch("os.path.getsize", return_value=1024)
     def test_should_use_cudf_read_text(self, mock_getsize, sample_log_file):
         import cudf
@@ -37,7 +37,7 @@ class TestCuDFBackend:
 
         cudf.read_text.assert_called_once()
 
-    @patch.dict("sys.modules", {"cudf": MagicMock()})
+    @patch.dict("sys.modules", {"cudf": MagicMock(), "cupy": MagicMock()})
     @patch("os.path.getsize", return_value=1024)
     def test_should_route_single_file_cudf_fallback_through_reader_helper(
         self, mock_getsize, sample_log_file
@@ -128,7 +128,7 @@ class TestCuDFBackend:
         assert backend.chunk_sizes_mb == [256]
         assert backend.device_ids == [0]
 
-    @patch.dict("sys.modules", {"cudf": MagicMock()})
+    @patch.dict("sys.modules", {"cudf": MagicMock(), "cupy": MagicMock()})
     @patch("os.path.getsize", return_value=1024)
     def test_should_use_str_contains_for_regex(self, mock_getsize):
         import cudf
@@ -143,7 +143,7 @@ class TestCuDFBackend:
 
         mock_series.str.contains.assert_called_once()
 
-    @patch.dict("sys.modules", {"cudf": MagicMock()})
+    @patch.dict("sys.modules", {"cudf": MagicMock(), "cupy": MagicMock()})
     @patch("os.path.getsize", return_value=1024)
     def test_should_report_zero_total_files_when_single_gpu_path_has_no_matches(self, mock_getsize):
         import cudf
@@ -165,7 +165,7 @@ class TestCuDFBackend:
         assert result.total_matches == 0
         assert result.total_files == 0
 
-    @patch.dict("sys.modules", {"cudf": MagicMock()})
+    @patch.dict("sys.modules", {"cudf": MagicMock(), "cupy": MagicMock()})
     @patch("os.path.getsize", return_value=1024)
     def test_should_ignoreCase_when_usingCudfBackend(self, mock_getsize):
         import re
@@ -184,7 +184,7 @@ class TestCuDFBackend:
 
         mock_series.str.contains.assert_called_with(r"error", regex=True, flags=re.IGNORECASE)
 
-    @patch.dict("sys.modules", {"cudf": MagicMock()})
+    @patch.dict("sys.modules", {"cudf": MagicMock(), "cupy": MagicMock()})
     @patch("os.path.getsize", return_value=1024)
     def test_should_invertMatch_when_usingCudfBackend(self, mock_getsize):
         import cudf
@@ -285,6 +285,7 @@ class TestCuDFBackend:
             "sys.modules",
             {
                 "cudf": cudf_mod,
+                "cupy": MagicMock(),
                 "pyarrow": pa_mod,
                 "tensor_grep.rust_core": rust_mod,
                 "tensor_grep.core.hardware.memory_manager": mem_mgr_mod,
@@ -334,7 +335,10 @@ class TestCuDFBackend:
         assert result.routing_distributed is True
         assert result.routing_worker_count == 2
 
-    @patch.dict("sys.modules", {"cudf": MagicMock(), "rmm": MagicMock(), "re": MagicMock()})
+    @patch.dict(
+        "sys.modules",
+        {"cudf": MagicMock(), "cupy": MagicMock(), "rmm": MagicMock(), "re": MagicMock()},
+    )
     @patch("os.path.getsize", return_value=1024 * 1024 * 2)
     @patch("tensor_grep.backends.cudf_backend.ProcessPoolExecutor")
     def test_should_not_claim_distributed_fanout_when_duplicate_device_ids_collapse_to_one_worker(
@@ -359,6 +363,7 @@ class TestCuDFBackend:
         assert result.routing_distributed is False
         assert result.routing_worker_count == 1
 
+    @patch.dict("sys.modules", {"cupy": MagicMock()})
     @patch("tensor_grep.backends.cudf_backend.ProcessPoolExecutor")
     @patch("tensor_grep.backends.cudf_backend._process_chunk_on_device")
     def test_should_not_spawn_process_pool_when_multi_gpu_plan_has_single_chunk(
@@ -387,6 +392,7 @@ class TestCuDFBackend:
         assert matches[0].line_number == 1
         assert worker_count == 1
 
+    @patch.dict("sys.modules", {"cupy": MagicMock()})
     @patch("tensor_grep.backends.cudf_backend.ProcessPoolExecutor")
     @patch("tensor_grep.backends.cudf_backend._process_chunk_on_device")
     def test_should_not_spawn_process_pool_when_plan_uses_single_worker_across_many_chunks(
@@ -441,6 +447,7 @@ class TestCuDFBackend:
         else:
             assert "max_tasks_per_child" not in mock_pool.call_args.kwargs
 
+    @patch.dict("sys.modules", {"cupy": MagicMock()})
     @patch("tensor_grep.backends.cudf_backend._process_chunk_on_device")
     @patch("tensor_grep.backends.cudf_backend.ProcessPoolExecutor")
     @patch("tensor_grep.backends.cudf_backend.as_completed", return_value=[])
@@ -858,6 +865,123 @@ class TestCuDFBackend:
                 )
         fake_rmm.reinitialize.assert_called_once_with(devices=[1])
         fake_cudf.read_text.assert_not_called()
+
+    def test_in_process_cudf_rejects_uuid_and_mig_cuda_visible_devices(self, monkeypatch):
+        from tensor_grep.backends.base import BackendExecutionError
+        from tensor_grep.backends.cudf_backend import CuDFBackend
+
+        for env_val in ("GPU-aaaa,GPU-bbbb", "MIG-GPU-1111"):
+            monkeypatch.setenv("CUDA_VISIBLE_DEVICES", env_val)
+            backend = CuDFBackend(chunk_sizes_mb=[512], device_ids=[0])
+            with patch.dict(
+                "sys.modules",
+                {"cudf": MagicMock(), "rmm": MagicMock(), "cupy": MagicMock()},
+            ):
+                with pytest.raises(BackendExecutionError):
+                    backend._search_distributed(
+                        file_path="test.log",
+                        pattern="ERROR",
+                        file_size=1024,
+                        device_chunks_mb=[(0, 512)],
+                        config=None,
+                    )
+            assert os.environ["CUDA_VISIBLE_DEVICES"] == env_val
+
+    def test_ordinary_search_and_chunked_paths_fail_closed_on_cupy_import_or_probe_failure(
+        self, monkeypatch
+    ):
+        import importlib.util
+        from unittest.mock import PropertyMock
+
+        from tensor_grep.backends.base import BackendExecutionError
+        from tensor_grep.backends.cudf_backend import CuDFBackend
+
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "3,2")
+        backend = CuDFBackend(chunk_sizes_mb=[1], device_ids=[2])
+
+        # Small-file path (_search_uncapped) must fail closed on ImportError and probe failure.
+        fake_cudf_small = types.SimpleNamespace(read_text=MagicMock())
+        with patch("os.path.getsize", return_value=1024):
+            with patch.dict(
+                "sys.modules",
+                {"cupy": None, "cudf": fake_cudf_small, "tensor_grep.rust_core": None},
+            ):
+                with pytest.raises(BackendExecutionError):
+                    backend.search("test.log", "ERROR")
+            fake_cudf_small.read_text.assert_not_called()
+
+            mock_cupy_bad = MagicMock()
+            type(mock_cupy_bad.cuda.Device.return_value).compute_capability = PropertyMock(
+                side_effect=RuntimeError("cudaErrorInvalidDevice")
+            )
+            with patch.dict(
+                "sys.modules",
+                {"cupy": mock_cupy_bad, "cudf": fake_cudf_small, "tensor_grep.rust_core": None},
+            ):
+                with pytest.raises(BackendExecutionError):
+                    backend.search("test.log", "ERROR")
+            mock_cupy_bad.cuda.Device.assert_called_once_with(1)
+            fake_cudf_small.read_text.assert_not_called()
+
+        # Chunked fallback path (_search_uncapped chunked) must also fail closed, never nullcontext/GPU 0.
+        pa_mod = types.ModuleType("pyarrow")
+        pa_mod.array = MagicMock(return_value=object())
+        rust_mod = types.ModuleType("tensor_grep.rust_core")
+        rust_mod.read_mmap_to_arrow_chunked = MagicMock(return_value=[object()])
+        mem_mgr_mod = types.ModuleType("tensor_grep.core.hardware.memory_manager")
+        mem_mgr_mod.MemoryManager = MagicMock()
+        mem_mgr_mod.MemoryManager.return_value.get_vram_budget_mb.return_value = 1
+        fake_cudf_chunked = types.SimpleNamespace(Series=MagicMock(), read_text=MagicMock())
+        fake_rmm_chunked = types.SimpleNamespace(reinitialize=MagicMock())
+
+        with patch("os.path.getsize", return_value=2 * 1024 * 1024):
+            with patch.dict(
+                "sys.modules",
+                {
+                    "cupy": None,
+                    "cudf": fake_cudf_chunked,
+                    "rmm": fake_rmm_chunked,
+                    "pyarrow": pa_mod,
+                    "tensor_grep.rust_core": rust_mod,
+                    "tensor_grep.core.hardware.memory_manager": mem_mgr_mod,
+                },
+            ):
+                with pytest.raises(BackendExecutionError):
+                    backend.search("test.log", "ERROR")
+            fake_cudf_chunked.Series.from_arrow.assert_not_called()
+
+            mock_cupy_bad_chunked = MagicMock()
+            type(mock_cupy_bad_chunked.cuda.Device.return_value).compute_capability = PropertyMock(
+                side_effect=RuntimeError("cudaErrorInvalidDevice")
+            )
+            with patch.dict(
+                "sys.modules",
+                {
+                    "cupy": mock_cupy_bad_chunked,
+                    "cudf": fake_cudf_chunked,
+                    "rmm": fake_rmm_chunked,
+                    "pyarrow": pa_mod,
+                    "tensor_grep.rust_core": rust_mod,
+                    "tensor_grep.core.hardware.memory_manager": mem_mgr_mod,
+                },
+            ):
+                with pytest.raises(BackendExecutionError):
+                    backend.search("test.log", "ERROR")
+            mock_cupy_bad_chunked.cuda.Device.assert_called_with(1)
+            fake_cudf_chunked.Series.from_arrow.assert_not_called()
+
+        # is_available() keeps strict=False and degrades cleanly to False.
+        failing_cudf = MagicMock()
+        failing_cudf.Series.side_effect = RuntimeError("cudaErrorInsufficientDriver")
+        with patch.object(importlib.util, "find_spec", return_value=object()):
+            with patch.dict("sys.modules", {"cupy": None, "cudf": failing_cudf}):
+                assert backend.is_available() is False
+            mock_cupy_probe_fail = MagicMock()
+            type(mock_cupy_probe_fail.cuda.Device.return_value).compute_capability = PropertyMock(
+                side_effect=RuntimeError("cudaErrorInsufficientDriver")
+            )
+            with patch.dict("sys.modules", {"cupy": mock_cupy_probe_fail, "cudf": failing_cudf}):
+                assert backend.is_available() is False
 
     def test_subprocess_worker_still_pins_cuda_visible_devices(self, monkeypatch):
         """Positive control: direct worker call with default configure_env=True still pins

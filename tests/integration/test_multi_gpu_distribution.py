@@ -137,7 +137,12 @@ class TestMultiGpuDistributionIntegration:
         pipeline = Pipeline(force_cpu=False, config=config)
         with patch.dict(
             "sys.modules",
-            {"cudf": MagicMock(), "rmm": MagicMock(), "tensor_grep.rust_core": None},
+            {
+                "cudf": MagicMock(),
+                "cupy": MagicMock(),
+                "rmm": MagicMock(),
+                "tensor_grep.rust_core": None,
+            },
         ):
             result = pipeline.get_backend().search("test.log", "ERROR")
 
@@ -184,7 +189,12 @@ class TestMultiGpuDistributionIntegration:
         pipeline = Pipeline(force_cpu=False, config=config)
         with patch.dict(
             "sys.modules",
-            {"cudf": MagicMock(), "rmm": MagicMock(), "tensor_grep.rust_core": None},
+            {
+                "cudf": MagicMock(),
+                "cupy": MagicMock(),
+                "rmm": MagicMock(),
+                "tensor_grep.rust_core": None,
+            },
         ):
             result = pipeline.get_backend().search("test.log", "ERROR")
 
@@ -232,7 +242,12 @@ class TestMultiGpuDistributionIntegration:
         pipeline = Pipeline(force_cpu=False, config=config)
         with patch.dict(
             "sys.modules",
-            {"cudf": MagicMock(), "rmm": MagicMock(), "tensor_grep.rust_core": None},
+            {
+                "cudf": MagicMock(),
+                "cupy": MagicMock(),
+                "rmm": MagicMock(),
+                "tensor_grep.rust_core": None,
+            },
         ):
             result = pipeline.get_backend().search("test.log", "ERROR")
 
@@ -310,7 +325,12 @@ class TestMultiGpuDistributionIntegration:
 
         with patch.dict(
             "sys.modules",
-            {"cudf": MagicMock(), "rmm": MagicMock(), "tensor_grep.rust_core": None},
+            {
+                "cudf": MagicMock(),
+                "cupy": MagicMock(),
+                "rmm": MagicMock(),
+                "tensor_grep.rust_core": None,
+            },
         ):
             backend = CuDFBackend(chunk_sizes_mb=[1, 1], device_ids=[3, 3])
             result = backend.search("test.log", "ERROR")
@@ -404,7 +424,12 @@ class TestMultiGpuDistributionIntegration:
 
         with patch.dict(
             "sys.modules",
-            {"cudf": MagicMock(), "rmm": MagicMock(), "tensor_grep.rust_core": None},
+            {
+                "cudf": MagicMock(),
+                "cupy": MagicMock(),
+                "rmm": MagicMock(),
+                "tensor_grep.rust_core": None,
+            },
         ):
             result = pipeline.get_backend().search("test.log", "ERROR")
 
