@@ -430,7 +430,12 @@ def _supervise_item(
 
 
 def _worker_outcome_item(
-    outcome: WorkerRun, item_id: str, kind: str, item_end: float
+    outcome: WorkerRun,
+    item_id: str,
+    kind: str,
+    item_end: float,
+    *,
+    overall_end: float | None = None,
 ) -> dict[str, object]:
     if outcome.cleanup_failed or not outcome.tree_reaped:
         return _error_item(
@@ -444,7 +449,11 @@ def _worker_outcome_item(
             item_id, kind, "invalid_input", "tool arguments exceed the batch worker limit"
         )
     if outcome.timed_out or outcome.finished_at >= item_end:
-        return _error_item(item_id, kind, "deadline_exceeded", "item deadline exceeded")
+        is_overall = overall_end is not None and (
+            overall_end <= item_end or outcome.finished_at >= overall_end
+        )
+        message = "overall batch deadline exceeded" if is_overall else "item deadline exceeded"
+        return _error_item(item_id, kind, "deadline_exceeded", message)
     if outcome.output_overflow or outcome.exit_code != 0 or outcome.output is None:
         return _error_item(item_id, kind, "internal_error", "tool execution failed")
     try:
@@ -577,7 +586,9 @@ def run_tg_batch(
                 )
             else:
                 _forward_worker_diagnostics(outcome)
-                candidate = _worker_outcome_item(outcome, item_id, kind, item_ends[index])
+                candidate = _worker_outcome_item(
+                    outcome, item_id, kind, item_ends[index], overall_end=overall_end
+                )
                 tree_reaped = outcome.tree_reaped
             _store_bounded_result(server, result_slots, index, candidate, fallback_results[index])
             del futures[index]
@@ -644,14 +655,17 @@ def run_tg_batch(
                         continue
                 if slots.acquire(blocking=False):
                     held_slots.add(index)
-                    if time.monotonic() >= item_end:
+                    now_after_acquire = time.monotonic()
+                    if now_after_acquire >= overall_end or now_after_acquire >= item_end:
                         slots.release()
                         held_slots.remove(index)
                         queued_results[index] = _error_item(
                             str(item["id"]),
                             str(item["kind"]),
                             "deadline_exceeded",
-                            "item deadline exceeded",
+                            "overall batch deadline exceeded"
+                            if now_after_acquire >= overall_end
+                            else "item deadline exceeded",
                         )
                         next_to_schedule += 1
                         continue

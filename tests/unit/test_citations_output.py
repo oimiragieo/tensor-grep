@@ -904,3 +904,70 @@ def test_workspace_citations_omits_relative_traversal_escaping_workspace_root(
     )
     assert envelope["citations"] == []
     assert envelope["omitted"] == 1
+
+
+def test_workspace_citations_rejects_absolute_sibling_outside_workspace_and_mcp_root(
+    tmp_path: Path,
+) -> None:
+    from tensor_grep.cli.citations import serialize_workspace_citations
+
+    (tmp_path / ".git").mkdir()
+    (tmp_path / "README.md").write_text("needle\n", encoding="utf-8")
+    src = tmp_path / "src"
+    pkg = src / "pkg"
+    pkg.mkdir(parents=True)
+    (pkg / "mod.py").write_text("needle\n", encoding="utf-8")
+    payload = {"citations": [{"path": str(tmp_path / "README.md"), "start_line": 1, "end_line": 1}]}
+
+    envelope = _assert_citation_envelope(
+        serialize_workspace_citations({str(pkg): payload}, [], src, path_anchor=src)
+    )
+    assert envelope["citations"] == []
+    assert envelope["omitted"] == 1
+
+
+def test_workspace_citations_rejects_symlink_escaping_workspace(tmp_path: Path) -> None:
+    from tensor_grep.cli.citations import serialize_workspace_citations
+
+    (tmp_path / ".git").mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    secret = outside / "secret.py"
+    secret.write_text("needle\n", encoding="utf-8")
+    src = tmp_path / "src"
+    workspace = src / "pkg"
+    workspace.mkdir(parents=True)
+
+    citation_paths: list[Path] = []
+    junction_dir = workspace / "escape_dir"
+    cleanup_junction = False
+    try:
+        file_link = workspace / "escape_file.py"
+        try:
+            file_link.symlink_to(secret)
+            citation_paths.append(file_link)
+        except (OSError, NotImplementedError):
+            if os.name == "nt":
+                created = subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", str(junction_dir), str(outside)],
+                    capture_output=True,
+                )
+                if created.returncode == 0:
+                    cleanup_junction = True
+                    citation_paths.append(junction_dir / "secret.py")
+        if not citation_paths:
+            pytest.skip("symlink and junction creation both unavailable on this platform")
+
+        payload = {
+            "citations": [
+                {"path": str(path), "start_line": 1, "end_line": 1} for path in citation_paths
+            ]
+        }
+        envelope = _assert_citation_envelope(
+            serialize_workspace_citations({str(workspace): payload}, [], src, path_anchor=src)
+        )
+        assert envelope["citations"] == []
+        assert envelope["omitted"] == len(citation_paths)
+    finally:
+        if cleanup_junction and junction_dir.exists():
+            subprocess.run(["cmd", "/c", "rmdir", str(junction_dir)], capture_output=True)

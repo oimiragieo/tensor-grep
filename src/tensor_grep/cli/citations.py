@@ -666,6 +666,12 @@ def serialize_workspace_citations(
     incomplete = bool(omitted_roots)
     reason: str | None = "deadline" if omitted_roots else None
     omitted = len(omitted_roots)
+
+    def _is_contained(candidate: Path, workspace_path: Path) -> bool:
+        return candidate.is_relative_to(workspace_path) and (
+            anchor is None or candidate.is_relative_to(anchor)
+        )
+
     for workspace_root, payload in results_by_root.items():
         if not isinstance(payload, dict):
             incomplete = True
@@ -684,21 +690,21 @@ def serialize_workspace_citations(
         for item in payload.get("citations", ()):
             if isinstance(item, dict) and isinstance(item.get("path"), str):
                 item_path = Path(item["path"])
-                if not item_path.is_absolute():
-                    if ".." in item_path.parts:
-                        omitted += 1
-                        continue
-                    resolved_item: Path | None = None
+                resolved_item: Path | None = None
+                if item_path.is_absolute():
+                    candidate = item_path.resolve()
+                    if _is_contained(candidate, workspace_path):
+                        resolved_item = candidate
+                elif ".." not in item_path.parts:
                     for base in bases:
                         candidate = (base / item_path).resolve()
-                        if candidate.is_relative_to(workspace_path):
+                        if _is_contained(candidate, workspace_path):
                             resolved_item = candidate
                             break
-                    if resolved_item is None:
-                        omitted += 1
-                        continue
-                    item_path = resolved_item
-                citations.append({**item, "path": str(item_path)})
+                if resolved_item is None:
+                    omitted += 1
+                    continue
+                citations.append({**item, "path": str(resolved_item)})
         incomplete = incomplete or bool(payload.get("result_incomplete"))
         if reason is None and isinstance(payload.get("incomplete_reason"), str):
             reason = payload["incomplete_reason"]

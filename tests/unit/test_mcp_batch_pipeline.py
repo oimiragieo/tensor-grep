@@ -1009,3 +1009,16 @@ def test_tg_batch_return_final_only_preserves_earlier_step_incompleteness(
     assert len(payload["results"]) == 1
     assert payload["results"][0]["id"] == "s1"
     assert "result_incomplete" not in payload["results"][0]
+
+
+def test_compact_final_batch_response_unmodified_non_finite_json_not_marked_incomplete() -> None:
+    slots: list[dict[str, object]] = [
+        {
+            "id": "s1",
+            "kind": "search",
+            "result": {"score": float("nan"), "matches": []},
+        }
+    ]
+    compacted = mcp_batch_pipeline.compact_final_batch_response(slots, max_bytes=4000)
+    assert len(compacted) == 1
+    assert "result_incomplete" not in compacted[0]
