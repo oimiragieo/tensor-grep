@@ -28,6 +28,21 @@ def pytest_configure(config):
 
 
 def pytest_collection_modifyitems(config, items):
+    # Keep module fixtures together. Child pytest processes must not inherit this selection.
+    shard = os.environ.pop("TG_WINDOWS_SHARD", "")
+    if shard:
+        import zlib
+
+        if shard not in {"1", "2"}:
+            raise pytest.UsageError("Invalid Windows CI shard")
+        selected, excluded = [], []
+        for item in items:
+            module = item.nodeid.split("::", 1)[0]
+            target = 1 + zlib.crc32(module.encode()) % 2
+            (selected if target == int(shard) else excluded).append(item)
+        config.hook.pytest_deselected(items=excluded)
+        items[:] = selected
+
     if not getattr(config, "_gpu_available", False):
         skip_gpu = pytest.mark.skip(reason="CUDA GPU not available")
         for item in items:

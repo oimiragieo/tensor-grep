@@ -1161,8 +1161,10 @@ def test_same_directory_higher_priority_pathext_shadowing_invalidates_immediatel
     assert broken is False
     assert first is not None and os.path.normcase(first) == os.path.normcase(str(exe_bin))
 
-    # Adding a higher-priority .cmd in the SAME winning PATH directory must invalidate immediately.
+    # Two creations can share a Windows directory timestamp.
+    before = win_dir.stat()
     cmd_bin = _make_executable(win_dir / "rust-analyzer.cmd", b"@echo off\n")
+    os.utime(win_dir, ns=(before.st_atime_ns, before.st_mtime_ns))
     second, broken2 = rustup_proxy._resolve_rust_analyzer_path_state(workspace_root=tmp_path)
     assert broken2 is False
     assert second is not None and os.path.normcase(second) == os.path.normcase(str(cmd_bin))

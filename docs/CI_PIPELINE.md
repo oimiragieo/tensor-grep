@@ -93,7 +93,7 @@ the previous regeneration behavior and its dependency-drift risk.
 Benchmark behavior:
 
 - Pull requests benchmark the candidate checkout and the PR base revision in the same runner job; the explicit base-vs-head comparison is the blocking regression gate.
-- Pushes to `main` benchmark the current checkout and `${{ github.event.before }}` in the same runner job; that explicit comparison is the blocking regression gate before semantic-release.
+- Benchmark-eligible pushes to `main` benchmark the current checkout and `${{ github.event.before }}` in the same runner job; that explicit comparison is the blocking regression gate before semantic-release.
 - Scheduled runs keep accepted-baseline drift reporting and summary generation, but do not block on a synthetic base-vs-head comparison.
 - Accepted baseline JSONs remain the public benchmark truth surface, but drift against them is reported separately from the release-blocking same-runner comparison.
 
@@ -262,11 +262,43 @@ PyPI visibility alone is not enough evidence when installer or package-manager U
 GitHub release assets. Non-release main pushes must leave the semantic-release version output empty
 so these asset jobs do not mutate an older GitHub release.
 
-## Conditional PR jobs
+## Conditional validation and release operations
 
-A `changes` job computes whether a pull_request's diff touches CODE (`src/`, `rust_core/`, `tests/`, `.github/workflows/`, `pyproject.toml`, `Cargo.toml`, `Cargo.lock`, `uv.lock`). The expensive/cross-platform jobs (`agent-readiness`, `windows-agent-readiness`, `static-analysis`, `test-python`, `test-rust-core`, `cuda-feature-check`, `search-golden-parity`, `native-build-smoke`, `test-gpu-linux`, `benchmark-regression`) gate on
-`if: github.event_name != 'pull_request' || needs.changes.outputs.code == 'true'`.
-- MAIN pushes always run the full matrix, so `release` (which `needs:` them) is never skipped.
-- A docs-only PR skips those jobs; a skipped required job counts as SUCCESS for branch protection (never use trigger-level `paths-ignore` — no status => deadlock).
-- `test-rust-core` drops the macOS x nightly leg (nightly still runs on Linux/Windows; consult the workflow for the current channel matrix).
-- Gated jobs declare `needs: [smoke, changes]`; the smoke gate is still enforced (see the release-workflow-configuration validator).
+PR and main diffs use the same conservative classification. Known Markdown and
+contributor skill changes retain governance and formatting checks. npm changes run the Node
+launcher suite. Missing history, empty comparisons and unknown paths require product checks.
+The required CI verdict rejects unexpected skips. Separate PR dependency audits must also
+be required on main. Main pushes run the same audit before release preparation.
+
+The stable matrix tests Linux and Windows. Scheduled runs add macOS and advisory Rust nightly
+on Linux and Windows. Monthly runs also test Python 3.13 and 3.14. Windows splits modules
+between two deterministic shards. Linux Python 3.12 reports branch coverage and runs the log typicality
+timing checks separately without tracing. Set the repository
+variable `COVERAGE_FLOOR` to the measured percentage rounded down, capped initially at 60.
+Raise it only after consistent results. The default of zero collects the baseline.
+
+### Release setup
+
+1. Without an App, CI pushes the stamped commit to `automation/release` and links the
+   PR form from the job summary. Open the PR with the suggested title, or refresh the existing
+   one. Confirm checks ran on the new commit. For automatic PR creation, install a GitHub
+   App on this repository with contents and pull requests write access.
+   Give it no branch protection bypass. Set repository variable `RELEASE_APP_ID` and Actions
+   secret `RELEASE_APP_PRIVATE_KEY`. Reserve `automation/release` for generated commits.
+2. After the first green PR, protect main, require a current PR branch, conversation resolution,
+   `ci-required`, `Dependency & License Audit` and `assert-main-base`. Disable force pushes and
+   deletions. Require no additional approval on a single-maintainer repository.
+3. Limit the `pypi` environment to the main branch. Bind the PyPI trusted publisher to
+   this repository, `ci.yml` and that environment. The workflow runs from main even when
+   a build step checks out the matching version tag.
+4. Squash the generated release PR after checking its version, lockfile and package changes.
+   The merged revision becomes the tag. Each wheel is installed on its build host and
+   the source archive is rebuilt. Signed assets are staged as a draft. PyPI must report
+   the exact file inventory and hashes before GitHub publication. Final checks repeat
+   public verification and run the installed package outside the repository.
+
+For an interrupted publication, pause merges and rerun failed jobs on the same SHA with
+the original artifacts. Never replace a public tag or overwrite a conflicting PyPI file.
+A mismatched hash needs investigation and a corrective release. Recheck the final gate and
+public smoke job before resuming merges. PR benchmark and packaging diagnostics expire
+after seven days. Release build artifacts request 90 days of retention.

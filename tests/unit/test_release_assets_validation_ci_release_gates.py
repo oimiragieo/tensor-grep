@@ -102,7 +102,7 @@ def test_CiSourceReleasePreflight_BeforeRustBuild_UsesPinnedIsolatedPython() -> 
         "python scripts/validate_release_assets.py"
     )
     assert repo_hygiene_steps.index(step) > repo_hygiene_steps.index(publication_boundary)
-    assert workflow["jobs"]["smoke"]["needs"] == "repo-hygiene"
+    assert workflow["jobs"]["smoke"]["needs"] == ["repo-hygiene", "changes"]
     _, final_validation = _ci_job_step(
         "release-readiness", "Validate release/package asset consistency"
     )
@@ -145,12 +145,14 @@ def test_should_require_pypi_artifact_builds_to_prefetch_cargo_dependencies_with
     spec.loader.exec_module(module)
 
     ci_workflow = _detag((root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
-    ci_workflow = ci_workflow.replace(
-        "      - name: Prefetch Rust dependencies for PyPI artifacts\n",
-        "      - name: Prefetch Rust dependencies without retry\n",
+    builder = (root / ".github/workflows/build-distribution.yml").read_text(encoding="utf-8")
+    assert not module.validate_ci_workflow_content(
+        ci_workflow=ci_workflow, distribution_workflow=builder
     )
-
-    errors = module.validate_ci_workflow_content(ci_workflow=ci_workflow)
+    mutated = builder.replace("Prefetch Rust dependencies for PyPI artifacts", "Missing retry")
+    errors = module.validate_ci_workflow_content(
+        ci_workflow=ci_workflow, distribution_workflow=mutated
+    )
     joined_errors = "\n".join(errors)
     assert (
         "CI workflow build-wheels-pypi job must prefetch Rust dependencies with retry before maturin"
@@ -1369,7 +1371,10 @@ def test_CiAstLane_FullAstSuite_InstallsPinnedWrapper() -> None:
         'uv run --no-sync python -c "from tensor_grep.backends.ast_wrapper_backend import '
         'AstGrepWrapperBackend; assert AstGrepWrapperBackend().is_available()"'
     )
-    assert run_pytest["run"] == 'uv run pytest tests -v -m "not slow" --maxfail=0'
+    assert (
+        run_pytest["run"]
+        == 'uv run pytest tests -v -m "not slow" -k "gpu or cudf or cuda or nlp or ast or triton or transformer" --maxfail=0'
+    )
     assert gpu_steps.index(dependency_setup) < gpu_steps.index(install_ast_grep)
     assert gpu_steps.index(install_ast_grep) < gpu_steps.index(verify_ast_grep)
     assert gpu_steps.index(verify_ast_grep) < gpu_steps.index(run_pytest)

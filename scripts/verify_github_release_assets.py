@@ -255,9 +255,20 @@ def verify_release_assets(
     token: str | None = None,
     expected_profile: str = "full",
     local_artifacts_dir: Path | None = None,
+    draft_id: int | None = None,
 ) -> list[str]:
     api_url = f"https://api.github.com/repos/{repo}/releases/tags/{tag}"
+    if draft_id is not None:
+        if not token or local_artifacts_dir is None or draft_id < 1:
+            return ["Draft verification requires local assets, a token and a positive release ID"]
+        api_url = f"https://api.github.com/repos/{repo}/releases/{draft_id}"
     release_data = _github_json(api_url, token=token)
+    if draft_id is not None and (
+        release_data.get("draft") is not True
+        or release_data.get("tag_name") != tag
+        or release_data.get("id") != draft_id
+    ):
+        return ["Unexpected draft release identity"]
 
     assets = release_data.get("assets", [])
     checksums_url = None
@@ -281,8 +292,22 @@ def verify_release_assets(
     if not bundle_checksums_url:
         return ["Missing release asset: BUNDLE_CHECKSUMS.txt"]
 
-    checksums_content = _download_text(checksums_url, token=token)
-    bundle_checksums_content = _download_text(bundle_checksums_url, token=token)
+    if draft_id is not None and local_artifacts_dir is not None:
+        # Draft URLs are private. Match every uploaded digest before reading local manifests.
+        errors = _validate_local_release_assets(
+            release_data=release_data,
+            expected_assets=_release_asset_sets(expected_profile)[0],
+            artifacts_dir=local_artifacts_dir,
+        )
+        if errors:
+            return errors
+        checksums_content = (local_artifacts_dir / "CHECKSUMS.txt").read_text(encoding="utf-8")
+        bundle_checksums_content = (
+            local_artifacts_dir / "package-manager-bundle" / "BUNDLE_CHECKSUMS.txt"
+        ).read_text(encoding="utf-8")
+    else:
+        checksums_content = _download_text(checksums_url, token=token)
+        bundle_checksums_content = _download_text(bundle_checksums_url, token=token)
     version = tag.removeprefix("v")
     bundle_checksum_asset_paths = {
         "tensor-grep.rb": "homebrew-tap/Formula/tensor-grep.rb",
@@ -302,7 +327,7 @@ def verify_release_assets(
         bundle_checksum_required_assets=bundle_checksum_required_assets,
         bundle_checksum_asset_paths=bundle_checksum_asset_paths,
     )
-    if local_artifacts_dir is not None:
+    if local_artifacts_dir is not None and draft_id is None:
         errors.extend(
             _validate_local_release_assets(
                 release_data=release_data,
@@ -372,6 +397,7 @@ def verify_release_assets_with_retries(
     token: str | None = None,
     expected_profile: str = "full",
     local_artifacts_dir: Path | None = None,
+    draft_id: int | None = None,
     wait_seconds: float = 0.0,
     poll_interval_seconds: float = 5.0,
 ) -> list[str]:
@@ -385,6 +411,7 @@ def verify_release_assets_with_retries(
                 token=token,
                 expected_profile=expected_profile,
                 local_artifacts_dir=local_artifacts_dir,
+                **({"draft_id": draft_id} if draft_id is not None else {}),
             )
         except Exception as exc:
             errors = [f"GitHub release asset request failed: {exc}"]
@@ -423,6 +450,7 @@ def main() -> int:
         default=5.0,
         help="Delay between verification retries when --wait-seconds is set.",
     )
+    parser.add_argument("--draft-id", type=int)
     args = parser.parse_args()
 
     errors = verify_release_assets_with_retries(
@@ -431,6 +459,7 @@ def main() -> int:
         token=args.token,
         expected_profile=args.expected_profile,
         local_artifacts_dir=args.local_artifacts_dir,
+        draft_id=args.draft_id,
         wait_seconds=args.wait_seconds,
         poll_interval_seconds=args.poll_interval_seconds,
     )

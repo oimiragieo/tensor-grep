@@ -15,6 +15,7 @@ def verify_release_subject_attestations(
     artifacts_dir: Path,
     expected_profile: str,
     repository: str,
+    source_digest: str | None = None,
     run: Callable[..., subprocess.CompletedProcess[object]] = subprocess.run,
 ) -> None:
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
@@ -35,6 +36,7 @@ def verify_release_subject_attestations(
                 f"{repository}/.github/workflows/ci.yml",
                 "--source-ref",
                 "refs/heads/main",
+                *(["--source-digest", source_digest] if source_digest else []),
                 "--deny-self-hosted-runners",
             ],
             check=True,
@@ -50,12 +52,14 @@ def main() -> int:
         "--expected-profile", choices=sorted(EXPECTED_BINARY_PROFILES), required=True
     )
     parser.add_argument("--repository", required=True)
+    parser.add_argument("--source-digest", required=True)
     args = parser.parse_args()
     try:
         verify_release_subject_attestations(
             artifacts_dir=args.artifacts_dir,
             expected_profile=args.expected_profile,
             repository=args.repository,
+            source_digest=args.source_digest,
         )
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         print(f"ERROR: {exc}")
