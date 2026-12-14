@@ -723,13 +723,12 @@ def _iter_yaml_files(base_dir: Path, rel_dirs: list[str]) -> list[Path]:
                 if not filename.lower().endswith((".yml", ".yaml")):
                     continue
                 file_path = current_root_path / filename
-                resolved_file = Path(
-                    _strip_windows_extended_prefix(str(file_path.resolve(strict=False)))
-                )
-                if not resolved_file.is_relative_to(norm_base):
+                resolved_str = _strip_windows_extended_prefix(str(file_path.resolve(strict=False)))
+                if not Path(resolved_str).is_relative_to(norm_base):
                     raise ValueError(f"Configured rule/test file escapes project root: {file_path}")
-                candidates.append(resolved_file)
-    return sorted(set(candidates))
+                raw_norm = os.path.normpath(_strip_windows_extended_prefix(str(file_path)))
+                candidates.append(Path(raw_norm))
+    return [Path(p) for p in sorted({str(p) for p in candidates})]
 
 
 def _extract_rule_pattern(rule_data: dict[str, object]) -> str | None:

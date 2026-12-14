@@ -1472,18 +1472,18 @@ def test_c4_f6_python_yaml_inventory_preserves_case_distinct_filenames(
     assert hit_specs[0]["severity"] == "stale"
 
     norm_root = Path(ast_workflow_rules._strip_windows_extended_prefix(str(tmp_path.resolve())))
-    upper_rule = norm_root / "rules" / "R1.yml"
-    if not upper_rule.exists():
-        rules_dir = norm_root / "rules"
-        orig_rules_ns = rules_dir.stat().st_mtime_ns
-        upper_rule.write_text(_RULE_WITH_SEVERITY, encoding="utf-8")
-        os.utime(rules_dir, ns=(orig_rules_ns, orig_rules_ns))
+    rules_dir = norm_root / "rules"
+    real_walk = os.walk
 
-    monkeypatch.setattr(
-        ast_workflow_rules,
-        "_iter_yaml_files",
-        lambda _base, dirs: [norm_root / "rules" / "r1.yml", upper_rule] if "rules" in dirs else [],
-    )
+    def _case_sensitive_walk(top: object, *args: object, **kwargs: object) -> object:
+        if Path(str(top)) == rules_dir:
+            yield (str(rules_dir), [], ["r1.yml", "R1.yml"])
+            return
+        yield from real_walk(str(top), *args, **kwargs)
+
+    monkeypatch.setattr(ast_workflow_rules.os, "walk", _case_sensitive_walk)
+    enumerated = ast_workflow_rules._iter_yaml_files(norm_root, ["rules"])
+    assert [p.name for p in enumerated] == ["R1.yml", "r1.yml"]
     _, rebuilt_specs, _, _, _ = ast_workflow_rules._load_ast_project_data(str(cfg))
     assert rebuilt_specs[0]["severity"] == "high"
 
