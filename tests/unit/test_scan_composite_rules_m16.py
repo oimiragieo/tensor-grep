@@ -1473,6 +1473,11 @@ def test_c4_f6_python_yaml_inventory_preserves_case_distinct_filenames(
 
     norm_root = Path(ast_workflow_rules._strip_windows_extended_prefix(str(tmp_path.resolve())))
     rules_dir = norm_root / "rules"
+    upper_rule = rules_dir / "R1.yml"
+    if not upper_rule.exists():
+        orig_rules_ns = rules_dir.stat().st_mtime_ns
+        upper_rule.write_text(_RULE_WITH_SEVERITY, encoding="utf-8")
+        os.utime(rules_dir, ns=(orig_rules_ns, orig_rules_ns))
     real_walk = os.walk
 
     def _case_sensitive_walk(top: object, *args: object, **kwargs: object) -> object:
