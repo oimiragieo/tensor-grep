@@ -744,15 +744,15 @@
     "producer_fingerprint": "1c84fc9c1bdd22e41394b0b676220475ec8a4ff55a1e48bb7bfbe5d6bee05311"
   },
   {
-    "identity": "cli/ledger_revision.py:_run_git_bytes:run_subprocess:f7cbc889ebc38dc6f0756848d2d571ae89d88e89e34614a177f361ca8a8a8305:0",
+    "identity": "cli/ledger_revision.py:_run_git_bytes:subprocess.Popen:58123d45fcd2ada8e0aaf1e1d80455861d960c23136867937f98ab5c80ac15a7:0",
     "path": "cli/ledger_revision.py",
     "function": "_run_git_bytes",
-    "line": 44,
+    "line": 76,
     "column": 11,
-    "target": "run_subprocess",
+    "target": "subprocess.Popen",
     "policy": "filesystem-path-bytes",
     "rationale": "NUL/path records stay bytes through framing and each filename is decoded with os.fsdecode (surrogateescape on POSIX).",
-    "text": "False",
+    "text": null,
     "encoding": null,
     "errors": null,
     "universal_newlines": null,
@@ -760,8 +760,8 @@
     "output_captured": true,
     "positional_options": false,
     "generated_from": null,
-    "call_fingerprint": "f7cbc889ebc38dc6f0756848d2d571ae89d88e89e34614a177f361ca8a8a8305",
-    "producer_fingerprint": "9df8dd44d72383ac7485527a70c3f39365ce1ab2625b8354b70d691b0a277c77"
+    "call_fingerprint": "58123d45fcd2ada8e0aaf1e1d80455861d960c23136867937f98ab5c80ac15a7",
+    "producer_fingerprint": "8123edbeb2ed304a798bb9a60ecce4a23c6e09278c250e866f0374fd21e8f839"
   },
   {
     "identity": "cli/lsp_provider_setup.py:_run_checked:subprocess.run:4917d9838c57f3300e6de0e0a898dd7bec3945a9c45c4390fe76e59a04b0493b:0",

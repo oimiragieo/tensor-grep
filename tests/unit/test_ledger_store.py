@@ -10,6 +10,7 @@ covered in ``test_ledger_concurrency.py`` -- mirrors ``test_session_containment.
 
 from __future__ import annotations
 
+import itertools
 import json
 import subprocess
 import sys
@@ -1425,3 +1426,131 @@ def test_c3_f5_unavailable_content_identity_and_legacy_v1_record_fail_closed(
     legacy = ledger_store.find_findings(str(root), symbol="value")
     assert legacy["findings"][0]["fresh"] is False
     assert legacy["any_fresh"] is False
+
+
+# --------------------------------------------------------------------------------------
+# C3-B5-R1: assume-unchanged / skip-worktree, cumulative deadline, bounded git capture
+# --------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("index_flag", ["--assume-unchanged", "--skip-worktree"])
+def test_c3_b5_r1_assume_unchanged_and_skip_worktree_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, index_flag: str
+) -> None:
+    from tensor_grep.cli import ledger_revision
+
+    captured_argvs: list[list[str]] = []
+    real_run_git_bytes = ledger_revision._run_git_bytes
+
+    def _spy_run_git_bytes(args: Any, *, timeout_seconds: float) -> Any:
+        captured_argvs.append(list(args))
+        return real_run_git_bytes(args, timeout_seconds=timeout_seconds)
+
+    monkeypatch.setattr(ledger_revision, "_run_git_bytes", _spy_run_git_bytes)
+
+    # 1. Record-before-flag: record on clean repo -> set index flag -> edit file -> stale.
+    root_a = _make_project(tmp_path, name="record_before")
+    _git_init(root_a)
+    artifact_a = _write_artifact_json(tmp_path, "artifact_a.json", {"a": 1})
+    rec_a = ledger_store.record_finding(str(root_a), receipt_path=str(artifact_a), symbol="value")
+    assert rec_a["finding"]["revision"]["status"] == "present"
+    assert ledger_store.find_findings(str(root_a), symbol="value")["findings"][0]["fresh"] is True
+
+    subprocess.run(["git", "update-index", index_flag, "mod.py"], cwd=root_a, check=True)
+    (root_a / "mod.py").write_text("def value():\n    return 999\n", encoding="utf-8")
+
+    after_a = ledger_store.find_findings(str(root_a), symbol="value")
+    assert after_a["findings"][0]["fresh"] is False
+    assert after_a["any_fresh"] is False
+    cli_a = _cli_find_fresh_only(root_a, symbol="value")
+    assert cli_a.exit_code == 1, cli_a.output
+
+    # 2. Flag-present-at-record: fail closed to status="unavailable" and fresh=False.
+    root_b = _make_project(tmp_path, name="flag_present")
+    _git_init(root_b)
+    subprocess.run(["git", "update-index", index_flag, "mod.py"], cwd=root_b, check=True)
+    artifact_b = _write_artifact_json(tmp_path, "artifact_b.json", {"b": 2})
+    rec_b = ledger_store.record_finding(str(root_b), receipt_path=str(artifact_b), symbol="value")
+    assert rec_b["finding"]["revision"]["status"] == "unavailable"
+
+    after_b = ledger_store.find_findings(str(root_b), symbol="value")
+    assert after_b["findings"][0]["fresh"] is False
+    assert after_b["any_fresh"] is False
+    cli_b = _cli_find_fresh_only(root_b, symbol="value")
+    assert cli_b.exit_code == 1, cli_b.output
+
+    status_and_ls_calls = [
+        argv for argv in captured_argvs if "status" in argv or "ls-files" in argv
+    ]
+    assert status_and_ls_calls
+    for argv in status_and_ls_calls:
+        pairs = list(itertools.pairwise(argv))
+        assert ("-c", "core.fsmonitor=false") in pairs, argv
+        assert ("-c", "core.untrackedCache=false") in pairs, argv
+
+
+def test_c3_b5_r1_cumulative_deadline_caps_multi_batch_staged_capture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    from tensor_grep.cli import ledger_revision
+
+    root = _make_project(tmp_path)
+    _git_init(root)
+    for idx in range(6):
+        f = root / f"staged_{idx}.py"
+        f.write_text(f"val = {idx}\n", encoding="utf-8")
+        subprocess.run(["git", "add", f.name], cwd=root, check=True)
+
+    monkeypatch.setattr(ledger_revision, "_LS_FILES_MAX_BATCH_PATHS", 2)
+
+    now = [100.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+
+    observed_timeouts: list[float] = []
+    ls_files_stage_calls = 0
+    real_run_git_bytes = ledger_revision._run_git_bytes
+
+    def _spy_run_git_bytes(args: Any, *, timeout_seconds: float) -> Any:
+        nonlocal ls_files_stage_calls
+        observed_timeouts.append(timeout_seconds)
+        if "ls-files" in args and "--stage" in args:
+            ls_files_stage_calls += 1
+        res = real_run_git_bytes(args, timeout_seconds=timeout_seconds)
+        now[0] += 1.0
+        return res
+
+    monkeypatch.setattr(ledger_revision, "_run_git_bytes", _spy_run_git_bytes)
+
+    identity = ledger_revision.ledger_revision_identity(
+        root, exclude_prefixes=(".tensor-grep/ledger",), timeout_seconds=6.0
+    )
+    assert identity["status"] == "unavailable"
+    assert "deadline" in identity["reason"].lower()
+    # 4 rev-parse/status/ls-files-v calls + 2 staged batches = 6 calls (6.0s elapsed -> stops before batch 3).
+    assert ls_files_stage_calls == 2
+    assert len(observed_timeouts) == 6
+    assert all(earlier > later for earlier, later in itertools.pairwise(observed_timeouts)), (
+        observed_timeouts
+    )
+    assert observed_timeouts[0] == pytest.approx(6.0)
+    assert observed_timeouts[-1] == pytest.approx(1.0)
+
+
+def test_c3_b5_r1_oversized_git_stdout_fails_closed_before_buffering(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensor_grep.cli import ledger_revision
+
+    root = _make_project(tmp_path)
+    _git_init(root)
+    for idx in range(6):
+        (root / f"dirty_long_filename_entry_{idx}.py").write_text(f"x = {idx}\n", encoding="utf-8")
+
+    monkeypatch.setattr(ledger_revision, "_MAX_GIT_STDOUT_BYTES", 64, raising=False)
+    identity = ledger_revision.ledger_revision_identity(
+        root, exclude_prefixes=(".tensor-grep/ledger",)
+    )
+    assert identity["status"] == "unavailable"
+    assert "exceeded" in identity["reason"].lower()

@@ -2,7 +2,6 @@ import base64
 import binascii
 import gzip
 import importlib.util
-import io
 import logging
 import os
 import re
@@ -545,6 +544,7 @@ def _validate_cybert_logits(
 
 
 _CYBERT_MAX_DECOMPRESSED_BYTES = _reader_fallback.DEFAULT_MAX_DECOMPRESSED_BYTES
+_CYBERT_MAX_LINES = 200_000
 
 
 def _read_cybert_lines(file_path: str) -> list[str]:
@@ -568,10 +568,18 @@ def _read_cybert_lines(file_path: str) -> list[str]:
                 with gzip.GzipFile(fileobj=raw_fh, mode="rb") as gz_fh:
                     return list(
                         _reader_fallback._iter_bounded_binary_lines(
-                            gz_fh, _CYBERT_MAX_DECOMPRESSED_BYTES
+                            gz_fh,
+                            _CYBERT_MAX_DECOMPRESSED_BYTES,
+                            max_lines=_CYBERT_MAX_LINES,
                         )
                     )
-            raw = raw_fh.read()
+            return list(
+                _reader_fallback._iter_bounded_binary_lines(
+                    raw_fh,
+                    _CYBERT_MAX_DECOMPRESSED_BYTES,
+                    max_lines=_CYBERT_MAX_LINES,
+                )
+            )
     except PermissionError as exc:
         if os.path.isdir(file_path):
             dir_exc = IsADirectoryError(f"Is a directory: '{file_path}'")
@@ -584,10 +592,3 @@ def _read_cybert_lines(file_path: str) -> list[str]:
     finally:
         if fd >= 0:
             os.close(fd)
-    if not raw:
-        return []
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        text = raw.decode("latin-1")
-    return list(io.StringIO(text, newline=None))

@@ -1019,3 +1019,103 @@ def test_c3_f28_sidecar_and_cybert_share_default_max_decompressed_bytes():
         == reader_fallback.DEFAULT_MAX_DECOMPRESSED_BYTES
         == 32 * 1024 * 1024
     )
+
+
+def test_c3_b5_r1_cybert_rejects_newline_bomb_and_closes_fd(tmp_path, monkeypatch):
+    import gzip
+
+    from tensor_grep.backends import cybert_backend
+    from tensor_grep.backends.base import BackendExecutionError
+    from tensor_grep.backends.cybert_backend import CybertBackend
+    from tensor_grep.core.config import SearchConfig
+
+    monkeypatch.setattr(cybert_backend, "_CYBERT_MAX_LINES", 200, raising=False)
+
+    classify_calls = 0
+
+    def _stub_classify(self, lines, config=None, raise_on_provider_error=False):
+        nonlocal classify_calls
+        classify_calls += 1
+        _ = (self, config, raise_on_provider_error)
+        return (
+            [{"label": "error", "confidence": 0.99, "line_index": i} for i in range(len(lines))],
+            {"provider_used": "cybert", "provider_status": "provider", "fallback_reason": None},
+        )
+
+    monkeypatch.setattr(CybertBackend, "classify_with_metadata", _stub_classify)
+
+    backend = CybertBackend()
+    config = SearchConfig()
+
+    # Positive control: exactly 200 lines succeeds on both plain and .gz.
+    ok_plain = tmp_path / "ok_200.log"
+    ok_plain.write_bytes(b"a\n" * 200)
+    assert backend.search(str(ok_plain), "error", config=config).total_matches == 200
+
+    ok_gz = tmp_path / "ok_200.log.gz"
+    ok_gz.write_bytes(gzip.compress(b"a\n" * 200))
+    assert backend.search(str(ok_gz), "error", config=config).total_matches == 200
+
+    # Plain newline bomb (5,000 lines): rejected before classify and fd closed.
+    classify_calls = 0
+    bomb_plain = tmp_path / "bomb_5000.log"
+    bomb_plain.write_bytes(b"a\n" * 5000)
+    with pytest.raises(BackendExecutionError, match="exceeds 200 lines"):
+        backend.search(str(bomb_plain), "error", config=config)
+    assert classify_calls == 0
+    bomb_plain.unlink()
+    assert not bomb_plain.exists()
+
+    # Gzip newline bomb (5,000 lines): bounded streaming read, rejected before classify, fd closed.
+    real_gzip_read = gzip.GzipFile.read
+    read_sizes: list[int] = []
+
+    def _spy_gzip_read(self, size=-1):
+        read_sizes.append(size)
+        return real_gzip_read(self, size)
+
+    monkeypatch.setattr(gzip.GzipFile, "read", _spy_gzip_read)
+
+    bomb_gz = tmp_path / "bomb_5000.log.gz"
+    bomb_gz.write_bytes(gzip.compress(b"a\n" * 5000))
+    with pytest.raises(BackendExecutionError, match="exceeds 200 lines"):
+        backend.search(str(bomb_gz), "error", config=config)
+    assert classify_calls == 0
+    assert read_sizes and all(0 < size <= 64 * 1024 for size in read_sizes), read_sizes
+    bomb_gz.unlink()
+    assert not bomb_gz.exists()
+
+
+def test_c3_b5_r1_reader_fallback_long_single_line_is_linear_and_bounded():
+    import io
+    import time
+
+    from tensor_grep.io import reader_fallback
+
+    eight_mib = 8 * 1024 * 1024
+    t0 = time.monotonic()
+    lines = list(
+        reader_fallback._iter_bounded_binary_lines(
+            io.BytesIO(b"x" * eight_mib), eight_mib, max_lines=1
+        )
+    )
+    elapsed = time.monotonic() - t0
+    assert len(lines) == 1
+    assert len(lines[0]) == eight_mib
+    assert elapsed < 2.0
+
+    with pytest.raises(OSError, match="decompressed input exceeds"):
+        list(
+            reader_fallback._iter_bounded_binary_lines(
+                io.BytesIO(b"x" * (eight_mib + 1)), eight_mib
+            )
+        )
+
+    # CRLF split right across a 64 KiB chunk boundary: 65535 * 'a' + '\r' in chunk 1, '\nb\n' in chunk 2.
+    boundary_payload = b"a" * 65535 + b"\r\n" + b"b\n"
+    boundary_lines = list(
+        reader_fallback._iter_bounded_binary_lines(
+            io.BytesIO(boundary_payload), len(boundary_payload)
+        )
+    )
+    assert boundary_lines == ["a" * 65535 + "\n", "b\n"]

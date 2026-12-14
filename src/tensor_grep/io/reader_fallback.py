@@ -21,17 +21,29 @@ def _decode_line_bytes(raw_line: bytes) -> str:
         return raw_line.decode("latin-1")
 
 
-def _iter_bounded_binary_lines(stream: _BinaryChunkReader, max_bytes: int) -> Iterator[str]:
+def _iter_bounded_binary_lines(
+    stream: _BinaryChunkReader,
+    max_bytes: int,
+    *,
+    max_lines: int | None = None,
+) -> Iterator[str]:
     """Stream lines from a binary stream, bounding raw bytes BEFORE decoding or line materialization."""
     if max_bytes < 0:
         raise OSError(f"decompressed input exceeds {max_bytes} bytes")
+    if max_lines is not None and max_lines < 0:
+        raise OSError(f"input exceeds {max_lines} lines")
     total_bytes = 0
+    emitted_lines = 0
     pending = bytearray()
+    scan_start = 0
     while True:
         remaining = (max_bytes + 1) - total_bytes
         chunk = stream.read(min(_BOUNDED_READ_CHUNK_BYTES, remaining))
         if not chunk:
             if pending:
+                emitted_lines += 1
+                if max_lines is not None and emitted_lines > max_lines:
+                    raise OSError(f"input exceeds {max_lines} lines")
                 if pending.endswith(b"\r"):
                     pending[-1:] = b"\n"
                 yield _decode_line_bytes(bytes(pending))
@@ -40,29 +52,36 @@ def _iter_bounded_binary_lines(stream: _BinaryChunkReader, max_bytes: int) -> It
         if total_bytes > max_bytes:
             raise OSError(f"decompressed input exceeds {max_bytes} bytes")
         pending.extend(chunk)
-        buf = bytes(pending)
-        pos = 0
-        buf_len = len(buf)
-        while pos < buf_len:
-            nl_idx = buf.find(b"\n", pos)
-            cr_idx = buf.find(b"\r", pos)
+        line_start = 0
+        search_pos = scan_start
+        pending_len = len(pending)
+        while True:
+            nl_idx = pending.find(b"\n", search_pos)
+            cr_idx = pending.find(b"\r", search_pos)
             if nl_idx == -1 and cr_idx == -1:
+                scan_start = pending_len
                 break
             if cr_idx != -1 and (nl_idx == -1 or cr_idx < nl_idx):
-                if cr_idx == buf_len - 1:
+                if cr_idx == pending_len - 1:
                     # Wait for the next chunk to distinguish standalone CR from CRLF.
+                    scan_start = cr_idx
                     break
-                if buf[cr_idx + 1] == 0x0A:
-                    yield _decode_line_bytes(buf[pos:cr_idx] + b"\n")
-                    pos = cr_idx + 2
-                else:
-                    yield _decode_line_bytes(buf[pos:cr_idx] + b"\n")
-                    pos = cr_idx + 1
+                emitted_lines += 1
+                if max_lines is not None and emitted_lines > max_lines:
+                    raise OSError(f"input exceeds {max_lines} lines")
+                yield _decode_line_bytes(bytes(pending[line_start:cr_idx]) + b"\n")
+                line_start = cr_idx + 2 if pending[cr_idx + 1] == 0x0A else cr_idx + 1
+                search_pos = line_start
             else:
-                yield _decode_line_bytes(buf[pos : nl_idx + 1])
-                pos = nl_idx + 1
-        if pos:
-            del pending[:pos]
+                emitted_lines += 1
+                if max_lines is not None and emitted_lines > max_lines:
+                    raise OSError(f"input exceeds {max_lines} lines")
+                yield _decode_line_bytes(bytes(pending[line_start : nl_idx + 1]))
+                line_start = nl_idx + 1
+                search_pos = line_start
+        if line_start:
+            del pending[:line_start]
+            scan_start = max(0, scan_start - line_start)
 
 
 class FallbackReader(IOBackend):

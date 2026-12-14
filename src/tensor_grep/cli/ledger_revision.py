@@ -2,26 +2,32 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
+import math
 import os
 import re
 import stat
 import subprocess
-from collections.abc import Sequence
+import threading
+import time
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
 from tensor_grep.cli.subprocess_policy import (
+    deadline_capped_timeout_seconds,
     decode_diagnostic_output,
     decode_protocol_output,
-    run_subprocess,
 )
 
 LEDGER_REVISION_DIGEST_VERSION = 2
 _MAX_HASHED_ENTRIES = 10_000
 _MAX_HASHED_FILE_BYTES = 16 * 1024 * 1024
 _MAX_TOTAL_HASHED_BYTES = 64 * 1024 * 1024
+_MAX_GIT_STDOUT_BYTES = 16 * 1024 * 1024
+_MAX_GIT_STDERR_BYTES = 256 * 1024
 _HASH_CHUNK_BYTES = 64 * 1024
 _LS_FILES_MAX_BATCH_PATHS = 100
 _LS_FILES_MAX_BATCH_CHARS = 8192
@@ -38,17 +44,134 @@ def _last_stderr_line(stderr: bytes | None) -> str:
     return lines[-1] if lines else "git exited non-zero with no stderr output"
 
 
+def _read_stream_bounded(
+    stream: Any, max_bytes: int, on_overflow: Callable[[], None]
+) -> tuple[bytes, bool]:
+    chunks: list[bytes] = []
+    total = 0
+    overflowed = False
+    while True:
+        read_size = min(_HASH_CHUNK_BYTES, max(1, (max_bytes + 1) - total))
+        try:
+            chunk = stream.read(read_size)
+        except (OSError, ValueError):
+            break
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            overflowed = True
+            on_overflow()
+            break
+        chunks.append(chunk)
+    return b"".join(chunks), overflowed
+
+
 def _run_git_bytes(
-    args: Sequence[str], *, timeout_seconds: float
+    args: Sequence[str], *, timeout_seconds: float, max_stdout_bytes: int | None = None
 ) -> subprocess.CompletedProcess[bytes]:
-    return run_subprocess(
-        args, timeout_seconds=timeout_seconds, capture_output=True, text=False, check=False
+    stdout_cap = _MAX_GIT_STDOUT_BYTES if max_stdout_bytes is None else max_stdout_bytes
+    if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+        raise subprocess.TimeoutExpired(args, timeout_seconds)
+    proc = subprocess.Popen(
+        args,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert proc.stdout is not None and proc.stderr is not None
+    stdout_result: list[tuple[bytes, bool]] = []
+    stderr_result: list[tuple[bytes, bool]] = []
+    timed_out = False
+    kill_lock = threading.Lock()
+
+    def _kill_proc() -> None:
+        with kill_lock:
+            if proc.poll() is None:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+
+    def _on_timeout() -> None:
+        nonlocal timed_out
+        timed_out = True
+        _kill_proc()
+
+    def _read_stdout() -> None:
+        stdout_result.append(_read_stream_bounded(proc.stdout, stdout_cap, _kill_proc))
+
+    def _read_stderr() -> None:
+        stderr_result.append(_read_stream_bounded(proc.stderr, _MAX_GIT_STDERR_BYTES, _kill_proc))
+
+    stdout_thread = threading.Thread(target=_read_stdout, daemon=True)
+    stderr_thread = threading.Thread(target=_read_stderr, daemon=True)
+    timer = threading.Timer(timeout_seconds, _on_timeout)
+    timer.daemon = True
+    child_deadline = time.monotonic() + timeout_seconds
+    returncode: int | None = None
+    try:
+        timer.start()
+        stdout_thread.start()
+        stderr_thread.start()
+        stdout_thread.join(timeout=max(0.0, child_deadline - time.monotonic()))
+        stderr_thread.join(timeout=max(0.0, child_deadline - time.monotonic()))
+        if stdout_thread.is_alive() or stderr_thread.is_alive():
+            timed_out = True
+            _kill_proc()
+        elif not timed_out:
+            try:
+                returncode = proc.wait(timeout=max(0.05, child_deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _kill_proc()
+    finally:
+        timer.cancel()
+        stdout_overflowed = bool(stdout_result and stdout_result[0][1])
+        stderr_overflowed = bool(stderr_result and stderr_result[0][1])
+        if timed_out or stdout_overflowed or stderr_overflowed or proc.poll() is None:
+            _kill_proc()
+        stdout_thread.join(timeout=1.0)
+        stderr_thread.join(timeout=1.0)
+        with contextlib.suppress(OSError, ValueError):
+            proc.stdout.close()
+        with contextlib.suppress(OSError, ValueError):
+            proc.stderr.close()
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            if returncode is None:
+                returncode = proc.wait(timeout=1.0)
+    if timed_out:
+        raise subprocess.TimeoutExpired(args, timeout_seconds)
+    if stdout_overflowed:
+        raise _UnavailableError(f"git stdout exceeded {stdout_cap} bytes")
+    if stderr_overflowed:
+        raise _UnavailableError(f"git stderr exceeded {_MAX_GIT_STDERR_BYTES} bytes")
+    stdout_bytes = stdout_result[0][0] if stdout_result else b""
+    stderr_bytes = stderr_result[0][0] if stderr_result else b""
+    return subprocess.CompletedProcess(
+        args=list(args),
+        returncode=returncode if returncode is not None else 1,
+        stdout=stdout_bytes,
+        stderr=stderr_bytes,
     )
 
 
-def _run_git_checked(args: Sequence[str], *, timeout_seconds: float, label: str) -> bytes:
+def _run_git_checked(
+    args: Sequence[str],
+    *,
+    timeout_seconds: float,
+    label: str,
+    deadline_monotonic: float | None = None,
+    max_stdout_bytes: int | None = None,
+) -> bytes:
+    remaining = deadline_capped_timeout_seconds(
+        timeout_seconds, deadline_monotonic=deadline_monotonic
+    )
+    if remaining is None:
+        raise _UnavailableError("ledger revision capture deadline exceeded")
     try:
-        res = _run_git_bytes(args, timeout_seconds=timeout_seconds)
+        if max_stdout_bytes is None or max_stdout_bytes == _MAX_GIT_STDOUT_BYTES:
+            res = _run_git_bytes(args, timeout_seconds=remaining)
+        else:
+            res = _run_git_bytes(args, timeout_seconds=remaining, max_stdout_bytes=max_stdout_bytes)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise _UnavailableError(f"{label} could not run: {exc}") from exc
     if res.returncode != 0:
@@ -113,7 +236,11 @@ def _parse_porcelain_z(
 
 
 def _collect_staged_records(
-    toplevel: Path, entries: Sequence[tuple[str, str, str | None]], *, timeout_seconds: float
+    toplevel: Path,
+    entries: Sequence[tuple[str, str, str | None]],
+    *,
+    timeout_seconds: float,
+    deadline_monotonic: float | None = None,
 ) -> list[tuple[str, str, str, str]]:
     staged_paths = sorted({path for xy, path, _ in entries if xy[0] not in {" ", "?"}})
     batches: list[list[str]] = []
@@ -137,6 +264,10 @@ def _collect_staged_records(
         args = [
             "git",
             "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.untrackedCache=false",
             "-C",
             str(toplevel),
             "ls-files",
@@ -145,7 +276,12 @@ def _collect_staged_records(
             "--",
             *batch,
         ]
-        stdout = _run_git_checked(args, timeout_seconds=timeout_seconds, label="git ls-files")
+        stdout = _run_git_checked(
+            args,
+            timeout_seconds=timeout_seconds,
+            deadline_monotonic=deadline_monotonic,
+            label="git ls-files",
+        )
         for tok in stdout.split(b"\0"):
             if not tok:
                 continue
@@ -323,12 +459,58 @@ def _compute_revision_digest(
     return hasher.hexdigest()
 
 
+def _check_no_suppressed_index_entries(
+    toplevel: Path,
+    normalized_prefixes: Sequence[str],
+    *,
+    deadline_monotonic: float,
+    timeout_seconds: float,
+) -> None:
+    args = [
+        "git",
+        "--no-optional-locks",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.untrackedCache=false",
+        "-C",
+        str(toplevel),
+        "ls-files",
+        "-v",
+        "-z",
+    ]
+    stdout = _run_git_checked(
+        args,
+        timeout_seconds=timeout_seconds,
+        deadline_monotonic=deadline_monotonic,
+        max_stdout_bytes=_MAX_GIT_STDOUT_BYTES,
+        label="git ls-files -v",
+    )
+    for tok in stdout.split(b"\0"):
+        if not tok:
+            continue
+        if len(tok) < 3 or tok[1:2] != b" ":
+            raise _UnavailableError("malformed git ls-files -v record")
+        tag = tok[0:1]
+        if tag == b"S" or b"a" <= tag <= b"z":
+            path = os.fsdecode(tok[2:])
+            if not _path_excluded(path, normalized_prefixes):
+                raise _UnavailableError(
+                    f"repository index suppresses worktree tracking for {path} "
+                    "(assume-unchanged/skip-worktree)"
+                )
+
+
 def _capture_revision_identity(
     root: Path, *, exclude_prefixes: Sequence[str], timeout_seconds: float
 ) -> dict[str, Any]:
+    if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+        raise _UnavailableError("ledger revision capture deadline exceeded")
+    deadline_monotonic = time.monotonic() + timeout_seconds
     commit_out = _run_git_checked(
         ["git", "--no-optional-locks", "-C", str(root), "rev-parse", "--verify", "HEAD"],
         timeout_seconds=timeout_seconds,
+        deadline_monotonic=deadline_monotonic,
         label="git rev-parse",
     )
     try:
@@ -341,6 +523,7 @@ def _capture_revision_identity(
     top_out = _run_git_checked(
         ["git", "--no-optional-locks", "-C", str(root), "rev-parse", "--show-toplevel"],
         timeout_seconds=timeout_seconds,
+        deadline_monotonic=deadline_monotonic,
         label="git rev-parse --show-toplevel",
     )
     raw_top = (
@@ -362,6 +545,10 @@ def _capture_revision_identity(
     status_args = [
         "git",
         "--no-optional-locks",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.untrackedCache=false",
         "-C",
         str(toplevel),
         "status",
@@ -372,24 +559,45 @@ def _capture_revision_identity(
     ]
     if in_repo:
         status_args.extend(["--", ":(top)", *(f":(exclude,literal){p}" for p in in_repo)])
-    status_out = _run_git_checked(status_args, timeout_seconds=timeout_seconds, label="git status")
+    status_out = _run_git_checked(
+        status_args,
+        timeout_seconds=timeout_seconds,
+        deadline_monotonic=deadline_monotonic,
+        label="git status",
+    )
     branch, entries = _parse_porcelain_z(status_out, normalized_prefixes)
     if len(entries) > _MAX_HASHED_ENTRIES:
         raise _UnavailableError(
             f"dirty entry count {len(entries)} exceeds cap {_MAX_HASHED_ENTRIES}"
         )
+    _check_no_suppressed_index_entries(
+        toplevel,
+        normalized_prefixes,
+        deadline_monotonic=deadline_monotonic,
+        timeout_seconds=timeout_seconds,
+    )
     try:
         dirty_records = [xy.encode("ascii") + b" " + os.fsencode(path) for xy, path, _ in entries]
     except UnicodeEncodeError as exc:
         raise _UnavailableError(f"git status record invalid: {exc}") from exc
     dirty_tree_sha256 = hashlib.sha256(b"\n".join(sorted(dirty_records))).hexdigest()
-    staged_records = _collect_staged_records(toplevel, entries, timeout_seconds=timeout_seconds)
+    staged_records = _collect_staged_records(
+        toplevel,
+        entries,
+        timeout_seconds=timeout_seconds,
+        deadline_monotonic=deadline_monotonic,
+    )
     entries_by_path: dict[str, list[str]] = {}
     for xy, path, _ in entries:
         entries_by_path.setdefault(path, []).append(xy)
     total_hashed_bytes = 0
     worktree_records: list[tuple[str, str, int, int, str]] = []
     for rel_path in sorted(entries_by_path):
+        if (
+            deadline_capped_timeout_seconds(timeout_seconds, deadline_monotonic=deadline_monotonic)
+            is None
+        ):
+            raise _UnavailableError("ledger revision capture deadline exceeded")
         rec, total_hashed_bytes = _inspect_worktree_entry(
             toplevel, rel_path, entries_by_path[rel_path], total_hashed_bytes
         )
