@@ -1466,7 +1466,9 @@ def tg_query(
             if citations and action in {"text", "search", "find"}:
                 from tensor_grep.cli.citations import serialize_workspace_citations
 
-                return serialize_workspace_citations(results_by_root, omitted_roots, _mcp_root())
+                return serialize_workspace_citations(
+                    results_by_root, omitted_roots, _mcp_root(), path_anchor=_mcp_root()
+                )
 
             extra: dict[str, Any] = {
                 "path": confined_path,

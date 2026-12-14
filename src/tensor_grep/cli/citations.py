@@ -647,17 +647,21 @@ def serialize_mcp_find_result(
 
 
 def serialize_workspace_citations(
-    results_by_root: dict[str, Any], omitted_roots: list[str], root: str | Path
+    results_by_root: dict[str, Any],
+    omitted_roots: list[str],
+    root: str | Path,
+    *,
+    path_anchor: str | Path | None = None,
 ) -> str:
     import json
 
     scope_path = Path(root).expanduser().resolve()
     if scope_path.is_file():
         scope_path = scope_path.parent
-    repository_root = next(
-        (parent for parent in (scope_path, *scope_path.parents) if (parent / ".git").exists()),
-        scope_path,
-    )
+    repository_root = _repository_root(scope_path)
+    anchor = Path(path_anchor).expanduser().resolve() if path_anchor is not None else None
+    if anchor is not None and anchor.is_file():
+        anchor = anchor.parent
     citations: list[dict[str, Any]] = []
     incomplete = bool(omitted_roots)
     reason: str | None = "deadline" if omitted_roots else None
@@ -670,16 +674,30 @@ def serialize_workspace_citations(
             continue
         if isinstance(payload.get("error"), dict) and payload["error"]:
             return json.dumps(payload, indent=2)
+        workspace_path = Path(workspace_root).expanduser().resolve()
+        workspace_base = workspace_path.parent if workspace_path.is_file() else workspace_path
+        bases = (
+            (anchor, repository_root, workspace_base)
+            if anchor is not None
+            else (repository_root, workspace_base)
+        )
         for item in payload.get("citations", ()):
             if isinstance(item, dict) and isinstance(item.get("path"), str):
                 item_path = Path(item["path"])
                 if not item_path.is_absolute():
-                    repository_path = repository_root / item_path
-                    item_path = (
-                        repository_path
-                        if repository_path.is_relative_to(Path(workspace_root))
-                        else Path(workspace_root) / item_path
-                    )
+                    if ".." in item_path.parts:
+                        omitted += 1
+                        continue
+                    resolved_item: Path | None = None
+                    for base in bases:
+                        candidate = (base / item_path).resolve()
+                        if candidate.is_relative_to(workspace_path):
+                            resolved_item = candidate
+                            break
+                    if resolved_item is None:
+                        omitted += 1
+                        continue
+                    item_path = resolved_item
                 citations.append({**item, "path": str(item_path)})
         incomplete = incomplete or bool(payload.get("result_incomplete"))
         if reason is None and isinstance(payload.get("incomplete_reason"), str):
@@ -689,6 +707,7 @@ def serialize_workspace_citations(
         citation_envelope(
             citations,
             root=root,
+            path_anchor=anchor,
             result_incomplete=incomplete,
             incomplete_reason=reason,
             omitted=omitted,

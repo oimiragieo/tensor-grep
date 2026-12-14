@@ -829,3 +829,78 @@ def test_mcp_search_citations_disclose_scan_cap(tmp_path: Path, monkeypatch) -> 
         )
     assert payload["result_incomplete"] is True
     assert payload["incomplete_reason"] == "scan_limit"
+
+
+@pytest.mark.parametrize(
+    ("action", "options"),
+    [("text", {"pattern": "needle"}), ("find", {"query": "needle"})],
+)
+def test_workspace_citations_with_nested_mcp_root_in_git_repo_resolves_real_paths(
+    tmp_path: Path, monkeypatch, action: str, options: dict[str, str]
+) -> None:
+    from tensor_grep.cli import mcp_server
+
+    (tmp_path / ".git").mkdir()
+    mcp_root = tmp_path / "src"
+    pkg = mcp_root / "pkg"
+    pkg.mkdir(parents=True)
+    mod = pkg / "mod.py"
+    mod.write_text("def target():\n    needle = True\n    return needle\n", encoding="utf-8")
+    monkeypatch.setenv("TG_MCP_ROOT", str(mcp_root))
+
+    result = mcp_server.tg_query(
+        action=action,
+        path=str(pkg),
+        workspace_roots=[str(pkg)],
+        citations=True,
+        **options,
+    )
+    payload = _assert_citation_envelope(result)
+    assert payload["citations"]
+    assert {item["path"] for item in payload["citations"]} == {"src/pkg/mod.py"}
+    assert all(
+        (tmp_path / item["path"]).resolve() == mod.resolve() for item in payload["citations"]
+    )
+
+
+def test_workspace_citations_nested_same_name_dir_under_nested_mcp_root(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from tensor_grep.cli import mcp_server
+
+    (tmp_path / ".git").mkdir()
+    mcp_root = tmp_path / "src"
+    nested_src = mcp_root / "src"
+    nested_src.mkdir(parents=True)
+    mod = nested_src / "mod.py"
+    mod.write_text("needle\n", encoding="utf-8")
+    monkeypatch.setenv("TG_MCP_ROOT", str(mcp_root))
+
+    result = mcp_server.tg_query(
+        action="text",
+        pattern="needle",
+        path=str(nested_src),
+        workspace_roots=[str(nested_src)],
+        citations=True,
+    )
+    payload = _assert_citation_envelope(result)
+    assert payload["citations"] == [{"path": "src/src/mod.py", "start_line": 1, "end_line": 1}]
+    assert (tmp_path / payload["citations"][0]["path"]).resolve() == mod.resolve()
+
+
+def test_workspace_citations_omits_relative_traversal_escaping_workspace_root(
+    tmp_path: Path,
+) -> None:
+    from tensor_grep.cli.citations import serialize_workspace_citations
+
+    (tmp_path / ".git").mkdir()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (tmp_path / "outside.py").write_text("needle\n", encoding="utf-8")
+    payload = {"citations": [{"path": "../outside.py", "start_line": 1, "end_line": 1}]}
+
+    envelope = _assert_citation_envelope(
+        serialize_workspace_citations({str(workspace): payload}, [], tmp_path)
+    )
+    assert envelope["citations"] == []
+    assert envelope["omitted"] == 1
