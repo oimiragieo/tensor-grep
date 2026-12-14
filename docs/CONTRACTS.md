@@ -396,6 +396,10 @@ The JSON schemas emitted by `tensor-grep search --json`, `tensor-grep search --n
   is added to structured JSON payloads and `fallback_reason=...` is appended on the single
   `Routing:` header line in plain-text responses only when a fallback occurred (first-wins, with
   private snapshot paths remapped to the caller's public path), and omitted completely otherwise.
+  Additionally, `tg_classify_logs` samples and classifies at most `DEFAULT_CLASSIFY_MAX_LINES` (500)
+  lines while counting and reporting the exact `total_lines` across the bounded 2 MiB input in both
+  structured JSON and plain-text output (setting `truncated=true` whenever `total_lines > 500`
+  rather than capping `total_lines` at `501`).
 
 - **Native & supply-chain hardening (`v2.1.12`)**:
   - Native mmap trigram caches, `SWHForest` (`SWHF2`) caches, and `.tg_cache/ast/project_data_v6.json`

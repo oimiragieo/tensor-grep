@@ -496,7 +496,7 @@ def test_tg_classify_logs_accepts_relative_in_root_path(tmp_path, monkeypatch):
 
 
 def test_tg_classify_logs_bounds_read_before_materializing(tmp_path, monkeypatch):
-    """Only one line past the classification budget is materialized from bound text."""
+    """At most DEFAULT_CLASSIFY_MAX_LINES line strings are materialized while counting exact lines."""
     from tensor_grep.cli import mcp_server
     from tensor_grep.cli.mcp import ast_query
     from tensor_grep.sidecar import DEFAULT_CLASSIFY_MAX_LINES
@@ -507,17 +507,19 @@ def test_tg_classify_logs_bounds_read_before_materializing(tmp_path, monkeypatch
     (proj / "huge.log").write_text("placeholder\n", encoding="utf-8")
     monkeypatch.delenv("TENSOR_GREP_CLASSIFY_PROVIDER", raising=False)
 
-    consumed = {"count": 0}
+    iterated = {"count": 0}
+    materialized = {"count": 0}
     fake_total_lines = DEFAULT_CLASSIFY_MAX_LINES * 50  # large but finite
 
     class _Match:
         def group(self, _index):
+            materialized["count"] += 1
             return "INFO line\n"
 
     class _Pattern:
         def finditer(self, _text):
             for _ in range(fake_total_lines):
-                consumed["count"] += 1
+                iterated["count"] += 1
                 yield _Match()
 
     monkeypatch.setattr(ast_query, "_CLASSIFY_LINE_PATTERN", _Pattern())
@@ -526,11 +528,11 @@ def test_tg_classify_logs_bounds_read_before_materializing(tmp_path, monkeypatch
 
     parsed = json.loads(out)
     assert parsed.get("error") is None
-    # the reader must be capped one line past the budget, never drained anywhere near in full.
-    assert consumed["count"] == DEFAULT_CLASSIFY_MAX_LINES + 1
-    assert consumed["count"] < fake_total_lines
+    assert materialized["count"] == DEFAULT_CLASSIFY_MAX_LINES
+    assert iterated["count"] == fake_total_lines
     assert parsed["sample_lines"] == DEFAULT_CLASSIFY_MAX_LINES
-    assert parsed["total_lines"] == DEFAULT_CLASSIFY_MAX_LINES + 1
+    assert parsed["total_lines"] == fake_total_lines
+    assert parsed["truncated"] is True
 
 
 def test_ruleset_scan_refuses_baseline_path_outside_root(tmp_path):

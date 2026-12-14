@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 from pathlib import Path
 from unittest.mock import MagicMock
+
+import pytest
 
 from tensor_grep.backends.ast_backend import AstBackend
 from tensor_grep.backends.base import BackendExecutionError
@@ -472,3 +475,75 @@ def test_c3_f15_merge_runtime_routing_preserves_first_fallback_and_ignores_non_s
     _merge_runtime_routing(all_results, first_result)
     _merge_runtime_routing(all_results, second_result)
     assert all_results.fallback_reason == "first fallback reason"
+
+
+@pytest.mark.parametrize("line_count", [499, 500, 501, 800])
+@pytest.mark.parametrize("trailing_newline", [True, False])
+@pytest.mark.parametrize("mode", ["text", "file", "gzip"])
+def test_c3_f16_tg_classify_logs_reports_exact_total_lines_inline_file_and_gzip(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    line_count: int,
+    trailing_newline: bool,
+    mode: str,
+) -> None:
+    from tensor_grep import sidecar
+
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("TENSOR_GREP_CLASSIFY_PROVIDER", raising=False)
+
+    captured_lengths: list[int] = []
+    orig_classify = sidecar._classify_lines_with_metadata
+
+    def _recording_classify(lines: list[str], *args, **kwargs):
+        captured_lengths.append(len(lines))
+        return orig_classify(lines, *args, **kwargs)
+
+    monkeypatch.setattr(sidecar, "_classify_lines_with_metadata", _recording_classify)
+
+    raw_text = "\n".join(f"INFO nominal line {i}" for i in range(line_count))
+    if trailing_newline:
+        raw_text += "\n"
+
+    if mode == "text":
+        out = mcp_server.tg_classify_logs(text=raw_text, structured_json=True)
+    elif mode == "file":
+        log_path = tmp_path / "sample.log"
+        log_path.write_bytes(raw_text.encode("utf-8"))
+        out = mcp_server.tg_classify_logs(file_path=str(log_path), structured_json=True)
+    else:
+        gz_path = tmp_path / "sample.log.gz"
+        gz_path.write_bytes(gzip.compress(raw_text.encode("utf-8")))
+        out = mcp_server.tg_classify_logs(file_path=str(gz_path), structured_json=True)
+
+    payload = json.loads(out)
+    assert "error" not in payload, payload
+    assert captured_lengths == [min(line_count, 500)]
+    assert all(length <= 500 for length in captured_lengths)
+    assert payload["sample_lines"] == min(line_count, 500)
+    assert payload["total_lines"] == line_count
+    assert payload["truncated"] is (line_count > 500)
+    assert payload["incomplete"]["status"] is (line_count > 500)
+
+
+def test_c3_f16_tg_classify_logs_plain_text_reports_exact_total_lines(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("TENSOR_GREP_CLASSIFY_PROVIDER", raising=False)
+
+    nominal_text = "\n".join(f"INFO nominal line {i}" for i in range(800)) + "\n"
+    nominal_out = mcp_server.tg_classify_logs(text=nominal_text, structured_json=False)
+    assert "800" in nominal_out
+    assert "truncated" in nominal_out.lower()
+    assert "501" not in nominal_out
+
+    anomaly_text = (
+        "ERROR database failure\n" + "\n".join(f"INFO nominal line {i}" for i in range(799)) + "\n"
+    )
+    anomaly_out = mcp_server.tg_classify_logs(text=anomaly_text, structured_json=False)
+    assert "800" in anomaly_out
+    assert "truncated" in anomaly_out.lower()
+    assert "501" not in anomaly_out

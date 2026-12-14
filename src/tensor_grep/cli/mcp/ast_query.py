@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import gzip
-import itertools
 import json
 import re
 import stat
@@ -597,6 +596,16 @@ def _classify_text_from_bytes(path: Path, raw: bytes) -> str:
         return raw.decode("latin-1")
 
 
+def _sample_and_count_classify_lines(raw_text: str, max_lines: int) -> tuple[list[str], int]:
+    sample: list[str] = []
+    total_lines = 0
+    for match in _CLASSIFY_LINE_PATTERN.finditer(raw_text):
+        if total_lines < max_lines:
+            sample.append(match.group(0))
+        total_lines += 1
+    return sample, total_lines
+
+
 @_register_tool  # type: ignore
 def tg_classify_logs(
     file_path: str | None = None,
@@ -660,7 +669,7 @@ def tg_classify_logs(
         try:
             from tensor_grep.sidecar import (
                 DEFAULT_CLASSIFY_MAX_LINES,
-                _apply_classify_line_budget,
+                _classify_line_budget,
                 _classify_lines_with_metadata,
             )
 
@@ -677,13 +686,10 @@ def tg_classify_logs(
                             "tg_classify_logs", "classify_logs", message
                         )
                     return f"Error: {message}"
-                lines = list(
-                    itertools.islice(
-                        (m.group(0) for m in _CLASSIFY_LINE_PATTERN.finditer(text)),
-                        DEFAULT_CLASSIFY_MAX_LINES + 1,
-                    )
+                budgeted_lines, total_lines = _sample_and_count_classify_lines(
+                    text, DEFAULT_CLASSIFY_MAX_LINES
                 )
-                if not lines:
+                if not budgeted_lines:
                     message = "text input is empty."
                     if structured_json:
                         return _meta_invalid_input_error(
@@ -693,13 +699,10 @@ def tg_classify_logs(
             else:
                 assert file_path is not None
                 assert file_text is not None
-                lines = list(
-                    itertools.islice(
-                        (m.group(0) for m in _CLASSIFY_LINE_PATTERN.finditer(file_text)),
-                        DEFAULT_CLASSIFY_MAX_LINES + 1,
-                    )
+                budgeted_lines, total_lines = _sample_and_count_classify_lines(
+                    file_text, DEFAULT_CLASSIFY_MAX_LINES
                 )
-                if not lines:
+                if not budgeted_lines:
                     if structured_json:
                         # M14: empty/unreadable envelope crossed the wire un-stamped.
                         return _self._inject_mcp_contract_fields(
@@ -716,10 +719,7 @@ def tg_classify_logs(
                         )
                     return f"Error: File {file_path} is empty or unreadable."
 
-            budgeted_lines, line_budget = _apply_classify_line_budget(
-                lines,
-                DEFAULT_CLASSIFY_MAX_LINES,
-            )
+            line_budget = _classify_line_budget(total_lines, DEFAULT_CLASSIFY_MAX_LINES)
             results, backend_metadata = _classify_lines_with_metadata(budgeted_lines)
             from tensor_grep.cli.log_typicality import score_log_typicality
 
@@ -816,10 +816,13 @@ def tg_classify_logs(
 
             if not warnings_or_errors and not typicality.anomalies:
                 if is_truncated:
+                    total_count = line_budget["total_lines"]
+                    omitted_count = total_count - examined_lines
                     return (
-                        f"No severe anomalies detected in the first {examined_lines} examined lines of "
-                        f"{target_label} (truncated; additional lines beyond {examined_lines} were not "
-                        "examined; nominal status applies only to the examined sample)."
+                        f"No severe anomalies detected in the first {examined_lines} of "
+                        f"{total_count} lines of {target_label} "
+                        f"(truncated; {omitted_count} additional lines beyond {examined_lines} "
+                        "were not examined; nominal status applies only to the examined sample)."
                     )
                 return (
                     f"No severe anomalies detected in {target_label} "
@@ -827,9 +830,12 @@ def tg_classify_logs(
                     "All examined lines appear nominal."
                 )
 
+            total_count = line_budget["total_lines"]
+            omitted_count = total_count - examined_lines
             sample_summary = (
-                f"examined={examined_lines} lines "
-                f"(truncated; additional lines beyond {examined_lines} were not examined)"
+                f"examined={examined_lines} lines of {total_count} "
+                f"(truncated; {omitted_count} additional lines beyond {examined_lines} "
+                "were not examined)"
                 if is_truncated
                 else f"examined={examined_lines}/{examined_lines} lines (truncated=false)"
             )
