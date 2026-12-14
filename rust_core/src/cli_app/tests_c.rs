@@ -409,6 +409,7 @@ fn ndjson_summary_omits_every_optional_field_when_nothing_is_wrong() {
         result_incomplete: None,
         incomplete_reason_class: None,
         incomplete_paths_count: None,
+        incomplete_reason: None,
         path_was_defaulted: None,
         scope_note: None,
     });
@@ -459,8 +460,9 @@ fn ndjson_summary_carries_both_disclosure_families_when_they_apply() {
         not_gpu_proof_reason: None,
         binary_match_files: Some(2),
         result_incomplete: Some(true),
-        incomplete_reason_class: Some("unreadable_path"),
+        incomplete_reason_class: Some("unreadable_path".to_string()),
         incomplete_paths_count: Some(2),
+        incomplete_reason: None,
         path_was_defaulted: Some(true),
         scope_note: Some(DEFAULTED_SCOPE_NOTE),
     });

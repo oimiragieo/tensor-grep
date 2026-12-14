@@ -478,8 +478,10 @@ class TestCuDFBackend:
         """_configure_cuda_worker_environment pins CUDA_VISIBLE_DEVICES on every platform."""
         from tensor_grep.backends import cudf_backend
 
-        monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-        monkeypatch.delenv("CUDA_DEVICE_ORDER", raising=False)
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+        monkeypatch.setenv("CUDA_DEVICE_ORDER", "")
+        os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+        os.environ.pop("CUDA_DEVICE_ORDER", None)
 
         local_device_id = cudf_backend._configure_cuda_worker_environment(7)
 
@@ -525,8 +527,10 @@ class TestCuDFBackend:
                 return fake_rmm
             return real_import(name, globals, locals, fromlist, level)
 
-        monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-        monkeypatch.delenv("CUDA_DEVICE_ORDER", raising=False)
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+        monkeypatch.setenv("CUDA_DEVICE_ORDER", "")
+        os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+        os.environ.pop("CUDA_DEVICE_ORDER", None)
         monkeypatch.setattr("builtins.__import__", import_with_env_capture)
         monkeypatch.delitem(sys.modules, "cudf", raising=False)
         monkeypatch.delitem(sys.modules, "rmm", raising=False)
@@ -568,8 +572,9 @@ class TestCuDFBackend:
     # _device_context tests (CPU-only, no GPU required, no importorskip)
     # ------------------------------------------------------------------
 
-    def test_device_context_returns_cupy_device_for_configured_id(self):
+    def test_device_context_returns_cupy_device_for_configured_id(self, monkeypatch):
         """_device_context() constructs cupy.cuda.Device with device_ids[0]."""
+        monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
         mock_cupy = MagicMock()
         with patch.dict("sys.modules", {"cupy": mock_cupy}):
             from tensor_grep.backends.cudf_backend import CuDFBackend
@@ -611,9 +616,11 @@ class TestCuDFBackend:
 
         assert isinstance(ctx, contextlib.nullcontext)
 
-    def test_is_available_enters_device_context_before_cudf_probe(self):
+    def test_is_available_enters_device_context_before_cudf_probe(self, monkeypatch):
         """cupy.cuda.Device(device_ids[0]) must be entered before cudf.Series is probed."""
         import importlib.util
+
+        monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
 
         call_order: list[str] = []
 
@@ -645,8 +652,9 @@ class TestCuDFBackend:
         )
 
     @patch("os.path.getsize", return_value=1024)
-    def test_search_enters_device_context_before_gpu_allocation(self, _mock_getsize):
+    def test_search_enters_device_context_before_gpu_allocation(self, _mock_getsize, monkeypatch):
         """_device_context() must be entered before _read_text_series allocates GPU memory."""
+        monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
         call_order: list[str] = []
 
         mock_cupy = MagicMock()
@@ -695,11 +703,11 @@ class TestCuDFBackend:
         )
 
     def test_single_chunk_and_single_worker_cudf_do_not_mutate_parent_cuda_env(self, monkeypatch):
-        """In-process _search_distributed fast paths must bind via _device_context without
-        mutating parent CUDA_VISIBLE_DEVICES or CUDA_DEVICE_ORDER."""
+        """In-process _search_distributed fast paths must bind via _device_context using the
+        logical ordinal under inherited CUDA_VISIBLE_DEVICES without mutating parent env."""
         from tensor_grep.backends.cudf_backend import CuDFBackend
 
-        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,1")
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "3,2")
         monkeypatch.delenv("CUDA_DEVICE_ORDER", raising=False)
 
         def _make_fake_modules():
@@ -726,7 +734,7 @@ class TestCuDFBackend:
             mock_cupy.cuda.Device.return_value = mock_device
             return fake_cudf, fake_rmm, mock_cupy, mock_device
 
-        # 1. Single-chunk path (len(execution_plan) == 1)
+        # 1. Single-chunk path (len(execution_plan) == 1) -> physical 2 maps to logical 1
         fake_cudf, fake_rmm, mock_cupy, mock_device = _make_fake_modules()
         backend = CuDFBackend(chunk_sizes_mb=[512], device_ids=[2])
         with patch.dict(
@@ -741,13 +749,13 @@ class TestCuDFBackend:
                 config=None,
             )
 
-        assert os.environ["CUDA_VISIBLE_DEVICES"] == "2,1"
+        assert os.environ["CUDA_VISIBLE_DEVICES"] == "3,2"
         assert "CUDA_DEVICE_ORDER" not in os.environ
-        mock_cupy.cuda.Device.assert_called_with(2)
+        mock_cupy.cuda.Device.assert_called_with(1)
         assert mock_device.__enter__.call_count == 1
-        fake_rmm.reinitialize.assert_called_once_with(devices=[2])
+        fake_rmm.reinitialize.assert_called_once_with(devices=[1])
 
-        # 2. Multi-chunk single-worker path (max_workers <= 1, e.g. 2 chunks on device 2)
+        # 2. Multi-chunk single-worker path (max_workers <= 1, e.g. 2 chunks on physical 2 -> logical 1)
         fake_cudf, fake_rmm, mock_cupy, mock_device = _make_fake_modules()
         backend = CuDFBackend(chunk_sizes_mb=[1], device_ids=[2])
         with patch.dict(
@@ -762,13 +770,13 @@ class TestCuDFBackend:
                 config=None,
             )
 
-        assert os.environ["CUDA_VISIBLE_DEVICES"] == "2,1"
+        assert os.environ["CUDA_VISIBLE_DEVICES"] == "3,2"
         assert "CUDA_DEVICE_ORDER" not in os.environ
-        mock_cupy.cuda.Device.assert_called_with(2)
+        mock_cupy.cuda.Device.assert_called_with(1)
         assert mock_device.__enter__.call_count == 2
         assert fake_rmm.reinitialize.call_args_list == [
-            call(devices=[2]),
-            call(devices=[2]),
+            call(devices=[1]),
+            call(devices=[1]),
         ]
 
         # 3. Single-chunk ImportError failure path (cudf: None in sys.modules)
@@ -783,8 +791,73 @@ class TestCuDFBackend:
                     config=None,
                 )
 
-        assert os.environ["CUDA_VISIBLE_DEVICES"] == "2,1"
+        assert os.environ["CUDA_VISIBLE_DEVICES"] == "3,2"
         assert "CUDA_DEVICE_ORDER" not in os.environ
+
+    def test_in_process_cudf_fails_closed_when_requested_device_hidden_by_cuda_visible_devices(
+        self, monkeypatch
+    ):
+        from tensor_grep.backends.base import BackendExecutionError
+        from tensor_grep.backends.cudf_backend import CuDFBackend
+
+        for env_val, req_dev in [("3,2", 1), ("", 2), ("NoDevFiles", 2), ("3,-1,2", 2)]:
+            monkeypatch.setenv("CUDA_VISIBLE_DEVICES", env_val)
+            backend = CuDFBackend(chunk_sizes_mb=[512], device_ids=[req_dev])
+            with pytest.raises(BackendExecutionError):
+                backend._search_distributed(
+                    file_path="test.log",
+                    pattern="ERROR",
+                    file_size=1024,
+                    device_chunks_mb=[(req_dev, 512)],
+                    config=None,
+                )
+            assert os.environ["CUDA_VISIBLE_DEVICES"] == env_val
+
+    def test_in_process_cudf_fails_closed_on_cupy_or_rmm_explicit_bind_failure(self, monkeypatch):
+        from unittest.mock import PropertyMock
+
+        from tensor_grep.backends.base import BackendExecutionError
+        from tensor_grep.backends.cudf_backend import CuDFBackend
+
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "3,2")
+
+        # 1. CuPy probe failure on explicit in-process device binding must fail closed
+        mock_cupy = MagicMock()
+        type(mock_cupy.cuda.Device.return_value).compute_capability = PropertyMock(
+            side_effect=RuntimeError("cudaErrorInvalidDevice")
+        )
+        backend = CuDFBackend(chunk_sizes_mb=[512], device_ids=[2])
+        with patch.dict("sys.modules", {"cupy": mock_cupy}):
+            with pytest.raises(BackendExecutionError):
+                backend._search_distributed(
+                    file_path="test.log",
+                    pattern="ERROR",
+                    file_size=1024,
+                    device_chunks_mb=[(2, 512)],
+                    config=None,
+                )
+        mock_cupy.cuda.Device.assert_called_once_with(1)
+
+        # 2. RMM reinitialize failure on explicit in-process device binding must NOT fall back to GPU 0
+        mock_cupy_ok = MagicMock()
+        fake_cudf = types.SimpleNamespace(read_text=MagicMock())
+        fake_rmm = types.SimpleNamespace(
+            reinitialize=MagicMock(side_effect=RuntimeError("rmm bind failed"))
+        )
+        with patch.dict(
+            "sys.modules",
+            {"cudf": fake_cudf, "rmm": fake_rmm, "cupy": mock_cupy_ok},
+        ):
+            with pytest.raises(BackendExecutionError):
+                backend._search_distributed(
+                    file_path="test.log",
+                    pattern="ERROR",
+                    file_size=1024,
+                    device_chunks_mb=[(2, 512)],
+                    config=None,
+                )
+        fake_rmm.reinitialize.assert_called_once_with(devices=[1])
+        fake_cudf.read_text.assert_not_called()
 
     def test_subprocess_worker_still_pins_cuda_visible_devices(self, monkeypatch):
         """Positive control: direct worker call with default configure_env=True still pins

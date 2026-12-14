@@ -743,6 +743,60 @@ def test_read_resident_worker_port_uses_read_confined_4096_limit(
     assert status == {"port_file_exists": True, "port": None, "responding": False}
 
 
+_TEST_AST_MAC_KEY = b"doctor-test-rust-domain-mac-key1"
+
+
+def _build_authenticated_v4_cache_payload(
+    *,
+    config_path: Path,
+    config_bytes: bytes,
+    rule_dirs: list[str] | None = None,
+    test_dirs: list[str] | None = None,
+    language: str = "python",
+    rule_files: dict[str, int] | None = None,
+    test_files: dict[str, int] | None = None,
+    tree_dirs: dict[str, int] | None = None,
+    rule_file_sha256: dict[str, str] | None = None,
+    test_file_sha256: dict[str, str] | None = None,
+    mac_key: bytes = _TEST_AST_MAC_KEY,
+    sign: bool = True,
+    overrides: dict[str, object] | None = None,
+) -> dict[str, object]:
+    import hashlib
+    import hmac
+    import json
+
+    from tensor_grep.cli import ast_workflows, doctor_ast
+
+    payload: dict[str, object] = {
+        "cache_schema_version": ast_workflows._PROJECT_DATA_CACHE_SCHEMA_VERSION,
+        "config_path": doctor_ast.clean_windows_extended_path(
+            str(config_path.resolve(strict=False))
+        ),
+        "config_sha256": hashlib.sha256(config_bytes).hexdigest(),
+        "project_cfg": {
+            "ruleDirs": rule_dirs if rule_dirs is not None else ["rules"],
+            "testDirs": test_dirs if test_dirs is not None else ["tests"],
+            "language": language,
+        },
+        "validation_metadata": {
+            "rule_files": rule_files if rule_files is not None else {},
+            "test_files": test_files if test_files is not None else {},
+            "tree_dirs": tree_dirs if tree_dirs is not None else {},
+            "rule_file_sha256": rule_file_sha256 if rule_file_sha256 is not None else {},
+            "test_file_sha256": test_file_sha256 if test_file_sha256 is not None else {},
+        },
+    }
+    if overrides:
+        payload.update(overrides)
+    if sign:
+        canonical = json.dumps(
+            payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+        payload["cache_mac_hex"] = hmac.new(mac_key, canonical, hashlib.sha256).hexdigest()
+    return payload
+
+
 def _canonical_custom_cache_name(config_path: Path) -> str:
     import hashlib
 
@@ -755,12 +809,16 @@ def _canonical_custom_cache_name(config_path: Path) -> str:
     return f"project_data_v6_{digest}.json"
 
 
-def test_doctor_ast_cache_status_inspects_custom_config_hashed_cache(tmp_path: Path) -> None:
-    import hashlib
+def test_doctor_ast_cache_status_inspects_custom_config_hashed_cache(
+    tmp_path: Path, monkeypatch
+) -> None:
     import json
     import os
 
-    from tensor_grep.cli import ast_workflows
+    monkeypatch.setattr(
+        "tensor_grep.cli.symbols_cache_auth.load_rust_domain_mac_key",
+        lambda _root, _domain: _TEST_AST_MAC_KEY,
+    )
 
     sgconfig = tmp_path / "sgconfig.yml"
     sgconfig.write_text("language: python\n", encoding="utf-8")
@@ -772,11 +830,14 @@ def test_doctor_ast_cache_status_inspects_custom_config_hashed_cache(tmp_path: P
     ast_dir.mkdir(parents=True)
     cache_file = ast_dir / _canonical_custom_cache_name(custom_yml)
     cache_file.write_text(
-        json.dumps({
-            "cache_schema_version": ast_workflows._PROJECT_DATA_CACHE_SCHEMA_VERSION,
-            "config_sha256": hashlib.sha256(custom_bytes).hexdigest(),
-            "validation_metadata": {},
-        }),
+        json.dumps(
+            _build_authenticated_v4_cache_payload(
+                config_path=custom_yml,
+                config_bytes=custom_bytes,
+                rule_dirs=["rules"],
+                test_dirs=["tests"],
+            )
+        ),
         encoding="utf-8",
     )
     cache_mtime = cache_file.stat().st_mtime
@@ -788,27 +849,35 @@ def test_doctor_ast_cache_status_inspects_custom_config_hashed_cache(tmp_path: P
     assert "stale_check_error" not in result
 
 
-def test_doctor_ast_cache_status_isolates_custom_and_default_configs(tmp_path: Path) -> None:
+def test_doctor_ast_cache_status_isolates_custom_and_default_configs(
+    tmp_path: Path, monkeypatch
+) -> None:
     import hashlib
     import json
     import os
 
-    from tensor_grep.cli import ast_workflows
+    monkeypatch.setattr(
+        "tensor_grep.cli.symbols_cache_auth.load_rust_domain_mac_key",
+        lambda _root, _domain: _TEST_AST_MAC_KEY,
+    )
 
-    rules_dir = tmp_path / "rules"
-    rules_dir.mkdir()
-    default_rule = rules_dir / "default.yml"
+    default_rules_dir = tmp_path / "rules_default"
+    default_rules_dir.mkdir()
+    default_rule = default_rules_dir / "default.yml"
     default_rule_bytes = b"id: default-rule\nlanguage: python\nrule:\n  pattern: foo()\n"
     default_rule.write_bytes(default_rule_bytes)
-    custom_rule = rules_dir / "custom_rule.yml"
+
+    custom_rules_dir = tmp_path / "rules_custom"
+    custom_rules_dir.mkdir()
+    custom_rule = custom_rules_dir / "custom_rule.yml"
     custom_rule_bytes = b"id: custom-rule\nlanguage: python\nrule:\n  pattern: bar()\n"
     custom_rule.write_bytes(custom_rule_bytes)
 
     sgconfig = tmp_path / "sgconfig.yml"
-    sg_bytes = b"language: python\nruleDirs:\n  - rules\n"
+    sg_bytes = b"language: python\nruleDirs:\n  - rules_default\n"
     sgconfig.write_bytes(sg_bytes)
     custom_yml = tmp_path / "custom.yml"
-    custom_bytes = b"language: python\nruleDirs:\n  - rules\n"
+    custom_bytes = b"language: python\nruleDirs:\n  - rules_custom\n"
     custom_yml.write_bytes(custom_bytes)
 
     ast_dir = tmp_path / ".tg_cache" / "ast"
@@ -816,29 +885,33 @@ def test_doctor_ast_cache_status_isolates_custom_and_default_configs(tmp_path: P
 
     default_cache = ast_dir / "project_data_v6.json"
     default_cache.write_text(
-        json.dumps({
-            "cache_schema_version": ast_workflows._PROJECT_DATA_CACHE_SCHEMA_VERSION,
-            "config_sha256": hashlib.sha256(sg_bytes).hexdigest(),
-            "validation_metadata": {
-                "rule_files": {"rules/default.yml": default_rule.stat().st_mtime_ns},
-                "rule_file_sha256": {
-                    "rules/default.yml": hashlib.sha256(default_rule_bytes).hexdigest()
+        json.dumps(
+            _build_authenticated_v4_cache_payload(
+                config_path=sgconfig,
+                config_bytes=sg_bytes,
+                rule_dirs=["rules_default"],
+                test_dirs=["tests"],
+                rule_files={"rules_default/default.yml": default_rule.stat().st_mtime_ns},
+                rule_file_sha256={
+                    "rules_default/default.yml": hashlib.sha256(default_rule_bytes).hexdigest()
                 },
-            },
-        }),
+            )
+        ),
         encoding="utf-8",
     )
 
     custom_cache = ast_dir / _canonical_custom_cache_name(custom_yml)
     custom_cache.write_text(
-        json.dumps({
-            "cache_schema_version": ast_workflows._PROJECT_DATA_CACHE_SCHEMA_VERSION,
-            "config_sha256": hashlib.sha256(custom_bytes).hexdigest(),
-            "validation_metadata": {
-                "rule_files": {"rules/custom_rule.yml": custom_rule.stat().st_mtime_ns},
-                "rule_file_sha256": {"rules/custom_rule.yml": "0" * 64},
-            },
-        }),
+        json.dumps(
+            _build_authenticated_v4_cache_payload(
+                config_path=custom_yml,
+                config_bytes=custom_bytes,
+                rule_dirs=["rules_custom"],
+                test_dirs=["tests"],
+                rule_files={"rules_custom/custom_rule.yml": custom_rule.stat().st_mtime_ns},
+                rule_file_sha256={"rules_custom/custom_rule.yml": "0" * 64},
+            )
+        ),
         encoding="utf-8",
     )
 
@@ -856,18 +929,20 @@ def test_doctor_ast_cache_status_isolates_custom_and_default_configs(tmp_path: P
 
     # Also verify backdated rule mtime_ns is caught via `!=` on the custom config.
     custom_cache.write_text(
-        json.dumps({
-            "cache_schema_version": ast_workflows._PROJECT_DATA_CACHE_SCHEMA_VERSION,
-            "config_sha256": hashlib.sha256(custom_bytes).hexdigest(),
-            "validation_metadata": {
-                "rule_files": {
-                    "rules/custom_rule.yml": custom_rule.stat().st_mtime_ns + 1_000_000_000
+        json.dumps(
+            _build_authenticated_v4_cache_payload(
+                config_path=custom_yml,
+                config_bytes=custom_bytes,
+                rule_dirs=["rules_custom"],
+                test_dirs=["tests"],
+                rule_files={
+                    "rules_custom/custom_rule.yml": custom_rule.stat().st_mtime_ns + 1_000_000_000
                 },
-                "rule_file_sha256": {
-                    "rules/custom_rule.yml": hashlib.sha256(custom_rule_bytes).hexdigest()
+                rule_file_sha256={
+                    "rules_custom/custom_rule.yml": hashlib.sha256(custom_rule_bytes).hexdigest()
                 },
-            },
-        }),
+            )
+        ),
         encoding="utf-8",
     )
     os.utime(custom_yml, (custom_cache.stat().st_mtime - 10, custom_cache.stat().st_mtime - 10))
@@ -913,20 +988,32 @@ def test_doctor_ast_cache_status_windows_extended_path_normalization(tmp_path: P
     )
 
 
-def test_doctor_ast_cache_status_flags_v3_legacy_schema_as_stale(tmp_path: Path) -> None:
+def test_doctor_ast_cache_status_flags_v3_legacy_schema_as_stale(
+    tmp_path: Path, monkeypatch
+) -> None:
     import json
     import os
 
-    from tensor_grep.cli import ast_workflows
+    monkeypatch.setattr(
+        "tensor_grep.cli.symbols_cache_auth.load_rust_domain_mac_key",
+        lambda _root, _domain: _TEST_AST_MAC_KEY,
+    )
 
     sgconfig = tmp_path / "sgconfig.yml"
-    sgconfig.write_text("language: python\n", encoding="utf-8")
+    sg_bytes = b"language: python\n"
+    sgconfig.write_bytes(sg_bytes)
     ast_dir = tmp_path / ".tg_cache" / "ast"
     ast_dir.mkdir(parents=True)
     cache_file = ast_dir / "project_data_v6.json"
 
     cache_file.write_text(
-        json.dumps({"cache_schema_version": 3, "validation_metadata": {}}),
+        json.dumps(
+            _build_authenticated_v4_cache_payload(
+                config_path=sgconfig,
+                config_bytes=sg_bytes,
+                overrides={"cache_schema_version": 3},
+            )
+        ),
         encoding="utf-8",
     )
     os.utime(sgconfig, (cache_file.stat().st_mtime - 10, cache_file.stat().st_mtime - 10))
@@ -935,10 +1022,12 @@ def test_doctor_ast_cache_status_flags_v3_legacy_schema_as_stale(tmp_path: Path)
     assert legacy_result["stale"] is True
 
     cache_file.write_text(
-        json.dumps({
-            "cache_schema_version": ast_workflows._PROJECT_DATA_CACHE_SCHEMA_VERSION,
-            "validation_metadata": {},
-        }),
+        json.dumps(
+            _build_authenticated_v4_cache_payload(
+                config_path=sgconfig,
+                config_bytes=sg_bytes,
+            )
+        ),
         encoding="utf-8",
     )
     os.utime(sgconfig, (cache_file.stat().st_mtime - 10, cache_file.stat().st_mtime - 10))
@@ -948,13 +1037,16 @@ def test_doctor_ast_cache_status_flags_v3_legacy_schema_as_stale(tmp_path: Path)
 
 
 def test_doctor_ast_cache_status_flags_config_sha256_mismatch_and_backdated_rule_mtime(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch
 ) -> None:
     import hashlib
     import json
     import os
 
-    from tensor_grep.cli import ast_workflows
+    monkeypatch.setattr(
+        "tensor_grep.cli.symbols_cache_auth.load_rust_domain_mac_key",
+        lambda _root, _domain: _TEST_AST_MAC_KEY,
+    )
 
     rules_dir = tmp_path / "rules"
     rules_dir.mkdir()
@@ -972,11 +1064,13 @@ def test_doctor_ast_cache_status_flags_config_sha256_mismatch_and_backdated_rule
 
     # Case 1: matching mtime with changed config_sha256 -> stale is True.
     cache_file.write_text(
-        json.dumps({
-            "cache_schema_version": ast_workflows._PROJECT_DATA_CACHE_SCHEMA_VERSION,
-            "config_sha256": "f" * 64,
-            "validation_metadata": {},
-        }),
+        json.dumps(
+            _build_authenticated_v4_cache_payload(
+                config_path=sgconfig,
+                config_bytes=sg_bytes,
+                overrides={"config_sha256": "f" * 64},
+            )
+        ),
         encoding="utf-8",
     )
     os.utime(sgconfig, (cache_file.stat().st_mtime - 10, cache_file.stat().st_mtime - 10))
@@ -987,17 +1081,122 @@ def test_doctor_ast_cache_status_flags_config_sha256_mismatch_and_backdated_rule
     # Case 2: matching config_sha256, backdated rule mtime (actual < recorded) -> stale is True.
     actual_rule_mtime_ns = rule_file.stat().st_mtime_ns
     cache_file.write_text(
-        json.dumps({
-            "cache_schema_version": ast_workflows._PROJECT_DATA_CACHE_SCHEMA_VERSION,
-            "config_sha256": hashlib.sha256(sg_bytes).hexdigest(),
-            "validation_metadata": {
-                "rule_files": {"rules/r1.yml": actual_rule_mtime_ns + 5_000_000_000},
-                "rule_file_sha256": {"rules/r1.yml": hashlib.sha256(rule_bytes).hexdigest()},
-            },
-        }),
+        json.dumps(
+            _build_authenticated_v4_cache_payload(
+                config_path=sgconfig,
+                config_bytes=sg_bytes,
+                rule_files={"rules/r1.yml": actual_rule_mtime_ns + 5_000_000_000},
+                rule_file_sha256={"rules/r1.yml": hashlib.sha256(rule_bytes).hexdigest()},
+            )
+        ),
         encoding="utf-8",
     )
     os.utime(sgconfig, (cache_file.stat().st_mtime - 10, cache_file.stat().st_mtime - 10))
     backdated = doctor_report._doctor_ast_cache_status(str(tmp_path), str(sgconfig))
     assert backdated["exists"] is True
     assert backdated["stale"] is True
+
+
+def test_doctor_ast_cache_status_rejects_unauthenticated_incomplete_or_drifted_caches(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import hashlib
+    import json
+    import os
+
+    monkeypatch.setattr(
+        "tensor_grep.cli.symbols_cache_auth.load_rust_domain_mac_key",
+        lambda _root, _domain: _TEST_AST_MAC_KEY,
+    )
+
+    rules_dir = tmp_path / "rules"
+    rules_dir.mkdir()
+    rule_file = rules_dir / "r1.yml"
+    rule_bytes = b"id: r1\nlanguage: python\nrule:\n  pattern: x\n"
+    rule_file.write_bytes(rule_bytes)
+
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    test_file = tests_dir / "t1.yml"
+    test_bytes = b"id: r1\nvalid:\n  - x\n"
+    test_file.write_bytes(test_bytes)
+
+    sgconfig = tmp_path / "sgconfig.yml"
+    sg_bytes = b"language: python\nruleDirs:\n  - rules\ntestDirs:\n  - tests\n"
+    sgconfig.write_bytes(sg_bytes)
+
+    ast_dir = tmp_path / ".tg_cache" / "ast"
+    ast_dir.mkdir(parents=True)
+    cache_file = ast_dir / "project_data_v6.json"
+
+    def _base_valid() -> dict[str, object]:
+        return _build_authenticated_v4_cache_payload(
+            config_path=sgconfig,
+            config_bytes=sg_bytes,
+            rule_files={"rules/r1.yml": rule_file.stat().st_mtime_ns},
+            test_files={"tests/t1.yml": test_file.stat().st_mtime_ns},
+            rule_file_sha256={"rules/r1.yml": hashlib.sha256(rule_bytes).hexdigest()},
+            test_file_sha256={"tests/t1.yml": hashlib.sha256(test_bytes).hexdigest()},
+        )
+
+    def _write_and_check(payload: dict[str, object]) -> dict[str, object]:
+        cache_file.write_text(json.dumps(payload), encoding="utf-8")
+        os.utime(sgconfig, (cache_file.stat().st_mtime - 10, cache_file.stat().st_mtime - 10))
+        return doctor_report._doctor_ast_cache_status(str(tmp_path), str(sgconfig))
+
+    # Positive control: genuinely authenticated, complete v4 cache is fresh.
+    fresh = _write_and_check(_base_valid())
+    assert fresh["exists"] is True
+    assert fresh["stale"] is False
+
+    # Missing HMAC
+    no_mac = _base_valid()
+    no_mac.pop("cache_mac_hex", None)
+    assert _write_and_check(no_mac)["stale"] is True
+
+    # Wrong HMAC
+    wrong_mac = _base_valid()
+    wrong_mac["cache_mac_hex"] = "0" * 64
+    assert _write_and_check(wrong_mac)["stale"] is True
+
+    # Missing top-level required fields (re-signed so each field gate is tested directly)
+    import hmac
+
+    for missing_key in ("cache_schema_version", "config_path", "config_sha256", "project_cfg"):
+        broken_clean = {
+            k: v for k, v in _base_valid().items() if k not in {"cache_mac_hex", missing_key}
+        }
+        canonical = json.dumps(
+            broken_clean, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+        broken_clean["cache_mac_hex"] = hmac.new(
+            _TEST_AST_MAC_KEY, canonical, hashlib.sha256
+        ).hexdigest()
+        assert _write_and_check(broken_clean)["stale"] is True, (
+            f"missing {missing_key} must be stale"
+        )
+
+    # Missing required validation_metadata subfields (rule_file_sha256 / test_file_sha256)
+    for missing_meta in ("rule_file_sha256", "test_file_sha256"):
+        broken_meta_payload = _base_valid()
+        broken_meta_payload.pop("cache_mac_hex", None)
+        meta = dict(broken_meta_payload["validation_metadata"])  # type: ignore[arg-type]
+        meta.pop(missing_meta, None)
+        broken_meta_payload["validation_metadata"] = meta
+        canonical = json.dumps(
+            broken_meta_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+        broken_meta_payload["cache_mac_hex"] = hmac.new(
+            _TEST_AST_MAC_KEY, canonical, hashlib.sha256
+        ).hexdigest()
+        assert _write_and_check(broken_meta_payload)["stale"] is True, (
+            f"missing validation_metadata.{missing_meta} must be stale"
+        )
+
+    # Newly added untracked rule file on disk must flag stale=True
+    _write_and_check(_base_valid())
+    (rules_dir / "r2.yml").write_bytes(b"id: r2\nlanguage: python\nrule:\n  pattern: y\n")
+    os.utime(sgconfig, (cache_file.stat().st_mtime - 10, cache_file.stat().st_mtime - 10))
+    untracked_result = doctor_report._doctor_ast_cache_status(str(tmp_path), str(sgconfig))
+    assert untracked_result["exists"] is True
+    assert untracked_result["stale"] is True

@@ -109,6 +109,9 @@ def _read_config_bytes(norm_root: Path, cfg: Path) -> bytes:
 
 def is_ast_cache_stale(root: Path, cache_file: Path, config_path: str, cache_mtime: float) -> bool:
     """Check whether an AST project cache file is stale or fails schema/hash validation."""
+    from tensor_grep.backends.ast_backend import normalize_ast_language
+    from tensor_grep.cli import ast_workflow_rules, ast_workflows
+
     norm_root = Path(clean_windows_extended_path(str(_resolve_path_with_fallback(root))))
     cfg = _join_if_relative(config_path, norm_root)
     sgconfig = Path(clean_windows_extended_path(str(_resolve_path_with_fallback(cfg))))
@@ -120,66 +123,136 @@ def is_ast_cache_stale(root: Path, cache_file: Path, config_path: str, cache_mti
     if not isinstance(data, dict):
         raise ValueError("AST cache root payload must be a JSON object")
 
-    if "cache_schema_version" in data:
-        from tensor_grep.cli import ast_workflows
+    if not ast_workflow_rules._verify_authenticated_project_cache(data, norm_root):
+        return True
 
-        version = data["cache_schema_version"]
-        if type(version) is not int or version != ast_workflows._PROJECT_DATA_CACHE_SCHEMA_VERSION:
-            return True
+    version = data.get("cache_schema_version")
+    if type(version) is not int or version != ast_workflows._PROJECT_DATA_CACHE_SCHEMA_VERSION:
+        return True
 
-    if "config_sha256" in data and sgconfig.exists():
-        expected_cfg_sha = data["config_sha256"]
-        if not isinstance(expected_cfg_sha, str):
-            raise ValueError("invalid config_sha256 metadata")
-        cfg_bytes = _read_config_bytes(norm_root, cfg)
-        if hashlib.sha256(cfg_bytes).hexdigest() != expected_cfg_sha:
-            return True
+    if not sgconfig.exists():
+        return True
+    cached_cfg_path = data.get("config_path")
+    if not isinstance(cached_cfg_path, str) or not cached_cfg_path:
+        return True
+    try:
+        resolved_cached_cfg = clean_windows_extended_path(
+            str(_resolve_path_with_fallback(Path(clean_windows_extended_path(cached_cfg_path))))
+        )
+    except (OSError, ValueError):
+        return True
+    if os.path.normcase(resolved_cached_cfg) != os.path.normcase(str(sgconfig)):
+        return True
 
-    val_meta = data.get("validation_metadata", {})
+    expected_cfg_sha = data.get("config_sha256")
+    if not isinstance(expected_cfg_sha, str):
+        return True
+    cfg_bytes = _read_config_bytes(norm_root, cfg)
+    if hashlib.sha256(cfg_bytes).hexdigest() != expected_cfg_sha:
+        return True
+
+    cached_project_cfg = data.get("project_cfg")
+    if not isinstance(cached_project_cfg, dict):
+        return True
+    raw_cfg = ast_workflows._load_yaml_dict(sgconfig)
+    current_rule_dirs = ast_workflows._normalize_string_list(raw_cfg.get("ruleDirs"), ["rules"])
+    current_test_dirs = ast_workflows._normalize_string_list(raw_cfg.get("testDirs"), ["tests"])
+    current_language = normalize_ast_language(str(raw_cfg.get("language") or "python"))
+    cached_rule_dirs = ast_workflows._normalize_string_list(
+        cached_project_cfg["ruleDirs"]
+        if "ruleDirs" in cached_project_cfg
+        else cached_project_cfg.get("rule_dirs"),
+        ["rules"],
+    )
+    cached_test_dirs = ast_workflows._normalize_string_list(
+        cached_project_cfg["testDirs"]
+        if "testDirs" in cached_project_cfg
+        else cached_project_cfg.get("test_dirs"),
+        ["tests"],
+    )
+    cached_language = normalize_ast_language(str(cached_project_cfg.get("language") or "python"))
+    if (
+        cached_rule_dirs != current_rule_dirs
+        or cached_test_dirs != current_test_dirs
+        or cached_language != current_language
+        or not all(
+            ast_workflow_rules._relative_subdir_confined_to_root(rd, norm_root)
+            for rd in cached_rule_dirs
+        )
+        or not all(
+            ast_workflow_rules._relative_subdir_confined_to_root(td, norm_root)
+            for td in cached_test_dirs
+        )
+    ):
+        return True
+
+    val_meta = data.get("validation_metadata")
     if not isinstance(val_meta, dict):
-        raise ValueError("invalid validation_metadata")
-
-    for field in ("rule_files", "test_files", "tree_dirs"):
-        entries = val_meta.get(field, {})
-        if not isinstance(entries, dict):
-            raise ValueError(f"invalid {field} metadata")
-        for file_path_str, recorded_mtime_ns in entries.items():
-            if not isinstance(file_path_str, str) or type(recorded_mtime_ns) is not int:
-                raise ValueError(f"invalid {field} entry")
-            p = _resolve_confined_candidate(file_path_str, norm_root)
-            if p is None:
-                return True
-            if field in ("rule_files", "test_files"):
-                try:
-                    entry_stat = confined.stat_confined(norm_root, p)
-                except FileNotFoundError:
-                    return True
-                if entry_stat.st_mtime_ns != recorded_mtime_ns:
-                    return True
-            elif not p.exists() or p.is_symlink() or p.lstat().st_mtime_ns != recorded_mtime_ns:
-                return True
+        return True
+    for req_field in (
+        "rule_files",
+        "test_files",
+        "tree_dirs",
+        "rule_file_sha256",
+        "test_file_sha256",
+    ):
+        if not isinstance(val_meta.get(req_field), dict):
+            return True
 
     for files_field, sha_field in (
         ("rule_files", "rule_file_sha256"),
         ("test_files", "test_file_sha256"),
     ):
-        if sha_field not in val_meta:
-            continue
+        file_entries = val_meta[files_field]
         sha_entries = val_meta[sha_field]
-        if not isinstance(sha_entries, dict):
-            raise ValueError(f"invalid {sha_field} metadata")
-        file_entries = val_meta.get(files_field, {})
-        if isinstance(file_entries, dict) and set(file_entries.keys()) != set(sha_entries.keys()):
+        if set(file_entries.keys()) != set(sha_entries.keys()):
             return True
-        for file_path_str, expected_sha in sha_entries.items():
-            if not isinstance(file_path_str, str) or not isinstance(expected_sha, str):
-                raise ValueError(f"invalid {sha_field} entry")
-            p = _resolve_confined_candidate(file_path_str, norm_root)
-            if p is None or not p.exists():
+        for file_path_str, recorded_mtime_ns in file_entries.items():
+            expected_sha = sha_entries[file_path_str]
+            if (
+                not isinstance(file_path_str, str)
+                or type(recorded_mtime_ns) is not int
+                or not isinstance(expected_sha, str)
+            ):
                 return True
-            raw_yaml = confined.read_confined(norm_root, p, _MAX_YAML_FILE_BYTES)
+            p = _resolve_confined_candidate(file_path_str, norm_root)
+            if p is None:
+                return True
+            try:
+                entry_stat = confined.stat_confined(norm_root, p)
+            except FileNotFoundError:
+                return True
+            if entry_stat.st_mtime_ns != recorded_mtime_ns:
+                return True
+            try:
+                raw_yaml = confined.read_confined(norm_root, p, _MAX_YAML_FILE_BYTES)
+            except FileNotFoundError:
+                return True
             if hashlib.sha256(raw_yaml).hexdigest() != expected_sha:
                 return True
+
+    recorded_rule_keys = ast_workflow_rules._recorded_yaml_keys(val_meta["rule_files"], norm_root)
+    recorded_test_keys = ast_workflow_rules._recorded_yaml_keys(val_meta["test_files"], norm_root)
+    current_rule_keys = ast_workflow_rules._current_yaml_keys(norm_root, cached_rule_dirs)
+    current_test_keys = ast_workflow_rules._current_yaml_keys(norm_root, cached_test_dirs)
+    if (
+        recorded_rule_keys is None
+        or recorded_test_keys is None
+        or current_rule_keys is None
+        or current_test_keys is None
+        or recorded_rule_keys != current_rule_keys
+        or recorded_test_keys != current_test_keys
+    ):
+        return True
+
+    for dir_path_str, recorded_mtime_ns in val_meta["tree_dirs"].items():
+        if not isinstance(dir_path_str, str) or type(recorded_mtime_ns) is not int:
+            return True
+        p = _resolve_confined_candidate(dir_path_str, norm_root)
+        if p is None:
+            return True
+        if not p.exists() or p.is_symlink() or p.lstat().st_mtime_ns != recorded_mtime_ns:
+            return True
 
     return False
 

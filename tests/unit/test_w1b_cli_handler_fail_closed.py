@@ -145,20 +145,58 @@ def test_ast_cache_status_current_discloses_and_fails_safe(tmp_path: Path) -> No
     )
 
 
-def test_ast_cache_status_healthy_cache_is_unchanged(tmp_path: Path) -> None:
-    """Control: a healthy, parseable cache with no staleness triggers still reports
+def test_ast_cache_status_healthy_cache_is_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Control: a healthy, genuinely authenticated v4 cache with no staleness triggers reports
     stale=False and carries NO `stale_check_error` key -- the fix must not manufacture false
     staleness on the success path."""
+    import hashlib
+    import hmac
+    import os
+
+    from tensor_grep.cli import ast_workflows, doctor_ast
+
+    test_key = b"w1b-test-rust-domain-mac-key-012"
+    monkeypatch.setattr(
+        "tensor_grep.cli.symbols_cache_auth.load_rust_domain_mac_key",
+        lambda _root, _domain: test_key,
+    )
 
     ast_dir = tmp_path / ".tg_cache" / "ast"
     ast_dir.mkdir(parents=True)
     cache_file = ast_dir / "project_data_v6.json"
-    cache_file.write_text(json.dumps({"validation_metadata": {}}), encoding="utf-8")
     sgconfig = tmp_path / "sgconfig.yml"
-    sgconfig.write_text("nonsense: true\n", encoding="utf-8")
-    # sgconfig must not be newer than the cache for the "fresh" branch to be taken.
-    import os
+    sg_bytes = b"language: python\n"
+    sgconfig.write_bytes(sg_bytes)
+    rules_dir = tmp_path / "rules"
+    rules_dir.mkdir()
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
 
+    payload = {
+        "cache_schema_version": ast_workflows._PROJECT_DATA_CACHE_SCHEMA_VERSION,
+        "config_path": doctor_ast.clean_windows_extended_path(str(sgconfig.resolve())),
+        "config_sha256": hashlib.sha256(sg_bytes).hexdigest(),
+        "project_cfg": {
+            "ruleDirs": ["rules"],
+            "testDirs": ["tests"],
+            "language": "python",
+        },
+        "validation_metadata": {
+            "rule_files": {},
+            "test_files": {},
+            "tree_dirs": {},
+            "rule_file_sha256": {},
+            "test_file_sha256": {},
+        },
+    }
+    canonical_bytes = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    payload["cache_mac_hex"] = hmac.new(test_key, canonical_bytes, hashlib.sha256).hexdigest()
+
+    cache_file.write_text(json.dumps(payload), encoding="utf-8")
     cache_mtime = cache_file.stat().st_mtime
     os.utime(sgconfig, (cache_mtime - 10, cache_mtime - 10))
 
