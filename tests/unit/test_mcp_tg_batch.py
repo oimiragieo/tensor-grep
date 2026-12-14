@@ -1115,3 +1115,138 @@ def test_tg_batch_return_final_only_json_compaction_marks_batch_incomplete(
     payload = _payload(raw)
     assert payload["results"][0].get("result_incomplete") is True
     assert payload["result_incomplete"] is True
+
+
+def _run_clocked_dependent_batch(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    step1_duration: float,
+    step2_duration: float,
+    step1_error: dict[str, object] | None = None,
+    item_deadline: float = 5.0,
+    deadline: float = 30.0,
+) -> tuple[dict[str, object], list[tuple[str, float, float]], float]:
+    from tensor_grep.cli.mcp_batch_supervisor import WorkerRun
+
+    started = 100.0
+    clock = SimpleNamespace(now=started)
+    time_stub = SimpleNamespace(
+        monotonic=lambda: clock.now,
+        sleep=lambda seconds: setattr(clock, "now", clock.now + seconds),
+    )
+    observed: list[tuple[str, float, float]] = []
+
+    def fake_supervise(
+        item: dict[str, object],
+        common_path: str,
+        paths_defaulted: bool,
+        item_end: float,
+        cancel_event: threading.Event | None = None,
+    ) -> WorkerRun:
+        del common_path, paths_defaulted, cancel_event
+        item_id = str(item["id"])
+        kind = str(item["kind"])
+        observed.append((item_id, item_end, item_end - clock.now))
+        duration = step1_duration if item_id == "step1" else step2_duration
+        clock.now += duration
+        finished_at = clock.now
+        if item_id == "step1" and step1_error is not None:
+            envelope: dict[str, object] = {"id": item_id, "kind": kind, "error": step1_error}
+        else:
+            envelope = {
+                "id": item_id,
+                "kind": kind,
+                "result": {
+                    "pattern": item.get("pattern"),
+                    "matches": [{"text": "needle"}],
+                },
+            }
+        return WorkerRun(
+            exit_code=0,
+            output=json.dumps(envelope).encode("utf-8"),
+            diagnostics=b"",
+            diagnostics_truncated=False,
+            timed_out=finished_at >= item_end,
+            output_overflow=False,
+            input_too_large=False,
+            tree_reaped=True,
+            cleanup_failed=False,
+            finished_at=finished_at,
+        )
+
+    monkeypatch.setattr(mcp_batch_tools, "time", time_stub)
+    monkeypatch.setattr(mcp_batch_tools, "_supervise_item", fake_supervise)
+    payload = _payload(
+        mcp_batch_tools.run_tg_batch(
+            mcp_server,
+            [
+                {"id": "step1", "kind": "search", "pattern": "needle"},
+                {"id": "step2", "kind": "search", "pattern": "$prev.matches[0].text"},
+            ],
+            item_deadline=item_deadline,
+            deadline=deadline,
+        )
+    )
+    return payload, observed, started
+
+
+def test_tg_batch_dependent_item_deadline_includes_dependency_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload_a, observed_a, started_a = _run_clocked_dependent_batch(
+        monkeypatch,
+        step1_duration=4.0,
+        step2_duration=4.0,
+    )
+    assert observed_a == [
+        ("step1", started_a + 5.0, 5.0),
+        ("step2", started_a + 5.0, 1.0),
+    ]
+    assert payload_a["result_incomplete"] is True
+    assert "result" in payload_a["results"][0]
+    assert payload_a["results"][1]["error"]["code"] == "deadline_exceeded"
+
+    payload_b, observed_b, started_b = _run_clocked_dependent_batch(
+        monkeypatch,
+        step1_duration=5.5,
+        step2_duration=0.1,
+    )
+    assert observed_b == [("step1", started_b + 5.0, 5.0)]
+    assert payload_b["result_incomplete"] is True
+    assert payload_b["results"][0]["error"]["code"] == "deadline_exceeded"
+    assert payload_b["results"][1]["error"] == {
+        "code": "deadline_exceeded",
+        "message": "item deadline exceeded",
+    }
+
+
+def test_tg_batch_dependent_item_succeeds_within_admission_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload, observed, started = _run_clocked_dependent_batch(
+        monkeypatch,
+        step1_duration=1.0,
+        step2_duration=1.0,
+    )
+    assert observed == [
+        ("step1", started + 5.0, 5.0),
+        ("step2", started + 5.0, 4.0),
+    ]
+    assert payload["result_incomplete"] is False
+    assert payload["results"][0]["result"]["pattern"] == "needle"
+    assert payload["results"][1]["result"]["pattern"] == "needle"
+
+
+def test_tg_batch_failed_dependency_before_deadline_keeps_invalid_input(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload, observed, started = _run_clocked_dependent_batch(
+        monkeypatch,
+        step1_duration=0.5,
+        step2_duration=0.5,
+        step1_error={"code": "internal_error", "message": "boom"},
+    )
+    assert observed == [("step1", started + 5.0, 5.0)]
+    assert payload["result_incomplete"] is True
+    assert payload["results"][0]["error"] == {"code": "internal_error", "message": "boom"}
+    assert payload["results"][1]["error"]["code"] == "invalid_input"

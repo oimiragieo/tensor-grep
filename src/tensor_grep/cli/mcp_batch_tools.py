@@ -537,7 +537,9 @@ def run_tg_batch(
                 str(item["id"]), str(item["kind"]), "invalid_input", str(exc)
             )
             step_deps[idx] = set()
-    item_ends: dict[int, float] = {}
+    item_ends: dict[int, float] = {
+        idx: min(started + item_deadline, overall_end) for idx in range(len(items))
+    }
     held_slots: set[int] = set()
     slots = _BATCH_SLOTS
     executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="tg-mcp-batch-supervisor")
@@ -599,13 +601,34 @@ def run_tg_batch(
                 if index in queued_results:
                     next_to_schedule += 1
                     continue
+                item_end = item_ends[index]
+                now = time.monotonic()
+                if now >= overall_end:
+                    queued_results[index] = _error_item(
+                        str(items[index]["id"]),
+                        str(items[index]["kind"]),
+                        "deadline_exceeded",
+                        "overall batch deadline exceeded",
+                    )
+                    next_to_schedule += 1
+                    continue
+                if now >= item_end:
+                    queued_results[index] = _error_item(
+                        str(items[index]["id"]),
+                        str(items[index]["kind"]),
+                        "deadline_exceeded",
+                        "item deadline exceeded",
+                    )
+                    next_to_schedule += 1
+                    continue
                 deps = step_deps.get(index, set())
                 if any(dep >= next_to_consume for dep in deps):
                     waiting_future = futures.get(next_to_consume)
+                    wait_budget = min(0.05, max(0.0, item_end - now))
                     if waiting_future is not None and not waiting_future.done():
-                        wait({waiting_future}, timeout=0.05, return_when=FIRST_COMPLETED)
+                        wait({waiting_future}, timeout=wait_budget, return_when=FIRST_COMPLETED)
                     else:
-                        time.sleep(0.05)
+                        time.sleep(wait_budget)
                     continue
                 item = items[index]
                 if deps:
@@ -619,28 +642,6 @@ def run_tg_batch(
                         )
                         next_to_schedule += 1
                         continue
-                now = time.monotonic()
-                if index not in item_ends:
-                    item_ends[index] = min(now + item_deadline, overall_end)
-                item_end = item_ends[index]
-                if now >= overall_end:
-                    queued_results[index] = _error_item(
-                        str(item["id"]),
-                        str(item["kind"]),
-                        "deadline_exceeded",
-                        "overall batch deadline exceeded",
-                    )
-                    next_to_schedule += 1
-                    continue
-                if now >= item_end:
-                    queued_results[index] = _error_item(
-                        str(item["id"]),
-                        str(item["kind"]),
-                        "deadline_exceeded",
-                        "item deadline exceeded",
-                    )
-                    next_to_schedule += 1
-                    continue
                 if slots.acquire(blocking=False):
                     held_slots.add(index)
                     if time.monotonic() >= item_end:
