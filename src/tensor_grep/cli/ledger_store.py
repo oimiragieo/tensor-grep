@@ -23,6 +23,7 @@ import hmac
 import inspect
 import json
 import os
+import stat
 import tempfile
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass
@@ -31,14 +32,14 @@ from pathlib import Path, PurePosixPath
 from typing import Any, TypeGuard
 from uuid import uuid4
 
-from tensor_grep.cli._index_lock import atomic_write_bytes_confined, index_lock
+from tensor_grep.cli._index_lock import atomic_write_bytes_confined, dir_identity, index_lock
 from tensor_grep.cli.evidence_receipt import _repo_revision_identity
 from tensor_grep.cli.evidence_signing import receipt_digest, verify_receipt
 from tensor_grep.cli.ledger_revision import finding_revision_matches, ledger_revision_identity
 from tensor_grep.cli.session_root import require_existing_path
 from tensor_grep.cli.session_store import _resolve_literal_dir
 from tensor_grep.core.config import configured_positive_int
-from tensor_grep.io.confined import validate_confined_parent_prefix
+from tensor_grep.io import confined as _confined
 
 LEDGER_SCHEMA_VERSION = 1
 
@@ -259,13 +260,7 @@ def resolve_agent_id(explicit: str | None) -> str:
 
 
 def _dedupe_preserve_order(items: Iterable[str]) -> list[str]:
-    seen: set[str] = set()
-    ordered: list[str] = []
-    for item in items:
-        if item not in seen:
-            seen.add(item)
-            ordered.append(item)
-    return ordered
+    return list(dict.fromkeys(items))
 
 
 def _new_claim_id() -> str:
@@ -439,7 +434,7 @@ def _supports_kwarg(func: Any, name: str) -> bool:
 
 def _read_bounded_index_bytes(index_path: Path, *, root: Path | None, label: str) -> bytes:
     if root is not None:
-        validate_confined_parent_prefix(root, index_path)
+        _confined.validate_confined_parent_prefix(root, index_path)
     if os.path.lexists(index_path) and index_path.is_symlink():
         raise OSError(f"Refusing symlinked {label.lower()} path: {index_path}")
     try:
@@ -459,20 +454,23 @@ def _read_index_bytes(index_path: Path, *, root: Path | None = None) -> bytes:
     return _read_bounded_index_bytes(index_path, root=root, label="Claims index")
 
 
-def _load_index(root: Path) -> list[dict[str, Any]]:
-    index_path = _index_path(root)
-    raw = _read_index_bytes(index_path, root=root)
+def _parse_index_records(raw: bytes, *, index_path: Path, label: str) -> list[dict[str, Any]]:
     if not raw:
         return []
     try:
         payload = json.loads(raw.decode("utf-8"))
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise LedgerCorruptIndexError(
-            f"Claims index at {index_path} is not valid JSON: {exc}"
-        ) from exc
+        raise LedgerCorruptIndexError(f"{label} at {index_path} is not valid JSON: {exc}") from exc
     if not isinstance(payload, list):
-        raise LedgerCorruptIndexError(f"Claims index at {index_path} is not a JSON array")
+        raise LedgerCorruptIndexError(f"{label} at {index_path} is not a JSON array")
     return [entry for entry in payload if isinstance(entry, dict)]
+
+
+def _load_index(root: Path) -> list[dict[str, Any]]:
+    index_path = _index_path(root)
+    return _parse_index_records(
+        _read_index_bytes(index_path, root=root), index_path=index_path, label="Claims index"
+    )
 
 
 def _serialize_bounded_json(
@@ -519,14 +517,11 @@ def _prune_expired(records: list[dict[str, Any]], *, now: datetime) -> list[dict
     record) is dropped rather than kept forever -- consistent with the "a dead agent's claim
     just TTL-expires" design thesis: an unparseable expiry is treated the same as an already
     -expired one, not as an immortal one."""
-    live: list[dict[str, Any]] = []
-    for entry in records:
-        expires_at = _parse_iso(entry.get("expires_at"))
-        if expires_at is None:
-            continue
-        if expires_at > now:
-            live.append(entry)
-    return live
+    return [
+        entry
+        for entry in records
+        if (expires_at := _parse_iso(entry.get("expires_at"))) is not None and expires_at > now
+    ]
 
 
 def _evict_oldest_over_cap(
@@ -793,7 +788,7 @@ def release_claim(
     root = _ledger_physical_root(path)
     listed_scope = _normalize_scope(path, root)
     index_path = _index_path(root)
-    validate_confined_parent_prefix(root, index_path)
+    _confined.validate_confined_parent_prefix(root, index_path)
     if not index_path.exists():
         # Default-inert fast path: `index_lock` would create `.tensor-grep/ledger/claims/`.
         return _release_result([], [], listed_scope=listed_scope)
@@ -987,13 +982,6 @@ def _read_artifact_file_with_raw(path: Path) -> tuple[dict[str, Any], bytes]:
     return artifact, raw
 
 
-def _read_artifact_file(path: Path) -> dict[str, Any]:
-    """The caller-supplied `--receipt` file for `record_finding` -- a usage-time input, so
-    every failure is `LedgerArtifactError`."""
-    artifact, _ = _read_artifact_file_with_raw(path)
-    return artifact
-
-
 def _read_blob_artifact(blob_path: Path, finding_id: str) -> dict[str, Any]:
     """A previously-recorded blob read back at `find` time -- a store-integrity concern, so
     every failure is `LedgerIntegrityError` (never `LedgerArtifactError`, which is reserved for
@@ -1021,18 +1009,11 @@ def _read_findings_index_bytes(index_path: Path, *, root: Path | None = None) ->
 
 def _load_findings_index(root: Path) -> list[dict[str, Any]]:
     index_path = _findings_index_path(root)
-    raw = _read_findings_index_bytes(index_path, root=root)
-    if not raw:
-        return []
-    try:
-        payload = json.loads(raw.decode("utf-8"))
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise LedgerCorruptIndexError(
-            f"Findings index at {index_path} is not valid JSON: {exc}"
-        ) from exc
-    if not isinstance(payload, list):
-        raise LedgerCorruptIndexError(f"Findings index at {index_path} is not a JSON array")
-    return [entry for entry in payload if isinstance(entry, dict)]
+    return _parse_index_records(
+        _read_findings_index_bytes(index_path, root=root),
+        index_path=index_path,
+        label="Findings index",
+    )
 
 
 def _write_findings_index(
@@ -1064,18 +1045,12 @@ def _publish_findings_index(
     parent_fd: int | None,
     after_publish: Callable[[], None],
 ) -> None:
-    supports_parent = _supports_kwarg(_write_findings_index, "parent_fd")
-    supports_after = _supports_kwarg(_write_findings_index, "after_publish")
-    if supports_parent and supports_after:
-        _write_findings_index(
-            root, records, encoded=encoded, parent_fd=parent_fd, after_publish=after_publish
-        )
-    elif supports_parent:
-        _write_findings_index(root, records, encoded=encoded, parent_fd=parent_fd)
-    elif supports_after:
-        _write_findings_index(root, records, encoded=encoded, after_publish=after_publish)
-    else:
-        _write_findings_index(root, records, encoded=encoded)
+    kwargs: dict[str, Any] = {"encoded": encoded}
+    if _supports_kwarg(_write_findings_index, "parent_fd"):
+        kwargs["parent_fd"] = parent_fd
+    if _supports_kwarg(_write_findings_index, "after_publish"):
+        kwargs["after_publish"] = after_publish
+    _write_findings_index(root, records, **kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -1319,56 +1294,93 @@ def record_finding(
             error_cls=LedgerIndexTooLargeError,
         )
         blob_path = _blob_path(root, artifact_sha256)
-        validate_confined_parent_prefix(root, blob_path)
-        if os.path.lexists(blob_path) and blob_path.is_symlink():
-            raise OSError(f"Refusing symlinked blob path: {blob_path}")
-        blob_existed_before = os.path.lexists(blob_path)
-        blob_published = False
+        _confined.validate_confined_parent_prefix(root, blob_path)
+        _confined.prepare_directory(root, blob_path.parent)
+        with _confined.pin_confined_directory(root, blob_path.parent) as bfd:
+            if bfd is not None:
+                pstat = os.fstat(bfd)
+                bpid = (pstat.st_dev, pstat.st_ino)
+                try:
+                    lstat = os.stat(blob_path.name, dir_fd=bfd, follow_symlinks=False)
+                    blob_existed_before = True
+                    if stat.S_ISLNK(lstat.st_mode):
+                        raise OSError(f"Refusing symlinked blob path: {blob_path}")
+                except FileNotFoundError:
+                    blob_existed_before = False
+            else:
+                bpid = dir_identity(blob_path.parent)
+                blob_existed_before = os.path.lexists(blob_path)
+                if blob_existed_before and blob_path.is_symlink():
+                    raise OSError(f"Refusing symlinked blob path: {blob_path}")
+            blob_published, index_published = False, False
+            blob_id: tuple[int, int] | None = None
 
-        def _mark_blob_published() -> None:
-            nonlocal blob_published
-            blob_published = True
+            def _record_blob_identity(descriptor: int, _temp_path: Path) -> None:
+                nonlocal blob_id
+                st = os.fstat(descriptor)
+                blob_id = (st.st_dev, st.st_ino)
 
-        if not blob_existed_before:
+            def _mark_blob_published() -> None:
+                nonlocal blob_published
+                blob_published = True
+
+            def _rollback_owned_blob() -> None:
+                if not blob_published or blob_id is None:
+                    return
+                with contextlib.suppress(OSError):
+                    if bfd is not None:
+                        _confined.unlink_confined_at(bfd, blob_path.name, blob_path, blob_id)
+                    else:
+                        _confined.unlink_confined(
+                            root,
+                            blob_path,
+                            expected_parent_identity=bpid,
+                            expected_file_identity=blob_id,
+                        )
+
+            if not blob_existed_before:
+                try:
+                    pub_id = atomic_write_bytes_confined(
+                        root,
+                        blob_path,
+                        raw_bytes,
+                        replace=False,
+                        parent_fd=bfd,
+                        expected_parent_identity=bpid,
+                        temp_ready=_record_blob_identity,
+                        after_publish=_mark_blob_published,
+                    )
+                    if isinstance(pub_id, tuple) and len(pub_id) == 2:
+                        blob_id = pub_id
+                except BaseException:
+                    _rollback_owned_blob()
+                    raise
+
+            def _mark_index_published() -> None:
+                nonlocal index_published
+                index_published = True
+
             try:
-                atomic_write_bytes_confined(
-                    root, blob_path, raw_bytes, after_publish=_mark_blob_published
+                _publish_findings_index(
+                    root,
+                    live,
+                    encoded=index_bytes,
+                    parent_fd=parent_fd,
+                    after_publish=_mark_index_published,
                 )
             except BaseException:
-                if blob_published or os.path.lexists(blob_path):
-                    with contextlib.suppress(OSError):
-                        blob_path.unlink(missing_ok=True)
+                if blob_published and not index_published:
+                    try:
+                        proven_unpublished = (
+                            _read_findings_index_bytes(index_path, root=root) != index_bytes
+                        )
+                    except FileNotFoundError:
+                        proven_unpublished = True
+                    except (OSError, LedgerIndexTooLargeError):
+                        proven_unpublished = False
+                    if proven_unpublished:
+                        _rollback_owned_blob()
                 raise
-
-        index_published = False
-
-        def _mark_index_published() -> None:
-            nonlocal index_published
-            index_published = True
-
-        try:
-            _publish_findings_index(
-                root,
-                live,
-                encoded=index_bytes,
-                parent_fd=parent_fd,
-                after_publish=_mark_index_published,
-            )
-        except BaseException:
-            if blob_published and not index_published:
-                proven_unpublished = False
-                try:
-                    proven_unpublished = (
-                        _read_findings_index_bytes(index_path, root=root) != index_bytes
-                    )
-                except FileNotFoundError:
-                    proven_unpublished = True
-                except (OSError, LedgerIndexTooLargeError):
-                    proven_unpublished = False
-                if proven_unpublished:
-                    with contextlib.suppress(OSError):
-                        blob_path.unlink(missing_ok=True)
-            raise
         _gc_orphaned_blobs(root, live)
 
     return {"finding": record.to_dict()}

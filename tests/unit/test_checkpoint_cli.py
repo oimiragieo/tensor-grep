@@ -1501,3 +1501,103 @@ def test_rebuild_missing_index_does_not_overwrite_index_created_before_lock_acqu
     assert not worker.is_alive()
     assert not worker_errors
     assert [r.checkpoint_id for r in checkpoint_store._load_index(root)] == [ckpt_2.checkpoint_id]
+
+
+@requires_checkpoint_creation
+@pytest.mark.parametrize(
+    ("payload", "max_bytes"),
+    [
+        (b"{bad", None),
+        (b"\xff\xfe", None),
+        (b"{}", None),
+        (b'["ckpt-1","ckpt-2","ckpt-3","ckpt-4"]', 32),
+    ],
+)
+def test_missing_index_rebuild_fails_closed_on_corrupt_or_oversized_evicted_tombstone(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    payload: bytes,
+    max_bytes: int | None,
+) -> None:
+    from tensor_grep.cli import checkpoint_retention, checkpoint_store
+
+    monkeypatch.setenv("TG_CHECKPOINT_MAX", "1")
+    root = tmp_path / "project"
+    root.mkdir()
+    sample = root / "sample.py"
+    sample.write_text("v1 = 1\n", encoding="utf-8")
+
+    ckpt_1 = checkpoint_store.create_checkpoint(str(root))
+    time.sleep(0.02)
+    sample.write_text("v2 = 2\n", encoding="utf-8")
+    checkpoint_store.create_checkpoint(str(root))
+
+    checkpoint_store._index_path(root).unlink()
+    tombstone_path = (
+        checkpoint_store._checkpoint_storage_dir(root)
+        / checkpoint_retention._EVICTED_TOMBSTONE_FILE
+    )
+    tombstone_path.write_bytes(payload)
+    if max_bytes is not None:
+        monkeypatch.setattr(checkpoint_retention, "_MAX_TOMBSTONE_BYTES", max_bytes)
+
+    rebuilt = checkpoint_store._rebuild_index_from_checkpoint_metadata(root)
+
+    assert rebuilt is None
+    assert not checkpoint_store._index_path(root).exists()
+    assert ckpt_1.checkpoint_id not in {r.checkpoint_id for r in checkpoint_store._load_index(root)}
+
+
+@requires_checkpoint_creation
+def test_tombstone_size_limit_aborts_before_exposing_pruned_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensor_grep.cli import checkpoint_retention, checkpoint_store
+
+    monkeypatch.setenv("TG_CHECKPOINT_MAX", "1")
+    root = tmp_path / "project"
+    root.mkdir()
+    sample = root / "sample.py"
+    sample.write_text("v1 = 1\n", encoding="utf-8")
+
+    ckpt_1 = checkpoint_store.create_checkpoint(str(root))
+    initial_index_bytes = checkpoint_store._index_path(root).read_bytes()
+
+    monkeypatch.setattr(checkpoint_retention, "_MAX_TOMBSTONE_BYTES", 16)
+    time.sleep(0.02)
+    sample.write_text("v2 = 2\n", encoding="utf-8")
+
+    with pytest.raises(checkpoint_store.CheckpointCorruptError):
+        checkpoint_store.create_checkpoint(str(root))
+
+    assert checkpoint_store._index_path(root).read_bytes() == initial_index_bytes
+    assert [r.checkpoint_id for r in checkpoint_store._load_index(root)] == [ckpt_1.checkpoint_id]
+
+
+@requires_checkpoint_creation
+def test_tombstone_write_failure_aborts_before_exposing_pruned_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensor_grep.cli import checkpoint_retention, checkpoint_store
+
+    monkeypatch.setenv("TG_CHECKPOINT_MAX", "1")
+    root = tmp_path / "project"
+    root.mkdir()
+    sample = root / "sample.py"
+    sample.write_text("v1 = 1\n", encoding="utf-8")
+
+    ckpt_1 = checkpoint_store.create_checkpoint(str(root))
+    initial_index_bytes = checkpoint_store._index_path(root).read_bytes()
+
+    def _fail_tombstone(*args: object, **kwargs: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(checkpoint_retention, "record_evicted_checkpoint_ids", _fail_tombstone)
+    time.sleep(0.02)
+    sample.write_text("v2 = 2\n", encoding="utf-8")
+
+    with pytest.raises(OSError, match="disk full"):
+        checkpoint_store.create_checkpoint(str(root))
+
+    assert checkpoint_store._index_path(root).read_bytes() == initial_index_bytes
+    assert [r.checkpoint_id for r in checkpoint_store._load_index(root)] == [ckpt_1.checkpoint_id]

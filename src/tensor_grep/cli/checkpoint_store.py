@@ -636,7 +636,10 @@ def _rebuild_index_from_checkpoint_metadata(root: Path) -> Path | None:
     storage_dir = _checkpoint_storage_dir(root)
     if not storage_dir.exists():
         return None
-    evicted_ids = load_evicted_checkpoint_ids(root)
+    try:
+        evicted_ids = load_evicted_checkpoint_ids(root)
+    except CheckpointCorruptError:
+        return None
     records: list[CheckpointRecord] = []
     for metadata_path in sorted(storage_dir.glob(f"*/{_METADATA_FILE}")):
         if not is_confined_metadata_entry(metadata_path):

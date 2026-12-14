@@ -171,9 +171,9 @@ def create_checkpoint_with_owner(
             evicted_ids = [
                 r.checkpoint_id for r in all_records if r.checkpoint_id not in retained_ids
             ]
-            store._write_index(root, records, owner=owner)
             if evicted_ids:
                 record_evicted_checkpoint_ids(root, evicted_ids, parent_fd=parent_fd)
+            store._write_index(root, records, owner=owner)
     except BaseException as exc:
         if owner.created_paths:
             retained = owner.created_paths[0]

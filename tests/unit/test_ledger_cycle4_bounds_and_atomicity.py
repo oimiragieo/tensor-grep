@@ -421,6 +421,10 @@ def test_record_finding_post_publish_blob_error_cleans_up_orphan_blob(
     def _fail_after_blob_publish(*args: object, **kwargs: object) -> tuple[int, int]:
         blob_path.parent.mkdir(parents=True, exist_ok=True)
         blob_path.write_bytes(artifact_path.read_bytes())
+        temp_ready = kwargs.get("temp_ready")
+        if callable(temp_ready):
+            with blob_path.open("rb") as handle:
+                temp_ready(handle.fileno(), blob_path)
         after_publish = kwargs.get("after_publish")
         if callable(after_publish):
             after_publish()
@@ -486,3 +490,98 @@ def test_record_finding_preserves_new_finding_when_existing_entries_have_future_
     found = ledger_store.find_findings(str(root), symbol="current_finding")
     assert found["count"] == 1
     assert found["findings"][0]["finding_id"] == new_finding_id
+
+
+def test_record_finding_rollback_refuses_swapped_parent_junction_or_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _make_project(tmp_path, "swapped_parent_rollback")
+    payload = {"symbol": "swapped_parent", "ok": True}
+    artifact_path = tmp_path / "artifact.json"
+    artifact_path.write_text(json.dumps(payload), encoding="utf-8")
+    expected_sha = receipt_digest(payload)
+
+    outside = tmp_path / "outside_blobs"
+    outside.mkdir()
+    decoy = outside / f"{expected_sha}.json"
+    decoy_bytes = b'{"decoy": true}'
+    decoy.write_bytes(decoy_bytes)
+
+    blobs_dir = _findings_blobs_dir(root)
+    displaced = tmp_path / "displaced_blobs"
+
+    def _swap_parent_and_fail(
+        r: Path, records: list[dict[str, object]], *, encoded: bytes | None = None
+    ) -> None:
+        blobs_dir.rename(displaced)
+        _create_dir_link(outside, blobs_dir)
+        raise OSError("disk full")
+
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(ledger_store, "_write_findings_index", _swap_parent_and_fail)
+            with pytest.raises(OSError):
+                ledger_store.record_finding(str(root), receipt_path=str(artifact_path))
+
+        assert decoy.exists()
+        assert decoy.read_bytes() == decoy_bytes
+    finally:
+        if blobs_dir.is_symlink() or (os.path.lexists(blobs_dir) and displaced.exists()):
+            _remove_dir_link(blobs_dir)
+
+
+def test_record_finding_rollback_refuses_foreign_leaf_swap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _make_project(tmp_path, "foreign_leaf_rollback")
+    payload = {"symbol": "foreign_leaf", "ok": True}
+    artifact_path = tmp_path / "artifact.json"
+    artifact_path.write_text(json.dumps(payload), encoding="utf-8")
+    expected_sha = receipt_digest(payload)
+    blob_path = _findings_blobs_dir(root) / f"{expected_sha}.json"
+    foreign_bytes = b'{"foreign": true}'
+
+    def _replace_leaf_and_fail(
+        r: Path, records: list[dict[str, object]], *, encoded: bytes | None = None
+    ) -> None:
+        foreign_tmp = blob_path.with_name("foreign.tmp")
+        foreign_tmp.write_bytes(foreign_bytes)
+        foreign_tmp.replace(blob_path)
+        raise OSError("disk full")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ledger_store, "_write_findings_index", _replace_leaf_and_fail)
+        with pytest.raises(OSError, match="disk full"):
+            ledger_store.record_finding(str(root), receipt_path=str(artifact_path))
+
+    assert blob_path.exists()
+    assert blob_path.read_bytes() == foreign_bytes
+
+
+def test_record_finding_does_not_delete_foreign_leaf_appearing_before_blob_publish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _make_project(tmp_path, "foreign_leaf_before_publish")
+    payload = {"symbol": "race_before_publish", "ok": True}
+    artifact_path = tmp_path / "artifact.json"
+    artifact_path.write_text(json.dumps(payload), encoding="utf-8")
+    expected_sha = receipt_digest(payload)
+    blob_path = _findings_blobs_dir(root) / f"{expected_sha}.json"
+    foreign_bytes = b'{"foreign_preexisting": true}'
+    real_atomic_write = ledger_store.atomic_write_bytes_confined
+
+    def _race_foreign_leaf_before_publish(
+        r: Path, path: Path, data: bytes, **kwargs: object
+    ) -> tuple[int, int]:
+        if path == blob_path:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(foreign_bytes)
+        return real_atomic_write(r, path, data, **kwargs)  # type: ignore[arg-type]
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ledger_store, "atomic_write_bytes_confined", _race_foreign_leaf_before_publish)
+        with pytest.raises(FileExistsError):
+            ledger_store.record_finding(str(root), receipt_path=str(artifact_path))
+
+    assert blob_path.exists()
+    assert blob_path.read_bytes() == foreign_bytes
