@@ -956,3 +956,114 @@ def test_serve_response_cache_hits_on_omitted_and_explicit_default_max_repo_file
         "miss",
         "hit",
     ]
+
+
+def _assert_incomplete_response_not_cached(
+    tmp_path: Path,
+    monkeypatch,
+    *,
+    command: str,
+    builder_name: str,
+    incomplete_flag: str,
+    extra_incomplete_fields: dict[str, object] | None = None,
+) -> None:
+    project = _build_project(
+        tmp_path / f"project_{incomplete_flag}_{command}",
+        "payments",
+        "create_invoice",
+    )
+    session_id = session_store.open_session(str(project)).session_id
+    calls = {"count": 0}
+
+    def _fake_builder(*_args: object, **_kwargs: object) -> dict[str, object]:
+        calls["count"] += 1
+        if calls["count"] == 1:
+            payload: dict[str, object] = {
+                "version": 1,
+                "query": "create_invoice",
+                incomplete_flag: True,
+                "rendered_context": "incomplete",
+            }
+            if extra_incomplete_fields:
+                payload.update(extra_incomplete_fields)
+            return payload
+        return {
+            "version": 1,
+            "query": "create_invoice",
+            incomplete_flag: False,
+            "rendered_context": "complete",
+        }
+
+    monkeypatch.setattr(session_store, builder_name, _fake_builder)
+
+    request_line = json.dumps({"command": command, "query": "create_invoice"})
+    stdout = StringIO()
+    served = session_store.serve_session_stream(
+        session_id,
+        str(project),
+        input_stream=StringIO("\n".join([request_line, request_line, request_line]) + "\n"),
+        output_stream=stdout,
+    )
+
+    responses = [json.loads(line) for line in stdout.getvalue().splitlines() if line.strip()]
+    assert served == 3
+    assert len(responses) == 3
+    assert calls["count"] == 2
+    assert responses[0][incomplete_flag] is True
+    assert responses[0]["serve_response_cache"]["status"] == "miss"
+    assert responses[0]["serve_response_cache"]["entries"] == 0
+    assert responses[1][incomplete_flag] is False
+    assert responses[1]["rendered_context"] == "complete"
+    assert responses[1]["serve_response_cache"]["status"] == "miss"
+    assert responses[1]["serve_response_cache"]["entries"] == 1
+    assert responses[2][incomplete_flag] is False
+    assert responses[2]["rendered_context"] == "complete"
+    assert responses[2]["serve_response_cache"]["status"] == "hit"
+    assert responses[2]["serve_response_cache"]["entries"] == 1
+
+
+@pytest.mark.parametrize(
+    ("command", "builder_name"),
+    [
+        ("context_render", "build_context_render_from_map"),
+        ("context_edit_plan", "build_context_edit_plan_from_map"),
+    ],
+)
+def test_serve_session_stream_does_not_cache_partial_deadline_context_response(
+    tmp_path: Path,
+    monkeypatch,
+    command: str,
+    builder_name: str,
+) -> None:
+    _assert_incomplete_response_not_cached(
+        tmp_path,
+        monkeypatch,
+        command=command,
+        builder_name=builder_name,
+        incomplete_flag="partial",
+        extra_incomplete_fields={"partial_reason": "deadline"},
+    )
+
+
+@pytest.mark.parametrize("incomplete_flag", ["deadline_exceeded", "result_incomplete"])
+@pytest.mark.parametrize(
+    ("command", "builder_name"),
+    [
+        ("context_render", "build_context_render_from_map"),
+        ("context_edit_plan", "build_context_edit_plan_from_map"),
+    ],
+)
+def test_serve_session_stream_does_not_cache_deadline_exceeded_or_result_incomplete_response(
+    tmp_path: Path,
+    monkeypatch,
+    incomplete_flag: str,
+    command: str,
+    builder_name: str,
+) -> None:
+    _assert_incomplete_response_not_cached(
+        tmp_path,
+        monkeypatch,
+        command=command,
+        builder_name=builder_name,
+        incomplete_flag=incomplete_flag,
+    )

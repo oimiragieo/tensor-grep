@@ -724,7 +724,12 @@ def serve_session_stream(
                                 payload=payload,
                                 deadline_monotonic=request_deadline,
                             )
-                            response_cache.put(response_cache_key, response)
+                            if (
+                                not response.get("partial")
+                                and not response.get("deadline_exceeded")
+                                and not response.get("result_incomplete")
+                            ):
+                                response_cache.put(response_cache_key, response)
                             response_cache_status = "miss"
                     else:
                         response = session_store.serve_session_request(
