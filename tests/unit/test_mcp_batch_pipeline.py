@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import subprocess
 import threading
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -282,10 +285,12 @@ def test_tg_batch_return_final_only_compacts_final_capsule(
         return_final_only=True,
     )
     payload = json.loads(raw)
-    assert payload["result_incomplete"] is False
+    assert payload["result_incomplete"] is True
     assert len(payload["results"]) == 1
     assert payload["results"][0]["id"] == "s1"
+    assert payload["results"][0]["result_incomplete"] is True
     final_res = payload["results"][0]["result"]
+    assert final_res["compact_truncated"] is True
     assert final_res["primary_target"]["file"] == "src/app.py"
     assert "coverage" not in final_res
 
@@ -520,3 +525,500 @@ def test_tg_batch_return_final_only_non_ascii_and_long_id_under_4000_bytes(
     )
     assert len(raw.encode("utf-8")) <= 4000
     assert "error" not in json.loads(raw)["results"][0]
+
+
+def test_tg_batch_search_context_with_max_results_one_keeps_actual_match(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensor_grep.backends.ripgrep_backend import RipgrepBackend
+
+    if not RipgrepBackend().is_available():
+        pytest.skip("rg binary not installed")
+
+    sample = tmp_path / "sample.txt"
+    sample.write_text("before\nneedle\nafter\n", encoding="utf-8")
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+
+    raw = mcp_batch_tools.run_tg_batch(
+        mcp_server,
+        [
+            {
+                "id": "json_ctx",
+                "kind": "search",
+                "pattern": "needle",
+                "path": str(sample),
+                "context": 1,
+                "max_results": 1,
+                "structured_json": True,
+            },
+            {
+                "id": "plain_ctx",
+                "kind": "search",
+                "pattern": "needle",
+                "path": str(sample),
+                "context": 1,
+                "max_results": 1,
+                "structured_json": False,
+            },
+        ],
+        path=str(tmp_path),
+    )
+    payload = json.loads(raw)
+    assert payload["result_incomplete"] is False
+    json_item = payload["results"][0]["result"]
+    assert json_item["total_matches"] == 1
+    assert json_item["rendered_match_count"] == 1
+    assert json_item["omitted_matches"] == 0
+    assert json_item["truncated"] is False
+    needle_rows = [row for row in json_item["matches"] if row["text"] == "needle"]
+    context_rows = [row for row in json_item["matches"] if row["text"] in {"before", "after"}]
+    assert len(needle_rows) == 1
+    assert "kind" not in needle_rows[0]
+    assert len(context_rows) == 2
+    assert all(row.get("kind") == "context" for row in context_rows)
+
+    plain_item = payload["results"][1]["result"]
+    assert "  2: needle" in plain_item
+    assert "  1- before" in plain_item
+    assert "  3- after" in plain_item
+    assert "output truncated" not in plain_item
+
+
+def test_tg_batch_plain_empty_and_count_timeouts_mark_item_and_batch_incomplete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensor_grep.backends import ripgrep_backend as rg_mod
+    from tensor_grep.backends.ripgrep_backend import RipgrepBackend
+
+    sample = tmp_path / "sample.txt"
+    sample.write_text("needle\n", encoding="utf-8")
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+
+    backend = RipgrepBackend()
+    monkeypatch.setattr(backend, "_get_binary_name", lambda: "rg")
+
+    def fake_run_subprocess(cmd, **_kwargs):
+        if "timeout_empty" in cmd:
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=1.0, output=b"")
+        if "timeout_count_zero" in cmd:
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=1.0, output=b"")
+        if "timeout_count_one" in cmd:
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=1.0, output=b"1\n")
+        return subprocess.CompletedProcess(args=cmd, returncode=1, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(rg_mod, "run_subprocess", fake_run_subprocess)
+
+    pipeline = MagicMock()
+    pipeline.get_backend.return_value = backend
+    pipeline.selected_backend_name = "RipgrepBackend"
+    pipeline.selected_backend_reason = "rg_json"
+    pipeline.fallback_reason = None
+    pipeline.selected_gpu_device_ids = []
+    pipeline.selected_gpu_chunk_plan_mb = []
+    monkeypatch.setattr(mcp_server, "Pipeline", lambda **_kwargs: pipeline)
+
+    def fake_worker(request: dict[str, object], item_end: float, cancel_event=None) -> WorkerRun:
+        del item_end, cancel_event
+        item = dict(request["item"])  # type: ignore[arg-type]
+        return _make_worker_run(mcp_batch_tools._run_item(mcp_server, item, str(request["path"])))
+
+    @contextlib.contextmanager
+    def fake_parent_admission():
+        yield lambda: None
+
+    monkeypatch.setattr(mcp_batch_tools, "snapshot_admission", fake_parent_admission)
+    monkeypatch.setattr(mcp_batch_tools, "run_contained_worker", fake_worker)
+
+    timeout_payload = json.loads(
+        mcp_batch_tools.run_tg_batch(
+            mcp_server,
+            [
+                {
+                    "id": "empty_timeout",
+                    "kind": "search",
+                    "pattern": "timeout_empty",
+                    "path": str(sample),
+                    "structured_json": False,
+                    "count_matches": False,
+                },
+                {
+                    "id": "count_zero_timeout",
+                    "kind": "search",
+                    "pattern": "timeout_count_zero",
+                    "path": str(sample),
+                    "structured_json": False,
+                    "count_matches": True,
+                },
+                {
+                    "id": "count_one_timeout",
+                    "kind": "search",
+                    "pattern": "timeout_count_one",
+                    "path": str(sample),
+                    "structured_json": False,
+                    "count_matches": True,
+                },
+            ],
+            path=str(tmp_path),
+        )
+    )
+    assert timeout_payload["result_incomplete"] is True
+    for item_result in timeout_payload["results"]:
+        assert item_result.get("result_incomplete") is True
+    assert "timeout and was stopped" in timeout_payload["results"][0]["result"]
+    assert (
+        "rg count search timed out; returning the partial tally"
+        in timeout_payload["results"][1]["result"]
+    )
+    assert (
+        "rg count search timed out; returning the partial tally"
+        in timeout_payload["results"][2]["result"]
+    )
+
+    clean_payload = json.loads(
+        mcp_batch_tools.run_tg_batch(
+            mcp_server,
+            [
+                {
+                    "id": "clean_miss",
+                    "kind": "search",
+                    "pattern": "clean_miss",
+                    "path": str(sample),
+                    "structured_json": False,
+                    "count_matches": False,
+                }
+            ],
+            path=str(tmp_path),
+        )
+    )
+    assert clean_payload["result_incomplete"] is False
+    assert clean_payload["results"][0].get("result_incomplete") is not True
+    assert clean_payload["results"][0]["result"].startswith(
+        f"No matches found for 'clean_miss' in {sample}."
+    )
+
+
+def _stub_pipeline_search(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    search_fn,
+) -> None:
+    from tensor_grep.backends.ripgrep_backend import RipgrepBackend
+
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    backend = RipgrepBackend()
+    monkeypatch.setattr(backend, "_get_binary_name", lambda: "rg")
+    monkeypatch.setattr(backend, "search", search_fn)
+
+    pipeline = MagicMock()
+    pipeline.get_backend.return_value = backend
+    pipeline.selected_backend_name = "RipgrepBackend"
+    pipeline.selected_backend_reason = "rg_json"
+    pipeline.fallback_reason = None
+    pipeline.selected_gpu_device_ids = []
+    pipeline.selected_gpu_chunk_plan_mb = []
+    monkeypatch.setattr(mcp_server, "Pipeline", lambda **_kwargs: pipeline)
+
+    @contextlib.contextmanager
+    def fake_parent_admission():
+        yield lambda: None
+
+    monkeypatch.setattr(mcp_batch_tools, "snapshot_admission", fake_parent_admission)
+    monkeypatch.setattr(
+        mcp_batch_tools,
+        "run_contained_worker",
+        lambda request, _end, cancel_event=None: _make_worker_run(
+            mcp_batch_tools._run_item(
+                mcp_server,
+                dict(request["item"]),
+                str(request["path"]),  # type: ignore[arg-type]
+            )
+        ),
+    )
+
+
+def test_plain_search_max_results_zero_reports_truncation_not_counts_and_marks_batch_incomplete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensor_grep.backends.ripgrep_backend import RipgrepBackend
+    from tensor_grep.cli import mcp_search_bounds
+    from tensor_grep.core.result import SearchResult
+
+    sample = tmp_path / "two_hits.txt"
+    sample.write_text("needle one\nneedle two\n", encoding="utf-8")
+    ndjson = "\n".join([
+        json.dumps({
+            "type": "match",
+            "data": {
+                "path": {"text": str(sample)},
+                "lines": {"text": "needle one\n"},
+                "line_number": 1,
+                "submatches": [{"match": {"text": "needle"}, "start": 0, "end": 6}],
+            },
+        }),
+        json.dumps({
+            "type": "match",
+            "data": {
+                "path": {"text": str(sample)},
+                "lines": {"text": "needle two\n"},
+                "line_number": 2,
+                "submatches": [{"match": {"text": "needle"}, "start": 0, "end": 6}],
+            },
+        }),
+    ])
+    matches, files, counts, total = RipgrepBackend._parse_ndjson_matches(ndjson, str(sample))
+    _stub_pipeline_search(
+        tmp_path,
+        monkeypatch,
+        lambda *_args, **_kwargs: SearchResult(
+            matches=matches,
+            matched_file_paths=files,
+            match_counts_by_file=counts,
+            total_files=len(files),
+            total_matches=total,
+            routing_backend="RipgrepBackend",
+            routing_reason="rg_json",
+        ),
+    )
+
+    out = mcp_server.tg_search(
+        pattern="needle",
+        path=str(sample),
+        max_results=0,
+        structured_json=False,
+    )
+    assert "count=" not in out
+    assert "... output truncated to 0 results" in out
+    assert mcp_search_bounds.mcp_plain_search_output_is_incomplete(out) is True
+
+    payload = json.loads(
+        mcp_batch_tools.run_tg_batch(
+            mcp_server,
+            [
+                {
+                    "id": "zero_max",
+                    "kind": "search",
+                    "pattern": "needle",
+                    "path": str(sample),
+                    "max_results": 0,
+                    "structured_json": False,
+                }
+            ],
+            path=str(tmp_path),
+        )
+    )
+    assert payload["result_incomplete"] is True
+    assert payload["results"][0]["result_incomplete"] is True
+
+
+def test_plain_search_clean_file_containing_incompleteness_phrases_is_not_marked_incomplete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensor_grep.backends.ripgrep_backend import RipgrepBackend
+    from tensor_grep.cli import mcp_search_bounds
+    from tensor_grep.core.result import SearchResult
+
+    clean_phrases = tmp_path / "phrases.txt"
+    clean_phrases.write_text(
+        "Search result is incomplete\ntimeout and was stopped\nresult_incomplete = True\n",
+        encoding="utf-8",
+    )
+    named_file = tmp_path / "result_incomplete.py"
+    named_file.write_text("needle\n", encoding="utf-8")
+
+    phrases_ndjson = "\n".join([
+        json.dumps({
+            "type": "match",
+            "data": {
+                "path": {"text": str(clean_phrases)},
+                "lines": {"text": f"{line}\n"},
+                "line_number": idx,
+                "submatches": [{"match": {"text": line}, "start": 0, "end": len(line)}],
+            },
+        })
+        for idx, line in enumerate(
+            [
+                "Search result is incomplete",
+                "timeout and was stopped",
+                "result_incomplete = True",
+            ],
+            start=1,
+        )
+    ])
+    named_ndjson = json.dumps({
+        "type": "match",
+        "data": {
+            "path": {"text": str(named_file)},
+            "lines": {"text": "needle\n"},
+            "line_number": 1,
+            "submatches": [{"match": {"text": "needle"}, "start": 0, "end": 6}],
+        },
+    })
+
+    def fake_search(path, pattern, **_kwargs):
+        if pattern == "Search result is incomplete" and Path(path).name == "result_incomplete.py":
+            return SearchResult(
+                matches=[],
+                matched_file_paths=[],
+                match_counts_by_file={},
+                total_files=0,
+                total_matches=0,
+                routing_backend="RipgrepBackend",
+                routing_reason="rg_json",
+            )
+        if Path(path).name == "phrases.txt":
+            matches, files, counts, total = RipgrepBackend._parse_ndjson_matches(
+                phrases_ndjson, path
+            )
+        else:
+            matches, files, counts, total = RipgrepBackend._parse_ndjson_matches(named_ndjson, path)
+        return SearchResult(
+            matches=matches,
+            matched_file_paths=files,
+            match_counts_by_file=counts,
+            total_files=len(files),
+            total_matches=total,
+            routing_backend="RipgrepBackend",
+            routing_reason="rg_json",
+        )
+
+    _stub_pipeline_search(tmp_path, monkeypatch, fake_search)
+
+    out_phrases = mcp_server.tg_search(
+        pattern="incomplete",
+        path=str(clean_phrases),
+        structured_json=False,
+    )
+    assert mcp_search_bounds.mcp_plain_search_output_is_incomplete(out_phrases) is False
+
+    out_named = mcp_server.tg_search(
+        pattern="needle",
+        path=str(named_file),
+        structured_json=False,
+    )
+    assert mcp_search_bounds.mcp_plain_search_output_is_incomplete(out_named) is False
+
+    out_zero = mcp_server.tg_search(
+        pattern="Search result is incomplete",
+        path=str(named_file),
+        structured_json=False,
+    )
+    assert mcp_search_bounds.mcp_plain_search_output_is_incomplete(out_zero) is False
+
+    payload = json.loads(
+        mcp_batch_tools.run_tg_batch(
+            mcp_server,
+            [
+                {
+                    "id": "phrases",
+                    "kind": "search",
+                    "pattern": "incomplete",
+                    "path": str(clean_phrases),
+                    "structured_json": False,
+                },
+                {
+                    "id": "named",
+                    "kind": "search",
+                    "pattern": "needle",
+                    "path": str(named_file),
+                    "structured_json": False,
+                },
+                {
+                    "id": "zero_match",
+                    "kind": "search",
+                    "pattern": "Search result is incomplete",
+                    "path": str(named_file),
+                    "structured_json": False,
+                },
+            ],
+            path=str(tmp_path),
+        )
+    )
+    assert payload["result_incomplete"] is False
+    for item_result in payload["results"]:
+        assert item_result.get("result_incomplete") is not True
+
+
+def test_compact_final_batch_response_marks_compacted_json_incomplete_and_keeps_small_complete() -> (
+    None
+):
+    small_slots: list[dict[str, object]] = [
+        {
+            "id": "small",
+            "kind": "search",
+            "result": {"matches": [{"text": "ok"}], "total_matches": 1},
+        }
+    ]
+    small_compacted = mcp_batch_pipeline.compact_final_batch_response(small_slots, max_bytes=4000)
+    assert len(small_compacted) == 1
+    assert "result_incomplete" not in small_compacted[0]
+    assert small_compacted[0]["result"] == small_slots[0]["result"]
+
+    large_slots: list[dict[str, object]] = [
+        {
+            "id": "large",
+            "kind": "search",
+            "result": {
+                "matches": [{"text": f"match-{i}-" + ("x" * 200)} for i in range(20)],
+                "total_matches": 20,
+            },
+        }
+    ]
+    large_compacted = mcp_batch_pipeline.compact_final_batch_response(large_slots, max_bytes=1000)
+    assert len(large_compacted) == 1
+    assert large_compacted[0].get("result_incomplete") is True
+    assert large_compacted[0]["result"]["compact_truncated"] is True  # type: ignore[index]
+
+
+def test_tg_batch_return_final_only_preserves_earlier_step_incompleteness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fake_worker(request: dict[str, object], item_end: float, cancel_event=None) -> WorkerRun:
+        del item_end, cancel_event
+        item = dict(request["item"])  # type: ignore[arg-type]
+        item_id = str(item["id"])
+        kind = str(item["kind"])
+        if item_id == "s0":
+            return _make_worker_run({
+                "id": item_id,
+                "kind": kind,
+                "result": {
+                    "citations": [{"path": "a.py", "start_line": 1, "end_line": 1}],
+                    "omitted": 2,
+                },
+                "result_incomplete": True,
+            })
+        return _make_worker_run({
+            "id": item_id,
+            "kind": kind,
+            "result": {"ok": True},
+        })
+
+    monkeypatch.setattr(mcp_batch_tools, "run_contained_worker", fake_worker)
+
+    raw = mcp_batch_tools.run_tg_batch(
+        mcp_server,
+        [
+            {"id": "s0", "kind": "search", "pattern": "a"},
+            {"id": "s1", "kind": "search", "pattern": "b"},
+        ],
+        path=str(tmp_path),
+        return_final_only=True,
+    )
+    payload = json.loads(raw)
+    assert payload["result_incomplete"] is True
+    assert len(payload["results"]) == 1
+    assert payload["results"][0]["id"] == "s1"
+    assert "result_incomplete" not in payload["results"][0]
+
+
+def test_compact_final_batch_response_unmodified_non_finite_json_not_marked_incomplete() -> None:
+    slots: list[dict[str, object]] = [
+        {
+            "id": "s1",
+            "kind": "search",
+            "result": {"score": float("nan"), "matches": []},
+        }
+    ]
+    compacted = mcp_batch_pipeline.compact_final_batch_response(slots, max_bytes=4000)
+    assert len(compacted) == 1
+    assert "result_incomplete" not in compacted[0]

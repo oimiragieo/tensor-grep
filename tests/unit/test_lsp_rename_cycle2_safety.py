@@ -1,0 +1,1254 @@
+"""Cycle 2 safety regression tests for native LSP rename."""
+
+from __future__ import annotations
+
+import ast
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+pytest.importorskip("lsprotocol.types")
+pytest.importorskip("pygls.lsp.server")
+
+from lsprotocol.types import (
+    DidOpenTextDocumentParams,
+    Position,
+    RenameParams,
+    TextDocumentEdit,
+    TextDocumentIdentifier,
+    TextDocumentItem,
+    WorkspaceEdit,
+)
+
+from tensor_grep.cli import (
+    lsp_rename_python,
+    lsp_rename_python_scopes,
+    lsp_rename_spans,
+)
+from tensor_grep.cli.lsp_server import (
+    TensorGrepLSPServer,
+    _get_repo_map,
+    did_open,
+    rename,
+)
+
+
+def test_c2_f15_uncached_rename_reads_target_once_and_keeps_snapshot_consistent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='demo'\nversion='0.1.0'\n", "utf-8")
+    mod_path = tmp_path / "mod.py"
+    mod_path.write_text("def old(): return 1\n", encoding="utf-8")
+
+    server = TensorGrepLSPServer("test", "v1")
+    uri = mod_path.resolve().as_uri()
+    _get_repo_map(server, uri)
+
+    calls = 0
+    real_read_confined = lsp_rename_spans.read_confined
+
+    def _fake_read_confined(
+        root: Path,
+        path: Path,
+        limit: int,
+        *,
+        require_single_link: bool = False,
+        parent_fd: int | None = None,
+    ) -> bytes:
+        nonlocal calls
+        if path.name == "mod.py":
+            calls += 1
+            if calls == 1:
+                return b"def old(): return 1\n"
+            return b"# shifted\ndef old(): return 1\n"
+        return real_read_confined(
+            root,
+            path,
+            limit,
+            require_single_link=require_single_link,
+            parent_fd=parent_fd,
+        )
+
+    monkeypatch.setattr(lsp_rename_spans, "read_confined", _fake_read_confined)
+
+    edit = rename(
+        server,
+        RenameParams(
+            text_document=TextDocumentIdentifier(uri=uri),
+            position=Position(line=0, character=4),
+            new_name="fresh",
+        ),
+    )
+
+    assert calls == 1
+    assert edit is not None
+    assert edit.document_changes is not None and len(edit.document_changes) == 1
+    doc_change = edit.document_changes[0]
+    assert isinstance(doc_change, TextDocumentEdit)
+    assert len(doc_change.edits) == 1
+    text_edit = doc_change.edits[0]
+    assert text_edit.range.start.line == 0
+    assert text_edit.range.start.character == 4
+    assert text_edit.range.end.character == 7
+
+
+def test_c2_f6_refuses_rename_from_shadowed_local_comment_string_attr_or_disjoint_module(
+    tmp_path: Path,
+) -> None:
+    ws1 = tmp_path / "ws1"
+    ws1.mkdir()
+    (ws1 / "pyproject.toml").write_text("[project]\nname='demo'\nversion='0.1.0'\n", "utf-8")
+    service_path = ws1 / "service.py"
+    service_text = (
+        "def old(): return 1\n"
+        "def use(old): return old()\n"
+        "# old\n"
+        'text = "old"\n'
+        "def attr(obj): return obj.old()\n"
+    )
+    service_path.write_text(service_text, encoding="utf-8")
+
+    server = TensorGrepLSPServer("test", "v1")
+    service_uri = service_path.resolve().as_uri()
+    _get_repo_map(server, service_uri)
+
+    for line, char in [
+        (1, 8),  # shadowed param `old`
+        (1, 21),  # shadowed call `old()`
+        (2, 2),  # comment `# old`
+        (3, 8),  # string `"old"`
+        (4, 26),  # unrelated attribute `obj.old()`
+    ]:
+        edit = rename(
+            server,
+            RenameParams(
+                text_document=TextDocumentIdentifier(uri=service_uri),
+                position=Position(line=line, character=char),
+                new_name="fresh",
+            ),
+        )
+        assert edit is None, f"expected None at ({line}, {char}), got {edit!r}"
+
+    ws2 = tmp_path / "disjoint"
+    ws2.mkdir()
+    (ws2 / "pyproject.toml").write_text("[project]\nname='disjoint'\nversion='0.1.0'\n", "utf-8")
+    (ws2 / "service.py").write_text("def old(): return 1\n", encoding="utf-8")
+    (ws2 / "other.py").write_text("old = lambda: 2\n", encoding="utf-8")
+    consumer_path = ws2 / "other_consumer.py"
+    consumer_path.write_text("from other import old\nval = old()\n", encoding="utf-8")
+
+    server2 = TensorGrepLSPServer("test", "v1")
+    consumer_uri = consumer_path.resolve().as_uri()
+    _get_repo_map(server2, consumer_uri)
+    disjoint_edit = rename(
+        server2,
+        RenameParams(
+            text_document=TextDocumentIdentifier(uri=consumer_uri),
+            position=Position(line=1, character=6),
+            new_name="fresh",
+        ),
+    )
+    assert disjoint_edit is None
+
+    pos_edit = rename(
+        server,
+        RenameParams(
+            text_document=TextDocumentIdentifier(uri=service_uri),
+            position=Position(line=0, character=4),
+            new_name="fresh",
+        ),
+    )
+    assert pos_edit is not None
+    assert pos_edit.document_changes is not None and len(pos_edit.document_changes) == 1
+    doc_change = pos_edit.document_changes[0]
+    assert isinstance(doc_change, TextDocumentEdit)
+    assert len(doc_change.edits) == 1
+    assert doc_change.edits[0].range.start.line == 0
+    assert doc_change.edits[0].range.start.character == 4
+    assert doc_change.edits[0].range.end.character == 7
+    assert doc_change.edits[0].new_text == "fresh"
+
+
+@pytest.mark.parametrize(
+    ("encoding", "emoji_offset"),
+    [
+        ("utf-16", 1),
+        ("utf-8", 3),
+        ("utf-32", 0),
+    ],
+)
+def test_c2_f6_allows_emoji_prefixed_call_across_position_encodings(
+    tmp_path: Path,
+    encoding: str,
+    emoji_offset: int,
+) -> None:
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='demo'\nversion='0.1.0'\n", "utf-8")
+    mod_path = tmp_path / "mod.py"
+    prefix = 'label = "\U0001f600"; x = '
+    mod_path.write_text(
+        f"def old(n): return n  # old\n{prefix}old(1)\n",
+        encoding="utf-8",
+    )
+
+    server = TensorGrepLSPServer("test", "v1")
+    server._position_encoding = encoding
+    uri = mod_path.resolve().as_uri()
+    _get_repo_map(server, uri)
+
+    # Same-line comment `# old` must still refuse rename.
+    assert (
+        rename(
+            server,
+            RenameParams(
+                text_document=TextDocumentIdentifier(uri=uri),
+                position=Position(line=0, character=24),
+                new_name="fresh",
+            ),
+        )
+        is None
+    )
+
+    wire_col = len(prefix) + emoji_offset
+    edit = rename(
+        server,
+        RenameParams(
+            text_document=TextDocumentIdentifier(uri=uri),
+            position=Position(line=1, character=wire_col),
+            new_name="fresh",
+        ),
+    )
+    assert edit is not None
+    assert edit.document_changes is not None and len(edit.document_changes) == 1
+    doc_change = edit.document_changes[0]
+    assert isinstance(doc_change, TextDocumentEdit)
+    assert [(e.range.start.line, e.range.start.character) for e in doc_change.edits] == [
+        (0, 4),
+        (1, wire_col),
+    ]
+
+
+def test_c2_f6_import_alias_and_non_python_cursor_verification(tmp_path: Path) -> None:
+    py_ws = tmp_path / "py_ws"
+    py_ws.mkdir()
+    (py_ws / "pyproject.toml").write_text("[project]\nname='demo'\nversion='0.1.0'\n", "utf-8")
+    (py_ws / "service.py").write_text("def old(): return 1\n", encoding="utf-8")
+    consumer = py_ws / "consumer.py"
+    consumer.write_text("from service import old as alias\nval = alias()\n", encoding="utf-8")
+
+    server = TensorGrepLSPServer("test", "v1")
+    consumer_uri = consumer.resolve().as_uri()
+    _get_repo_map(server, consumer_uri)
+
+    # Cursor on `alias` in `from service import old as alias` must return None.
+    assert (
+        rename(
+            server,
+            RenameParams(
+                text_document=TextDocumentIdentifier(uri=consumer_uri),
+                position=Position(line=0, character=27),
+                new_name="fresh",
+            ),
+        )
+        is None
+    )
+    # Cursor on `old` in `from service import old as alias` succeeds.
+    alias_edit = rename(
+        server,
+        RenameParams(
+            text_document=TextDocumentIdentifier(uri=consumer_uri),
+            position=Position(line=0, character=20),
+            new_name="fresh",
+        ),
+    )
+    assert alias_edit is not None
+
+    # Non-Python branch of build_native_rename_plan also enforces _cursor_matches_plan.
+    js_ws = tmp_path / "js_ws"
+    js_ws.mkdir()
+    (js_ws / "package.json").write_text('{"name": "demo", "version": "0.1.0"}\n', "utf-8")
+    js_file = js_ws / "app.js"
+    js_file.write_text("function old() { return 1; }\n// old\nold();\n", encoding="utf-8")
+
+    js_server = TensorGrepLSPServer("test", "v1")
+    js_uri = js_file.resolve().as_uri()
+    _get_repo_map(js_server, js_uri)
+
+    assert (
+        rename(
+            js_server,
+            RenameParams(
+                text_document=TextDocumentIdentifier(uri=js_uri),
+                position=Position(line=1, character=3),
+                new_name="fresh",
+            ),
+        )
+        is None
+    )
+    js_edit = rename(
+        js_server,
+        RenameParams(
+            text_document=TextDocumentIdentifier(uri=js_uri),
+            position=Position(line=2, character=0),
+            new_name="fresh",
+        ),
+    )
+    assert js_edit is not None
+
+
+def _utf16_to_cp(line: str, utf16_col: int) -> int:
+    units = 0
+    for index, char in enumerate(line):
+        if units >= utf16_col:
+            return index
+        units += len(char.encode("utf-16-le")) // 2
+    return len(line)
+
+
+def _apply_workspace_edit(edit: WorkspaceEdit, originals: dict[str, str]) -> dict[str, str]:
+    results = dict(originals)
+    for change in edit.document_changes or []:
+        assert isinstance(change, TextDocumentEdit)
+        uri = change.text_document.uri
+        lines = results[uri].split("\n")
+        edits = sorted(
+            change.edits,
+            key=lambda e: (e.range.start.line, e.range.start.character),
+            reverse=True,
+        )
+        for current in edits:
+            start, end = current.range.start, current.range.end
+            head = lines[start.line][: _utf16_to_cp(lines[start.line], start.character)]
+            tail = lines[end.line][_utf16_to_cp(lines[end.line], end.character) :]
+            lines[start.line : end.line + 1] = [head + current.new_text + tail]
+        results[uri] = "\n".join(lines)
+    return results
+
+
+def _write_applied_and_run_python(tmp_path: Path, files: dict[str, str], code: str) -> None:
+    for name, text in files.items():
+        target = tmp_path / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", code],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"python execution failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
+    )
+
+
+def test_c2_f14_nested_def_class_and_lambda_header_walrus_shadows_enclosing_scope(
+    tmp_path: Path,
+) -> None:
+    ws1 = tmp_path / "ws1"
+    ws1.mkdir()
+    (ws1 / "pyproject.toml").write_text("[project]\nname='demo'\nversion='0.1.0'\n", "utf-8")
+    demo_path = ws1 / "demo.py"
+    demo_text = "def old(): return 1\n"
+    demo_path.write_text(demo_text, encoding="utf-8")
+
+    consumer_path = ws1 / "consumer.py"
+    consumer_text = (
+        "from demo import old\n"
+        "def use_default():\n"
+        "    def f(x=(old := int)): pass\n"
+        '    return old("3")\n'
+        "def use_kw_default():\n"
+        "    def f(*, x=(old := int)): pass\n"
+        '    return old("4")\n'
+        "def use_decorator():\n"
+        "    @(lambda fn, _=(old := int): fn)\n"
+        "    def f(): pass\n"
+        '    return old("6")\n'
+        "def use_class_base():\n"
+        "    class Sub((old := object)): pass\n"
+        "    return old\n"
+        "def use_lambda_default():\n"
+        "    fn = lambda x=(old := int): x\n"
+        '    return old("5")\n'
+        "def use_annotation():\n"
+        "    def f(x: (old := int)) -> (old2 := float): pass\n"
+        '    return old("7")\n'
+        "def use_class_kw():\n"
+        "    class Sub(metaclass=(old := type)): pass\n"
+        "    return old is type\n"
+        "def use_if_nested_def():\n"
+        "    if True:\n"
+        "        def f(x=(old := int)): pass\n"
+        '    return old("8")\n'
+        "def use_nested_body_positive():\n"
+        "    def f():\n"
+        "        (old := int)\n"
+        "        return old\n"
+        "    return old()\n"
+    )
+    consumer_path.write_text(consumer_text, encoding="utf-8")
+
+    server = TensorGrepLSPServer("test", "v1")
+    demo_uri = demo_path.resolve().as_uri()
+    consumer_uri = consumer_path.resolve().as_uri()
+    _get_repo_map(server, demo_uri)
+
+    edit = rename(
+        server,
+        RenameParams(
+            text_document=TextDocumentIdentifier(uri=demo_uri),
+            position=Position(line=0, character=4),
+            new_name="fresh",
+        ),
+    )
+    assert edit is not None
+    applied = _apply_workspace_edit(
+        edit,
+        {demo_uri: demo_text, consumer_uri: consumer_text},
+    )
+    new_demo = applied[demo_uri]
+    new_consumer = applied[consumer_uri]
+
+    assert "def fresh(): return 1" in new_demo
+    assert "from demo import fresh" in new_consumer
+    assert '    return old("3")' in new_consumer
+    assert '    return old("4")' in new_consumer
+    assert '    return old("6")' in new_consumer
+    assert "    return old\n" in new_consumer
+    assert '    return old("5")' in new_consumer
+    assert '    return old("7")' in new_consumer
+    assert "    return old is type" in new_consumer
+    assert '    return old("8")' in new_consumer
+    assert "    return fresh()\n" in new_consumer
+
+    run_dir = tmp_path / "run_ws1"
+    run_dir.mkdir()
+    (run_dir / "pyproject.toml").write_text("[project]\nname='demo'\nversion='0.1.0'\n", "utf-8")
+    _write_applied_and_run_python(
+        run_dir,
+        {"demo.py": new_demo, "consumer.py": new_consumer},
+        (
+            "import consumer\n"
+            "assert consumer.use_default() == 3\n"
+            "assert consumer.use_kw_default() == 4\n"
+            "assert consumer.use_decorator() == 6\n"
+            "assert consumer.use_class_base() is object\n"
+            "assert consumer.use_lambda_default() == 5\n"
+            "assert consumer.use_annotation() == 7\n"
+            "assert consumer.use_class_kw() is True\n"
+            "assert consumer.use_if_nested_def() == 8\n"
+            "assert consumer.use_nested_body_positive() == 1\n"
+        ),
+    )
+
+    ws_rebind = tmp_path / "ws_rebind"
+    ws_rebind.mkdir()
+    (ws_rebind / "pyproject.toml").write_text(
+        "[project]\nname='rebind'\nversion='0.1.0'\n", "utf-8"
+    )
+    rebind_path = ws_rebind / "mod.py"
+    rebind_path.write_text("def old(): return 1\ndef f(x=(old := int)): pass\n", encoding="utf-8")
+
+    server_rebind = TensorGrepLSPServer("test", "v1")
+    rebind_uri = rebind_path.resolve().as_uri()
+    _get_repo_map(server_rebind, rebind_uri)
+    rebind_edit = rename(
+        server_rebind,
+        RenameParams(
+            text_document=TextDocumentIdentifier(uri=rebind_uri),
+            position=Position(line=0, character=4),
+            new_name="fresh",
+        ),
+    )
+    assert rebind_edit is None
+
+
+def test_c2_f13_class_scoped_type_alias_preserves_class_namespace_py311_synthetic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FakeTypeVar(ast.AST):
+        _fields = ("name", "bound")
+
+    class _FakeTypeAlias(ast.stmt):
+        _fields = ("name", "type_params", "value")
+
+    monkeypatch.setattr(lsp_rename_python_scopes, "_TYPE_ALIAS_TYPE", (_FakeTypeAlias,))
+
+    source = "\n".join([
+        "from demo import old",  # 0
+        "class C:",  # 1
+        "    old = int",  # 2
+        "    A = old",  # 3: C.A -> NOT collected
+        "    B = (lambda: old)",  # 4: C.B lambda -> collected
+        "class C2:",  # 5
+        "    A = old",  # 6: forward binding C2.A -> NOT collected
+        "    old = int",  # 7
+        "class C3:",  # 8
+        "    old = int",  # 9
+        "    A_bound = old",  # 10: C3.A[T: old] bound -> NOT collected
+        "class Outer:",  # 11
+        "    old = int",  # 12
+        "    class Inner:",  # 13
+        "        A = old",  # 14: Inner.A skips Outer -> collected
+        "class C6:",  # 15
+        "    old = int",  # 16
+        "    m_bound = old",  # 17: C6.m[T: old] bound -> NOT collected
+        "    def m(self, x: old) -> old:",  # 18: x: old, -> old -> NOT collected
+        "        return old()",  # 19: body old() -> collected
+    ])
+    tree = ast.parse(source)
+
+    def _to_alias(stmt: ast.stmt, type_params: list[_FakeTypeVar] | None = None) -> _FakeTypeAlias:
+        assert isinstance(stmt, ast.Assign)
+        target = stmt.targets[0]
+        assert isinstance(target, ast.Name)
+        return _FakeTypeAlias(
+            name=target,
+            type_params=type_params or [],
+            value=stmt.value,
+            lineno=stmt.lineno,
+            col_offset=stmt.col_offset,
+        )
+
+    c_cls, c2_cls, c3_cls, outer_cls, c6_cls = tree.body[1:6]
+    assert isinstance(c_cls, ast.ClassDef)
+    assert isinstance(c2_cls, ast.ClassDef)
+    assert isinstance(c3_cls, ast.ClassDef)
+    assert isinstance(outer_cls, ast.ClassDef)
+    assert isinstance(c6_cls, ast.ClassDef)
+
+    c_cls.body[1] = _to_alias(c_cls.body[1])
+    c_cls.body[2] = _to_alias(c_cls.body[2])
+    c2_cls.body[0] = _to_alias(c2_cls.body[0])
+
+    c3_assign = c3_cls.body[1]
+    assert isinstance(c3_assign, ast.Assign)
+    c3_cls.body[1] = _FakeTypeAlias(
+        name=ast.Name(id="A", ctx=ast.Store(), lineno=c3_assign.lineno, col_offset=4),
+        type_params=[_FakeTypeVar(name="T", bound=c3_assign.value)],
+        value=ast.Name(id="list", ctx=ast.Load(), lineno=c3_assign.lineno, col_offset=4),
+        lineno=c3_assign.lineno,
+        col_offset=c3_assign.col_offset,
+    )
+
+    inner_cls = outer_cls.body[1]
+    assert isinstance(inner_cls, ast.ClassDef)
+    inner_cls.body[0] = _to_alias(inner_cls.body[0])
+
+    c6_bound_assign = c6_cls.body.pop(1)
+    assert isinstance(c6_bound_assign, ast.Assign)
+    c6_m = c6_cls.body[1]
+    assert isinstance(c6_m, ast.FunctionDef)
+    c6_m.type_params = [_FakeTypeVar(name="T", bound=c6_bound_assign.value)]  # type: ignore[attr-defined]
+
+    tokens = lsp_rename_python._python_token_stream(source)
+    assert tokens is not None
+    lines = source.split("\n")
+    name_tokens_by_line = lsp_rename_python._name_token_spans_by_line(tokens, "old")
+    binding = lsp_rename_python_scopes._ModuleBindingState(
+        import_spans={0: [(17, 20)]},
+        target_bare_bound=True,
+        disjoint_bare_bound=False,
+        has_disjoint_wildcard=False,
+        target_module_aliases=set(),
+        target_dotted_modules=set(),
+        disjoint_module_aliases=set(),
+        ambiguous_module_aliases=set(),
+    )
+    collector = lsp_rename_python_scopes._ScopedPythonSpanCollector(
+        lines=lines,
+        tokens=tokens,
+        name_tokens_by_line=name_tokens_by_line,
+        symbol="old",
+        is_target_file=False,
+        binding=binding,
+    )
+    spans = collector.collect(tree)
+    assert spans == {
+        0: [(17, 20)],
+        4: [(17, 20)],
+        14: [(12, 15)],
+        19: [(15, 18)],
+    }
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="PEP 695 requires Python 3.12+")
+def test_c2_f13_pep695_class_scoped_type_aliases_py312_plus(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "pyproject.toml").write_text("[project]\nname='demo'\nversion='0.1.0'\n", "utf-8")
+    demo_path = ws / "demo.py"
+    demo_text = "def old(): return 1\n"
+    demo_path.write_text(demo_text, encoding="utf-8")
+
+    consumer_path = ws / "consumer.py"
+    consumer_text = (
+        "from demo import old\n"
+        "class C:\n"
+        "    old = int\n"
+        "    type A = old\n"
+        "class C2:\n"
+        "    type A = old\n"
+        "    old = int\n"
+        "class C3:\n"
+        "    old = int\n"
+        "    type A[T: old] = list[T]\n"
+        "class C4:\n"
+        "    old = int\n"
+        "    class Inner:\n"
+        "        type A = old\n"
+        "class C6:\n"
+        "    old = int\n"
+        "    def m[T: old](self, x: old) -> old:\n"
+        "        return old()\n"
+    )
+    consumer_path.write_text(consumer_text, encoding="utf-8")
+    # CPython 3.12 rejects `lambda` inside a class-scoped annotation scope at compile time,
+    # while `ast.parse` still parses it; test rename semantics in a sibling module without importing it.
+    lambda_path = ws / "consumer_lambda.py"
+    lambda_text = "from demo import old\nclass C5:\n    old = int\n    type A = (lambda: old)\n"
+    lambda_path.write_text(lambda_text, encoding="utf-8")
+
+    server = TensorGrepLSPServer("test", "v1")
+    demo_uri = demo_path.resolve().as_uri()
+    consumer_uri = consumer_path.resolve().as_uri()
+    lambda_uri = lambda_path.resolve().as_uri()
+    _get_repo_map(server, demo_uri)
+
+    edit = rename(
+        server,
+        RenameParams(
+            text_document=TextDocumentIdentifier(uri=demo_uri),
+            position=Position(line=0, character=4),
+            new_name="fresh",
+        ),
+    )
+    assert edit is not None
+    applied = _apply_workspace_edit(
+        edit,
+        {demo_uri: demo_text, consumer_uri: consumer_text, lambda_uri: lambda_text},
+    )
+    new_demo = applied[demo_uri]
+    new_consumer = applied[consumer_uri]
+    new_lambda = applied[lambda_uri]
+
+    assert "def fresh(): return 1" in new_demo
+    assert "from demo import fresh" in new_consumer
+    assert "    type A = old\n" in new_consumer
+    assert "    type A[T: old] = list[T]\n" in new_consumer
+    assert "        type A = fresh\n" in new_consumer
+    assert "    type A = (lambda: fresh)\n" in new_lambda
+    assert "    def m[T: old](self, x: old) -> old:\n" in new_consumer
+    assert "        return fresh()\n" in new_consumer
+
+    run_dir = tmp_path / "run_ws"
+    run_dir.mkdir()
+    (run_dir / "pyproject.toml").write_text("[project]\nname='demo'\nversion='0.1.0'\n", "utf-8")
+    _write_applied_and_run_python(
+        run_dir,
+        {"demo.py": new_demo, "consumer.py": new_consumer},
+        (
+            "import consumer, demo\n"
+            "assert consumer.C.A.__value__ is int\n"
+            "assert consumer.C2.A.__value__ is int\n"
+            "assert consumer.C3.A.__type_params__[0].__bound__ is int\n"
+            "assert consumer.C4.Inner.A.__value__ is demo.fresh\n"
+            "assert consumer.C6.m.__annotations__ == {'x': int, 'return': int}\n"
+            "assert consumer.C6().m(0) == demo.fresh()\n"
+        ),
+    )
+
+
+def _rename_raw(
+    tmp_path: Path,
+    files: dict[str, str],
+    at: tuple[str, int, int],
+    new_name: str,
+    *,
+    language_id: str = "python",
+) -> WorkspaceEdit | None:
+    if language_id == "javascript":
+        (tmp_path / "package.json").write_text('{"name": "demo", "version": "0.1.0"}\n', "utf-8")
+    elif language_id == "rust":
+        (tmp_path / "Cargo.toml").write_text(
+            '[package]\nname = "demo"\nversion = "0.1.0"\n', "utf-8"
+        )
+    else:
+        (tmp_path / "pyproject.toml").write_text(
+            "[project]\nname='demo'\nversion='0.1.0'\n", "utf-8"
+        )
+    paths = {name: tmp_path / name for name in files}
+    for name, text in files.items():
+        paths[name].parent.mkdir(parents=True, exist_ok=True)
+        paths[name].write_text(text, encoding="utf-8")
+    server = TensorGrepLSPServer("test", "v1")
+    uris: dict[str, str] = {}
+    for name, path in paths.items():
+        uri = path.resolve().as_uri()
+        did_open(
+            server,
+            DidOpenTextDocumentParams(
+                text_document=TextDocumentItem(
+                    uri=uri,
+                    language_id=language_id,
+                    version=1,
+                    text=path.read_text(encoding="utf-8"),
+                )
+            ),
+        )
+        uris[name] = uri
+    target_name, line, character = at
+    return rename(
+        server,
+        RenameParams(
+            text_document=TextDocumentIdentifier(uri=uris[target_name]),
+            position=Position(line=line, character=character),
+            new_name=new_name,
+        ),
+    )
+
+
+def _rename(
+    tmp_path: Path,
+    files: dict[str, str],
+    at: tuple[str, int, int],
+    new_name: str,
+    *,
+    language_id: str = "python",
+) -> dict[str, str]:
+    edit = _rename_raw(tmp_path, files, at, new_name, language_id=language_id)
+    assert edit is not None
+    uris = {name: (tmp_path / name).resolve().as_uri() for name in files}
+    applied = _apply_workspace_edit(edit, {uris[name]: text for name, text in files.items()})
+    return {name: applied[uris[name]] for name in files}
+
+
+@pytest.mark.parametrize(
+    ("case_name", "files", "at", "new_name"),
+    [
+        (
+            "param_capture",
+            {"mod.py": "def old(): return 1\ndef use(fresh): return old()\n"},
+            ("mod.py", 0, 4),
+            "fresh",
+        ),
+        (
+            "later_local_assignment",
+            {
+                "mod.py": (
+                    "def old(): return 1\n"
+                    "def use():\n"
+                    "    x = old()\n"
+                    "    fresh = 2\n"
+                    "    return x + fresh\n"
+                )
+            },
+            ("mod.py", 0, 4),
+            "fresh",
+        ),
+        (
+            "enclosing_closure",
+            {
+                "mod.py": (
+                    "def old(): return 1\n"
+                    "def outer(fresh):\n"
+                    "    def inner(): return old()\n"
+                    "    return inner()\n"
+                )
+            },
+            ("mod.py", 0, 4),
+            "fresh",
+        ),
+        (
+            "comprehension_target",
+            {"mod.py": "def old(): return 1\nxs = [old() for fresh in [1]]\n"},
+            ("mod.py", 0, 4),
+            "fresh",
+        ),
+        (
+            "same_module_collision",
+            {"mod.py": "def old(): return 1\ndef fresh(): return 2\n"},
+            ("mod.py", 0, 4),
+            "fresh",
+        ),
+        (
+            "same_module_conditional_collision",
+            {"mod.py": "FLAG = True\ndef old(): return 1\nif FLAG:\n    fresh = 2\n"},
+            ("mod.py", 1, 4),
+            "fresh",
+        ),
+        (
+            "same_module_global_declaration",
+            {"mod.py": "def old(): return 1\ndef f():\n    global fresh\n    fresh = 2\n"},
+            ("mod.py", 0, 4),
+            "fresh",
+        ),
+        (
+            "consumer_module_collision",
+            {
+                "demo.py": "def old(): return 1\n",
+                "consumer.py": "from demo import old\nfresh = 9\nval = old()\n",
+            },
+            ("demo.py", 0, 4),
+            "fresh",
+        ),
+        (
+            "builtin_reverse_capture",
+            {"mod.py": "def old(x): return len(x)\n"},
+            ("mod.py", 0, 4),
+            "len",
+        ),
+        (
+            "class_body_unconditional_capture",
+            {"mod.py": "def old(): return 1\nclass C:\n    fresh = 1\n    x = old()\n"},
+            ("mod.py", 0, 4),
+            "fresh",
+        ),
+        (
+            "class_body_conditional_capture",
+            {
+                "mod.py": (
+                    "def old(): return 1\n"
+                    "class C:\n"
+                    "    if True:\n"
+                    "        fresh = 1\n"
+                    "    x = old()\n"
+                )
+            },
+            ("mod.py", 0, 4),
+            "fresh",
+        ),
+        (
+            "invalid_keyword",
+            {"mod.py": "def old(): return 1\n"},
+            ("mod.py", 0, 4),
+            "class",
+        ),
+        (
+            "invalid_digit_prefix",
+            {"mod.py": "def old(): return 1\n"},
+            ("mod.py", 0, 4),
+            "123bad",
+        ),
+        (
+            "invalid_empty",
+            {"mod.py": "def old(): return 1\n"},
+            ("mod.py", 0, 4),
+            "",
+        ),
+    ],
+)
+def test_c2_f7_rejects_destination_capture_collisions_reverse_capture_and_invalid_names(
+    tmp_path: Path,
+    case_name: str,
+    files: dict[str, str],
+    at: tuple[str, int, int],
+    new_name: str,
+) -> None:
+    ws = tmp_path / case_name
+    ws.mkdir()
+    assert _rename_raw(ws, files, at, new_name) is None
+
+
+def test_c2_f7_allows_safe_positive_controls(tmp_path: Path) -> None:
+    controls: list[tuple[str, dict[str, str], tuple[str, int, int], str]] = [
+        (
+            "aliased_import_with_local_fresh",
+            {
+                "service.py": "def old(): return 1\n",
+                "consumer.py": "from service import old as make_inv\ndef use(fresh): return make_inv()\n",
+            },
+            ("service.py", 0, 4),
+            "fresh",
+        ),
+        (
+            "module_qualified_attr",
+            {
+                "demo.py": "def old(): return 1\n",
+                "consumer.py": "import demo as d\ndef use(fresh): return d.old()\n",
+            },
+            ("demo.py", 0, 4),
+            "fresh",
+        ),
+        (
+            "unrelated_function_param",
+            {"mod.py": "def old(): return 1\ndef other(fresh): return fresh + 1\n"},
+            ("mod.py", 0, 4),
+            "fresh",
+        ),
+        (
+            "attribute_access_new_name",
+            {"mod.py": "def old(): return 1\ndef use(obj): return obj.fresh + old()\n"},
+            ("mod.py", 0, 4),
+            "fresh",
+        ),
+        (
+            "unrelated_conditional_class_body",
+            {"mod.py": ("def old(): return 1\nclass D:\n    if True:\n        fresh = 1\n")},
+            ("mod.py", 0, 4),
+            "fresh",
+        ),
+        (
+            "same_name_noop",
+            {"mod.py": "def old(): return 1\n"},
+            ("mod.py", 0, 4),
+            "old",
+        ),
+    ]
+    for case_name, files, at, new_name in controls:
+        ws = tmp_path / case_name
+        ws.mkdir()
+        assert _rename_raw(ws, files, at, new_name) is not None, case_name
+
+
+def _apply_and_verify_python(
+    tmp_path: Path,
+    files: dict[str, str],
+    at: tuple[str, int, int],
+    new_name: str,
+    check_code: str,
+) -> dict[str, str]:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='demo'\nversion='0.1.0'\n", "utf-8")
+    paths = {name: tmp_path / name for name in files}
+    for name, text in files.items():
+        paths[name].parent.mkdir(parents=True, exist_ok=True)
+        paths[name].write_text(text, encoding="utf-8")
+    server = TensorGrepLSPServer("test", "v1")
+    uris: dict[str, str] = {}
+    for name, path in paths.items():
+        uri = path.resolve().as_uri()
+        did_open(
+            server,
+            DidOpenTextDocumentParams(
+                text_document=TextDocumentItem(
+                    uri=uri,
+                    language_id="python",
+                    version=1,
+                    text=path.read_text(encoding="utf-8"),
+                )
+            ),
+        )
+        uris[name] = uri
+    target_name, line, character = at
+    edit = rename(
+        server,
+        RenameParams(
+            text_document=TextDocumentIdentifier(uri=uris[target_name]),
+            position=Position(line=line, character=character),
+            new_name=new_name,
+        ),
+    )
+    assert edit is not None, f"expected WorkspaceEdit for {at} in {tmp_path.name}"
+    applied_uris = _apply_workspace_edit(edit, {uris[name]: text for name, text in files.items()})
+    applied = {name: applied_uris[uris[name]] for name in files}
+    run_dir = tmp_path.parent / f"{tmp_path.name}_run"
+    run_dir.mkdir(exist_ok=True)
+    _write_applied_and_run_python(run_dir, applied, check_code)
+    return applied
+
+
+def test_c2_f8_updates_transitive_reexports_and_package_init_consumers(tmp_path: Path) -> None:
+    chain_files = {
+        "demo.py": "def old(): return 1\n",
+        "b.py": "from demo import old\n",
+        "c.py": "from b import old\n",
+        "consumer.py": "from c import old\nval = old()\n",
+        "b_consumer.py": "from b import old\nval = old()\n",
+        "attr_consumer.py": "import b\nval = b.old()\n",
+        "other.py": "old = lambda: 99\n",
+        "other_consumer.py": "from other import old\nval = old()\n",
+    }
+    chain_check = (
+        "import demo, b, c, consumer, b_consumer, attr_consumer, other_consumer\n"
+        "assert demo.fresh() == 1\n"
+        "assert not hasattr(demo, 'old')\n"
+        "assert b.fresh() == 1 and not hasattr(b, 'old')\n"
+        "assert c.fresh() == 1 and not hasattr(c, 'old')\n"
+        "assert consumer.val == 1\n"
+        "assert b_consumer.val == 1\n"
+        "assert attr_consumer.val == 1\n"
+        "assert other_consumer.val == 99\n"
+    )
+    applied_chain = _apply_and_verify_python(
+        tmp_path / "chain_def",
+        chain_files,
+        ("demo.py", 0, 4),
+        "fresh",
+        chain_check,
+    )
+    assert applied_chain["other.py"] == chain_files["other.py"]
+    assert applied_chain["other_consumer.py"] == chain_files["other_consumer.py"]
+
+    # Cursor initiated on `old()` inside transitive consumer.py.
+    _apply_and_verify_python(
+        tmp_path / "chain_cursor",
+        chain_files,
+        ("consumer.py", 1, 6),
+        "fresh",
+        chain_check,
+    )
+
+    pkg_files = {
+        "pkg/__init__.py": "from .impl import old\n",
+        "pkg/impl.py": "def old(): return 2\n",
+        "consumer.py": "from pkg import old\nval = old()\n",
+        "attr_consumer.py": "import pkg\nval = pkg.old()\n",
+    }
+    pkg_check = (
+        "import pkg, consumer, attr_consumer\n"
+        "assert pkg.fresh() == 2 and not hasattr(pkg, 'old')\n"
+        "assert consumer.val == 2\n"
+        "assert attr_consumer.val == 2\n"
+    )
+    _apply_and_verify_python(
+        tmp_path / "pkg_def", pkg_files, ("pkg/impl.py", 0, 4), "fresh", pkg_check
+    )
+    _apply_and_verify_python(
+        tmp_path / "pkg_cursor", pkg_files, ("consumer.py", 1, 6), "fresh", pkg_check
+    )
+
+    wildcard_files = {
+        "demo.py": "def old(): return 3\n",
+        "b.py": "from demo import *\n",
+        "consumer.py": "from b import old\nval = old()\n",
+        "attr_consumer.py": "import b\nval = b.old()\n",
+    }
+    _apply_and_verify_python(
+        tmp_path / "wildcard",
+        wildcard_files,
+        ("demo.py", 0, 4),
+        "fresh",
+        (
+            "import b, consumer, attr_consumer\n"
+            "assert b.fresh() == 3 and not hasattr(b, 'old')\n"
+            "assert consumer.val == 3\n"
+            "assert attr_consumer.val == 3\n"
+        ),
+    )
+
+    cycle_files = {
+        "demo.py": "def old(): return 4\n",
+        "b.py": "from demo import old\nfrom c import *\n",
+        "c.py": "from b import *\n",
+        "consumer.py": "from c import old\nval = old()\n",
+    }
+    _apply_and_verify_python(
+        tmp_path / "cycle",
+        cycle_files,
+        ("demo.py", 0, 4),
+        "fresh",
+        (
+            "import b, c, consumer\n"
+            "assert b.fresh() == 4 and c.fresh() == 4\n"
+            "assert consumer.val == 4\n"
+        ),
+    )
+
+
+def test_c2_f8_preserves_aliased_reexport_and_fails_closed_on_conditional_or_dunder_all(
+    tmp_path: Path,
+) -> None:
+    alias_files = {
+        "demo.py": "def old(): return 5\n",
+        "b.py": "from demo import old as pub\n",
+        "consumer.py": "from b import pub\nval = pub()\n",
+    }
+    applied_alias = _apply_and_verify_python(
+        tmp_path / "aliased",
+        alias_files,
+        ("demo.py", 0, 4),
+        "fresh",
+        "import b, consumer\nassert b.pub() == 5\nassert consumer.val == 5\n",
+    )
+    assert applied_alias["b.py"] == "from demo import fresh as pub\n"
+    assert applied_alias["consumer.py"] == alias_files["consumer.py"]
+
+    fail_closed_cases: list[tuple[str, dict[str, str]]] = [
+        (
+            "conditional_reexport_from",
+            {
+                "demo.py": "def old(): return 1\n",
+                "b.py": "if True:\n    from demo import old\n",
+                "consumer.py": "from b import old\nval = old()\n",
+            },
+        ),
+        (
+            "conditional_reexport_attr",
+            {
+                "demo.py": "def old(): return 1\n",
+                "b.py": "if True:\n    from demo import old\n",
+                "consumer.py": "import b\nval = b.old()\n",
+            },
+        ),
+        (
+            "conditional_wildcard_reexport",
+            {
+                "demo.py": "def old(): return 1\n",
+                "b.py": "if True:\n    from demo import *\n",
+                "consumer.py": "from b import old\nval = old()\n",
+            },
+        ),
+        (
+            "dunder_all_in_demo",
+            {
+                "demo.py": '__all__ = ["old"]\ndef old(): return 1\n',
+                "consumer.py": "from demo import old\nval = old()\n",
+            },
+        ),
+        (
+            "dunder_all_in_reexporter",
+            {
+                "demo.py": "def old(): return 1\n",
+                "b.py": 'from demo import old\n__all__ = ["old"]\n',
+                "consumer.py": "from b import old\nval = old()\n",
+            },
+        ),
+        (
+            "intermediate_destination_collision",
+            {
+                "demo.py": "def old(): return 1\n",
+                "b.py": "from demo import old\nfresh = 1\n",
+                "consumer.py": "from b import old\nval = old()\n",
+            },
+        ),
+    ]
+    for case_name, files in fail_closed_cases:
+        ws = tmp_path / case_name
+        ws.mkdir()
+        assert (
+            _rename_raw(
+                ws,
+                files,
+                ("demo.py", 0, 4) if "dunder_all_in_demo" not in case_name else ("demo.py", 1, 4),
+                "fresh",
+            )
+            is None
+        ), case_name
+
+
+def test_c2_f9_js_rename_preserves_member_properties_and_object_keys(tmp_path: Path) -> None:
+    pytest.importorskip("tree_sitter_javascript")
+    pytest.importorskip("tree_sitter_rust")
+
+    repro = "function old(){return 1;} old(); obj.old();"
+    spans = lsp_rename_spans.extract_verified_file_symbol_spans(
+        repro,
+        "app.js",
+        "old",
+        [{"line": 1, "kind": "function"}],
+    )
+    assert spans == {0: [(9, 12), (26, 29)]}
+
+    ws_repro = tmp_path / "js_repro"
+    ws_repro.mkdir()
+    out_repro = _rename(
+        ws_repro,
+        {"app.js": repro},
+        ("app.js", 0, 9),
+        "fresh",
+        language_id="javascript",
+    )
+    assert out_repro["app.js"] == "function fresh(){return 1;} fresh(); obj.old();"
+
+    js_lines = "function old() { return 1; }\nold();\nobj.old();\nconst o = { old: 1 };\n"
+    ws_lines = tmp_path / "js_lines"
+    ws_lines.mkdir()
+    out_lines = _rename(
+        ws_lines,
+        {"app.js": js_lines},
+        ("app.js", 0, 9),
+        "fresh",
+        language_id="javascript",
+    )
+    assert out_lines["app.js"] == (
+        "function fresh() { return 1; }\nfresh();\nobj.old();\nconst o = { old: 1 };\n"
+    )
+
+    rs_src = "fn old() -> i32 { 1 }\nfn main() { old(); s.old(); }\n"
+    ws_rs = tmp_path / "rs_single"
+    ws_rs.mkdir()
+    out_rs = _rename(
+        ws_rs,
+        {"main.rs": rs_src},
+        ("main.rs", 0, 3),
+        "fresh",
+        language_id="rust",
+    )
+    assert out_rs["main.rs"] == "fn fresh() -> i32 { 1 }\nfn main() { fresh(); s.old(); }\n"
+
+
+def test_c2_f9_non_python_rename_fails_closed_on_ambiguous_constructs_and_member_cursor(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("tree_sitter_javascript")
+    pytest.importorskip("tree_sitter_rust")
+
+    cases: list[tuple[str, dict[str, str], tuple[str, int, int], str, str]] = [
+        (
+            "member_cursor",
+            {"app.js": "function old(){return 1;}\nold();\nobj.old();\n"},
+            ("app.js", 2, 4),
+            "fresh",
+            "javascript",
+        ),
+        (
+            "shorthand_object_literal",
+            {"app.js": "function old(){return 1;}\nconst o = { old };\n"},
+            ("app.js", 0, 9),
+            "fresh",
+            "javascript",
+        ),
+        (
+            "shorthand_destructuring",
+            {"app.js": "function old(){return 1;}\nconst { old } = x;\n"},
+            ("app.js", 0, 9),
+            "fresh",
+            "javascript",
+        ),
+        (
+            "globalthis_property",
+            {"app.js": "function old(){return 1;}\nglobalThis.old();\n"},
+            ("app.js", 0, 9),
+            "fresh",
+            "javascript",
+        ),
+        (
+            "param_shadowing",
+            {"app.js": "function old(){return 1;}\nfunction use(old) { return old(); }\n"},
+            ("app.js", 0, 9),
+            "fresh",
+            "javascript",
+        ),
+        (
+            "destination_collision",
+            {"app.js": "function old(){return 1;}\nfunction use(fresh) { return old(); }\n"},
+            ("app.js", 0, 9),
+            "fresh",
+            "javascript",
+        ),
+        (
+            "cross_file_js",
+            {
+                "a.js": "export function old(){return 1;}\n",
+                "b.js": 'import { old } from "./a"; old();\n',
+            },
+            ("a.js", 0, 16),
+            "fresh",
+            "javascript",
+        ),
+        (
+            "rust_scoped_identifier",
+            {"main.rs": "fn old() -> i32 { 1 }\nfn main() { mod_a::old(); }\n"},
+            ("main.rs", 0, 3),
+            "fresh",
+            "rust",
+        ),
+    ]
+    for case_name, files, at, new_name, language_id in cases:
+        ws = tmp_path / case_name
+        ws.mkdir()
+        assert _rename_raw(ws, files, at, new_name, language_id=language_id) is None, case_name

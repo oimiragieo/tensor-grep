@@ -529,6 +529,7 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
                     "processId": None,
                     "rootUri": self.workspace_root.as_uri(),
                     "capabilities": {
+                        "general": {"positionEncodings": ["utf-16", "utf-8", "utf-32"]},
                         "workspace": {
                             "configuration": True,
                             "workspaceFolders": True,
@@ -555,6 +556,13 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
             raise
         if isinstance(result, dict):
             session.capabilities = dict(result.get("capabilities", {}))
+            raw_enc = session.capabilities.get("positionEncoding")
+            if raw_enc is None or (isinstance(raw_enc, str) and not raw_enc.strip()):
+                session.position_encoding = "utf-16"
+            elif isinstance(raw_enc, str):
+                session.position_encoding = raw_enc.strip().lower()
+            else:
+                session.position_encoding = "invalid"
         self._notify(session, "initialized", {})
         session.initialized = True
         try:

@@ -15,6 +15,7 @@ from tensor_grep.cli import (
     mcp_batch_supervisor,
     mcp_batch_tools,
     mcp_batch_worker,
+    mcp_ruleset_snapshot,
     mcp_search_scope,
     mcp_server,
 )
@@ -870,3 +871,616 @@ def test_batch_default_deadline_includes_queue_and_worker_startup(monkeypatch):
 
     assert payload["results"] == [{"id": "default", "kind": "search", "result": {"ok": True}}]
     assert observed == [(110.0, 7.0)]
+
+
+def _inline_batch_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    def run_worker(request, deadline_end, cancel_event=None):
+        del deadline_end, cancel_event
+        item_result = mcp_batch_worker._run({**request, "whole_tree_containment": True})
+        return mcp_batch_supervisor.WorkerRun(
+            exit_code=0,
+            output=json.dumps(item_result).encode("utf-8"),
+            diagnostics=b"",
+            diagnostics_truncated=False,
+            timed_out=False,
+            output_overflow=False,
+            input_too_large=False,
+            tree_reaped=True,
+            cleanup_failed=False,
+            finished_at=time.monotonic(),
+        )
+
+    monkeypatch.setattr(mcp_batch_tools, "run_contained_worker", run_worker)
+
+
+def test_tg_batch_plain_text_search_snapshot_limit_returns_scan_limit_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    sample = tmp_path / "sample.txt"
+    sample.write_text("needle\n" * 20, encoding="utf-8")
+    monkeypatch.setattr(mcp_ruleset_snapshot, "_MCP_RULESET_SNAPSHOT_MAX_FILE_BYTES", 32)
+    _inline_batch_worker(monkeypatch)
+
+    payload = _payload(
+        mcp_server.tg_batch(
+            [
+                {
+                    "id": "snap-limit",
+                    "kind": "search",
+                    "pattern": "needle",
+                    "path": str(sample),
+                    "structured_json": False,
+                }
+            ],
+            path=str(tmp_path),
+            item_deadline=30.0,
+            deadline=60.0,
+        )
+    )
+
+    item = payload["results"][0]
+    assert "result" not in item, item
+    assert item["error"]["code"] == "scan_limit"
+    assert item["error"].get("retryable", False) is False
+    assert "64 MiB" in item["error"]["message"]
+    assert payload["result_incomplete"] is True
+
+
+def test_tg_batch_plain_text_search_snapshot_limit_raw_string_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    (tmp_path / "sample.txt").write_text("needle\n", encoding="utf-8")
+    monkeypatch.setattr(
+        mcp_server,
+        "tg_search",
+        lambda *args, **kwargs: "Search stopped at snapshot limit: raw snapshot limit exceeded",
+    )
+    _inline_batch_worker(monkeypatch)
+
+    payload = _payload(
+        mcp_server.tg_batch(
+            [
+                {
+                    "id": "snap-raw",
+                    "kind": "search",
+                    "pattern": "needle",
+                    "structured_json": False,
+                }
+            ],
+            path=str(tmp_path),
+            item_deadline=30.0,
+            deadline=60.0,
+        )
+    )
+
+    item = payload["results"][0]
+    assert "result" not in item, item
+    assert item["error"]["code"] == "scan_limit"
+    assert item["error"]["message"] == "raw snapshot limit exceeded"
+    assert item["error"].get("retryable", False) is False
+    assert payload["result_incomplete"] is True
+
+
+def test_tg_batch_plain_text_search_under_snapshot_limit_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    sample = tmp_path / "sample.txt"
+    sample.write_text("needle\n", encoding="utf-8")
+    monkeypatch.setattr(mcp_ruleset_snapshot, "_MCP_RULESET_SNAPSHOT_MAX_FILE_BYTES", 4096)
+    _inline_batch_worker(monkeypatch)
+
+    payload = _payload(
+        mcp_server.tg_batch(
+            [
+                {
+                    "id": "under-limit",
+                    "kind": "search",
+                    "pattern": "needle",
+                    "path": str(sample),
+                    "structured_json": False,
+                }
+            ],
+            path=str(tmp_path),
+            item_deadline=30.0,
+            deadline=60.0,
+        )
+    )
+
+    item = payload["results"][0]
+    assert "error" not in item, item
+    assert "needle" in item["result"]
+    assert payload["result_incomplete"] is False
+
+
+def test_tg_batch_search_citations_positive_omitted_marks_item_and_batch_incomplete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    sample = tmp_path / "two_matches.txt"
+    sample.write_text("needle one\nneedle two\n", encoding="utf-8")
+    _inline_batch_worker(monkeypatch)
+
+    payload = _payload(
+        mcp_server.tg_batch(
+            [
+                {
+                    "id": "cite-capped",
+                    "kind": "search",
+                    "pattern": "needle",
+                    "path": str(sample),
+                    "citations": True,
+                    "max_results": 1,
+                }
+            ],
+            path=str(tmp_path),
+            item_deadline=30.0,
+            deadline=60.0,
+        )
+    )
+
+    item = payload["results"][0]
+    assert item["result"]["omitted"] == 1
+    assert item.get("result_incomplete") is True
+    assert payload["result_incomplete"] is True
+
+
+def test_tg_batch_complete_citations_with_zero_omitted_stays_complete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    sample = tmp_path / "one_match.txt"
+    sample.write_text("needle one\n", encoding="utf-8")
+    _inline_batch_worker(monkeypatch)
+
+    payload = _payload(
+        mcp_server.tg_batch(
+            [
+                {
+                    "id": "cite-complete",
+                    "kind": "search",
+                    "pattern": "needle",
+                    "path": str(sample),
+                    "citations": True,
+                    "max_results": 5,
+                }
+            ],
+            path=str(tmp_path),
+            item_deadline=30.0,
+            deadline=60.0,
+        )
+    )
+
+    item = payload["results"][0]
+    assert item["result"]["omitted"] == 0
+    assert item.get("result_incomplete") is not True
+    assert payload["result_incomplete"] is False
+
+
+def test_tg_batch_return_final_only_plain_text_compaction_marks_batch_incomplete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    sample = tmp_path / "many_plain.txt"
+    sample.write_text(("needle " + ("x" * 70) + "\n") * 80, encoding="utf-8")
+    _inline_batch_worker(monkeypatch)
+
+    raw = mcp_server.tg_batch(
+        [
+            {
+                "id": "plain-large",
+                "kind": "search",
+                "pattern": "needle",
+                "path": str(sample),
+                "structured_json": False,
+            }
+        ],
+        path=str(tmp_path),
+        item_deadline=30.0,
+        deadline=60.0,
+        return_final_only=True,
+    )
+    assert len(raw.encode("utf-8")) <= 4000
+    payload = _payload(raw)
+    assert payload["results"][0].get("result_incomplete") is True
+    assert payload["result_incomplete"] is True
+
+
+def test_tg_batch_return_final_only_json_compaction_marks_batch_incomplete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    sample = tmp_path / "many_json.txt"
+    sample.write_text(("needle " + ("y" * 70) + "\n") * 80, encoding="utf-8")
+    _inline_batch_worker(monkeypatch)
+
+    raw = mcp_server.tg_batch(
+        [
+            {
+                "id": "json-large",
+                "kind": "search",
+                "pattern": "needle",
+                "path": str(sample),
+                "structured_json": True,
+            }
+        ],
+        path=str(tmp_path),
+        item_deadline=30.0,
+        deadline=60.0,
+        return_final_only=True,
+    )
+    assert len(raw.encode("utf-8")) <= 4000
+    payload = _payload(raw)
+    assert payload["results"][0].get("result_incomplete") is True
+    assert payload["result_incomplete"] is True
+
+
+def _run_clocked_dependent_batch(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    step1_duration: float,
+    step2_duration: float,
+    step1_error: dict[str, object] | None = None,
+    item_deadline: float = 5.0,
+    deadline: float = 30.0,
+) -> tuple[dict[str, object], list[tuple[str, float, float]], float]:
+    from tensor_grep.cli.mcp_batch_supervisor import WorkerRun
+
+    started = 100.0
+    clock = SimpleNamespace(now=started)
+    time_stub = SimpleNamespace(
+        monotonic=lambda: clock.now,
+        sleep=lambda seconds: setattr(clock, "now", clock.now + seconds),
+    )
+    observed: list[tuple[str, float, float]] = []
+
+    def fake_supervise(
+        item: dict[str, object],
+        common_path: str,
+        paths_defaulted: bool,
+        item_end: float,
+        cancel_event: threading.Event | None = None,
+    ) -> WorkerRun:
+        del common_path, paths_defaulted, cancel_event
+        item_id = str(item["id"])
+        kind = str(item["kind"])
+        observed.append((item_id, item_end, item_end - clock.now))
+        duration = step1_duration if item_id == "step1" else step2_duration
+        clock.now += duration
+        finished_at = clock.now
+        if item_id == "step1" and step1_error is not None:
+            envelope: dict[str, object] = {"id": item_id, "kind": kind, "error": step1_error}
+        else:
+            envelope = {
+                "id": item_id,
+                "kind": kind,
+                "result": {
+                    "pattern": item.get("pattern"),
+                    "matches": [{"text": "needle"}],
+                },
+            }
+        return WorkerRun(
+            exit_code=0,
+            output=json.dumps(envelope).encode("utf-8"),
+            diagnostics=b"",
+            diagnostics_truncated=False,
+            timed_out=finished_at >= item_end,
+            output_overflow=False,
+            input_too_large=False,
+            tree_reaped=True,
+            cleanup_failed=False,
+            finished_at=finished_at,
+        )
+
+    monkeypatch.setattr(mcp_batch_tools, "time", time_stub)
+    monkeypatch.setattr(mcp_batch_tools, "_supervise_item", fake_supervise)
+    payload = _payload(
+        mcp_batch_tools.run_tg_batch(
+            mcp_server,
+            [
+                {"id": "step1", "kind": "search", "pattern": "needle"},
+                {"id": "step2", "kind": "search", "pattern": "$prev.matches[0].text"},
+            ],
+            item_deadline=item_deadline,
+            deadline=deadline,
+        )
+    )
+    return payload, observed, started
+
+
+def test_tg_batch_dependent_item_deadline_includes_dependency_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload_a, observed_a, started_a = _run_clocked_dependent_batch(
+        monkeypatch,
+        step1_duration=4.0,
+        step2_duration=4.0,
+    )
+    assert observed_a == [
+        ("step1", started_a + 5.0, 5.0),
+        ("step2", started_a + 5.0, 1.0),
+    ]
+    assert payload_a["result_incomplete"] is True
+    assert "result" in payload_a["results"][0]
+    assert payload_a["results"][1]["error"]["code"] == "deadline_exceeded"
+
+    payload_b, observed_b, started_b = _run_clocked_dependent_batch(
+        monkeypatch,
+        step1_duration=5.5,
+        step2_duration=0.1,
+    )
+    assert observed_b == [("step1", started_b + 5.0, 5.0)]
+    assert payload_b["result_incomplete"] is True
+    assert payload_b["results"][0]["error"]["code"] == "deadline_exceeded"
+    assert payload_b["results"][1]["error"] == {
+        "code": "deadline_exceeded",
+        "message": "item deadline exceeded",
+    }
+
+
+def test_tg_batch_dependent_item_succeeds_within_admission_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload, observed, started = _run_clocked_dependent_batch(
+        monkeypatch,
+        step1_duration=1.0,
+        step2_duration=1.0,
+    )
+    assert observed == [
+        ("step1", started + 5.0, 5.0),
+        ("step2", started + 5.0, 4.0),
+    ]
+    assert payload["result_incomplete"] is False
+    assert payload["results"][0]["result"]["pattern"] == "needle"
+    assert payload["results"][1]["result"]["pattern"] == "needle"
+
+
+def test_tg_batch_failed_dependency_before_deadline_keeps_invalid_input(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload, observed, started = _run_clocked_dependent_batch(
+        monkeypatch,
+        step1_duration=0.5,
+        step2_duration=0.5,
+        step1_error={"code": "internal_error", "message": "boom"},
+    )
+    assert observed == [("step1", started + 5.0, 5.0)]
+    assert payload["result_incomplete"] is True
+    assert payload["results"][0]["error"] == {"code": "internal_error", "message": "boom"}
+    assert payload["results"][1]["error"]["code"] == "invalid_input"
+
+
+def test_tg_batch_overall_deadline_timeout_attributed_to_overall_batch_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensor_grep.cli.mcp_batch_supervisor import WorkerRun
+
+    # (a) Worker times out when overall deadline (2.0) < item_deadline (10.0)
+    clock_a = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(
+        mcp_batch_tools,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: clock_a.now,
+            sleep=lambda s: setattr(clock_a, "now", clock_a.now + s),
+        ),
+    )
+
+    def timeout_worker(
+        item: dict[str, object],
+        common_path: str,
+        paths_defaulted: bool,
+        item_end: float,
+        cancel_event: threading.Event | None = None,
+    ) -> WorkerRun:
+        del common_path, paths_defaulted, cancel_event
+        clock_a.now += 2.5
+        return WorkerRun(
+            exit_code=None,
+            output=None,
+            diagnostics=b"",
+            diagnostics_truncated=False,
+            timed_out=clock_a.now >= item_end,
+            output_overflow=False,
+            input_too_large=False,
+            tree_reaped=True,
+            cleanup_failed=False,
+            finished_at=clock_a.now,
+        )
+
+    monkeypatch.setattr(mcp_batch_tools, "_supervise_item", timeout_worker)
+    payload_a = _payload(
+        mcp_batch_tools.run_tg_batch(
+            mcp_server,
+            [{"id": "q1", "kind": "search", "pattern": "needle"}],
+            item_deadline=10.0,
+            deadline=2.0,
+        )
+    )
+    assert payload_a["results"][0]["error"] == {
+        "code": "deadline_exceeded",
+        "message": "overall batch deadline exceeded",
+    }
+
+    # (b) Post-slot-acquisition race check expires after overall deadline (2.0) < item_deadline (10.0)
+    clock_b = SimpleNamespace(now=200.0)
+    monkeypatch.setattr(
+        mcp_batch_tools,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: clock_b.now,
+            sleep=lambda s: setattr(clock_b, "now", clock_b.now + s),
+        ),
+    )
+
+    def acquire_past_overall(*, blocking: bool = True) -> bool:
+        assert blocking is False
+        clock_b.now = 202.5
+        return True
+
+    monkeypatch.setattr(
+        mcp_batch_tools,
+        "_BATCH_SLOTS",
+        SimpleNamespace(acquire=acquire_past_overall, release=lambda: None),
+    )
+    payload_b = _payload(
+        mcp_batch_tools.run_tg_batch(
+            mcp_server,
+            [{"id": "q2", "kind": "search", "pattern": "needle"}],
+            item_deadline=10.0,
+            deadline=2.0,
+        )
+    )
+    assert payload_b["results"][0]["error"] == {
+        "code": "deadline_exceeded",
+        "message": "overall batch deadline exceeded",
+    }
+
+
+def test_tg_batch_item_deadline_binding_first_wins_when_observed_past_overall_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensor_grep.cli.mcp_batch_supervisor import WorkerRun
+
+    # (1) Pre-scheduling check (dependent step2 reached at t=2.5) and
+    # (3) Worker completion/timeout (step1 finished_at = started + 2.5) with item_deadline (1.0) < deadline (2.0)
+    clock_a = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(
+        mcp_batch_tools,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: clock_a.now,
+            sleep=lambda s: setattr(clock_a, "now", clock_a.now + s),
+        ),
+    )
+
+    def timeout_worker(
+        item: dict[str, object],
+        common_path: str,
+        paths_defaulted: bool,
+        item_end: float,
+        cancel_event: threading.Event | None = None,
+    ) -> WorkerRun:
+        del common_path, paths_defaulted, cancel_event
+        clock_a.now += 2.5
+        return WorkerRun(
+            exit_code=None,
+            output=None,
+            diagnostics=b"",
+            diagnostics_truncated=False,
+            timed_out=clock_a.now >= item_end,
+            output_overflow=False,
+            input_too_large=False,
+            tree_reaped=True,
+            cleanup_failed=False,
+            finished_at=clock_a.now,
+        )
+
+    monkeypatch.setattr(mcp_batch_tools, "_supervise_item", timeout_worker)
+    payload_a = _payload(
+        mcp_batch_tools.run_tg_batch(
+            mcp_server,
+            [
+                {"id": "step1", "kind": "search", "pattern": "needle"},
+                {"id": "step2", "kind": "search", "pattern": "$prev.matches[0].text"},
+            ],
+            item_deadline=1.0,
+            deadline=2.0,
+        )
+    )
+    assert payload_a["results"][0]["error"] == {
+        "code": "deadline_exceeded",
+        "message": "item deadline exceeded",
+    }
+    assert payload_a["results"][1]["error"] == {
+        "code": "deadline_exceeded",
+        "message": "item deadline exceeded",
+    }
+
+    # (3b) Worker returns normally (timed_out=False) but finished_at = started + 2.5 past overall_end
+    clock_b = SimpleNamespace(now=150.0)
+    monkeypatch.setattr(
+        mcp_batch_tools,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: clock_b.now,
+            sleep=lambda s: setattr(clock_b, "now", clock_b.now + s),
+        ),
+    )
+
+    def late_return_worker(
+        item: dict[str, object],
+        common_path: str,
+        paths_defaulted: bool,
+        item_end: float,
+        cancel_event: threading.Event | None = None,
+    ) -> WorkerRun:
+        del common_path, paths_defaulted, item_end, cancel_event
+        clock_b.now += 2.5
+        envelope = {
+            "id": str(item["id"]),
+            "kind": str(item["kind"]),
+            "result": {"pattern": item.get("pattern"), "matches": []},
+        }
+        return WorkerRun(
+            exit_code=0,
+            output=json.dumps(envelope).encode("utf-8"),
+            diagnostics=b"",
+            diagnostics_truncated=False,
+            timed_out=False,
+            output_overflow=False,
+            input_too_large=False,
+            tree_reaped=True,
+            cleanup_failed=False,
+            finished_at=clock_b.now,
+        )
+
+    monkeypatch.setattr(mcp_batch_tools, "_supervise_item", late_return_worker)
+    payload_b = _payload(
+        mcp_batch_tools.run_tg_batch(
+            mcp_server,
+            [{"id": "late", "kind": "search", "pattern": "needle"}],
+            item_deadline=1.0,
+            deadline=2.0,
+        )
+    )
+    assert payload_b["results"][0]["error"] == {
+        "code": "deadline_exceeded",
+        "message": "item deadline exceeded",
+    }
+
+    # (2) Post-slot-acquisition race check jumps to t=2.5 right after slots.acquire()
+    clock_c = SimpleNamespace(now=200.0)
+    monkeypatch.setattr(
+        mcp_batch_tools,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: clock_c.now,
+            sleep=lambda s: setattr(clock_c, "now", clock_c.now + s),
+        ),
+    )
+
+    def acquire_past_overall(*, blocking: bool = True) -> bool:
+        assert blocking is False
+        clock_c.now = 202.5
+        return True
+
+    monkeypatch.setattr(
+        mcp_batch_tools,
+        "_BATCH_SLOTS",
+        SimpleNamespace(acquire=acquire_past_overall, release=lambda: None),
+    )
+    payload_c = _payload(
+        mcp_batch_tools.run_tg_batch(
+            mcp_server,
+            [{"id": "q2", "kind": "search", "pattern": "needle"}],
+            item_deadline=1.0,
+            deadline=2.0,
+        )
+    )
+    assert payload_c["results"][0]["error"] == {
+        "code": "deadline_exceeded",
+        "message": "item deadline exceeded",
+    }

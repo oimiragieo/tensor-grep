@@ -166,10 +166,14 @@ pub(crate) fn resolve_search_request_with_stdin(
         anyhow::bail!("search requires a pattern or at least one -e/--regexp pattern");
     }
 
+    let search_stdin =
+        (path_was_implicit && stdin_searches_implicit_path) || paths.iter().any(|path| path == "-");
+
     Ok(ResolvedSearchRequest {
         patterns,
         paths,
         path_was_implicit,
+        search_stdin,
     })
 }
 
@@ -218,13 +222,13 @@ pub(crate) fn index_flag_violations(
         fixed_strings: _,    // Honor: threaded into TrigramIndex::search.
         no_fixed_strings: _, // PassthroughSafe: restates the `fixed_strings` default (false).
         invert_match,
-        no_invert_match: _, // PassthroughSafe: restates the `invert_match` default (false).
-        count: _,           // Honor: aggregate len(unique_line_matches).
+        no_invert_match,
+        count: _, // Honor: aggregate len(unique_line_matches).
         count_matches,
         line_number: _, // Honor: threaded as `line_number && !no_line_number` (fold-in b).
         no_line_number: _, // Honor: see line_number.
         column,
-        no_column: _, // PassthroughSafe: the index path never emits column offsets.
+        no_column,
         replace,
         format,
         sort,
@@ -250,9 +254,7 @@ pub(crate) fn index_flag_violations(
         no_ignore_global,
         no_ignore_parent,
         hidden,
-        no_hidden: _, // PassthroughSafe: the index build walker hardcodes hidden-file exclusion
-        // (`WalkBuilder::hidden(true)` in index.rs) regardless of query flags, so
-        // this restates what already happens.
+        no_hidden,
         follow,
         text,
         files_with_matches,
@@ -292,7 +294,7 @@ pub(crate) fn index_flag_violations(
         violations.push("--files");
     }
 
-    if *invert_match {
+    if *invert_match && !*no_invert_match {
         violations.push("-v/--invert-match");
     }
     if search_has_context(args) {
@@ -313,7 +315,7 @@ pub(crate) fn index_flag_violations(
     if *count_matches {
         violations.push("--count-matches");
     }
-    if *column {
+    if *column && !*no_column {
         violations.push("--column");
     }
     if replace.is_some() {
@@ -361,7 +363,7 @@ pub(crate) fn index_flag_violations(
     if *no_ignore_parent {
         violations.push("--no-ignore-parent");
     }
-    if *hidden {
+    if *hidden && !*no_hidden {
         violations.push("-./--hidden");
     }
     if *follow {
@@ -430,6 +432,21 @@ pub(crate) fn index_flag_violations(
     }
 
     violations
+}
+
+pub(crate) fn ensure_index_flags_supported(
+    args: &SearchArgs,
+    request: &ResolvedSearchRequest,
+) -> anyhow::Result<()> {
+    let unsupported_with_index = index_flag_violations(args, request);
+    if !unsupported_with_index.is_empty() {
+        anyhow::bail!(
+            "--index does not support {} yet; rerun without --index (or without the \
+             flag(s) above) to search without the trigram index accelerator",
+            unsupported_with_index.join(", ")
+        );
+    }
+    Ok(())
 }
 
 /// Test-only, independent-of-the-destructure classification table -- see
@@ -543,6 +560,7 @@ pub(crate) fn detect_warm_index_state(
     request: &ResolvedSearchRequest,
 ) -> (IndexRoutingState, Option<LoadedIndex>) {
     if args.index
+        || request.search_stdin
         || request.paths.len() != 1
         || request.patterns.len() != 1
         || request.patterns[0].len() < 3
@@ -962,6 +980,9 @@ pub(crate) fn native_structured_dropped_search_flags(args: &SearchArgs) -> Vec<&
     if args.count_matches {
         dropped.push("--count-matches");
     }
+    if args.files {
+        dropped.push("--files");
+    }
     if args.files_with_matches {
         dropped.push("--files-with-matches");
     }
@@ -1079,32 +1100,58 @@ pub(crate) fn rg_passthrough_gpu_dropped_search_flags(args: &SearchArgs) -> Vec<
     if args.gpu_device_ids.is_empty() {
         return Vec::new();
     }
-    let mut dropped = Vec::new();
-    if args.count_matches {
-        dropped.push("--count-matches");
-    }
-    if args.files_with_matches {
-        dropped.push("--files-with-matches");
-    }
-    if args.files_without_match {
-        dropped.push("--files-without-match");
-    }
-    dropped
+    [
+        (
+            "--format rg",
+            args.json && args.format.as_deref() == Some("rg"),
+        ),
+        ("--pcre2", args.pcre2),
+        ("--files", args.files),
+        ("--count-matches", args.count_matches),
+        ("--files-with-matches", args.files_with_matches),
+        ("--files-without-match", args.files_without_match),
+        ("--column", args.column && !args.no_column),
+        ("--follow", args.follow),
+        ("--passthru", args.passthru),
+        ("--auto-hybrid-regex", args.auto_hybrid_regex),
+        ("--require-git", args.require_git),
+        ("--path-separator", args.path_separator.is_some()),
+        ("--vimgrep", args.vimgrep),
+        ("--no-ignore-dot", args.no_ignore_dot),
+        ("--no-ignore-exclude", args.no_ignore_exclude),
+        ("--no-ignore-files", args.no_ignore_files),
+        ("--no-ignore-global", args.no_ignore_global),
+        ("--no-ignore-parent", args.no_ignore_parent),
+        ("--sort", args.sort.is_some()),
+        ("--sortr", args.sort_reverse.is_some()),
+        ("--sort-files", args.sort_files),
+        ("--null", args.null),
+        ("--null-data", args.null_data),
+        ("--multiline", args.multiline),
+        ("--multiline-dotall", args.multiline_dotall),
+        ("--type", !args.file_type.is_empty()),
+    ]
+    .into_iter()
+    .filter_map(|(flag, active)| active.then_some(flag))
+    .collect()
 }
 
 /// Fail closed (exit 2) when the rg-passthrough route would silently drop an explicit
 /// `--gpu-device-ids` request (`command_ripgrep_args` has no GPU field). Names the combined
-/// flags and the remedy; message style mirrors `exit_native_structured_flag_dropped`'s
-/// non-structured arm.
-pub(crate) fn exit_gpu_dropped_on_rg_passthrough(flag_names: &[&'static str]) {
+/// flags and the remedy; emits structured JSON/NDJSON when `--json`/`--ndjson` is active.
+pub(crate) fn exit_gpu_dropped_on_rg_passthrough(
+    flag_names: &[&'static str],
+    json: bool,
+    ndjson: bool,
+) -> ! {
     let flags = flag_names.join(", ");
-    eprintln!(
+    let message = format!(
         "error: --gpu-device-ids combined with {flags} cannot be honored: the ripgrep passthrough \
          that carries {flags} has no GPU field, so the explicit GPU request would be silently \
          dropped; refusing rather than silently ignoring it. Drop --gpu-device-ids, or drop \
          {flags}."
     );
-    std::process::exit(2);
+    exit_structured_search_error_if_needed(json, ndjson, "unsupported_flag", message);
 }
 
 pub(crate) fn search_prefers_ripgrep_passthrough(
@@ -1112,15 +1159,13 @@ pub(crate) fn search_prefers_ripgrep_passthrough(
     request: &ResolvedSearchRequest,
     rg_available: bool,
 ) -> bool {
+    if args.index || !args.gpu_device_ids.is_empty() {
+        return false;
+    }
     if search_requires_ripgrep_passthrough(args) {
         return true;
     }
-    if args.json
-        || args.ndjson
-        || args.index
-        || args.force_cpu
-        || !args.gpu_device_ids.is_empty()
-        || detect_warm_index_state(args, request).0.exists
+    if args.json || args.ndjson || args.force_cpu || detect_warm_index_state(args, request).0.exists
     {
         return false;
     }
@@ -1162,6 +1207,7 @@ pub(crate) fn native_search_config_for_positional(
 ) -> NativeSearchConfig {
     NativeSearchConfig {
         pattern: pattern.to_string(),
+        patterns: vec![pattern.to_string()],
         paths: paths.iter().map(PathBuf::from).collect(),
         routing_backend: decision.routing_backend(),
         routing_reason: decision.reason,
@@ -1186,6 +1232,7 @@ pub(crate) fn native_search_config_for_positional(
         // substitutes stdin/"." -- empty means the caller gave no explicit path (audit #105,
         // mirrors `positional_ripgrep_args`'s `path_was_implicit: cli.path.is_empty()`).
         path_was_implicit: cli.path.is_empty(),
+        read_stdin: paths.is_empty() || paths.iter().any(|path| path == "-"),
         ..NativeSearchConfig::default()
     }
 }
@@ -1199,6 +1246,11 @@ pub(crate) fn native_search_config_for_command(
 ) -> NativeSearchConfig {
     NativeSearchConfig {
         pattern: pattern.to_string(),
+        patterns: if args.regexp.is_empty() {
+            vec![pattern.to_string()]
+        } else {
+            args.regexp.clone()
+        },
         paths: paths.iter().map(PathBuf::from).collect(),
         routing_backend: decision.routing_backend(),
         routing_reason: decision.reason,
@@ -1227,6 +1279,7 @@ pub(crate) fn native_search_config_for_command(
         ndjson: args.ndjson,
         verbose: args.verbose,
         text: args.text,
+        null_data: args.null_data,
         line_number: args.line_number && !args.no_line_number,
         only_matching: args.only_matching,
         replace: args.replace.clone(),
@@ -1237,6 +1290,7 @@ pub(crate) fn native_search_config_for_command(
         // `--fixed-strings`/rg-unavailable routing, none of which pass through
         // `execute_ripgrep_search`'s #100 gate.
         path_was_implicit,
+        read_stdin: paths.is_empty() || paths.iter().any(|path| path == "-"),
         ..NativeSearchConfig::default()
     }
 }
@@ -1248,6 +1302,11 @@ pub(crate) fn native_search_config_for_gpu_params(
 ) -> NativeSearchConfig {
     NativeSearchConfig {
         pattern: pattern.to_string(),
+        patterns: if params.patterns.is_empty() {
+            vec![pattern.to_string()]
+        } else {
+            params.patterns.to_vec()
+        },
         paths: vec![PathBuf::from(params.path)],
         routing_backend: decision.routing_backend(),
         routing_reason: decision.reason,

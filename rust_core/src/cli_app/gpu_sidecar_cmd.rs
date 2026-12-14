@@ -275,7 +275,7 @@ pub(crate) fn handle_gpu_unavailable_cpu_fallback(
     if cpu_config.verbose {
         emit_verbose_metadata(decision);
     }
-    if params.patterns.len() > 1 {
+    if params.patterns.len() > 1 && (params.json || params.ndjson) {
         let (matches, incomplete_paths, binary_match_files) =
             collect_native_multi_pattern_matches(params.patterns, cpu_config)?;
         return emit_multi_pattern_native_results(
@@ -283,6 +283,7 @@ pub(crate) fn handle_gpu_unavailable_cpu_fallback(
                 decision,
                 query: params.query,
                 path: params.path,
+                input_path_count: 1,
                 requested_gpu_device_ids: params.gpu_device_ids,
                 json: params.json,
                 ndjson: params.ndjson,
@@ -797,7 +798,7 @@ pub(crate) fn handle_auto_gpu_search(
                             cpu_fallback_config.json || cpu_fallback_config.ndjson,
                         ));
                     }
-                    if params.patterns.len() > 1 {
+                    if params.patterns.len() > 1 && (params.json || params.ndjson) {
                         let (matches, incomplete_paths, binary_match_files) =
                             collect_native_multi_pattern_matches(
                                 params.patterns,
@@ -811,6 +812,7 @@ pub(crate) fn handle_auto_gpu_search(
                                 ),
                                 query: params.query,
                                 path: params.path,
+                                input_path_count: 1,
                                 requested_gpu_device_ids: params.gpu_device_ids,
                                 json: params.json,
                                 ndjson: params.ndjson,
@@ -976,7 +978,7 @@ pub(crate) fn handle_gpu_native_search(params: GpuSearchParams<'_>) -> anyhow::R
                     if cpu_config.verbose {
                         emit_verbose_metadata(fallback_decision);
                     }
-                    if params.patterns.len() > 1 {
+                    if params.patterns.len() > 1 && (params.json || params.ndjson) {
                         let (matches, incomplete_paths, binary_match_files) =
                             collect_native_multi_pattern_matches(params.patterns, cpu_config)?;
                         return emit_multi_pattern_native_results(
@@ -984,6 +986,7 @@ pub(crate) fn handle_gpu_native_search(params: GpuSearchParams<'_>) -> anyhow::R
                                 decision: fallback_decision,
                                 query: params.query,
                                 path: params.path,
+                                input_path_count: 1,
                                 requested_gpu_device_ids: params.gpu_device_ids,
                                 json: params.json,
                                 ndjson: params.ndjson,
@@ -1044,6 +1047,58 @@ pub(crate) fn gpu_sidecar_search_payload(params: &GpuSearchParams<'_>) -> serde_
     })
 }
 
+pub(crate) fn format_gpu_sidecar_result_output(
+    params: &GpuSearchParams<'_>,
+    stdout: &str,
+    exit_code: i32,
+) -> anyhow::Result<(String, i32)> {
+    if (exit_code == 0 || exit_code == 2) && !stdout.trim().is_empty() {
+        if params.ndjson {
+            let (lines, is_incomplete) = render_gpu_sidecar_ndjson_lines(
+                RoutingDecision::gpu_sidecar(),
+                params.query,
+                params.path,
+                params.gpu_device_ids,
+                stdout,
+                params.path_was_implicit,
+                exit_code == 2,
+            )?;
+            let formatted = format!("{}\n", lines.join("\n"));
+            let effective_exit = if is_incomplete || exit_code == 2 {
+                2
+            } else {
+                0
+            };
+            return Ok((formatted, effective_exit));
+        }
+        if params.json {
+            let mut normalized = normalize_gpu_sidecar_json(
+                stdout,
+                params.gpu_device_ids,
+                params.path_was_implicit,
+            )?;
+            if exit_code == 2
+                && normalized.get("result_incomplete") != Some(&serde_json::Value::Bool(true))
+            {
+                normalized["result_incomplete"] = serde_json::json!(true);
+            }
+            let effective_exit = if normalized.get("result_incomplete")
+                == Some(&serde_json::Value::Bool(true))
+                || exit_code == 2
+            {
+                2
+            } else {
+                0
+            };
+            return Ok((
+                format!("{}\n", serde_json::to_string_pretty(&normalized)?),
+                effective_exit,
+            ));
+        }
+    }
+    Ok((stdout.to_string(), exit_code))
+}
+
 pub(crate) fn handle_gpu_sidecar_search(params: GpuSearchParams) -> anyhow::Result<()> {
     if params.verbose {
         emit_verbose_metadata(RoutingDecision::gpu_sidecar());
@@ -1069,6 +1124,29 @@ pub(crate) fn handle_gpu_sidecar_search(params: GpuSearchParams) -> anyhow::Resu
                         Some(result.exit_code),
                     );
                 }
+                if result.exit_code == 2 && (params.ndjson || params.json) {
+                    match format_gpu_sidecar_result_output(
+                        &params,
+                        &result.stdout,
+                        result.exit_code,
+                    ) {
+                        Ok((formatted_stdout, _)) => {
+                            print!("{}", formatted_stdout);
+                            if !result.stderr.is_empty() {
+                                eprint!("{}", result.stderr);
+                            }
+                            std::process::exit(2);
+                        }
+                        Err(_) => {
+                            search_error::exit_gpu_sidecar_error_if_structured(
+                                params.json,
+                                params.ndjson,
+                                &result.stderr,
+                                Some(2),
+                            );
+                        }
+                    }
+                }
                 if !result.stdout.is_empty() {
                     print!("{}", result.stdout);
                 }
@@ -1091,51 +1169,16 @@ pub(crate) fn handle_gpu_sidecar_search(params: GpuSearchParams) -> anyhow::Resu
                 );
             }
             if !result.stdout.is_empty() {
-                if params.ndjson {
-                    // EXEMPT from the raw-bytes/base64-fallback treatment (task #266): `entry`
-                    // was JSON-deserialized from the Python sidecar's own stdout, which is
-                    // itself a UTF-8-only wire format -- a non-UTF-8 byte could never have
-                    // survived the sidecar's own JSON encoding to reach this point.
-                    let matches = parse_gpu_sidecar_search_payload(&result.stdout)?
-                        .matches
-                        .into_iter()
-                        .map(|entry| {
-                            let (text, bytes, raw) = guaranteed_utf8_match_fields(entry.text);
-                            SearchMatchJson {
-                                file: entry.file,
-                                line: entry.line_number,
-                                text,
-                                bytes,
-                                raw,
-                                range: None,
-                                meta_variables: None,
-                                pattern_id: entry.pattern_id,
-                                pattern_text: entry.pattern_text,
-                            }
-                        })
-                        .collect();
-                    emit_ndjson_search_results(
-                        RoutingDecision::gpu_sidecar(),
-                        params.query,
-                        params.path,
-                        params.gpu_device_ids,
-                        matches,
-                        // Task 276: this route observed no walk of its own, so it cannot
-                        // report a count. `None` means "cannot report", NEVER "complete".
-                        None,
-                        params.path_was_implicit,
-                        None,
-                    )?;
-                } else if params.json {
-                    let normalized = normalize_gpu_sidecar_json(
-                        &result.stdout,
-                        params.gpu_device_ids,
-                        params.path_was_implicit,
-                    )?;
-                    println!("{}", serde_json::to_string_pretty(&normalized)?);
-                } else {
-                    print!("{}", result.stdout);
+                let (formatted_stdout, effective_exit) =
+                    format_gpu_sidecar_result_output(&params, &result.stdout, result.exit_code)?;
+                print!("{}", formatted_stdout);
+                if !result.stderr.is_empty() {
+                    eprint!("{}", result.stderr);
                 }
+                if effective_exit != 0 {
+                    std::process::exit(effective_exit);
+                }
+                return Ok(());
             }
             if !result.stderr.is_empty() {
                 eprint!("{}", result.stderr);
@@ -1278,4 +1321,162 @@ pub(crate) fn exit_with_sidecar_error(err: SidecarError) -> anyhow::Result<()> {
     }
     eprintln!("{}", err.message);
     std::process::exit(err.exit_code.max(1));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sidecar_test_params<'a>(
+        patterns: &'a [String],
+        json: bool,
+        ndjson: bool,
+    ) -> GpuSearchParams<'a> {
+        GpuSearchParams {
+            patterns,
+            query: "ERROR",
+            path: ".",
+            line_number: true,
+            ignore_case: false,
+            smart_case: false,
+            fixed_strings: false,
+            invert_match: false,
+            count: false,
+            context: None,
+            max_count: None,
+            word_regexp: false,
+            globs: Vec::new(),
+            hidden: false,
+            max_depth: None,
+            text: false,
+            no_ignore: false,
+            gpu_device_ids: &[0],
+            json,
+            ndjson,
+            verbose: false,
+            replace: None,
+            only_matching: false,
+            max_filesize: None,
+            color: None,
+            no_ignore_vcs: false,
+            path_was_implicit: false,
+        }
+    }
+
+    #[test]
+    fn format_gpu_sidecar_result_output_handles_incomplete_ndjson_and_json() {
+        let patterns = vec!["ERROR".to_string()];
+        let incomplete_stdout = serde_json::json!({
+            "total_matches": 1,
+            "total_files": 1,
+            "matches": [{"file": "a.log", "line_number": 3, "text": "ERROR hit"}],
+            "routing_gpu_device_ids": [0],
+            "result_incomplete": true,
+            "incomplete_reason_class": "scan_limit",
+            "incomplete_reason": "directory scan exceeded 10 files",
+        })
+        .to_string();
+
+        let ndjson_params = sidecar_test_params(&patterns, false, true);
+        let (ndjson_out, ndjson_exit) =
+            format_gpu_sidecar_result_output(&ndjson_params, &incomplete_stdout, 2)
+                .expect("incomplete ndjson should format");
+        assert_eq!(ndjson_exit, 2);
+        let lines: Vec<&str> = ndjson_out.lines().collect();
+        assert_eq!(lines.len(), 2);
+        let first: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert!(first.get("matches").is_none());
+        assert_eq!(first["routing_gpu_device_ids"], serde_json::json!([0]));
+        let summary: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(summary["type"], "summary");
+        assert_eq!(
+            summary["routing_backend"],
+            RoutingDecision::gpu_sidecar().routing_backend()
+        );
+        assert_eq!(
+            summary["routing_reason"],
+            RoutingDecision::gpu_sidecar().reason
+        );
+        assert_eq!(summary["sidecar_used"], true);
+        assert_eq!(summary["requested_gpu_device_ids"], serde_json::json!([0]));
+        assert_eq!(summary["routing_gpu_device_ids"], serde_json::json!([0]));
+        assert_eq!(summary["gpu_evidence_status"], "unsupported");
+        assert_eq!(summary["gpu_proof"], false);
+        assert_eq!(summary["native_gpu_unavailable"], true);
+        assert!(summary["not_gpu_proof_reason"].is_string());
+        assert_eq!(summary["result_incomplete"], true);
+        assert_eq!(summary["incomplete_reason_class"], "scan_limit");
+        assert_eq!(
+            summary["incomplete_reason"],
+            "directory scan exceeded 10 files"
+        );
+
+        let zero_match_incomplete_stdout = serde_json::json!({
+            "total_matches": 0,
+            "total_files": 0,
+            "matches": [],
+            "routing_gpu_device_ids": [0],
+            "result_incomplete": true,
+            "incomplete_reason_class": "scan_limit",
+            "incomplete_reason": "directory scan exceeded 10 files",
+        })
+        .to_string();
+        let (zero_ndjson_out, zero_ndjson_exit) =
+            format_gpu_sidecar_result_output(&ndjson_params, &zero_match_incomplete_stdout, 2)
+                .expect("zero-match incomplete ndjson should format");
+        assert_eq!(zero_ndjson_exit, 2);
+        let zero_lines: Vec<&str> = zero_ndjson_out.lines().collect();
+        assert_eq!(zero_lines.len(), 1);
+        let zero_summary: serde_json::Value = serde_json::from_str(zero_lines[0]).unwrap();
+        assert_eq!(zero_summary["type"], "summary");
+        assert_eq!(zero_summary["total_matches"], 0);
+        assert_eq!(zero_summary["sidecar_used"], true);
+        assert_eq!(
+            zero_summary["requested_gpu_device_ids"],
+            serde_json::json!([0])
+        );
+        assert_eq!(
+            zero_summary["routing_gpu_device_ids"],
+            serde_json::json!([0])
+        );
+        assert_eq!(zero_summary["gpu_evidence_status"], "unsupported");
+        assert_eq!(zero_summary["gpu_proof"], false);
+        assert_eq!(zero_summary["native_gpu_unavailable"], true);
+        assert!(zero_summary["not_gpu_proof_reason"].is_string());
+        assert_eq!(zero_summary["result_incomplete"], true);
+        assert_eq!(zero_summary["incomplete_reason_class"], "scan_limit");
+        assert_eq!(
+            zero_summary["incomplete_reason"],
+            "directory scan exceeded 10 files"
+        );
+
+        let json_params = sidecar_test_params(&patterns, true, false);
+        let (json_out, json_exit) =
+            format_gpu_sidecar_result_output(&json_params, &incomplete_stdout, 2)
+                .expect("incomplete json should format");
+        assert_eq!(json_exit, 2);
+        let parsed: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+        assert_eq!(parsed["result_incomplete"], true);
+        assert_eq!(parsed["incomplete_reason_class"], "scan_limit");
+        assert_eq!(
+            parsed["incomplete_reason"],
+            "directory scan exceeded 10 files"
+        );
+
+        let complete_stdout = serde_json::json!({
+            "total_matches": 1,
+            "total_files": 1,
+            "matches": [{"file": "a.log", "line_number": 3, "text": "ERROR hit"}],
+            "routing_gpu_device_ids": [0],
+        })
+        .to_string();
+        let (complete_json_out, complete_exit) =
+            format_gpu_sidecar_result_output(&json_params, &complete_stdout, 0)
+                .expect("complete json should format");
+        assert_eq!(complete_exit, 0);
+        let parsed_complete: serde_json::Value = serde_json::from_str(&complete_json_out).unwrap();
+        assert!(parsed_complete.get("result_incomplete").is_none());
+        assert!(parsed_complete.get("incomplete_reason_class").is_none());
+        assert!(parsed_complete.get("incomplete_reason").is_none());
+    }
 }

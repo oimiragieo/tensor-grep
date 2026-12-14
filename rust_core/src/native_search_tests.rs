@@ -1076,3 +1076,267 @@ fn detect_binary_prefix_does_not_scan_past_the_guaranteed_prefix() {
 
     assert_eq!(detect_binary_prefix(&config, &contents), None);
 }
+
+#[test]
+fn plain_single_pattern_context_with_line_number_false_omits_line_prefixes() {
+    let dir = tempfile::tempdir().expect("fixture directory must be created");
+    let path = write_fixture(dir.path(), "plain_context.txt", b"alpha\nhit\nbeta\n");
+    let buffer = Arc::new(Mutex::new(Vec::new()));
+    let config = NativeSearchConfig {
+        pattern: "hit".to_string(),
+        paths: vec![path],
+        before_context: 1,
+        after_context: 1,
+        line_number: false,
+        output_target: NativeOutputTarget::Buffer(Arc::clone(&buffer)),
+        ..NativeSearchConfig::default()
+    };
+
+    let stats = run_native_search(config).expect("plain context search must complete");
+    let rendered = String::from_utf8(buffer.lock().expect("buffer lock").clone())
+        .expect("output must be valid UTF-8");
+
+    assert_eq!(stats.total_matches, 1);
+    assert_eq!(rendered, "alpha\nhit\nbeta\n");
+}
+
+#[test]
+fn native_replace_word_boundary_non_word_tokens_and_fixed_strings() {
+    let dir = tempfile::tempdir().expect("fixture directory must be created");
+    let html_path = write_fixture(
+        dir.path(),
+        "tags.html",
+        b"  <img src=\"logo.png\">\n  a<img src=\"x\">\n  <imgx>\n",
+    );
+
+    // JSON single-pattern -w --replace
+    let json_buffer = Arc::new(Mutex::new(Vec::new()));
+    let json_config = NativeSearchConfig {
+        pattern: "<img".to_string(),
+        paths: vec![html_path.clone()],
+        word_boundary: true,
+        replace: Some("X".to_string()),
+        json: true,
+        output_target: NativeOutputTarget::Buffer(Arc::clone(&json_buffer)),
+        ..NativeSearchConfig::default()
+    };
+    let json_stats = run_native_search(json_config).expect("JSON search must complete");
+    let json_output = json_buffer.lock().expect("buffer lock").clone();
+    let json_envelope: serde_json::Value =
+        serde_json::from_slice(&json_output).expect("valid JSON output");
+    assert_eq!(json_stats.total_matches, 1);
+    assert_eq!(
+        json_envelope["matches"][0]["text"],
+        serde_json::json!("  X src=\"logo.png\">")
+    );
+
+    // NDJSON single-pattern -w --replace
+    let ndjson_buffer = Arc::new(Mutex::new(Vec::new()));
+    let ndjson_config = NativeSearchConfig {
+        pattern: "<img".to_string(),
+        paths: vec![html_path.clone()],
+        word_boundary: true,
+        replace: Some("X".to_string()),
+        ndjson: true,
+        output_target: NativeOutputTarget::Buffer(Arc::clone(&ndjson_buffer)),
+        ..NativeSearchConfig::default()
+    };
+    let ndjson_stats = run_native_search(ndjson_config).expect("NDJSON search must complete");
+    let ndjson_text = String::from_utf8(ndjson_buffer.lock().expect("buffer lock").clone())
+        .expect("NDJSON output must be valid UTF-8");
+    let ndjson_match: serde_json::Value = ndjson_text
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("valid NDJSON line"))
+        .find(|record| record.get("line").is_some())
+        .expect("NDJSON output must include match record");
+    assert_eq!(ndjson_stats.total_matches, 1);
+    assert_eq!(
+        ndjson_match["text"],
+        serde_json::json!("  X src=\"logo.png\">")
+    );
+
+    // Plain streaming single-pattern -w --replace
+    let plain_buffer = Arc::new(Mutex::new(Vec::new()));
+    let plain_config = NativeSearchConfig {
+        pattern: "<img".to_string(),
+        paths: vec![html_path.clone()],
+        word_boundary: true,
+        replace: Some("X".to_string()),
+        line_number: false,
+        output_target: NativeOutputTarget::Buffer(Arc::clone(&plain_buffer)),
+        ..NativeSearchConfig::default()
+    };
+    let plain_stats = run_native_search(plain_config).expect("plain search must complete");
+    let plain_rendered = String::from_utf8(plain_buffer.lock().expect("buffer lock").clone())
+        .expect("plain output must be valid UTF-8");
+    assert_eq!(plain_stats.total_matches, 1);
+    assert_eq!(plain_rendered, "  X src=\"logo.png\">\n");
+
+    // Plain StandardBuilder context path (-C / before_context) -w --replace
+    let context_path = write_fixture(
+        dir.path(),
+        "tags_context.html",
+        b"before\n  <img src=\"logo.png\">\n",
+    );
+    let context_buffer = Arc::new(Mutex::new(Vec::new()));
+    let context_config = NativeSearchConfig {
+        pattern: "<img".to_string(),
+        paths: vec![context_path],
+        word_boundary: true,
+        before_context: 1,
+        replace: Some("X".to_string()),
+        line_number: false,
+        output_target: NativeOutputTarget::Buffer(Arc::clone(&context_buffer)),
+        ..NativeSearchConfig::default()
+    };
+    let context_stats = run_native_search(context_config).expect("context search must complete");
+    let context_rendered = String::from_utf8(context_buffer.lock().expect("buffer lock").clone())
+        .expect("context output must be valid UTF-8");
+    assert_eq!(context_stats.total_matches, 1);
+    assert_eq!(context_rendered, "before\n  X src=\"logo.png\">\n");
+
+    // Chunk-parallel slice path -w --replace
+    let chunk_config = NativeSearchConfig {
+        pattern: "<img".to_string(),
+        word_boundary: true,
+        replace: Some("X".to_string()),
+        ..NativeSearchConfig::default()
+    };
+    let chunk_matcher = build_matcher(&chunk_config).expect("matcher must compile");
+    let chunk_matches = search_chunk(
+        &chunk_config,
+        &chunk_matcher,
+        &html_path,
+        b"  <img src=\"logo.png\">\n  a<img src=\"x\">\n  <imgx>\n",
+        1,
+    )
+    .expect("chunk search must complete");
+    assert_eq!(chunk_matches.len(), 1);
+    assert_eq!(chunk_matches[0].raw, b"  X src=\"logo.png\">");
+
+    // Fixed-strings -w -F --replace 'c++'
+    let cpp_path = write_fixture(dir.path(), "cpp.txt", b"use c++ now\nxc++\nc++y\n");
+    let cpp_buffer = Arc::new(Mutex::new(Vec::new()));
+    let cpp_config = NativeSearchConfig {
+        pattern: "c++".to_string(),
+        paths: vec![cpp_path],
+        fixed_strings: true,
+        word_boundary: true,
+        replace: Some("X".to_string()),
+        json: true,
+        output_target: NativeOutputTarget::Buffer(Arc::clone(&cpp_buffer)),
+        ..NativeSearchConfig::default()
+    };
+    let cpp_stats = run_native_search(cpp_config).expect("fixed-string search must complete");
+    let cpp_output = cpp_buffer.lock().expect("buffer lock").clone();
+    let cpp_envelope: serde_json::Value =
+        serde_json::from_slice(&cpp_output).expect("valid JSON output");
+    assert_eq!(cpp_stats.total_matches, 1);
+    assert_eq!(cpp_envelope["matches"][0]["line"], serde_json::json!(1));
+    assert_eq!(
+        cpp_envelope["matches"][0]["text"],
+        serde_json::json!("use X now")
+    );
+}
+
+#[test]
+fn native_replace_interpolates_numbered_named_and_escaped_dollar_captures() {
+    let dir = tempfile::tempdir().expect("fixture directory must be created");
+    let path = write_fixture(dir.path(), "caps.html", b"  <img src=1>\n");
+    let buffer = Arc::new(Mutex::new(Vec::new()));
+    let config = NativeSearchConfig {
+        pattern: r"<(?P<tag>img)".to_string(),
+        paths: vec![path],
+        word_boundary: true,
+        replace: Some("[$tag:$1:$0:$$]".to_string()),
+        json: true,
+        output_target: NativeOutputTarget::Buffer(Arc::clone(&buffer)),
+        ..NativeSearchConfig::default()
+    };
+
+    let stats = run_native_search(config).expect("capture replace search must complete");
+    let output = buffer.lock().expect("buffer lock").clone();
+    let envelope: serde_json::Value = serde_json::from_slice(&output).expect("valid JSON output");
+
+    assert_eq!(stats.total_matches, 1);
+    assert_eq!(
+        envelope["matches"][0]["text"],
+        serde_json::json!("  [img:img:<img:$] src=1>")
+    );
+}
+
+#[test]
+fn native_replace_preserves_non_utf8_bytes_unmodified() {
+    let config = NativeSearchConfig {
+        pattern: "hit".to_string(),
+        replace: Some("X".to_string()),
+        ..NativeSearchConfig::default()
+    };
+    let raw = b"hit \xff\xfe raw";
+
+    let rendered = render_native_matched_line_bytes(&config, raw)
+        .expect("non-UTF-8 line passthrough must not error");
+
+    assert_eq!(rendered.as_ref(), raw);
+}
+
+#[test]
+fn native_null_data_searches_nul_records_without_binary_quit_and_applies_replace() {
+    let dir = tempfile::tempdir().expect("fixture directory must be created");
+    let path = write_fixture(dir.path(), "records.dat", b"header\0Google\0trailer\0");
+    let buffer = Arc::new(Mutex::new(Vec::new()));
+    let config = NativeSearchConfig {
+        pattern: "^Google$".to_string(),
+        paths: vec![path],
+        null_data: true,
+        replace: Some("X".to_string()),
+        json: true,
+        output_target: NativeOutputTarget::Buffer(Arc::clone(&buffer)),
+        ..NativeSearchConfig::default()
+    };
+
+    let stats = run_native_search(config).expect("null-data search must complete");
+    let output = buffer.lock().expect("buffer lock").clone();
+    let envelope: serde_json::Value = serde_json::from_slice(&output).expect("valid JSON output");
+
+    assert_eq!(
+        stats.skipped_binary_files, 0,
+        "NUL delimiter must not trigger binary quit"
+    );
+    assert_eq!(stats.total_matches, 1);
+    assert_eq!(envelope["matches"][0]["line"], serde_json::json!(2));
+    assert_eq!(envelope["matches"][0]["text"], serde_json::json!("X"));
+}
+
+#[test]
+fn fixed_multi_pattern_search_returns_none_for_stdin() {
+    let patterns = vec!["alpha".to_string(), "beta".to_string()];
+
+    let read_stdin_cfg = NativeSearchConfig {
+        pattern: "alpha".to_string(),
+        fixed_strings: true,
+        read_stdin: true,
+        paths: Vec::new(),
+        ..NativeSearchConfig::default()
+    };
+    let result = run_native_fixed_multi_pattern_search_with_stats(read_stdin_cfg, &patterns)
+        .expect("stdin fixed multi-pattern probe must not error");
+    assert!(
+        result.is_none(),
+        "run_native_fixed_multi_pattern_search_with_stats must return Ok(None) when read_stdin=true"
+    );
+
+    let dash_cfg = NativeSearchConfig {
+        pattern: "alpha".to_string(),
+        fixed_strings: true,
+        read_stdin: false,
+        paths: vec![PathBuf::from("-")],
+        ..NativeSearchConfig::default()
+    };
+    let dash_result = run_native_fixed_multi_pattern_search_with_stats(dash_cfg, &patterns)
+        .expect("dash-stdin fixed multi-pattern probe must not error");
+    assert!(
+        dash_result.is_none(),
+        "run_native_fixed_multi_pattern_search_with_stats must return Ok(None) when paths includes '-'"
+    );
+}

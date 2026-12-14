@@ -1308,3 +1308,135 @@ fn test_tg_run_batch_rewrite_invalid_config_reports_field_level_error() {
         "stderr={stderr}"
     );
 }
+
+#[test]
+fn test_tg_run_batch_rewrite_all_overlap_diff_json_emits_envelope_with_rejections() {
+    let dir = tempdir().unwrap();
+    let file_path = dir.path().join("fixture.py");
+    let original = "def add(x): return x\n";
+    fs::write(&file_path, original).unwrap();
+
+    let config_path = write_batch_config(
+        dir.path(),
+        &serde_json::json!({
+            "rewrites": [
+                {
+                    "pattern": "def $F($$$ARGS): return $EXPR",
+                    "replacement": "lambda $$$ARGS: $EXPR",
+                    "lang": "python"
+                },
+                {
+                    "pattern": "return $EXPR",
+                    "replacement": "yield $EXPR",
+                    "lang": "python"
+                }
+            ],
+            "verify": false
+        }),
+    );
+
+    let output = Command::new(env!("CARGO_BIN_EXE_tg"))
+        .arg("run")
+        .arg("--batch-rewrite")
+        .arg(&config_path)
+        .arg("--diff")
+        .arg("--json")
+        .arg(&file_path)
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let payload: Value = serde_json::from_slice(&output.stdout).expect(
+        "batch-rewrite --diff --json must emit valid JSON envelope even when all edits overlap",
+    );
+    assert_eq!(payload["version"], 1);
+    assert_eq!(payload["diff"], "");
+    assert_eq!(payload["plan"]["total_edits"], 0);
+    assert!(
+        !payload["plan"]["rejected_overlaps"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "payload={payload}"
+    );
+    assert_eq!(fs::read_to_string(&file_path).unwrap(), original);
+}
+
+#[test]
+fn test_tg_run_batch_rewrite_all_overlap_apply_skips_checkpoint_and_validation() {
+    let dir = tempdir().unwrap();
+    let file_path = dir.path().join("fixture.py");
+    let original = "def add(x): return x\n";
+    fs::write(&file_path, original).unwrap();
+    let sentinel_path = dir.path().join("lint-sentinel.txt");
+    let python_exe = if cfg!(windows) { "python" } else { "python3" };
+    let lint_cmd = format!(
+        "{python_exe} -c \"import pathlib; pathlib.Path(r'{}').write_text('ran')\"",
+        sentinel_path.display()
+    );
+
+    let config_path = write_batch_config(
+        dir.path(),
+        &serde_json::json!({
+            "rewrites": [
+                {
+                    "pattern": "def $F($$$ARGS): return $EXPR",
+                    "replacement": "lambda $$$ARGS: $EXPR",
+                    "lang": "python"
+                },
+                {
+                    "pattern": "return $EXPR",
+                    "replacement": "yield $EXPR",
+                    "lang": "python"
+                }
+            ],
+            "verify": false
+        }),
+    );
+
+    let output = Command::new(env!("CARGO_BIN_EXE_tg"))
+        .arg("run")
+        .arg("--batch-rewrite")
+        .arg(&config_path)
+        .arg("--apply")
+        .arg("--checkpoint")
+        .arg("--lint-cmd")
+        .arg(&lint_cmd)
+        .arg("--json")
+        .arg(&file_path)
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let payload: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(payload["checkpoint"], Value::Null);
+    assert_eq!(payload["validation"], Value::Null);
+    assert_eq!(payload["plan"]["total_edits"], 0);
+    assert!(
+        !payload["plan"]["rejected_overlaps"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "payload={payload}"
+    );
+    assert!(
+        !dir.path().join(".tensor-grep").join("checkpoints").exists(),
+        "no checkpoint directory should be created when 0 edits are applied"
+    );
+    assert!(
+        !sentinel_path.exists(),
+        "post-apply validation must not run when 0 edits are applied"
+    );
+    assert_eq!(fs::read_to_string(&file_path).unwrap(), original);
+}

@@ -8,6 +8,11 @@ INSTALL_CHANNEL="${TENSOR_GREP_CHANNEL:-stable}"
 REQUESTED_VERSION="${TENSOR_GREP_VERSION:-}"
 VERIFY_COSIGN="${TENSOR_GREP_VERIFY_COSIGN:-auto}"
 UV_TMP_DIR=""
+ACTIVATION_IN_PROGRESS=0
+ACTIVATION_PROMOTION_STARTED=0
+ACTIVATION_COMMITTED=0
+ACTIVATION_MARKER_NAME=".tg-activation-in-progress"
+ACTIVATION_SESSION_NONCE=""
 
 show_help() {
     cat << 'EOF'
@@ -63,6 +68,15 @@ while [ "$#" -gt 0 ]; do
 done
 
 restore_original_dir() {
+    if [ "${ACTIVATION_IN_PROGRESS:-0}" = "1" ] && [ "${ACTIVATION_COMMITTED:-0}" != "1" ]; then
+        if [ "${ACTIVATION_PROMOTION_STARTED:-0}" = "1" ]; then
+            restore_previous_install 0 || echo "ERROR: Failed to restore previous install after interruption." >&2
+        else
+            restore_previous_install 1 || echo "ERROR: Failed to restore previous install after interruption." >&2
+        fi
+        ACTIVATION_IN_PROGRESS=0
+        ACTIVATION_PROMOTION_STARTED=0
+    fi
     if [ -n "${STAGING_INSTALL_DIR:-}" ] && [ -d "$STAGING_INSTALL_DIR" ]; then
         rm -rf "$STAGING_INSTALL_DIR"
     fi
@@ -73,6 +87,8 @@ restore_original_dir() {
     echo "Returned to original directory: $ORIGINAL_DIR"
 }
 
+trap 'exit 130' INT
+trap 'exit 143' TERM
 trap restore_original_dir EXIT
 
 clear_tensor_grep_uv_cache() {
@@ -102,12 +118,313 @@ native_frontdoor_asset_candidates() {
     esac
 }
 
+MANAGED_SUBDIRS=(".venv" "bin")
+
 restore_previous_install() {
-    if [ ! -d "$BACKUP_INSTALL_DIR" ]; then
-        return
+    local preserve_unbacked="${1:-0}"
+    local require_marker="${2:-0}"
+    local sub entry marker_path phase bak_clean expected_parent expected_dir orig_pwd tmp_marker pinned_in_place
+    pinned_in_place=0
+    bak_clean="${BACKUP_INSTALL_DIR%/}"
+    if [ -n "${ACTIVATION_SESSION_NONCE:-}" ] && [ ! -L "./.tg-activation-session" ] && [ -f "./.tg-activation-session" ] && [ "$(tr -d '\r\n' < "./.tg-activation-session" 2>/dev/null || true)" = "$ACTIVATION_SESSION_NONCE" ]; then
+        pinned_in_place=1
+        expected_parent="$(cd -P "$(dirname "$bak_clean")" && pwd -P)" || return 1
+        orig_pwd="$expected_parent"
+    else
+        if [ ! -e "$BACKUP_INSTALL_DIR" ] && [ ! -L "$BACKUP_INSTALL_DIR" ]; then
+            if [ "$require_marker" = "1" ] || [ -n "${ACTIVATION_SESSION_NONCE:-}" ]; then
+                echo "ERROR: Refusing rollback because expected backup directory disappeared: $BACKUP_INSTALL_DIR" >&2
+                return 1
+            fi
+            return 0
+        fi
+        if [ ! -d "$BACKUP_INSTALL_DIR" ] || [ -L "$BACKUP_INSTALL_DIR" ]; then
+            echo "ERROR: Refusing rollback because backup path is not a directory: $BACKUP_INSTALL_DIR" >&2
+            return 1
+        fi
+        expected_parent="$(cd -P "$(dirname "$bak_clean")" && pwd -P)" || return 1
+        expected_dir="$expected_parent/$(basename "$bak_clean")"
+        if [ "." -ef "$BACKUP_INSTALL_DIR" ]; then
+            orig_pwd="$expected_parent"
+        else
+            orig_pwd="$(pwd)"
+        fi
+        if ! cd "$BACKUP_INSTALL_DIR"; then
+            echo "ERROR: Failed to enter backup directory for rollback: $BACKUP_INSTALL_DIR" >&2
+            return 1
+        fi
+        if [ "$(pwd -P)" != "$expected_dir" ] || [ -L "$BACKUP_INSTALL_DIR" ] || [ ! "." -ef "$BACKUP_INSTALL_DIR" ]; then
+            cd "$orig_pwd" 2>/dev/null || true
+            echo "ERROR: Refusing rollback because backup directory identity could not be verified: $BACKUP_INSTALL_DIR" >&2
+            return 1
+        fi
+        if [ -n "${ACTIVATION_SESSION_NONCE:-}" ]; then
+            if [ -L "./.tg-activation-session" ] || [ ! -f "./.tg-activation-session" ] || [ "$(tr -d '\r\n' < "./.tg-activation-session" 2>/dev/null || true)" != "$ACTIVATION_SESSION_NONCE" ]; then
+                cd "$orig_pwd" 2>/dev/null || true
+                echo "ERROR: Refusing rollback because backup directory session nonce does not match live activation: $BACKUP_INSTALL_DIR" >&2
+                return 1
+            fi
+        fi
     fi
-    rm -rf "$INSTALL_DIR"
-    mv "$BACKUP_INSTALL_DIR" "$INSTALL_DIR"
+    marker_path="$BACKUP_INSTALL_DIR/$ACTIVATION_MARKER_NAME"
+    if [ -L "./$ACTIVATION_MARKER_NAME" ] || { [ -e "./$ACTIVATION_MARKER_NAME" ] && [ ! -f "./$ACTIVATION_MARKER_NAME" ]; }; then
+        cd "$orig_pwd" 2>/dev/null || true
+        echo "ERROR: Refusing rollback because activation marker is not a regular file: $marker_path" >&2
+        return 1
+    fi
+    if [ -f "./$ACTIVATION_MARKER_NAME" ]; then
+        phase="$(tr -d '\r\n' < "./$ACTIVATION_MARKER_NAME" 2>/dev/null || true)"
+        if [ "$phase" != "promote" ]; then
+            preserve_unbacked=1
+        fi
+    elif [ "$require_marker" = "1" ]; then
+        cd "$orig_pwd" 2>/dev/null || true
+        echo "ERROR: Refusing rollback because expected activation marker disappeared: $marker_path" >&2
+        return 1
+    fi
+    mkdir -p "$INSTALL_DIR" || { cd "$orig_pwd" 2>/dev/null || true; return 1; }
+    if [ "$preserve_unbacked" != "1" ]; then
+        for sub in "${MANAGED_SUBDIRS[@]}"; do
+            if [ -e "$INSTALL_DIR/$sub" ] || [ -L "$INSTALL_DIR/$sub" ]; then
+                rm -rf "$INSTALL_DIR/$sub" || {
+                    cd "$orig_pwd" 2>/dev/null || true
+                    echo "ERROR: Failed to remove $INSTALL_DIR/$sub during rollback." >&2
+                    return 1
+                }
+            fi
+            if [ -e "$INSTALL_DIR/$sub" ] || [ -L "$INSTALL_DIR/$sub" ]; then
+                cd "$orig_pwd" 2>/dev/null || true
+                echo "ERROR: Failed to remove $INSTALL_DIR/$sub during rollback." >&2
+                return 1
+            fi
+        done
+        if [ -L "./$ACTIVATION_MARKER_NAME" ] || { [ -e "./$ACTIVATION_MARKER_NAME" ] && [ ! -f "./$ACTIVATION_MARKER_NAME" ]; }; then
+            cd "$orig_pwd" 2>/dev/null || true
+            echo "ERROR: Refusing rollback because activation marker is not a regular file: $marker_path" >&2
+            return 1
+        fi
+        tmp_marker="$(mktemp ./.tg-activation-tmp.XXXXXX)" || {
+            cd "$orig_pwd" 2>/dev/null || true
+            echo "ERROR: Failed to stage rollback phase marker in $BACKUP_INSTALL_DIR" >&2
+            return 1
+        }
+        if ! printf 'rollback\n' > "$tmp_marker" || ! mv -f "$tmp_marker" "./$ACTIVATION_MARKER_NAME"; then
+            rm -f "$tmp_marker" 2>/dev/null || true
+            cd "$orig_pwd" 2>/dev/null || true
+            echo "ERROR: Failed to record rollback phase in $marker_path" >&2
+            return 1
+        fi
+        ACTIVATION_PROMOTION_STARTED=0
+    fi
+    for sub in "${MANAGED_SUBDIRS[@]}"; do
+        if [ -e "./$sub" ] || [ -L "./$sub" ]; then
+            if [ -e "$INSTALL_DIR/$sub" ] || [ -L "$INSTALL_DIR/$sub" ]; then
+                rm -rf "$INSTALL_DIR/$sub" || {
+                    cd "$orig_pwd" 2>/dev/null || true
+                    echo "ERROR: Failed to remove $INSTALL_DIR/$sub during rollback." >&2
+                    return 1
+                }
+            fi
+            if [ -e "$INSTALL_DIR/$sub" ] || [ -L "$INSTALL_DIR/$sub" ]; then
+                cd "$orig_pwd" 2>/dev/null || true
+                echo "ERROR: Failed to remove $INSTALL_DIR/$sub during rollback." >&2
+                return 1
+            fi
+            mv "./$sub" "$INSTALL_DIR/$sub" || { cd "$orig_pwd" 2>/dev/null || true; return 1; }
+        fi
+    done
+    if [ -L "./.tg-activation-session" ] || { [ -e "./.tg-activation-session" ] && [ ! -f "./.tg-activation-session" ]; }; then
+        cd "$orig_pwd" 2>/dev/null || true
+        echo "ERROR: Refusing rollback cleanup because activation session token is not a regular file: $BACKUP_INSTALL_DIR/.tg-activation-session" >&2
+        return 1
+    fi
+    if [ -f "./.tg-activation-session" ]; then
+        rm -f "./.tg-activation-session" || {
+            cd "$orig_pwd" 2>/dev/null || true
+            echo "ERROR: Failed to remove activation session token in $BACKUP_INSTALL_DIR after rollback." >&2
+            return 1
+        }
+    fi
+    if [ -L "./$ACTIVATION_MARKER_NAME" ] || { [ -e "./$ACTIVATION_MARKER_NAME" ] && [ ! -f "./$ACTIVATION_MARKER_NAME" ]; }; then
+        cd "$orig_pwd" 2>/dev/null || true
+        echo "ERROR: Refusing rollback cleanup because activation marker is not a regular file: $marker_path" >&2
+        return 1
+    fi
+    if [ -f "./$ACTIVATION_MARKER_NAME" ]; then
+        rm -f "./$ACTIVATION_MARKER_NAME" || {
+            cd "$orig_pwd" 2>/dev/null || true
+            echo "ERROR: Failed to remove activation marker in $BACKUP_INSTALL_DIR after rollback." >&2
+            return 1
+        }
+    fi
+    for entry in ./* ./.[!.]* ./..?*; do
+        if [ -e "$entry" ] || [ -L "$entry" ]; then
+            cd "$orig_pwd" 2>/dev/null || true
+            echo "ERROR: Refusing recursive cleanup of non-empty backup directory $BACKUP_INSTALL_DIR (remaining entry: $entry)" >&2
+            return 1
+        fi
+    done
+    if [ -L "$BACKUP_INSTALL_DIR" ] || [ ! "." -ef "$BACKUP_INSTALL_DIR" ]; then
+        cd "$orig_pwd" 2>/dev/null || true
+        ACTIVATION_SESSION_NONCE=""
+        echo "ERROR: Refusing rollback directory removal because backup directory identity changed: $BACKUP_INSTALL_DIR" >&2
+        return 1
+    fi
+    cd "$orig_pwd" || return 1
+    ACTIVATION_SESSION_NONCE=""
+    rmdir "$BACKUP_INSTALL_DIR" || {
+        echo "ERROR: Failed to remove backup directory $BACKUP_INSTALL_DIR after rollback." >&2
+        return 1
+    }
+    if [ -e "$BACKUP_INSTALL_DIR" ] || [ -L "$BACKUP_INSTALL_DIR" ]; then
+        echo "ERROR: Backup directory still exists after rollback: $BACKUP_INSTALL_DIR" >&2
+        return 1
+    fi
+    return 0
+}
+
+recover_incomplete_prior_activation() {
+    local marker_path marker_state sub entry base skip_managed has_remaining has_managed claim_parent claimed_backup bak_clean expected_parent expected_dir
+    if [ ! -e "$BACKUP_INSTALL_DIR" ] && [ ! -L "$BACKUP_INSTALL_DIR" ]; then
+        return 0
+    fi
+    if [ ! -d "$BACKUP_INSTALL_DIR" ] || [ -L "$BACKUP_INSTALL_DIR" ]; then
+        echo "ERROR: Refusing recovery because backup path is not a directory: $BACKUP_INSTALL_DIR" >&2
+        return 1
+    fi
+    bak_clean="${BACKUP_INSTALL_DIR%/}"
+    expected_parent="$(cd -P "$(dirname "$bak_clean")" && pwd -P)" || return 1
+    expected_dir="$expected_parent/$(basename "$bak_clean")"
+    marker_path="$BACKUP_INSTALL_DIR/$ACTIVATION_MARKER_NAME"
+    marker_state="$(
+        cd "$BACKUP_INSTALL_DIR" || exit 1
+        [ "$(pwd -P)" = "$expected_dir" ] || exit 1
+        [ ! -L "$BACKUP_INSTALL_DIR" ] && [ "." -ef "$BACKUP_INSTALL_DIR" ] || exit 1
+        if [ -L "./$ACTIVATION_MARKER_NAME" ] || { [ -e "./$ACTIVATION_MARKER_NAME" ] && [ ! -f "./$ACTIVATION_MARKER_NAME" ]; }; then
+            exit 2
+        fi
+        if [ -f "./$ACTIVATION_MARKER_NAME" ]; then
+            printf 'FOUND'
+        else
+            printf 'NONE'
+        fi
+    )" || {
+        echo "ERROR: Refusing recovery because backup directory or activation marker is unsafe: $marker_path" >&2
+        return 1
+    }
+    if [ "$marker_state" = "FOUND" ]; then
+        restore_previous_install 0 1
+        return $?
+    fi
+    claim_parent="$(mktemp -d "${bak_clean}.claim.XXXXXX")" || {
+        echo "ERROR: Refusing recovery because private claim parent could not be created for $BACKUP_INSTALL_DIR" >&2
+        return 1
+    }
+    chmod 700 "$claim_parent" 2>/dev/null || true
+    claimed_backup="$claim_parent/backup"
+    if ! mv "$BACKUP_INSTALL_DIR" "$claimed_backup"; then
+        rmdir "$claim_parent" 2>/dev/null || true
+        echo "ERROR: Refusing recovery because backup directory could not be claimed: $BACKUP_INSTALL_DIR" >&2
+        return 1
+    fi
+    if [ ! -d "$claimed_backup" ] || [ -L "$claimed_backup" ]; then
+        [ ! -e "$BACKUP_INSTALL_DIR" ] && [ ! -L "$BACKUP_INSTALL_DIR" ] && mv "$claimed_backup" "$BACKUP_INSTALL_DIR" 2>/dev/null || true
+        rmdir "$claim_parent" 2>/dev/null || true
+        echo "ERROR: Refusing recovery because claimed backup path is not a directory: $BACKUP_INSTALL_DIR" >&2
+        return 1
+    fi
+    if [ -e "$claimed_backup/$ACTIVATION_MARKER_NAME" ] || [ -L "$claimed_backup/$ACTIVATION_MARKER_NAME" ]; then
+        [ ! -e "$BACKUP_INSTALL_DIR" ] && [ ! -L "$BACKUP_INSTALL_DIR" ] && mv "$claimed_backup" "$BACKUP_INSTALL_DIR" 2>/dev/null || true
+        rmdir "$claim_parent" 2>/dev/null || true
+        echo "ERROR: Refusing markerless recovery because activation marker appeared during claim: $BACKUP_INSTALL_DIR" >&2
+        return 1
+    fi
+    has_managed=0
+    for sub in "${MANAGED_SUBDIRS[@]}"; do
+        if [ -e "$claimed_backup/$sub" ] || [ -L "$claimed_backup/$sub" ]; then
+            has_managed=1
+            break
+        fi
+    done
+    if [ "$has_managed" -eq 0 ]; then
+        if ! mv "$claimed_backup" "$BACKUP_INSTALL_DIR"; then
+            rmdir "$claim_parent" 2>/dev/null || true
+            return 1
+        fi
+        rmdir "$claim_parent" 2>/dev/null || true
+        return 0
+    fi
+    mkdir -p "$INSTALL_DIR" || {
+        [ ! -e "$BACKUP_INSTALL_DIR" ] && [ ! -L "$BACKUP_INSTALL_DIR" ] && mv "$claimed_backup" "$BACKUP_INSTALL_DIR" 2>/dev/null || true
+        rmdir "$claim_parent" 2>/dev/null || true
+        return 1
+    }
+    has_remaining=0
+    for entry in "$claimed_backup"/* "$claimed_backup"/.[!.]* "$claimed_backup"/..?*; do
+        [ -e "$entry" ] || [ -L "$entry" ] || continue
+        base="${entry##*/}"
+        skip_managed=0
+        for sub in "${MANAGED_SUBDIRS[@]}"; do
+            if [ "$base" = "$sub" ]; then
+                skip_managed=1
+                break
+            fi
+        done
+        [ "$skip_managed" -eq 1 ] && continue
+        if [ ! -e "$INSTALL_DIR/$base" ] && [ ! -L "$INSTALL_DIR/$base" ]; then
+            if ! mv "$entry" "$INSTALL_DIR/$base"; then
+                [ ! -e "$BACKUP_INSTALL_DIR" ] && [ ! -L "$BACKUP_INSTALL_DIR" ] && mv "$claimed_backup" "$BACKUP_INSTALL_DIR" 2>/dev/null || true
+                rmdir "$claim_parent" 2>/dev/null || true
+                return 1
+            fi
+        else
+            has_remaining=1
+        fi
+    done
+    for sub in "${MANAGED_SUBDIRS[@]}"; do
+        if [ -e "$claimed_backup/$sub" ] || [ -L "$claimed_backup/$sub" ]; then
+            if [ ! -e "$INSTALL_DIR/$sub" ] && [ ! -L "$INSTALL_DIR/$sub" ]; then
+                if ! mv "$claimed_backup/$sub" "$INSTALL_DIR/$sub"; then
+                    [ ! -e "$BACKUP_INSTALL_DIR" ] && [ ! -L "$BACKUP_INSTALL_DIR" ] && mv "$claimed_backup" "$BACKUP_INSTALL_DIR" 2>/dev/null || true
+                    rmdir "$claim_parent" 2>/dev/null || true
+                    return 1
+                fi
+            elif [ "$has_remaining" -eq 0 ]; then
+                if [ -L "$claimed_backup/$sub" ]; then
+                    [ ! -e "$BACKUP_INSTALL_DIR" ] && [ ! -L "$BACKUP_INSTALL_DIR" ] && mv "$claimed_backup" "$BACKUP_INSTALL_DIR" 2>/dev/null || true
+                    rmdir "$claim_parent" 2>/dev/null || true
+                    echo "ERROR: Refusing recursive removal of symlinked managed subdir $BACKUP_INSTALL_DIR/$sub during recovery." >&2
+                    return 1
+                fi
+                if ! rm -rf "$claimed_backup/$sub"; then
+                    [ ! -e "$BACKUP_INSTALL_DIR" ] && [ ! -L "$BACKUP_INSTALL_DIR" ] && mv "$claimed_backup" "$BACKUP_INSTALL_DIR" 2>/dev/null || true
+                    rmdir "$claim_parent" 2>/dev/null || true
+                    echo "ERROR: Failed to remove superseded $BACKUP_INSTALL_DIR/$sub during recovery." >&2
+                    return 1
+                fi
+            fi
+        fi
+    done
+    for entry in "$claimed_backup"/* "$claimed_backup"/.[!.]* "$claimed_backup"/..?*; do
+        if [ -e "$entry" ] || [ -L "$entry" ]; then
+            [ ! -e "$BACKUP_INSTALL_DIR" ] && [ ! -L "$BACKUP_INSTALL_DIR" ] && mv "$claimed_backup" "$BACKUP_INSTALL_DIR" 2>/dev/null || true
+            rmdir "$claim_parent" 2>/dev/null || true
+            echo "ERROR: Refusing recursive cleanup of backup directory $BACKUP_INSTALL_DIR because remaining entries exist (e.g. $entry)" >&2
+            return 1
+        fi
+    done
+    if ! rmdir "$claimed_backup"; then
+        [ ! -e "$BACKUP_INSTALL_DIR" ] && [ ! -L "$BACKUP_INSTALL_DIR" ] && mv "$claimed_backup" "$BACKUP_INSTALL_DIR" 2>/dev/null || true
+        rmdir "$claim_parent" 2>/dev/null || true
+        echo "ERROR: Failed to remove recovered backup directory $BACKUP_INSTALL_DIR" >&2
+        return 1
+    fi
+    rmdir "$claim_parent" 2>/dev/null || true
+    if [ -e "$claimed_backup" ] || [ -L "$claimed_backup" ] || [ -e "$BACKUP_INSTALL_DIR" ] || [ -L "$BACKUP_INSTALL_DIR" ]; then
+        echo "ERROR: Backup directory still exists after recovery cleanup: $BACKUP_INSTALL_DIR" >&2
+        return 1
+    fi
+    return 0
 }
 
 # Compare a downloaded release asset with the published CHECKSUMS.txt before it is
@@ -185,16 +502,210 @@ _verify_native_asset() {
 }
 
 commit_staged_install() {
-    rm -rf "$BACKUP_INSTALL_DIR"
-    if [ -d "$INSTALL_DIR" ]; then
-        mv "$INSTALL_DIR" "$BACKUP_INSTALL_DIR"
+    local sub s marker_path entry claim_parent claimed_backup bak_clean expected_parent expected_dir orig_pwd tmp_marker activation_nonce
+    recover_incomplete_prior_activation || return 1
+    if [ -e "$BACKUP_INSTALL_DIR" ] || [ -L "$BACKUP_INSTALL_DIR" ]; then
+        if [ ! -d "$BACKUP_INSTALL_DIR" ] || [ -L "$BACKUP_INSTALL_DIR" ]; then
+            echo "ERROR: Refusing activation because backup path is not a directory: $BACKUP_INSTALL_DIR" >&2
+            return 1
+        fi
+        for entry in "$BACKUP_INSTALL_DIR"/* "$BACKUP_INSTALL_DIR"/.[!.]* "$BACKUP_INSTALL_DIR"/..?*; do
+            if [ -e "$entry" ] || [ -L "$entry" ]; then
+                echo "ERROR: Refusing recursive cleanup of non-empty backup directory $BACKUP_INSTALL_DIR (remaining entry: $entry)" >&2
+                return 1
+            fi
+        done
+        rmdir "$BACKUP_INSTALL_DIR" || {
+            echo "ERROR: Failed to remove previous backup directory $BACKUP_INSTALL_DIR" >&2
+            return 1
+        }
+        if [ -e "$BACKUP_INSTALL_DIR" ] || [ -L "$BACKUP_INSTALL_DIR" ]; then
+            echo "ERROR: Failed to remove previous backup directory $BACKUP_INSTALL_DIR" >&2
+            return 1
+        fi
     fi
-    if mv "$STAGING_INSTALL_DIR" "$INSTALL_DIR"; then
-        rm -rf "$BACKUP_INSTALL_DIR"
-    else
-        restore_previous_install
+    bak_clean="${BACKUP_INSTALL_DIR%/}"
+    mkdir -p "$INSTALL_DIR" "$(dirname "$bak_clean")" || return 1
+    mkdir "$BACKUP_INSTALL_DIR" || {
+        echo "ERROR: Refusing activation because backup directory could not be created exclusively: $BACKUP_INSTALL_DIR" >&2
+        return 1
+    }
+    expected_parent="$(cd -P "$(dirname "$bak_clean")" && pwd -P)" || return 1
+    expected_dir="$expected_parent/$(basename "$bak_clean")"
+    marker_path="$BACKUP_INSTALL_DIR/$ACTIVATION_MARKER_NAME"
+    activation_nonce="$$-$(date +%s 2>/dev/null || echo 0)-${RANDOM:-0}-${RANDOM:-0}"
+    if [ -r /dev/urandom ] && command -v od >/dev/null 2>&1; then
+        activation_nonce="${activation_nonce}-$(od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n' || true)"
+    fi
+    orig_pwd="$(pwd)"
+    if ! cd "$BACKUP_INSTALL_DIR"; then
+        echo "ERROR: Failed to enter backup directory for activation: $BACKUP_INSTALL_DIR" >&2
         return 1
     fi
+    if [ "$(pwd -P)" != "$expected_dir" ] || [ -L "$BACKUP_INSTALL_DIR" ] || [ ! "." -ef "$BACKUP_INSTALL_DIR" ] || [ -L "./$ACTIVATION_MARKER_NAME" ] || [ -e "./$ACTIVATION_MARKER_NAME" ] || [ -L "./.tg-activation-session" ] || [ -e "./.tg-activation-session" ]; then
+        cd "$orig_pwd" 2>/dev/null || true
+        echo "ERROR: Refusing activation because backup directory or marker path is unsafe: $marker_path" >&2
+        return 1
+    fi
+    tmp_marker="$(mktemp ./.tg-activation-tmp.XXXXXX)" || { cd "$orig_pwd" 2>/dev/null || true; return 1; }
+    chmod 600 "$tmp_marker" 2>/dev/null || true
+    if ! printf '%s\n' "$activation_nonce" > "$tmp_marker" || ! mv -f "$tmp_marker" "./.tg-activation-session"; then
+        rm -f "$tmp_marker" 2>/dev/null || true
+        cd "$orig_pwd" 2>/dev/null || true
+        return 1
+    fi
+    tmp_marker="$(mktemp ./.tg-activation-tmp.XXXXXX)" || { rm -f "./.tg-activation-session" 2>/dev/null || true; cd "$orig_pwd" 2>/dev/null || true; return 1; }
+    if ! printf 'backup\n' > "$tmp_marker" || ! mv -f "$tmp_marker" "./$ACTIVATION_MARKER_NAME"; then
+        rm -f "$tmp_marker" "./.tg-activation-session" 2>/dev/null || true
+        cd "$orig_pwd" 2>/dev/null || true
+        return 1
+    fi
+    ACTIVATION_SESSION_NONCE="$activation_nonce"
+    ACTIVATION_IN_PROGRESS=1
+    ACTIVATION_PROMOTION_STARTED=0
+    ACTIVATION_COMMITTED=0
+    for sub in "${MANAGED_SUBDIRS[@]}"; do
+        if [ -e "$INSTALL_DIR/$sub" ]; then
+            if [ -L "$BACKUP_INSTALL_DIR" ] || [ ! "." -ef "$BACKUP_INSTALL_DIR" ] || [ "$(pwd -P)" != "$expected_dir" ] || [ -L "$BACKUP_INSTALL_DIR/.tg-activation-session" ] || [ ! -f "$BACKUP_INSTALL_DIR/.tg-activation-session" ] || [ "$(tr -d '\r\n' < "$BACKUP_INSTALL_DIR/.tg-activation-session" 2>/dev/null || true)" != "$activation_nonce" ]; then
+                restore_previous_install 1 || true
+                cd "$orig_pwd" 2>/dev/null || true
+                ACTIVATION_SESSION_NONCE=""
+                ACTIVATION_IN_PROGRESS=0
+                ACTIVATION_PROMOTION_STARTED=0
+                echo "ERROR: Refusing activation because backup directory identity changed: $BACKUP_INSTALL_DIR" >&2
+                return 1
+            fi
+            if ! mv "$INSTALL_DIR/$sub" "./$sub"; then
+                restore_previous_install 1 || true
+                cd "$orig_pwd" 2>/dev/null || true
+                ACTIVATION_SESSION_NONCE=""
+                ACTIVATION_IN_PROGRESS=0
+                ACTIVATION_PROMOTION_STARTED=0
+                return 1
+            fi
+        fi
+    done
+    if [ -L "$BACKUP_INSTALL_DIR" ] || [ ! "." -ef "$BACKUP_INSTALL_DIR" ] || [ "$(pwd -P)" != "$expected_dir" ] || [ -L "$BACKUP_INSTALL_DIR/.tg-activation-session" ] || [ ! -f "$BACKUP_INSTALL_DIR/.tg-activation-session" ] || [ "$(tr -d '\r\n' < "$BACKUP_INSTALL_DIR/.tg-activation-session" 2>/dev/null || true)" != "$activation_nonce" ] || [ -L "./$ACTIVATION_MARKER_NAME" ] || [ ! -f "./$ACTIVATION_MARKER_NAME" ]; then
+        echo "ERROR: Refusing promotion because backup directory identity or activation marker changed: $marker_path" >&2
+        if [ ! -L "./.tg-activation-session" ] && [ -f "./.tg-activation-session" ] && [ "$(tr -d '\r\n' < "./.tg-activation-session" 2>/dev/null || true)" = "$activation_nonce" ]; then
+            restore_previous_install 1 || true
+        fi
+        cd "$orig_pwd" 2>/dev/null || true
+        ACTIVATION_SESSION_NONCE=""
+        ACTIVATION_IN_PROGRESS=0
+        ACTIVATION_PROMOTION_STARTED=0
+        return 1
+    fi
+    tmp_marker="$(mktemp ./.tg-activation-tmp.XXXXXX)" || {
+        restore_previous_install 1 || true
+        cd "$orig_pwd" 2>/dev/null || true
+        ACTIVATION_SESSION_NONCE=""
+        ACTIVATION_IN_PROGRESS=0
+        ACTIVATION_PROMOTION_STARTED=0
+        return 1
+    }
+    if ! printf 'promote\n' > "$tmp_marker" || ! mv -f "$tmp_marker" "./$ACTIVATION_MARKER_NAME"; then
+        rm -f "$tmp_marker" 2>/dev/null || true
+        restore_previous_install 1 || true
+        cd "$orig_pwd" 2>/dev/null || true
+        ACTIVATION_SESSION_NONCE=""
+        ACTIVATION_IN_PROGRESS=0
+        ACTIVATION_PROMOTION_STARTED=0
+        return 1
+    fi
+    ACTIVATION_PROMOTION_STARTED=1
+    for sub in "${MANAGED_SUBDIRS[@]}"; do
+        if [ -e "$STAGING_INSTALL_DIR/$sub" ]; then
+            if ! mv "$STAGING_INSTALL_DIR/$sub" "$INSTALL_DIR/$sub"; then
+                restore_previous_install 0 || true
+                cd "$orig_pwd" 2>/dev/null || true
+                ACTIVATION_SESSION_NONCE=""
+                ACTIVATION_IN_PROGRESS=0
+                ACTIVATION_PROMOTION_STARTED=0
+                return 1
+            fi
+        fi
+    done
+    if [ -L "$BACKUP_INSTALL_DIR" ] || [ ! "." -ef "$BACKUP_INSTALL_DIR" ] || [ "$(pwd -P)" != "$expected_dir" ] || [ -L "$BACKUP_INSTALL_DIR/.tg-activation-session" ] || [ ! -f "$BACKUP_INSTALL_DIR/.tg-activation-session" ] || [ "$(tr -d '\r\n' < "$BACKUP_INSTALL_DIR/.tg-activation-session" 2>/dev/null || true)" != "$activation_nonce" ] || [ -L "./$ACTIVATION_MARKER_NAME" ] || [ ! -f "./$ACTIVATION_MARKER_NAME" ] || ! rm -f "./$ACTIVATION_MARKER_NAME"; then
+        echo "ERROR: Refusing commit because activation marker could not be removed safely: $marker_path" >&2
+        return 1
+    fi
+    ACTIVATION_COMMITTED=1
+    ACTIVATION_IN_PROGRESS=0
+    ACTIVATION_PROMOTION_STARTED=0
+    rm -f "./.tg-activation-session" || {
+        cd "$orig_pwd" 2>/dev/null || true
+        ACTIVATION_SESSION_NONCE=""
+        echo "ERROR: New installation committed to $INSTALL_DIR, but failed to remove activation session token." >&2
+        return 1
+    }
+    ACTIVATION_SESSION_NONCE=""
+    cd "$orig_pwd" || return 1
+    if [ -e "$BACKUP_INSTALL_DIR" ] || [ -L "$BACKUP_INSTALL_DIR" ]; then
+        if [ ! -d "$BACKUP_INSTALL_DIR" ] || [ -L "$BACKUP_INSTALL_DIR" ]; then
+            echo "ERROR: New installation committed to $INSTALL_DIR, but backup path is not a directory: $BACKUP_INSTALL_DIR" >&2
+            return 1
+        fi
+        claim_parent="$(mktemp -d "${bak_clean}.claim.XXXXXX")" || {
+            echo "ERROR: New installation committed to $INSTALL_DIR, but failed to create private claim parent for $BACKUP_INSTALL_DIR" >&2
+            return 1
+        }
+        chmod 700 "$claim_parent" 2>/dev/null || true
+        claimed_backup="$claim_parent/backup"
+        if ! mv "$BACKUP_INSTALL_DIR" "$claimed_backup"; then
+            rmdir "$claim_parent" 2>/dev/null || true
+            echo "ERROR: New installation committed to $INSTALL_DIR, but failed to claim backup directory $BACKUP_INSTALL_DIR" >&2
+            return 1
+        fi
+        if [ ! -d "$claimed_backup" ] || [ -L "$claimed_backup" ]; then
+            [ ! -e "$BACKUP_INSTALL_DIR" ] && [ ! -L "$BACKUP_INSTALL_DIR" ] && mv "$claimed_backup" "$BACKUP_INSTALL_DIR" 2>/dev/null || true
+            rmdir "$claim_parent" 2>/dev/null || true
+            echo "ERROR: New installation committed to $INSTALL_DIR, but claimed backup path is not a directory: $BACKUP_INSTALL_DIR" >&2
+            return 1
+        fi
+        for sub in "${MANAGED_SUBDIRS[@]}"; do
+            if [ -L "$claimed_backup/$sub" ]; then
+                [ ! -e "$BACKUP_INSTALL_DIR" ] && [ ! -L "$BACKUP_INSTALL_DIR" ] && mv "$claimed_backup" "$BACKUP_INSTALL_DIR" 2>/dev/null || true
+                rmdir "$claim_parent" 2>/dev/null || true
+                echo "ERROR: New installation committed to $INSTALL_DIR, but refusing recursive cleanup of symlinked $BACKUP_INSTALL_DIR/$sub" >&2
+                return 1
+            fi
+            if [ -e "$claimed_backup/$sub" ]; then
+                if ! rm -rf "$claimed_backup/$sub"; then
+                    [ ! -e "$BACKUP_INSTALL_DIR" ] && [ ! -L "$BACKUP_INSTALL_DIR" ] && mv "$claimed_backup" "$BACKUP_INSTALL_DIR" 2>/dev/null || true
+                    rmdir "$claim_parent" 2>/dev/null || true
+                    echo "ERROR: New installation committed to $INSTALL_DIR, but failed to remove $BACKUP_INSTALL_DIR/$sub" >&2
+                    return 1
+                fi
+            fi
+        done
+        for entry in "$claimed_backup"/* "$claimed_backup"/.[!.]* "$claimed_backup"/..?*; do
+            if [ -e "$entry" ] || [ -L "$entry" ]; then
+                [ ! -e "$BACKUP_INSTALL_DIR" ] && [ ! -L "$BACKUP_INSTALL_DIR" ] && mv "$claimed_backup" "$BACKUP_INSTALL_DIR" 2>/dev/null || true
+                rmdir "$claim_parent" 2>/dev/null || true
+                echo "ERROR: New installation committed to $INSTALL_DIR, but refusing recursive cleanup of non-empty backup directory $BACKUP_INSTALL_DIR (remaining entry: $entry)" >&2
+                return 1
+            fi
+        done
+        if ! rmdir "$claimed_backup"; then
+            [ ! -e "$BACKUP_INSTALL_DIR" ] && [ ! -L "$BACKUP_INSTALL_DIR" ] && mv "$claimed_backup" "$BACKUP_INSTALL_DIR" 2>/dev/null || true
+            rmdir "$claim_parent" 2>/dev/null || true
+            echo "ERROR: New installation committed to $INSTALL_DIR, but failed to remove backup directory $BACKUP_INSTALL_DIR" >&2
+            return 1
+        fi
+        rmdir "$claim_parent" 2>/dev/null || true
+        if [ -e "$claimed_backup" ] || [ -L "$claimed_backup" ] || [ -e "$BACKUP_INSTALL_DIR" ] || [ -L "$BACKUP_INSTALL_DIR" ]; then
+            echo "ERROR: New installation committed to $INSTALL_DIR, but backup directory still exists: $BACKUP_INSTALL_DIR" >&2
+            return 1
+        fi
+    fi
+    if [ -e "$STAGING_INSTALL_DIR" ]; then
+        rm -rf "$STAGING_INSTALL_DIR" || {
+            echo "ERROR: New installation committed to $INSTALL_DIR, but failed to remove staging directory $STAGING_INSTALL_DIR" >&2
+            return 1
+        }
+    fi
+    return 0
 }
 
 echo "=========================================================="
@@ -298,30 +809,29 @@ if [ "$INSTALL_CHANNEL" = "stable" ]; then
     echo "      Package: $PKG_SPEC"
 fi
 
+build_pkg_requirement() {
+    local extras="$1"
+    if [ "$INSTALL_CHANNEL" = "tag" ]; then
+        printf 'tensor-grep[%s] @ %s\n' "$extras" "$PKG_SPEC"
+    elif [ -n "$REQUESTED_VERSION" ]; then
+        printf 'tensor-grep[%s]==%s\n' "$extras" "$REQUESTED_VERSION"
+    else
+        printf 'tensor-grep[%s]\n' "$extras"
+    fi
+}
+
 if [ "$HARDWARE_FLAG" != "cpu" ]; then
     "$UV_BIN_PATH" pip install torch torchvision torchaudio $INDEX_URL --python .venv/bin/python
     # For linux, we also install kvikio and cudf dependencies if NVIDIA
     if [ "$HARDWARE_FLAG" == "nvidia" ]; then
-        if [ "$INSTALL_CHANNEL" = "tag" ]; then
-            PKG_REQUIREMENT="tensor-grep[gpu,nlp,ast] @ $PKG_SPEC"
-        else
-            PKG_REQUIREMENT="$PKG_SPEC[gpu,nlp,ast]"
-        fi
+        PKG_REQUIREMENT="$(build_pkg_requirement "gpu,nlp,ast")"
         "$UV_BIN_PATH" pip install "$PKG_REQUIREMENT" --python .venv/bin/python
     else
-        if [ "$INSTALL_CHANNEL" = "tag" ]; then
-            PKG_REQUIREMENT="tensor-grep[gpu-win,nlp,ast] @ $PKG_SPEC"
-        else
-            PKG_REQUIREMENT="$PKG_SPEC[gpu-win,nlp,ast]"
-        fi
+        PKG_REQUIREMENT="$(build_pkg_requirement "gpu-win,nlp,ast")"
         "$UV_BIN_PATH" pip install "$PKG_REQUIREMENT" --python .venv/bin/python
     fi
 else
-    if [ "$INSTALL_CHANNEL" = "tag" ]; then
-        PKG_REQUIREMENT="tensor-grep[ast,nlp] @ $PKG_SPEC"
-    else
-        PKG_REQUIREMENT="$PKG_SPEC[ast,nlp]"
-    fi
+    PKG_REQUIREMENT="$(build_pkg_requirement "ast,nlp")"
     "$UV_BIN_PATH" pip install "$PKG_REQUIREMENT" --python .venv/bin/python
 fi
 

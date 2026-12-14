@@ -1182,3 +1182,54 @@ def test_build_cmd_forwards_unrestricted_levels():
             file_path="x", pattern="p", config=SearchConfig(unrestricted=0), json_mode=False
         )
         assert not any(tok in ("-u", "-uu", "-uuu") for tok in cmd0)  # default: no -u forwarded
+
+
+@pytest.mark.parametrize("method", ["search", "files_with_matches", "counts"])
+@pytest.mark.parametrize("returncode", [0, 1, 2, -9, -15, 3])
+@pytest.mark.parametrize("has_stdout", [False, True])
+def test_ripgrep_execution_paths_classify_exit_codes_and_signals(
+    method: str, returncode: int, has_stdout: bool
+) -> None:
+    from types import SimpleNamespace
+
+    from tensor_grep.backends.base import BackendExecutionError
+
+    backend = RipgrepBackend()
+    if method == "search":
+        config = SearchConfig()
+        stdout = (
+            b'{"type":"match","data":{"path":{"text":"a.log"},"lines":{"text":"ERROR\\n"},"line_number":1}}\n'
+            if has_stdout
+            else b""
+        )
+    elif method == "files_with_matches":
+        config = SearchConfig(files_with_matches=True)
+        stdout = b"a.log\n" if has_stdout else b""
+    else:
+        config = SearchConfig(count=True)
+        stdout = b"2\n" if has_stdout else b""
+
+    fake_result = SimpleNamespace(
+        returncode=returncode,
+        stdout=stdout,
+        stderr=b"permission denied" if returncode != 0 else b"",
+    )
+
+    with (
+        patch.object(backend, "_get_binary_name", return_value="rg"),
+        patch("tensor_grep.backends.ripgrep_backend.run_subprocess", return_value=fake_result),
+    ):
+        if returncode in (-9, -15, 3) or (returncode == 2 and not has_stdout):
+            with pytest.raises(BackendExecutionError) as exc_info:
+                backend.search("a.log", "ERROR", config=config)
+            message = str(exc_info.value)
+            assert "rg failed with exit code " in message
+            if returncode < 0:
+                assert f"terminated by signal {-returncode}" in message
+        elif returncode == 2 and has_stdout:
+            result = backend.search("a.log", "ERROR", config=config)
+            assert result.result_incomplete is True
+            assert result.incomplete_reason_class == "unreadable_path"
+        else:
+            result = backend.search("a.log", "ERROR", config=config)
+            assert result.result_incomplete is False

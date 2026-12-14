@@ -21,6 +21,7 @@ without a partial-initialization ImportError.
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import os
 import re
@@ -73,6 +74,183 @@ def _stamp_ast_scan_incompleteness(payload: dict[str, Any], result: SearchResult
         payload["remediation"] = remediation
 
 
+_AST_PROJECT_CACHE_HMAC_DOMAIN = b"ast-project-cache-v6"
+_HEX_64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _verify_authenticated_project_cache(cached_data: object, root_dir: Path) -> bool:
+    import hmac
+
+    from tensor_grep.cli.symbols_cache_auth import load_rust_domain_mac_key
+
+    if not isinstance(cached_data, dict):
+        return False
+    cache_mac_hex = cached_data.get("cache_mac_hex")
+    if not isinstance(cache_mac_hex, str) or not _HEX_64_RE.match(cache_mac_hex):
+        return False
+    mac_key = load_rust_domain_mac_key(root_dir, _AST_PROJECT_CACHE_HMAC_DOMAIN)
+    if mac_key is None:
+        return False
+    payload_without_mac = {k: v for k, v in cached_data.items() if k != "cache_mac_hex"}
+    try:
+        canonical_bytes = json.dumps(
+            payload_without_mac, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+    except (TypeError, ValueError):
+        return False
+    expected_mac = hmac.new(mac_key, canonical_bytes, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected_mac, cache_mac_hex)
+
+
+def _strip_windows_extended_prefix(path_str: str) -> str:
+    if path_str[:8].lower() == "\\\\?\\unc\\":
+        return "\\\\" + path_str[8:]
+    if path_str.startswith("\\\\?\\"):
+        return path_str[4:]
+    return path_str
+
+
+def _ast_project_cache_path(resolved_config: Path, cache_dir: Path) -> Path:
+    clean_config = _strip_windows_extended_prefix(str(resolved_config))
+    if Path(clean_config).name == "sgconfig.yml":
+        return cache_dir / "project_data_v6.json"
+    config_hash = hashlib.sha256(clean_config.encode("utf-8")).hexdigest()[:16]
+    return cache_dir / f"project_data_v6_{config_hash}.json"
+
+
+def _raise_walk_error(err: OSError) -> None:
+    raise err
+
+
+def _relative_yaml_key(path: Path, norm_root: Path) -> str | None:
+    raw = _strip_windows_extended_prefix(str(path))
+    if not raw or "\0" in raw:
+        return None
+    p = Path(os.path.normpath(raw))
+    if not p.is_absolute():
+        return None if p.drive or p.root or not p.parts or ".." in p.parts else "/".join(p.parts)
+    rp = Path(os.path.normpath(_strip_windows_extended_prefix(str(norm_root)))).parts
+    nc = os.path.normcase
+    if len(p.parts) <= len(rp) or any(nc(a) != nc(b) for a, b in zip(p.parts, rp, strict=False)):
+        return None
+    return None if ".." in (rel := p.parts[len(rp) :]) else "/".join(rel)
+
+
+def _current_yaml_keys(norm_root: Path, dirs: list[str]) -> set[str] | None:
+    keys = [_relative_yaml_key(p, norm_root) for p in _iter_yaml_files(norm_root, dirs)]
+    return None if None in keys else {k for k in keys if k is not None}
+
+
+def _recorded_yaml_keys(paths: object, norm_root: Path) -> set[str] | None:
+    if not isinstance(paths, Mapping):
+        return None
+    out = {k for r in paths if isinstance(r, str) and (k := _relative_yaml_key(Path(r), norm_root))}
+    return out if len(out) == len(paths) else None
+
+
+def _path_confined_to_root(path_value: object, resolved_root: Path) -> bool:
+    if not isinstance(path_value, str) or not path_value:
+        return False
+    try:
+        cleaned = _strip_windows_extended_prefix(path_value)
+        candidate = Path(cleaned)
+        if not candidate.is_absolute():
+            candidate = resolved_root / candidate
+        resolved_candidate = Path(
+            _strip_windows_extended_prefix(str(candidate.resolve(strict=False)))
+        )
+        norm_root = Path(_strip_windows_extended_prefix(str(resolved_root)))
+        return resolved_candidate.is_relative_to(norm_root)
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+def _relative_subdir_confined_to_root(subdir: str, resolved_root: Path) -> bool:
+    try:
+        rel = Path(subdir)
+        if not subdir.strip() or rel.is_absolute() or rel.drive or rel.root or ".." in rel.parts:
+            return False
+        norm_root = Path(_strip_windows_extended_prefix(str(resolved_root.resolve())))
+        resolved_target = Path(
+            _strip_windows_extended_prefix(str((norm_root / rel).resolve(strict=False)))
+        )
+        return resolved_target.is_relative_to(norm_root)
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+def _confine_configured_subdir(base_dir: Path, rel_dir: str, kind: str) -> Path:
+    """Resolve a configured rule/test subdirectory and fail closed if it escapes `base_dir`."""
+    rel = Path(rel_dir)
+    if not rel_dir.strip() or rel.is_absolute() or rel.drive or rel.root or ".." in rel.parts:
+        raise ValueError(f"Configured {kind} directory escapes project root: {rel_dir!r}")
+    norm_base = Path(_strip_windows_extended_prefix(str(base_dir.resolve())))
+    resolved_target = Path(
+        _strip_windows_extended_prefix(str((norm_base / rel).resolve(strict=False)))
+    )
+    if not resolved_target.is_relative_to(norm_base):
+        raise ValueError(f"Configured {kind} directory escapes project root: {rel_dir!r}")
+    return resolved_target
+
+
+_MAX_CONFINED_YAML_BYTES = 16 * 1024 * 1024
+_MAX_CONFINED_PROJECT_CACHE_BYTES = 64 * 1024 * 1024
+
+
+def _load_confined_yaml_dict(root_dir: Path, path: Path) -> tuple[dict[str, object], int]:
+    """Read and stat a YAML file via anchored, no-follow confinement under `root_dir`."""
+    from tensor_grep.cli import ast_workflows
+    from tensor_grep.io.confined import read_confined, stat_confined
+
+    norm_root = Path(_strip_windows_extended_prefix(str(root_dir.resolve())))
+    norm_path = Path(_strip_windows_extended_prefix(str(path)))
+    try:
+        st = stat_confined(norm_root, norm_path)
+        raw_bytes = read_confined(norm_root, norm_path, _MAX_CONFINED_YAML_BYTES)
+    except (OSError, ValueError) as exc:
+        raise ValueError(
+            f"Configured rule/test file failed confined read under project root: {path}"
+        ) from exc
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"Invalid UTF-8 in YAML file {path}: {exc}") from exc
+    return ast_workflows._parse_yaml_dict_text(text, norm_path), st.st_mtime_ns
+
+
+def _validate_cached_yaml_entries(entries: object, digests: object, root_dir: Path) -> bool:
+    if not isinstance(entries, dict) or not isinstance(digests, dict):
+        return False
+    if set(digests) != set(entries):
+        return False
+
+    from tensor_grep.io.confined import read_confined, stat_confined
+
+    norm_root = Path(_strip_windows_extended_prefix(str(root_dir.resolve())))
+    for entry_path, recorded_mtime in entries.items():
+        expected_digest = digests.get(entry_path)
+        if (
+            not isinstance(entry_path, str)
+            or not isinstance(expected_digest, str)
+            or isinstance(recorded_mtime, bool)
+            or not _path_confined_to_root(entry_path, root_dir)
+        ):
+            return False
+        try:
+            recorded_mtime_ns = int(recorded_mtime)
+            raw_candidate = Path(_strip_windows_extended_prefix(entry_path))
+            candidate = raw_candidate if raw_candidate.is_absolute() else norm_root / raw_candidate
+            norm_path = norm_root / candidate.relative_to(norm_root)
+            if stat_confined(norm_root, norm_path).st_mtime_ns != recorded_mtime_ns:
+                return False
+            raw_bytes = read_confined(norm_root, norm_path, _MAX_CONFINED_YAML_BYTES)
+            if hashlib.sha256(raw_bytes).hexdigest() != expected_digest:
+                return False
+        except (OSError, ValueError, TypeError):
+            return False
+    return True
+
+
 def _load_ast_project_data(
     config_path: str | None,
 ) -> tuple[dict[str, Any], list[dict[str, str]], list[str], list[dict[str, Any]], dict[str, Any]]:
@@ -82,7 +260,9 @@ def _load_ast_project_data(
     """
     from tensor_grep.cli import ast_workflows
 
-    resolved_config = Path(config_path or "sgconfig.yml").resolve()
+    resolved_config = Path(
+        _strip_windows_extended_prefix(str(Path(config_path or "sgconfig.yml").resolve()))
+    )
     if not resolved_config.exists():
         raise FileNotFoundError(
             f"Config file {resolved_config} not found. Use `tg new` to create one."
@@ -90,67 +270,152 @@ def _load_ast_project_data(
 
     root_dir = resolved_config.parent
     cache_dir = ast_workflows._get_cache_dir(root_dir)
-    cache_file = cache_dir / "project_data_v6.json"
+    cache_file = _ast_project_cache_path(resolved_config, cache_dir)
 
-    # Check unified cache
-    if cache_file.exists():
+    # Check unified cache via anchored no-follow read/stat (refuse symlink/junction swap)
+    if (
+        cache_file.exists()
+        and not cache_file.is_symlink()
+        and _path_confined_to_root(str(cache_file), root_dir)
+    ):
         try:
-            cache_mtime_ns = os.stat(cache_file).st_mtime_ns
+            from tensor_grep.io.confined import read_confined, stat_confined
 
-            # Validation 1: Config file itself
+            cache_mtime_ns = stat_confined(root_dir, cache_file).st_mtime_ns
+
+            # Validation 1: Config file itself + HMAC authentication
             if cache_mtime_ns >= os.stat(resolved_config).st_mtime_ns:
-                cached_data = json.loads(cache_file.read_text(encoding="utf-8"))
-                validation = cached_data.get("validation_metadata", {})
-                still_valid = True
+                cached_bytes = read_confined(
+                    root_dir, cache_file, _MAX_CONFINED_PROJECT_CACHE_BYTES
+                )
+                cached_data = json.loads(cached_bytes.decode("utf-8"))
+                still_valid = _verify_authenticated_project_cache(cached_data, root_dir)
+                validation = cached_data.get("validation_metadata", {}) if still_valid else {}
+                if still_valid and not isinstance(validation, dict):
+                    still_valid = False
+                cached_rule_dirs: list[str] = []
+                cached_test_dirs: list[str] = []
+                cached_language = "python"
 
                 # Validation 1a (M16/F3): reject legacy-schema caches. Their
                 # rule_specs lack composite members and severity/message even
                 # when mtime-fresh; treat as a cache miss and rebuild from
                 # source (same gate as the Rust writer, which owns this file).
-                if (
+                if still_valid and (
                     cached_data.get("cache_schema_version")
                     != ast_workflows._PROJECT_DATA_CACHE_SCHEMA_VERSION
                 ):
                     still_valid = False
 
-                # Validation 2: Rule files
-                rule_files = validation.get("rule_files", {})
-                for rf_str, rf_mtime in rule_files.items():
+                if still_valid:
+                    cached_cfg_path = cached_data.get("config_path")
                     try:
-                        if os.stat(rf_str).st_mtime_ns > int(rf_mtime):
-                            still_valid = False
-                            break
+                        resolved_cached_path = (
+                            Path(
+                                _strip_windows_extended_prefix(str(Path(cached_cfg_path).resolve()))
+                            )
+                            if isinstance(cached_cfg_path, str) and cached_cfg_path
+                            else None
+                        )
                     except (OSError, ValueError, TypeError):
+                        resolved_cached_path = None
+                    if resolved_cached_path is None or os.path.normcase(
+                        str(resolved_cached_path)
+                    ) != os.path.normcase(str(resolved_config)):
                         still_valid = False
-                        break
 
                 if still_valid:
-                    # Validation 3: Test files
-                    test_files = validation.get("test_files", {})
-                    for tf_str, tf_mtime in test_files.items():
-                        try:
-                            if os.stat(tf_str).st_mtime_ns > int(tf_mtime):
-                                still_valid = False
-                                break
-                        except (OSError, ValueError, TypeError):
+                    current_sha256 = hashlib.sha256(resolved_config.read_bytes()).hexdigest()
+                    if cached_data.get("config_sha256") != current_sha256:
+                        still_valid = False
+
+                if still_valid:
+                    cached_project_cfg = cached_data.get("project_cfg")
+                    if not isinstance(cached_project_cfg, dict):
+                        still_valid = False
+                    else:
+                        raw_cfg = ast_workflows._load_yaml_dict(resolved_config)
+                        current_rule_dirs = ast_workflows._normalize_string_list(
+                            raw_cfg.get("ruleDirs"), ["rules"]
+                        )
+                        current_test_dirs = ast_workflows._normalize_string_list(
+                            raw_cfg.get("testDirs"), ["tests"]
+                        )
+                        current_language = normalize_ast_language(
+                            raw_cfg.get("language") or "python"
+                        )
+                        cached_rule_dirs = ast_workflows._normalize_string_list(
+                            cached_project_cfg["ruleDirs"]
+                            if "ruleDirs" in cached_project_cfg
+                            else cached_project_cfg.get("rule_dirs"),
+                            ["rules"],
+                        )
+                        cached_test_dirs = ast_workflows._normalize_string_list(
+                            cached_project_cfg["testDirs"]
+                            if "testDirs" in cached_project_cfg
+                            else cached_project_cfg.get("test_dirs"),
+                            ["tests"],
+                        )
+                        cached_language = normalize_ast_language(
+                            cached_project_cfg.get("language") or "python"
+                        )
+                        if (
+                            cached_rule_dirs != current_rule_dirs
+                            or cached_test_dirs != current_test_dirs
+                            or cached_language != current_language
+                            or not all(
+                                _relative_subdir_confined_to_root(rd, root_dir)
+                                for rd in cached_rule_dirs
+                            )
+                            or not all(
+                                _relative_subdir_confined_to_root(td, root_dir)
+                                for td in cached_test_dirs
+                            )
+                        ):
                             still_valid = False
-                            break
 
                 if still_valid:
-                    # Validation 4: Traversed directory mtimes (tree-wide)
+                    # Validation 2 & 3: Rule and test files (confined, exact mtime + SHA-256)
+                    still_valid = _validate_cached_yaml_entries(
+                        validation.get("rule_files", {}),
+                        validation.get("rule_file_sha256", {}),
+                        root_dir,
+                    ) and _validate_cached_yaml_entries(
+                        validation.get("test_files", {}),
+                        validation.get("test_file_sha256", {}),
+                        root_dir,
+                    )
+
+                if still_valid:
+                    nr = Path(_strip_windows_extended_prefix(str(root_dir.resolve())))
+                    rr = _recorded_yaml_keys(validation.get("rule_files", {}), nr)
+                    rt = _recorded_yaml_keys(validation.get("test_files", {}), nr)
+                    cr = _current_yaml_keys(nr, cached_rule_dirs)
+                    ct = _current_yaml_keys(nr, cached_test_dirs)
+                    if rr is None or rt is None or rr != cr or rt != ct:
+                        still_valid = False
+
+                if still_valid:
+                    # Validation 4: Traversed directory mtimes (tree-wide, confined to root_dir)
                     tree_dirs = validation.get("tree_dirs", {})
-                    for td_str, td_mtime in tree_dirs.items():
-                        try:
-                            if os.stat(td_str).st_mtime_ns > int(td_mtime):
+                    if not isinstance(tree_dirs, dict):
+                        still_valid = False
+                    else:
+                        for td_str, td_mtime in tree_dirs.items():
+                            if not _path_confined_to_root(td_str, root_dir):
                                 still_valid = False
                                 break
-                        except (OSError, ValueError, TypeError):
-                            still_valid = False
-                            break
+                            try:
+                                if os.stat(td_str).st_mtime_ns != int(td_mtime):
+                                    still_valid = False
+                                    break
+                            except (OSError, ValueError, TypeError):
+                                still_valid = False
+                                break
 
                 if still_valid:
                     # Validation 5: Rule/Test directory mtimes (explicit config)
-                    for rd in cached_data["project_cfg"].get("rule_dirs", []):
+                    for rd in cached_rule_dirs:
                         rd_path = os.path.join(str(root_dir), rd)
                         try:
                             if os.stat(rd_path).st_mtime_ns > cache_mtime_ns:
@@ -159,7 +424,7 @@ def _load_ast_project_data(
                         except OSError:
                             pass
                     if still_valid:
-                        for td in cached_data["project_cfg"].get("test_dirs", []):
+                        for td in cached_test_dirs:
                             td_path = os.path.join(str(root_dir), td)
                             try:
                                 if os.stat(td_path).st_mtime_ns > cache_mtime_ns:
@@ -169,17 +434,38 @@ def _load_ast_project_data(
                                 pass
 
                 if still_valid:
-                    # Convert paths back to Path objects where needed
-                    cached_data["project_cfg"]["config_path"] = Path(
-                        cached_data["project_cfg"]["config_path"]
-                    )
-                    cached_data["project_cfg"]["root_dir"] = Path(
-                        cached_data["project_cfg"]["root_dir"]
-                    )
+                    cached_candidates = cached_data.get("candidate_files", [])
+                    cached_tests = cached_data.get("test_data", [])
+                    cached_rules = cached_data.get("rule_specs")
+                    cached_hints = cached_data.get("orchestration_hints", {})
+                    if (
+                        not isinstance(cached_rules, list)
+                        or not isinstance(cached_candidates, list)
+                        or not isinstance(cached_tests, list)
+                        or not isinstance(cached_hints, dict)
+                        or not all(_path_confined_to_root(c, root_dir) for c in cached_candidates)
+                        or not all(
+                            isinstance(td, dict)
+                            and (
+                                "file" not in td or _path_confined_to_root(td.get("file"), root_dir)
+                            )
+                            for td in cached_tests
+                        )
+                    ):
+                        still_valid = False
+
+                if still_valid:
+                    normalized_project_cfg: dict[str, Any] = {
+                        "config_path": resolved_config,
+                        "root_dir": root_dir,
+                        "rule_dirs": cached_rule_dirs,
+                        "test_dirs": cached_test_dirs,
+                        "language": cached_language,
+                    }
                     return (
-                        cached_data["project_cfg"],
+                        normalized_project_cfg,
                         cached_data["rule_specs"],
-                        cached_data.get("candidate_files", []),
+                        [_strip_windows_extended_prefix(c) for c in cached_candidates],
                         cached_data.get("test_data", []),
                         cached_data.get("orchestration_hints", {}),
                     )
@@ -188,11 +474,17 @@ def _load_ast_project_data(
 
     # Cache miss: load project config
     raw_cfg = ast_workflows._load_yaml_dict(resolved_config)
+    rule_dirs = ast_workflows._normalize_string_list(raw_cfg.get("ruleDirs"), ["rules"])
+    test_dirs = ast_workflows._normalize_string_list(raw_cfg.get("testDirs"), ["tests"])
+    for rd in rule_dirs:
+        _confine_configured_subdir(root_dir, rd, "rule")
+    for td in test_dirs:
+        _confine_configured_subdir(root_dir, td, "test")
     project_cfg: dict[str, Any] = {
         "config_path": str(resolved_config),
         "root_dir": str(root_dir),
-        "rule_dirs": ast_workflows._normalize_string_list(raw_cfg.get("ruleDirs"), ["rules"]),
-        "test_dirs": ast_workflows._normalize_string_list(raw_cfg.get("testDirs"), ["tests"]),
+        "rule_dirs": rule_dirs,
+        "test_dirs": test_dirs,
         "language": normalize_ast_language(raw_cfg.get("language") or "python"),
     }
 
@@ -318,8 +610,8 @@ def _load_rule_specs_and_meta(
     specs: list[dict[str, str]] = []
     meta: dict[str, int] = {}
     for rule_file in _iter_yaml_files(root_dir, rule_dirs):
-        meta[str(rule_file)] = os.stat(rule_file).st_mtime_ns
-        payload = ast_workflows._load_yaml_dict(rule_file)
+        payload, mtime_ns = _load_confined_yaml_dict(root_dir, rule_file)
+        meta[str(rule_file)] = mtime_ns
 
         raw_rules = payload.get("rules")
         if isinstance(raw_rules, list):
@@ -392,8 +684,8 @@ def _load_test_data_and_meta(
     test_data = []
     meta: dict[str, int] = {}
     for test_file in _iter_yaml_files(root_dir, test_dirs):
-        meta[str(test_file)] = os.stat(test_file).st_mtime_ns
-        payload = ast_workflows._load_yaml_dict(test_file)
+        payload, mtime_ns = _load_confined_yaml_dict(root_dir, test_file)
+        meta[str(test_file)] = mtime_ns
         raw_cases = payload.get("tests")
         cases = (
             [case for case in raw_cases if isinstance(case, dict)]
@@ -405,17 +697,38 @@ def _load_test_data_and_meta(
 
 
 def _iter_yaml_files(base_dir: Path, rel_dirs: list[str]) -> list[Path]:
+    norm_base = Path(_strip_windows_extended_prefix(str(base_dir.resolve())))
     candidates: list[Path] = []
     for rel_dir in rel_dirs:
-        target = (base_dir / rel_dir).resolve()
+        target = _confine_configured_subdir(norm_base, rel_dir, "rule/test")
         if target.is_file() and target.suffix.lower() in {".yml", ".yaml"}:
             candidates.append(target)
             continue
         if not target.is_dir():
             continue
-        for ext in ("*.yml", "*.yaml"):
-            candidates.extend(target.rglob(ext))
-    return sorted(set(candidates))
+        for current_root, dirnames, filenames in os.walk(
+            target, followlinks=False, onerror=_raise_walk_error
+        ):
+            current_root_path = Path(current_root)
+            for dirname in list(dirnames):
+                sub_path = current_root_path / dirname
+                resolved_sub = Path(
+                    _strip_windows_extended_prefix(str(sub_path.resolve(strict=False)))
+                )
+                if not resolved_sub.is_relative_to(norm_base):
+                    raise ValueError(
+                        f"Configured rule/test subdirectory escapes project root: {sub_path}"
+                    )
+            for filename in filenames:
+                if not filename.lower().endswith((".yml", ".yaml")):
+                    continue
+                file_path = current_root_path / filename
+                resolved_str = _strip_windows_extended_prefix(str(file_path.resolve(strict=False)))
+                if not Path(resolved_str).is_relative_to(norm_base):
+                    raise ValueError(f"Configured rule/test file escapes project root: {file_path}")
+                raw_norm = os.path.normpath(_strip_windows_extended_prefix(str(file_path)))
+                candidates.append(Path(raw_norm))
+    return [Path(p) for p in sorted({str(p) for p in candidates})]
 
 
 def _extract_rule_pattern(rule_data: dict[str, object]) -> str | None:
@@ -491,14 +804,12 @@ def _extract_rule_member_patterns(rule_data: dict[str, object]) -> list[str] | N
 
 
 def _empty_rule_ids(project_cfg: dict[str, Any]) -> set[str]:
-    from tensor_grep.cli import ast_workflows
-
     root_dir = Path(project_cfg["root_dir"])
     rule_dirs = cast("list[str]", project_cfg["rule_dirs"])
     empty_ids: set[str] = set()
 
     for rule_file in _iter_yaml_files(root_dir, rule_dirs):
-        payload = ast_workflows._load_yaml_dict(rule_file)
+        payload, _ = _load_confined_yaml_dict(root_dir, rule_file)
         raw_rules = payload.get("rules")
         items = raw_rules if isinstance(raw_rules, list) else [payload]
         for idx, item in enumerate(items):
@@ -1031,3 +1342,158 @@ def _emit_ast_run_search_results(
         _emit_ast_run_remediation(pattern, lang)
     _emit_ast_run_advisory_hints(advisory_hints)
     return 1 if result.total_matches == 0 else 0
+
+
+def main_entry(argv: list[str] | None = None) -> None:
+    from tensor_grep.cli import ast_workflows
+
+    # Manual fast path for scan and test to avoid argparse overhead
+    if argv and len(argv) >= 1:
+        # Check for --help or -h anywhere in the arguments
+        if "--help" in argv or "-h" in argv:
+            # Fall through to argparse for help display
+            pass
+        elif argv[0] == "scan" and (
+            len(argv) == 1 or (len(argv) == 3 and argv[1] in ("--config", "-c"))
+        ):
+            config = "sgconfig.yml"
+            if len(argv) >= 3:
+                config = argv[2]
+            raise SystemExit(ast_workflows.scan_command(config=config))
+        elif argv[0] == "test" and (
+            len(argv) == 1 or (len(argv) == 3 and argv[1] in ("--config", "-c"))
+        ):
+            config = "sgconfig.yml"
+            if len(argv) >= 3:
+                config = argv[2]
+            raise SystemExit(ast_workflows.test_command(config=config))
+
+    import argparse
+
+    parser = argparse.ArgumentParser(add_help=True, prog="tg")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    run_parser = subparsers.add_parser("run")
+    run_parser.add_argument("positionals", nargs="*")
+    run_parser.add_argument("--pattern", "-p", dest="pattern_option", default=None)
+    run_parser.add_argument("--rewrite", "-r", default=None)
+    run_parser.add_argument("--lang", "-l", default=None)
+    run_parser.add_argument("--apply", action="store_true")
+    run_parser.add_argument("--verify", action="store_true")
+    run_parser.add_argument("--json", action="store_true")
+    run_parser.add_argument("--checkpoint", action="store_true")
+    run_parser.add_argument("--audit-manifest", default=None)
+    run_parser.add_argument("--audit-signing-key", default=None)
+    run_parser.add_argument("--lint-cmd", default=None)
+    run_parser.add_argument("--test-cmd", default=None)
+    run_parser.add_argument("--policy", default=None)
+    run_parser.add_argument("--interactive", "-i", action="store_true")
+    run_parser.add_argument("--filter", dest="filter_regex", default=None)
+    run_parser.add_argument("--files-with-matches", action="store_true")
+    run_parser.add_argument("--selector", default=None)
+    run_parser.add_argument("--strictness", default=None)
+    run_parser.add_argument("--stdin", action="store_true")
+    run_parser.add_argument("--globs", action="append", default=None)
+    run_parser.add_argument("--verbose", "-v", action="store_true")
+
+    scan_parser = subparsers.add_parser("scan")
+    scan_parser.add_argument("path", nargs="?", default=".")
+    scan_parser.add_argument("--config", "-c", default="sgconfig.yml")
+    scan_parser.add_argument("--ruleset", default=None)
+    scan_parser.add_argument("--inline-rules", default=None)
+    scan_parser.add_argument("--json", action="store_true")
+    scan_parser.add_argument("--include-evidence-snippets", action="store_true")
+    scan_parser.add_argument("--max-evidence-snippets-per-file", type=int, default=1)
+    scan_parser.add_argument("--max-evidence-snippet-chars", type=int, default=120)
+    scan_parser.add_argument("--glob", "-g", action="append", default=None)
+    scan_parser.add_argument("--type", "-t", dest="file_type", action="append", default=None)
+    scan_parser.add_argument("--max-depth", type=int, default=None)
+    scan_parser.add_argument("--allow-broad-generated-scan", action="store_true")
+
+    test_parser = subparsers.add_parser("test")
+    test_parser.add_argument("--config", "-c", default="sgconfig.yml")
+
+    new_parser = subparsers.add_parser("new")
+    new_parser.add_argument("--config", "-c", default="sgconfig.yml")
+
+    args = parser.parse_args(argv)
+    if args.command == "run":
+        positionals = list(args.positionals or [])
+        if args.pattern_option:
+            if len(positionals) > 1:
+                parser.error("run --pattern accepts at most one positional PATH argument")
+            pattern = args.pattern_option
+            path = positionals[0] if positionals else None
+        else:
+            if len(positionals) > 2:
+                parser.error("run accepts at most PATTERN and PATH positionals")
+            pattern = positionals[0] if positionals else None
+            path = positionals[1] if len(positionals) > 1 else None
+        if not pattern:
+            parser.error("run requires --pattern <PATTERN> or positional PATTERN")
+        raise SystemExit(
+            ast_workflows.run_command(
+                pattern,
+                path,
+                rewrite=args.rewrite,
+                lang=args.lang,
+                apply=args.apply,
+                verify=args.verify,
+                json_mode=args.json,
+                checkpoint=args.checkpoint,
+                audit_manifest=args.audit_manifest,
+                audit_signing_key=args.audit_signing_key,
+                lint_cmd=args.lint_cmd,
+                test_cmd=args.test_cmd,
+                policy=args.policy,
+                interactive=args.interactive,
+                filter_regex=args.filter_regex,
+                files_with_matches=args.files_with_matches,
+                selector=args.selector,
+                strictness=args.strictness,
+                stdin=args.stdin,
+                globs=args.globs,
+                verbose=args.verbose,
+            )
+        )
+    if args.command == "scan":
+        raise SystemExit(
+            ast_workflows.scan_command(
+                config=args.config,
+                ruleset=getattr(args, "ruleset", None),
+                inline_rules=getattr(args, "inline_rules", None),
+                path=getattr(args, "path", None),
+                json_mode=getattr(args, "json", False),
+                include_evidence=getattr(args, "include_evidence_snippets", False),
+                max_evidence_snippets_per_file=getattr(args, "max_evidence_snippets_per_file", 1),
+                max_evidence_snippet_chars=getattr(args, "max_evidence_snippet_chars", 120),
+                glob=getattr(args, "glob", None),
+                file_type=getattr(args, "file_type", None),
+                max_depth=getattr(args, "max_depth", None),
+                allow_broad_generated_scan=getattr(args, "allow_broad_generated_scan", False),
+            )
+        )
+    if args.command == "test":
+        raise SystemExit(ast_workflows.test_command(config=args.config))
+    if args.command == "new":
+        # 'new' is handled by the full Typer CLI for now as it's not perf-critical
+        from tensor_grep.cli.main import main_entry as full_main_entry
+
+        full_main_entry()
+    raise SystemExit(2)
+
+
+def ast_info_command(*, json_output: bool = False) -> None:
+    """List supported AST language identifiers."""
+    import typer
+
+    from tensor_grep.backends.ast_backend import get_supported_languages
+
+    languages = get_supported_languages()
+    if json_output:
+        typer.echo(json.dumps({"languages": languages}))
+        return
+
+    typer.echo("Supported AST Languages:")
+    for lang in languages:
+        typer.echo(f"- {lang}")

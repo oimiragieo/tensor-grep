@@ -2,12 +2,48 @@
 
 from __future__ import annotations
 
+import os
 import shutil
+from collections.abc import Callable, Iterable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 if TYPE_CHECKING:
     from tensor_grep.cli.checkpoint_store import CheckpointCreateResult, _CheckpointScope
+
+
+def _raise_walk_error(exc: OSError) -> NoReturn:
+    raise exc
+
+
+def filesystem_snapshot_entries(
+    root: Path,
+    *,
+    is_ignored_dir: Callable[[str], bool],
+    walk_fn: Callable[..., Iterable[tuple[str, list[str], list[str]]]] = os.walk,
+) -> dict[str, bool]:
+    entries: dict[str, bool] = {}
+    # Audit HIGH (symlink disclosure): os.walk with followlinks=False (the default) does NOT
+    # descend symlinked directories, so a symlink pointing OUTSIDE the checkpoint root cannot pull
+    # out-of-root file CONTENT into the snapshot. Symlinked files are skipped too — a checkpoint
+    # restores content, and copying a link's target would disclose out-of-root data (and could
+    # re-materialize it into the tree on undo). rglob previously followed symlinked dirs.
+    # C4-F1: pass onerror=_raise_walk_error so unreadable subdirectories fail closed instead of
+    # being silently omitted from create/undo snapshots.
+    for dirpath, dirnames, filenames in walk_fn(root, followlinks=False, onerror=_raise_walk_error):
+        dirnames[:] = sorted(name for name in dirnames if not is_ignored_dir(name))
+        for filename in sorted(filenames):
+            full = Path(dirpath) / filename
+            if full.is_symlink():
+                continue
+            try:
+                relative = full.relative_to(root)
+            except ValueError:
+                continue
+            if any(is_ignored_dir(part) for part in relative.parts):
+                continue
+            entries[relative.as_posix()] = True
+    return dict(sorted(entries.items()))
 
 
 def create_checkpoint_with_owner(
@@ -22,6 +58,7 @@ def create_checkpoint_with_owner(
     from tensor_grep.cli.checkpoint_retention import (
         _configured_checkpoint_max_file_bytes,
         _configured_checkpoint_max_total_bytes,
+        record_evicted_checkpoint_ids,
     )
     from tensor_grep.io.checkpoint_directory import _SnapshotCopyLimitExceededError
 
@@ -112,8 +149,8 @@ def create_checkpoint_with_owner(
         )
 
         # Keep metadata and index publication in the same failure boundary as snapshot copying.
-        with store.index_lock(store._index_path(root)):
-            records = store._load_index(root)
+        with store.index_lock(store._index_path(root), root=root) as parent_fd:
+            records = [r for r in store._load_index(root) if r.checkpoint_id != checkpoint_id]
             records.insert(
                 0,
                 store.CheckpointRecord(
@@ -126,9 +163,16 @@ def create_checkpoint_with_owner(
                     label=normalized_label,
                 ),
             )
+            all_records = list(records)
             records, dropped_dirs = store._select_retained_checkpoints(
                 root, records, preserve_id=checkpoint_id
             )
+            retained_ids = {r.checkpoint_id for r in records}
+            evicted_ids = [
+                r.checkpoint_id for r in all_records if r.checkpoint_id not in retained_ids
+            ]
+            if evicted_ids:
+                record_evicted_checkpoint_ids(root, evicted_ids, parent_fd=parent_fd)
             store._write_index(root, records, owner=owner)
     except BaseException as exc:
         if owner.created_paths:

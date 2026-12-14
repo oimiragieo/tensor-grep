@@ -9,7 +9,12 @@ from pathlib import Path
 
 from tensor_grep.cli._ast_scan_paths import normalize_source_path_map
 from tensor_grep.cli.mcp.security import _confine_mcp_path, _mcp_root
-from tensor_grep.cli.mcp_ruleset_snapshot import _ConfinedMcpSnapshot, confined_mcp_snapshot
+from tensor_grep.cli.mcp_ruleset_snapshot import (
+    _ConfinedMcpSnapshot,
+    _remap_snapshot_string,
+    _SnapshotPathRemapper,
+    confined_mcp_snapshot,
+)
 
 
 @contextmanager
@@ -50,27 +55,12 @@ def remap_mcp_snapshot_payload(
 ) -> dict[str, object]:
     """Restore private path prefixes, including line anchors, to public source spellings."""
     source_map = normalize_source_path_map(snapshot.path_map)
-    ordered = sorted(source_map.items(), key=lambda pair: len(pair[0]), reverse=True)
+    remapper = _SnapshotPathRemapper(source_map)
+    cwd_in_snapshot = False if remapper.is_empty else remapper.might_match(os.getcwd())
 
     def remap(value: object) -> object:
         if isinstance(value, str):
-            exact = source_map.get(os.path.abspath(value))
-            if exact is not None:
-                return exact
-            remapped_text = value
-            for private, public in ordered:
-                remapped_text = remapped_text.replace(private, public)
-                remapped_text = remapped_text.replace(private.replace("\\", "/"), public)
-            if remapped_text != value:
-                return remapped_text
-            normalized_value = os.path.normcase(os.path.abspath(value))
-            for private, public in ordered:
-                normalized_private = os.path.normcase(private)
-                if normalized_value.startswith(normalized_private) and len(value) > len(private):
-                    suffix = value[len(private) :]
-                    if suffix[0] in ("\\", "/", "#"):
-                        return public + suffix
-            return value
+            return _remap_snapshot_string(value, remapper, cwd_in_snapshot=cwd_in_snapshot)
         if isinstance(value, list):
             return [remap(item) for item in value]
         if isinstance(value, dict):
@@ -83,15 +73,53 @@ def remap_mcp_snapshot_payload(
     return remapped
 
 
+def _remap_embedded_values(value: object, remapper: _SnapshotPathRemapper) -> object:
+    if isinstance(value, str):
+        return remapper.remap_embedded(value)
+    if isinstance(value, list):
+        return [_remap_embedded_values(item, remapper) for item in value]
+    if isinstance(value, dict):
+        return {key: _remap_embedded_values(item, remapper) for key, item in value.items()}
+    return value
+
+
+def _citation_source_map(snapshot: _ConfinedMcpSnapshot) -> dict[str, str]:
+    source_map = normalize_source_path_map(snapshot.path_map)
+    scan_abs = os.path.abspath(snapshot.scan_path)
+    if snapshot.is_directory and scan_abs not in source_map:
+        scan_path_obj = Path(scan_abs)
+        inferred_roots: list[str] = []
+        for priv, pub in source_map.items():
+            try:
+                rel = Path(priv).relative_to(scan_path_obj)
+            except ValueError:
+                continue
+            if rel.parts:
+                inferred_roots.append(str(Path(pub).parents[len(rel.parts) - 1]))
+        if inferred_roots:
+            source_map[scan_abs] = os.path.commonpath(inferred_roots)
+        elif source_map:
+            source_map[scan_abs] = os.path.commonpath([
+                str(Path(pub).parent) for pub in source_map.values()
+            ])
+        else:
+            source_map[scan_abs] = os.path.abspath(_mcp_root())
+    return source_map
+
+
 def remap_mcp_snapshot_citations(
     payload: dict[str, object], snapshot: _ConfinedMcpSnapshot
 ) -> dict[str, object]:
     """Restore repository-relative citation paths without reopening public source files."""
+    source_map = _citation_source_map(snapshot)
+    remapper = _SnapshotPathRemapper(source_map)
     citations = payload.get("citations")
     if not isinstance(citations, list):
-        return payload
+        remapped_non_list = _remap_embedded_values(payload, remapper)
+        if not isinstance(remapped_non_list, dict):
+            raise TypeError("remapped citation payload must remain a mapping")
+        return remapped_non_list
 
-    source_map = normalize_source_path_map(snapshot.path_map)
     snapshot_base = snapshot.scan_path if snapshot.is_directory else snapshot.scan_path.parent
     public_root = Path(os.path.abspath(_mcp_root()))
     restored: list[dict[str, object]] = []
@@ -116,4 +144,18 @@ def remap_mcp_snapshot_citations(
     result["citations"] = restored
     omitted_value = result.get("omitted", 0)
     result["omitted"] = (omitted_value if type(omitted_value) is int else 0) + omitted
-    return result
+    remapped_citations: list[dict[str, object]] = []
+    for citation in restored:
+        remapped_item = _remap_embedded_values(citation, remapper)
+        if isinstance(remapped_item, dict):
+            remapped_item["path"] = citation["path"]
+            remapped_citations.append(remapped_item)
+        else:
+            remapped_citations.append(citation)
+    remapped_result: dict[str, object] = {}
+    for key, value in result.items():
+        if key == "citations":
+            remapped_result[key] = remapped_citations
+        else:
+            remapped_result[key] = _remap_embedded_values(value, remapper)
+    return remapped_result

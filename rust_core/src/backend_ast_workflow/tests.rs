@@ -61,6 +61,7 @@ mod tests {
                 Path::new("no-print.yml"),
                 Some(0),
             )
+            .unwrap()
             .expect("composite any-of rule must be parsed, not dropped");
         assert_eq!(spec.id, "no-print");
         assert_eq!(spec.pattern, "print($A)");
@@ -90,6 +91,7 @@ mod tests {
                 Path::new("multi-pattern.yml"),
                 Some(0),
             )
+            .unwrap()
             .expect("pattern-list rule must be parsed, not dropped");
         assert_eq!(spec.id, "multi-pattern");
         assert_eq!(spec.pattern, "alpha(x)");
@@ -120,6 +122,7 @@ mod tests {
                 Path::new("sev-msg.yml"),
                 Some(0),
             )
+            .unwrap()
             .expect("rule with severity/message must be parsed");
         assert_eq!(spec.severity, "error");
         assert_eq!(spec.message, "Custom message text.");
@@ -150,6 +153,7 @@ mod tests {
                 Path::new("top.yml"),
                 None,
             )
+            .unwrap()
             .expect("payload-level metadata must apply to bare rule items");
         assert_eq!(spec.severity, "critical");
         assert_eq!(spec.message, "Payload message.");
@@ -169,6 +173,7 @@ mod tests {
                 Path::new("no-meta.yml"),
                 None,
             )
+            .unwrap()
             .expect("metadata-less rule must still parse");
         assert_eq!(defaulted.severity, "warning");
         assert_eq!(defaulted.message, "");
@@ -200,6 +205,7 @@ mod tests {
                     Path::new("all-only.yml"),
                     Some(0),
                 )
+                .unwrap()
                 .is_none(),
             "all:-only composite rules must be dropped, never under-matched"
         );
@@ -259,8 +265,12 @@ mod tests {
                 rule_files: HashMap::new(),
                 test_files: HashMap::new(),
                 tree_dirs: HashMap::new(),
+                rule_file_sha256: HashMap::new(),
+                test_file_sha256: HashMap::new(),
             },
             cache_schema_version: PROJECT_DATA_V6_SCHEMA_VERSION,
+            config_path: String::new(),
+            config_sha256: String::new(),
         };
         let mut lang_to_files: HashMap<String, Vec<PathBuf>> = HashMap::new();
         lang_to_files.insert("python".to_string(), vec![file_path]);
@@ -341,8 +351,12 @@ mod tests {
                 rule_files: HashMap::new(),
                 test_files: HashMap::new(),
                 tree_dirs: HashMap::new(),
+                rule_file_sha256: HashMap::new(),
+                test_file_sha256: HashMap::new(),
             },
             cache_schema_version: PROJECT_DATA_V6_SCHEMA_VERSION,
+            config_path: String::new(),
+            config_sha256: String::new(),
         };
         let mut lang_to_files: HashMap<String, Vec<PathBuf>> = HashMap::new();
         lang_to_files.insert("python".to_string(), vec![file_path]);
@@ -407,8 +421,10 @@ mod tests {
             root_dir: dir.path().to_path_buf(),
             config_path,
         };
+        let (current_cfg, canonical_config_path, config_sha256) =
+            orchestrator.load_config_with_identity().unwrap();
         let data = ProjectDataV6 {
-            project_cfg: serde_json::json!({"language": "python"}),
+            project_cfg: serde_json::to_value(&current_cfg).unwrap(),
             rule_specs: vec![AstRuleSpec {
                 id: "r1".to_string(),
                 pattern: "foo(x)".to_string(),
@@ -424,10 +440,18 @@ mod tests {
                 rule_files: HashMap::new(),
                 test_files: HashMap::new(),
                 tree_dirs: HashMap::new(),
+                rule_file_sha256: HashMap::new(),
+                test_file_sha256: HashMap::new(),
             },
             cache_schema_version: PROJECT_DATA_V6_SCHEMA_VERSION,
+            config_path: canonical_config_path,
+            config_sha256,
         };
         let cache_file = orchestrator.get_cache_file();
+        assert_eq!(
+            cache_file.file_name().and_then(|s| s.to_str()),
+            Some("project_data_v6.json")
+        );
         fs::create_dir_all(cache_file.parent().unwrap()).unwrap();
         // Raw unauthenticated JSON must be rejected as a cache miss.
         fs::write(&cache_file, serde_json::to_string(&data).unwrap()).unwrap();
@@ -441,6 +465,23 @@ mod tests {
         assert_eq!(loaded.rule_specs[0].patterns.len(), 2);
         assert_eq!(loaded.rule_specs[0].severity, "high");
         assert_eq!(loaded.rule_specs[0].message, "custom message");
+
+        // Same-mtime in-place edit of sgconfig.yml must be rejected by config_sha256 / project_cfg.
+        let orig_mtime = fs::metadata(&orchestrator.config_path)
+            .unwrap()
+            .modified()
+            .unwrap();
+        fs::write(&orchestrator.config_path, "language: rust\n").unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&orchestrator.config_path)
+            .unwrap()
+            .set_modified(orig_mtime)
+            .unwrap();
+        assert!(
+            orchestrator.load_cache().unwrap().is_none(),
+            "same-mtime edit to sgconfig.yml must invalidate cache"
+        );
     }
 
     /// F4 RED (pre-fix of THIS commit): `as_str()` discarded truthy non-string
@@ -468,6 +509,7 @@ mod tests {
                 Path::new("nummeta.yml"),
                 None,
             )
+            .unwrap()
             .expect("numeric severity must parse");
         assert_eq!(spec.severity, "5");
 
@@ -487,6 +529,7 @@ mod tests {
                 Path::new("boolmeta.yml"),
                 None,
             )
+            .unwrap()
             .expect("boolean severity must parse");
         assert_eq!(spec.severity, "True");
 
@@ -507,6 +550,7 @@ mod tests {
                 Path::new("falsymeta.yml"),
                 None,
             )
+            .unwrap()
             .expect("falsy metadata must still parse");
         assert_eq!(spec.severity, "warning");
         assert_eq!(spec.message, "7");
@@ -532,6 +576,7 @@ mod tests {
             let payload = item.clone();
             let spec = orch
                 .parse_rule_item(&item, &payload, &cfg, Path::new("floatmeta.yml"), None)
+                .unwrap()
                 .expect("non-finite float severity must parse");
             assert_eq!(spec.severity, expected);
         }
@@ -582,8 +627,12 @@ mod tests {
                 rule_files: HashMap::new(),
                 test_files: HashMap::new(),
                 tree_dirs: HashMap::new(),
+                rule_file_sha256: HashMap::new(),
+                test_file_sha256: HashMap::new(),
             },
             cache_schema_version: PROJECT_DATA_V6_SCHEMA_VERSION,
+            config_path: String::new(),
+            config_sha256: String::new(),
         }
     }
 
@@ -857,6 +906,569 @@ mod tests {
             output.contains("Scan completed. rules=1 matched_rules=1 total_matches=1"),
             "expected scan summary missing: {output}"
         );
+    }
+
+    #[test]
+    fn test_c3_f3_alternate_configs_with_identical_mtime_never_cross_contaminate_cache() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("rules_a")).unwrap();
+        fs::create_dir(root.join("rules_b")).unwrap();
+        fs::write(
+            root.join("rules_a").join("rule_a.yml"),
+            "id: rule-a\nlanguage: python\npattern: alpha(1)\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("rules_b").join("rule_b.yml"),
+            "id: rule-b\nlanguage: python\npattern: beta(2)\n",
+        )
+        .unwrap();
+        fs::write(root.join("sample.py"), "alpha(1)\nbeta(2)\n").unwrap();
+
+        let a_cfg = root.join("a.yml");
+        let b_cfg = root.join("b.yml");
+        fs::write(
+            &a_cfg,
+            "ruleDirs: [rules_a]\ntestDirs: []\nlanguage: python\n",
+        )
+        .unwrap();
+        fs::write(
+            &b_cfg,
+            "ruleDirs: [rules_b]\ntestDirs: []\nlanguage: python\n",
+        )
+        .unwrap();
+
+        let shared_mtime = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&a_cfg)
+            .unwrap()
+            .set_modified(shared_mtime)
+            .unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&b_cfg)
+            .unwrap()
+            .set_modified(shared_mtime)
+            .unwrap();
+
+        let run_scan = |cfg_name: &str| -> (AstWorkflowOrchestrator, String) {
+            let orch = AstWorkflowOrchestrator::new_from(Some(cfg_name), root).unwrap();
+            let data = orch.load_project_data().unwrap();
+            let mut lang_to_files: HashMap<String, Vec<PathBuf>> = HashMap::new();
+            for path_str in &data.candidate_files {
+                let path = PathBuf::from(path_str);
+                for lang in &["python", "javascript", "typescript", "rust"] {
+                    if file_matches_language(&path, lang) {
+                        lang_to_files
+                            .entry((*lang).to_string())
+                            .or_default()
+                            .push(path.clone());
+                    }
+                }
+            }
+            let backend = AstBackend::new();
+            let mut out = Vec::new();
+            let ok =
+                execute_ast_scan_core(&orch, &data, &backend, &lang_to_files, &mut out).unwrap();
+            assert!(ok);
+            (orch, String::from_utf8(out).unwrap())
+        };
+
+        // First run creates `.tg_cache/ast`; stabilize root mtime before A -> B -> A check.
+        let (orch_a0, out_a0) = run_scan("a.yml");
+        assert!(
+            out_a0.contains("[scan] rule=rule-a lang=python matches=1 files=1"),
+            "run A0 unexpected: {out_a0}"
+        );
+        let a_cache = orch_a0.get_cache_file();
+        let (_, out_a1) = run_scan("a.yml");
+        assert!(
+            out_a1.contains("[scan] rule=rule-a lang=python matches=1 files=1"),
+            "run A1 unexpected: {out_a1}"
+        );
+        let a_cache_mtime1 = fs::metadata(&a_cache).unwrap().modified().unwrap();
+
+        let (orch_b, out_b) = run_scan("b.yml");
+        assert!(
+            out_b.contains("[scan] rule=rule-b lang=python matches=1 files=1"),
+            "run B must execute rule-b, not cached rule-a: {out_b}"
+        );
+        assert!(
+            !out_b.contains("rule=rule-a"),
+            "run B must not execute rule-a: {out_b}"
+        );
+        let b_cache = orch_b.get_cache_file();
+        assert_ne!(
+            a_cache, b_cache,
+            "a.yml and b.yml must use distinct cache files"
+        );
+
+        let (orch_a2, out_a2) = run_scan("a.yml");
+        assert!(
+            out_a2.contains("[scan] rule=rule-a lang=python matches=1 files=1"),
+            "run A2 unexpected: {out_a2}"
+        );
+        let a_cache_mtime2 = fs::metadata(&a_cache).unwrap().modified().unwrap();
+        assert_eq!(
+            a_cache_mtime1, a_cache_mtime2,
+            "run A2 should hit warm cache"
+        );
+        assert!(orch_a2.load_cache().unwrap().is_some());
+
+        let a_bytes = fs::read(&a_cache).unwrap();
+        fs::write(&b_cache, a_bytes).unwrap();
+        assert!(
+            orch_b.load_cache().unwrap().is_none(),
+            "copying a.yml cache onto b.yml cache path must be rejected"
+        );
+    }
+
+    #[test]
+    fn test_c3_f3_resident_worker_switches_and_reloads_same_mtime_configs() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("rules_a")).unwrap();
+        fs::create_dir(root.join("rules_b")).unwrap();
+        fs::write(
+            root.join("rules_a").join("rule_a.yml"),
+            "id: rule-a\nlanguage: python\npattern: alpha(1)\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("rules_b").join("rule_b.yml"),
+            "id: rule-b\nlanguage: python\npattern: beta(2)\n",
+        )
+        .unwrap();
+        fs::write(root.join("sample.py"), "alpha(1)\nbeta(2)\n").unwrap();
+
+        let a_cfg = root.join("a.yml");
+        let b_cfg = root.join("b.yml");
+        fs::write(
+            &a_cfg,
+            "ruleDirs: [rules_a]\ntestDirs: []\nlanguage: python\n",
+        )
+        .unwrap();
+        fs::write(
+            &b_cfg,
+            "ruleDirs: [rules_b]\ntestDirs: []\nlanguage: python\n",
+        )
+        .unwrap();
+
+        let shared_mtime = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        for cfg in [&a_cfg, &b_cfg] {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(cfg)
+                .unwrap()
+                .set_modified(shared_mtime)
+                .unwrap();
+        }
+
+        let mut worker = ResidentAstWorker::new();
+        worker
+            .ensure_project(Some(a_cfg.to_str().unwrap()))
+            .unwrap();
+        assert_eq!(worker.data.as_ref().unwrap().rule_specs[0].id, "rule-a");
+
+        worker
+            .ensure_project(Some(b_cfg.to_str().unwrap()))
+            .unwrap();
+        assert_eq!(worker.data.as_ref().unwrap().rule_specs[0].id, "rule-b");
+
+        worker
+            .ensure_project(Some(a_cfg.to_str().unwrap()))
+            .unwrap();
+        assert_eq!(worker.data.as_ref().unwrap().rule_specs[0].id, "rule-a");
+
+        // Same-mtime in-place edit of a.yml to point to rules_b must invalidate worker state too.
+        fs::write(
+            &a_cfg,
+            "ruleDirs: [rules_b]\ntestDirs: []\nlanguage: python\n",
+        )
+        .unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&a_cfg)
+            .unwrap()
+            .set_modified(shared_mtime)
+            .unwrap();
+        worker
+            .ensure_project(Some(a_cfg.to_str().unwrap()))
+            .unwrap();
+        assert_eq!(
+            worker.data.as_ref().unwrap().rule_specs[0].id,
+            "rule-b",
+            "same-mtime edit to a.yml must refresh ResidentAstWorker data"
+        );
+    }
+
+    #[test]
+    fn test_c3_f9_discover_rules_tests_and_files_propagate_walker_and_canonicalize_errors() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("rules")).unwrap();
+        fs::create_dir(root.join("tests")).unwrap();
+        fs::write(
+            root.join("sgconfig.yml"),
+            "ruleDirs: [rules]\ntestDirs: [tests]\nlanguage: python\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("rules").join("rule1.yml"),
+            "id: rule1\nlanguage: python\npattern: danger\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests").join("test1.yml"),
+            "id: test1\nruleId: rule1\ninvalid: ['danger(1)']\n",
+        )
+        .unwrap();
+        fs::write(root.join("a_sample.py"), "danger(1)\n").unwrap();
+        fs::write(root.join("b_sample.py"), "safe(2)\n").unwrap();
+
+        let orchestrator = AstWorkflowOrchestrator::new_from(None, root).unwrap();
+        let config = orchestrator.load_config().unwrap();
+        let canonical_root = fs::canonicalize(root).unwrap();
+
+        let rule_entries = walkdir::WalkDir::new(root.join("rules"))
+            .into_iter()
+            .map(|r| r.map_err(anyhow::Error::from))
+            .chain(std::iter::once(Err(anyhow::anyhow!(
+                "injected rule walker error"
+            ))));
+        assert!(orchestrator
+            .discover_rules_from_entries(&config, rule_entries)
+            .is_err());
+
+        let test_entries = walkdir::WalkDir::new(root.join("tests"))
+            .into_iter()
+            .map(|r| r.map_err(anyhow::Error::from))
+            .chain(std::iter::once(Err(anyhow::anyhow!(
+                "injected test walker error"
+            ))));
+        assert!(orchestrator
+            .discover_tests_from_entries(test_entries)
+            .is_err());
+
+        let build_file_walker = || {
+            ignore::WalkBuilder::new(root)
+                .hidden(true)
+                .git_ignore(true)
+                .parents(true)
+                .ignore(true)
+                .filter_entry(|e| e.file_name() != ".tg_cache")
+                .build()
+        };
+        let walker_err = || {
+            ignore::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "injected file walker error",
+            ))
+        };
+        assert!(orchestrator
+            .discover_files_with(
+                &canonical_root,
+                build_file_walker().chain(std::iter::once(Err(walker_err()))),
+                |path| fs::canonicalize(path),
+            )
+            .is_err());
+
+        let seen_py = std::sync::atomic::AtomicUsize::new(0);
+        let vanish_after_one = |path: &Path| {
+            if path.extension().and_then(|s| s.to_str()) == Some("py")
+                && seen_py.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 1
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "candidate file vanished",
+                ));
+            }
+            fs::canonicalize(path)
+        };
+        assert!(orchestrator
+            .discover_files_with(&canonical_root, build_file_walker(), vanish_after_one)
+            .is_err());
+
+        let assert_no_cache = || {
+            let cache_dir = orchestrator.get_cache_dir();
+            if cache_dir.exists() {
+                let has_json = fs::read_dir(&cache_dir)
+                    .unwrap()
+                    .map(|e| e.unwrap())
+                    .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json"));
+                assert!(!has_json, "no cache file may be written on discovery error");
+            }
+        };
+
+        assert!(orchestrator
+            .load_project_data_with(
+                |cfg| {
+                    let entries = walkdir::WalkDir::new(root.join("rules"))
+                        .into_iter()
+                        .map(|r| r.map_err(anyhow::Error::from))
+                        .chain(std::iter::once(Err(anyhow::anyhow!("injected rule err"))));
+                    orchestrator.discover_rules_from_entries(cfg, entries)
+                },
+                |cfg| orchestrator.discover_tests_with_digests(cfg),
+                |cfg| orchestrator.discover_files(cfg),
+            )
+            .is_err());
+        assert_no_cache();
+
+        assert!(orchestrator
+            .load_project_data_with(
+                |cfg| orchestrator.discover_rules_with_digests(cfg),
+                |cfg| orchestrator.discover_tests_with_digests(cfg),
+                |_| {
+                    orchestrator.discover_files_with(
+                        &canonical_root,
+                        build_file_walker().chain(std::iter::once(Err(walker_err()))),
+                        |path| fs::canonicalize(path),
+                    )
+                },
+            )
+            .is_err());
+        assert_no_cache();
+
+        // Positive control: clean discovery succeeds, writes cache, and scans cleanly.
+        let data = orchestrator.load_project_data().unwrap();
+        assert_eq!(data.rule_specs.len(), 1);
+        assert_eq!(data.test_data.len(), 1);
+        assert!(data.candidate_files.len() >= 2);
+        assert!(orchestrator.get_cache_file().exists());
+
+        let mut lang_to_files: HashMap<String, Vec<PathBuf>> = HashMap::new();
+        let py_files = data
+            .candidate_files
+            .iter()
+            .map(PathBuf::from)
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("py"))
+            .collect();
+        lang_to_files.insert("python".to_string(), py_files);
+        let mut out = Vec::new();
+        assert!(execute_ast_scan_core(
+            &orchestrator,
+            &data,
+            &AstBackend::new(),
+            &lang_to_files,
+            &mut out
+        )
+        .unwrap());
+        let stdout = String::from_utf8(out).unwrap();
+        assert!(
+            stdout.contains("[scan] rule=rule1 lang=python matches=1 files=1"),
+            "unexpected scan output: {stdout}"
+        );
+
+        // Edge cases: missing optional rule/test dirs skip cleanly; symlinked file in tree skips cleanly.
+        let missing_cfg = AstProjectConfig {
+            rule_dirs: vec!["missing_rules".into()],
+            test_dirs: vec!["missing_tests".into()],
+            language: "python".into(),
+        };
+        assert_eq!(
+            orchestrator.discover_rules(&missing_cfg).unwrap().0.len(),
+            0
+        );
+        assert_eq!(
+            orchestrator.discover_tests(&missing_cfg).unwrap().0.len(),
+            0
+        );
+
+        let link_path = root.join("link_sample.py");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(root.join("a_sample.py"), &link_path).is_ok();
+        #[cfg(windows)]
+        let linked =
+            std::os::windows::fs::symlink_file(root.join("a_sample.py"), &link_path).is_ok();
+        if linked {
+            let (files, _) = orchestrator.discover_files(&config).unwrap();
+            assert!(!files.iter().any(|f| f.ends_with("link_sample.py")));
+        }
+    }
+
+    #[test]
+    fn test_c3_f17_alias_languages_match_canonical_in_scan_and_test() {
+        let cases = [
+            ("python", "py", "py", "alpha(1)", "other(1)"),
+            ("javascript", "js", "js", "alpha(1);", "other(1);"),
+            ("typescript", "ts", "ts", "alpha(1);", "other(1);"),
+            ("rust", "rs", "rs", "fn f(){alpha(1);}", "fn f(){other(1);}"),
+        ];
+        for (canon, alias, ext, bad, good) in cases {
+            let mut outs = Vec::new();
+            for lang in [canon, alias] {
+                for cfg_lvl in [false, true] {
+                    let dir = tempdir().unwrap();
+                    let r = dir.path();
+                    fs::create_dir_all(r.join("rules")).unwrap();
+                    fs::create_dir_all(r.join("tests")).unwrap();
+                    let w = |p: &str, c: String| fs::write(r.join(p), c).unwrap();
+                    let cl = if cfg_lvl { lang } else { "python" };
+                    let mut rl = String::new();
+                    if !cfg_lvl {
+                        rl = format!("language: {lang}\n");
+                    }
+                    let cy = format!("ruleDirs: [rules]\ntestDirs: [tests]\nlanguage: {cl}\n");
+                    let ty = format!("id: t1\nruleId: r1\nvalid: [{good:?}]\ninvalid: [{bad:?}]\n");
+                    w("sgconfig.yml", cy);
+                    w("rules/r1.yml", format!("id: r1\n{rl}pattern: alpha\n"));
+                    w("tests/t1.yml", ty);
+                    w(&format!("sample.{ext}"), format!("{bad}\n"));
+                    let orch = AstWorkflowOrchestrator::new_from(None, r).unwrap();
+                    let rs = orch.discover_rules(&orch.load_config().unwrap()).unwrap().0;
+                    assert_eq!(rs[0].language, canon);
+                    let data = orch.load_project_data().unwrap();
+                    let l2f =
+                        HashMap::from([(canon.into(), vec![r.join(format!("sample.{ext}"))])]);
+                    let (mut so, mut to, b) = (Vec::new(), Vec::new(), AstBackend::new());
+                    assert!(execute_ast_scan_core(&orch, &data, &b, &l2f, &mut so).unwrap());
+                    assert!(execute_ast_test_core(&orch, &data, &b, &mut to).unwrap());
+                    let p = crate::clean_windows_extended_path(&orch.config_path);
+                    let ss = String::from_utf8(so).unwrap().replace(&p, "<C>");
+                    let ts = String::from_utf8(to).unwrap().replace(&p, "<C>");
+                    assert!(ss.contains(&format!("[scan] rule=r1 lang={canon} matches=1 files=1")));
+                    assert!(ts.contains("All tests passed. cases=2"));
+                    outs.push((ss, ts));
+                }
+            }
+            assert_eq!(outs[0], outs[2]);
+            assert_eq!(outs[1], outs[3]);
+        }
+    }
+
+    #[test]
+    fn test_c3_f17_unsupported_language_fails_closed() {
+        let chk = |e: anyhow::Error| assert!(e.to_string().contains("Unsupported AST language"));
+        for bad in ["cobol", "dart"] {
+            let dir = tempdir().unwrap();
+            let cfg_p = dir.path().join("sgconfig.yml");
+            fs::write(&cfg_p, "language: python\n").unwrap();
+            let orch = AstWorkflowOrchestrator::new_from(None, dir.path()).unwrap();
+            let mut data = orch.load_project_data().unwrap();
+            fs::write(&cfg_p, format!("language: {bad}\n")).unwrap();
+            chk(orch.load_config().unwrap_err());
+            let raw = format!("id: r1\nlanguage: {bad}\npattern: alpha\n");
+            let yml: serde_yaml::Value = serde_yaml::from_str(&raw).unwrap();
+            let c = config_for_tests();
+            let r = orch.parse_rule_item(&yml, &yml, &c, Path::new("b.yml"), None);
+            chk(r.unwrap_err());
+            let spec_v = serde_json::json!({"id":"r1","pattern":"alpha","language":bad});
+            data.rule_specs = vec![serde_json::from_value(spec_v).unwrap()];
+            let (b, mut out, empty) = (AstBackend::new(), Vec::new(), HashMap::new());
+            chk(execute_ast_scan_core(&orch, &data, &b, &empty, &mut out).unwrap_err());
+            let (tmp, k, s) = (tempdir().unwrap(), "k".into(), "alpha".into());
+            let bts = BatchTestSnippet {
+                case_key: k,
+                snippet: s,
+                expected_match: true,
+            };
+            chk(execute_batched_tests(&b, &tmp, &["alpha".into()], bad, &[bts]).unwrap_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_c3_f9_unix_unreadable_subdir_propagates_and_writes_no_cache() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let rules_dir = root.join("rules");
+        let locked_dir = root.join("src").join("locked");
+        fs::create_dir(&rules_dir).unwrap();
+        fs::create_dir_all(&locked_dir).unwrap();
+        fs::write(
+            root.join("sgconfig.yml"),
+            "ruleDirs: [rules]\ntestDirs: []\nlanguage: python\n",
+        )
+        .unwrap();
+        fs::write(
+            rules_dir.join("rule1.yml"),
+            "id: rule1\nlanguage: python\npattern: danger(x)\n",
+        )
+        .unwrap();
+        fs::write(locked_dir.join("secret.py"), "danger(1)\n").unwrap();
+
+        let orchestrator = AstWorkflowOrchestrator::new_from(None, root).unwrap();
+        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        let result = orchestrator.load_project_data();
+        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(
+            result.is_err(),
+            "unreadable source subdir must fail discovery"
+        );
+        assert!(
+            !orchestrator.get_cache_file().exists(),
+            "cache file must not be created on discovery error"
+        );
+    }
+
+    #[test]
+    fn test_c3_f4_composite_rule_test_evaluates_all_any_members_with_logical_or() {
+        let dir = tempdir().unwrap();
+        let r = dir.path();
+        fs::create_dir_all(r.join("rules")).unwrap();
+        fs::create_dir_all(r.join("tests")).unwrap();
+        fs::write(
+            r.join("sgconfig.yml"),
+            "ruleDirs: [rules]\ntestDirs: [tests]\nlanguage: python\n",
+        )
+        .unwrap();
+        fs::write(
+            r.join("rules/calls.yml"),
+            "id: calls\nlanguage: python\nrule:\n  any:\n    - pattern: 'alpha()'\n    - pattern: 'beta()'\n",
+        )
+        .unwrap();
+        fs::write(
+            r.join("tests/t1.yml"),
+            "id: t1\nruleId: calls\nvalid: ['gamma()']\ninvalid: ['alpha()', 'beta()', 'alpha()\\nbeta()']\n",
+        )
+        .unwrap();
+
+        let orch = AstWorkflowOrchestrator::new_from(None, r).unwrap();
+        let data = orch.load_project_data().unwrap();
+        let backend = AstBackend::new();
+        let mut out = Vec::new();
+        let ok = execute_ast_test_core(&orch, &data, &backend, &mut out).unwrap();
+        let stdout = String::from_utf8(out).unwrap();
+        assert!(ok, "Case A must pass: {stdout}");
+        assert!(stdout.contains("All tests passed. cases=4"), "{stdout}");
+
+        fs::write(
+            r.join("tests/t1.yml"),
+            "id: t1\nruleId: calls\nvalid: ['beta()']\n",
+        )
+        .unwrap();
+        let data_b = orch.load_project_data().unwrap();
+        let mut out_b = Vec::new();
+        let ok_b = execute_ast_test_core(&orch, &data_b, &backend, &mut out_b).unwrap();
+        let stdout_b = String::from_utf8(out_b).unwrap();
+        assert!(!ok_b, "Case B must fail: {stdout_b}");
+        assert!(
+            stdout_b.contains("[test] FAIL")
+                && stdout_b.contains("expected no match, got match for snippet \"beta()\""),
+            "{stdout_b}"
+        );
+        assert!(stdout_b.contains("cases=1 failures=1"), "{stdout_b}");
+
+        let mixed = AstRuleSpec {
+            id: "mixed".into(),
+            pattern: "alpha".into(),
+            patterns: vec!["alpha".into(), "beta(1)".into()],
+            severity: "warning".into(),
+            message: String::new(),
+            language: "python".into(),
+        };
+        let hints = orch.precompute_orchestration_hints(&[mixed]);
+        assert_eq!(hints["backend_hints"]["mixed"], "AstGrepWrapperBackend");
     }
 }
 

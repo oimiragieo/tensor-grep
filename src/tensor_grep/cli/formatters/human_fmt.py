@@ -41,22 +41,59 @@ def format_classify_human(
     """Render log classification results in human-readable plain text."""
     out: list[str] = []
     scores = typicality_report.scores if typicality_report is not None else ()
-    for idx, (entry, raw_line) in enumerate(zip(results, budgeted_lines, strict=False), start=1):
-        snippet = raw_line.strip()
+    has_indexed = any("line_index" in entry for entry in results)
+    if has_indexed and not all("line_index" in entry for entry in results):
+        raise ValueError("Classification entries must either all include line_index or all omit it")
+    if results and not has_indexed and len(results) != len(budgeted_lines):
+        raise ValueError(
+            f"Classification result count ({len(results)}) does not match "
+            f"input line count ({len(budgeted_lines)})"
+        )
+    seen_indices: set[int] = set()
+    for fallback_idx, entry in enumerate(results):
+        raw_idx = entry.get("line_index", fallback_idx)
+        if (
+            isinstance(raw_idx, bool)
+            or not isinstance(raw_idx, int)
+            or not (0 <= raw_idx < len(budgeted_lines))
+        ):
+            raise ValueError(
+                f"Classification line_index {raw_idx!r} out of range for "
+                f"{len(budgeted_lines)} lines"
+            )
+        if raw_idx in seen_indices:
+            raise ValueError(f"Classification contains duplicate line_index {raw_idx}")
+        seen_indices.add(raw_idx)
+        source_idx = raw_idx
+        snippet = budgeted_lines[source_idx].strip()
         if len(snippet) > 120:
             snippet = snippet[:117] + "..."
         label = entry["label"]
         confidence = float(entry["confidence"])
         score_tag = ""
-        if idx - 1 < len(scores) and scores[idx - 1].is_anomaly:
-            score_tag = f" [anomaly_score={scores[idx - 1].anomaly_score:.2f}]"
+        if source_idx < len(scores) and scores[source_idx].is_anomaly:
+            score_tag = f" [anomaly_score={scores[source_idx].anomaly_score:.2f}]"
         if snippet:
-            out.append(f"L{idx}: {label} ({confidence:.2f}){score_tag}  {snippet}")
+            out.append(f"L{source_idx + 1}: {label} ({confidence:.2f}){score_tag}  {snippet}")
         else:
-            out.append(f"L{idx}: {label} ({confidence:.2f}){score_tag}")
+            out.append(f"L{source_idx + 1}: {label} ({confidence:.2f}){score_tag}")
     if line_budget.get("truncated"):
-        omitted = line_budget.get("omitted_lines", 0)
-        out.append(f"... ({omitted} more lines omitted; pass --max-lines 0 for all)")
+        omitted = line_budget.get("omitted_lines")
+        if omitted is None or line_budget.get("total_lines_exact") is False:
+            min_omitted = line_budget.get("min_omitted_lines")
+            if (
+                isinstance(min_omitted, int)
+                and not isinstance(min_omitted, bool)
+                and min_omitted > 0
+            ):
+                noun = "line" if min_omitted == 1 else "lines"
+                out.append(
+                    f"... (at least {min_omitted} more {noun} omitted; pass --max-lines 0 for all)"
+                )
+            else:
+                out.append("... (more lines omitted; pass --max-lines 0 for all)")
+        else:
+            out.append(f"... ({omitted} more lines omitted; pass --max-lines 0 for all)")
     return "\n".join(out)
 
 

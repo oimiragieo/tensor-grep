@@ -1,5 +1,4 @@
 use anyhow::{Context, Result};
-use memmap2::MmapOptions;
 use rayon::prelude::*;
 use regex_syntax::{
     hir::{
@@ -10,12 +9,14 @@ use regex_syntax::{
 };
 use serde::{Deserialize, Serialize};
 mod bounded_json;
+mod fingerprint;
 pub(crate) mod query;
 use bounded_json::DecodeBudget;
-use sha2::{Digest, Sha256};
+pub(crate) use fingerprint::compute_tree_fingerprint;
+use fingerprint::*;
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::{self, Read as _};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -38,7 +39,7 @@ const TREE_FINGERPRINT_TOP_LEVEL_CAP: usize = 32;
 type FileTrigramHits = Vec<([u8; 3], u32)>;
 pub(crate) type MmapIndexParts<'a> = (
     &'a Path,
-    u64,
+    [u8; 32],
     bool,
     &'a [FileEntry],
     &'a HashMap<[u8; 3], Vec<PostingEntry>>,
@@ -72,9 +73,7 @@ impl RegexLiteralPlan {
         let mut normalized = Vec::with_capacity(literals.len());
         for literal in literals {
             let literal = normalize_prefilter_literal(&literal, ignore_case)?;
-            if literal.len() < TRIGRAM_LEN {
-                return None;
-            }
+            query::safe_prefilter_trigrams(&literal, ignore_case)?;
             normalized.push(literal);
         }
 
@@ -134,8 +133,10 @@ pub struct TrigramIndex {
     /// entries. This is the SOLE dereference base for every stored file entry (M17 F2) and the
     /// only reader is `root_servability_reason` / the deref helper.
     canonical_root: PathBuf,
-    /// Fingerprint of sampled root files, catching content swaps that preserve metadata.
-    tree_fingerprint: u64,
+    /// Full 256-bit SHA-256 fingerprint of sampled root files, catching metadata-preserving swaps.
+    tree_fingerprint: [u8; 32],
+    /// Per-sampled-file 256-bit SHA-256 content digests so incremental rebuilds invalidate swaps.
+    sampled_file_hashes: HashMap<PathBuf, [u8; 32]>,
     files: Vec<FileEntry>,
     file_trigrams: Vec<FileTrigramHits>,
     postings: HashMap<[u8; 3], Vec<PostingEntry>>,
@@ -173,16 +174,22 @@ impl TrigramIndex {
 }
 
 const INDEX_MAGIC: &[u8; 4] = b"TGI\x00";
-// Bumped 5 -> 6 (audit M17 gate): the wire no longer carries the build-spelling `root` (loaded
-// indices carry only the canonical root -- M17 F2), it adds the `tree_fingerprint` u64 (F1),
-// and the canonical root is strict UTF-8 in both directions (F5). Any index written by an older
-// binary fails the version gate in bincode_deserialize and is rebuilt from scratch by every
-// caller of TrigramIndex::load (main.rs's detect_warm_index_state and handle_index_search both
-// already treat a load error as "stale, rebuild"), so the bump is safe. Previous bump 4 -> 5
-// (audit M17) added the canonical root itself; 3 -> 4 (audit H1d) added the no_ignore byte.
+// Bumped 7 -> 8 (C3-F1): persist per-sampled-file 64-bit content hashes after postings
+// so incremental rebuilds invalidate metadata-preserving content swaps instead of reusing
+// stale postings. Previous bump 6 -> 7 (F3 CRLF parity): trigram extraction no longer strips
+// `\r` before `\n`, matching cold native search (`strip_native_line_terminator`) and `rg` so `\r` is preserved
+// in line trigrams and matched line text. Any v7/v6 index fails the version gate and rebuilds
+// automatically. Previous bump 5 -> 6 (audit M17 gate): the wire no longer carries the
+// build-spelling `root` (loaded indices carry only the canonical root -- M17 F2), adds the
+// `tree_fingerprint` u64 (F1), and the canonical root is strict UTF-8 in both directions (F5).
+// Any index written by an older binary fails the version gate in bincode_deserialize and is
+// rebuilt from scratch by every caller of TrigramIndex::load (main.rs's detect_warm_index_state
+// and handle_index_search both already treat a load error as "stale, rebuild"), so the bump is
+// safe. Previous bump 4 -> 5 (audit M17) added the canonical root itself; 3 -> 4 (audit H1d)
+// added the no_ignore byte.
 // pub so the wire-format tests (tests/test_index.rs) pin the CURRENT version, not a stale
 // hardcoded literal that silently goes wrong on the next bump (A27-twin / provenance rules).
-pub const INDEX_FORMAT_VERSION: u8 = 6;
+pub const INDEX_FORMAT_VERSION: u8 = 8;
 
 mod codec;
 use codec::*;
@@ -253,6 +260,14 @@ pub(crate) fn relativize_entry(walked: &Path, canonical_root: &Path) -> Result<P
 /// absolute or escaping entry must be REJECTED (fail closed), never dereferenced outside the
 /// root. An empty path is allowed (a file-rooted index stores its single entry as the empty
 /// relative path; join("") is the root itself).
+pub(crate) fn deref_entry_path(root: &Path, rel: &Path) -> PathBuf {
+    if rel.as_os_str().is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(rel)
+    }
+}
+
 pub(crate) fn validate_entry_rel_path(rel: &Path) -> Result<()> {
     use std::path::Component;
     if !rel.is_relative() {
@@ -341,58 +356,6 @@ pub(crate) fn metadata_mtime_ns(meta: &fs::Metadata, path: &Path) -> Result<u128
         .as_nanos())
 }
 
-pub(crate) fn compute_tree_fingerprint(canonical_root: &Path, no_ignore: bool) -> Result<u64> {
-    let mut hasher = Sha256::new();
-    let mut builder = index_walker(canonical_root, no_ignore);
-    builder.max_depth(Some(1));
-    let mut names: Vec<PathBuf> = file_paths_from_walk(canonical_root, builder.build())?
-        .into_iter()
-        .filter(|path| path.parent() == Some(canonical_root))
-        .collect();
-    names.sort();
-    for entry in names
-        .into_iter()
-        .filter(|path| !path.file_name().is_some_and(is_tg_index_owned_entry))
-        .take(TREE_FINGERPRINT_TOP_LEVEL_CAP)
-    {
-        if let Some(name) = entry.file_name() {
-            hasher.update(name.to_string_lossy().as_bytes());
-        }
-        let meta = fs::metadata(&entry).with_context(|| {
-            format!(
-                "failed to read fingerprint metadata for {}",
-                entry.display()
-            )
-        })?;
-        if !meta.is_file() {
-            anyhow::bail!("fingerprinted entry changed type: {}", entry.display());
-        }
-        hasher.update(meta.len().to_le_bytes());
-        hasher.update(metadata_mtime_ns(&meta, &entry)?.to_le_bytes());
-        // Content hashing detects sampled edits that preserve size and mtime.
-        let mut file = File::open(&entry)
-            .with_context(|| format!("failed to open fingerprint file {}", entry.display()))?;
-        let mut chunk = [0u8; 64 * 1024];
-        loop {
-            match file.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => hasher.update(&chunk[..n]),
-                Err(error) => {
-                    return Err(error).with_context(|| {
-                        format!("failed to read fingerprint file {}", entry.display())
-                    });
-                }
-            }
-        }
-    }
-    let digest = hasher.finalize();
-    Ok(u64::from_le_bytes(
-        digest[..8]
-            .try_into()
-            .expect("SHA-256 digest has >= 8 bytes"),
-    ))
-}
-
 impl TrigramIndex {
     pub fn build(root: &Path) -> Result<Self> {
         Self::build_with_options(root, false)
@@ -406,12 +369,12 @@ impl TrigramIndex {
         root: &Path,
         no_ignore: bool,
         collect: impl Fn(&Path, bool) -> Result<Vec<FileEntry>>,
-        extract: impl Fn(&Path) -> Result<FileTrigramHits> + Sync,
+        extract: impl Fn(&Path) -> Result<ExtractedFile> + Sync,
     ) -> Result<Self> {
         let canonical_root = canonical_root_of(root)?;
         let file_entries = collect(&canonical_root, no_ignore)?;
 
-        let file_entries: Vec<FileEntry> = file_entries
+        let mut file_entries: Vec<FileEntry> = file_entries
             .iter()
             .map(|entry| {
                 Ok(FileEntry {
@@ -423,11 +386,11 @@ impl TrigramIndex {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let per_file: Vec<(u32, FileTrigramHits)> = file_entries
+        let per_file: Vec<(u32, ExtractedFile)> = file_entries
             .par_iter()
             .enumerate()
             .map(|(file_id, entry)| {
-                let path = canonical_root.join(&entry.path);
+                let path = deref_entry_path(&canonical_root, &entry.path);
                 Ok((
                     file_id as u32,
                     extract(&path).with_context(|| {
@@ -437,25 +400,39 @@ impl TrigramIndex {
             })
             .collect::<Result<Vec<_>>>()?;
 
+        let root_is_file = canonical_root.is_file();
         let mut file_trigrams = vec![Vec::new(); file_entries.len()];
         let mut postings: HashMap<[u8; 3], Vec<PostingEntry>> = HashMap::new();
-        for (file_id, hits) in per_file {
-            for (trigram, line) in &hits {
+        let mut sampled_entries: Vec<SampledFileFingerprint> = Vec::new();
+        for (file_id, extracted) in per_file {
+            let entry = &mut file_entries[file_id as usize];
+            entry.size = extracted.size;
+            entry.mtime_ns = extracted.mtime_ns;
+            if is_top_level_sampled_rel_path(&entry.path, root_is_file) {
+                sampled_entries.push((
+                    entry.path.clone(),
+                    extracted.size,
+                    extracted.mtime_ns,
+                    extracted.content_digest,
+                ));
+            }
+            for (trigram, line) in &extracted.hits {
                 postings.entry(*trigram).or_default().push(PostingEntry {
                     file_id,
                     line: *line,
                 });
             }
-            file_trigrams[file_id as usize] = hits;
+            file_trigrams[file_id as usize] = extracted.hits;
         }
+        let (tree_fingerprint, sampled_file_hashes) =
+            aggregate_tree_fingerprint(&mut sampled_entries);
         normalize_postings(&mut postings);
-
-        let tree_fingerprint = compute_tree_fingerprint(&canonical_root, no_ignore)?;
 
         Ok(Self {
             root: canonical_root.clone(),
             canonical_root,
             tree_fingerprint,
+            sampled_file_hashes,
             files: file_entries,
             file_trigrams,
             postings,
@@ -481,7 +458,7 @@ impl TrigramIndex {
         root: &Path,
         no_ignore: bool,
         collect: impl Fn(&Path, bool) -> Result<Vec<FileEntry>>,
-        extract: impl Fn(&Path) -> Result<FileTrigramHits> + Sync,
+        extract: impl Fn(&Path) -> Result<ExtractedFile> + Sync,
     ) -> Result<IncrementalUpdateResult> {
         let canonical_root = canonical_root_of(root)?;
         let current_entries = collect(&canonical_root, no_ignore)?;
@@ -496,6 +473,10 @@ impl TrigramIndex {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        let mut probe_sampled_entries =
+            compute_tree_fingerprint_entries(&canonical_root, no_ignore)?;
+        let (new_tree_fingerprint, new_sampled_hashes) =
+            aggregate_tree_fingerprint(&mut probe_sampled_entries);
         let current_paths: HashMap<&Path, &FileEntry> = current_entries
             .iter()
             .map(|entry| (entry.path.as_path(), entry))
@@ -516,7 +497,20 @@ impl TrigramIndex {
             match active_files.get(entry.path.as_path()) {
                 Some(&file_id) => {
                     let existing = &self.files[file_id];
-                    if existing.mtime_ns == entry.mtime_ns && existing.size == entry.size {
+                    let metadata_matches =
+                        existing.mtime_ns == entry.mtime_ns && existing.size == entry.size;
+                    let content_valid = if !metadata_matches {
+                        false
+                    } else if let Some(&new_hash) = new_sampled_hashes.get(&entry.path) {
+                        self.sampled_file_hashes.get(&entry.path) == Some(&new_hash)
+                    } else if let Some(&old_hash) = self.sampled_file_hashes.get(&entry.path) {
+                        hash_single_file(&deref_entry_path(&canonical_root, &entry.path))?
+                            == old_hash
+                    } else {
+                        !(self.sampled_file_hashes.is_empty()
+                            && new_tree_fingerprint != self.tree_fingerprint)
+                    };
+                    if content_valid {
                         stats.reused_files += 1;
                     } else {
                         stats.modified_files += 1;
@@ -541,6 +535,13 @@ impl TrigramIndex {
             .collect();
         stats.deleted_files = deleted_file_ids.len();
 
+        let root_is_file = canonical_root.is_file();
+        let mut sampled_by_path: HashMap<PathBuf, (u64, u128, [u8; 32])> = probe_sampled_entries
+            .into_iter()
+            .filter(|(rel_path, _, _, _)| current_paths.contains_key(rel_path.as_path()))
+            .map(|(rel_path, size, mtime_ns, digest)| (rel_path, (size, mtime_ns, digest)))
+            .collect();
+
         let mut affected_trigrams = std::collections::HashSet::new();
 
         for file_id in deleted_file_ids {
@@ -554,10 +555,10 @@ impl TrigramIndex {
             self.files[file_id].deleted = true;
         }
 
-        let changed_postings: Vec<(usize, FileEntry, FileTrigramHits)> = modified_entries
+        let changed_postings: Vec<(usize, FileEntry, ExtractedFile)> = modified_entries
             .par_iter()
             .map(|(file_id, entry)| {
-                let path = canonical_root.join(&entry.path);
+                let path = deref_entry_path(&canonical_root, &entry.path);
                 Ok((
                     *file_id,
                     entry.clone(),
@@ -568,7 +569,15 @@ impl TrigramIndex {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        for (file_id, entry, hits) in changed_postings {
+        for (file_id, mut entry, extracted) in changed_postings {
+            entry.size = extracted.size;
+            entry.mtime_ns = extracted.mtime_ns;
+            if is_top_level_sampled_rel_path(&entry.path, root_is_file) {
+                sampled_by_path.insert(
+                    entry.path.clone(),
+                    (extracted.size, extracted.mtime_ns, extracted.content_digest),
+                );
+            }
             remove_file_postings(
                 &mut self.postings,
                 file_id as u32,
@@ -578,17 +587,17 @@ impl TrigramIndex {
             add_file_postings(
                 &mut self.postings,
                 file_id as u32,
-                &hits,
+                &extracted.hits,
                 &mut affected_trigrams,
             );
             self.files[file_id] = entry;
-            self.file_trigrams[file_id] = hits;
+            self.file_trigrams[file_id] = extracted.hits;
         }
 
-        let new_postings: Vec<(FileEntry, FileTrigramHits)> = added_entries
+        let new_postings: Vec<(FileEntry, ExtractedFile)> = added_entries
             .par_iter()
             .map(|entry| {
-                let path = canonical_root.join(&entry.path);
+                let path = deref_entry_path(&canonical_root, &entry.path);
                 Ok((
                     entry.clone(),
                     extract(&path).with_context(|| {
@@ -598,17 +607,38 @@ impl TrigramIndex {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        for (entry, hits) in new_postings {
+        for (mut entry, extracted) in new_postings {
+            entry.size = extracted.size;
+            entry.mtime_ns = extracted.mtime_ns;
+            if is_top_level_sampled_rel_path(&entry.path, root_is_file) {
+                sampled_by_path.insert(
+                    entry.path.clone(),
+                    (extracted.size, extracted.mtime_ns, extracted.content_digest),
+                );
+            }
             let file_id = self.files.len() as u32;
-            add_file_postings(&mut self.postings, file_id, &hits, &mut affected_trigrams);
+            add_file_postings(
+                &mut self.postings,
+                file_id,
+                &extracted.hits,
+                &mut affected_trigrams,
+            );
             self.files.push(entry);
-            self.file_trigrams.push(hits);
+            self.file_trigrams.push(extracted.hits);
         }
+
+        let mut final_sampled: Vec<SampledFileFingerprint> = sampled_by_path
+            .into_iter()
+            .map(|(rel_path, (size, mtime_ns, digest))| (rel_path, size, mtime_ns, digest))
+            .collect();
+        let (final_tree_fingerprint, final_sampled_hashes) =
+            aggregate_tree_fingerprint(&mut final_sampled);
 
         normalize_affected_postings(&mut self.postings, &affected_trigrams);
         self.root = canonical_root.clone();
         self.canonical_root = canonical_root;
-        self.tree_fingerprint = compute_tree_fingerprint(&self.canonical_root, no_ignore)?;
+        self.tree_fingerprint = final_tree_fingerprint;
+        self.sampled_file_hashes = final_sampled_hashes;
         self.no_ignore = no_ignore;
 
         Ok(IncrementalUpdateResult { index: self, stats })
@@ -732,21 +762,13 @@ impl TrigramIndex {
         pattern: &str,
         ignore_case: bool,
     ) -> Result<RegexCandidateSelection> {
-        if ignore_case && !pattern.is_ascii() {
+        self.ensure_searchable()?;
+        let Some(trigrams) = query::fixed_string_prefilter_trigrams(pattern, ignore_case) else {
             return Ok(RegexCandidateSelection::FullScan);
-        }
-
-        let normalized_len = if ignore_case {
-            pattern.to_lowercase().len()
-        } else {
-            pattern.len()
         };
-        if normalized_len < TRIGRAM_LEN {
-            return Ok(RegexCandidateSelection::FullScan);
-        }
 
         Ok(RegexCandidateSelection::Indexed(
-            self.query_candidates_fixed_checked(pattern, ignore_case)?,
+            self.query_with_trigrams(&trigrams),
         ))
     }
 
@@ -761,7 +783,10 @@ impl TrigramIndex {
 
         let mut candidates = Vec::new();
         for literal in &plan.literals {
-            candidates.extend(self.query_with_trigrams(&extract_trigrams(literal)));
+            let Some(trigrams) = query::safe_prefilter_trigrams(literal, ignore_case) else {
+                return Ok(RegexCandidateSelection::FullScan);
+            };
+            candidates.extend(self.query_with_trigrams(&trigrams));
         }
 
         candidates.sort();
@@ -823,6 +848,7 @@ impl TrigramIndex {
                 Ok(files) => files,
                 Err(error) => return Some(format!("index traversal failed: {error:#}")),
             };
+            let mut remaining_indexed = indexed_paths.clone();
             for file in files {
                 let rel = match relativize_entry(&file, &self.canonical_root) {
                     Ok(rel) => rel,
@@ -831,6 +857,13 @@ impl TrigramIndex {
                 if !indexed_paths.contains(rel.as_path()) {
                     return Some(format!("new file: {}", file.display()));
                 }
+                remaining_indexed.remove(rel.as_path());
+            }
+            if let Some(excluded) = remaining_indexed.into_iter().min() {
+                return Some(format!(
+                    "indexed file no longer eligible: {}",
+                    self.deref_path(excluded).display()
+                ));
             }
         }
 
@@ -861,7 +894,7 @@ impl TrigramIndex {
     /// from it), so joining keeps every read cwd-independent; results carry canonical
     /// absolute paths.
     fn deref_path(&self, rel: &Path) -> PathBuf {
-        self.canonical_root.join(rel)
+        deref_entry_path(&self.canonical_root, rel)
     }
 
     /// M17 F3 (gate round 2): DISPLAY projection. `search` dereferences canonically (see
@@ -1161,53 +1194,6 @@ fn normalize_affected_postings(
 /// TG-006: files above this size carry no postings, so `search` scans them directly.
 pub(crate) const MAX_INDEXED_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
-fn extract_file_trigrams(path: &Path) -> Result<Vec<([u8; 3], u32)>> {
-    extract_file_trigrams_with(
-        path,
-        |file| file.metadata(),
-        |file| unsafe { MmapOptions::new().map(file) },
-    )
-}
-
-fn extract_file_trigrams_with(
-    path: &Path,
-    metadata: impl FnOnce(&File) -> io::Result<fs::Metadata>,
-    map: impl FnOnce(&File) -> io::Result<memmap2::Mmap>,
-) -> Result<Vec<([u8; 3], u32)>> {
-    let file = File::open(path)
-        .with_context(|| format!("failed to open index file {}", path.display()))?;
-    let meta = metadata(&file)
-        .with_context(|| format!("failed to read index file metadata for {}", path.display()))?;
-    if meta.len() == 0 || meta.len() > MAX_INDEXED_FILE_BYTES {
-        return Ok(Vec::new());
-    }
-
-    let mmap =
-        map(&file).with_context(|| format!("failed to map index file {}", path.display()))?;
-    let mut trigrams = Vec::new();
-
-    for (line_num, line_bytes) in (1_u32..).zip(mmap.split(|&b| b == b'\n')) {
-        let line = if line_bytes.last() == Some(&b'\r') {
-            &line_bytes[..line_bytes.len() - 1]
-        } else {
-            line_bytes
-        };
-
-        if line.len() >= TRIGRAM_LEN {
-            let lower: Vec<u8> = line.iter().map(|b| b.to_ascii_lowercase()).collect();
-            let mut seen = std::collections::HashSet::new();
-            for window in lower.windows(TRIGRAM_LEN) {
-                let tri: [u8; 3] = [window[0], window[1], window[2]];
-                if seen.insert(tri) {
-                    trigrams.push((tri, line_num));
-                }
-            }
-        }
-    }
-
-    Ok(trigrams)
-}
-
 /// Safe regex acceleration is intentionally conservative.
 ///
 /// We only use the trigram index when the regex parser can prove a finite set
@@ -1317,3 +1303,7 @@ pub(crate) fn extract_trigrams(pattern: &[u8]) -> Vec<[u8; 3]> {
 #[cfg(test)]
 #[path = "../index_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../index_freshness_tests.rs"]
+mod freshness_tests;

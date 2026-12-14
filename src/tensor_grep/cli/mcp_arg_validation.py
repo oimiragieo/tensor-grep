@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import re
 import tempfile
@@ -25,6 +26,196 @@ from tensor_grep.core.pipeline import ConfigurationError
 # (ignore/src/types.rs TypesBuilder::add); reject only option-shaped or separator-bearing input.
 # `[^\W_]` = any Unicode letter or digit.
 RG_TYPE_NAME_RE = re.compile(r"^[^\W_][\w+.-]*$")
+logger = logging.getLogger(__name__)
+
+_GENERIC_FALLBACK_REASON = "backend fallback occurred (see server logs for detail)"
+_FALLBACK_RAW_PREFIX_MAP = (
+    ("Triton client unavailable:", "Triton client unavailable"),
+    ("CyBERT tokenization failed:", "CyBERT tokenization failed"),
+    ("CyBERT inference failed:", "CyBERT inference failed"),
+    ("CyBERT model returned invalid logits:", "CyBERT model returned invalid logits"),
+    ("CyBERT model returned non-numeric logits:", "CyBERT model returned non-numeric logits"),
+)
+_RUST_PASSTHROUGH_CANONICAL_PREFIX = "native ripgrep passthrough failed"
+_RUST_PASSTHROUGH_CANONICAL_SUFFIX = "; limit/sort flags may not be honored by the Python fallback"
+_RUST_PASSTHROUGH_RAW_LIMIT_RE = re.compile(
+    r"^native ripgrep passthrough failed \((?P<exc>[A-Za-z_][A-Za-z0-9_]*):.*\); "
+    r"limit/sort flags may not be honored by the Python fallback$"
+)
+_RUST_PASSTHROUGH_RAW_RE = re.compile(
+    r"^native ripgrep passthrough failed \((?P<exc>[A-Za-z_][A-Za-z0-9_]*):[^)]*\).*$"
+)
+_ALLOWED_FALLBACK_EXCEPTION_CLASSES: dict[str, str] = {
+    name: name
+    for name in (
+        "BackendExecutionError",
+        "ConfigurationError",
+        "ConnectionError",
+        "FileNotFoundError",
+        "ImportError",
+        "IndexError",
+        "InvalidRegexError",
+        "KeyError",
+        "LookupError",
+        "MemoryError",
+        "OSError",
+        "PassthroughExecutionError",
+        "PermissionError",
+        "RuntimeError",
+        "TimeoutError",
+        "TypeError",
+        "UnicodeDecodeError",
+        "ValueError",
+    )
+}
+_ALLOWED_FALLBACK_CONSTANTS: dict[str, str] = {
+    text: text
+    for text in (
+        "NLP classification backend (cybert) is unavailable; served this query with the standard search backend instead",
+        "GPU backend unavailable (experimental); running on CPU. Reason: no routable GPU chunk plan returned (CUDA device enumeration failed or CUDA is unavailable).",
+        "GPU backend unavailable (experimental); running on CPU. Reason: neither cuDF nor Torch GPU backend was available.",
+        "GPU backend unavailable (experimental); running on CPU. Reason: Torch backend import failed.",
+        "CyBERT runtime dependencies are not installed",
+        "Triton model is not ready",
+        "CyBERT provider unavailable",
+        "CyBERT model returned None logits",
+        "CyBERT model returned invalid logits",
+        "CyBERT model returned invalid logits shape",
+        "CyBERT model returned non-finite logits",
+        "CyBERT model returned non-numeric logits",
+        "CyBERT model returned non-real numeric logits dtype",
+        "Triton client unavailable",
+        "CyBERT tokenization failed",
+        "CyBERT inference failed",
+        f"{_RUST_PASSTHROUGH_CANONICAL_PREFIX}{_RUST_PASSTHROUGH_CANONICAL_SUFFIX}",
+        "native backend failed; retried on the CPU backend",
+        _GENERIC_FALLBACK_REASON,
+    )
+}
+_EXCEPTION_FALLBACK_TEMPLATES: tuple[tuple[re.Pattern[str], str, str], ...] = (
+    (
+        re.compile(r"^Triton client unavailable(?: \((?P<exc>[A-Za-z_][A-Za-z0-9_]*)\))?$"),
+        "Triton client unavailable",
+        "",
+    ),
+    (
+        re.compile(r"^CyBERT tokenization failed(?: \((?P<exc>[A-Za-z_][A-Za-z0-9_]*)\))?$"),
+        "CyBERT tokenization failed",
+        "",
+    ),
+    (
+        re.compile(r"^CyBERT inference failed(?: \((?P<exc>[A-Za-z_][A-Za-z0-9_]*)\))?$"),
+        "CyBERT inference failed",
+        "",
+    ),
+    (
+        re.compile(r"^CyBERT model returned invalid logits \((?P<exc>[A-Za-z_][A-Za-z0-9_]*)\)$"),
+        "CyBERT model returned invalid logits",
+        "",
+    ),
+    (
+        re.compile(
+            r"^CyBERT model returned non-numeric logits \((?P<exc>[A-Za-z_][A-Za-z0-9_]*)\)$"
+        ),
+        "CyBERT model returned non-numeric logits",
+        "",
+    ),
+    (
+        re.compile(
+            r"^native ripgrep passthrough failed \((?P<exc>[A-Za-z_][A-Za-z0-9_]*)\); "
+            r"limit/sort flags may not be honored by the Python fallback$"
+        ),
+        _RUST_PASSTHROUGH_CANONICAL_PREFIX,
+        _RUST_PASSTHROUGH_CANONICAL_SUFFIX,
+    ),
+    (
+        re.compile(
+            r"^native backend failed(?: on .+?)?"
+            r"(?: \((?P<exc>[A-Za-z_][A-Za-z0-9_]*)\))?; retried on the CPU backend$"
+        ),
+        "native backend failed",
+        "; retried on the CPU backend",
+    ),
+)
+_CANONICAL_FALLBACK_REWRITES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(r"^CyBERT model returned \d+D logits; expected 2D array$"),
+        "CyBERT model returned invalid logits shape",
+    ),
+    (
+        re.compile(r"^CyBERT model returned \d+ rows for \d+ input lines$"),
+        "CyBERT model returned invalid logits shape",
+    ),
+    (
+        re.compile(r"^CyBERT model returned \d+ classes but \d+ labels are configured$"),
+        "CyBERT model returned invalid logits shape",
+    ),
+    (
+        re.compile(r"^CyBERT model returned non-real numeric logits dtype\b.*$"),
+        "CyBERT model returned non-real numeric logits dtype",
+    ),
+)
+
+
+def _format_trusted_exception_fallback(
+    prefix: str, exc_name: str | None, suffix: str, raw_value: str
+) -> str:
+    if exc_name is None:
+        return f"{prefix}{suffix}"
+    trusted_exc = _ALLOWED_FALLBACK_EXCEPTION_CLASSES.get(exc_name)
+    if trusted_exc is not None:
+        return f"{prefix} ({trusted_exc}){suffix}"
+    logger.warning("Stripped untrusted exception class from MCP fallback_reason: %s", raw_value)
+    return f"{prefix}{suffix}"
+
+
+def sanitize_mcp_fallback_reason(value: object) -> str | None:
+    """Normalize and allowlist-validate a routing fallback_reason before crossing the MCP wire."""
+    if not isinstance(value, str):
+        return None
+    normalized = " ".join(value.splitlines()).strip()
+    if not normalized:
+        return None
+
+    constant = _ALLOWED_FALLBACK_CONSTANTS.get(normalized)
+    if constant is not None:
+        return constant
+
+    for prefix, mapped_constant in _FALLBACK_RAW_PREFIX_MAP:
+        if normalized.startswith(prefix):
+            logger.warning("Sanitized legacy raw MCP routing fallback_reason: %s", normalized)
+            return mapped_constant
+
+    passthrough_match = _RUST_PASSTHROUGH_RAW_LIMIT_RE.match(
+        normalized
+    ) or _RUST_PASSTHROUGH_RAW_RE.match(normalized)
+    if passthrough_match is not None:
+        logger.warning("Sanitized legacy raw MCP routing fallback_reason: %s", normalized)
+        return _format_trusted_exception_fallback(
+            _RUST_PASSTHROUGH_CANONICAL_PREFIX,
+            passthrough_match.group("exc"),
+            _RUST_PASSTHROUGH_CANONICAL_SUFFIX,
+            normalized,
+        )
+
+    for regex, prefix, suffix in _EXCEPTION_FALLBACK_TEMPLATES:
+        match = regex.match(normalized)
+        if match is not None:
+            exc_name = match.group("exc")
+            formatted = _format_trusted_exception_fallback(prefix, exc_name, suffix, normalized)
+            if formatted != normalized and (
+                exc_name is None or exc_name in _ALLOWED_FALLBACK_EXCEPTION_CLASSES
+            ):
+                logger.debug("Canonicalized MCP routing fallback_reason: %s", normalized)
+            return formatted
+
+    for regex, canonical in _CANONICAL_FALLBACK_REWRITES:
+        if regex.match(normalized) is not None:
+            logger.warning("Canonicalized MCP routing fallback_reason: %s", normalized)
+            return canonical
+
+    logger.warning("Sanitized unrecognized MCP routing fallback_reason: %s", normalized)
+    return _GENERIC_FALLBACK_REASON
 
 
 def search_arg_error(
@@ -151,6 +342,22 @@ def unsupported_ast_language_message(lang: str | None) -> str | None:
         return (
             f"Unsupported AST language {lang.strip()[:64]!r}. "
             f"Supported languages: {', '.join(get_supported_languages())}."
+        )
+    return None
+
+
+def ast_backend_error_classification(exc: BaseException, lang: str) -> tuple[str, str] | None:
+    """Classify request-global AstBackend errors into (error_code, message) off the except arm."""
+    text = str(exc).lower()
+    if "explicit ast search requires ast dependencies" in text:
+        return (
+            "unavailable",
+            "AstBackend is not available on this system. Requires ast-grep/tree-sitter.",
+        )
+    if "ast query compilation failed" in text:
+        return (
+            "invalid_input",
+            f"Invalid AST pattern for language {lang!r}: pattern could not be compiled as a native tree-sitter query.",
         )
     return None
 

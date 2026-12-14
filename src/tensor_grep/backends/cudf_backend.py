@@ -26,6 +26,55 @@ def _strip_line_ending(text: str) -> str:
     return text.removesuffix("\n").removesuffix("\r")
 
 
+def _resolve_in_process_cuda_device_id(device_id: int) -> int:
+    """Resolve a requested physical CUDA device ID to its in-process logical ordinal under
+    inherited ``CUDA_VISIBLE_DEVICES``, failing closed if hidden or invalid."""
+    raw = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if raw is None:
+        return device_id
+
+    stripped = raw.strip()
+    if not stripped or stripped.lower() == "nodevfiles":
+        raise BackendExecutionError(
+            f"CUDA device {device_id} is not visible under CUDA_VISIBLE_DEVICES={raw!r}"
+        )
+
+    tokens: list[str] = []
+    for raw_token in raw.split(","):
+        token = raw_token.strip()
+        if not token:
+            break
+        if token.startswith("-") and token[1:].isascii() and token[1:].isdigit():
+            break
+        if token.lower() == "nodevfiles":
+            break
+        if (
+            tokens
+            and tokens[0].isascii()
+            and tokens[0].isdigit()
+            and not (token.isascii() and token.isdigit())
+        ):
+            break
+        tokens.append(token)
+
+    if not tokens:
+        raise BackendExecutionError(
+            f"CUDA device {device_id} is not visible under CUDA_VISIBLE_DEVICES={raw!r}"
+        )
+
+    if all(token.isascii() and token.isdigit() for token in tokens):
+        visible_ids = [int(token) for token in tokens]
+        if device_id in visible_ids:
+            return visible_ids.index(device_id)
+        raise BackendExecutionError(
+            f"CUDA device {device_id} is not visible under CUDA_VISIBLE_DEVICES={raw!r}"
+        )
+
+    raise BackendExecutionError(
+        f"CUDA device {device_id} is not visible under CUDA_VISIBLE_DEVICES={raw!r}"
+    )
+
+
 def _configure_cuda_worker_environment(device_id: int) -> int:
     """
     Pin CUDA visibility before importing cudf/rmm in worker subprocesses.
@@ -59,9 +108,14 @@ def _process_chunk_on_device(
     size: int,
     pattern: str,
     config: SearchConfig | None = None,
+    *,
+    configure_env: bool = True,
 ) -> tuple[list[MatchLine], int]:
-
-    local_device_id = _configure_cuda_worker_environment(device_id)
+    local_device_id = (
+        _configure_cuda_worker_environment(device_id)
+        if configure_env
+        else _resolve_in_process_cuda_device_id(device_id)
+    )
 
     import cudf
     import rmm
@@ -69,6 +123,10 @@ def _process_chunk_on_device(
     try:
         rmm.reinitialize(devices=[local_device_id])
     except Exception as exc:
+        if not configure_env:
+            raise BackendExecutionError(
+                f"RMM device-specific reinitialize failed for in-process device {local_device_id}: {exc}"
+            ) from exc
         logger.debug(
             "RMM device-specific reinitialize failed for device %s, falling back to default: %s",
             local_device_id,
@@ -118,36 +176,46 @@ class CuDFBackend(ComputeBackend):
         # parent process the env-var is a no-op.  Use _device_context() for in-process
         # GPU binding, and _configure_cuda_worker_environment() for subprocess workers.
 
-    def _device_context(self) -> Any:
+    def _device_context(self, device_id: int | None = None, *, strict: bool = False) -> Any:
         """
-        Return a cupy.cuda.Device context manager for the first configured device (or
-        device 0 when no device IDs are set).  Importing cupy lazily avoids a hard
-        dependency on CUDA.
+        Return a cupy.cuda.Device context manager for the requested device ID (or the
+        first configured device, falling back to device 0 when no device IDs are set).
+        Importing cupy lazily avoids a hard dependency on CUDA.
 
         Note: in-process cupy.cuda.Device is best-effort for single-process paths.
         The subprocess pin via CUDA_VISIBLE_DEVICES in _configure_cuda_worker_environment
         is the strong multi-device guarantee for the distributed process-pool path.
         """
+        target_device_id = (
+            device_id if device_id is not None else (self.device_ids[0] if self.device_ids else 0)
+        )
+        logical_device_id = _resolve_in_process_cuda_device_id(target_device_id)
+
         try:
             import cupy
-        except ImportError:
-            # No cupy/CUDA in this environment (CPU-only, tests, or the distributed path that pins
-            # the device out-of-process via CUDA_VISIBLE_DEVICES). Nothing to bind in-process, so
-            # the wrapper degrades to a no-op rather than forcing a cupy dependency on every path.
+        except ImportError as exc:
+            if strict:
+                raise BackendExecutionError(
+                    f"CuPy is required to bind CUDA device {target_device_id} in-process: {exc}"
+                ) from exc
+            # No cupy/CUDA in this environment (CPU-only or availability probe).
+            # Non-strict availability checks degrade to a no-op rather than forcing cupy.
             import contextlib
 
             return contextlib.nullcontext()
 
-        device_id = self.device_ids[0] if self.device_ids else 0
         try:
-            device = cupy.cuda.Device(device_id)
+            device = cupy.cuda.Device(logical_device_id)
             # Probe usability: with cupy installed but no usable GPU (e.g. a CI runner reporting
             # cudaErrorInsufficientDriver) creating the Device succeeds, but querying it raises a
-            # CUDARuntimeError. Degrade to a no-op rather than crashing every search. With a mocked
-            # cupy this attribute access is a harmless no-op.
+            # CUDARuntimeError. Degrade to a no-op rather than crashing every search unless strict.
             _ = device.compute_capability
             return device
         except Exception as exc:
+            if strict:
+                raise BackendExecutionError(
+                    f"CuPy device capability probe failed for device {logical_device_id}: {exc}"
+                ) from exc
             logger.debug("CuPy device capability probe failed, using nullcontext: %s", exc)
             import contextlib
 
@@ -254,14 +322,16 @@ class CuDFBackend(ComputeBackend):
         )
         if len(execution_plan) == 1:
             device_id, chunk_offset, chunk_size = execution_plan[0]
-            single_matches, _ = _process_chunk_on_device(
-                device_id,
-                file_path,
-                chunk_offset,
-                chunk_size,
-                pattern,
-                config,
-            )
+            with self._device_context(device_id=device_id, strict=True):
+                single_matches, _ = _process_chunk_on_device(
+                    device_id,
+                    file_path,
+                    chunk_offset,
+                    chunk_size,
+                    pattern,
+                    config,
+                    configure_env=False,
+                )
             return sorted(single_matches, key=lambda m: m.line_number), 1
 
         max_workers = min(len(normalized_device_chunks), len(execution_plan))
@@ -269,14 +339,16 @@ class CuDFBackend(ComputeBackend):
             # Avoid process-pool startup overhead when all planned chunks map to one worker.
             cumulative_line_offset = 0
             for device_id, chunk_offset, chunk_size in execution_plan:
-                chunk_matches, chunk_line_count = _process_chunk_on_device(
-                    device_id,
-                    file_path,
-                    chunk_offset,
-                    chunk_size,
-                    pattern,
-                    config,
-                )
+                with self._device_context(device_id=device_id, strict=True):
+                    chunk_matches, chunk_line_count = _process_chunk_on_device(
+                        device_id,
+                        file_path,
+                        chunk_offset,
+                        chunk_size,
+                        pattern,
+                        config,
+                        configure_env=False,
+                    )
                 for match in chunk_matches:
                     object.__setattr__(
                         match, "line_number", match.line_number + cumulative_line_offset
@@ -380,7 +452,7 @@ class CuDFBackend(ComputeBackend):
         if file_size <= total_capacity_bytes and len(self.chunk_sizes_mb) == 1:
             # PHASE 3: Zero-Copy ingestion via PyCapsule if tensor-grep rust core is available.
             # Scoped device context: covers only in-process cuDF allocations; no fork happens here.
-            with self._device_context():
+            with self._device_context(strict=True):
                 import cudf
 
                 try:
@@ -530,7 +602,7 @@ class CuDFBackend(ComputeBackend):
                 # Scoped device context: covers only in-process cuDF chunk allocations.
                 # The fallback _search_distributed call below runs OUTSIDE this context
                 # to avoid the CUDA-fork hazard.
-                with self._device_context():
+                with self._device_context(strict=True):
                     import cudf
 
                     line_offset = 0
@@ -579,6 +651,8 @@ class CuDFBackend(ComputeBackend):
 
                 chunked_processing_succeeded = True
 
+            except BackendExecutionError:
+                raise
             except ImportError:
                 # Fallback to pure Python multi-processing CPU mapping
                 logger.debug(

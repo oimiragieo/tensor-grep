@@ -251,3 +251,408 @@ fn honored_controls_still_exit_zero() {
         );
     }
 }
+
+fn assert_never_ripgrep_passthrough(output: &Output, context: &str) {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stdout.contains("RipgrepBackend")
+            && !stderr.contains("RipgrepBackend")
+            && !stdout.contains("rg_passthrough")
+            && !stderr.contains("rg_passthrough"),
+        "{context}: must never select RipgrepBackend/rg_passthrough; stdout={stdout} stderr={stderr}"
+    );
+}
+
+#[test]
+fn test_c3_f12_index_with_max_depth_refused_in_plain_json_and_ndjson() {
+    let dir = tempdir().unwrap();
+    let dir_str = dir.path().to_string_lossy().into_owned();
+    write_fixture(dir.path(), "top.txt", "needle top\n");
+
+    // Unsupported --index + --max-depth 1 across plain, --json, and --ndjson must all exit 2,
+    // mention max-depth, and never select RipgrepBackend/rg_passthrough.
+    for extra in [&[][..], &["--json"][..], &["--ndjson"][..]] {
+        let mut args = vec!["search", "--index", "--max-depth", "1", "--verbose"];
+        args.extend_from_slice(extra);
+        args.push("needle");
+        args.push(&dir_str);
+        let out = run_tg(&args, dir.path());
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {args:?}; stdout={}; stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_never_ripgrep_passthrough(&out, &format!("{args:?}"));
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            combined.contains("max-depth"),
+            "refusal for {args:?} must name max-depth; combined={combined}"
+        );
+    }
+
+    // Other unsupported --index combinations that previously hijacked to rg_passthrough.
+    for (flag_args, expected_flag) in [
+        (&["--column"][..], "--column"),
+        (&["--sort", "path"][..], "--sort"),
+        (&["--format", "rg", "--json"][..], "--format"),
+    ] {
+        let mut args = vec!["search", "--index"];
+        args.extend_from_slice(flag_args);
+        args.push("--verbose");
+        args.push("needle");
+        args.push(&dir_str);
+        let out = run_tg(&args, dir.path());
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {args:?}; stdout={}; stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_never_ripgrep_passthrough(&out, &format!("{args:?}"));
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            combined.contains(expected_flag),
+            "refusal for {args:?} must name {expected_flag}; combined={combined}"
+        );
+    }
+
+    // Valid --index combos must route to TrigramIndex (not hijack to rg_passthrough).
+    for valid_flag in [&["-S"][..], &["--no-hidden"][..], &["--no-column"][..]] {
+        let mut args = vec!["search", "--index"];
+        args.extend_from_slice(valid_flag);
+        args.push("--verbose");
+        args.push("needle");
+        args.push(&dir_str);
+        let out = run_tg(&args, dir.path());
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "valid --index combo {args:?} must succeed; stdout={}; stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_never_ripgrep_passthrough(&out, &format!("{args:?}"));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("TrigramIndex"),
+            "valid --index combo {args:?} must route to TrigramIndex; stderr={stderr}"
+        );
+    }
+}
+
+#[test]
+fn test_c3_f12_gpu_with_max_depth_routes_consistently_and_refuses_unhonored_flags() {
+    let dir = tempdir().unwrap();
+    let dir_str = dir.path().to_string_lossy().into_owned();
+    write_fixture(dir.path(), "top.txt", "needle top\n");
+    std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+    write_fixture(&dir.path().join("sub"), "deep.txt", "needle deep\n");
+
+    // --gpu-device-ids 0 --max-depth 1 across plain, --json, and --ndjson must never hit
+    // RipgrepBackend/rg_passthrough and must match top.txt only.
+    for extra in [&[][..], &["--json"][..], &["--ndjson"][..]] {
+        let mut args = vec![
+            "search",
+            "--gpu-device-ids",
+            "0",
+            "--max-depth",
+            "1",
+            "--verbose",
+        ];
+        args.extend_from_slice(extra);
+        args.push("needle");
+        args.push(&dir_str);
+        let out = run_tg(&args, dir.path());
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "expected exit 0 for {args:?}; stdout={}; stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_never_ripgrep_passthrough(&out, &format!("{args:?}"));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("top.txt") && !stdout.contains("deep.txt"),
+            "expected top.txt only for {args:?}; stdout={stdout}"
+        );
+    }
+
+    // Unhonored flags combined with --gpu-device-ids 0 must fail closed (exit 2) and name the flag
+    // in plain, --json, and --ndjson.
+    for (flag_args, expected_flag) in [
+        (&["--sort", "path"][..], "--sort"),
+        (&["--column"][..], "--column"),
+        (&["-t", "py"][..], "--type"),
+        (&["--count-matches"][..], "--count-matches"),
+    ] {
+        for mode in [&[][..], &["--json"][..], &["--ndjson"][..]] {
+            let mut args = vec!["search", "--gpu-device-ids", "0"];
+            args.extend_from_slice(flag_args);
+            args.extend_from_slice(mode);
+            args.push("needle");
+            args.push(&dir_str);
+            let out = run_tg(&args, dir.path());
+            assert_eq!(
+                out.status.code(),
+                Some(2),
+                "expected exit 2 for {args:?}; stdout={}; stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_never_ripgrep_passthrough(&out, &format!("{args:?}"));
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                combined.contains(expected_flag),
+                "refusal for {args:?} must name {expected_flag}; combined={combined}"
+            );
+            if !mode.is_empty() {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let parsed: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| {
+                    panic!("expected structured JSON/NDJSON error for {args:?}, got stdout={stdout}: {e}")
+                });
+                assert_eq!(parsed["error"], "unsupported_flag");
+            }
+        }
+    }
+
+    // Positive control: ordinary --max-depth 1 preserves RipgrepBackend (rg_passthrough) when rg is available.
+    if Command::new("rg").arg("--version").output().is_ok() {
+        let out = run_tg(
+            &[
+                "search",
+                "--max-depth",
+                "1",
+                "--verbose",
+                "needle",
+                &dir_str,
+            ],
+            dir.path(),
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "positive control failed; stdout={}; stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("RipgrepBackend") && stderr.contains("rg_passthrough"),
+            "positive control must route via RipgrepBackend/rg_passthrough; stderr={stderr}"
+        );
+    }
+}
+
+#[test]
+fn test_c3_f12_index_and_gpu_with_files_refused_and_cancelled_column_accepted() {
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "needle\n").unwrap();
+    let dir_str = dir.path().to_string_lossy().to_string();
+
+    // 1. `--index --files` must fail closed (exit 2 naming `--files`), emitting structured
+    // JSON/NDJSON for native structured modes (including `--format rg --ndjson`) and clean
+    // stderr for plain / `--format rg --json` modes.
+    for (extra, expect_structured_ndjson, expect_structured_json) in [
+        (&[][..], false, false),
+        (&["--json"][..], false, true),
+        (&["--ndjson"][..], true, false),
+        (&["--format", "rg", "--ndjson"][..], true, false),
+        (&["--format", "rg", "--json"][..], false, false),
+    ] {
+        let mut args = vec!["search", "--index", "--files"];
+        args.extend_from_slice(extra);
+        args.push(&dir_str);
+        let out = run_tg(&args, dir.path());
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {args:?}; stdout={}; stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let combined = format!("{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            combined.contains("--files"),
+            "refusal for {args:?} must name --files; combined={combined}"
+        );
+        if expect_structured_ndjson || expect_structured_json {
+            let parsed: serde_json::Value =
+                serde_json::from_str(stdout.trim()).unwrap_or_else(|e| {
+                    panic!(
+                        "expected structured JSON/NDJSON error for {args:?}, got stdout={stdout}: {e}"
+                    )
+                });
+            assert_eq!(parsed["version"], 1);
+            if expect_structured_ndjson {
+                assert_eq!(parsed["type"], "error");
+            } else {
+                assert_eq!(parsed["ok"], false);
+            }
+            assert!(
+                parsed["detail"]
+                    .as_str()
+                    .is_some_and(|d| d.contains("--files")),
+                "structured refusal detail for {args:?} must name --files; parsed={parsed}"
+            );
+        } else {
+            assert!(
+                stdout.trim().is_empty(),
+                "plain / --format rg --json refusal for {args:?} must not emit tg JSON stdout={stdout}"
+            );
+        }
+    }
+
+    // 2. `--gpu-device-ids 0 --files` must fail closed (exit 2 naming `--files`).
+    let gpu_files = run_tg(
+        &["search", "--gpu-device-ids", "0", "--files", &dir_str],
+        dir.path(),
+    );
+    assert_eq!(
+        gpu_files.status.code(),
+        Some(2),
+        "expected exit 2 for --gpu-device-ids --files; stdout={}; stderr={}",
+        String::from_utf8_lossy(&gpu_files.stdout),
+        String::from_utf8_lossy(&gpu_files.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&gpu_files.stderr).contains("--files"),
+        "expected --files in stderr"
+    );
+
+    // 3. `--index --column --no-column` cancels `--column` and performs valid indexed search.
+    let idx_col = run_tg(
+        &[
+            "search",
+            "--index",
+            "--column",
+            "--no-column",
+            "-F",
+            "needle",
+            &dir_str,
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        idx_col.status.code(),
+        Some(0),
+        "cancelled --column --no-column must succeed with --index; stdout={}; stderr={}",
+        String::from_utf8_lossy(&idx_col.stdout),
+        String::from_utf8_lossy(&idx_col.stderr)
+    );
+    assert!(String::from_utf8_lossy(&idx_col.stdout).contains("needle"));
+
+    // 4. `--gpu-device-ids 0 --column --no-column` must NOT fail on `--column`.
+    let gpu_col = run_tg(
+        &[
+            "search",
+            "--gpu-device-ids",
+            "0",
+            "--column",
+            "--no-column",
+            "--verbose",
+            "needle",
+            &dir_str,
+        ],
+        dir.path(),
+    );
+    assert_never_ripgrep_passthrough(&gpu_col, "--gpu-device-ids 0 --column --no-column");
+    assert_eq!(
+        gpu_col.status.code(),
+        Some(0),
+        "cancelled --column --no-column must succeed with --gpu-device-ids; stdout={}; stderr={}",
+        String::from_utf8_lossy(&gpu_col.stdout),
+        String::from_utf8_lossy(&gpu_col.stderr)
+    );
+    assert!(String::from_utf8_lossy(&gpu_col.stdout).contains("needle"));
+
+    // 5. `--gpu-device-ids 0 --pcre2` must fail closed (never silently drop explicit GPU to rg).
+    for args in [
+        vec![
+            "search",
+            "--gpu-device-ids",
+            "0",
+            "--pcre2",
+            "--verbose",
+            "needle",
+            &dir_str,
+        ],
+        vec!["--gpu-device-ids", "0", "--pcre2", "needle", &dir_str],
+    ] {
+        let out = run_tg(&args, dir.path());
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {args:?}; stdout={}; stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_never_ripgrep_passthrough(&out, &format!("{args:?}"));
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            combined.contains("--pcre2"),
+            "refusal for {args:?} must name --pcre2; combined={combined}"
+        );
+    }
+
+    // 6. `--files` with native structured `--json`/`--ndjson` must fail closed instead of
+    // silently falling through into content search.
+    for extra in [
+        &["--json"][..],
+        &["--ndjson"][..],
+        &["--format", "rg", "--ndjson"][..],
+    ] {
+        let mut args = vec!["search", "--files"];
+        args.extend_from_slice(extra);
+        args.push("needle");
+        args.push(&dir_str);
+        let out = run_tg(&args, dir.path());
+        assert_refused(&out, &["--files"]);
+    }
+
+    // Positive control: `--files --sort path` (non-native-files flag) lists files via ripgrep
+    // rather than treating the path as a content-search pattern.
+    if Command::new("rg").arg("--version").output().is_ok() {
+        let out = run_tg(
+            &["search", "--files", "--sort", "path", &dir_str],
+            dir.path(),
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "expected --files --sort path to list files; stdout={}; stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("a.txt"),
+            "expected a.txt in file list; stdout={stdout}"
+        );
+        assert!(
+            !stdout.contains("needle"),
+            "must list filenames, not file contents; stdout={stdout}"
+        );
+    }
+}

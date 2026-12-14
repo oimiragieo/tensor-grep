@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import re
+import tempfile
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, ClassVar
@@ -48,7 +49,7 @@ def _decode_source_lines(source_bytes: bytes) -> list[str]:
     return [ln[:-1] if ln.endswith("\r") else ln for ln in split_source_lines(text)]
 
 
-FileSignature = tuple[int, int, int, int, int]
+FileSignature = tuple[int, int, int, int, int, str]
 ParsedSourceCacheEntry = tuple[FileSignature, bytes, list[str], Any, int]
 NodeTypeIndexCacheEntry = tuple[FileSignature, dict[str, list[NodeSpan]]]
 
@@ -240,15 +241,24 @@ class AstBackend(ComputeBackend):
             return Path(xdg_cache_home) / "tensor-grep" / "ast-cache"
         return Path.home() / ".cache" / "tensor-grep" / "ast-cache"
 
-    def _build_file_signature(self, file_path: str) -> FileSignature:
-        stat_result = os.stat(file_path)
+    @staticmethod
+    def _signature_from_stat(stat_result: os.stat_result, content_sha256: str) -> FileSignature:
         return (
             stat_result.st_dev,
             stat_result.st_ino,
             stat_result.st_mtime_ns,
             getattr(stat_result, "st_ctime_ns", int(stat_result.st_ctime * 1_000_000_000)),
             stat_result.st_size,
+            content_sha256,
         )
+
+    def _build_file_signature(self, file_path: str) -> FileSignature:
+        with open(file_path, "rb") as handle:
+            stat_result = os.fstat(handle.fileno())
+            digest = hashlib.sha256()
+            while chunk := handle.read(65536):
+                digest.update(chunk)
+        return self._signature_from_stat(stat_result, digest.hexdigest())
 
     def _get_parsed_source_cache_limit_bytes(self) -> int:
         raw_limit = os.environ.get("TENSOR_GREP_AST_PARSED_SOURCE_CACHE_MAX_BYTES")
@@ -281,9 +291,9 @@ class AstBackend(ComputeBackend):
             self.__class__._shared_parsed_source_cache_bytes - cached[4],
         )
 
-    def _get_cached_parsed_source_entry(
+    def _get_cached_parsed_source_entry_with_signature(
         self, file_path: str, lang: str
-    ) -> tuple[bytes, list[str], Any] | None:
+    ) -> tuple[FileSignature, bytes, list[str], Any] | None:
         cache_key = (file_path, lang)
         cache_signature = self._build_file_signature(file_path)
         cached = self._parsed_source_cache.get(cache_key)
@@ -294,6 +304,14 @@ class AstBackend(ComputeBackend):
             return None
 
         self._parsed_source_cache.move_to_end(cache_key)
+        return cached[0], cached[1], cached[2], cached[3]
+
+    def _get_cached_parsed_source_entry(
+        self, file_path: str, lang: str
+    ) -> tuple[bytes, list[str], Any] | None:
+        cached = self._get_cached_parsed_source_entry_with_signature(file_path, lang)
+        if cached is None:
+            return None
         return cached[1], cached[2], cached[3]
 
     def _store_parsed_source_cache_entry(
@@ -426,6 +444,54 @@ class AstBackend(ComputeBackend):
             routing_worker_count=1,
         )
 
+    def _resolve_persist_signature(
+        self,
+        file_path: str,
+        lang: str,
+        source_signature: FileSignature | None,
+    ) -> FileSignature | None:
+        if source_signature is None:
+            return self._build_file_signature(file_path)
+        try:
+            current_sig: FileSignature | None = self._build_file_signature(file_path)
+        except OSError:
+            current_sig = None
+        if current_sig != source_signature:
+            cache_key = (file_path, lang)
+            self._node_type_index_cache.pop(cache_key, None)
+            self._discard_cached_parsed_source(cache_key)
+            return None
+        return source_signature
+
+    def _write_json_cache_atomically(
+        self,
+        cache_path: Path,
+        payload: dict[str, Any],
+        file_path: str,
+        cache_label: str,
+    ) -> None:
+        tmp_path: Path | None = None
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=cache_path.parent,
+                prefix=f".{cache_path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_file:
+                tmp_path = Path(tmp_file.name)
+                tmp_file.write(json.dumps(payload, indent=2, sort_keys=True))
+            os.replace(tmp_path, cache_path)
+        except OSError:
+            logger.debug("Failed to write %s for %s", cache_label, file_path, exc_info=True)
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
     def _persist_result_cache(
         self,
         file_path: str,
@@ -435,8 +501,13 @@ class AstBackend(ComputeBackend):
         *,
         invert_match: bool = False,
         word_regexp: bool = False,
+        source_signature: FileSignature | None = None,
     ) -> None:
-        if not self._is_persistent_cache_enabled():
+        if not self._is_persistent_cache_enabled() and source_signature is None:
+            return
+
+        sig = self._resolve_persist_signature(file_path, lang, source_signature)
+        if sig is None or not self._is_persistent_cache_enabled():
             return
 
         cache_path = self._get_result_cache_path(
@@ -448,7 +519,7 @@ class AstBackend(ComputeBackend):
         )
         payload = {
             "format": _RESULT_CACHE_FORMAT,
-            "file_signature": list(self._build_file_signature(file_path)),
+            "file_signature": list(sig),
             "total_files": result.total_files,
             "total_matches": result.total_matches,
             "matches": [
@@ -464,11 +535,7 @@ class AstBackend(ComputeBackend):
                 for match in result.matches
             ],
         }
-        try:
-            cache_path.parent.mkdir(parents=True, exist_ok=True)
-            cache_path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
-        except OSError:
-            logger.debug("Failed to write AST persistent cache for %s", file_path, exc_info=True)
+        self._write_json_cache_atomically(cache_path, payload, file_path, "AST persistent cache")
 
     def _build_node_type_index(self, root_node: Any) -> dict[str, list[NodeSpan]]:
         # audit B3: convert recursive DFS to explicit stack to avoid RecursionError on
@@ -497,10 +564,18 @@ class AstBackend(ComputeBackend):
         return {node_type: sorted(spans) for node_type, spans in node_type_index.items()}
 
     def _load_persistent_node_type_index(
-        self, file_path: str, lang: str
+        self,
+        file_path: str,
+        lang: str,
+        *,
+        expected_signature: FileSignature | None = None,
     ) -> dict[str, list[NodeSpan]] | None:
         cache_key = (file_path, lang)
-        cache_signature = self._build_file_signature(file_path)
+        cache_signature = (
+            expected_signature
+            if expected_signature is not None
+            else self._build_file_signature(file_path)
+        )
         cached = self._node_type_index_cache.get(cache_key)
         if cached and cached[0] == cache_signature:
             self._node_type_index_cache.move_to_end(cache_key)
@@ -520,7 +595,7 @@ class AstBackend(ComputeBackend):
         except (OSError, json.JSONDecodeError):
             return None
 
-        if payload.get("file_signature") != list(self._build_file_signature(file_path)):
+        if payload.get("file_signature") != list(cache_signature):
             return None
 
         # M16 F2: legacy index files store LINE numbers only, collapsing
@@ -546,16 +621,31 @@ class AstBackend(ComputeBackend):
                     return None
                 normalized_spans.append((int(span[0]), int(span[1]), int(span[2])))
             normalized[node_type] = sorted(normalized_spans)
+        try:
+            current_signature = self._build_file_signature(file_path)
+        except OSError:
+            return None
+        if current_signature != cache_signature:
+            return None
         self._remember_node_type_index(cache_key, (cache_signature, normalized))
         return normalized
 
     def _persist_node_type_index(
-        self, file_path: str, lang: str, node_type_index: dict[str, list[NodeSpan]]
+        self,
+        file_path: str,
+        lang: str,
+        node_type_index: dict[str, list[NodeSpan]],
+        *,
+        source_signature: FileSignature | None = None,
     ) -> None:
+        sig = self._resolve_persist_signature(file_path, lang, source_signature)
+        if sig is None:
+            return
+
         self._remember_node_type_index(
             (file_path, lang),
             (
-                self._build_file_signature(file_path),
+                sig,
                 node_type_index,
             ),
         )
@@ -565,14 +655,10 @@ class AstBackend(ComputeBackend):
         cache_path = self._get_node_index_cache_path(file_path, lang)
         payload = {
             "format": _NODE_TYPE_INDEX_FORMAT,
-            "file_signature": list(self._build_file_signature(file_path)),
+            "file_signature": list(sig),
             "node_type_index": node_type_index,
         }
-        try:
-            cache_path.parent.mkdir(parents=True, exist_ok=True)
-            cache_path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
-        except OSError:
-            logger.debug("Failed to write AST node index cache for %s", file_path, exc_info=True)
+        self._write_json_cache_atomically(cache_path, payload, file_path, "AST node index cache")
 
     @staticmethod
     def _cap_to_max_count(result: SearchResult, config: SearchConfig | None) -> SearchResult:
@@ -684,7 +770,7 @@ class AstBackend(ComputeBackend):
             self._queries[cache_key] = query
             return query
 
-        query_source = f"({pattern}) @match"
+        query_source = f"({pattern}\n) @match"
         language = parser.language
         if hasattr(language, "query"):
             # tree-sitter < 0.25 (and test fakes): Language.query() builds the query.
@@ -702,27 +788,93 @@ class AstBackend(ComputeBackend):
             self._queries.popitem(last=False)
         return query
 
-    def _get_parsed_source(
+    def validate_query(
+        self, pattern: str, config: SearchConfig | None = None
+    ) -> tuple[str, str] | None:
+        """Validate AST pattern compilation up front before scanning any files."""
+        if not self.is_available():
+            return (
+                "unavailable",
+                "AstBackend is not available on this system. Requires ast-grep/tree-sitter.",
+            )
+        if config and getattr(config, "lang", None):
+            try:
+                lang = normalize_ast_language(config.lang)
+            except ValueError:
+                return ("invalid_input", f"Unsupported AST language {config.lang!r}.")
+        else:
+            lang = "python"
+        try:
+            parser = self._get_parser(lang)
+        except RuntimeError:
+            return (
+                "unavailable",
+                "AstBackend is not available on this system. Requires ast-grep/tree-sitter.",
+            )
+        try:
+            self._get_query(parser, lang, pattern)
+        except (ValueError, SyntaxError, TypeError) as exc:
+            if self._is_simple_node_type_pattern(pattern):
+                return (
+                    "unavailable",
+                    "Explicit AST search requires AST dependencies: the ast-grep wrapper backend "
+                    "is required for this pattern.",
+                )
+            return ("invalid_input", f"Invalid AST pattern for language {lang!r}: {exc}")
+        return None
+
+    def _get_parsed_source_with_signature(
         self, parser: Any, file_path: str, lang: str
-    ) -> tuple[bytes, list[str], Any]:
-        cached = self._get_cached_parsed_source_entry(file_path, lang)
+    ) -> tuple[FileSignature | None, bytes, list[str], Any]:
+        cached = self._get_cached_parsed_source_entry_with_signature(file_path, lang)
         if cached is not None:
             return cached
 
-        cache_signature = self._build_file_signature(file_path)
-
+        pre_sig = self._build_file_signature(file_path)
+        fd_sig_matches = True
         with open(file_path, "rb") as f:
             source_bytes = f.read()
+            content_sha256 = hashlib.sha256(source_bytes).hexdigest()
+            try:
+                fd_no = f.fileno()
+            except (AttributeError, OSError, ValueError):
+                fd_no = None
+            if fd_no is not None:
+                try:
+                    fd_sig_matches = (
+                        self._signature_from_stat(os.fstat(fd_no), content_sha256) == pre_sig
+                    )
+                except OSError:
+                    fd_sig_matches = False
+            else:
+                fd_sig_matches = content_sha256 == pre_sig[5]
 
         tree = parser.parse(source_bytes)
         lines = _decode_source_lines(source_bytes)
-        self._store_parsed_source_cache_entry(
-            file_path,
-            lang,
-            cache_signature,
-            source_bytes,
-            lines,
-            tree,
+        try:
+            post_sig: FileSignature | None = self._build_file_signature(file_path)
+        except OSError:
+            post_sig = None
+
+        if post_sig is not None and fd_sig_matches and pre_sig == post_sig:
+            self._store_parsed_source_cache_entry(
+                file_path,
+                lang,
+                post_sig,
+                source_bytes,
+                lines,
+                tree,
+            )
+            return post_sig, source_bytes, lines, tree
+
+        self._discard_cached_parsed_source((file_path, lang))
+        return None, source_bytes, lines, tree
+
+    def _get_parsed_source(
+        self, parser: Any, file_path: str, lang: str
+    ) -> tuple[bytes, list[str], Any]:
+        _sig, source_bytes, lines, tree = self._get_parsed_source_with_signature(
+            parser, file_path, lang
         )
         return source_bytes, lines, tree
 
@@ -731,6 +883,29 @@ class AstBackend(ComputeBackend):
         if cached is not None:
             return cached[1]
         return None
+
+    def _load_lines_for_signature(
+        self, file_path: str, lang: str, expected_signature: FileSignature
+    ) -> list[str] | None:
+        try:
+            cached_entry = self._get_cached_parsed_source_entry_with_signature(file_path, lang)
+        except OSError:
+            return None
+        if cached_entry is not None:
+            return cached_entry[2] if cached_entry[0] == expected_signature else None
+        try:
+            with open(file_path, "rb") as f:
+                raw_bytes = f.read()
+                content_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+                fd_sig = self._signature_from_stat(os.fstat(f.fileno()), content_sha256)
+            post_read_sig = self._build_file_signature(file_path)
+        except OSError:
+            return None
+        return (
+            _decode_source_lines(raw_bytes)
+            if fd_sig == expected_signature and post_read_sig == expected_signature
+            else None
+        )
 
     def search(
         self, file_path: str, pattern: str, config: SearchConfig | None = None
@@ -767,33 +942,46 @@ class AstBackend(ComputeBackend):
             return self._cap_to_max_count(persistent_cached_result, config)
 
         if self._is_simple_node_type_pattern(pattern):
-            node_type_index = self._load_persistent_node_type_index(file_path, lang)
+            index_sig = self._build_file_signature(file_path)
+            node_type_index = self._load_persistent_node_type_index(
+                file_path, lang, expected_signature=index_sig
+            )
             if node_type_index is not None and pattern in node_type_index:
-                lines = self._get_cached_lines(file_path, lang)
+                lines = self._load_lines_for_signature(file_path, lang, index_sig)
                 if lines is None:
-                    lines = _decode_source_lines(Path(file_path).read_bytes())
-                result = self._build_matches_from_node_spans(
-                    file_path,
-                    lines,
-                    node_type_index.get(pattern, []),
-                    "ast_structural_index_cache",
-                )
-                if result.total_matches > 0:
-                    self._persist_result_cache(
+                    self._node_type_index_cache.pop((file_path, lang), None)
+                else:
+                    result = self._build_matches_from_node_spans(
                         file_path,
-                        lang,
-                        pattern,
-                        result,
-                        invert_match=bool(config.invert_match if config else False),
-                        word_regexp=bool(config.word_regexp if config else False),
+                        lines,
+                        node_type_index.get(pattern, []),
+                        "ast_structural_index_cache",
                     )
-                    return self._cap_to_max_count(result, config)
+                    if result.total_matches > 0:
+                        self._persist_result_cache(
+                            file_path,
+                            lang,
+                            pattern,
+                            result,
+                            invert_match=bool(config.invert_match if config else False),
+                            word_regexp=bool(config.word_regexp if config else False),
+                            source_signature=index_sig,
+                        )
+                        return self._cap_to_max_count(result, config)
 
         parser = self._get_parser(lang)
-        _source_bytes, lines, tree = self._get_parsed_source(parser, file_path, lang)
+        source_sig, _source_bytes, lines, tree = self._get_parsed_source_with_signature(
+            parser, file_path, lang
+        )
         if self._is_simple_node_type_pattern(pattern):
             node_type_index = self._build_node_type_index(tree.root_node)
-            self._persist_node_type_index(file_path, lang, node_type_index)
+            if source_sig is not None:
+                self._persist_node_type_index(
+                    file_path,
+                    lang,
+                    node_type_index,
+                    source_signature=source_sig,
+                )
             result = self._build_matches_from_node_spans(
                 file_path,
                 lines,
@@ -801,14 +989,16 @@ class AstBackend(ComputeBackend):
                 "ast_structural_index",
             )
             if result.total_matches > 0:
-                self._persist_result_cache(
-                    file_path,
-                    lang,
-                    pattern,
-                    result,
-                    invert_match=bool(config.invert_match if config else False),
-                    word_regexp=bool(config.word_regexp if config else False),
-                )
+                if source_sig is not None:
+                    self._persist_result_cache(
+                        file_path,
+                        lang,
+                        pattern,
+                        result,
+                        invert_match=bool(config.invert_match if config else False),
+                        word_regexp=bool(config.word_regexp if config else False),
+                        source_signature=source_sig,
+                    )
                 return self._cap_to_max_count(result, config)
 
         try:
@@ -902,12 +1092,14 @@ class AstBackend(ComputeBackend):
             routing_distributed=False,
             routing_worker_count=1,
         )
-        self._persist_result_cache(
-            file_path,
-            lang,
-            pattern,
-            result,
-            invert_match=bool(config.invert_match if config else False),
-            word_regexp=bool(config.word_regexp if config else False),
-        )
+        if source_sig is not None:
+            self._persist_result_cache(
+                file_path,
+                lang,
+                pattern,
+                result,
+                invert_match=bool(config.invert_match if config else False),
+                word_regexp=bool(config.word_regexp if config else False),
+                source_signature=source_sig,
+            )
         return self._cap_to_max_count(result, config)

@@ -1405,34 +1405,19 @@ def _doctor_gpu_search_runtime_probe(native_tg_binary: Path | None) -> dict[str,
 
 
 def _doctor_ast_cache_status(root_path: str, config_path: str) -> dict[str, Any]:
+    from tensor_grep.cli.doctor_ast import ast_cache_filename, is_ast_cache_stale
+
     root = Path(root_path).resolve()
-    cache_file = root / ".tg_cache" / "ast" / "project_data_v6.json"
+    cache_file = root / ".tg_cache" / "ast" / ast_cache_filename(config_path, root=root)
     status: dict[str, Any] = {"exists": False}
     if cache_file.exists():
-        stat = cache_file.stat()
+        stat = cache_file.lstat()
         status["exists"] = True
         status["size_bytes"] = stat.st_size
         status["mtime"] = stat.st_mtime
         stale = False
         try:
-            cache_mtime = stat.st_mtime
-            sgconfig = Path(config_path).resolve()
-            if sgconfig.exists() and sgconfig.stat().st_mtime > cache_mtime:
-                stale = True
-            if not stale:
-                with cache_file.open("r", encoding="utf-8") as f:
-                    import json
-
-                    data = json.load(f)
-                val_meta = data.get("validation_metadata", {})
-                for field in ("rule_files", "test_files", "tree_dirs"):
-                    for file_path_str, recorded_mtime_ns in val_meta.get(field, {}).items():
-                        p = Path(file_path_str)
-                        if not p.exists() or p.stat().st_mtime_ns > recorded_mtime_ns:
-                            stale = True
-                            break
-                    if stale:
-                        break
+            stale = is_ast_cache_stale(root, cache_file, config_path, stat.st_mtime)
         except Exception as exc:
             # W1-b (2026-08-20) SILENT-SWALLOW hardening: this used to be `except Exception:
             # pass`, which left `stale` at whatever it was set to before the exception (False
@@ -1464,7 +1449,9 @@ def _doctor_resident_worker_status(path: str) -> dict[str, Any]:
     if port_file.exists():
         status["port_file_exists"] = True
         try:
-            port = int(port_file.read_text(encoding="utf-8").strip())
+            from tensor_grep.cli.doctor_ast import read_resident_worker_port
+
+            port = read_resident_worker_port(root, port_file)
             status["port"] = port
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
                 s.settimeout(0.1)

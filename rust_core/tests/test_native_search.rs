@@ -1162,3 +1162,138 @@ fn test_native_search_count_with_json_or_ndjson_emits_only_structured_output() {
     assert!(!records.is_empty(), "ndjson output must not be empty");
     assert!(ndjson.contains("needle"), "{ndjson}");
 }
+
+#[test]
+fn test_duplicate_explicit_roots_produce_consistent_matches_and_totals_in_parallel_and_serial() {
+    let dir = tempdir().unwrap();
+    let sub = dir.path().join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(sub.join("a.txt"), "needle\n").unwrap();
+
+    let sub_str = sub.to_string_lossy().into_owned();
+    let dot_sub = format!("{sub_str}/./");
+
+    let cases: [(&str, Option<&Path>, Vec<&str>); 4] = [
+        (
+            "parallel_identical",
+            None,
+            vec!["search", "--json", "needle", &sub_str, &sub_str],
+        ),
+        (
+            "serial_m1_identical",
+            None,
+            vec!["search", "--json", "-m", "1", "needle", &sub_str, &sub_str],
+        ),
+        (
+            "parallel_dot_segment",
+            None,
+            vec!["search", "--json", "needle", &sub_str, &dot_sub],
+        ),
+        (
+            "parallel_relative_dot_prefix",
+            Some(dir.path()),
+            vec!["search", "--json", "needle", "sub", "./sub"],
+        ),
+    ];
+
+    for (label, cwd, args) in cases {
+        let mut cmd = tg();
+        if let Some(work_dir) = cwd {
+            cmd.current_dir(work_dir);
+        }
+        let output = cmd.args(&args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{label}: status={:?}\nstdout={}\nstderr={}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let payload: Value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("{label}: invalid json {stdout:?}: {e}"));
+        assert_eq!(payload["total_files"], 1, "{label}: {payload}");
+        assert_eq!(payload["total_matches"], 1, "{label}: {payload}");
+        assert_eq!(
+            payload["matched_file_paths"].as_array().unwrap().len(),
+            1,
+            "{label}: {payload}"
+        );
+        assert_eq!(
+            payload["matches"].as_array().unwrap().len(),
+            1,
+            "{label}: {payload}"
+        );
+    }
+}
+
+#[test]
+fn test_duplicate_explicit_file_paths_deduplicated() {
+    let dir = tempdir().unwrap();
+    let sub = dir.path().join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    let file_path = sub.join("a.txt");
+    fs::write(&file_path, "needle\n").unwrap();
+
+    let output = tg()
+        .current_dir(dir.path())
+        .args(["search", "--json", "needle", "sub/a.txt", "./sub/a.txt"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "status={:?}\nstdout={}\nstderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let payload: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(payload["total_files"], 1, "{payload}");
+    assert_eq!(payload["total_matches"], 1, "{payload}");
+    assert_eq!(
+        payload["matched_file_paths"].as_array().unwrap().len(),
+        1,
+        "{payload}"
+    );
+    assert_eq!(payload["matches"].as_array().unwrap().len(), 1, "{payload}");
+}
+
+#[test]
+fn test_distinct_sibling_roots_both_searched() {
+    let dir = tempdir().unwrap();
+    let dir_a = dir.path().join("a");
+    let dir_b = dir.path().join("b");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+    fs::write(dir_a.join("one.txt"), "needle\n").unwrap();
+    fs::write(dir_b.join("two.txt"), "needle\n").unwrap();
+
+    let output = tg()
+        .args([
+            "search",
+            "--json",
+            "needle",
+            &dir_a.to_string_lossy(),
+            &dir_b.to_string_lossy(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "status={:?}\nstdout={}\nstderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let payload: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(payload["total_files"], 2, "{payload}");
+    assert_eq!(payload["total_matches"], 2, "{payload}");
+    assert_eq!(
+        payload["matched_file_paths"].as_array().unwrap().len(),
+        2,
+        "{payload}"
+    );
+    assert_eq!(payload["matches"].as_array().unwrap().len(), 2, "{payload}");
+}

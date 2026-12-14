@@ -360,3 +360,86 @@ def test_tg_find_rejects_empty_query_and_non_positive_limit(tmp_path, monkeypatc
     payload = json.loads(mcp_server.tg_find(query, str(tmp_path), limit=limit))
     assert payload["error"]["code"] == "invalid_input"
     assert "matches" not in payload or not payload["matches"]
+
+
+# ---------------------------------------------------------------------------------------------
+# Snapshot limit, admission, and confinement propagation out of inner try/except (C4-F20).
+# ---------------------------------------------------------------------------------------------
+
+
+def test_tg_find_snapshot_limit_returns_scan_limit_and_incomplete(tmp_path, monkeypatch):
+    from tensor_grep.cli import mcp_ruleset_snapshot
+
+    monkeypatch.chdir(tmp_path)
+    _stub_dense_unavailable(monkeypatch)
+    target = tmp_path / "oversized.py"
+    target.write_text("needle = 'exceeds tiny snapshot limit'\n", encoding="utf-8")
+    monkeypatch.setattr(mcp_ruleset_snapshot, "_MCP_RULESET_SNAPSHOT_MAX_FILE_BYTES", 8)
+
+    payload = json.loads(mcp_server.tg_find("needle", str(target)))
+
+    assert payload["error"]["code"] == "scan_limit"
+    assert payload["error"]["retryable"] is False
+    assert payload["result_incomplete"] is True
+    assert payload["incomplete_reason_class"] == "scan_limit"
+    assert payload.get("snapshot_limit")
+
+
+def test_tg_find_snapshot_admission_error_returns_retryable_resource_limit(tmp_path, monkeypatch):
+    from tensor_grep.cli import mcp_ruleset_snapshot
+    from tensor_grep.cli.mcp_path_errors import SnapshotAdmissionError
+
+    monkeypatch.chdir(tmp_path)
+    _stub_dense_unavailable(monkeypatch)
+    _write_invoice_corpus(tmp_path)
+
+    def _raise_admission(*_args, **_kwargs):
+        raise SnapshotAdmissionError()
+
+    monkeypatch.setattr(mcp_ruleset_snapshot, "confined_mcp_snapshot", _raise_admission)
+
+    payload = json.loads(mcp_server.tg_find("invoice", str(tmp_path)))
+
+    assert payload["error"]["code"] == "resource_limit"
+    assert payload["error"]["retryable"] is True
+    assert payload["mcp_contract_version"] == mcp_server._TG_MCP_SERVER_CONTRACT_VERSION
+    assert "schema_version" in payload
+    assert "incomplete" in payload
+
+
+def test_tg_find_snapshot_confinement_error_returns_invalid_input(tmp_path, monkeypatch):
+    from tensor_grep.cli import mcp_ruleset_snapshot
+    from tensor_grep.cli.mcp_path_errors import PathConfinementError
+
+    monkeypatch.chdir(tmp_path)
+    _stub_dense_unavailable(monkeypatch)
+    _write_invoice_corpus(tmp_path)
+
+    def _raise_confinement(*_args, **_kwargs):
+        raise PathConfinementError("path")
+
+    monkeypatch.setattr(mcp_ruleset_snapshot, "_snapshot_ruleset_scope", _raise_confinement)
+
+    payload = json.loads(mcp_server.tg_find("invoice", str(tmp_path)))
+
+    assert payload["error"]["code"] == "invalid_input"
+    assert "safely snapshotted" in payload["error"]["message"]
+
+
+def test_tg_find_unexpected_backend_error_remains_sanitized(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    _stub_dense_unavailable(monkeypatch)
+    _write_invoice_corpus(tmp_path)
+
+    def _raise_unexpected(*_args, **_kwargs):
+        raise RuntimeError("secret /private/path")
+
+    monkeypatch.setattr(mcp_server, "_execute_find", _raise_unexpected)
+
+    raw = mcp_server.tg_find("invoice", str(tmp_path))
+    payload = json.loads(raw)
+
+    assert payload["error"]["code"] == "internal_error"
+    assert payload["error"]["retryable"] is False
+    assert "/private/path" not in raw
+    assert "secret" not in raw

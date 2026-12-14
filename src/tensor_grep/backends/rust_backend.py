@@ -1,3 +1,4 @@
+import logging
 import os
 import re
 import stat
@@ -20,6 +21,9 @@ try:
     HAVE_RUST = True
 except ImportError:
     HAVE_RUST = False
+
+
+logger = logging.getLogger(__name__)
 
 
 def _is_invalid_regex_error(exc: Exception) -> bool:
@@ -416,8 +420,13 @@ class RustCoreBackend(ComputeBackend):
                     ) from exc
                 # no_ignore_vcs / null / sort_files: record a VISIBLE fallback reason so routing
                 # metadata reflects the engine swap instead of a silent contract downgrade.
+                logger.warning(
+                    "Native ripgrep passthrough failed (%s: %s); falling back to Python/Rust path",
+                    type(exc).__name__,
+                    exc,
+                )
                 bridge_fallback_reason = (
-                    f"native ripgrep passthrough failed ({type(exc).__name__}: {exc}); "
+                    f"native ripgrep passthrough failed ({type(exc).__name__}); "
                     "limit/sort flags may not be honored by the Python fallback"
                 )
 

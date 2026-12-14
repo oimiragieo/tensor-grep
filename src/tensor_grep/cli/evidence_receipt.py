@@ -55,6 +55,7 @@ RECEIPT_SCHEMA_VERSION = 1
 _AGENT_ID_ENV = "TG_EVIDENCE_AGENT_ID"
 _MODEL_ENV = "TG_EVIDENCE_MODEL"
 _COST_JSON_ENV = "TG_EVIDENCE_COST_JSON"
+_MAX_OPTIONAL_JSON_BYTES = 8 * 1024 * 1024
 
 
 # ---------------------------------------------------------------------------
@@ -455,9 +456,19 @@ def _read_optional_json_file(
     if not resolved.exists():
         return None, f"{description} not found: {resolved}"
     try:
-        raw = resolved.read_text(encoding="utf-8")
+        with resolved.open("rb") as handle:
+            raw_bytes = handle.read(_MAX_OPTIONAL_JSON_BYTES + 1)
     except OSError as exc:
         return None, f"{description} could not be read: {exc}"
+    if len(raw_bytes) > _MAX_OPTIONAL_JSON_BYTES:
+        return (
+            None,
+            f"{description} exceeds the {_MAX_OPTIONAL_JSON_BYTES}-byte size limit.",
+        )
+    try:
+        raw = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return None, f"{description} is not valid UTF-8: {exc}"
     try:
         payload = json.loads(raw)
     except json.JSONDecodeError as exc:
@@ -796,6 +807,8 @@ def _changes_block(
     checkpoint = _as_dict(manifest.get("checkpoint"))
     if checkpoint is not None:
         block["rollback"] = _rollback_block_from_checkpoint_summary(checkpoint)
+    elif checkpoint_id and checkpoint_id.strip():
+        block["rollback"] = _rollback_block_from_checkpoint_id(checkpoint_id.strip(), root)
     else:
         block["rollback"] = {
             "status": "unavailable",

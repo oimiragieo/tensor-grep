@@ -829,3 +829,184 @@ def test_mcp_search_citations_disclose_scan_cap(tmp_path: Path, monkeypatch) -> 
         )
     assert payload["result_incomplete"] is True
     assert payload["incomplete_reason"] == "scan_limit"
+
+
+@pytest.mark.parametrize(
+    ("action", "options"),
+    [("text", {"pattern": "needle"}), ("find", {"query": "needle"})],
+)
+def test_workspace_citations_with_nested_mcp_root_in_git_repo_resolves_real_paths(
+    tmp_path: Path, monkeypatch, action: str, options: dict[str, str]
+) -> None:
+    from tensor_grep.cli import mcp_server
+
+    (tmp_path / ".git").mkdir()
+    mcp_root = tmp_path / "src"
+    pkg = mcp_root / "pkg"
+    pkg.mkdir(parents=True)
+    mod = pkg / "mod.py"
+    mod.write_text("def target():\n    needle = True\n    return needle\n", encoding="utf-8")
+    monkeypatch.setenv("TG_MCP_ROOT", str(mcp_root))
+
+    result = mcp_server.tg_query(
+        action=action,
+        path=str(pkg),
+        workspace_roots=[str(pkg)],
+        citations=True,
+        **options,
+    )
+    payload = _assert_citation_envelope(result)
+    assert payload["citations"]
+    assert {item["path"] for item in payload["citations"]} == {"src/pkg/mod.py"}
+    assert all(
+        (tmp_path / item["path"]).resolve() == mod.resolve() for item in payload["citations"]
+    )
+
+
+def test_workspace_citations_nested_same_name_dir_under_nested_mcp_root(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from tensor_grep.cli import mcp_server
+
+    (tmp_path / ".git").mkdir()
+    mcp_root = tmp_path / "src"
+    nested_src = mcp_root / "src"
+    nested_src.mkdir(parents=True)
+    mod = nested_src / "mod.py"
+    mod.write_text("needle\n", encoding="utf-8")
+    monkeypatch.setenv("TG_MCP_ROOT", str(mcp_root))
+
+    result = mcp_server.tg_query(
+        action="text",
+        pattern="needle",
+        path=str(nested_src),
+        workspace_roots=[str(nested_src)],
+        citations=True,
+    )
+    payload = _assert_citation_envelope(result)
+    assert payload["citations"] == [{"path": "src/src/mod.py", "start_line": 1, "end_line": 1}]
+    assert (tmp_path / payload["citations"][0]["path"]).resolve() == mod.resolve()
+
+
+def test_workspace_citations_omits_relative_traversal_escaping_workspace_root(
+    tmp_path: Path,
+) -> None:
+    from tensor_grep.cli.citations import serialize_workspace_citations
+
+    (tmp_path / ".git").mkdir()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (tmp_path / "outside.py").write_text("needle\n", encoding="utf-8")
+    payload = {"citations": [{"path": "../outside.py", "start_line": 1, "end_line": 1}]}
+
+    envelope = _assert_citation_envelope(
+        serialize_workspace_citations({str(workspace): payload}, [], tmp_path)
+    )
+    assert envelope["citations"] == []
+    assert envelope["omitted"] == 1
+
+
+def test_workspace_citations_rejects_absolute_sibling_outside_workspace_and_mcp_root(
+    tmp_path: Path,
+) -> None:
+    from tensor_grep.cli.citations import serialize_workspace_citations
+
+    (tmp_path / ".git").mkdir()
+    (tmp_path / "README.md").write_text("needle\n", encoding="utf-8")
+    src = tmp_path / "src"
+    pkg = src / "pkg"
+    pkg.mkdir(parents=True)
+    (pkg / "mod.py").write_text("needle\n", encoding="utf-8")
+    payload = {"citations": [{"path": str(tmp_path / "README.md"), "start_line": 1, "end_line": 1}]}
+
+    envelope = _assert_citation_envelope(
+        serialize_workspace_citations({str(pkg): payload}, [], src, path_anchor=src)
+    )
+    assert envelope["citations"] == []
+    assert envelope["omitted"] == 1
+
+
+def test_workspace_citations_rejects_symlink_escaping_workspace(tmp_path: Path) -> None:
+    from tensor_grep.cli.citations import serialize_workspace_citations
+
+    (tmp_path / ".git").mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    secret = outside / "secret.py"
+    secret.write_text("needle\n", encoding="utf-8")
+    src = tmp_path / "src"
+    workspace = src / "pkg"
+    workspace.mkdir(parents=True)
+
+    citation_paths: list[Path] = []
+    junction_dir = workspace / "escape_dir"
+    cleanup_junction = False
+    try:
+        file_link = workspace / "escape_file.py"
+        try:
+            file_link.symlink_to(secret)
+            citation_paths.append(file_link)
+        except (OSError, NotImplementedError):
+            if os.name == "nt":
+                created = subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", str(junction_dir), str(outside)],
+                    capture_output=True,
+                )
+                if created.returncode == 0:
+                    cleanup_junction = True
+                    citation_paths.append(junction_dir / "secret.py")
+        if not citation_paths:
+            pytest.skip("symlink and junction creation both unavailable on this platform")
+
+        payload = {
+            "citations": [
+                {"path": str(path), "start_line": 1, "end_line": 1} for path in citation_paths
+            ]
+        }
+        envelope = _assert_citation_envelope(
+            serialize_workspace_citations({str(workspace): payload}, [], src, path_anchor=src)
+        )
+        assert envelope["citations"] == []
+        assert envelope["omitted"] == len(citation_paths)
+    finally:
+        if cleanup_junction and junction_dir.exists():
+            subprocess.run(["cmd", "/c", "rmdir", str(junction_dir)], capture_output=True)
+
+
+def test_workspace_citations_does_not_re_resolve_swapped_path_in_citation_envelope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensor_grep.cli import citations
+
+    (tmp_path / ".git").mkdir()
+    readme = tmp_path / "README.md"
+    readme.write_text("needle\n", encoding="utf-8")
+    src = tmp_path / "src"
+    pkg = src / "pkg"
+    pkg.mkdir(parents=True)
+    mod = pkg / "mod.py"
+    mod.write_text("needle\n", encoding="utf-8")
+    mod_resolved = mod.resolve()
+    readme_resolved = readme.resolve()
+
+    real_citation_envelope = citations.citation_envelope
+    real_path_resolve = Path.resolve
+
+    def swapped_citation_envelope(*args, **kwargs):
+        def swapped_resolve(self: Path, strict: bool = False) -> Path:
+            resolved = real_path_resolve(self, strict=strict)
+            if resolved == mod_resolved:
+                return readme_resolved
+            return resolved
+
+        with monkeypatch.context() as context:
+            context.setattr(Path, "resolve", swapped_resolve)
+            return real_citation_envelope(*args, **kwargs)
+
+    monkeypatch.setattr(citations, "citation_envelope", swapped_citation_envelope)
+    payload = {"citations": [{"path": str(mod), "start_line": 1, "end_line": 1}]}
+
+    envelope = _assert_citation_envelope(
+        citations.serialize_workspace_citations({str(pkg): payload}, [], src, path_anchor=src)
+    )
+    assert envelope["citations"] == [{"path": "src/pkg/mod.py", "start_line": 1, "end_line": 1}]

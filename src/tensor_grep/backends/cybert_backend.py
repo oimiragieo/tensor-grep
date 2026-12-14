@@ -1,18 +1,21 @@
 import base64
 import binascii
+import gzip
 import importlib.util
 import logging
 import os
 import re
+import stat
 import sys
 import urllib.parse
+import zlib
 from dataclasses import replace
 from typing import Any
 
 from tensor_grep.backends.base import BackendExecutionError, ComputeBackend
 from tensor_grep.core.config import SearchConfig
 from tensor_grep.core.result import MatchLine, SearchResult
-from tensor_grep.io.reader_fallback import FallbackReader
+from tensor_grep.io import reader_fallback as _reader_fallback
 
 logger = logging.getLogger(__name__)
 
@@ -230,8 +233,7 @@ class CybertBackend(ComputeBackend):
         self, file_path: str, pattern: str, config: SearchConfig | None = None
     ) -> SearchResult:
         _ = pattern
-        reader = FallbackReader()
-        lines = list(reader.read_lines(file_path))
+        lines = _read_cybert_lines(file_path)
         if not lines:
             return SearchResult(
                 matches=[],
@@ -260,18 +262,45 @@ class CybertBackend(ComputeBackend):
         except Exception as exc:
             raise BackendExecutionError(f"CyBERT classification failed: {exc}") from exc
 
-        matches: list[MatchLine] = []
-        for line_number, (line, classification) in enumerate(
-            zip(lines, classifications, strict=False),
-            start=1,
+        has_indexed = any("line_index" in classification for classification in classifications)
+        if has_indexed and not all(
+            "line_index" in classification for classification in classifications
         ):
+            raise BackendExecutionError(
+                "CyBERT classifications must either all include line_index or all omit it"
+            )
+        if classifications and not has_indexed and len(classifications) != len(lines):
+            raise BackendExecutionError(
+                f"CyBERT classification count ({len(classifications)}) does not match "
+                f"input line count ({len(lines)})"
+            )
+
+        matches: list[MatchLine] = []
+        seen_indices: set[int] = set()
+        for fallback_idx, classification in enumerate(classifications):
+            raw_idx = classification.get("line_index", fallback_idx)
+            if (
+                isinstance(raw_idx, bool)
+                or not isinstance(raw_idx, int)
+                or not (0 <= raw_idx < len(lines))
+            ):
+                raise BackendExecutionError(
+                    f"CyBERT classification line_index {raw_idx!r} out of range for "
+                    f"{len(lines)} input lines"
+                )
+            if raw_idx in seen_indices:
+                raise BackendExecutionError(
+                    f"CyBERT classification contains duplicate line_index {raw_idx}"
+                )
+            seen_indices.add(raw_idx)
             confidence = float(classification.get("confidence", 0.0))
             if confidence < threshold:
                 continue
             label = str(classification.get("label", "info"))
+            line = lines[raw_idx]
             matches.append(
                 MatchLine(
-                    line_number=line_number,
+                    line_number=raw_idx + 1,
                     text=f"[{label} {confidence:.3f}] {line.rstrip()}" if line else line,
                     file=file_path,
                 )
@@ -331,16 +360,27 @@ class CybertBackend(ComputeBackend):
         try:
             client = _create_triton_http_client(self.url)
         except Exception as exc:
+            logger.warning(
+                "CyBERT Triton client unavailable; falling back to heuristic classifier (%s: %s)",
+                type(exc).__name__,
+                exc,
+            )
             return self._heuristic_classify(lines), {
                 "provider_used": "heuristic",
                 "provider_status": "fallback",
-                "fallback_reason": f"Triton client unavailable: {exc}",
+                "fallback_reason": f"Triton client unavailable ({type(exc).__name__})",
             }
         if not _triton_model_ready(client, self.model_name):
             return self._heuristic_classify(lines), {
                 "provider_used": "heuristic",
                 "provider_status": "fallback",
                 "fallback_reason": "Triton model is not ready",
+            }
+        if not lines:
+            return [], {
+                "provider_used": "cybert",
+                "provider_status": "provider",
+                "fallback_reason": None,
             }
 
         # Simplified simulation of triton prepare and request
@@ -354,10 +394,15 @@ class CybertBackend(ComputeBackend):
             tokens = tokenize(lines)
         except Exception as exc:
             if not raise_on_provider_error:
+                logger.warning(
+                    "CyBERT tokenization failed; falling back to heuristic classifier (%s: %s)",
+                    type(exc).__name__,
+                    exc,
+                )
                 return self._heuristic_classify(lines), {
                     "provider_used": "heuristic",
                     "provider_status": "fallback",
-                    "fallback_reason": f"CyBERT tokenization failed: {exc}",
+                    "fallback_reason": f"CyBERT tokenization failed ({type(exc).__name__})",
                 }
             raise RuntimeError(f"CyBERT tokenization failed: {exc}") from exc
 
@@ -384,33 +429,32 @@ class CybertBackend(ComputeBackend):
                 probs = result.as_numpy("logits")
             except Exception as exc:
                 if not raise_on_provider_error:
+                    logger.warning(
+                        "CyBERT inference failed; falling back to heuristic classifier (%s: %s)",
+                        type(exc).__name__,
+                        exc,
+                    )
                     return self._heuristic_classify(lines), {
                         "provider_used": "heuristic",
                         "provider_status": "fallback",
-                        "fallback_reason": f"CyBERT inference failed: {exc}",
+                        "fallback_reason": f"CyBERT inference failed ({type(exc).__name__})",
                     }
                 raise RuntimeError(f"CyBERT inference failed: {exc}") from exc
 
         threshold = getattr(config, "nlp_threshold", 0.0) if config else 0.0
-
-        results = []
-        try:
-            import numpy as np
-        except ImportError:
-            # Using mock np if actual np fails here
-            pass
 
         # Audit HIGH: `self.labels` is a fixed 3-entry list; a Triton model swapped for one
         # with a different class count made `self.labels[idx]` raise an UNCAUGHT IndexError
         # (this loop sits outside every try/except in this method). Validate the shape and
         # degrade to the heuristic (or raise, per the caller's contract) before indexing.
         n_labels = len(self.labels)
-        probs_shape = getattr(probs, "shape", None)
-        if probs_shape is not None and len(probs_shape) >= 1 and probs_shape[-1] != n_labels:
-            reason = (
-                f"CyBERT model returned {probs_shape[-1]} classes but "
-                f"{n_labels} labels are configured"
-            )
+        validated_probs, validation_reason = _validate_cybert_logits(
+            probs,
+            expected_rows=len(lines),
+            expected_labels=n_labels,
+        )
+        if validation_reason is not None or validated_probs is None:
+            reason = validation_reason or "CyBERT model returned invalid logits"
             if not raise_on_provider_error:
                 return self._heuristic_classify(lines), {
                     "provider_used": "heuristic",
@@ -419,12 +463,17 @@ class CybertBackend(ComputeBackend):
                 }
             raise RuntimeError(reason)
 
-        for prob in probs:
+        results: list[dict[str, Any]] = []
+        for row_idx, prob in enumerate(validated_probs):
             idx = int(np.argmax(prob))
             confidence = float(prob[idx])
 
             if confidence >= threshold and idx < n_labels:
-                results.append({"label": self.labels[idx], "confidence": confidence})
+                results.append({
+                    "label": self.labels[idx],
+                    "confidence": confidence,
+                    "line_index": row_idx,
+                })
 
         return results, {
             "provider_used": "cybert",
@@ -440,3 +489,106 @@ class CybertBackend(ComputeBackend):
         from tensor_grep.sidecar import _heuristic_classify_lines
 
         return _heuristic_classify_lines(lines)
+
+
+def _validate_cybert_logits(
+    probs: Any,
+    expected_rows: int,
+    expected_labels: int,
+) -> tuple[Any | None, str | None]:
+    if probs is None:
+        return None, "CyBERT model returned None logits"
+
+    import numpy as np
+
+    try:
+        arr = np.asarray(probs)
+    except (ValueError, TypeError) as exc:
+        logger.warning(
+            "CyBERT logits array conversion failed (%s: %s)",
+            type(exc).__name__,
+            exc,
+        )
+        return None, f"CyBERT model returned invalid logits ({type(exc).__name__})"
+
+    if arr.ndim != 2:
+        return None, f"CyBERT model returned {arr.ndim}D logits; expected 2D array"
+    if arr.shape[0] != expected_rows:
+        return (
+            None,
+            f"CyBERT model returned {arr.shape[0]} rows for {expected_rows} input lines",
+        )
+    if arr.shape[1] != expected_labels:
+        return (
+            None,
+            f"CyBERT model returned {arr.shape[1]} classes but "
+            f"{expected_labels} labels are configured",
+        )
+    if arr.dtype == bool or not (
+        np.issubdtype(arr.dtype, np.floating) or np.issubdtype(arr.dtype, np.integer)
+    ):
+        if arr.dtype.names is not None:
+            return None, "CyBERT model returned non-real numeric logits dtype"
+        return None, f"CyBERT model returned non-real numeric logits dtype {arr.dtype.name}"
+    try:
+        if not bool(np.all(np.isfinite(arr))):
+            return None, "CyBERT model returned non-finite logits"
+    except (TypeError, ValueError) as exc:
+        logger.warning(
+            "CyBERT logits numeric validation failed (%s: %s)",
+            type(exc).__name__,
+            exc,
+        )
+        return None, f"CyBERT model returned non-numeric logits ({type(exc).__name__})"
+    return arr, None
+
+
+_CYBERT_MAX_DECOMPRESSED_BYTES = _reader_fallback.DEFAULT_MAX_DECOMPRESSED_BYTES
+_CYBERT_MAX_LINES = 200_000
+
+
+def _read_cybert_lines(file_path: str) -> list[str]:
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = -1
+    try:
+        fd = os.open(file_path, flags)
+        info = os.fstat(fd)
+        if stat.S_ISDIR(info.st_mode):
+            raise IsADirectoryError(f"Is a directory: '{file_path}'")
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(f"Not a regular file: '{file_path}'")
+        with os.fdopen(fd, "rb") as raw_fh:
+            fd = -1
+            if file_path.lower().endswith(".gz"):
+                with gzip.GzipFile(fileobj=raw_fh, mode="rb") as gz_fh:
+                    return list(
+                        _reader_fallback._iter_bounded_binary_lines(
+                            gz_fh,
+                            _CYBERT_MAX_DECOMPRESSED_BYTES,
+                            max_lines=_CYBERT_MAX_LINES,
+                        )
+                    )
+            return list(
+                _reader_fallback._iter_bounded_binary_lines(
+                    raw_fh,
+                    _CYBERT_MAX_DECOMPRESSED_BYTES,
+                    max_lines=_CYBERT_MAX_LINES,
+                )
+            )
+    except PermissionError as exc:
+        if os.path.isdir(file_path):
+            dir_exc = IsADirectoryError(f"Is a directory: '{file_path}'")
+            raise BackendExecutionError(
+                f"CyBERT failed to read input '{file_path}': {dir_exc}"
+            ) from dir_exc
+        raise BackendExecutionError(f"CyBERT failed to read input '{file_path}': {exc}") from exc
+    except (gzip.BadGzipFile, zlib.error, EOFError, OSError, ValueError) as exc:
+        raise BackendExecutionError(f"CyBERT failed to read input '{file_path}': {exc}") from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)

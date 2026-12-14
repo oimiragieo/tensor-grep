@@ -10,11 +10,16 @@ covered in ``test_ledger_concurrency.py`` -- mirrors ``test_session_containment.
 
 from __future__ import annotations
 
+import itertools
 import json
+import os
+import stat
 import subprocess
 import sys
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -1266,3 +1271,728 @@ def test_findings_and_claims_indices_are_independent(tmp_path: Path) -> None:
     assert ledger_store.list_claims(str(root))["count"] == 1
     assert ledger_store.find_findings(str(root), symbol="value")["count"] == 1
     assert _findings_index_path(root) != ledger_store._index_path(root)
+
+
+# --------------------------------------------------------------------------------------
+# C3-F5: content-hashed dirty & staged freshness (ledger_revision v2)
+# --------------------------------------------------------------------------------------
+
+
+def _cli_find_fresh_only(root: Path, *, symbol: str = "value") -> Any:
+    from typer.testing import CliRunner
+
+    from tensor_grep.cli.main import app
+
+    return CliRunner().invoke(
+        app,
+        ["ledger", "find", str(root), "--symbol", symbol, "--fresh-only", "--json"],
+    )
+
+
+def test_c3_f5_dirty_to_differently_dirty_flips_fresh_false_and_exits_1(tmp_path: Path) -> None:
+    root = _make_project(tmp_path)
+    _git_init(root)
+    artifact = _write_artifact_json(tmp_path, "artifact.json", {"a": 1})
+
+    (root / "mod.py").write_text("def value():\n    return 2\n", encoding="utf-8")
+    recorded = ledger_store.record_finding(str(root), receipt_path=str(artifact), symbol="value")
+    assert recorded["finding"]["revision"]["revision_digest_version"] == 2
+
+    before = ledger_store.find_findings(str(root), symbol="value")
+    assert before["count"] == 1
+    assert before["findings"][0]["fresh"] is True
+    assert before["any_fresh"] is True
+    cli_before = _cli_find_fresh_only(root, symbol="value")
+    assert cli_before.exit_code == 0, cli_before.output
+
+    # Same byte length, still ` M mod.py` in porcelain status.
+    (root / "mod.py").write_text("def value():\n    return 3\n", encoding="utf-8")
+    after = ledger_store.find_findings(str(root), symbol="value")
+    assert after["count"] == 1
+    assert after["findings"][0]["fresh"] is False
+    assert after["any_fresh"] is False
+    cli_after = _cli_find_fresh_only(root, symbol="value")
+    assert cli_after.exit_code == 1, cli_after.output
+
+
+def test_c3_f5_staged_to_differently_staged_and_mm_worktree_edit_flip_fresh_false(
+    tmp_path: Path,
+) -> None:
+    root = _make_project(tmp_path)
+    _git_init(root)
+    artifact = _write_artifact_json(tmp_path, "artifact.json", {"a": 1})
+
+    (root / "mod.py").write_text("def value():\n    return 2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "mod.py"], cwd=root, check=True)
+    ledger_store.record_finding(str(root), receipt_path=str(artifact), symbol="value")
+    assert ledger_store.find_findings(str(root), symbol="value")["findings"][0]["fresh"] is True
+
+    # Edit and re-stage: still `M  mod.py`, but staged blob OID changed.
+    (root / "mod.py").write_text("def value():\n    return 3\n", encoding="utf-8")
+    subprocess.run(["git", "add", "mod.py"], cwd=root, check=True)
+    re_staged = ledger_store.find_findings(str(root), symbol="value")
+    assert re_staged["findings"][0]["fresh"] is False
+    assert re_staged["any_fresh"] is False
+
+    # Record while `M  mod.py`, then edit worktree -> `MM` (record), then edit worktree again.
+    rec_staged = ledger_store.record_finding(str(root), receipt_path=str(artifact), symbol="staged")
+    assert rec_staged["finding"]["revision"]["revision_digest_version"] == 2
+    (root / "mod.py").write_text("def value():\n    return 4\n", encoding="utf-8")
+    assert ledger_store.find_findings(str(root), symbol="staged")["findings"][0]["fresh"] is False
+
+    ledger_store.record_finding(str(root), receipt_path=str(artifact), symbol="mm")
+    assert ledger_store.find_findings(str(root), symbol="mm")["findings"][0]["fresh"] is True
+    (root / "mod.py").write_text("def value():\n    return 5\n", encoding="utf-8")
+    mm_after = ledger_store.find_findings(str(root), symbol="mm")
+    assert mm_after["findings"][0]["fresh"] is False
+    assert mm_after["any_fresh"] is False
+
+
+def test_c3_f5_untracked_file_content_and_nested_dir_changes_flip_fresh_false(
+    tmp_path: Path,
+) -> None:
+    root = _make_project(tmp_path)
+    _git_init(root)
+    artifact = _write_artifact_json(tmp_path, "artifact.json", {"a": 1})
+    untracked_dir = root / "untracked_dir"
+    untracked_dir.mkdir()
+    (untracked_dir / "a.py").write_text("v1\n", encoding="utf-8")
+
+    ledger_store.record_finding(str(root), receipt_path=str(artifact), symbol="value")
+    assert ledger_store.find_findings(str(root), symbol="value")["findings"][0]["fresh"] is True
+
+    # Same byte length edit in an untracked directory.
+    (untracked_dir / "a.py").write_text("v2\n", encoding="utf-8")
+    edited = ledger_store.find_findings(str(root), symbol="value")
+    assert edited["findings"][0]["fresh"] is False
+    assert edited["any_fresh"] is False
+
+    ledger_store.record_finding(str(root), receipt_path=str(artifact), symbol="value2")
+    assert ledger_store.find_findings(str(root), symbol="value2")["findings"][0]["fresh"] is True
+
+    (untracked_dir / "b.py").write_text("new\n", encoding="utf-8")
+    added = ledger_store.find_findings(str(root), symbol="value2")
+    assert added["findings"][0]["fresh"] is False
+    assert added["any_fresh"] is False
+
+
+def test_c3_f5_unchanged_dirty_tree_and_ledger_writes_remain_fresh(tmp_path: Path) -> None:
+    root = _make_project(tmp_path)
+    _git_init(root)
+    (root / "mod.py").write_text("def value():\n    return 2\n", encoding="utf-8")
+    artifact_a = _write_artifact_json(tmp_path, "a.json", {"a": 1})
+    artifact_b = _write_artifact_json(tmp_path, "b.json", {"b": 2})
+
+    ledger_store.record_finding(str(root), receipt_path=str(artifact_a), symbol="alpha")
+    ledger_store.record_finding(str(root), receipt_path=str(artifact_b), symbol="beta")
+    ledger_store.submit_claim(str(root), symbols=["alpha"], agent_id="agent-b")
+
+    res = ledger_store.find_findings(str(root), symbol="alpha")
+    assert res["count"] == 1
+    assert res["findings"][0]["fresh"] is True
+    assert res["any_fresh"] is True
+    cli_res = _cli_find_fresh_only(root, symbol="alpha")
+    assert cli_res.exit_code == 0, cli_res.output
+
+
+def test_c3_f5_unavailable_content_identity_and_legacy_v1_record_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensor_grep.cli import ledger_revision
+
+    root = _make_project(tmp_path)
+    _git_init(root)
+    (root / "mod.py").write_text("def value():\n    return 2\n", encoding="utf-8")
+    artifact = _write_artifact_json(tmp_path, "artifact.json", {"a": 1})
+    ledger_store.record_finding(str(root), receipt_path=str(artifact), symbol="value")
+
+    # 1. Oversized dirty file makes content identity unavailable -> fails closed to fresh=False.
+    monkeypatch.setattr(ledger_revision, "_MAX_HASHED_FILE_BYTES", 4)
+    identity = ledger_revision.ledger_revision_identity(
+        root, exclude_prefixes=(".tensor-grep/ledger",)
+    )
+    assert identity["status"] == "unavailable"
+    oversized = ledger_store.find_findings(str(root), symbol="value")
+    assert oversized["findings"][0]["fresh"] is False
+    assert oversized["any_fresh"] is False
+    cli_res = _cli_find_fresh_only(root, symbol="value")
+    assert cli_res.exit_code == 1, cli_res.output
+
+    # Restore cap and rewrite stored finding record to legacy v1 shape (missing v2 fields).
+    monkeypatch.undo()
+    assert ledger_store.find_findings(str(root), symbol="value")["findings"][0]["fresh"] is True
+    records = json.loads(_findings_index_path(root).read_text(encoding="utf-8"))
+    records[0]["revision"].pop("revision_digest_version", None)
+    records[0]["revision"].pop("revision_digest_sha256", None)
+    _findings_index_path(root).write_text(json.dumps(records), encoding="utf-8")
+
+    legacy = ledger_store.find_findings(str(root), symbol="value")
+    assert legacy["findings"][0]["fresh"] is False
+    assert legacy["any_fresh"] is False
+
+
+# --------------------------------------------------------------------------------------
+# C3-B5-R1: assume-unchanged / skip-worktree, cumulative deadline, bounded git capture
+# --------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("index_flag", ["--assume-unchanged", "--skip-worktree"])
+def test_c3_b5_r1_assume_unchanged_and_skip_worktree_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, index_flag: str
+) -> None:
+    from tensor_grep.cli import ledger_revision
+
+    captured_argvs: list[list[str]] = []
+    real_run_git_bytes = ledger_revision._run_git_bytes
+
+    def _spy_run_git_bytes(args: Any, *, timeout_seconds: float) -> Any:
+        captured_argvs.append(list(args))
+        return real_run_git_bytes(args, timeout_seconds=timeout_seconds)
+
+    monkeypatch.setattr(ledger_revision, "_run_git_bytes", _spy_run_git_bytes)
+
+    # 1. Record-before-flag: record on clean repo -> set index flag -> edit file -> stale.
+    root_a = _make_project(tmp_path, name="record_before")
+    _git_init(root_a)
+    artifact_a = _write_artifact_json(tmp_path, "artifact_a.json", {"a": 1})
+    rec_a = ledger_store.record_finding(str(root_a), receipt_path=str(artifact_a), symbol="value")
+    assert rec_a["finding"]["revision"]["status"] == "present"
+    assert ledger_store.find_findings(str(root_a), symbol="value")["findings"][0]["fresh"] is True
+
+    subprocess.run(["git", "update-index", index_flag, "mod.py"], cwd=root_a, check=True)
+    (root_a / "mod.py").write_text("def value():\n    return 999\n", encoding="utf-8")
+
+    after_a = ledger_store.find_findings(str(root_a), symbol="value")
+    assert after_a["findings"][0]["fresh"] is False
+    assert after_a["any_fresh"] is False
+    cli_a = _cli_find_fresh_only(root_a, symbol="value")
+    assert cli_a.exit_code == 1, cli_a.output
+
+    # 2. Flag-present-at-record: fail closed to status="unavailable" and fresh=False.
+    root_b = _make_project(tmp_path, name="flag_present")
+    _git_init(root_b)
+    subprocess.run(["git", "update-index", index_flag, "mod.py"], cwd=root_b, check=True)
+    artifact_b = _write_artifact_json(tmp_path, "artifact_b.json", {"b": 2})
+    rec_b = ledger_store.record_finding(str(root_b), receipt_path=str(artifact_b), symbol="value")
+    assert rec_b["finding"]["revision"]["status"] == "unavailable"
+
+    after_b = ledger_store.find_findings(str(root_b), symbol="value")
+    assert after_b["findings"][0]["fresh"] is False
+    assert after_b["any_fresh"] is False
+    cli_b = _cli_find_fresh_only(root_b, symbol="value")
+    assert cli_b.exit_code == 1, cli_b.output
+
+    status_and_ls_calls = [
+        argv for argv in captured_argvs if "status" in argv or "ls-files" in argv
+    ]
+    assert status_and_ls_calls
+    for argv in status_and_ls_calls:
+        pairs = list(itertools.pairwise(argv))
+        assert ("-c", "core.fsmonitor=false") in pairs, argv
+        assert ("-c", "core.untrackedCache=false") in pairs, argv
+
+
+def test_c3_b5_r1_cumulative_deadline_caps_multi_batch_staged_capture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    from tensor_grep.cli import ledger_revision
+
+    root = _make_project(tmp_path)
+    _git_init(root)
+    for idx in range(6):
+        f = root / f"staged_{idx}.py"
+        f.write_text(f"val = {idx}\n", encoding="utf-8")
+        subprocess.run(["git", "add", f.name], cwd=root, check=True)
+
+    monkeypatch.setattr(ledger_revision, "_LS_FILES_MAX_BATCH_PATHS", 2)
+
+    now = [100.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+
+    observed_timeouts: list[float] = []
+    ls_files_stage_calls = 0
+    real_run_git_bytes = ledger_revision._run_git_bytes
+
+    def _spy_run_git_bytes(args: Any, *, timeout_seconds: float) -> Any:
+        nonlocal ls_files_stage_calls
+        observed_timeouts.append(timeout_seconds)
+        if "ls-files" in args and "--stage" in args:
+            ls_files_stage_calls += 1
+        res = real_run_git_bytes(args, timeout_seconds=timeout_seconds)
+        now[0] += 1.0
+        return res
+
+    monkeypatch.setattr(ledger_revision, "_run_git_bytes", _spy_run_git_bytes)
+
+    identity = ledger_revision.ledger_revision_identity(
+        root, exclude_prefixes=(".tensor-grep/ledger",), timeout_seconds=6.0
+    )
+    assert identity["status"] == "unavailable"
+    assert "deadline" in identity["reason"].lower()
+    # 4 rev-parse/status/ls-files-v calls + 2 staged batches = 6 calls (6.0s elapsed -> stops before batch 3).
+    assert ls_files_stage_calls == 2
+    assert len(observed_timeouts) == 6
+    assert all(earlier > later for earlier, later in itertools.pairwise(observed_timeouts)), (
+        observed_timeouts
+    )
+    assert observed_timeouts[0] == pytest.approx(6.0)
+    assert observed_timeouts[-1] == pytest.approx(1.0)
+
+
+def test_c3_b5_r1_oversized_git_stdout_fails_closed_before_buffering(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensor_grep.cli import ledger_revision
+
+    root = _make_project(tmp_path)
+    _git_init(root)
+    for idx in range(6):
+        (root / f"dirty_long_filename_entry_{idx}.py").write_text(f"x = {idx}\n", encoding="utf-8")
+
+    monkeypatch.setattr(ledger_revision, "_MAX_GIT_STDOUT_BYTES", 64, raising=False)
+    identity = ledger_revision.ledger_revision_identity(
+        root, exclude_prefixes=(".tensor-grep/ledger",)
+    )
+    assert identity["status"] == "unavailable"
+    assert "exceeded" in identity["reason"].lower()
+
+
+# --------------------------------------------------------------------------------------
+# C3-B5-R2: literal backslash POSIX paths, worktree hashing deadline, contained git
+# --------------------------------------------------------------------------------------
+
+
+def test_path_excluded_preserves_literal_backslashes() -> None:
+    from tensor_grep.cli import ledger_revision
+
+    assert (
+        ledger_revision._path_excluded(r".tensor-grep\ledger\outside.py", (".tensor-grep/ledger",))
+        is False
+    )
+    assert (
+        ledger_revision._path_excluded(".tensor-grep/ledger/index.json", (".tensor-grep/ledger",))
+        is True
+    )
+    assert (
+        ledger_revision._path_excluded(".tensor-grep/ledger-extra/a.py", (".tensor-grep/ledger",))
+        is False
+    )
+
+
+def test_posix_backslash_filename_checked_and_suppressed_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensor_grep.cli import ledger_revision
+
+    class _PosixOsProxy:
+        name = "posix"
+        sep = "/"
+
+        def __getattr__(self, attr: str) -> Any:
+            return getattr(os, attr)
+
+    monkeypatch.setattr(ledger_revision, "os", _PosixOsProxy())
+
+    assert ledger_revision._check_relative_path(r".tensor-grep\ledger\outside.py") == [
+        r".tensor-grep\ledger\outside.py"
+    ]
+    raw_status = b"## main\x00 M .tensor-grep\\ledger\\outside.py\x00"
+    branch, entries = ledger_revision._parse_porcelain_z(raw_status, (".tensor-grep/ledger",))
+    assert branch == "main"
+    assert entries == [(" M", r".tensor-grep\ledger\outside.py", None)]
+
+    for flag in (b"h", b"S"):
+        monkeypatch.setattr(
+            ledger_revision,
+            "_run_git_checked",
+            lambda *_a, _f=flag, **_kw: _f + b" .tensor-grep\\ledger\\outside.py\x00",
+        )
+        with pytest.raises(ledger_revision._UnavailableError):
+            ledger_revision._check_no_suppressed_index_entries(
+                tmp_path,
+                (".tensor-grep/ledger",),
+                deadline_monotonic=time.monotonic() + 5.0,
+                timeout_seconds=5.0,
+            )
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows NTFS forbids literal backslashes in filenames")
+def test_posix_full_flow_literal_backslash_filename_and_suppressed_flags(tmp_path: Path) -> None:
+    from tensor_grep.cli import ledger_revision
+
+    root = _make_project(tmp_path)
+    target = root / r".tensor-grep\ledger\outside.py"
+    target.write_text("x = 1\n", encoding="utf-8")
+    _git_init(root)
+
+    artifact = _write_artifact_json(tmp_path, "artifact.json", {"a": 1})
+    rec = ledger_store.record_finding(str(root), receipt_path=str(artifact), symbol="value")
+    assert rec["finding"]["revision"]["status"] == "present"
+    assert ledger_store.find_findings(str(root), symbol="value")["findings"][0]["fresh"] is True
+
+    target.write_text("x = 2\n", encoding="utf-8")
+    assert ledger_store.find_findings(str(root), symbol="value")["findings"][0]["fresh"] is False
+
+    target.write_text("x = 1\n", encoding="utf-8")
+    assert ledger_store.find_findings(str(root), symbol="value")["findings"][0]["fresh"] is True
+
+    for flag in ("--assume-unchanged", "--skip-worktree"):
+        subprocess.run(
+            ["git", "update-index", flag, r".tensor-grep\ledger\outside.py"],
+            cwd=root,
+            check=True,
+        )
+        identity = ledger_revision.ledger_revision_identity(
+            root, exclude_prefixes=(".tensor-grep/ledger",)
+        )
+        assert identity["status"] == "unavailable"
+        assert (
+            ledger_store.find_findings(str(root), symbol="value")["findings"][0]["fresh"] is False
+        )
+        no_flag = "--no-assume-unchanged" if flag == "--assume-unchanged" else "--no-skip-worktree"
+        subprocess.run(
+            ["git", "update-index", no_flag, r".tensor-grep\ledger\outside.py"],
+            cwd=root,
+            check=True,
+        )
+
+
+def test_slow_worktree_hash_exceeding_deadline_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensor_grep.cli import ledger_revision
+
+    root = _make_project(tmp_path)
+    _git_init(root)
+    (root / "mod.py").write_text("def value():\n    return 2\n", encoding="utf-8")
+
+    now = [100.0]
+    monkeypatch.setattr(ledger_revision.time, "monotonic", lambda: now[0])
+
+    real_read, real_fstat, real_close = os.read, os.fstat, os.close
+    read_fds: list[int] = []
+    closed_fds: list[int] = []
+
+    def _spy_read(fd: int, n: int) -> bytes:
+        chunk = real_read(fd, n)
+        if stat.S_ISREG(real_fstat(fd).st_mode):
+            if fd not in read_fds:
+                read_fds.append(fd)
+            now[0] = 102.0
+        return chunk
+
+    def _spy_close(fd: int) -> None:
+        if fd in read_fds:
+            closed_fds.append(fd)
+        real_close(fd)
+
+    monkeypatch.setattr(ledger_revision.os, "read", _spy_read)
+    monkeypatch.setattr(ledger_revision.os, "close", _spy_close)
+
+    identity = ledger_revision.ledger_revision_identity(
+        root, exclude_prefixes=(".tensor-grep/ledger",), timeout_seconds=1.0
+    )
+    assert identity["status"] == "unavailable"
+    assert "deadline" in identity["reason"].lower()
+    assert read_fds and read_fds == closed_fds
+
+
+def test_run_git_bytes_kills_descendant_retaining_pipes_within_deadline(tmp_path: Path) -> None:
+    from tensor_grep.cli import ledger_revision
+
+    marker = tmp_path / "grandchild.started"
+    child_code = (
+        "import pathlib, subprocess, sys, time\n"
+        f"marker = pathlib.Path({str(marker)!r})\n"
+        "subprocess.Popen([sys.executable, '-c', "
+        "'import pathlib, sys, time; pathlib.Path(sys.argv[1]).write_text(\"1\"); time.sleep(6)', "
+        "str(marker)])\n"
+        "t = time.monotonic() + 2.0\n"
+        "while not marker.exists() and time.monotonic() < t:\n"
+        "    time.sleep(0.01)\n"
+    )
+    started = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        ledger_revision._run_git_bytes([sys.executable, "-c", child_code], timeout_seconds=0.5)
+    elapsed = time.monotonic() - started
+    assert elapsed < 2.5, f"cleanup exceeded deadline: {elapsed:.2f}s"
+
+    tight_code = (
+        "import subprocess, sys; "
+        "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(3)'])"
+    )
+    tight_started = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        ledger_revision._run_git_bytes([sys.executable, "-c", tight_code], timeout_seconds=0.15)
+    tight_elapsed = time.monotonic() - tight_started
+    assert tight_elapsed < 1.0, f"tight cleanup exceeded bound: {tight_elapsed:.2f}s"
+
+
+def test_run_git_bytes_overflow_kills_descendant_retaining_pipes() -> None:
+    from tensor_grep.cli import ledger_revision
+
+    child_code = (
+        "import subprocess, sys; "
+        "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(6)']); "
+        "sys.stdout.write('A' * 512); sys.stdout.flush()"
+    )
+    started = time.monotonic()
+    with pytest.raises(ledger_revision._UnavailableError, match="exceeded"):
+        ledger_revision._run_git_bytes(
+            [sys.executable, "-c", child_code],
+            timeout_seconds=5.0,
+            max_stdout_bytes=128,
+        )
+    elapsed = time.monotonic() - started
+    assert elapsed < 2.5, f"overflow cleanup exceeded deadline: {elapsed:.2f}s"
+
+
+# --------------------------------------------------------------------------------------
+# C3-B5-R3: post-fstat deadline split, pinned-ancestor TOCTOU, exclude prefix checks
+# --------------------------------------------------------------------------------------
+
+
+def test_deadline_exhaustion_between_post_fstat_and_lstat_skips_lstat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensor_grep.cli import ledger_revision
+
+    root = _make_project(tmp_path)
+    _git_init(root)
+    (root / "mod.py").write_text("def value():\n    return 2\n", encoding="utf-8")
+
+    now = [100.0]
+    monkeypatch.setattr(ledger_revision.time, "monotonic", lambda: now[0])
+
+    real_read = os.read
+    real_fstat = os.fstat
+    real_lstat = os.lstat
+    real_stat = os.stat
+    real_close = os.close
+    read_fds: list[int] = []
+    closed_fds: list[int] = []
+    expired_after_fstat = [False]
+    post_read_stat_calls = [0]
+
+    def _spy_read(fd: int, n: int) -> bytes:
+        if stat.S_ISREG(real_fstat(fd).st_mode) and fd not in read_fds:
+            read_fds.append(fd)
+        return real_read(fd, n)
+
+    def _spy_fstat(fd: int) -> os.stat_result:
+        res = real_fstat(fd)
+        if fd in read_fds:
+            now[0] = 102.0
+            expired_after_fstat[0] = True
+        return res
+
+    def _spy_lstat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if expired_after_fstat[0] and Path(str(path)).name == "mod.py":
+            post_read_stat_calls[0] += 1
+        return real_lstat(path, *args, **kwargs)
+
+    def _spy_stat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if expired_after_fstat[0] and Path(str(path)).name == "mod.py":
+            post_read_stat_calls[0] += 1
+        return real_stat(path, *args, **kwargs)
+
+    def _spy_close(fd: int) -> None:
+        if fd in read_fds:
+            closed_fds.append(fd)
+        real_close(fd)
+
+    monkeypatch.setattr(ledger_revision.os, "read", _spy_read)
+    monkeypatch.setattr(ledger_revision.os, "fstat", _spy_fstat)
+    monkeypatch.setattr(ledger_revision.os, "lstat", _spy_lstat)
+    monkeypatch.setattr(ledger_revision.os, "stat", _spy_stat)
+    monkeypatch.setattr(ledger_revision.os, "close", _spy_close)
+
+    identity = ledger_revision.ledger_revision_identity(
+        root, exclude_prefixes=(".tensor-grep/ledger",), timeout_seconds=1.0
+    )
+    assert identity["status"] == "unavailable"
+    assert "deadline" in identity["reason"].lower()
+    assert post_read_stat_calls[0] == 0
+    assert read_fds and read_fds == closed_fds
+
+
+def test_ancestor_redirect_during_worktree_hash_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import errno
+
+    from tensor_grep.cli import ledger_revision
+
+    root = _make_project(tmp_path)
+    (root / "sub").mkdir()
+    (root / "sub" / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    _git_init(root)
+
+    (root / "sub" / "mod.py").write_text("x = 2\n", encoding="utf-8")
+    id1 = ledger_revision.ledger_revision_identity(root, exclude_prefixes=(".tensor-grep/ledger",))
+    assert id1["status"] == "present"
+
+    (root / "sub" / "mod.py").write_text("x = 3\n", encoding="utf-8")
+    id2 = ledger_revision.ledger_revision_identity(root, exclude_prefixes=(".tensor-grep/ledger",))
+    assert id2["status"] == "present"
+    assert id2["revision_digest_sha256"] != id1["revision_digest_sha256"]
+
+    if os.name == "nt":
+        from tensor_grep.io import winsec
+
+        real_final_path = winsec.final_path
+        for bad_suffix in ("sub", "mod.py"):
+            monkeypatch.setattr(
+                winsec,
+                "final_path",
+                lambda handle, _s=bad_suffix, _real=real_final_path: (
+                    str(tmp_path / "outside" / _s)
+                    if (_fp := _real(handle)) is not None and _fp.lower().endswith(_s)
+                    else _fp
+                ),
+            )
+            bad = ledger_revision.ledger_revision_identity(
+                root, exclude_prefixes=(".tensor-grep/ledger",)
+            )
+            assert bad["status"] == "unavailable"
+
+    open_calls: list[tuple[Any, int, int | None]] = []
+    closed_fds: list[int] = []
+    next_fd = [100]
+
+    class _PosixProxy:
+        name = "posix"
+        sep = "/"
+        O_RDONLY = 0
+        O_DIRECTORY = 0x10000
+        O_NOFOLLOW = 0x20000
+        O_NONBLOCK = 0x800
+        O_CLOEXEC = 0x80000
+
+        def open(self, path: Any, flags: int, dir_fd: int | None = None) -> int:
+            open_calls.append((path, flags, dir_fd))
+            if str(path) == "sub":
+                raise OSError(errno.ELOOP, "Too many levels of symbolic links")
+            fd = next_fd[0]
+            next_fd[0] += 1
+            return fd
+
+        def close(self, fd: int) -> None:
+            closed_fds.append(fd)
+
+        def __getattr__(self, attr: str) -> Any:
+            return getattr(os, attr)
+
+    monkeypatch.setattr(ledger_revision, "os", _PosixProxy())
+    with pytest.raises(ledger_revision._UnavailableError, match="symlink or non-directory"):
+        ledger_revision._inspect_worktree_entry(
+            root, "sub/mod.py", [" M"], 0, deadline_monotonic=time.monotonic() + 5.0
+        )
+    assert open_calls[0][1] & (_PosixProxy.O_DIRECTORY | _PosixProxy.O_NOFOLLOW) == (
+        _PosixProxy.O_DIRECTORY | _PosixProxy.O_NOFOLLOW
+    )
+    assert open_calls[1][0] == "sub"
+    assert open_calls[1][2] == 100
+    assert open_calls[1][1] & (_PosixProxy.O_DIRECTORY | _PosixProxy.O_NOFOLLOW) == (
+        _PosixProxy.O_DIRECTORY | _PosixProxy.O_NOFOLLOW
+    )
+    assert closed_fds == [100]
+
+
+def test_normalize_exclude_prefix_rejects_absolute_and_unc_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensor_grep.cli import ledger_revision
+
+    assert ledger_revision._normalize_exclude_prefix("/outside") is None
+    assert ledger_revision._path_excluded("outside/a.py", ("/outside",)) is False
+    for bad in ("../outside", "a/../b", "a/./b", "a//b", "", "/"):
+        assert ledger_revision._normalize_exclude_prefix(bad) is None
+
+    class _SepProxy:
+        def __init__(self, sep: str) -> None:
+            self.sep = sep
+
+        def __getattr__(self, attr: str) -> Any:
+            return getattr(os, attr)
+
+    monkeypatch.setattr(ledger_revision, "os", _SepProxy("\\"))
+    assert ledger_revision._normalize_exclude_prefix(r"\\server\share\ledger") is None
+    assert ledger_revision._normalize_exclude_prefix(r"\outside") is None
+    assert ledger_revision._normalize_exclude_prefix(r"C:\outside") is None
+    assert ledger_revision._normalize_exclude_prefix("C:outside") is None
+    assert ledger_revision._normalize_exclude_prefix("C:/outside") is None
+    assert (
+        ledger_revision._normalize_exclude_prefix(".tensor-grep/ledger/") == ".tensor-grep/ledger"
+    )
+    assert (
+        ledger_revision._normalize_exclude_prefix(r".tensor-grep\ledger") == ".tensor-grep/ledger"
+    )
+    assert (
+        ledger_revision._path_excluded("server/share/ledger/a.py", (r"\\server\share\ledger",))
+        is False
+    )
+
+    monkeypatch.setattr(ledger_revision, "os", _SepProxy("/"))
+    assert ledger_revision._normalize_exclude_prefix("/outside") is None
+    assert (
+        ledger_revision._normalize_exclude_prefix(".tensor-grep/ledger/") == ".tensor-grep/ledger"
+    )
+    assert (
+        ledger_revision._normalize_exclude_prefix(r".tensor-grep\ledger") == r".tensor-grep\ledger"
+    )
+
+
+def test_close_oserror_fails_closed_without_leaking_remaining_fds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensor_grep.cli import ledger_revision
+
+    root = _make_project(tmp_path)
+    _git_init(root)
+    (root / "mod.py").write_text("x = 2\n", encoding="utf-8")
+    real_read, real_fstat, real_close = os.read, os.fstat, os.close
+    read_fds: set[int] = set()
+
+    def _spy_read(fd: int, n: int) -> bytes:
+        if stat.S_ISREG(real_fstat(fd).st_mode):
+            read_fds.add(fd)
+        return real_read(fd, n)
+
+    def _failing_close(fd: int) -> None:
+        real_close(fd)
+        if fd in read_fds:
+            raise InterruptedError("EINTR")
+
+    monkeypatch.setattr(ledger_revision.os, "read", _spy_read)
+    monkeypatch.setattr(ledger_revision.os, "close", _failing_close)
+    excl = (".tensor-grep/ledger",)
+    identity = ledger_revision.ledger_revision_identity(root, exclude_prefixes=excl)
+    assert identity["status"] == "unavailable" and "closing" in identity["reason"].lower()
+
+    closed: list[int] = []
+    fds = iter((200, 201))
+
+    class _PosixCloseProxy:
+        name, sep = "posix", "/"
+        O_RDONLY, O_DIRECTORY, O_NOFOLLOW, O_CLOEXEC = 0, 0x10000, 0x20000, 0x80000
+
+        def open(self, path: Any, flags: int, dir_fd: int | None = None) -> int:
+            return next(fds)
+
+        def stat(self, path: Any, dir_fd: int | None = None, follow_symlinks: bool = True) -> Any:
+            raise FileNotFoundError(path)
+
+        def close(self, fd: int) -> None:
+            closed.append(fd)
+            if fd == 201:
+                raise InterruptedError("EINTR")
+
+    monkeypatch.setattr(ledger_revision, "os", _PosixCloseProxy())
+    with pytest.raises(ledger_revision._UnavailableError, match="closing"):
+        ledger_revision._inspect_worktree_entry(
+            root, "sub/mod.py", [" D"], 0, deadline_monotonic=time.monotonic() + 5.0
+        )
+    assert closed == [201, 200]

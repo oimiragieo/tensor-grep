@@ -1669,9 +1669,17 @@ _EXPECTED_HELPER_BACKED = {
         "tensor_grep.cli._index_lock.atomic_write_bytes",
     ),
     ("evidence_signing.py", "generate_keypair", "tensor_grep.cli._index_lock.atomic_write_bytes"),
-    ("ledger_store.py", "_write_findings_index", "tensor_grep.cli._index_lock.atomic_write_json"),
-    ("ledger_store.py", "_write_index", "tensor_grep.cli._index_lock.atomic_write_json"),
-    ("ledger_store.py", "record_finding", "tensor_grep.cli._index_lock.atomic_write_json"),
+    (
+        "ledger_store.py",
+        "_write_findings_index",
+        "tensor_grep.cli._index_lock.atomic_write_bytes_confined",
+    ),
+    ("ledger_store.py", "_write_index", "tensor_grep.cli._index_lock.atomic_write_bytes_confined"),
+    (
+        "ledger_store.py",
+        "record_finding",
+        "tensor_grep.cli._index_lock.atomic_write_bytes_confined",
+    ),
     ("session_store.py", "_write_json_atomic", "tensor_grep.cli._index_lock.atomic_write_json"),
     (
         "session_store.py",
@@ -1719,6 +1727,16 @@ _EXPECTED_HELPER_BACKED = {
     (
         "windows_launcher.py",
         "_publish_windows_write_target",
+        "tensor_grep.cli._index_lock.atomic_write_bytes_confined",
+    ),
+    (
+        "checkpoint_retention.py",
+        "commit_rebuilt_index",
+        "tensor_grep.cli._index_lock.atomic_write_bytes_confined",
+    ),
+    (
+        "checkpoint_retention.py",
+        "record_evicted_checkpoint_ids",
         "tensor_grep.cli._index_lock.atomic_write_bytes_confined",
     ),
 }

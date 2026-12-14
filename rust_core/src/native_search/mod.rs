@@ -2,7 +2,7 @@ use aho_corasick::{AhoCorasick, MatchKind};
 use anyhow::{anyhow, Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
-use grep_matcher::LineTerminator;
+use grep_matcher::{Captures as _, LineTerminator, Matcher as _};
 use grep_printer::StandardBuilder;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::sinks::Bytes;
@@ -14,12 +14,11 @@ use ignore::{overrides::OverrideBuilder, WalkBuilder, WalkState};
 use memchr::{memchr, memchr_iter};
 use memmap2::MmapOptions;
 use rayon::prelude::*;
-use regex::RegexBuilder as OutputRegexBuilder;
 use serde::Serialize;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -31,13 +30,13 @@ use crate::search_file_open::{
 };
 #[path = "../native_search_binary_summary.rs"]
 mod binary_summary;
-use binary_summary::emit_ndjson_binary_summary;
+use binary_summary::{emit_ndjson_binary_summary, should_emit_ndjson_summary};
 pub(crate) mod binary;
-use binary::emit_binary_match_warning;
 pub use binary::emit_index_binary_match_warning;
 pub(crate) use binary::{
     binary_file_matches_pattern, first_binary_nul_offset, index_binary_matcher,
 };
+use binary::{binary_file_matches_pattern_with_config, emit_binary_match_warning};
 
 const JSON_OUTPUT_VERSION: u32 = 1;
 const LARGE_FILE_CHUNK_THRESHOLD_BYTES: usize = 50 * 1024 * 1024;
@@ -113,11 +112,24 @@ impl SearchStats {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub enum NativeOutputTarget {
     #[default]
     Stdout,
     Buffer(Arc<Mutex<Vec<u8>>>),
+    #[cfg(test)]
+    Writer(Arc<Mutex<dyn Write + Send>>),
+}
+
+impl std::fmt::Debug for NativeOutputTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stdout => f.write_str("Stdout"),
+            Self::Buffer(buffer) => f.debug_tuple("Buffer").field(buffer).finish(),
+            #[cfg(test)]
+            Self::Writer(_) => f.write_str("Writer(..)"),
+        }
+    }
 }
 
 impl NativeOutputTarget {
@@ -133,6 +145,13 @@ impl NativeOutputTarget {
                     .lock()
                     .map_err(|_| anyhow!("failed to acquire native search output buffer"))?
                     .extend_from_slice(bytes);
+            }
+            #[cfg(test)]
+            Self::Writer(writer) => {
+                writer
+                    .lock()
+                    .map_err(|_| anyhow!("failed to acquire native search test writer"))?
+                    .write_all(bytes)?;
             }
         }
         Ok(())
@@ -188,6 +207,7 @@ impl Write for AtomicLineWriter {
 #[derive(Debug, Clone)]
 pub struct NativeSearchConfig {
     pub pattern: String,
+    pub patterns: Vec<String>,
     pub paths: Vec<PathBuf>,
     pub routing_backend: &'static str,
     pub routing_reason: &'static str,
@@ -218,6 +238,8 @@ pub struct NativeSearchConfig {
     /// via `NativeSearchConfig::default()` and don't care about this field get deterministic,
     /// non-refusing behavior, mirroring `RipgrepSearchArgs`'s convention.
     pub path_was_implicit: bool,
+    /// Read from standard input (`io::stdin()`) in addition to any explicit file/root paths.
+    pub read_stdin: bool,
     pub text: bool,
     pub null_data: bool,
     pub count: bool,
@@ -252,6 +274,7 @@ impl Default for NativeSearchConfig {
     fn default() -> Self {
         Self {
             pattern: String::new(),
+            patterns: Vec::new(),
             paths: vec![PathBuf::from(".")],
             routing_backend: "NativeCpuBackend",
             routing_reason: "native_search",
@@ -271,6 +294,7 @@ impl Default for NativeSearchConfig {
             glob: Vec::new(),
             hidden: false,
             path_was_implicit: false,
+            read_stdin: false,
             text: false,
             null_data: false,
             count: false,
@@ -310,37 +334,8 @@ fn search_path_error_is_broken_pipe(err: &anyhow::Error) -> bool {
         .any(|io_err| io_err.kind() == io::ErrorKind::BrokenPipe)
 }
 
-fn render_output_text<'a>(config: &NativeSearchConfig, text: &'a str) -> Result<Cow<'a, str>> {
-    let Some(replacement) = &config.replace else {
-        return Ok(Cow::Borrowed(text));
-    };
-
-    let mut pattern = if config.fixed_strings {
-        regex::escape(&config.pattern)
-    } else {
-        config.pattern.clone()
-    };
-    if config.word_boundary {
-        pattern = format!(r"\b(?:{pattern})\b");
-    }
-
-    let regex = OutputRegexBuilder::new(&pattern)
-        .case_insensitive(effective_ignore_case(
-            &config.pattern,
-            config.ignore_case,
-            config.smart_case,
-        ))
-        .build()
-        .with_context(|| {
-            format!(
-                "failed to compile native replace pattern '{}'",
-                config.pattern
-            )
-        })?;
-
-    Ok(Cow::Owned(
-        regex.replace_all(text, replacement.as_str()).into_owned(),
-    ))
+pub fn build_native_matcher(config: &NativeSearchConfig) -> Result<RegexMatcher> {
+    build_matcher(config)
 }
 
 /// Strip AT MOST the single trailing `\n` line terminator from a raw matched line's bytes --
@@ -354,27 +349,60 @@ fn strip_native_line_terminator(line: &[u8]) -> &[u8] {
     line.strip_suffix(b"\n").unwrap_or(line)
 }
 
-/// Produce the exact bytes to write for a matched line in plain-text (non-JSON) output,
-/// applying `--replace` only when the line is valid UTF-8 (the regex substitution machinery in
-/// `render_output_text` is `str`-based). A line that is not valid UTF-8 passes through
-/// completely unmodified -- `--replace` combined with binary/Latin-1 content has no
-/// well-defined substitution semantics, and the pre-fix code path lossily corrupted that
-/// content before a replacement was ever attempted, so there is no existing byte-identical
-/// contract this narrows.
-fn render_matched_line_bytes<'a>(
+fn strip_native_line_terminator_for_config<'a>(
+    config: &NativeSearchConfig,
+    line: &'a [u8],
+) -> &'a [u8] {
+    if config.null_data {
+        line.strip_suffix(b"\0").unwrap_or(line)
+    } else {
+        strip_native_line_terminator(line)
+    }
+}
+
+/// Produce the exact bytes to write for a matched line using a precompiled `RegexMatcher`,
+/// applying `--replace` only when the line is valid UTF-8. A line that is not valid UTF-8
+/// passes through completely unmodified -- `--replace` combined with binary/Latin-1 content has
+/// no well-defined substitution semantics.
+pub fn render_native_matched_line_bytes_with_matcher<'a>(
+    matcher: &RegexMatcher,
+    replacement: Option<&str>,
+    raw: &'a [u8],
+) -> Result<Cow<'a, [u8]>> {
+    let Some(replacement) = replacement else {
+        return Ok(Cow::Borrowed(raw));
+    };
+    if std::str::from_utf8(raw).is_err() {
+        return Ok(Cow::Borrowed(raw));
+    }
+
+    let mut caps = matcher
+        .new_captures()
+        .context("failed to allocate native replace captures")?;
+    let mut dst = Vec::with_capacity(raw.len());
+    matcher
+        .replace_with_captures(raw, &mut caps, &mut dst, |caps, dst| {
+            caps.interpolate(
+                |name| matcher.capture_index(name),
+                raw,
+                replacement.as_bytes(),
+                dst,
+            );
+            true
+        })
+        .context("failed to apply native replacement")?;
+    Ok(Cow::Owned(dst))
+}
+
+pub fn render_native_matched_line_bytes<'a>(
     config: &NativeSearchConfig,
     raw: &'a [u8],
 ) -> Result<Cow<'a, [u8]>> {
     if config.replace.is_none() {
         return Ok(Cow::Borrowed(raw));
     }
-    match std::str::from_utf8(raw) {
-        Ok(text) => match render_output_text(config, text)? {
-            Cow::Borrowed(_) => Ok(Cow::Borrowed(raw)),
-            Cow::Owned(owned) => Ok(Cow::Owned(owned.into_bytes())),
-        },
-        Err(_) => Ok(Cow::Borrowed(raw)),
-    }
+    let matcher = build_matcher(config)?;
+    render_native_matched_line_bytes_with_matcher(&matcher, config.replace.as_deref(), raw)
 }
 
 /// Render matched line bytes for JSON/NDJSON output the same way real `rg --json` does
@@ -480,6 +508,7 @@ where
 struct SearchInputs {
     files: Vec<PathBuf>,
     roots: Vec<PathBuf>,
+    read_stdin: bool,
 }
 
 #[derive(Debug)]
@@ -514,7 +543,7 @@ impl ParallelWalkWorker {
             matcher: build_matcher(&config)?,
             searcher_with_line_numbers: build_searcher(&config, true),
             output_buffer: Vec::with_capacity(STREAMING_OUTPUT_FLUSH_BYTES),
-            search_path: display_search_path(&config.paths),
+            search_path: display_search_path_for_config(&config),
             local_stats: SearchStats::default(),
             shared_stats,
             output_write_failed: false,
@@ -563,7 +592,7 @@ impl ParallelWalkWorker {
                     &self.config.output_target,
                     path,
                     binary_byte_offset,
-                    self.config.json || self.config.ndjson,
+                    self.config.json || self.config.ndjson || self.config.quiet,
                     self.config.with_filename,
                 ) {
                     self.output_write_failed = true;
@@ -607,11 +636,16 @@ impl ParallelWalkWorker {
         let path_buf = path.to_path_buf();
         let path_display = path.display().to_string();
         let output_buffer = &mut self.output_buffer;
+        let matcher = &self.matcher;
         let mut sink = BinaryAwareSink::new(Bytes(|line_number, line| {
-            let trimmed_line = strip_native_line_terminator(line);
-            let rendered_bytes = render_matched_line_bytes(&self.config, trimmed_line)
-                .map_err(sink_io_error)?
-                .into_owned();
+            let trimmed_line = strip_native_line_terminator_for_config(&self.config, line);
+            let rendered_bytes = render_native_matched_line_bytes_with_matcher(
+                matcher,
+                self.config.replace.as_deref(),
+                trimmed_line,
+            )
+            .map_err(sink_io_error)?
+            .into_owned();
             append_standard_match_bytes(
                 output_buffer,
                 &self.config,
@@ -641,8 +675,12 @@ impl ParallelWalkWorker {
 
         let binary_detected = sink.saw_binary();
         let binary_byte_offset = sink.binary_byte_offset();
-        let binary_match_detected =
-            binary_file_matches_pattern(&self.matcher, path, binary_detected)?;
+        let binary_match_detected = binary_file_matches_pattern_with_config(
+            &self.config,
+            &self.matcher,
+            path,
+            binary_detected,
+        )?;
         if binary_detected {
             matches.clear();
             match_count = 0;
@@ -664,12 +702,20 @@ impl ParallelWalkWorker {
         let path_buf = path.to_path_buf();
         let search_path = self.search_path.clone();
         let output_buffer = &mut self.output_buffer;
+        let matcher = &self.matcher;
         let mut sink = BinaryAwareSink::new(Bytes(|line_number, line| {
-            let trimmed_line = strip_native_line_terminator(line);
+            let trimmed_line = strip_native_line_terminator_for_config(&self.config, line);
+            let rendered_bytes = render_native_matched_line_bytes_with_matcher(
+                matcher,
+                self.config.replace.as_deref(),
+                trimmed_line,
+            )
+            .map_err(sink_io_error)?
+            .into_owned();
             let matched = NativeSearchMatch {
                 path: path_buf.clone(),
                 line_number: Some(line_number),
-                raw: trimmed_line.to_vec(),
+                raw: rendered_bytes,
             };
             append_ndjson_match_bytes(output_buffer, &self.config, &search_path, &matched)
                 .map_err(sink_io_error)?;
@@ -688,8 +734,12 @@ impl ParallelWalkWorker {
 
         let binary_detected = sink.saw_binary();
         let binary_byte_offset = sink.binary_byte_offset();
-        let binary_match_detected =
-            binary_file_matches_pattern(&self.matcher, path, binary_detected)?;
+        let binary_match_detected = binary_file_matches_pattern_with_config(
+            &self.config,
+            &self.matcher,
+            path,
+            binary_detected,
+        )?;
         if binary_detected {
             matches.clear();
             match_count = 0;
@@ -706,7 +756,8 @@ impl ParallelWalkWorker {
     }
 
     fn search_count(&mut self, path: &Path) -> Result<FileSearchResult> {
-        let file_result = search_file_count_with_searcher(
+        let file_result = search_file_count_with_config_and_searcher(
+            &self.config,
             &self.matcher,
             path,
             &mut self.searcher_with_line_numbers,
@@ -781,16 +832,30 @@ impl Drop for ParallelWalkWorker {
 struct CollectingSink<S> {
     inner: S,
     path: PathBuf,
+    null_data: bool,
+    retain_matches: bool,
+    match_count: usize,
     matches: Vec<NativeSearchMatch>,
 }
 
 impl<S> CollectingSink<S> {
-    fn new(inner: S, path: PathBuf) -> Self {
+    fn new(inner: S, path: PathBuf, null_data: bool) -> Self {
+        Self::new_with_retention(inner, path, null_data, true)
+    }
+
+    fn new_with_retention(inner: S, path: PathBuf, null_data: bool, retain_matches: bool) -> Self {
         Self {
             inner,
             path,
+            null_data,
+            retain_matches,
+            match_count: 0,
             matches: Vec::new(),
         }
+    }
+
+    fn match_count(&self) -> usize {
+        self.match_count
     }
 
     fn into_matches(self) -> Vec<NativeSearchMatch> {
@@ -806,7 +871,11 @@ where
 
     fn matched(&mut self, searcher: &Searcher, mat: &SinkMatch<'_>) -> Result<bool, Self::Error> {
         let keep_going = self.inner.matched(searcher, mat)?;
-        self.matches.push(native_match_from_sink(&self.path, mat));
+        self.match_count = self.match_count.saturating_add(1);
+        if self.retain_matches {
+            self.matches
+                .push(native_match_from_sink(&self.path, mat, self.null_data));
+        }
         Ok(keep_going)
     }
 
@@ -967,20 +1036,40 @@ pub fn run_native_search(config: NativeSearchConfig) -> Result<SearchStats> {
             "native search cannot enable both JSON and NDJSON output simultaneously"
         ));
     }
-    if config.pattern.is_empty() {
+    let patterns = effective_patterns(&config);
+    if patterns.is_empty() || patterns.iter().any(|pattern| pattern.is_empty()) {
         return Err(anyhow!("native search requires a non-empty pattern"));
     }
 
     let inputs = split_search_inputs(&config)?;
     let mut effective_config = config;
+    effective_config.read_stdin |= inputs.read_stdin;
     effective_config.track_binary_match_paths |= effective_config.json || effective_config.ndjson;
     effective_config.count &= !(effective_config.json || effective_config.ndjson); // J-06
     effective_config.with_filename = should_print_with_filename(&effective_config, &inputs);
     let matcher = build_matcher(&effective_config)?;
     let mut stats = SearchStats::default();
+    let mut emitted_stream_output = false;
 
-    if !inputs.files.is_empty() {
-        let file_stats = run_native_search_files(&effective_config, &matcher, inputs.files)?;
+    if effective_config.read_stdin {
+        let stdin_stats = run_native_search_stdin(
+            &effective_config,
+            &matcher,
+            io::stdin().lock(),
+            &mut emitted_stream_output,
+        )?;
+        merge_search_stats(&mut stats, stdin_stats);
+    }
+
+    if !inputs.files.is_empty()
+        && !(effective_config.quiet && (stats.matched_files > 0 || stats.binary_match_files > 0))
+    {
+        let file_stats = run_native_search_files_with_stream_state(
+            &effective_config,
+            &matcher,
+            inputs.files,
+            &mut emitted_stream_output,
+        )?;
         merge_search_stats(&mut stats, file_stats);
     }
 
@@ -1012,7 +1101,7 @@ pub fn run_native_search(config: NativeSearchConfig) -> Result<SearchStats> {
 
     if effective_config.json {
         emit_json_matches(&effective_config, &stats)?;
-    } else if effective_config.ndjson && stats.binary_match_files > 0 {
+    } else if effective_config.ndjson && should_emit_ndjson_summary(&effective_config, &stats) {
         emit_ndjson_binary_summary(&effective_config, &stats)?;
     }
 
@@ -1093,6 +1182,8 @@ fn supports_native_fixed_multi_pattern_search(
     patterns: &[String],
 ) -> bool {
     patterns.len() > 1
+        && !config.read_stdin
+        && !config.paths.iter().any(|path| path == Path::new("-"))
         && config.fixed_strings
         && !patterns.iter().any(|pattern| pattern.is_empty())
         && !config.ignore_case
@@ -1184,13 +1275,98 @@ fn collect_fixed_multi_pattern_line_matches(
     });
 }
 
+fn record_single_source_search_result(
+    config: &NativeSearchConfig,
+    source_path: &Path,
+    file_result: FileSearchResult,
+    stats: &mut SearchStats,
+    emitted_stream_output: &mut bool,
+) -> Result<bool> {
+    let FileSearchResult {
+        matches,
+        match_count,
+        binary_detected,
+        binary_match_detected,
+        binary_byte_offset,
+        ..
+    } = file_result;
+
+    stats.searched_files += 1;
+    if binary_detected {
+        stats.skipped_binary_files += 1;
+        if binary_match_detected {
+            emit_binary_match_warning(
+                &config.output_target,
+                source_path,
+                binary_byte_offset,
+                config.json || config.ndjson || config.quiet,
+                config.with_filename,
+            )?;
+            stats.binary_match_files += 1;
+            if config.track_binary_match_paths {
+                stats.binary_match_paths.push(source_path.to_path_buf());
+            }
+        }
+        return Ok(config.quiet && binary_match_detected);
+    }
+
+    if match_count > 0 {
+        stats.matched_files += 1;
+        stats.total_matches += match_count;
+        if !matches.is_empty() {
+            stats.matches.extend(matches);
+        }
+        if !config.json && !config.ndjson && !config.count && !config.quiet {
+            *emitted_stream_output = true;
+        }
+    }
+
+    if config.quiet && (match_count > 0 || binary_match_detected) {
+        return Ok(true);
+    }
+
+    if config.count && !config.json && !config.ndjson && !config.quiet {
+        emit_count_output_from_matches(config, source_path, match_count)?;
+    }
+
+    Ok(false)
+}
+
+fn run_native_search_stdin<R: io::Read>(
+    config: &NativeSearchConfig,
+    matcher: &RegexMatcher,
+    reader: R,
+    emitted_stream_output: &mut bool,
+) -> Result<SearchStats> {
+    let mut stats = SearchStats::default();
+    let stdin_path = Path::new("<stdin>");
+    let stdin_result = search_stdin_reader(config, matcher, reader)?;
+    let _ = record_single_source_search_result(
+        config,
+        stdin_path,
+        stdin_result,
+        &mut stats,
+        emitted_stream_output,
+    )?;
+    Ok(stats)
+}
+
 fn run_native_search_files(
     config: &NativeSearchConfig,
     matcher: &RegexMatcher,
     files: Vec<PathBuf>,
 ) -> Result<SearchStats> {
-    let mut stats = SearchStats::default();
     let mut emitted_stream_output = false;
+    run_native_search_files_with_stream_state(config, matcher, files, &mut emitted_stream_output)
+}
+
+fn run_native_search_files_with_stream_state(
+    config: &NativeSearchConfig,
+    matcher: &RegexMatcher,
+    files: Vec<PathBuf>,
+    emitted_stream_output: &mut bool,
+) -> Result<SearchStats> {
+    let mut stats = SearchStats::default();
     let buffer_standard_context_output = !config.json
         && !config.ndjson
         && !config.count
@@ -1206,10 +1382,10 @@ fn run_native_search_files(
                 &buffered_config,
                 matcher,
                 &file_path,
-                !emitted_stream_output,
+                !*emitted_stream_output,
             )?;
             if file_result.match_count > 0 {
-                if emitted_stream_output {
+                if *emitted_stream_output {
                     config.output_target.write_all(b"--\n")?;
                 }
                 let bytes = buffer
@@ -1230,58 +1406,17 @@ fn run_native_search_files(
         } else if config.quiet {
             search_file(config, matcher, &file_path)?
         } else {
-            search_file_streaming_standard(config, matcher, &file_path, !emitted_stream_output)?
+            search_file_streaming_standard(config, matcher, &file_path, !*emitted_stream_output)?
         };
 
-        let FileSearchResult {
-            matches,
-            match_count,
-            binary_detected,
-            binary_match_detected,
-            binary_byte_offset,
-            ..
-        } = file_result;
-
-        stats.searched_files += 1;
-        if binary_detected {
-            stats.skipped_binary_files += 1;
-            if binary_match_detected {
-                emit_binary_match_warning(
-                    &config.output_target,
-                    &file_path,
-                    binary_byte_offset,
-                    config.json || config.ndjson,
-                    config.with_filename,
-                )?;
-                stats.binary_match_files += 1;
-                if config.track_binary_match_paths {
-                    stats.binary_match_paths.push(file_path.clone());
-                }
-            }
-            continue;
-        }
-
-        if match_count > 0 {
-            stats.matched_files += 1;
-            stats.total_matches += match_count;
-            if !matches.is_empty() {
-                stats.matches.extend(matches);
-            }
-            if !config.json && !config.ndjson && !config.count && !config.quiet {
-                emitted_stream_output = true;
-            }
-        }
-
-        if config.quiet && (match_count > 0 || binary_match_detected) {
+        if record_single_source_search_result(
+            config,
+            &file_path,
+            file_result,
+            &mut stats,
+            emitted_stream_output,
+        )? {
             break;
-        }
-
-        if config.json || config.ndjson || (!config.count && !config.quiet) {
-            continue;
-        }
-
-        if config.count {
-            emit_count_output_from_matches(config, &file_path, match_count)?;
         }
     }
 
@@ -1293,7 +1428,8 @@ mod walk;
 use output::*;
 use walk::*;
 pub use walk::{
-    effective_ignore_case, native_search_pattern_compiles, smart_case_pattern_is_case_insensitive,
+    effective_ignore_case, effective_ignore_case_many, native_search_pattern_compiles,
+    smart_case_pattern_is_case_insensitive,
 };
 
 #[cfg(test)]

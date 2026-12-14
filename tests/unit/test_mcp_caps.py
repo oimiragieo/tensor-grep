@@ -272,6 +272,7 @@ def test_mcp_ast_search_bounds_the_directory_walk_instead_of_scanning_everything
         pipeline.selected_backend_reason = "ast_grep_json"
         pipeline.selected_gpu_device_ids = []
         pipeline.selected_gpu_chunk_plan_mb = []
+        mock_scanner.return_value.scan_truncated = False
         mock_scanner.return_value.walk.return_value = ["a.py", "b.py", "c.py", "d.py", "e.py"]
 
         out = mcp_server.tg_ast_search("def $A():", "python", ".", max_repo_files=2)
@@ -307,6 +308,7 @@ def test_mcp_ast_search_reports_no_cap_hit_when_under_the_limit(
         pipeline.selected_backend_reason = "ast_grep_json"
         pipeline.selected_gpu_device_ids = []
         pipeline.selected_gpu_chunk_plan_mb = []
+        mock_scanner.return_value.scan_truncated = False
         mock_scanner.return_value.walk.return_value = ["a.py", "b.py"]
 
         out = mcp_server.tg_ast_search("def $A():", "python", ".", max_repo_files=512)

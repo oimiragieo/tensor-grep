@@ -1,14 +1,13 @@
+use super::orchestrator::read_confined_yaml_under_root;
 use super::ProjectDataV6;
+use anyhow::Result;
 use std::collections::HashSet;
-use std::fs;
 use std::path::Path;
 
-pub(super) fn empty_rule_ids(data: &ProjectDataV6) -> HashSet<String> {
+pub(super) fn empty_rule_ids(root_dir: &Path, data: &ProjectDataV6) -> Result<HashSet<String>> {
     let mut ids = HashSet::new();
     for path in data.validation_metadata.rule_files.keys() {
-        let Ok(content) = fs::read_to_string(path) else {
-            continue;
-        };
+        let (content, _, _) = read_confined_yaml_under_root(root_dir, Path::new(path))?;
         let Ok(mut payload) = serde_yaml::from_str::<serde_yaml::Value>(&content) else {
             continue;
         };
@@ -50,5 +49,5 @@ pub(super) fn empty_rule_ids(data: &ProjectDataV6) -> HashSet<String> {
             ids.insert(id);
         }
     }
-    ids
+    Ok(ids)
 }

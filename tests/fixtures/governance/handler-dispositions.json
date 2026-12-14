@@ -161,7 +161,7 @@
   },
   {
     "module": "cli/mcp/query.py",
-    "lineno": 260,
+    "lineno": 342,
     "enclosing_symbol": "tg_find",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -171,7 +171,7 @@
   },
   {
     "module": "cli/mcp/query.py",
-    "lineno": 521,
+    "lineno": 650,
     "enclosing_symbol": "tg_search",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -191,7 +191,7 @@
   },
   {
     "module": "cli/mcp/ast_query.py",
-    "lineno": 577,
+    "lineno": 867,
     "enclosing_symbol": "tg_classify_logs",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -271,7 +271,7 @@
   },
   {
     "module": "cli/mcp/query.py",
-    "lineno": 1233,
+    "lineno": 1434,
     "enclosing_symbol": "tg_query",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -661,7 +661,7 @@
   },
   {
     "module": "cli/doctor_report.py",
-    "lineno": 1436,
+    "lineno": 1421,
     "enclosing_symbol": "_doctor_ast_cache_status",
     "handler_index_within_symbol": 0,
     "category": "SILENT-SWALLOW",
@@ -671,7 +671,7 @@
   },
   {
     "module": "cli/doctor_report.py",
-    "lineno": 1473,
+    "lineno": 1460,
     "enclosing_symbol": "_doctor_resident_worker_status",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1311,7 +1311,7 @@
   },
   {
     "module": "backends/ast_backend.py",
-    "lineno": 674,
+    "lineno": 754,
     "enclosing_symbol": "_get_parser",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1321,7 +1321,7 @@
   },
   {
     "module": "backends/ast_backend.py",
-    "lineno": 816,
+    "lineno": 953,
     "enclosing_symbol": "search",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1391,71 +1391,71 @@
   },
   {
     "module": "backends/cudf_backend.py",
-    "lineno": 71,
+    "lineno": 125,
     "enclosing_symbol": "_process_chunk_on_device",
     "handler_index_within_symbol": 0,
     "category": "LOGGED-DEGRADE",
-    "evidence": "src/tensor_grep/backends/cudf_backend.py:71-74 logs debug on device-specific reinit failure and falls back to default reinit.",
+    "evidence": "src/tensor_grep/backends/cudf_backend.py:125-134 logs debug on device-specific reinit failure and falls back to default reinit (and fails closed when configure_env=False).",
     "reason": "RMM per-device pool init failure falls back to default pool with logger.debug disclosure.",
     "hardened_in": "HANDLER-CENSUS-W2-b"
   },
   {
     "module": "backends/cudf_backend.py",
-    "lineno": 79,
+    "lineno": 137,
     "enclosing_symbol": "_process_chunk_on_device",
     "handler_index_within_symbol": 1,
     "category": "LOGGED-DEGRADE",
-    "evidence": "src/tensor_grep/backends/cudf_backend.py:79-80 logs warning on default reinit failure before cudf.read_text allocation.",
+    "evidence": "src/tensor_grep/backends/cudf_backend.py:137-138 logs warning on default reinit failure before cudf.read_text allocation.",
     "reason": "RMM default pool init failure logs warning and degrades to unmanaged pool allocator.",
     "hardened_in": "HANDLER-CENSUS-W2-b"
   },
   {
     "module": "backends/cudf_backend.py",
-    "lineno": 150,
+    "lineno": 214,
     "enclosing_symbol": "_device_context",
     "handler_index_within_symbol": 0,
     "category": "LOGGED-DEGRADE",
-    "evidence": "src/tensor_grep/backends/cudf_backend.py:152-155 logs debug and returns contextlib.nullcontext() when compute_capability check fails.",
+    "evidence": "src/tensor_grep/backends/cudf_backend.py:214-222 logs debug and returns contextlib.nullcontext() when compute_capability check fails (unless strict=True).",
     "reason": "CuPy device capability probe failure logs debug disclosure and returns nullcontext.",
     "hardened_in": "HANDLER-CENSUS-W2-b"
   },
   {
     "module": "backends/cudf_backend.py",
-    "lineno": 235,
+    "lineno": 303,
     "enclosing_symbol": "is_available",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
-    "evidence": "src/tensor_grep/backends/cudf_backend.py:237-238 catches Exception on import/allocation probe and returns False.",
+    "evidence": "src/tensor_grep/backends/cudf_backend.py:303-304 catches Exception on import/allocation probe and returns False.",
     "reason": "CuDF device and series allocation probe fail-closed returning False.",
     "hardened_in": null
   },
   {
     "module": "backends/cudf_backend.py",
-    "lineno": 338,
+    "lineno": 410,
     "enclosing_symbol": "search",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
-    "evidence": "src/tensor_grep/backends/cudf_backend.py:340-341 re-raises 'raise BackendExecutionError(f\"CuDFBackend failed: {exc}\") from exc'.",
+    "evidence": "src/tensor_grep/backends/cudf_backend.py:410-411 re-raises 'raise BackendExecutionError(f\"CuDFBackend failed: {exc}\") from exc'.",
     "reason": "CuDF search entry point fail-closed re-raising BackendExecutionError for uncaught engine failures.",
     "hardened_in": null
   },
   {
     "module": "backends/cudf_backend.py",
-    "lineno": 441,
+    "lineno": 513,
     "enclosing_symbol": "_search_uncapped",
     "handler_index_within_symbol": 0,
     "category": "LOGGED-DEGRADE",
-    "evidence": "src/tensor_grep/backends/cudf_backend.py:442-446 logs warning and falls back to self._read_text_series(file_path).",
+    "evidence": "src/tensor_grep/backends/cudf_backend.py:513-517 logs warning and falls back to self._read_text_series(file_path).",
     "reason": "Zero-copy Rust bridge failure logs warning and degrades to native cudf.read_text fallback.",
     "hardened_in": null
   },
   {
     "module": "backends/cudf_backend.py",
-    "lineno": 587,
+    "lineno": 661,
     "enclosing_symbol": "_search_uncapped",
     "handler_index_within_symbol": 1,
     "category": "LOGGED-DEGRADE",
-    "evidence": "src/tensor_grep/backends/cudf_backend.py:588-592 logs warning on chunked processing error and continues to process pool fallback.",
+    "evidence": "src/tensor_grep/backends/cudf_backend.py:661-665 logs warning on chunked processing error and continues to process pool fallback.",
     "reason": "Chunked PyArrow/cuDF processing failure logs warning and falls back to process pool.",
     "hardened_in": null
   },
@@ -1561,7 +1561,7 @@
   },
   {
     "module": "backends/cybert_backend.py",
-    "lineno": 333,
+    "lineno": 354,
     "enclosing_symbol": "_classify_impl",
     "handler_index_within_symbol": 0,
     "category": "LOGGED-DEGRADE",
@@ -1571,7 +1571,7 @@
   },
   {
     "module": "backends/cybert_backend.py",
-    "lineno": 355,
+    "lineno": 382,
     "enclosing_symbol": "_classify_impl",
     "handler_index_within_symbol": 1,
     "category": "LOGGED-DEGRADE",
@@ -1581,7 +1581,7 @@
   },
   {
     "module": "backends/cybert_backend.py",
-    "lineno": 377,
+    "lineno": 404,
     "enclosing_symbol": "_classify_impl",
     "handler_index_within_symbol": 2,
     "category": "LOGGED-DEGRADE",
@@ -1591,7 +1591,7 @@
   },
   {
     "module": "backends/cybert_backend.py",
-    "lineno": 385,
+    "lineno": 412,
     "enclosing_symbol": "_classify_impl",
     "handler_index_within_symbol": 3,
     "category": "LOGGED-DEGRADE",
@@ -1701,7 +1701,7 @@
   },
   {
     "module": "cli/mcp/query.py",
-    "lineno": 263,
+    "lineno": 394,
     "enclosing_symbol": "tg_find",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1711,7 +1711,7 @@
   },
   {
     "module": "cli/mcp/query.py",
-    "lineno": 526,
+    "lineno": 702,
     "enclosing_symbol": "tg_search",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1731,7 +1731,7 @@
   },
   {
     "module": "cli/mcp/ast_query.py",
-    "lineno": 591,
+    "lineno": 880,
     "enclosing_symbol": "tg_classify_logs",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1781,7 +1781,7 @@
   },
   {
     "module": "cli/mcp/query.py",
-    "lineno": 1336,
+    "lineno": 1438,
     "enclosing_symbol": "tg_query",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2601,7 +2601,7 @@
   },
   {
     "module": "sidecar.py",
-    "lineno": 160,
+    "lineno": 163,
     "enclosing_symbol": "_classify_lines_with_metadata",
     "handler_index_within_symbol": 0,
     "category": "LOGGED-DEGRADE",
@@ -2611,7 +2611,7 @@
   },
   {
     "module": "sidecar.py",
-    "lineno": 530,
+    "lineno": 537,
     "enclosing_symbol": "_gpu_search",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2621,7 +2621,7 @@
   },
   {
     "module": "sidecar.py",
-    "lineno": 601,
+    "lineno": 608,
     "enclosing_symbol": "main",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2671,7 +2671,7 @@
   },
   {
     "module": "cli/evidence_receipt.py",
-    "lineno": 622,
+    "lineno": 633,
     "enclosing_symbol": "_blast_radius_block_recomputed",
     "handler_index_within_symbol": 0,
     "category": "LOGGED-DEGRADE",
@@ -2691,7 +2691,7 @@
   },
   {
     "module": "cli/session_store.py",
-    "lineno": 1035,
+    "lineno": 1099,
     "enclosing_symbol": "refresh_session",
     "handler_index_within_symbol": 0,
     "category": "LOGGED-DEGRADE",
@@ -2851,7 +2851,7 @@
   },
   {
     "module": "cli/lsp_server.py",
-    "lineno": 324,
+    "lineno": 365,
     "enclosing_symbol": "_invalidate_repo_map_cache",
     "handler_index_within_symbol": 0,
     "category": "SILENT-SWALLOW",
@@ -2861,17 +2861,7 @@
   },
   {
     "module": "cli/lsp_server.py",
-    "lineno": 610,
-    "enclosing_symbol": "_location_from_external_payload",
-    "handler_index_within_symbol": 0,
-    "category": "SILENT-SWALLOW",
-    "evidence": "except Exception around building a Location from an external provider payload (missing range/start/end keys, non-numeric line/character, non-dict members): any failure returns None and the callers (workspace/symbol, definition, references result loops) skip that entry. Nothing is logged or counted.",
-    "reason": "A malformed provider entry is dropped without trace, so the client receives a list that silently omits it and cannot tell. In lsp mode a list whose entries were all dropped is empty and falls back to the native locations (external_locations or native_locations) with no marker that the provider answer was discarded; hybrid mode merges native results in. The values are read-only navigation results: this helper is not on the rename/WorkspaceEdit path, no URI from it is forwarded as an edit target, and no resource is held. Residual: a provider that sends one bad field per location makes tg present native-only results as the provider's.",
-    "hardened_in": null
-  },
-  {
-    "module": "cli/lsp_server.py",
-    "lineno": 719,
+    "lineno": 709,
     "enclosing_symbol": "_resolve_workspace_root",
     "handler_index_within_symbol": 0,
     "category": "SILENT-SWALLOW",
@@ -2881,7 +2871,7 @@
   },
   {
     "module": "cli/lsp_server.py",
-    "lineno": 724,
+    "lineno": 714,
     "enclosing_symbol": "_resolve_workspace_root",
     "handler_index_within_symbol": 1,
     "category": "SILENT-SWALLOW",
@@ -2891,7 +2881,7 @@
   },
   {
     "module": "cli/lsp_server.py",
-    "lineno": 729,
+    "lineno": 719,
     "enclosing_symbol": "_resolve_workspace_root",
     "handler_index_within_symbol": 2,
     "category": "SILENT-SWALLOW",
@@ -2901,7 +2891,7 @@
   },
   {
     "module": "cli/lsp_server.py",
-    "lineno": 973,
+    "lineno": 1012,
     "enclosing_symbol": "_workspace_edit_for_symbol",
     "handler_index_within_symbol": 0,
     "category": "SILENT-SWALLOW",
@@ -2911,7 +2901,7 @@
   },
   {
     "module": "cli/lsp_server.py",
-    "lineno": 1066,
+    "lineno": 1089,
     "enclosing_symbol": "did_close",
     "handler_index_within_symbol": 0,
     "category": "SILENT-SWALLOW",
@@ -2921,7 +2911,7 @@
   },
   {
     "module": "cli/lsp_server.py",
-    "lineno": 1071,
+    "lineno": 1094,
     "enclosing_symbol": "did_close",
     "handler_index_within_symbol": 1,
     "category": "SILENT-SWALLOW",
@@ -2931,7 +2921,7 @@
   },
   {
     "module": "cli/lsp_external_provider.py",
-    "lineno": 566,
+    "lineno": 574,
     "enclosing_symbol": "_start_locked",
     "handler_index_within_symbol": 0,
     "category": "SILENT-SWALLOW",
@@ -2941,7 +2931,7 @@
   },
   {
     "module": "cli/lsp_external_provider.py",
-    "lineno": 622,
+    "lineno": 630,
     "enclosing_symbol": "_graceful_shutdown_for_stop",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2951,7 +2941,7 @@
   },
   {
     "module": "cli/lsp_external_provider.py",
-    "lineno": 651,
+    "lineno": 659,
     "enclosing_symbol": "_request_shutdown_for_stop",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2961,7 +2951,7 @@
   },
   {
     "module": "cli/lsp_external_provider.py",
-    "lineno": 836,
+    "lineno": 844,
     "enclosing_symbol": "_notify_document_closed",
     "handler_index_within_symbol": 0,
     "category": "SILENT-SWALLOW",
@@ -2971,7 +2961,7 @@
   },
   {
     "module": "cli/lsp_external_provider.py",
-    "lineno": 1032,
+    "lineno": 1040,
     "enclosing_symbol": "_handle_server_request",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2981,7 +2971,7 @@
   },
   {
     "module": "cli/lsp_external_provider.py",
-    "lineno": 1038,
+    "lineno": 1046,
     "enclosing_symbol": "_handle_server_request",
     "handler_index_within_symbol": 1,
     "category": "SILENT-SWALLOW",
@@ -2991,7 +2981,7 @@
   },
   {
     "module": "cli/lsp_external_provider.py",
-    "lineno": 1075,
+    "lineno": 1083,
     "enclosing_symbol": "_reader_loop",
     "handler_index_within_symbol": 0,
     "category": "LOGGED-DEGRADE",
@@ -3011,7 +3001,7 @@
   },
   {
     "module": "cli/lsp_external_provider.py",
-    "lineno": 1173,
+    "lineno": 1181,
     "enclosing_symbol": "_stderr_loop",
     "handler_index_within_symbol": 0,
     "category": "SILENT-SWALLOW",
@@ -3261,7 +3251,7 @@
   },
   {
     "module": "cli/mcp/query.py",
-    "lineno": 280,
+    "lineno": 474,
     "enclosing_symbol": "tg_find",
     "handler_index_within_symbol": 2,
     "category": "INTENTIONAL-BOUNDARY",
@@ -3271,7 +3261,7 @@
   },
   {
     "module": "cli/mcp/query.py",
-    "lineno": 586,
+    "lineno": 1134,
     "enclosing_symbol": "tg_search",
     "handler_index_within_symbol": 2,
     "category": "INTENTIONAL-BOUNDARY",
@@ -3281,7 +3271,7 @@
   },
   {
     "module": "cli/mcp/query.py",
-    "lineno": 589,
+    "lineno": 1136,
     "enclosing_symbol": "tg_search",
     "handler_index_within_symbol": 3,
     "category": "INTENTIONAL-BOUNDARY",

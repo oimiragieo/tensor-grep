@@ -179,10 +179,20 @@ def compact_final_batch_response(
     if isinstance(payload, dict):
         from tensor_grep.cli.mcp_compact import compact_mcp_json_result
 
+        original_canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
         compacted = json.loads(
-            compact_mcp_json_result(json.dumps(payload), max_bytes=max(128, max_bytes))
+            compact_mcp_json_result(original_canonical, max_bytes=max(128, max_bytes))
         )
         final_slot["result"] = compacted
+        compacted_canonical = json.dumps(compacted, sort_keys=True, separators=(",", ":"))
+        if isinstance(compacted, dict) and (
+            compacted.get("compact_truncated") is True
+            or compacted.get("truncated") is True
+            or compacted.get("output_truncated") is True
+            or compacted.get("result_incomplete") is True
+            or compacted_canonical != original_canonical
+        ):
+            final_slot["result_incomplete"] = True
     elif isinstance(payload, str):
         encoded = payload.encode("utf-8")
         if len(encoded) > max_bytes:

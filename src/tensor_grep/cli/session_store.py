@@ -177,6 +177,7 @@ from tensor_grep.core.config import configured_positive_int
 from tensor_grep.io.confined import (
     pin_confined_directory,
     prepare_directory,
+    stat_confined,
     unlink_confined,
     unlink_confined_at,
 )
@@ -272,6 +273,7 @@ class SessionStaleError(RuntimeError):
 class _SessionServeCacheEntry:
     payload: dict[str, Any]
     size_bytes: int
+    file_identity: tuple[int, int, int, int, int] | None = None
 
 
 _configured_positive_int = configured_positive_int
@@ -298,6 +300,7 @@ class _SessionServeCache:
         )
         self._entries: OrderedDict[tuple[str, str], _SessionServeCacheEntry] = OrderedDict()
         self._size_bytes = 0
+        self._mutation_epoch = 0
         self._hits = 0
         self._misses = 0
         self._refreshes = 0
@@ -305,6 +308,33 @@ class _SessionServeCache:
 
     def _key(self, session_id: str, path: str) -> tuple[str, str]:
         return (str(_session_root_for_payload(session_id, path)), session_id)
+
+    def _insert_locked(
+        self,
+        key: tuple[str, str],
+        payload: dict[str, Any],
+        *,
+        file_identity: tuple[int, int, int, int, int] | None = None,
+    ) -> dict[str, Any]:
+        previous = self._entries.pop(key, None)
+        if previous is not None:
+            self._size_bytes -= previous.size_bytes
+
+        entry = _SessionServeCacheEntry(
+            payload=payload,
+            size_bytes=_json_size_bytes(payload),
+            file_identity=file_identity,
+        )
+        if entry.size_bytes > self._max_size_bytes:
+            return payload
+        self._entries[key] = entry
+        self._size_bytes += entry.size_bytes
+
+        while len(self._entries) > self._max_entries or self._size_bytes > self._max_size_bytes:
+            _, evicted = self._entries.popitem(last=False)
+            self._size_bytes -= evicted.size_bytes
+
+        return payload
 
     def get(self, session_id: str, path: str) -> dict[str, Any] | None:
         key = self._key(session_id, path)
@@ -320,36 +350,66 @@ class _SessionServeCache:
     def put(self, session_id: str, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         key = self._key(session_id, path)
         with self._lock:
+            self._mutation_epoch += 1
+            file_identity = _session_payload_identity(Path(key[0]), session_id)
+            return self._insert_locked(key, payload, file_identity=file_identity)
+
+    def evict(self, session_id: str, path: str) -> None:
+        key = self._key(session_id, path)
+        with self._lock:
+            self._mutation_epoch += 1
             previous = self._entries.pop(key, None)
             if previous is not None:
                 self._size_bytes -= previous.size_bytes
 
-            entry = _SessionServeCacheEntry(
-                payload=payload,
-                size_bytes=_json_size_bytes(payload),
-            )
-            if entry.size_bytes > self._max_size_bytes:
+    def _put_if_epoch(
+        self,
+        key: tuple[str, str],
+        payload: dict[str, Any],
+        expected_epoch: int,
+        *,
+        file_identity: tuple[int, int, int, int, int] | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            if self._mutation_epoch != expected_epoch:
                 return payload
-            self._entries[key] = entry
-            self._size_bytes += entry.size_bytes
+            return self._insert_locked(key, payload, file_identity=file_identity)
 
-            while len(self._entries) > self._max_entries or self._size_bytes > self._max_size_bytes:
-                _, evicted = self._entries.popitem(last=False)
-                self._size_bytes -= evicted.size_bytes
+    def _load_validated(self, session_id: str, path: str) -> tuple[dict[str, Any], str]:
+        key = self._key(session_id, path)
+        root = Path(key[0])
+        with self._lock:
+            entry = self._entries.get(key)
+            current_identity = _session_payload_identity(root, session_id)
+            if (
+                entry is not None
+                and entry.file_identity is not None
+                and current_identity is not None
+                and entry.file_identity == current_identity
+            ):
+                self._entries.move_to_end(key)
+                self._hits += 1
+                return entry.payload, "hit"
+            if entry is not None:
+                self._entries.pop(key)
+                self._size_bytes -= entry.size_bytes
+                self._mutation_epoch += 1
+            self._misses += 1
+            observed_epoch = self._mutation_epoch
 
-            return payload
+        identity_before = _session_payload_identity(root, session_id)
+        payload = get_session(session_id, path)
+        identity_after = _session_payload_identity(root, session_id)
+        if identity_before is not None and identity_before == identity_after:
+            payload = self._put_if_epoch(key, payload, observed_epoch, file_identity=identity_after)
+        return payload, "miss"
 
     def load(self, session_id: str, path: str) -> dict[str, Any]:
-        cached = self.get(session_id, path)
-        if cached is not None:
-            return cached
-        return self.put(session_id, path, get_session(session_id, path))
+        payload, _ = self._load_validated(session_id, path)
+        return payload
 
     def load_with_status(self, session_id: str, path: str) -> tuple[dict[str, Any], str]:
-        cached = self.get(session_id, path)
-        if cached is not None:
-            return cached, "hit"
-        return self.put(session_id, path, get_session(session_id, path)), "miss"
+        return self._load_validated(session_id, path)
 
     def record_refresh(self) -> None:
         with self._lock:
@@ -501,13 +561,10 @@ def _unlink_session_records(
     for dropped in records:
         try:
             _unlink_session_payload(
-                root,
-                _session_payload_path(root, dropped.session_id),
-                parent_fd=parent_fd,
+                root, _session_payload_path(root, dropped.session_id), parent_fd=parent_fd
             )
         except (OSError, ValueError):
-            # ValueError: a locally-tampered index record with a traversal-shaped id is refused.
-            pass
+            pass  # Unlink failure is durable via WAL tombstones; traversal ids are refused.
 
 
 def _unlink_session_payload(root: Path, path: Path, *, parent_fd: int | None = None) -> None:
@@ -947,6 +1004,10 @@ def open_session(
             dropped_records = [
                 existing for existing in candidates if existing.session_id not in retained_ids
             ]
+            if dropped_records:
+                _record_pruned_session_ids(
+                    root, [d.session_id for d in dropped_records], parent_fd=parent_fd
+                )
             _write_index(
                 root,
                 records,
@@ -995,6 +1056,11 @@ def refresh_session(
     # Invalidate process-local products before rederiving a session from current sources.
     _clear_all_source_caches()
     root = _resolve_root(Path(path))
+    try:
+        initial_records = _load_index(root)
+    except (OSError, ValueError):
+        initial_records = []
+    was_indexed_initially = any(record.session_id == session_id for record in initial_records)
     verified_existing = True
     try:
         existing = get_session(session_id, path)
@@ -1093,10 +1159,25 @@ def refresh_session(
     with index_lock(
         _index_path(root), deadline_monotonic=deadline_monotonic, root=root
     ) as parent_fd:
+        records = _load_index(root, parent_fd=parent_fd)
+        is_indexed_now = any(record.session_id == session_id for record in records)
+        try:
+            pruned_ids = _load_pruned_session_ids(root, parent_fd=parent_fd)
+        except (OSError, ValueError) as exc:
+            raise SessionStaleError(f"session pruned tombstones unreadable: {exc}") from exc
+        if not is_indexed_now and (was_indexed_initially or session_id in pruned_ids):
+            if payload_cache is not None:
+                payload_cache.evict(session_id, str(root))
+            raise FileNotFoundError(f"Session not found: {session_id}") from None
+
         # Preserve a concurrent prepare only from a still-authenticated session payload.
         current_on_disk = existing
         try:
             current_on_disk = read_session_payload(root, session_path, parent_fd=parent_fd)
+        except FileNotFoundError:
+            if payload_cache is not None:
+                payload_cache.evict(session_id, str(root))
+            raise FileNotFoundError(f"Session not found: {session_id}") from None
         except (OSError, SessionPayloadError):
             # Payload unreadable at this instant (e.g. mid-write elsewhere); fall back to
             # the pre-lock snapshot rather than failing the refresh outright.
@@ -1112,34 +1193,43 @@ def refresh_session(
             payload["last_prepare"] = _carry_last_prepare(carried, _snapshot_generation(snapshot))
         seal_session(payload, root)
         _write_session_json(root, session_path, payload, parent_fd=parent_fd)
-        if payload_cache is not None:
-            payload_cache.put(session_id, str(root), payload)
 
-        records = _load_index(root, parent_fd=parent_fd)
+        updated_record = SessionRecord(
+            version=_SESSION_VERSION,
+            session_id=session_id,
+            root=str(root),
+            created_at=created_at,
+            file_count=len(repo_map["files"]),
+            symbol_count=len(repo_map["symbols"]),
+        )
+        dropped_records: list[SessionRecord] = []
         for index, record in enumerate(records):
             if record.session_id == session_id:
-                records[index] = SessionRecord(
-                    version=_SESSION_VERSION,
-                    session_id=session_id,
-                    root=str(root),
-                    created_at=created_at,
-                    file_count=len(repo_map["files"]),
-                    symbol_count=len(repo_map["symbols"]),
-                )
+                records[index] = updated_record
                 break
         else:
-            records.insert(
-                0,
-                SessionRecord(
-                    version=_SESSION_VERSION,
-                    session_id=session_id,
-                    root=str(root),
-                    created_at=created_at,
-                    file_count=len(repo_map["files"]),
-                    symbol_count=len(repo_map["symbols"]),
-                ),
+            records.insert(0, updated_record)
+            candidates = list(records)
+            records = _prune_session_records(
+                root,
+                records,
+                preserve_id=session_id,
+                unlink_dropped=False,
+            )
+            retained_ids = {record.session_id for record in records}
+            dropped_records = [
+                record for record in candidates if record.session_id not in retained_ids
+            ]
+        if dropped_records:
+            _record_pruned_session_ids(
+                root, [d.session_id for d in dropped_records], parent_fd=parent_fd
             )
         _write_index(root, records, parent_fd=parent_fd)
+        _unlink_session_records(root, dropped_records, parent_fd=parent_fd)
+        if payload_cache is not None:
+            for dropped in dropped_records:
+                payload_cache.evict(dropped.session_id, str(root))
+            payload_cache.put(session_id, str(root), payload)
 
     return SessionRefreshResult(
         session_id=session_id,
@@ -1183,11 +1273,23 @@ def list_sessions_with_discovery(path: str = ".") -> tuple[list[SessionRecord], 
 
 def _get_session_unverified(session_id: str, path: str = ".") -> dict[str, Any]:
     root = _session_root_for_payload(session_id, path)
-    session_path = _session_payload_path(root, session_id)
-    if not session_path.exists():
-        raise FileNotFoundError(f"Session not found: {session_id}")
+    _session_payload_path(root, session_id)
+    raw_session_path = _sessions_dir(root) / f"{session_id}.json"
     try:
-        payload = read_session_payload(root, session_path)
+        pruned_ids = _load_pruned_session_ids(root)
+    except (OSError, ValueError) as exc:
+        raise SessionStaleError(f"session pruned tombstones unreadable: {exc}") from exc
+    if session_id in pruned_ids:
+        try:
+            indexed = any(r.session_id == session_id for r in _load_index(root))
+        except (OSError, ValueError):
+            indexed = False
+        if not indexed:
+            raise FileNotFoundError(f"Session not found: {session_id}")
+    try:
+        payload = read_session_payload(root, raw_session_path)
+    except FileNotFoundError:
+        raise FileNotFoundError(f"Session not found: {session_id}") from None
     except SessionPayloadError as exc:
         raise SessionStaleError(str(exc)) from exc
     # audit S9: verify the payload was written for the directory we loaded it from, so a
@@ -1217,6 +1319,94 @@ def get_session(session_id: str, path: str = ".") -> dict[str, Any]:
             "run tg session refresh before reuse (unsigned legacy sessions require refresh)"
         )
     return payload
+
+
+_PRUNED_FILE = "pruned.json"
+
+
+def _pruned_path(root: Path) -> Path:
+    return _sessions_dir(root) / _PRUNED_FILE
+
+
+def _load_pruned_session_ids(root: Path, *, parent_fd: int | None = None) -> set[str]:
+    try:
+        raw = read_confined(
+            root,
+            _pruned_path(root),
+            _SESSION_INDEX_MAX_BYTES,
+            require_single_link=True,
+            parent_fd=parent_fd,
+        )
+    except FileNotFoundError:
+        return set()
+    payload = json.loads(raw.decode("utf-8"))
+    if not isinstance(payload, list) or not all(isinstance(item, str) for item in payload):
+        raise ValueError("session pruned tombstones must be a JSON array of strings")
+    return set(payload)
+
+
+def _is_single_segment_session_id(session_id: str) -> bool:
+    if not session_id or session_id in {".", ".."} or os.sep in session_id:
+        return False
+    if os.altsep and os.altsep in session_id:
+        return False
+    candidate = Path(session_id)
+    return not candidate.is_absolute() and len(candidate.parts) == 1
+
+
+def _pruned_payload_still_present(
+    root: Path, sessions: Path, sid: str, *, parent_fd: int | None = None
+) -> bool:
+    try:
+        if parent_fd is not None:
+            os.stat(f"{sid}.json", dir_fd=parent_fd, follow_symlinks=False)
+        else:
+            stat_confined(root, sessions / f"{sid}.json")
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
+def _record_pruned_session_ids(
+    root: Path, pruned_ids: list[str], *, parent_fd: int | None = None
+) -> None:
+    existing = _load_pruned_session_ids(root, parent_fd=parent_fd)
+    sessions = _sessions_dir(root)
+    live_existing = [
+        sid
+        for sid in sorted(existing)
+        if _is_single_segment_session_id(sid)
+        and _pruned_payload_still_present(root, sessions, sid, parent_fd=parent_fd)
+    ]
+    merged = list(dict.fromkeys([*live_existing, *pruned_ids]))
+    if len(json.dumps(merged, indent=2).encode("utf-8")) > _SESSION_INDEX_MAX_BYTES:
+        raise OSError(
+            "session pruned tombstone log exceeds maximum size; clean up locked session payloads"
+        )
+    _write_session_json(root, _pruned_path(root), merged, parent_fd=parent_fd)
+
+
+def _session_payload_identity(root: Path, session_id: str) -> tuple[int, int, int, int, int] | None:
+    if not _is_single_segment_session_id(session_id):
+        return None
+    raw_path = _sessions_dir(root) / f"{session_id}.json"
+    try:
+        info = stat_confined(root, raw_path)
+        if session_id in _load_pruned_session_ids(root) and not any(
+            record.session_id == session_id for record in _load_index(root)
+        ):
+            return None
+    except (OSError, ValueError):
+        return None
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or (getattr(info, "st_file_attributes", 0) & 0x400)
+        or info.st_nlink > 1
+    ):
+        return None
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
 def _load_session_payload(

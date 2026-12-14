@@ -646,7 +646,7 @@ def _php_resolution_context(
                     method_owner_types.add(owner)
         elif node_type == "function_definition":
             name_field = node.child_by_field_name("name")
-            if name_field is not None and node_text(name_field) == symbol:
+            if name_field is not None and node_text(name_field).lower() == symbol.lower():
                 function_declared = True
 
         stack.extend(node.children)
@@ -1024,7 +1024,7 @@ def php_references_and_calls(
                 if (
                     function_field is not None
                     and function_field.type == "name"
-                    and _node_text(function_field) == symbol
+                    and _node_text(function_field).lower() == symbol.lower()
                 ):
                     claimed_node_ids.add((function_field.start_byte, function_field.end_byte))
                     _emit(

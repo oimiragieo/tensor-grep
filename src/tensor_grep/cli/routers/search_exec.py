@@ -226,7 +226,10 @@ def _execute_search_command(
 ) -> None:
     from tensor_grep.backends.base import BackendExecutionError, PassthroughExecutionError
     from tensor_grep.backends.ripgrep_backend import RipgrepBackend
-    from tensor_grep.io.directory_scanner import DirectoryScanner
+    from tensor_grep.io.directory_scanner import (
+        DirectoryScanner,
+        format_scanner_incompleteness,
+    )
 
     can_passthrough_rg = (
         not citations
@@ -402,8 +405,11 @@ def _execute_search_command(
     if files:
         if candidate_files_ordered:
             _write_path_list(candidate_files_ordered, use_nul=null)
-            sys.exit(0)
-        sys.exit(1)
+        disclosure = format_scanner_incompleteness(scanner)
+        if disclosure is not None:
+            sys.stderr.write(f"tg: {disclosure[1]}\n")
+            sys.exit(2)
+        sys.exit(0 if candidate_files_ordered else 1)
 
     tracer = None
     try:
@@ -568,63 +574,11 @@ def _execute_search_command(
         # already reports its own exit-2 soft error (see `RipgrepBackend.search`). Only set
         # this when nothing already flagged incompleteness (the deadline check above takes
         # precedence if it already fired -- first-cause-wins, matches `incomplete_reason`'s
-        # merge convention elsewhere).
-        #
-        # Deliberately a BARE attribute read, not `getattr(..., False)`: this is the ONLY
-        # signal on this branch (unlike `mcp_server.py`'s `scan_truncated` read, which ORs
-        # into an independently-computed `scan_capped` and exists to bool-coerce a MagicMock
-        # test double, not to survive a missing attribute) -- a silent `False` fallback here
-        # would resurrect exactly the fail-open silence this fix exists to close, just one
-        # layer up. `scanner` is always a real `DirectoryScanner` in production; a test double
-        # that doesn't carry these fields is a stale double that no longer matches the
-        # contract (fixed at its own definition, `test_cli_modes.py`'s `_FakeScanner`), not a
-        # reason to make the production code degrade silently.
-        if scanner.scan_truncated and not all_results.result_incomplete:
-            unreadable_count = scanner.unreadable_path_count
-            if scanner.scan_truncation_cause == "max-scan-entries":
-                all_results.incomplete_reason_class = "scan_limit"
-                all_results.incomplete_reason = (
-                    "directory scan exceeded its entry budget "
-                    f"({scanner.max_scan_entries} entries) and was stopped; returning partial "
-                    "results. Scope the search to a smaller path, or raise "
-                    "TG_DIR_SCAN_MAX_ENTRIES."
-                )
-                if unreadable_count:
-                    # The entry-cap cause unconditionally overwrote an earlier unreadable-path
-                    # cause (directory_scanner.py's own first-wins tracking only covers WHICH
-                    # cause is reported first, not this second, independent truncation
-                    # reaching the cap afterward) -- do not let the unreadable-path count go
-                    # unmentioned just because the cap also fired, or the reader gets the
-                    # WRONG-KNOB advice ("raise TG_DIR_SCAN_MAX_ENTRIES") with no hint that a
-                    # bigger budget won't fix the unreadable-path portion of the shortfall.
-                    all_results.incomplete_reason += (
-                        f" (the scan also skipped {unreadable_count} unreadable path(s) before "
-                        "hitting the cap; raising the entry budget will not make those "
-                        "readable)."
-                    )
-            elif scanner.scan_truncation_cause == "unreadable_path":
-                sample = ", ".join(scanner.unreadable_path_sample) or "an unreadable path"
-                all_results.incomplete_reason_class = "unreadable_path"
-                all_results.incomplete_reason = (
-                    f"directory scan skipped {unreadable_count} unreadable path(s) "
-                    f"(e.g. {sample}) and returned partial results. More budget will not fix "
-                    "this: the path(s) need to become readable, or scope the search away from "
-                    "them."
-                )
-            else:
-                # `scanner.scan_truncated=True` and `scan_truncation_cause` is neither
-                # `"max-scan-entries"` nor `"unreadable_path"` -- unreachable by construction
-                # today (`directory_scanner.py` only ever sets those two together with the
-                # flag), but fail LOUDLY here rather than silently mislabeling a future third
-                # cause (or a `None` cause) as `"unreadable_path"`. `incomplete_reason_class`
-                # is a documented closed vocabulary (docs/CONTRACTS.md); inventing an
-                # undocumented 5th value would be worse than crashing, since a crash at least
-                # forces the new cause to be classified deliberately instead of guessed.
-                raise AssertionError(
-                    "DirectoryScanner reported scan_truncated=True with an unrecognized "
-                    f"scan_truncation_cause={scanner.scan_truncation_cause!r}; add an explicit "
-                    "incomplete_reason_class mapping for this cause before shipping it."
-                )
+        # merge convention elsewhere). `format_scanner_incompleteness(scanner)` reads
+        # `scanner.scan_truncated`/etc. as BARE attributes so stale test doubles fail loudly.
+        disclosure = format_scanner_incompleteness(scanner)
+        if disclosure is not None and not all_results.result_incomplete:
+            all_results.incomplete_reason_class, all_results.incomplete_reason = disclosure
             all_results.result_incomplete = True
             sys.stderr.write(f"tg: {all_results.incomplete_reason}\n")
 

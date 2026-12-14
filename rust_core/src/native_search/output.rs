@@ -10,10 +10,14 @@ pub(super) fn search_file_collect_matches_with_searcher(
     let path_buf = path.to_path_buf();
     let mut matches = Vec::new();
     let mut sink = BinaryAwareSink::new(Bytes(|line_number, line| {
-        let trimmed_line = strip_native_line_terminator(line);
-        let rendered_bytes = render_matched_line_bytes(config, trimmed_line)
-            .map_err(sink_io_error)?
-            .into_owned();
+        let trimmed_line = strip_native_line_terminator_for_config(config, line);
+        let rendered_bytes = render_native_matched_line_bytes_with_matcher(
+            matcher,
+            config.replace.as_deref(),
+            trimmed_line,
+        )
+        .map_err(sink_io_error)?
+        .into_owned();
         matches.push(NativeSearchMatch {
             path: path_buf.clone(),
             line_number: Some(line_number),
@@ -25,7 +29,8 @@ pub(super) fn search_file_collect_matches_with_searcher(
 
     let binary_detected = sink.saw_binary();
     let binary_byte_offset = sink.binary_byte_offset();
-    let binary_match_detected = binary_file_matches_pattern(matcher, path, binary_detected)?;
+    let binary_match_detected =
+        binary_file_matches_pattern_with_config(config, matcher, path, binary_detected)?;
     if binary_detected {
         matches.clear();
     }
@@ -47,12 +52,16 @@ pub(super) fn search_file_ndjson_with_searcher(
 ) -> Result<FileSearchResult> {
     let mut matches = Vec::new();
     let path_buf = path.to_path_buf();
-    let search_path = display_search_path(&config.paths);
+    let search_path = display_search_path_for_config(config);
     let mut sink = BinaryAwareSink::new(Bytes(|line_number, line| {
-        let trimmed_line = strip_native_line_terminator(line);
-        let rendered_bytes = render_matched_line_bytes(config, trimmed_line)
-            .map_err(sink_io_error)?
-            .into_owned();
+        let trimmed_line = strip_native_line_terminator_for_config(config, line);
+        let rendered_bytes = render_native_matched_line_bytes_with_matcher(
+            matcher,
+            config.replace.as_deref(),
+            trimmed_line,
+        )
+        .map_err(sink_io_error)?
+        .into_owned();
         let matched = NativeSearchMatch {
             path: path_buf.clone(),
             line_number: Some(line_number),
@@ -71,7 +80,8 @@ pub(super) fn search_file_ndjson_with_searcher(
 
     let binary_detected = sink.saw_binary();
     let binary_byte_offset = sink.binary_byte_offset();
-    let binary_match_detected = binary_file_matches_pattern(matcher, path, binary_detected)?;
+    let binary_match_detected =
+        binary_file_matches_pattern_with_config(config, matcher, path, binary_detected)?;
     if binary_detected {
         matches.clear();
     } else {
@@ -94,7 +104,22 @@ pub(super) fn search_file_ndjson_with_searcher(
     })
 }
 
+#[cfg(test)]
 pub(super) fn search_file_count_with_searcher(
+    matcher: &RegexMatcher,
+    path: &Path,
+    searcher: &mut Searcher,
+) -> Result<FileSearchResult> {
+    search_file_count_with_config_and_searcher(
+        &NativeSearchConfig::default(),
+        matcher,
+        path,
+        searcher,
+    )
+}
+
+pub(super) fn search_file_count_with_config_and_searcher(
+    config: &NativeSearchConfig,
     matcher: &RegexMatcher,
     path: &Path,
     searcher: &mut Searcher,
@@ -114,7 +139,8 @@ pub(super) fn search_file_count_with_searcher(
 
     let binary_detected = sink.saw_binary();
     let binary_byte_offset = sink.binary_byte_offset();
-    let binary_match_detected = binary_file_matches_pattern(matcher, path, binary_detected)?;
+    let binary_match_detected =
+        binary_file_matches_pattern_with_config(config, matcher, path, binary_detected)?;
     if binary_detected {
         match_count = 0;
     }
@@ -184,15 +210,27 @@ pub(super) fn append_standard_match_bytes(
         write!(bytes, "{line_number}:")?;
     }
     bytes.extend_from_slice(text);
-    bytes.push(b'\n');
+    bytes.push(if config.null_data { b'\0' } else { b'\n' });
     Ok(())
 }
 
-pub(super) fn native_match_from_sink(path: &Path, mat: &SinkMatch<'_>) -> NativeSearchMatch {
+pub(super) fn native_match_from_sink(
+    path: &Path,
+    mat: &SinkMatch<'_>,
+    null_data: bool,
+) -> NativeSearchMatch {
+    let raw = if null_data {
+        mat.bytes()
+            .strip_suffix(b"\0")
+            .unwrap_or(mat.bytes())
+            .to_vec()
+    } else {
+        strip_native_line_terminator(mat.bytes()).to_vec()
+    };
     NativeSearchMatch {
         path: path.to_path_buf(),
         line_number: mat.line_number(),
-        raw: strip_native_line_terminator(mat.bytes()).to_vec(),
+        raw,
     }
 }
 
@@ -208,10 +246,14 @@ pub(super) fn emit_json_matches(config: &NativeSearchConfig, stats: &SearchStats
         *match_counts_by_file.entry(path).or_insert(0) += 1;
     }
     let matched_file_paths = match_counts_by_file.keys().cloned().collect::<Vec<_>>();
-    let (path_was_defaulted, scope_note) = defaulted_scope_fields(
-        config.path_was_implicit,
-        stats.total_matches.saturating_add(stats.binary_match_files),
-    );
+    let (path_was_defaulted, scope_note) = if config.read_stdin {
+        (None, None)
+    } else {
+        defaulted_scope_fields(
+            config.path_was_implicit,
+            stats.total_matches.saturating_add(stats.binary_match_files),
+        )
+    };
     let payload = NativeJsonOutput {
         version: JSON_OUTPUT_VERSION,
         routing_backend: config.routing_backend,
@@ -224,7 +266,7 @@ pub(super) fn emit_json_matches(config: &NativeSearchConfig, stats: &SearchStats
         native_gpu_unavailable: proof_fields.native_gpu_unavailable,
         not_gpu_proof_reason: proof_fields.not_gpu_proof_reason,
         query: &config.pattern,
-        path: display_search_path(&config.paths),
+        path: display_search_path_for_config(config),
         total_files: stats.matched_files,
         total_matches: stats.total_matches,
         binary_match_files: (stats.binary_match_files > 0).then_some(stats.binary_match_files),
@@ -322,10 +364,428 @@ pub(super) fn native_match_line_number(matched: &NativeSearchMatch) -> Result<us
     usize::try_from(line_number).context("native search line number overflowed usize")
 }
 
+pub(super) fn display_search_path_for_config(config: &NativeSearchConfig) -> String {
+    if config.paths.is_empty() && config.read_stdin {
+        "<stdin>".to_string()
+    } else {
+        display_search_path(&config.paths)
+    }
+}
+
 pub(super) fn display_search_path(paths: &[PathBuf]) -> String {
     paths
         .iter()
         .map(|path| path.display().to_string())
         .collect::<Vec<_>>()
         .join(",")
+}
+
+fn render_stdin_match(
+    config: &NativeSearchConfig,
+    matcher: &RegexMatcher,
+    stdin_path: &Path,
+    line_number: u64,
+    line: &[u8],
+) -> io::Result<NativeSearchMatch> {
+    let trimmed_line = strip_native_line_terminator_for_config(config, line);
+    let rendered_bytes = render_native_matched_line_bytes_with_matcher(
+        matcher,
+        config.replace.as_deref(),
+        trimmed_line,
+    )
+    .map_err(sink_io_error)?
+    .into_owned();
+    Ok(NativeSearchMatch {
+        path: stdin_path.to_path_buf(),
+        line_number: Some(line_number),
+        raw: rendered_bytes,
+    })
+}
+
+struct ProbeCapturingReader<R> {
+    inner: R,
+    captured: Vec<u8>,
+    max_capture_bytes: usize,
+}
+
+impl<R: io::Read> ProbeCapturingReader<R> {
+    fn new(inner: R, max_capture_bytes: usize) -> Self {
+        Self {
+            inner,
+            captured: Vec::new(),
+            max_capture_bytes,
+        }
+    }
+
+    fn into_inner(self) -> (R, Vec<u8>) {
+        (self.inner, self.captured)
+    }
+}
+
+impl<R: io::Read> io::Read for ProbeCapturingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 && self.captured.len() < self.max_capture_bytes {
+            let remaining = self.max_capture_bytes - self.captured.len();
+            let to_copy = n.min(remaining);
+            self.captured.extend_from_slice(&buf[..to_copy]);
+        }
+        Ok(n)
+    }
+}
+
+fn stdin_binary_match_detected<R: io::Read>(
+    config: &NativeSearchConfig,
+    matcher: &RegexMatcher,
+    capturing_reader: ProbeCapturingReader<R>,
+    binary_detected: bool,
+    matched_lines: usize,
+) -> Result<bool> {
+    if !binary_detected || config.text {
+        return Ok(false);
+    }
+    if matched_lines > 0 {
+        return Ok(true);
+    }
+    let max_probe_bytes = super::binary::MAX_BINARY_PROBE_BYTES as usize;
+    let capture_limit = max_probe_bytes.saturating_add(1);
+    let (inner, mut captured) = capturing_reader.into_inner();
+    let remaining = capture_limit.saturating_sub(captured.len());
+    if remaining > 0 {
+        inner
+            .take(remaining as u64)
+            .read_to_end(&mut captured)
+            .context("failed to read bounded binary stdin probe")?;
+    }
+    let has_more_after_limit = captured.len() > max_probe_bytes;
+    super::binary::binary_bytes_match_pattern_with_limit(
+        config,
+        matcher,
+        &captured,
+        has_more_after_limit,
+        max_probe_bytes,
+    )
+}
+
+pub(super) fn search_stdin_reader<R: io::Read>(
+    config: &NativeSearchConfig,
+    matcher: &RegexMatcher,
+    reader: R,
+) -> Result<FileSearchResult> {
+    let stdin_path = Path::new("<stdin>");
+    let capture_limit = if config.text || config.null_data {
+        0
+    } else {
+        (super::binary::MAX_BINARY_PROBE_BYTES as usize).saturating_add(1)
+    };
+    let mut capturing_reader = ProbeCapturingReader::new(reader, capture_limit);
+
+    if config.count {
+        let mut searcher = build_searcher(config, true);
+        let mut match_count = 0usize;
+        let mut sink = BinaryAwareSink::new(Bytes(|_, _| {
+            match_count = match_count.saturating_add(1);
+            Ok(true)
+        }));
+        searcher
+            .search_reader(matcher, &mut capturing_reader, &mut sink)
+            .context("native count output search failed for <stdin>")?;
+        let binary_detected = sink.saw_binary();
+        let binary_byte_offset = sink.binary_byte_offset();
+        let binary_match_detected = stdin_binary_match_detected(
+            config,
+            matcher,
+            capturing_reader,
+            binary_detected,
+            match_count,
+        )?;
+        if binary_detected {
+            match_count = 0;
+        }
+        return Ok(FileSearchResult {
+            matches: Vec::new(),
+            match_count,
+            binary_detected,
+            binary_match_detected,
+            binary_byte_offset,
+        });
+    }
+
+    if config.json || config.quiet || config.ndjson {
+        let mut searcher = build_searcher(config, true);
+        let mut matches = Vec::new();
+        let mut sink = BinaryAwareSink::new(Bytes(|line_number, line| {
+            matches.push(render_stdin_match(
+                config,
+                matcher,
+                stdin_path,
+                line_number,
+                line,
+            )?);
+            Ok(!config.quiet)
+        }));
+        searcher
+            .search_reader(matcher, &mut capturing_reader, &mut sink)
+            .context("native search failed for <stdin>")?;
+        let binary_detected = sink.saw_binary();
+        let binary_byte_offset = sink.binary_byte_offset();
+        let binary_match_detected = stdin_binary_match_detected(
+            config,
+            matcher,
+            capturing_reader,
+            binary_detected,
+            matches.len(),
+        )?;
+        if binary_detected {
+            matches.clear();
+        } else if config.ndjson {
+            let search_path = display_search_path_for_config(config);
+            for matched in &matches {
+                emit_ndjson_match(config, &search_path, matched)
+                    .context("failed to write native NDJSON output for <stdin>")?;
+            }
+        }
+        return Ok(FileSearchResult {
+            match_count: matches.len(),
+            matches,
+            binary_detected,
+            binary_match_detected,
+            binary_byte_offset,
+        });
+    }
+
+    if can_stream_plain_matches(config) {
+        let retain_matches = matches!(config.output_target, NativeOutputTarget::Buffer(_));
+        let mut matches = Vec::new();
+        let mut match_count = 0usize;
+        let mut pending_output = Vec::with_capacity(STREAMING_OUTPUT_FLUSH_BYTES);
+        let mut searcher = build_searcher(config, true);
+        let path_display = stdin_path.display().to_string();
+        let mut sink = BinaryAwareSink::new(Bytes(|line_number, line| {
+            let matched = render_stdin_match(config, matcher, stdin_path, line_number, line)?;
+            append_standard_match_bytes(
+                &mut pending_output,
+                config,
+                &path_display,
+                line_number,
+                &matched.raw,
+            )
+            .map_err(sink_io_error)?;
+            if pending_output.len() >= STREAMING_OUTPUT_FLUSH_BYTES {
+                config
+                    .output_target
+                    .write_all(&pending_output)
+                    .map_err(sink_io_error)?;
+                pending_output.clear();
+            }
+            match_count = match_count.saturating_add(1);
+            if retain_matches {
+                matches.push(matched);
+            }
+            Ok(true)
+        }));
+        searcher
+            .search_reader(matcher, &mut capturing_reader, &mut sink)
+            .context("native standard output search failed for <stdin>")?;
+        let binary_detected = sink.saw_binary();
+        let binary_byte_offset = sink.binary_byte_offset();
+        let binary_match_detected = stdin_binary_match_detected(
+            config,
+            matcher,
+            capturing_reader,
+            binary_detected,
+            match_count,
+        )?;
+        if binary_detected {
+            matches.clear();
+            match_count = 0;
+            pending_output.clear();
+        } else if !pending_output.is_empty() {
+            config.output_target.write_all(&pending_output)?;
+        }
+        return Ok(FileSearchResult {
+            matches,
+            match_count,
+            binary_detected,
+            binary_match_detected,
+            binary_byte_offset,
+        });
+    }
+
+    let retain_matches = matches!(config.output_target, NativeOutputTarget::Buffer(_));
+    let writer = AtomicLineWriter::new(config.output_target.clone());
+    let mut builder = StandardBuilder::new();
+    builder.path(config.with_filename);
+    builder.only_matching(config.only_matching);
+    if let Some(replace) = &config.replace {
+        builder.replacement(Some(replace.as_bytes().to_vec()));
+    }
+    let mut printer = builder.build_no_color(writer);
+    let mut searcher = build_searcher(config, config.line_number);
+    let mut sink = BinaryAwareSink::new(CollectingSink::new_with_retention(
+        printer.sink_with_path(matcher, stdin_path),
+        stdin_path.to_path_buf(),
+        config.null_data,
+        retain_matches,
+    ));
+    searcher
+        .search_reader(matcher, &mut capturing_reader, &mut sink)
+        .context("native standard output search failed for <stdin>")?;
+    let binary_detected = sink.saw_binary();
+    let binary_byte_offset = sink.binary_byte_offset();
+    let collecting = sink.into_inner();
+    let matched_lines = collecting.match_count();
+    let matches = collecting.into_matches();
+    printer.get_mut().get_mut().finish()?;
+    let binary_match_detected = stdin_binary_match_detected(
+        config,
+        matcher,
+        capturing_reader,
+        binary_detected,
+        matched_lines,
+    )?;
+    let (matches, match_count) = if binary_detected {
+        (Vec::new(), 0)
+    } else {
+        (matches, matched_lines)
+    };
+    Ok(FileSearchResult {
+        match_count,
+        matches,
+        binary_detected,
+        binary_match_detected,
+        binary_byte_offset,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[derive(Default)]
+    struct SpyWriter {
+        chunks: Vec<Vec<u8>>,
+    }
+
+    impl io::Write for SpyWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.chunks.push(buf.to_vec());
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn search_stdin_reader_flushes_plain_output_incrementally_above_64kib() {
+        let spy = Arc::new(Mutex::new(SpyWriter::default()));
+        let config = NativeSearchConfig {
+            pattern: "needle".to_string(),
+            read_stdin: true,
+            output_target: NativeOutputTarget::Writer(
+                Arc::clone(&spy) as Arc<Mutex<dyn io::Write + Send>>
+            ),
+            ..NativeSearchConfig::default()
+        };
+        let matcher = build_matcher(&config).unwrap();
+        let line = format!("needle {}\n", "x".repeat(120));
+        let input = line.repeat(1000).into_bytes();
+        assert!(input.len() > STREAMING_OUTPUT_FLUSH_BYTES);
+
+        let result = search_stdin_reader(&config, &matcher, Cursor::new(input)).unwrap();
+        assert_eq!(result.match_count, 1000);
+
+        let guard = spy.lock().unwrap();
+        assert!(
+            guard.chunks.len() > 1,
+            "expected incremental flushes (>1 write call), got {} write(s)",
+            guard.chunks.len()
+        );
+        let total_written: usize = guard.chunks.iter().map(Vec::len).sum();
+        assert!(total_written > STREAMING_OUTPUT_FLUSH_BYTES);
+    }
+
+    #[test]
+    fn run_native_search_stdin_context_streams_incrementally_without_whole_stream_buffering() {
+        let spy = Arc::new(Mutex::new(SpyWriter::default()));
+        let config = NativeSearchConfig {
+            pattern: "needle".to_string(),
+            read_stdin: true,
+            after_context: 1,
+            output_target: NativeOutputTarget::Writer(
+                Arc::clone(&spy) as Arc<Mutex<dyn io::Write + Send>>
+            ),
+            ..NativeSearchConfig::default()
+        };
+        let matcher = build_matcher(&config).unwrap();
+        let block = format!(
+            "needle {}\ncontext {}\nother\n",
+            "a".repeat(120),
+            "b".repeat(120)
+        );
+        let input = block.repeat(600).into_bytes();
+        let mut emitted_stream_output = false;
+
+        let stats = run_native_search_stdin(
+            &config,
+            &matcher,
+            Cursor::new(input),
+            &mut emitted_stream_output,
+        )
+        .unwrap();
+        assert_eq!(stats.total_matches, 600);
+
+        let guard = spy.lock().unwrap();
+        assert!(
+            guard.chunks.len() > 1,
+            "expected incremental streaming writes in context mode, got {} write(s)",
+            guard.chunks.len()
+        );
+    }
+
+    #[test]
+    fn probe_capturing_reader_caps_captured_bytes_and_detects_post_nul_match() {
+        let mut big = vec![b'a'; 1024];
+        big[0] = 0;
+        let mut reader = ProbeCapturingReader::new(Cursor::new(big), 128);
+        let mut sink_buf = Vec::new();
+        io::copy(&mut reader, &mut sink_buf).unwrap();
+        let (_, captured) = reader.into_inner();
+        assert_eq!(captured.len(), 128);
+
+        let config = NativeSearchConfig {
+            pattern: "needle".to_string(),
+            read_stdin: true,
+            ..NativeSearchConfig::default()
+        };
+        let matcher = build_matcher(&config).unwrap();
+        let res = search_stdin_reader(&config, &matcher, Cursor::new(b"\0needle\n")).unwrap();
+        assert!(res.binary_detected);
+        assert!(res.binary_match_detected);
+
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let quiet_config = NativeSearchConfig {
+            pattern: "needle".to_string(),
+            read_stdin: true,
+            quiet: true,
+            output_target: NativeOutputTarget::Buffer(Arc::clone(&buffer)),
+            ..NativeSearchConfig::default()
+        };
+        let mut emitted = false;
+        let quiet_stats = run_native_search_stdin(
+            &quiet_config,
+            &matcher,
+            Cursor::new(b"\0needle\n"),
+            &mut emitted,
+        )
+        .unwrap();
+        assert_eq!(quiet_stats.binary_match_files, 1);
+        assert!(
+            buffer.lock().unwrap().is_empty(),
+            "quiet mode must suppress binary match warning"
+        );
+    }
 }

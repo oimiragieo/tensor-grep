@@ -17,6 +17,11 @@ from tensor_grep.core.query_analyzer import QueryAnalyzer, QueryType
 
 logger = logging.getLogger(__name__)
 
+_TS_QUERY_STRING_OR_COMMENT_RE = re.compile(r'"(?:\\.|[^"\\])*"|;[^\r\n]*')
+_AST_GREP_METAVARIABLE_RE = re.compile(
+    r"(?<![A-Za-z0-9_$])(?:\$\$\$(?:[A-Z_][A-Z0-9_]*)?|\$\$?[A-Z_][A-Z0-9_]*)(?![A-Za-z0-9_$])"
+)
+
 
 class ConfigurationError(RuntimeError):
     """Raised when explicit user routing intent cannot be satisfied."""
@@ -132,6 +137,9 @@ class Pipeline:
             return False
         pattern = (config.query_pattern or "").strip()
         if not pattern:
+            return False
+        unquoted = _TS_QUERY_STRING_OR_COMMENT_RE.sub(" ", pattern)
+        if _AST_GREP_METAVARIABLE_RE.search(unquoted):
             return False
         if pattern.startswith("("):
             return True

@@ -94,6 +94,7 @@ def _run_tg_ast_search_many(count, text, structured_json):
         patch("tensor_grep.cli.mcp_server.DirectoryScanner") as ms,
     ):
         mp.return_value.get_backend.return_value = fake
+        ms.return_value.scan_truncated = False
         ms.return_value.walk.return_value = ["a.py"]
         return mcp_server.tg_ast_search("$A", "python", ".", structured_json=structured_json)
 
@@ -302,6 +303,7 @@ def _run_tg_ast_search_pattern(pattern, hits, warning, structured_json):
         patch("tensor_grep.cli.mcp_server.DirectoryScanner") as ms,
     ):
         mp.return_value.get_backend.return_value = fake
+        ms.return_value.scan_truncated = False
         ms.return_value.walk.return_value = ["a.py"]
         return mcp_server.tg_ast_search(pattern, "python", ".", structured_json=structured_json)
 
@@ -747,3 +749,488 @@ def test_small_results_are_unchanged_by_lazy_rendering(monkeypatch):
     plain = _run_tg_search_many(10, "short line", structured_json=False)
     assert plain.count("short line") == 10
     assert "output truncated" not in plain
+
+
+# --- F5: context lines must not consume max_results or mask actual matches ---
+
+
+def _parsed_context_result(file_records: list[tuple[str, str, int]]) -> SearchResult:
+    from tensor_grep.backends.ripgrep_backend import RipgrepBackend
+
+    all_matches: list[MatchLine] = []
+    all_files: list[str] = []
+    counts: dict[str, int] = {}
+    total_matches = 0
+    for filepath, content, match_line_no in file_records:
+        lines = content.splitlines(keepends=True)
+        ndjson_records = []
+        for idx, text in enumerate(lines, start=1):
+            if idx == match_line_no:
+                ndjson_records.append(
+                    json.dumps({
+                        "type": "match",
+                        "data": {
+                            "path": {"text": filepath},
+                            "lines": {"text": text},
+                            "line_number": idx,
+                            "submatches": [{"match": {"text": "needle"}, "start": 0, "end": 6}],
+                        },
+                    })
+                )
+            else:
+                ndjson_records.append(
+                    json.dumps({
+                        "type": "context",
+                        "data": {
+                            "path": {"text": filepath},
+                            "lines": {"text": text},
+                            "line_number": idx,
+                        },
+                    })
+                )
+        matches, files, file_counts, file_total = RipgrepBackend._parse_ndjson_matches(
+            "\n".join(ndjson_records), filepath
+        )
+        all_matches.extend(matches)
+        all_files.extend(files)
+        counts.update(file_counts)
+        total_matches += file_total
+    return SearchResult(
+        matches=all_matches,
+        matched_file_paths=all_files,
+        match_counts_by_file=counts,
+        total_files=len(all_files),
+        total_matches=total_matches,
+        routing_backend="RipgrepBackend",
+        routing_reason="rg_json",
+    )
+
+
+@contextlib.contextmanager
+def _stub_rg_search_result(search_result: SearchResult):
+    from tensor_grep.backends.ripgrep_backend import RipgrepBackend
+
+    backend = RipgrepBackend()
+    backend.search = MagicMock(return_value=search_result)
+    pipeline_patch = patch("tensor_grep.cli.mcp_server.Pipeline")
+    scanner_patch = patch("tensor_grep.cli.mcp_server.DirectoryScanner")
+    with pipeline_patch as mp, scanner_patch as ms:
+        p = mp.return_value
+        p.get_backend.return_value = backend
+        p.selected_backend_name = "RipgrepBackend"
+        p.selected_backend_reason = "rg_json"
+        p.selected_gpu_device_ids = []
+        p.selected_gpu_chunk_plan_mb = []
+        ms.return_value.walk.return_value = list(search_result.matched_file_paths)
+        yield p
+
+
+def test_tg_search_and_query_context_with_max_results_one_keeps_actual_match():
+    from tensor_grep.cli import mcp_server
+
+    result = _parsed_context_result([("a.txt", "before\nneedle\nafter\n", 2)])
+    with _stub_rg_search_result(result):
+        search_payload = json.loads(mcp_server.tg_search("needle", ".", context=1, max_results=1))
+    with _stub_rg_search_result(result):
+        query_payload = json.loads(
+            mcp_server.tg_query(action="text", pattern="needle", path=".", context=1, max_results=1)
+        )
+    for payload in (search_payload, query_payload):
+        assert payload["total_matches"] == 1
+        assert payload["rendered_match_count"] == 1
+        assert payload["omitted_matches"] == 0
+        assert payload["truncated"] is False
+        texts = [row["text"] for row in payload["matches"]]
+        assert "needle" in texts
+        needle_rows = [row for row in payload["matches"] if row["text"] == "needle"]
+        context_rows = [row for row in payload["matches"] if row["text"] in {"before", "after"}]
+        assert len(needle_rows) == 1
+        assert "kind" not in needle_rows[0]
+        assert len(context_rows) == 2
+        assert all(row.get("kind") == "context" for row in context_rows)
+
+    with _stub_rg_search_result(result):
+        plain_search = mcp_server.tg_search(
+            "needle", ".", context=1, max_results=1, structured_json=False
+        )
+    with _stub_rg_search_result(result):
+        plain_query = mcp_server.tg_query(
+            action="text",
+            pattern="needle",
+            path=".",
+            context=1,
+            max_results=1,
+            structured_json=False,
+        )
+    for plain in (plain_search, plain_query):
+        assert "  2: needle" in plain
+        assert "  1- before" in plain
+        assert "  3- after" in plain
+        assert "output truncated" not in plain
+
+
+def test_tg_search_context_multi_file_max_results_one_reports_omitted_match():
+    from tensor_grep.cli import mcp_server
+
+    result = _parsed_context_result([
+        ("a.txt", "before_a\nneedle\nafter_a\n", 2),
+        ("b.txt", "before_b\nneedle\nafter_b\n", 2),
+    ])
+    with _stub_rg_search_result(result):
+        payload = json.loads(mcp_server.tg_search("needle", ".", context=1, max_results=1))
+    assert payload["total_matches"] == 2
+    assert payload["total_files"] == 2
+    assert payload["rendered_match_count"] == 1
+    assert payload["rendered_file_count"] == 1
+    assert payload["omitted_matches"] == 1
+    assert payload["omitted_files"] == 1
+    assert payload["truncated"] is True
+    assert all(row["file"] == "a.txt" for row in payload["matches"])
+    assert any(row["text"] == "needle" and "kind" not in row for row in payload["matches"])
+    assert not any("before_b" in row["text"] for row in payload["matches"])
+
+
+def test_tg_search_context_tight_byte_budget_preserves_match_over_context(monkeypatch):
+    from tensor_grep.cli import mcp_search_bounds, mcp_server
+
+    result = _parsed_context_result([("a.txt", "before\nneedle\nafter\n", 2)])
+    single_row_bytes = mcp_search_bounds._rendered_row_bytes({
+        "file": "a.txt",
+        "line_number": 2,
+        "text": "needle",
+    })
+    monkeypatch.setattr(mcp_search_bounds, "_MCP_MATCHES_MAX_BYTES", single_row_bytes + 1)
+    with _stub_rg_search_result(result):
+        payload = json.loads(mcp_server.tg_search("needle", ".", context=1, max_results=1))
+    assert payload["rendered_match_count"] == 1
+    assert payload["omitted_matches"] == 0
+    assert payload["output_truncated"] is True
+    assert payload["truncated"] is True
+    assert [row["text"] for row in payload["matches"]] == ["needle"]
+    assert "kind" not in payload["matches"][0]
+
+    monkeypatch.setattr(mcp_search_bounds, "_MCP_MATCHES_MAX_BYTES", 1)
+    with _stub_rg_search_result(result):
+        tiny = json.loads(mcp_server.tg_search("needle", ".", context=1, max_results=1))
+    assert tiny["matches"] == []
+    assert tiny["rendered_match_count"] == 0
+    assert tiny["omitted_matches"] == 1
+    assert tiny["truncated"] is True
+    assert tiny["output_truncated"] is True
+
+
+def test_tg_search_plain_context_tight_byte_budget_and_envelope_strip_prefer_matches(monkeypatch):
+    from tensor_grep.cli import mcp_search_bounds, mcp_server
+
+    before_line = "b" * 180
+    after_line = "a" * 180
+    result = _parsed_context_result([("a.txt", f"{before_line}\nneedle\n{after_line}\n", 2)])
+    needle_only = (
+        "Found 1 matches across 1 files:\n"
+        "Routing: RipgrepBackend (rg_json)\n"
+        "\na.txt:\n"
+        "  2: needle\n"
+        f"{mcp_search_bounds._MCP_OUTPUT_TRUNCATED_NOTICE}\n"
+        "\n... output truncated to 1 results across 1 files; omitted 0 matches across 0 files.\n"
+    )
+    monkeypatch.setattr(
+        mcp_search_bounds,
+        "_MCP_MATCHES_MAX_BYTES",
+        len(needle_only.encode("utf-8")) + 16,
+    )
+    with _stub_rg_search_result(result):
+        plain = mcp_server.tg_search("needle", ".", context=1, max_results=1, structured_json=False)
+    assert "  2: needle" in plain
+    assert f"  1- {before_line}" not in plain
+    assert "output truncated" in plain
+
+    # _bound_json_envelope strips context rows first before truncating actual matches.
+    doc = {
+        "total_matches": 1,
+        "total_files": 1,
+        "rendered_match_count": 1,
+        "rendered_file_count": 1,
+        "omitted_matches": 0,
+        "omitted_files": 0,
+        "truncated": False,
+        "matches": [
+            {"file": "a.txt", "line_number": 1, "text": "b" * 200, "kind": "context"},
+            {"file": "a.txt", "line_number": 2, "text": "needle"},
+            {"file": "a.txt", "line_number": 3, "text": "a" * 200, "kind": "context"},
+        ],
+    }
+    doc["incomplete"] = mcp_search_bounds.unified_incomplete_envelope(doc)
+    actual_only_doc = {
+        **doc,
+        "output_truncated": True,
+        "matches": [{"file": "a.txt", "line_number": 2, "text": "needle"}],
+        "truncated": True,
+    }
+    actual_only_doc["incomplete"] = mcp_search_bounds.unified_incomplete_envelope(actual_only_doc)
+    monkeypatch.setattr(
+        mcp_search_bounds,
+        "_MCP_RESPONSE_MAX_BYTES",
+        mcp_search_bounds._json_size(actual_only_doc),
+    )
+    bounded = mcp_search_bounds._bound_json_envelope(doc)
+    assert bounded is not None
+    assert [row["text"] for row in bounded["matches"]] == ["needle"]
+    assert bounded["rendered_match_count"] == 1
+    assert bounded["omitted_matches"] == 0
+    assert bounded["truncated"] is True
+    assert bounded["incomplete"]["status"] is True
+
+
+def test_select_bounded_matches_attaches_after_context_without_next_match_before_context():
+    from tensor_grep.cli import mcp_search_bounds
+
+    entries = [
+        MatchLine(line_number=1, text="before_1", file="a.txt", rg_kind="context"),
+        MatchLine(line_number=2, text="needle_1", file="a.txt", rg_kind="match"),
+        MatchLine(line_number=3, text="after_1", file="a.txt", rg_kind="context"),
+        MatchLine(line_number=9, text="before_2", file="a.txt", rg_kind="context"),
+        MatchLine(line_number=10, text="needle_2", file="a.txt", rg_kind="match"),
+        MatchLine(line_number=11, text="after_2", file="a.txt", rg_kind="context"),
+    ]
+    for ctx_lines in (1, 0):
+        selected_by_file, actual_count, file_count = mcp_search_bounds._select_bounded_matches(
+            {"a.txt": entries},
+            rendered_file_limit=15,
+            rendered_result_limit=1,
+            context_lines=ctx_lines,
+        )
+        assert actual_count == 1
+        assert file_count == 1
+        assert [m.text for m in selected_by_file["a.txt"]] == ["before_1", "needle_1", "after_1"]
+
+
+def test_emit_mcp_plain_search_output_preserves_incomplete_reason_under_byte_cap(monkeypatch):
+    from tensor_grep.cli import mcp_search_bounds
+
+    monkeypatch.setattr(mcp_search_bounds, "_MCP_MATCHES_MAX_BYTES", 260)
+    lines = [
+        "Found 3 matches across 1 files:",
+        "Routing: backend=RipgrepBackend",
+        "\na.txt:",
+        "  1: " + ("x" * 120),
+        "  2: " + ("y" * 120),
+        "  3: " + ("z" * 120),
+    ]
+    out = mcp_search_bounds.emit_mcp_plain_search_output(
+        lines,
+        result_incomplete=True,
+        incomplete_reason=(
+            "rg aggregate search exceeded the 10.0s timeout and was stopped; "
+            "returning partial results."
+        ),
+    )
+    assert len(out.encode("utf-8")) <= 260
+    assert mcp_search_bounds._MCP_OUTPUT_TRUNCATED_NOTICE in out
+    assert "timeout and was stopped" in out
+    assert mcp_search_bounds.mcp_plain_search_output_is_incomplete(out) is True
+
+
+def test_tg_search_cpu_fallback_context_with_max_results_one_keeps_actual_match(
+    tmp_path, monkeypatch
+):
+    from tensor_grep.backends.ripgrep_backend import RipgrepBackend
+    from tensor_grep.cli import mcp_server
+
+    fixture = tmp_path / "sample.html"
+    fixture.write_text(
+        '<div align="center">\n'
+        '<img src="logo.png">\n'
+        "</div>\n"
+        "line 4\n"
+        "line 5\n"
+        "line 6\n"
+        "line 7\n"
+        "line 8\n"
+        "before second\n"
+        '<img src="second.png">\n'
+        "after second\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(RipgrepBackend, "is_available", lambda self: False)
+
+    payload = json.loads(
+        mcp_server.tg_search("<img", str(fixture), context=1, max_results=1, structured_json=True)
+    )
+    assert payload["routing"]["backend"] == "CPUBackend"
+    assert payload["total_matches"] == 2
+    assert payload["rendered_match_count"] == 1
+    assert payload["omitted_matches"] == 1
+    assert payload["truncated"] is True
+    assert [(row["line_number"], row["text"]) for row in payload["matches"]] == [
+        (1, '<div align="center">'),
+        (2, '<img src="logo.png">'),
+        (3, "</div>"),
+    ]
+    assert payload["matches"][0]["kind"] == "context"
+    assert "kind" not in payload["matches"][1]
+    assert payload["matches"][2]["kind"] == "context"
+
+    plain = mcp_server.tg_search(
+        "<img", str(fixture), context=1, max_results=1, structured_json=False
+    )
+    assert '  2: <img src="logo.png">' in plain
+    assert '  1- <div align="center">' in plain
+    assert "  3- </div>" in plain
+    assert '  10: <img src="second.png">' not in plain
+    assert "  9- before second" not in plain
+
+
+def test_is_context_item_classification_matrix():
+    from tensor_grep.cli import mcp_search_bounds
+
+    assert mcp_search_bounds._is_context_item({"kind": "context"}) is True
+    assert mcp_search_bounds._is_context_item({"kind": "match"}) is False
+    assert mcp_search_bounds._is_context_item({}) is False
+    assert (
+        mcp_search_bounds._is_context_item(
+            MatchLine(line_number=1, text="ctx", file="a.txt", rg_kind="context")
+        )
+        is True
+    )
+    assert (
+        mcp_search_bounds._is_context_item(
+            MatchLine(
+                line_number=2,
+                text="hit",
+                file="a.txt",
+                rg_kind="match",
+                citation_matched=False,
+            )
+        )
+        is False
+    )
+    assert (
+        mcp_search_bounds._is_context_item(
+            MatchLine(
+                line_number=2,
+                text="inv",
+                file="a.txt",
+                rg_kind="inverted",
+                citation_matched=False,
+            )
+        )
+        is False
+    )
+    assert (
+        mcp_search_bounds._is_context_item(
+            MatchLine(
+                line_number=1,
+                text="cpu ctx",
+                file="a.txt",
+                rg_kind=None,
+                citation_matched=False,
+            )
+        )
+        is True
+    )
+    assert (
+        mcp_search_bounds._is_context_item(
+            MatchLine(
+                line_number=2,
+                text="cpu hit",
+                file="a.txt",
+                rg_kind=None,
+                citation_matched=True,
+            )
+        )
+        is False
+    )
+    assert (
+        mcp_search_bounds._is_context_item(
+            MatchLine(
+                line_number=2,
+                text="generic",
+                file="a.txt",
+                rg_kind=None,
+                citation_matched=None,
+            )
+        )
+        is False
+    )
+
+
+def test_tg_search_plain_642_context_rows_plus_omission_footer_preserves_actual_match():
+    from tensor_grep.cli import mcp_search_bounds, mcp_server
+
+    matches = [
+        MatchLine(line_number=i + 1, text="c" * 400, file="a.txt", rg_kind="context")
+        for i in range(642)
+    ]
+    matches.append(
+        MatchLine(line_number=643, text="NEEDLE" + ("x" * 100), file="a.txt", rg_kind="match")
+    )
+    matches.append(MatchLine(line_number=650, text="NEEDLE_SECOND", file="a.txt", rg_kind="match"))
+    result = SearchResult(
+        matches=matches,
+        matched_file_paths=["a.txt"],
+        total_files=1,
+        total_matches=2,
+        routing_backend="RipgrepBackend",
+        routing_reason="rg_json",
+    )
+    with _stub_rg_search_result(result):
+        out = mcp_server.tg_search("NEEDLE", ".", context=642, max_results=1, structured_json=False)
+    assert "NEEDLE" in out
+    assert len(out.encode("utf-8")) <= 262_144
+    assert "output truncated" in out
+    assert mcp_search_bounds.mcp_plain_search_output_is_incomplete(out) is True
+    assert f"  1- {'c' * 400}" not in out
+
+
+def test_tg_search_plain_context_plus_incomplete_reason_footer_preserves_actual_match():
+    from tensor_grep.cli import mcp_search_bounds, mcp_server
+
+    matches = [
+        MatchLine(line_number=i + 1, text="c" * 400, file="a.txt", rg_kind="context")
+        for i in range(641)
+    ]
+    matches.append(
+        MatchLine(line_number=642, text="NEEDLE" + ("x" * 60), file="a.txt", rg_kind="match")
+    )
+    reason = "partial scan: " + ("r" * 586)
+    result = SearchResult(
+        matches=matches,
+        matched_file_paths=["a.txt"],
+        total_files=1,
+        total_matches=1,
+        routing_backend="RipgrepBackend",
+        routing_reason="rg_json",
+        result_incomplete=True,
+        incomplete_reason=reason,
+    )
+    with _stub_rg_search_result(result):
+        out = mcp_server.tg_search("NEEDLE", ".", context=641, max_results=1, structured_json=False)
+    assert "NEEDLE" in out
+    assert reason in out
+    assert len(out.encode("utf-8")) <= 262_144
+    assert mcp_search_bounds.mcp_plain_search_output_is_incomplete(out) is True
+
+
+def test_emit_mcp_plain_search_output_drops_context_lines_before_actual_match(monkeypatch):
+    from tensor_grep.cli import mcp_search_bounds
+
+    monkeypatch.setattr(mcp_search_bounds, "_MCP_MATCHES_MAX_BYTES", 350)
+    lines = [
+        "Found 1 matches across 1 files:",
+        "Routing: backend=RipgrepBackend",
+        "\na.txt:",
+        "  1- " + ("c" * 150),
+        "  2- " + ("d" * 150),
+        "  3: NEEDLE",
+    ]
+    out = mcp_search_bounds.emit_mcp_plain_search_output(
+        lines,
+        result_incomplete=True,
+        incomplete_reason="partial scan timeout",
+    )
+    assert "  3: NEEDLE" in out
+    assert "partial scan timeout" in out
+    assert "  1- " not in out
+    assert "  2- " not in out
+    assert len(out.encode("utf-8")) <= 350
+    assert mcp_search_bounds.mcp_plain_search_output_is_incomplete(out) is True

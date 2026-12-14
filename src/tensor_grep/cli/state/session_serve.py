@@ -112,13 +112,17 @@ def _serve_response_cache_key(
         command,
         str(request.get("query", "")).strip(),
         session_store._serve_request_cache_value(request, "max_files", 3),
-        session_store._serve_request_cache_value(request, "max_sources"),
         session_store._serve_request_cache_value(request, "max_tokens"),
-        session_store._serve_request_cache_value(request, "max_repo_files"),
     )
     if command == "context_render":
         return (
             *common,
+            session_store._serve_request_cache_value(request, "max_sources", 5),
+            session_store._serve_request_cache_value(
+                request,
+                "max_repo_files",
+                session_store._DEFAULT_SESSION_CONTEXT_RENDER_REPO_MAP_LIMIT,
+            ),
             session_store._serve_request_cache_value(request, "max_symbols_per_file", 6),
             session_store._serve_request_cache_value(request, "max_render_chars"),
             session_store._serve_request_cache_value(request, "model"),
@@ -128,6 +132,12 @@ def _serve_response_cache_key(
         )
     return (
         *common,
+        session_store._serve_request_cache_value(request, "max_sources"),
+        session_store._serve_request_cache_value(
+            request,
+            "max_repo_files",
+            session_store._DEFAULT_SESSION_EDIT_PLAN_REPO_MAP_LIMIT,
+        ),
         session_store._serve_request_cache_value(request, "max_symbols", 5),
     )
 
@@ -633,78 +643,102 @@ def serve_session_stream(
         )
         request_session_id = session_id
         request_path = path
+        effective_refresh_on_stale = refresh_on_stale
         response: dict[str, Any]
         try:
-            request = cast(dict[str, Any], json.loads(line))
-            request_session_id, request_path = session_store._resolve_request_session_target(
-                request, session_id, path
-            )
-            if refresh_on_stale and not bool(request.get("refresh_on_stale", False)):
-                request = dict(request)
-                request["refresh_on_stale"] = True
-            command = str(request.get("command", "")).strip().lower()
-            if command == "stats":
-                response = {
-                    "version": session_store._SESSION_VERSION,
-                    "ok": True,
-                    "cache_hits": payload_cache.hits,
-                    "cache_misses": payload_cache.misses,
-                    "refresh_count": payload_cache.refreshes,
-                    "root_count": payload_cache.root_count,
-                    "session_count": payload_cache.session_count,
-                    "sessions": payload_cache.sessions,
-                    "cache_size_bytes": payload_cache.size_bytes,
-                    "response_cache_hits": response_cache.hits,
-                    "response_cache_misses": response_cache.misses,
-                    "response_cache_puts": response_cache.puts,
-                    "response_cache_entries": response_cache.entry_count,
-                    "response_cache_size_bytes": response_cache.size_bytes,
-                    "response_cache_max_size_bytes": response_cache.max_size_bytes,
-                    "response_cache_oversized_skips": response_cache.oversized_skips,
-                    "response_cache_stale_detection": "snapshot_content_sha256",
-                    "response_cache_added_file_detection": False,
-                    "response_cache_refresh_hint": (
-                        "Use tg session refresh or request refresh_on_stale when new files must "
-                        "invalidate daemon response-cache hits."
-                    ),
-                    "uptime_seconds": max(0.0, session_store.monotonic() - started_at),
-                    "request_count": request_count,
-                }
-            elif command == "health":
-                payload, cache_status = payload_cache.load_with_status(
-                    request_session_id, request_path
+            try:
+                request = cast(dict[str, Any], json.loads(line))
+                effective_refresh_on_stale = refresh_on_stale or (
+                    isinstance(request, dict) and bool(request.get("refresh_on_stale", False))
                 )
-                response = session_store._session_health_payload(request_session_id, payload)
-                response["serve_cache"] = {
-                    "status": cache_status,
-                    "session_count": payload_cache.session_count,
-                    "root_count": payload_cache.root_count,
-                }
-            else:
-                payload, cache_status = payload_cache.load_with_status(
-                    request_session_id, request_path
+                if (
+                    effective_refresh_on_stale
+                    and isinstance(request, dict)
+                    and not bool(request.get("refresh_on_stale", False))
+                ):
+                    request = dict(request)
+                    request["refresh_on_stale"] = True
+                request_session_id, request_path = session_store._resolve_request_session_target(
+                    request, session_id, path
                 )
-                response_cache_status = "bypass"
-                cacheable_response_command = command in {
-                    "context_edit_plan",
-                    "context_render",
-                } and not bool(request.get("refresh_on_stale", False))
-                if cacheable_response_command:
-                    session_store._ensure_session_not_stale(
-                        payload,
-                        detect_added_files=False,
-                        deadline_monotonic=request_deadline,
+                command = str(request.get("command", "")).strip().lower()
+                if command == "stats":
+                    response = {
+                        "version": session_store._SESSION_VERSION,
+                        "ok": True,
+                        "cache_hits": payload_cache.hits,
+                        "cache_misses": payload_cache.misses,
+                        "refresh_count": payload_cache.refreshes,
+                        "root_count": payload_cache.root_count,
+                        "session_count": payload_cache.session_count,
+                        "sessions": payload_cache.sessions,
+                        "cache_size_bytes": payload_cache.size_bytes,
+                        "response_cache_hits": response_cache.hits,
+                        "response_cache_misses": response_cache.misses,
+                        "response_cache_puts": response_cache.puts,
+                        "response_cache_entries": response_cache.entry_count,
+                        "response_cache_size_bytes": response_cache.size_bytes,
+                        "response_cache_max_size_bytes": response_cache.max_size_bytes,
+                        "response_cache_oversized_skips": response_cache.oversized_skips,
+                        "response_cache_stale_detection": "snapshot_content_sha256",
+                        "response_cache_added_file_detection": False,
+                        "response_cache_refresh_hint": (
+                            "Use tg session refresh or request refresh_on_stale when new files must "
+                            "invalidate daemon response-cache hits."
+                        ),
+                        "uptime_seconds": max(0.0, session_store.monotonic() - started_at),
+                        "request_count": request_count,
+                    }
+                elif command == "health":
+                    payload, cache_status = payload_cache.load_with_status(
+                        request_session_id, request_path
                     )
-                    response_cache_key = session_store._serve_response_cache_key(
-                        session_id=request_session_id,
-                        path=request_path,
-                        request=request,
-                        payload=payload,
+                    response = session_store._session_health_payload(request_session_id, payload)
+                    response["serve_cache"] = {
+                        "status": cache_status,
+                        "session_count": payload_cache.session_count,
+                        "root_count": payload_cache.root_count,
+                    }
+                else:
+                    payload, cache_status = payload_cache.load_with_status(
+                        request_session_id, request_path
                     )
-                    cached_response = response_cache.get(response_cache_key)
-                    if cached_response is not None:
-                        response = cached_response
-                        response_cache_status = "hit"
+                    response_cache_status = "bypass"
+                    cacheable_response_command = command in {
+                        "context_edit_plan",
+                        "context_render",
+                    } and not bool(request.get("refresh_on_stale", False))
+                    if cacheable_response_command:
+                        session_store._ensure_session_not_stale(
+                            payload,
+                            detect_added_files=False,
+                            deadline_monotonic=request_deadline,
+                        )
+                        response_cache_key = session_store._serve_response_cache_key(
+                            session_id=request_session_id,
+                            path=request_path,
+                            request=request,
+                            payload=payload,
+                        )
+                        cached_response = response_cache.get(response_cache_key)
+                        if cached_response is not None:
+                            response = cached_response
+                            response_cache_status = "hit"
+                        else:
+                            response = session_store.serve_session_request(
+                                request_session_id,
+                                request,
+                                request_path,
+                                payload=payload,
+                                deadline_monotonic=request_deadline,
+                            )
+                            if (
+                                not response.get("partial")
+                                and not response.get("deadline_exceeded")
+                                and not response.get("result_incomplete")
+                            ):
+                                response_cache.put(response_cache_key, response)
+                            response_cache_status = "miss"
                     else:
                         response = session_store.serve_session_request(
                             request_session_id,
@@ -713,33 +747,24 @@ def serve_session_stream(
                             payload=payload,
                             deadline_monotonic=request_deadline,
                         )
-                        response_cache.put(response_cache_key, response)
-                        response_cache_status = "miss"
-                else:
-                    response = session_store.serve_session_request(
-                        request_session_id,
-                        request,
-                        request_path,
-                        payload=payload,
-                        deadline_monotonic=request_deadline,
-                    )
-                response["serve_cache"] = {
-                    "status": cache_status,
-                    "session_count": payload_cache.session_count,
-                    "root_count": payload_cache.root_count,
-                }
-                if cacheable_response_command:
-                    response["serve_response_cache"] = {
-                        "status": response_cache_status,
-                        "entries": response_cache.entry_count,
-                        "hits": response_cache.hits,
-                        "misses": response_cache.misses,
-                        "size_bytes": response_cache.size_bytes,
-                        "max_size_bytes": response_cache.max_size_bytes,
-                        "oversized_skips": response_cache.oversized_skips,
+                    response["serve_cache"] = {
+                        "status": cache_status,
+                        "session_count": payload_cache.session_count,
+                        "root_count": payload_cache.root_count,
                     }
-        except session_store.SessionStaleError as exc:
-            if refresh_on_stale:
+                    if cacheable_response_command:
+                        response["serve_response_cache"] = {
+                            "status": response_cache_status,
+                            "entries": response_cache.entry_count,
+                            "hits": response_cache.hits,
+                            "misses": response_cache.misses,
+                            "size_bytes": response_cache.size_bytes,
+                            "max_size_bytes": response_cache.max_size_bytes,
+                            "oversized_skips": response_cache.oversized_skips,
+                        }
+            except session_store.SessionStaleError:
+                if not effective_refresh_on_stale:
+                    raise
                 session_store.refresh_session(
                     request_session_id,
                     request_path,
@@ -762,12 +787,12 @@ def serve_session_stream(
                     "session_count": payload_cache.session_count,
                     "root_count": payload_cache.root_count,
                 }
-            else:
-                response = {
-                    "version": session_store._SESSION_VERSION,
-                    "session_id": request_session_id,
-                    "error": {"code": "stale_session", "message": str(exc)},
-                }
+        except session_store.SessionStaleError as exc:
+            response = {
+                "version": session_store._SESSION_VERSION,
+                "session_id": request_session_id,
+                "error": {"code": "stale_session", "message": str(exc)},
+            }
         except Exception as exc:
             response = {
                 "version": session_store._SESSION_VERSION,

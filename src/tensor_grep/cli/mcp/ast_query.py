@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import gzip
-import itertools
 import json
 import re
 import stat
@@ -24,11 +23,14 @@ from tensor_grep.cli.incompleteness import (
     incomplete_class_fragment as _incomplete_class_fragment,
 )
 from tensor_grep.cli.mcp.query import (
+    _apply_scanner_truncation_to_result,
     _apply_selected_gpu_defaults,
+    _build_scan_limit_payload,
     _finalize_aggregate_result,
     _mark_workspace_root_receipt_failure,
     _merge_count_metadata,
     _merge_runtime_routing,
+    _normalize_fallback_reason,
     _routing_payload,
     _routing_summary,
     _workspace_root_receipt_for,
@@ -175,7 +177,7 @@ def tg_ast_search(
                 "invalid_input", lang_error, pattern, lang, path, structured_json
             )
         normalized_max_repo_files = max(1, int(max_repo_files))
-        config = SearchConfig(ast=True, lang=lang, no_messages=True)
+        config = SearchConfig(ast=True, lang=lang, query_pattern=pattern, no_messages=True)
         try:
             pipeline = _self.Pipeline(config=config)
             backend = pipeline.get_backend()
@@ -196,6 +198,23 @@ def tg_ast_search(
             return _ast_error_result(
                 "unavailable", _AST_UNAVAILABLE, pattern, lang, path, structured_json
             )
+        validate_query = getattr(backend, "validate_query", None)
+        if callable(validate_query):
+            validation_error = validate_query(pattern, config)
+            if (
+                isinstance(validation_error, tuple)
+                and len(validation_error) == 2
+                and isinstance(validation_error[0], str)
+                and isinstance(validation_error[1], str)
+            ):
+                return _ast_error_result(
+                    validation_error[0],
+                    validation_error[1],
+                    pattern,
+                    lang,
+                    path,
+                    structured_json,
+                )
 
         all_results = SearchResult(matches=[], total_files=0, total_matches=0)
         all_results.routing_backend = getattr(
@@ -208,7 +227,9 @@ def tg_ast_search(
         all_results.routing_gpu_chunk_plan_mb = list(
             getattr(pipeline, "selected_gpu_chunk_plan_mb", []) or []
         )
-        all_results.fallback_reason = getattr(pipeline, "fallback_reason", None)
+        all_results.fallback_reason = _normalize_fallback_reason(
+            getattr(pipeline, "fallback_reason", None)
+        )
         try:
             # H3: apply tg_search's walk/deadline safeguards to the private copy; no
             # path-based probe is allowed after confinement has released its handles.
@@ -232,8 +253,9 @@ def tg_ast_search(
                     _mark_workspace_root_receipt_failure(confined_path)
                 raise PathConfinementError("path") from exc
             snapshot_path_map = snapshot.path_map
+            scanner: Any = None
             if source_is_directory:
-                refusal_message, _scanner, walker = _self._mcp_broad_root_scan_refusal(
+                refusal_message, scanner, walker = _self._mcp_broad_root_scan_refusal(
                     str(snapshot.scan_path),
                     config,
                     normalized_max_repo_files=normalized_max_repo_files,
@@ -254,10 +276,12 @@ def tg_ast_search(
                 )
             files_scanned = 0
             scan_capped = False
+            file_cap_hit = False
             native_walk_deadline = compute_native_walk_deadline()
             for current_file in walker:
                 if files_scanned >= normalized_max_repo_files:
                     scan_capped = True
+                    file_cap_hit = True
                     break
                 if _self.native_walk_deadline_exceeded(native_walk_deadline):
                     scan_capped = True
@@ -272,6 +296,17 @@ def tg_ast_search(
                 try:
                     result = backend.search(current_file, pattern, config=config)
                 except BackendExecutionError as exc:
+                    classified = _av.ast_backend_error_classification(exc, lang)
+                    if classified is not None:
+                        _log_tool_exception("tg_ast_search", exc)
+                        return _ast_error_result(
+                            classified[0],
+                            classified[1],
+                            pattern,
+                            lang,
+                            path,
+                            structured_json,
+                        )
                     # Unlike `tg_search`'s regex CPU-fallback, there is no equivalent
                     # same-contract fallback engine for an AST query (CPUBackend does not
                     # understand `config.ast`/`config.lang` and would silently degrade to a
@@ -311,15 +346,18 @@ def tg_ast_search(
                 if result.total_files > 0 or result.total_matches > 0:
                     all_results.total_files += 1
                 _merge_runtime_routing(all_results, result)
-            # NOTE: unlike `tg_search`, this does NOT OR in `scanner.scan_truncated` -- doing so
-            # was tried and reverted (it broke `test_mcp_ast_search_reports_no_cap_hit_when_under_the_limit`:
-            # a bare `MagicMock()` scanner auto-vivifies a truthy `.scan_truncated` attribute unless a
-            # test explicitly stubs it False, which is out of scope for this fix).
-            scan_limit_payload = {
-                "max_repo_files": normalized_max_repo_files,
-                "scanned_files": files_scanned,
-                "possibly_truncated": scan_capped,
-            }
+            scan_limit_payload, scan_capped, scanner_truncated = _build_scan_limit_payload(
+                scanner,
+                normalized_max_repo_files=normalized_max_repo_files,
+                files_scanned=files_scanned,
+                scan_capped=scan_capped,
+            )
+            _apply_scanner_truncation_to_result(
+                all_results,
+                scan_limit_payload,
+                scanner_truncated=scanner_truncated,
+                surface_label="AST directory scan",
+            )
 
             _apply_selected_gpu_defaults(
                 all_results=all_results,
@@ -368,14 +406,19 @@ def tg_ast_search(
                             indent=2,
                         )
                     )
-                capped_note = (
-                    f"\nScan capped at {normalized_max_repo_files} files; results may be incomplete."
-                    if scan_capped
-                    else ""
-                )
-                return (
-                    f"No AST matches found for pattern in {path}.\n{_routing_summary(all_results)}"
-                    f"{capped_note}"
+                plain_lines = [
+                    f"No AST matches found for pattern in {path}.",
+                    _routing_summary(all_results),
+                ]
+                if file_cap_hit:
+                    plain_lines.append(
+                        f"\nScan capped at {normalized_max_repo_files} files; results may be incomplete."
+                    )
+                return _bounds.emit_mcp_plain_search_output(
+                    plain_lines,
+                    result_incomplete=all_results.result_incomplete,
+                    incomplete_reason=all_results.incomplete_reason,
+                    truncated=scan_capped,
                 )
 
             # Group by file
@@ -432,7 +475,7 @@ def tg_ast_search(
                 f"Found {all_results.total_matches} structural AST matches across {all_results.total_files} files:",
                 _routing_summary(all_results),
             ]
-            if scan_capped:
+            if file_cap_hit:
                 output.append(
                     f"Scan capped at {normalized_max_repo_files} files; results may be incomplete."
                 )
@@ -455,7 +498,22 @@ def tg_ast_search(
                         f"\n... and {len(all_results.matched_file_paths) - 15} more files."
                     )
 
-            return "\n".join(_bounds._cap_output_lines(output))
+            plain_truncated = bool(
+                scan_capped
+                or (by_file and (len(by_file) > 15 or any(len(m) > 10 for m in by_file.values())))
+                or (not by_file and len(all_results.match_counts_by_file) > 15)
+                or (
+                    not by_file
+                    and not all_results.match_counts_by_file
+                    and len(all_results.matched_file_paths) > 15
+                )
+            )
+            return _bounds.emit_mcp_plain_search_output(
+                output,
+                result_incomplete=all_results.result_incomplete,
+                incomplete_reason=all_results.incomplete_reason,
+                truncated=plain_truncated,
+            )
 
         except SnapshotAdmissionError as exc:
             if structured_json:
@@ -543,6 +601,16 @@ def _classify_text_from_bytes(path: Path, raw: bytes) -> str:
         return raw.decode("latin-1")
 
 
+def _sample_and_count_classify_lines(raw_text: str, max_lines: int) -> tuple[list[str], int]:
+    sample: list[str] = []
+    total_lines = 0
+    for match in _CLASSIFY_LINE_PATTERN.finditer(raw_text):
+        if total_lines < max_lines:
+            sample.append(match.group(0))
+        total_lines += 1
+    return sample, total_lines
+
+
 @_register_tool  # type: ignore
 def tg_classify_logs(
     file_path: str | None = None,
@@ -606,7 +674,7 @@ def tg_classify_logs(
         try:
             from tensor_grep.sidecar import (
                 DEFAULT_CLASSIFY_MAX_LINES,
-                _apply_classify_line_budget,
+                _classify_line_budget,
                 _classify_lines_with_metadata,
             )
 
@@ -623,13 +691,10 @@ def tg_classify_logs(
                             "tg_classify_logs", "classify_logs", message
                         )
                     return f"Error: {message}"
-                lines = list(
-                    itertools.islice(
-                        (m.group(0) for m in _CLASSIFY_LINE_PATTERN.finditer(text)),
-                        DEFAULT_CLASSIFY_MAX_LINES + 1,
-                    )
+                budgeted_lines, total_lines = _sample_and_count_classify_lines(
+                    text, DEFAULT_CLASSIFY_MAX_LINES
                 )
-                if not lines:
+                if not budgeted_lines:
                     message = "text input is empty."
                     if structured_json:
                         return _meta_invalid_input_error(
@@ -639,13 +704,10 @@ def tg_classify_logs(
             else:
                 assert file_path is not None
                 assert file_text is not None
-                lines = list(
-                    itertools.islice(
-                        (m.group(0) for m in _CLASSIFY_LINE_PATTERN.finditer(file_text)),
-                        DEFAULT_CLASSIFY_MAX_LINES + 1,
-                    )
+                budgeted_lines, total_lines = _sample_and_count_classify_lines(
+                    file_text, DEFAULT_CLASSIFY_MAX_LINES
                 )
-                if not lines:
+                if not budgeted_lines:
                     if structured_json:
                         # M14: empty/unreadable envelope crossed the wire un-stamped.
                         return _self._inject_mcp_contract_fields(
@@ -662,10 +724,7 @@ def tg_classify_logs(
                         )
                     return f"Error: File {file_path} is empty or unreadable."
 
-            budgeted_lines, line_budget = _apply_classify_line_budget(
-                lines,
-                DEFAULT_CLASSIFY_MAX_LINES,
-            )
+            line_budget = _classify_line_budget(total_lines, DEFAULT_CLASSIFY_MAX_LINES)
             results, backend_metadata = _classify_lines_with_metadata(budgeted_lines)
             from tensor_grep.cli.log_typicality import score_log_typicality
 
@@ -673,14 +732,41 @@ def tg_classify_logs(
             provider_used = backend_metadata.get("provider_used", "heuristic")
             provider_status = backend_metadata.get("provider_status", "local")
 
+            has_indexed = any("line_index" in r for r in results)
+            if has_indexed and not all("line_index" in r for r in results):
+                raise ValueError(
+                    "Classification entries must either all include line_index or all omit it"
+                )
+            if results and not has_indexed and len(results) != len(budgeted_lines):
+                raise ValueError(
+                    f"Classification result count ({len(results)}) does not match "
+                    f"input line count ({len(budgeted_lines)})"
+                )
+
             warnings_or_errors = []
-            for i, r in enumerate(results):
+            results_by_index: dict[int, dict[str, Any]] = {}
+            for fallback_idx, r in enumerate(results):
+                raw_idx = r.get("line_index", fallback_idx)
+                if (
+                    isinstance(raw_idx, bool)
+                    or not isinstance(raw_idx, int)
+                    or not (0 <= raw_idx < len(budgeted_lines))
+                ):
+                    raise ValueError(
+                        f"Classification line_index {raw_idx!r} out of range for "
+                        f"{len(budgeted_lines)} lines"
+                    )
+                if raw_idx in results_by_index:
+                    raise ValueError(f"Classification contains duplicate line_index {raw_idx}")
+                results_by_index[raw_idx] = r
                 if r["label"] in ("warn", "error", "critical") and r["confidence"] > 0.8:
-                    line_text = budgeted_lines[i].strip()
+                    line_text = budgeted_lines[raw_idx].strip()
                     if len(line_text) > _CLASSIFY_ANOMALY_LINE_MAX_CHARS:
                         line_text = line_text[: _CLASSIFY_ANOMALY_LINE_MAX_CHARS - 3] + "..."
                     a_score = (
-                        typicality.scores[i].anomaly_score if i < len(typicality.scores) else 0.0
+                        typicality.scores[raw_idx].anomaly_score
+                        if raw_idx < len(typicality.scores)
+                        else 0.0
                     )
                     warnings_or_errors.append((
                         line_text,
@@ -692,25 +778,28 @@ def tg_classify_logs(
             typicality_entries = [
                 {
                     **entry.to_dict(max_chars=_CLASSIFY_ANOMALY_LINE_MAX_CHARS),
-                    "label": results[entry.line - 1]["label"]
-                    if entry.line - 1 < len(results)
+                    "label": results_by_index[entry.line - 1]["label"]
+                    if (entry.line - 1) in results_by_index
                     else "info",
                 }
                 for entry in typicality.anomalies[:20]
             ]
+
+            examined_lines = line_budget["emitted_lines"]
+            is_truncated = examined_lines < line_budget["total_lines"]
 
             if structured_json:
                 # M14: the success envelope crossed the wire un-stamped.
                 payload: dict[str, Any] = {
                     "provider": provider_used,
                     "provider_status": provider_status,
-                    "sample_lines": line_budget["emitted_lines"],
+                    "sample_lines": examined_lines,
                     "total_lines": line_budget["total_lines"],
                     # Round-3 audit finding: sample_lines/total_lines are numeric
                     # fields a client must compare itself; stamp the same explicit
                     # top-level truncated boolean every other capped tool already
                     # carries, so unified_incomplete_envelope's generic check works.
-                    "truncated": line_budget["emitted_lines"] < line_budget["total_lines"],
+                    "truncated": is_truncated,
                     "anomaly_count": len(warnings_or_errors),
                     "anomalies": [
                         {
@@ -731,13 +820,35 @@ def tg_classify_logs(
                 return _self._inject_mcp_contract_fields(json.dumps(payload, indent=2))
 
             if not warnings_or_errors and not typicality.anomalies:
-                return f"No severe anomalies detected in {target_label}. All logs appear nominal."
+                if is_truncated:
+                    total_count = line_budget["total_lines"]
+                    omitted_count = total_count - examined_lines
+                    return (
+                        f"No severe anomalies detected in the first {examined_lines} of "
+                        f"{total_count} lines of {target_label} "
+                        f"(truncated; {omitted_count} additional lines beyond {examined_lines} "
+                        "were not examined; nominal status applies only to the examined sample)."
+                    )
+                return (
+                    f"No severe anomalies detected in {target_label} "
+                    f"(examined all {examined_lines} lines; truncated=false). "
+                    "All examined lines appear nominal."
+                )
 
+            total_count = line_budget["total_lines"]
+            omitted_count = total_count - examined_lines
+            sample_summary = (
+                f"examined={examined_lines} lines of {total_count} "
+                f"(truncated; {omitted_count} additional lines beyond {examined_lines} "
+                "were not examined)"
+                if is_truncated
+                else f"examined={examined_lines}/{examined_lines} lines (truncated=false)"
+            )
             output = [
                 (
                     f"Log Classification for {target_label} "
                     f"(provider={provider_used}, status={provider_status}, "
-                    f"sample={line_budget['emitted_lines']}/{line_budget['total_lines']} lines):"
+                    f"{sample_summary}):"
                 )
             ]
             if warnings_or_errors:

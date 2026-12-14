@@ -747,7 +747,8 @@ pub(super) fn from_serializable(
     Ok(TrigramIndex {
         root: PathBuf::new(),
         canonical_root: PathBuf::new(),
-        tree_fingerprint: 0,
+        tree_fingerprint: [0u8; 32],
+        sampled_file_hashes: HashMap::new(),
         files: s.files,
         file_trigrams,
         postings,

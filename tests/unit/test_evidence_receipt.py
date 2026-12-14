@@ -1006,6 +1006,67 @@ def test_standalone_checkpoint_id_unknown_id_fails_closed(git_repo: Path) -> Non
     assert rollback["reason"]
 
 
+@requires_checkpoint_creation
+def test_build_evidence_receipt_uses_checkpoint_id_fallback_when_manifest_lacks_checkpoint(
+    git_repo: Path, tmp_path: Path
+) -> None:
+    from tensor_grep.cli.checkpoint_store import create_checkpoint
+
+    ckpt = create_checkpoint(str(git_repo))
+    manifest_path = _write_json(
+        tmp_path / "manifest.json",
+        {"files": ["sample.py"], "applied_edit_ids": ["e1"], "plan_total_edits": 1},
+    )
+
+    receipt = evidence_receipt.build_evidence_receipt(
+        git_repo, manifest_path=manifest_path, checkpoint_id=ckpt.checkpoint_id
+    )
+
+    changes = receipt["changes"]
+    assert changes["status"] == "present"
+    assert changes["files"] == ["sample.py"]
+    rollback = changes["rollback"]
+    assert rollback["status"] == "present"
+    assert rollback["checkpoint_id"] == ckpt.checkpoint_id
+    assert rollback["undo_argv"] == ["tg", "checkpoint", "undo", ckpt.checkpoint_id, str(git_repo)]
+
+
+@requires_checkpoint_creation
+def test_build_evidence_receipt_manifest_checkpoint_takes_precedence_over_fallback(
+    git_repo: Path, tmp_path: Path
+) -> None:
+    from tensor_grep.cli.checkpoint_store import create_checkpoint
+
+    ckpt = create_checkpoint(str(git_repo))
+    manifest_path = _write_json(tmp_path / "manifest.json", _sample_manifest())
+
+    receipt = evidence_receipt.build_evidence_receipt(
+        git_repo, manifest_path=manifest_path, checkpoint_id=ckpt.checkpoint_id
+    )
+
+    rollback = receipt["changes"]["rollback"]
+    assert rollback["status"] == "present"
+    assert rollback["checkpoint_id"] == "ckpt-abc123"
+
+
+def test_build_evidence_receipt_missing_fallback_checkpoint_reports_unavailable(
+    git_repo: Path, tmp_path: Path
+) -> None:
+    manifest_path = _write_json(
+        tmp_path / "manifest.json",
+        {"files": ["sample.py"], "applied_edit_ids": ["e1"], "plan_total_edits": 1},
+    )
+
+    receipt = evidence_receipt.build_evidence_receipt(
+        git_repo, manifest_path=manifest_path, checkpoint_id="ckpt-missing"
+    )
+
+    rollback = receipt["changes"]["rollback"]
+    assert rollback["status"] == "unavailable"
+    assert "manifest has no checkpoint block" not in rollback["reason"]
+    assert "ckpt-missing" in rollback["reason"]
+
+
 # ---------------------------------------------------------------------------
 # GAP 2: caller-supplied agent/model/cost metadata -- never invented.
 # ---------------------------------------------------------------------------
@@ -1214,3 +1275,91 @@ def test_sign_true_with_no_resolvable_key_fails_closed(git_repo: Path, tmp_path:
 
     with pytest.raises(evidence_receipt.evidence_signing.EvidenceSigningError):
         evidence_receipt.build_evidence_receipt(git_repo, sign=True, signing_key_path=missing_key)
+
+
+def test_build_evidence_receipt_records_invalid_utf8_cost_file_error(
+    git_repo: Path, tmp_path: Path
+) -> None:
+    cost_path = tmp_path / "cost.json"
+    cost_path.write_bytes('{"cost_usd": 0.12}'.encode("utf-16"))
+
+    receipt = evidence_receipt.build_evidence_receipt(str(git_repo), cost_json_path=str(cost_path))
+
+    assert receipt["caller"]["cost"] is None
+    assert "UTF-8" in receipt["caller"]["cost_source_error"]
+
+
+def test_build_evidence_receipt_records_invalid_utf8_manifest_error(
+    git_repo: Path, tmp_path: Path
+) -> None:
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_bytes(b"\xff\xfe{}")
+
+    receipt = evidence_receipt.build_evidence_receipt(
+        str(git_repo), manifest_path=str(manifest_path)
+    )
+
+    assert receipt["changes"]["status"] == "unavailable"
+    assert "UTF-8" in receipt["changes"]["reason"]
+
+
+def test_build_evidence_receipt_accepts_valid_utf8_cost_file(
+    git_repo: Path, tmp_path: Path
+) -> None:
+    cost_path = _write_json(tmp_path / "cost.json", {"cost_usd": 0.12})
+
+    receipt = evidence_receipt.build_evidence_receipt(str(git_repo), cost_json_path=str(cost_path))
+
+    assert receipt["caller"]["cost"] == {"cost_usd": 0.12}
+    assert "cost_source_error" not in receipt["caller"]
+
+
+def test_build_evidence_receipt_rejects_oversized_optional_json_inputs(
+    git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(evidence_receipt, "_MAX_OPTIONAL_JSON_BYTES", 256, raising=False)
+    cost_path = _write_json(tmp_path / "cost.json", {"cost_usd": 0.12, "note": "x" * 300})
+    manifest_path = _write_json(tmp_path / "manifest.json", _sample_manifest())
+    capsule_path = _write_json(tmp_path / "capsule.json", _sample_capsule())
+
+    receipt = evidence_receipt.build_evidence_receipt(
+        str(git_repo),
+        manifest_path=str(manifest_path),
+        capsule_path=str(capsule_path),
+        cost_json_path=str(cost_path),
+    )
+
+    assert receipt["caller"]["cost"] is None
+    assert "size limit" in receipt["caller"]["cost_source_error"]
+    assert receipt["changes"]["status"] == "unavailable"
+    assert "size limit" in receipt["changes"]["reason"]
+    assert receipt["blast_radius"]["status"] == "unavailable"
+    assert "size limit" in receipt["blast_radius"]["reason"]
+
+
+def test_build_evidence_receipt_accepts_optional_json_at_exact_byte_limit(
+    git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    capsule_path = _write_json(tmp_path / "capsule.json", _sample_capsule())
+    exact_limit = capsule_path.stat().st_size
+    cost_path = _write_json(tmp_path / "cost.json", {"cost_usd": 0.12})
+    cost_bytes = cost_path.read_bytes()
+    cost_path.write_bytes(cost_bytes + b" " * (exact_limit - len(cost_bytes)))
+    manifest_path = _write_json(tmp_path / "manifest.json", _sample_manifest())
+    manifest_bytes = manifest_path.read_bytes()
+    manifest_path.write_bytes(manifest_bytes + b" " * (exact_limit - len(manifest_bytes)))
+
+    assert evidence_receipt._MAX_OPTIONAL_JSON_BYTES == 8 * 1024 * 1024
+    monkeypatch.setattr(evidence_receipt, "_MAX_OPTIONAL_JSON_BYTES", exact_limit)
+
+    receipt = evidence_receipt.build_evidence_receipt(
+        str(git_repo),
+        manifest_path=str(manifest_path),
+        capsule_path=str(capsule_path),
+        cost_json_path=str(cost_path),
+    )
+
+    assert receipt["caller"]["cost"] == {"cost_usd": 0.12}
+    assert "cost_source_error" not in receipt["caller"]
+    assert receipt["changes"]["status"] == "present"
+    assert receipt["blast_radius"]["status"] == "collected"

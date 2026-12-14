@@ -188,6 +188,7 @@ pub(crate) struct NativeSearchOutputOptions<'a> {
     pub(crate) decision: RoutingDecision,
     pub(crate) query: &'a str,
     pub(crate) path: &'a str,
+    pub(crate) input_path_count: usize,
     pub(crate) requested_gpu_device_ids: &'a [i32],
     pub(crate) json: bool,
     pub(crate) ndjson: bool,
@@ -230,9 +231,14 @@ pub(crate) fn emit_multi_pattern_native_results(
             (binary_matches > 0).then_some(binary_matches),
         )?;
     } else if options.count {
-        emit_count_search_matches(options.path, &matches)?;
+        emit_count_search_matches(options.path, &matches, options.input_path_count > 1)?;
     } else {
-        emit_plain_search_matches_with_line_number(options.path, &matches, options.line_number)?;
+        emit_plain_search_matches_with_line_number(
+            options.path,
+            &matches,
+            options.line_number,
+            options.input_path_count > 1,
+        )?;
     }
 
     // Task 276 task 6 (exit-code parity). Checked BEFORE the no-match branch, in the SAME order
@@ -398,8 +404,69 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
         }
         return Ok(());
     }
-    if args.files && search_files::supports_native_files_search(&args) {
-        return search_files::run_native_files_search(&args);
+    if args.files {
+        if args.pattern.as_deref() == Some("-") || args.path.iter().any(|p| p == "-") {
+            exit_structured_search_error_if_needed(
+                args.json,
+                args.ndjson,
+                "unsupported_stdin",
+                "--files cannot search stdin",
+            );
+        }
+        if args.index {
+            anyhow::bail!(
+                "--index does not support --files yet; rerun without --index (or without the \
+                 flag(s) above) to search without the trigram index accelerator"
+            );
+        }
+        if !args.gpu_device_ids.is_empty() {
+            exit_gpu_dropped_on_rg_passthrough(&["--files"], args.json, args.ndjson);
+        }
+        if args.ndjson || (args.json && args.format.as_deref() != Some("rg")) {
+            exit_native_structured_flag_dropped(&["--files"], true);
+        }
+        if search_files::supports_native_files_search(&args) {
+            return search_files::run_native_files_search(&args);
+        }
+        let rg_available = ripgrep_is_available();
+        require_ripgrep_or_exit(rg_available, "--files");
+        let mut explicit_paths = Vec::new();
+        if let Some(first) = args.pattern.as_ref() {
+            explicit_paths.push(first.clone());
+        }
+        explicit_paths.extend(args.path.iter().cloned());
+        let path_was_implicit = explicit_paths.is_empty();
+        let guard_paths = if path_was_implicit {
+            vec![".".to_string()]
+        } else {
+            explicit_paths.clone()
+        };
+        if !args.allow_broad_generated_scan && !search_args_have_generated_scan_bound(&args) {
+            let hidden = args.hidden && !args.no_hidden;
+            let check_nested =
+                hidden || args.no_ignore || args.no_ignore_files || args.no_ignore_vcs;
+            let generated_dirs = generated_scan_dir_names(&guard_paths, check_nested);
+            if !generated_dirs.is_empty() {
+                eprintln!("{}", format_broad_generated_scan_error(&generated_dirs));
+                std::process::exit(2);
+            }
+        }
+        let files_request = ResolvedSearchRequest {
+            patterns: Vec::new(),
+            paths: explicit_paths,
+            path_was_implicit,
+            search_stdin: false,
+        };
+        let mut rg_args = command_ripgrep_args(&args, &files_request);
+        rg_args.files = true;
+        if args.verbose {
+            emit_verbose_metadata(RoutingDecision::ripgrep());
+        }
+        let exit_code = execute_ripgrep_search(&rg_args)?;
+        if exit_code != 0 {
+            std::process::exit(exit_code.max(1));
+        }
+        return Ok(());
     }
 
     let request = resolve_search_request(&args)?;
@@ -415,6 +482,24 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
         args.ndjson,
         args.format.as_deref() == Some("rg"),
     );
+    if request.search_stdin {
+        if args.index {
+            exit_structured_search_error_if_needed(
+                args.json,
+                args.ndjson,
+                "unsupported_stdin",
+                "--index cannot search stdin",
+            );
+        }
+        if !args.gpu_device_ids.is_empty() {
+            exit_structured_search_error_if_needed(
+                args.json,
+                args.ndjson,
+                "unsupported_stdin",
+                "GPU search cannot search stdin",
+            );
+        }
+    }
     let query = request.query_display();
     let path_display = request.path_display();
     let rg_available = ripgrep_is_available();
@@ -426,11 +511,18 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
     // support PCRE2 syntax) when no rg is present. Checked before route_search, whose `config.pcre2
     // && config.rg_available` gate otherwise falls through to NativeCpu/"rg_unavailable" with no
     // signal that PCRE2 semantics were dropped (audit #81 #9).
+    if !args.index && !args.gpu_device_ids.is_empty() && args.pcre2 {
+        exit_gpu_dropped_on_rg_passthrough(&["--pcre2"], args.json, args.ndjson);
+    }
     if args.pcre2 {
         require_ripgrep_or_exit(rg_available, "--pcre2");
     }
 
-    if !args.allow_broad_generated_scan && !search_args_have_generated_scan_bound(&args) {
+    let stdin_only = request.search_stdin && request.paths.iter().all(|p| p == "-");
+    if !stdin_only
+        && !args.allow_broad_generated_scan
+        && !search_args_have_generated_scan_bound(&args)
+    {
         let generated_dirs = generated_scan_dir_names(&request.paths, false);
         if !generated_dirs.is_empty() {
             let msg = format_broad_generated_scan_error(&generated_dirs);
@@ -464,10 +556,12 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
     // explicit-index path's OWN `IndexFlagPolicy::Refuse` message for these flags (mirrors the
     // structured validator's carve-out below). Pure `--count-matches`/`-l` without
     // `--gpu-device-ids` stays on its honored rg passthrough (the predicate returns empty).
-    if !args.index {
+    if args.index {
+        ensure_index_flags_supported(&args, &request)?;
+    } else {
         let dropped = rg_passthrough_gpu_dropped_search_flags(&args);
         if !dropped.is_empty() {
-            exit_gpu_dropped_on_rg_passthrough(&dropped);
+            exit_gpu_dropped_on_rg_passthrough(&dropped, args.json, args.ndjson);
         }
     }
 
@@ -513,14 +607,17 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
     }
 
     #[cfg(feature = "cuda")]
-    let (corpus_bytes, corpus_bytes_known) =
+    let (corpus_bytes, corpus_bytes_known) = if request.search_stdin {
+        (0u64, false)
+    } else {
         match count_search_corpus_bytes(&request.path_bufs(), args.no_ignore, &args.globs) {
             Ok(bytes) => (bytes, true),
             Err(err) => {
                 eprintln!("warning: corpus size probe failed: {err}");
                 (0, false)
             }
-        };
+        }
+    };
     #[cfg(not(feature = "cuda"))]
     let (corpus_bytes, corpus_bytes_known) = (0u64, false);
 
@@ -534,7 +631,8 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
     let native_plain_text = native_can_serve_plain_text(&plain_text);
 
     #[cfg(feature = "cuda")]
-    let gpu_auto_supported = request.paths.len() == 1
+    let gpu_auto_supported = !request.search_stdin
+        && request.paths.len() == 1
         && gpu_native_fallback_reason(&GpuSearchParams {
             patterns: &request.patterns,
             query: &query,
@@ -570,7 +668,11 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
     let gpu_auto_supported = false;
 
     #[cfg(feature = "cuda")]
-    let calibration = load_search_routing_calibration(Path::new(request.primary_path()));
+    let calibration = if request.search_stdin {
+        None
+    } else {
+        load_search_routing_calibration(Path::new(request.primary_path()))
+    };
     #[cfg(not(feature = "cuda"))]
     let calibration: Option<SearchRoutingCalibration> = None;
 
@@ -606,6 +708,10 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
             handle_index_search(&args, &request, &query, warm_loaded_index)
         }
         BackendSelection::NativeGpu => {
+            let dropped = rg_passthrough_gpu_dropped_search_flags(&args);
+            if !dropped.is_empty() {
+                exit_gpu_dropped_on_rg_passthrough(&dropped, args.json, args.ndjson);
+            }
             let gpu_device_ids = if args.gpu_device_ids.is_empty() {
                 &auto_gpu_ids
             } else {
@@ -679,7 +785,7 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
                 .allow_rg_fallback
                 .then(|| command_ripgrep_args(&args, &request));
 
-            if request.patterns.len() > 1 {
+            if request.patterns.len() > 1 && structured_output {
                 let (matches, incomplete_paths, binary_match_files) =
                     match collect_native_multi_pattern_matches(
                         &request.patterns,
@@ -702,12 +808,13 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
                         decision,
                         query: &query,
                         path: &path_display,
+                        input_path_count: request.paths.len(),
                         requested_gpu_device_ids: &[],
                         json: args.json,
                         ndjson: args.ndjson,
                         count: args.count,
                         line_number: args.line_number && !args.no_line_number,
-                        path_was_implicit: request.path_was_implicit,
+                        path_was_implicit: request.path_was_implicit && !request.search_stdin,
                     },
                     matches,
                     incomplete_paths,
@@ -815,14 +922,7 @@ pub(crate) fn handle_index_search(
     // handled as a transparent full-scan fallback inside
     // TrigramIndex::search/fixed_string_candidate_selection instead of a refusal, since the
     // index can still honor them correctly, just without the trigram prefilter.
-    let unsupported_with_index = index_flag_violations(args, request);
-    if !unsupported_with_index.is_empty() {
-        anyhow::bail!(
-            "--index does not support {} yet; rerun without --index (or without the \
-             flag(s) above) to search without the trigram index accelerator",
-            unsupported_with_index.join(", ")
-        );
-    }
+    ensure_index_flags_supported(args, request)?;
 
     let search_path = Path::new(request.primary_path());
     if !search_path.exists() {
@@ -1100,7 +1200,7 @@ pub(crate) fn run_index_query(
         // rg-compat target); the native CPU engine's separate grep-style zero-count emission is its
         // own pre-existing divergence, deliberately not replicated on the index fast path.
         if !matches.is_empty() || binary_matches.is_empty() {
-            emit_count_search_matches(request.primary_path(), &matches)?;
+            emit_count_search_matches(request.primary_path(), &matches, false)?;
         }
         // fold-in (a): rg exit-parity. `rg -c` (and the native CPU / multi-pattern engines) exit 1
         // on zero matches; run_index_query never did, so `--index --count` on a no-match query
@@ -1122,6 +1222,7 @@ pub(crate) fn run_index_query(
         request.primary_path(),
         &matches,
         args.line_number && !args.no_line_number,
+        false,
     )?;
 
     // fold-in (a): see the --count arm above for why this matches native/GPU exit-parity.

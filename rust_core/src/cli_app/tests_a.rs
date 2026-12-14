@@ -1240,3 +1240,145 @@ fn validation_command_argv_preserves_quoted_path_with_spaces() {
         ]
     );
 }
+
+#[test]
+fn test_c3_f12_explicit_index_and_gpu_never_prefer_rg_passthrough_with_max_depth() {
+    for tokens in [
+        ["tg", "search", "--index", "--max-depth", "1", "needle", "."].as_slice(),
+        ["tg", "search", "--index", "-S", "needle", "."].as_slice(),
+        [
+            "tg",
+            "search",
+            "--gpu-device-ids",
+            "0",
+            "--max-depth",
+            "1",
+            "needle",
+            ".",
+        ]
+        .as_slice(),
+    ] {
+        let args = parse_search_args(tokens);
+        let request = resolve_search_request_with_stdin(&args, false).unwrap();
+        assert!(
+            !search_prefers_ripgrep_passthrough(&args, &request, true),
+            "explicit --index / --gpu-device-ids must never prefer rg passthrough: {tokens:?}"
+        );
+    }
+
+    let plain_max_depth = parse_search_args(&["tg", "search", "--max-depth", "1", "needle", "."]);
+    let plain_request = resolve_search_request_with_stdin(&plain_max_depth, false).unwrap();
+    assert!(
+        search_prefers_ripgrep_passthrough(&plain_max_depth, &plain_request, true),
+        "ordinary --max-depth 1 must preserve rg passthrough"
+    );
+
+    for (tokens, expected) in [
+        (
+            [
+                "tg",
+                "search",
+                "--gpu-device-ids",
+                "0",
+                "--column",
+                "needle",
+                ".",
+            ]
+            .as_slice(),
+            "--column",
+        ),
+        (
+            [
+                "tg",
+                "search",
+                "--gpu-device-ids",
+                "0",
+                "--sort",
+                "path",
+                "needle",
+                ".",
+            ]
+            .as_slice(),
+            "--sort",
+        ),
+        (
+            [
+                "tg",
+                "search",
+                "--gpu-device-ids",
+                "0",
+                "-t",
+                "py",
+                "needle",
+                ".",
+            ]
+            .as_slice(),
+            "--type",
+        ),
+        (
+            [
+                "tg",
+                "search",
+                "--gpu-device-ids",
+                "0",
+                "--follow",
+                "needle",
+                ".",
+            ]
+            .as_slice(),
+            "--follow",
+        ),
+        (
+            [
+                "tg",
+                "search",
+                "--gpu-device-ids",
+                "0",
+                "--format",
+                "rg",
+                "--json",
+                "needle",
+                ".",
+            ]
+            .as_slice(),
+            "--format rg",
+        ),
+    ] {
+        let args = parse_search_args(tokens);
+        let dropped = rg_passthrough_gpu_dropped_search_flags(&args);
+        assert!(
+            dropped.contains(&expected),
+            "expected {expected} in dropped flags for {tokens:?}, got {dropped:?}"
+        );
+    }
+
+    for tokens in [
+        [
+            "tg",
+            "search",
+            "--gpu-device-ids",
+            "0",
+            "--max-depth",
+            "1",
+            "needle",
+            ".",
+        ]
+        .as_slice(),
+        [
+            "tg",
+            "search",
+            "--gpu-device-ids",
+            "0",
+            "--hidden",
+            "needle",
+            ".",
+        ]
+        .as_slice(),
+    ] {
+        let args = parse_search_args(tokens);
+        assert!(
+            rg_passthrough_gpu_dropped_search_flags(&args).is_empty(),
+            "GPU-honored flag must not be in dropped list for {tokens:?}"
+        );
+    }
+}

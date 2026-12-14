@@ -877,3 +877,72 @@ def test_sql_imports_oversize_file_is_distinguished_from_parse_errors(
     assert payload["result_incomplete"] is True
     assert "imports_oversize_skipped" in payload["incomplete_reason"]
     assert "imports_parse_errors" not in payload["incomplete_reason"]
+
+
+def test_sql_python_imports_do_not_bleed_sys_path_between_siblings_in_either_order(
+    tmp_path: Path,
+) -> None:
+    """Sibling Python files in the same directory must not share a resolve_cache entry
+    when each file manipulates `sys.path` differently (tested in both filename orders)."""
+    cases = [
+        ("order_az", "a_first.py", "z_second.py"),
+        ("order_za", "z_first.py", "a_second.py"),
+    ]
+    for dirname, file_a, file_b in cases:
+        proj = tmp_path / dirname
+        expected_a = proj / "lib_a" / "helper.py"
+        expected_b = proj / "lib_b" / "helper.py"
+        _write(expected_a, "def from_a():\n    return 'a'\n")
+        _write(expected_b, "def from_b():\n    return 'b'\n")
+        _write(
+            proj / file_a,
+            'import sys\nsys.path.insert(0, "lib_a")\nimport helper\n',
+        )
+        _write(
+            proj / file_b,
+            'import sys\nsys.path.insert(0, "lib_b")\nimport helper\n',
+        )
+
+        result = runner.invoke(
+            app,
+            [
+                "sql",
+                str(proj),
+                "SELECT file, resolved_file FROM imports WHERE module = 'helper'",
+                "--json",
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        payload = json.loads(result.stdout)
+        assert payload["result_incomplete"] is False
+        assert payload["count"] == 2
+        resolved_by_name = {Path(row["file"]).name: row["resolved_file"] for row in payload["rows"]}
+        assert resolved_by_name[file_a] == str(expected_a.resolve())
+        assert resolved_by_name[file_b] == str(expected_b.resolve())
+
+
+def test_sql_python_siblings_without_sys_path_resolve_shared_module(tmp_path: Path) -> None:
+    """Positive control: sibling Python files without sys.path hacks both resolve a shared module."""
+    proj = tmp_path / "proj"
+    common = proj / "pkg" / "common.py"
+    _write(proj / "pkg" / "__init__.py", "")
+    _write(common, "def shared():\n    return 1\n")
+    _write(proj / "alpha.py", "import pkg.common\n")
+    _write(proj / "beta.py", "import pkg.common\n")
+
+    result = runner.invoke(
+        app,
+        [
+            "sql",
+            str(proj),
+            "SELECT file, resolved_file FROM imports WHERE module = 'pkg.common'",
+            "--json",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["result_incomplete"] is False
+    assert payload["count"] == 2
+    resolved_by_name = {Path(row["file"]).name: row["resolved_file"] for row in payload["rows"]}
+    assert resolved_by_name["alpha.py"] == str(common.resolve())
+    assert resolved_by_name["beta.py"] == str(common.resolve())

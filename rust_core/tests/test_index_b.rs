@@ -1119,3 +1119,171 @@ fn test_m17_f3_index_output_uses_query_root_spelling() {
         "the canonical absolute tree path must not leak into output: stdout={stdout}"
     );
 }
+
+#[test]
+fn test_c3_f1_cli_index_search_matches_after_metadata_preserving_swap() {
+    let dir = tempdir().unwrap();
+    let a_path = dir.path().join("a.txt");
+    let keep_path = dir.path().join("keep.txt");
+    fs::write(&a_path, "alpha\n").unwrap();
+    fs::write(&keep_path, "steady\n").unwrap();
+    let orig_mtime = fs::metadata(&a_path).unwrap().modified().unwrap();
+
+    let build = tg()
+        .arg("search")
+        .arg("--index")
+        .arg("-F")
+        .arg("alpha")
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "initial build failed: stderr={}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    assert!(String::from_utf8_lossy(&build.stdout).contains("alpha"));
+
+    // Metadata-preserving swap: identical size & mtime
+    fs::write(&a_path, "bravo\n").unwrap();
+    let file = fs::OpenOptions::new().write(true).open(&a_path).unwrap();
+    file.set_times(fs::FileTimes::new().set_modified(orig_mtime))
+        .unwrap();
+    drop(file);
+
+    // Query 1: triggers incremental rebuild
+    let query1 = tg()
+        .arg("search")
+        .arg("--index")
+        .arg("-F")
+        .arg("bravo")
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        query1.status.success(),
+        "first post-swap search must exit 0: stderr={} stdout={}",
+        String::from_utf8_lossy(&query1.stderr),
+        String::from_utf8_lossy(&query1.stdout)
+    );
+    assert!(String::from_utf8_lossy(&query1.stdout).contains("bravo"));
+
+    // Query 2: warm mmap reload
+    let query2 = tg()
+        .arg("search")
+        .arg("--index")
+        .arg("-F")
+        .arg("bravo")
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        query2.status.success(),
+        "warm post-swap search must exit 0: stderr={} stdout={}",
+        String::from_utf8_lossy(&query2.stderr),
+        String::from_utf8_lossy(&query2.stdout)
+    );
+    assert!(String::from_utf8_lossy(&query2.stdout).contains("bravo"));
+
+    // Old needle must no longer match
+    let old_query = tg()
+        .arg("search")
+        .arg("--index")
+        .arg("-F")
+        .arg("alpha")
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        old_query.status.code(),
+        Some(1),
+        "stale alpha must exit 1: stdout={} stderr={}",
+        String::from_utf8_lossy(&old_query.stdout),
+        String::from_utf8_lossy(&old_query.stderr)
+    );
+}
+
+#[test]
+fn test_c3_f2_cli_warm_index_matches_cold_search_after_ignore_update() {
+    let dir = tempdir().unwrap();
+    let ignore_path = dir.path().join(".ignore");
+    let src_dir = dir.path().join("src");
+    fs::create_dir(&src_dir).unwrap();
+    fs::write(&ignore_path, "").unwrap();
+    fs::write(src_dir.join("a.txt"), "needle_value\n").unwrap();
+    fs::write(src_dir.join("keep.txt"), "other_value\n").unwrap();
+
+    let build = tg()
+        .args(["search", "--index", "-F", "needle_value"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "initial build failed: stderr={}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    assert!(String::from_utf8_lossy(&build.stdout).contains("needle_value"));
+
+    fs::write(&ignore_path, "src/a.txt\n").unwrap();
+
+    // Warm auto-routed search must detect the newly ignored file and omit src/a.txt.
+    let warm = tg()
+        .args(["search", "-F", "needle_value"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        warm.status.code(),
+        Some(1),
+        "warm auto-routed search must omit newly ignored src/a.txt: stdout={} stderr={}",
+        String::from_utf8_lossy(&warm.stdout),
+        String::from_utf8_lossy(&warm.stderr)
+    );
+
+    // Explicit --index search must also omit src/a.txt.
+    let explicit_idx = tg()
+        .args(["search", "--index", "-F", "needle_value"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        explicit_idx.status.code(),
+        Some(1),
+        "explicit --index search must omit newly ignored src/a.txt: stdout={} stderr={}",
+        String::from_utf8_lossy(&explicit_idx.stdout),
+        String::from_utf8_lossy(&explicit_idx.stderr)
+    );
+
+    // Cold --cpu search must match and omit src/a.txt.
+    let cold_cpu = tg()
+        .args(["search", "--cpu", "-F", "needle_value"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        cold_cpu.status.code(),
+        Some(1),
+        "cold --cpu search must omit newly ignored src/a.txt: stdout={} stderr={}",
+        String::from_utf8_lossy(&cold_cpu.stdout),
+        String::from_utf8_lossy(&cold_cpu.stderr)
+    );
+
+    // Positive control: --no-ignore --index still finds src/a.txt.
+    let no_ignore = tg()
+        .args(["search", "--no-ignore", "--index", "-F", "needle_value"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        no_ignore.status.success(),
+        "--no-ignore --index must still find src/a.txt: stdout={} stderr={}",
+        String::from_utf8_lossy(&no_ignore.stdout),
+        String::from_utf8_lossy(&no_ignore.stderr)
+    );
+    let no_ignore_stdout = String::from_utf8_lossy(&no_ignore.stdout);
+    assert!(
+        no_ignore_stdout.contains("a.txt") && no_ignore_stdout.contains("needle_value"),
+        "expected src/a.txt match with --no-ignore --index, got: {no_ignore_stdout}"
+    );
+}

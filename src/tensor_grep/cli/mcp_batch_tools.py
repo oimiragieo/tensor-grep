@@ -25,7 +25,11 @@ from tensor_grep.cli.mcp_batch_supervisor import (
 )
 from tensor_grep.cli.mcp_path_errors import SnapshotAdmissionError
 from tensor_grep.cli.mcp_ruleset_snapshot import snapshot_admission
-from tensor_grep.cli.mcp_search_bounds import mcp_plain_search_output_is_incomplete
+from tensor_grep.cli.mcp_search_bounds import (
+    SNAPSHOT_LIMIT_PLAIN_PREFIX,
+    _PlainSearchOutput,
+    mcp_plain_search_output_is_incomplete,
+)
 
 _KIND_TO_TOOL = {
     "search": "tg_search",
@@ -249,8 +253,12 @@ def _result_is_incomplete(result: dict[str, object]) -> bool:
     if not isinstance(payload, dict):
         return False
     if any(
-        payload.get(key) is True for key in ("result_incomplete", "truncated", "output_truncated")
+        payload.get(key) is True
+        for key in ("result_incomplete", "truncated", "output_truncated", "compact_truncated")
     ):
+        return True
+    omitted = payload.get("omitted")
+    if isinstance(payload.get("citations"), list) and type(omitted) is int and omitted > 0:
         return True
     incomplete = payload.get("incomplete")
     return isinstance(incomplete, dict) and incomplete.get("status") is True
@@ -306,6 +314,22 @@ def _run_item(
     try:
         output = getattr(server, tool_name)(**arguments)
         if kind == "search" and arguments.get("structured_json") is False:
+            if isinstance(output, _PlainSearchOutput) and output.error_code is not None:
+                return _error_item(
+                    item_id,
+                    kind,
+                    output.error_code,
+                    output.error_message or str(output),
+                    retryable=output.retryable,
+                )
+            if output.startswith(SNAPSHOT_LIMIT_PLAIN_PREFIX):
+                return _error_item(
+                    item_id,
+                    kind,
+                    "scan_limit",
+                    output.removeprefix(SNAPSHOT_LIMIT_PLAIN_PREFIX).strip() or output,
+                    retryable=False,
+                )
             if output.startswith("Search failed: semantic backend error"):
                 return _error_item(item_id, kind, "semantic_backend_error", output)
             resource_prefix = "tg_search failed: resource_limit (retryable):"
@@ -405,8 +429,19 @@ def _supervise_item(
         )
 
 
+def _deadline_exceeded_message(item_end: float, overall_end: float) -> str:
+    return (
+        "overall batch deadline exceeded" if overall_end <= item_end else "item deadline exceeded"
+    )
+
+
 def _worker_outcome_item(
-    outcome: WorkerRun, item_id: str, kind: str, item_end: float
+    outcome: WorkerRun,
+    item_id: str,
+    kind: str,
+    item_end: float,
+    *,
+    overall_end: float | None = None,
 ) -> dict[str, object]:
     if outcome.cleanup_failed or not outcome.tree_reaped:
         return _error_item(
@@ -420,7 +455,12 @@ def _worker_outcome_item(
             item_id, kind, "invalid_input", "tool arguments exceed the batch worker limit"
         )
     if outcome.timed_out or outcome.finished_at >= item_end:
-        return _error_item(item_id, kind, "deadline_exceeded", "item deadline exceeded")
+        message = (
+            _deadline_exceeded_message(item_end, overall_end)
+            if overall_end is not None
+            else "item deadline exceeded"
+        )
+        return _error_item(item_id, kind, "deadline_exceeded", message)
     if outcome.output_overflow or outcome.exit_code != 0 or outcome.output is None:
         return _error_item(item_id, kind, "internal_error", "tool execution failed")
     try:
@@ -513,7 +553,9 @@ def run_tg_batch(
                 str(item["id"]), str(item["kind"]), "invalid_input", str(exc)
             )
             step_deps[idx] = set()
-    item_ends: dict[int, float] = {}
+    item_ends: dict[int, float] = {
+        idx: min(started + item_deadline, overall_end) for idx in range(len(items))
+    }
     held_slots: set[int] = set()
     slots = _BATCH_SLOTS
     executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="tg-mcp-batch-supervisor")
@@ -551,7 +593,9 @@ def run_tg_batch(
                 )
             else:
                 _forward_worker_diagnostics(outcome)
-                candidate = _worker_outcome_item(outcome, item_id, kind, item_ends[index])
+                candidate = _worker_outcome_item(
+                    outcome, item_id, kind, item_ends[index], overall_end=overall_end
+                )
                 tree_reaped = outcome.tree_reaped
             _store_bounded_result(server, result_slots, index, candidate, fallback_results[index])
             del futures[index]
@@ -575,13 +619,25 @@ def run_tg_batch(
                 if index in queued_results:
                     next_to_schedule += 1
                     continue
+                item_end = item_ends[index]
+                now = time.monotonic()
+                if now >= item_end:
+                    queued_results[index] = _error_item(
+                        str(items[index]["id"]),
+                        str(items[index]["kind"]),
+                        "deadline_exceeded",
+                        _deadline_exceeded_message(item_end, overall_end),
+                    )
+                    next_to_schedule += 1
+                    continue
                 deps = step_deps.get(index, set())
                 if any(dep >= next_to_consume for dep in deps):
                     waiting_future = futures.get(next_to_consume)
+                    wait_budget = min(0.05, max(0.0, item_end - now))
                     if waiting_future is not None and not waiting_future.done():
-                        wait({waiting_future}, timeout=0.05, return_when=FIRST_COMPLETED)
+                        wait({waiting_future}, timeout=wait_budget, return_when=FIRST_COMPLETED)
                     else:
-                        time.sleep(0.05)
+                        time.sleep(wait_budget)
                     continue
                 item = items[index]
                 if deps:
@@ -595,28 +651,6 @@ def run_tg_batch(
                         )
                         next_to_schedule += 1
                         continue
-                now = time.monotonic()
-                if index not in item_ends:
-                    item_ends[index] = min(now + item_deadline, overall_end)
-                item_end = item_ends[index]
-                if now >= overall_end:
-                    queued_results[index] = _error_item(
-                        str(item["id"]),
-                        str(item["kind"]),
-                        "deadline_exceeded",
-                        "overall batch deadline exceeded",
-                    )
-                    next_to_schedule += 1
-                    continue
-                if now >= item_end:
-                    queued_results[index] = _error_item(
-                        str(item["id"]),
-                        str(item["kind"]),
-                        "deadline_exceeded",
-                        "item deadline exceeded",
-                    )
-                    next_to_schedule += 1
-                    continue
                 if slots.acquire(blocking=False):
                     held_slots.add(index)
                     if time.monotonic() >= item_end:
@@ -626,7 +660,7 @@ def run_tg_batch(
                             str(item["id"]),
                             str(item["kind"]),
                             "deadline_exceeded",
-                            "item deadline exceeded",
+                            _deadline_exceeded_message(item_end, overall_end),
                         )
                         next_to_schedule += 1
                         continue
@@ -681,11 +715,12 @@ def run_tg_batch(
                 slots.release()
                 held_slots.remove(index)
 
-    overall_incomplete = any(_result_is_incomplete(result) for result in result_slots)
+    base_incomplete = any(_result_is_incomplete(result) for result in result_slots)
     final_results = (
         compact_final_batch_response(result_slots) if return_final_only else result_slots
     )
-    payload = _response_payload(server, final_results, result_incomplete=overall_incomplete)
+    final_incomplete = base_incomplete or any(_result_is_incomplete(r) for r in final_results)
+    payload = _response_payload(server, final_results, result_incomplete=final_incomplete)
     response_size = _json_pretty_size(payload, _MAX_BATCH_RESPONSE_BYTES)
     if response_size is None:
         # Defensive fallback for an encoder-accounting defect; all preflight fallback IDs fit.
@@ -699,8 +734,11 @@ def run_tg_batch(
         # Enforce <= 4,000 B total response for return_final_only including outer envelope.
         for inner_budget in (3200, 2400, 1600, 800, 256, 64):
             compacted_results = compact_final_batch_response(result_slots, max_bytes=inner_budget)
+            candidate_incomplete = base_incomplete or any(
+                _result_is_incomplete(r) for r in compacted_results
+            )
             candidate_payload = _response_payload(
-                server, compacted_results, result_incomplete=overall_incomplete
+                server, compacted_results, result_incomplete=candidate_incomplete
             )
             candidate_response = json.dumps(candidate_payload, indent=2)
             if len(candidate_response.encode("utf-8")) <= 4000:

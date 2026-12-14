@@ -37,14 +37,12 @@ fn default_language() -> String {
 }
 
 /// Schema discriminator for the persisted project cache
-/// (`.tg_cache/ast/project_data_v6.json`). Bumped to 2 by M16: a legacy cache
-/// carries `AstRuleSpec` records WITHOUT `patterns`/`severity`/`message`
-/// (composites were dropped at discovery and metadata never survived), so an
-/// mtime-fresh legacy cache would keep serving rule truths that disagree with
-/// the source YAML. Any cache whose discriminator is absent/old is REBUILT from
-/// source (`load_cache` returns None -> `load_project_data` rediscovers),
-/// following the index.rs INDEX_FORMAT_VERSION bump precedent (format 4 -> 5).
-const PROJECT_DATA_V6_SCHEMA_VERSION: u32 = 2;
+/// (`.tg_cache/ast/project_data_v6*.json`). Bumped to 4 by C4-F6: caches now
+/// carry `rule_file_sha256` and `test_file_sha256` digests and validate exact
+/// mtimes (`!=`) + content hashes instead of `actual > recorded`. Any cache
+/// whose discriminator is absent/old is REBUILT from source (`load_cache`
+/// returns None -> `load_project_data` rediscovers).
+const PROJECT_DATA_V6_SCHEMA_VERSION: u32 = 4;
 
 /// Version of caches written before the M16 schema bump (or by anything that
 /// omits the field). Deliberately NOT the current version, so a legacy cache
@@ -53,7 +51,7 @@ fn default_project_data_schema_version() -> u32 {
     1
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct AstRuleSpec {
     pub id: String,
     /// Primary member pattern. For a composite (multi-pattern `any`-of) rule
@@ -79,14 +77,18 @@ fn default_rule_severity() -> String {
     "warning".to_string()
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct ValidationMetadata {
     pub rule_files: HashMap<String, u64>,
     pub test_files: HashMap<String, u64>,
     pub tree_dirs: HashMap<String, u64>,
+    #[serde(default)]
+    pub rule_file_sha256: HashMap<String, String>,
+    #[serde(default)]
+    pub test_file_sha256: HashMap<String, String>,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct ProjectDataV6 {
     pub project_cfg: serde_json::Value,
     pub rule_specs: Vec<AstRuleSpec>,
@@ -97,6 +99,12 @@ pub struct ProjectDataV6 {
     /// Cache schema discriminator; see `PROJECT_DATA_V6_SCHEMA_VERSION`.
     #[serde(default = "default_project_data_schema_version")]
     pub cache_schema_version: u32,
+    /// Canonicalized config path cleaned via `clean_windows_extended_path`.
+    #[serde(default)]
+    pub config_path: String,
+    /// Lowercase hex SHA-256 of the raw config file bytes.
+    #[serde(default)]
+    pub config_sha256: String,
 }
 
 pub struct AstWorkflowOrchestrator {
@@ -207,9 +215,18 @@ impl ResidentAstWorker {
             self.orchestrator = Some(orchestrator);
         } else {
             let orch = self.orchestrator.as_ref().unwrap();
-            if orch.load_cache()?.is_none() {
-                let data = orch.load_project_data()?;
-                self.update_data(data);
+            match orch.load_cache()? {
+                Some(cached) => {
+                    let in_memory_matches =
+                        self.data.as_ref().is_some_and(|current| current == &cached);
+                    if !in_memory_matches {
+                        self.update_data(cached);
+                    }
+                }
+                None => {
+                    let data = orch.load_project_data()?;
+                    self.update_data(data);
+                }
             }
         }
 
@@ -268,7 +285,7 @@ pub fn execute_ast_scan_core(
     writeln!(
         writer,
         "Scanning project using adaptive AST routing based on {}...",
-        orchestrator.config_path.display()
+        crate::clean_windows_extended_path(&orchestrator.config_path)
     )?;
 
     if data.rule_specs.is_empty() {
@@ -289,10 +306,20 @@ pub fn execute_ast_scan_core(
         .and_then(|v| v.as_object());
 
     for rule in &data.rule_specs {
+        let canonical_lang = scaffold::canonicalize_ast_language(&rule.language)?;
         let backend_name = backend_hints
             .and_then(|h| h.get(&rule.id))
             .and_then(|v| v.as_str())
             .unwrap_or("AstBackend");
+
+        if backend_name == "AstBackend"
+            && !matches!(
+                canonical_lang,
+                "python" | "javascript" | "typescript" | "rust"
+            )
+        {
+            crate::backend_ast::resolve_language(canonical_lang)?;
+        }
 
         backends_used.insert(backend_name.to_string());
 
@@ -312,14 +339,14 @@ pub fn execute_ast_scan_core(
 
         for member_pattern in members {
             let file_matches = if backend_name == "AstBackend" {
-                if let Some(files) = lang_to_files.get(&rule.language.to_lowercase()) {
-                    backend.search_many_for_cli(&member_pattern, &rule.language, files)?
+                if let Some(files) = lang_to_files.get(canonical_lang) {
+                    backend.search_many_for_cli(&member_pattern, canonical_lang, files)?
                 } else {
                     Vec::new()
                 }
             } else {
                 let root_dir_str = orchestrator.root_dir.to_string_lossy().into_owned();
-                backend.search_for_cli(&member_pattern, &rule.language, &root_dir_str)?
+                backend.search_for_cli(&member_pattern, canonical_lang, &root_dir_str)?
             };
 
             for file_match in file_matches {
@@ -350,7 +377,7 @@ pub fn execute_ast_scan_core(
         writeln!(
             writer,
             "[scan] rule={} lang={} matches={} files={}",
-            rule.id, rule.language, rule_matches_count, matched_files_count
+            rule.id, canonical_lang, rule_matches_count, matched_files_count
         )?;
     }
 
@@ -378,11 +405,11 @@ fn file_matches_language(path: &Path, lang: &str) -> bool {
         .unwrap_or("")
         .to_lowercase();
     match lang.to_lowercase().as_str() {
-        "python" | "py" => matches!(extension.as_str(), "py" | "py3" | "pyi" | "pyw" | "bzl"),
-        "javascript" | "js" => matches!(extension.as_str(), "js" | "jsx" | "cjs" | "mjs"),
-        "typescript" | "ts" => matches!(extension.as_str(), "ts" | "tsx" | "cts" | "mts"),
-        "rust" | "rs" => extension == "rs",
-        _ => true,
+        "python" => matches!(extension.as_str(), "py" | "py3" | "pyi" | "pyw" | "bzl"),
+        "javascript" => matches!(extension.as_str(), "js" | "jsx" | "cjs" | "mjs"),
+        "typescript" => matches!(extension.as_str(), "ts" | "tsx" | "cts" | "mts"),
+        "rust" => extension == "rs",
+        _ => false,
     }
 }
 
@@ -411,15 +438,17 @@ pub fn execute_ast_test_core(
         .orchestration_hints
         .get("backend_hints")
         .and_then(|v| v.as_object());
-    let empty_rule_ids = workflow_rules::empty_rule_ids(data);
+    let empty_rule_ids = workflow_rules::empty_rule_ids(&orchestrator.root_dir, data)?;
 
-    let mut rule_case_groups: HashMap<(String, String), Vec<BatchTestSnippet>> = HashMap::new();
+    let mut rule_case_groups: HashMap<(Vec<String>, String), Vec<BatchTestSnippet>> =
+        HashMap::new();
 
     for test_file_entry in &data.test_data {
-        let test_file_path = test_file_entry
+        let raw_test_file_path = test_file_entry
             .get("file")
             .and_then(|v| v.as_str())
             .unwrap_or("test");
+        let test_file_path = crate::clean_windows_extended_path(Path::new(raw_test_file_path));
         let cases = test_file_entry.get("cases").and_then(|v| v.as_array());
 
         if let Some(cases) = cases {
@@ -427,23 +456,31 @@ pub fn execute_ast_test_core(
                 let case_id = case.get("id").and_then(|v| v.as_str()).unwrap_or("test");
                 let linked_rule_id = case.get("ruleId").and_then(|v| v.as_str());
 
-                let mut pattern = orchestrator.extract_rule_pattern_json(case);
-                let mut language = case
+                let mut patterns = orchestrator.extract_rule_member_patterns_json(case);
+                let case_lang = case
                     .get("language")
                     .and_then(|v| v.as_str())
-                    .unwrap_or(data.project_cfg["language"].as_str().unwrap_or("python"))
-                    .to_string();
+                    .map(scaffold::canonicalize_ast_language)
+                    .transpose()?;
+                let fallback_lang = scaffold::canonicalize_ast_language(
+                    data.project_cfg["language"].as_str().unwrap_or("python"),
+                )?;
+                let mut language = case_lang.unwrap_or(fallback_lang).to_string();
 
-                if pattern.is_none() {
+                if patterns.is_none() {
                     if let Some(rid) = linked_rule_id {
                         if let Some(rule) = data.rule_specs.iter().find(|r| r.id == rid) {
-                            pattern = Some(rule.pattern.clone());
-                            language = rule.language.clone();
+                            let members = ast_rule_member_patterns(rule);
+                            if !members.is_empty() && members.iter().all(|m| !m.trim().is_empty()) {
+                                patterns = Some(members);
+                            }
+                            language =
+                                scaffold::canonicalize_ast_language(&rule.language)?.to_string();
                         }
                     }
                 }
 
-                if pattern.is_none() {
+                if patterns.is_none() {
                     if let Some(rid) = linked_rule_id.filter(|rid| empty_rule_ids.contains(*rid)) {
                         failures.push(format!(
                             "{}:{}: rule {} has an empty pattern",
@@ -453,7 +490,7 @@ pub fn execute_ast_test_core(
                     }
                 }
 
-                let pattern = match pattern {
+                let patterns = match patterns {
                     Some(p) => p,
                     None => {
                         failures.push(format!(
@@ -483,9 +520,7 @@ pub fn execute_ast_test_core(
 
                 total_cases += valid_snippets.len() + invalid_snippets.len();
 
-                let group = rule_case_groups
-                    .entry((pattern.clone(), language.clone()))
-                    .or_default();
+                let group = rule_case_groups.entry((patterns, language)).or_default();
                 let case_key = format!("{}:{}", test_file_path, case_id);
 
                 for snip in valid_snippets {
@@ -515,9 +550,9 @@ pub fn execute_ast_test_core(
         .prefix(".tg_test_session_")
         .tempdir_in(&orchestrator.root_dir)?;
 
-    for ((pattern, language), snippets) in rule_case_groups {
+    for ((patterns, language), snippets) in rule_case_groups {
         let results =
-            execute_batched_tests(backend, &session_temp, &pattern, &language, &snippets)?;
+            execute_batched_tests(backend, &session_temp, &patterns, &language, &snippets)?;
         for (snippet_info, has_match) in snippets.iter().zip(results) {
             if has_match != snippet_info.expected_match {
                 let expectation = if snippet_info.expected_match {
@@ -536,10 +571,23 @@ pub fn execute_ast_test_core(
         let backend_name = if let Some(hints) = backend_hints {
             data.rule_specs
                 .iter()
-                .find(|r| r.pattern == pattern)
+                .find(|r| ast_rule_member_patterns(r) == patterns)
                 .and_then(|r| hints.get(&r.id))
                 .and_then(|v| v.as_str())
-                .unwrap_or("AstBackend")
+                .unwrap_or_else(|| {
+                    if patterns.iter().any(|member| {
+                        orchestrator.select_ast_backend_name_for_pattern(member)
+                            == "AstGrepWrapperBackend"
+                    }) {
+                        "AstGrepWrapperBackend"
+                    } else {
+                        "AstBackend"
+                    }
+                })
+        } else if patterns.iter().any(|member| {
+            orchestrator.select_ast_backend_name_for_pattern(member) == "AstGrepWrapperBackend"
+        }) {
+            "AstGrepWrapperBackend"
         } else {
             "AstBackend"
         };
@@ -555,7 +603,7 @@ pub fn execute_ast_test_core(
         } else {
             backends_str
         },
-        orchestrator.config_path.display()
+        crate::clean_windows_extended_path(&orchestrator.config_path)
     )?;
 
     if !failures.is_empty() {
@@ -578,44 +626,54 @@ pub fn execute_ast_test_core(
 fn execute_batched_tests(
     backend: &AstBackend,
     temp_dir: &tempfile::TempDir,
-    pattern: &str,
+    patterns: &[String],
     language: &str,
     snippets: &[BatchTestSnippet],
 ) -> Result<Vec<bool>> {
-    if !matches!(language, "python" | "javascript" | "typescript" | "rust") {
+    let canonical = scaffold::canonicalize_ast_language(language)?;
+    let mut combined = vec![false; snippets.len()];
+    if !matches!(canonical, "python" | "javascript" | "typescript" | "rust") {
         let sources = snippets
             .iter()
             .map(|snippet| snippet.snippet.clone())
             .collect::<Vec<_>>();
-        return scaffold::match_test_snippets(pattern, language, &sources);
+        for pattern in patterns {
+            let matched = scaffold::match_test_snippets(pattern, canonical, &sources)?;
+            for (acc, m) in combined.iter_mut().zip(matched) {
+                *acc |= m;
+            }
+        }
+        return Ok(combined);
     }
-    let suffix = match language.to_lowercase().as_str() {
-        "python" | "py" => ".py",
-        "javascript" | "js" => ".js",
-        "typescript" | "ts" => ".ts",
-        _ => ".py",
+    let suffix = match canonical {
+        "python" => ".py",
+        "javascript" => ".js",
+        "typescript" => ".ts",
+        "rust" => ".rs",
+        _ => unreachable!(),
     };
 
-    let mut snippet_paths = Vec::new();
+    let mut snippet_paths = Vec::with_capacity(snippets.len());
     for (idx, snip) in snippets.iter().enumerate() {
         let path = temp_dir.path().join(format!("snip_{}{}", idx, suffix));
         fs::write(&path, &snip.snippet)?;
         snippet_paths.push(path);
     }
 
-    let file_matches = backend.search_many_for_cli(pattern, language, &snippet_paths)?;
-    let matched_paths: HashSet<String> = file_matches
-        .into_iter()
-        .filter(|m| !m.matches.is_empty())
-        .map(|m| m.file.to_string_lossy().to_string())
-        .collect();
+    for pattern in patterns {
+        let file_matches = backend.search_many_for_cli(pattern, canonical, &snippet_paths)?;
+        let matched_paths: HashSet<String> = file_matches
+            .into_iter()
+            .filter(|m| !m.matches.is_empty())
+            .map(|m| m.file.to_string_lossy().to_string())
+            .collect();
 
-    let mut results = Vec::new();
-    for path in snippet_paths {
-        results.push(matched_paths.contains(&path.to_string_lossy().to_string()));
+        for (acc, path) in combined.iter_mut().zip(&snippet_paths) {
+            *acc |= matched_paths.contains(&path.to_string_lossy().to_string());
+        }
     }
 
-    Ok(results)
+    Ok(combined)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

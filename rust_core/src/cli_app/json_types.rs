@@ -173,9 +173,11 @@ pub(crate) struct SearchSummaryNdjson {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) result_incomplete: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) incomplete_reason_class: Option<&'static str>,
+    pub(crate) incomplete_reason_class: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) incomplete_paths_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) incomplete_reason: Option<String>,
     // Task #26, same pair as `SearchResultJson`. A streaming reader that never sees a match record
     // gets ONLY this summary, so leaving the scope disclosure out of it makes `--ndjson` the
     // quietest surface of all -- an empty stream followed by a summary saying nothing.
@@ -552,6 +554,12 @@ pub(crate) struct GpuSidecarSearchPayload {
     pub(crate) matches: Vec<GpuSidecarSearchMatch>,
     #[serde(default)]
     pub(crate) routing_gpu_device_ids: Vec<u32>,
+    #[serde(default)]
+    pub(crate) result_incomplete: Option<bool>,
+    #[serde(default)]
+    pub(crate) incomplete_reason_class: Option<String>,
+    #[serde(default)]
+    pub(crate) incomplete_reason: Option<String>,
 }
 
 #[derive(Deserialize)]

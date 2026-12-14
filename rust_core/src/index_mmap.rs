@@ -1,7 +1,7 @@
 use crate::index::{
-    canonical_root_of, compute_tree_fingerprint, extract_trigrams, index_walker, metadata_mtime_ns,
+    canonical_root_of, compute_tree_fingerprint, deref_entry_path, index_walker, metadata_mtime_ns,
     relativize_entry, select_regex_prefilter_literals, validate_entry_rel_path, FileEntry,
-    IndexQueryResult, PostingEntry, TrigramIndex, MAX_INDEXED_FILE_BYTES, TRIGRAM_LEN,
+    IndexQueryResult, PostingEntry, TrigramIndex, MAX_INDEXED_FILE_BYTES,
 };
 use crate::index_cache::open_confined_regular_file;
 use anyhow::{Context, Result};
@@ -10,15 +10,16 @@ use ignore::WalkState;
 use memmap2::{Mmap, MmapOptions};
 use rayon::prelude::*;
 use sha2::Sha256;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 const MMAP_INDEX_MAGIC: &[u8; 4] = b"TGMM";
-const MMAP_INDEX_VERSION: u32 = 2;
-const MMAP_HEADER_LEN: usize = 80;
+const MMAP_INDEX_VERSION: u32 = 4;
+const MMAP_HEADER_LEN: usize = 104;
 const MMAP_HMAC_LEN: usize = 32;
 const MMAP_FILE_RECORD_LEN: usize = 40;
 const MMAP_TRIGRAM_RECORD_LEN: usize = 16;
@@ -110,7 +111,7 @@ struct MmapFileMeta {
 pub struct MmapIndex {
     mmap: Mmap,
     canonical_root: PathBuf,
-    tree_fingerprint: u64,
+    tree_fingerprint: [u8; 32],
     no_ignore: bool,
     files: Vec<MmapFileMeta>,
     trigram_table_offset: usize,
@@ -122,7 +123,7 @@ pub struct MmapIndex {
 impl MmapIndex {
     pub(crate) fn serialize_from_parts(
         canonical_root: &Path,
-        tree_fingerprint: u64,
+        tree_fingerprint: [u8; 32],
         no_ignore: bool,
         files: &[FileEntry],
         postings: &HashMap<[u8; 3], Vec<PostingEntry>>,
@@ -169,16 +170,16 @@ impl MmapIndex {
         buf[4..8].copy_from_slice(&MMAP_INDEX_VERSION.to_le_bytes());
         buf[8..12].copy_from_slice(&u32::from(no_ignore).to_le_bytes());
         buf[12..16].copy_from_slice(&0u32.to_le_bytes());
-        buf[16..24].copy_from_slice(&tree_fingerprint.to_le_bytes());
-        buf[24..28].copy_from_slice(&(canonical_root_bytes.len() as u32).to_le_bytes());
-        buf[28..32].copy_from_slice(&(files.len() as u32).to_le_bytes());
-        buf[32..36].copy_from_slice(&(sorted_trigrams.len() as u32).to_le_bytes());
-        buf[36..40].copy_from_slice(&0u32.to_le_bytes());
-        buf[40..48].copy_from_slice(&(canonical_root_offset as u64).to_le_bytes());
-        buf[48..56].copy_from_slice(&(files_offset as u64).to_le_bytes());
-        buf[56..64].copy_from_slice(&(trigram_table_offset as u64).to_le_bytes());
-        buf[64..72].copy_from_slice(&(postings_offset as u64).to_le_bytes());
-        buf[72..80].copy_from_slice(&(payload_len as u64).to_le_bytes());
+        buf[16..48].copy_from_slice(&tree_fingerprint);
+        buf[48..52].copy_from_slice(&(canonical_root_bytes.len() as u32).to_le_bytes());
+        buf[52..56].copy_from_slice(&(files.len() as u32).to_le_bytes());
+        buf[56..60].copy_from_slice(&(sorted_trigrams.len() as u32).to_le_bytes());
+        buf[60..64].copy_from_slice(&0u32.to_le_bytes());
+        buf[64..72].copy_from_slice(&(canonical_root_offset as u64).to_le_bytes());
+        buf[72..80].copy_from_slice(&(files_offset as u64).to_le_bytes());
+        buf[80..88].copy_from_slice(&(trigram_table_offset as u64).to_le_bytes());
+        buf[88..96].copy_from_slice(&(postings_offset as u64).to_le_bytes());
+        buf[96..104].copy_from_slice(&(payload_len as u64).to_le_bytes());
 
         // Canonical root
         buf[canonical_root_offset..canonical_root_offset + canonical_root_bytes.len()]
@@ -266,15 +267,16 @@ impl MmapIndex {
         }
         let flags = read_u32_at(&mmap, 8);
         let no_ignore = (flags & 1) != 0;
-        let tree_fingerprint = read_u64_at(&mmap, 16);
-        let canonical_root_len = read_u32_at(&mmap, 24) as usize;
-        let file_count = read_u32_at(&mmap, 28) as usize;
-        let trigram_count = read_u32_at(&mmap, 32) as usize;
-        let canonical_root_offset = read_u64_at(&mmap, 40) as usize;
-        let files_offset = read_u64_at(&mmap, 48) as usize;
-        let trigram_table_offset = read_u64_at(&mmap, 56) as usize;
-        let postings_offset = read_u64_at(&mmap, 64) as usize;
-        let payload_len = read_u64_at(&mmap, 72) as usize;
+        let mut tree_fingerprint = [0u8; 32];
+        tree_fingerprint.copy_from_slice(&mmap[16..48]);
+        let canonical_root_len = read_u32_at(&mmap, 48) as usize;
+        let file_count = read_u32_at(&mmap, 52) as usize;
+        let trigram_count = read_u32_at(&mmap, 56) as usize;
+        let canonical_root_offset = read_u64_at(&mmap, 64) as usize;
+        let files_offset = read_u64_at(&mmap, 72) as usize;
+        let trigram_table_offset = read_u64_at(&mmap, 80) as usize;
+        let postings_offset = read_u64_at(&mmap, 88) as usize;
+        let payload_len = read_u64_at(&mmap, 96) as usize;
 
         if file_count > MAX_MMAP_FILE_COUNT {
             anyhow::bail!("mmap index file_count exceeds limit");
@@ -385,7 +387,7 @@ impl MmapIndex {
         if query_spelling == Path::new(".") {
             return rel.to_path_buf();
         }
-        query_spelling.join(rel)
+        deref_entry_path(query_spelling, rel)
     }
 
     pub fn root_servability_reason(&self, query_root: &Path) -> Option<String> {
@@ -416,7 +418,7 @@ impl MmapIndex {
             if entry.deleted {
                 return None;
             }
-            let absolute = self.canonical_root.join(&entry.path);
+            let absolute = deref_entry_path(&self.canonical_root, &entry.path);
             let meta = match absolute.metadata() {
                 Ok(meta) => meta,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -446,17 +448,26 @@ impl MmapIndex {
         }
 
         if self.canonical_root.is_dir() {
-            let indexed_paths: HashSet<&Path> = self
+            let active_paths: Vec<&Path> = self
                 .files
                 .iter()
                 .filter(|entry| !entry.deleted)
                 .map(|entry| entry.path.as_path())
+                .collect();
+            let indexed_paths: HashMap<&Path, usize> = active_paths
+                .iter()
+                .enumerate()
+                .map(|(idx, &path)| (path, idx))
+                .collect();
+            let seen: Vec<AtomicBool> = (0..active_paths.len())
+                .map(|_| AtomicBool::new(false))
                 .collect();
             let new_file_err: Mutex<Option<String>> = Mutex::new(None);
             let mut builder = index_walker(&self.canonical_root, self.no_ignore);
             builder.threads(0);
             builder.build_parallel().run(|| {
                 let indexed_paths = &indexed_paths;
+                let seen = &seen;
                 let new_file_err = &new_file_err;
                 let canonical_root = &self.canonical_root;
                 Box::new(move |entry| {
@@ -478,7 +489,9 @@ impl MmapIndex {
                     let path = entry.path();
                     match relativize_entry(path, canonical_root) {
                         Ok(rel) => {
-                            if !indexed_paths.contains(rel.as_path()) {
+                            if let Some(&idx) = indexed_paths.get(rel.as_path()) {
+                                seen[idx].store(true, Ordering::Relaxed);
+                            } else {
                                 if let Ok(mut guard) = new_file_err.lock() {
                                     *guard = Some(format!("new file: {}", path.display()));
                                 }
@@ -500,6 +513,18 @@ impl MmapIndex {
                     return Some(reason);
                 }
             };
+            if let Some(excluded) = active_paths
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| !seen[*idx].load(Ordering::Relaxed))
+                .map(|(_, &path)| path)
+                .min()
+            {
+                return Some(format!(
+                    "indexed file no longer eligible: {}",
+                    deref_entry_path(&self.canonical_root, excluded).display()
+                ));
+            }
         }
 
         match compute_tree_fingerprint(&self.canonical_root, self.no_ignore) {
@@ -628,7 +653,10 @@ impl MmapIndex {
             .into_iter()
             .filter_map(|(file_id, line)| {
                 let entry = self.files.get(file_id as usize)?;
-                (!entry.deleted).then_some((self.canonical_root.join(&entry.path), line as usize))
+                (!entry.deleted).then_some((
+                    deref_entry_path(&self.canonical_root, &entry.path),
+                    line as usize,
+                ))
             })
             .collect()
     }
@@ -640,52 +668,47 @@ impl MmapIndex {
         fixed_strings: bool,
     ) -> Result<IndexQueryOutput> {
         let mut work: HashMap<PathBuf, Option<Vec<usize>>> = HashMap::new();
+        let mut record_candidates = |trigrams: &[[u8; 3]]| {
+            for (path, line) in self.query_with_trigrams(trigrams) {
+                work.entry(path)
+                    .and_modify(|v| {
+                        if let Some(lines) = v {
+                            lines.push(line);
+                        }
+                    })
+                    .or_insert_with(|| Some(vec![line]));
+            }
+        };
         let full_scan = if fixed_strings {
-            if ignore_case && !pattern.is_ascii() {
-                true
+            if let Some(trigrams) =
+                crate::index::query::fixed_string_prefilter_trigrams(pattern, ignore_case)
+            {
+                record_candidates(&trigrams);
+                false
             } else {
-                let normalized = if ignore_case {
-                    pattern.to_lowercase()
-                } else {
-                    pattern.to_string()
-                };
-                if normalized.len() < TRIGRAM_LEN {
-                    true
-                } else {
-                    for (path, line) in
-                        self.query_with_trigrams(&extract_trigrams(normalized.as_bytes()))
-                    {
-                        work.entry(path)
-                            .and_modify(|v| {
-                                if let Some(lines) = v {
-                                    lines.push(line);
-                                }
-                            })
-                            .or_insert_with(|| Some(vec![line]));
-                    }
-                    false
-                }
+                true
             }
         } else if let Some(plan) = select_regex_prefilter_literals(pattern, ignore_case) {
+            let mut needs_full_scan = false;
             for literal in &plan.literals {
-                for (path, line) in self.query_with_trigrams(&extract_trigrams(literal)) {
-                    work.entry(path)
-                        .and_modify(|v| {
-                            if let Some(lines) = v {
-                                lines.push(line);
-                            }
-                        })
-                        .or_insert_with(|| Some(vec![line]));
+                if let Some(trigrams) =
+                    crate::index::query::safe_prefilter_trigrams(literal, ignore_case)
+                {
+                    record_candidates(&trigrams);
+                } else {
+                    work.clear();
+                    needs_full_scan = true;
+                    break;
                 }
             }
-            false
+            needs_full_scan
         } else {
             true
         };
 
         if full_scan {
             for entry in self.files.iter().filter(|entry| !entry.deleted) {
-                work.insert(self.canonical_root.join(&entry.path), None);
+                work.insert(deref_entry_path(&self.canonical_root, &entry.path), None);
             }
         } else {
             for entry in self
@@ -693,7 +716,7 @@ impl MmapIndex {
                 .iter()
                 .filter(|entry| !entry.deleted && entry.size > MAX_INDEXED_FILE_BYTES)
             {
-                work.insert(self.canonical_root.join(&entry.path), None);
+                work.insert(deref_entry_path(&self.canonical_root, &entry.path), None);
             }
         }
 
@@ -865,7 +888,7 @@ mod tests {
         let (croot, fp, no_ignore, files, postings) = trigram_index.mmap_parts();
         let mut bytes =
             MmapIndex::serialize_from_parts(croot, fp, no_ignore, files, postings).unwrap();
-        let trigram_off = read_u64_at(&bytes, 56) as usize;
+        let trigram_off = read_u64_at(&bytes, 80) as usize;
         bytes[trigram_off] ^= 0xFF;
         fs::write(&mmap_path, &bytes).unwrap();
         assert!(MmapIndex::open_confined(&mmap_path).is_err());
@@ -881,7 +904,7 @@ mod tests {
         let (croot, fp, no_ignore, files, postings) = trigram_index.mmap_parts();
         let mut bytes =
             MmapIndex::serialize_from_parts(croot, fp, no_ignore, files, postings).unwrap();
-        let payload_len = read_u64_at(&bytes, 72) as usize;
+        let payload_len = read_u64_at(&bytes, 96) as usize;
         let mut legacy_mac = HmacSha256::new_from_slice(b"tensor-grep-mmap-index-v1").unwrap();
         legacy_mac.update(&bytes[..payload_len]);
         bytes[payload_len..].copy_from_slice(&legacy_mac.finalize().into_bytes());
@@ -918,7 +941,7 @@ mod tests {
         let (croot, fp, no_ignore, files, postings) = trigram_index.mmap_parts();
         let mut bytes =
             MmapIndex::serialize_from_parts(croot, fp, no_ignore, files, postings).unwrap();
-        bytes[28..32].copy_from_slice(&(u32::MAX).to_le_bytes());
+        bytes[52..56].copy_from_slice(&(u32::MAX).to_le_bytes());
         fs::write(&mmap_path, &bytes).unwrap();
         let err = match MmapIndex::open_confined(&mmap_path) {
             Ok(_) => panic!("expected file_count limit error"),
@@ -926,6 +949,30 @@ mod tests {
         };
         assert!(
             err.to_string().contains("file_count exceeds limit"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn index_mmap_rejects_previous_version() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("a.rs"), "fn alpha_needle() {}\n").unwrap();
+        let trigram_index = TrigramIndex::build(root).unwrap();
+        let mmap_path = root.join("previous-version.tg_index.mmap");
+        let (croot, fp, no_ignore, files, postings) = trigram_index.mmap_parts();
+        let mut bytes =
+            MmapIndex::serialize_from_parts(croot, fp, no_ignore, files, postings).unwrap();
+        bytes[4..8].copy_from_slice(&(MMAP_INDEX_VERSION - 1).to_le_bytes());
+        fs::write(&mmap_path, &bytes).unwrap();
+
+        let file = fs::File::open(&mmap_path).unwrap();
+        let err = match MmapIndex::from_file(&file) {
+            Ok(_) => panic!("expected previous mmap version rejection"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("unsupported mmap index version"),
             "unexpected error: {err:#}"
         );
     }

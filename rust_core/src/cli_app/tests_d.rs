@@ -1263,6 +1263,7 @@ fn unpublished_manifest_failure_preserves_prior_manifest_and_rolls_back_source()
         id: "edit-1".to_string(),
         file: source.clone(),
         planned_mtime_ns: 0,
+        planned_file_sha256: None,
         line: 1,
         byte_range: 0..original_source.len(),
         original_text: String::from_utf8(original_source.to_vec()).unwrap(),
@@ -1315,6 +1316,7 @@ fn postpublication_manifest_error_keeps_the_visible_manifest_source_pair() {
         id: "edit-1".to_string(),
         file: source.clone(),
         planned_mtime_ns: 0,
+        planned_file_sha256: None,
         line: 1,
         byte_range: 0..source_bytes.len(),
         original_text: "print('before')\n".to_string(),
@@ -1406,4 +1408,89 @@ fn mcp_manifest_authorization_refuses_parent_replacement() {
         .to_string()
         .contains("parent changed after authorization"));
     assert_eq!(std::fs::read(&manifest).unwrap(), b"attacker");
+}
+
+#[test]
+fn ensure_apply_postconditions_checks_verification_and_validation() {
+    use tensor_grep_rs::backend_ast::{VerifyMismatch, VerifyResult};
+    let clean = VerifyResult {
+        total_edits: 1,
+        verified: 1,
+        mismatches: Vec::new(),
+    };
+    let mismatch = VerifyMismatch {
+        edit_id: "e0".into(),
+        file: PathBuf::from("a.py"),
+        line: 1,
+        expected: "baz()".into(),
+        actual: "corrupted()".into(),
+    };
+    let bad = VerifyResult {
+        total_edits: 1,
+        verified: 0,
+        mismatches: vec![mismatch],
+    };
+    let failed_val = ValidationSummary {
+        success: false,
+        commands: Vec::new(),
+        validation_targets_truncated: false,
+        validation_targets_total: 1,
+    };
+
+    assert!(ensure_apply_postconditions(Some(&clean), None).is_ok());
+    let err = ensure_apply_postconditions(Some(&bad), None).unwrap_err();
+    assert!(err.to_string().contains("verification failed"), "{err}");
+    let val_err = ensure_apply_postconditions(Some(&clean), Some(&failed_val)).unwrap_err();
+    assert!(
+        val_err.to_string().contains("validation failed"),
+        "{val_err}"
+    );
+}
+
+#[test]
+fn handle_ast_apply_and_batch_fail_on_verification_mismatch_in_json_and_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let file_path = dir.path().join("sample.py");
+    let path_str = file_path.to_str().unwrap();
+    let backend = AstBackend::new();
+    let batch_cfg = BatchRewriteConfig {
+        rewrites: vec![BatchRewriteRule {
+            lang: "python".into(),
+            pattern: "foo()".into(),
+            replacement: "baz()".into(),
+        }],
+        verify: true,
+    };
+
+    for json in [false, true] {
+        std::fs::write(&file_path, "x = foo()\n").unwrap();
+        let mut args = crate::cli_app::tests_a::parse_run_args(&[
+            "tg",
+            "run",
+            "--rewrite=baz()",
+            "--apply",
+            "--verify",
+            "foo()",
+            path_str,
+        ]);
+        args.json = json;
+        let p = file_path.clone();
+        set_before_apply_verify_hook(move || std::fs::write(p, "x = bad()\n").unwrap());
+        let err = handle_ast_rewrite_apply(&backend, &args, "baz()", path_str).unwrap_err();
+        assert!(err.to_string().contains("verification failed"), "{err}");
+
+        std::fs::write(&file_path, "x = foo()\n").unwrap();
+        let mut batch_args = crate::cli_app::tests_a::parse_run_args(&[
+            "tg", "run", "--apply", "--verify", path_str,
+        ]);
+        batch_args.json = json;
+        let p = file_path.clone();
+        set_before_apply_verify_hook(move || std::fs::write(p, "x = bad()\n").unwrap());
+        let batch_err = handle_ast_batch_rewrite_apply(&backend, &batch_args, &batch_cfg, path_str)
+            .unwrap_err();
+        assert!(
+            batch_err.to_string().contains("verification failed"),
+            "{batch_err}"
+        );
+    }
 }

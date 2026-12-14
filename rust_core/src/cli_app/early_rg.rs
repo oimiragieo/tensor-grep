@@ -17,8 +17,8 @@ use tensor_grep_rs::rg_passthrough::generated_scan_dir_names;
 use crate::main_env::env_flag_enabled;
 use crate::search_files::format_broad_generated_scan_error;
 use crate::search_flag_registry::{
-    raw_args_contain_any_flag, search_args_contain_any_flag, SEARCH_OPTION_FIRST_FLAGS,
-    SEARCH_PYTHON_PASSTHROUGH_FLAGS,
+    collect_search_option_tokens, raw_args_contain_any_flag, search_args_contain_any_flag,
+    SEARCH_OPTION_FIRST_FLAGS, SEARCH_PYTHON_PASSTHROUGH_FLAGS,
 };
 #[cfg(feature = "cuda")]
 use ignore::overrides::OverrideBuilder;
@@ -302,25 +302,29 @@ pub(crate) fn search_format_python_passthrough_args(raw_args: &[OsString]) -> Op
     // (individually Python-passthrough-eligible) flags ride along with it. This does not change
     // routing for non-index invocations: the checks below are unreached only when --index is
     // literally present.
-    if args.iter().any(|arg| arg == "--index") {
+    let option_tokens = collect_search_option_tokens(&args);
+    if option_tokens.iter().any(|(tok, _)| *tok == "--index") {
         return None;
     }
     if search_args_contain_any_flag(&args, SEARCH_PYTHON_PASSTHROUGH_FLAGS) {
         return Some(args);
     }
-    let has_files = args.iter().any(|arg| arg == "--files");
-    if args.iter().any(|arg| arg == "--ast")
-        || (!has_files && args.iter().any(|arg| arg == "--allow-broad-generated-scan"))
+    let has_files = option_tokens.iter().any(|(tok, _)| *tok == "--files");
+    if option_tokens.iter().any(|(tok, _)| *tok == "--ast")
+        || (!has_files
+            && option_tokens
+                .iter()
+                .any(|(tok, _)| *tok == "--allow-broad-generated-scan"))
     {
         return Some(args);
     }
-    let structured_output = args
+    let structured_output = option_tokens
         .iter()
-        .any(|arg| matches!(arg.as_str(), "--json" | "--ndjson"));
+        .any(|(tok, _)| matches!(*tok, "--json" | "--ndjson"));
     if structured_output
-        && args.iter().any(|arg| {
+        && option_tokens.iter().any(|(tok, _)| {
             matches!(
-                arg.as_str(),
+                *tok,
                 "--passthru"
                     | "--passthrough"
                     | "--auto-hybrid-regex"
@@ -336,29 +340,24 @@ pub(crate) fn search_format_python_passthrough_args(raw_args: &[OsString]) -> Op
         return Some(args);
     }
     if structured_output
-        && args.iter().any(|arg| {
+        && option_tokens.iter().any(|(tok, _)| {
             matches!(
-                arg.as_str(),
+                *tok,
                 "-U" | "--multiline" | "--multiline-dotall" | "--null-data"
             )
         })
     {
         return Some(args);
     }
-    let mut index = 0usize;
-    while index < args.len() {
-        let token = &args[index];
-        if token == "--format" {
-            index += 1;
-            if args.get(index).map(String::as_str) != Some("rg") {
-                return Some(args);
-            }
-        } else if let Some((_, value)) = token.split_once('=') {
-            if token.starts_with("--format=") && value != "rg" {
+    for (token, value) in &option_tokens {
+        if *token == "--format" && *value != Some("rg") {
+            return Some(args);
+        }
+        if let Some(inline_value) = token.strip_prefix("--format=") {
+            if inline_value != "rg" {
                 return Some(args);
             }
         }
-        index += 1;
     }
     None
 }
@@ -390,32 +389,22 @@ pub(crate) fn json_aggregate_render_flag_conflicts(raw_args: &[OsString]) -> Vec
         return Vec::new();
     };
     let args = extract_search_tail_with_matches(&search_args, None, None);
-    if !args.iter().any(|arg| arg == "--json") {
+    let option_tokens = collect_search_option_tokens(&args);
+    if !option_tokens.iter().any(|(tok, _)| *tok == "--json") {
         return Vec::new();
     }
     // `--format rg` emits ripgrep JSON Lines, which carry render metadata — allowed.
-    // Stop at the `--` end-of-options token (mirroring the conflict loop below): a
-    // literal `--format rg` smuggled AFTER `--` is a search pattern, not the flag, and
-    // must not suppress a genuine render-flag conflict that precedes `--` (audit MED).
-    let mut index = 0usize;
-    while index < args.len() {
-        if args[index] == "--" {
-            break;
-        }
-        if args[index] == "--format" {
-            if args.get(index + 1).map(String::as_str) == Some("rg") {
-                return Vec::new();
-            }
-        } else if args[index] == "--format=rg" {
-            return Vec::new();
-        }
-        index += 1;
+    // `collect_search_option_tokens` stops at the real `--` end-of-options token and skips
+    // option values, so literal `--json` / `--format rg` patterns never spoof or suppress a
+    // conflict.
+    if option_tokens
+        .iter()
+        .any(|(tok, val)| (*tok == "--format" && *val == Some("rg")) || *tok == "--format=rg")
+    {
+        return Vec::new();
     }
     let mut flagged: Vec<String> = Vec::new();
-    for arg in &args {
-        if arg == "--" {
-            break;
-        }
+    for (arg, _) in option_tokens {
         let base = arg.split('=').next().unwrap_or(arg);
         for group in JSON_INCOMPATIBLE_RENDER_FLAGS {
             let canonical = group[0].to_string();
@@ -744,4 +733,129 @@ pub(crate) fn fill_plain_text_native_expensive_tier(
         request.single_path_renders_identically = plain_text_native_file_renders_identically(path);
     }
     request
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn os_args(tokens: &[&str]) -> Vec<OsString> {
+        tokens.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn json_aggregate_render_flag_conflicts_ignores_json_after_double_dash_and_in_values() {
+        assert!(json_aggregate_render_flag_conflicts(&os_args(&[
+            "tg",
+            "search",
+            "--heading",
+            "-F",
+            "--",
+            "--json",
+            "f.txt"
+        ]))
+        .is_empty());
+        assert!(json_aggregate_render_flag_conflicts(&os_args(&[
+            "tg",
+            "search",
+            "--heading",
+            "-F",
+            "-e",
+            "--json",
+            "f.txt"
+        ]))
+        .is_empty());
+        assert!(json_aggregate_render_flag_conflicts(&os_args(&[
+            "tg",
+            "search",
+            "--heading",
+            "--regexp",
+            "--json",
+            "f.txt"
+        ]))
+        .is_empty());
+        assert!(json_aggregate_render_flag_conflicts(&os_args(&[
+            "tg",
+            "search",
+            "--heading",
+            "--format",
+            "--json",
+            "f.txt"
+        ]))
+        .is_empty());
+    }
+
+    #[test]
+    fn search_format_python_passthrough_args_ignores_tokens_after_double_dash_and_in_values() {
+        assert_eq!(
+            search_format_python_passthrough_args(&os_args(&[
+                "tg",
+                "search",
+                "--",
+                "--no-hidden",
+                "src"
+            ])),
+            None
+        );
+        assert_eq!(
+            search_format_python_passthrough_args(&os_args(&[
+                "tg",
+                "search",
+                "-e",
+                "--no-hidden",
+                "src"
+            ])),
+            None
+        );
+        assert_eq!(
+            search_format_python_passthrough_args(&os_args(&[
+                "tg", "search", "--", "--ast", "src"
+            ])),
+            None
+        );
+        assert_eq!(
+            search_format_python_passthrough_args(&os_args(&[
+                "tg", "search", "--", "--format", "csv", "src"
+            ])),
+            None
+        );
+        // `--index` after `--` or as `-e` value must NOT short-circuit a real Python passthrough flag.
+        assert!(search_format_python_passthrough_args(&os_args(&[
+            "tg",
+            "search",
+            "--no-hidden",
+            "--",
+            "--index",
+            "src"
+        ]))
+        .is_some());
+        assert!(search_format_python_passthrough_args(&os_args(&[
+            "tg",
+            "search",
+            "--no-hidden",
+            "-e",
+            "--index",
+            "src"
+        ]))
+        .is_some());
+    }
+
+    #[test]
+    fn json_aggregate_render_flag_conflicts_ignores_json_consumed_by_in_in0_and_max_bytes() {
+        for flag in ["--in", "--in0", "--max-bytes"] {
+            assert!(
+                json_aggregate_render_flag_conflicts(&os_args(&[
+                    "tg",
+                    "search",
+                    "--heading",
+                    flag,
+                    "--json",
+                    "needle",
+                    "f.txt",
+                ]))
+                .is_empty(),
+                "{flag} --json must not trigger --json + --heading conflict"
+            );
+        }
+    }
 }

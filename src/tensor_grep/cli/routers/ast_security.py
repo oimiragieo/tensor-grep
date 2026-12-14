@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import sys
+import zlib
 from pathlib import Path
 from typing import cast
 
@@ -172,11 +174,13 @@ def classify(
     """Run log classification with local heuristics or an explicit cyBERT provider."""
     import json
 
+    from tensor_grep import sidecar as _sidecar
     from tensor_grep.io.reader_fallback import FallbackReader
     from tensor_grep.sidecar import (
         _apply_classify_line_budget,
         _classify_lines_with_metadata,
         _enrich_classifications,
+        _read_budgeted_classify_lines,
     )
 
     if stdin_flag and text is not None:
@@ -209,6 +213,7 @@ def classify(
         if not lines:
             typer.echo("no content to classify (input is empty)", err=True)
             raise typer.Exit(1)
+        budgeted_lines, line_budget = _apply_classify_line_budget(lines, max_lines)
     elif text is not None:
         lines = text.splitlines(keepends=True)
         if text and not lines:
@@ -216,6 +221,7 @@ def classify(
         if not lines:
             typer.echo("no content to classify (input is empty)", err=True)
             raise typer.Exit(1)
+        budgeted_lines, line_budget = _apply_classify_line_budget(lines, max_lines)
     else:
         if file_path is None:
             typer.echo(
@@ -233,12 +239,27 @@ def classify(
             raise typer.Exit(1)
 
         source_path = file_path
-        reader = FallbackReader()
-        lines = list(reader.read_lines(file_path))
-        if not lines:
-            sys.exit(1)
+        is_gzip = str(classify_path).lower().endswith(".gz")
+        reader = FallbackReader(
+            max_bytes=_sidecar._CLASSIFY_MAX_DECOMPRESSED_BYTES if is_gzip else None
+        )
+        try:
+            if classify_path.is_dir():
+                raise IsADirectoryError(f"Is a directory: '{file_path}'")
+            if not classify_path.is_file():
+                raise OSError(f"Not a regular file: '{file_path}'")
+            budgeted_lines, line_budget = _read_budgeted_classify_lines(
+                reader.read_lines(str(classify_path)),
+                max_lines,
+                is_gzip=is_gzip,
+            )
+        except (gzip.BadGzipFile, zlib.error, EOFError, OSError) as exc:
+            typer.echo(f"failed to read classify input: {exc}", err=True)
+            raise typer.Exit(1) from None
+        if not budgeted_lines:
+            typer.echo("no content to classify (input is empty)", err=True)
+            raise typer.Exit(1)
 
-    budgeted_lines, line_budget = _apply_classify_line_budget(lines, max_lines)
     results, classification_backend = _classify_lines_with_metadata(budgeted_lines)
     from tensor_grep.cli.log_typicality import score_log_typicality
 

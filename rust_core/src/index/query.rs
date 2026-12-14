@@ -12,24 +12,60 @@ type FileQueryMatches = (Vec<IndexQueryResult>, Option<(PathBuf, u64)>);
 #[cfg(test)]
 mod tests;
 
+pub(crate) fn ascii_byte_has_non_ascii_simple_fold(byte: u8) -> bool {
+    matches!(byte.to_ascii_lowercase(), b'k' | b's')
+}
+
+pub(crate) fn safe_prefilter_trigrams(literal: &[u8], ignore_case: bool) -> Option<Vec<[u8; 3]>> {
+    // Raw-byte postings lack U+FFFD UTF-8 trigrams for lossy-decoded invalid UTF-8 lines.
+    let Ok(text) = std::str::from_utf8(literal) else {
+        return None;
+    };
+    if text.contains('\u{FFFD}') {
+        return None;
+    }
+    if !ignore_case {
+        if literal.len() < super::TRIGRAM_LEN {
+            return None;
+        }
+        return Some(super::extract_trigrams(literal));
+    }
+    if !literal.is_ascii() || literal.len() < super::TRIGRAM_LEN {
+        return None;
+    }
+    let safe_trigrams: Vec<[u8; 3]> = super::extract_trigrams(literal)
+        .into_iter()
+        .filter(|tri| !tri.iter().any(|&b| ascii_byte_has_non_ascii_simple_fold(b)))
+        .collect();
+    (!safe_trigrams.is_empty()).then_some(safe_trigrams)
+}
+
+pub(crate) fn fixed_string_prefilter_trigrams(
+    pattern: &str,
+    ignore_case: bool,
+) -> Option<Vec<[u8; 3]>> {
+    safe_prefilter_trigrams(pattern.as_bytes(), ignore_case)
+}
+
 pub(crate) enum SearchMatcher {
-    Fixed {
-        needle: String,
-        lower_needle: Option<String>,
-    },
+    Fixed { needle: String },
     Regex(regex::Regex),
 }
 
 impl SearchMatcher {
     pub(crate) fn new(pattern: &str, ignore_case: bool, fixed_strings: bool) -> Result<Self> {
-        if fixed_strings {
+        if fixed_strings && !ignore_case {
             return Ok(Self::Fixed {
                 needle: pattern.to_string(),
-                lower_needle: ignore_case.then(|| pattern.to_lowercase()),
             });
         }
 
-        regex::RegexBuilder::new(pattern)
+        let regex_pattern = if fixed_strings {
+            std::borrow::Cow::Owned(regex::escape(pattern))
+        } else {
+            std::borrow::Cow::Borrowed(pattern)
+        };
+        regex::RegexBuilder::new(&regex_pattern)
             .case_insensitive(ignore_case)
             .build()
             .context(format!(
@@ -40,16 +76,7 @@ impl SearchMatcher {
 
     fn is_match(&self, line: &str) -> bool {
         match self {
-            Self::Fixed {
-                needle,
-                lower_needle,
-            } => {
-                if let Some(lower_needle) = lower_needle {
-                    line.to_lowercase().contains(lower_needle)
-                } else {
-                    line.contains(needle)
-                }
-            }
+            Self::Fixed { needle } => line.contains(needle),
             Self::Regex(re) => re.is_match(line),
         }
     }
@@ -174,9 +201,6 @@ pub(crate) fn collect_matches(
         let terminated = bytes.last() == Some(&b'\n');
         if terminated {
             bytes.pop();
-            if bytes.last() == Some(&b'\r') {
-                bytes.pop();
-            }
         }
         if candidate_lines
             .as_ref()

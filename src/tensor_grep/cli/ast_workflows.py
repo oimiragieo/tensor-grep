@@ -20,7 +20,6 @@ from tensor_grep.cli.ast_workflow_rules import (
     _describe_ast_backend_mode,
     _describe_ast_backend_modes,
     _emit_ast_run_search_results,
-    _extract_rule_pattern,
     _inject_run_json_fields,
     _load_test_rule_index,
     _rule_needs_ast_grep_wrapper,
@@ -80,6 +79,12 @@ from tensor_grep.cli.ast_workflow_rules import (
 )
 from tensor_grep.cli.ast_workflow_rules import (
     _select_ast_backend_name_for_rule as _select_ast_backend_name_for_rule,
+)
+from tensor_grep.cli.ast_workflow_rules import (
+    ast_info_command as ast_info_command,
+)
+from tensor_grep.cli.ast_workflow_rules import (
+    main_entry as main_entry,
 )
 from tensor_grep.cli.scan_guardrails import BroadScanRefusedError, ensure_scan_not_broad
 
@@ -162,6 +167,27 @@ def _reset_yaml_cache() -> None:
     _YAML_LOADER = None
 
 
+def _parse_yaml_dict_text(text: str, path: Path) -> dict[str, object]:
+    import io
+
+    yaml_mod, loader = _get_yaml()
+    handle = io.StringIO(text)
+    try:
+        loaded = yaml_mod.load(handle, Loader=loader) or {}
+    except yaml_mod.YAMLError:
+        _reset_yaml_cache()
+        yaml_mod, _loader = _get_yaml()
+        handle.seek(0)
+        try:
+            loaded = yaml_mod.safe_load(handle) or {}
+        except yaml_mod.YAMLError as exc:
+            detail = str(exc).splitlines()[0] if str(exc).strip() else "parse error"
+            raise ValueError(f"Invalid YAML in {path}: {detail}") from exc
+    if not isinstance(loaded, dict):
+        raise ValueError(f"YAML in {path} must be a mapping.")
+    return loaded
+
+
 def _load_yaml_dict(path: Path) -> dict[str, object]:
     yaml_mod, loader = _get_yaml()
     with path.open(encoding="utf-8") as handle:
@@ -195,13 +221,13 @@ def _get_cache_dir(root_dir: Path) -> Path:
     return root_dir / ".tg_cache" / "ast"
 
 
-# M16 (F3): twin of PROJECT_DATA_V6_SCHEMA_VERSION in
-# rust_core/src/backend_ast_workflow.rs. Python is a compatibility READER of the
-# Rust-written `project_data_v6.json` cache; a legacy-schema cache carries
-# `rule_specs` WITHOUT composite members and severity/message even when
-# mtime-fresh, so both sides reject (rebuild from source) on mismatch. Bump
-# BOTH constants together whenever the persisted rule-spec schema changes.
-_PROJECT_DATA_CACHE_SCHEMA_VERSION = 2
+# M16 (F3) / C4 (F6): twin of PROJECT_DATA_V6_SCHEMA_VERSION in
+# rust_core/src/backend_ast_workflow/mod.rs. Python is a compatibility READER of
+# the Rust-written `project_data_v6.json` cache; v4 adds `rule_file_sha256` and
+# `test_file_sha256` digests with exact mtime (`!=`) + content verification so
+# older/same-mtime edits never serve stale caches. Bump BOTH constants together
+# whenever the persisted cache schema changes.
+_PROJECT_DATA_CACHE_SCHEMA_VERSION = 4
 
 
 def _ast_search_backend_error(
@@ -1198,7 +1224,7 @@ def test_command(config: str | None = "sgconfig.yml", *, json_output: bool = Fal
 
     cfg = SearchConfig(ast=True, ast_prefer_native=True, lang=cast(str, project_cfg["language"]))
     backend_names_used: set[str] = set()
-    rule_case_groups: dict[tuple[int, str, str], dict[str, Any]] = {}
+    rule_case_groups: dict[tuple[int, tuple[str, ...], str], dict[str, Any]] = {}
     backend_cache: dict[tuple[str | None, str, bool, bool], Any] = {}
 
     total_cases = 0
@@ -1218,18 +1244,25 @@ def test_command(config: str | None = "sgconfig.yml", *, json_output: bool = Fal
             for case in cases:
                 case_id = str(case.get("id") or test_file_entry["stem"])
                 linked_rule = case.get("ruleId")
-                pattern = _extract_rule_pattern(case)
+                member_patterns = _extract_rule_member_patterns(case)
                 try:
                     language = normalize_ast_language(case.get("language") or cfg.lang or "python")
-                    if not pattern and isinstance(linked_rule, str) and linked_rule in rules_by_id:
-                        pattern = rules_by_id[linked_rule]["pattern"]
+                    if (
+                        not member_patterns
+                        and isinstance(linked_rule, str)
+                        and linked_rule in rules_by_id
+                    ):
+                        linked_spec = rules_by_id[linked_rule]
+                        raw_members = _rule_member_patterns(linked_spec)
+                        if all(p.strip() for p in raw_members):
+                            member_patterns = raw_members
                         language = normalize_ast_language(
-                            case.get("language") or rules_by_id[linked_rule]["language"]
+                            case.get("language") or linked_spec["language"]
                         )
                 except ValueError as exc:
                     failures.append(f"{test_file}:{case_id}: {exc}")
                     continue
-                if not pattern:
+                if not member_patterns:
                     _append_test_pattern_failure(
                         linked_rule, rules_by_id, test_file, case_id, failures
                     )
@@ -1243,21 +1276,26 @@ def test_command(config: str | None = "sgconfig.yml", *, json_output: bool = Fal
                 total_cases += len(valid_snippets) + len(invalid_snippets)
                 case_cfg = cfg if language == cfg.lang else replace(cfg, lang=language)
                 # Use orchestration hint if available
-                backend = _select_ast_backend_for_pattern(
-                    case_cfg, pattern, backend_cache=backend_cache
+                rule_payload: dict[str, object] = {
+                    "pattern": member_patterns[0],
+                    "patterns": member_patterns,
+                }
+                backend = _select_ast_backend_for_rule(
+                    case_cfg, rule_payload, backend_cache=backend_cache
                 )
 
                 backend_names_used.add(type(backend).__name__)
 
                 # Unified batching for all backends that support search_many
                 if hasattr(backend, "search_many"):
-                    batch_key = (id(backend), pattern, language)
+                    patterns_key = tuple(member_patterns)
+                    batch_key = (id(backend), patterns_key, language)
                     batch = rule_case_groups.setdefault(
                         batch_key,
                         {
                             "backend": backend,
                             "case_cfg": case_cfg,
-                            "pattern": pattern,
+                            "patterns": patterns_key,
                             "language": language,
                             "items": [],
                         },
@@ -1284,12 +1322,18 @@ def test_command(config: str | None = "sgconfig.yml", *, json_output: bool = Fal
                                     temp_name_str = str(temp_name)
                                     snippet_cache[cache_key] = temp_name_str
 
-                                result = backend.search(temp_name_str, pattern, config=case_cfg)
-                                has_match = bool(
-                                    result.total_files > 0
-                                    or result.total_matches > 0
-                                    or result.matched_file_paths
-                                )
+                                has_match = False
+                                for member_pattern in member_patterns:
+                                    result = backend.search(
+                                        temp_name_str, member_pattern, config=case_cfg
+                                    )
+                                    if (
+                                        result.total_files > 0
+                                        or result.total_matches > 0
+                                        or result.matched_file_paths
+                                    ):
+                                        has_match = True
+                                        break
                                 if has_match != expected_match:
                                     failures.append(
                                         f"{test_file}:{case_id}: expected {'match' if expected_match else 'no match'}, got {'match' if has_match else 'no match'} for snippet {snippet!r}"
@@ -1302,18 +1346,23 @@ def test_command(config: str | None = "sgconfig.yml", *, json_output: bool = Fal
             for batch in rule_case_groups.values():
                 items = cast("list[tuple[str, str, bool]]", batch["items"])
                 try:
-                    match_results = _batch_search_snippets(
-                        batch["backend"],
-                        temp_dir_path=session_temp_path,
-                        case_cfg=cast("SearchConfig", batch["case_cfg"]),
-                        pattern=cast(str, batch["pattern"]),
-                        language=cast(str, batch["language"]),
-                        snippets=[snippet for _, snippet, _ in items],
-                        snippet_cache=snippet_cache,
-                    )
+                    batch_patterns = cast("tuple[str, ...]", batch["patterns"])
+                    snippets = [snippet for _, snippet, _ in items]
+                    combined = [False] * len(items)
+                    for member_pattern in batch_patterns:
+                        member_results = _batch_search_snippets(
+                            batch["backend"],
+                            temp_dir_path=session_temp_path,
+                            case_cfg=cast("SearchConfig", batch["case_cfg"]),
+                            pattern=member_pattern,
+                            language=cast(str, batch["language"]),
+                            snippets=snippets,
+                            snippet_cache=snippet_cache,
+                        )
+                        combined = [a or b for a, b in zip(combined, member_results, strict=True)]
 
                     for (case_key, snippet, expected_match), has_match in zip(
-                        items, match_results, strict=True
+                        items, combined, strict=True
                     ):
                         if has_match != expected_match:
                             failures.append(
@@ -1332,156 +1381,3 @@ def test_command(config: str | None = "sgconfig.yml", *, json_output: bool = Fal
         json_output=json_output,
         backend_desc=_describe_ast_backend_modes(backend_names_used),
     )
-
-
-def main_entry(argv: list[str] | None = None) -> None:
-    # Manual fast path for scan and test to avoid argparse overhead
-    if argv and len(argv) >= 1:
-        # Check for --help or -h anywhere in the arguments
-        if "--help" in argv or "-h" in argv:
-            # Fall through to argparse for help display
-            pass
-        elif argv[0] == "scan" and (
-            len(argv) == 1 or (len(argv) == 3 and argv[1] in ("--config", "-c"))
-        ):
-            config = "sgconfig.yml"
-            if len(argv) >= 3:
-                config = argv[2]
-            raise SystemExit(scan_command(config=config))
-        elif argv[0] == "test" and (
-            len(argv) == 1 or (len(argv) == 3 and argv[1] in ("--config", "-c"))
-        ):
-            config = "sgconfig.yml"
-            if len(argv) >= 3:
-                config = argv[2]
-            raise SystemExit(test_command(config=config))
-
-    import argparse
-
-    parser = argparse.ArgumentParser(add_help=True, prog="tg")
-    subparsers = parser.add_subparsers(dest="command", required=True)
-
-    run_parser = subparsers.add_parser("run")
-    run_parser.add_argument("positionals", nargs="*")
-    run_parser.add_argument("--pattern", "-p", dest="pattern_option", default=None)
-    run_parser.add_argument("--rewrite", "-r", default=None)
-    run_parser.add_argument("--lang", "-l", default=None)
-    run_parser.add_argument("--apply", action="store_true")
-    run_parser.add_argument("--verify", action="store_true")
-    run_parser.add_argument("--json", action="store_true")
-    run_parser.add_argument("--checkpoint", action="store_true")
-    run_parser.add_argument("--audit-manifest", default=None)
-    run_parser.add_argument("--audit-signing-key", default=None)
-    run_parser.add_argument("--lint-cmd", default=None)
-    run_parser.add_argument("--test-cmd", default=None)
-    run_parser.add_argument("--policy", default=None)
-    run_parser.add_argument("--interactive", "-i", action="store_true")
-    run_parser.add_argument("--filter", dest="filter_regex", default=None)
-    run_parser.add_argument("--files-with-matches", action="store_true")
-    run_parser.add_argument("--selector", default=None)
-    run_parser.add_argument("--strictness", default=None)
-    run_parser.add_argument("--stdin", action="store_true")
-    run_parser.add_argument("--globs", action="append", default=None)
-    run_parser.add_argument("--verbose", "-v", action="store_true")
-
-    scan_parser = subparsers.add_parser("scan")
-    scan_parser.add_argument("path", nargs="?", default=".")
-    scan_parser.add_argument("--config", "-c", default="sgconfig.yml")
-    scan_parser.add_argument("--ruleset", default=None)
-    scan_parser.add_argument("--inline-rules", default=None)
-    scan_parser.add_argument("--json", action="store_true")
-    scan_parser.add_argument("--include-evidence-snippets", action="store_true")
-    scan_parser.add_argument("--max-evidence-snippets-per-file", type=int, default=1)
-    scan_parser.add_argument("--max-evidence-snippet-chars", type=int, default=120)
-    scan_parser.add_argument("--glob", "-g", action="append", default=None)
-    scan_parser.add_argument("--type", "-t", dest="file_type", action="append", default=None)
-    scan_parser.add_argument("--max-depth", type=int, default=None)
-    scan_parser.add_argument("--allow-broad-generated-scan", action="store_true")
-
-    test_parser = subparsers.add_parser("test")
-    test_parser.add_argument("--config", "-c", default="sgconfig.yml")
-
-    new_parser = subparsers.add_parser("new")
-    new_parser.add_argument("--config", "-c", default="sgconfig.yml")
-
-    args = parser.parse_args(argv)
-    if args.command == "run":
-        positionals = list(args.positionals or [])
-        if args.pattern_option:
-            if len(positionals) > 1:
-                parser.error("run --pattern accepts at most one positional PATH argument")
-            pattern = args.pattern_option
-            path = positionals[0] if positionals else None
-        else:
-            if len(positionals) > 2:
-                parser.error("run accepts at most PATTERN and PATH positionals")
-            pattern = positionals[0] if positionals else None
-            path = positionals[1] if len(positionals) > 1 else None
-        if not pattern:
-            parser.error("run requires --pattern <PATTERN> or positional PATTERN")
-        raise SystemExit(
-            run_command(
-                pattern,
-                path,
-                rewrite=args.rewrite,
-                lang=args.lang,
-                apply=args.apply,
-                verify=args.verify,
-                json_mode=args.json,
-                checkpoint=args.checkpoint,
-                audit_manifest=args.audit_manifest,
-                audit_signing_key=args.audit_signing_key,
-                lint_cmd=args.lint_cmd,
-                test_cmd=args.test_cmd,
-                policy=args.policy,
-                interactive=args.interactive,
-                filter_regex=args.filter_regex,
-                files_with_matches=args.files_with_matches,
-                selector=args.selector,
-                strictness=args.strictness,
-                stdin=args.stdin,
-                globs=args.globs,
-                verbose=args.verbose,
-            )
-        )
-    if args.command == "scan":
-        raise SystemExit(
-            scan_command(
-                config=args.config,
-                ruleset=getattr(args, "ruleset", None),
-                inline_rules=getattr(args, "inline_rules", None),
-                path=getattr(args, "path", None),
-                json_mode=getattr(args, "json", False),
-                include_evidence=getattr(args, "include_evidence_snippets", False),
-                max_evidence_snippets_per_file=getattr(args, "max_evidence_snippets_per_file", 1),
-                max_evidence_snippet_chars=getattr(args, "max_evidence_snippet_chars", 120),
-                glob=getattr(args, "glob", None),
-                file_type=getattr(args, "file_type", None),
-                max_depth=getattr(args, "max_depth", None),
-                allow_broad_generated_scan=getattr(args, "allow_broad_generated_scan", False),
-            )
-        )
-    if args.command == "test":
-        raise SystemExit(test_command(config=args.config))
-    if args.command == "new":
-        # 'new' is handled by the full Typer CLI for now as it's not perf-critical
-        from tensor_grep.cli.main import main_entry as full_main_entry
-
-        full_main_entry()
-    raise SystemExit(2)
-
-
-def ast_info_command(*, json_output: bool = False) -> None:
-    """List supported AST language identifiers."""
-    import typer
-
-    from tensor_grep.backends.ast_backend import get_supported_languages
-
-    languages = get_supported_languages()
-    if json_output:
-        typer.echo(json.dumps({"languages": languages}))
-        return
-
-    typer.echo("Supported AST Languages:")
-    for lang in languages:
-        typer.echo(f"- {lang}")

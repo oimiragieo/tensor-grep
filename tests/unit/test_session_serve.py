@@ -6,6 +6,8 @@ import time
 from io import BytesIO, StringIO
 from pathlib import Path
 
+import pytest
+
 import tensor_grep.cli.session_daemon as session_daemon_module
 from tensor_grep.cli import session_store
 from tensor_grep.cli.session_daemon import _SessionDaemonHandler, _ThreadedSessionDaemon
@@ -386,6 +388,50 @@ def test_session_serve_refresh_on_stale_detects_added_files(tmp_path: Path) -> N
     assert responses[1]["definitions"][0]["name"] == "issue_refund"
 
 
+def test_serve_session_stream_honors_request_level_refresh_on_stale_when_stream_default_false(
+    tmp_path: Path,
+) -> None:
+    project = _build_project(tmp_path / "project", "payments", "create_invoice")
+    session_id = session_store.open_session(str(project)).session_id
+
+    # Make the session stale via a newly added file before line 1.
+    _write_python_file(
+        project / "src" / "refunds.py",
+        "def issue_refund():\n    return 'issue_refund'\n",
+    )
+
+    stdout = StringIO()
+    served = session_store.serve_session_stream(
+        session_id,
+        str(project),
+        refresh_on_stale=False,
+        input_stream=_MutatingRequestStream(
+            [
+                json.dumps({"command": "defs", "symbol": "issue_refund", "refresh_on_stale": True})
+                + "\n",
+                json.dumps({"command": "defs", "refresh_on_stale": True}) + "\n",
+                json.dumps({"command": "stats"}) + "\n",
+            ],
+            before_line_index=1,
+            mutate=lambda: _write_python_file(
+                project / "src" / "payments.py",
+                "def create_invoice():\n    return 'updated'\n",
+            ),
+        ),
+        output_stream=stdout,
+    )
+
+    responses = [json.loads(line) for line in stdout.getvalue().splitlines() if line.strip()]
+    assert served == 3
+    assert len(responses) == 3
+    assert "error" not in responses[0]
+    assert responses[0]["definitions"][0]["name"] == "issue_refund"
+    assert responses[1]["error"]["code"] == "invalid_request"
+    assert responses[2]["ok"] is True
+    assert responses[2]["request_count"] == 3
+    assert responses[2]["refresh_count"] == 2
+
+
 def test_session_daemon_returns_invalid_request_for_malformed_json(tmp_path: Path) -> None:
     # PR-B census (2026-08-01): token="tok" added for uniformity with the rest of this
     # file's constructions. The request itself is malformed JSON, so json.loads() raises
@@ -608,3 +654,460 @@ def test_daemon_served_symbol_commands_thread_requested_provider(monkeypatch) ->
         assert recorded.get("provider") == "lsp", (
             f"{command} dropped semantic_provider (forced native)"
         )
+
+
+def test_c2_f16_session_serve_cache_evicts_deleted_and_reloads_externally_refreshed_payload(
+    tmp_path: Path,
+) -> None:
+    project = _build_project(tmp_path / "project", "payments", "create_invoice")
+    session_id = session_store.open_session(str(project)).session_id
+    cache = session_store._SessionServeCache()
+
+    _, first_status = cache.load_with_status(session_id, str(project))
+    _, second_status = cache.load_with_status(session_id, str(project))
+    assert (first_status, second_status) == ("miss", "hit")
+
+    _write_python_file(
+        project / "src" / "refunds.py",
+        "def issue_refund():\n    return 'issue_refund'\n",
+    )
+    refreshed = session_store.refresh_session(session_id, str(project))
+    third_payload, third_status = cache.load_with_status(session_id, str(project))
+    assert third_status == "miss"
+    assert third_payload["refreshed_at"] == refreshed.refreshed_at
+
+    session_store._session_payload_path(project.resolve(), session_id).unlink()
+    with pytest.raises(FileNotFoundError):
+        cache.load_with_status(session_id, str(project))
+    assert cache.get(session_id, str(project)) is None
+    assert cache.session_count == 0
+
+
+def test_c2_f16_session_serve_cache_rejects_parent_junction_or_symlink_swap(
+    tmp_path: Path,
+) -> None:
+    import os
+    import subprocess
+
+    project = _build_project(tmp_path / "project_swap", "payments", "create_invoice")
+    session_id = session_store.open_session(str(project)).session_id
+    cache = session_store._SessionServeCache()
+    _, first_status = cache.load_with_status(session_id, str(project))
+    assert first_status == "miss"
+
+    sessions = project / ".tensor-grep" / "sessions"
+    moved = tmp_path / "moved-sessions"
+    sessions.rename(moved)
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(sessions), str(moved)],
+                check=True,
+                capture_output=True,
+            )
+        else:
+            sessions.symlink_to(moved, target_is_directory=True)
+
+        with pytest.raises(session_store.SessionStaleError):
+            cache.load_with_status(session_id, str(project))
+        assert cache.get(session_id, str(project)) is None
+    finally:
+        if os.name == "nt":
+            if sessions.exists() or sessions.is_symlink():
+                subprocess.run(["cmd", "/c", "rmdir", str(sessions)], check=False)
+        elif sessions.is_symlink():
+            sessions.unlink()
+
+
+def test_serve_session_stream_refresh_on_stale_invalid_request_does_not_terminate_stream(
+    tmp_path: Path,
+) -> None:
+    project = _build_project(tmp_path / "project_stale_invalid", "payments", "create_invoice")
+    module_path = project / "src" / "payments.py"
+    session_id = session_store.open_session(str(project)).session_id
+    _write_python_file(
+        module_path,
+        "def create_invoice():\n    return 'updated'\n",
+    )
+
+    stdout = StringIO()
+    served = session_store.serve_session_stream(
+        session_id,
+        str(project),
+        refresh_on_stale=True,
+        input_stream=StringIO(
+            "\n".join([
+                json.dumps({"command": "defs"}),
+                json.dumps({"command": "stats"}),
+            ])
+            + "\n"
+        ),
+        output_stream=stdout,
+    )
+
+    responses = [json.loads(line) for line in stdout.getvalue().splitlines() if line.strip()]
+    assert served == 2
+    assert len(responses) == 2
+    assert responses[0]["session_id"] == session_id
+    assert responses[0]["error"]["code"] == "invalid_request"
+    assert responses[1]["ok"] is True
+    assert responses[1]["request_count"] == 2
+
+
+def test_serve_session_stream_refresh_on_stale_second_stale_error_emits_stale_session_and_continues(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    project = _build_project(tmp_path / "project_second_stale", "payments", "create_invoice")
+    module_path = project / "src" / "payments.py"
+    session_id = session_store.open_session(str(project)).session_id
+    _write_python_file(
+        module_path,
+        "def create_invoice():\n    return 'updated'\n",
+    )
+
+    original_serve_session_request = session_store.serve_session_request
+    calls = {"count": 0}
+
+    def _stale_on_retry(
+        req_session_id: str,
+        request: dict[str, object],
+        path: str = ".",
+        *,
+        payload: dict[str, object] | None = None,
+        deadline_monotonic: float | None = None,
+    ) -> dict[str, object]:
+        calls["count"] += 1
+        if calls["count"] == 2:
+            raise session_store.SessionStaleError("changed again")
+        return original_serve_session_request(
+            req_session_id,
+            request,
+            path,
+            payload=payload,
+            deadline_monotonic=deadline_monotonic,
+        )
+
+    monkeypatch.setattr(session_store, "serve_session_request", _stale_on_retry)
+
+    stdout = StringIO()
+    served = session_store.serve_session_stream(
+        session_id,
+        str(project),
+        refresh_on_stale=True,
+        input_stream=StringIO(
+            "\n".join([
+                json.dumps({"command": "defs", "symbol": "create_invoice"}),
+                json.dumps({"command": "stats"}),
+            ])
+            + "\n"
+        ),
+        output_stream=stdout,
+    )
+
+    responses = [json.loads(line) for line in stdout.getvalue().splitlines() if line.strip()]
+    assert served == 2
+    assert calls["count"] == 2
+    assert len(responses) == 2
+    assert responses[0]["session_id"] == session_id
+    assert responses[0]["error"] == {"code": "stale_session", "message": "changed again"}
+    assert responses[1]["ok"] is True
+    assert responses[1]["request_count"] == 2
+
+
+def test_serve_session_stream_refresh_on_stale_valid_request_retries_and_succeeds(
+    tmp_path: Path,
+) -> None:
+    project = _build_project(tmp_path / "project_stale_valid", "payments", "create_invoice")
+    module_path = project / "src" / "payments.py"
+    session_id = session_store.open_session(str(project)).session_id
+    _write_python_file(
+        module_path,
+        "def create_invoice():\n    return 'updated'\n",
+    )
+
+    stdout = StringIO()
+    served = session_store.serve_session_stream(
+        session_id,
+        str(project),
+        refresh_on_stale=True,
+        input_stream=StringIO(
+            "\n".join([
+                json.dumps({"command": "defs", "symbol": "create_invoice"}),
+                json.dumps({"command": "stats"}),
+            ])
+            + "\n"
+        ),
+        output_stream=stdout,
+    )
+
+    responses = [json.loads(line) for line in stdout.getvalue().splitlines() if line.strip()]
+    assert served == 2
+    assert len(responses) == 2
+    assert responses[0]["definitions"][0]["name"] == "create_invoice"
+    assert responses[1]["ok"] is True
+    assert responses[1]["refresh_count"] == 1
+
+
+def test_serve_session_stream_refresh_on_stale_refresh_error_does_not_terminate_stream(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    project = _build_project(tmp_path / "project_refresh_oserror", "payments", "create_invoice")
+    module_path = project / "src" / "payments.py"
+    session_id = session_store.open_session(str(project)).session_id
+    _write_python_file(
+        module_path,
+        "def create_invoice():\n    return 'updated'\n",
+    )
+
+    def _failing_refresh(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk read failed")
+
+    monkeypatch.setattr(session_store, "refresh_session", _failing_refresh)
+
+    stdout = StringIO()
+    served = session_store.serve_session_stream(
+        session_id,
+        str(project),
+        refresh_on_stale=True,
+        input_stream=StringIO(
+            "\n".join([
+                json.dumps({"command": "defs", "symbol": "create_invoice"}),
+                json.dumps({"command": "stats"}),
+            ])
+            + "\n"
+        ),
+        output_stream=stdout,
+    )
+
+    responses = [json.loads(line) for line in stdout.getvalue().splitlines() if line.strip()]
+    assert served == 2
+    assert len(responses) == 2
+    assert responses[0]["session_id"] == session_id
+    assert responses[0]["error"] == {"code": "invalid_request", "message": "disk read failed"}
+    assert responses[1]["ok"] is True
+    assert responses[1]["request_count"] == 2
+
+
+@pytest.mark.parametrize(
+    ("command", "builder_name", "limit_attr"),
+    [
+        (
+            "context_edit_plan",
+            "build_context_edit_plan_from_map",
+            "_DEFAULT_SESSION_EDIT_PLAN_REPO_MAP_LIMIT",
+        ),
+        (
+            "context_render",
+            "build_context_render_from_map",
+            "_DEFAULT_SESSION_CONTEXT_RENDER_REPO_MAP_LIMIT",
+        ),
+    ],
+)
+@pytest.mark.parametrize("omitted_first", [True, False])
+def test_serve_response_cache_distinguishes_omitted_and_null_max_repo_files(
+    tmp_path: Path,
+    monkeypatch,
+    command: str,
+    builder_name: str,
+    limit_attr: str,
+    omitted_first: bool,
+) -> None:
+    project = tmp_path / "project_cache_repo_limit"
+    for name in ("alpha", "beta", "gamma"):
+        _write_python_file(
+            project / "src" / f"{name}.py",
+            f"def {name}_task():\n    return '{name}'\n",
+        )
+    session_id = session_store.open_session(str(project)).session_id
+    monkeypatch.setattr(session_store, limit_attr, 1)
+
+    original_builder = getattr(session_store, builder_name)
+    seen_file_counts: list[int] = []
+
+    def _recording_builder(repo_map: dict[str, object], *args: object, **kwargs: object) -> dict:
+        files = repo_map.get("files")
+        seen_file_counts.append(len(files) if isinstance(files, list) else -1)
+        return original_builder(repo_map, *args, **kwargs)
+
+    monkeypatch.setattr(session_store, builder_name, _recording_builder)
+
+    omitted_req: dict[str, object] = {"command": command, "query": "alpha"}
+    null_req: dict[str, object] = {
+        "command": command,
+        "query": "alpha",
+        "max_repo_files": None,
+    }
+    requests = [omitted_req, null_req] if omitted_first else [null_req, omitted_req]
+    expected_counts = [1, 3] if omitted_first else [3, 1]
+
+    stdout = StringIO()
+    served = session_store.serve_session_stream(
+        session_id,
+        str(project),
+        input_stream=StringIO("\n".join(json.dumps(req) for req in requests) + "\n"),
+        output_stream=stdout,
+    )
+
+    responses = [json.loads(line) for line in stdout.getvalue().splitlines() if line.strip()]
+    assert served == 2
+    assert len(responses) == 2
+    assert responses[0]["serve_response_cache"]["status"] == "miss"
+    assert responses[1]["serve_response_cache"]["status"] == "miss"
+    assert seen_file_counts == expected_counts
+
+
+def test_serve_response_cache_hits_on_omitted_and_explicit_default_max_repo_files(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    project = tmp_path / "project_cache_default_hit"
+    for name in ("alpha", "beta", "gamma"):
+        _write_python_file(
+            project / "src" / f"{name}.py",
+            f"def {name}_task():\n    return '{name}'\n",
+        )
+    session_id = session_store.open_session(str(project)).session_id
+    monkeypatch.setattr(session_store, "_DEFAULT_SESSION_EDIT_PLAN_REPO_MAP_LIMIT", 1)
+    monkeypatch.setattr(session_store, "_DEFAULT_SESSION_CONTEXT_RENDER_REPO_MAP_LIMIT", 1)
+
+    requests = [
+        {"command": "context_edit_plan", "query": "alpha"},
+        {"command": "context_edit_plan", "query": "alpha", "max_repo_files": 1},
+        {"command": "context_render", "query": "alpha"},
+        {"command": "context_render", "query": "alpha", "max_repo_files": 1},
+        {"command": "context_render", "query": "beta"},
+        {"command": "context_render", "query": "beta", "max_sources": 5},
+    ]
+
+    stdout = StringIO()
+    served = session_store.serve_session_stream(
+        session_id,
+        str(project),
+        input_stream=StringIO("\n".join(json.dumps(req) for req in requests) + "\n"),
+        output_stream=stdout,
+    )
+
+    responses = [json.loads(line) for line in stdout.getvalue().splitlines() if line.strip()]
+    assert served == 6
+    assert len(responses) == 6
+    assert [r["serve_response_cache"]["status"] for r in responses] == [
+        "miss",
+        "hit",
+        "miss",
+        "hit",
+        "miss",
+        "hit",
+    ]
+
+
+def _assert_incomplete_response_not_cached(
+    tmp_path: Path,
+    monkeypatch,
+    *,
+    command: str,
+    builder_name: str,
+    incomplete_flag: str,
+    extra_incomplete_fields: dict[str, object] | None = None,
+) -> None:
+    project = _build_project(
+        tmp_path / f"project_{incomplete_flag}_{command}",
+        "payments",
+        "create_invoice",
+    )
+    session_id = session_store.open_session(str(project)).session_id
+    calls = {"count": 0}
+
+    def _fake_builder(*_args: object, **_kwargs: object) -> dict[str, object]:
+        calls["count"] += 1
+        if calls["count"] == 1:
+            payload: dict[str, object] = {
+                "version": 1,
+                "query": "create_invoice",
+                incomplete_flag: True,
+                "rendered_context": "incomplete",
+            }
+            if extra_incomplete_fields:
+                payload.update(extra_incomplete_fields)
+            return payload
+        return {
+            "version": 1,
+            "query": "create_invoice",
+            incomplete_flag: False,
+            "rendered_context": "complete",
+        }
+
+    monkeypatch.setattr(session_store, builder_name, _fake_builder)
+
+    request_line = json.dumps({"command": command, "query": "create_invoice"})
+    stdout = StringIO()
+    served = session_store.serve_session_stream(
+        session_id,
+        str(project),
+        input_stream=StringIO("\n".join([request_line, request_line, request_line]) + "\n"),
+        output_stream=stdout,
+    )
+
+    responses = [json.loads(line) for line in stdout.getvalue().splitlines() if line.strip()]
+    assert served == 3
+    assert len(responses) == 3
+    assert calls["count"] == 2
+    assert responses[0][incomplete_flag] is True
+    assert responses[0]["serve_response_cache"]["status"] == "miss"
+    assert responses[0]["serve_response_cache"]["entries"] == 0
+    assert responses[1][incomplete_flag] is False
+    assert responses[1]["rendered_context"] == "complete"
+    assert responses[1]["serve_response_cache"]["status"] == "miss"
+    assert responses[1]["serve_response_cache"]["entries"] == 1
+    assert responses[2][incomplete_flag] is False
+    assert responses[2]["rendered_context"] == "complete"
+    assert responses[2]["serve_response_cache"]["status"] == "hit"
+    assert responses[2]["serve_response_cache"]["entries"] == 1
+
+
+@pytest.mark.parametrize(
+    ("command", "builder_name"),
+    [
+        ("context_render", "build_context_render_from_map"),
+        ("context_edit_plan", "build_context_edit_plan_from_map"),
+    ],
+)
+def test_serve_session_stream_does_not_cache_partial_deadline_context_response(
+    tmp_path: Path,
+    monkeypatch,
+    command: str,
+    builder_name: str,
+) -> None:
+    _assert_incomplete_response_not_cached(
+        tmp_path,
+        monkeypatch,
+        command=command,
+        builder_name=builder_name,
+        incomplete_flag="partial",
+        extra_incomplete_fields={"partial_reason": "deadline"},
+    )
+
+
+@pytest.mark.parametrize("incomplete_flag", ["deadline_exceeded", "result_incomplete"])
+@pytest.mark.parametrize(
+    ("command", "builder_name"),
+    [
+        ("context_render", "build_context_render_from_map"),
+        ("context_edit_plan", "build_context_edit_plan_from_map"),
+    ],
+)
+def test_serve_session_stream_does_not_cache_deadline_exceeded_or_result_incomplete_response(
+    tmp_path: Path,
+    monkeypatch,
+    incomplete_flag: str,
+    command: str,
+    builder_name: str,
+) -> None:
+    _assert_incomplete_response_not_cached(
+        tmp_path,
+        monkeypatch,
+        command=command,
+        builder_name=builder_name,
+        incomplete_flag=incomplete_flag,
+    )

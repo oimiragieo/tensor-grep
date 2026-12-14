@@ -386,12 +386,31 @@ pub(super) fn collect_ast_search_files(path: &Path, lang: SupportLang) -> Result
         return Ok(vec![path.to_path_buf()]);
     }
 
-    let mut files: Vec<PathBuf> = build_ast_search_walk_builder(path, lang)?
-        .build()
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
-        .map(|entry| entry.into_path())
-        .collect();
+    collect_ast_search_files_from_iter(build_ast_search_walk_builder(path, lang)?.build())
+}
+
+pub(super) fn collect_ast_search_files_from_iter<I>(entries: I) -> Result<Vec<PathBuf>>
+where
+    I: IntoIterator<Item = std::result::Result<ignore::DirEntry, ignore::Error>>,
+{
+    collect_walk_entries(entries, "Failed to traverse AST search directory", |_| true)
+}
+
+fn collect_walk_entries<I, F>(entries: I, context: &str, mut include: F) -> Result<Vec<PathBuf>>
+where
+    I: IntoIterator<Item = std::result::Result<ignore::DirEntry, ignore::Error>>,
+    F: FnMut(&Path) -> bool,
+{
+    let mut files = Vec::new();
+    for entry_res in entries {
+        let entry = entry_res.with_context(|| context.to_string())?;
+        if entry.file_type().is_some_and(|kind| kind.is_file()) {
+            let path = entry.into_path();
+            if include(&path) {
+                files.push(path);
+            }
+        }
+    }
     files.sort_unstable();
     Ok(files)
 }
@@ -521,17 +540,20 @@ pub(super) fn collect_source_files(path: &Path, lang: SupportLang) -> Result<Vec
         return Ok(vec![path.to_path_buf()]);
     }
 
-    let files: Vec<PathBuf> = WalkBuilder::new(path)
-        .hidden(true)
-        .git_ignore(true)
-        .build()
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| entry.file_type().is_some_and(|ft| ft.is_file()))
-        .map(|entry| entry.into_path())
-        .filter(|file| file_matches_language(file, lang))
-        .collect();
+    let walker = WalkBuilder::new(path).hidden(true).git_ignore(true).build();
+    collect_source_files_from_iter(walker, lang)
+}
 
-    Ok(files)
+pub(super) fn collect_source_files_from_iter<I>(
+    entries: I,
+    lang: SupportLang,
+) -> Result<Vec<PathBuf>>
+where
+    I: IntoIterator<Item = std::result::Result<ignore::DirEntry, ignore::Error>>,
+{
+    collect_walk_entries(entries, "Failed to traverse source directory", |file| {
+        file_matches_language(file, lang)
+    })
 }
 
 pub(super) fn collect_batch_source_files(path: &Path, lang: SupportLang) -> Result<Vec<PathBuf>> {
@@ -1221,5 +1243,51 @@ mod tests {
         assert_eq!(verification.total_edits, 2);
         assert_eq!(verification.verified, 2);
         assert!(verification.mismatches.is_empty());
+    }
+
+    #[test]
+    fn test_c3_f9_collect_ast_search_files_propagates_walker_error() {
+        let dir = tempdir().unwrap();
+        let a_py = write_search_fixture(dir.path(), "a.py", "def a(): return 1\n");
+        let b_py = write_search_fixture(dir.path(), "b.py", "def b(): return 2\n");
+        let mut expected = vec![a_py, b_py];
+        expected.sort_unstable();
+
+        let walker_err = || {
+            ignore::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "injected walker error",
+            ))
+        };
+
+        let search_entries = build_ast_search_walk_builder(dir.path(), SupportLang::Python)
+            .unwrap()
+            .build()
+            .chain(std::iter::once(Err(walker_err())));
+        assert!(collect_ast_search_files_from_iter(search_entries).is_err());
+
+        let source_entries = WalkBuilder::new(dir.path())
+            .hidden(true)
+            .git_ignore(true)
+            .build()
+            .chain(std::iter::once(Err(walker_err())));
+        assert!(collect_source_files_from_iter(source_entries, SupportLang::Python).is_err());
+
+        let ok_search = build_ast_search_walk_builder(dir.path(), SupportLang::Python)
+            .unwrap()
+            .build();
+        assert_eq!(
+            collect_ast_search_files_from_iter(ok_search).unwrap(),
+            expected
+        );
+
+        let ok_source = WalkBuilder::new(dir.path())
+            .hidden(true)
+            .git_ignore(true)
+            .build();
+        assert_eq!(
+            collect_source_files_from_iter(ok_source, SupportLang::Python).unwrap(),
+            expected
+        );
     }
 }

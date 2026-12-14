@@ -140,33 +140,332 @@ def _windows_entry_matches_stat(entry: _WindowsSnapshotEntry, info: os.stat_resu
     )
 
 
+class _SnapshotTrieNode:
+    __slots__ = ("by_first_char", "exact_children", "pub")
+
+    def __init__(self) -> None:
+        self.pub: str | None = None
+        self.exact_children: dict[str, _SnapshotTrieNode] = {}
+        self.by_first_char: dict[str, list[tuple[str, _SnapshotTrieNode]]] = {}
+
+
+class _SnapshotRootEntry:
+    __slots__ = ("pub", "root", "sep", "trie")
+
+    def __init__(self, root: str, pub: str, sep: str) -> None:
+        self.root = root
+        self.pub = pub
+        self.sep = sep
+        self.trie = _SnapshotTrieNode()
+
+
+def _normalize_snapshot_match_text(text: str, *, is_nt: bool) -> str:
+    if not is_nt:
+        return text.replace("\\", "/")
+    lowered = text.replace("/", "\\").lower()
+    if len(lowered) == len(text):
+        return lowered
+    # Preserve 1:1 character indexing for rare Unicode characters (e.g. U+0130)
+    # whose `.lower()` changes length.
+    return "".join("\\" if ch == "/" else (lo if len(lo := ch.lower()) == 1 else ch) for ch in text)
+
+
+class _SnapshotPathRemapper:
+    """Fast O(1)-per-string exact and embedded snapshot-path remapper."""
+
+    def __init__(self, normalized_map: dict[str, str]) -> None:
+        self._is_nt = os.name == "nt"
+        self._sep = "\\" if self._is_nt else "/"
+        self._raw_exact: dict[str, str] = {}
+        self._norm_exact: dict[str, str] = {}
+        for private, public in normalized_map.items():
+            if not private:
+                continue
+            self._raw_exact[private] = public
+            norm_key = _normalize_snapshot_match_text(private, is_nt=self._is_nt)
+            self._norm_exact.setdefault(norm_key, public)
+        self._roots: list[_SnapshotRootEntry] = []
+        if not self._norm_exact:
+            return
+        minimal_keys: list[str] = []
+        for norm_key in sorted(self._norm_exact, key=lambda key: (len(key), key)):
+            if not any(
+                norm_key.startswith(root if root.endswith(self._sep) else root + self._sep)
+                for root in minimal_keys
+            ):
+                minimal_keys.append(norm_key)
+        roots_by_key = {
+            root: _SnapshotRootEntry(root, self._norm_exact[root], self._sep)
+            for root in minimal_keys
+        }
+        roots_longest_first = sorted(minimal_keys, key=len, reverse=True)
+        for norm_key, public in self._norm_exact.items():
+            if norm_key in roots_by_key:
+                continue
+            root_key = next(
+                root
+                for root in roots_longest_first
+                if norm_key.startswith(root if root.endswith(self._sep) else root + self._sep)
+            )
+            entry = roots_by_key[root_key]
+            sep_prefix = root_key if root_key.endswith(self._sep) else root_key + self._sep
+            rel = norm_key[len(sep_prefix) :]
+            node = entry.trie
+            for part in rel.split(self._sep):
+                child = node.exact_children.get(part)
+                if child is None:
+                    child = _SnapshotTrieNode()
+                    node.exact_children[part] = child
+                    if part:
+                        node.by_first_char.setdefault(part[0], []).append((part, child))
+                node = child
+            node.pub = public
+        for entry in roots_by_key.values():
+            self._sort_trie(entry.trie)
+        self._roots = list(roots_by_key.values())
+
+    @staticmethod
+    def _sort_trie(root: _SnapshotTrieNode) -> None:
+        stack = [root]
+        while stack:
+            node = stack.pop()
+            for bucket in node.by_first_char.values():
+                bucket.sort(key=lambda item: len(item[0]), reverse=True)
+            stack.extend(node.exact_children.values())
+
+    @property
+    def is_empty(self) -> bool:
+        return not self._roots
+
+    def remap_exact(self, value: str) -> str | None:
+        direct = self._raw_exact.get(value)
+        if direct is not None:
+            return direct
+        if not self._roots:
+            return None
+        return self._norm_exact.get(_normalize_snapshot_match_text(value, is_nt=self._is_nt))
+
+    def might_match(self, value: str) -> bool:
+        if not self._roots:
+            return False
+        norm_text = _normalize_snapshot_match_text(value, is_nt=self._is_nt)
+        return any(entry.root in norm_text for entry in self._roots)
+
+    def _match_longest_at(
+        self, norm_text: str, start: int, entry: _SnapshotRootEntry
+    ) -> tuple[int, str]:
+        best_end = start + len(entry.root)
+        best_pub = entry.pub
+        text_len = len(norm_text)
+        sep = entry.sep
+        cur = start + len(entry.root)
+        node = entry.trie
+        need_sep = not entry.root.endswith(sep)
+        while cur < text_len:
+            if need_sep:
+                if norm_text[cur] != sep:
+                    break
+                seg_start = cur + 1
+            else:
+                seg_start = cur
+                need_sep = True
+            if seg_start >= text_len:
+                break
+            next_sep = norm_text.find(sep, seg_start)
+            if next_sep != -1:
+                seg = norm_text[seg_start:next_sep]
+                child = node.exact_children.get(seg)
+                if child is not None:
+                    if child.pub is not None:
+                        best_end = next_sep
+                        best_pub = child.pub
+                    else:
+                        for name, leaf in node.by_first_char.get(norm_text[seg_start], ()):
+                            if leaf.pub is not None and norm_text.startswith(name, seg_start):
+                                candidate_end = seg_start + len(name)
+                                if candidate_end > best_end:
+                                    best_end = candidate_end
+                                    best_pub = leaf.pub
+                                break
+                    node = child
+                    cur = next_sep
+                    continue
+            for name, leaf in node.by_first_char.get(norm_text[seg_start], ()):
+                if leaf.pub is not None and norm_text.startswith(name, seg_start):
+                    candidate_end = seg_start + len(name)
+                    if candidate_end > best_end:
+                        best_end = candidate_end
+                        best_pub = leaf.pub
+                    break
+            break
+        return best_end, best_pub
+
+    def remap_embedded(self, text: str) -> str:
+        if not self._roots or not text:
+            return text
+        norm_text = _normalize_snapshot_match_text(text, is_nt=self._is_nt)
+        if len(self._roots) == 1:
+            single = self._roots[0]
+            first = norm_text.find(single.root)
+            if first == -1:
+                return text
+            out: list[str] = []
+            pos = 0
+            idx = first
+            while idx != -1:
+                out.append(text[pos:idx])
+                best_end, best_pub = self._match_longest_at(norm_text, idx, single)
+                out.append(best_pub)
+                pos = best_end
+                idx = norm_text.find(single.root, pos)
+            out.append(text[pos:])
+            return "".join(out)
+
+        out = []
+        pos = 0
+        text_len = len(norm_text)
+        while pos < text_len:
+            earliest_idx = -1
+            matching_entries: list[_SnapshotRootEntry] = []
+            for entry in self._roots:
+                idx = norm_text.find(entry.root, pos)
+                if idx == -1:
+                    continue
+                if earliest_idx == -1 or idx < earliest_idx:
+                    earliest_idx = idx
+                    matching_entries = [entry]
+                elif idx == earliest_idx:
+                    matching_entries.append(entry)
+            if earliest_idx == -1:
+                break
+            best_end = -1
+            best_pub = ""
+            for entry in matching_entries:
+                cand_end, cand_pub = self._match_longest_at(norm_text, earliest_idx, entry)
+                if cand_end > best_end:
+                    best_end = cand_end
+                    best_pub = cand_pub
+            out.append(text[pos:earliest_idx])
+            out.append(best_pub)
+            pos = best_end
+        if not out:
+            return text
+        out.append(text[pos:])
+        return "".join(out)
+
+    def remap_abs_prefix(self, value: str, abs_value: str) -> str | None:
+        if not self._roots:
+            return None
+        norm_abs = _normalize_snapshot_match_text(abs_value, is_nt=self._is_nt)
+        best_end = -1
+        best_pub = ""
+        for entry in self._roots:
+            if norm_abs.startswith(entry.root):
+                cand_end, cand_pub = self._match_longest_at(norm_abs, 0, entry)
+                if cand_end > best_end:
+                    best_end = cand_end
+                    best_pub = cand_pub
+        if best_end <= 0 or len(abs_value) <= best_end:
+            return None
+        suffix = abs_value[best_end:]
+        if suffix[0] in ("#", ":"):
+            return best_pub + suffix
+        if suffix[0] in ("\\", "/") and (os.path.isabs(value) or "/" in value or "\\" in value):
+            return best_pub + suffix
+        return None
+
+
+def _remap_snapshot_string(
+    value: str, remapper: _SnapshotPathRemapper, *, cwd_in_snapshot: bool
+) -> str:
+    if remapper.is_empty:
+        return value
+    exact = remapper.remap_exact(value)
+    if exact is not None:
+        return exact
+    if not cwd_in_snapshot and not remapper.might_match(value):
+        return value
+    abs_value = os.path.abspath(value)
+    abs_exact = remapper.remap_exact(abs_value)
+    if abs_exact is not None:
+        return abs_exact
+    remapped_text = remapper.remap_embedded(value)
+    if remapped_text != value:
+        return remapped_text
+    prefix_remapped = remapper.remap_abs_prefix(value, abs_value)
+    if prefix_remapped is not None:
+        return prefix_remapped
+    return value
+
+
+def _remap_nested_snapshot_value(
+    value: Any, remapper: _SnapshotPathRemapper, *, cwd_in_snapshot: bool
+) -> Any:
+    if isinstance(value, str):
+        return _remap_snapshot_string(value, remapper, cwd_in_snapshot=cwd_in_snapshot)
+    if isinstance(value, list):
+        return [
+            _remap_nested_snapshot_value(item, remapper, cwd_in_snapshot=cwd_in_snapshot)
+            for item in value
+        ]
+    if isinstance(value, tuple):
+        return tuple(
+            _remap_nested_snapshot_value(item, remapper, cwd_in_snapshot=cwd_in_snapshot)
+            for item in value
+        )
+    if isinstance(value, dict):
+        return {
+            key: _remap_nested_snapshot_value(item, remapper, cwd_in_snapshot=cwd_in_snapshot)
+            for key, item in value.items()
+        }
+    return value
+
+
+def _remap_embedded_snapshot_paths(text: str, normalized_map: dict[str, str]) -> str:
+    return _SnapshotPathRemapper(normalized_map).remap_embedded(text)
+
+
 def remap_search_result_paths(result: Any, path_map: dict[str, str]) -> Any:
     from dataclasses import replace
 
-    from tensor_grep.cli._ast_scan_paths import (
-        normalize_source_path_map,
-        public_source_path,
-        remap_public_paths,
-    )
+    from tensor_grep.cli._ast_scan_paths import normalize_source_path_map
 
     normalized_map = normalize_source_path_map(path_map)
+    remapper = _SnapshotPathRemapper(normalized_map)
+    if remapper.is_empty:
+        return result
+    cwd_in_snapshot = remapper.might_match(os.getcwd())
     result.matches = [
         replace(
             match,
-            file=public_source_path(match.file, normalized_map),
-            range=remap_public_paths(match.range, normalized_map),
-            meta_variables=remap_public_paths(match.meta_variables, normalized_map),
-            container=remap_public_paths(match.container, normalized_map),
+            file=_remap_snapshot_string(match.file, remapper, cwd_in_snapshot=cwd_in_snapshot),
+            range=_remap_nested_snapshot_value(
+                match.range, remapper, cwd_in_snapshot=cwd_in_snapshot
+            ),
+            meta_variables=_remap_nested_snapshot_value(
+                match.meta_variables, remapper, cwd_in_snapshot=cwd_in_snapshot
+            ),
+            container=_remap_nested_snapshot_value(
+                match.container, remapper, cwd_in_snapshot=cwd_in_snapshot
+            ),
         )
         for match in result.matches
     ]
     result.matched_file_paths = [
-        public_source_path(path, normalized_map) for path in result.matched_file_paths
+        _remap_snapshot_string(path, remapper, cwd_in_snapshot=cwd_in_snapshot)
+        for path in result.matched_file_paths
     ]
-    result.match_counts_by_file = {
-        public_source_path(path, normalized_map): count
-        for path, count in result.match_counts_by_file.items()
-    }
+    remapped_counts: dict[str, int] = {}
+    for path, count in result.match_counts_by_file.items():
+        public_path = _remap_snapshot_string(path, remapper, cwd_in_snapshot=cwd_in_snapshot)
+        remapped_counts[public_path] = remapped_counts.get(public_path, 0) + count
+    result.match_counts_by_file = remapped_counts
+    incomplete_reason = getattr(result, "incomplete_reason", None)
+    if isinstance(incomplete_reason, str):
+        result.incomplete_reason = remapper.remap_embedded(incomplete_reason)
+    fallback_reason = getattr(result, "fallback_reason", None)
+    if isinstance(fallback_reason, str):
+        result.fallback_reason = remapper.remap_embedded(fallback_reason)
     return result
 
 
@@ -674,11 +973,7 @@ def _snapshot_ruleset_scope(
                     if stat.S_ISDIR(info.st_mode):
                         if entry.name.startswith("."):
                             continue
-                        from tensor_grep.io.directory_scanner import DirectoryScanner
-
-                        if not DirectoryScanner()._should_descend_dir(
-                            source, directory, entry.name
-                        ):
+                        if not windows_scanner._should_descend_dir(source, directory, entry.name):
                             continue
                         target_for(child, child_relative).mkdir(exist_ok=True)
                         copy_windows(child, child_relative, info, expected_entry=entry)
@@ -765,6 +1060,9 @@ def _snapshot_ruleset_scope(
         mapping[str(destination)] = str(source)
         destination.mkdir(parents=True, exist_ok=True)
         if os.name == "nt":
+            from tensor_grep.io.directory_scanner import DirectoryScanner
+
+            windows_scanner = DirectoryScanner()
             copy_windows(source, Path("."), source_info, expected_source_identity)
         elif os.name == "posix":
             flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)

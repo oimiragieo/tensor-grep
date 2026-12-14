@@ -146,15 +146,31 @@ _RULE_WITH_SEVERITY = (
 )
 
 
-def _write_cache_payload(root: Path, extra: dict[str, object]) -> None:
+_TEST_RUST_AST_MAC_KEY = b"\x5a" * 32
+
+
+def _sign_project_cache_payload(payload: dict[str, object], mac_key: bytes) -> dict[str, object]:
+    import hashlib
+    import hmac
+
+    unsigned = {k: v for k, v in payload.items() if k != "cache_mac_hex"}
+    canonical = json.dumps(
+        unsigned, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    signed = dict(unsigned)
+    signed["cache_mac_hex"] = hmac.new(mac_key, canonical, hashlib.sha256).hexdigest()
+    return signed
+
+
+def _write_cache_payload(
+    root: Path, extra: dict[str, object], *, sign_key: bytes | None = None
+) -> None:
     cache_dir = root / ".tg_cache" / "ast"
     cache_dir.mkdir(parents=True, exist_ok=True)
-    payload = {
+    payload: dict[str, object] = {
         "project_cfg": {
-            "config_path": str(root / "sgconfig.yml"),
-            "root_dir": str(root),
-            "rule_dirs": [],
-            "test_dirs": [],
+            "ruleDirs": ["rules"],
+            "testDirs": ["tests"],
             "language": "python",
         },
         "rule_specs": [
@@ -172,30 +188,453 @@ def _write_cache_payload(root: Path, extra: dict[str, object]) -> None:
         "validation_metadata": {},
     }
     payload.update(extra)
+    if sign_key is not None:
+        payload = _sign_project_cache_payload(payload, sign_key)
     (cache_dir / "project_data_v6.json").write_text(json.dumps(payload), encoding="utf-8")
 
 
 @pytest.mark.parametrize(
-    "extra, expected_severity",
+    "extra_builder, sign_cache, expected_severity",
     [
-        # Legacy schema (no cache_schema_version): REBUILT from source, so the
-        # fresh severity wins over the stale cache value. RED (pre-fix): the
-        # mtime-fresh legacy cache was served with "stale".
-        ({}, "high"),
-        # Current schema: served (mtime-fresh, version matches), so "stale" wins.
-        ({"cache_schema_version": 2}, "stale"),
+        # Legacy schemas (no cache_schema_version, v2, or v3 timestamp-only): REBUILT from
+        # source, so the fresh severity wins over the stale cache value.
+        (lambda _cfg: {}, True, "high"),
+        (lambda _cfg: {"cache_schema_version": 2}, True, "high"),
+        (
+            lambda cfg: {
+                "cache_schema_version": 3,
+                "config_path": str(cfg.resolve()),
+                "config_sha256": __import__("hashlib").sha256(cfg.read_bytes()).hexdigest(),
+            },
+            True,
+            "high",
+        ),
+        # Unsigned v4 cache must fail closed and rebuild from source.
+        (
+            lambda cfg: {
+                "cache_schema_version": 4,
+                "config_path": str(cfg.resolve()),
+                "config_sha256": __import__("hashlib").sha256(cfg.read_bytes()).hexdigest(),
+                "validation_metadata": {
+                    "rule_files": {},
+                    "test_files": {},
+                    "tree_dirs": {},
+                    "rule_file_sha256": {},
+                    "test_file_sha256": {},
+                },
+            },
+            False,
+            "high",
+        ),
+        # Authenticated v4 schema with Rust project_cfg shape and matching identity:
+        # served cleanly without KeyError, so "stale" wins.
+        (
+            lambda cfg: {
+                "cache_schema_version": 4,
+                "config_path": str(cfg.resolve()),
+                "config_sha256": __import__("hashlib").sha256(cfg.read_bytes()).hexdigest(),
+                "validation_metadata": {
+                    "rule_files": {
+                        str(cfg.parent / "rules" / "r1.yml"): (cfg.parent / "rules" / "r1.yml")
+                        .stat()
+                        .st_mtime_ns
+                    },
+                    "test_files": {},
+                    "tree_dirs": {},
+                    "rule_file_sha256": {
+                        str(cfg.parent / "rules" / "r1.yml"): __import__("hashlib")
+                        .sha256((cfg.parent / "rules" / "r1.yml").read_bytes())
+                        .hexdigest()
+                    },
+                    "test_file_sha256": {},
+                },
+            },
+            True,
+            "stale",
+        ),
     ],
 )
 def test_load_ast_project_data_schema_gate(
-    tmp_path: Path, extra: dict[str, object], expected_severity: str
+    tmp_path: Path, monkeypatch, extra_builder, sign_cache: bool, expected_severity: str
 ) -> None:
-    _write_project(tmp_path, _RULE_WITH_SEVERITY)
-    _write_cache_payload(tmp_path, extra)
+    from tensor_grep.cli import symbols_cache_auth
 
-    _project_cfg, rule_specs, _files, _test_data, _hints = ast_workflows._load_ast_project_data(
-        str(tmp_path / "sgconfig.yml")
+    monkeypatch.setattr(
+        symbols_cache_auth,
+        "load_rust_domain_mac_key",
+        lambda _checkout, _domain: _TEST_RUST_AST_MAC_KEY,
+    )
+    _write_project(tmp_path, _RULE_WITH_SEVERITY)
+    (tmp_path / ".tg_cache" / "ast").mkdir(parents=True, exist_ok=True)
+    cfg = tmp_path / "sgconfig.yml"
+    _write_cache_payload(
+        tmp_path,
+        extra_builder(cfg),
+        sign_key=_TEST_RUST_AST_MAC_KEY if sign_cache else None,
+    )
+
+    project_cfg, rule_specs, _files, _test_data, _hints = ast_workflows._load_ast_project_data(
+        str(cfg)
     )
     assert rule_specs[0]["severity"] == expected_severity
+    assert Path(project_cfg["config_path"]).resolve() == cfg.resolve()
+    assert Path(project_cfg["root_dir"]).resolve() == tmp_path.resolve()
+
+
+def test_c3_f3_python_rejects_unsigned_and_unconfined_project_caches(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import hashlib
+
+    from tensor_grep.cli import symbols_cache_auth
+
+    monkeypatch.setattr(
+        symbols_cache_auth,
+        "load_rust_domain_mac_key",
+        lambda _checkout, _domain: _TEST_RUST_AST_MAC_KEY,
+    )
+    outside = tmp_path / "outside.py"
+    outside.write_text("danger(1)\n", encoding="utf-8")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _write_project(repo, _RULE_WITH_SEVERITY)
+    cfg = repo / "sgconfig.yml"
+
+    # Even with a valid HMAC, an unconfined candidate path outside root_dir must be rejected.
+    _write_cache_payload(
+        repo,
+        {
+            "cache_schema_version": 4,
+            "config_path": str(cfg.resolve()),
+            "config_sha256": hashlib.sha256(cfg.read_bytes()).hexdigest(),
+            "candidate_files": [str(outside.resolve())],
+            "validation_metadata": {
+                "rule_files": {},
+                "test_files": {},
+                "tree_dirs": {},
+                "rule_file_sha256": {},
+                "test_file_sha256": {},
+            },
+        },
+        sign_key=_TEST_RUST_AST_MAC_KEY,
+    )
+    project_cfg, rule_specs, candidate_files, _tests, _hints = ast_workflows._load_ast_project_data(
+        str(cfg)
+    )
+    assert rule_specs[0]["severity"] == "high"
+    assert str(outside.resolve()) not in candidate_files
+    assert Path(project_cfg["root_dir"]).resolve() == repo.resolve()
+
+
+def test_c3_f3_python_live_fallback_confines_rule_and_test_dirs(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    from tensor_grep.cli import ast_workflow_rules
+
+    outside_dir = tmp_path / "outside_rules"
+    outside_dir.mkdir()
+    outside_rule = outside_dir / "escape.yml"
+    outside_rule.write_text("id: escape\nlanguage: python\npattern: danger(x)\n", encoding="utf-8")
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "rules" / "nested").mkdir(parents=True)
+    in_root_rule = repo / "rules" / "nested" / "ok.yml"
+    in_root_rule.write_text("id: ok\nlanguage: python\npattern: alpha\n", encoding="utf-8")
+    (repo / "a.py").write_text("alpha\n", encoding="utf-8")
+
+    # 1. Parent traversal in ruleDirs / testDirs and direct _iter_yaml_files must fail closed.
+    cfg = repo / "sgconfig.yml"
+    cfg.write_text("ruleDirs:\n  - ../outside_rules\nlanguage: python\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="escapes project root"):
+        ast_workflows._load_ast_project_data(str(cfg))
+    with pytest.raises(ValueError, match="escapes project root"):
+        ast_workflow_rules._iter_yaml_files(repo, ["../outside_rules/escape.yml"])
+
+    cfg.write_text(
+        f"ruleDirs:\n  - rules\ntestDirs:\n  - {outside_dir.resolve().as_posix()}\nlanguage: python\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="escapes project root"):
+        ast_workflows._load_ast_project_data(str(cfg))
+
+    # 2. Directory symlink or Windows NTFS junction escaping repo root must fail closed.
+    link_dir = repo / "linked_rules"
+    linked = False
+    try:
+        link_dir.symlink_to(outside_dir, target_is_directory=True)
+        linked = True
+    except OSError:
+        if sys.platform == "win32":
+            res = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(link_dir), str(outside_dir)],
+                capture_output=True,
+                check=False,
+            )
+            linked = res.returncode == 0
+    if linked:
+        try:
+            cfg.write_text("ruleDirs:\n  - linked_rules\nlanguage: python\n", encoding="utf-8")
+            with pytest.raises(ValueError, match="escapes project root"):
+                ast_workflows._load_ast_project_data(str(cfg))
+            with pytest.raises(ValueError, match="escapes project root"):
+                ast_workflow_rules._iter_yaml_files(repo, ["linked_rules"])
+        finally:
+            if sys.platform == "win32" and link_dir.exists():
+                subprocess.run(["cmd", "/c", "rmdir", str(link_dir)], check=False)
+            elif link_dir.is_symlink():
+                link_dir.unlink()
+
+    # 3. Positive control: in-root nested subdir succeeds cleanly.
+    cfg.write_text(
+        "ruleDirs:\n  - rules/nested\ntestDirs: []\nlanguage: python\n", encoding="utf-8"
+    )
+    _pcfg, rules_ok, _cands, _tests, _hints = ast_workflows._load_ast_project_data(str(cfg))
+    assert [r["id"] for r in rules_ok] == ["ok"]
+
+
+def test_c3_f3_python_rule_and_test_loaders_refuse_post_enumeration_parent_swap(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import shutil
+    import subprocess
+    import sys
+
+    from tensor_grep.cli import ast_workflow_rules
+
+    outside_dir = tmp_path / "outside_swap"
+    outside_dir.mkdir()
+    (outside_dir / "ok.yml").write_text(
+        "id: escaped-after-enum\nlanguage: python\npattern: secret(x)\n", encoding="utf-8"
+    )
+    (outside_dir / "t1.yml").write_text(
+        "id: escaped-test\nruleId: escaped-after-enum\ninvalid:\n  - secret(1)\n",
+        encoding="utf-8",
+    )
+
+    repo = tmp_path / "repo"
+    (repo / "rules").mkdir(parents=True)
+    (repo / "tests").mkdir(parents=True)
+    rule_path = repo / "rules" / "ok.yml"
+    test_path = repo / "tests" / "t1.yml"
+    rule_path.write_text("id: ok\nlanguage: python\npattern: alpha\n", encoding="utf-8")
+    test_path.write_text("id: t1\nruleId: ok\ninvalid:\n  - alpha\n", encoding="utf-8")
+
+    def _swap_dir_with_link(target_dir: Path) -> bool:
+        shutil.rmtree(target_dir)
+        try:
+            target_dir.symlink_to(outside_dir, target_is_directory=True)
+            return True
+        except OSError:
+            if sys.platform == "win32":
+                res = subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", str(target_dir), str(outside_dir)],
+                    capture_output=True,
+                    check=False,
+                )
+                return res.returncode == 0
+            return False
+
+    def _cleanup_link(target_dir: Path) -> None:
+        if sys.platform == "win32" and target_dir.exists():
+            subprocess.run(["cmd", "/c", "rmdir", str(target_dir)], check=False)
+        elif target_dir.is_symlink():
+            target_dir.unlink()
+
+    real_iter = ast_workflow_rules._iter_yaml_files
+
+    def _iter_then_swap_rules(base_dir: Path, rel_dirs: list[str]) -> list[Path]:
+        paths = real_iter(base_dir, rel_dirs)
+        if not _swap_dir_with_link(repo / "rules"):
+            pytest.skip("neither symlink nor junction creation available")
+        return paths
+
+    monkeypatch.setattr(ast_workflow_rules, "_iter_yaml_files", _iter_then_swap_rules)
+    try:
+        with pytest.raises(ValueError, match="confined read"):
+            ast_workflow_rules._load_rule_specs_and_meta({
+                "root_dir": str(repo),
+                "rule_dirs": ["rules"],
+                "language": "python",
+            })
+    finally:
+        _cleanup_link(repo / "rules")
+
+    def _iter_then_swap_tests(base_dir: Path, rel_dirs: list[str]) -> list[Path]:
+        paths = real_iter(base_dir, rel_dirs)
+        if not _swap_dir_with_link(repo / "tests"):
+            pytest.skip("neither symlink nor junction creation available")
+        return paths
+
+    monkeypatch.setattr(ast_workflow_rules, "_iter_yaml_files", _iter_then_swap_tests)
+    try:
+        with pytest.raises(ValueError, match="confined read"):
+            ast_workflow_rules._load_test_data_and_meta({
+                "root_dir": str(repo),
+                "test_dirs": ["tests"],
+                "language": "python",
+            })
+    finally:
+        _cleanup_link(repo / "tests")
+
+    # Recreate rules dir with an empty-pattern rule and verify _empty_rule_ids refuses the swap.
+    (repo / "rules").mkdir(parents=True, exist_ok=True)
+    (repo / "rules" / "empty.yml").write_text(
+        "id: local-empty\nlanguage: python\npattern: ''\n", encoding="utf-8"
+    )
+    (outside_dir / "empty.yml").write_text(
+        "id: escaped-empty\nlanguage: python\npattern: ''\n", encoding="utf-8"
+    )
+
+    def _iter_then_swap_empty_rules(base_dir: Path, rel_dirs: list[str]) -> list[Path]:
+        paths = real_iter(base_dir, rel_dirs)
+        if not _swap_dir_with_link(repo / "rules"):
+            pytest.skip("neither symlink nor junction creation available")
+        return paths
+
+    monkeypatch.setattr(ast_workflow_rules, "_iter_yaml_files", _iter_then_swap_empty_rules)
+    try:
+        with pytest.raises(ValueError, match="confined read"):
+            ast_workflow_rules._empty_rule_ids({
+                "root_dir": str(repo),
+                "rule_dirs": ["rules"],
+                "language": "python",
+            })
+    finally:
+        _cleanup_link(repo / "rules")
+
+
+def test_c3_f3_python_consumes_real_rust_written_authenticated_cache(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import subprocess
+
+    from tensor_grep.cli import ast_workflow_rules
+
+    tg_bin = (
+        Path(__file__).resolve().parents[2]
+        / "rust_core"
+        / "target"
+        / "debug"
+        / ("tg.exe" if __import__("sys").platform == "win32" else "tg")
+    )
+    if not tg_bin.exists():
+        pytest.skip(f"native binary not built at {tg_bin}")
+
+    _write_project(tmp_path, _RULE_WITH_SEVERITY)
+    (tmp_path / ".tg_cache" / "ast").mkdir(parents=True, exist_ok=True)
+    cfg = tmp_path / "sgconfig.yml"
+    # First scan creates `.tg_cache/ast` (bumping tmp_path dir mtime); second scan warms
+    # the steady-state Rust-signed cache whose tree_dirs mtimes match disk.
+    for _ in range(2):
+        run = subprocess.run(
+            [str(tg_bin), "scan", "--config", str(cfg)],
+            cwd=str(tmp_path),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert run.returncode == 0, run.stdout + run.stderr
+    assert (tmp_path / ".tg_cache" / "ast" / "project_data_v6.json").exists()
+
+    def _fail_rediscovery(*_args, **_kwargs):
+        raise AssertionError("Python reader must hit real Rust-written HMAC cache")
+
+    monkeypatch.setattr(ast_workflow_rules, "_load_rule_specs_and_meta", _fail_rediscovery)
+    project_cfg, rule_specs, candidate_files, _tests, _hints = ast_workflows._load_ast_project_data(
+        str(cfg)
+    )
+    assert Path(project_cfg["config_path"]).resolve() == cfg.resolve()
+    assert Path(project_cfg["root_dir"]).resolve() == tmp_path.resolve()
+    assert rule_specs[0]["id"] == "r1"
+    assert rule_specs[0]["severity"] == "high"
+    assert any(Path(f).name == "a.py" for f in candidate_files)
+
+
+def test_c3_f3_python_load_ast_project_data_isolates_alternate_configs(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import hashlib
+    import os
+
+    from tensor_grep.cli import symbols_cache_auth
+
+    monkeypatch.setattr(
+        symbols_cache_auth,
+        "load_rust_domain_mac_key",
+        lambda _checkout, _domain: _TEST_RUST_AST_MAC_KEY,
+    )
+
+    a_cfg = tmp_path / "a.yml"
+    b_cfg = tmp_path / "b.yml"
+    a_cfg.write_text("ruleDirs:\n  - rules_a\ntestDirs: []\nlanguage: python\n", encoding="utf-8")
+    b_cfg.write_text("ruleDirs:\n  - rules_b\ntestDirs: []\nlanguage: python\n", encoding="utf-8")
+    (tmp_path / "rules_a").mkdir()
+    (tmp_path / "rules_b").mkdir()
+    (tmp_path / "rules_a" / "r.yml").write_text(
+        "id: rule-a-real\nlanguage: python\npattern: alpha(1)\n", encoding="utf-8"
+    )
+    (tmp_path / "rules_b" / "r.yml").write_text(
+        "id: rule-b-real\nlanguage: python\npattern: beta(2)\n", encoding="utf-8"
+    )
+    (tmp_path / "sample.py").write_text("alpha(1)\nbeta(2)\n", encoding="utf-8")
+
+    shared_ns = 1_700_000_000_000_000_000
+    os.utime(a_cfg, ns=(shared_ns, shared_ns))
+    os.utime(b_cfg, ns=(shared_ns, shared_ns))
+
+    a_resolved = a_cfg.resolve()
+    b_resolved = b_cfg.resolve()
+    a_hash = hashlib.sha256(str(a_resolved).encode("utf-8")).hexdigest()[:16]
+    b_hash = hashlib.sha256(str(b_resolved).encode("utf-8")).hexdigest()[:16]
+
+    a_rule = tmp_path / "rules_a" / "r.yml"
+    cache_dir = tmp_path / ".tg_cache" / "ast"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    a_payload = _sign_project_cache_payload(
+        {
+            "cache_schema_version": 4,
+            "config_path": str(a_resolved),
+            "config_sha256": hashlib.sha256(a_resolved.read_bytes()).hexdigest(),
+            "project_cfg": {
+                "ruleDirs": ["rules_a"],
+                "testDirs": [],
+                "language": "python",
+            },
+            "rule_specs": [
+                {
+                    "id": "rule-a-cached",
+                    "pattern": "alpha(1)",
+                    "language": "python",
+                    "severity": "warning",
+                    "message": "",
+                }
+            ],
+            "candidate_files": [],
+            "test_data": [],
+            "orchestration_hints": {},
+            "validation_metadata": {
+                "rule_files": {str(a_rule): a_rule.stat().st_mtime_ns},
+                "test_files": {},
+                "tree_dirs": {},
+                "rule_file_sha256": {str(a_rule): hashlib.sha256(a_rule.read_bytes()).hexdigest()},
+                "test_file_sha256": {},
+            },
+        },
+        _TEST_RUST_AST_MAC_KEY,
+    )
+    a_bytes = json.dumps(a_payload).encode("utf-8")
+    (cache_dir / f"project_data_v6_{a_hash}.json").write_bytes(a_bytes)
+    (cache_dir / f"project_data_v6_{b_hash}.json").write_bytes(a_bytes)
+
+    _a_cfg_out, a_rules, _files, _tests, _hints = ast_workflows._load_ast_project_data(str(a_cfg))
+    assert a_rules[0]["id"] == "rule-a-cached"
+
+    _b_cfg_out, b_rules, _files_b, _tests_b, _hints_b = ast_workflows._load_ast_project_data(
+        str(b_cfg)
+    )
+    assert b_rules[0]["id"] == "rule-b-real"
 
 
 def test_load_ast_project_data_rebuild_produces_composite_members(tmp_path: Path) -> None:
@@ -597,3 +1036,465 @@ def test_scan_project_composite_any_rule_json_carries_severity_and_message(
     assert finding["severity"] == "high"
     assert finding["message"] == "avoid both"
     assert finding["files"] == ["a.py"]
+
+
+def test_c3_f4_python_test_command_evaluates_composite_rule_members_batched_and_unbatched(
+    monkeypatch, tmp_path: Path, capsys
+) -> None:
+    class _BatchedFakeWrapper(_SpanFakeWrapperBackend):
+        search_many_calls = 0
+
+        def search_many(self, file_paths, pattern, config=None) -> SearchResult:
+            type(self).search_many_calls += 1
+            return super().search_many(file_paths, pattern, config=config)
+
+    _BatchedFakeWrapper.__name__ = "AstGrepWrapperBackend"
+
+    class _UnbatchedFakeWrapper(_SpanFakeAstBackend):
+        def is_available(self) -> bool:
+            return True
+
+    _UnbatchedFakeWrapper.__name__ = "AstGrepWrapperBackend"
+
+    def _run_mode(wrapper_cls, mode_dir: Path) -> None:
+        monkeypatch.setattr(
+            "tensor_grep.backends.ast_wrapper_backend.AstGrepWrapperBackend", wrapper_cls
+        )
+        mode_dir.mkdir(parents=True, exist_ok=True)
+        (mode_dir / "sgconfig.yml").write_text(
+            "ruleDirs:\n  - rules\ntestDirs:\n  - tests\nlanguage: python\n",
+            encoding="utf-8",
+        )
+        (mode_dir / "rules").mkdir()
+        (mode_dir / "tests").mkdir()
+        (mode_dir / "rules" / "calls.yml").write_text(
+            "id: calls\n"
+            "language: python\n"
+            "rule:\n"
+            "  any:\n"
+            "    - pattern: 'alpha()'\n"
+            "    - pattern: 'beta()'\n",
+            encoding="utf-8",
+        )
+        (mode_dir / "tests" / "t1.yml").write_text(
+            "id: t1\n"
+            "ruleId: calls\n"
+            "valid:\n  - 'gamma()'\n"
+            "invalid:\n  - 'alpha()'\n  - 'beta()'\n  - |\n    alpha()\n    beta()\n",
+            encoding="utf-8",
+        )
+        code = ast_workflows.test_command(str(mode_dir / "sgconfig.yml"))
+        cap = capsys.readouterr()
+        assert code == 0, cap.out + cap.err
+        assert "All tests passed. cases=4" in cap.out
+
+        (mode_dir / "tests" / "t1.yml").write_text(
+            "id: t1\nruleId: calls\nvalid:\n  - 'beta()'\n",
+            encoding="utf-8",
+        )
+        code_fail = ast_workflows.test_command(str(mode_dir / "sgconfig.yml"))
+        cap_fail = capsys.readouterr()
+        assert code_fail == 1
+        assert "expected no match, got match" in cap_fail.err
+        assert "cases=1 failures=1" in cap_fail.err
+
+    _run_mode(_BatchedFakeWrapper, tmp_path / "batched")
+    _run_mode(_UnbatchedFakeWrapper, tmp_path / "unbatched")
+
+    # Positive controls: single-pattern rule uses 1 search_many call; empty-pattern rule fails cleanly.
+    ctrl = tmp_path / "control"
+    ctrl.mkdir()
+    (ctrl / "sgconfig.yml").write_text(
+        "ruleDirs: [rules]\ntestDirs: [tests]\nlanguage: python\n", encoding="utf-8"
+    )
+    (ctrl / "rules").mkdir()
+    (ctrl / "tests").mkdir()
+    (ctrl / "rules" / "single.yml").write_text(
+        "id: single\nlanguage: python\nrule:\n  pattern: 'alpha()'\n", encoding="utf-8"
+    )
+    (ctrl / "rules" / "empty.yml").write_text(
+        "id: empty-rule\nlanguage: python\nrule:\n  pattern: ''\n", encoding="utf-8"
+    )
+    (ctrl / "tests" / "single.yml").write_text(
+        "id: t-single\nruleId: single\nvalid: ['gamma()']\ninvalid: ['alpha()']\n",
+        encoding="utf-8",
+    )
+    _BatchedFakeWrapper.search_many_calls = 0
+    monkeypatch.setattr(
+        "tensor_grep.backends.ast_wrapper_backend.AstGrepWrapperBackend", _BatchedFakeWrapper
+    )
+    assert ast_workflows.test_command(str(ctrl / "sgconfig.yml")) == 0
+    _ = capsys.readouterr()
+    assert _BatchedFakeWrapper.search_many_calls == 1
+
+    (ctrl / "tests" / "empty.yml").write_text(
+        "id: t-empty\nruleId: empty-rule\nvalid: ['gamma()']\n", encoding="utf-8"
+    )
+    assert ast_workflows.test_command(str(ctrl / "sgconfig.yml")) == 1
+    assert "rule empty-rule has an empty pattern" in capsys.readouterr().err
+
+
+def test_c4_f6_python_rejects_legacy_v3_timestamp_only_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+
+    from tensor_grep.cli import symbols_cache_auth
+
+    monkeypatch.setattr(
+        symbols_cache_auth,
+        "load_rust_domain_mac_key",
+        lambda _checkout, _domain: _TEST_RUST_AST_MAC_KEY,
+    )
+    _write_project(tmp_path, _RULE_WITH_SEVERITY)
+    (tmp_path / ".tg_cache" / "ast").mkdir(parents=True, exist_ok=True)
+    cfg = tmp_path / "sgconfig.yml"
+    rule_path = tmp_path / "rules" / "r1.yml"
+    _write_cache_payload(
+        tmp_path,
+        {
+            "cache_schema_version": 3,
+            "config_path": str(cfg.resolve()),
+            "config_sha256": hashlib.sha256(cfg.read_bytes()).hexdigest(),
+            "validation_metadata": {
+                "rule_files": {str(rule_path): rule_path.stat().st_mtime_ns},
+                "test_files": {},
+                "tree_dirs": {},
+            },
+        },
+        sign_key=_TEST_RUST_AST_MAC_KEY,
+    )
+
+    _pcfg, rule_specs, _files, _tests, _hints = ast_workflows._load_ast_project_data(str(cfg))
+    assert rule_specs[0]["severity"] == "high"
+
+
+def test_c4_f6_python_invalidates_v4_cache_on_older_or_same_mtime_edit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+    import os
+
+    from tensor_grep.cli import symbols_cache_auth
+
+    monkeypatch.setattr(
+        symbols_cache_auth,
+        "load_rust_domain_mac_key",
+        lambda _checkout, _domain: _TEST_RUST_AST_MAC_KEY,
+    )
+    _write_project(tmp_path, _RULE_WITH_SEVERITY)
+    (tmp_path / "tests").mkdir(exist_ok=True)
+    test_path = tmp_path / "tests" / "t1.yml"
+    orig_test_text = "id: t1\nruleId: r1\ninvalid: ['danger(1)']\n"
+    test_path.write_text(orig_test_text, encoding="utf-8")
+
+    cfg = tmp_path / "sgconfig.yml"
+    cfg.write_text(
+        "ruleDirs:\n  - rules\ntestDirs:\n  - tests\nlanguage: python\n", encoding="utf-8"
+    )
+    (tmp_path / ".tg_cache" / "ast").mkdir(parents=True, exist_ok=True)
+    rule_path = tmp_path / "rules" / "r1.yml"
+
+    def _write_v4_cache() -> tuple[int, int]:
+        r_stat = rule_path.stat()
+        t_stat = test_path.stat()
+        _write_cache_payload(
+            tmp_path,
+            {
+                "cache_schema_version": 4,
+                "config_path": str(cfg.resolve()),
+                "config_sha256": hashlib.sha256(cfg.read_bytes()).hexdigest(),
+                "validation_metadata": {
+                    "rule_files": {str(rule_path): r_stat.st_mtime_ns},
+                    "test_files": {str(test_path): t_stat.st_mtime_ns},
+                    "tree_dirs": {str(tmp_path): tmp_path.stat().st_mtime_ns},
+                    "rule_file_sha256": {
+                        str(rule_path): hashlib.sha256(rule_path.read_bytes()).hexdigest()
+                    },
+                    "test_file_sha256": {
+                        str(test_path): hashlib.sha256(test_path.read_bytes()).hexdigest()
+                    },
+                },
+            },
+            sign_key=_TEST_RUST_AST_MAC_KEY,
+        )
+        return r_stat.st_mtime_ns, t_stat.st_mtime_ns
+
+    orig_rule_ns, orig_test_ns = _write_v4_cache()
+
+    # Positive control: unchanged files hit v4 cache ("stale").
+    _, hit_specs, _, _, _ = ast_workflows._load_ast_project_data(str(cfg))
+    assert hit_specs[0]["severity"] == "stale"
+
+    # 1. Rule file modified with OLDER mtime -> must miss and reload ("high").
+    rule_path.write_text(
+        "id: r1\nlanguage: python\nseverity: high\nmessage: changed\npattern: danger(x)\n",
+        encoding="utf-8",
+    )
+    os.utime(rule_path, ns=(orig_rule_ns - 60_000_000_000, orig_rule_ns - 60_000_000_000))
+    _, miss_older_rule, _, _, _ = ast_workflows._load_ast_project_data(str(cfg))
+    assert miss_older_rule[0]["severity"] == "high"
+
+    # 2. Rule file modified with EXACT SAME mtime -> must miss and reload ("high").
+    os.utime(rule_path, ns=(orig_rule_ns, orig_rule_ns))
+    _, miss_same_rule, _, _, _ = ast_workflows._load_ast_project_data(str(cfg))
+    assert miss_same_rule[0]["severity"] == "high"
+
+    # Restore original rule content+mtime, re-seed v4 cache, then modify test file with OLDER/SAME mtime.
+    rule_path.write_text(_RULE_WITH_SEVERITY, encoding="utf-8")
+    os.utime(rule_path, ns=(orig_rule_ns, orig_rule_ns))
+    _write_v4_cache()
+
+    test_path.write_text("id: t1\nruleId: r1\ninvalid: ['other(1)']\n", encoding="utf-8")
+    os.utime(test_path, ns=(orig_test_ns - 60_000_000_000, orig_test_ns - 60_000_000_000))
+    _, miss_older_test, _, _, _ = ast_workflows._load_ast_project_data(str(cfg))
+    assert miss_older_test[0]["severity"] == "high"
+
+    os.utime(test_path, ns=(orig_test_ns, orig_test_ns))
+    _, miss_same_test, _, _, _ = ast_workflows._load_ast_project_data(str(cfg))
+    assert miss_same_test[0]["severity"] == "high"
+
+    # Restore test file, re-seed v4 cache, and verify older tree_dir mtime also invalidates (!=).
+    test_path.write_text(orig_test_text, encoding="utf-8")
+    os.utime(test_path, ns=(orig_test_ns, orig_test_ns))
+    _write_v4_cache()
+    orig_root_ns = tmp_path.stat().st_mtime_ns
+    os.utime(tmp_path, ns=(orig_root_ns - 60_000_000_000, orig_root_ns - 60_000_000_000))
+    _, miss_older_dir, _, _, _ = ast_workflows._load_ast_project_data(str(cfg))
+    assert miss_older_dir[0]["severity"] == "high"
+    os.utime(tmp_path, ns=(orig_root_ns, orig_root_ns))
+
+    # Missing digest entry in rule_file_sha256 must fail closed and rebuild.
+    r_stat = rule_path.stat()
+    t_stat = test_path.stat()
+    _write_cache_payload(
+        tmp_path,
+        {
+            "cache_schema_version": 4,
+            "config_path": str(cfg.resolve()),
+            "config_sha256": hashlib.sha256(cfg.read_bytes()).hexdigest(),
+            "validation_metadata": {
+                "rule_files": {str(rule_path): r_stat.st_mtime_ns},
+                "test_files": {str(test_path): t_stat.st_mtime_ns},
+                "tree_dirs": {str(tmp_path): tmp_path.stat().st_mtime_ns},
+                "rule_file_sha256": {},
+                "test_file_sha256": {
+                    str(test_path): hashlib.sha256(test_path.read_bytes()).hexdigest()
+                },
+            },
+        },
+        sign_key=_TEST_RUST_AST_MAC_KEY,
+    )
+    _, miss_missing_digest, _, _, _ = ast_workflows._load_ast_project_data(str(cfg))
+    assert miss_missing_digest[0]["severity"] == "high"
+
+
+def test_c4_f6_python_invalidates_v4_cache_on_added_rule_with_restored_dir_mtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+    import os
+
+    from tensor_grep.cli import ast_workflow_rules, symbols_cache_auth
+
+    monkeypatch.setattr(
+        symbols_cache_auth,
+        "load_rust_domain_mac_key",
+        lambda _checkout, _domain: _TEST_RUST_AST_MAC_KEY,
+    )
+    _write_project(tmp_path, _RULE_WITH_SEVERITY)
+    (tmp_path / ".tg_cache" / "ast").mkdir(parents=True, exist_ok=True)
+    cfg = tmp_path / "sgconfig.yml"
+    rule_path = tmp_path / "rules" / "r1.yml"
+    r_stat = rule_path.stat()
+    _write_cache_payload(
+        tmp_path,
+        {
+            "cache_schema_version": 4,
+            "config_path": str(cfg.resolve()),
+            "config_sha256": hashlib.sha256(cfg.read_bytes()).hexdigest(),
+            "validation_metadata": {
+                "rule_files": {str(rule_path): r_stat.st_mtime_ns},
+                "test_files": {},
+                "tree_dirs": {str(tmp_path): tmp_path.stat().st_mtime_ns},
+                "rule_file_sha256": {
+                    str(rule_path): hashlib.sha256(rule_path.read_bytes()).hexdigest()
+                },
+                "test_file_sha256": {},
+            },
+        },
+        sign_key=_TEST_RUST_AST_MAC_KEY,
+    )
+
+    # Positive control: hits cache ("stale").
+    _, hit_specs, _, _, _ = ast_workflows._load_ast_project_data(str(cfg))
+    assert hit_specs[0]["severity"] == "stale"
+
+    # Add rules/r2.yml and restore rules/ directory mtime.
+    rules_dir = tmp_path / "rules"
+    orig_rules_ns = rules_dir.stat().st_mtime_ns
+    (rules_dir / "r2.yml").write_text(
+        "id: r2\nlanguage: python\nseverity: high\nmessage: new\npattern: beta(x)\n",
+        encoding="utf-8",
+    )
+    os.utime(rules_dir, ns=(orig_rules_ns, orig_rules_ns))
+
+    _, rebuilt_specs, _, _, _ = ast_workflow_rules._load_ast_project_data(str(cfg))
+    by_id = {spec["id"]: spec for spec in rebuilt_specs}
+    assert set(by_id) == {"r1", "r2"}
+    assert by_id["r1"]["severity"] == "high"
+
+
+def test_ast_project_cache_path_matches_rust_for_windows_extended_and_unc_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+
+    from tensor_grep.cli import ast_workflow_rules, symbols_cache_auth
+
+    strip = ast_workflow_rules._strip_windows_extended_prefix
+    assert strip(r"\\?\C:\repo\custom.yml") == r"C:\repo\custom.yml"
+    assert strip(r"\\?\UNC\server\share\custom.yml") == r"\\server\share\custom.yml"
+    assert strip(r"\\?\unc\server\share\custom.yml") == r"\\server\share\custom.yml"
+    assert strip(r"\\server\share\custom.yml") == r"\\server\share\custom.yml"
+
+    # Parity check on custom-config cache filename hashing.
+    assert (
+        hashlib.sha256(strip(r"\\?\C:\repo\custom.yml").encode("utf-8")).hexdigest()[:16]
+        == hashlib.sha256(rb"C:\repo\custom.yml").hexdigest()[:16]
+    )
+    assert (
+        hashlib.sha256(strip(r"\\?\UNC\server\share\custom.yml").encode("utf-8")).hexdigest()[:16]
+        == hashlib.sha256(strip(r"\\?\unc\server\share\custom.yml").encode("utf-8")).hexdigest()[
+            :16
+        ]
+        == hashlib.sha256(rb"\\server\share\custom.yml").hexdigest()[:16]
+    )
+
+    # Verify _load_ast_project_data strips \\?\ before hashing custom config path.
+    monkeypatch.setattr(
+        symbols_cache_auth,
+        "load_rust_domain_mac_key",
+        lambda _checkout, _domain: _TEST_RUST_AST_MAC_KEY,
+    )
+    _write_project(tmp_path, _RULE_WITH_SEVERITY)
+    cfg = tmp_path / "custom.yml"
+    cfg.write_text("ruleDirs:\n  - rules\nlanguage: python\n", encoding="utf-8")
+    rule_path = tmp_path / "rules" / "r1.yml"
+    clean_cfg = strip(str(cfg.resolve()))
+    cfg_hash = hashlib.sha256(clean_cfg.encode("utf-8")).hexdigest()[:16]
+    cache_dir = tmp_path / ".tg_cache" / "ast"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    payload = _sign_project_cache_payload(
+        {
+            "cache_schema_version": 4,
+            "config_path": clean_cfg,
+            "config_sha256": hashlib.sha256(cfg.read_bytes()).hexdigest(),
+            "project_cfg": {"ruleDirs": ["rules"], "testDirs": ["tests"], "language": "python"},
+            "rule_specs": [
+                {
+                    "id": "r1",
+                    "pattern": "danger(x)",
+                    "language": "python",
+                    "severity": "stale",
+                    "message": "stale",
+                }
+            ],
+            "candidate_files": [],
+            "test_data": [],
+            "orchestration_hints": {},
+            "validation_metadata": {
+                "rule_files": {str(rule_path): rule_path.stat().st_mtime_ns},
+                "test_files": {},
+                "tree_dirs": {},
+                "rule_file_sha256": {
+                    str(rule_path): hashlib.sha256(rule_path.read_bytes()).hexdigest()
+                },
+                "test_file_sha256": {},
+            },
+        },
+        _TEST_RUST_AST_MAC_KEY,
+    )
+    (cache_dir / f"project_data_v6_{cfg_hash}.json").write_text(
+        json.dumps(payload), encoding="utf-8"
+    )
+
+    real_resolve = Path.resolve
+
+    def _extended_resolve(self: Path, strict: bool = False) -> Path:
+        if self.name == "custom.yml":
+            return Path(f"\\\\?\\{clean_cfg}")
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", _extended_resolve)
+    _, hit_specs, _, _, _ = ast_workflows._load_ast_project_data(str(cfg))
+    assert hit_specs[0]["severity"] == "stale"
+
+
+def test_c4_f6_python_yaml_inventory_preserves_case_distinct_filenames(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+    import os
+
+    from tensor_grep.cli import ast_workflow_rules, symbols_cache_auth
+
+    monkeypatch.setattr(
+        symbols_cache_auth,
+        "load_rust_domain_mac_key",
+        lambda _checkout, _domain: _TEST_RUST_AST_MAC_KEY,
+    )
+    _write_project(tmp_path, _RULE_WITH_SEVERITY)
+    (tmp_path / ".tg_cache" / "ast").mkdir(parents=True, exist_ok=True)
+    cfg = tmp_path / "sgconfig.yml"
+    rule_path = tmp_path / "rules" / "r1.yml"
+    r_stat = rule_path.stat()
+    _write_cache_payload(
+        tmp_path,
+        {
+            "cache_schema_version": 4,
+            "config_path": str(cfg.resolve()),
+            "config_sha256": hashlib.sha256(cfg.read_bytes()).hexdigest(),
+            "validation_metadata": {
+                "rule_files": {str(rule_path): r_stat.st_mtime_ns},
+                "test_files": {},
+                "tree_dirs": {str(tmp_path): tmp_path.stat().st_mtime_ns},
+                "rule_file_sha256": {
+                    str(rule_path): hashlib.sha256(rule_path.read_bytes()).hexdigest()
+                },
+                "test_file_sha256": {},
+            },
+        },
+        sign_key=_TEST_RUST_AST_MAC_KEY,
+    )
+
+    _, hit_specs, _, _, _ = ast_workflows._load_ast_project_data(str(cfg))
+    assert hit_specs[0]["severity"] == "stale"
+
+    norm_root = Path(ast_workflow_rules._strip_windows_extended_prefix(str(tmp_path.resolve())))
+    rules_dir = norm_root / "rules"
+    upper_rule = rules_dir / "R1.yml"
+    if not upper_rule.exists():
+        orig_rules_ns = rules_dir.stat().st_mtime_ns
+        upper_rule.write_text(_RULE_WITH_SEVERITY, encoding="utf-8")
+        os.utime(rules_dir, ns=(orig_rules_ns, orig_rules_ns))
+    real_walk = os.walk
+
+    def _case_sensitive_walk(top: object, *args: object, **kwargs: object) -> object:
+        if Path(str(top)) == rules_dir:
+            yield (str(rules_dir), [], ["r1.yml", "R1.yml"])
+            return
+        yield from real_walk(str(top), *args, **kwargs)
+
+    monkeypatch.setattr(ast_workflow_rules.os, "walk", _case_sensitive_walk)
+    enumerated = ast_workflow_rules._iter_yaml_files(norm_root, ["rules"])
+    assert [p.name for p in enumerated] == ["R1.yml", "r1.yml"]
+    _, rebuilt_specs, _, _, _ = ast_workflow_rules._load_ast_project_data(str(cfg))
+    assert rebuilt_specs[0]["severity"] == "high"
+
+    assert ast_workflow_rules._recorded_yaml_keys(
+        {"rules/r1.yml": 1, "rules/R1.yml": 2}, norm_root
+    ) == {"rules/r1.yml", "rules/R1.yml"}
+    if os.name == "nt":
+        mixed_upper = Path(str(norm_root).swapcase()) / "rules" / "R1.yml"
+        assert ast_workflow_rules._relative_yaml_key(mixed_upper, norm_root) == "rules/R1.yml"

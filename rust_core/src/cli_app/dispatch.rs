@@ -426,6 +426,8 @@ pub(crate) fn run_positional_cli(cli: PositionalCli) -> anyhow::Result<()> {
 
     let pattern = cli.pattern.clone().unwrap();
     let paths = implicit_search_paths(&cli.path, stdin_should_search_implicit_path());
+    let search_stdin = (cli.path.is_empty() && stdin_should_search_implicit_path())
+        || paths.iter().any(|path| path == "-");
     exit_json_search_input_error_if_needed(
         cli.json,
         cli.ndjson,
@@ -435,7 +437,11 @@ pub(crate) fn run_positional_cli(cli: PositionalCli) -> anyhow::Result<()> {
     let primary_path = paths.first().map(String::as_str).unwrap_or(".");
 
     refuse_structured_pcre2(cli.pcre2, cli.json, cli.ndjson, false);
-    let generated_dirs = generated_scan_dir_names(&paths, false);
+    let generated_dirs = if search_stdin && paths.iter().all(|path| path == "-") {
+        Vec::new()
+    } else {
+        generated_scan_dir_names(&paths, false)
+    };
     if !generated_dirs.is_empty() {
         let msg = format_broad_generated_scan_error(&generated_dirs);
         exit_structured_search_error_if_needed(
@@ -446,6 +452,9 @@ pub(crate) fn run_positional_cli(cli: PositionalCli) -> anyhow::Result<()> {
         );
     }
     let rg_available = ripgrep_is_available();
+    if !cli.gpu_device_ids.is_empty() && cli.pcre2 {
+        exit_gpu_dropped_on_rg_passthrough(&["--pcre2"], cli.json, cli.ndjson);
+    }
     if cli.pcre2 {
         require_ripgrep_or_exit(rg_available, "--pcre2");
     }
@@ -464,27 +473,40 @@ pub(crate) fn run_positional_cli(cli: PositionalCli) -> anyhow::Result<()> {
     let structured_output = cli.json || cli.ndjson;
     let explicit_gpu = !cli.gpu_device_ids.is_empty();
     let auto_gpu_ids: [i32; 0] = [];
+    if explicit_gpu && search_stdin {
+        exit_structured_search_error_if_needed(
+            cli.json,
+            cli.ndjson,
+            "unsupported_stdin",
+            "GPU search cannot search stdin",
+        );
+    }
     if paths.len() != 1 && explicit_gpu {
         anyhow::bail!("GPU search currently supports exactly one path root");
     }
 
     #[cfg(feature = "cuda")]
-    let (corpus_bytes, corpus_bytes_known) = match count_search_corpus_bytes(
-        &paths.iter().map(PathBuf::from).collect::<Vec<_>>(),
-        cli.no_ignore,
-        &[],
-    ) {
-        Ok(bytes) => (bytes, true),
-        Err(err) => {
-            eprintln!("warning: corpus size probe failed: {err}");
-            (0, false)
+    let (corpus_bytes, corpus_bytes_known) = if search_stdin {
+        (0, false)
+    } else {
+        match count_search_corpus_bytes(
+            &paths.iter().map(PathBuf::from).collect::<Vec<_>>(),
+            cli.no_ignore,
+            &[],
+        ) {
+            Ok(bytes) => (bytes, true),
+            Err(err) => {
+                eprintln!("warning: corpus size probe failed: {err}");
+                (0, false)
+            }
         }
     };
     #[cfg(not(feature = "cuda"))]
     let (corpus_bytes, corpus_bytes_known) = (0u64, false);
 
     #[cfg(feature = "cuda")]
-    let gpu_auto_supported = paths.len() == 1
+    let gpu_auto_supported = !search_stdin
+        && paths.len() == 1
         && gpu_native_fallback_reason(&GpuSearchParams {
             patterns: std::slice::from_ref(&pattern),
             query: &pattern,
@@ -520,7 +542,11 @@ pub(crate) fn run_positional_cli(cli: PositionalCli) -> anyhow::Result<()> {
     let gpu_auto_supported = false;
 
     #[cfg(feature = "cuda")]
-    let calibration = load_search_routing_calibration(Path::new(primary_path));
+    let calibration = if search_stdin {
+        None
+    } else {
+        load_search_routing_calibration(Path::new(primary_path))
+    };
     #[cfg(not(feature = "cuda"))]
     let calibration: Option<SearchRoutingCalibration> = None;
 

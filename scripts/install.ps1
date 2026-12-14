@@ -686,36 +686,220 @@ function Clear-TensorGrepUvCache {
 }
 
 function Restore-PreviousManagedInstall {
-    param(
-        [Parameter(Mandatory = $true)][string]$installDir,
-        [Parameter(Mandatory = $true)][string]$backupInstallDir
-    )
-
-    if (!(Test-Path -LiteralPath $backupInstallDir)) {
+    param([Parameter(Mandatory = $true)][string]$installDir, [Parameter(Mandatory = $true)][string]$backupInstallDir, [switch]$PreserveUnbacked, [switch]$RequireMarker)
+    $managedSubdirs = @(".venv", "bin")
+    $backupItem = Get-Item -LiteralPath $backupInstallDir -Force -ErrorAction SilentlyContinue
+    if ($null -eq $backupItem) {
+        if ($RequireMarker) { throw "Refusing rollback because expected backup directory disappeared: $backupInstallDir" }
         return
     }
-    Remove-Item -LiteralPath $installDir -Recurse -Force -ErrorAction SilentlyContinue
-    Move-Item -LiteralPath $backupInstallDir -Destination $installDir -Force
+    if (-not $backupItem.PSIsContainer -or (($backupItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) { throw "Refusing rollback because backup path is not a directory: $backupInstallDir" }
+    $markerPath = Join-Path $backupInstallDir ".tg-activation-in-progress"
+    $preserve = [bool]$PreserveUnbacked
+    $origCwd = [Environment]::CurrentDirectory
+    try {
+        [Environment]::CurrentDirectory = $backupInstallDir
+        $pinned = Get-Item -LiteralPath $backupInstallDir -Force -ErrorAction Stop
+        if (-not $pinned.PSIsContainer -or (($pinned.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) -or ([IO.Path]::GetFullPath($pinned.FullName).TrimEnd('\') -ne [Environment]::CurrentDirectory.TrimEnd('\'))) { throw "Refusing rollback because backup directory identity changed: $backupInstallDir" }
+        $markerItem = Get-Item -LiteralPath $markerPath -Force -ErrorAction SilentlyContinue
+        if ($null -ne $markerItem) {
+            if ($markerItem.PSIsContainer -or (($markerItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) -or $markerItem.LinkType) { throw "Refusing rollback because activation marker is not a regular file: $markerPath" }
+            $rawPhase = Get-Content -LiteralPath $markerPath -Raw -ErrorAction Stop
+            if ($null -eq $rawPhase -or $rawPhase.Trim() -ne "promote") { $preserve = $true }
+        } elseif ($RequireMarker) {
+            throw "Refusing rollback because expected activation marker disappeared: $markerPath"
+        }
+        if (!(Test-Path -LiteralPath $installDir)) { New-Item -ItemType Directory -Path $installDir -Force -ErrorAction Stop | Out-Null }
+        if (-not $preserve) {
+            foreach ($sub in $managedSubdirs) {
+                $targetSub = Join-Path $installDir $sub
+                if (Test-Path -LiteralPath $targetSub) { Remove-Item -LiteralPath $targetSub -Recurse -Force -ErrorAction Stop }
+                if (Test-Path -LiteralPath $targetSub) { throw "Failed to remove unbacked $targetSub during rollback" }
+            }
+            $mi = Get-Item -LiteralPath $markerPath -Force -ErrorAction SilentlyContinue
+            if ($null -ne $mi -and ($mi.PSIsContainer -or (($mi.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) -or $mi.LinkType)) { throw "Refusing rollback because activation marker is not a regular file: $markerPath" }
+            $tmpM = Join-Path $backupInstallDir (".tg-marker-" + [guid]::NewGuid().ToString("N"))
+            $fs = [IO.FileStream]::new($tmpM, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+            try { $b = [Text.Encoding]::UTF8.GetBytes("rollback"); $fs.Write($b, 0, $b.Length) } finally { $fs.Dispose() }
+            try {
+                if ($null -ne (Get-Item -LiteralPath $markerPath -Force -ErrorAction SilentlyContinue)) { [IO.File]::Replace($tmpM, $markerPath, [NullString]::Value) }
+                else { [IO.File]::Move($tmpM, $markerPath) }
+            } catch { Remove-Item -LiteralPath $tmpM -Force -ErrorAction SilentlyContinue; throw }
+            $script:activationPromotionStarted = $false
+        }
+        foreach ($sub in $managedSubdirs) {
+            $targetSub = Join-Path $installDir $sub; $backupSub = Join-Path $backupInstallDir $sub
+            if (Test-Path -LiteralPath $backupSub) {
+                if (Test-Path -LiteralPath $targetSub) { Remove-Item -LiteralPath $targetSub -Recurse -Force -ErrorAction Stop }
+                if (Test-Path -LiteralPath $targetSub) { throw "Failed to remove $targetSub before restoring previous install" }
+                Move-Item -LiteralPath $backupSub -Destination $targetSub -Force -ErrorAction Stop
+            }
+        }
+        $mi = Get-Item -LiteralPath $markerPath -Force -ErrorAction SilentlyContinue
+        if ($null -ne $mi) {
+            if ($mi.PSIsContainer -or (($mi.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) -or $mi.LinkType) { throw "Refusing rollback cleanup because activation marker is not a regular file: $markerPath" }
+            Remove-Item -LiteralPath $markerPath -Force -ErrorAction Stop
+        }
+    } finally { [Environment]::CurrentDirectory = $origCwd }
+    $remaining = @(Get-ChildItem -LiteralPath $backupInstallDir -Force -ErrorAction Stop)
+    if ($remaining.Count -gt 0) { throw "Refusing recursive cleanup of non-empty backup directory '$backupInstallDir' (remaining: $($remaining[0].Name))" }
+    [System.IO.Directory]::Delete($backupInstallDir, $false)
+    if (Test-Path -LiteralPath $backupInstallDir) { throw "Failed to remove backup directory after rollback: $backupInstallDir" }
+}
+
+function Recover-IncompleteManagedActivation {
+    param([Parameter(Mandatory = $true)][string]$installDir, [Parameter(Mandatory = $true)][string]$backupInstallDir)
+    $backupItem = Get-Item -LiteralPath $backupInstallDir -Force -ErrorAction SilentlyContinue
+    if ($null -eq $backupItem) { return }
+    if (-not $backupItem.PSIsContainer -or (($backupItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) { throw "Refusing recovery because backup path is not a directory: $backupInstallDir" }
+    $managedSubdirs = @(".venv", "bin"); $activationMarkerName = ".tg-activation-in-progress"
+    $markerPath = Join-Path $backupInstallDir $activationMarkerName
+    $hasMarker = $false
+    $origCwd = [Environment]::CurrentDirectory
+    try {
+        [Environment]::CurrentDirectory = $backupInstallDir
+        $pinned = Get-Item -LiteralPath $backupInstallDir -Force -ErrorAction Stop
+        if (-not $pinned.PSIsContainer -or (($pinned.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) -or ([IO.Path]::GetFullPath($pinned.FullName).TrimEnd('\') -ne [Environment]::CurrentDirectory.TrimEnd('\'))) { throw "Refusing recovery because backup directory identity changed: $backupInstallDir" }
+        $markerItem = Get-Item -LiteralPath $markerPath -Force -ErrorAction SilentlyContinue
+        if ($null -ne $markerItem) {
+            if ($markerItem.PSIsContainer -or (($markerItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) -or $markerItem.LinkType) { throw "Refusing recovery because activation marker is not a regular file: $markerPath" }
+            $hasMarker = $true
+        }
+    } finally { [Environment]::CurrentDirectory = $origCwd }
+    if ($hasMarker) {
+        Restore-PreviousManagedInstall -installDir $installDir -backupInstallDir $backupInstallDir -RequireMarker
+        return
+    }
+    $claimParent = "$backupInstallDir.claim." + [guid]::NewGuid().ToString("N")
+    New-Item -ItemType Directory -Path $claimParent -ErrorAction Stop | Out-Null
+    $claimedBackup = Join-Path $claimParent "backup"
+    try {
+        [IO.Directory]::Move($backupInstallDir, $claimedBackup)
+        $ci = Get-Item -LiteralPath $claimedBackup -Force -ErrorAction Stop
+        if (-not $ci.PSIsContainer -or (($ci.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) { throw "Refusing recovery because claimed backup path is not a directory: $backupInstallDir" }
+        if ($null -ne (Get-Item -LiteralPath (Join-Path $claimedBackup $activationMarkerName) -Force -ErrorAction SilentlyContinue)) { throw "Refusing markerless recovery because activation marker appeared during claim: $backupInstallDir" }
+        $hasManaged = $false
+        foreach ($sub in $managedSubdirs) { if (Test-Path -LiteralPath (Join-Path $claimedBackup $sub)) { $hasManaged = $true; break } }
+        if (-not $hasManaged) { [IO.Directory]::Move($claimedBackup, $backupInstallDir); return }
+        if (!(Test-Path -LiteralPath $installDir)) { New-Item -ItemType Directory -Path $installDir -Force -ErrorAction Stop | Out-Null }
+        $hasRemaining = $false
+        foreach ($entry in @(Get-ChildItem -LiteralPath $claimedBackup -Force -ErrorAction Stop)) {
+            if ($entry.Name -in $managedSubdirs) { continue }
+            $destPath = Join-Path $installDir $entry.Name
+            if (!(Test-Path -LiteralPath $destPath)) { Move-Item -LiteralPath $entry.FullName -Destination $destPath -ErrorAction Stop }
+            else { $hasRemaining = $true }
+        }
+        foreach ($sub in $managedSubdirs) {
+            $backupSub = Join-Path $claimedBackup $sub; $targetSub = Join-Path $installDir $sub
+            if (Test-Path -LiteralPath $backupSub) {
+                if (!(Test-Path -LiteralPath $targetSub)) { Move-Item -LiteralPath $backupSub -Destination $targetSub -Force -ErrorAction Stop }
+                elseif (-not $hasRemaining) {
+                    $si = Get-Item -LiteralPath $backupSub -Force -ErrorAction Stop
+                    if (($si.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw "Refusing recursive cleanup of symlinked managed subdir '$backupSub'" }
+                    Remove-Item -LiteralPath $backupSub -Recurse -Force -ErrorAction Stop
+                }
+            }
+        }
+        $remaining = @(Get-ChildItem -LiteralPath $claimedBackup -Force -ErrorAction Stop)
+        if ($remaining.Count -gt 0) { throw "Refusing recursive cleanup of backup directory '$backupInstallDir' because remaining entries exist (e.g. $($remaining[0].Name))" }
+        [System.IO.Directory]::Delete($claimedBackup, $false)
+    } catch {
+        if ((Test-Path -LiteralPath $claimedBackup) -and -not (Test-Path -LiteralPath $backupInstallDir)) { try { [IO.Directory]::Move($claimedBackup, $backupInstallDir) } catch {} }
+        throw
+    } finally { if (Test-Path -LiteralPath $claimParent) { try { [System.IO.Directory]::Delete($claimParent, $false) } catch {} } }
+    if ((Test-Path -LiteralPath $claimedBackup) -or (Test-Path -LiteralPath $backupInstallDir)) { throw "Failed to remove recovered backup directory: $backupInstallDir" }
 }
 
 function Commit-StagedManagedInstall {
-    param(
-        [Parameter(Mandatory = $true)][string]$installDir,
-        [Parameter(Mandatory = $true)][string]$stagingInstallDir,
-        [Parameter(Mandatory = $true)][string]$backupInstallDir
-    )
-
-    Remove-Item -LiteralPath $backupInstallDir -Recurse -Force -ErrorAction SilentlyContinue
-    if (Test-Path -LiteralPath $installDir) {
-        Move-Item -LiteralPath $installDir -Destination $backupInstallDir
+    param([Parameter(Mandatory = $true)][string]$installDir, [Parameter(Mandatory = $true)][string]$stagingInstallDir, [Parameter(Mandatory = $true)][string]$backupInstallDir)
+    $managedSubdirs = @(".venv", "bin"); $activationMarkerName = ".tg-activation-in-progress"
+    $writeMarker = {
+        param([string]$dir, [string]$path, [string]$val)
+        $tmpM = Join-Path $dir (".tg-marker-" + [guid]::NewGuid().ToString("N"))
+        $fs = [IO.FileStream]::new($tmpM, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        try { $b = [Text.Encoding]::UTF8.GetBytes($val); $fs.Write($b, 0, $b.Length) } finally { $fs.Dispose() }
+        try {
+            if ($null -ne (Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue)) { [IO.File]::Replace($tmpM, $path, [NullString]::Value) }
+            else { [IO.File]::Move($tmpM, $path) }
+        } catch { Remove-Item -LiteralPath $tmpM -Force -ErrorAction SilentlyContinue; throw }
     }
+    Recover-IncompleteManagedActivation -installDir $installDir -backupInstallDir $backupInstallDir
+    $backupItem = Get-Item -LiteralPath $backupInstallDir -Force -ErrorAction SilentlyContinue
+    if ($null -ne $backupItem) {
+        if (-not $backupItem.PSIsContainer -or (($backupItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) { throw "Refusing activation because backup path is not a directory: $backupInstallDir" }
+        $remaining = @(Get-ChildItem -LiteralPath $backupInstallDir -Force -ErrorAction Stop)
+        if ($remaining.Count -gt 0) { throw "Refusing recursive cleanup of non-empty backup directory '$backupInstallDir' (remaining: $($remaining[0].Name))" }
+        [System.IO.Directory]::Delete($backupInstallDir, $false)
+    }
+    if (Test-Path -LiteralPath $backupInstallDir) { throw "Refusing to activate staged install because previous backup directory could not be removed: $backupInstallDir" }
+    if (!(Test-Path -LiteralPath $installDir)) { New-Item -ItemType Directory -Path $installDir -Force -ErrorAction Stop | Out-Null }
+    $bakParent = Split-Path -Parent $backupInstallDir
+    if ($bakParent -and !(Test-Path -LiteralPath $bakParent)) { New-Item -ItemType Directory -Path $bakParent -Force -ErrorAction Stop | Out-Null }
+    New-Item -ItemType Directory -Path $backupInstallDir -ErrorAction Stop | Out-Null
+    $markerPath = Join-Path $backupInstallDir $activationMarkerName
+    $origCwd = [Environment]::CurrentDirectory
+    $script:activationInstallDir = $installDir; $script:activationBackupDir = $backupInstallDir
+    $script:activationInProgress = $false; $script:activationPromotionStarted = $false; $script:activationCommitted = $false
     try {
-        Move-Item -LiteralPath $stagingInstallDir -Destination $installDir
-        Remove-Item -LiteralPath $backupInstallDir -Recurse -Force -ErrorAction SilentlyContinue
-    } catch {
-        Restore-PreviousManagedInstall -installDir $installDir -backupInstallDir $backupInstallDir
-        throw
+        [Environment]::CurrentDirectory = $backupInstallDir
+        $pinned = Get-Item -LiteralPath $backupInstallDir -Force -ErrorAction Stop
+        if (-not $pinned.PSIsContainer -or (($pinned.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) -or ([IO.Path]::GetFullPath($pinned.FullName).TrimEnd('\') -ne [Environment]::CurrentDirectory.TrimEnd('\'))) { throw "Refusing activation because backup directory identity changed: $backupInstallDir" }
+        $mi = Get-Item -LiteralPath $markerPath -Force -ErrorAction SilentlyContinue
+        if ($null -ne $mi) { throw "Refusing activation because activation marker already exists: $markerPath" }
+        & $writeMarker $backupInstallDir $markerPath "backup"
+        $script:activationInProgress = $true
+        foreach ($sub in $managedSubdirs) {
+            $currentSub = Join-Path $installDir $sub; $backupSub = Join-Path $backupInstallDir $sub
+            if (Test-Path -LiteralPath $currentSub) { Move-Item -LiteralPath $currentSub -Destination $backupSub -ErrorAction Stop }
+        }
+        $mi = Get-Item -LiteralPath $markerPath -Force -ErrorAction SilentlyContinue
+        if ($null -eq $mi -or $mi.PSIsContainer -or (($mi.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) -or $mi.LinkType) { throw "Refusing promotion because activation marker is not a regular file: $markerPath" }
+        & $writeMarker $backupInstallDir $markerPath "promote"
+        $script:activationPromotionStarted = $true
+        foreach ($sub in $managedSubdirs) {
+            $stagedSub = Join-Path $stagingInstallDir $sub; $targetSub = Join-Path $installDir $sub
+            if (Test-Path -LiteralPath $stagedSub) { Move-Item -LiteralPath $stagedSub -Destination $targetSub -ErrorAction Stop }
+        }
+        $mi = Get-Item -LiteralPath $markerPath -Force -ErrorAction SilentlyContinue
+        if ($null -eq $mi -or $mi.PSIsContainer -or (($mi.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) -or $mi.LinkType) { throw "Refusing commit because activation marker is not a regular file: $markerPath" }
+        Remove-Item -LiteralPath $markerPath -Force -ErrorAction Stop
+        $script:activationCommitted = $true; $script:activationInProgress = $false; $script:activationPromotionStarted = $false
+    } finally {
+        [Environment]::CurrentDirectory = $origCwd
+        if ($script:activationInProgress -and -not $script:activationCommitted) {
+            $preserveUnbacked = -not $script:activationPromotionStarted
+            try { Restore-PreviousManagedInstall -installDir $installDir -backupInstallDir $backupInstallDir -PreserveUnbacked:$preserveUnbacked }
+            finally { $script:activationInProgress = $false; $script:activationPromotionStarted = $false }
+        }
     }
+    $postBak = Get-Item -LiteralPath $backupInstallDir -Force -ErrorAction SilentlyContinue
+    if ($null -ne $postBak) {
+        if (-not $postBak.PSIsContainer -or (($postBak.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) { throw "Installation committed to $installDir, but backup path is not a directory: $backupInstallDir" }
+        $claimParent = "$backupInstallDir.claim." + [guid]::NewGuid().ToString("N")
+        New-Item -ItemType Directory -Path $claimParent -ErrorAction Stop | Out-Null
+        $claimedBackup = Join-Path $claimParent "backup"
+        try {
+            [IO.Directory]::Move($backupInstallDir, $claimedBackup)
+            $ci = Get-Item -LiteralPath $claimedBackup -Force -ErrorAction Stop
+            if (-not $ci.PSIsContainer -or (($ci.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) { throw "Installation committed to $installDir, but claimed backup path is not a directory: $backupInstallDir" }
+            foreach ($sub in $managedSubdirs) {
+                $backupSub = Join-Path $claimedBackup $sub
+                if (Test-Path -LiteralPath $backupSub) {
+                    $si = Get-Item -LiteralPath $backupSub -Force -ErrorAction Stop
+                    if (($si.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw "Installation committed to $installDir, but refusing recursive cleanup of symlinked '$backupSub'" }
+                    Remove-Item -LiteralPath $backupSub -Recurse -Force -ErrorAction Stop
+                }
+            }
+            $remaining = @(Get-ChildItem -LiteralPath $claimedBackup -Force -ErrorAction Stop)
+            if ($remaining.Count -gt 0) { throw "Installation committed to $installDir, but refusing recursive cleanup of non-empty backup directory '$backupInstallDir' (remaining: $($remaining[0].Name))" }
+            [System.IO.Directory]::Delete($claimedBackup, $false)
+        } catch {
+            if ((Test-Path -LiteralPath $claimedBackup) -and -not (Test-Path -LiteralPath $backupInstallDir)) { try { [IO.Directory]::Move($claimedBackup, $backupInstallDir) } catch {} }
+            throw
+        } finally { if (Test-Path -LiteralPath $claimParent) { try { [System.IO.Directory]::Delete($claimParent, $false) } catch {} } }
+    }
+    if (Test-Path -LiteralPath $backupInstallDir) { throw "Installation committed to $installDir, but failed to remove backup directory: $backupInstallDir" }
+    if (Test-Path -LiteralPath $stagingInstallDir) { Remove-Item -LiteralPath $stagingInstallDir -Recurse -Force -ErrorAction Stop }
 }
 
 Write-Host "=========================================================="
@@ -724,6 +908,12 @@ Write-Host "=========================================================="
 
 $uvExtractDir = $null
 $uvTempDir = $null
+$script:activationInProgress = $false
+$script:activationPromotionStarted = $false
+$script:activationCommitted = $false
+$script:activationInstallDir = $null
+$script:activationBackupDir = $null
+$activationMarkerName = ".tg-activation-in-progress"
 
 try {
     # 1. Download and verify uv
@@ -1253,6 +1443,18 @@ exit `$LASTEXITCODE
     Write-Host "=========================================================="
 }
 finally {
+    if ($script:activationInProgress -and -not $script:activationCommitted -and $script:activationInstallDir -and $script:activationBackupDir) {
+        $preserveUnbacked = -not $script:activationPromotionStarted
+        try {
+            Restore-PreviousManagedInstall `
+                -installDir $script:activationInstallDir `
+                -backupInstallDir $script:activationBackupDir `
+                -PreserveUnbacked:$preserveUnbacked
+        } finally {
+            $script:activationInProgress = $false
+            $script:activationPromotionStarted = $false
+        }
+    }
     if ($uvTempDir -and (Test-Path -LiteralPath $uvTempDir)) {
         Remove-Item -LiteralPath $uvTempDir -Recurse -Force -ErrorAction SilentlyContinue
     }

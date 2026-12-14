@@ -692,14 +692,14 @@ def test_lsp_column_conversion_correct_under_each_encoding_for_non_ascii_prefix(
     # U+1F600 is beyond the Basic Multilingual Plane: 1 codepoint, 2 UTF-16
     # code units (surrogate pair), 4 UTF-8 bytes, 1 UTF-32 code unit -- so
     # codepoint/utf-16/utf-8 wire columns for anything after it all diverge.
-    prefix = "\U0001f600"
+    prefix = '"\U0001f600"; '
     symbol = "create_invoice"
-    line = f"{prefix}{symbol}(3)\n"
-    module_path.write_text(line, encoding="utf-8")
+    source = f"def {symbol}(x: int) -> int:\n    return x\n{prefix}{symbol}(3)\n"
+    module_path.write_text(source, encoding="utf-8")
 
     cp_col = len(prefix)
     wire_columns = {"utf-16": _utf16_units(prefix), "utf-8": _utf8_units(prefix), "utf-32": cp_col}
-    assert wire_columns == {"utf-16": 2, "utf-8": 4, "utf-32": 1}  # sanity-check the fixture
+    assert wire_columns == {"utf-16": 6, "utf-8": 8, "utf-32": 5}  # sanity-check the fixture
 
     server = TensorGrepLSPServer("test", "v1")
     server._position_encoding = encoding
@@ -709,7 +709,7 @@ def test_lsp_column_conversion_correct_under_each_encoding_for_non_ascii_prefix(
         server,
         PrepareRenameParams(
             text_document=TextDocumentIdentifier(uri=uri),
-            position=Position(line=0, character=wire_columns[encoding]),
+            position=Position(line=2, character=wire_columns[encoding]),
         ),
     )
 
@@ -729,8 +729,8 @@ def test_lsp_same_position_yields_different_wire_columns_per_encoding(tmp_path: 
         "[project]\nname='demo'\nversion='0.1.0'\n", encoding="utf-8"
     )
     module_path = tmp_path / "module.py"
-    line = "\U0001f600create_invoice(3)\n"
-    module_path.write_text(line, encoding="utf-8")
+    source = 'def create_invoice(x: int) -> int:\n    return x\n"\U0001f600"; create_invoice(3)\n'
+    module_path.write_text(source, encoding="utf-8")
 
     reported_columns: dict[str, int] = {}
     for encoding in ("utf-16", "utf-8", "utf-32"):
@@ -741,17 +741,16 @@ def test_lsp_same_position_yields_different_wire_columns_per_encoding(tmp_path: 
             server,
             PrepareRenameParams(
                 text_document=TextDocumentIdentifier(uri=uri),
-                # codepoint index 1 is unambiguous under every encoding for
-                # this fixture line (see the parametrized test above) -- feed
-                # it in raw here just to pick a location; what we assert on
-                # is the OUTPUT wire column, which _from_cp_col computes.
-                position=Position(line=0, character=1),
+                # column 8 lands inside `create_invoice` under all three encodings
+                # (utf-8 byte 8 = 'c', utf-16 unit 8 = 'e', utf-32 cp 8 = 'a'), so
+                # the OUTPUT wire start column reflects _from_cp_col for each encoding.
+                position=Position(line=2, character=8),
             ),
         )
         assert prepared is not None
         reported_columns[encoding] = prepared.range.start.character
 
-    assert reported_columns == {"utf-16": 2, "utf-8": 4, "utf-32": 1}
+    assert reported_columns == {"utf-16": 6, "utf-8": 8, "utf-32": 5}
     assert len(set(reported_columns.values())) == 3  # all three differ
 
 
@@ -764,8 +763,8 @@ def test_lsp_initialize_to_prepare_rename_end_to_end_utf8(tmp_path: Path) -> Non
         "[project]\nname='demo'\nversion='0.1.0'\n", encoding="utf-8"
     )
     module_path = tmp_path / "module.py"
-    line = "\U0001f600create_invoice(3)\n"
-    module_path.write_text(line, encoding="utf-8")
+    source = 'def create_invoice(x: int) -> int:\n    return x\n"\U0001f600"; create_invoice(3)\n'
+    module_path.write_text(source, encoding="utf-8")
 
     server = TensorGrepLSPServer("test", "v1")
     server.feature(lsp_module.INITIALIZE)(initialize)
@@ -787,14 +786,14 @@ def test_lsp_initialize_to_prepare_rename_end_to_end_utf8(tmp_path: Path) -> Non
         server,
         PrepareRenameParams(
             text_document=TextDocumentIdentifier(uri=uri),
-            position=Position(line=0, character=4),  # UTF-8 byte offset of 'c'
+            position=Position(line=2, character=8),  # UTF-8 byte offset of 'c'
         ),
     )
 
     assert prepared is not None
     assert prepared.placeholder == "create_invoice"
-    assert prepared.range.start.character == 4
-    assert prepared.range.end.character == 4 + len("create_invoice")
+    assert prepared.range.start.character == 8
+    assert prepared.range.end.character == 8 + len("create_invoice")
 
 
 def _open_text(server, uri, text):

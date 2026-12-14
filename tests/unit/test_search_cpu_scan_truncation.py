@@ -216,3 +216,124 @@ class TestCpuRouteUnreadablePath:
                 ["search", "needle", str(tmp_path), "--cpu", "--json"],
                 catch_exceptions=False,
             )
+
+    def test_unreadable_path_outranks_scan_limit_when_both_fire(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        (tmp_path / "hit.py").write_text("needle\n", encoding="utf-8")
+        for i in range(5):
+            sub = tmp_path / f"d{i}"
+            sub.mkdir()
+            (sub / "sub.py").write_text("needle\n", encoding="utf-8")
+
+        import tensor_grep.io.directory_scanner as ds_module
+
+        real_walk = os.walk
+
+        def _fake_walk(top, onerror=None, **kwargs):
+            if onerror is not None:
+                onerror(PermissionError(13, "Permission denied", str(tmp_path / "denied")))
+            yield from real_walk(top, onerror=onerror, **kwargs)
+
+        monkeypatch.setattr(ds_module.os, "walk", _fake_walk)
+        monkeypatch.setenv("TG_DIR_SCAN_MAX_ENTRIES", "3")
+
+        json_result = _invoke_cpu_search(tmp_path, monkeypatch)
+        assert json_result.exit_code == 2, json_result.output
+        payload = _json.loads(json_result.stdout)
+        assert payload["result_incomplete"] is True
+        assert payload["incomplete_reason_class"] == "unreadable_path"
+        reason_lower = payload["incomplete_reason"].lower()
+        assert "unreadable" in reason_lower
+        assert str(tmp_path / "denied") in payload["incomplete_reason"]
+        assert "entry budget" in reason_lower
+
+        files_result = CliRunner().invoke(
+            app,
+            ["search", "--cpu", "--files", str(tmp_path)],
+        )
+        assert files_result.exit_code == 2, files_result.output
+        assert files_result.stderr.startswith("tg: ")
+        stderr_lower = files_result.stderr.lower()
+        assert "unreadable" in stderr_lower
+        assert str(tmp_path / "denied") in files_result.stderr
+        assert "entry budget" in stderr_lower
+
+
+class TestCpuFilesModeIncompleteness:
+    def test_search_cpu_files_mode_discloses_scanner_truncation_and_exits_2(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        keep_file = tmp_path / "keep.py"
+        keep_file.write_text("needle\n", encoding="utf-8")
+        trunc_dir = tmp_path / "sub"
+        trunc_dir.mkdir()
+        (trunc_dir / "a.py").write_text("needle\n", encoding="utf-8")
+        (trunc_dir / "b.py").write_text("needle\n", encoding="utf-8")
+
+        monkeypatch.setattr("tensor_grep.cli.main.resolve_native_tg_binary", lambda: None)
+        monkeypatch.setenv("TG_DIR_SCAN_MAX_ENTRIES", "1")
+
+        result = CliRunner().invoke(
+            app,
+            ["search", "--cpu", "--files", str(keep_file), str(trunc_dir)],
+        )
+
+        assert result.exit_code == 2, result.output
+        assert str(keep_file) in result.stdout.splitlines()
+        assert result.stderr.startswith("tg: ")
+        assert "entry budget" in result.stderr.lower()
+
+        empty_partial = CliRunner().invoke(
+            app,
+            ["search", "--cpu", "--files", str(trunc_dir)],
+        )
+        assert empty_partial.exit_code == 2, empty_partial.output
+        assert empty_partial.stdout == ""
+        assert empty_partial.stderr.startswith("tg: ")
+        assert "entry budget" in empty_partial.stderr.lower()
+
+    def test_search_cpu_files_mode_discloses_unreadable_path_and_exits_2(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        (tmp_path / "keep.py").write_text("needle\n", encoding="utf-8")
+
+        import tensor_grep.io.directory_scanner as ds_module
+
+        real_walk = os.walk
+
+        def _fake_walk(top, onerror=None, **kwargs):
+            if onerror is not None:
+                onerror(PermissionError(13, "Permission denied", str(tmp_path / "denied")))
+            yield from real_walk(top, onerror=onerror, **kwargs)
+
+        monkeypatch.setattr(ds_module.os, "walk", _fake_walk)
+        monkeypatch.setattr("tensor_grep.cli.main.resolve_native_tg_binary", lambda: None)
+
+        result = CliRunner().invoke(
+            app,
+            ["search", "--cpu", "--files", str(tmp_path)],
+        )
+
+        assert result.exit_code == 2, result.output
+        assert any("keep.py" in line for line in result.stdout.splitlines())
+        assert result.stderr.startswith("tg: ")
+        assert "unreadable" in result.stderr.lower()
+
+    def test_search_cpu_files_mode_complete_exits_0(self, tmp_path: Path, monkeypatch) -> None:
+        (tmp_path / "a.py").write_text("needle\n", encoding="utf-8")
+        (tmp_path / "b.py").write_text("needle\n", encoding="utf-8")
+
+        monkeypatch.setattr("tensor_grep.cli.main.resolve_native_tg_binary", lambda: None)
+
+        result = CliRunner().invoke(
+            app,
+            ["search", "--cpu", "--files", str(tmp_path)],
+        )
+
+        assert result.exit_code == 0, result.output
+        assert result.stderr == ""
+        lines = result.stdout.strip().splitlines()
+        assert len(lines) == 2
+        assert any(line.endswith("a.py") for line in lines)
+        assert any(line.endswith("b.py") for line in lines)

@@ -685,3 +685,33 @@ def test_python_bootstrap_torch_literal_limit(
     assert payload.get("fallback_reason") is None
     assert not payload.get("result_incomplete", False)
     assert actual_exit == exit_code, output.err
+
+
+def test_torch_backend_preserves_line_numbers_across_unicode_separators_and_crlf(tmp_path):
+    from tensor_grep.backends.cpu_backend import CPUBackend
+    from tensor_grep.backends.torch_backend import TorchBackend
+
+    path = tmp_path / "unicode_and_crlf.log"
+    raw_text = "before\u2028needle\r\nmid\u2029needle\rinside\ntail needle"
+    path.write_bytes(raw_text.encode("utf-8"))
+
+    cfg = SearchConfig(fixed_strings=True)
+    cpu_result = CPUBackend().search(str(path), "needle", cfg)
+
+    backend = TorchBackend(device_ids=[0])
+    with (
+        patch.object(TorchBackend, "is_available", return_value=True),
+        patch.dict("sys.modules", {"torch": _FakeTorch()}),
+    ):
+        torch_result = backend.search(str(path), "needle", cfg)
+
+    expected_matches = [
+        (1, "before\u2028needle\r"),
+        (2, "mid\u2029needle\rinside"),
+        (3, "tail needle"),
+    ]
+    assert [(m.line_number, m.text) for m in cpu_result.matches] == expected_matches
+    assert [(m.line_number, m.text) for m in torch_result.matches] == expected_matches
+    assert [(m.line_number, m.text) for m in torch_result.matches] == [
+        (m.line_number, m.text) for m in cpu_result.matches
+    ]

@@ -1128,3 +1128,178 @@ fn late_binary_detection_matches_cold_public_index_and_warm_routes() {
         }
     }
 }
+
+#[test]
+fn single_pattern_ndjson_emits_summary_on_defaulted_scope_zero_matches_and_omits_on_clean_explicit()
+{
+    let root = tempdir().unwrap();
+    fs::write(root.path().join("a.txt"), "needle\n").unwrap();
+
+    let defaulted_empty = run(
+        root.path(),
+        &["search", "--cpu", "--ndjson", "nonexistent_token"],
+    );
+    assert_eq!(
+        defaulted_empty.status.code(),
+        Some(1),
+        "stdout={}; stderr={}",
+        String::from_utf8_lossy(&defaulted_empty.stdout),
+        String::from_utf8_lossy(&defaulted_empty.stderr)
+    );
+    let defaulted_records: Vec<Value> = std::str::from_utf8(&defaulted_empty.stdout)
+        .unwrap()
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        defaulted_records.len(),
+        1,
+        "expected terminal summary record on defaulted-scope zero-match NDJSON, got stdout={}",
+        String::from_utf8_lossy(&defaulted_empty.stdout)
+    );
+    let summary = &defaulted_records[0];
+    assert_eq!(summary["type"], "summary");
+    assert_eq!(summary["path_was_defaulted"], true);
+    assert!(
+        summary["scope_note"]
+            .as_str()
+            .is_some_and(|note| !note.is_empty()),
+        "expected non-empty scope_note in {summary:?}"
+    );
+    assert_eq!(summary["total_matches"], 0);
+    assert_eq!(summary["binary_match_files"], 0);
+
+    let clean_explicit = run(root.path(), &["search", "--cpu", "--ndjson", "needle", "."]);
+    assert_eq!(
+        clean_explicit.status.code(),
+        Some(0),
+        "stdout={}; stderr={}",
+        String::from_utf8_lossy(&clean_explicit.stdout),
+        String::from_utf8_lossy(&clean_explicit.stderr)
+    );
+    let clean_records: Vec<Value> = std::str::from_utf8(&clean_explicit.stdout)
+        .unwrap()
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(
+        !clean_records.is_empty(),
+        "expected match record from clean explicit search"
+    );
+    assert!(
+        !clean_records
+            .iter()
+            .any(|record| record.get("type").and_then(Value::as_str) == Some("summary")),
+        "clean explicit search must emit zero summary records: {clean_records:?}"
+    );
+
+    let explicit_empty = run(
+        root.path(),
+        &["search", "--cpu", "--ndjson", "nonexistent_token", "."],
+    );
+    assert_eq!(
+        explicit_empty.status.code(),
+        Some(1),
+        "stdout={}; stderr={}",
+        String::from_utf8_lossy(&explicit_empty.stdout),
+        String::from_utf8_lossy(&explicit_empty.stderr)
+    );
+    assert!(
+        explicit_empty.stdout.is_empty(),
+        "explicit zero-match search must emit empty stdout, got {}",
+        String::from_utf8_lossy(&explicit_empty.stdout)
+    );
+
+    // Multi-pattern native NDJSON always emits a terminal summary record even on a clean explicit path.
+    let multi_explicit = run(
+        root.path(),
+        &[
+            "search", "--cpu", "--ndjson", "-e", "needle", "-e", "other", ".",
+        ],
+    );
+    assert_eq!(
+        multi_explicit.status.code(),
+        Some(0),
+        "stdout={}; stderr={}",
+        String::from_utf8_lossy(&multi_explicit.stdout),
+        String::from_utf8_lossy(&multi_explicit.stderr)
+    );
+    let multi_records: Vec<Value> = std::str::from_utf8(&multi_explicit.stdout)
+        .unwrap()
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(
+        multi_records.len() >= 2,
+        "expected match + terminal summary record for multi-pattern NDJSON: {multi_records:?}"
+    );
+    assert_eq!(
+        multi_records
+            .last()
+            .and_then(|record| record.get("type"))
+            .and_then(Value::as_str),
+        Some("summary")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn single_pattern_ndjson_emits_summary_on_walk_error_without_binary_match() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempdir().unwrap();
+    fs::write(root.path().join("visible.txt"), "needle\n").unwrap();
+    let locked = root.path().join("locked");
+    fs::create_dir(&locked).unwrap();
+    fs::write(locked.join("hidden.txt"), "needle\n").unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read_dir(&locked).is_ok() {
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        eprintln!("SKIP unreadable-dir arm: mode 0o000 did not deny this process");
+        return;
+    }
+
+    let output = run(root.path(), &["search", "--cpu", "--ndjson", "needle", "."]);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "stdout={}; stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let records: Vec<Value> = std::str::from_utf8(&output.stdout)
+        .unwrap()
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(
+        records
+            .iter()
+            .any(|record| record.get("text").and_then(Value::as_str) == Some("needle")),
+        "expected match record in {records:?}"
+    );
+    let summaries: Vec<&Value> = records
+        .iter()
+        .filter(|record| record.get("type").and_then(Value::as_str) == Some("summary"))
+        .collect();
+    assert_eq!(
+        summaries.len(),
+        1,
+        "expected exactly 1 terminal summary record, got {records:?}"
+    );
+    let summary = summaries[0];
+    assert_eq!(records.last().unwrap(), summary);
+    assert_eq!(summary["result_incomplete"], true);
+    assert_eq!(summary["incomplete_reason_class"], "unreadable_path");
+    assert!(
+        summary["incomplete_paths_count"].as_u64().unwrap() >= 1,
+        "expected incomplete_paths_count >= 1 in {summary:?}"
+    );
+    assert_eq!(summary["binary_match_files"], 0);
+}

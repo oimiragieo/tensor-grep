@@ -1,3 +1,4 @@
+import gzip
 import json
 import sys
 import types
@@ -521,3 +522,515 @@ def test_sidecar_heuristic_avoids_terror_false_positive_and_handles_end_of_optio
     assert exit_code == 0
     payload = json.loads(stdout)
     assert payload["classifications"][0]["label"] == "info"
+
+
+def test_sidecar_and_human_fmt_preserve_line_alignment_after_cybert_filtering(
+    monkeypatch, tmp_path
+) -> None:
+    from unittest.mock import MagicMock
+
+    import numpy as np
+
+    from tensor_grep.cli.formatters.human_fmt import format_classify_human
+    from tensor_grep.sidecar import _classify_payload, _enrich_classifications
+
+    mock_client = MagicMock()
+    mock_client.is_server_live.return_value = True
+    mock_client.is_server_ready.return_value = True
+    mock_client.is_model_ready.return_value = True
+    mock_result = MagicMock()
+    mock_result.as_numpy.return_value = np.array([
+        [-3.0, -2.0, -1.0],
+        [0.0, 0.0, 0.9],
+    ])
+    mock_client.infer.return_value = mock_result
+
+    fake_triton_http = types.ModuleType("tritonclient.http")
+    fake_triton_http.InferenceServerClient = MagicMock(return_value=mock_client)  # type: ignore[attr-defined]
+    fake_triton_http.InferInput = MagicMock()  # type: ignore[attr-defined]
+    fake_triton = types.ModuleType("tritonclient")
+    fake_triton.http = fake_triton_http  # type: ignore[attr-defined]
+
+    monkeypatch.setenv("TENSOR_GREP_CLASSIFY_PROVIDER", "cybert")
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "missing-hf-cache"))
+    monkeypatch.setitem(sys.modules, "tritonclient", fake_triton)
+    monkeypatch.setitem(sys.modules, "tritonclient.http", fake_triton_http)
+
+    # JSON output via _classify_payload: line 2 ("second"), no "line_index" leaked
+    stdout, stderr, exit_code = _classify_payload(
+        ["--format=json"],
+        {"content": "first\nsecond\n"},
+    )
+    assert stderr == ""
+    assert exit_code == 0
+    payload = json.loads(stdout)
+    assert len(payload["classifications"]) == 1
+    item = payload["classifications"][0]
+    assert item["line"] == 2
+    assert item["snippet"] == "second"
+    assert "line_index" not in item
+    assert set(item.keys()) == {
+        "label",
+        "confidence",
+        "file",
+        "path",
+        "line",
+        "snippet",
+        "anomaly_score",
+        "typicality",
+    }
+
+    # Human format via _classify_payload: L2 ... second (NOT L1 ... first)
+    human_stdout, human_stderr, human_exit = _classify_payload(
+        ["--format=text"],
+        {"content": "first\nsecond\n"},
+    )
+    assert human_stderr == ""
+    assert human_exit == 0
+    assert "L2:" in human_stdout
+    assert "second" in human_stdout
+    assert "L1:" not in human_stdout
+    assert "first" not in human_stdout
+
+    # Direct _enrich_classifications and format_classify_human with middle row filtered
+    lines_3 = ["first\n", "second\n", "third\n"]
+    sparse_results = [
+        {"label": "info", "confidence": 0.9, "line_index": 0},
+        {"label": "error", "confidence": 0.8, "line_index": 2},
+    ]
+    enriched_3 = _enrich_classifications(sparse_results, lines_3)
+    assert [(entry["line"], entry["snippet"]) for entry in enriched_3] == [
+        (1, "first"),
+        (3, "third"),
+    ]
+    assert all("line_index" not in entry for entry in enriched_3)
+
+    human_3 = format_classify_human(
+        sparse_results,
+        lines_3,
+        {"truncated": False, "omitted_lines": 0},
+    )
+    assert "L1:" in human_3 and "first" in human_3
+    assert "L3:" in human_3 and "third" in human_3
+    assert "L2:" not in human_3 and "second" not in human_3
+
+    # Entirely filtered batch -> []
+    assert _enrich_classifications([], ["first\n", "second\n"]) == []
+    assert (
+        format_classify_human([], ["first\n", "second\n"], {"truncated": False, "omitted_lines": 0})
+        == ""
+    )
+
+    # Fail closed on out-of-range line_index or unindexed excess count
+    import pytest
+
+    with pytest.raises(ValueError, match="does not match"):
+        _enrich_classifications(
+            [{"label": "info", "confidence": 0.9}, {"label": "warn", "confidence": 0.8}],
+            ["only one\n"],
+        )
+    with pytest.raises(ValueError, match="out of range"):
+        _enrich_classifications(
+            [{"label": "info", "confidence": 0.9, "line_index": 5}],
+            ["only one\n"],
+        )
+    with pytest.raises(ValueError, match="out of range"):
+        format_classify_human(
+            [{"label": "info", "confidence": 0.9, "line_index": True}],
+            ["only one\n"],
+            {"truncated": False, "omitted_lines": 0},
+        )
+
+
+def test_sidecar_and_python_cli_classify_gzip_parity(monkeypatch, tmp_path) -> None:
+    from tensor_grep.cli.main import app
+    from tensor_grep.sidecar import DEFAULT_CLASSIFY_MAX_LINES, _classify_payload
+
+    monkeypatch.delenv("TENSOR_GREP_CLASSIFY_PROVIDER", raising=False)
+    plain_path = tmp_path / "plain.log"
+    gz_path = tmp_path / "plain.log.gz"
+    plain_path.write_text("ERROR hello world\n", encoding="utf-8")
+    gz_path.write_bytes(gzip.compress(b"ERROR hello world\n"))
+
+    plain_stdout, plain_stderr, plain_exit = _classify_payload(
+        ["--format=json", "--", str(plain_path)],
+        None,
+    )
+    gz_stdout, gz_stderr, gz_exit = _classify_payload(
+        ["--format=json", "--", str(gz_path)],
+        None,
+    )
+
+    assert plain_exit == 0 and plain_stderr == ""
+    assert gz_exit == 0 and gz_stderr == ""
+
+    plain_payload = json.loads(plain_stdout)
+    gz_payload = json.loads(gz_stdout)
+    expected_budget = {
+        "max_lines": DEFAULT_CLASSIFY_MAX_LINES,
+        "total_lines": 1,
+        "emitted_lines": 1,
+        "omitted_lines": 0,
+        "truncated": False,
+    }
+    assert plain_payload["line_budget"] == expected_budget
+    assert gz_payload["line_budget"] == expected_budget
+    assert len(gz_payload["classifications"]) == 1
+    assert gz_payload["classifications"][0]["line"] == 1
+    assert gz_payload["classifications"][0]["snippet"] == "ERROR hello world"
+    assert gz_payload["classifications"][0]["label"] == "error"
+    assert gz_payload["classifications"][0]["label"] == plain_payload["classifications"][0]["label"]
+    assert (
+        gz_payload["classifications"][0]["snippet"]
+        == plain_payload["classifications"][0]["snippet"]
+    )
+
+    cli_result = CliRunner().invoke(app, ["classify", "--format", "json", "--", str(gz_path)])
+    assert cli_result.exit_code == 0, cli_result.stderr
+    cli_payload = json.loads(cli_result.stdout)
+    assert cli_payload["line_budget"] == expected_budget
+    assert len(cli_payload["classifications"]) == 1
+    assert cli_payload["classifications"][0]["line"] == 1
+    assert cli_payload["classifications"][0]["snippet"] == "ERROR hello world"
+    assert cli_payload["classifications"][0]["label"] == "error"
+
+
+def test_sidecar_and_cli_classify_malformed_gzip_fails_cleanly(monkeypatch, tmp_path) -> None:
+    from tensor_grep.cli.main import app
+    from tensor_grep.sidecar import _classify_payload
+
+    monkeypatch.delenv("TENSOR_GREP_CLASSIFY_PROVIDER", raising=False)
+    corrupt_path = tmp_path / "corrupt.log.gz"
+    corrupt_path.write_bytes(b"\x1f\x8bnot-valid-gzip")
+
+    stdout, stderr, exit_code = _classify_payload(
+        ["--format=json", "--", str(corrupt_path)],
+        None,
+    )
+    assert stdout == ""
+    assert exit_code == 1
+    assert stderr.startswith("failed to read classify input:")
+
+    cli_result = CliRunner().invoke(app, ["classify", "--format", "json", "--", str(corrupt_path)])
+    assert cli_result.exit_code == 1
+    assert cli_result.exception is None or isinstance(cli_result.exception, SystemExit)
+    assert cli_result.stderr.startswith("failed to read classify input:")
+
+
+def test_sidecar_and_cli_classify_missing_and_directory_fail_cleanly(monkeypatch, tmp_path) -> None:
+    from tensor_grep.cli.main import app
+    from tensor_grep.sidecar import _classify_payload
+
+    monkeypatch.delenv("TENSOR_GREP_CLASSIFY_PROVIDER", raising=False)
+    missing_path = tmp_path / "missing.log"
+    dir_path = tmp_path / "subdir"
+    dir_path.mkdir()
+
+    for bad_path in (missing_path, dir_path):
+        stdout, stderr, exit_code = _classify_payload(
+            ["--format=json", "--", str(bad_path)],
+            None,
+        )
+        assert stdout == ""
+        assert exit_code == 1
+        assert stderr.startswith("failed to read classify input:")
+
+    cli_dir = CliRunner().invoke(app, ["classify", "--format", "json", "--", str(dir_path)])
+    assert cli_dir.exit_code == 1
+    assert cli_dir.stderr.startswith("failed to read classify input:")
+
+
+def test_classify_rejects_duplicate_indices_and_undersized_unindexed_payloads() -> None:
+    import pytest
+
+    from tensor_grep.cli.formatters.human_fmt import format_classify_human
+    from tensor_grep.sidecar import _enrich_classifications
+
+    dup_results = [
+        {"label": "error", "confidence": 0.9, "line_index": 0},
+        {"label": "warn", "confidence": 0.8, "line_index": 0},
+    ]
+    with pytest.raises(ValueError, match="duplicate"):
+        _enrich_classifications(dup_results, ["first\n", "second\n"])
+    with pytest.raises(ValueError, match="duplicate"):
+        format_classify_human(
+            dup_results,
+            ["first\n", "second\n"],
+            {"truncated": False, "omitted_lines": 0},
+        )
+
+    undersized_unindexed = [{"label": "error", "confidence": 0.9}]
+    with pytest.raises(ValueError, match="does not match"):
+        _enrich_classifications(undersized_unindexed, ["first\n", "second\n"])
+    with pytest.raises(ValueError, match="does not match"):
+        format_classify_human(
+            undersized_unindexed,
+            ["first\n", "second\n"],
+            {"truncated": False, "omitted_lines": 0},
+        )
+
+
+def test_sidecar_and_cli_classify_gzip_streaming_stops_at_max_lines(monkeypatch, tmp_path) -> None:
+    import gzip
+
+    from tensor_grep.cli.main import app
+    from tensor_grep.io.reader_fallback import FallbackReader
+    from tensor_grep.sidecar import _classify_payload
+
+    monkeypatch.delenv("TENSOR_GREP_CLASSIFY_PROVIDER", raising=False)
+    gz_path = tmp_path / "stream.log.gz"
+    gz_path.write_bytes(gzip.compress(b"ERROR line 0\nINFO line 1\n"))
+
+    consumed = {"count": 0}
+
+    def _streaming_lines(self, _file_path: str):
+        for idx in range(10_000):
+            consumed["count"] += 1
+            yield f"ERROR line {idx}\n"
+
+    monkeypatch.setattr(FallbackReader, "read_lines", _streaming_lines)
+
+    stdout, stderr, exit_code = _classify_payload(
+        ["--format=json", "--max-lines=1", "--", str(gz_path)],
+        None,
+    )
+    assert exit_code == 0, stderr
+    assert consumed["count"] == 2
+    payload = json.loads(stdout)
+    assert len(payload["classifications"]) == 1
+    assert payload["line_budget"]["truncated"] is True
+    assert payload["line_budget"]["emitted_lines"] == 1
+
+    consumed["count"] = 0
+    cli_result = CliRunner().invoke(
+        app, ["classify", "--format", "json", "--max-lines", "1", "--", str(gz_path)]
+    )
+    assert cli_result.exit_code == 0, cli_result.stderr
+    assert consumed["count"] == 2
+    cli_payload = json.loads(cli_result.stdout)
+    assert len(cli_payload["classifications"]) == 1
+    assert cli_payload["line_budget"]["truncated"] is True
+    assert cli_payload["line_budget"]["emitted_lines"] == 1
+
+
+def test_sidecar_and_cli_classify_tilde_expansion_and_empty_file_parity(
+    monkeypatch, tmp_path
+) -> None:
+    import gzip
+
+    from tensor_grep.cli.main import app
+    from tensor_grep.sidecar import _classify_payload
+
+    monkeypatch.delenv("TENSOR_GREP_CLASSIFY_PROVIDER", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    home_gz = tmp_path / "home_sample.log.gz"
+    home_gz.write_bytes(gzip.compress(b"ERROR from home\n"))
+
+    sc_out, sc_err, sc_rc = _classify_payload(
+        ["--format=json", "--", "~/home_sample.log.gz"],
+        None,
+    )
+    assert sc_rc == 0, sc_err
+    sc_payload = json.loads(sc_out)
+    assert sc_payload["classifications"][0]["snippet"] == "ERROR from home"
+    assert sc_payload["classifications"][0]["file"] == str(home_gz.resolve())
+
+    cli_res = CliRunner().invoke(
+        app, ["classify", "--format", "json", "--", "~/home_sample.log.gz"]
+    )
+    assert cli_res.exit_code == 0, cli_res.stderr
+    cli_payload = json.loads(cli_res.stdout)
+    assert cli_payload["classifications"][0]["snippet"] == "ERROR from home"
+    assert cli_payload["classifications"][0]["file"] == str(home_gz.resolve())
+
+    empty_file = tmp_path / "empty.log"
+    empty_file.write_text("", encoding="utf-8")
+    sc_empty_out, sc_empty_err, sc_empty_rc = _classify_payload(
+        ["--format=json", "--", str(empty_file)],
+        None,
+    )
+    assert sc_empty_out == ""
+    assert sc_empty_rc == 1
+    assert "no content to classify (input is empty)" in sc_empty_err
+
+    cli_empty = CliRunner().invoke(app, ["classify", "--format", "json", "--", str(empty_file)])
+    assert cli_empty.exit_code == 1
+    assert "no content to classify (input is empty)" in cli_empty.stderr
+
+
+def test_sidecar_and_cli_classify_bounds_raw_gzip_bytes_before_line_materialization(
+    monkeypatch, tmp_path
+) -> None:
+    import gzip
+
+    from tensor_grep import sidecar
+    from tensor_grep.cli.main import app
+
+    monkeypatch.delenv("TENSOR_GREP_CLASSIFY_PROVIDER", raising=False)
+    monkeypatch.setattr(sidecar, "_CLASSIFY_MAX_DECOMPRESSED_BYTES", 1024)
+
+    # Positive control: 1020 raw CRLF bytes (<= 1024) succeeds.
+    ok_gz = tmp_path / "ok_crlf.log.gz"
+    ok_gz.write_bytes(gzip.compress(b"A\r\n" * 340))
+    ok_out, ok_err, ok_rc = sidecar._classify_payload(
+        ["--format=json", "--max-lines=0", "--", str(ok_gz)],
+        None,
+    )
+    assert ok_rc == 0, ok_err
+    assert len(json.loads(ok_out)["classifications"]) == 340
+
+    # No-newline gzip (2048 raw bytes > 1024) must fail before materializing the full line.
+    single_line_gz = tmp_path / "single_line.log.gz"
+    single_line_gz.write_bytes(gzip.compress(b"A" * 2048))
+    # CRLF gzip (1050 raw bytes > 1024, even though LF-normalized is 700 bytes <= 1024).
+    crlf_over_gz = tmp_path / "crlf_over.log.gz"
+    crlf_over_gz.write_bytes(gzip.compress(b"A\r\n" * 350))
+
+    for bad_gz in (single_line_gz, crlf_over_gz):
+        sc_out, sc_err, sc_rc = sidecar._classify_payload(
+            ["--format=json", "--max-lines=0", "--", str(bad_gz)],
+            None,
+        )
+        assert sc_out == ""
+        assert sc_rc == 1
+        assert sc_err.startswith("failed to read classify input:")
+        assert "1024 bytes" in sc_err
+
+        cli_res = CliRunner().invoke(
+            app, ["classify", "--format", "json", "--max-lines", "0", "--", str(bad_gz)]
+        )
+        assert cli_res.exit_code == 1
+        assert cli_res.stderr.startswith("failed to read classify input:")
+        assert "1024 bytes" in cli_res.stderr
+
+
+def test_c2_f19_bounded_classify_reports_lower_bound_metadata_when_stopped_before_eof(
+    monkeypatch, tmp_path
+) -> None:
+    from tensor_grep.cli.main import app
+    from tensor_grep.sidecar import _classify_payload
+
+    monkeypatch.delenv("TENSOR_GREP_CLASSIFY_PROVIDER", raising=False)
+
+    five_line_gz = tmp_path / "five.log.gz"
+    five_line_gz.write_bytes(
+        gzip.compress("".join(f"INFO {i}\n" for i in range(5)).encode("utf-8"))
+    )
+    expected_gz_budget = {
+        "max_lines": 1,
+        "total_lines": None,
+        "emitted_lines": 1,
+        "omitted_lines": None,
+        "truncated": True,
+        "total_lines_exact": False,
+        "min_total_lines": 2,
+        "min_omitted_lines": 1,
+    }
+
+    sc_out, sc_err, sc_rc = _classify_payload(
+        ["--format=json", "--max-lines=1", "--", str(five_line_gz)],
+        None,
+    )
+    assert sc_rc == 0, sc_err
+    assert json.loads(sc_out)["line_budget"] == expected_gz_budget
+
+    cli_json = CliRunner().invoke(
+        app, ["classify", "--format", "json", "--max-lines", "1", "--", str(five_line_gz)]
+    )
+    assert cli_json.exit_code == 0, cli_json.stderr
+    assert json.loads(cli_json.stdout)["line_budget"] == expected_gz_budget
+
+    sc_txt_out, sc_txt_err, sc_txt_rc = _classify_payload(
+        ["--format=text", "--max-lines=1", "--", str(five_line_gz)],
+        None,
+    )
+    assert sc_txt_rc == 0, sc_txt_err
+    assert sc_txt_out.rstrip("\r\n").endswith(
+        "... (at least 1 more line omitted; pass --max-lines 0 for all)"
+    )
+
+    cli_txt = CliRunner().invoke(
+        app, ["classify", "--format", "text", "--max-lines", "1", "--", str(five_line_gz)]
+    )
+    assert cli_txt.exit_code == 0, cli_txt.stderr
+    assert cli_txt.stdout.rstrip("\r\n").endswith(
+        "... (at least 1 more line omitted; pass --max-lines 0 for all)"
+    )
+
+    plain_1005 = tmp_path / "plain_1005.log"
+    plain_1005.write_text("".join(f"INFO {i}\n" for i in range(1005)), encoding="utf-8")
+
+    for fmt_out in (
+        json.loads(
+            _classify_payload(["--format=json", "--max-lines=1", "--", str(plain_1005)], None)[0]
+        ),
+        json.loads(
+            CliRunner()
+            .invoke(
+                app, ["classify", "--format", "json", "--max-lines", "1", "--", str(plain_1005)]
+            )
+            .stdout
+        ),
+    ):
+        budget = fmt_out["line_budget"]
+        assert budget["total_lines"] is None
+        assert budget["omitted_lines"] is None
+        assert budget["truncated"] is True
+        assert budget["total_lines_exact"] is False
+        assert budget["min_total_lines"] == 1001
+        assert budget["min_omitted_lines"] == 1000
+
+    sc_plain_txt, sc_plain_err, sc_plain_rc = _classify_payload(
+        ["--format=text", "--max-lines=1", "--", str(plain_1005)],
+        None,
+    )
+    assert sc_plain_rc == 0, sc_plain_err
+    assert sc_plain_txt.rstrip("\r\n").endswith(
+        "... (at least 1000 more lines omitted; pass --max-lines 0 for all)"
+    )
+
+    cli_plain_txt = CliRunner().invoke(
+        app, ["classify", "--format", "text", "--max-lines", "1", "--", str(plain_1005)]
+    )
+    assert cli_plain_txt.exit_code == 0, cli_plain_txt.stderr
+    assert cli_plain_txt.stdout.rstrip("\r\n").endswith(
+        "... (at least 1000 more lines omitted; pass --max-lines 0 for all)"
+    )
+
+    # Exact-EOF controls
+    one_line_gz = tmp_path / "one.log.gz"
+    one_line_gz.write_bytes(gzip.compress(b"INFO 0\n"))
+    one_sc_out, one_sc_err, one_sc_rc = _classify_payload(
+        ["--format=json", "--max-lines=1", "--", str(one_line_gz)],
+        None,
+    )
+    assert one_sc_rc == 0, one_sc_err
+    one_budget = json.loads(one_sc_out)["line_budget"]
+    assert one_budget["total_lines"] == 1
+    assert one_budget["omitted_lines"] == 0
+    assert one_budget["truncated"] is False
+    assert "total_lines_exact" not in one_budget
+
+    one_cli = CliRunner().invoke(
+        app, ["classify", "--format", "json", "--max-lines", "1", "--", str(one_line_gz)]
+    )
+    assert one_cli.exit_code == 0, one_cli.stderr
+    assert json.loads(one_cli.stdout)["line_budget"] == one_budget
+
+    all_sc_out, all_sc_err, all_sc_rc = _classify_payload(
+        ["--format=json", "--max-lines=0", "--", str(five_line_gz)],
+        None,
+    )
+    assert all_sc_rc == 0, all_sc_err
+    all_budget = json.loads(all_sc_out)["line_budget"]
+    assert all_budget["total_lines"] == 5
+    assert all_budget["omitted_lines"] == 0
+    assert all_budget["truncated"] is False
+    assert "total_lines_exact" not in all_budget
+
+    all_cli = CliRunner().invoke(
+        app, ["classify", "--format", "json", "--max-lines", "0", "--", str(five_line_gz)]
+    )
+    assert all_cli.exit_code == 0, all_cli.stderr
+    assert json.loads(all_cli.stdout)["line_budget"] == all_budget

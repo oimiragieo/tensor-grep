@@ -1092,6 +1092,13 @@ def build_codemap(
         )
 
 
+def _filter_ignore(files: list[str], root: Path, ignore: tuple[str, ...]) -> list[str]:
+    if not ignore:
+        return files
+    filtered = _orient_capsule._apply_ignore_globs({"path": str(root), "files": files}, ignore)
+    return list(filtered["files"])
+
+
 def _build_codemap_locked(
     root: Path,
     out_dir: Path,
@@ -1121,8 +1128,7 @@ def _build_codemap_locked(
             deadline_monotonic=deadline_monotonic,
             no_optional_locks=publication.dry_run,
         )
-    now = _now() if _now is not None else datetime.now(UTC)
-    now_iso = _format_utc_iso(now)
+    now_iso = _format_utc_iso(_now() if _now is not None else datetime.now(UTC))
     stamp_line = _format_stamp_line(revision, now_iso)
 
     rm = _repo_map.build_repo_map(
@@ -1132,7 +1138,8 @@ def _build_codemap_locked(
         exclude_files=metadata,
         persist_cache=not publication.dry_run,
     )
-    rm = _orient_capsule._apply_ignore_globs(rm, ignore)
+    normalized_ignore = _artifacts.normalize_ignore_filters(ignore)
+    rm = _orient_capsule._apply_ignore_globs(rm, tuple(normalized_ignore))
     rm = _exclude_output_paths(rm, out_dir=out_dir, index_path=index_path)
     # Task #296: collect OSError drops from post-walk helpers (tracked-file filter, folder census,
     # freshness digest) so `coverage.partial` reflects unreadable files outside the walk itself.
@@ -1144,7 +1151,8 @@ def _build_codemap_locked(
         unreadable_hit=post_walk_unreadable,
     )
 
-    universe = sorted(set(rm.get("files", [])) | set(rm.get("tests", [])))
+    raw_universe = sorted(set(rm.get("files", [])) | set(rm.get("tests", [])))
+    universe = _filter_ignore(raw_universe, root, tuple(normalized_ignore))
 
     symbols_by_file: dict[str, list[dict[str, Any]]] = {}
     for symbol in rm.get("symbols", []):
@@ -1261,6 +1269,7 @@ def _build_codemap_locked(
         "remediation": remediation,
         "scan_limit": scan_limit,
         "max_repo_files": max_repo_files,
+        "ignore": normalized_ignore,
     }
 
     # dogfood finding 1: this re-walk + the per-folder render loop below are the POST-MAP "tail"
@@ -1425,75 +1434,52 @@ def check_codemap_freshness(
     index_path = index_path.parent.resolve() / index_path.name
     coverage_path = out_dir / _COVERAGE_FILENAME
 
-    try:
-        raw = coverage_path.read_text(encoding="utf-8")
-    except OSError:
-        return {"fresh": False, "reason": f"{_COVERAGE_FILENAME} missing at {coverage_path}"}
-    try:
-        coverage = json.loads(raw)
-    except json.JSONDecodeError:
-        return {"fresh": False, "reason": f"{_COVERAGE_FILENAME} is not valid JSON"}
-    if not isinstance(coverage, dict):
-        return {"fresh": False, "reason": f"{_COVERAGE_FILENAME} is not a JSON object"}
-
-    if coverage.get("partial"):
-        return {"fresh": False, "reason": "map was written partial (truncated at generation)"}
-
-    stamped_revision = coverage.get("revision")
-    if isinstance(stamped_revision, dict) and stamped_revision.get("status") == "present":
+    def _live_revision() -> dict[str, Any]:
         if _revision_identity is not None:
-            live_revision = _revision_identity(root)
-        else:
-            live_revision = _evidence_receipt._repo_revision_identity(
-                root,
-                exclude_prefixes=_revision_exclude_prefixes(out_dir, root),
-                exclude_files=_revision_exclude_files(index_path, out_dir, root),
-                no_optional_locks=True,
-            )
-        if live_revision.get("status") == "present":
-            if (
-                live_revision.get("commit_sha") == stamped_revision.get("commit_sha")
-                and live_revision.get("dirty") == stamped_revision.get("dirty")
-                and live_revision.get("dirty_tree_sha256")
-                == stamped_revision.get("dirty_tree_sha256")
-            ):
-                return {"fresh": True, "reason": "git revision identity matches"}
-            return {"fresh": False, "reason": "git revision identity changed since generation"}
-        # Git was available at generation time but is unavailable now -> fall through to the
-        # git-independent tree manifest instead of guessing.
+            return _revision_identity(root)
+        return _evidence_receipt._repo_revision_identity(
+            root,
+            exclude_prefixes=_revision_exclude_prefixes(out_dir, root),
+            exclude_files=_revision_exclude_files(index_path, out_dir, root),
+            no_optional_locks=True,
+        )
 
-    stamped_manifest = coverage.get("tree_manifest_sha256")
-    if not isinstance(stamped_manifest, str) or not stamped_manifest:
-        return {"fresh": False, "reason": "no tree manifest hash recorded (unverifiable)"}
-
-    stamped_cap = coverage.get("max_repo_files")
-    walk_cap = (
-        int(stamped_cap) if isinstance(stamped_cap, int) and stamped_cap > 0 else max_repo_files
-    )
-    # Mirrors _exclude_output_paths's own setup (codemap.py, ~line 517): resolve out_dir/
-    # index_path ONCE and memoize per-candidate resolution -- this is the SECOND call site of
-    # _excluded_by_output_str's resolved-kwarg contract (missed in the original fix; caught by
-    # independent gate review on PR #674 -- see git history for the TypeError it produced here).
-    resolved_out_dir = _resolved_or_self(out_dir)
-    resolved_index_path = _resolved_or_self(index_path)
-    resolve_cache: dict[str, Path | None] = {}
-    try:
-        live_universe = [
+    def _live_manifest(walk_cap: int, stamped_ignore: tuple[str, ...]) -> str:
+        out_r, idx_r = _resolved_or_self(out_dir), _resolved_or_self(index_path)
+        cache: dict[str, Path | None] = {}
+        meta = _metadata_files(out_dir, index_path)
+        kept = [
             f
-            for f in _walk_only_universe(
-                root, max_repo_files=walk_cap, exclude_files=_metadata_files(out_dir, index_path)
-            )
+            for f in _walk_only_universe(root, max_repo_files=walk_cap, exclude_files=meta)
             if not _excluded_by_output_str(
-                f,
-                resolved_out_dir=resolved_out_dir,
-                resolved_index_path=resolved_index_path,
-                resolve_cache=resolve_cache,
+                f, resolved_out_dir=out_r, resolved_index_path=idx_r, resolve_cache=cache
             )
         ]
-        live_manifest = _tree_manifest_sha256(sorted(set(live_universe)), root)
-    except OSError:
-        return {"fresh": False, "reason": "could not re-walk the tree to verify (unverifiable)"}
+        return _tree_manifest_sha256(sorted(set(_filter_ignore(kept, root, stamped_ignore))), root)
 
-    if live_manifest == stamped_manifest:
-        return {"fresh": True, "reason": "tree manifest matches"}
-    return {"fresh": False, "reason": "tree manifest changed since generation"}
+    try:
+        with publication_lock(out_dir, index_path, create=False) as publication:
+            coverage, stale = _artifacts.load_and_verify_stamp(
+                out_dir, index_path, publication, coverage_filename=_COVERAGE_FILENAME
+            )
+            if stale is not None or coverage is None:
+                return stale or {"fresh": False, "reason": f"{_COVERAGE_FILENAME} unverifiable"}
+
+            reason, stale = _artifacts.verify_freshness(
+                coverage,
+                max_repo_files=max_repo_files,
+                get_live_revision=_live_revision,
+                get_live_manifest=_live_manifest,
+            )
+            if stale is not None or reason is None:
+                return stale or {"fresh": False, "reason": "codemap freshness unverifiable"}
+            if not publication.unchanged():
+                return {
+                    "fresh": False,
+                    "reason": "codemap output changed during freshness verification",
+                }
+            return {"fresh": True, "reason": reason}
+    except OSError as exc:
+        if not os.path.lexists(coverage_path):
+            return {"fresh": False, "reason": f"{_COVERAGE_FILENAME} missing at {coverage_path}"}
+        return {"fresh": False, "reason": f"codemap publication lock unavailable: {exc}"}

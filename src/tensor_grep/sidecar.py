@@ -1,17 +1,20 @@
 from __future__ import annotations
 
 import contextlib
+import gzip
 import io
 import json
 import os
 import re
 import sys
 import traceback
+import zlib
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 from tensor_grep.cli.formatters.json_fmt import JSON_OUTPUT_VERSION
+from tensor_grep.io.reader_fallback import DEFAULT_MAX_DECOMPRESSED_BYTES, FallbackReader
 
 _CLASSIFY_PROVIDER_ENV = "TENSOR_GREP_CLASSIFY_PROVIDER"
 _CYBERT_CLASSIFY_PROVIDERS = {"cybert", "triton"}
@@ -166,17 +169,10 @@ def _classify_lines_with_metadata(
         )
 
 
-def _classify_line_budget(total_lines: int, max_lines: int | None) -> dict[str, Any]:
-    effective_max = None if max_lines is None or max_lines <= 0 else max_lines
-    emitted_lines = total_lines if effective_max is None else min(total_lines, effective_max)
-    omitted_lines = max(0, total_lines - emitted_lines)
-    return {
-        "max_lines": effective_max,
-        "total_lines": total_lines,
-        "emitted_lines": emitted_lines,
-        "omitted_lines": omitted_lines,
-        "truncated": omitted_lines > 0,
-    }
+def _classify_line_budget(
+    total_lines: int, max_lines: int | None, *, stopped_before_eof: bool = False
+) -> dict[str, Any]:
+    return _classify_line_budget_impl(total_lines, max_lines, stopped_before_eof=stopped_before_eof)
 
 
 def _apply_classify_line_budget(
@@ -190,10 +186,11 @@ def _apply_classify_line_budget(
 def _resolved_source_path(source_path: str | None) -> str | None:
     if not source_path:
         return None
+    expanded = Path(source_path).expanduser()
     try:
-        return str(Path(source_path).resolve())
+        return str(expanded.resolve())
     except OSError:
-        return str(Path(source_path))
+        return str(expanded)
 
 
 def _enrich_classifications(
@@ -203,25 +200,12 @@ def _enrich_classifications(
     source_path: str | None = None,
     typicality_report: Any = None,
 ) -> list[dict[str, Any]]:
-    resolved_path = _resolved_source_path(source_path)
-    if typicality_report is None:
-        from tensor_grep.cli.log_typicality import score_log_typicality
-
-        typicality_report = score_log_typicality(lines)
-    scores = typicality_report.scores if typicality_report is not None else ()
-    enriched: list[dict[str, Any]] = []
-    for index, result in enumerate(results):
-        snippet = lines[index] if index < len(lines) else ""
-        item = dict(result)
-        item["file"] = resolved_path
-        item["path"] = resolved_path
-        item["line"] = index + 1
-        item["snippet"] = snippet.rstrip("\r\n")
-        if index < len(scores):
-            item["anomaly_score"] = scores[index].anomaly_score
-            item["typicality"] = scores[index].typicality
-        enriched.append(item)
-    return enriched
+    return _enrich_classifications_impl(
+        results,
+        lines,
+        source_path=source_path,
+        typicality_report=typicality_report,
+    )
 
 
 def _classify_payload(args: Sequence[str], payload: dict[str, Any] | None) -> tuple[str, str, int]:
@@ -269,25 +253,39 @@ def _classify_payload(args: Sequence[str], payload: dict[str, Any] | None) -> tu
         if isinstance(raw_source_path, str):
             source_path = raw_source_path
 
-    if not isinstance(content, str):
+    if isinstance(content, str):
+        raw_lines = content.splitlines(keepends=True)
+        if content and not raw_lines:
+            raw_lines = [content]
+        if not raw_lines:
+            # Audit MED: this branch (empty content, e.g. a zero-byte file) previously returned
+            # exit 1 with NO stdout AND no stderr — a silent failure, unlike every other
+            # early-return in this function. Populate stderr with an explanatory message.
+            return "", "no content to classify (input is empty)\n", 1
+        budgeted_lines, line_budget = _apply_classify_line_budget(raw_lines, max_lines)
+    else:
         if len(positional_args) != 1:
             return _dispatch_cli("classify", list(args))
         source_path = positional_args[0]
+        target_path = Path(source_path).expanduser()
         try:
-            content = Path(source_path).read_text(encoding="utf-8", errors="replace")
-        except OSError as exc:
+            if not target_path.exists():
+                raise FileNotFoundError(f"No such file or directory: '{source_path}'")
+            if target_path.is_dir():
+                raise IsADirectoryError(f"Is a directory: '{source_path}'")
+            if not target_path.is_file():
+                raise OSError(f"Not a regular file: '{source_path}'")
+            is_gzip = str(target_path).lower().endswith(".gz")
+            reader = FallbackReader(max_bytes=_CLASSIFY_MAX_DECOMPRESSED_BYTES if is_gzip else None)
+            budgeted_lines, line_budget = _read_budgeted_classify_lines(
+                reader.read_lines(str(target_path)),
+                max_lines,
+                is_gzip=is_gzip,
+            )
+        except (gzip.BadGzipFile, zlib.error, EOFError, OSError) as exc:
             return "", f"failed to read classify input: {exc}\n", 1
-
-    lines = content.splitlines(keepends=True)
-    if content and not lines:
-        lines = [content]
-    if not lines:
-        # Audit MED: this branch (empty content, e.g. a zero-byte file) previously returned
-        # exit 1 with NO stdout AND no stderr — a silent failure, unlike every other
-        # early-return in this function. Populate stderr with an explanatory message.
-        return "", "no content to classify (input is empty)\n", 1
-
-    budgeted_lines, line_budget = _apply_classify_line_budget(lines, max_lines)
+        if not budgeted_lines:
+            return "", "no content to classify (input is empty)\n", 1
     results, classification_backend = _classify_lines_with_metadata(budgeted_lines)
     from tensor_grep.cli.log_typicality import score_log_typicality
 
@@ -398,7 +396,10 @@ def _gpu_search(payload: dict[str, Any]) -> tuple[str, str, int]:
     from tensor_grep.core.config import SearchConfig
     from tensor_grep.core.pipeline import ConfigurationError, Pipeline
     from tensor_grep.core.result import SearchResult, merge_runtime_routing
-    from tensor_grep.io.directory_scanner import DirectoryScanner
+    from tensor_grep.io.directory_scanner import (
+        DirectoryScanner,
+        format_scanner_incompleteness,
+    )
 
     pattern = payload.get("pattern", "")
     raw_patterns = payload.get("patterns")
@@ -530,6 +531,17 @@ def _gpu_search(payload: dict[str, Any]) -> tuple[str, str, int]:
     except Exception as exc:
         return "", _gpu_runtime_error(requested_gpu_device_ids, exc), 1
 
+    disclosure = format_scanner_incompleteness(scanner)
+    if disclosure is not None and not all_results.result_incomplete:
+        all_results.incomplete_reason_class, all_results.incomplete_reason = disclosure
+        all_results.result_incomplete = True
+    stderr_msg = (
+        f"tg: {all_results.incomplete_reason or 'search results are incomplete'}\n"
+        if all_results.result_incomplete
+        else ""
+    )
+    exit_code = 2 if all_results.result_incomplete else 0
+
     if payload.get("json"):
         import json as json_mod
 
@@ -545,7 +557,7 @@ def _gpu_search(payload: dict[str, Any]) -> tuple[str, str, int]:
             "total_files": all_results.total_files,
             "matches": serialized_matches,
         }
-        return json_mod.dumps(response) + "\n", "", 0
+        return json_mod.dumps(response) + "\n", stderr_msg, exit_code
 
     lines: list[str] = []
     if config.count:
@@ -563,7 +575,7 @@ def _gpu_search(payload: dict[str, Any]) -> tuple[str, str, int]:
                 continue
             seen_lines.add(key)
             lines.append(f"{key[0]}:{key[1]}:{key[2]}")
-    return "\n".join(lines) + "\n" if lines else "", "", 0
+    return "\n".join(lines) + "\n" if lines else "", stderr_msg, exit_code
 
 
 def _dispatch_request(request: dict[str, Any]) -> tuple[str, str, int]:
@@ -612,6 +624,112 @@ def main() -> int:
     sys.stdout.write(json.dumps(response))
     sys.stdout.flush()
     return 0
+
+
+def _enrich_classifications_impl(
+    results: list[dict[str, Any]],
+    lines: list[str],
+    *,
+    source_path: str | None = None,
+    typicality_report: Any = None,
+) -> list[dict[str, Any]]:
+    has_indexed = any("line_index" in result for result in results)
+    if has_indexed and not all("line_index" in result for result in results):
+        raise ValueError("Classification entries must either all include line_index or all omit it")
+    if results and not has_indexed and len(results) != len(lines):
+        raise ValueError(
+            f"Classification result count ({len(results)}) does not match "
+            f"input line count ({len(lines)})"
+        )
+    resolved_path = _resolved_source_path(source_path)
+    if typicality_report is None:
+        from tensor_grep.cli.log_typicality import score_log_typicality
+
+        typicality_report = score_log_typicality(lines)
+    scores = typicality_report.scores if typicality_report is not None else ()
+    enriched: list[dict[str, Any]] = []
+    seen_indices: set[int] = set()
+    for fallback_idx, result in enumerate(results):
+        item = dict(result)
+        raw_idx = item.pop("line_index", fallback_idx)
+        if (
+            isinstance(raw_idx, bool)
+            or not isinstance(raw_idx, int)
+            or not (0 <= raw_idx < len(lines))
+        ):
+            raise ValueError(
+                f"Classification line_index {raw_idx!r} out of range for {len(lines)} lines"
+            )
+        if raw_idx in seen_indices:
+            raise ValueError(f"Classification contains duplicate line_index {raw_idx}")
+        seen_indices.add(raw_idx)
+        snippet = lines[raw_idx]
+        item["file"] = resolved_path
+        item["path"] = resolved_path
+        item["line"] = raw_idx + 1
+        item["snippet"] = snippet.rstrip("\r\n")
+        if raw_idx < len(scores):
+            item["anomaly_score"] = scores[raw_idx].anomaly_score
+            item["typicality"] = scores[raw_idx].typicality
+        enriched.append(item)
+    return enriched
+
+
+_CLASSIFY_MAX_DECOMPRESSED_BYTES = DEFAULT_MAX_DECOMPRESSED_BYTES
+_CLASSIFY_PLAIN_OMITTED_COUNT_CAP = 1000
+
+
+def _classify_line_budget_impl(
+    total_lines: int, max_lines: int | None, *, stopped_before_eof: bool = False
+) -> dict[str, Any]:
+    effective_max = None if max_lines is None or max_lines <= 0 else max_lines
+    emitted_lines = total_lines if effective_max is None else min(total_lines, effective_max)
+    omitted_lines = max(0, total_lines - emitted_lines)
+    base: dict[str, Any] = {
+        "max_lines": effective_max,
+        "total_lines": None if stopped_before_eof else total_lines,
+        "emitted_lines": emitted_lines,
+        "omitted_lines": None if stopped_before_eof else omitted_lines,
+        "truncated": True if stopped_before_eof else omitted_lines > 0,
+    }
+    if stopped_before_eof:
+        base.update({
+            "total_lines_exact": False,
+            "min_total_lines": total_lines,
+            "min_omitted_lines": omitted_lines,
+        })
+    return base
+
+
+def _read_budgeted_classify_lines(
+    line_iter: Any,
+    max_lines: int | None = DEFAULT_CLASSIFY_MAX_LINES,
+    *,
+    is_gzip: bool = False,
+) -> tuple[list[str], dict[str, Any]]:
+    """Stream classify lines without materializing unbounded input beyond *max_lines*."""
+    effective_max = None if max_lines is None or max_lines <= 0 else max_lines
+    kept: list[str] = []
+    total_lines = 0
+    streamed_bytes = 0
+    omitted_cap = 1 if is_gzip else _CLASSIFY_PLAIN_OMITTED_COUNT_CAP
+    stopped_before_eof = False
+    for line in line_iter:
+        if is_gzip:
+            streamed_bytes += len(line.encode("utf-8", errors="replace"))
+            if streamed_bytes > _CLASSIFY_MAX_DECOMPRESSED_BYTES:
+                raise OSError(
+                    f"decompressed input exceeds {_CLASSIFY_MAX_DECOMPRESSED_BYTES} bytes"
+                )
+        total_lines += 1
+        if effective_max is None or len(kept) < effective_max:
+            kept.append(line)
+        if effective_max is not None and total_lines >= effective_max + omitted_cap:
+            stopped_before_eof = True
+            break
+    return kept, _classify_line_budget(
+        total_lines, max_lines, stopped_before_eof=stopped_before_eof
+    )
 
 
 if __name__ == "__main__":

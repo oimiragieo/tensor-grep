@@ -5,27 +5,78 @@ pub(super) fn should_print_with_filename(
     config: &NativeSearchConfig,
     inputs: &SearchInputs,
 ) -> bool {
-    config.with_filename || !inputs.roots.is_empty() || inputs.files.len() > 1
+    config.with_filename
+        || !inputs.roots.is_empty()
+        || (inputs.files.len() + usize::from(inputs.read_stdin)) > 1
+}
+
+fn canonical_search_input_identity(path: &Path) -> PathBuf {
+    let resolved = match fs::canonicalize(path) {
+        Ok(canonical) => canonical,
+        Err(_) => {
+            let mut normalized = PathBuf::new();
+            let absolute = if path.is_absolute() {
+                path.to_path_buf()
+            } else if let Ok(cwd) = std::env::current_dir() {
+                cwd.join(path)
+            } else {
+                path.to_path_buf()
+            };
+            for component in absolute.components() {
+                match component {
+                    std::path::Component::CurDir => {}
+                    std::path::Component::ParentDir => {
+                        if normalized.file_name().is_some() {
+                            normalized.pop();
+                        }
+                    }
+                    other => normalized.push(other.as_os_str()),
+                }
+            }
+            normalized
+        }
+    };
+    #[cfg(windows)]
+    {
+        PathBuf::from(crate::clean_windows_extended_path(&resolved))
+    }
+    #[cfg(not(windows))]
+    {
+        resolved
+    }
 }
 
 pub(super) fn split_search_inputs(config: &NativeSearchConfig) -> Result<SearchInputs> {
-    let mut inputs = SearchInputs::default();
+    let mut inputs = SearchInputs {
+        read_stdin: config.read_stdin,
+        ..SearchInputs::default()
+    };
+    let mut seen_files = std::collections::BTreeSet::new();
+    let mut seen_roots = std::collections::BTreeSet::new();
 
     for path in &config.paths {
+        if path == Path::new("-") {
+            inputs.read_stdin = true;
+            continue;
+        }
         let selected_root = resolve_explicit_search_root(path)?;
         let selected_meta = selected_root.metadata().with_context(|| {
             crate::search_file_open::NativeSearchOpenFailure(path.to_path_buf())
         })?;
+        let canonical_key = canonical_search_input_identity(&selected_root);
         if selected_meta.is_file() {
-            inputs.files.push(selected_root);
+            if seen_files.insert(canonical_key) {
+                inputs.files.push(selected_root);
+            }
         } else {
             crate::search_file_open::verify_directory_ancestry_nofollow(&selected_root)?;
-            inputs.roots.push(selected_root);
+            if seen_roots.insert(canonical_key) {
+                inputs.roots.push(selected_root);
+            }
         }
     }
 
     inputs.files.sort_unstable();
-    inputs.files.dedup();
     Ok(inputs)
 }
 
@@ -57,7 +108,7 @@ pub(super) fn check_native_implicit_walk_ceiling(
     config: &NativeSearchConfig,
     roots: &[PathBuf],
 ) -> Option<String> {
-    if !config.path_was_implicit {
+    if !config.path_was_implicit || config.read_stdin {
         return None;
     }
     let probe_roots: Vec<String> = roots
@@ -291,11 +342,18 @@ pub(super) fn search_file_streaming_standard_sequential(
     let mut builder = StandardBuilder::new();
     builder.path(config.with_filename);
     builder.only_matching(config.only_matching);
+    if let Some(replace) = &config.replace {
+        builder.replacement(Some(replace.as_bytes().to_vec()));
+    }
 
     let mut printer = builder.build_no_color(writer);
     let mut searcher = build_searcher(config, config.line_number);
     let (matches, binary_detected, binary_byte_offset) = {
-        let sink = CollectingSink::new(printer.sink_with_path(matcher, path), path.to_path_buf());
+        let sink = CollectingSink::new(
+            printer.sink_with_path(matcher, path),
+            path.to_path_buf(),
+            config.null_data,
+        );
         let mut sink = BinaryAwareSink::new(sink);
         search_opened_path(
             &mut searcher,
@@ -311,7 +369,8 @@ pub(super) fn search_file_streaming_standard_sequential(
     };
     printer.get_mut().get_mut().finish()?;
 
-    let binary_match_detected = binary_file_matches_pattern(matcher, path, binary_detected)?;
+    let binary_match_detected =
+        binary_file_matches_pattern_with_config(config, matcher, path, binary_detected)?;
     let (matches, match_count) = if binary_detected {
         (Vec::new(), 0)
     } else {
@@ -349,10 +408,14 @@ pub(super) fn search_file_streaming_plain_sequential(
     let path_display = path.display().to_string();
     let mut searcher = build_searcher(config, true);
     let mut sink = BinaryAwareSink::new(Bytes(|line_number, line| {
-        let trimmed_line = strip_native_line_terminator(line);
-        let rendered_bytes = render_matched_line_bytes(config, trimmed_line)
-            .map_err(sink_io_error)?
-            .into_owned();
+        let trimmed_line = strip_native_line_terminator_for_config(config, line);
+        let rendered_bytes = render_native_matched_line_bytes_with_matcher(
+            matcher,
+            config.replace.as_deref(),
+            trimmed_line,
+        )
+        .map_err(sink_io_error)?
+        .into_owned();
         append_standard_match_bytes(
             &mut pending_output,
             config,
@@ -394,7 +457,8 @@ pub(super) fn search_file_streaming_plain_sequential(
     )?;
 
     let binary_detected = sink.saw_binary();
-    let binary_match_detected = binary_file_matches_pattern(matcher, path, binary_detected)?;
+    let binary_match_detected =
+        binary_file_matches_pattern_with_config(config, matcher, path, binary_detected)?;
     let binary_byte_offset = sink.binary_byte_offset();
     if binary_detected {
         matches.clear();
@@ -453,24 +517,42 @@ pub(super) fn search_file_count(
         return search_file_chunk_parallel(config, matcher, path);
     }
     let mut searcher = build_searcher(config, true);
-    search_file_count_with_searcher(matcher, path, &mut searcher)
+    search_file_count_with_config_and_searcher(config, matcher, path, &mut searcher)
+}
+
+pub(super) fn effective_patterns(config: &NativeSearchConfig) -> Vec<&str> {
+    if config.patterns.is_empty() {
+        vec![config.pattern.as_str()]
+    } else {
+        config.patterns.iter().map(String::as_str).collect()
+    }
 }
 
 pub(super) fn build_matcher(config: &NativeSearchConfig) -> Result<RegexMatcher> {
+    let patterns = effective_patterns(config);
     let mut builder = RegexMatcherBuilder::new();
-    builder.case_insensitive(effective_ignore_case(
-        &config.pattern,
+    builder.case_insensitive(effective_ignore_case_many(
+        &patterns,
         config.ignore_case,
         config.smart_case,
     ));
     builder.fixed_strings(config.fixed_strings);
     builder.word(config.word_boundary);
-    if config.crlf {
+    if config.null_data {
+        builder.line_terminator(Some(b'\0'));
+    } else if config.crlf {
         builder.crlf(true);
     }
-    builder.build(&config.pattern).with_context(|| {
-        crate::regex_hint::native_pattern_error_detail(&config.pattern, config.fixed_strings)
-    })
+    if patterns.len() == 1 {
+        builder.build(patterns[0]).with_context(|| {
+            crate::regex_hint::native_pattern_error_detail(patterns[0], config.fixed_strings)
+        })
+    } else {
+        builder.build_many(&patterns).with_context(|| {
+            let joined = patterns.join(" | ");
+            crate::regex_hint::native_pattern_error_detail(&joined, config.fixed_strings)
+        })
+    }
 }
 
 /// Fail-closed pre-flight for the plain-text native route: can `build_matcher` -- the EXACT
@@ -505,7 +587,15 @@ pub fn native_search_pattern_compiles(
 }
 
 pub fn effective_ignore_case(pattern: &str, ignore_case: bool, smart_case: bool) -> bool {
-    ignore_case || (smart_case && smart_case_pattern_is_case_insensitive(pattern))
+    effective_ignore_case_many(&[pattern], ignore_case, smart_case)
+}
+
+pub fn effective_ignore_case_many(patterns: &[&str], ignore_case: bool, smart_case: bool) -> bool {
+    ignore_case
+        || (smart_case
+            && patterns
+                .iter()
+                .all(|pattern| smart_case_pattern_is_case_insensitive(pattern)))
 }
 
 pub fn smart_case_pattern_is_case_insensitive(pattern: &str) -> bool {
@@ -519,7 +609,7 @@ pub(super) fn build_searcher(config: &NativeSearchConfig, line_number: bool) -> 
     builder.before_context(config.before_context);
     builder.after_context(config.after_context);
     builder.max_matches(config.max_count);
-    if config.text {
+    if config.text || config.null_data {
         builder.binary_detection(BinaryDetection::none());
     } else {
         builder.binary_detection(BinaryDetection::quit(b'\x00'));
@@ -769,7 +859,7 @@ pub(super) fn configured_chunk_parallelism_threads(config: &NativeSearchConfig) 
 /// binary content the serial path would miss for the same file, which is its own divergent-
 /// detection bug.
 pub(super) fn detect_binary_prefix(config: &NativeSearchConfig, contents: &[u8]) -> Option<u64> {
-    if config.text {
+    if config.text || config.null_data {
         return None;
     }
     let prefix_len = contents.len().min(BINARY_DETECTION_PREFIX_BYTES);
@@ -793,7 +883,12 @@ pub(super) fn search_file_chunk_parallel(
     if chunk_plan.len() <= 1 {
         if config.count {
             let mut searcher = build_searcher(config, true);
-            return search_file_count_with_searcher(matcher, path, &mut searcher);
+            return search_file_count_with_config_and_searcher(
+                config,
+                matcher,
+                path,
+                &mut searcher,
+            );
         }
         return search_file_json(config, matcher, path);
     }
@@ -809,7 +904,8 @@ pub(super) fn search_file_chunk_parallel(
     // like the serial path instead of falling through to the parallel scan and emitting raw byte
     // "matches" (mojibake).
     if let Some(binary_byte_offset) = detect_binary_prefix(config, &mmap) {
-        let binary_match_detected = binary_file_matches_pattern(matcher, path, true)?;
+        let binary_match_detected =
+            binary_file_matches_pattern_with_config(config, matcher, path, true)?;
         return Ok(FileSearchResult {
             matches: Vec::new(),
             match_count: 0,
@@ -985,10 +1081,14 @@ pub(super) fn search_chunk(
             matcher,
             contents,
             Bytes(|line_number, line| {
-                let trimmed_line = strip_native_line_terminator(line);
-                let rendered_bytes = render_matched_line_bytes(config, trimmed_line)
-                    .map_err(sink_io_error)?
-                    .into_owned();
+                let trimmed_line = strip_native_line_terminator_for_config(config, line);
+                let rendered_bytes = render_native_matched_line_bytes_with_matcher(
+                    matcher,
+                    config.replace.as_deref(),
+                    trimmed_line,
+                )
+                .map_err(sink_io_error)?
+                .into_owned();
                 matches.push(NativeSearchMatch {
                     path: path_buf.clone(),
                     line_number: Some(first_line_number + line_number - 1),

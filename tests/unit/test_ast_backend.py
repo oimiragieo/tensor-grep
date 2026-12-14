@@ -1429,3 +1429,244 @@ class TestAstBackend:
             SearchConfig(ast=True, max_count=0),
         )
         assert r.total_matches == 0 and r.matches == []
+
+    # ---- C3-F10 / B2.5: AST generation-verified cache persistence ----
+
+    @pytest.mark.parametrize("cache_enabled", ["0", "1"])
+    def test_c3_f10_generation_drift_between_parse_and_node_index_persistence_does_not_poison_cache(
+        self, tmp_path, monkeypatch, cache_enabled
+    ):
+        import threading
+
+        from tensor_grep.backends.ast_backend import AstBackend
+
+        AstBackend._clear_shared_caches()
+        monkeypatch.setenv("TENSOR_GREP_AST_CACHE", cache_enabled)
+        monkeypatch.setenv("TENSOR_GREP_AST_CACHE_DIR", str(tmp_path / "ast-cache"))
+
+        sample = tmp_path / "sample.py"
+        sample.write_text("def foo():\n    pass\n", encoding="utf-8")
+
+        backend = AstBackend()
+        orig_persist = backend._persist_node_type_index
+        reached_persist = threading.Event()
+        file_replaced = threading.Event()
+        worker_errors: list[BaseException] = []
+
+        def wrapped_persist(*args, **kwargs):
+            reached_persist.set()
+            assert file_replaced.wait(timeout=5.0), "timed out waiting for file replacement"
+            return orig_persist(*args, **kwargs)
+
+        monkeypatch.setattr(backend, "_persist_node_type_index", wrapped_persist)
+
+        def run_worker():
+            try:
+                backend.search(str(sample), "function_definition", SearchConfig(ast=True))
+            except BaseException as exc:  # pragma: no cover - surfaced in main thread
+                worker_errors.append(exc)
+
+        worker = threading.Thread(target=run_worker)
+        worker.start()
+
+        assert reached_persist.wait(timeout=5.0), (
+            "timed out waiting to enter _persist_node_type_index"
+        )
+        sample.write_text("x = 1\n", encoding="utf-8")
+        file_replaced.set()
+        worker.join(timeout=5.0)
+        assert not worker.is_alive()
+        assert not worker_errors, f"worker raised: {worker_errors}"
+
+        warm = backend.search(str(sample), "function_definition", SearchConfig(ast=True))
+        assert warm.total_matches == 0
+        assert warm.matches == []
+
+        AstBackend._clear_shared_caches()
+        cold = backend.search(str(sample), "function_definition", SearchConfig(ast=True))
+        assert cold.total_matches == 0
+        assert cold.matches == []
+
+    def test_c3_f10_generation_drift_before_result_cache_persistence_does_not_poison_disk_cache(
+        self, tmp_path, monkeypatch
+    ):
+        import threading
+
+        from tensor_grep.backends.ast_backend import AstBackend
+
+        AstBackend._clear_shared_caches()
+        monkeypatch.setenv("TENSOR_GREP_AST_CACHE", "1")
+        monkeypatch.setenv("TENSOR_GREP_AST_CACHE_DIR", str(tmp_path / "ast-cache"))
+
+        sample = tmp_path / "sample.py"
+        sample.write_text("def foo():\n    pass\n", encoding="utf-8")
+
+        backend = AstBackend()
+        orig_persist = backend._persist_result_cache
+        reached_persist = threading.Event()
+        file_replaced = threading.Event()
+        worker_errors: list[BaseException] = []
+
+        def wrapped_persist(*args, **kwargs):
+            reached_persist.set()
+            assert file_replaced.wait(timeout=5.0), "timed out waiting for file replacement"
+            return orig_persist(*args, **kwargs)
+
+        monkeypatch.setattr(backend, "_persist_result_cache", wrapped_persist)
+
+        def run_worker():
+            try:
+                backend.search(str(sample), "(function_definition)", SearchConfig(ast=True))
+            except BaseException as exc:  # pragma: no cover - surfaced in main thread
+                worker_errors.append(exc)
+
+        worker = threading.Thread(target=run_worker)
+        worker.start()
+
+        assert reached_persist.wait(timeout=5.0), "timed out waiting to enter _persist_result_cache"
+        sample.write_text("x = 1\n", encoding="utf-8")
+        file_replaced.set()
+        worker.join(timeout=5.0)
+        assert not worker.is_alive()
+        assert not worker_errors, f"worker raised: {worker_errors}"
+
+        AstBackend._clear_shared_caches()
+        cold = backend.search(str(sample), "(function_definition)", SearchConfig(ast=True))
+        assert cold.total_matches == 0
+        assert cold.matches == []
+
+    def test_c3_f10_unchanged_file_caches_node_index_and_result_on_second_search(
+        self, tmp_path, monkeypatch
+    ):
+        from unittest.mock import Mock
+
+        from tensor_grep.backends.ast_backend import AstBackend
+
+        AstBackend._clear_shared_caches()
+        monkeypatch.setenv("TENSOR_GREP_AST_CACHE", "1")
+        monkeypatch.setenv("TENSOR_GREP_AST_CACHE_DIR", str(tmp_path / "ast-cache"))
+
+        sample = tmp_path / "sample.py"
+        sample.write_text("def foo():\n    pass\n", encoding="utf-8")
+
+        backend = AstBackend()
+        first = backend.search(str(sample), "function_definition", SearchConfig(ast=True))
+        assert first.total_matches == 1
+
+        node_index_path = backend._get_node_index_cache_path(str(sample), "python")
+        result_cache_path = backend._get_result_cache_path(
+            str(sample), "python", "function_definition"
+        )
+        assert node_index_path.exists()
+        assert result_cache_path.exists()
+
+        monkeypatch.setattr(
+            backend, "_get_parser", Mock(side_effect=AssertionError("expected cache hit"))
+        )
+        second = backend.search(str(sample), "function_definition", SearchConfig(ast=True))
+        assert second.total_matches == 1
+        assert second.routing_reason == "ast_structural_match_cached"
+        backend._get_parser.assert_not_called()
+
+    def test_c3_f10_deleted_file_before_cache_persistence_discards_without_error(
+        self, tmp_path, monkeypatch
+    ):
+        from tensor_grep.backends.ast_backend import AstBackend
+        from tensor_grep.core.result import MatchLine, SearchResult
+
+        AstBackend._clear_shared_caches()
+        monkeypatch.setenv("TENSOR_GREP_AST_CACHE", "1")
+        monkeypatch.setenv("TENSOR_GREP_AST_CACHE_DIR", str(tmp_path / "ast-cache"))
+
+        sample = tmp_path / "ephemeral.py"
+        sample.write_text("def foo():\n    pass\n", encoding="utf-8")
+
+        backend = AstBackend()
+        sig = backend._build_file_signature(str(sample))
+        sample.unlink()
+
+        backend._persist_node_type_index(
+            str(sample), "python", {"function_definition": [(1, 0, 20)]}, source_signature=sig
+        )
+        backend._persist_result_cache(
+            str(sample),
+            "python",
+            "function_definition",
+            SearchResult(
+                matches=[MatchLine(1, "def foo():", str(sample), 0, 20)],
+                total_files=1,
+                total_matches=1,
+            ),
+            source_signature=sig,
+        )
+        assert (str(sample), "python") not in AstBackend._shared_node_type_index_cache
+        assert not backend._get_node_index_cache_path(str(sample), "python").exists()
+        assert not backend._get_result_cache_path(
+            str(sample), "python", "function_definition"
+        ).exists()
+
+    @pytest.mark.parametrize("cache_enabled", ["0", "1"])
+    def test_c3_f10_inplace_same_size_restored_mtime_rewrite_invalidates_all_caches(
+        self, tmp_path, monkeypatch, cache_enabled: str
+    ):
+        from tensor_grep.backends.ast_backend import AstBackend
+        from tensor_grep.core.config import SearchConfig
+
+        AstBackend._clear_shared_caches()
+        monkeypatch.setenv("TENSOR_GREP_AST_CACHE", cache_enabled)
+        monkeypatch.setenv("TENSOR_GREP_AST_CACHE_DIR", str(tmp_path / "ast-cache"))
+
+        sample = tmp_path / "inplace.py"
+        original_content = "def foo():\n    pass\n"
+        replacement_content = "x = 123456789012345\n"
+        assert len(original_content.encode("utf-8")) == len(replacement_content.encode("utf-8"))
+        sample.write_bytes(original_content.encode("utf-8"))
+        orig_stat = sample.stat()
+
+        backend = AstBackend()
+        if not backend.is_available():
+            pytest.skip("tree-sitter grammars not available")
+
+        first = backend.search(str(sample), "function_definition", SearchConfig(ast=True))
+        assert first.total_matches == 1
+        sig_before = backend._build_file_signature(str(sample))
+
+        # Overwrite IN PLACE (no unlink!) with equal-length content and restore exact mtime.
+        # On Windows st_dev, st_ino, st_mtime_ns, st_ctime_ns, and st_size all stay identical!
+        with open(sample, "wb") as handle:
+            handle.write(replacement_content.encode("utf-8"))
+        os.utime(sample, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+        sig_after = backend._build_file_signature(str(sample))
+        assert sig_after[2] == sig_before[2]
+        assert sig_after[4] == sig_before[4]
+        assert sig_after != sig_before, "content SHA-256 must distinguish in-place rewrite"
+
+        warm = backend.search(str(sample), "function_definition", SearchConfig(ast=True))
+        assert warm.total_matches == 0
+        assert warm.matches == []
+
+        AstBackend._clear_shared_caches()
+        cold = backend.search(str(sample), "function_definition", SearchConfig(ast=True))
+        assert cold.total_matches == 0
+        assert cold.matches == []
+
+    def test_c3_b4_r3_validate_query_allows_eof_comments_and_escaped_quotes_without_newline(self):
+        from tensor_grep.backends.ast_backend import AstBackend
+        from tensor_grep.core.config import SearchConfig
+
+        backend = AstBackend()
+        if not backend.is_available():
+            pytest.skip("tree-sitter grammars not available")
+
+        cfg = SearchConfig(ast=True, lang="python")
+        assert backend.validate_query("(identifier) ; $A is only a comment", cfg) is None
+        assert (
+            backend.validate_query('(string) @s (#eq? @s "escaped \\" ; not comment")', cfg) is None
+        )
+        assert (
+            backend.validate_query(
+                "(function_definition\n  ; $A comment\n  name: (identifier) @n) ; trailing $B",
+                cfg,
+            )
+            is None
+        )

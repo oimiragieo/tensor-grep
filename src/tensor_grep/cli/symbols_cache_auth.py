@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import secrets
 import sys
 from pathlib import Path
 
 
-def _machine_key_path() -> Path:
+def _os_account_state_root() -> Path:
     """Use OS account locations; checkout/environment overrides cannot select the key."""
     if sys.platform == "win32":
         import ctypes
@@ -26,16 +27,48 @@ def _machine_key_path() -> Path:
         if get_folder(ctypes.byref(identifier), 0, None, ctypes.byref(allocated)) != 0:
             raise OSError("machine key account directory unavailable")
         try:
-            root = Path(ctypes.wstring_at(allocated))
+            return Path(ctypes.wstring_at(allocated))
         finally:
             free = ctypes.WinDLL("ole32").CoTaskMemFree
             free.argtypes = [ctypes.c_void_p]
             free(allocated)
-    else:
-        import pwd
+    import pwd
 
-        root = Path(pwd.getpwuid(os.geteuid()).pw_dir) / ".local" / "state"
-    return root / "tensor-grep-symbol-cache" / "signing-key.json"
+    return Path(pwd.getpwuid(os.geteuid()).pw_dir) / ".local" / "state"
+
+
+def _machine_key_path() -> Path:
+    """Use OS account locations; checkout/environment overrides cannot select the key."""
+    return _os_account_state_root() / "tensor-grep-symbol-cache" / "signing-key.json"
+
+
+def _rust_machine_key_path() -> Path:
+    """Location of Rust's raw 32-byte machine HMAC master secret (`rust_core/src/machine_key.rs`)."""
+    return _os_account_state_root() / "tensor-grep" / "machine_mac_v1.key"
+
+
+def load_rust_domain_mac_key(checkout: Path, domain: bytes) -> bytes | None:
+    """Load an existing Rust machine secret and derive a domain-separated 32-byte MAC key.
+
+    Mirrors `rust_core/src/machine_key.rs::derive_existing_domain_mac_key`: refuses keys
+    inside `checkout` or with untrusted ownership/permissions/symlinks, and never creates
+    or mutates the Rust master secret file from Python.
+    """
+    from tensor_grep.cli import session_daemon_trust as trust
+
+    try:
+        resolved_checkout = checkout.resolve(strict=False)
+        key_path = _rust_machine_key_path()
+        if key_path.is_relative_to(resolved_checkout) or key_path.resolve(
+            strict=False
+        ).is_relative_to(resolved_checkout):
+            return None
+        raw_secret = trust._read_secret_bytes(key_path)
+        if raw_secret is None or len(raw_secret) != 32:
+            return None
+        return hashlib.sha256(domain + b"\0" + raw_secret).digest()
+    except (OSError, ValueError, RuntimeError):
+        return None
 
 
 def load_machine_key(checkout: Path) -> bytes | None:

@@ -1263,7 +1263,11 @@ def checkpoint_undo(
                     raise typer.Exit(1)
                 latest_path = checkpoint_id
             latest = resolve_latest_checkpoint(latest_path)
-            payload = undo_checkpoint(latest.checkpoint_id, latest.root)
+            payload = undo_checkpoint(
+                latest.checkpoint_id,
+                latest.target_path or latest.root,
+                _resolved_scope=(Path(latest.root), latest.mode),
+            )
         else:
             if checkpoint_id is None:
                 typer.echo("Checkpoint id is required unless --last is provided.", err=True)
