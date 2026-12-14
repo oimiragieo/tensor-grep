@@ -5,14 +5,29 @@ use serde_json::Value;
 use tempfile::tempdir;
 
 fn run_tg_with_stdin(dir: &std::path::Path, args: &[&str], stdin_bytes: &[u8]) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tg"))
-        .current_dir(dir)
+    run_tg_with_stdin_env(dir, args, stdin_bytes, &[])
+}
+
+fn run_tg_native_with_stdin(dir: &std::path::Path, args: &[&str], stdin_bytes: &[u8]) -> Output {
+    run_tg_with_stdin_env(dir, args, stdin_bytes, &[("TG_DISABLE_RG", "1")])
+}
+
+fn run_tg_with_stdin_env(
+    dir: &std::path::Path,
+    args: &[&str],
+    stdin_bytes: &[u8],
+    envs: &[(&str, &str)],
+) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_tg"));
+    cmd.current_dir(dir)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("tg binary must spawn");
+        .stderr(Stdio::piped());
+    for (key, value) in envs {
+        cmd.env(key, value);
+    }
+    let mut child = cmd.spawn().expect("tg binary must spawn");
     child
         .stdin
         .take()
@@ -443,4 +458,176 @@ fn test_format_rg_after_double_dash_does_not_suppress_real_conflict() {
     );
     let payload: Value = serde_json::from_slice(&out.stdout).expect("valid JSON error payload");
     assert_eq!(payload["error"], "unsupported_flag", "payload={payload}");
+}
+
+#[test]
+fn test_native_binary_stdin_match_after_nul_exits_zero_across_modes() {
+    let dir = tempdir().unwrap();
+    let payload = b"\0needle\n";
+
+    // Plain CPU
+    let plain = run_tg_native_with_stdin(dir.path(), &["search", "--cpu", "needle"], payload);
+    assert_eq!(
+        plain.status.code(),
+        Some(0),
+        "plain binary stdin failed: status={:?}\nstdout={}\nstderr={}",
+        plain.status.code(),
+        String::from_utf8_lossy(&plain.stdout),
+        String::from_utf8_lossy(&plain.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&plain.stdout).contains("binary file matches"),
+        "expected binary notice on plain stdout: {}",
+        String::from_utf8_lossy(&plain.stdout)
+    );
+
+    // Count CPU
+    let count = run_tg_native_with_stdin(dir.path(), &["search", "--cpu", "-c", "needle"], payload);
+    assert_eq!(
+        count.status.code(),
+        Some(0),
+        "count binary stdin failed: status={:?}\nstdout={}\nstderr={}",
+        count.status.code(),
+        String::from_utf8_lossy(&count.stdout),
+        String::from_utf8_lossy(&count.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&count.stdout).contains("binary file matches"),
+        "expected binary notice on count stdout: {}",
+        String::from_utf8_lossy(&count.stdout)
+    );
+
+    // Context CPU (-A 1)
+    let ctx = run_tg_native_with_stdin(
+        dir.path(),
+        &["search", "--cpu", "-A", "1", "needle"],
+        payload,
+    );
+    assert_eq!(
+        ctx.status.code(),
+        Some(0),
+        "context binary stdin failed: status={:?}\nstdout={}\nstderr={}",
+        ctx.status.code(),
+        String::from_utf8_lossy(&ctx.stdout),
+        String::from_utf8_lossy(&ctx.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&ctx.stdout).contains("binary file matches"),
+        "expected binary notice on context stdout: {}",
+        String::from_utf8_lossy(&ctx.stdout)
+    );
+
+    // JSON
+    let json_out = run_tg_native_with_stdin(dir.path(), &["search", "--json", "needle"], payload);
+    assert_eq!(
+        json_out.status.code(),
+        Some(0),
+        "json binary stdin failed: status={:?}\nstdout={}\nstderr={}",
+        json_out.status.code(),
+        String::from_utf8_lossy(&json_out.stdout),
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let json_val: Value = serde_json::from_slice(&json_out.stdout).expect("valid JSON output");
+    assert_eq!(
+        json_val["binary_match_files"], 1,
+        "expected binary_match_files == 1, got {json_val}"
+    );
+
+    // NDJSON
+    let ndjson_out =
+        run_tg_native_with_stdin(dir.path(), &["search", "--ndjson", "needle"], payload);
+    assert_eq!(
+        ndjson_out.status.code(),
+        Some(0),
+        "ndjson binary stdin failed: status={:?}\nstdout={}\nstderr={}",
+        ndjson_out.status.code(),
+        String::from_utf8_lossy(&ndjson_out.stdout),
+        String::from_utf8_lossy(&ndjson_out.stderr)
+    );
+    let ndjson_lines: Vec<Value> = String::from_utf8_lossy(&ndjson_out.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("valid ndjson line"))
+        .collect();
+    assert!(
+        ndjson_lines
+            .iter()
+            .any(|v| v["type"] == "summary" && v["binary_match_files"] == 1),
+        "expected ndjson summary with binary_match_files == 1, got {ndjson_lines:?}"
+    );
+
+    // Multi-pattern JSON
+    let multi_json = run_tg_native_with_stdin(
+        dir.path(),
+        &["search", "--json", "-e", "needle", "-e", "other"],
+        payload,
+    );
+    assert_eq!(
+        multi_json.status.code(),
+        Some(0),
+        "multi-pattern json binary stdin failed: status={:?}\nstdout={}\nstderr={}",
+        multi_json.status.code(),
+        String::from_utf8_lossy(&multi_json.stdout),
+        String::from_utf8_lossy(&multi_json.stderr)
+    );
+    let multi_val: Value = serde_json::from_slice(&multi_json.stdout).expect("valid JSON output");
+    assert_eq!(
+        multi_val["binary_match_files"], 1,
+        "expected multi-pattern binary_match_files == 1, got {multi_val}"
+    );
+}
+
+#[test]
+fn test_native_binary_stdin_no_match_after_nul_exits_one() {
+    let dir = tempdir().unwrap();
+    let payload = b"\0other\n";
+
+    let plain = run_tg_native_with_stdin(dir.path(), &["search", "--cpu", "needle"], payload);
+    assert_eq!(
+        plain.status.code(),
+        Some(1),
+        "expected exit 1 on non-matching binary stdin: stdout={}\nstderr={}",
+        String::from_utf8_lossy(&plain.stdout),
+        String::from_utf8_lossy(&plain.stderr)
+    );
+
+    let json_out = run_tg_native_with_stdin(dir.path(), &["search", "--json", "needle"], payload);
+    assert_eq!(
+        json_out.status.code(),
+        Some(1),
+        "expected exit 1 on non-matching json binary stdin: stdout={}\nstderr={}",
+        String::from_utf8_lossy(&json_out.stdout),
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let json_val: Value = serde_json::from_slice(&json_out.stdout).expect("valid JSON output");
+    assert!(
+        json_val.get("binary_match_files").is_none(),
+        "expected no binary_match_files when no match, got {json_val}"
+    );
+}
+
+#[test]
+fn test_consumed_value_for_in_flag_does_not_trigger_json_heading_conflict() {
+    let dir = tempdir().unwrap();
+    let fixture = dir.path().join("sample.txt");
+    std::fs::write(&fixture, "needle\n").unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_tg"))
+        .current_dir(dir.path())
+        .args([
+            "search",
+            "--heading",
+            "--in",
+            "--json",
+            "needle",
+            fixture.to_str().unwrap(),
+        ])
+        .output()
+        .expect("tg binary must run");
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stdout.contains("unsupported_flag") && !stderr.contains("unsupported_flag"),
+        "`--in --json` must treat `--json` as value of `--in`, not an active --json conflict with --heading; stdout={stdout}\nstderr={stderr}"
+    );
 }

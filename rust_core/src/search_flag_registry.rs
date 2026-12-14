@@ -289,7 +289,7 @@ pub(crate) fn token_matches_any_flag(token: &str, flags: &[&str]) -> bool {
 }
 
 const SEARCH_VALUE_SHORT_FLAGS: &[char] = &[
-    'A', 'B', 'C', 'E', 'M', 'd', 'e', 'f', 'g', 'j', 'm', 'r', 't', 'T',
+    'A', 'B', 'C', 'E', 'M', 'T', 'd', 'e', 'f', 'g', 'j', 'm', 'r', 't',
 ];
 
 const SEARCH_VALUE_LONG_FLAGS: &[&str] = &[
@@ -313,7 +313,10 @@ const SEARCH_VALUE_LONG_FLAGS: &[&str] = &[
     "--hyperlink-format",
     "--iglob",
     "--ignore-file",
+    "--in",
+    "--in0",
     "--lang",
+    "--max-bytes",
     "--max-columns",
     "--max-count",
     "--max-depth",
@@ -631,5 +634,51 @@ mod tests {
             &double_dash_as_value,
             SEARCH_PYTHON_PASSTHROUGH_FLAGS
         ));
+    }
+
+    #[test]
+    fn consumed_values_for_in_in0_and_max_bytes_are_not_treated_as_active_flags() {
+        for flag in ["--in", "--in0", "--max-bytes"] {
+            let json_value_args = vec![
+                flag.to_string(),
+                "--json".to_string(),
+                "needle".to_string(),
+                "src".to_string(),
+            ];
+            assert!(
+                !search_args_contain_any_flag(&json_value_args, &["--json"]),
+                "{flag} --json must consume --json as its value"
+            );
+
+            let ndjson_value_args = vec![
+                flag.to_string(),
+                "--ndjson".to_string(),
+                "needle".to_string(),
+                "src".to_string(),
+            ];
+            assert!(
+                !search_args_contain_any_flag(&ndjson_value_args, &["--ndjson"]),
+                "{flag} --ndjson must consume --ndjson as its value"
+            );
+
+            let raw_args = ["tg", flag, "--json", "needle", "src"]
+                .iter()
+                .map(OsString::from)
+                .collect::<Vec<_>>();
+            assert!(
+                !raw_args_contain_any_flag(&raw_args, &["--json"]),
+                "raw_args_contain_any_flag must treat --json as value of {flag}"
+            );
+        }
+
+        let max_bytes_args = vec![
+            "--max-bytes".to_string(),
+            "100".to_string(),
+            "needle".to_string(),
+        ];
+        assert_eq!(
+            collect_search_option_tokens(&max_bytes_args),
+            vec![("--max-bytes", Some("100")), ("needle", None)]
+        );
     }
 }

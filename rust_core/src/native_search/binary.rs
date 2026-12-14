@@ -9,7 +9,7 @@ use grep_searcher::sinks::Bytes;
 use std::io::Write;
 use std::path::Path;
 
-const MAX_BINARY_PROBE_BYTES: u64 = 64 * 1024 * 1024;
+pub(super) const MAX_BINARY_PROBE_BYTES: u64 = 64 * 1024 * 1024;
 
 fn open_binary_candidate(path: &Path) -> Result<std::fs::File> {
     crate::search_file_open::open_native_search_file(path)
@@ -79,20 +79,19 @@ fn is_valid_pre_cutoff_span(span: grep_matcher::Match, orig_len: usize) -> bool 
     span.end() < orig_len || (span.start() < span.end() && span.end() == orig_len)
 }
 
-fn binary_file_matches_pattern_with_limit(
+fn binary_probe_readers_match_pattern_with_limit<P: std::io::Read, C: std::io::Read>(
     config: &NativeSearchConfig,
     matcher: &RegexMatcher,
-    path: &Path,
-    binary_detected: bool,
+    probe_reader: P,
+    mut continuation_reader: C,
+    has_more_after_limit: bool,
     max_probe_bytes: u64,
+    context_label: &str,
 ) -> Result<bool> {
-    if !binary_detected || config.max_count == Some(0) {
+    if config.max_count == Some(0) {
         return Ok(false);
     }
 
-    use std::io::Read;
-
-    let file = open_binary_candidate(path)?;
     let terminator = if config.null_data { b'\0' } else { b'\n' };
 
     let mut builder = grep_searcher::SearcherBuilder::new();
@@ -142,8 +141,8 @@ fn binary_file_matches_pattern_with_limit(
         boundary_record: None,
     };
     searcher
-        .search_reader(matcher, (&file).take(max_probe_bytes), &mut sink)
-        .with_context(|| format!("failed to match binary candidate {}", path.display()))?;
+        .search_reader(matcher, probe_reader, &mut sink)
+        .with_context(|| format!("failed to match {context_label}"))?;
     if sink.matched {
         return Ok(true);
     }
@@ -151,37 +150,46 @@ fn binary_file_matches_pattern_with_limit(
         let mut next = [0u8; 2];
         let mut read_len = 0usize;
         while read_len < next.len() {
-            let n = (&file).read(&mut next[read_len..]).with_context(|| {
-                format!("failed to probe boundary bytes for {}", path.display())
-            })?;
+            let n = continuation_reader
+                .read(&mut next[read_len..])
+                .with_context(|| format!("failed to probe boundary bytes for {context_label}"))?;
             if n == 0 {
                 break;
             }
             read_len += n;
         }
         let ended_with_cr = boundary_bytes.ends_with(b"\r");
-        let genuine_terminator = read_len == 0
-            || next[0] == terminator
+        let genuine_eof = read_len == 0 && !has_more_after_limit;
+        let genuine_terminator = genuine_eof
+            || (read_len >= 1 && next[0] == terminator)
             || (config.crlf
-                && ((ended_with_cr && next[0] == b'\n')
+                && ((ended_with_cr && read_len >= 1 && next[0] == b'\n')
                     || (read_len >= 2 && next[0] == b'\r' && next[1] == b'\n')));
         if genuine_terminator {
             return Ok(true);
         }
         if !config.invert_match {
             let orig_len = boundary_bytes.len();
-            boundary_bytes.push(next[0]);
+            if read_len >= 1 {
+                boundary_bytes.push(next[0]);
+            }
             let mut valid_pre_cutoff = false;
-            if let Some(span) = matcher.find_at(&boundary_bytes, 0).with_context(|| {
-                format!("failed to verify boundary match for {}", path.display())
-            })? {
-                if is_valid_pre_cutoff_span(span, orig_len) {
+            if let Some(span) = matcher
+                .find_at(&boundary_bytes, 0)
+                .with_context(|| format!("failed to verify boundary match for {context_label}"))?
+            {
+                let span_valid = if read_len >= 1 {
+                    is_valid_pre_cutoff_span(span, orig_len)
+                } else {
+                    span.end() < orig_len
+                };
+                if span_valid {
                     valid_pre_cutoff = true;
-                } else if span.start() == 0 && orig_len > 1 {
+                } else if read_len >= 1 && span.start() == 0 && orig_len > 1 {
                     valid_pre_cutoff = matcher
                         .find_at(&boundary_bytes, 1)
                         .with_context(|| {
-                            format!("failed to verify boundary match for {}", path.display())
+                            format!("failed to verify boundary match for {context_label}")
                         })?
                         .is_some_and(|next_span| is_valid_pre_cutoff_span(next_span, orig_len));
                 }
@@ -190,6 +198,53 @@ fn binary_file_matches_pattern_with_limit(
         }
     }
     Ok(false)
+}
+
+pub(super) fn binary_bytes_match_pattern_with_limit(
+    config: &NativeSearchConfig,
+    matcher: &RegexMatcher,
+    prefix_bytes: &[u8],
+    has_more_after_limit: bool,
+    max_probe_bytes: usize,
+) -> Result<bool> {
+    let probe_len = prefix_bytes.len().min(max_probe_bytes);
+    let probe_bytes = &prefix_bytes[..probe_len];
+    let trailing_bytes = &prefix_bytes[probe_len..];
+    binary_probe_readers_match_pattern_with_limit(
+        config,
+        matcher,
+        std::io::Cursor::new(probe_bytes),
+        std::io::Cursor::new(trailing_bytes),
+        has_more_after_limit,
+        probe_len as u64,
+        "binary stdin candidate",
+    )
+}
+
+fn binary_file_matches_pattern_with_limit(
+    config: &NativeSearchConfig,
+    matcher: &RegexMatcher,
+    path: &Path,
+    binary_detected: bool,
+    max_probe_bytes: u64,
+) -> Result<bool> {
+    if !binary_detected || config.max_count == Some(0) {
+        return Ok(false);
+    }
+
+    use std::io::Read;
+
+    let file = open_binary_candidate(path)?;
+    let label = format!("binary candidate {}", path.display());
+    binary_probe_readers_match_pattern_with_limit(
+        config,
+        matcher,
+        (&file).take(max_probe_bytes),
+        &file,
+        false,
+        max_probe_bytes,
+        &label,
+    )
 }
 
 pub(crate) fn binary_file_matches_pattern(
@@ -552,5 +607,55 @@ mod tests {
         assert!(is_valid_pre_cutoff_span(grep_matcher::Match::new(2, 8), 8));
         assert!(!is_valid_pre_cutoff_span(grep_matcher::Match::new(8, 8), 8));
         assert!(!is_valid_pre_cutoff_span(grep_matcher::Match::new(2, 9), 8));
+    }
+
+    #[test]
+    fn binary_bytes_match_pattern_with_limit_handles_after_nul_and_cutoff_bounds() {
+        let cfg = NativeSearchConfig {
+            pattern: "needle".to_string(),
+            ..NativeSearchConfig::default()
+        };
+        let matcher = build_matcher(&cfg).unwrap();
+        assert!(
+            binary_bytes_match_pattern_with_limit(&cfg, &matcher, b"\0needle\n", false, 64)
+                .unwrap()
+        );
+        assert!(
+            !binary_bytes_match_pattern_with_limit(&cfg, &matcher, b"\0other\n", false, 64)
+                .unwrap()
+        );
+
+        let anchored_cfg = NativeSearchConfig {
+            pattern: "marker$".to_string(),
+            ..NativeSearchConfig::default()
+        };
+        let anchored_matcher = build_matcher(&anchored_cfg).unwrap();
+        // Match continued past 16-byte cutoff ("12marker" + "x\n") must not match marker$.
+        assert!(!binary_bytes_match_pattern_with_limit(
+            &anchored_cfg,
+            &anchored_matcher,
+            b"\x00header\n12markerx\n",
+            true,
+            16,
+        )
+        .unwrap());
+        // Exact 16-byte buffer with has_more_after_limit=true must not fabricate EOF for marker$.
+        assert!(!binary_bytes_match_pattern_with_limit(
+            &anchored_cfg,
+            &anchored_matcher,
+            b"\x00header\n12marker",
+            true,
+            16,
+        )
+        .unwrap());
+        // Exact 16-byte buffer at genuine EOF (has_more_after_limit=false) must match marker$.
+        assert!(binary_bytes_match_pattern_with_limit(
+            &anchored_cfg,
+            &anchored_matcher,
+            b"\x00header\n12marker",
+            false,
+            16,
+        )
+        .unwrap());
     }
 }

@@ -1307,3 +1307,36 @@ fn native_null_data_searches_nul_records_without_binary_quit_and_applies_replace
     assert_eq!(envelope["matches"][0]["line"], serde_json::json!(2));
     assert_eq!(envelope["matches"][0]["text"], serde_json::json!("X"));
 }
+
+#[test]
+fn fixed_multi_pattern_search_returns_none_for_stdin() {
+    let patterns = vec!["alpha".to_string(), "beta".to_string()];
+
+    let read_stdin_cfg = NativeSearchConfig {
+        pattern: "alpha".to_string(),
+        fixed_strings: true,
+        read_stdin: true,
+        paths: Vec::new(),
+        ..NativeSearchConfig::default()
+    };
+    let result = run_native_fixed_multi_pattern_search_with_stats(read_stdin_cfg, &patterns)
+        .expect("stdin fixed multi-pattern probe must not error");
+    assert!(
+        result.is_none(),
+        "run_native_fixed_multi_pattern_search_with_stats must return Ok(None) when read_stdin=true"
+    );
+
+    let dash_cfg = NativeSearchConfig {
+        pattern: "alpha".to_string(),
+        fixed_strings: true,
+        read_stdin: false,
+        paths: vec![PathBuf::from("-")],
+        ..NativeSearchConfig::default()
+    };
+    let dash_result = run_native_fixed_multi_pattern_search_with_stats(dash_cfg, &patterns)
+        .expect("dash-stdin fixed multi-pattern probe must not error");
+    assert!(
+        dash_result.is_none(),
+        "run_native_fixed_multi_pattern_search_with_stats must return Ok(None) when paths includes '-'"
+    );
+}

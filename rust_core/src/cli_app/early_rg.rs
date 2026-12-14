@@ -839,4 +839,23 @@ mod tests {
         ]))
         .is_some());
     }
+
+    #[test]
+    fn json_aggregate_render_flag_conflicts_ignores_json_consumed_by_in_in0_and_max_bytes() {
+        for flag in ["--in", "--in0", "--max-bytes"] {
+            assert!(
+                json_aggregate_render_flag_conflicts(&os_args(&[
+                    "tg",
+                    "search",
+                    "--heading",
+                    flag,
+                    "--json",
+                    "needle",
+                    "f.txt",
+                ]))
+                .is_empty(),
+                "{flag} --json must not trigger --json + --heading conflict"
+            );
+        }
+    }
 }

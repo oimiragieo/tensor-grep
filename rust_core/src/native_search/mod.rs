@@ -112,11 +112,24 @@ impl SearchStats {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub enum NativeOutputTarget {
     #[default]
     Stdout,
     Buffer(Arc<Mutex<Vec<u8>>>),
+    #[cfg(test)]
+    Writer(Arc<Mutex<dyn Write + Send>>),
+}
+
+impl std::fmt::Debug for NativeOutputTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stdout => f.write_str("Stdout"),
+            Self::Buffer(buffer) => f.debug_tuple("Buffer").field(buffer).finish(),
+            #[cfg(test)]
+            Self::Writer(_) => f.write_str("Writer(..)"),
+        }
+    }
 }
 
 impl NativeOutputTarget {
@@ -132,6 +145,13 @@ impl NativeOutputTarget {
                     .lock()
                     .map_err(|_| anyhow!("failed to acquire native search output buffer"))?
                     .extend_from_slice(bytes);
+            }
+            #[cfg(test)]
+            Self::Writer(writer) => {
+                writer
+                    .lock()
+                    .map_err(|_| anyhow!("failed to acquire native search test writer"))?
+                    .write_all(bytes)?;
             }
         }
         Ok(())
@@ -572,7 +592,7 @@ impl ParallelWalkWorker {
                     &self.config.output_target,
                     path,
                     binary_byte_offset,
-                    self.config.json || self.config.ndjson,
+                    self.config.json || self.config.ndjson || self.config.quiet,
                     self.config.with_filename,
                 ) {
                     self.output_write_failed = true;
@@ -813,17 +833,29 @@ struct CollectingSink<S> {
     inner: S,
     path: PathBuf,
     null_data: bool,
+    retain_matches: bool,
+    match_count: usize,
     matches: Vec<NativeSearchMatch>,
 }
 
 impl<S> CollectingSink<S> {
     fn new(inner: S, path: PathBuf, null_data: bool) -> Self {
+        Self::new_with_retention(inner, path, null_data, true)
+    }
+
+    fn new_with_retention(inner: S, path: PathBuf, null_data: bool, retain_matches: bool) -> Self {
         Self {
             inner,
             path,
             null_data,
+            retain_matches,
+            match_count: 0,
             matches: Vec::new(),
         }
+    }
+
+    fn match_count(&self) -> usize {
+        self.match_count
     }
 
     fn into_matches(self) -> Vec<NativeSearchMatch> {
@@ -839,8 +871,11 @@ where
 
     fn matched(&mut self, searcher: &Searcher, mat: &SinkMatch<'_>) -> Result<bool, Self::Error> {
         let keep_going = self.inner.matched(searcher, mat)?;
-        self.matches
-            .push(native_match_from_sink(&self.path, mat, self.null_data));
+        self.match_count = self.match_count.saturating_add(1);
+        if self.retain_matches {
+            self.matches
+                .push(native_match_from_sink(&self.path, mat, self.null_data));
+        }
         Ok(keep_going)
     }
 
@@ -1094,7 +1129,6 @@ pub fn run_native_fixed_multi_pattern_search_with_stats(
     }
 
     let inputs = split_search_inputs(&config)?;
-    let read_stdin = config.read_stdin || inputs.read_stdin;
     let mut files = inputs.files;
     let mut walk_errors = 0;
     if !inputs.roots.is_empty() {
@@ -1110,22 +1144,6 @@ pub fn run_native_fixed_multi_pattern_search_with_stats(
         .build(patterns)
         .context("failed to build native fixed multi-pattern matcher")?;
     let mut matches = Vec::new();
-    if read_stdin {
-        let mut stdin_bytes = Vec::new();
-        io::stdin()
-            .lock()
-            .read_to_end(&mut stdin_bytes)
-            .context("failed to read native search stdin")?;
-        if (config.text || memchr(0, &stdin_bytes).is_none()) && matcher.is_match(&stdin_bytes) {
-            collect_fixed_multi_pattern_file_matches(
-                &matcher,
-                patterns,
-                Path::new("<stdin>"),
-                &stdin_bytes,
-                &mut matches,
-            );
-        }
-    }
     for file_path in files {
         let file = open_search_file(&file_path)?;
         let mmap = unsafe { MmapOptions::new().map(&file) }.with_context(|| {
@@ -1164,6 +1182,8 @@ fn supports_native_fixed_multi_pattern_search(
     patterns: &[String],
 ) -> bool {
     patterns.len() > 1
+        && !config.read_stdin
+        && !config.paths.iter().any(|path| path == Path::new("-"))
         && config.fixed_strings
         && !patterns.iter().any(|pattern| pattern.is_empty())
         && !config.ignore_case
@@ -1279,7 +1299,7 @@ fn record_single_source_search_result(
                 &config.output_target,
                 source_path,
                 binary_byte_offset,
-                config.json || config.ndjson,
+                config.json || config.ndjson || config.quiet,
                 config.with_filename,
             )?;
             stats.binary_match_files += 1;
@@ -1320,32 +1340,7 @@ fn run_native_search_stdin<R: io::Read>(
 ) -> Result<SearchStats> {
     let mut stats = SearchStats::default();
     let stdin_path = Path::new("<stdin>");
-    let buffer_standard_context_output = !config.json
-        && !config.ndjson
-        && !config.count
-        && !config.quiet
-        && (config.before_context > 0 || config.after_context > 0);
-    let stdin_result = if buffer_standard_context_output {
-        let buffer = Arc::new(Mutex::new(Vec::new()));
-        let mut buffered_config = config.clone();
-        buffered_config.output_target = NativeOutputTarget::Buffer(Arc::clone(&buffer));
-        let result = search_stdin_reader(&buffered_config, matcher, reader)?;
-        if result.match_count > 0 {
-            if *emitted_stream_output {
-                config.output_target.write_all(b"--\n")?;
-            }
-            let bytes = buffer
-                .lock()
-                .map_err(|_| anyhow!("failed to read buffered native context output"))?
-                .clone();
-            if !bytes.is_empty() {
-                config.output_target.write_all(&bytes)?;
-            }
-        }
-        result
-    } else {
-        search_stdin_reader(config, matcher, reader)?
-    };
+    let stdin_result = search_stdin_reader(config, matcher, reader)?;
     let _ = record_single_source_search_result(
         config,
         stdin_path,
