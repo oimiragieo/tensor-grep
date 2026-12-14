@@ -5,7 +5,7 @@ from tensor_grep.backends.base import BackendExecutionError, ComputeBackend
 from tensor_grep.core.case_semantics import effective_ignore_case
 from tensor_grep.core.config import SearchConfig
 from tensor_grep.core.hardware.device_detect import DeviceDetector
-from tensor_grep.core.result import MatchLine, SearchResult
+from tensor_grep.core.result import MatchLine, SearchResult, split_source_lines
 
 _REGEX_META = set(r".^$*+?()[]{}\|")
 
@@ -222,8 +222,8 @@ class TorchBackend(ComputeBackend):
         try:
             devices = [torch.device(f"cuda:{device_id}") for device_id in resolved_device_ids]
 
-            with open(file_path, encoding="utf-8", errors="replace") as handle:
-                lines = handle.read().splitlines()
+            with open(file_path, encoding="utf-8", errors="replace", newline="") as handle:
+                lines = split_source_lines(handle.read())
 
             matches: list[MatchLine] = []
             query = pattern.lower() if effective_ignore_case(cfg, pattern) else pattern
