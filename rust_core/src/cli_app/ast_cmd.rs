@@ -1057,7 +1057,7 @@ pub(crate) fn handle_ast_rewrite_apply(
         }
     };
 
-    if plan.edits.is_empty() && plan.rejected_overlaps.is_empty() {
+    if plan.edits.is_empty() {
         if args.json {
             let payload = ApplyVerifyJson {
                 version: plan.version,
@@ -1072,6 +1072,12 @@ pub(crate) fn handle_ast_rewrite_apply(
                 rollback: None,
             };
             println!("{}", serde_json::to_string_pretty(&payload)?);
+        } else if !plan.rejected_overlaps.is_empty() {
+            eprintln!(
+                "[rewrite] {} overlapping edit(s) rejected",
+                plan.rejected_overlaps.len()
+            );
+            eprintln!("[rewrite] no non-overlapping edits applied");
         } else {
             eprintln!("[rewrite] no matches found, nothing to rewrite");
         }
@@ -1235,7 +1241,7 @@ pub(crate) fn handle_ast_batch_rewrite(
         );
     }
 
-    if plan.edits.is_empty() && plan.rejected_overlaps.is_empty() {
+    if plan.edits.is_empty() {
         if args.diff && args.json {
             let payload = BatchRewriteDiffJson {
                 version: plan.version,
@@ -1248,19 +1254,27 @@ pub(crate) fn handle_ast_batch_rewrite(
             println!("{}", serde_json::to_string_pretty(&payload)?);
             return Ok(());
         }
-        if args.json {
+        if args.diff {
+            if !plan.rejected_overlaps.is_empty() {
+                eprintln!("[rewrite] no non-overlapping matches found, nothing to diff");
+            } else {
+                eprintln!("[rewrite] no matches found, nothing to rewrite");
+            }
+            return Ok(());
+        }
+        if args.json || (!args.apply && !plan.rejected_overlaps.is_empty()) {
             println!("{}", serde_json::to_string_pretty(&plan)?);
             return Ok(());
         }
-        eprintln!("[rewrite] no matches found, nothing to rewrite");
+        if !plan.rejected_overlaps.is_empty() {
+            eprintln!("[rewrite] no non-overlapping edits applied");
+        } else {
+            eprintln!("[rewrite] no matches found, nothing to rewrite");
+        }
         return Ok(());
     }
 
     if args.diff {
-        if plan.edits.is_empty() {
-            eprintln!("[rewrite] no non-overlapping matches found, nothing to diff");
-            return Ok(());
-        }
         let diff = plan.generate_diff()?;
         if args.json {
             let payload = BatchRewriteDiffJson {
@@ -1284,15 +1298,11 @@ pub(crate) fn handle_ast_batch_rewrite(
     }
 
     let files_written = AstBackend::apply_batch_rewrites(&plan)?;
-    if plan.edits.is_empty() {
-        eprintln!("[rewrite] no non-overlapping edits applied");
-    } else {
-        eprintln!(
-            "[rewrite] applied {} edit(s) across {} file(s)",
-            plan.edits.len(),
-            files_written
-        );
-    }
+    eprintln!(
+        "[rewrite] applied {} edit(s) across {} file(s)",
+        plan.edits.len(),
+        files_written
+    );
 
     Ok(())
 }
@@ -1310,7 +1320,7 @@ pub(crate) fn handle_ast_batch_rewrite_apply(
     let plan = backend.plan_batch_rewrites(&config.rewrites, path)?;
     let plan = filter_batch_rewrite_plan(&plan, args)?;
 
-    if plan.edits.is_empty() && plan.rejected_overlaps.is_empty() {
+    if plan.edits.is_empty() {
         if args.json {
             let payload = BatchApplyVerifyJson {
                 version: plan.version,
@@ -1325,6 +1335,12 @@ pub(crate) fn handle_ast_batch_rewrite_apply(
                 rollback: None,
             };
             println!("{}", serde_json::to_string_pretty(&payload)?);
+        } else if !plan.rejected_overlaps.is_empty() {
+            eprintln!(
+                "[rewrite] {} overlapping edit(s) rejected",
+                plan.rejected_overlaps.len()
+            );
+            eprintln!("[rewrite] no non-overlapping edits applied");
         } else {
             eprintln!("[rewrite] no matches found, nothing to rewrite");
         }
@@ -1380,11 +1396,7 @@ pub(crate) fn handle_ast_batch_rewrite_apply(
     }
 
     if !args.json {
-        if plan.edits.is_empty() {
-            eprintln!("[rewrite] no non-overlapping edits applied");
-        } else {
-            eprintln!("[rewrite] applied {} edit(s)", plan.edits.len());
-        }
+        eprintln!("[rewrite] applied {} edit(s)", plan.edits.len());
     }
 
     let verification = verify_applied_edits(config.verify || args.verify, args.json, || {
