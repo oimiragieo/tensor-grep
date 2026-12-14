@@ -175,8 +175,8 @@ def test_c3_b3_r6_f1_copied_package_receiver_pre_overwrite_and_escape_fail_close
         "consumer.py": (
             "import pkg\n"
             "x = pkg\n"
-            "other_fn = pkg.other\n"
             "import pkg.child\n"
+            "other_fn = pkg.other\n"
             "val_real = x.child.widget()\n"
             "val_alias = x.q.widget() + other_fn()\n"
         ),
@@ -191,7 +191,7 @@ def test_c3_b3_r6_f1_copied_package_receiver_pre_overwrite_and_escape_fail_close
     applied = _apply_edits(edit, lsp_pos, tmp_path / "pos_lsp")
     assert (
         applied["consumer.py"]
-        == "import pkg\nx = pkg\nother_fn = pkg.other\nimport pkg.child\nval_real = x.child.widget()\nval_alias = x.q.renewed() + other_fn()\n"
+        == "import pkg\nx = pkg\nimport pkg.child\nother_fn = pkg.other\nval_real = x.child.widget()\nval_alias = x.q.renewed() + other_fn()\n"
     )
     _run_python_check(
         tmp_path / "pos_exec",
@@ -375,8 +375,8 @@ def test_c3_b3_r7_root_to_deep_receiver_alias_chain_and_escape_before_overwrite(
         "import pkg.sub\n"
         "x = pkg\n"
         "y = x.sub\n"
-        "sib = x.other() + y.other()\n"
         "import pkg.sub.q\n"
+        "sib = x.other() + y.other()\n"
         "val_real = y.q.widget()\n"
         "val_keep = y.keep.widget()\n"
     )
@@ -432,4 +432,84 @@ def test_c3_b3_r7_root_to_deep_receiver_alias_chain_and_escape_before_overwrite(
     assert (
         _apply_edits(cond_post_edit, cond_post_lsp, tmp_path / "cond_from_post_lsp")["consumer.py"]
         == from_post_cons
+    )
+
+
+def test_c3_b3_r8_sibling_call_before_overwrite_and_from_import_overwrite_conflict_fail_closed(
+    tmp_path: Path,
+) -> None:
+    prov_src = "def widget(): return 1\n"
+    pkg_init = "def other(): return sub\n"
+    sub_init = "import provider as q\nimport provider as keep\nother = lambda: 77\n"
+    q_def = "def widget(): return 2\n"
+    q_lam = "widget = lambda: 2\n"
+
+    fail_cases = (
+        (
+            "chained_sibling_call_pre_ow",
+            "import pkg.sub\nx = pkg\nvalue = x.other().q.widget()\nimport pkg.sub.q\n",
+        ),
+        (
+            "stored_sibling_call_pre_ow",
+            "import pkg.sub\nx = pkg\ny = x.other()\nvalue = y.q.widget()\nimport pkg.sub.q\n",
+        ),
+        (
+            "from_import_after_ow",
+            "import pkg.sub.q\nfrom pkg.sub import q\nvalue = q.widget()\n",
+        ),
+        (
+            "from_import_before_ow",
+            "from pkg.sub import q\nimport pkg.sub.q\nvalue = q.widget()\n",
+        ),
+    )
+    for label, cons_src in fail_cases:
+        files = {
+            "provider.py": prov_src,
+            "pkg/__init__.py": pkg_init,
+            "pkg/sub/__init__.py": sub_init,
+            "pkg/sub/q.py": q_def,
+            "consumer.py": cons_src,
+        }
+        assert _direct_plan(tmp_path / f"{label}_plan", files) is None, label
+        assert (
+            _rename_raw(
+                tmp_path / f"{label}_lsp",
+                {**files, "pkg/sub/q.py": q_lam},
+                ("provider.py", 0, 4),
+                "renewed",
+            )
+            is None
+        ), label
+
+    pos_cons = (
+        "import pkg.sub\n"
+        "x = pkg\n"
+        "y = x.sub\n"
+        "import pkg.sub.q\n"
+        "sib = x.other() + y.other()\n"
+        "val_real = y.q.widget()\n"
+        "val_keep = y.keep.widget()\n"
+    )
+    pos_files = {
+        "provider.py": prov_src,
+        "pkg/__init__.py": "other = lambda: 99\n",
+        "pkg/sub/__init__.py": sub_init,
+        "pkg/sub/q.py": q_def,
+        "consumer.py": pos_cons,
+    }
+    pos_plan = _direct_plan(tmp_path / "r8_pos_plan", pos_files)
+    assert pos_plan is not None
+    pos_cons_key = lsp_rename_spans.doc_key((tmp_path / "r8_pos_plan" / "consumer.py").resolve())
+    assert set(pos_plan.spans_by_file[pos_cons_key]) == {6}
+    pos_lsp = {**pos_files, "pkg/sub/q.py": q_lam}
+    pos_edit = _rename_raw(tmp_path / "r8_pos_lsp", pos_lsp, ("provider.py", 0, 4), "renewed")
+    assert pos_edit is not None
+    pos_applied = _apply_edits(pos_edit, pos_lsp, tmp_path / "r8_pos_lsp")
+    assert pos_applied["consumer.py"] == pos_cons.replace(
+        "val_keep = y.keep.widget()", "val_keep = y.keep.renewed()"
+    )
+    _run_python_check(
+        tmp_path / "r8_pos_exec",
+        pos_applied,
+        "import consumer; assert consumer.sib == 176 and consumer.val_real == 2 and consumer.val_keep == 1",
     )

@@ -353,6 +353,11 @@ def _analyze_import_from(
             ):
                 return False
         is_exported_alias = alias.name in exp_aliases.get(resolved_mod, ())
+        if is_exported_alias and (
+            alias.name in direct_ow.get(resolved_mod, ())
+            or alias.name in cond_ow.get(resolved_mod, ())
+        ):
+            return False
         kept_submod_exports: list[str] = []
         for exp_name in exp_aliases.get(imported_mod, ()):
             status = _submodule_overwrite_status(
@@ -1001,8 +1006,15 @@ def _expand_exported_module_aliases(
                             continue
                         bound = alias.asname if alias.asname is not None else alias.name
                         submod = f"{resolved_mod}.{alias.name}" if resolved_mod else alias.name
+                        has_alias_ow = alias.name in direct_ow.get(
+                            resolved_mod, ()
+                        ) or alias.name in cond_ow.get(resolved_mod, ())
                         if alias.name in exported.get(resolved_mod, ()):
-                            changed |= mark_alias(pdoc.origin_modules, bound, clean_name(bound))
+                            changed |= mark_alias(
+                                pdoc.origin_modules,
+                                bound,
+                                clean_name(bound) and not has_alias_ow,
+                            )
                         if alias.name in conditional.get(resolved_mod, ()):
                             changed |= mark_alias(pdoc.origin_modules, bound, False)
                         if submod in export_modules:

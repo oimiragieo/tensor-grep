@@ -90,38 +90,43 @@ def _add_tracked_target(
         tracked_prefixes.add(target_path[:k])
 
 
-def _stmt_uses_or_escapes_target(
+def _is_allowlisted_pre_overwrite_stmt(
+    idx: int,
     stmt: ast.stmt,
     tracked_targets: set[tuple[str, ...]],
     tracked_prefixes: set[tuple[str, ...]],
-    tracked_copy_rhs_ids: set[int],
 ) -> bool:
-    stack: list[ast.AST] = [stmt]
-    while stack:
-        node = stack.pop()
-        if isinstance(node, ast.Attribute):
-            path = _attribute_path(node)
-            if path is not None:
-                if path in tracked_targets:
-                    return True
-                if path in tracked_prefixes:
-                    if id(node) not in tracked_copy_rhs_ids:
-                        return True
-                    continue
-                if len(path) >= 2 and path[:-1] in tracked_prefixes:
-                    continue
-            stack.append(node.value)
-            continue
-        if isinstance(node, ast.Name):
-            if (
-                isinstance(node.ctx, ast.Load)
-                and (node.id,) in tracked_prefixes
-                and id(node) not in tracked_copy_rhs_ids
-            ):
-                return True
-            continue
-        stack.extend(ast.iter_child_nodes(node))
-    return False
+    if (
+        idx == 0
+        and isinstance(stmt, ast.Expr)
+        and isinstance(stmt.value, ast.Constant)
+        and isinstance(stmt.value.value, str)
+    ):
+        return True
+    if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+        return True
+    names, value = _simple_direct_assign(stmt)
+    if not names or value is None:
+        return False
+    if isinstance(stmt, ast.AnnAssign) and not (
+        isinstance(stmt.annotation, ast.Constant)
+        or (isinstance(stmt.annotation, ast.Name) and (stmt.annotation.id,) not in tracked_prefixes)
+    ):
+        return False
+    rhs_path = _expr_path(value)
+    if rhs_path is None or rhs_path not in tracked_prefixes:
+        return False
+    matched = [
+        tp for tp in tracked_targets if len(tp) > len(rhs_path) and tp[: len(rhs_path)] == rhs_path
+    ]
+    for t_name in names:
+        for tp in matched:
+            _add_tracked_target(
+                (t_name, *tp[len(rhs_path) :]),
+                tracked_targets,
+                tracked_prefixes,
+            )
+    return True
 
 
 def _path_used_before_stmt(
@@ -134,30 +139,10 @@ def _path_used_before_stmt(
     tracked_targets: set[tuple[str, ...]] = set()
     tracked_prefixes: set[tuple[str, ...]] = set()
     _add_tracked_target(attr_path, tracked_targets, tracked_prefixes)
-    tracked_copy_rhs_ids: set[int] = set()
-    for stmt in tree.body[:stmt_idx]:
-        names, value = _simple_direct_assign(stmt)
-        if names and value is not None:
-            rhs_path = _expr_path(value)
-            if rhs_path is not None and rhs_path in tracked_prefixes:
-                matched = [
-                    tp
-                    for tp in tracked_targets
-                    if len(tp) > len(rhs_path) and tp[: len(rhs_path)] == rhs_path
-                ]
-                for t_name in names:
-                    for tp in matched:
-                        _add_tracked_target(
-                            (t_name, *tp[len(rhs_path) :]),
-                            tracked_targets,
-                            tracked_prefixes,
-                        )
-                tracked_copy_rhs_ids.add(id(value))
-        if _stmt_uses_or_escapes_target(
-            stmt, tracked_targets, tracked_prefixes, tracked_copy_rhs_ids
-        ):
-            return True
-    return False
+    return any(
+        not _is_allowlisted_pre_overwrite_stmt(idx, stmt, tracked_targets, tracked_prefixes)
+        for idx, stmt in enumerate(tree.body[:stmt_idx])
+    )
 
 
 def _submodule_overwrite_status(
