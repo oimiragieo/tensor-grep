@@ -590,3 +590,154 @@ def test_doctor_stale_managed_bridges_ignores_unmanaged_path_and_flags_prereleas
         )
         == []
     )
+
+
+def test_doctor_resident_worker_status_parses_json_endpoint_and_hides_private_fields(
+    tmp_path: Path,
+) -> None:
+    import json
+    import socket
+
+    ast_dir = tmp_path / ".tg_cache" / "ast"
+    ast_dir.mkdir(parents=True)
+    port_file = ast_dir / "worker_port.txt"
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        actual_port = srv.getsockname()[1]
+        port_file.write_text(
+            json.dumps({
+                "port": actual_port,
+                "token": "supersecret-token-value",
+                "pid": 12345,
+                "repo_root": "/tmp/x",
+            }),
+            encoding="utf-8",
+        )
+
+        status = doctor_report._doctor_resident_worker_status(str(tmp_path))
+
+    assert status == {"port_file_exists": True, "port": actual_port, "responding": True}
+    serialized = json.dumps(status)
+    for forbidden in ("supersecret-token-value", "token", "pid", "repo_root"):
+        assert forbidden not in serialized
+
+
+def test_doctor_resident_worker_status_keeps_legacy_integer_port_compat(
+    tmp_path: Path,
+) -> None:
+    import socket
+
+    ast_dir = tmp_path / ".tg_cache" / "ast"
+    ast_dir.mkdir(parents=True)
+    port_file = ast_dir / "worker_port.txt"
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        actual_port = srv.getsockname()[1]
+        port_file.write_text(f"{actual_port}\n", encoding="utf-8")
+
+        status = doctor_report._doctor_resident_worker_status(str(tmp_path))
+
+    assert status == {"port_file_exists": True, "port": actual_port, "responding": True}
+
+
+def test_doctor_resident_worker_status_rejects_invalid_port_bool_oversized_and_non_integer(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import json
+    import socket
+
+    ast_dir = tmp_path / ".tg_cache" / "ast"
+    ast_dir.mkdir(parents=True)
+    port_file = ast_dir / "worker_port.txt"
+
+    socket_calls: list[tuple[tuple, dict]] = []
+
+    def _forbid_socket(*args, **kwargs):
+        socket_calls.append((args, kwargs))
+        raise RuntimeError("socket.socket should not be called for invalid port files")
+
+    monkeypatch.setattr(socket, "socket", _forbid_socket)
+
+    invalid_payloads = [
+        json.dumps({"port": True}),
+        json.dumps({"port": 0}),
+        json.dumps({"port": 70000}),
+        json.dumps({"port": "8080"}),
+        "0\n",
+        "70000\n",
+        "1_000\n",
+        json.dumps({"port": 8080, "pad": "x" * 4100}),
+    ]
+    for raw in invalid_payloads:
+        port_file.write_text(raw, encoding="utf-8")
+        status = doctor_report._doctor_resident_worker_status(str(tmp_path))
+        assert status == {"port_file_exists": True, "port": None, "responding": False}
+        assert socket_calls == []
+
+
+def test_doctor_resident_worker_status_rejects_symlink_port_file(
+    tmp_path: Path,
+) -> None:
+    import json
+    import os
+    import socket
+
+    import pytest
+
+    repo_root = tmp_path / "repo"
+    ast_dir = repo_root / ".tg_cache" / "ast"
+    ast_dir.mkdir(parents=True)
+    outside = tmp_path / "outside_port.txt"
+    port_file = ast_dir / "worker_port.txt"
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        actual_port = srv.getsockname()[1]
+        outside.write_text(json.dumps({"port": actual_port}), encoding="utf-8")
+        try:
+            os.symlink(outside, port_file)
+        except OSError as exc:
+            pytest.skip(f"symlink creation unavailable on this host: {exc}")
+
+        status = doctor_report._doctor_resident_worker_status(str(repo_root))
+
+    assert status == {"port_file_exists": True, "port": None, "responding": False}
+
+
+def test_read_resident_worker_port_uses_read_confined_4096_limit(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import json
+
+    from tensor_grep.cli import doctor_ast
+    from tensor_grep.io import confined
+
+    repo_root = tmp_path / "repo"
+    ast_dir = repo_root / ".tg_cache" / "ast"
+    ast_dir.mkdir(parents=True)
+    port_file = ast_dir / "worker_port.txt"
+    port_file.write_text(json.dumps({"port": 9123}), encoding="utf-8")
+
+    calls: list[tuple[Path, Path, int]] = []
+    real_read_confined = confined.read_confined
+
+    def _spy_read_confined(root: Path, path: Path, limit: int, **kwargs):
+        calls.append((root, path, limit))
+        return real_read_confined(root, path, limit, **kwargs)
+
+    monkeypatch.setattr(confined, "read_confined", _spy_read_confined)
+
+    assert doctor_ast.read_resident_worker_port(repo_root, port_file) == 9123
+    assert calls == [(repo_root, port_file, 4096)]
+
+    def _refuse_confined(_root: Path, _path: Path, _limit: int, **_kwargs):
+        raise OSError("confined path refuses linked leaf")
+
+    monkeypatch.setattr(confined, "read_confined", _refuse_confined)
+    status = doctor_report._doctor_resident_worker_status(str(repo_root))
+    assert status == {"port_file_exists": True, "port": None, "responding": False}

@@ -1464,7 +1464,9 @@ def _doctor_resident_worker_status(path: str) -> dict[str, Any]:
     if port_file.exists():
         status["port_file_exists"] = True
         try:
-            port = int(port_file.read_text(encoding="utf-8").strip())
+            from tensor_grep.cli.doctor_ast import read_resident_worker_port
+
+            port = read_resident_worker_port(root, port_file)
             status["port"] = port
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
                 s.settimeout(0.1)
