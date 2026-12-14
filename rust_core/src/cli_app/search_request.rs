@@ -1207,6 +1207,7 @@ pub(crate) fn native_search_config_for_positional(
 ) -> NativeSearchConfig {
     NativeSearchConfig {
         pattern: pattern.to_string(),
+        patterns: vec![pattern.to_string()],
         paths: paths.iter().map(PathBuf::from).collect(),
         routing_backend: decision.routing_backend(),
         routing_reason: decision.reason,
@@ -1245,6 +1246,11 @@ pub(crate) fn native_search_config_for_command(
 ) -> NativeSearchConfig {
     NativeSearchConfig {
         pattern: pattern.to_string(),
+        patterns: if args.regexp.is_empty() {
+            vec![pattern.to_string()]
+        } else {
+            args.regexp.clone()
+        },
         paths: paths.iter().map(PathBuf::from).collect(),
         routing_backend: decision.routing_backend(),
         routing_reason: decision.reason,
@@ -1296,6 +1302,11 @@ pub(crate) fn native_search_config_for_gpu_params(
 ) -> NativeSearchConfig {
     NativeSearchConfig {
         pattern: pattern.to_string(),
+        patterns: if params.patterns.is_empty() {
+            vec![pattern.to_string()]
+        } else {
+            params.patterns.to_vec()
+        },
         paths: vec![PathBuf::from(params.path)],
         routing_backend: decision.routing_backend(),
         routing_reason: decision.reason,

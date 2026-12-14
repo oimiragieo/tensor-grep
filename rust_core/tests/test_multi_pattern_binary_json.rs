@@ -253,3 +253,200 @@ fn multi_pattern_replace_cli_json_and_ndjson_keep_pattern_metadata() {
         assert_eq!(matches[1]["pattern_text"], "super");
     }
 }
+
+#[test]
+fn test_native_multi_pattern_plain_text_reports_binary_match_and_exits_zero() {
+    let dir = tempdir().unwrap();
+    let binary_path = dir.path().join("binary.bin");
+    fs::write(
+        &binary_path,
+        b"MZ\x00\x00This program cannot be run in DOS mode\0",
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_tg"))
+        .args(["search", "--cpu", "-e", "This program", "-e", "nevermatch"])
+        .arg(&binary_path)
+        .env("TG_DISABLE_RG", "1")
+        .output()
+        .unwrap();
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "expected exit 0, got {:?}\nstdout={stdout}\nstderr={stderr}",
+        output.status.code()
+    );
+    assert!(
+        stdout.contains("binary file matches"),
+        "expected binary match notice in stdout, got: {stdout}"
+    );
+}
+
+#[test]
+fn test_native_multi_pattern_preserves_after_context_only_matching_and_multi_file_prefix() {
+    let dir = tempdir().unwrap();
+    let ctx_path = dir.path().join("ctx.txt");
+    fs::write(
+        &ctx_path,
+        "alpha hit\ncontext_one\nother\nbeta hit\ncontext_two\n",
+    )
+    .unwrap();
+
+    let ctx_out = Command::new(env!("CARGO_BIN_EXE_tg"))
+        .args(["search", "--cpu", "-A", "1", "-e", "alpha", "-e", "beta"])
+        .arg(&ctx_path)
+        .env("TG_DISABLE_RG", "1")
+        .output()
+        .unwrap();
+    let ctx_stdout = String::from_utf8_lossy(&ctx_out.stdout);
+    assert_eq!(
+        ctx_out.status.code(),
+        Some(0),
+        "-A 1 failed: stdout={ctx_stdout}\nstderr={}",
+        String::from_utf8_lossy(&ctx_out.stderr)
+    );
+    assert!(
+        ctx_stdout.contains("context_one") && ctx_stdout.contains("context_two"),
+        "expected following context lines in stdout, got:\n{ctx_stdout}"
+    );
+
+    let only_path = dir.path().join("only.txt");
+    fs::write(&only_path, "prefix alpha middle beta suffix\n").unwrap();
+    let only_out = Command::new(env!("CARGO_BIN_EXE_tg"))
+        .args(["search", "--cpu", "-o", "-e", "alpha", "-e", "beta"])
+        .arg(&only_path)
+        .env("TG_DISABLE_RG", "1")
+        .output()
+        .unwrap();
+    let only_stdout = String::from_utf8_lossy(&only_out.stdout);
+    assert_eq!(
+        only_out.status.code(),
+        Some(0),
+        "-o failed: stdout={only_stdout}\nstderr={}",
+        String::from_utf8_lossy(&only_out.stderr)
+    );
+    let only_lines: Vec<&str> = only_stdout.lines().map(str::trim).collect();
+    assert_eq!(
+        only_lines,
+        vec!["alpha", "beta"],
+        "expected only matched tokens, got:\n{only_stdout}"
+    );
+
+    let file1 = dir.path().join("file1.txt");
+    let file2 = dir.path().join("file2.txt");
+    fs::write(&file1, "alpha\n").unwrap();
+    fs::write(&file2, "other\n").unwrap();
+
+    let multi_out = Command::new(env!("CARGO_BIN_EXE_tg"))
+        .args(["search", "--cpu", "-e", "alpha", "-e", "beta"])
+        .arg(&file1)
+        .arg(&file2)
+        .env("TG_DISABLE_RG", "1")
+        .output()
+        .unwrap();
+    let multi_stdout = String::from_utf8_lossy(&multi_out.stdout);
+    assert_eq!(
+        multi_out.status.code(),
+        Some(0),
+        "multi-file plain failed: stdout={multi_stdout}\nstderr={}",
+        String::from_utf8_lossy(&multi_out.stderr)
+    );
+    let expected_prefix = format!("{}:", file1.display());
+    assert!(
+        multi_stdout.contains(&expected_prefix),
+        "expected filename prefix {expected_prefix:?}, got:\n{multi_stdout}"
+    );
+
+    let count_out = Command::new(env!("CARGO_BIN_EXE_tg"))
+        .args(["search", "--cpu", "-c", "-e", "alpha", "-e", "beta"])
+        .arg(&file1)
+        .arg(&file2)
+        .env("TG_DISABLE_RG", "1")
+        .output()
+        .unwrap();
+    let count_stdout = String::from_utf8_lossy(&count_out.stdout);
+    assert_eq!(
+        count_out.status.code(),
+        Some(0),
+        "multi-file -c failed: stdout={count_stdout}\nstderr={}",
+        String::from_utf8_lossy(&count_out.stderr)
+    );
+    let expected_count_line = format!("{}:1", file1.display());
+    let count_lines: Vec<&str> = count_stdout.lines().map(str::trim).collect();
+    assert!(
+        count_lines.contains(&expected_count_line.as_str()),
+        "expected {expected_count_line:?} in count output, got:\n{count_stdout}"
+    );
+    assert!(
+        !count_lines.contains(&"1"),
+        "unexpected bare count '1' in count output:\n{count_stdout}"
+    );
+}
+
+#[test]
+fn test_native_multi_pattern_json_still_emits_pattern_id_and_binary_count() {
+    let dir = tempdir().unwrap();
+    let text_path = dir.path().join("text.txt");
+    let binary_path = dir.path().join("binary.bin");
+    fs::write(&text_path, "alpha\nbeta\n").unwrap();
+    fs::write(&binary_path, b"\0alpha\0").unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_tg"))
+        .args(["search", "--cpu", "--json", "-e", "alpha", "-e", "beta"])
+        .arg(dir.path())
+        .env("TG_DISABLE_RG", "1")
+        .output()
+        .unwrap();
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let payload: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(payload["binary_match_files"], 1);
+    let matches = payload["matches"].as_array().unwrap();
+    assert_eq!(matches.len(), 2);
+    assert_eq!(matches[0]["line"], 1);
+    assert_eq!(matches[0]["pattern_id"], 0);
+    assert_eq!(matches[0]["pattern_text"], "alpha");
+    assert_eq!(matches[1]["line"], 2);
+    assert_eq!(matches[1]["pattern_id"], 1);
+    assert_eq!(matches[1]["pattern_text"], "beta");
+}
+
+#[test]
+fn test_native_multi_pattern_plain_text_stdin_and_fixed_strings() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tg"))
+        .args(["search", "--cpu", "-F", "-e", "a.b", "-e", "c+d"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("TG_DISABLE_RG", "1")
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"axb\na.b\nccc\nc+d\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdin -F multi-pattern failed: stdout={stdout}\nstderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let lines: Vec<&str> = stdout.lines().map(str::trim).collect();
+    assert_eq!(lines, vec!["a.b", "c+d"]);
+}

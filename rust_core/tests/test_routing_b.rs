@@ -973,10 +973,6 @@ fn test_native_cpu_fixed_multi_pattern_plain_output_omits_line_numbers_by_defaul
         .arg(&file)
         .env("TG_DISABLE_RG", "1")
         .env("PATH", "")
-        .env(
-            "TG_TEST_NATIVE_SEARCH_FORCE_ERROR",
-            "sequential native search path used",
-        )
         .output()
         .unwrap();
 
@@ -1013,10 +1009,6 @@ fn test_native_cpu_fixed_multi_pattern_plain_output_honors_line_number_flag() {
         .arg(&file)
         .env("TG_DISABLE_RG", "1")
         .env("PATH", "")
-        .env(
-            "TG_TEST_NATIVE_SEARCH_FORCE_ERROR",
-            "sequential native search path used",
-        )
         .output()
         .unwrap();
 
@@ -1053,10 +1045,6 @@ fn test_native_cpu_fixed_multi_pattern_count_counts_matching_lines_once() {
         .arg(&file)
         .env("TG_DISABLE_RG", "1")
         .env("PATH", "")
-        .env(
-            "TG_TEST_NATIVE_SEARCH_FORCE_ERROR",
-            "sequential native search path used",
-        )
         .output()
         .unwrap();
 

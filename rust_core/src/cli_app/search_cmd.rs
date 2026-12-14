@@ -188,6 +188,7 @@ pub(crate) struct NativeSearchOutputOptions<'a> {
     pub(crate) decision: RoutingDecision,
     pub(crate) query: &'a str,
     pub(crate) path: &'a str,
+    pub(crate) input_path_count: usize,
     pub(crate) requested_gpu_device_ids: &'a [i32],
     pub(crate) json: bool,
     pub(crate) ndjson: bool,
@@ -230,9 +231,14 @@ pub(crate) fn emit_multi_pattern_native_results(
             (binary_matches > 0).then_some(binary_matches),
         )?;
     } else if options.count {
-        emit_count_search_matches(options.path, &matches)?;
+        emit_count_search_matches(options.path, &matches, options.input_path_count > 1)?;
     } else {
-        emit_plain_search_matches_with_line_number(options.path, &matches, options.line_number)?;
+        emit_plain_search_matches_with_line_number(
+            options.path,
+            &matches,
+            options.line_number,
+            options.input_path_count > 1,
+        )?;
     }
 
     // Task 276 task 6 (exit-code parity). Checked BEFORE the no-match branch, in the SAME order
@@ -779,7 +785,7 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
                 .allow_rg_fallback
                 .then(|| command_ripgrep_args(&args, &request));
 
-            if request.patterns.len() > 1 {
+            if request.patterns.len() > 1 && structured_output {
                 let (matches, incomplete_paths, binary_match_files) =
                     match collect_native_multi_pattern_matches(
                         &request.patterns,
@@ -802,6 +808,7 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
                         decision,
                         query: &query,
                         path: &path_display,
+                        input_path_count: request.paths.len(),
                         requested_gpu_device_ids: &[],
                         json: args.json,
                         ndjson: args.ndjson,
@@ -1193,7 +1200,7 @@ pub(crate) fn run_index_query(
         // rg-compat target); the native CPU engine's separate grep-style zero-count emission is its
         // own pre-existing divergence, deliberately not replicated on the index fast path.
         if !matches.is_empty() || binary_matches.is_empty() {
-            emit_count_search_matches(request.primary_path(), &matches)?;
+            emit_count_search_matches(request.primary_path(), &matches, false)?;
         }
         // fold-in (a): rg exit-parity. `rg -c` (and the native CPU / multi-pattern engines) exit 1
         // on zero matches; run_index_query never did, so `--index --count` on a no-match query
@@ -1215,6 +1222,7 @@ pub(crate) fn run_index_query(
         request.primary_path(),
         &matches,
         args.line_number && !args.no_line_number,
+        false,
     )?;
 
     // fold-in (a): see the --count arm above for why this matches native/GPU exit-parity.

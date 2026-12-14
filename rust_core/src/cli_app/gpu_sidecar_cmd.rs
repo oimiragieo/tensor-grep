@@ -275,7 +275,7 @@ pub(crate) fn handle_gpu_unavailable_cpu_fallback(
     if cpu_config.verbose {
         emit_verbose_metadata(decision);
     }
-    if params.patterns.len() > 1 {
+    if params.patterns.len() > 1 && (params.json || params.ndjson) {
         let (matches, incomplete_paths, binary_match_files) =
             collect_native_multi_pattern_matches(params.patterns, cpu_config)?;
         return emit_multi_pattern_native_results(
@@ -283,6 +283,7 @@ pub(crate) fn handle_gpu_unavailable_cpu_fallback(
                 decision,
                 query: params.query,
                 path: params.path,
+                input_path_count: 1,
                 requested_gpu_device_ids: params.gpu_device_ids,
                 json: params.json,
                 ndjson: params.ndjson,
@@ -797,7 +798,7 @@ pub(crate) fn handle_auto_gpu_search(
                             cpu_fallback_config.json || cpu_fallback_config.ndjson,
                         ));
                     }
-                    if params.patterns.len() > 1 {
+                    if params.patterns.len() > 1 && (params.json || params.ndjson) {
                         let (matches, incomplete_paths, binary_match_files) =
                             collect_native_multi_pattern_matches(
                                 params.patterns,
@@ -811,6 +812,7 @@ pub(crate) fn handle_auto_gpu_search(
                                 ),
                                 query: params.query,
                                 path: params.path,
+                                input_path_count: 1,
                                 requested_gpu_device_ids: params.gpu_device_ids,
                                 json: params.json,
                                 ndjson: params.ndjson,
@@ -976,7 +978,7 @@ pub(crate) fn handle_gpu_native_search(params: GpuSearchParams<'_>) -> anyhow::R
                     if cpu_config.verbose {
                         emit_verbose_metadata(fallback_decision);
                     }
-                    if params.patterns.len() > 1 {
+                    if params.patterns.len() > 1 && (params.json || params.ndjson) {
                         let (matches, incomplete_paths, binary_match_files) =
                             collect_native_multi_pattern_matches(params.patterns, cpu_config)?;
                         return emit_multi_pattern_native_results(
@@ -984,6 +986,7 @@ pub(crate) fn handle_gpu_native_search(params: GpuSearchParams<'_>) -> anyhow::R
                                 decision: fallback_decision,
                                 query: params.query,
                                 path: params.path,
+                                input_path_count: 1,
                                 requested_gpu_device_ids: params.gpu_device_ids,
                                 json: params.json,
                                 ndjson: params.ndjson,

@@ -209,19 +209,29 @@ pub(crate) fn unique_line_matches(matches: &[SearchMatchJson]) -> Vec<SearchMatc
 /// `Ok(())` quietly; any OTHER write failure (disk full, I/O error) is a real error and is
 /// propagated rather than silently swallowed. `emit_count_search_matches` below applies the
 /// identical rule, so the two plain-text emitters no longer disagree on write-failure behavior.
+fn should_emit_with_filename(
+    path: &str,
+    unique: &[SearchMatchJson],
+    force_with_filename: bool,
+) -> bool {
+    force_with_filename
+        || unique
+            .iter()
+            .map(|matched| matched.file.as_str())
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            > 1
+        || Path::new(path).is_dir()
+}
+
 pub(crate) fn emit_plain_search_matches_with_line_number(
     path: &str,
     matches: &[SearchMatchJson],
     line_number: bool,
+    force_with_filename: bool,
 ) -> anyhow::Result<()> {
     let unique = unique_line_matches(matches);
-    let with_filename = unique
-        .iter()
-        .map(|matched| matched.file.as_str())
-        .collect::<std::collections::BTreeSet<_>>()
-        .len()
-        > 1
-        || Path::new(path).is_dir();
+    let with_filename = should_emit_with_filename(path, &unique, force_with_filename);
     let stdout = io::stdout();
     let mut stdout = stdout.lock();
     for matched in unique {
@@ -258,15 +268,10 @@ pub(crate) fn emit_plain_search_matches_with_line_number(
 pub(crate) fn emit_count_search_matches(
     path: &str,
     matches: &[SearchMatchJson],
+    force_with_filename: bool,
 ) -> anyhow::Result<()> {
     let unique = unique_line_matches(matches);
-    let with_filename = unique
-        .iter()
-        .map(|matched| matched.file.as_str())
-        .collect::<std::collections::BTreeSet<_>>()
-        .len()
-        > 1
-        || Path::new(path).is_dir();
+    let with_filename = should_emit_with_filename(path, &unique, force_with_filename);
     let mut counts = std::collections::BTreeMap::<String, usize>::new();
     for matched in unique {
         *counts.entry(matched.file).or_default() += 1;
@@ -377,7 +382,7 @@ pub(crate) fn emit_gpu_native_plain_results(
     // (`GpuSearchParams::line_number` was ALSO hardcoded at every construction site until this
     // same fix). Thread the real, derived value through instead.
     let matches = gpu_native_match_json_entries(stats);
-    emit_plain_search_matches_with_line_number(params.path, &matches, params.line_number)
+    emit_plain_search_matches_with_line_number(params.path, &matches, params.line_number, false)
 }
 
 #[cfg(feature = "cuda")]
@@ -386,7 +391,7 @@ pub(crate) fn emit_gpu_native_count_results(
     stats: &GpuNativeSearchStats,
 ) -> anyhow::Result<()> {
     let matches = gpu_native_match_json_entries(stats);
-    emit_count_search_matches(params.path, &matches)
+    emit_count_search_matches(params.path, &matches, false)
 }
 
 #[cfg(feature = "cuda")]
@@ -646,4 +651,34 @@ pub(crate) fn emit_verbose_metadata(decision: RoutingDecision) {
         decision.reason,
         decision.sidecar_used()
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_emit_with_filename_honors_force_flag_for_single_matching_file() {
+        let single_match = vec![SearchMatchJson {
+            file: "file1.txt".to_string(),
+            line: 1,
+            text: Some("alpha".to_string()),
+            bytes: None,
+            raw: b"alpha".to_vec(),
+            range: None,
+            meta_variables: None,
+            pattern_id: None,
+            pattern_text: None,
+        }];
+        assert!(!should_emit_with_filename(
+            "file1.txt",
+            &single_match,
+            false
+        ));
+        assert!(should_emit_with_filename(
+            "file1.txt file2.txt",
+            &single_match,
+            true
+        ));
+    }
 }
