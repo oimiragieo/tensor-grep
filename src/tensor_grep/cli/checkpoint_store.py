@@ -316,6 +316,7 @@ class CheckpointLatestResult:
     checkpoint_id: str
     root: str
     mode: str
+    target_path: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1044,15 +1045,16 @@ def discover_cached_checkpoint_scopes(path: str = ".") -> list[CheckpointScopeRe
 
 def resolve_latest_checkpoint(path: str = ".") -> CheckpointLatestResult:
     scope = describe_checkpoint_scope(path)
+    resolved = Path(path).expanduser().resolve()
     if scope.checkpoints:
         record = scope.checkpoints[0]
         return CheckpointLatestResult(
             checkpoint_id=record.checkpoint_id,
             root=scope.root,
             mode=scope.mode,
+            target_path=str(resolved),
         )
 
-    resolved = Path(path).expanduser().resolve()
     search_root = resolved if resolved.is_dir() else resolved.parent
     discovered = [
         child_scope
@@ -1089,6 +1091,7 @@ def resolve_latest_checkpoint(path: str = ".") -> CheckpointLatestResult:
         checkpoint_id=record.checkpoint_id,
         root=child_scope.root,
         mode=child_scope.mode,
+        target_path=child_scope.root,
     )
 
 

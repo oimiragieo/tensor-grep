@@ -1186,3 +1186,72 @@ def test_full_checkpoint_discovery_rebuilds_missing_index_respecting_retention_c
     assert [r.checkpoint_id for r in scopes[0].checkpoints] == [ckpt_2.checkpoint_id]
     assert [r.checkpoint_id for r in checkpoint_store._load_index(root)] == [ckpt_2.checkpoint_id]
     assert checkpoint_store._metadata_path(root, ckpt_1.checkpoint_id).exists()
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is required for git checkpoint tests")
+def test_checkpoint_undo_last_preserves_single_file_scope_in_git_repo(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    readme = repo_dir / "README.md"
+    readme.write_text("original readme\n", encoding="utf-8")
+    _init_git_repo(repo_dir)
+    _git_commit_all(repo_dir, "init")
+
+    runner = CliRunner()
+    create_result = runner.invoke(app, ["checkpoint", "create", str(readme), "--json"])
+    assert create_result.exit_code == 0
+    create_payload = json.loads(create_result.stdout)
+    assert create_payload["mode"] == "filesystem-snapshot"
+    checkpoint_id = create_payload["checkpoint_id"]
+
+    readme.write_text("modified readme\n", encoding="utf-8")
+
+    undo_result = runner.invoke(app, ["checkpoint", "undo", "--last", str(readme), "--json"])
+
+    assert undo_result.exit_code == 0, undo_result.stdout + undo_result.stderr
+    restored = json.loads(undo_result.stdout)
+    assert restored["checkpoint_id"] == checkpoint_id
+    assert restored["mode"] == "filesystem-snapshot"
+    assert readme.read_text(encoding="utf-8") == "original readme\n"
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is required for git checkpoint tests")
+@requires_checkpoint_creation
+def test_checkpoint_undo_still_rejects_genuine_mode_mismatch(tmp_path: Path) -> None:
+    from tensor_grep.cli import checkpoint_store
+
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    readme = repo_dir / "README.md"
+    readme.write_text("original readme\n", encoding="utf-8")
+    _init_git_repo(repo_dir)
+    _git_commit_all(repo_dir, "init")
+
+    file_ckpt = checkpoint_store.create_checkpoint(str(readme))
+    readme.write_text("modified readme\n", encoding="utf-8")
+
+    with pytest.raises(checkpoint_store.CheckpointCorruptError, match="mode"):
+        checkpoint_store.undo_checkpoint(file_ckpt.checkpoint_id, str(repo_dir))
+    assert readme.read_text(encoding="utf-8") == "modified readme\n"
+
+
+def test_checkpoint_undo_last_on_discovered_child_scope(tmp_path: Path) -> None:
+    parent_dir = tmp_path / "workspace"
+    child_dir = parent_dir / "nested" / "app"
+    child_dir.mkdir(parents=True)
+    target = child_dir / "module.py"
+    target.write_text("value = 1\n", encoding="utf-8")
+
+    runner = CliRunner()
+    create_result = runner.invoke(app, ["checkpoint", "create", str(child_dir), "--json"])
+    assert create_result.exit_code == 0
+    checkpoint_id = json.loads(create_result.stdout)["checkpoint_id"]
+
+    target.write_text("value = 2\n", encoding="utf-8")
+    undo_result = runner.invoke(app, ["checkpoint", "undo", "--last", str(parent_dir), "--json"])
+
+    assert undo_result.exit_code == 0
+    restored = json.loads(undo_result.stdout)
+    assert restored["checkpoint_id"] == checkpoint_id
+    assert restored["root"] == str(child_dir.resolve())
+    assert target.read_text(encoding="utf-8") == "value = 1\n"
