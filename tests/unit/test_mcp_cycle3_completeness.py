@@ -1470,15 +1470,31 @@ def test_c3_b4_r3_sanitize_mcp_fallback_reason_fail_closed_allowlist_and_wire(
         "CyBERT inference failed (OSError)",
         "CyBERT model returned invalid logits (ValueError)",
         "CyBERT model returned non-numeric logits (TypeError)",
-        "CyBERT model returned 1D logits; expected 2D array",
-        "CyBERT model returned 2 rows for 3 input lines",
-        "CyBERT model returned 4 classes but 3 labels are configured",
-        "CyBERT model returned non-real numeric logits dtype object",
         "native ripgrep passthrough failed (RuntimeError); limit/sort flags may not be honored by the Python fallback",
         f"native backend failed on {sample} (BackendExecutionError); retried on the CPU backend",
     ]
     for reason in safe_reasons:
         assert sanitize_mcp_fallback_reason(reason) == reason
+
+    for raw_reason, expected_reason in (
+        (
+            "CyBERT model returned 1D logits; expected 2D array",
+            "CyBERT model returned invalid logits shape",
+        ),
+        (
+            "CyBERT model returned 2 rows for 3 input lines",
+            "CyBERT model returned invalid logits shape",
+        ),
+        (
+            "CyBERT model returned 4 classes but 3 labels are configured",
+            "CyBERT model returned invalid logits shape",
+        ),
+        (
+            "CyBERT model returned non-real numeric logits dtype object",
+            "CyBERT model returned non-real numeric logits dtype",
+        ),
+    ):
+        assert sanitize_mcp_fallback_reason(raw_reason) == expected_reason
 
     # 3. End-to-end MCP wire regression for tg_search and tg_query(action="text")
     class _MarkerFreePoisonBackend:
@@ -1526,3 +1542,194 @@ def test_c3_b4_r3_sanitize_mcp_fallback_reason_fail_closed_allowlist_and_wire(
         assert "tenant alpha" not in plain
         assert "sk_live_123456789" not in plain
         assert f"fallback_reason={generic}" in plain
+
+
+def test_c3_b4_r4_sanitize_mcp_fallback_reason_strips_untrusted_captures_and_canonicalizes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensor_grep.cli.mcp_arg_validation import sanitize_mcp_fallback_reason
+
+    confined_file = tmp_path / "app.log"
+    confined_file.write_text("ERROR needle\n", encoding="utf-8")
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+    bypass_cases = [
+        ("CyBERT inference failed (sk_live_123456789)", "CyBERT inference failed"),
+        ("Triton client unavailable (sk_live_123456789)", "Triton client unavailable"),
+        ("CyBERT tokenization failed (sk_live_123456789)", "CyBERT tokenization failed"),
+        (
+            "CyBERT model returned invalid logits (sk_live_123456789)",
+            "CyBERT model returned invalid logits",
+        ),
+        (
+            "CyBERT model returned non-numeric logits (sk_live_123456789)",
+            "CyBERT model returned non-numeric logits",
+        ),
+        (
+            "CyBERT model returned 123456789 rows for 1 input lines",
+            "CyBERT model returned invalid logits shape",
+        ),
+        (
+            "CyBERT model returned 999999999D logits; expected 2D array",
+            "CyBERT model returned invalid logits shape",
+        ),
+        (
+            "CyBERT model returned 123456789 classes but 3 labels are configured",
+            "CyBERT model returned invalid logits shape",
+        ),
+        (
+            "CyBERT model returned non-real numeric logits dtype sk_live_123456789",
+            "CyBERT model returned non-real numeric logits dtype",
+        ),
+        (
+            "native ripgrep passthrough failed (sk_live_123456789); "
+            "limit/sort flags may not be honored by the Python fallback",
+            "native ripgrep passthrough failed; "
+            "limit/sort flags may not be honored by the Python fallback",
+        ),
+        (
+            "native ripgrep passthrough failed (sk_live_123456789: raw detail); "
+            "limit/sort flags may not be honored by the Python fallback",
+            "native ripgrep passthrough failed; "
+            "limit/sort flags may not be honored by the Python fallback",
+        ),
+        (
+            f"native backend failed on {confined_file} (sk_live_123456789); "
+            "retried on the CPU backend",
+            f"native backend failed on {confined_file}; retried on the CPU backend",
+        ),
+    ]
+    for raw_reason, expected in bypass_cases:
+        sanitized = sanitize_mcp_fallback_reason(raw_reason)
+        assert sanitized == expected
+        assert sanitized is not None
+        assert "sk_live_123456789" not in sanitized
+        assert "123456789" not in sanitized
+        assert "999999999" not in sanitized
+        assert "raw detail" not in sanitized
+
+    # Positive controls: trusted exception classes reconstruct cleanly
+    trusted_cases = [
+        ("CyBERT inference failed (RuntimeError)", "CyBERT inference failed (RuntimeError)"),
+        ("Triton client unavailable (RuntimeError)", "Triton client unavailable (RuntimeError)"),
+        ("CyBERT tokenization failed (ValueError)", "CyBERT tokenization failed (ValueError)"),
+        (
+            "CyBERT model returned invalid logits (ValueError)",
+            "CyBERT model returned invalid logits (ValueError)",
+        ),
+        (
+            "CyBERT model returned non-numeric logits (TypeError)",
+            "CyBERT model returned non-numeric logits (TypeError)",
+        ),
+        (
+            "native ripgrep passthrough failed (RuntimeError); "
+            "limit/sort flags may not be honored by the Python fallback",
+            "native ripgrep passthrough failed (RuntimeError); "
+            "limit/sort flags may not be honored by the Python fallback",
+        ),
+        (
+            "native ripgrep passthrough failed (RuntimeError: raw detail); "
+            "limit/sort flags may not be honored by the Python fallback",
+            "native ripgrep passthrough failed (RuntimeError); "
+            "limit/sort flags may not be honored by the Python fallback",
+        ),
+        (
+            f"native backend failed on {confined_file} (BackendExecutionError); "
+            "retried on the CPU backend",
+            f"native backend failed on {confined_file} (BackendExecutionError); "
+            "retried on the CPU backend",
+        ),
+    ]
+    for raw_reason, expected in trusted_cases:
+        assert sanitize_mcp_fallback_reason(raw_reason) == expected
+
+    # Traversal-bearing path in CPU-fallback reason must fail closed to generic
+    traversal_path = f"{tmp_path}/../{tmp_path.name}/app.log"
+    assert (
+        sanitize_mcp_fallback_reason(
+            f"native backend failed on {traversal_path} (RuntimeError); retried on the CPU backend"
+        )
+        == "backend fallback occurred (see server logs for detail)"
+    )
+
+
+def test_c3_b4_r4_mcp_wire_strips_allowlist_shaped_fallback_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    confined_file = tmp_path / "app.log"
+    confined_file.write_text("ERROR needle\n", encoding="utf-8")
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+    wire_cases = [
+        (
+            "CyBERT inference failed (sk_live_123456789)",
+            "CyBERT inference failed",
+        ),
+        (
+            "CyBERT model returned 123456789 rows for 1 input lines",
+            "CyBERT model returned invalid logits shape",
+        ),
+        (
+            "CyBERT model returned non-real numeric logits dtype sk_live_123456789",
+            "CyBERT model returned non-real numeric logits dtype",
+        ),
+        (
+            f"native backend failed on {confined_file} (sk_live_123456789); "
+            "retried on the CPU backend",
+            f"native backend failed on {confined_file}; retried on the CPU backend",
+        ),
+    ]
+
+    for raw_reason, expected_reason in wire_cases:
+
+        class _BypassBackend:
+            def __init__(self, reason: str = raw_reason) -> None:
+                self._reason = reason
+
+            def search(self, file_path: str, _pattern: str, config=None) -> SearchResult:
+                return SearchResult(
+                    matches=[MatchLine(line_number=1, text="ERROR needle", file=file_path)],
+                    matched_file_paths=[file_path],
+                    total_files=1,
+                    total_matches=1,
+                    routing_backend="StubBackend",
+                    routing_reason="stub",
+                    fallback_reason=self._reason,
+                )
+
+        class _StubPipeline:
+            def __init__(self, config=None) -> None:
+                self.selected_backend_name = "StubBackend"
+                self.selected_backend_reason = "stub"
+                self.selected_gpu_device_ids: list[int] = []
+                self.selected_gpu_chunk_plan_mb: list[tuple[int, int]] = []
+                self.fallback_reason = None
+
+            def get_backend(self):
+                return _BypassBackend()
+
+        with monkeypatch.context() as m:
+            m.setattr(mcp_server, "Pipeline", _StubPipeline)
+
+            for raw_json in (
+                mcp_server.tg_search("ERROR", str(tmp_path), structured_json=True),
+                mcp_server.tg_query(
+                    action="text", pattern="ERROR", path=str(tmp_path), structured_json=True
+                ),
+            ):
+                assert "sk_live_123456789" not in raw_json
+                assert "123456789" not in raw_json
+                payload = json.loads(raw_json)
+                assert payload["routing"]["fallback_reason"] == expected_reason
+
+            for plain in (
+                mcp_server.tg_search("ERROR", str(tmp_path), structured_json=False),
+                mcp_server.tg_query(
+                    action="text", pattern="ERROR", path=str(tmp_path), structured_json=False
+                ),
+            ):
+                assert "sk_live_123456789" not in plain
+                assert "123456789" not in plain
+                assert f"fallback_reason={expected_reason}" in plain

@@ -37,52 +37,132 @@ _FALLBACK_RAW_PREFIX_MAP = (
     ("CyBERT model returned invalid logits:", "CyBERT model returned invalid logits"),
     ("CyBERT model returned non-numeric logits:", "CyBERT model returned non-numeric logits"),
 )
+_RUST_PASSTHROUGH_CANONICAL_PREFIX = "native ripgrep passthrough failed"
+_RUST_PASSTHROUGH_CANONICAL_SUFFIX = "; limit/sort flags may not be honored by the Python fallback"
 _RUST_PASSTHROUGH_RAW_LIMIT_RE = re.compile(
-    r"^(native ripgrep passthrough failed \([A-Za-z_][A-Za-z0-9_]*):.*(\); limit/sort flags may not be honored by the Python fallback)$"
+    r"^native ripgrep passthrough failed \((?P<exc>[A-Za-z_][A-Za-z0-9_]*):.*\); "
+    r"limit/sort flags may not be honored by the Python fallback$"
 )
 _RUST_PASSTHROUGH_RAW_RE = re.compile(
-    r"^(native ripgrep passthrough failed \([A-Za-z_][A-Za-z0-9_]*):[^)]*(\).*)$"
+    r"^native ripgrep passthrough failed \((?P<exc>[A-Za-z_][A-Za-z0-9_]*):[^)]*\).*$"
 )
 _BENIGN_CPU_FALLBACK_RE = re.compile(
-    r"^native backend failed on (?P<path>.+?) \([A-Za-z_][A-Za-z0-9_]*\); retried on the CPU backend$"
+    r"^native backend failed on (?P<path>.+?)"
+    r"(?: \((?P<exc>[A-Za-z_][A-Za-z0-9_]*)\))?; retried on the CPU backend$"
 )
-_ALLOWED_FALLBACK_CONSTANTS: frozenset[str] = frozenset({
-    "NLP classification backend (cybert) is unavailable; served this query with the standard search backend instead",
-    "GPU backend unavailable (experimental); running on CPU. Reason: no routable GPU chunk plan returned (CUDA device enumeration failed or CUDA is unavailable).",
-    "GPU backend unavailable (experimental); running on CPU. Reason: neither cuDF nor Torch GPU backend was available.",
-    "GPU backend unavailable (experimental); running on CPU. Reason: Torch backend import failed.",
-    "CyBERT runtime dependencies are not installed",
-    "Triton model is not ready",
-    "CyBERT provider unavailable",
-    "CyBERT model returned None logits",
-    "CyBERT model returned invalid logits",
-    "CyBERT model returned non-finite logits",
-    "CyBERT model returned non-numeric logits",
-    "CyBERT model returned non-real numeric logits dtype",
-    _GENERIC_FALLBACK_REASON,
-})
-_ALLOWED_FALLBACK_REGEXES: tuple[re.Pattern[str], ...] = (
-    re.compile(r"^Triton client unavailable(?: \([A-Za-z_][A-Za-z0-9_]*\))?$"),
-    re.compile(r"^CyBERT tokenization failed(?: \([A-Za-z_][A-Za-z0-9_]*\))?$"),
-    re.compile(r"^CyBERT inference failed(?: \([A-Za-z_][A-Za-z0-9_]*\))?$"),
-    re.compile(r"^CyBERT model returned invalid logits \([A-Za-z_][A-Za-z0-9_]*\)$"),
-    re.compile(r"^CyBERT model returned non-numeric logits \([A-Za-z_][A-Za-z0-9_]*\)$"),
-    re.compile(r"^CyBERT model returned \d+D logits; expected 2D array$"),
-    re.compile(r"^CyBERT model returned \d+ rows for \d+ input lines$"),
-    re.compile(r"^CyBERT model returned \d+ classes but \d+ labels are configured$"),
-    re.compile(r"^CyBERT model returned non-real numeric logits dtype [A-Za-z0-9_<>|]+$"),
-    re.compile(
-        r"^native ripgrep passthrough failed \([A-Za-z_][A-Za-z0-9_]*\); limit/sort flags may not be honored by the Python fallback$"
+_ALLOWED_FALLBACK_EXCEPTION_CLASSES: dict[str, str] = {
+    name: name
+    for name in (
+        "BackendExecutionError",
+        "ConfigurationError",
+        "ConnectionError",
+        "FileNotFoundError",
+        "ImportError",
+        "IndexError",
+        "InvalidRegexError",
+        "KeyError",
+        "LookupError",
+        "MemoryError",
+        "OSError",
+        "PassthroughExecutionError",
+        "PermissionError",
+        "RuntimeError",
+        "TimeoutError",
+        "TypeError",
+        "UnicodeDecodeError",
+        "ValueError",
+    )
+}
+_ALLOWED_FALLBACK_CONSTANTS: dict[str, str] = {
+    text: text
+    for text in (
+        "NLP classification backend (cybert) is unavailable; served this query with the standard search backend instead",
+        "GPU backend unavailable (experimental); running on CPU. Reason: no routable GPU chunk plan returned (CUDA device enumeration failed or CUDA is unavailable).",
+        "GPU backend unavailable (experimental); running on CPU. Reason: neither cuDF nor Torch GPU backend was available.",
+        "GPU backend unavailable (experimental); running on CPU. Reason: Torch backend import failed.",
+        "CyBERT runtime dependencies are not installed",
+        "Triton model is not ready",
+        "CyBERT provider unavailable",
+        "CyBERT model returned None logits",
+        "CyBERT model returned invalid logits",
+        "CyBERT model returned invalid logits shape",
+        "CyBERT model returned non-finite logits",
+        "CyBERT model returned non-numeric logits",
+        "CyBERT model returned non-real numeric logits dtype",
+        "Triton client unavailable",
+        "CyBERT tokenization failed",
+        "CyBERT inference failed",
+        f"{_RUST_PASSTHROUGH_CANONICAL_PREFIX}{_RUST_PASSTHROUGH_CANONICAL_SUFFIX}",
+        _GENERIC_FALLBACK_REASON,
+    )
+}
+_EXCEPTION_FALLBACK_TEMPLATES: tuple[tuple[re.Pattern[str], str, str], ...] = (
+    (
+        re.compile(r"^Triton client unavailable(?: \((?P<exc>[A-Za-z_][A-Za-z0-9_]*)\))?$"),
+        "Triton client unavailable",
+        "",
+    ),
+    (
+        re.compile(r"^CyBERT tokenization failed(?: \((?P<exc>[A-Za-z_][A-Za-z0-9_]*)\))?$"),
+        "CyBERT tokenization failed",
+        "",
+    ),
+    (
+        re.compile(r"^CyBERT inference failed(?: \((?P<exc>[A-Za-z_][A-Za-z0-9_]*)\))?$"),
+        "CyBERT inference failed",
+        "",
+    ),
+    (
+        re.compile(r"^CyBERT model returned invalid logits \((?P<exc>[A-Za-z_][A-Za-z0-9_]*)\)$"),
+        "CyBERT model returned invalid logits",
+        "",
+    ),
+    (
+        re.compile(
+            r"^CyBERT model returned non-numeric logits \((?P<exc>[A-Za-z_][A-Za-z0-9_]*)\)$"
+        ),
+        "CyBERT model returned non-numeric logits",
+        "",
+    ),
+    (
+        re.compile(
+            r"^native ripgrep passthrough failed \((?P<exc>[A-Za-z_][A-Za-z0-9_]*)\); "
+            r"limit/sort flags may not be honored by the Python fallback$"
+        ),
+        _RUST_PASSTHROUGH_CANONICAL_PREFIX,
+        _RUST_PASSTHROUGH_CANONICAL_SUFFIX,
+    ),
+)
+_CANONICAL_FALLBACK_REWRITES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(r"^CyBERT model returned \d+D logits; expected 2D array$"),
+        "CyBERT model returned invalid logits shape",
+    ),
+    (
+        re.compile(r"^CyBERT model returned \d+ rows for \d+ input lines$"),
+        "CyBERT model returned invalid logits shape",
+    ),
+    (
+        re.compile(r"^CyBERT model returned \d+ classes but \d+ labels are configured$"),
+        "CyBERT model returned invalid logits shape",
+    ),
+    (
+        re.compile(r"^CyBERT model returned non-real numeric logits dtype\b.*$"),
+        "CyBERT model returned non-real numeric logits dtype",
     ),
 )
 _DISALLOWED_CPU_FALLBACK_PATH_TOKENS = ("tensor-grep-mcp-scan-", "://", "?", ";", "(", ")")
 
 
 def _is_confined_cpu_fallback_path(matched_path: str) -> bool:
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in matched_path):
+        return False
     lower = matched_path.lower()
     if any(token in lower for token in _DISALLOWED_CPU_FALLBACK_PATH_TOKENS):
         return False
     if not os.path.isabs(matched_path):
+        return False
+    if ".." in Path(matched_path).parts:
         return False
     try:
         from tensor_grep.cli.mcp.security import _mcp_root
@@ -93,6 +173,18 @@ def _is_confined_cpu_fallback_path(matched_path: str) -> bool:
         return False
 
 
+def _format_trusted_exception_fallback(
+    prefix: str, exc_name: str | None, suffix: str, raw_value: str
+) -> str:
+    if exc_name is None:
+        return f"{prefix}{suffix}"
+    trusted_exc = _ALLOWED_FALLBACK_EXCEPTION_CLASSES.get(exc_name)
+    if trusted_exc is not None:
+        return f"{prefix} ({trusted_exc}){suffix}"
+    logger.warning("Stripped untrusted exception class from MCP fallback_reason: %s", raw_value)
+    return f"{prefix}{suffix}"
+
+
 def sanitize_mcp_fallback_reason(value: object) -> str | None:
     """Normalize and allowlist-validate a routing fallback_reason before crossing the MCP wire."""
     if not isinstance(value, str):
@@ -101,27 +193,49 @@ def sanitize_mcp_fallback_reason(value: object) -> str | None:
     if not normalized:
         return None
 
-    for prefix, constant in _FALLBACK_RAW_PREFIX_MAP:
+    constant = _ALLOWED_FALLBACK_CONSTANTS.get(normalized)
+    if constant is not None:
+        return constant
+
+    for prefix, mapped_constant in _FALLBACK_RAW_PREFIX_MAP:
         if normalized.startswith(prefix):
             logger.warning("Sanitized legacy raw MCP routing fallback_reason: %s", normalized)
-            return constant
+            return mapped_constant
 
-    candidate = normalized
     passthrough_match = _RUST_PASSTHROUGH_RAW_LIMIT_RE.match(
         normalized
     ) or _RUST_PASSTHROUGH_RAW_RE.match(normalized)
     if passthrough_match is not None:
         logger.warning("Sanitized legacy raw MCP routing fallback_reason: %s", normalized)
-        candidate = f"{passthrough_match.group(1)}{passthrough_match.group(2)}"
+        return _format_trusted_exception_fallback(
+            _RUST_PASSTHROUGH_CANONICAL_PREFIX,
+            passthrough_match.group("exc"),
+            _RUST_PASSTHROUGH_CANONICAL_SUFFIX,
+            normalized,
+        )
 
-    if candidate in _ALLOWED_FALLBACK_CONSTANTS or any(
-        regex.match(candidate) is not None for regex in _ALLOWED_FALLBACK_REGEXES
-    ):
-        return candidate
+    for regex, prefix, suffix in _EXCEPTION_FALLBACK_TEMPLATES:
+        match = regex.match(normalized)
+        if match is not None:
+            return _format_trusted_exception_fallback(
+                prefix, match.group("exc"), suffix, normalized
+            )
 
-    cpu_match = _BENIGN_CPU_FALLBACK_RE.match(candidate)
-    if cpu_match is not None and _is_confined_cpu_fallback_path(cpu_match.group("path")):
-        return candidate
+    for regex, canonical in _CANONICAL_FALLBACK_REWRITES:
+        if regex.match(normalized) is not None:
+            logger.warning("Canonicalized MCP routing fallback_reason: %s", normalized)
+            return canonical
+
+    cpu_match = _BENIGN_CPU_FALLBACK_RE.match(normalized)
+    if cpu_match is not None:
+        matched_path = cpu_match.group("path")
+        if _is_confined_cpu_fallback_path(matched_path):
+            return _format_trusted_exception_fallback(
+                f"native backend failed on {matched_path}",
+                cpu_match.group("exc"),
+                "; retried on the CPU backend",
+                normalized,
+            )
 
     logger.warning("Sanitized unrecognized MCP routing fallback_reason: %s", normalized)
     return _GENERIC_FALLBACK_REASON
