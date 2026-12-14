@@ -841,3 +841,143 @@ def test_git_checkpoint_excludes_unignored_tg_cache_from_snapshot_and_undo(tmp_p
     undone = checkpoint_store.undo_checkpoint(created.checkpoint_id, str(root))
     assert undone.diverged_paths == []
     assert cache_db.read_text(encoding="utf-8") == "sqlite-mutated"
+
+
+@requires_checkpoint_creation
+def test_filesystem_checkpoint_create_aborts_on_unreadable_subdir_preventing_undo_data_loss(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C4-F1: create_checkpoint must fail closed when os.walk hits an unreadable subdirectory."""
+    import os
+
+    root = tmp_path / "non-git-repo"
+    root.mkdir()
+    _make_project(
+        root,
+        {
+            "a.py": "a-original\n",
+            "sub/b.py": "b-original\n",
+        },
+    )
+
+    unreadable_dir = root / "sub"
+    real_scandir = os.scandir
+
+    def _scandir_fail_on_sub(path: str | os.PathLike[str] = ".") -> object:
+        if Path(path) == unreadable_dir:
+            raise PermissionError(13, "Permission denied", str(unreadable_dir))
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", _scandir_fail_on_sub)
+
+    with pytest.raises(PermissionError):
+        checkpoint_store.create_checkpoint(str(root))
+
+    assert not (root / ".tensor-grep" / "checkpoints").exists()
+    assert checkpoint_store.list_checkpoints(str(root)) == []
+    assert (root / "sub" / "b.py").read_text(encoding="utf-8") == "b-original\n"
+
+
+@requires_checkpoint_creation
+def test_filesystem_checkpoint_undo_aborts_before_mutation_on_unreadable_subdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C4-F1: undo_checkpoint must fail closed before staging or mutating on unreadable dirs."""
+    import os
+
+    root = tmp_path / "non-git-repo"
+    root.mkdir()
+    _make_project(
+        root,
+        {
+            "a.py": "a-original\n",
+            "sub/b.py": "b-original\n",
+        },
+    )
+
+    created = checkpoint_store.create_checkpoint(str(root))
+    (root / "a.py").write_text("a-MODIFIED\n", encoding="utf-8")
+
+    unreadable_dir = root / "sub"
+    real_scandir = os.scandir
+
+    def _scandir_fail_on_sub(path: str | os.PathLike[str] = ".") -> object:
+        if Path(path) == unreadable_dir:
+            raise PermissionError(13, "Permission denied", str(unreadable_dir))
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", _scandir_fail_on_sub)
+
+    with pytest.raises(PermissionError):
+        checkpoint_store.undo_checkpoint(created.checkpoint_id, str(root))
+
+    assert (root / "a.py").read_text(encoding="utf-8") == "a-MODIFIED\n"
+    assert (root / "sub" / "b.py").read_text(encoding="utf-8") == "b-original\n"
+
+
+@requires_checkpoint_creation
+def test_filesystem_checkpoint_prunes_unreadable_ignored_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ignored snapshot dirs are pruned before os.walk descends, so unreadability there is ignored."""
+    import os
+
+    root = tmp_path / "non-git-repo"
+    root.mkdir()
+    _make_project(
+        root,
+        {
+            "a.py": "a-original\n",
+            "node_modules/pkg/index.js": "module.exports = 1;\n",
+        },
+    )
+
+    ignored_dir = root / "node_modules"
+    real_scandir = os.scandir
+
+    def _scandir_fail_on_ignored(path: str | os.PathLike[str] = ".") -> object:
+        if Path(path) == ignored_dir:
+            raise PermissionError(13, "Permission denied", str(ignored_dir))
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", _scandir_fail_on_ignored)
+
+    created = checkpoint_store.create_checkpoint(str(root))
+    assert created.file_count == 1
+    (root / "a.py").write_text("a-MODIFIED\n", encoding="utf-8")
+
+    undone = checkpoint_store.undo_checkpoint(created.checkpoint_id, str(root))
+    assert undone.restored_files == 1
+    assert (root / "a.py").read_text(encoding="utf-8") == "a-original\n"
+    assert (root / "node_modules" / "pkg" / "index.js").exists()
+
+
+@requires_checkpoint_creation
+def test_filesystem_checkpoint_create_and_undo_succeed_when_all_dirs_readable(
+    tmp_path: Path,
+) -> None:
+    """Positive control: normal filesystem create + undo restores edits and deletes only new files."""
+    root = tmp_path / "non-git-repo"
+    root.mkdir()
+    _make_project(
+        root,
+        {
+            "a.py": "a-original\n",
+            "sub/b.py": "b-original\n",
+        },
+    )
+
+    created = checkpoint_store.create_checkpoint(str(root))
+    assert created.mode == "filesystem-snapshot"
+    assert created.file_count == 2
+
+    (root / "a.py").write_text("a-MODIFIED\n", encoding="utf-8")
+    extra = root / "sub" / "extra.py"
+    extra.write_text("extra\n", encoding="utf-8")
+
+    undone = checkpoint_store.undo_checkpoint(created.checkpoint_id, str(root))
+    assert undone.restored_files == 2
+    assert undone.removed_paths == 1
+    assert (root / "a.py").read_text(encoding="utf-8") == "a-original\n"
+    assert (root / "sub" / "b.py").read_text(encoding="utf-8") == "b-original\n"
+    assert not extra.exists()

@@ -2,12 +2,48 @@
 
 from __future__ import annotations
 
+import os
 import shutil
+from collections.abc import Callable, Iterable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 if TYPE_CHECKING:
     from tensor_grep.cli.checkpoint_store import CheckpointCreateResult, _CheckpointScope
+
+
+def _raise_walk_error(exc: OSError) -> NoReturn:
+    raise exc
+
+
+def filesystem_snapshot_entries(
+    root: Path,
+    *,
+    is_ignored_dir: Callable[[str], bool],
+    walk_fn: Callable[..., Iterable[tuple[str, list[str], list[str]]]] = os.walk,
+) -> dict[str, bool]:
+    entries: dict[str, bool] = {}
+    # Audit HIGH (symlink disclosure): os.walk with followlinks=False (the default) does NOT
+    # descend symlinked directories, so a symlink pointing OUTSIDE the checkpoint root cannot pull
+    # out-of-root file CONTENT into the snapshot. Symlinked files are skipped too — a checkpoint
+    # restores content, and copying a link's target would disclose out-of-root data (and could
+    # re-materialize it into the tree on undo). rglob previously followed symlinked dirs.
+    # C4-F1: pass onerror=_raise_walk_error so unreadable subdirectories fail closed instead of
+    # being silently omitted from create/undo snapshots.
+    for dirpath, dirnames, filenames in walk_fn(root, followlinks=False, onerror=_raise_walk_error):
+        dirnames[:] = sorted(name for name in dirnames if not is_ignored_dir(name))
+        for filename in sorted(filenames):
+            full = Path(dirpath) / filename
+            if full.is_symlink():
+                continue
+            try:
+                relative = full.relative_to(root)
+            except ValueError:
+                continue
+            if any(is_ignored_dir(part) for part in relative.parts):
+                continue
+            entries[relative.as_posix()] = True
+    return dict(sorted(entries.items()))
 
 
 def create_checkpoint_with_owner(

@@ -23,6 +23,7 @@ from tensor_grep.cli._index_lock import (
 )
 
 # The creation helper reads these through this module so existing monkeypatch seams remain live.
+from tensor_grep.cli.checkpoint_create import filesystem_snapshot_entries
 from tensor_grep.cli.checkpoint_retention import (
     _check_checkpoint_disk_budget,  # noqa: F401
     _select_retained_checkpoints,  # noqa: F401 -- retained module attribute used by tests
@@ -712,26 +713,11 @@ def _git_snapshot_entries(root: Path) -> tuple[dict[str, bool], list[str]]:
 
 
 def _filesystem_snapshot_entries(root: Path) -> dict[str, bool]:
-    entries: dict[str, bool] = {}
-    # Audit HIGH (symlink disclosure): os.walk with followlinks=False (the default) does NOT
-    # descend symlinked directories, so a symlink pointing OUTSIDE the checkpoint root cannot pull
-    # out-of-root file CONTENT into the snapshot. Symlinked files are skipped too — a checkpoint
-    # restores content, and copying a link's target would disclose out-of-root data (and could
-    # re-materialize it into the tree on undo). rglob previously followed symlinked dirs.
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        dirnames[:] = sorted(name for name in dirnames if not _is_ignored_snapshot_dir(name))
-        for filename in sorted(filenames):
-            full = Path(dirpath) / filename
-            if full.is_symlink():
-                continue
-            try:
-                relative = full.relative_to(root)
-            except ValueError:
-                continue
-            if any(_is_ignored_snapshot_dir(part) for part in relative.parts):
-                continue
-            entries[relative.as_posix()] = True
-    return dict(sorted(entries.items()))
+    return filesystem_snapshot_entries(
+        root,
+        is_ignored_dir=_is_ignored_snapshot_dir,
+        walk_fn=os.walk,
+    )
 
 
 def _snapshot_entries(scope: _CheckpointScope) -> tuple[dict[str, bool], list[str]]:
