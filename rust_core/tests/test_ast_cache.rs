@@ -964,3 +964,231 @@ fn test_ast_cache_hits_when_rules_and_tests_unchanged() {
     let mtime2 = fs::metadata(&cache_file).unwrap().modified().unwrap();
     assert_eq!(mtime1, mtime2, "unchanged project must reuse cache file");
 }
+
+fn restore_dir_mtime_for_test(dir: &Path, modified: std::time::SystemTime) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+        let handle = fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(dir)
+            .unwrap();
+        handle.set_modified(modified).unwrap();
+    }
+    #[cfg(not(windows))]
+    {
+        fs::File::open(dir).unwrap().set_modified(modified).unwrap();
+    }
+}
+
+#[test]
+fn test_ast_cache_invalidates_added_rule_and_test_with_restored_dir_mtime() {
+    use tensor_grep_rs::backend_ast_workflow::AstWorkflowOrchestrator;
+
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("rules")).unwrap();
+    fs::create_dir(root.join("tests")).unwrap();
+    let cfg = root.join("sgconfig.yml");
+    fs::write(
+        &cfg,
+        "ruleDirs: [rules]\ntestDirs: [tests]\nlanguage: python\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("rules/r1.yml"),
+        "id: r1\nlanguage: python\npattern: 'alpha(1)'\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/t1.yml"),
+        "id: t1\nruleId: r1\ninvalid:\n  - 'alpha(1)'\n",
+    )
+    .unwrap();
+    fs::write(root.join("src.py"), "alpha(1)\nbeta(2)\n").unwrap();
+
+    // Warm v4 cache to steady state.
+    for _ in 0..2 {
+        let (code, stdout, stderr) = run_scan(root);
+        assert_eq!(code, 0, "warm scan failed: {stdout}{stderr}");
+        assert!(stdout.contains("rule=r1"), "expected r1: {stdout}");
+    }
+    let orch = AstWorkflowOrchestrator::new(Some(cfg.to_str().unwrap())).unwrap();
+    assert!(
+        orch.load_cache().unwrap().is_some(),
+        "warmed cache should hit"
+    );
+
+    // Add rules/r2.yml and restore rules/ directory mtime.
+    let rules_dir = root.join("rules");
+    let orig_rules_mtime = fs::metadata(&rules_dir).unwrap().modified().unwrap();
+    fs::write(
+        rules_dir.join("r2.yml"),
+        "id: r2\nlanguage: python\npattern: 'beta(2)'\n",
+    )
+    .unwrap();
+    restore_dir_mtime_for_test(&rules_dir, orig_rules_mtime);
+
+    assert!(
+        orch.load_cache().unwrap().is_none(),
+        "added rule YAML with restored directory mtime must invalidate cache"
+    );
+    let (code_after_rule, out_after_rule, err_after_rule) = run_scan(root);
+    assert_eq!(
+        code_after_rule, 0,
+        "scan after added rule failed: {out_after_rule}{err_after_rule}"
+    );
+    assert!(
+        out_after_rule.contains("rule=r2"),
+        "scan after cache invalidation must discover r2.yml: {out_after_rule}"
+    );
+    assert!(
+        orch.load_cache().unwrap().is_some(),
+        "rebuilt cache should hit"
+    );
+
+    // Add tests/t2.yml (failing test) and restore tests/ directory mtime.
+    let tests_dir = root.join("tests");
+    let orig_tests_mtime = fs::metadata(&tests_dir).unwrap().modified().unwrap();
+    fs::write(
+        tests_dir.join("t2.yml"),
+        "id: t2\nruleId: r2\nvalid:\n  - 'beta(2)'\n",
+    )
+    .unwrap();
+    restore_dir_mtime_for_test(&tests_dir, orig_tests_mtime);
+
+    assert!(
+        orch.load_cache().unwrap().is_none(),
+        "added test YAML with restored directory mtime must invalidate cache"
+    );
+    let test_out = tg()
+        .current_dir(root)
+        .arg("test")
+        .env("TG_SIDECAR_PYTHON", repo_python())
+        .output()
+        .unwrap();
+    assert_ne!(
+        test_out.status.code(),
+        Some(0),
+        "tg test must discover newly added failing test t2.yml: {}{}",
+        String::from_utf8_lossy(&test_out.stdout),
+        String::from_utf8_lossy(&test_out.stderr)
+    );
+}
+
+#[test]
+fn test_ast_cache_refuses_in_root_symlink_rule_matching_digest_and_mtime() {
+    use tensor_grep_rs::backend_ast_workflow::AstWorkflowOrchestrator;
+
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("rules/real_sub")).unwrap();
+    let cfg = root.join("sgconfig.yml");
+    fs::write(&cfg, "ruleDirs: [rules]\ntestDirs: []\nlanguage: python\n").unwrap();
+    let rule_content = "id: r1\nlanguage: python\npattern: 'alpha(1)'\n";
+    let real_rule = root.join("rules/real_sub/r1.yml");
+    fs::write(&real_rule, rule_content).unwrap();
+    let target_rule = root.join("rules/target.yml");
+    fs::write(&target_rule, rule_content).unwrap();
+    let real_mtime = fs::metadata(&real_rule).unwrap().modified().unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&target_rule)
+        .unwrap()
+        .set_modified(real_mtime)
+        .unwrap();
+    fs::write(root.join("src.py"), "alpha(1)\n").unwrap();
+
+    // Warm cache with real file at rules/real_sub/r1.yml.
+    let orch = AstWorkflowOrchestrator::new(Some(cfg.to_str().unwrap())).unwrap();
+    orch.load_project_data().unwrap();
+    orch.load_project_data().unwrap();
+    assert!(
+        orch.load_cache().unwrap().is_some(),
+        "warmed cache should hit before symlink swap"
+    );
+
+    // Replace rules/real_sub/r1.yml with an in-root symlink to rules/target.yml (identical content + mtime).
+    let real_sub_dir = root.join("rules/real_sub");
+    let orig_real_sub_mtime = fs::metadata(&real_sub_dir).unwrap().modified().unwrap();
+    fs::remove_file(&real_rule).unwrap();
+    #[cfg(unix)]
+    let symlinked = std::os::unix::fs::symlink(&target_rule, &real_rule).is_ok();
+    #[cfg(windows)]
+    let symlinked = match std::os::windows::fs::symlink_file(&target_rule, &real_rule) {
+        Ok(()) => true,
+        Err(err) if err.raw_os_error() == Some(1314) => false,
+        Err(err) => panic!("unexpected symlink error: {err}"),
+    };
+
+    if symlinked {
+        restore_dir_mtime_for_test(&real_sub_dir, orig_real_sub_mtime);
+        assert!(
+            orch.load_cache().unwrap().is_none(),
+            "in-root symlinked rule file with matching content/mtime must be refused by load_cache"
+        );
+        return;
+    }
+
+    // Windows without Developer Mode symlink privilege: test in-root directory junction.
+    let dir2 = tempdir().unwrap();
+    let root2 = dir2.path();
+    fs::create_dir_all(root2.join("rules/sub")).unwrap();
+    fs::create_dir_all(root2.join("rules/other_sub")).unwrap();
+    let cfg2 = root2.join("sgconfig.yml");
+    fs::write(&cfg2, "ruleDirs: [rules]\ntestDirs: []\nlanguage: python\n").unwrap();
+    let sub_rule = root2.join("rules/sub/r1.yml");
+    let other_rule = root2.join("rules/other_sub/r1.yml");
+    fs::write(&sub_rule, rule_content).unwrap();
+    fs::write(&other_rule, rule_content).unwrap();
+    let sub_mtime = fs::metadata(&sub_rule).unwrap().modified().unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&other_rule)
+        .unwrap()
+        .set_modified(sub_mtime)
+        .unwrap();
+    fs::write(root2.join("src.py"), "alpha(1)\n").unwrap();
+
+    let orch2 = AstWorkflowOrchestrator::new(Some(cfg2.to_str().unwrap())).unwrap();
+    orch2.load_project_data().unwrap();
+    orch2.load_project_data().unwrap();
+    assert!(
+        orch2.load_cache().unwrap().is_some(),
+        "warmed cache should hit before junction swap"
+    );
+
+    let rules_dir2 = root2.join("rules");
+    let orig_rules2_mtime = fs::metadata(&rules_dir2).unwrap().modified().unwrap();
+    let sub_dir = root2.join("rules/sub");
+    fs::remove_dir_all(&sub_dir).unwrap();
+    #[cfg(windows)]
+    let junctioned = std::process::Command::new("cmd")
+        .args([
+            "/c",
+            "mklink",
+            "/J",
+            &sub_dir.to_string_lossy(),
+            &root2.join("rules/other_sub").to_string_lossy(),
+        ])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    #[cfg(not(windows))]
+    let junctioned = false;
+
+    if junctioned {
+        restore_dir_mtime_for_test(&rules_dir2, orig_rules2_mtime);
+        let loaded = orch2.load_cache().unwrap();
+        #[cfg(windows)]
+        let _ = std::process::Command::new("cmd")
+            .args(["/c", "rmdir", &sub_dir.to_string_lossy()])
+            .output();
+        assert!(
+            loaded.is_none(),
+            "in-root junction rule dir with matching content/mtime must be refused by load_cache"
+        );
+    }
+}

@@ -229,6 +229,36 @@ impl AstWorkflowOrchestrator {
             return Ok(None);
         }
 
+        let Some(current_rule_keys) =
+            self.enumerate_current_yaml_keys(&canonical_root, &current_cfg.rule_dirs, "rule")?
+        else {
+            return Ok(None);
+        };
+        let Some(recorded_rule_keys) = self.normalize_recorded_yaml_keys(
+            data.validation_metadata.rule_files.keys(),
+            &canonical_root,
+        ) else {
+            return Ok(None);
+        };
+        if current_rule_keys != recorded_rule_keys {
+            return Ok(None);
+        }
+
+        let Some(current_test_keys) =
+            self.enumerate_current_yaml_keys(&canonical_root, &current_cfg.test_dirs, "test")?
+        else {
+            return Ok(None);
+        };
+        let Some(recorded_test_keys) = self.normalize_recorded_yaml_keys(
+            data.validation_metadata.test_files.keys(),
+            &canonical_root,
+        ) else {
+            return Ok(None);
+        };
+        if current_test_keys != recorded_test_keys {
+            return Ok(None);
+        }
+
         for (path_str, recorded_mtime_ns) in &data.validation_metadata.tree_dirs {
             let Some(path) = self.confined_cached_path(path_str, &canonical_root) else {
                 return Ok(None);
@@ -258,11 +288,11 @@ impl AstWorkflowOrchestrator {
             let Some(expected_sha256) = recorded_sha256.get(path_str) else {
                 return false;
             };
-            let Some(path) = self.confined_cached_path(path_str, canonical_root) else {
+            let Some(raw_path) = self.lexical_confined_cached_path(path_str, canonical_root) else {
                 return false;
             };
             let Ok((_content, actual_ns, actual_sha256)) =
-                read_confined_yaml_under_root(canonical_root, &path)
+                read_confined_yaml_under_root(canonical_root, &raw_path)
             else {
                 return false;
             };
@@ -273,7 +303,135 @@ impl AstWorkflowOrchestrator {
         true
     }
 
+    fn lexical_confined_cached_path(
+        &self,
+        path_str: &str,
+        canonical_root: &Path,
+    ) -> Option<PathBuf> {
+        use std::path::Component;
+
+        if path_str.is_empty() || path_str.contains('\0') {
+            return None;
+        }
+        let raw_path = Path::new(path_str);
+        let rel = if raw_path.is_absolute() {
+            let clean_root = PathBuf::from(crate::clean_windows_extended_path(canonical_root));
+            let clean_self_root = PathBuf::from(crate::clean_windows_extended_path(&self.root_dir));
+            let clean_raw = PathBuf::from(crate::clean_windows_extended_path(raw_path));
+            clean_raw
+                .strip_prefix(&clean_root)
+                .or_else(|_| raw_path.strip_prefix(canonical_root))
+                .or_else(|_| raw_path.strip_prefix(&self.root_dir))
+                .or_else(|_| clean_raw.strip_prefix(&clean_self_root))
+                .ok()?
+                .to_path_buf()
+        } else {
+            raw_path.to_path_buf()
+        };
+
+        let mut has_normal = false;
+        for component in rel.components() {
+            match component {
+                Component::Normal(_) => has_normal = true,
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+            }
+        }
+        has_normal.then(|| canonical_root.join(rel))
+    }
+
+    fn normalize_yaml_rel_key(&self, path: &Path, canonical_root: &Path) -> Option<PathBuf> {
+        use std::path::Component;
+
+        let raw_str = path.to_str()?;
+        if raw_str.is_empty() || raw_str.contains('\0') {
+            return None;
+        }
+        let rel = if path.is_absolute() {
+            let clean_root = PathBuf::from(crate::clean_windows_extended_path(canonical_root));
+            let clean_self_root = PathBuf::from(crate::clean_windows_extended_path(&self.root_dir));
+            let clean_path = PathBuf::from(crate::clean_windows_extended_path(path));
+            clean_path
+                .strip_prefix(&clean_root)
+                .or_else(|_| path.strip_prefix(canonical_root))
+                .or_else(|_| path.strip_prefix(&self.root_dir))
+                .or_else(|_| clean_path.strip_prefix(&clean_self_root))
+                .ok()?
+                .to_path_buf()
+        } else {
+            path.to_path_buf()
+        };
+
+        let mut normalized = PathBuf::new();
+        for component in rel.components() {
+            match component {
+                Component::Normal(part) => {
+                    #[cfg(windows)]
+                    normalized.push(part.to_string_lossy().to_lowercase());
+                    #[cfg(not(windows))]
+                    normalized.push(part);
+                }
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+            }
+        }
+        (!normalized.as_os_str().is_empty()).then_some(normalized)
+    }
+
+    fn normalize_recorded_yaml_keys<'a, I>(
+        &self,
+        keys: I,
+        canonical_root: &Path,
+    ) -> Option<std::collections::HashSet<PathBuf>>
+    where
+        I: IntoIterator<Item = &'a String>,
+    {
+        let mut out = std::collections::HashSet::new();
+        for key in keys {
+            out.insert(self.normalize_yaml_rel_key(Path::new(key), canonical_root)?);
+        }
+        Some(out)
+    }
+
+    fn enumerate_current_yaml_keys(
+        &self,
+        canonical_root: &Path,
+        dirs: &[String],
+        kind: &str,
+    ) -> Result<Option<std::collections::HashSet<PathBuf>>> {
+        let mut keys = std::collections::HashSet::new();
+        for dir_rel in dirs {
+            let Ok(dir_opt) = self.resolve_optional_subdir(dir_rel, kind) else {
+                return Ok(None);
+            };
+            let Some(dir) = dir_opt else {
+                continue;
+            };
+            for entry_res in walkdir::WalkDir::new(&dir) {
+                let Ok(entry) = entry_res else {
+                    return Ok(None);
+                };
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                let path = entry.path();
+                let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+                if ext != "yml" && ext != "yaml" {
+                    continue;
+                }
+                let Some(key) = self.normalize_yaml_rel_key(path, canonical_root) else {
+                    return Ok(None);
+                };
+                keys.insert(key);
+            }
+        }
+        Ok(Some(keys))
+    }
+
     fn confined_cached_path(&self, path_str: &str, canonical_root: &Path) -> Option<PathBuf> {
+        if path_str.is_empty() || path_str.contains('\0') {
+            return None;
+        }
         let path = Path::new(path_str);
         let joined = if path.is_absolute() {
             path.to_path_buf()
@@ -1218,5 +1376,74 @@ mod confined_yaml_tests {
             .expect_err("discover_tests_from_entries must refuse swapped parent link");
         cleanup_external_link(&repo.join("tests"));
         assert!(format!("{test_err:#}").contains("Refusing"));
+    }
+
+    #[test]
+    fn validate_cached_yaml_entries_refuses_in_root_link_without_canonicalize_erasure() {
+        use sha2::{Digest, Sha256};
+
+        let dir = tempdir().unwrap();
+        let repo = dir.path();
+        fs::create_dir_all(repo.join("rules/sub")).unwrap();
+        fs::create_dir_all(repo.join("rules/other_sub")).unwrap();
+        fs::write(
+            repo.join("sgconfig.yml"),
+            "ruleDirs: [rules]\nlanguage: python\n",
+        )
+        .unwrap();
+        let sub_rule = repo.join("rules/sub/r1.yml");
+        let other_rule = repo.join("rules/other_sub/r1.yml");
+        let content = "id: r1\nlanguage: python\npattern: alpha\n";
+        fs::write(&sub_rule, content).unwrap();
+        fs::write(&other_rule, content).unwrap();
+        let mtime = fs::metadata(&sub_rule).unwrap().modified().unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&other_rule)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+
+        let orch = AstWorkflowOrchestrator::new_from(None, repo).unwrap();
+        let canonical_root = fs::canonicalize(repo).unwrap();
+        let ns = mtime
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+        let sha256 = format!("{:x}", Sha256::digest(content.as_bytes()));
+        let key = fs::canonicalize(&sub_rule)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let recorded_mtimes = HashMap::from([(key.clone(), ns)]);
+        let recorded_sha256 = HashMap::from([(key, sha256)]);
+
+        assert!(orch.validate_cached_yaml_entries(
+            &canonical_root,
+            &recorded_mtimes,
+            &recorded_sha256
+        ));
+
+        fs::remove_file(&sub_rule).unwrap();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&other_rule, &sub_rule).is_ok();
+        #[cfg(windows)]
+        let linked = match std::os::windows::fs::symlink_file(&other_rule, &sub_rule) {
+            Ok(()) => true,
+            Err(err) if err.raw_os_error() == Some(1314) => {
+                swap_dir_with_external_link(&repo.join("rules/sub"), &repo.join("rules/other_sub"))
+            }
+            Err(err) => panic!("unexpected symlink error: {err}"),
+        };
+        if !linked {
+            return;
+        }
+        let valid =
+            orch.validate_cached_yaml_entries(&canonical_root, &recorded_mtimes, &recorded_sha256);
+        cleanup_external_link(&repo.join("rules/sub"));
+        assert!(
+            !valid,
+            "validate_cached_yaml_entries must refuse in-root symlink/junction before canonicalizing"
+        );
     }
 }

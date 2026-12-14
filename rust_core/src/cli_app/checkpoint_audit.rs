@@ -101,6 +101,20 @@ pub(crate) fn run_batch_path(args: &RunArgs) -> anyhow::Result<&str> {
     Ok(args.positional.first().map(String::as_str).unwrap_or("."))
 }
 
+fn ensure_no_lone_existing_path(args: &RunArgs) -> anyhow::Result<()> {
+    if args.batch_rewrite.is_none()
+        && args.pattern_option.is_none()
+        && args.positional.len() == 1
+        && Path::new(&args.positional[0]).exists()
+    {
+        anyhow::bail!(
+            "tg run requires a PATTERN before PATH; '{}' looks like an existing path",
+            args.positional[0]
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn run_pattern(args: &RunArgs) -> anyhow::Result<&str> {
     if let Some(pattern) = args.pattern_option.as_deref() {
         if args.positional.len() > 1 {
@@ -111,6 +125,7 @@ pub(crate) fn run_pattern(args: &RunArgs) -> anyhow::Result<&str> {
     if args.positional.len() > 2 {
         anyhow::bail!("tg run accepts at most PATTERN and PATH positionals");
     }
+    ensure_no_lone_existing_path(args)?;
     match args.positional.first().map(String::as_str) {
         Some(pattern) => Ok(pattern),
         None => anyhow::bail!(
@@ -274,6 +289,7 @@ pub(crate) fn validate_run_args(args: &RunArgs) -> anyhow::Result<()> {
             "tg run ast-grep semantic options require --pattern <PATTERN> before PATH; positional arguments without --pattern are treated as PATTERN"
         );
     }
+    ensure_no_lone_existing_path(args)?;
     if has_ast_grep_semantic_options && run_has_mutating_options(args) {
         anyhow::bail!(
             "ast-grep semantic run options are read-only in tg run; use ast-grep directly for semantic rewrites"
@@ -305,6 +321,9 @@ pub(crate) fn validate_run_args(args: &RunArgs) -> anyhow::Result<()> {
     }
     let has_rewrite = args.rewrite.is_some() || args.batch_rewrite.is_some();
     let has_apply_mode = args.apply || args.update_all || args.interactive;
+    if args.diff && has_apply_mode {
+        anyhow::bail!("--diff cannot be combined with --apply, --update-all, or --interactive");
+    }
     if (args.apply
         || args.update_all
         || args.diff
@@ -544,7 +563,7 @@ pub(crate) fn detect_checkpoint_scope(path: &str) -> CheckpointScope {
             .unwrap_or_else(|| PathBuf::from("."))
     };
 
-    match Command::new("git")
+    let (root, mode) = match Command::new("git")
         .args([
             "-C",
             &probe_root.to_string_lossy(),
@@ -555,35 +574,19 @@ pub(crate) fn detect_checkpoint_scope(path: &str) -> CheckpointScope {
     {
         Ok(output) if output.status.success() => {
             let git_root = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if git_root.is_empty() {
-                CheckpointScope {
-                    root: probe_root,
-                    mode: "filesystem-snapshot".to_string(),
-                    original_path: resolved,
-                    target_relative: None,
-                }
-            } else if Path::new(&git_root) == resolved.as_path() {
-                CheckpointScope {
-                    root: PathBuf::from(git_root),
-                    mode: "git-worktree-snapshot".to_string(),
-                    original_path: resolved,
-                    target_relative: None,
-                }
+            if !git_root.is_empty() && Path::new(&git_root) == resolved.as_path() {
+                (PathBuf::from(git_root), "git-worktree-snapshot".to_string())
             } else {
-                CheckpointScope {
-                    root: probe_root,
-                    mode: "filesystem-snapshot".to_string(),
-                    original_path: resolved,
-                    target_relative: None,
-                }
+                (probe_root, "filesystem-snapshot".to_string())
             }
         }
-        _ => CheckpointScope {
-            root: probe_root,
-            mode: "filesystem-snapshot".to_string(),
-            original_path: resolved,
-            target_relative: None,
-        },
+        _ => (probe_root, "filesystem-snapshot".to_string()),
+    };
+    CheckpointScope {
+        root,
+        mode,
+        original_path: resolved,
+        target_relative: None,
     }
 }
 
@@ -635,19 +638,19 @@ pub(crate) fn collect_git_checkpoint_entries(
 
 #[cfg(windows)]
 pub(crate) fn should_skip_checkpoint_dir(name: &str) -> bool {
-    matches!(
-        name,
-        ".git"
-            | ".hg"
-            | ".svn"
-            | ".venv"
-            | "node_modules"
-            | "__pycache__"
-            | ".pytest_cache"
-            | ".mypy_cache"
-            | ".ruff_cache"
-            | ".tensor-grep"
-    )
+    [
+        ".git",
+        ".hg",
+        ".svn",
+        ".venv",
+        "node_modules",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".tensor-grep",
+    ]
+    .contains(&name)
 }
 
 #[cfg(windows)]

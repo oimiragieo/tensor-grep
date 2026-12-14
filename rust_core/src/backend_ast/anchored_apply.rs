@@ -61,6 +61,25 @@ fn validate_and_load_target_sources(
     files: &[(&Path, Vec<&RewriteEdit>)],
     targets: &HashMap<PathBuf, Arc<AnchoredTarget>>,
 ) -> Result<HashMap<PathBuf, String>> {
+    let mut seen_identities: HashMap<[String; 2], &Path> = HashMap::with_capacity(files.len());
+    for (file, _) in files {
+        let target = targets
+            .get(*file)
+            .with_context(|| format!("no retained rewrite target for {}", file.display()))?;
+        let identity = target.authorization_identity().with_context(|| {
+            format!(
+                "failed to resolve physical file identity for {}",
+                file.display()
+            )
+        })?;
+        if let Some(first) = seen_identities.insert(identity, *file) {
+            anyhow::bail!(
+                "rewrite plan contains aliased paths referring to the same physical file: {} and {}",
+                first.display(),
+                file.display()
+            );
+        }
+    }
     let results: Vec<Result<(PathBuf, String)>> = files
         .par_iter()
         .map(|(file, edits)| {

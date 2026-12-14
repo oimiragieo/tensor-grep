@@ -616,3 +616,155 @@ fn test_tg_run_accepts_valid_search_and_rewrite_apply_verify() {
     assert_eq!(fs::read_to_string(&rewrite_file).unwrap(), "bar()\n");
     assert!(String::from_utf8_lossy(&rewrite_out.stderr).contains("[verify] 1/1 edits verified"));
 }
+
+#[test]
+fn test_apply_rewrites_refuses_aliased_paths_to_same_physical_file() {
+    let dir = tempdir().unwrap();
+    let abs_path = fs::canonicalize(dir.path()).unwrap().join("a.py");
+    let original = "x = foo()\ny = foo()\n";
+    fs::write(&abs_path, original).unwrap();
+    let orig_mtime = fs::metadata(&abs_path).unwrap().modified().unwrap();
+    let planned_mtime_ns = orig_mtime.duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64;
+
+    // Construct an alias path (`dir/./a.py`) that is lexically distinct from `abs_path`
+    // yet refers to the exact same physical file.
+    let alias_path = dir.path().join(".").join("a.py");
+    assert_ne!(alias_path, abs_path);
+
+    let plan = RewritePlan {
+        version: 1,
+        routing_backend: "AstBackend",
+        routing_reason: "ast-native",
+        sidecar_used: false,
+        pattern: "foo()".to_string(),
+        replacement: "baz()".to_string(),
+        lang: "python".to_string(),
+        total_files_scanned: 1,
+        total_edits: 2,
+        edits: vec![
+            RewriteEdit {
+                id: "e0000:a.py:4-9".to_string(),
+                file: alias_path,
+                planned_mtime_ns,
+                planned_file_sha256: None,
+                line: 1,
+                byte_range: 4..9,
+                original_text: "foo()".to_string(),
+                replacement_text: "baz()".to_string(),
+                metavar_env: HashMap::new(),
+            },
+            RewriteEdit {
+                id: "e0001:a.py:14-19".to_string(),
+                file: abs_path.clone(),
+                planned_mtime_ns,
+                planned_file_sha256: None,
+                line: 2,
+                byte_range: 14..19,
+                original_text: "foo()".to_string(),
+                replacement_text: "qux()".to_string(),
+                metavar_env: HashMap::new(),
+            },
+        ],
+        rejected_overlaps: Vec::new(),
+    };
+
+    let error = AstBackend::apply_rewrites(&plan)
+        .expect_err("apply_rewrites must refuse aliased paths referring to the same physical file");
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("aliased") || message.contains("same physical file"),
+        "unexpected error message: {message}"
+    );
+    assert_eq!(
+        fs::read_to_string(&abs_path).unwrap(),
+        original,
+        "aliased rewrite refusal must leave the file untouched"
+    );
+}
+
+#[test]
+fn test_tg_run_rejects_diff_combined_with_apply_or_verify() {
+    use std::process::Command;
+
+    let dir = tempdir().unwrap();
+    let file_path = dir.path().join("sample.py");
+    fs::write(&file_path, "foo()\n").unwrap();
+
+    for args in [
+        vec![
+            "run",
+            "--rewrite",
+            "bar()",
+            "--apply",
+            "--diff",
+            "--verify",
+            "foo()",
+            file_path.to_str().unwrap(),
+        ],
+        vec![
+            "run",
+            "--rewrite",
+            "bar()",
+            "--update-all",
+            "--diff",
+            "foo()",
+            file_path.to_str().unwrap(),
+        ],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_tg"))
+            .args(&args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "args={args:?} expected exit 2, got {:?}; stdout={}\nstderr={}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("--diff"),
+            "expected error mentioning --diff, got stderr={stderr}"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(&file_path).unwrap(),
+        "foo()\n",
+        "file must remain untouched when --diff is combined with --apply/--update-all"
+    );
+}
+
+#[test]
+fn test_tg_run_rejects_lone_existing_path_without_pattern() {
+    use std::process::Command;
+
+    let dir = tempdir().unwrap();
+    let existing = dir.path().join("existing.py");
+    let other = dir.path().join("other.py");
+    fs::write(&existing, "existing()\n").unwrap();
+    fs::write(&other, "other()\n").unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_tg"))
+        .current_dir(dir.path())
+        .args(["run", "--rewrite", "bar()", "--apply", "existing.py"])
+        .output()
+        .unwrap();
+
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "expected exit 2, got {:?}; stdout={}\nstderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("existing path") && stderr.contains("PATTERN"),
+        "expected existing path / missing pattern error, got stderr={stderr}"
+    );
+    assert_eq!(fs::read_to_string(&existing).unwrap(), "existing()\n");
+    assert_eq!(fs::read_to_string(&other).unwrap(), "other()\n");
+}

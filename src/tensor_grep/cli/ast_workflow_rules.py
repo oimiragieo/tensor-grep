@@ -103,11 +103,44 @@ def _verify_authenticated_project_cache(cached_data: object, root_dir: Path) -> 
 
 
 def _strip_windows_extended_prefix(path_str: str) -> str:
-    if path_str.startswith("\\\\?\\UNC\\"):
+    if path_str[:8].lower() == "\\\\?\\unc\\":
         return "\\\\" + path_str[8:]
     if path_str.startswith("\\\\?\\"):
         return path_str[4:]
     return path_str
+
+
+def _ast_project_cache_path(resolved_config: Path, cache_dir: Path) -> Path:
+    clean_config = _strip_windows_extended_prefix(str(resolved_config))
+    if Path(clean_config).name == "sgconfig.yml":
+        return cache_dir / "project_data_v6.json"
+    config_hash = hashlib.sha256(clean_config.encode("utf-8")).hexdigest()[:16]
+    return cache_dir / f"project_data_v6_{config_hash}.json"
+
+
+def _normcase_yaml_set(norm_root: Path, dirs: list[str]) -> set[str]:
+    return {os.path.normcase(str(p)) for p in _iter_yaml_files(norm_root, dirs)}
+
+
+def _raise_walk_error(err: OSError) -> None:
+    raise err
+
+
+def _normalize_yaml_path_keys(paths: object, norm_root: Path) -> set[str] | None:
+    if not isinstance(paths, Mapping):
+        return None
+    out: set[str] = set()
+    for raw in paths:
+        if not isinstance(raw, str) or not raw:
+            return None
+        p = Path(_strip_windows_extended_prefix(raw))
+        if not p.is_absolute():
+            p = norm_root / p
+        resolved = Path(_strip_windows_extended_prefix(str(p.resolve(strict=False))))
+        if not resolved.is_relative_to(norm_root):
+            return None
+        out.add(os.path.normcase(str(resolved)))
+    return out
 
 
 def _path_confined_to_root(path_value: object, resolved_root: Path) -> bool:
@@ -222,7 +255,9 @@ def _load_ast_project_data(
     """
     from tensor_grep.cli import ast_workflows
 
-    resolved_config = Path(config_path or "sgconfig.yml").resolve()
+    resolved_config = Path(
+        _strip_windows_extended_prefix(str(Path(config_path or "sgconfig.yml").resolve()))
+    )
     if not resolved_config.exists():
         raise FileNotFoundError(
             f"Config file {resolved_config} not found. Use `tg new` to create one."
@@ -230,11 +265,7 @@ def _load_ast_project_data(
 
     root_dir = resolved_config.parent
     cache_dir = ast_workflows._get_cache_dir(root_dir)
-    if resolved_config.name == "sgconfig.yml":
-        cache_file = cache_dir / "project_data_v6.json"
-    else:
-        config_hash = hashlib.sha256(str(resolved_config).encode("utf-8")).hexdigest()[:16]
-        cache_file = cache_dir / f"project_data_v6_{config_hash}.json"
+    cache_file = _ast_project_cache_path(resolved_config, cache_dir)
 
     # Check unified cache via anchored no-follow read/stat (refuse symlink/junction swap)
     if (
@@ -275,7 +306,9 @@ def _load_ast_project_data(
                     cached_cfg_path = cached_data.get("config_path")
                     try:
                         resolved_cached_path = (
-                            Path(cached_cfg_path).resolve()
+                            Path(
+                                _strip_windows_extended_prefix(str(Path(cached_cfg_path).resolve()))
+                            )
                             if isinstance(cached_cfg_path, str) and cached_cfg_path
                             else None
                         )
@@ -347,6 +380,19 @@ def _load_ast_project_data(
                         validation.get("test_file_sha256", {}),
                         root_dir,
                     )
+
+                if still_valid:
+                    norm_root = Path(_strip_windows_extended_prefix(str(root_dir.resolve())))
+                    rec_rules = _normalize_yaml_path_keys(
+                        validation.get("rule_files", {}), norm_root
+                    )
+                    rec_tests = _normalize_yaml_path_keys(
+                        validation.get("test_files", {}), norm_root
+                    )
+                    cur_rules = _normcase_yaml_set(norm_root, cached_rule_dirs)
+                    cur_tests = _normcase_yaml_set(norm_root, cached_test_dirs)
+                    if rec_rules != cur_rules or rec_tests != cur_tests:
+                        still_valid = False
 
                 if still_valid:
                     # Validation 4: Traversed directory mtimes (tree-wide, confined to root_dir)
@@ -659,7 +705,9 @@ def _iter_yaml_files(base_dir: Path, rel_dirs: list[str]) -> list[Path]:
             continue
         if not target.is_dir():
             continue
-        for current_root, dirnames, filenames in os.walk(target, followlinks=False):
+        for current_root, dirnames, filenames in os.walk(
+            target, followlinks=False, onerror=_raise_walk_error
+        ):
             current_root_path = Path(current_root)
             for dirname in list(dirnames):
                 sub_path = current_root_path / dirname

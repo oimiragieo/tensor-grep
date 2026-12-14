@@ -234,10 +234,18 @@ def _write_cache_payload(
                 "config_path": str(cfg.resolve()),
                 "config_sha256": __import__("hashlib").sha256(cfg.read_bytes()).hexdigest(),
                 "validation_metadata": {
-                    "rule_files": {},
+                    "rule_files": {
+                        str(cfg.parent / "rules" / "r1.yml"): (cfg.parent / "rules" / "r1.yml")
+                        .stat()
+                        .st_mtime_ns
+                    },
                     "test_files": {},
                     "tree_dirs": {},
-                    "rule_file_sha256": {},
+                    "rule_file_sha256": {
+                        str(cfg.parent / "rules" / "r1.yml"): __import__("hashlib")
+                        .sha256((cfg.parent / "rules" / "r1.yml").read_bytes())
+                        .hexdigest()
+                    },
                     "test_file_sha256": {},
                 },
             },
@@ -257,6 +265,7 @@ def test_load_ast_project_data_schema_gate(
         lambda _checkout, _domain: _TEST_RUST_AST_MAC_KEY,
     )
     _write_project(tmp_path, _RULE_WITH_SEVERITY)
+    (tmp_path / ".tg_cache" / "ast").mkdir(parents=True, exist_ok=True)
     cfg = tmp_path / "sgconfig.yml"
     _write_cache_payload(
         tmp_path,
@@ -514,6 +523,7 @@ def test_c3_f3_python_consumes_real_rust_written_authenticated_cache(
         pytest.skip(f"native binary not built at {tg_bin}")
 
     _write_project(tmp_path, _RULE_WITH_SEVERITY)
+    (tmp_path / ".tg_cache" / "ast").mkdir(parents=True, exist_ok=True)
     cfg = tmp_path / "sgconfig.yml"
     # First scan creates `.tg_cache/ast` (bumping tmp_path dir mtime); second scan warms
     # the steady-state Rust-signed cache whose tree_dirs mtimes match disk.
@@ -579,6 +589,7 @@ def test_c3_f3_python_load_ast_project_data_isolates_alternate_configs(
     a_hash = hashlib.sha256(str(a_resolved).encode("utf-8")).hexdigest()[:16]
     b_hash = hashlib.sha256(str(b_resolved).encode("utf-8")).hexdigest()[:16]
 
+    a_rule = tmp_path / "rules_a" / "r.yml"
     cache_dir = tmp_path / ".tg_cache" / "ast"
     cache_dir.mkdir(parents=True, exist_ok=True)
     a_payload = _sign_project_cache_payload(
@@ -604,10 +615,10 @@ def test_c3_f3_python_load_ast_project_data_isolates_alternate_configs(
             "test_data": [],
             "orchestration_hints": {},
             "validation_metadata": {
-                "rule_files": {},
+                "rule_files": {str(a_rule): a_rule.stat().st_mtime_ns},
                 "test_files": {},
                 "tree_dirs": {},
-                "rule_file_sha256": {},
+                "rule_file_sha256": {str(a_rule): hashlib.sha256(a_rule.read_bytes()).hexdigest()},
                 "test_file_sha256": {},
             },
         },
@@ -1136,6 +1147,7 @@ def test_c4_f6_python_rejects_legacy_v3_timestamp_only_cache(
         lambda _checkout, _domain: _TEST_RUST_AST_MAC_KEY,
     )
     _write_project(tmp_path, _RULE_WITH_SEVERITY)
+    (tmp_path / ".tg_cache" / "ast").mkdir(parents=True, exist_ok=True)
     cfg = tmp_path / "sgconfig.yml"
     rule_path = tmp_path / "rules" / "r1.yml"
     _write_cache_payload(
@@ -1275,3 +1287,145 @@ def test_c4_f6_python_invalidates_v4_cache_on_older_or_same_mtime_edit(
     )
     _, miss_missing_digest, _, _, _ = ast_workflows._load_ast_project_data(str(cfg))
     assert miss_missing_digest[0]["severity"] == "high"
+
+
+def test_c4_f6_python_invalidates_v4_cache_on_added_rule_with_restored_dir_mtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+    import os
+
+    from tensor_grep.cli import ast_workflow_rules, symbols_cache_auth
+
+    monkeypatch.setattr(
+        symbols_cache_auth,
+        "load_rust_domain_mac_key",
+        lambda _checkout, _domain: _TEST_RUST_AST_MAC_KEY,
+    )
+    _write_project(tmp_path, _RULE_WITH_SEVERITY)
+    (tmp_path / ".tg_cache" / "ast").mkdir(parents=True, exist_ok=True)
+    cfg = tmp_path / "sgconfig.yml"
+    rule_path = tmp_path / "rules" / "r1.yml"
+    r_stat = rule_path.stat()
+    _write_cache_payload(
+        tmp_path,
+        {
+            "cache_schema_version": 4,
+            "config_path": str(cfg.resolve()),
+            "config_sha256": hashlib.sha256(cfg.read_bytes()).hexdigest(),
+            "validation_metadata": {
+                "rule_files": {str(rule_path): r_stat.st_mtime_ns},
+                "test_files": {},
+                "tree_dirs": {str(tmp_path): tmp_path.stat().st_mtime_ns},
+                "rule_file_sha256": {
+                    str(rule_path): hashlib.sha256(rule_path.read_bytes()).hexdigest()
+                },
+                "test_file_sha256": {},
+            },
+        },
+        sign_key=_TEST_RUST_AST_MAC_KEY,
+    )
+
+    # Positive control: hits cache ("stale").
+    _, hit_specs, _, _, _ = ast_workflows._load_ast_project_data(str(cfg))
+    assert hit_specs[0]["severity"] == "stale"
+
+    # Add rules/r2.yml and restore rules/ directory mtime.
+    rules_dir = tmp_path / "rules"
+    orig_rules_ns = rules_dir.stat().st_mtime_ns
+    (rules_dir / "r2.yml").write_text(
+        "id: r2\nlanguage: python\nseverity: high\nmessage: new\npattern: beta(x)\n",
+        encoding="utf-8",
+    )
+    os.utime(rules_dir, ns=(orig_rules_ns, orig_rules_ns))
+
+    _, rebuilt_specs, _, _, _ = ast_workflow_rules._load_ast_project_data(str(cfg))
+    by_id = {spec["id"]: spec for spec in rebuilt_specs}
+    assert set(by_id) == {"r1", "r2"}
+    assert by_id["r1"]["severity"] == "high"
+
+
+def test_ast_project_cache_path_matches_rust_for_windows_extended_and_unc_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+
+    from tensor_grep.cli import ast_workflow_rules, symbols_cache_auth
+
+    strip = ast_workflow_rules._strip_windows_extended_prefix
+    assert strip(r"\\?\C:\repo\custom.yml") == r"C:\repo\custom.yml"
+    assert strip(r"\\?\UNC\server\share\custom.yml") == r"\\server\share\custom.yml"
+    assert strip(r"\\?\unc\server\share\custom.yml") == r"\\server\share\custom.yml"
+    assert strip(r"\\server\share\custom.yml") == r"\\server\share\custom.yml"
+
+    # Parity check on custom-config cache filename hashing.
+    assert (
+        hashlib.sha256(strip(r"\\?\C:\repo\custom.yml").encode("utf-8")).hexdigest()[:16]
+        == hashlib.sha256(rb"C:\repo\custom.yml").hexdigest()[:16]
+    )
+    assert (
+        hashlib.sha256(strip(r"\\?\UNC\server\share\custom.yml").encode("utf-8")).hexdigest()[:16]
+        == hashlib.sha256(strip(r"\\?\unc\server\share\custom.yml").encode("utf-8")).hexdigest()[
+            :16
+        ]
+        == hashlib.sha256(rb"\\server\share\custom.yml").hexdigest()[:16]
+    )
+
+    # Verify _load_ast_project_data strips \\?\ before hashing custom config path.
+    monkeypatch.setattr(
+        symbols_cache_auth,
+        "load_rust_domain_mac_key",
+        lambda _checkout, _domain: _TEST_RUST_AST_MAC_KEY,
+    )
+    _write_project(tmp_path, _RULE_WITH_SEVERITY)
+    cfg = tmp_path / "custom.yml"
+    cfg.write_text("ruleDirs:\n  - rules\nlanguage: python\n", encoding="utf-8")
+    rule_path = tmp_path / "rules" / "r1.yml"
+    clean_cfg = strip(str(cfg.resolve()))
+    cfg_hash = hashlib.sha256(clean_cfg.encode("utf-8")).hexdigest()[:16]
+    cache_dir = tmp_path / ".tg_cache" / "ast"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    payload = _sign_project_cache_payload(
+        {
+            "cache_schema_version": 4,
+            "config_path": clean_cfg,
+            "config_sha256": hashlib.sha256(cfg.read_bytes()).hexdigest(),
+            "project_cfg": {"ruleDirs": ["rules"], "testDirs": ["tests"], "language": "python"},
+            "rule_specs": [
+                {
+                    "id": "r1",
+                    "pattern": "danger(x)",
+                    "language": "python",
+                    "severity": "stale",
+                    "message": "stale",
+                }
+            ],
+            "candidate_files": [],
+            "test_data": [],
+            "orchestration_hints": {},
+            "validation_metadata": {
+                "rule_files": {str(rule_path): rule_path.stat().st_mtime_ns},
+                "test_files": {},
+                "tree_dirs": {},
+                "rule_file_sha256": {
+                    str(rule_path): hashlib.sha256(rule_path.read_bytes()).hexdigest()
+                },
+                "test_file_sha256": {},
+            },
+        },
+        _TEST_RUST_AST_MAC_KEY,
+    )
+    (cache_dir / f"project_data_v6_{cfg_hash}.json").write_text(
+        json.dumps(payload), encoding="utf-8"
+    )
+
+    real_resolve = Path.resolve
+
+    def _extended_resolve(self: Path, strict: bool = False) -> Path:
+        if self.name == "custom.yml":
+            return Path(f"\\\\?\\{clean_cfg}")
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", _extended_resolve)
+    _, hit_specs, _, _, _ = ast_workflows._load_ast_project_data(str(cfg))
+    assert hit_specs[0]["severity"] == "stale"
