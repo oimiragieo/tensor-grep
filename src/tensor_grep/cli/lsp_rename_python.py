@@ -23,6 +23,19 @@ from tensor_grep.cli.diff_impact_refs import (
     _import_module,
     _origin_modules,
 )
+from tensor_grep.cli.lsp_rename_python_aliases import (
+    _attr_matches_prefix,
+    _attr_root_name,
+    _collect_module_submodule_overwrites,
+    _collect_tainted_import_from,
+    _expr_path,
+    _import_prefixes,
+    _propagate_module_alias_copies,
+    _simple_direct_assign,
+    _submodule_overwrite_status,
+    _uses_attr_on_names,
+    _uses_attr_on_names_or_chain,
+)
 from tensor_grep.cli.lsp_rename_python_scopes import (
     _collect_direct_body_bindings,
     _collect_module_binding_counts,
@@ -360,90 +373,6 @@ def _analyze_import_from(
     return True
 
 
-def _dotted_module_prefixes(mod_name: str) -> list[tuple[str, tuple[str, ...]]]:
-    parts = mod_name.split(".")
-    return [(".".join(parts[:k]), tuple(parts[:k])) for k in range(1, len(parts) + 1)]
-
-
-def _import_prefixes(alias: ast.alias) -> list[tuple[str, tuple[str, ...]]]:
-    if alias.asname is not None:
-        return [(alias.name, (alias.asname,))]
-    return _dotted_module_prefixes(alias.name)
-
-
-def _collect_module_submodule_overwrites(
-    tree: ast.Module,
-    file_path: Path,
-    root_resolved: Path,
-) -> tuple[dict[str, dict[str, int]], dict[str, set[str]]] | None:
-    direct: dict[str, dict[str, int]] = {}
-    conditional: dict[str, set[str]] = {}
-
-    def _record_parts(parts: list[str], stmt_idx: int | None) -> None:
-        for k in range(1, len(parts)):
-            parent_mod = ".".join(parts[:k])
-            attr = parts[k]
-            if stmt_idx is not None:
-                bucket = direct.setdefault(parent_mod, {})
-                if attr not in bucket or stmt_idx < bucket[attr]:
-                    bucket[attr] = stmt_idx
-            else:
-                conditional.setdefault(parent_mod, set()).add(attr)
-
-    for top_idx, top_stmt in enumerate(tree.body):
-        for node in ast.walk(top_stmt):
-            idx = top_idx if node is top_stmt else None
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    parts = alias.name.split(".")
-                    if len(parts) > 1:
-                        _record_parts(parts, idx)
-            elif isinstance(node, ast.ImportFrom):
-                try:
-                    mod = _import_module(node, file_path, root_resolved)
-                except ValueError:
-                    return None
-                if mod and "." in mod:
-                    _record_parts(mod.split("."), idx)
-    return direct, conditional
-
-
-def _path_used_before_stmt(
-    tree: ast.Module,
-    stmt_idx: int,
-    attr_path: tuple[str, ...],
-) -> bool:
-    prefix_len = len(attr_path)
-    return any(
-        isinstance(node, ast.Attribute)
-        and (path := _attribute_path(node)) is not None
-        and len(path) >= prefix_len
-        and path[:prefix_len] == attr_path
-        for stmt in tree.body[:stmt_idx]
-        for node in ast.walk(stmt)
-    )
-
-
-def _submodule_overwrite_status(
-    tree: ast.Module | None,
-    direct_overwrites: dict[str, dict[str, int]],
-    cond_overwrites: dict[str, set[str]],
-    prefix_mod: str,
-    prefix_tuple: tuple[str, ...],
-    attr_name: str,
-) -> str:
-    direct_map = direct_overwrites.get(prefix_mod)
-    if direct_map is not None and attr_name in direct_map:
-        if tree is None or _path_used_before_stmt(
-            tree, direct_map[attr_name], (*prefix_tuple, attr_name)
-        ):
-            return "fail"
-        return "suppress"
-    if attr_name in cond_overwrites.get(prefix_mod, ()):
-        return "fail"
-    return "keep"
-
-
 def _analyze_import_stmt(
     node: ast.Import,
     *,
@@ -522,122 +451,6 @@ def _analyze_import_stmt(
             else:
                 state.disjoint_module_aliases.add(bound_name)
     return True
-
-
-def _propagate_module_alias_copies(
-    tree: ast.Module,
-    state: _ModuleBindingState,
-    symbol: str,
-) -> set[str]:
-    if not (state.target_module_aliases or state.target_dotted_modules):
-        return set()
-    binding_counts, imported_names = _collect_module_binding_counts(tree)
-    all_imported = (
-        imported_names
-        | state.target_module_aliases
-        | state.disjoint_module_aliases
-        | state.ambiguous_module_aliases
-    )
-    eligible: list[tuple[list[str], ast.expr]] = []
-    for stmt in tree.body:
-        names: list[str] | None = None
-        value: ast.expr | None = None
-        if isinstance(stmt, ast.Assign) and all(isinstance(t, ast.Name) for t in stmt.targets):
-            names = [t.id for t in stmt.targets if isinstance(t, ast.Name)]
-            value = stmt.value
-        elif (
-            isinstance(stmt, ast.AnnAssign)
-            and isinstance(stmt.target, ast.Name)
-            and stmt.value is not None
-        ):
-            names = [stmt.target.id]
-            value = stmt.value
-        if (
-            names
-            and value is not None
-            and all(n != symbol and n not in all_imported and binding_counts[n] == 1 for n in names)
-        ):
-            eligible.append((names, value))
-
-    alias_copy_target_names: set[str] = set()
-    while True:
-        changed = False
-        for names, value in eligible:
-            if all(n in state.target_module_aliases for n in names):
-                continue
-            is_alias_rhs = isinstance(value, ast.Name) and value.id in state.target_module_aliases
-            is_dotted_rhs = (
-                isinstance(value, ast.Attribute)
-                and (attr_path := _attribute_path(value)) is not None
-                and attr_path in state.target_dotted_modules
-            )
-            if is_alias_rhs or is_dotted_rhs:
-                state.target_module_aliases.update(names)
-                alias_copy_target_names.update(names)
-                state.tracked_alias_copy_rhs_ids.add(id(value))
-                changed = True
-        if not changed:
-            break
-    return alias_copy_target_names
-
-
-def _attr_root_name(expr: ast.expr) -> str | None:
-    cur = expr
-    while isinstance(cur, ast.Attribute):
-        cur = cur.value
-    return cur.id if isinstance(cur, ast.Name) else None
-
-
-def _attr_matches_prefix(expr: ast.expr, prefixes: set[tuple[str, ...]]) -> bool:
-    path = _attribute_path(expr)
-    return path is not None and any(
-        len(path) >= len(prefix) and path[: len(prefix)] == prefix for prefix in prefixes
-    )
-
-
-def _uses_attr_on_names_or_chain(tree: ast.Module, names: set[str], targets: set[str]) -> bool:
-    return any(
-        isinstance(node, ast.Attribute)
-        and node.attr in targets
-        and _attr_root_name(node.value) in names
-        for node in ast.walk(tree)
-    )
-
-
-def _collect_tainted_import_from(
-    node: ast.ImportFrom,
-    *,
-    current_path: Path,
-    root_resolved: Path,
-    tainted_modules: set[str],
-    tainted_exports: dict[str, set[str]],
-    tainted_names: set[str],
-    tainted_prefixes: set[tuple[str, ...]],
-) -> bool:
-    if not (tainted_modules or tainted_exports):
-        return False
-    resolved_mod = _import_module(node, current_path, root_resolved)
-    if resolved_mod is None:
-        return False
-    wildcard = any(a.name == "*" for a in node.names) and (
-        resolved_mod in tainted_modules or bool(tainted_exports.get(resolved_mod))
-    )
-    for alias in node.names:
-        if alias.name == "*":
-            continue
-        bound = alias.asname if alias.asname is not None else alias.name
-        submod = f"{resolved_mod}.{alias.name}" if resolved_mod else alias.name
-        if (
-            resolved_mod in tainted_modules
-            or alias.name in tainted_exports.get(resolved_mod, ())
-            or submod in tainted_modules
-        ):
-            tainted_names.add(bound)
-            tainted_prefixes.add((bound,))
-        if submod in tainted_exports:
-            for t_name in tainted_exports[submod]:
-                tainted_prefixes.add((bound, t_name))
-    return wildcard
 
 
 def _analyze_module_bindings(
@@ -820,7 +633,9 @@ def _analyze_module_bindings(
         return None
     if alias_copy_target_names & (state.disjoint_module_aliases | state.ambiguous_module_aliases):
         return None
-    if {parts[0] for parts in state.target_dotted_modules if parts} & module_bound_names:
+    if (
+        {parts[0] for parts in state.target_dotted_modules if parts} - alias_copy_target_names
+    ) & module_bound_names:
         return None
     if state.ambiguous_module_aliases and _uses_attr_on_names(
         tree, state.ambiguous_module_aliases, symbol
@@ -829,16 +644,6 @@ def _analyze_module_bindings(
     if symbol in state.ambiguous_module_aliases:
         return None
     return state
-
-
-def _uses_attr_on_names(tree: ast.Module, names: set[str], symbol: str) -> bool:
-    return any(
-        isinstance(node, ast.Attribute)
-        and node.attr == symbol
-        and isinstance(node.value, ast.Name)
-        and node.value.id in names
-        for node in ast.walk(tree)
-    )
 
 
 def _has_unsafe_dunder_all(tree: ast.Module, symbol: str) -> bool:
@@ -1247,22 +1052,10 @@ def _expand_exported_module_aliases(
                                         pdoc.key, (*prefix_tuple, t_name)
                                     )
                 else:
-                    names: list[str] | None = None
-                    value: ast.expr | None = None
-                    if isinstance(stmt, ast.Assign) and all(
-                        isinstance(t, ast.Name) for t in stmt.targets
-                    ):
-                        names = [t.id for t in stmt.targets if isinstance(t, ast.Name)]
-                        value = stmt.value
-                    elif (
-                        isinstance(stmt, ast.AnnAssign)
-                        and isinstance(stmt.target, ast.Name)
-                        and stmt.value is not None
-                    ):
-                        names = [stmt.target.id]
-                        value = stmt.value
+                    names, value = _simple_direct_assign(stmt)
                     if not names or value is None:
                         continue
+                    rhs_path = _expr_path(value)
                     if isinstance(value, ast.Name):
                         if value.id in exported.get(any_origin, ()):
                             for n in names:
@@ -1273,22 +1066,49 @@ def _expand_exported_module_aliases(
                         if value.id in tainted_exports.get(any_origin, ()):
                             for n in names:
                                 changed |= mark_tainted_export(pdoc.origin_modules, n)
-                    elif (
-                        isinstance(value, ast.Attribute)
-                        and (attr_path := _attribute_path(value)) is not None
-                    ):
-                        if attr_path in dotted_clean.get(pdoc.key, ()):
+                    elif isinstance(value, ast.Attribute) and rhs_path is not None:
+                        if rhs_path in dotted_clean.get(pdoc.key, ()):
                             for n in names:
                                 changed |= mark_alias(pdoc.origin_modules, n, clean_name(n))
-                        elif attr_path in dotted_cond.get(pdoc.key, ()):
+                        elif rhs_path in dotted_cond.get(pdoc.key, ()):
                             for n in names:
                                 changed |= mark_alias(pdoc.origin_modules, n, False)
                         if any(
-                            len(attr_path) >= len(prefix) and attr_path[: len(prefix)] == prefix
+                            len(rhs_path) >= len(prefix) and rhs_path[: len(prefix)] == prefix
                             for prefix in tainted_dotted_by_doc.get(pdoc.key, ())
-                        ) or attr_path[0] in tainted_exports.get(any_origin, ()):
+                        ) or rhs_path[0] in tainted_exports.get(any_origin, ()):
                             for n in names:
                                 changed |= mark_tainted_export(pdoc.origin_modules, n)
+                    if rhs_path is not None:
+                        for bucket, is_clean_bucket in (
+                            (dotted_clean.get(pdoc.key, ()), True),
+                            (dotted_cond.get(pdoc.key, ()), False),
+                        ):
+                            for dpath in list(bucket):
+                                if (
+                                    len(dpath) > len(rhs_path)
+                                    and dpath[: len(rhs_path)] == rhs_path
+                                ):
+                                    suffix_parts = dpath[len(rhs_path) :]
+                                    for n in names:
+                                        is_clean = is_clean_bucket and clean_name(n)
+                                        changed |= mark_dotted(
+                                            pdoc.key, (n, *suffix_parts), is_clean
+                                        )
+                                        if len(suffix_parts) == 1:
+                                            changed |= mark_alias(
+                                                {f"{mod}.{n}" for mod in pdoc.origin_modules},
+                                                suffix_parts[0],
+                                                is_clean,
+                                            )
+                                        else:
+                                            changed |= mark_tainted_export(pdoc.origin_modules, n)
+                        for dpath in list(tainted_dotted_by_doc.get(pdoc.key, ())):
+                            if len(dpath) > len(rhs_path) and dpath[: len(rhs_path)] == rhs_path:
+                                suffix_parts = dpath[len(rhs_path) :]
+                                for n in names:
+                                    changed |= mark_tainted_dotted(pdoc.key, (n, *suffix_parts))
+                                    changed |= mark_tainted_export(pdoc.origin_modules, n)
         if not changed:
             break
 

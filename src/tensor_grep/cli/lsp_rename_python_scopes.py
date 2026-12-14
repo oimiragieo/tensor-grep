@@ -625,6 +625,7 @@ class _ModuleBindingState:
     disjoint_module_aliases: set[str]
     ambiguous_module_aliases: set[str]
     tracked_alias_copy_rhs_ids: set[int] = field(default_factory=set)
+    target_dotted_prefixes: set[tuple[str, ...]] = field(default_factory=set)
     target_wildcard_bound: bool = False
 
 
@@ -1262,7 +1263,10 @@ class _ScopedPythonSpanCollector:
                         else:
                             self.failed = True
                             return
-            if isinstance(node.ctx, ast.Load) and node.id in self.binding.target_module_aliases:
+            if isinstance(node.ctx, ast.Load) and (
+                node.id in self.binding.target_module_aliases
+                or (node.id,) in self.binding.target_dotted_prefixes
+            ):
                 if (
                     node.id not in shadowed
                     and id(node) not in self.binding.tracked_alias_copy_rhs_ids
@@ -1274,9 +1278,8 @@ class _ScopedPythonSpanCollector:
                     self.failed = True
             return
         if isinstance(node, ast.Attribute):
-            if (
-                attr_path := _attribute_path(node)
-            ) is not None and attr_path in self.binding.target_dotted_modules:
+            attr_path = _attribute_path(node)
+            if attr_path is not None and attr_path in self.binding.target_dotted_modules:
                 if (
                     attr_path[0] not in shadowed
                     and id(node) not in self.binding.tracked_alias_copy_rhs_ids
@@ -1313,6 +1316,27 @@ class _ScopedPythonSpanCollector:
                         self.failed = True
                         return
                     self._add_span(*resolved)
+                return
+            if attr_path is not None and attr_path in self.binding.target_dotted_prefixes:
+                if (
+                    attr_path[0] not in shadowed
+                    and id(node) not in self.binding.tracked_alias_copy_rhs_ids
+                ) or (
+                    deferred
+                    and attr_path[0] in self._deferred_class_bindings
+                    and attr_path[0] not in base_enclosing
+                ):
+                    self.failed = True
+                return
+            if (
+                isinstance(node.value, ast.Name)
+                and (node.value.id,) in self.binding.target_dotted_prefixes
+                and node.value.id not in shadowed
+            ) or (
+                (val_ap := _attribute_path(node.value)) is not None
+                and val_ap in self.binding.target_dotted_prefixes
+                and val_ap[0] not in shadowed
+            ):
                 return
             self._walk_expr(node.value, shadowed, base_enclosing)
             return
