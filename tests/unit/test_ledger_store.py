@@ -1672,27 +1672,21 @@ def test_slow_worktree_hash_exceeding_deadline_fails_closed(
 
     real_read = os.read
     real_close = os.close
-    opened_closed: list[tuple[str, int]] = []
-    real_open = os.open
-
-    def _spy_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
-        fd = real_open(path, flags, *args, **kwargs)
-        if Path(path).name == "mod.py":
-            opened_closed.append(("open", fd))
-        return fd
+    read_fds: list[int] = []
+    closed_fds: list[int] = []
 
     def _spy_read(fd: int, n: int) -> bytes:
+        if fd not in read_fds:
+            read_fds.append(fd)
         chunk = real_read(fd, n)
-        if any(op == "open" and tracked_fd == fd for op, tracked_fd in opened_closed):
-            now[0] = 102.0
+        now[0] = 102.0
         return chunk
 
     def _spy_close(fd: int) -> None:
-        if any(op == "open" and tracked_fd == fd for op, tracked_fd in opened_closed):
-            opened_closed.append(("close", fd))
+        if fd in read_fds:
+            closed_fds.append(fd)
         real_close(fd)
 
-    monkeypatch.setattr(ledger_revision.os, "open", _spy_open)
     monkeypatch.setattr(ledger_revision.os, "read", _spy_read)
     monkeypatch.setattr(ledger_revision.os, "close", _spy_close)
 
@@ -1701,9 +1695,7 @@ def test_slow_worktree_hash_exceeding_deadline_fails_closed(
     )
     assert identity["status"] == "unavailable"
     assert "deadline" in identity["reason"].lower()
-    open_fds = [fd for op, fd in opened_closed if op == "open"]
-    close_fds = [fd for op, fd in opened_closed if op == "close"]
-    assert open_fds and open_fds == close_fds
+    assert read_fds and read_fds == closed_fds
 
 
 def test_run_git_bytes_kills_descendant_retaining_pipes_within_deadline(tmp_path: Path) -> None:
@@ -1754,3 +1746,197 @@ def test_run_git_bytes_overflow_kills_descendant_retaining_pipes() -> None:
         )
     elapsed = time.monotonic() - started
     assert elapsed < 2.5, f"overflow cleanup exceeded deadline: {elapsed:.2f}s"
+
+
+# --------------------------------------------------------------------------------------
+# C3-B5-R3: post-fstat deadline split, pinned-ancestor TOCTOU, exclude prefix checks
+# --------------------------------------------------------------------------------------
+
+
+def test_deadline_exhaustion_between_post_fstat_and_lstat_skips_lstat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensor_grep.cli import ledger_revision
+
+    root = _make_project(tmp_path)
+    _git_init(root)
+    (root / "mod.py").write_text("def value():\n    return 2\n", encoding="utf-8")
+
+    now = [100.0]
+    monkeypatch.setattr(ledger_revision.time, "monotonic", lambda: now[0])
+
+    real_read = os.read
+    real_fstat = os.fstat
+    real_lstat = os.lstat
+    real_stat = os.stat
+    real_close = os.close
+    read_fds: list[int] = []
+    closed_fds: list[int] = []
+    expired_after_fstat = [False]
+    post_read_stat_calls = [0]
+
+    def _spy_read(fd: int, n: int) -> bytes:
+        if fd not in read_fds:
+            read_fds.append(fd)
+        return real_read(fd, n)
+
+    def _spy_fstat(fd: int) -> os.stat_result:
+        res = real_fstat(fd)
+        if fd in read_fds:
+            now[0] = 102.0
+            expired_after_fstat[0] = True
+        return res
+
+    def _spy_lstat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if expired_after_fstat[0] and Path(str(path)).name == "mod.py":
+            post_read_stat_calls[0] += 1
+        return real_lstat(path, *args, **kwargs)
+
+    def _spy_stat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if expired_after_fstat[0] and Path(str(path)).name == "mod.py":
+            post_read_stat_calls[0] += 1
+        return real_stat(path, *args, **kwargs)
+
+    def _spy_close(fd: int) -> None:
+        if fd in read_fds:
+            closed_fds.append(fd)
+        real_close(fd)
+
+    monkeypatch.setattr(ledger_revision.os, "read", _spy_read)
+    monkeypatch.setattr(ledger_revision.os, "fstat", _spy_fstat)
+    monkeypatch.setattr(ledger_revision.os, "lstat", _spy_lstat)
+    monkeypatch.setattr(ledger_revision.os, "stat", _spy_stat)
+    monkeypatch.setattr(ledger_revision.os, "close", _spy_close)
+
+    identity = ledger_revision.ledger_revision_identity(
+        root, exclude_prefixes=(".tensor-grep/ledger",), timeout_seconds=1.0
+    )
+    assert identity["status"] == "unavailable"
+    assert "deadline" in identity["reason"].lower()
+    assert post_read_stat_calls[0] == 0
+    assert read_fds and read_fds == closed_fds
+
+
+def test_ancestor_redirect_during_worktree_hash_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import errno
+
+    from tensor_grep.cli import ledger_revision
+
+    root = _make_project(tmp_path)
+    (root / "sub").mkdir()
+    (root / "sub" / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    _git_init(root)
+
+    (root / "sub" / "mod.py").write_text("x = 2\n", encoding="utf-8")
+    id1 = ledger_revision.ledger_revision_identity(root, exclude_prefixes=(".tensor-grep/ledger",))
+    assert id1["status"] == "present"
+
+    (root / "sub" / "mod.py").write_text("x = 3\n", encoding="utf-8")
+    id2 = ledger_revision.ledger_revision_identity(root, exclude_prefixes=(".tensor-grep/ledger",))
+    assert id2["status"] == "present"
+    assert id2["revision_digest_sha256"] != id1["revision_digest_sha256"]
+
+    if os.name == "nt":
+        from tensor_grep.io import winsec
+
+        real_final_path = winsec.final_path
+        for bad_suffix in ("sub", "mod.py"):
+            monkeypatch.setattr(
+                winsec,
+                "final_path",
+                lambda handle, _s=bad_suffix, _real=real_final_path: (
+                    str(tmp_path / "outside" / _s)
+                    if (_fp := _real(handle)) is not None and _fp.lower().endswith(_s)
+                    else _fp
+                ),
+            )
+            bad = ledger_revision.ledger_revision_identity(
+                root, exclude_prefixes=(".tensor-grep/ledger",)
+            )
+            assert bad["status"] == "unavailable"
+
+    open_calls: list[tuple[Any, int, int | None]] = []
+    closed_fds: list[int] = []
+    next_fd = [100]
+
+    class _PosixProxy:
+        name = "posix"
+        sep = "/"
+        O_RDONLY = 0
+        O_DIRECTORY = 0x10000
+        O_NOFOLLOW = 0x20000
+        O_NONBLOCK = 0x800
+        O_CLOEXEC = 0x80000
+
+        def open(self, path: Any, flags: int, dir_fd: int | None = None) -> int:
+            open_calls.append((path, flags, dir_fd))
+            if str(path) == "sub":
+                raise OSError(errno.ELOOP, "Too many levels of symbolic links")
+            fd = next_fd[0]
+            next_fd[0] += 1
+            return fd
+
+        def close(self, fd: int) -> None:
+            closed_fds.append(fd)
+
+        def __getattr__(self, attr: str) -> Any:
+            return getattr(os, attr)
+
+    monkeypatch.setattr(ledger_revision, "os", _PosixProxy())
+    with pytest.raises(ledger_revision._UnavailableError, match="symlink or non-directory"):
+        ledger_revision._inspect_worktree_entry(
+            root, "sub/mod.py", [" M"], 0, deadline_monotonic=time.monotonic() + 5.0
+        )
+    assert open_calls[0][1] & _PosixProxy.O_DIRECTORY
+    assert open_calls[1][0] == "sub"
+    assert open_calls[1][2] == 100
+    assert open_calls[1][1] & (_PosixProxy.O_DIRECTORY | _PosixProxy.O_NOFOLLOW) == (
+        _PosixProxy.O_DIRECTORY | _PosixProxy.O_NOFOLLOW
+    )
+    assert closed_fds == [100]
+
+
+def test_normalize_exclude_prefix_rejects_absolute_and_unc_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensor_grep.cli import ledger_revision
+
+    assert ledger_revision._normalize_exclude_prefix("/outside") is None
+    assert ledger_revision._path_excluded("outside/a.py", ("/outside",)) is False
+    for bad in ("../outside", "a/../b", "a/./b", "a//b", "", "/"):
+        assert ledger_revision._normalize_exclude_prefix(bad) is None
+
+    class _SepProxy:
+        def __init__(self, sep: str) -> None:
+            self.sep = sep
+
+        def __getattr__(self, attr: str) -> Any:
+            return getattr(os, attr)
+
+    monkeypatch.setattr(ledger_revision, "os", _SepProxy("\\"))
+    assert ledger_revision._normalize_exclude_prefix(r"\\server\share\ledger") is None
+    assert ledger_revision._normalize_exclude_prefix(r"\outside") is None
+    assert ledger_revision._normalize_exclude_prefix(r"C:\outside") is None
+    assert ledger_revision._normalize_exclude_prefix("C:outside") is None
+    assert ledger_revision._normalize_exclude_prefix("C:/outside") is None
+    assert (
+        ledger_revision._normalize_exclude_prefix(".tensor-grep/ledger/") == ".tensor-grep/ledger"
+    )
+    assert (
+        ledger_revision._normalize_exclude_prefix(r".tensor-grep\ledger") == ".tensor-grep/ledger"
+    )
+    assert (
+        ledger_revision._path_excluded("server/share/ledger/a.py", (r"\\server\share\ledger",))
+        is False
+    )
+
+    monkeypatch.setattr(ledger_revision, "os", _SepProxy("/"))
+    assert ledger_revision._normalize_exclude_prefix("/outside") is None
+    assert (
+        ledger_revision._normalize_exclude_prefix(".tensor-grep/ledger/") == ".tensor-grep/ledger"
+    )
+    assert (
+        ledger_revision._normalize_exclude_prefix(r".tensor-grep\ledger") == r".tensor-grep\ledger"
+    )

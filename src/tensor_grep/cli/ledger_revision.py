@@ -13,7 +13,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable, Sequence
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from tensor_grep.cli.process_containment import close_streams_bounded, spawn_contained
@@ -246,28 +246,37 @@ def _parse_branch_header(header_text: str) -> str | None:
     return text.split("...", 1)[0].split(" ", 1)[0].strip() or None
 
 
-def _normalize_exclude_prefix(prefix: str) -> str:
-    normalized = prefix.replace("\\", "/") if os.sep == "\\" else prefix
-    return normalized.strip("/")
-
-
-def _is_in_repo_prefix(prefix: str) -> bool:
-    if not prefix or "\x00" in prefix or prefix.startswith("/") or prefix.endswith("/"):
-        return False
-    if os.name == "nt":
-        if "\\" in prefix or Path(prefix).is_absolute() or Path(prefix).drive:
-            return False
-    parts = prefix.split("/")
-    return not any(part in ("", ".", "..") for part in parts)
+def _normalize_exclude_prefix(prefix: str) -> str | None:
+    if not prefix or "\x00" in prefix:
+        return None
+    if os.sep == "\\":
+        if prefix.startswith(("/", "\\")):
+            return None
+        candidate = PureWindowsPath(prefix)
+        if candidate.is_absolute() or candidate.drive:
+            return None
+        normalized = prefix.replace("\\", "/").rstrip("/")
+    else:
+        if prefix.startswith("/"):
+            return None
+        normalized = prefix.rstrip("/")
+    if not normalized:
+        return None
+    parts = normalized.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return None
+    return normalized
 
 
 def _path_excluded(path: str, exclude_prefixes: Sequence[str]) -> bool:
-    norm_path = path.strip("/")
-    if not norm_path:
+    norm_path = path.rstrip("/")
+    if not norm_path or norm_path.startswith("/"):
         return False
     for prefix in exclude_prefixes:
         norm_prefix = _normalize_exclude_prefix(prefix)
-        if norm_prefix and (norm_path == norm_prefix or norm_path.startswith(norm_prefix + "/")):
+        if norm_prefix is not None and (
+            norm_path == norm_prefix or norm_path.startswith(norm_prefix + "/")
+        ):
             return True
     return False
 
@@ -383,7 +392,8 @@ def _check_relative_path(rel_path: str) -> list[str]:
     if not rel_path or "\x00" in rel_path or rel_path.startswith("/") or rel_path.endswith("/"):
         raise _UnavailableError(f"dirty directory or unsafe path cannot be hashed: {rel_path}")
     if os.name == "nt":
-        if "\\" in rel_path or Path(rel_path).is_absolute() or Path(rel_path).drive:
+        candidate = PureWindowsPath(rel_path)
+        if "\\" in rel_path or candidate.is_absolute() or candidate.drive:
             raise _UnavailableError(f"dirty directory or unsafe path cannot be hashed: {rel_path}")
     parts = rel_path.split("/")
     if any(part in ("", ".", "..") for part in parts):
@@ -391,38 +401,30 @@ def _check_relative_path(rel_path: str) -> list[str]:
     return parts
 
 
-def _hash_regular_file(
-    full_path: Path,
+def _windows_path_key(value: str) -> str:
+    if value.startswith("\\\\?\\UNC\\"):
+        value = "\\\\" + value[8:]
+    elif value.startswith("\\\\?\\"):
+        value = value[4:]
+    return os.path.normcase(os.path.normpath(value))
+
+
+def _hash_open_regular_fd(
+    fd: int,
     rel_path: str,
-    st: os.stat_result,
+    expected_st: os.stat_result,
     total_hashed_bytes: int,
     *,
     deadline_monotonic: float,
+    post_verify: Callable[[int, os.stat_result], None],
 ) -> tuple[tuple[str, str, int, int, str], int]:
-    if (
-        st.st_size > _MAX_HASHED_FILE_BYTES
-        or total_hashed_bytes + st.st_size > _MAX_TOTAL_HASHED_BYTES
-    ):
-        raise _UnavailableError(f"dirty file exceeds hash cap: {rel_path}")
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_BINARY", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
-    _check_deadline(deadline_monotonic)
-    try:
-        fd = os.open(full_path, flags)
-    except OSError as exc:
-        raise _UnavailableError(f"cannot open dirty path {rel_path}: {exc}") from exc
     try:
         _check_deadline(deadline_monotonic)
         finfo = os.fstat(fd)
         _check_deadline(deadline_monotonic)
         if (
             not stat.S_ISREG(finfo.st_mode)
-            or (finfo.st_dev, finfo.st_ino) != (st.st_dev, st.st_ino)
+            or (finfo.st_dev, finfo.st_ino) != (expected_st.st_dev, expected_st.st_ino)
             or finfo.st_size > _MAX_HASHED_FILE_BYTES
         ):
             raise _UnavailableError(f"dirty path changed before read: {rel_path}")
@@ -439,51 +441,328 @@ def _hash_regular_file(
                 raise _UnavailableError(f"dirty content exceeds hash cap: {rel_path}")
             file_hash.update(chunk)
         _check_deadline(deadline_monotonic)
-        post_finfo, post_lstat = os.fstat(fd), os.lstat(full_path)
+        post_finfo = os.fstat(fd)
         _check_deadline(deadline_monotonic)
-        if (
-            post_finfo.st_size != file_bytes
-            or post_finfo.st_mtime_ns != finfo.st_mtime_ns
-            or (post_lstat.st_dev, post_lstat.st_ino) != (finfo.st_dev, finfo.st_ino)
-            or post_lstat.st_mtime_ns != finfo.st_mtime_ns
-        ):
+        if post_finfo.st_size != file_bytes or post_finfo.st_mtime_ns != finfo.st_mtime_ns:
             raise _UnavailableError(f"dirty path modified during hash: {rel_path}")
+        post_verify(fd, finfo)
         exec_bit = 0 if os.name == "nt" else (1 if finfo.st_mode & 0o111 else 0)
         return (rel_path, "file", exec_bit, file_bytes, file_hash.hexdigest()), total_hashed_bytes
     except OSError as exc:
         raise _UnavailableError(f"failed reading dirty path {rel_path}: {exc}") from exc
-    finally:
-        os.close(fd)
 
 
-def _check_ancestors(
+def _validate_regular_leaf_stat(st: os.stat_result, rel_path: str, total_hashed_bytes: int) -> None:
+    if stat.S_ISDIR(st.st_mode):
+        raise _UnavailableError(f"dirty directory or submodule entry cannot be hashed: {rel_path}")
+    if not stat.S_ISREG(st.st_mode):
+        raise _UnavailableError(f"dirty non-regular entry cannot be hashed: {rel_path}")
+    if (
+        st.st_size > _MAX_HASHED_FILE_BYTES
+        or total_hashed_bytes + st.st_size > _MAX_TOTAL_HASHED_BYTES
+    ):
+        raise _UnavailableError(f"dirty file exceeds hash cap: {rel_path}")
+
+
+def _inspect_worktree_entry_posix(
     toplevel: Path,
     parts: Sequence[str],
     rel_path: str,
     *,
     all_deleted: bool,
+    total_hashed_bytes: int,
     deadline_monotonic: float,
-) -> bool:
-    cur = toplevel
-    for part in parts[:-1]:
-        cur = cur / part
+) -> tuple[tuple[str, str, int, int, str], int]:
+    root_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+    dir_flags = root_flags | getattr(os, "O_NOFOLLOW", 0)
+    file_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    dir_fds: list[int] = []
+    try:
         _check_deadline(deadline_monotonic)
         try:
-            anc_st = os.lstat(cur)
+            root_fd = os.open(toplevel, root_flags)
+        except OSError as exc:
+            raise _UnavailableError(f"cannot open repository root for {rel_path}: {exc}") from exc
+        dir_fds.append(root_fd)
+        _check_deadline(deadline_monotonic)
+        for part in parts[:-1]:
+            _check_deadline(deadline_monotonic)
+            try:
+                next_fd = os.open(part, dir_flags, dir_fd=dir_fds[-1])
+            except FileNotFoundError as exc:
+                if all_deleted:
+                    return (rel_path, "missing", 0, 0, ""), total_hashed_bytes
+                raise _UnavailableError(
+                    f"dirty ancestor vanished during revision capture: {rel_path}"
+                ) from exc
+            except OSError as exc:
+                raise _UnavailableError(
+                    f"symlink or non-directory ancestor refused: {rel_path}"
+                ) from exc
+            dir_fds.append(next_fd)
+            _check_deadline(deadline_monotonic)
+
+        parent_fd = dir_fds[-1]
+        leaf_name = parts[-1]
+        _check_deadline(deadline_monotonic)
+        try:
+            st = os.stat(leaf_name, dir_fd=parent_fd, follow_symlinks=False)
         except FileNotFoundError as exc:
             if all_deleted:
-                return True
+                return (rel_path, "missing", 0, 0, ""), total_hashed_bytes
             raise _UnavailableError(
-                f"dirty ancestor vanished during revision capture: {rel_path}"
+                f"dirty path vanished during revision capture: {rel_path}"
             ) from exc
         except OSError as exc:
-            raise _UnavailableError(f"cannot stat dirty ancestor for {rel_path}: {exc}") from exc
+            raise _UnavailableError(f"cannot stat dirty path {rel_path}: {exc}") from exc
         _check_deadline(deadline_monotonic)
-        if stat.S_ISLNK(anc_st.st_mode) or _is_reparse_point(anc_st):
-            raise _UnavailableError(f"symlink or reparse point ancestor refused: {rel_path}")
-        if not stat.S_ISDIR(anc_st.st_mode):
-            raise _UnavailableError(f"non-directory ancestor refused: {rel_path}")
-    return False
+
+        if stat.S_ISLNK(st.st_mode):
+            _check_deadline(deadline_monotonic)
+            try:
+                target_bytes = os.fsencode(os.readlink(leaf_name, dir_fd=parent_fd))
+                _check_deadline(deadline_monotonic)
+                post_st = os.stat(leaf_name, dir_fd=parent_fd, follow_symlinks=False)
+                _check_deadline(deadline_monotonic)
+            except OSError as exc:
+                raise _UnavailableError(f"cannot read symlink {rel_path}: {exc}") from exc
+            if not stat.S_ISLNK(post_st.st_mode) or (post_st.st_dev, post_st.st_ino) != (
+                st.st_dev,
+                st.st_ino,
+            ):
+                raise _UnavailableError(f"dirty symlink modified during read: {rel_path}")
+            return (
+                rel_path,
+                "symlink",
+                0,
+                len(target_bytes),
+                hashlib.sha256(target_bytes).hexdigest(),
+            ), total_hashed_bytes
+
+        _validate_regular_leaf_stat(st, rel_path, total_hashed_bytes)
+
+        _check_deadline(deadline_monotonic)
+        try:
+            fd = os.open(leaf_name, file_flags, dir_fd=parent_fd)
+        except OSError as exc:
+            raise _UnavailableError(f"cannot open dirty path {rel_path}: {exc}") from exc
+
+        def _post_verify(_fd: int, finfo: os.stat_result) -> None:
+            _check_deadline(deadline_monotonic)
+            post_lstat = os.stat(leaf_name, dir_fd=parent_fd, follow_symlinks=False)
+            _check_deadline(deadline_monotonic)
+            if (
+                not stat.S_ISREG(post_lstat.st_mode)
+                or (post_lstat.st_dev, post_lstat.st_ino) != (finfo.st_dev, finfo.st_ino)
+                or post_lstat.st_mtime_ns != finfo.st_mtime_ns
+            ):
+                raise _UnavailableError(f"dirty path modified during hash: {rel_path}")
+
+        try:
+            return _hash_open_regular_fd(
+                fd,
+                rel_path,
+                st,
+                total_hashed_bytes,
+                deadline_monotonic=deadline_monotonic,
+                post_verify=_post_verify,
+            )
+        finally:
+            os.close(fd)
+    finally:
+        for dir_fd in reversed(dir_fds):
+            os.close(dir_fd)
+
+
+def _inspect_worktree_entry_windows(
+    toplevel: Path,
+    parts: Sequence[str],
+    rel_path: str,
+    *,
+    all_deleted: bool,
+    total_hashed_bytes: int,
+    deadline_monotonic: float,
+) -> tuple[tuple[str, str, int, int, str], int]:
+    import msvcrt
+
+    from tensor_grep.io import winsec
+
+    msvcrt_mod: Any = msvcrt
+    with contextlib.ExitStack() as held:
+        _check_deadline(deadline_monotonic)
+        try:
+            root_handle = winsec.open_no_follow(
+                str(toplevel), directory=True, share=3, raise_missing=True
+            )
+        except FileNotFoundError as exc:
+            raise _UnavailableError(
+                f"repository root vanished during revision capture: {rel_path}"
+            ) from exc
+        except OSError as exc:
+            raise _UnavailableError(f"cannot open repository root for {rel_path}: {exc}") from exc
+        if root_handle is None:
+            raise _UnavailableError(f"symlink or reparse point root refused: {rel_path}")
+        held.callback(winsec.close_handle, root_handle)
+        _check_deadline(deadline_monotonic)
+        root_final = winsec.final_path(root_handle)
+        _check_deadline(deadline_monotonic)
+        if root_final is None:
+            raise _UnavailableError(f"cannot resolve repository root for {rel_path}")
+        pinned_ancestors: list[tuple[Any, str]] = [(root_handle, root_final)]
+        parent_final = root_final
+
+        for part in parts[:-1]:
+            cur = Path(parent_final) / part
+            _check_deadline(deadline_monotonic)
+            try:
+                handle = winsec.open_no_follow(
+                    str(cur), directory=True, share=3, raise_missing=True
+                )
+            except FileNotFoundError as exc:
+                if all_deleted:
+                    return (rel_path, "missing", 0, 0, ""), total_hashed_bytes
+                raise _UnavailableError(
+                    f"dirty ancestor vanished during revision capture: {rel_path}"
+                ) from exc
+            except OSError as exc:
+                raise _UnavailableError(
+                    f"cannot open dirty ancestor for {rel_path}: {exc}"
+                ) from exc
+            if handle is None:
+                raise _UnavailableError(f"symlink or reparse point ancestor refused: {rel_path}")
+            held.callback(winsec.close_handle, handle)
+            _check_deadline(deadline_monotonic)
+            final = winsec.final_path(handle)
+            _check_deadline(deadline_monotonic)
+            expected = str(Path(parent_final) / part)
+            if final is None or _windows_path_key(final) != _windows_path_key(expected):
+                raise _UnavailableError(
+                    f"dirty ancestor changed during revision capture: {rel_path}"
+                )
+            pinned_ancestors.append((handle, final))
+            parent_final = final
+
+        def _verify_windows_ancestors() -> None:
+            for anc_handle, expected_final in pinned_ancestors:
+                _check_deadline(deadline_monotonic)
+                cur_final = winsec.final_path(anc_handle)
+                _check_deadline(deadline_monotonic)
+                if cur_final is None or _windows_path_key(cur_final) != _windows_path_key(
+                    expected_final
+                ):
+                    raise _UnavailableError(
+                        f"dirty ancestor changed during revision capture: {rel_path}"
+                    )
+
+        leaf_path = Path(parent_final) / parts[-1]
+        _check_deadline(deadline_monotonic)
+        try:
+            st = os.lstat(leaf_path)
+        except FileNotFoundError as exc:
+            if all_deleted:
+                return (rel_path, "missing", 0, 0, ""), total_hashed_bytes
+            raise _UnavailableError(
+                f"dirty path vanished during revision capture: {rel_path}"
+            ) from exc
+        except OSError as exc:
+            raise _UnavailableError(f"cannot stat dirty path {rel_path}: {exc}") from exc
+        _check_deadline(deadline_monotonic)
+
+        if stat.S_ISLNK(st.st_mode) or _is_reparse_point(st):
+            if stat.S_ISDIR(st.st_mode):
+                raise _UnavailableError(
+                    f"dirty directory or submodule entry cannot be hashed: {rel_path}"
+                )
+            _check_deadline(deadline_monotonic)
+            try:
+                target_bytes = os.fsencode(os.readlink(leaf_path))
+                _check_deadline(deadline_monotonic)
+                post_st = os.lstat(leaf_path)
+                _check_deadline(deadline_monotonic)
+            except OSError as exc:
+                raise _UnavailableError(f"cannot read symlink {rel_path}: {exc}") from exc
+            if not (stat.S_ISLNK(post_st.st_mode) or _is_reparse_point(post_st)) or (
+                post_st.st_dev,
+                post_st.st_ino,
+            ) != (st.st_dev, st.st_ino):
+                raise _UnavailableError(f"dirty symlink modified during read: {rel_path}")
+            _verify_windows_ancestors()
+            return (
+                rel_path,
+                "symlink",
+                0,
+                len(target_bytes),
+                hashlib.sha256(target_bytes).hexdigest(),
+            ), total_hashed_bytes
+
+        _validate_regular_leaf_stat(st, rel_path, total_hashed_bytes)
+
+        _check_deadline(deadline_monotonic)
+        try:
+            leaf_handle = winsec.open_no_follow(
+                str(leaf_path), directory=False, share=3, raise_missing=True
+            )
+        except OSError as exc:
+            raise _UnavailableError(f"cannot open dirty path {rel_path}: {exc}") from exc
+        if leaf_handle is None:
+            raise _UnavailableError(f"cannot open dirty path {rel_path}: non-regular or link")
+
+        try:
+            _check_deadline(deadline_monotonic)
+            leaf_final = winsec.final_path(leaf_handle)
+            _check_deadline(deadline_monotonic)
+            if leaf_final is None or _windows_path_key(leaf_final) != _windows_path_key(
+                str(leaf_path)
+            ):
+                raise _UnavailableError(
+                    f"dirty path redirected outside validated ancestor: {rel_path}"
+                )
+            try:
+                fd = msvcrt_mod.open_osfhandle(
+                    leaf_handle, os.O_RDONLY | getattr(os, "O_BINARY", 0)
+                )
+            except OSError as exc:
+                raise _UnavailableError(f"cannot open dirty path {rel_path}: {exc}") from exc
+        except BaseException:
+            winsec.close_handle(leaf_handle)
+            raise
+
+        def _post_verify(open_fd: int, finfo: os.stat_result) -> None:
+            _check_deadline(deadline_monotonic)
+            post_leaf_final = winsec.final_path(msvcrt_mod.get_osfhandle(open_fd))
+            _check_deadline(deadline_monotonic)
+            if post_leaf_final is None or _windows_path_key(post_leaf_final) != _windows_path_key(
+                str(leaf_path)
+            ):
+                raise _UnavailableError(f"dirty path redirected during hash: {rel_path}")
+            _check_deadline(deadline_monotonic)
+            post_lstat = os.lstat(leaf_path)
+            _check_deadline(deadline_monotonic)
+            if (
+                not stat.S_ISREG(post_lstat.st_mode)
+                or _is_reparse_point(post_lstat)
+                or (post_lstat.st_dev, post_lstat.st_ino) != (finfo.st_dev, finfo.st_ino)
+                or post_lstat.st_mtime_ns != finfo.st_mtime_ns
+            ):
+                raise _UnavailableError(f"dirty path modified during hash: {rel_path}")
+            _verify_windows_ancestors()
+
+        try:
+            return _hash_open_regular_fd(
+                fd,
+                rel_path,
+                st,
+                total_hashed_bytes,
+                deadline_monotonic=deadline_monotonic,
+                post_verify=_post_verify,
+            )
+        finally:
+            os.close(fd)
 
 
 def _inspect_worktree_entry(
@@ -497,49 +776,25 @@ def _inspect_worktree_entry(
     parts = _check_relative_path(rel_path)
     all_deleted = all(xy[1] == "D" or xy == "D " for xy in statuses)
     _check_deadline(deadline_monotonic)
-    if _check_ancestors(
-        toplevel,
-        parts,
-        rel_path,
-        all_deleted=all_deleted,
-        deadline_monotonic=deadline_monotonic,
-    ):
-        return (rel_path, "missing", 0, 0, ""), total_hashed_bytes
-    full_path = toplevel.joinpath(*parts)
-    _check_deadline(deadline_monotonic)
-    try:
-        st = os.lstat(full_path)
-    except FileNotFoundError as exc:
-        if all_deleted:
-            return (rel_path, "missing", 0, 0, ""), total_hashed_bytes
-        raise _UnavailableError(f"dirty path vanished during revision capture: {rel_path}") from exc
-    except OSError as exc:
-        raise _UnavailableError(f"cannot stat dirty path {rel_path}: {exc}") from exc
-    _check_deadline(deadline_monotonic)
-    if stat.S_ISLNK(st.st_mode) or _is_reparse_point(st):
-        if stat.S_ISDIR(st.st_mode):
-            raise _UnavailableError(
-                f"dirty directory or submodule entry cannot be hashed: {rel_path}"
-            )
-        _check_deadline(deadline_monotonic)
-        try:
-            target_bytes = os.fsencode(os.readlink(full_path))
-        except OSError as exc:
-            raise _UnavailableError(f"cannot read symlink {rel_path}: {exc}") from exc
-        _check_deadline(deadline_monotonic)
-        rec = (rel_path, "symlink", 0, len(target_bytes), hashlib.sha256(target_bytes).hexdigest())
-        return rec, total_hashed_bytes
-    if stat.S_ISDIR(st.st_mode):
-        raise _UnavailableError(f"dirty directory or submodule entry cannot be hashed: {rel_path}")
-    if not stat.S_ISREG(st.st_mode):
-        raise _UnavailableError(f"dirty non-regular entry cannot be hashed: {rel_path}")
-    return _hash_regular_file(
-        full_path,
-        rel_path,
-        st,
-        total_hashed_bytes,
-        deadline_monotonic=deadline_monotonic,
-    )
+    if os.name == "posix":
+        return _inspect_worktree_entry_posix(
+            toplevel,
+            parts,
+            rel_path,
+            all_deleted=all_deleted,
+            total_hashed_bytes=total_hashed_bytes,
+            deadline_monotonic=deadline_monotonic,
+        )
+    if os.name == "nt":
+        return _inspect_worktree_entry_windows(
+            toplevel,
+            parts,
+            rel_path,
+            all_deleted=all_deleted,
+            total_hashed_bytes=total_hashed_bytes,
+            deadline_monotonic=deadline_monotonic,
+        )
+    raise _UnavailableError("confined worktree hashing requires POSIX or Windows")
 
 
 def _feed_bytes(hasher: Any, payload: bytes) -> None:
@@ -650,11 +905,7 @@ def _capture_revision_identity(
     if not raw_top:
         raise _UnavailableError("git rev-parse --show-toplevel returned no output")
     toplevel = Path(os.fsdecode(raw_top))
-    in_repo = [
-        norm
-        for p in exclude_prefixes
-        if (norm := _normalize_exclude_prefix(p)) and _is_in_repo_prefix(norm)
-    ]
+    in_repo = [norm for p in exclude_prefixes if (norm := _normalize_exclude_prefix(p)) is not None]
     status_args = [
         "git",
         "--no-optional-locks",
