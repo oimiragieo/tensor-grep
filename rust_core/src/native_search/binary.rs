@@ -74,6 +74,11 @@ pub(super) fn binary_file_matches_pattern_with_config(
     )
 }
 
+fn is_valid_pre_cutoff_span(span: grep_matcher::Match, orig_len: usize) -> bool {
+    // end() is exclusive, so nonempty matches ending at orig_len stay pre-cutoff, unlike orig_len..orig_len or > orig_len.
+    span.end() < orig_len || (span.start() < span.end() && span.end() == orig_len)
+}
+
 fn binary_file_matches_pattern_with_limit(
     config: &NativeSearchConfig,
     matcher: &RegexMatcher,
@@ -170,7 +175,7 @@ fn binary_file_matches_pattern_with_limit(
             if let Some(span) = matcher.find_at(&boundary_bytes, 0).with_context(|| {
                 format!("failed to verify boundary match for {}", path.display())
             })? {
-                if span.end() < orig_len {
+                if is_valid_pre_cutoff_span(span, orig_len) {
                     valid_pre_cutoff = true;
                 } else if span.start() == 0 && orig_len > 1 {
                     valid_pre_cutoff = matcher
@@ -178,7 +183,7 @@ fn binary_file_matches_pattern_with_limit(
                         .with_context(|| {
                             format!("failed to verify boundary match for {}", path.display())
                         })?
-                        .is_some_and(|next_span| next_span.end() < orig_len);
+                        .is_some_and(|next_span| is_valid_pre_cutoff_span(next_span, orig_len));
                 }
             }
             return Ok(valid_pre_cutoff);
@@ -445,5 +450,107 @@ mod tests {
             16
         )
         .unwrap());
+    }
+
+    #[test]
+    fn bounded_binary_probe_accepts_unanchored_match_ending_at_cutoff() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("unanchored_at_cutoff.bin");
+        std::fs::write(&path, b"\x00header\n12markerx\n").unwrap();
+
+        for fixed_strings in [false, true] {
+            let cfg = NativeSearchConfig {
+                pattern: "marker".to_string(),
+                fixed_strings,
+                ..NativeSearchConfig::default()
+            };
+            let matcher = build_matcher(&cfg).unwrap();
+            assert!(
+                binary_file_matches_pattern_with_limit(&cfg, &matcher, &path, true, 16).unwrap(),
+                "unanchored match ending at cutoff must be accepted (fixed_strings={fixed_strings})"
+            );
+        }
+
+        // Fallback find_at(&boundary_bytes, 1) when an anchored alternative spans into next[0].
+        let alt_cfg = NativeSearchConfig {
+            pattern: "^12.*x|marker".to_string(),
+            ..NativeSearchConfig::default()
+        };
+        let alt_matcher = build_matcher(&alt_cfg).unwrap();
+        assert!(
+            binary_file_matches_pattern_with_limit(&alt_cfg, &alt_matcher, &path, true, 16)
+                .unwrap(),
+            "fallback find_at(_, 1) must accept nonempty match ending at cutoff"
+        );
+    }
+
+    #[test]
+    fn bounded_binary_probe_preserves_word_boundary_and_anchor_controls() {
+        let root = tempfile::tempdir().unwrap();
+        let cases: &[(&str, &[u8], &str, bool)] = &[
+            (
+                "end_anchor_continued.bin",
+                b"\x00header\n12markerx\n",
+                "marker$",
+                false,
+            ),
+            (
+                "end_anchor_terminated.bin",
+                b"\x00header\n12marker\nmore",
+                "marker$",
+                true,
+            ),
+            (
+                "end_anchor_eof.bin",
+                b"\x00header\n12marker",
+                "marker$",
+                true,
+            ),
+            (
+                "word_boundary_continued.bin",
+                b"\x00header\n12markerx\n",
+                r"marker\b",
+                false,
+            ),
+            (
+                "word_boundary_punct.bin",
+                b"\x00header\n12marker!\n",
+                r"marker\b",
+                true,
+            ),
+            (
+                "zero_width_end_anchor.bin",
+                b"\x00header_12markerx\n",
+                "$",
+                false,
+            ),
+            (
+                "zero_width_start_anchor.bin",
+                b"\x00header_12markerx\n",
+                "^",
+                true,
+            ),
+        ];
+
+        for (filename, bytes, pattern, expected) in cases {
+            let path = root.path().join(filename);
+            std::fs::write(&path, bytes).unwrap();
+            let cfg = NativeSearchConfig {
+                pattern: (*pattern).to_string(),
+                ..NativeSearchConfig::default()
+            };
+            let matcher = build_matcher(&cfg).unwrap();
+            let actual =
+                binary_file_matches_pattern_with_limit(&cfg, &matcher, &path, true, 16).unwrap();
+            assert_eq!(
+                actual, *expected,
+                "case {filename} with pattern {pattern} mismatch"
+            );
+        }
+
+        assert!(is_valid_pre_cutoff_span(grep_matcher::Match::new(0, 0), 8));
+        assert!(is_valid_pre_cutoff_span(grep_matcher::Match::new(2, 8), 8));
+        assert!(!is_valid_pre_cutoff_span(grep_matcher::Match::new(8, 8), 8));
+        assert!(!is_valid_pre_cutoff_span(grep_matcher::Match::new(2, 9), 8));
     }
 }
