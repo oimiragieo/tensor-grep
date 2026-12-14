@@ -6,7 +6,7 @@ import hashlib
 import json
 import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -140,12 +140,24 @@ def load_and_verify_stamp(
     return coverage, None
 
 
+def normalize_ignore_filters(ignore: Sequence[str] | None) -> list[str]:
+    """Strip, drop empty entries, and deduplicate ignore globs in order."""
+    seen: set[str] = set()
+    normalized: list[str] = []
+    for item in ignore or ():
+        cleaned = item.strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            normalized.append(cleaned)
+    return normalized
+
+
 def verify_freshness(
     coverage: dict[str, Any],
     *,
     max_repo_files: int,
     get_live_revision: Callable[[], dict[str, Any]],
-    get_live_manifest: Callable[[int], str],
+    get_live_manifest: Callable[[int, tuple[str, ...]], str],
 ) -> tuple[str | None, dict[str, Any] | None]:
     stamped_revision = coverage.get("revision")
     if isinstance(stamped_revision, dict) and stamped_revision.get("status") == "present":
@@ -163,12 +175,24 @@ def verify_freshness(
     if not isinstance(stamped_manifest, str) or not stamped_manifest:
         return None, {"fresh": False, "reason": "no tree manifest hash recorded (unverifiable)"}
 
+    if "ignore" not in coverage:
+        return None, {
+            "fresh": False,
+            "reason": "no generation ignore filters recorded (unverifiable)",
+        }
+    stamped_ignore = coverage["ignore"]
+    if not isinstance(stamped_ignore, list) or not all(
+        isinstance(item, str) for item in stamped_ignore
+    ):
+        return None, {
+            "fresh": False,
+            "reason": "invalid generation ignore filters recorded (unverifiable)",
+        }
+
     stamped_cap = coverage.get("max_repo_files")
-    walk_cap = (
-        int(stamped_cap) if isinstance(stamped_cap, int) and stamped_cap > 0 else max_repo_files
-    )
+    walk_cap = int(stamped_cap) if type(stamped_cap) is int and stamped_cap > 0 else max_repo_files
     try:
-        live_manifest = get_live_manifest(walk_cap)
+        live_manifest = get_live_manifest(walk_cap, tuple(stamped_ignore))
     except OSError:
         return None, {
             "fresh": False,

@@ -429,3 +429,91 @@ def test_publication_unchanged_false_returns_stale(
     assert calls == 2
     assert result["fresh"] is False
     assert "changed" in result["reason"].lower()
+
+
+# ---------------------------------------------------------------------------
+# (16) Non-git --ignore persistence and replay in freshness check (C4-B5.7)
+# ---------------------------------------------------------------------------
+
+
+def _make_ignore_fixture(tmp_path: Path) -> Path:
+    repo = tmp_path / "non_git_ignore_repo"
+    repo.mkdir()
+    (repo / "core.py").write_text("def core_fn():\n    return 1\n", encoding="utf-8")
+    (repo / "other.py").write_text("def other_fn():\n    return 2\n", encoding="utf-8")
+    (repo / "test_ignored.py").write_text(
+        "def test_something():\n    assert True\n", encoding="utf-8"
+    )
+    return repo
+
+
+def test_non_git_codemap_with_ignore_filters_passes_freshness_check(tmp_path: Path) -> None:
+    repo = _make_ignore_fixture(tmp_path)
+    payload = build_codemap(repo, ignore=("core.py", "test_ignored.py"))
+
+    assert payload["files_total"] == 1
+    result = check_codemap_freshness(repo)
+    assert result["fresh"] is True, result["reason"]
+
+
+def test_non_git_codemap_with_ignore_filters_detects_non_ignored_edit_and_ignores_ignored_edit(
+    tmp_path: Path,
+) -> None:
+    repo = _make_ignore_fixture(tmp_path)
+    build_codemap(repo, ignore=("core.py", "test_ignored.py"))
+
+    assert check_codemap_freshness(repo)["fresh"] is True
+
+    (repo / "core.py").write_text("def core_fn():\n    return 99\n", encoding="utf-8")
+    (repo / "test_ignored.py").write_text(
+        "def test_something():\n    assert 1 == 1\n", encoding="utf-8"
+    )
+    ignored_edit = check_codemap_freshness(repo)
+    assert ignored_edit["fresh"] is True, ignored_edit["reason"]
+
+    (repo / "other.py").write_text("def other_fn():\n    return 42\n", encoding="utf-8")
+    non_ignored_edit = check_codemap_freshness(repo)
+    assert non_ignored_edit["fresh"] is False
+    assert non_ignored_edit["reason"]
+
+
+def test_non_git_codemap_legacy_stamp_missing_ignore_key_fails_closed(tmp_path: Path) -> None:
+    repo = _make_ignore_fixture(tmp_path)
+    payload = build_codemap(repo, ignore=("core.py",))
+    coverage_path = Path(payload["out"]) / "_coverage.json"
+
+    coverage_missing = json.loads(coverage_path.read_text(encoding="utf-8"))
+    coverage_missing.pop("ignore", None)
+    coverage_path.write_text(json.dumps(coverage_missing, indent=2) + "\n", encoding="utf-8")
+
+    missing_res = check_codemap_freshness(repo)
+    assert missing_res["fresh"] is False
+    assert "unverifiable" in missing_res["reason"].lower()
+
+    coverage_bad = json.loads(coverage_path.read_text(encoding="utf-8"))
+    coverage_bad["ignore"] = "bad"
+    coverage_path.write_text(json.dumps(coverage_bad, indent=2) + "\n", encoding="utf-8")
+
+    bad_res = check_codemap_freshness(repo)
+    assert bad_res["fresh"] is False
+    assert "unverifiable" in bad_res["reason"].lower()
+
+
+def test_normalize_ignore_filters_and_whitespace_round_trip(tmp_path: Path) -> None:
+    assert codemap_artifacts.normalize_ignore_filters(None) == []
+    assert codemap_artifacts.normalize_ignore_filters([
+        "  core.py  ",
+        "",
+        "   ",
+        "core.py",
+        "a/*.py",
+    ]) == [
+        "core.py",
+        "a/*.py",
+    ]
+
+    repo = _make_ignore_fixture(tmp_path)
+    payload = build_codemap(repo, ignore=("  core.py  ", "", "core.py"))
+    coverage = json.loads((Path(payload["out"]) / "_coverage.json").read_text(encoding="utf-8"))
+    assert coverage["ignore"] == ["core.py"]
+    assert check_codemap_freshness(repo)["fresh"] is True

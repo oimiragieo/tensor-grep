@@ -1092,6 +1092,13 @@ def build_codemap(
         )
 
 
+def _filter_ignore(files: list[str], root: Path, ignore: tuple[str, ...]) -> list[str]:
+    if not ignore:
+        return files
+    filtered = _orient_capsule._apply_ignore_globs({"path": str(root), "files": files}, ignore)
+    return list(filtered["files"])
+
+
 def _build_codemap_locked(
     root: Path,
     out_dir: Path,
@@ -1121,8 +1128,7 @@ def _build_codemap_locked(
             deadline_monotonic=deadline_monotonic,
             no_optional_locks=publication.dry_run,
         )
-    now = _now() if _now is not None else datetime.now(UTC)
-    now_iso = _format_utc_iso(now)
+    now_iso = _format_utc_iso(_now() if _now is not None else datetime.now(UTC))
     stamp_line = _format_stamp_line(revision, now_iso)
 
     rm = _repo_map.build_repo_map(
@@ -1132,7 +1138,8 @@ def _build_codemap_locked(
         exclude_files=metadata,
         persist_cache=not publication.dry_run,
     )
-    rm = _orient_capsule._apply_ignore_globs(rm, ignore)
+    normalized_ignore = _artifacts.normalize_ignore_filters(ignore)
+    rm = _orient_capsule._apply_ignore_globs(rm, tuple(normalized_ignore))
     rm = _exclude_output_paths(rm, out_dir=out_dir, index_path=index_path)
     # Task #296: collect OSError drops from post-walk helpers (tracked-file filter, folder census,
     # freshness digest) so `coverage.partial` reflects unreadable files outside the walk itself.
@@ -1144,7 +1151,8 @@ def _build_codemap_locked(
         unreadable_hit=post_walk_unreadable,
     )
 
-    universe = sorted(set(rm.get("files", [])) | set(rm.get("tests", [])))
+    raw_universe = sorted(set(rm.get("files", [])) | set(rm.get("tests", [])))
+    universe = _filter_ignore(raw_universe, root, tuple(normalized_ignore))
 
     symbols_by_file: dict[str, list[dict[str, Any]]] = {}
     for symbol in rm.get("symbols", []):
@@ -1261,6 +1269,7 @@ def _build_codemap_locked(
         "remediation": remediation,
         "scan_limit": scan_limit,
         "max_repo_files": max_repo_files,
+        "ignore": normalized_ignore,
     }
 
     # dogfood finding 1: this re-walk + the per-folder render loop below are the POST-MAP "tail"
@@ -1435,22 +1444,18 @@ def check_codemap_freshness(
             no_optional_locks=True,
         )
 
-    def _live_manifest(walk_cap: int) -> str:
-        resolved_out, resolved_idx = _resolved_or_self(out_dir), _resolved_or_self(index_path)
-        resolve_cache: dict[str, Path | None] = {}
-        live_universe = [
+    def _live_manifest(walk_cap: int, stamped_ignore: tuple[str, ...]) -> str:
+        out_r, idx_r = _resolved_or_self(out_dir), _resolved_or_self(index_path)
+        cache: dict[str, Path | None] = {}
+        meta = _metadata_files(out_dir, index_path)
+        kept = [
             f
-            for f in _walk_only_universe(
-                root, max_repo_files=walk_cap, exclude_files=_metadata_files(out_dir, index_path)
-            )
+            for f in _walk_only_universe(root, max_repo_files=walk_cap, exclude_files=meta)
             if not _excluded_by_output_str(
-                f,
-                resolved_out_dir=resolved_out,
-                resolved_index_path=resolved_idx,
-                resolve_cache=resolve_cache,
+                f, resolved_out_dir=out_r, resolved_index_path=idx_r, resolve_cache=cache
             )
         ]
-        return _tree_manifest_sha256(sorted(set(live_universe)), root)
+        return _tree_manifest_sha256(sorted(set(_filter_ignore(kept, root, stamped_ignore))), root)
 
     try:
         with publication_lock(out_dir, index_path, create=False) as publication:
