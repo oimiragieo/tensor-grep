@@ -296,3 +296,140 @@ def test_c3_b3_r6_f2_copied_package_receiver_remaps_dotted_paths_and_refuses_esc
         _rename_raw(tmp_path / "deep_esc_lsp", deep_escape, ("provider.py", 0, 4), "renewed")
         is None
     )
+
+
+def test_c3_b3_r7_root_to_deep_receiver_alias_chain_and_escape_before_overwrite(
+    tmp_path: Path,
+) -> None:
+    prov_src = "def widget(): return 1\n"
+    pkg_init = "other = lambda: 99\n"
+    sub_init = "import provider as q\nother = lambda: 77\n"
+    q_def = "def widget(): return 2\n"
+    q_lam = "widget = lambda: 2\n"
+
+    fail_cases = (
+        (
+            "r7_repro",
+            "import pkg.sub\nx = pkg\ny = x.sub\nvalue = y.q.widget()\nimport pkg.sub.q\n",
+        ),
+        (
+            "escape_root_alias",
+            "leak = lambda p: p\nimport pkg.sub\nx = pkg\nleak(x)\nimport pkg.sub.q\nvalue = pkg.sub.q.widget()\n",
+        ),
+        (
+            "escape_sub_alias",
+            "leak = lambda p: p\nimport pkg.sub\nx = pkg\nleak(x.sub)\nimport pkg.sub.q\n",
+        ),
+        (
+            "from_import_pre_ow",
+            "from pkg import sub\nvalue = sub.q.widget()\nimport pkg.sub.q\n",
+        ),
+    )
+    for label, cons_src in fail_cases:
+        files = {
+            "provider.py": prov_src,
+            "pkg/__init__.py": pkg_init,
+            "pkg/sub/__init__.py": sub_init,
+            "pkg/sub/q.py": q_def,
+            "consumer.py": cons_src,
+        }
+        assert _direct_plan(tmp_path / f"{label}_plan", files) is None, label
+        assert (
+            _rename_raw(
+                tmp_path / f"{label}_lsp",
+                {**files, "pkg/sub/q.py": q_lam},
+                ("provider.py", 0, 4),
+                "renewed",
+            )
+            is None
+        ), label
+
+    from_post_cons = "from pkg import sub\nimport pkg.sub.q\nval_real = sub.q.widget()\n"
+    from_post_files = {
+        "provider.py": prov_src,
+        "pkg/__init__.py": pkg_init,
+        "pkg/sub/__init__.py": sub_init,
+        "pkg/sub/q.py": q_def,
+        "consumer.py": from_post_cons,
+    }
+    from_post_plan = _direct_plan(tmp_path / "from_post_plan", from_post_files)
+    assert from_post_plan is not None
+    from_cons_key = lsp_rename_spans.doc_key(
+        (tmp_path / "from_post_plan" / "consumer.py").resolve()
+    )
+    assert from_cons_key not in from_post_plan.spans_by_file
+    from_post_lsp = {**from_post_files, "pkg/sub/q.py": q_lam}
+    from_post_edit = _rename_raw(
+        tmp_path / "from_post_lsp", from_post_lsp, ("provider.py", 0, 4), "renewed"
+    )
+    assert from_post_edit is not None
+    from_post_applied = _apply_edits(from_post_edit, from_post_lsp, tmp_path / "from_post_lsp")
+    assert from_post_applied["consumer.py"] == from_post_cons
+    _run_python_check(
+        tmp_path / "from_post_exec",
+        from_post_applied,
+        "import consumer; assert consumer.val_real == 2",
+    )
+
+    pos_cons = (
+        "import pkg.sub\n"
+        "x = pkg\n"
+        "y = x.sub\n"
+        "sib = x.other() + y.other()\n"
+        "import pkg.sub.q\n"
+        "val_real = y.q.widget()\n"
+        "val_keep = y.keep.widget()\n"
+    )
+    pos_files = {
+        "provider.py": prov_src,
+        "pkg/__init__.py": pkg_init,
+        "pkg/sub/__init__.py": "import provider as q\nimport provider as keep\nother = lambda: 77\n",
+        "pkg/sub/q.py": q_def,
+        "consumer.py": pos_cons,
+    }
+    pos_plan = _direct_plan(tmp_path / "r7_pos_plan", pos_files)
+    assert pos_plan is not None
+    pos_cons_key = lsp_rename_spans.doc_key((tmp_path / "r7_pos_plan" / "consumer.py").resolve())
+    assert set(pos_plan.spans_by_file[pos_cons_key]) == {6}
+    pos_lsp = {**pos_files, "pkg/sub/q.py": q_lam}
+    pos_edit = _rename_raw(tmp_path / "r7_pos_lsp", pos_lsp, ("provider.py", 0, 4), "renewed")
+    assert pos_edit is not None
+    pos_applied = _apply_edits(pos_edit, pos_lsp, tmp_path / "r7_pos_lsp")
+    assert pos_applied["consumer.py"] == pos_cons.replace(
+        "val_keep = y.keep.widget()", "val_keep = y.keep.renewed()"
+    )
+    _run_python_check(
+        tmp_path / "r7_pos_exec",
+        pos_applied,
+        "import consumer; assert consumer.sib == 176 and consumer.val_real == 2 and consumer.val_keep == 1",
+    )
+
+    cond_sub_init = "flag = True\nif flag:\n    import provider as q\n"
+    cond_pre_files = {
+        "provider.py": prov_src,
+        "pkg/__init__.py": pkg_init,
+        "pkg/sub/__init__.py": cond_sub_init,
+        "pkg/sub/q.py": q_def,
+        "consumer.py": "from pkg import sub\nvalue = sub.q.widget()\nimport pkg.sub.q\n",
+    }
+    assert _direct_plan(tmp_path / "cond_from_pre_plan", cond_pre_files) is None
+    assert (
+        _rename_raw(
+            tmp_path / "cond_from_pre_lsp",
+            {**cond_pre_files, "pkg/sub/q.py": q_lam},
+            ("provider.py", 0, 4),
+            "renewed",
+        )
+        is None
+    )
+    cond_post_files = {**cond_pre_files, "consumer.py": from_post_cons}
+    assert _direct_plan(tmp_path / "cond_from_post_plan", cond_post_files) is not None
+    cond_post_lsp = {**cond_post_files, "pkg/sub/q.py": q_lam}
+    cond_post_edit = _rename_raw(
+        tmp_path / "cond_from_post_lsp", cond_post_lsp, ("provider.py", 0, 4), "renewed"
+    )
+    assert cond_post_edit is not None
+    assert (
+        _apply_edits(cond_post_edit, cond_post_lsp, tmp_path / "cond_from_post_lsp")["consumer.py"]
+        == from_post_cons
+    )

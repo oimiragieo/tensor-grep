@@ -258,10 +258,15 @@ def _analyze_import_from(
     exported_module_aliases: dict[str, set[str]] | None = None,
     conditional_module_aliases: dict[str, set[str]] | None = None,
     modules_with_dunder_all: set[str] | None = None,
+    tree: ast.Module | None = None,
+    direct_overwrites: dict[str, dict[str, int]] | None = None,
+    cond_overwrites: dict[str, set[str]] | None = None,
 ) -> bool:
     exp_aliases = exported_module_aliases or {}
     cond_aliases = conditional_module_aliases or {}
     dunder_all_mods = modules_with_dunder_all or set()
+    direct_ow = direct_overwrites or {}
+    cond_ow = cond_overwrites or {}
     try:
         resolved_mod = _import_module(node, current_path, root_resolved)
     except ValueError:
@@ -337,18 +342,34 @@ def _analyze_import_from(
                 return False
             continue
         imported_mod = f"{resolved_mod}.{alias.name}" if resolved_mod else alias.name
-        if alias.name in cond_aliases.get(resolved_mod, ()) or cond_aliases.get(imported_mod):
+        if alias.name in cond_aliases.get(resolved_mod, ()):
             return False
+        for cond_name in cond_aliases.get(imported_mod, ()):
+            if (
+                _submodule_overwrite_status(
+                    tree, direct_ow, cond_ow, imported_mod, (bound_name,), cond_name
+                )
+                != "suppress"
+            ):
+                return False
         is_exported_alias = alias.name in exp_aliases.get(resolved_mod, ())
-        is_exported_submod = imported_mod in exp_aliases
+        kept_submod_exports: list[str] = []
+        for exp_name in exp_aliases.get(imported_mod, ()):
+            status = _submodule_overwrite_status(
+                tree, direct_ow, cond_ow, imported_mod, (bound_name,), exp_name
+            )
+            if status == "fail":
+                return False
+            if status == "keep":
+                kept_submod_exports.append(exp_name)
+        is_exported_submod = bool(kept_submod_exports)
         if is_exported_alias or is_exported_submod:
             if not in_module_scope:
                 return False
             if is_exported_alias:
                 state.target_module_aliases.add(bound_name)
-            if is_exported_submod:
-                for exp_name in exp_aliases[imported_mod]:
-                    state.target_dotted_modules.add((bound_name, exp_name))
+            for exp_name in kept_submod_exports:
+                state.target_dotted_modules.add((bound_name, exp_name))
         if imported_mod in target_modules:
             if not in_module_scope:
                 return False
@@ -515,6 +536,9 @@ def _analyze_module_bindings(
                 exported_module_aliases=exported_module_aliases,
                 conditional_module_aliases=conditional_module_aliases,
                 modules_with_dunder_all=modules_with_dunder_all,
+                tree=tree,
+                direct_overwrites=direct_overwrites,
+                cond_overwrites=cond_overwrites,
             )
             if not ok:
                 return None
@@ -985,12 +1009,24 @@ def _expand_exported_module_aliases(
                             changed |= mark_alias(pdoc.origin_modules, bound, clean_name(bound))
                         if submod in exported:
                             for exp_name in list(exported[submod]):
-                                changed |= mark_dotted(
-                                    pdoc.key, (bound, exp_name), clean_name(bound)
+                                status = _submodule_overwrite_status(
+                                    pdoc.tree, direct_ow, cond_ow, submod, (bound,), exp_name
                                 )
+                                if status != "suppress":
+                                    changed |= mark_dotted(
+                                        pdoc.key,
+                                        (bound, exp_name),
+                                        clean_name(bound) and status == "keep",
+                                    )
                         if submod in conditional:
                             for exp_name in list(conditional[submod]):
-                                changed |= mark_dotted(pdoc.key, (bound, exp_name), False)
+                                if (
+                                    _submodule_overwrite_status(
+                                        pdoc.tree, direct_ow, cond_ow, submod, (bound,), exp_name
+                                    )
+                                    != "suppress"
+                                ):
+                                    changed |= mark_dotted(pdoc.key, (bound, exp_name), False)
                         if (
                             resolved_mod in tainted_modules
                             or alias.name in tainted_exports.get(resolved_mod, ())
@@ -999,7 +1035,13 @@ def _expand_exported_module_aliases(
                             changed |= mark_tainted_export(pdoc.origin_modules, bound)
                         if submod in tainted_exports:
                             for t_name in list(tainted_exports[submod]):
-                                changed |= mark_tainted_dotted(pdoc.key, (bound, t_name))
+                                if (
+                                    _submodule_overwrite_status(
+                                        pdoc.tree, direct_ow, cond_ow, submod, (bound,), t_name
+                                    )
+                                    != "suppress"
+                                ):
+                                    changed |= mark_tainted_dotted(pdoc.key, (bound, t_name))
                 elif isinstance(stmt, ast.Import):
                     for alias in stmt.names:
                         mod_name = alias.name

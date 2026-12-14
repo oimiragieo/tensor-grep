@@ -80,11 +80,21 @@ def _collect_module_submodule_overwrites(
     return direct, conditional
 
 
-def _stmt_uses_or_escapes_receiver(
+def _add_tracked_target(
+    target_path: tuple[str, ...],
+    tracked_targets: set[tuple[str, ...]],
+    tracked_prefixes: set[tuple[str, ...]],
+) -> None:
+    tracked_targets.add(target_path)
+    for k in range(1, len(target_path)):
+        tracked_prefixes.add(target_path[:k])
+
+
+def _stmt_uses_or_escapes_target(
     stmt: ast.stmt,
-    tracked_receivers: set[tuple[str, ...]],
+    tracked_targets: set[tuple[str, ...]],
+    tracked_prefixes: set[tuple[str, ...]],
     tracked_copy_rhs_ids: set[int],
-    attr_name: str,
 ) -> bool:
     stack: list[ast.AST] = [stmt]
     while stack:
@@ -92,20 +102,20 @@ def _stmt_uses_or_escapes_receiver(
         if isinstance(node, ast.Attribute):
             path = _attribute_path(node)
             if path is not None:
-                if len(path) >= 2 and path[:-1] in tracked_receivers and path[-1] == attr_name:
+                if path in tracked_targets:
                     return True
-                if path in tracked_receivers:
+                if path in tracked_prefixes:
                     if id(node) not in tracked_copy_rhs_ids:
                         return True
                     continue
-                if len(path) >= 2 and path[:-1] in tracked_receivers:
+                if len(path) >= 2 and path[:-1] in tracked_prefixes:
                     continue
             stack.append(node.value)
             continue
         if isinstance(node, ast.Name):
             if (
                 isinstance(node.ctx, ast.Load)
-                and (node.id,) in tracked_receivers
+                and (node.id,) in tracked_prefixes
                 and id(node) not in tracked_copy_rhs_ids
             ):
                 return True
@@ -121,19 +131,31 @@ def _path_used_before_stmt(
 ) -> bool:
     if len(attr_path) < 2:
         return True
-    recv_prefix = attr_path[:-1]
-    attr_name = attr_path[-1]
-    tracked_receivers: set[tuple[str, ...]] = {recv_prefix}
+    tracked_targets: set[tuple[str, ...]] = set()
+    tracked_prefixes: set[tuple[str, ...]] = set()
+    _add_tracked_target(attr_path, tracked_targets, tracked_prefixes)
     tracked_copy_rhs_ids: set[int] = set()
     for stmt in tree.body[:stmt_idx]:
         names, value = _simple_direct_assign(stmt)
         if names and value is not None:
             rhs_path = _expr_path(value)
-            if rhs_path is not None and rhs_path in tracked_receivers:
+            if rhs_path is not None and rhs_path in tracked_prefixes:
+                matched = [
+                    tp
+                    for tp in tracked_targets
+                    if len(tp) > len(rhs_path) and tp[: len(rhs_path)] == rhs_path
+                ]
                 for t_name in names:
-                    tracked_receivers.add((t_name,))
+                    for tp in matched:
+                        _add_tracked_target(
+                            (t_name, *tp[len(rhs_path) :]),
+                            tracked_targets,
+                            tracked_prefixes,
+                        )
                 tracked_copy_rhs_ids.add(id(value))
-        if _stmt_uses_or_escapes_receiver(stmt, tracked_receivers, tracked_copy_rhs_ids, attr_name):
+        if _stmt_uses_or_escapes_target(
+            stmt, tracked_targets, tracked_prefixes, tracked_copy_rhs_ids
+        ):
             return True
     return False
 
