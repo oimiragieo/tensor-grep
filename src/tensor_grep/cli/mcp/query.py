@@ -371,10 +371,7 @@ def tg_find(
             )
             try:
                 snapshot = snapshot_context.__enter__()
-            except _mcp_snapshot._RulesetSnapshotLimitError:
-                snapshot_context = None
-                raise
-            except SnapshotAdmissionError:
+            except (_mcp_snapshot._RulesetSnapshotLimitError, SnapshotAdmissionError):
                 snapshot_context = None
                 raise
             except Exception as exc:
@@ -429,6 +426,12 @@ def tg_find(
                 code="find_backend_error",
             )
             return json.dumps(payload, indent=2)
+        except (
+            SnapshotAdmissionError,
+            _mcp_snapshot._RulesetSnapshotLimitError,
+            PathConfinementError,
+        ):
+            raise
         except Exception as exc:  # S2: propagate as a structured, SANITIZED error -- never raw
             payload = _envelope_base(
                 routing_backend=_FIND_ROUTING_BACKEND,
