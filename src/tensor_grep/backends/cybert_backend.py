@@ -504,7 +504,12 @@ def _validate_cybert_logits(
     try:
         arr = np.asarray(probs)
     except (ValueError, TypeError) as exc:
-        return None, f"CyBERT model returned invalid logits: {exc}"
+        logger.warning(
+            "CyBERT logits array conversion failed (%s: %s)",
+            type(exc).__name__,
+            exc,
+        )
+        return None, f"CyBERT model returned invalid logits ({type(exc).__name__})"
 
     if arr.ndim != 2:
         return None, f"CyBERT model returned {arr.ndim}D logits; expected 2D array"
@@ -522,12 +527,19 @@ def _validate_cybert_logits(
     if arr.dtype == bool or not (
         np.issubdtype(arr.dtype, np.floating) or np.issubdtype(arr.dtype, np.integer)
     ):
-        return None, f"CyBERT model returned non-real numeric logits dtype {arr.dtype}"
+        if arr.dtype.names is not None:
+            return None, "CyBERT model returned non-real numeric logits dtype"
+        return None, f"CyBERT model returned non-real numeric logits dtype {arr.dtype.name}"
     try:
         if not bool(np.all(np.isfinite(arr))):
             return None, "CyBERT model returned non-finite logits"
     except (TypeError, ValueError) as exc:
-        return None, f"CyBERT model returned non-numeric logits: {exc}"
+        logger.warning(
+            "CyBERT logits numeric validation failed (%s: %s)",
+            type(exc).__name__,
+            exc,
+        )
+        return None, f"CyBERT model returned non-numeric logits ({type(exc).__name__})"
     return arr, None
 
 

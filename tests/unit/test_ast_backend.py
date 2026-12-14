@@ -1649,3 +1649,24 @@ class TestAstBackend:
         cold = backend.search(str(sample), "function_definition", SearchConfig(ast=True))
         assert cold.total_matches == 0
         assert cold.matches == []
+
+    def test_c3_b4_r3_validate_query_allows_eof_comments_and_escaped_quotes_without_newline(self):
+        from tensor_grep.backends.ast_backend import AstBackend
+        from tensor_grep.core.config import SearchConfig
+
+        backend = AstBackend()
+        if not backend.is_available():
+            pytest.skip("tree-sitter grammars not available")
+
+        cfg = SearchConfig(ast=True, lang="python")
+        assert backend.validate_query("(identifier) ; $A is only a comment", cfg) is None
+        assert (
+            backend.validate_query('(string) @s (#eq? @s "escaped \\" ; not comment")', cfg) is None
+        )
+        assert (
+            backend.validate_query(
+                "(function_definition\n  ; $A comment\n  name: (identifier) @n) ; trailing $B",
+                cfg,
+            )
+            is None
+        )

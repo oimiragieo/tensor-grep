@@ -770,7 +770,7 @@ class AstBackend(ComputeBackend):
             self._queries[cache_key] = query
             return query
 
-        query_source = f"({pattern}) @match"
+        query_source = f"({pattern}\n) @match"
         language = parser.language
         if hasattr(language, "query"):
             # tree-sitter < 0.25 (and test fakes): Language.query() builds the query.

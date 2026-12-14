@@ -1225,3 +1225,304 @@ def test_c3_b4_r2_tg_search_citations_remaps_undecodable_incomplete_reason_and_s
     assert "tensor-grep-mcp-scan-" not in json.dumps(remapped).lower()
     assert str(pub_dir / "bad.bin") in str(remapped["incomplete_reason"])
     assert str(pub_dir) in str(remapped["incomplete_reason"])
+
+
+def test_c3_b4_r3_tg_ast_search_allows_eof_comments_and_controls_without_trailing_newline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    nonempty_dir = tmp_path / "nonempty"
+    nonempty_dir.mkdir()
+    (nonempty_dir / "sample.py").write_text(
+        'def alpha():\n    return "escaped \\" ; not comment"\n', encoding="utf-8"
+    )
+
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    assert AstBackend().is_available() is True
+    monkeypatch.setattr(
+        "tensor_grep.backends.ast_wrapper_backend.AstGrepWrapperBackend.is_available",
+        lambda self: False,
+    )
+
+    patterns = [
+        ("(identifier) ; $A is only a comment", True),
+        ('(string) @s (#eq? @s "escaped \\" ; not comment")', False),
+        (
+            "(function_definition\n  ; $A comment\n  name: (identifier) @n) ; trailing $B",
+            True,
+        ),
+    ]
+    for pattern, expect_match in patterns:
+        assert (
+            AstBackend().validate_query(pattern, SearchConfig(ast=True, lang="python")) is None
+        ), pattern
+
+        empty_payload = json.loads(
+            mcp_server.tg_ast_search(pattern, "python", str(empty_dir), structured_json=True)
+        )
+        assert "error" not in empty_payload, (pattern, empty_payload)
+        assert empty_payload["total_matches"] == 0
+        assert empty_payload["result_incomplete"] is False
+
+        nonempty_payload = json.loads(
+            mcp_server.tg_ast_search(pattern, "python", str(nonempty_dir), structured_json=True)
+        )
+        assert "error" not in nonempty_payload, (pattern, nonempty_payload)
+        assert nonempty_payload["routing"]["backend"] == "AstBackend"
+        if expect_match:
+            assert nonempty_payload["total_matches"] >= 1, (pattern, nonempty_payload)
+
+
+def test_c3_b4_r3_cybert_validate_logits_exception_branches_do_not_leak_raw_exception(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+    import sys
+    from types import ModuleType
+
+    import numpy as np
+
+    from tensor_grep.backends import cybert_backend
+    from tensor_grep.backends.cybert_backend import CybertBackend, _validate_cybert_logits
+
+    secret = "tenant alpha credential sk_live_123456789"
+    log_file = tmp_path / "app.log"
+    log_file.write_text("ERROR failure\n", encoding="utf-8")
+
+    class _ArrayBoom:
+        def __array__(self, *_args, **_kwargs):
+            raise ValueError(secret)
+
+    # 1. Direct _validate_cybert_logits array-conversion failure
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=cybert_backend.__name__):
+        arr, reason = _validate_cybert_logits(_ArrayBoom(), expected_rows=1, expected_labels=3)
+    assert arr is None
+    assert reason == "CyBERT model returned invalid logits (ValueError)"
+    assert "tenant alpha" not in reason
+    assert "sk_live_123456789" not in reason
+    assert "tenant alpha" in caplog.text
+    assert "sk_live_123456789" in caplog.text
+
+    # 2. Direct _validate_cybert_logits structured dtype guard
+    structured = np.array(
+        [[(0.1,), (0.2,), (0.7,)]],
+        dtype=[("sk_live_123456789", "f8")],
+    )
+    arr_struct, reason_struct = _validate_cybert_logits(
+        structured, expected_rows=1, expected_labels=3
+    )
+    assert arr_struct is None
+    assert reason_struct == "CyBERT model returned non-real numeric logits dtype"
+    assert "sk_live_123456789" not in reason_struct
+
+    # 3. Direct _validate_cybert_logits numeric-validation failure
+    with monkeypatch.context() as m:
+        caplog.clear()
+        m.setattr(
+            np,
+            "isfinite",
+            lambda _arr: (_ for _ in ()).throw(TypeError(secret)),
+        )
+        with caplog.at_level(logging.WARNING, logger=cybert_backend.__name__):
+            arr_num, reason_num = _validate_cybert_logits(
+                np.array([[0.1, 0.8, 0.1]]), expected_rows=1, expected_labels=3
+            )
+    assert arr_num is None
+    assert reason_num == "CyBERT model returned non-numeric logits (TypeError)"
+    assert "tenant alpha" not in reason_num
+    assert "sk_live_123456789" not in reason_num
+    assert "tenant alpha" in caplog.text
+    assert "sk_live_123456789" in caplog.text
+
+    # 4. End-to-end via CybertBackend.classify_with_metadata() and CybertBackend.search()
+    fake_triton_pkg = ModuleType("tritonclient")
+    fake_triton_http = ModuleType("tritonclient.http")
+
+    class _FakeInferInput:
+        def __init__(self, name, shape, dtype) -> None:
+            self.name = name
+            self.shape = shape
+            self.dtype = dtype
+
+        def set_data_from_numpy(self, arr_in) -> None:
+            self.arr = arr_in
+
+    class _FakeInferResult:
+        def __init__(self, logits) -> None:
+            self._logits = logits
+
+        def as_numpy(self, _name: str):
+            return self._logits
+
+    class _FakeClient:
+        def __init__(self, logits) -> None:
+            self._logits = logits
+
+        def infer(self, **_kwargs):
+            return _FakeInferResult(self._logits)
+
+    fake_triton_http.InferInput = _FakeInferInput  # type: ignore[attr-defined]
+    fake_triton_pkg.http = fake_triton_http  # type: ignore[attr-defined]
+
+    backend = CybertBackend()
+
+    # 4a. __array__ raises ValueError(secret)
+    with monkeypatch.context() as m:
+        m.setitem(sys.modules, "tritonclient", fake_triton_pkg)
+        m.setitem(sys.modules, "tritonclient.http", fake_triton_http)
+        m.setattr(
+            cybert_backend,
+            "_create_triton_http_client",
+            lambda _url: _FakeClient(_ArrayBoom()),
+        )
+        m.setattr(cybert_backend, "_triton_model_ready", lambda _c, _m: True)
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger=cybert_backend.__name__):
+            _res, meta = backend.classify_with_metadata(["ERROR failure"])
+            search_res = backend.search(str(log_file), "ERROR")
+        assert meta["fallback_reason"] == "CyBERT model returned invalid logits (ValueError)"
+        assert search_res.fallback_reason == "CyBERT model returned invalid logits (ValueError)"
+        assert "tenant alpha" not in meta["fallback_reason"]
+        assert "sk_live_123456789" not in meta["fallback_reason"]
+        assert "tenant alpha" not in (search_res.fallback_reason or "")
+        assert "sk_live_123456789" not in (search_res.fallback_reason or "")
+        assert "tenant alpha" in caplog.text
+        assert "sk_live_123456789" in caplog.text
+
+    # 4b. np.isfinite raises TypeError(secret)
+    with monkeypatch.context() as m:
+        m.setitem(sys.modules, "tritonclient", fake_triton_pkg)
+        m.setitem(sys.modules, "tritonclient.http", fake_triton_http)
+        m.setattr(
+            cybert_backend,
+            "_create_triton_http_client",
+            lambda _url: _FakeClient(np.array([[0.1, 0.8, 0.1]])),
+        )
+        m.setattr(cybert_backend, "_triton_model_ready", lambda _c, _m: True)
+        m.setattr(
+            np,
+            "isfinite",
+            lambda _arr: (_ for _ in ()).throw(TypeError(secret)),
+        )
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger=cybert_backend.__name__):
+            _res, meta = backend.classify_with_metadata(["ERROR failure"])
+            search_res = backend.search(str(log_file), "ERROR")
+        assert meta["fallback_reason"] == "CyBERT model returned non-numeric logits (TypeError)"
+        assert search_res.fallback_reason == "CyBERT model returned non-numeric logits (TypeError)"
+        assert "tenant alpha" not in meta["fallback_reason"]
+        assert "sk_live_123456789" not in meta["fallback_reason"]
+        assert "tenant alpha" not in (search_res.fallback_reason or "")
+        assert "sk_live_123456789" not in (search_res.fallback_reason or "")
+        assert "tenant alpha" in caplog.text
+        assert "sk_live_123456789" in caplog.text
+
+
+def test_c3_b4_r3_sanitize_mcp_fallback_reason_fail_closed_allowlist_and_wire(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensor_grep.cli.mcp_arg_validation import sanitize_mcp_fallback_reason
+
+    sample = tmp_path / "app.log"
+    sample.write_text("ERROR needle\n", encoding="utf-8")
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+    generic = "backend fallback occurred (see server logs for detail)"
+
+    # 1. Fail-closed on marker-free credential and spoofed/outside CPU-fallback shapes
+    assert sanitize_mcp_fallback_reason("tenant alpha credential sk_live_123456789") == generic
+    assert (
+        sanitize_mcp_fallback_reason(
+            "native backend failed on tenant alpha credential sk_live_123456789 "
+            "(RuntimeError); retried on the CPU backend"
+        )
+        == generic
+    )
+    assert (
+        sanitize_mcp_fallback_reason(
+            r"native backend failed on C:\outside\secret.txt "
+            "(RuntimeError); retried on the CPU backend"
+        )
+        == generic
+    )
+
+    # 2. Documented safe producer strings are preserved verbatim
+    safe_reasons = [
+        "NLP classification backend (cybert) is unavailable; served this query with the standard search backend instead",
+        "GPU backend unavailable (experimental); running on CPU. Reason: no routable GPU chunk plan returned (CUDA device enumeration failed or CUDA is unavailable).",
+        "GPU backend unavailable (experimental); running on CPU. Reason: neither cuDF nor Torch GPU backend was available.",
+        "GPU backend unavailable (experimental); running on CPU. Reason: Torch backend import failed.",
+        "CyBERT runtime dependencies are not installed",
+        "Triton model is not ready",
+        "CyBERT provider unavailable",
+        "CyBERT model returned None logits",
+        "CyBERT model returned invalid logits",
+        "CyBERT model returned non-finite logits",
+        "CyBERT model returned non-numeric logits",
+        "CyBERT model returned non-real numeric logits dtype",
+        "backend fallback occurred (see server logs for detail)",
+        "Triton client unavailable (RuntimeError)",
+        "CyBERT tokenization failed (ValueError)",
+        "CyBERT inference failed (OSError)",
+        "CyBERT model returned invalid logits (ValueError)",
+        "CyBERT model returned non-numeric logits (TypeError)",
+        "CyBERT model returned 1D logits; expected 2D array",
+        "CyBERT model returned 2 rows for 3 input lines",
+        "CyBERT model returned 4 classes but 3 labels are configured",
+        "CyBERT model returned non-real numeric logits dtype object",
+        "native ripgrep passthrough failed (RuntimeError); limit/sort flags may not be honored by the Python fallback",
+        f"native backend failed on {sample} (BackendExecutionError); retried on the CPU backend",
+    ]
+    for reason in safe_reasons:
+        assert sanitize_mcp_fallback_reason(reason) == reason
+
+    # 3. End-to-end MCP wire regression for tg_search and tg_query(action="text")
+    class _MarkerFreePoisonBackend:
+        def search(self, file_path: str, _pattern: str, config=None) -> SearchResult:
+            return SearchResult(
+                matches=[MatchLine(line_number=1, text="ERROR needle", file=file_path)],
+                matched_file_paths=[file_path],
+                total_files=1,
+                total_matches=1,
+                routing_backend="StubBackend",
+                routing_reason="stub",
+                fallback_reason="tenant alpha credential sk_live_123456789",
+            )
+
+    class _StubPipeline:
+        def __init__(self, config=None) -> None:
+            self.selected_backend_name = "StubBackend"
+            self.selected_backend_reason = "stub"
+            self.selected_gpu_device_ids: list[int] = []
+            self.selected_gpu_chunk_plan_mb: list[tuple[int, int]] = []
+            self.fallback_reason = None
+
+        def get_backend(self):
+            return _MarkerFreePoisonBackend()
+
+    monkeypatch.setattr(mcp_server, "Pipeline", _StubPipeline)
+
+    for raw_json in (
+        mcp_server.tg_search("ERROR", str(tmp_path), structured_json=True),
+        mcp_server.tg_query(
+            action="text", pattern="ERROR", path=str(tmp_path), structured_json=True
+        ),
+    ):
+        assert "tenant alpha" not in raw_json
+        assert "sk_live_123456789" not in raw_json
+        payload = json.loads(raw_json)
+        assert payload["routing"]["fallback_reason"] == generic
+
+    for plain in (
+        mcp_server.tg_search("ERROR", str(tmp_path), structured_json=False),
+        mcp_server.tg_query(
+            action="text", pattern="ERROR", path=str(tmp_path), structured_json=False
+        ),
+    ):
+        assert "tenant alpha" not in plain
+        assert "sk_live_123456789" not in plain
+        assert f"fallback_reason={generic}" in plain
