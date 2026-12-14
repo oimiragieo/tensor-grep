@@ -1354,25 +1354,32 @@ def _is_single_segment_session_id(session_id: str) -> bool:
     return not candidate.is_absolute() and len(candidate.parts) == 1
 
 
+def _pruned_payload_still_present(
+    root: Path, sessions: Path, sid: str, *, parent_fd: int | None = None
+) -> bool:
+    try:
+        if parent_fd is not None:
+            os.stat(f"{sid}.json", dir_fd=parent_fd, follow_symlinks=False)
+        else:
+            stat_confined(root, sessions / f"{sid}.json")
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
 def _record_pruned_session_ids(
     root: Path, pruned_ids: list[str], *, parent_fd: int | None = None
 ) -> None:
     existing = _load_pruned_session_ids(root, parent_fd=parent_fd)
     sessions = _sessions_dir(root)
-    live_existing: list[str] = []
-    for sid in sorted(existing):
-        if not _is_single_segment_session_id(sid):
-            continue
-        try:
-            if parent_fd is not None:
-                os.stat(f"{sid}.json", dir_fd=parent_fd, follow_symlinks=False)
-            else:
-                stat_confined(root, sessions / f"{sid}.json")
-            live_existing.append(sid)
-        except FileNotFoundError:
-            pass
-        except OSError:
-            live_existing.append(sid)
+    live_existing = [
+        sid
+        for sid in sorted(existing)
+        if _is_single_segment_session_id(sid)
+        and _pruned_payload_still_present(root, sessions, sid, parent_fd=parent_fd)
+    ]
     merged = list(dict.fromkeys([*live_existing, *pruned_ids]))
     if len(json.dumps(merged, indent=2).encode("utf-8")) > _SESSION_INDEX_MAX_BYTES:
         raise OSError(
