@@ -124,10 +124,9 @@ def _routing_summary(result: SearchResult) -> str:
         f"distributed={result.routing_distributed} "
         f"workers={result.routing_worker_count}"
     )
-    reason = _normalize_fallback_reason(getattr(result, "fallback_reason", None))
+    reason = _av.sanitize_mcp_fallback_reason(getattr(result, "fallback_reason", None))
     if reason is not None:
-        single_line = " ".join(reason.splitlines()).strip()
-        summary = f"{summary} fallback_reason={single_line}"
+        summary = f"{summary} fallback_reason={reason}"
     return summary
 
 
@@ -140,7 +139,7 @@ def _routing_payload(result: SearchResult) -> dict[str, object]:
         "distributed": result.routing_distributed,
         "workers": result.routing_worker_count,
     }
-    reason = _normalize_fallback_reason(getattr(result, "fallback_reason", None))
+    reason = _av.sanitize_mcp_fallback_reason(getattr(result, "fallback_reason", None))
     if reason is not None:
         payload["fallback_reason"] = reason
     return payload

@@ -17,7 +17,7 @@ from tensor_grep.core.query_analyzer import QueryAnalyzer, QueryType
 
 logger = logging.getLogger(__name__)
 
-_DOUBLE_QUOTED_STRING_RE = re.compile(r'"(?:\\.|[^"\\])*"')
+_TS_QUERY_STRING_OR_COMMENT_RE = re.compile(r'"(?:\\.|[^"\\])*"|;[^\r\n]*')
 _AST_GREP_METAVARIABLE_RE = re.compile(
     r"(?<![A-Za-z0-9_$])(?:\$\$\$(?:[A-Z_][A-Z0-9_]*)?|\$\$?[A-Z_][A-Z0-9_]*)(?![A-Za-z0-9_$])"
 )
@@ -138,7 +138,7 @@ class Pipeline:
         pattern = (config.query_pattern or "").strip()
         if not pattern:
             return False
-        unquoted = _DOUBLE_QUOTED_STRING_RE.sub('""', pattern)
+        unquoted = _TS_QUERY_STRING_OR_COMMENT_RE.sub(" ", pattern)
         if _AST_GREP_METAVARIABLE_RE.search(unquoted):
             return False
         if pattern.startswith("("):

@@ -242,8 +242,14 @@ class TestPipeline:
             "($$OP)",
             "($_)",
             "($A + $B)",
-            "(foo); $A",
+            "(foo)\n$A",
             '(foo("$A", $B))',
+            '("escaped \\" ; not comment") $A',
+            '(string) @s (#eq? @s "escaped \\" ; not a comment") $A',
+            "(identifier) ; comment\n($A)",
+            "($A) ; comment",
+            '("x")$A',
+            '(foo("x")$A)',
         ):
             config = SearchConfig(ast=True, lang="python", query_pattern=metavar_pattern)
             assert Pipeline._supports_native_ast_pattern(config) is False, metavar_pattern
@@ -252,6 +258,10 @@ class TestPipeline:
             '(function_definition name: (identifier) @name (#match? @name "^test_$"))',
             '((identifier) @id (#eq? @id "$A"))',
             r'(string) @s (#match? @s "escaped \" $A")',
+            "(identifier) ; $A is only a comment\n",
+            "(function_definition\n  ; matches $A and $$$ARGS\n  name: (identifier) @n)",
+            '(string) @s (#eq? @s "a\\\\") ; $A',
+            '(string) @s (#eq? @s "a; $A")',
         ):
             config = SearchConfig(ast=True, lang="python", query_pattern=native_sexpr)
             assert Pipeline._supports_native_ast_pattern(config) is True, native_sexpr

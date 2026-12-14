@@ -360,10 +360,15 @@ class CybertBackend(ComputeBackend):
         try:
             client = _create_triton_http_client(self.url)
         except Exception as exc:
+            logger.warning(
+                "CyBERT Triton client unavailable; falling back to heuristic classifier (%s: %s)",
+                type(exc).__name__,
+                exc,
+            )
             return self._heuristic_classify(lines), {
                 "provider_used": "heuristic",
                 "provider_status": "fallback",
-                "fallback_reason": f"Triton client unavailable: {exc}",
+                "fallback_reason": f"Triton client unavailable ({type(exc).__name__})",
             }
         if not _triton_model_ready(client, self.model_name):
             return self._heuristic_classify(lines), {
@@ -389,10 +394,15 @@ class CybertBackend(ComputeBackend):
             tokens = tokenize(lines)
         except Exception as exc:
             if not raise_on_provider_error:
+                logger.warning(
+                    "CyBERT tokenization failed; falling back to heuristic classifier (%s: %s)",
+                    type(exc).__name__,
+                    exc,
+                )
                 return self._heuristic_classify(lines), {
                     "provider_used": "heuristic",
                     "provider_status": "fallback",
-                    "fallback_reason": f"CyBERT tokenization failed: {exc}",
+                    "fallback_reason": f"CyBERT tokenization failed ({type(exc).__name__})",
                 }
             raise RuntimeError(f"CyBERT tokenization failed: {exc}") from exc
 
@@ -419,10 +429,15 @@ class CybertBackend(ComputeBackend):
                 probs = result.as_numpy("logits")
             except Exception as exc:
                 if not raise_on_provider_error:
+                    logger.warning(
+                        "CyBERT inference failed; falling back to heuristic classifier (%s: %s)",
+                        type(exc).__name__,
+                        exc,
+                    )
                     return self._heuristic_classify(lines), {
                         "provider_used": "heuristic",
                         "provider_status": "fallback",
-                        "fallback_reason": f"CyBERT inference failed: {exc}",
+                        "fallback_reason": f"CyBERT inference failed ({type(exc).__name__})",
                     }
                 raise RuntimeError(f"CyBERT inference failed: {exc}") from exc
 

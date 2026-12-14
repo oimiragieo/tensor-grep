@@ -867,3 +867,361 @@ def test_c3_b4_r1_tg_search_scanner_truncation_and_file_cap_disclosure(
             structured_json=False,
         )
         assert "Scan capped at 1 files; results may be incomplete." in plain, plain
+
+
+def test_c3_b4_r2_tg_ast_search_allows_tree_sitter_comments_with_dollar_without_wrapper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    nonempty_dir = tmp_path / "nonempty"
+    nonempty_dir.mkdir()
+    (nonempty_dir / "sample.py").write_text("def alpha():\n    return 1\n", encoding="utf-8")
+
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    assert AstBackend().is_available() is True
+    monkeypatch.setattr(
+        "tensor_grep.backends.ast_wrapper_backend.AstGrepWrapperBackend.is_available",
+        lambda self: False,
+    )
+
+    comment_query = "(identifier) ; $A is only a comment\n"
+    empty_payload = json.loads(
+        mcp_server.tg_ast_search(comment_query, "python", str(empty_dir), structured_json=True)
+    )
+    assert "error" not in empty_payload, empty_payload
+    assert empty_payload["total_matches"] == 0
+    assert empty_payload["result_incomplete"] is False
+
+    nonempty_payload = json.loads(
+        mcp_server.tg_ast_search(comment_query, "python", str(nonempty_dir), structured_json=True)
+    )
+    assert "error" not in nonempty_payload, nonempty_payload
+    assert nonempty_payload["total_matches"] >= 1
+    assert nonempty_payload["routing"]["backend"] == "AstBackend"
+
+
+def test_c3_b4_r2_cybert_backend_sanitizes_fallback_reason_and_logs_raw_exception(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+    import sys
+    from types import ModuleType
+
+    from tensor_grep.backends import cybert_backend
+    from tensor_grep.backends.cybert_backend import CybertBackend
+
+    poison = r"C:\internal\service-account.json?token=poison"
+    log_file = tmp_path / "app.log"
+    log_file.write_text("ERROR failure\n", encoding="utf-8")
+
+    fake_numpy = ModuleType("numpy")
+    fake_triton_pkg = ModuleType("tritonclient")
+    fake_triton_http = ModuleType("tritonclient.http")
+
+    class _FakeInferInput:
+        def __init__(self, name, shape, dtype) -> None:
+            self.name = name
+            self.shape = shape
+            self.dtype = dtype
+
+        def set_data_from_numpy(self, arr) -> None:
+            self.arr = arr
+
+    fake_triton_http.InferInput = _FakeInferInput  # type: ignore[attr-defined]
+    fake_triton_pkg.http = fake_triton_http  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "numpy", fake_numpy)
+    monkeypatch.setitem(sys.modules, "tritonclient", fake_triton_pkg)
+    monkeypatch.setitem(sys.modules, "tritonclient.http", fake_triton_http)
+
+    # Ensure opentelemetry trace wrapper does not bypass tokenization except arm if absent
+    if "opentelemetry" not in sys.modules:
+        fake_otel = ModuleType("opentelemetry")
+        fake_trace = ModuleType("opentelemetry.trace")
+
+        class _NoopSpan:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        class _NoopTracer:
+            def start_as_current_span(self, _name: str):
+                return _NoopSpan()
+
+        fake_trace.get_tracer = lambda _name: _NoopTracer()  # type: ignore[attr-defined]
+        fake_otel.trace = fake_trace  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "opentelemetry", fake_otel)
+        monkeypatch.setitem(sys.modules, "opentelemetry.trace", fake_trace)
+
+    backend = CybertBackend()
+
+    # 1. Triton client creation failure
+    with monkeypatch.context() as m:
+        caplog.clear()
+        caplog.set_level(logging.WARNING, logger=cybert_backend.__name__)
+        m.setattr(
+            cybert_backend,
+            "_create_triton_http_client",
+            lambda _url: (_ for _ in ()).throw(RuntimeError(poison)),
+        )
+        _results, metadata = backend.classify_with_metadata(["ERROR failure"])
+        assert metadata["fallback_reason"] == "Triton client unavailable (RuntimeError)"
+        assert "service-account.json" not in metadata["fallback_reason"]
+        assert "poison" not in metadata["fallback_reason"]
+        search_res = backend.search(str(log_file), "ERROR")
+        assert search_res.fallback_reason == "Triton client unavailable (RuntimeError)"
+        assert "service-account.json" in caplog.text
+        assert "poison" in caplog.text
+
+    # 2. Tokenization failure
+    class _ReadyClient:
+        def infer(self, **_kwargs):
+            raise RuntimeError(poison)
+
+    with monkeypatch.context() as m:
+        caplog.clear()
+        caplog.set_level(logging.WARNING, logger=cybert_backend.__name__)
+        m.setattr(cybert_backend, "_create_triton_http_client", lambda _url: _ReadyClient())
+        m.setattr(cybert_backend, "_triton_model_ready", lambda _c, _m: True)
+        m.setattr(
+            cybert_backend,
+            "tokenize",
+            lambda _lines: (_ for _ in ()).throw(RuntimeError(poison)),
+        )
+        _results, metadata = backend.classify_with_metadata(["ERROR failure"])
+        assert metadata["fallback_reason"] == "CyBERT tokenization failed (RuntimeError)"
+        assert "service-account.json" not in metadata["fallback_reason"]
+        assert "poison" not in metadata["fallback_reason"]
+        search_res = backend.search(str(log_file), "ERROR")
+        assert search_res.fallback_reason == "CyBERT tokenization failed (RuntimeError)"
+        assert "service-account.json" in caplog.text
+        assert "poison" in caplog.text
+
+    # 3. Inference failure
+    class _FakeArray:
+        shape = (1, 4)
+
+    with monkeypatch.context() as m:
+        caplog.clear()
+        caplog.set_level(logging.WARNING, logger=cybert_backend.__name__)
+        m.setattr(cybert_backend, "_create_triton_http_client", lambda _url: _ReadyClient())
+        m.setattr(cybert_backend, "_triton_model_ready", lambda _c, _m: True)
+        m.setattr(cybert_backend, "tokenize", lambda _lines: {"input_ids": _FakeArray()})
+        _results, metadata = backend.classify_with_metadata(["ERROR failure"])
+        assert metadata["fallback_reason"] == "CyBERT inference failed (RuntimeError)"
+        assert "service-account.json" not in metadata["fallback_reason"]
+        assert "poison" not in metadata["fallback_reason"]
+        search_res = backend.search(str(log_file), "ERROR")
+        assert search_res.fallback_reason == "CyBERT inference failed (RuntimeError)"
+        assert "service-account.json" in caplog.text
+        assert "poison" in caplog.text
+
+
+def test_c3_b4_r2_rust_backend_sanitizes_passthrough_fallback_reason_and_logs_raw(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    from tensor_grep.backends import rust_backend
+    from tensor_grep.backends.rust_backend import RustCoreBackend
+
+    poison = r"C:\internal\service-account.json?token=poison"
+    sample = tmp_path / "sample.txt"
+    sample.write_text("needle line\n", encoding="utf-8")
+
+    class _FakeInner:
+        def execute_ripgrep(self, **_kwargs):
+            raise RuntimeError(poison)
+
+        def search_nofollow(self, **_kwargs):
+            return [(1, "needle line")]
+
+        def search(self, **_kwargs):
+            return [(1, "needle line")]
+
+    backend = RustCoreBackend()
+    monkeypatch.setattr(backend, "inner", _FakeInner())
+
+    caplog.set_level(logging.WARNING, logger=rust_backend.__name__)
+    result = backend.search(str(sample), "needle", config=SearchConfig(no_ignore_vcs=True))
+    assert result.fallback_reason is not None
+    assert "RuntimeError" in result.fallback_reason
+    assert "service-account.json" not in result.fallback_reason
+    assert "poison" not in result.fallback_reason
+    assert "service-account.json" in caplog.text
+    assert "poison" in caplog.text
+
+
+def test_c3_b4_r2_mcp_wire_sanitizes_fallback_reason_across_search_and_query(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+    from types import ModuleType
+
+    from tensor_grep.backends import cybert_backend
+    from tensor_grep.backends.cybert_backend import CybertBackend
+
+    poison = r"C:\internal\service-account.json?token=poison"
+    sample = tmp_path / "app.log"
+    sample.write_text("ERROR needle\n", encoding="utf-8")
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+    class _StubPipeline:
+        def __init__(self, backend) -> None:
+            self._backend = backend
+            self.selected_backend_name = type(backend).__name__
+            self.selected_backend_reason = "stub_selected"
+            self.selected_gpu_device_ids: list[int] = []
+            self.selected_gpu_chunk_plan_mb: list[tuple[int, int]] = []
+            self.fallback_reason = None
+
+        def get_backend(self):
+            return self._backend
+
+    # 1. Via CybertBackend failure
+    fake_numpy = ModuleType("numpy")
+    fake_triton_pkg = ModuleType("tritonclient")
+    fake_triton_http = ModuleType("tritonclient.http")
+    fake_triton_pkg.http = fake_triton_http  # type: ignore[attr-defined]
+    with monkeypatch.context() as m:
+        m.setitem(sys.modules, "numpy", fake_numpy)
+        m.setitem(sys.modules, "tritonclient", fake_triton_pkg)
+        m.setitem(sys.modules, "tritonclient.http", fake_triton_http)
+        m.setattr(
+            cybert_backend,
+            "_create_triton_http_client",
+            lambda _url: (_ for _ in ()).throw(RuntimeError(poison)),
+        )
+        m.setattr(mcp_server, "Pipeline", lambda config=None: _StubPipeline(CybertBackend()))
+        for raw_json in (
+            mcp_server.tg_search("ERROR", str(tmp_path), structured_json=True),
+            mcp_server.tg_query(
+                action="text", pattern="ERROR", path=str(tmp_path), structured_json=True
+            ),
+        ):
+            assert "service-account.json" not in raw_json
+            assert "poison" not in raw_json
+            payload = json.loads(raw_json)
+            assert "fallback_reason" in payload["routing"]
+            assert "Triton client unavailable" in payload["routing"]["fallback_reason"]
+
+        for plain in (
+            mcp_server.tg_search("ERROR", str(tmp_path), structured_json=False),
+            mcp_server.tg_query(
+                action="text", pattern="ERROR", path=str(tmp_path), structured_json=False
+            ),
+        ):
+            assert "service-account.json" not in plain
+            assert "poison" not in plain
+            assert "fallback_reason=" in plain
+
+    # 2. Via direct stub backend returning poisoned fallback_reason (defense-in-depth wire sanitizer)
+    class _DirectPoisonBackend:
+        def search(self, file_path: str, _pattern: str, config=None) -> SearchResult:
+            return SearchResult(
+                matches=[MatchLine(line_number=1, text="ERROR needle", file=file_path)],
+                matched_file_paths=[file_path],
+                total_files=1,
+                total_matches=1,
+                routing_backend="StubBackend",
+                routing_reason="stub",
+                fallback_reason=f"Triton client unavailable: {poison}",
+            )
+
+    with monkeypatch.context() as m:
+        m.setattr(mcp_server, "Pipeline", lambda config=None: _StubPipeline(_DirectPoisonBackend()))
+        for raw_json in (
+            mcp_server.tg_search("ERROR", str(tmp_path), structured_json=True),
+            mcp_server.tg_query(
+                action="text", pattern="ERROR", path=str(tmp_path), structured_json=True
+            ),
+        ):
+            assert "service-account.json" not in raw_json
+            assert "poison" not in raw_json
+            payload = json.loads(raw_json)
+            assert payload["routing"]["fallback_reason"] == "Triton client unavailable"
+
+        for plain in (
+            mcp_server.tg_search("ERROR", str(tmp_path), structured_json=False),
+            mcp_server.tg_query(
+                action="text", pattern="ERROR", path=str(tmp_path), structured_json=False
+            ),
+        ):
+            assert "service-account.json" not in plain
+            assert "poison" not in plain
+            assert "fallback_reason=Triton client unavailable" in plain
+
+
+def test_c3_b4_r2_tg_search_citations_remaps_undecodable_incomplete_reason_and_snapshot_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensor_grep.backends.stringzilla_backend import StringZillaBackend
+    from tensor_grep.cli.mcp_ruleset_snapshot import _ConfinedMcpSnapshot
+    from tensor_grep.cli.mcp_snapshot_support import remap_mcp_snapshot_citations
+
+    (tmp_path / "good.txt").write_text("needle\n", encoding="utf-8")
+    (tmp_path / "bad.bin").write_bytes(b"\x80\xff\xfe\n")
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+    class _StringZillaPipeline:
+        def __init__(self, config=None) -> None:
+            self.selected_backend_name = "StringZillaBackend"
+            self.selected_backend_reason = "stringzilla_fixed_strings"
+            self.selected_gpu_device_ids: list[int] = []
+            self.selected_gpu_chunk_plan_mb: list[tuple[int, int]] = []
+            self.fallback_reason = None
+
+        def get_backend(self):
+            return StringZillaBackend()
+
+    monkeypatch.setattr(mcp_server, "Pipeline", _StringZillaPipeline)
+    raw = mcp_server.tg_search("needle", str(tmp_path), fixed_strings=True, citations=True)
+    assert "tensor-grep-mcp-scan-" not in raw, raw
+
+    payload = json.loads(raw)
+    assert set(payload) == {
+        "version",
+        "citations",
+        "result_incomplete",
+        "incomplete_reason",
+        "omitted",
+    }
+    assert payload["result_incomplete"] is True
+    assert payload["citations"] == [{"path": "good.txt", "start_line": 1, "end_line": 1}]
+    assert "bad.bin" in payload["incomplete_reason"]
+    assert str(tmp_path / "bad.bin") in payload["incomplete_reason"]
+
+    # Direct mixed-case Windows snapshot path remapping in remap_mcp_snapshot_citations
+    snap_dir = tmp_path / "tensor-grep-mcp-scan-abc123"
+    pub_dir = tmp_path / "public_repo"
+    snapshot = _ConfinedMcpSnapshot(
+        scan_path=snap_dir,
+        path_map={
+            str(snap_dir / "good.txt"): str(pub_dir / "good.txt"),
+            str(snap_dir / "bad.bin"): str(pub_dir / "bad.bin"),
+        },
+        is_directory=True,
+    )
+    mixed_case_reason = (
+        f"{str(snap_dir / 'bad.bin').upper()} is not valid UTF-8 text; "
+        f"root={str(snap_dir).swapcase()}"
+    )
+    remapped = remap_mcp_snapshot_citations(
+        {
+            "version": 1,
+            "citations": [{"path": "good.txt", "start_line": 1, "end_line": 1}],
+            "result_incomplete": True,
+            "incomplete_reason": mixed_case_reason,
+            "omitted": 0,
+        },
+        snapshot,
+    )
+    assert "tensor-grep-mcp-scan-" not in json.dumps(remapped).lower()
+    assert str(pub_dir / "bad.bin") in str(remapped["incomplete_reason"])
+    assert str(pub_dir) in str(remapped["incomplete_reason"])

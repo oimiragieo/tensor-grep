@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import re
 import tempfile
@@ -25,6 +26,71 @@ from tensor_grep.core.pipeline import ConfigurationError
 # (ignore/src/types.rs TypesBuilder::add); reject only option-shaped or separator-bearing input.
 # `[^\W_]` = any Unicode letter or digit.
 RG_TYPE_NAME_RE = re.compile(r"^[^\W_][\w+.-]*$")
+logger = logging.getLogger(__name__)
+
+_FALLBACK_RAW_PREFIX_MAP = (
+    ("Triton client unavailable:", "Triton client unavailable"),
+    ("CyBERT tokenization failed:", "CyBERT tokenization failed"),
+    ("CyBERT inference failed:", "CyBERT inference failed"),
+)
+_RUST_PASSTHROUGH_RAW_LIMIT_RE = re.compile(
+    r"^(native ripgrep passthrough failed \([A-Za-z_][A-Za-z0-9_]*):.*(\); limit/sort flags may not be honored by the Python fallback)$"
+)
+_RUST_PASSTHROUGH_RAW_RE = re.compile(
+    r"^(native ripgrep passthrough failed \([A-Za-z_][A-Za-z0-9_]*):[^)]*(\).*)$"
+)
+_BENIGN_CPU_FALLBACK_RE = re.compile(
+    r"^native backend failed on .+? \([A-Za-z_][A-Za-z0-9_]*\); retried on the CPU backend$"
+)
+_UNSAFE_FALLBACK_MARKERS = (
+    "?token=",
+    "access_token=",
+    "password=",
+    "passwd=",
+    "secret=",
+    "api_key=",
+    "apikey=",
+    "authorization",
+    "bearer ",
+    "://",
+    "traceback (most recent call last)",
+    'file "',
+    "tensor-grep-mcp-scan-",
+)
+_UNEXPECTED_ABS_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:[\\/]|\\\\|/etc/|/home/|/Users/|/tmp/|/var/|/private/)"
+)
+
+
+def sanitize_mcp_fallback_reason(value: object) -> str | None:
+    """Normalize and sanitize a routing fallback_reason before crossing the MCP wire."""
+    if not isinstance(value, str):
+        return None
+    normalized = " ".join(value.splitlines()).strip()
+    if not normalized:
+        return None
+
+    for prefix, constant in _FALLBACK_RAW_PREFIX_MAP:
+        if normalized.startswith(prefix):
+            logger.warning("Sanitized legacy raw MCP routing fallback_reason: %s", normalized)
+            return constant
+
+    candidate = normalized
+    passthrough_match = _RUST_PASSTHROUGH_RAW_LIMIT_RE.match(
+        normalized
+    ) or _RUST_PASSTHROUGH_RAW_RE.match(normalized)
+    if passthrough_match is not None:
+        logger.warning("Sanitized legacy raw MCP routing fallback_reason: %s", normalized)
+        candidate = f"{passthrough_match.group(1)}{passthrough_match.group(2)}"
+
+    lower = candidate.lower()
+    has_unsafe_marker = any(marker in lower for marker in _UNSAFE_FALLBACK_MARKERS)
+    if not has_unsafe_marker and _BENIGN_CPU_FALLBACK_RE.match(candidate) is None:
+        has_unsafe_marker = _UNEXPECTED_ABS_PATH_RE.search(candidate) is not None
+    if has_unsafe_marker:
+        logger.warning("Sanitized unsafe MCP routing fallback_reason: %s", normalized)
+        return "backend fallback occurred (see server logs for detail)"
+    return candidate
 
 
 def search_arg_error(
