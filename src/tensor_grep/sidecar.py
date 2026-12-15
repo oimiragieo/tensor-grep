@@ -392,10 +392,19 @@ def _gpu_runtime_error(requested_ids: Sequence[int], exc: Exception) -> str:
     return f"GPU search failed for requested GPU device IDs {requested_text}: {exc}\n"
 
 
+def _format_only_matching_span(found: re.Match[str], config: Any) -> str:
+    if config.replace_str is None:
+        return found.group(0)
+    if config.fixed_strings and "$" not in config.replace_str:
+        return str(config.replace_str)
+    from tensor_grep.cli import rg_replacement as _rg_replacement
+
+    return _rg_replacement.expand_ripgrep_replacement(config.replace_str, found)
+
+
 def _extract_only_matching_spans(match: Any, pattern: str, config: Any) -> list[Any]:
     from dataclasses import replace
 
-    from tensor_grep.cli import rg_replacement as _rg_replacement
     from tensor_grep.cli.rg_post_process import _regex
 
     compiled = _regex(pattern, config)
@@ -404,14 +413,37 @@ def _extract_only_matching_spans(match: Any, pattern: str, config: Any) -> list[
         raw_span = found.group(0)
         if not raw_span:
             continue
-        if config.replace_str is not None:
-            if config.fixed_strings and "$" not in config.replace_str:
-                span_text = config.replace_str
-            else:
-                span_text = _rg_replacement.expand_ripgrep_replacement(config.replace_str, found)
-        else:
-            span_text = raw_span
+        span_text = _format_only_matching_span(found, config)
         extracted.append(replace(match, text=span_text))
+    return extracted
+
+
+def _extract_multi_pattern_only_matching_spans(
+    match: Any,
+    search_patterns: list[str],
+    compiled_patterns: list[re.Pattern[str]],
+    config: Any,
+    pid: int | None,
+) -> list[tuple[Any, int | None, str | None]]:
+    from dataclasses import replace
+
+    candidates: list[tuple[int, int, int, re.Match[str]]] = []
+    for cand_idx, cand_re in enumerate(compiled_patterns):
+        for found in cand_re.finditer(match.text):
+            if found.group(0):
+                candidates.append((found.start(), cand_idx, found.end(), found))
+    candidates.sort(key=lambda item: (item[0], item[1]))
+
+    extracted: list[tuple[Any, int | None, str | None]] = []
+    cursor = 0
+    for start, cand_idx, end, found in candidates:
+        if start < cursor:
+            continue
+        cursor = end
+        span_text = _format_only_matching_span(found, config)
+        out_pid = cand_idx if pid is not None else None
+        out_ptext = search_patterns[cand_idx] if pid is not None else None
+        extracted.append((replace(match, text=span_text), out_pid, out_ptext))
     return extracted
 
 
@@ -439,6 +471,7 @@ def _post_process_gpu_matches(
 ) -> list[tuple[Any, int | None, str | None]]:
     from tensor_grep.cli.error_handling import _combine_multi_patterns
     from tensor_grep.cli.rg_post_process import _regex, post_process_matches
+    from tensor_grep.core.case_semantics import effective_ignore_case, smart_case_is_exact
 
     if not matches:
         return []
@@ -454,7 +487,7 @@ def _post_process_gpu_matches(
     if len(search_patterns) == 1:
         out_single: list[tuple[Any, int | None, str | None]] = []
         for match in matches:
-            if _is_context_match(match):
+            if _is_context_match(match) or getattr(match, "rg_kind", None) is not None:
                 out_single.append((match, None, None))
             elif config.only_matching:
                 for pm in _extract_only_matching_spans(match, search_patterns[0], config):
@@ -467,9 +500,26 @@ def _post_process_gpu_matches(
     import dataclasses
 
     combined = _combine_multi_patterns(search_patterns, fixed_strings=config.fixed_strings)
-    post_cfg = dataclasses.replace(config, fixed_strings=False)
+    # Resolve smart-case on the original patterns before _combine_multi_patterns introduces "(?".
+    all_exact = all(smart_case_is_exact(config, pat) for pat in search_patterns)
+    case_flags = {effective_ignore_case(config, pat, strict=False) for pat in search_patterns}
+    if all_exact and len(case_flags) == 1:
+        resolved_ignore = next(iter(case_flags))
+        post_cfg = dataclasses.replace(
+            config, fixed_strings=False, ignore_case=resolved_ignore, smart_case=False
+        )
+        pattern_cfg = dataclasses.replace(config, ignore_case=resolved_ignore, smart_case=False)
+    elif all_exact and len(case_flags) > 1:
+        post_cfg = dataclasses.replace(
+            config, fixed_strings=False, ignore_case=False, smart_case=False
+        )
+        pattern_cfg = dataclasses.replace(config, ignore_case=False, smart_case=False)
+    else:
+        post_cfg = dataclasses.replace(config, fixed_strings=False)
+        pattern_cfg = config
+
     compiled_patterns = (
-        [_regex(p, config) for p in search_patterns] if config.only_matching else None
+        [_regex(p, pattern_cfg) for p in search_patterns] if config.only_matching else None
     )
     out: list[tuple[Any, int | None, str | None]] = []
     for idx, match in enumerate(matches):
@@ -477,19 +527,18 @@ def _post_process_gpu_matches(
             out.append((match, None, None))
             continue
         pid, ptext = pattern_attribution[idx] if pattern_attribution is not None else (None, None)
-        if config.only_matching:
-            processed = _extract_only_matching_spans(match, combined, post_cfg)
+        if getattr(match, "rg_kind", None) is not None:
+            out.append((match, pid, ptext))
+            continue
+        if compiled_patterns is not None:
+            out.extend(
+                _extract_multi_pattern_only_matching_spans(
+                    match, search_patterns, compiled_patterns, pattern_cfg, pid
+                )
+            )
         else:
-            processed = post_process_matches([match], combined, post_cfg, False)
-        for pm in processed:
-            out_pid, out_ptext = pid, ptext
-            if compiled_patterns is not None and pid is not None and config.replace_str is None:
-                for cand_idx, cand_re in enumerate(compiled_patterns):
-                    if cand_re.fullmatch(pm.text):
-                        out_pid = cand_idx
-                        out_ptext = search_patterns[cand_idx]
-                        break
-            out.append((pm, out_pid, out_ptext))
+            for pm in post_process_matches([match], combined, post_cfg, False):
+                out.append((pm, pid, ptext))
     return out
 
 

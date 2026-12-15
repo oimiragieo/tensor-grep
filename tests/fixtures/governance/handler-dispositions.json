@@ -1491,7 +1491,7 @@
   },
   {
     "module": "backends/torch_backend.py",
-    "lineno": 201,
+    "lineno": 217,
     "enclosing_symbol": "search",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1501,7 +1501,7 @@
   },
   {
     "module": "backends/torch_backend.py",
-    "lineno": 303,
+    "lineno": 319,
     "enclosing_symbol": "search",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2611,7 +2611,7 @@
   },
   {
     "module": "sidecar.py",
-    "lineno": 870,
+    "lineno": 919,
     "enclosing_symbol": "_gpu_search",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2621,7 +2621,7 @@
   },
   {
     "module": "sidecar.py",
-    "lineno": 948,
+    "lineno": 997,
     "enclosing_symbol": "main",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",

@@ -1416,3 +1416,158 @@ class TestSidecarC5SemanticsRegressions:
             (2, "beta"),
             (3, "alpha hit"),
         ]
+
+
+class TestSidecarC6Regressions:
+    """TDD regressions for C6-07, C6-20, and C6-19 rg_kind preservation."""
+
+    def test_c6_07_multi_pattern_smart_case_only_matching_and_replace(self, tmp_path, monkeypatch):
+        sidecar_mod = TestSidecarC5SemanticsRegressions._patch_cpu_pipeline(monkeypatch)
+        sample = tmp_path / "smart_case.txt"
+        sample.write_text("ALPHA BETA\nalpha beta\nAlpha\n", encoding="utf-8", newline="\n")
+
+        # All-lowercase multi-pattern + -S + -o must stay case-insensitive across extraction.
+        stdout, stderr, code = sidecar_mod._dispatch_request({
+            "command": "gpu_search",
+            "args": [],
+            "payload": {
+                "patterns": ["alpha", "beta"],
+                "path": str(sample),
+                "gpu_device_ids": [0],
+                "smart_case": True,
+                "only_matching": True,
+                "json": True,
+            },
+        })
+        assert code == 0, stderr
+        payload = json.loads(stdout)
+        assert payload["total_matches"] == 3
+        assert [
+            (m["line_number"], m["text"], m["pattern_id"], m["pattern_text"])
+            for m in payload["matches"]
+        ] == [
+            (1, "ALPHA", 0, "alpha"),
+            (1, "BETA", 1, "beta"),
+            (2, "alpha", 0, "alpha"),
+            (2, "beta", 1, "beta"),
+            (3, "Alpha", 0, "alpha"),
+        ]
+
+        # All-lowercase multi-pattern + -S + -r (without -o) must also stay case-insensitive.
+        stdout, stderr, code = sidecar_mod._dispatch_request({
+            "command": "gpu_search",
+            "args": [],
+            "payload": {
+                "patterns": ["alpha", "beta"],
+                "path": str(sample),
+                "gpu_device_ids": [0],
+                "smart_case": True,
+                "replace": "R",
+                "json": True,
+            },
+        })
+        assert code == 0, stderr
+        rep_payload = json.loads(stdout)
+        assert rep_payload["total_matches"] == 3
+        assert [m["text"] for m in rep_payload["matches"]] == ["R R", "R R", "R"]
+
+        # Negative control: uppercase in any multi-pattern keeps smart-case case-sensitive.
+        stdout, stderr, code = sidecar_mod._dispatch_request({
+            "command": "gpu_search",
+            "args": [],
+            "payload": {
+                "patterns": ["Alpha", "beta"],
+                "path": str(sample),
+                "gpu_device_ids": [0],
+                "smart_case": True,
+                "only_matching": True,
+                "json": True,
+            },
+        })
+        assert code == 0, stderr
+        neg_payload = json.loads(stdout)
+        assert neg_payload["total_matches"] == 2
+        assert [(m["line_number"], m["text"], m["pattern_id"]) for m in neg_payload["matches"]] == [
+            (2, "beta", 1),
+            (3, "Alpha", 0),
+        ]
+
+    def test_c6_20_multi_pattern_only_matching_replace_preserves_pattern_attribution(
+        self, tmp_path, monkeypatch
+    ):
+        sidecar_mod = TestSidecarC5SemanticsRegressions._patch_cpu_pipeline(monkeypatch)
+        sample = tmp_path / "replace_attr.txt"
+        sample.write_text("alpha beta\n", encoding="utf-8", newline="\n")
+
+        stdout, stderr, code = sidecar_mod._dispatch_request({
+            "command": "gpu_search",
+            "args": [],
+            "payload": {
+                "patterns": ["alpha", "beta"],
+                "path": str(sample),
+                "gpu_device_ids": [0],
+                "only_matching": True,
+                "replace": "R",
+                "json": True,
+            },
+        })
+        assert code == 0, stderr
+        payload = json.loads(stdout)
+        assert payload["total_matches"] == 1
+        assert [(m["text"], m["pattern_id"], m["pattern_text"]) for m in payload["matches"]] == [
+            ("R", 0, "alpha"),
+            ("R", 1, "beta"),
+        ]
+
+        # Capture-group replacement per winning pattern expands $1 for each pattern independently.
+        stdout, stderr, code = sidecar_mod._dispatch_request({
+            "command": "gpu_search",
+            "args": [],
+            "payload": {
+                "patterns": [r"a(lpha)", r"b(eta)"],
+                "path": str(sample),
+                "gpu_device_ids": [0],
+                "only_matching": True,
+                "replace": "[$1]",
+                "json": True,
+            },
+        })
+        assert code == 0, stderr
+        cap_payload = json.loads(stdout)
+        assert cap_payload["total_matches"] == 1
+        assert [
+            (m["text"], m["pattern_id"], m["pattern_text"]) for m in cap_payload["matches"]
+        ] == [
+            ("[lpha]", 0, r"a(lpha)"),
+            ("[eta]", 1, r"b(eta)"),
+        ]
+
+    def test_c6_19_sidecar_preserves_rg_kind_matches_without_re_extracting(self, tmp_path):
+        from tensor_grep import sidecar as sidecar_mod
+        from tensor_grep.core.config import SearchConfig
+        from tensor_grep.core.result import MatchLine
+
+        sample = tmp_path / "sigma.txt"
+        rendered = MatchLine(line_number=1, text="R", file=str(sample), rg_kind="match")
+        cfg = SearchConfig(
+            ignore_case=True,
+            only_matching=True,
+            replace_str="R",
+            query_pattern="\u03c3",
+        )
+        processed = sidecar_mod._post_process_gpu_matches([rendered], ["\u03c3"], cfg)
+        assert len(processed) == 1
+        assert processed[0][0].text == "R"
+        assert processed[0][0].rg_kind == "match"
+
+        # Multi-pattern rg-rendered rows must also pass through without duplicate extraction.
+        multi_processed = sidecar_mod._post_process_gpu_matches(
+            [rendered],
+            ["\u03c3", "beta"],
+            cfg,
+            pattern_attribution=[(0, "\u03c3")],
+        )
+        assert len(multi_processed) == 1
+        assert multi_processed[0][0].text == "R"
+        assert multi_processed[0][1] == 0
+        assert multi_processed[0][2] == "\u03c3"
