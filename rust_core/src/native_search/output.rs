@@ -36,34 +36,58 @@ impl Sink for StructuredCollectSink<'_> {
         let trimmed_line = strip_native_line_terminator_for_config(self.config, mat.bytes());
         if self.config.only_matching && !self.config.invert_match {
             let mut found_any = false;
-            let mut match_err: Option<io::Error> = None;
-            self.matcher
-                .find_iter(trimmed_line, |m| {
-                    found_any = true;
-                    let span = &trimmed_line[m.start()..m.end()];
-                    match render_native_matched_line_bytes_with_matcher(
-                        self.matcher,
-                        self.config.replace.as_deref(),
-                        span,
-                    ) {
-                        Ok(rendered) => {
+            if let Some(replacement) = self.config.replace.as_deref() {
+                if std::str::from_utf8(trimmed_line).is_ok() {
+                    let mut caps = self
+                        .matcher
+                        .new_captures()
+                        .map_err(|err| io::Error::other(err.to_string()))?;
+                    self.matcher
+                        .captures_iter(trimmed_line, &mut caps, |caps| {
+                            found_any = true;
+                            let mut dst = Vec::new();
+                            caps.interpolate(
+                                |name| self.matcher.capture_index(name),
+                                trimmed_line,
+                                replacement.as_bytes(),
+                                &mut dst,
+                            );
                             self.matches.push(NativeSearchMatch {
                                 path: self.path.clone(),
                                 line_number,
-                                raw: rendered.into_owned(),
+                                raw: dst,
                                 is_context: false,
                             });
                             true
-                        }
-                        Err(err) => {
-                            match_err = Some(sink_io_error(err));
-                            false
-                        }
-                    }
-                })
-                .map_err(|err| io::Error::other(err.to_string()))?;
-            if let Some(err) = match_err {
-                return Err(err);
+                        })
+                        .map_err(|err| io::Error::other(err.to_string()))?;
+                } else {
+                    self.matcher
+                        .find_iter(trimmed_line, |m| {
+                            found_any = true;
+                            self.matches.push(NativeSearchMatch {
+                                path: self.path.clone(),
+                                line_number,
+                                raw: trimmed_line[m.start()..m.end()].to_vec(),
+                                is_context: false,
+                            });
+                            true
+                        })
+                        .map_err(|err| io::Error::other(err.to_string()))?;
+                }
+            } else {
+                self.matcher
+                    .find_iter(trimmed_line, |m| {
+                        found_any = true;
+                        self.matches.push(NativeSearchMatch {
+                            path: self.path.clone(),
+                            line_number,
+                            raw: trimmed_line[m.start()..m.end()].to_vec(),
+                            is_context: false,
+                        });
+                        true
+                    })
+                    .map_err(|err| io::Error::other(err.to_string()))?;
             }
             if found_any {
                 self.match_count = self.match_count.saturating_add(1);
