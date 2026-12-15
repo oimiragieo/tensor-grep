@@ -438,7 +438,7 @@ def _verify_lsp_references_include_declaration(
     env: dict[str, str],
 ) -> str | None:
     with tempfile.TemporaryDirectory(prefix="tg_readiness_lsp_") as temp_dir:
-        workspace = Path(temp_dir)
+        workspace = Path(temp_dir).resolve()
         (workspace / "pyproject.toml").write_text(
             '[project]\nname = "tg-readiness-lsp-probe"\nversion = "0.0.1"\n',
             encoding="utf-8",
@@ -562,12 +562,21 @@ def _verify_lsp_references_include_declaration(
             )
             with_decl_resp = _await_lsp_response(msg_queue, request_id=2)
             with_decl_rows = with_decl_resp.get("result") or []
+
+            def _norm_uri(uri: object) -> object:
+                if isinstance(uri, str) and os.name == "nt":
+                    return uri.lower()
+                return uri
+
             with_decl_points = {
-                (row.get("uri"), ((row.get("range") or {}).get("start") or {}).get("line"))
+                (
+                    _norm_uri(row.get("uri")),
+                    ((row.get("range") or {}).get("start") or {}).get("line"),
+                )
                 for row in with_decl_rows
                 if isinstance(row, dict)
             }
-            if with_decl_points != {(service_uri, 0), (consumer_uri, 2)}:
+            if with_decl_points != {(_norm_uri(service_uri), 0), (_norm_uri(consumer_uri), 2)}:
                 raise StateLspReadinessError(
                     "LSP references with includeDeclaration=true expected service line 0 and "
                     f"consumer line 2, got {with_decl_rows!r}"
@@ -589,11 +598,14 @@ def _verify_lsp_references_include_declaration(
             without_decl_resp = _await_lsp_response(msg_queue, request_id=3)
             without_decl_rows = without_decl_resp.get("result") or []
             without_decl_points = {
-                (row.get("uri"), ((row.get("range") or {}).get("start") or {}).get("line"))
+                (
+                    _norm_uri(row.get("uri")),
+                    ((row.get("range") or {}).get("start") or {}).get("line"),
+                )
                 for row in without_decl_rows
                 if isinstance(row, dict)
             }
-            if without_decl_points != {(consumer_uri, 2)}:
+            if without_decl_points != {(_norm_uri(consumer_uri), 2)}:
                 raise StateLspReadinessError(
                     "LSP references with includeDeclaration=false expected consumer line 2 only, "
                     f"got {without_decl_rows!r}"
