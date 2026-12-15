@@ -11,6 +11,7 @@ from __future__ import annotations
 import functools
 import itertools
 import json
+from collections.abc import Iterable, Sequence
 from typing import Any
 
 from tensor_grep.cli.incompleteness import disclosed_incomplete, unified_incomplete_envelope
@@ -303,6 +304,194 @@ def _select_bounded_matches(
     return rendered_by_file, rendered_actual_match_count, len(rendered_by_file)
 
 
+def _group_matches_by_file(matches: Sequence[Any]) -> dict[str, list[Any]]:
+    by_file: dict[str, list[Any]] = {}
+    for match in matches:
+        by_file.setdefault(match.file, []).append(match)
+    return by_file
+
+
+def _select_ranked_matches(
+    matches: Sequence[Any],
+    *,
+    rendered_file_limit: int,
+    rendered_result_limit: int,
+) -> tuple[list[Any], int, int]:
+    """Select up to ``rendered_result_limit`` actual matches across at most
+    ``rendered_file_limit`` distinct files while preserving global rank order."""
+    if not matches or rendered_file_limit <= 0 or rendered_result_limit <= 0:
+        return [], 0, 0
+    selected: list[Any] = []
+    seen_files: set[str] = set()
+    kept_actual_count = 0
+    for match in matches:
+        if _is_context_item(match):
+            continue
+        if kept_actual_count >= rendered_result_limit:
+            break
+        if match.file not in seen_files:
+            if len(seen_files) >= rendered_file_limit:
+                continue
+            seen_files.add(match.file)
+        selected.append(match)
+        kept_actual_count += 1
+    return selected, kept_actual_count, len(seen_files)
+
+
+def _context_in_window(
+    ctx_line: Any,
+    match_line: Any,
+    other_line: Any,
+    *,
+    other_omitted: bool,
+    context_lines: int,
+    is_after: bool,
+) -> bool:
+    if not isinstance(ctx_line, int) or not isinstance(match_line, int):
+        return False
+    dist = (ctx_line - match_line) if is_after else (match_line - ctx_line)
+    if dist <= 0:
+        return False
+    if context_lines > 0:
+        return dist <= context_lines
+    if not other_omitted or not isinstance(other_line, int):
+        return True
+    other_dist = (other_line - ctx_line) if is_after else (ctx_line - other_line)
+    return dist <= other_dist if is_after else dist < other_dist
+
+
+def _attach_ranked_context(
+    matches: Sequence[Any],
+    selected_actual: list[Any],
+    *,
+    context_lines: int = 0,
+) -> tuple[dict[str, list[Any]], list[Any]]:
+    """Attach adjacent context lines to winning ranked matches without altering match selection."""
+    if not selected_actual or not any(_is_context_item(item) for item in matches):
+        return _group_matches_by_file(selected_actual), selected_actual
+
+    selected_ids = {id(item) for item in selected_actual}
+    by_file = _group_matches_by_file(matches)
+    selected_files = list(dict.fromkeys(item.file for item in selected_actual))
+    before_by_match: dict[int, list[Any]] = {}
+    after_by_match: dict[int, list[Any]] = {}
+    kept_context_ids: set[int] = set()
+    ordered_file_items: dict[str, list[Any]] = {}
+
+    for filepath in selected_files:
+        entries = list(by_file.get(filepath, ()))
+        if all(isinstance(getattr(item, "line_number", None), int) for item in entries):
+            entries.sort(key=lambda item: (item.line_number, 1 if _is_context_item(item) else 0))
+        ordered_file_items[filepath] = entries
+        actual_positions = [idx for idx, item in enumerate(entries) if not _is_context_item(item)]
+        for pos_idx, pos in enumerate(actual_positions):
+            match = entries[pos]
+            if id(match) not in selected_ids:
+                continue
+            prev_pos = actual_positions[pos_idx - 1] if pos_idx > 0 else -1
+            next_pos = (
+                actual_positions[pos_idx + 1]
+                if pos_idx + 1 < len(actual_positions)
+                else len(entries)
+            )
+            prev_item = entries[prev_pos] if prev_pos >= 0 else None
+            next_item = entries[next_pos] if next_pos < len(entries) else None
+            prev_omitted = prev_item is not None and id(prev_item) not in selected_ids
+            next_omitted = next_item is not None and id(next_item) not in selected_ids
+            match_line = getattr(match, "line_number", None)
+
+            before: list[Any] = []
+            for item in entries[prev_pos + 1 : pos]:
+                if _is_context_item(item) and _context_in_window(
+                    getattr(item, "line_number", None),
+                    match_line,
+                    getattr(prev_item, "line_number", None),
+                    other_omitted=prev_omitted,
+                    context_lines=context_lines,
+                    is_after=False,
+                ):
+                    before.append(item)
+                    kept_context_ids.add(id(item))
+            after: list[Any] = []
+            for item in entries[pos + 1 : next_pos]:
+                if _is_context_item(item) and _context_in_window(
+                    getattr(item, "line_number", None),
+                    match_line,
+                    getattr(next_item, "line_number", None),
+                    other_omitted=next_omitted,
+                    context_lines=context_lines,
+                    is_after=True,
+                ):
+                    after.append(item)
+                    kept_context_ids.add(id(item))
+            before_by_match[id(match)] = before
+            after_by_match[id(match)] = after
+
+    ranked_with_context: list[Any] = []
+    seen_context_keys: set[tuple[str, Any]] = set()
+    actual_keys: set[tuple[str, Any]] = {
+        (item.file, getattr(item, "line_number", None))
+        for item in selected_actual
+        if isinstance(getattr(item, "line_number", None), int)
+    }
+    for match in selected_actual:
+        for ctx in before_by_match.get(id(match), ()):
+            key = (ctx.file, getattr(ctx, "line_number", id(ctx)))
+            if key not in seen_context_keys and key not in actual_keys:
+                seen_context_keys.add(key)
+                ranked_with_context.append(ctx)
+        ranked_with_context.append(match)
+        for ctx in after_by_match.get(id(match), ()):
+            key = (ctx.file, getattr(ctx, "line_number", id(ctx)))
+            if key not in seen_context_keys and key not in actual_keys:
+                seen_context_keys.add(key)
+                ranked_with_context.append(ctx)
+
+    rendered_by_file = {
+        filepath: [
+            item
+            for item in ordered_file_items[filepath]
+            if id(item) in selected_ids or id(item) in kept_context_ids
+        ]
+        for filepath in selected_files
+    }
+    return rendered_by_file, ranked_with_context
+
+
+def _select_search_matches(
+    matches: Sequence[Any],
+    *,
+    ranked: bool,
+    rendered_file_limit: int,
+    rendered_result_limit: int,
+    context_lines: int = 0,
+) -> tuple[dict[str, list[Any]], list[Any] | None, int, int]:
+    """Select bounded matches for ``tg_search``; ranked mode preserves global rank order."""
+    if ranked:
+        selected, rendered_match_count, rendered_file_count = _select_ranked_matches(
+            matches,
+            rendered_file_limit=rendered_file_limit,
+            rendered_result_limit=rendered_result_limit,
+        )
+        rendered_by_file, ranked_with_context = _attach_ranked_context(
+            matches, selected, context_lines=context_lines
+        )
+        return (
+            rendered_by_file,
+            ranked_with_context,
+            rendered_match_count,
+            rendered_file_count,
+        )
+    by_file = _group_matches_by_file(matches)
+    rendered_by_file, rendered_match_count, rendered_file_count = _select_bounded_matches(
+        by_file,
+        rendered_file_limit=rendered_file_limit,
+        rendered_result_limit=rendered_result_limit,
+        context_lines=context_lines,
+    )
+    return rendered_by_file, None, rendered_match_count, rendered_file_count
+
+
 def _cap_counts(rows: list[dict[str, Any]], all_results: Any) -> tuple[int, int, int]:
     """``(omitted_matches, omitted_files, rendered_file_count)`` for the actual match rows
     actually kept, derived arithmetically from the original totals."""
@@ -316,21 +505,33 @@ def _cap_counts(rows: list[dict[str, Any]], all_results: Any) -> tuple[int, int,
     )
 
 
-def _render_rows_pass(
-    rendered_by_file: dict[str, list[Any]], *, include_context: bool
+def _render_row_items(
+    items: Iterable[tuple[str, Any]], *, include_context: bool
 ) -> tuple[list[dict[str, Any]], bool]:
     rows: list[dict[str, Any]] = []
     used = 0
-    for filepath, matches in rendered_by_file.items():
-        for match in matches:
-            if not include_context and _is_context_item(match):
-                continue
-            row = _bounded_match_row(filepath, match)
-            used += _rendered_row_bytes(row)
-            if used > _MCP_MATCHES_MAX_BYTES:
-                return rows, True
-            rows.append(row)
+    for filepath, match in items:
+        if not include_context and _is_context_item(match):
+            continue
+        row = _bounded_match_row(filepath, match)
+        used += _rendered_row_bytes(row)
+        if used > _MCP_MATCHES_MAX_BYTES:
+            return rows, True
+        rows.append(row)
     return rows, False
+
+
+def _render_items(
+    items: Sequence[tuple[str, Any]], all_results: Any
+) -> tuple[list[dict[str, Any]], tuple[int, int, int] | None]:
+    """Render selected rows lazily, retrying without context rows when the byte budget trips."""
+    rows, capped = _render_row_items(items, include_context=True)
+    if not capped:
+        return rows, None
+    if any(_is_context_item(match) for _, match in items):
+        actual_rows, _actual_capped = _render_row_items(items, include_context=False)
+        return actual_rows, _cap_counts(actual_rows, all_results)
+    return rows, _cap_counts(rows, all_results)
 
 
 def _render_rows(
@@ -340,16 +541,21 @@ def _render_rows(
     ``_cap_match_rows`` uses) and stopping at the first row that would cross the budget: at most
     ``retained + 1`` render calls, however many matches the caller selected. When context rows are
     present and the budget is exceeded, retry rendering actual matches only so matches survive."""
-    rows, capped = _render_rows_pass(rendered_by_file, include_context=True)
-    if not capped:
-        return rows, None
-    has_context = any(
-        _is_context_item(match) for matches in rendered_by_file.values() for match in matches
+    return _render_items(
+        [(filepath, match) for filepath, matches in rendered_by_file.items() for match in matches],
+        all_results,
     )
-    if has_context:
-        actual_rows, _actual_capped = _render_rows_pass(rendered_by_file, include_context=False)
-        return actual_rows, _cap_counts(actual_rows, all_results)
-    return rows, _cap_counts(rows, all_results)
+
+
+def _render_selected_rows(
+    rendered_by_file: dict[str, list[Any]],
+    ranked_matches: list[Any] | None,
+    all_results: Any,
+) -> tuple[list[dict[str, Any]], tuple[int, int, int] | None]:
+    """Render selected rows; ranked mode emits winning matches in global rank order."""
+    if ranked_matches is None:
+        return _render_rows(rendered_by_file, all_results)
+    return _render_items([(match.file, match) for match in ranked_matches], all_results)
 
 
 def _plain_footer_reserved_bytes(
@@ -649,11 +855,32 @@ def _set_rows(doc: dict[str, Any], rows: list[Any], total_rows: int) -> None:
         doc["incomplete"] = unified_incomplete_envelope(doc)
 
 
+def _set_citations(
+    doc: dict[str, Any],
+    kept: list[Any],
+    initial_omitted: int,
+    total_citations: int,
+    *,
+    had_truncated: Any = None,
+) -> None:
+    """Install ``kept`` citations and reconcile ``omitted``/``truncated``/``incomplete`` metadata."""
+    doc["citations"] = kept
+    doc["omitted"] = initial_omitted + (total_citations - len(kept))
+    if len(kept) < total_citations:
+        doc["truncated"] = True
+    elif had_truncated is None:
+        doc.pop("truncated", None)
+    else:
+        doc["truncated"] = had_truncated
+    if isinstance(doc.get("incomplete"), dict):
+        doc["incomplete"] = unified_incomplete_envelope(doc)
+
+
 def _bound_json_envelope(doc: dict[str, Any]) -> dict[str, Any] | None:
     """Bound ``doc`` in place when it exceeds the response budget; None when it already fits."""
     if _json_size(doc) <= _MCP_RESPONSE_MAX_BYTES:
         return None
-    _clip_strings(doc, skip=frozenset({"matches"}))
+    _clip_strings(doc, skip=frozenset({"matches", "citations"}))
     doc["output_truncated"] = True  # present while measuring: it is part of the final size
     rows = doc.get("matches")
     if _json_size(doc) > _MCP_RESPONSE_MAX_BYTES and isinstance(rows, list) and rows:
@@ -674,12 +901,45 @@ def _bound_json_envelope(doc: dict[str, Any]) -> dict[str, Any] | None:
             else:
                 hi = mid - 1
         _set_rows(doc, all_rows[:lo], total_rows)
+    citations = doc.get("citations")
+    if _json_size(doc) > _MCP_RESPONSE_MAX_BYTES and isinstance(citations, list) and citations:
+        all_citations = citations
+        total_citations = len(all_citations)
+        raw_omitted = doc.get("omitted", 0)
+        initial_omitted = (
+            raw_omitted if isinstance(raw_omitted, int) and not isinstance(raw_omitted, bool) else 0
+        )
+        had_truncated = doc.get("truncated")
+        lo, hi = 0, total_citations
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            _set_citations(
+                doc,
+                all_citations[:mid],
+                initial_omitted,
+                total_citations,
+                had_truncated=had_truncated,
+            )
+            if _json_size(doc) <= _MCP_RESPONSE_MAX_BYTES:
+                lo = mid
+            else:
+                hi = mid - 1
+        _set_citations(
+            doc,
+            all_citations[:lo],
+            initial_omitted,
+            total_citations,
+            had_truncated=had_truncated,
+        )
     return doc
 
 
 def bound_response(text: str) -> str:
     """Final-budget guard for a tool's serialized response (JSON or plain text)."""
-    if len(text) <= 65_000 or len(text.encode("utf-8")) <= _MCP_RESPONSE_MAX_BYTES:
+    if (
+        len(text) * 4 <= _MCP_RESPONSE_MAX_BYTES
+        or len(text.encode("utf-8")) <= _MCP_RESPONSE_MAX_BYTES
+    ):
         return text
     if text.lstrip().startswith("{"):
         try:

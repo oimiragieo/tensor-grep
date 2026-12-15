@@ -982,15 +982,10 @@ def tg_search(
                     truncated=empty_scan_capped,
                 )
 
-            by_file: dict[str, list[Any]] = {}
-            for match in all_results.matches:
-                if match.file not in by_file:
-                    by_file[match.file] = []
-                by_file[match.file].append(match)
-
-            rendered_by_file, rendered_match_count, rendered_file_count = (
-                _bounds._select_bounded_matches(
-                    by_file,
+            rendered_by_file, ranked_matches, rendered_match_count, rendered_file_count = (
+                _bounds._select_search_matches(
+                    all_results.matches,
+                    ranked=bool(rank or semantic),
                     rendered_file_limit=rendered_file_limit,
                     rendered_result_limit=rendered_result_limit,
                     context_lines=context or 0,
@@ -1002,7 +997,9 @@ def tg_search(
             truncated = omitted_matches > 0 or omitted_files > 0 or scan_capped
 
             if structured_json:
-                payload_matches, byte_cap = _bounds._render_rows(rendered_by_file, all_results)
+                payload_matches, byte_cap = _bounds._render_selected_rows(
+                    rendered_by_file, ranked_matches, all_results
+                )
                 if byte_cap:
                     omitted_matches, omitted_files, rendered_file_count = byte_cap
                     truncated = True
@@ -1043,7 +1040,7 @@ def tg_search(
             ]
 
             plain_truncated = False
-            if by_file:
+            if all_results.matches:
                 scan_capped_footer = (
                     f"\nScan capped at {normalized_max_repo_files} files; "
                     "results may be incomplete."
