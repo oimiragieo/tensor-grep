@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -275,11 +276,13 @@ def test_verify_lsp_references_kills_entire_process_tree_on_timeout(
     finally:
         if _is_pid_alive(grandchild_pid):
             if sys.platform.startswith("win"):
-                subprocess.run(
-                    ["taskkill", "/F", "/T", "/PID", str(grandchild_pid)],
-                    capture_output=True,
-                    check=False,
-                )
+                taskkill_bin = shutil.which("taskkill")
+                if taskkill_bin:
+                    subprocess.run(
+                        [taskkill_bin, "/F", "/T", "/PID", str(grandchild_pid)],
+                        capture_output=True,
+                        check=False,
+                    )
             else:
                 import os
                 import signal
