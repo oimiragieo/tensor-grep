@@ -981,3 +981,594 @@ def test_filesystem_checkpoint_create_and_undo_succeed_when_all_dirs_readable(
     assert (root / "a.py").read_text(encoding="utf-8") == "a-original\n"
     assert (root / "sub" / "b.py").read_text(encoding="utf-8") == "b-original\n"
     assert not extra.exists()
+
+
+@requires_checkpoint_creation
+def test_undo_restores_tracked_relative_symlink_as_symlink(tmp_path: Path) -> None:
+    """C5-F1: undo must restore a tracked symlink as a symlink, not materialize target bytes."""
+    import os
+    import shutil
+    import subprocess
+
+    if shutil.which("git") is None:
+        pytest.skip("git is required for git-worktree-snapshot symlink checkpoint tests")
+
+    root = tmp_path / "git-repo"
+    root.mkdir()
+    real = root / "real.txt"
+    real.write_text("original\n", encoding="utf-8")
+    alias = root / "alias.txt"
+    try:
+        alias.symlink_to("real.txt")
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation requires privilege on this platform")
+
+    subprocess.run(["git", "-C", str(root), "init"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(root), "config", "user.email", "test@example.com"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(root), "config", "user.name", "Test User"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(root), "add", "real.txt", "alias.txt"], check=True, capture_output=True
+    )
+    subprocess.run(
+        ["git", "-C", str(root), "commit", "-m", "init"], check=True, capture_output=True
+    )
+
+    created = checkpoint_store.create_checkpoint(str(root))
+    assert created.mode == "git-worktree-snapshot"
+
+    # Case 1: deleted symlink restored as a symlink.
+    alias.unlink()
+    checkpoint_store.undo_checkpoint(created.checkpoint_id, str(root))
+    assert alias.is_symlink(), "deleted symlink was converted into a regular file by undo"
+    assert os.readlink(alias) == "real.txt"
+    real.write_text("updated-through-real\n", encoding="utf-8")
+    assert alias.read_text(encoding="utf-8") == "updated-through-real\n"
+
+    # Case 2: symlink replaced with a regular file in working tree is restored as a symlink.
+    alias.unlink()
+    alias.write_text("regular-file-replacement\n", encoding="utf-8")
+    checkpoint_store.undo_checkpoint(created.checkpoint_id, str(root))
+    assert alias.is_symlink(), "overwritten symlink was not restored as a symlink"
+    assert os.readlink(alias) == "real.txt"
+    assert alias.read_text(encoding="utf-8") == "original\n"
+
+
+@requires_checkpoint_creation
+def test_undo_restores_regular_file_over_working_tree_symlink(tmp_path: Path) -> None:
+    """C5-F1: replacing a checkpointed regular file with a symlink (live or dangling) restores the regular file."""
+    import os
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    target = root / "file.txt"
+    target.write_text("original\n", encoding="utf-8")
+    other = root / "other.txt"
+    other.write_text("do-not-touch\n", encoding="utf-8")
+
+    created = checkpoint_store.create_checkpoint(str(root))
+
+    # Replace regular file with a symlink to `other.txt`.
+    target.unlink()
+    try:
+        target.symlink_to("other.txt")
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation requires privilege on this platform")
+
+    checkpoint_store.undo_checkpoint(created.checkpoint_id, str(root))
+    assert not target.is_symlink()
+    assert target.read_text(encoding="utf-8") == "original\n"
+    assert other.read_text(encoding="utf-8") == "do-not-touch\n"
+
+    # Replace regular file with a dangling symlink in the working tree.
+    target.unlink()
+    target.symlink_to("missing.txt")
+    assert os.path.lexists(target) and not target.exists()
+    checkpoint_store.undo_checkpoint(created.checkpoint_id, str(root))
+    assert not target.is_symlink()
+    assert target.read_text(encoding="utf-8") == "original\n"
+
+
+@requires_checkpoint_creation
+def test_undo_symlink_staging_privilege_failure_fails_closed_before_mutation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C5-F1: symlink staging failure (e.g. Windows WinError 1314) fails closed before any tree mutation."""
+    import os
+    import shutil
+    import subprocess
+
+    if shutil.which("git") is None:
+        pytest.skip("git is required for git-worktree-snapshot symlink checkpoint tests")
+
+    root = tmp_path / "git-repo"
+    root.mkdir()
+    real = root / "real.txt"
+    real.write_text("original\n", encoding="utf-8")
+    alias = root / "alias.txt"
+    try:
+        alias.symlink_to("real.txt")
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation requires privilege on this platform")
+
+    subprocess.run(["git", "-C", str(root), "init"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(root), "config", "user.email", "test@example.com"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(root), "config", "user.name", "Test User"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(root), "add", "real.txt", "alias.txt"], check=True, capture_output=True
+    )
+    subprocess.run(
+        ["git", "-C", str(root), "commit", "-m", "init"], check=True, capture_output=True
+    )
+
+    created = checkpoint_store.create_checkpoint(str(root))
+    real.write_text("MODIFIED\n", encoding="utf-8")
+    alias.unlink()
+    extra = root / "extra.txt"
+    extra.write_text("keep-me\n", encoding="utf-8")
+
+    def _deny_symlink(*args: object, **kwargs: object) -> None:
+        err = OSError(13, "A required privilege is not held by the client")
+        err.winerror = 1314  # type: ignore[attr-defined]
+        raise err
+
+    monkeypatch.setattr(os, "symlink", _deny_symlink)
+
+    with pytest.raises(OSError, match="privilege"):
+        checkpoint_store.undo_checkpoint(created.checkpoint_id, str(root))
+
+    assert real.read_text(encoding="utf-8") == "MODIFIED\n"
+    assert not os.path.lexists(alias)
+    assert extra.read_text(encoding="utf-8") == "keep-me\n"
+
+
+@requires_checkpoint_creation
+def test_undo_symlink_commit_failure_rolls_back_prior_symlink_and_extra_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C5-F1: commit-phase failure rolls back overwritten regular/symlink entries and removed symlinks."""
+    import os
+    import shutil
+    import subprocess
+
+    if shutil.which("git") is None:
+        pytest.skip("git is required for git-worktree-snapshot symlink checkpoint tests")
+
+    root = tmp_path / "git-repo"
+    root.mkdir()
+    real = root / "real.txt"
+    real.write_text("original\n", encoding="utf-8")
+    alias = root / "alias.txt"
+    try:
+        alias.symlink_to("real.txt")
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation requires privilege on this platform")
+
+    subprocess.run(["git", "-C", str(root), "init"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(root), "config", "user.email", "test@example.com"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(root), "config", "user.name", "Test User"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(root), "add", "real.txt", "alias.txt"], check=True, capture_output=True
+    )
+    subprocess.run(
+        ["git", "-C", str(root), "commit", "-m", "init"], check=True, capture_output=True
+    )
+
+    created = checkpoint_store.create_checkpoint(str(root))
+
+    # Replace alias.txt with a symlink to something else, and add an extra symlink to be removed.
+    other = root / "zzz_other.txt"
+    other.write_text("other\n", encoding="utf-8")
+    alias.unlink()
+    alias.symlink_to("zzz_other.txt")
+    extra_link = root / "extra_link.txt"
+    extra_link.symlink_to("zzz_other.txt")
+    real.write_text("mutated\n", encoding="utf-8")
+
+    original_publish = checkpoint_store.publish_restored_file
+
+    def _boom_on_real(root_arg: Path, path: Path, *args: object, **kwargs: object) -> None:
+        if Path(path) == real:
+            raise OSError("simulated publish failure on real.txt")
+        return original_publish(root_arg, path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(checkpoint_store, "publish_restored_file", _boom_on_real)
+
+    with pytest.raises(OSError, match="simulated publish failure"):
+        checkpoint_store.undo_checkpoint(created.checkpoint_id, str(root))
+
+    assert alias.is_symlink() and os.readlink(alias) == "zzz_other.txt"
+    assert extra_link.is_symlink() and os.readlink(extra_link) == "zzz_other.txt"
+    assert other.read_text(encoding="utf-8") == "other\n"
+    assert real.read_text(encoding="utf-8") == "mutated\n"
+
+
+@requires_checkpoint_creation
+def test_undo_staging_refuses_ancestor_swap_before_working_tree_mutation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex R1 F1: an ancestor swap in snapshot_dir after pre-flight resolution must be caught by pinned staging."""
+    import os
+    import shutil
+    import subprocess
+
+    from tensor_grep.cli import checkpoint_undo_io
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    sub = root / "sub"
+    sub.mkdir()
+    target = sub / "a.txt"
+    target.write_text("original\n", encoding="utf-8")
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "a.txt").write_text("OUTSIDE-SECRET\n", encoding="utf-8")
+
+    created = checkpoint_store.create_checkpoint(str(root))
+    target.write_text("MUTATED\n", encoding="utf-8")
+
+    snapshot_sub = checkpoint_store._snapshot_path(root, created.checkpoint_id) / "sub"
+    swapped = False
+    real_pin = checkpoint_undo_io.pin_confined_directory
+
+    def _swap_ancestor_before_pin(root_arg: Path, directory: Path):  # type: ignore[no-untyped-def]
+        nonlocal swapped
+        if not swapped and Path(directory) == snapshot_sub:
+            swapped = True
+            shutil.rmtree(snapshot_sub)
+            if os.name == "nt":
+                subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", str(snapshot_sub), str(outside)],
+                    check=True,
+                    capture_output=True,
+                )
+            else:
+                snapshot_sub.symlink_to(outside, target_is_directory=True)
+        return real_pin(root_arg, directory)
+
+    monkeypatch.setattr(checkpoint_undo_io, "pin_confined_directory", _swap_ancestor_before_pin)
+
+    with pytest.raises((OSError, ValueError)):
+        checkpoint_store.undo_checkpoint(created.checkpoint_id, str(root))
+
+    assert swapped, "staging never used pin_confined_directory on snapshot ancestor"
+    assert target.read_text(encoding="utf-8") == "MUTATED\n"
+
+
+@requires_checkpoint_creation
+def test_undo_staging_refuses_leaf_swap_between_lstat_and_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex R1 F1: swapping a snapshot regular file for a symlink between lstat and open must fail closed."""
+    import os
+
+    from tensor_grep.io import winsec
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    target = root / "a.txt"
+    target.write_text("original\n", encoding="utf-8")
+
+    outside_secret = tmp_path / "secret.txt"
+    outside_secret.write_text("OUTSIDE-SECRET\n", encoding="utf-8")
+
+    created = checkpoint_store.create_checkpoint(str(root))
+    target.write_text("MUTATED\n", encoding="utf-8")
+
+    snapshot_leaf = checkpoint_store._snapshot_path(root, created.checkpoint_id) / "a.txt"
+    swapped = False
+
+    def _swap_leaf() -> None:
+        nonlocal swapped
+        if swapped:
+            return
+        swapped = True
+        snapshot_leaf.unlink()
+        try:
+            snapshot_leaf.symlink_to(outside_secret)
+        except (OSError, NotImplementedError):
+            pytest.skip("symlink creation requires privilege on this platform")
+
+    if os.name == "nt":
+        real_open = winsec.open_no_follow
+
+        def _hook_win_open(path: str, **kwargs: object) -> object:
+            if Path(path) == snapshot_leaf and not kwargs.get("directory", False):
+                _swap_leaf()
+            return real_open(path, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(winsec, "open_no_follow", _hook_win_open)
+    else:
+        real_open = os.open
+
+        def _hook_posix_open(path: object, flags: int, *args: object, **kwargs: object) -> int:
+            if str(path) == snapshot_leaf.name and kwargs.get("dir_fd") is not None:
+                _swap_leaf()
+            return real_open(path, flags, *args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(os, "open", _hook_posix_open)
+
+    with pytest.raises((OSError, checkpoint_store.CheckpointCorruptError)):
+        checkpoint_store.undo_checkpoint(created.checkpoint_id, str(root))
+
+    assert swapped, "staging never opened snapshot leaf via confined no-follow handle"
+    assert target.read_text(encoding="utf-8") == "MUTATED\n"
+
+
+def test_publish_restored_symlink_cleanup_leaves_substituted_temp_untouched(
+    tmp_path: Path,
+) -> None:
+    """Codex R1 F3: temp symlink cleanup must verify temp_info identity and leave foreign objects intact."""
+    import os
+
+    from tensor_grep.cli import checkpoint_undo_io
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    real = root / "real.txt"
+    real.write_text("real\n", encoding="utf-8")
+    target = root / "alias.txt"
+    target.write_text("before\n", encoding="utf-8")
+
+    observed_temps: list[Path] = []
+    injected_sentinel = b"FOREIGN-OBJECT-MUST-SURVIVE\n"
+
+    def _substitute_temp_and_fail(_identity: tuple[int, int]) -> None:
+        temps = [
+            p
+            for p in root.iterdir()
+            if p.name.startswith(f".{target.name}.") and p.name.endswith(".tmp")
+        ]
+        assert len(temps) == 1
+        temp_path = temps[0]
+        observed_temps.append(temp_path)
+        temp_path.unlink()
+        temp_path.write_bytes(injected_sentinel)
+        raise OSError("simulated failure after temp creation")
+
+    try:
+        with pytest.raises(OSError, match=r"identity changed|substituted"):
+            checkpoint_undo_io.publish_restored_symlink(
+                root,
+                target,
+                "real.txt",
+                expect_absent=False,
+                on_new_file_identity=_substitute_temp_and_fail,
+            )
+    except (OSError, NotImplementedError) as exc:
+        if "privilege" in str(exc).lower() or getattr(exc, "winerror", None) == 1314:
+            pytest.skip("symlink creation requires privilege on this platform")
+        raise
+
+    assert len(observed_temps) == 1
+    assert observed_temps[0].exists() and not observed_temps[0].is_symlink()
+    assert observed_temps[0].read_bytes() == injected_sentinel
+    assert os.path.lexists(target) and target.read_text(encoding="utf-8") == "before\n"
+
+
+def test_publish_restored_symlink_cleanup_surfaces_unlink_oserror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex R1 F3: real cleanup OSError must be surfaced rather than silently swallowed."""
+    from tensor_grep.cli import checkpoint_undo_io
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    real = root / "real.txt"
+    real.write_text("real\n", encoding="utf-8")
+    target = root / "alias.txt"
+    target.write_text("before\n", encoding="utf-8")
+
+    def _fail_publish(_identity: tuple[int, int]) -> None:
+        raise OSError("original publish failure")
+
+    def _fail_cleanup(*args: object, **kwargs: object) -> None:
+        raise PermissionError(13, "cannot unlink temp symlink")
+
+    monkeypatch.setattr(checkpoint_undo_io, "unlink_confined", _fail_cleanup)
+
+    try:
+        with pytest.raises(PermissionError, match="cannot unlink temp symlink") as caught:
+            checkpoint_undo_io.publish_restored_symlink(
+                root,
+                target,
+                "real.txt",
+                expect_absent=False,
+                on_new_file_identity=_fail_publish,
+            )
+    except (OSError, NotImplementedError) as exc:
+        if "privilege" in str(exc).lower() or getattr(exc, "winerror", None) == 1314:
+            pytest.skip("symlink creation requires privilege on this platform")
+        raise
+
+    assert caught.value.__cause__ is not None
+    assert "original publish failure" in str(caught.value.__cause__)
+
+
+@pytest.mark.parametrize("dangling", [False, True])
+def test_read_for_rollback_directory_symlink_uses_lstat_without_following_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dangling: bool
+) -> None:
+    """Codex R2: read_for_rollback must inspect lstat metadata rather than calling path.is_dir()."""
+    import os
+    import stat
+
+    from tensor_grep.cli import checkpoint_undo_io
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    target_dir = root / "real_dir"
+    if not dangling:
+        target_dir.mkdir()
+    link = root / "dir_alias"
+    try:
+        link.symlink_to("real_dir", target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation requires privilege on this platform")
+
+    def _forbid_is_dir(self: Path) -> bool:
+        raise AssertionError(f"Path.is_dir() must not be called on symlink {self}")
+
+    monkeypatch.setattr(Path, "is_dir", _forbid_is_dir)
+
+    payload, _parent_id, _leaf_id = checkpoint_undo_io.read_for_rollback(
+        root, link, "ckpt-r2", lambda p, c: b""
+    )
+    assert isinstance(payload, checkpoint_undo_io.SymlinkPayload)
+    assert payload.target == "real_dir"
+    if os.name == "nt":
+        assert payload.is_dir is True
+        staged_link = tmp_path / "staged_dir_alias"
+        os.symlink(payload.target, staged_link, target_is_directory=payload.is_dir)
+        assert bool(
+            getattr(staged_link.lstat(), "st_file_attributes", 0)
+            & getattr(stat, "FILE_ATTRIBUTE_DIRECTORY", 0x10)
+        )
+    else:
+        assert payload.is_dir is False
+
+
+@requires_checkpoint_creation
+def test_undo_stage_and_rollback_dangling_dir_symlink_without_path_is_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex R2: staging a live dir symlink and rolling back a dangling dir symlink never call is_dir()."""
+    import os
+    import shutil
+    import stat
+    import subprocess
+
+    from tensor_grep.cli import checkpoint_undo_io
+
+    if shutil.which("git") is None:
+        pytest.skip("git is required for git-worktree-snapshot symlink checkpoint tests")
+
+    root = tmp_path / "git-repo"
+    root.mkdir()
+    (root / "a.txt").write_text("original\n", encoding="utf-8")
+    real_dir = root / "real_dir"
+    real_dir.mkdir()
+    (real_dir / "nested.txt").write_text("nested\n", encoding="utf-8")
+    alias_dir = root / "alias_dir"
+    try:
+        alias_dir.symlink_to("real_dir", target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation requires privilege on this platform")
+
+    subprocess.run(["git", "-C", str(root), "init"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(root), "config", "user.email", "test@example.com"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(root), "config", "user.name", "Test User"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(root), "add", "a.txt", "real_dir/nested.txt", "alias_dir"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(root), "commit", "-m", "init"], check=True, capture_output=True
+    )
+
+    created = checkpoint_store.create_checkpoint(str(root))
+
+    # Replace alias_dir with a dangling directory symlink and mutate a.txt.
+    alias_dir.unlink()
+    alias_dir.symlink_to("missing_dir", target_is_directory=True)
+    (root / "a.txt").write_text("MUTATED\n", encoding="utf-8")
+
+    # Fail publish on a.txt so alias_dir rolls back to its dangling directory symlink.
+    original_publish = checkpoint_store.publish_restored_file
+
+    def _boom_on_a(root_arg: Path, path: Path, *args: object, **kwargs: object) -> None:
+        if Path(path) == root / "a.txt":
+            raise OSError("simulated publish failure on a.txt")
+        return original_publish(root_arg, path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(checkpoint_store, "publish_restored_file", _boom_on_a)
+
+    # Guard stage_snapshot_entry and read_for_rollback against Path.is_dir() symlink following.
+    real_is_dir = Path.is_dir
+    in_guarded_io = [False]
+
+    def _guard_symlink_is_dir(self: Path) -> bool:
+        if in_guarded_io[0] and self.is_symlink():
+            raise AssertionError(f"Path.is_dir() must not follow symlink {self}")
+        return real_is_dir(self)
+
+    real_stage = checkpoint_store.stage_snapshot_entry
+    real_read_rb = checkpoint_store.read_for_rollback
+
+    def _guarded_stage(*args: object, **kwargs: object) -> tuple[bool, bool]:
+        in_guarded_io[0] = True
+        try:
+            return real_stage(*args, **kwargs)  # type: ignore[arg-type]
+        finally:
+            in_guarded_io[0] = False
+
+    def _guarded_read_rb(*args: object, **kwargs: object) -> object:
+        in_guarded_io[0] = True
+        try:
+            return real_read_rb(*args, **kwargs)  # type: ignore[arg-type]
+        finally:
+            in_guarded_io[0] = False
+
+    monkeypatch.setattr(Path, "is_dir", _guard_symlink_is_dir)
+    monkeypatch.setattr(checkpoint_store, "stage_snapshot_entry", _guarded_stage)
+    monkeypatch.setattr(checkpoint_store, "read_for_rollback", _guarded_read_rb)
+
+    with pytest.raises(OSError, match="simulated publish failure"):
+        checkpoint_store.undo_checkpoint(created.checkpoint_id, str(root))
+
+    assert alias_dir.is_symlink() and os.readlink(alias_dir) == "missing_dir"
+    if os.name == "nt":
+        assert bool(
+            getattr(alias_dir.lstat(), "st_file_attributes", 0)
+            & getattr(stat, "FILE_ATTRIBUTE_DIRECTORY", 0x10)
+        )
+    # Positive control: also verify stage_snapshot_entry alone preserves directory symlink without is_dir().
+    staged_dir = tmp_path / "staged"
+    staged_dir.mkdir()
+    snapshot_dir = checkpoint_store._snapshot_path(root, created.checkpoint_id)
+    in_guarded_io[0] = True
+    try:
+        ok, is_dir_flag = checkpoint_undo_io.stage_snapshot_entry(
+            snapshot_dir,
+            snapshot_dir.resolve(),
+            snapshot_dir / "alias_dir",
+            staged_dir / "alias_dir",
+            "alias_dir",
+        )
+    finally:
+        in_guarded_io[0] = False
+    assert ok is True
+    assert is_dir_flag is (os.name == "nt")
