@@ -1450,7 +1450,7 @@ if (
     os.name != "nt"
     and hasattr(os, "O_NOFOLLOW")
     and os.open in supports_dir_fd
-    and os.replace in supports_dir_fd
+    and (os.rename in supports_dir_fd or os.replace in supports_dir_fd)
 ):
     updated_flag = _write_temp_and_replace_posix(target_path)
 else:

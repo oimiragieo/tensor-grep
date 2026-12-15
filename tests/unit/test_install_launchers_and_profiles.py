@@ -910,6 +910,11 @@ def test_install_sh_profile_updater_dir_fd_nofollow_mode_and_parent_swap(
     monkeypatch.setenv("TG_PATH_LOCAL", 'export PATH="$HOME/.local/bin:$PATH"')
     monkeypatch.setenv("TG_PATH_BIN", 'export PATH="$HOME/bin:$PATH"')
 
+    def sim_rename(
+        src: str, dst: str, *, src_dir_fd: int | None = None, dst_dir_fd: int | None = None
+    ) -> None:
+        sim_replace(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
     fake_os = type(
         "FakeOs",
         (),
@@ -922,7 +927,8 @@ def test_install_sh_profile_updater_dir_fd_nofollow_mode_and_parent_swap(
             "O_EXCL": real_os.O_EXCL,
             "O_DIRECTORY": 0x10000,
             "O_NOFOLLOW": 0x20000,
-            "supports_dir_fd": {sim_open, sim_mkdir, sim_lstat, sim_replace, sim_unlink},
+            "supports_dir_fd": {sim_open, sim_mkdir, sim_lstat, sim_rename, sim_unlink},
+            "rename": staticmethod(sim_rename),
             "open": staticmethod(sim_open),
             "mkdir": staticmethod(sim_mkdir),
             "fstat": staticmethod(sim_fstat),
