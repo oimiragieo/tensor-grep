@@ -83,22 +83,29 @@ def _extract_query_terms(query: str) -> list[str]:
     return terms[:12]
 
 
-def _read_confined_text(root: Path, file_path: Path, max_bytes: int) -> str | None:
+def _read_confined_text(
+    root: Path, file_path: Path, max_bytes: int
+) -> tuple[str | None, str | None]:
     try:
         st = file_path.lstat()
     except OSError:
-        return None
+        return None, "unreadable"
     if not stat.S_ISREG(st.st_mode) or (getattr(st, "st_file_attributes", 0) & 0x400):
-        return None
+        return None, "symlink"
     if st.st_size > max_bytes:
-        return None
+        return None, "oversized"
     try:
         raw = read_confined(root, file_path, max_bytes)
-    except OSError:
-        return None
+    except OSError as exc:
+        msg = str(exc)
+        if "exceeds " in msg and " bytes:" in msg:
+            return None, "oversized"
+        if "non-regular source" in msg:
+            return None, "symlink"
+        return None, "unreadable"
     if b"\x00" in raw:
-        return None
-    return raw.decode("utf-8", errors="replace")
+        return None, "binary"
+    return raw.decode("utf-8", errors="replace"), None
 
 
 def _deadline_expired(deadline_monotonic: float | None) -> bool:
@@ -111,8 +118,12 @@ def _score_file_worker(
     root, file_path, terms, wants_test, max_parse_bytes, deadline_monotonic = args
     if _deadline_expired(deadline_monotonic):
         return None
-    text = _read_confined_text(root, file_path, max_parse_bytes)
-    if text is None or _deadline_expired(deadline_monotonic):
+    text, read_reason = _read_confined_text(root, file_path, max_parse_bytes)
+    if text is None:
+        if read_reason in ("unreadable", "oversized"):
+            return {"file": str(file_path), "_read_omission": read_reason}
+        return None
+    if _deadline_expired(deadline_monotonic):
         return None
 
     lines = text.splitlines()
@@ -220,8 +231,17 @@ def _slice_file_spans_worker(
     file_path = Path(str(candidate["file"]))
     if _deadline_expired(deadline_monotonic):
         return {"file": str(file_path), "spans": [], "full_file_tokens": 0}
-    text = _read_confined_text(root, file_path, max_parse_bytes)
-    if text is None or _deadline_expired(deadline_monotonic):
+    text, read_reason = _read_confined_text(root, file_path, max_parse_bytes)
+    if text is None:
+        omission_payload: dict[str, Any] = {
+            "file": str(file_path),
+            "spans": [],
+            "full_file_tokens": 0,
+        }
+        if read_reason in ("unreadable", "oversized"):
+            omission_payload["_read_omission"] = read_reason
+        return omission_payload
+    if _deadline_expired(deadline_monotonic):
         return {"file": str(file_path), "spans": [], "full_file_tokens": 0}
 
     lines = text.splitlines()
@@ -517,6 +537,22 @@ def run_fast_context_explore(
     partial = deadline_hit or unreadable_hit
 
     # Turn 1: Bounded parallel map + lexical grep scoring
+    omitted_unreadable_files = 0
+    omitted_oversized_files = 0
+
+    def _consume_read_omission(item: dict[str, Any] | None) -> bool:
+        nonlocal omitted_unreadable_files, omitted_oversized_files
+        if item is None:
+            return True
+        omission = item.get("_read_omission")
+        if omission == "unreadable":
+            omitted_unreadable_files += 1
+            return True
+        if omission == "oversized":
+            omitted_oversized_files += 1
+            return True
+        return False
+
     scored_candidates: list[dict[str, Any]] = []
     if context_files and terms and not partial:
         tasks = [
@@ -532,7 +568,7 @@ def run_fast_context_explore(
             deadline_monotonic=deadline_monotonic,
         )
         for item in t1_results:
-            if item is not None:
+            if not _consume_read_omission(item) and item is not None:
                 scored_candidates.append(item)
         if t1_timed_out:
             partial = True
@@ -591,6 +627,8 @@ def run_fast_context_explore(
             )
             if t2_timed_out:
                 partial = True
+            for sliced in sliced_results:
+                _consume_read_omission(sliced)
             _admit_spans(sliced_results)
 
     # Turn 3+: Optional bounded parallel neighbor verification slice
@@ -620,7 +658,11 @@ def run_fast_context_explore(
                 )
                 if t3_timed_out:
                     partial = True
-                neighbor_candidates = [item for item in t3_results if item is not None]
+                neighbor_candidates = [
+                    item
+                    for item in t3_results
+                    if not _consume_read_omission(item) and item is not None
+                ]
                 if neighbor_candidates and not partial:
                     if _deadline_expired(deadline_monotonic):
                         partial = True
@@ -646,6 +688,8 @@ def run_fast_context_explore(
                         )
                         if t3_slice_timed_out:
                             partial = True
+                        for sliced in t3_slices:
+                            _consume_read_omission(sliced)
                         _admit_spans(t3_slices)
 
     if naive_full_file_tokens == 0 and selected_candidates:
@@ -680,14 +724,25 @@ def run_fast_context_explore(
     ]
 
     incomplete_cause: str | None = None
-    if deadline_hit or (partial and not unreadable_hit):
-        incomplete_cause = "deadline"
-    elif unreadable_hit:
+    if unreadable_hit or omitted_unreadable_files > 0:
         incomplete_cause = "unreadable"
+    elif deadline_hit or partial:
+        incomplete_cause = "deadline"
     elif repo_limit_hit:
         incomplete_cause = "max_repo_files"
+    elif omitted_oversized_files > 0:
+        incomplete_cause = "max_parse_bytes"
     incomplete_status = incomplete_cause is not None
-    budget_remediable = incomplete_cause in ("deadline", "max_repo_files")
+    budget_remediable = incomplete_cause in ("deadline", "max_repo_files", "max_parse_bytes")
+    incomplete_payload: dict[str, Any] = {
+        "status": incomplete_status,
+        "cause": incomplete_cause,
+        "budget_remediable": budget_remediable,
+    }
+    if omitted_unreadable_files > 0:
+        incomplete_payload["omitted_unreadable_files"] = omitted_unreadable_files
+    if omitted_oversized_files > 0:
+        incomplete_payload["omitted_oversized_files"] = omitted_oversized_files
 
     return {
         "version": 1,
@@ -724,12 +779,23 @@ def run_fast_context_explore(
             "tokens_saved": tokens_saved,
             "token_reduction_pct": token_reduction_pct,
         },
-        "incomplete": {
-            "status": incomplete_status,
-            "cause": incomplete_cause,
-            "budget_remediable": budget_remediable,
-        },
+        "incomplete": incomplete_payload,
     }
+
+
+_FAST_CONTEXT_REASON_CLASS: dict[str, str] = {
+    "unreadable": "unreadable_path",
+    "deadline": "deadline",
+    "max_repo_files": "scan_limit",
+    "max_parse_bytes": "scan_limit",
+}
+
+_FAST_CONTEXT_REASON_TEXT: dict[str, str] = {
+    "unreadable": "FastContext encountered unreadable paths while exploring the repository.",
+    "deadline": "FastContext stopped early when the --deadline expired.",
+    "max_repo_files": "FastContext reached the repository file scan limit (--max-repo-files).",
+    "max_parse_bytes": "FastContext skipped oversized files exceeding TENSOR_GREP_MAX_PARSE_BYTES.",
+}
 
 
 def enrich_prepare_payload_with_fast_context(
@@ -749,6 +815,7 @@ def enrich_prepare_payload_with_fast_context(
         max_tokens=max_tokens,
         deadline_monotonic=deadline_monotonic,
     )
+    fast_incomplete = dict(fast_result["incomplete"])
     payload["fast_context"] = {
         "mode": "fast_context",
         "read_only": True,
@@ -758,5 +825,30 @@ def enrich_prepare_payload_with_fast_context(
         "localized_files": fast_result["localized_files"],
         "spans": fast_result["spans"],
         "token_budget": fast_result["token_budget"],
+        "incomplete": fast_incomplete,
     }
+    if fast_incomplete.get("status"):
+        payload["fast_context_limit"] = dict(fast_incomplete)
+        payload["result_incomplete"] = True
+        cause = str(fast_incomplete.get("cause") or "")
+        mapped_class = _FAST_CONTEXT_REASON_CLASS.get(cause, "scan_limit")
+        existing_class = payload.get("incomplete_reason_class")
+        if mapped_class == "unreadable_path" or not existing_class:
+            payload["incomplete_reason_class"] = mapped_class
+        reason_text = _FAST_CONTEXT_REASON_TEXT.get(
+            cause, f"FastContext exploration was incomplete ({cause or 'unknown'})."
+        )
+        existing_reason = payload.get("incomplete_reason")
+        if isinstance(existing_reason, str) and existing_reason:
+            if reason_text not in existing_reason:
+                payload["incomplete_reason"] = f"{existing_reason}; {reason_text}"
+        else:
+            payload["incomplete_reason"] = reason_text
+        if cause == "deadline":
+            payload["partial"] = True
+            payload["partial_reason"] = payload.get("partial_reason") or "deadline"
+            deadline_limit = dict(payload.get("deadline_limit") or {})
+            deadline_limit["deadline_exceeded"] = True
+            deadline_limit["fast_context"] = True
+            payload["deadline_limit"] = deadline_limit
     return payload
