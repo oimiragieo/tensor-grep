@@ -189,7 +189,7 @@ def _open_snapshot_regular_fd(
                 expected_info.st_ino,
             ):
                 raise OSError(f"checkpoint snapshot source changed during staging: {rel_path!r}")
-            return descriptor
+            return int(descriptor)
         except BaseException:
             os.close(descriptor)
             raise
@@ -222,7 +222,7 @@ def _open_snapshot_regular_fd(
             or (opened.st_dev, opened.st_ino) != (expected_info.st_dev, expected_info.st_ino)
         ):
             raise OSError(f"checkpoint snapshot source changed during staging: {rel_path!r}")
-        return descriptor
+        return int(descriptor)
     except BaseException:
         os.close(descriptor)
         raise
