@@ -776,6 +776,60 @@ def extract_verified_file_symbol_spans(
     return selected_ts or None
 
 
+def extract_ast_identifier_spans_for_symbol(
+    source_text: str,
+    file_path: str,
+    symbol: str,
+) -> tuple[dict[int, list[tuple[int, int]]], dict[int, list[tuple[int, int]]]] | None:
+    """Return AST-verified ``(def_spans_by_line, ref_spans_by_line)`` for *symbol*, or ``None``."""
+    if not symbol:
+        return None
+    normalized = source_text.replace("\r\n", "\n").replace("\r", "\n")
+    suffix = Path(file_path).suffix.lower()
+    if suffix in _PYTHON_SUFFIXES:
+        return _collect_python_spans(normalized, symbol)
+    try:
+        spec = _spec_for_path_ensured(file_path)
+        parser = spec.parser_for_path(Path(file_path)) if spec and spec.parser_for_path else None
+        source_bytes = normalized.encode("utf-8")
+    except (ImportError, OSError, UnicodeEncodeError, ValueError):
+        return None
+    if parser is None:
+        return None
+    tree = parser.parse(source_bytes)
+    if tree is None or tree.root_node is None:
+        return None
+    lines = normalized.split("\n")
+    leaves = _iter_ts_code_leaves(tree.root_node, source_bytes, lines, _TS_NODE_TYPES)
+    if leaves is None:
+        return None
+    sym_key = _canonical_ts_ident(symbol, suffix)
+    def_spans: dict[int, list[tuple[int, int]]] = {}
+    ref_spans: dict[int, list[tuple[int, int]]] = {}
+    for node, _node_type, text, row, sb, eb in leaves:
+        parent = getattr(node, "parent", None)
+        parent_type = str(getattr(parent, "type", "")) if parent is not None else ""
+        if parent_type == "lifetime":
+            continue
+        if text != symbol and _canonical_ts_ident(text, suffix) != sym_key:
+            continue
+        scp = _utf8_byte_col_to_cp(lines[row], sb)
+        ecp = _utf8_byte_col_to_cp(lines[row], eb)
+        if scp is None or ecp is None:
+            continue
+        is_decl = _ts_is_declaration_site(node) or (
+            parent is not None
+            and parent_type == "method_definition"
+            and parent.child_by_field_name("name") == node
+        )
+        bucket = def_spans if is_decl else ref_spans
+        bucket.setdefault(row, []).append((scp, ecp))
+    return (
+        {row: _merge_sorted_spans(cols) for row, cols in def_spans.items()},
+        {row: _merge_sorted_spans(cols) for row, cols in ref_spans.items()},
+    )
+
+
 def verified_symbol_spans_for_entry(
     source_text: str, file_path: str, symbol: str, entry: dict[str, Any]
 ) -> list[tuple[int, int]] | None:
