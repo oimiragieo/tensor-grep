@@ -51,15 +51,18 @@ sys.argv = ["tensor-grep"] + argv
 runpy.run_module("tensor_grep", run_name="__main__")
 '@
 
+# CMD batch %~1 expansion cannot isolate literal embedded double quotes; prefer tg.exe/tg.ps1 for such args.
 $cmdContent = (
     "@echo off`r`n" +
-    "setlocal`r`n" +
+    "setlocal DisableDelayedExpansion`r`n" +
     "set PYTHONUTF8=1`r`n" +
     "set PYTHONIOENCODING=utf-8`r`n" +
     "set TG_SIDECAR_PYTHON=$pythonExe`r`n" +
     "set /a TG_CMD_SHIM_ARGC=0`r`n" +
     ":tg_arg_loop`r`n" +
-    'if "%~1"=="" goto tg_arg_done' + "`r`n" +
+    'if not "%~1"=="" goto tg_arg_keep' + "`r`n" +
+    "if [%1]==[] goto tg_arg_done`r`n" +
+    ":tg_arg_keep`r`n" +
     "set /a TG_CMD_SHIM_ARGC+=1`r`n" +
     'set "TG_CMD_SHIM_ARG_%TG_CMD_SHIM_ARGC%=%~1"' + "`r`n" +
     "shift`r`n" +

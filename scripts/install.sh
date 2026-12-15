@@ -31,6 +31,7 @@ Environment:
   TENSOR_GREP_VERSION   Version to install (pinned tag v<VER>)
   TENSOR_GREP_CHANNEL   stable (PyPI + release tag) or tag (git tag v<VER>)
   TENSOR_GREP_VERIFY_COSIGN  auto (verify if cosign in PATH), 1/true (require), 0/false (skip)
+  TENSOR_GREP_PROFILE_FILE   Override startup profile path (or TG_SHELL_PROFILE / TG_PROFILE_FILE)
 EOF
 }
 
@@ -66,6 +67,161 @@ while [ "$#" -gt 0 ]; do
             ;;
     esac
 done
+
+normalize_home_dir() {
+    local raw_home="${1:-}"
+    while [ "$raw_home" != "/" ] && [ "${raw_home%/}" != "$raw_home" ]; do
+        raw_home="${raw_home%/}"
+    done
+    printf '%s\n' "$raw_home"
+}
+
+validate_profile_path() {
+    local candidate="$1"
+    if [ -z "$candidate" ]; then
+        echo "ERROR: Shell profile path cannot be empty." >&2
+        return 1
+    fi
+    case "$candidate" in
+        -*)
+            echo "ERROR: Refusing option-like shell profile path: $candidate" >&2
+            return 1
+            ;;
+        /*)
+            ;;
+        *)
+            echo "ERROR: Shell profile path must be absolute: $candidate" >&2
+            return 1
+            ;;
+    esac
+    case "$candidate" in
+        */../*|*/..)
+            echo "ERROR: Refusing parent-traversal '..' in shell profile path: $candidate" >&2
+            return 1
+            ;;
+        */)
+            echo "ERROR: Refusing directory path as shell profile: $candidate" >&2
+            return 1
+            ;;
+    esac
+    if (LC_ALL=C; [[ "$candidate" == *[[:cntrl:]]* ]]); then
+        echo "ERROR: Refusing shell profile path containing control characters." >&2
+        return 1
+    fi
+}
+
+validate_profile_ancestors() {
+    local dir="$1"
+    local walk=""
+    local rest="${dir#/}"
+    local part=""
+    if [ "$dir" = "/" ]; then
+        return 0
+    fi
+    while [ -n "$rest" ]; do
+        part="${rest%%/*}"
+        if [ "$part" = "$rest" ]; then
+            rest=""
+        else
+            rest="${rest#*/}"
+        fi
+        [ -n "$part" ] || continue
+        walk="$walk/$part"
+        if [ -L "$walk" ]; then
+            if [ "$(uname -s)" = "Darwin" ] && { [ "$walk" = "/tmp" ] || [ "$walk" = "/var" ]; }; then
+                continue
+            fi
+            echo "ERROR: Refusing symlinked parent directory for shell profile: $walk" >&2
+            return 1
+        fi
+        if [ -e "$walk" ] && [ ! -d "$walk" ]; then
+            echo "ERROR: Shell profile parent path component is not a directory: $walk" >&2
+            return 1
+        fi
+    done
+}
+
+resolve_shell_profile() {
+    local override="${TENSOR_GREP_PROFILE_FILE:-${TG_PROFILE_FILE:-${TENSOR_GREP_SHELL_PROFILE:-${TG_SHELL_PROFILE:-}}}}"
+    if [ -n "$override" ]; then
+        validate_profile_path "$override" || return 1
+        printf '%s\n' "$override"
+        return 0
+    fi
+
+    local norm_home
+    norm_home="$(normalize_home_dir "${HOME:-}")"
+    if [ -z "$norm_home" ]; then
+        echo "ERROR: HOME is unset or empty; cannot determine startup profile path." >&2
+        return 1
+    fi
+    local home_prefix="${norm_home%/}"
+
+    local login_shell_path="${SHELL:-}"
+    if [ -z "$login_shell_path" ]; then
+        local user_name="${USER:-$(id -un 2>/dev/null || true)}"
+        if [ -n "$user_name" ]; then
+            if command -v getent >/dev/null 2>&1; then
+                login_shell_path="$(getent passwd "$user_name" 2>/dev/null | cut -d: -f7 || true)"
+            elif command -v dscl >/dev/null 2>&1; then
+                login_shell_path="$(dscl . -read "/Users/$user_name" UserShell 2>/dev/null | awk '{print $2}' || true)"
+            fi
+        fi
+    fi
+
+    local login_shell=""
+    while [ "${login_shell_path%/}" != "$login_shell_path" ]; do
+        login_shell_path="${login_shell_path%/}"
+    done
+    if [ -n "$login_shell_path" ]; then
+        login_shell="${login_shell_path##*/}"
+    fi
+
+    local resolved=""
+    case "$login_shell" in
+        zsh)
+            resolved="$home_prefix/.zshrc"
+            ;;
+        bash)
+            resolved="$home_prefix/.bashrc"
+            ;;
+        "")
+            if [ -n "${ZSH_VERSION:-}" ]; then
+                resolved="$home_prefix/.zshrc"
+            elif [ -n "${BASH_VERSION:-}" ]; then
+                resolved="$home_prefix/.bashrc"
+            else
+                resolved="$home_prefix/.profile"
+            fi
+            ;;
+        *)
+            resolved="$home_prefix/.profile"
+            ;;
+    esac
+    validate_profile_path "$resolved" || return 1
+    printf '%s\n' "$resolved"
+}
+
+if [ -z "${HOME:-}" ]; then
+    echo "ERROR: HOME is unset or empty; cannot run installer." >&2
+    exit 1
+fi
+HOME="$(normalize_home_dir "$HOME")"
+if [ "$HOME" != "/" ]; then
+    validate_profile_path "$HOME"
+fi
+PROFILE_FILE="$(resolve_shell_profile)"
+validate_profile_path "$PROFILE_FILE"
+if [ -L "$PROFILE_FILE" ]; then
+    echo "ERROR: Refusing to modify symlinked shell profile: $PROFILE_FILE" >&2
+    exit 1
+fi
+if [ -e "$PROFILE_FILE" ] && [ ! -f "$PROFILE_FILE" ]; then
+    echo "ERROR: Refusing to modify non-regular shell profile: $PROFILE_FILE" >&2
+    exit 1
+fi
+PROFILE_DIR="$(dirname -- "$PROFILE_FILE")"
+validate_profile_ancestors "$PROFILE_DIR"
 
 restore_original_dir() {
     if [ "${ACTIVATION_IN_PROGRESS:-0}" = "1" ] && [ "${ACTIVATION_COMMITTED:-0}" != "1" ]; then
@@ -1023,38 +1179,291 @@ for SHIM_DIR in "${SHIM_DIRS[@]}"; do
 done
 
 # 6. Add Alias and PATH wiring to User Profile
-PROFILE_FILE=""
-if [ -n "$BASH_VERSION" ]; then
-    PROFILE_FILE="$HOME/.bashrc"
-elif [ -n "$ZSH_VERSION" ]; then
-    PROFILE_FILE="$HOME/.zshrc"
-else
-    PROFILE_FILE="$HOME/.profile"
+PROFILE_FILE="$(resolve_shell_profile)"
+validate_profile_path "$PROFILE_FILE"
+
+if [ -L "$PROFILE_FILE" ]; then
+    echo "ERROR: Refusing to modify symlinked shell profile: $PROFILE_FILE" >&2
+    exit 1
+fi
+if [ -e "$PROFILE_FILE" ] && [ ! -f "$PROFILE_FILE" ]; then
+    echo "ERROR: Refusing to modify non-regular shell profile: $PROFILE_FILE" >&2
+    exit 1
 fi
 
 ALIAS_CMD="alias tg='$INSTALL_DIR/bin/tg'"
 PATH_EXPORT_LOCAL='export PATH="$HOME/.local/bin:$PATH"'
 PATH_EXPORT_BIN='export PATH="$HOME/bin:$PATH"'
 
-touch "$PROFILE_FILE"
+PROFILE_DIR="$(dirname -- "$PROFILE_FILE")"
+validate_profile_ancestors "$PROFILE_DIR"
 
-if [ -f "$PROFILE_FILE" ] && grep -qE '^[[:space:]]*alias[[:space:]]+tg=' "$PROFILE_FILE"; then
-    # Replace any existing tg alias to avoid stale paths/versions.
-    TMP_PROFILE="${PROFILE_FILE}.tg.tmp"
-    sed -E "s|^[[:space:]]*alias[[:space:]]+tg=.*$|$ALIAS_CMD|" "$PROFILE_FILE" > "$TMP_PROFILE"
-    mv "$TMP_PROFILE" "$PROFILE_FILE"
+PROFILE_PYTHON=""
+if [ -x "$INSTALL_DIR/.venv/bin/python" ]; then
+    PROFILE_PYTHON="$INSTALL_DIR/.venv/bin/python"
+elif command -v python3 >/dev/null 2>&1; then
+    PROFILE_PYTHON="$(command -v python3)"
+elif command -v python >/dev/null 2>&1; then
+    PROFILE_PYTHON="$(command -v python)"
+else
+    echo "ERROR: Python interpreter unavailable for safe profile update." >&2
+    exit 1
+fi
+
+PROFILE_TARGET_FOR_PY="$PROFILE_FILE"
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+        if command -v cygpath >/dev/null 2>&1; then
+            PROFILE_TARGET_FOR_PY="$(cygpath -w -- "$PROFILE_FILE")"
+        fi
+        ;;
+esac
+
+PROFILE_UPDATE_OUT="$(
+    PYTHONUTF8=1 \
+    TG_PROFILE_TARGET="$PROFILE_TARGET_FOR_PY" \
+    TG_ALIAS_CMD="$ALIAS_CMD" \
+    TG_PATH_LOCAL="$PATH_EXPORT_LOCAL" \
+    TG_PATH_BIN="$PATH_EXPORT_BIN" \
+    "$PROFILE_PYTHON" -X utf8 - << 'TG_PROFILE_PY'
+import errno
+import os
+import posixpath
+import re
+import secrets
+import stat
+import sys
+
+target_path = os.environ["TG_PROFILE_TARGET"]
+alias_cmd = os.environ["TG_ALIAS_CMD"]
+path_local = os.environ["TG_PATH_LOCAL"]
+path_bin = os.environ["TG_PATH_BIN"]
+
+
+def _render_updated(orig_text: str) -> tuple[str, bool]:
+    if re.search(r"(?m)^[ \t]*alias[ \t]+tg=", orig_text):
+        updated = re.sub(r"(?m)^[ \t]*alias[ \t]+tg=.*$", lambda _m: alias_cmd, orig_text)
+        alias_updated = True
+    else:
+        updated = f"{orig_text}\n# Tensor-Grep Alias\n{alias_cmd}\n"
+        alias_updated = False
+    if path_local not in updated:
+        if updated and not updated.endswith("\n"):
+            updated += "\n"
+        updated += f"{path_local}\n"
+    if path_bin not in updated:
+        if updated and not updated.endswith("\n"):
+            updated += "\n"
+        updated += f"{path_bin}\n"
+    return updated, alias_updated
+
+
+def _write_temp_and_replace_posix(profile_path: str) -> bool:
+    if not profile_path.startswith("/"):
+        raise RuntimeError(f"Profile path must be absolute: {profile_path}")
+    profile_dir, profile_name = posixpath.split(profile_path)
+    if not profile_name or profile_name in (".", ".."):
+        raise RuntimeError(f"Invalid profile filename: {profile_path}")
+    parts = [p for p in profile_dir.split("/") if p]
+    if ".." in parts:
+        raise RuntimeError(f"Refusing traversal in profile path: {profile_path}")
+
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = os.O_NOFOLLOW
+    cur_fd = os.open("/", os.O_RDONLY | o_dir)
+    try:
+        so_far = ""
+        for comp in parts:
+            so_far = f"{so_far}/{comp}"
+            allow_darwin_root_link = sys.platform == "darwin" and so_far in ("/tmp", "/var")
+            flags = os.O_RDONLY | o_dir | (0 if allow_darwin_root_link else o_nofollow)
+            try:
+                next_fd = os.open(comp, flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                try:
+                    os.mkdir(comp, 0o755, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+                next_fd = os.open(comp, os.O_RDONLY | o_dir | o_nofollow, dir_fd=cur_fd)
+            old_fd = cur_fd
+            cur_fd = next_fd
+            os.close(old_fd)
+
+        orig_text = ""
+        orig_mode: int | None = None
+        orig_ident: tuple[int, int] | None = None
+        try:
+            read_fd = os.open(profile_name, os.O_RDONLY | o_nofollow, dir_fd=cur_fd)
+        except FileNotFoundError:
+            pass
+        else:
+            try:
+                st = os.fstat(read_fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise RuntimeError(f"Refusing non-regular shell profile: {profile_path}")
+                orig_mode = stat.S_IMODE(st.st_mode)
+                orig_ident = (st.st_dev, st.st_ino)
+                with os.fdopen(read_fd, "rb") as fh:
+                    raw = fh.read()
+                read_fd = -1
+                orig_text = raw.decode("utf-8", errors="surrogateescape")
+            finally:
+                if read_fd >= 0:
+                    os.close(read_fd)
+
+        updated, alias_updated = _render_updated(orig_text)
+        payload = updated.encode("utf-8", errors="surrogateescape")
+
+        tmp_name = ""
+        tmp_fd = -1
+        for _ in range(16):
+            candidate = f".tg-profile.{os.getpid()}.{secrets.token_hex(6)}"
+            try:
+                tmp_fd = os.open(
+                    candidate,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow,
+                    0o666 if orig_mode is None else orig_mode,
+                    dir_fd=cur_fd,
+                )
+                tmp_name = candidate
+                break
+            except FileExistsError:
+                continue
+        if tmp_fd < 0:
+            raise RuntimeError("Failed to allocate unique temporary profile file")
+
+        try:
+            if orig_mode is not None and hasattr(os, "fchmod"):
+                os.fchmod(tmp_fd, orig_mode)
+            view = memoryview(payload)
+            written = 0
+            while written < len(view):
+                written += os.write(tmp_fd, view[written:])
+            os.fsync(tmp_fd)
+            os.close(tmp_fd)
+            tmp_fd = -1
+
+            try:
+                leaf_st = os.lstat(profile_name, dir_fd=cur_fd)
+            except FileNotFoundError:
+                if orig_ident is not None:
+                    raise RuntimeError(f"Shell profile disappeared during update: {profile_path}")
+            else:
+                if stat.S_ISLNK(leaf_st.st_mode) or not stat.S_ISREG(leaf_st.st_mode):
+                    raise RuntimeError(
+                        f"Refusing symlink or non-regular shell profile: {profile_path}"
+                    )
+                if orig_ident is not None and (leaf_st.st_dev, leaf_st.st_ino) != orig_ident:
+                    raise RuntimeError(f"Shell profile changed concurrently: {profile_path}")
+
+            os.replace(tmp_name, profile_name, src_dir_fd=cur_fd, dst_dir_fd=cur_fd)
+            tmp_name = ""
+        finally:
+            if tmp_fd >= 0:
+                os.close(tmp_fd)
+            if tmp_name:
+                try:
+                    os.unlink(tmp_name, dir_fd=cur_fd)
+                except FileNotFoundError:
+                    pass
+        return alias_updated
+    finally:
+        if cur_fd >= 0:
+            os.close(cur_fd)
+
+
+def _write_temp_and_replace_fallback(native_path: str) -> bool:
+    parent_dir = os.path.dirname(native_path)
+    drive, tail = os.path.splitdrive(parent_dir)
+    walk = f"{drive}{os.sep}" if drive else os.sep
+    for comp in [p for p in tail.replace("/", os.sep).split(os.sep) if p]:
+        walk = os.path.join(walk, comp)
+        try:
+            st = os.lstat(walk)
+        except FileNotFoundError:
+            os.makedirs(walk, exist_ok=True)
+            st = os.lstat(walk)
+        is_reparse = bool(
+            getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+        )
+        if stat.S_ISLNK(st.st_mode) or is_reparse or not stat.S_ISDIR(st.st_mode):
+            raise RuntimeError(f"Refusing symlink or non-directory parent: {walk}")
+
+    orig_text = ""
+    orig_mode: int | None = None
+    try:
+        leaf_st = os.lstat(native_path)
+    except FileNotFoundError:
+        pass
+    else:
+        if stat.S_ISLNK(leaf_st.st_mode) or not stat.S_ISREG(leaf_st.st_mode):
+            raise RuntimeError(f"Refusing symlink or non-regular shell profile: {native_path}")
+        orig_mode = stat.S_IMODE(leaf_st.st_mode)
+        with open(native_path, "rb") as fh:
+            orig_text = fh.read().decode("utf-8", errors="surrogateescape")
+
+    updated, alias_updated = _render_updated(orig_text)
+    payload = updated.encode("utf-8", errors="surrogateescape")
+
+    tmp_path = ""
+    tmp_fd = -1
+    for _ in range(16):
+        candidate = os.path.join(parent_dir, f".tg-profile.{os.getpid()}.{secrets.token_hex(6)}")
+        try:
+            tmp_fd = os.open(
+                candidate,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                0o666 if orig_mode is None else orig_mode,
+            )
+            tmp_path = candidate
+            break
+        except FileExistsError:
+            continue
+    if tmp_fd < 0:
+        raise RuntimeError("Failed to allocate unique temporary profile file")
+
+    try:
+        view = memoryview(payload)
+        written = 0
+        while written < len(view):
+            written += os.write(tmp_fd, view[written:])
+        os.fsync(tmp_fd)
+        os.close(tmp_fd)
+        tmp_fd = -1
+        if orig_mode is not None:
+            os.chmod(tmp_path, orig_mode)
+        os.replace(tmp_path, native_path)
+        tmp_path = ""
+    finally:
+        if tmp_fd >= 0:
+            os.close(tmp_fd)
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except FileNotFoundError:
+                pass
+    return alias_updated
+
+
+supports_dir_fd = getattr(os, "supports_dir_fd", set())
+if (
+    os.name != "nt"
+    and hasattr(os, "O_NOFOLLOW")
+    and os.open in supports_dir_fd
+    and os.replace in supports_dir_fd
+):
+    updated_flag = _write_temp_and_replace_posix(target_path)
+else:
+    updated_flag = _write_temp_and_replace_fallback(target_path)
+print("1" if updated_flag else "0")
+TG_PROFILE_PY
+)"
+alias_updated="$PROFILE_UPDATE_OUT"
+
+if [ "$alias_updated" -eq 1 ]; then
     echo -e "\nSuccessfully installed tensor-grep! Updated existing tg alias in $PROFILE_FILE."
 else
-    echo -e "\n# Tensor-Grep Alias" >> "$PROFILE_FILE"
-    echo "$ALIAS_CMD" >> "$PROFILE_FILE"
     echo -e "\nSuccessfully installed tensor-grep! Added tg alias to $PROFILE_FILE."
-fi
-
-if ! grep -qF "$PATH_EXPORT_LOCAL" "$PROFILE_FILE"; then
-    echo "$PATH_EXPORT_LOCAL" >> "$PROFILE_FILE"
-fi
-if ! grep -qF "$PATH_EXPORT_BIN" "$PROFILE_FILE"; then
-    echo "$PATH_EXPORT_BIN" >> "$PROFILE_FILE"
 fi
 
 # Ensure the current shell session also resolves tg to the fresh install.
@@ -1065,7 +1474,7 @@ echo "Installed PATH shims:"
 for SHIM_PATH in "${INSTALLED_SHIMS[@]}"; do
     echo "  - $SHIM_PATH"
 done
-echo "If your shell doesn't apply aliases in non-interactive mode, run: source $PROFILE_FILE"
+printf 'To activate tg in your current shell, run: source %q\n' "$PROFILE_FILE"
 
 echo "=========================================================="
 echo " Installation complete! Try running: tg search \"ERROR\" ."

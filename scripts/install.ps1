@@ -1110,9 +1110,10 @@ try {
         } | ConvertTo-Json -Depth 3
         Write-Utf8NoBomFile -Path $stagingNativeMetadataPath -Value ($nativeMetadata + "`n")
     }
+    # CMD batch %~1 expansion cannot isolate literal embedded double quotes; prefer tg.exe/tg.ps1 for such args.
     $frontdoorCmdContent = (
         "@echo off`r`n" +
-        "setlocal`r`n" +
+        "setlocal DisableDelayedExpansion`r`n" +
         "set PYTHONUTF8=1`r`n" +
         "set PYTHONIOENCODING=utf-8`r`n" +
         "set TG_SIDECAR_PYTHON=$installDir\.venv\Scripts\python.exe`r`n" +
@@ -1121,7 +1122,9 @@ try {
         "set TG_NATIVE_FRONTDOOR_FLAVOR=$nativeFrontdoorFlavor`r`n" +
         "set /a TG_CMD_SHIM_ARGC=0`r`n" +
         ":tg_arg_loop`r`n" +
-        'if "%~1"=="" goto tg_arg_done' + "`r`n" +
+        'if not "%~1"=="" goto tg_arg_keep' + "`r`n" +
+        "if [%1]==[] goto tg_arg_done`r`n" +
+        ":tg_arg_keep`r`n" +
         "set /a TG_CMD_SHIM_ARGC+=1`r`n" +
         'set "TG_CMD_SHIM_ARG_%TG_CMD_SHIM_ARGC%=%~1"' + "`r`n" +
         "shift`r`n" +
@@ -1235,9 +1238,10 @@ exec "`$TG_PYTHON" -X utf8 -m tensor_grep "`$@"
         "$env:USERPROFILE\bin"
     )
     $managedPathDirs = @($frontdoorDir) + $shimDirs
+    # CMD batch %~1 expansion cannot isolate literal embedded double quotes; prefer tg.exe/tg.ps1 for such args.
     $cmdShimContent = (
         "@echo off`r`n" +
-        "setlocal`r`n" +
+        "setlocal DisableDelayedExpansion`r`n" +
         "set PYTHONUTF8=1`r`n" +
         "set PYTHONIOENCODING=utf-8`r`n" +
         "set TG_SIDECAR_PYTHON=$installDir\.venv\Scripts\python.exe`r`n" +
@@ -1246,7 +1250,9 @@ exec "`$TG_PYTHON" -X utf8 -m tensor_grep "`$@"
         "set TG_NATIVE_FRONTDOOR_FLAVOR=$nativeFrontdoorFlavor`r`n" +
         "set /a TG_CMD_SHIM_ARGC=0`r`n" +
         ":tg_arg_loop`r`n" +
-        'if "%~1"=="" goto tg_arg_done' + "`r`n" +
+        'if not "%~1"=="" goto tg_arg_keep' + "`r`n" +
+        "if [%1]==[] goto tg_arg_done`r`n" +
+        ":tg_arg_keep`r`n" +
         "set /a TG_CMD_SHIM_ARGC+=1`r`n" +
         'set "TG_CMD_SHIM_ARG_%TG_CMD_SHIM_ARGC%=%~1"' + "`r`n" +
         "shift`r`n" +
