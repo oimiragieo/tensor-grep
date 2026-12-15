@@ -436,8 +436,11 @@ def _external_client_for_uri(
 
 def _canonical_document_uri_key(uri: str) -> str:
     try:
-        resolved = _uri_to_path(uri, resolve=True)
-        return f"file:{os.path.normcase(os.path.normpath(str(resolved)))}"
+        raw_path = _uri_to_path(uri, resolve=False)
+        canonical = (
+            raw_path.parent.resolve() / raw_path.name if raw_path.name else raw_path.resolve()
+        )
+        return f"file:{os.path.normcase(os.path.normpath(str(canonical)))}"
     except (OSError, ValueError):
         return uri
 
