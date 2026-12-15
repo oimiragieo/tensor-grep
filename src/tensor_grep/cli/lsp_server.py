@@ -61,6 +61,8 @@ from tensor_grep.cli.lsp_position_encoding import (
     locations_from_external_payload,
     make_confined_resource_loaders,
     provider_position_encoding,
+    resolve_initialized_workspace_paths,
+    resolve_initialized_workspace_uris,
     resolve_symbol_location_and_span,
     translate_position,
     translate_prepare_rename_result,
@@ -110,6 +112,7 @@ class TensorGrepLSPServer(LanguageServer):  # type: ignore
         self.document_languages: dict[str, str] = {}
         self.documents_cache: OrderedDict[str, str] = OrderedDict()
         self.repo_map_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self.workspace_root_uris: list[str] = []
         self.provider_mode = "native"
         self.external_providers = ExternalLSPProviderManager()
         # audit B13: position encoding negotiated with the client, mirrored from
@@ -221,10 +224,11 @@ def _valid_external_document_uri(uri: object) -> bool:
 
 def _resolve_repo_root(path: Path) -> Path:
     markers = ("pyproject.toml", "package.json", "Cargo.toml", ".git")
-    for candidate in [path.parent, *path.parent.parents]:
+    start = path if path.is_dir() else path.parent
+    for candidate in [start, *start.parents]:
         if any((candidate / marker).exists() for marker in markers):
             return candidate.resolve()
-    return path.parent.resolve()
+    return start.resolve()
 
 
 def _path_within_root(path: str | Path, root: Path) -> bool:
@@ -462,8 +466,8 @@ def _live_open_document_text(ls: TensorGrepLSPServer, uri: str) -> str | None:
     return source if isinstance(source, str) else None
 
 
-def _merged_open_and_cached_buffers(ls: TensorGrepLSPServer) -> dict[str, str]:
-    merged = dict(ls.documents_cache)
+def _live_open_buffers(ls: TensorGrepLSPServer) -> dict[str, str]:
+    merged: dict[str, str] = {}
     for doc_uri, doc in _workspace_text_documents(ls).items():
         source = getattr(doc, "source", None)
         if isinstance(source, str):
@@ -642,15 +646,11 @@ def _external_confined_resource_loaders(
     open_buffers: dict[str, ConfinedDocument] | None = None,
 ) -> tuple[Callable[[str], str | None], Callable[[str], str]]:
     return make_confined_resource_loaders(
-        direct_text=lambda u: (
-            live
-            if (live := _live_open_document_text(ls, u)) is not None
-            else ls.documents_cache.get(u)
-        ),
+        direct_text=lambda u: _live_open_document_text(ls, u),
         uri_to_path=partial(_uri_to_path, resolve=False),
         workspace_root=workspace_root,
         open_buffers=open_buffers,
-        merged_buffers=lambda: list(_merged_open_and_cached_buffers(ls).items()),
+        merged_buffers=lambda: list(_live_open_buffers(ls).items()),
         collect_buffers=lsp_rename_spans.collect_open_buffers,
         within_root=_path_within_root,
         read_confined=lsp_rename_spans.read_confined_document,
@@ -764,6 +764,11 @@ def _resolve_workspace_root(ls: TensorGrepLSPServer, path_hint: str | None) -> P
                 return _resolve_repo_root(_uri_to_path(first_uri))
             except Exception:
                 pass
+    for ws_uri in resolve_initialized_workspace_uris(ls):
+        try:
+            return _resolve_repo_root(_uri_to_path(ws_uri))
+        except (OSError, ValueError):
+            pass
     # audit B16: fall back to cwd so workspace/symbol works before any doc is open.
     try:
         return _resolve_repo_root(Path.cwd())
@@ -1011,9 +1016,8 @@ def _resolve_target_rename_snapshot(
         return None
     workspace_root = _resolve_repo_root(target_path)
     to_path = partial(_uri_to_path, resolve=False)
-    _lru_get(ls.documents_cache, uri)
     open_buffers = lsp_rename_spans.collect_open_buffers(
-        list(_merged_open_and_cached_buffers(ls).items()), to_path, workspace_root
+        list(_live_open_buffers(ls).items()), to_path, workspace_root
     )
     target_probe = lsp_rename_spans.collect_open_buffers([(uri, "")], to_path, workspace_root)
     target_key = next(iter(target_probe), None)
@@ -1021,7 +1025,6 @@ def _resolve_target_rename_snapshot(
         return None
     if target_key in open_buffers:
         target_doc = open_buffers[target_key]
-        _lru_get(ls.documents_cache, target_doc.uri)
     elif (loaded := lsp_rename_spans.read_confined_document(target_path, workspace_root)) is None:
         return None
     else:
@@ -1432,6 +1435,7 @@ def initialize(ls: TensorGrepLSPServer, params: InitializeParams) -> None:
     this handler returns — see ``_negotiate_position_encoding`` for why
     ``params`` itself is not re-inspected here.
     """
+    ls.workspace_root_uris = resolve_initialized_workspace_paths(params)
     _negotiate_position_encoding(ls)
 
 
