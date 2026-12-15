@@ -404,6 +404,7 @@ def test_fileop_all_in_root_file_op_edit_is_not_refused_and_still_returns_an_edi
     module_path = tmp_path / "module.py"
     module_path.write_text("def create_invoice() -> None:\n    return None\n", encoding="utf-8")
     inroot_uri = module_path.resolve().as_uri()
+    created_uri = (tmp_path / "created_module.py").resolve().as_uri()
 
     class _FakeClient:
         def ensure_document(self, **kwargs: object) -> None:
@@ -411,7 +412,7 @@ def test_fileop_all_in_root_file_op_edit_is_not_refused_and_still_returns_an_edi
 
         def request(self, method: str, params: dict[str, object]) -> object:
             assert method == "textDocument/rename"
-            return {"documentChanges": [{"kind": "create", "uri": inroot_uri}]}
+            return {"documentChanges": [{"kind": "create", "uri": created_uri}]}
 
     server = TensorGrepLSPServer("test", "v1")
     server.provider_mode = "lsp"
@@ -423,7 +424,7 @@ def test_fileop_all_in_root_file_op_edit_is_not_refused_and_still_returns_an_edi
     # confinement level: the all-in-root file-op edit is NOT refused
     assert (
         _workspace_edit_refused(
-            {"documentChanges": [{"kind": "create", "uri": inroot_uri}]}, tmp_path
+            {"documentChanges": [{"kind": "create", "uri": created_uri}]}, tmp_path
         )
         is False
     )
