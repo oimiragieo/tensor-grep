@@ -93,7 +93,7 @@ function Write-BashFile {
 
     # WSL bash treats CR in shebangs or final "$@" lines as syntax or argv bytes.
     $lfValue = ($Value -replace "`r`n", "`n") -replace "`r", "`n"
-    Write-AsciiFile -Path $Path -Value $lfValue
+    Write-Utf8NoBomFile -Path $Path -Value $lfValue
 }
 
 function Invoke-CheckedNativeCommand {
@@ -1116,8 +1116,9 @@ try {
         "setlocal DisableDelayedExpansion`r`n" +
         "set PYTHONUTF8=1`r`n" +
         "set PYTHONIOENCODING=utf-8`r`n" +
-        "set TG_SIDECAR_PYTHON=$installDir\.venv\Scripts\python.exe`r`n" +
-        "set TG_NATIVE_TG_BINARY=$nativeFrontdoorPath`r`n" +
+        "set TG_SIDECAR_PYTHON=%~dp0..\.venv\Scripts\python.exe`r`n" +
+        "set TG_NATIVE_TG_BINARY=%~dp0tg.exe`r`n" +
+        "set TG_CMD_BRIDGE=%~dp0tg-cmd-bridge.py`r`n" +
         "set TG_NATIVE_FRONTDOOR_REQUESTED_FLAVOR=$nativeFrontdoorRequestedFlavor`r`n" +
         "set TG_NATIVE_FRONTDOOR_FLAVOR=$nativeFrontdoorFlavor`r`n" +
         "set /a TG_CMD_SHIM_ARGC=0`r`n" +
@@ -1130,19 +1131,22 @@ try {
         "shift`r`n" +
         "goto tg_arg_loop`r`n" +
         ":tg_arg_done`r`n" +
-        "`"$installDir\.venv\Scripts\python.exe`" -X utf8 `"$frontdoorArgBridgePath`"`r`n"
+        '"%TG_SIDECAR_PYTHON%" -X utf8 "%TG_CMD_BRIDGE%"' + "`r`n"
     )
     $frontdoorPs1Content = @"
+`$tgInstallDir = Split-Path -Parent `$PSScriptRoot
+`$tgPythonExe = Join-Path `$tgInstallDir ".venv\Scripts\python.exe"
+`$tgNativeExe = Join-Path `$PSScriptRoot "tg.exe"
 `$env:PYTHONUTF8 = "1"
 `$env:PYTHONIOENCODING = "utf-8"
-`$env:TG_SIDECAR_PYTHON = "$installDir\.venv\Scripts\python.exe"
+`$env:TG_SIDECAR_PYTHON = `$tgPythonExe
 `$env:TG_NATIVE_FRONTDOOR_REQUESTED_FLAVOR = "$nativeFrontdoorRequestedFlavor"
 `$env:TG_NATIVE_FRONTDOOR_FLAVOR = "$nativeFrontdoorFlavor"
-if (Test-Path -LiteralPath "$nativeFrontdoorPath") {
-    `$env:TG_NATIVE_TG_BINARY = "$nativeFrontdoorPath"
-    & "$nativeFrontdoorPath" @args
+if (Test-Path -LiteralPath `$tgNativeExe) {
+    `$env:TG_NATIVE_TG_BINARY = `$tgNativeExe
+    & `$tgNativeExe @args
 } else {
-    & "$installDir\.venv\Scripts\python.exe" -X utf8 -m tensor_grep @args
+    & `$tgPythonExe -X utf8 -m tensor_grep @args
 }
 exit `$LASTEXITCODE
 "@
@@ -1193,7 +1197,7 @@ exec "`$TG_PYTHON" -X utf8 -m tensor_grep "`$@"
 "@
     Write-AsciiFile -Path $stagingFrontdoorCmdPath -Value $frontdoorCmdContent
     Write-AsciiFile -Path $stagingFrontdoorArgBridgePath -Value $cmdArgvBridgeContent
-    Write-AsciiFile -Path $stagingFrontdoorPs1Path -Value $frontdoorPs1Content
+    Write-Utf8NoBomFile -Path $stagingFrontdoorPs1Path -Value $frontdoorPs1Content
     Write-BashFile -Path $stagingFrontdoorBashPath -Value $frontdoorBashContent
 
     Set-Location -Path $env:USERPROFILE
@@ -1238,32 +1242,6 @@ exec "`$TG_PYTHON" -X utf8 -m tensor_grep "`$@"
         "$env:USERPROFILE\bin"
     )
     $managedPathDirs = @($frontdoorDir) + $shimDirs
-    # CMD batch %~1 expansion cannot isolate literal embedded double quotes; prefer tg.exe/tg.ps1 for such args.
-    $cmdShimContent = (
-        "@echo off`r`n" +
-        "setlocal DisableDelayedExpansion`r`n" +
-        "set PYTHONUTF8=1`r`n" +
-        "set PYTHONIOENCODING=utf-8`r`n" +
-        "set TG_SIDECAR_PYTHON=$installDir\.venv\Scripts\python.exe`r`n" +
-        "set TG_NATIVE_TG_BINARY=$nativeFrontdoorPath`r`n" +
-        "set TG_NATIVE_FRONTDOOR_REQUESTED_FLAVOR=$nativeFrontdoorRequestedFlavor`r`n" +
-        "set TG_NATIVE_FRONTDOOR_FLAVOR=$nativeFrontdoorFlavor`r`n" +
-        "set /a TG_CMD_SHIM_ARGC=0`r`n" +
-        ":tg_arg_loop`r`n" +
-        'if not "%~1"=="" goto tg_arg_keep' + "`r`n" +
-        "if [%1]==[] goto tg_arg_done`r`n" +
-        ":tg_arg_keep`r`n" +
-        "set /a TG_CMD_SHIM_ARGC+=1`r`n" +
-        'set "TG_CMD_SHIM_ARG_%TG_CMD_SHIM_ARGC%=%~1"' + "`r`n" +
-        "shift`r`n" +
-        "goto tg_arg_loop`r`n" +
-        ":tg_arg_done`r`n" +
-        "`"$installDir\.venv\Scripts\python.exe`" -X utf8 `"$frontdoorArgBridgePath`"`r`n"
-    )
-    $ps1ShimContent = @"
-& "$frontdoorPs1Path" @args
-exit `$LASTEXITCODE
-"@
     # Bash shims carry the front-door's own MSYS/WSL-detection + native-or-python exec logic
     # directly (identical to $frontdoorBashContent) instead of exec-chaining to the front-door
     # script. This collapses the compat-shim invocation from 2 bash-process hops to 1.
@@ -1303,6 +1281,34 @@ exit `$LASTEXITCODE
         $exeShimMarkerPath = "$shimDir\tg.exe.tensor-grep-bridge"
         $ps1ShimPath = "$shimDir\tg.ps1"
         $bashShimPath = "$shimDir\tg"
+        $shimRelToInstall = if ((Split-Path -Leaf (Split-Path -Parent $shimDir)) -eq ".local") { "..\..\.tensor-grep" } else { "..\.tensor-grep" }
+        # CMD batch %~1 expansion cannot isolate literal embedded double quotes; prefer tg.exe/tg.ps1 for such args.
+        $cmdShimContent = (
+            "@echo off`r`n" +
+            "setlocal DisableDelayedExpansion`r`n" +
+            "set PYTHONUTF8=1`r`n" +
+            "set PYTHONIOENCODING=utf-8`r`n" +
+            "set TG_SIDECAR_PYTHON=%~dp0$shimRelToInstall\.venv\Scripts\python.exe`r`n" +
+            "set TG_NATIVE_TG_BINARY=%~dp0$shimRelToInstall\bin\tg.exe`r`n" +
+            "set TG_CMD_BRIDGE=%~dp0$shimRelToInstall\bin\tg-cmd-bridge.py`r`n" +
+            "set TG_NATIVE_FRONTDOOR_REQUESTED_FLAVOR=$nativeFrontdoorRequestedFlavor`r`n" +
+            "set TG_NATIVE_FRONTDOOR_FLAVOR=$nativeFrontdoorFlavor`r`n" +
+            "set /a TG_CMD_SHIM_ARGC=0`r`n" +
+            ":tg_arg_loop`r`n" +
+            'if not "%~1"=="" goto tg_arg_keep' + "`r`n" +
+            "if [%1]==[] goto tg_arg_done`r`n" +
+            ":tg_arg_keep`r`n" +
+            "set /a TG_CMD_SHIM_ARGC+=1`r`n" +
+            'set "TG_CMD_SHIM_ARG_%TG_CMD_SHIM_ARGC%=%~1"' + "`r`n" +
+            "shift`r`n" +
+            "goto tg_arg_loop`r`n" +
+            ":tg_arg_done`r`n" +
+            '"%TG_SIDECAR_PYTHON%" -X utf8 "%TG_CMD_BRIDGE%"' + "`r`n"
+        )
+        $ps1ShimContent = @"
+& (Join-Path `$PSScriptRoot "$shimRelToInstall\bin\tg.ps1") @args
+exit `$LASTEXITCODE
+"@
         Write-AsciiFile -Path $cmdShimPath -Value $cmdShimContent
         if ((Test-Path -LiteralPath $nativeFrontdoorPath) -and !$foreignExeInShimDir) {
             $bridgeVerified = $false
@@ -1358,7 +1364,7 @@ exit `$LASTEXITCODE
         } elseif ($foreignExeInShimDir) {
             Write-Warning "Python subprocess tg.exe bridge was not installed because a foreign tg.exe already exists: $exeShimPath"
         }
-        Write-AsciiFile -Path $ps1ShimPath -Value $ps1ShimContent
+        Write-Utf8NoBomFile -Path $ps1ShimPath -Value $ps1ShimContent
         Write-BashFile -Path $bashShimPath -Value $frontdoorBashContent
         $installedShimPaths += $cmdShimPath
         $installedShimPaths += $ps1ShimPath

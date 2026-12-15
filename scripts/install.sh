@@ -1191,7 +1191,6 @@ if [ -e "$PROFILE_FILE" ] && [ ! -f "$PROFILE_FILE" ]; then
     exit 1
 fi
 
-ALIAS_CMD="alias tg='$INSTALL_DIR/bin/tg'"
 PATH_EXPORT_LOCAL='export PATH="$HOME/.local/bin:$PATH"'
 PATH_EXPORT_BIN='export PATH="$HOME/bin:$PATH"'
 
@@ -1222,39 +1221,53 @@ esac
 PROFILE_UPDATE_OUT="$(
     PYTHONUTF8=1 \
     TG_PROFILE_TARGET="$PROFILE_TARGET_FOR_PY" \
-    TG_ALIAS_CMD="$ALIAS_CMD" \
+    TG_BIN_PATH="$INSTALL_DIR/bin/tg" \
     TG_PATH_LOCAL="$PATH_EXPORT_LOCAL" \
     TG_PATH_BIN="$PATH_EXPORT_BIN" \
     "$PROFILE_PYTHON" -X utf8 - << 'TG_PROFILE_PY'
-import errno
-import os
-import posixpath
-import re
-import secrets
-import stat
-import sys
+import errno, os, posixpath, re, secrets, shlex, stat, sys
 
 target_path = os.environ["TG_PROFILE_TARGET"]
-alias_cmd = os.environ["TG_ALIAS_CMD"]
+tg_bin_path = os.environ.get("TG_BIN_PATH", "")
+tg_bin_quoted = shlex.quote(tg_bin_path) if tg_bin_path else ""
+alias_cmd = os.environ.get("TG_ALIAS_CMD") or f"alias tg={shlex.quote(tg_bin_quoted)}"
 path_local = os.environ["TG_PATH_LOCAL"]
 path_bin = os.environ["TG_PATH_BIN"]
 
 
+def _alias_stmt_end(line: str) -> int:
+    m = re.match(r"^[ \t]*alias[ \t]+tg=", line)
+    if not m:
+        return -1
+    body, i, q = line.rstrip("\r\n"), m.end(), ""
+    while i < len(body):
+        ch = body[i]
+        if q == "'":
+            if ch == "'": q = ""
+        elif q == '"':
+            if ch == "\\" and i + 1 < len(body): i += 1
+            elif ch == '"': q = ""
+        elif ch in ("'", '"'): q = ch
+        elif ch == "\\" and i + 1 < len(body): i += 1
+        elif ch in " \t;|&>#": break
+        i += 1
+    return i
+
+
 def _render_updated(orig_text: str) -> tuple[str, bool]:
-    if re.search(r"(?m)^[ \t]*alias[ \t]+tg=", orig_text):
-        updated = re.sub(r"(?m)^[ \t]*alias[ \t]+tg=.*$", lambda _m: alias_cmd, orig_text)
-        alias_updated = True
-    else:
-        updated = f"{orig_text}\n# Tensor-Grep Alias\n{alias_cmd}\n"
-        alias_updated = False
-    if path_local not in updated:
-        if updated and not updated.endswith("\n"):
-            updated += "\n"
-        updated += f"{path_local}\n"
-    if path_bin not in updated:
-        if updated and not updated.endswith("\n"):
-            updated += "\n"
-        updated += f"{path_bin}\n"
+    out_lines: list[str] = []
+    alias_updated = False
+    for line in orig_text.splitlines(keepends=True):
+        idx = _alias_stmt_end(line)
+        if idx >= 0:
+            out_lines.append(alias_cmd + line[idx:])
+            alias_updated = True
+        else:
+            out_lines.append(line)
+    updated = "".join(out_lines) if alias_updated else f"{orig_text}\n# Tensor-Grep Alias\n{alias_cmd}\n"
+    for path_line in (path_local, path_bin):
+        if path_line not in updated:
+            updated += ("" if not updated or updated.endswith("\n") else "\n") + f"{path_line}\n"
     return updated, alias_updated
 
 
@@ -1455,10 +1468,11 @@ if (
     updated_flag = _write_temp_and_replace_posix(target_path)
 else:
     updated_flag = _write_temp_and_replace_fallback(target_path)
-print("1" if updated_flag else "0")
+print(f"{1 if updated_flag else 0}\n{tg_bin_quoted}" if tg_bin_quoted else ("1" if updated_flag else "0"))
 TG_PROFILE_PY
 )"
-alias_updated="$PROFILE_UPDATE_OUT"
+alias_updated="${PROFILE_UPDATE_OUT%%$'\n'*}"
+TG_BIN_QUOTED="${PROFILE_UPDATE_OUT#*$'\n'}"
 
 if [ "$alias_updated" -eq 1 ]; then
     echo -e "\nSuccessfully installed tensor-grep! Updated existing tg alias in $PROFILE_FILE."
@@ -1467,7 +1481,7 @@ else
 fi
 
 # Ensure the current shell session also resolves tg to the fresh install.
-alias tg="$INSTALL_DIR/bin/tg"
+alias tg="$TG_BIN_QUOTED"
 export PATH="$HOME/.local/bin:$HOME/bin:$PATH"
 echo "Current session alias now points to: $(command -v tg)"
 echo "Installed PATH shims:"
