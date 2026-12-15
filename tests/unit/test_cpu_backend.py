@@ -1792,3 +1792,57 @@ def test_word_regexp_and_fixed_strings_mcp_cpu_fallback_parity(tmp_path, monkeyp
         assert cpu_payload["total_matches"] == rg_payload["total_matches"], (
             f"pattern={pattern!r} fixed={fixed}: cpu={cpu_payload} vs rg={rg_payload}"
         )
+
+
+def test_c5_f13_max_count_preserves_trailing_after_context_without_extra_matches(tmp_path):
+    backend = CPUBackend()
+
+    # Case 1: second match falls after the trailing context window
+    f1 = tmp_path / "readme_like.md"
+    f1.write_text(
+        "intro\n# tensor-grep\nafter1\nafter2\n# tensor-grep\nafter3\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    res1 = backend.search(
+        str(f1),
+        "^# tensor-grep",
+        config=SearchConfig(max_count=1, after_context=2),
+    )
+    assert res1.total_matches == 1
+    assert [(m.line_number, m.text, m.citation_matched) for m in res1.matches] == [
+        (2, "# tensor-grep", True),
+        (3, "after1", False),
+        (4, "after2", False),
+    ]
+
+    # Case 2: second match falls INSIDE the trailing context window — must be emitted as
+    # context only, never accepted as a second match
+    f2 = tmp_path / "adjacent.md"
+    f2.write_text(
+        "# tensor-grep\n# tensor-grep\nafter2\nafter3\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    res2 = backend.search(
+        str(f2),
+        "^# tensor-grep",
+        config=SearchConfig(max_count=1, after_context=2),
+    )
+    assert res2.total_matches == 1
+    assert [(m.line_number, m.text, m.citation_matched) for m in res2.matches] == [
+        (1, "# tensor-grep", True),
+        (2, "# tensor-grep", False),
+        (3, "after2", False),
+    ]
+
+    # Case 3 (positive control): after_context=0 stops immediately at first match
+    res3 = backend.search(
+        str(f2),
+        "^# tensor-grep",
+        config=SearchConfig(max_count=1, after_context=0),
+    )
+    assert res3.total_matches == 1
+    assert [(m.line_number, m.text, m.citation_matched) for m in res3.matches] == [
+        (1, "# tensor-grep", True),
+    ]

@@ -1161,11 +1161,12 @@ class CPUBackend(ComputeBackend):
         total_matches_count = 0
         before_queue: deque[tuple[int, str]] = deque(maxlen=before_lines)
         context_after_remaining = 0
+        limit_reached = False
 
         with _open_search_file(path) as file_obj:
             for line_idx, line_bytes in enumerate(file_obj, 1):
                 line_text = self._decode_line(line_bytes)
-                matched = line_idx in matched_line_numbers
+                matched = False if limit_reached else line_idx in matched_line_numbers
 
                 if matched:
                     while before_queue:
@@ -1190,7 +1191,9 @@ class CPUBackend(ComputeBackend):
                     context_after_remaining = after_lines
 
                     if config.max_count and total_matches_count >= config.max_count:
-                        break
+                        limit_reached = True
+                        if context_after_remaining == 0:
+                            break
                 elif context_after_remaining > 0:
                     matches.append(
                         MatchLine(
@@ -1201,6 +1204,10 @@ class CPUBackend(ComputeBackend):
                         )
                     )
                     context_after_remaining -= 1
+                    if limit_reached and context_after_remaining == 0:
+                        break
+                elif limit_reached:
+                    break
                 else:
                     if before_lines > 0:
                         before_queue.append((line_idx, line_text))

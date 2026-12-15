@@ -1,42 +1,144 @@
 #![allow(unused_imports)]
 use super::*;
 
+struct StructuredCollectSink<'a> {
+    config: &'a NativeSearchConfig,
+    matcher: &'a RegexMatcher,
+    path: PathBuf,
+    matches: Vec<NativeSearchMatch>,
+    match_count: usize,
+    stop_on_first_match: bool,
+}
+
+impl<'a> StructuredCollectSink<'a> {
+    fn new(
+        config: &'a NativeSearchConfig,
+        matcher: &'a RegexMatcher,
+        path: PathBuf,
+        stop_on_first_match: bool,
+    ) -> Self {
+        Self {
+            config,
+            matcher,
+            path,
+            matches: Vec::new(),
+            match_count: 0,
+            stop_on_first_match,
+        }
+    }
+}
+
+impl Sink for StructuredCollectSink<'_> {
+    type Error = io::Error;
+
+    fn matched(&mut self, _searcher: &Searcher, mat: &SinkMatch<'_>) -> Result<bool, Self::Error> {
+        let line_number = mat.line_number();
+        let trimmed_line = strip_native_line_terminator_for_config(self.config, mat.bytes());
+        if self.config.only_matching && !self.config.invert_match {
+            let mut found_any = false;
+            let mut match_err: Option<io::Error> = None;
+            self.matcher
+                .find_iter(trimmed_line, |m| {
+                    found_any = true;
+                    let span = &trimmed_line[m.start()..m.end()];
+                    match render_native_matched_line_bytes_with_matcher(
+                        self.matcher,
+                        self.config.replace.as_deref(),
+                        span,
+                    ) {
+                        Ok(rendered) => {
+                            self.matches.push(NativeSearchMatch {
+                                path: self.path.clone(),
+                                line_number,
+                                raw: rendered.into_owned(),
+                                is_context: false,
+                            });
+                            true
+                        }
+                        Err(err) => {
+                            match_err = Some(sink_io_error(err));
+                            false
+                        }
+                    }
+                })
+                .map_err(|err| io::Error::other(err.to_string()))?;
+            if let Some(err) = match_err {
+                return Err(err);
+            }
+            if found_any {
+                self.match_count = self.match_count.saturating_add(1);
+            }
+        } else {
+            let rendered_bytes = render_native_matched_line_bytes_with_matcher(
+                self.matcher,
+                self.config.replace.as_deref(),
+                trimmed_line,
+            )
+            .map_err(sink_io_error)?
+            .into_owned();
+            self.matches.push(NativeSearchMatch {
+                path: self.path.clone(),
+                line_number,
+                raw: rendered_bytes,
+                is_context: false,
+            });
+            self.match_count = self.match_count.saturating_add(1);
+        }
+        Ok(!self.stop_on_first_match || self.match_count == 0)
+    }
+
+    fn context(
+        &mut self,
+        _searcher: &Searcher,
+        context: &SinkContext<'_>,
+    ) -> Result<bool, Self::Error> {
+        if (self.config.before_context > 0 || self.config.after_context > 0)
+            && matches!(
+                context.kind(),
+                grep_searcher::SinkContextKind::Before | grep_searcher::SinkContextKind::After
+            )
+        {
+            let trimmed_line =
+                strip_native_line_terminator_for_config(self.config, context.bytes());
+            self.matches.push(NativeSearchMatch {
+                path: self.path.clone(),
+                line_number: context.line_number(),
+                raw: trimmed_line.to_vec(),
+                is_context: true,
+            });
+        }
+        Ok(true)
+    }
+}
+
 pub(super) fn search_file_collect_matches_with_searcher(
     config: &NativeSearchConfig,
     matcher: &RegexMatcher,
     path: &Path,
     searcher: &mut Searcher,
 ) -> Result<FileSearchResult> {
-    let path_buf = path.to_path_buf();
-    let mut matches = Vec::new();
-    let mut sink = BinaryAwareSink::new(Bytes(|line_number, line| {
-        let trimmed_line = strip_native_line_terminator_for_config(config, line);
-        let rendered_bytes = render_native_matched_line_bytes_with_matcher(
-            matcher,
-            config.replace.as_deref(),
-            trimmed_line,
-        )
-        .map_err(sink_io_error)?
-        .into_owned();
-        matches.push(NativeSearchMatch {
-            path: path_buf.clone(),
-            line_number: Some(line_number),
-            raw: rendered_bytes,
-        });
-        Ok(true)
-    }));
+    let stop_on_first_match = config.quiet && !config.json && !config.ndjson;
+    let mut sink = BinaryAwareSink::new(StructuredCollectSink::new(
+        config,
+        matcher,
+        path.to_path_buf(),
+        stop_on_first_match,
+    ));
     search_opened_path(searcher, matcher, path, &mut sink, "native search failed")?;
 
     let binary_detected = sink.saw_binary();
     let binary_byte_offset = sink.binary_byte_offset();
     let binary_match_detected =
         binary_file_matches_pattern_with_config(config, matcher, path, binary_detected)?;
-    if binary_detected {
-        matches.clear();
-    }
+    let inner = sink.into_inner();
+    let (matches, match_count) = if binary_detected {
+        (Vec::new(), 0)
+    } else {
+        (inner.matches, inner.match_count)
+    };
 
     Ok(FileSearchResult {
-        match_count: matches.len(),
+        match_count,
         matches,
         binary_detected,
         binary_match_detected,
@@ -50,42 +152,10 @@ pub(super) fn search_file_ndjson_with_searcher(
     path: &Path,
     searcher: &mut Searcher,
 ) -> Result<FileSearchResult> {
-    let mut matches = Vec::new();
-    let path_buf = path.to_path_buf();
-    let search_path = display_search_path_for_config(config);
-    let mut sink = BinaryAwareSink::new(Bytes(|line_number, line| {
-        let trimmed_line = strip_native_line_terminator_for_config(config, line);
-        let rendered_bytes = render_native_matched_line_bytes_with_matcher(
-            matcher,
-            config.replace.as_deref(),
-            trimmed_line,
-        )
-        .map_err(sink_io_error)?
-        .into_owned();
-        let matched = NativeSearchMatch {
-            path: path_buf.clone(),
-            line_number: Some(line_number),
-            raw: rendered_bytes,
-        };
-        matches.push(matched);
-        Ok(true)
-    }));
-    search_opened_path(
-        searcher,
-        matcher,
-        path,
-        &mut sink,
-        "native NDJSON search failed",
-    )?;
-
-    let binary_detected = sink.saw_binary();
-    let binary_byte_offset = sink.binary_byte_offset();
-    let binary_match_detected =
-        binary_file_matches_pattern_with_config(config, matcher, path, binary_detected)?;
-    if binary_detected {
-        matches.clear();
-    } else {
-        for matched in &matches {
+    let result = search_file_collect_matches_with_searcher(config, matcher, path, searcher)?;
+    if !result.binary_detected {
+        let search_path = display_search_path_for_config(config);
+        for matched in &result.matches {
             emit_ndjson_match(config, &search_path, matched).with_context(|| {
                 format!(
                     "failed to write native NDJSON output for {}",
@@ -94,14 +164,7 @@ pub(super) fn search_file_ndjson_with_searcher(
             })?;
         }
     }
-
-    Ok(FileSearchResult {
-        match_count: matches.len(),
-        matches,
-        binary_detected,
-        binary_match_detected,
-        binary_byte_offset,
-    })
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -231,6 +294,7 @@ pub(super) fn native_match_from_sink(
         path: path.to_path_buf(),
         line_number: mat.line_number(),
         raw,
+        is_context: false,
     }
 }
 
@@ -241,7 +305,17 @@ pub(super) fn emit_json_matches(config: &NativeSearchConfig, stats: &SearchStats
         config.sidecar_used,
     );
     let mut match_counts_by_file: BTreeMap<String, usize> = BTreeMap::new();
+    let mut seen_lines_by_file: std::collections::HashSet<(&Path, Option<u64>)> =
+        std::collections::HashSet::new();
     for matched in &stats.matches {
+        if matched.is_context {
+            continue;
+        }
+        if matched.line_number.is_some()
+            && !seen_lines_by_file.insert((matched.path.as_path(), matched.line_number))
+        {
+            continue;
+        }
         let path = matched.path.to_string_lossy().into_owned();
         *match_counts_by_file.entry(path).or_insert(0) += 1;
     }
@@ -339,6 +413,7 @@ pub(super) fn append_ndjson_match_bytes(
         line,
         text,
         bytes: text_bytes,
+        kind: matched.is_context.then_some("context"),
     };
 
     let mut encoded = serde_json::to_vec(&payload)?;
@@ -354,6 +429,7 @@ pub(super) fn native_match_to_json(matched: &NativeSearchMatch) -> Result<Native
         line: native_match_line_number(matched)?,
         text: text.map(str::to_string),
         bytes,
+        kind: matched.is_context.then_some("context"),
     })
 }
 
@@ -399,6 +475,7 @@ fn render_stdin_match(
         path: stdin_path.to_path_buf(),
         line_number: Some(line_number),
         raw: rendered_bytes,
+        is_context: false,
     })
 }
 
@@ -513,40 +590,40 @@ pub(super) fn search_stdin_reader<R: io::Read>(
 
     if config.json || config.quiet || config.ndjson {
         let mut searcher = build_searcher(config, true);
-        let mut matches = Vec::new();
-        let mut sink = BinaryAwareSink::new(Bytes(|line_number, line| {
-            matches.push(render_stdin_match(
-                config,
-                matcher,
-                stdin_path,
-                line_number,
-                line,
-            )?);
-            Ok(!config.quiet)
-        }));
+        let stop_on_first_match = config.quiet && !config.json && !config.ndjson;
+        let mut sink = BinaryAwareSink::new(StructuredCollectSink::new(
+            config,
+            matcher,
+            stdin_path.to_path_buf(),
+            stop_on_first_match,
+        ));
         searcher
             .search_reader(matcher, &mut capturing_reader, &mut sink)
             .context("native search failed for <stdin>")?;
         let binary_detected = sink.saw_binary();
         let binary_byte_offset = sink.binary_byte_offset();
+        let inner = sink.into_inner();
         let binary_match_detected = stdin_binary_match_detected(
             config,
             matcher,
             capturing_reader,
             binary_detected,
-            matches.len(),
+            inner.match_count,
         )?;
-        if binary_detected {
-            matches.clear();
-        } else if config.ndjson {
-            let search_path = display_search_path_for_config(config);
-            for matched in &matches {
-                emit_ndjson_match(config, &search_path, matched)
-                    .context("failed to write native NDJSON output for <stdin>")?;
+        let (matches, match_count) = if binary_detected {
+            (Vec::new(), 0)
+        } else {
+            if config.ndjson {
+                let search_path = display_search_path_for_config(config);
+                for matched in &inner.matches {
+                    emit_ndjson_match(config, &search_path, matched)
+                        .context("failed to write native NDJSON output for <stdin>")?;
+                }
             }
-        }
+            (inner.matches, inner.match_count)
+        };
         return Ok(FileSearchResult {
-            match_count: matches.len(),
+            match_count,
             matches,
             binary_detected,
             binary_match_detected,
@@ -575,7 +652,7 @@ pub(super) fn search_stdin_reader<R: io::Read>(
                 config
                     .output_target
                     .write_all(&pending_output)
-                    .map_err(sink_io_error)?;
+                    .map_err(|err| io::Error::other(err.to_string()))?;
                 pending_output.clear();
             }
             match_count = match_count.saturating_add(1);

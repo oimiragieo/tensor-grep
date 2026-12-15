@@ -1204,6 +1204,86 @@ fn test_c3_f1_cli_index_search_matches_after_metadata_preserving_swap() {
 }
 
 #[test]
+fn test_c5_f10_cli_nested_index_search_matches_after_metadata_preserving_swap() {
+    let dir = tempdir().unwrap();
+    let nested_dir = dir.path().join("src");
+    fs::create_dir_all(&nested_dir).unwrap();
+    let x_path = nested_dir.join("x.txt");
+    fs::write(&x_path, "alpha\n").unwrap();
+    let orig_mtime = fs::metadata(&x_path).unwrap().modified().unwrap();
+
+    let build = tg()
+        .arg("search")
+        .arg("--index")
+        .arg("-F")
+        .arg("alpha")
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "initial build failed: stderr={}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    assert!(String::from_utf8_lossy(&build.stdout).contains("alpha"));
+
+    // Same-size + preserved-mtime replacement on nested file.
+    fs::write(&x_path, "bravo\n").unwrap();
+    let file = fs::OpenOptions::new().write(true).open(&x_path).unwrap();
+    file.set_times(fs::FileTimes::new().set_modified(orig_mtime))
+        .unwrap();
+    drop(file);
+
+    let query1 = tg()
+        .arg("search")
+        .arg("--index")
+        .arg("-F")
+        .arg("bravo")
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        query1.status.success(),
+        "first post-swap nested search must exit 0: stderr={} stdout={}",
+        String::from_utf8_lossy(&query1.stderr),
+        String::from_utf8_lossy(&query1.stdout)
+    );
+    assert!(String::from_utf8_lossy(&query1.stdout).contains("bravo"));
+
+    let query2 = tg()
+        .arg("search")
+        .arg("--index")
+        .arg("-F")
+        .arg("bravo")
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        query2.status.success(),
+        "warm post-swap nested search must exit 0: stderr={} stdout={}",
+        String::from_utf8_lossy(&query2.stderr),
+        String::from_utf8_lossy(&query2.stdout)
+    );
+    assert!(String::from_utf8_lossy(&query2.stdout).contains("bravo"));
+
+    let old_query = tg()
+        .arg("search")
+        .arg("--index")
+        .arg("-F")
+        .arg("alpha")
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        old_query.status.code(),
+        Some(1),
+        "stale nested alpha must exit 1: stdout={} stderr={}",
+        String::from_utf8_lossy(&old_query.stdout),
+        String::from_utf8_lossy(&old_query.stderr)
+    );
+}
+
+#[test]
 fn test_c3_f2_cli_warm_index_matches_cold_search_after_ignore_update() {
     let dir = tempdir().unwrap();
     let ignore_path = dir.path().join(".ignore");
