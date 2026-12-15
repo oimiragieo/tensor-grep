@@ -524,14 +524,34 @@ def publish_restored_symlink(
             temp_identity = (temp_info.st_dev, temp_info.st_ino)
             if on_new_file_identity is not None:
                 on_new_file_identity(_PublishedSymlinkIdentity(temp_identity))
-            _verify_ready()
+
+            def _verify_temp_and_ready() -> None:
+                _verify_ready()
+                cur_temp = (
+                    os.stat(temp_name, dir_fd=parent_fd, follow_symlinks=False)
+                    if parent_fd is not None
+                    else temp_path.lstat()
+                )
+                cur_link = (
+                    os.readlink(temp_name, dir_fd=parent_fd)
+                    if parent_fd is not None
+                    else os.readlink(temp_path)
+                )
+                if (
+                    not stat.S_ISLNK(cur_temp.st_mode)
+                    or (cur_temp.st_dev, cur_temp.st_ino) != temp_identity
+                    or cur_link != link_target
+                ):
+                    raise OSError(f"temporary symlink identity changed before publish: {temp_path}")
+
+            _verify_temp_and_ready()
             if parent_fd is not None:
                 os.replace(temp_name, path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
                 published = True
                 os.fsync(parent_fd)
             else:
                 try:
-                    replace_with_retry(temp_path, path, precheck=_verify_ready)
+                    replace_with_retry(temp_path, path, precheck=_verify_temp_and_ready)
                 except PermissionError:
                     current = _leaf_lstat()
                     if not stat.S_ISLNK(current.st_mode):
@@ -545,6 +565,18 @@ def publish_restored_symlink(
                     )
                     replace_with_retry(temp_path, path, precheck=_verify_absent)
                 published = True
+            published_info = _leaf_lstat()
+            published_link = (
+                os.readlink(path.name, dir_fd=parent_fd)
+                if parent_fd is not None
+                else os.readlink(path)
+            )
+            if (
+                not stat.S_ISLNK(published_info.st_mode)
+                or (published_info.st_dev, published_info.st_ino) != temp_identity
+                or published_link != link_target
+            ):
+                raise OSError(f"published symlink identity mismatch: {path}")
             if on_publication is not None:
                 on_publication()
         except BaseException as exc:
