@@ -1,12 +1,13 @@
 #![allow(unused_imports, dead_code)]
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, UNIX_EPOCH};
 use tempfile::{tempdir, TempDir};
-use tensor_grep_rs::backend_ast::{AstBackend, BatchRewriteRule};
+use tensor_grep_rs::backend_ast::{AstBackend, BatchRewriteRule, RewriteEdit, RewritePlan};
 #[path = "common/ast_rewrite_helpers.rs"]
 mod common;
 use common::*;
@@ -1200,4 +1201,161 @@ fn test_tg_run_apply_checkpoint_for_file_inside_git_repo_stays_file_scoped() {
     assert_eq!(metadata["scope"], "file");
     assert_eq!(metadata["entries"].as_object().unwrap().len(), 1);
     assert!(metadata["entries"].get("fixture.py").is_some());
+}
+
+#[test]
+fn test_c5_f12_generate_diff_preserves_final_newline_and_no_newline_markers() {
+    let backend = AstBackend::new();
+
+    // 1. Newline-only change: "foo()" -> "foo()\n"
+    let (_dir1, file1) = write_source_file("py", "foo()");
+    let plan1 = backend
+        .plan_rewrites("foo()", "foo()\n", "python", file1.to_str().unwrap())
+        .unwrap();
+    assert_eq!(plan1.edits.len(), 1);
+    let diff1 = plan1.generate_diff().unwrap();
+    assert!(
+        diff1.contains("@@ -1,1 +1,1 @@\n-foo()\n\\ No newline at end of file\n+foo()\n"),
+        "expected unified diff hunk for newline-only change, got:\n{diff1}"
+    );
+    assert!(
+        !diff1.ends_with("\\ No newline at end of file\n"),
+        "new file has trailing newline so +foo() must not have marker:\n{diff1}"
+    );
+
+    // 2. Substantive edit on file without final newline: "foo()" -> "bar()"
+    let (_dir2, file2) = write_source_file("py", "foo()");
+    let plan2 = backend
+        .plan_rewrites("foo()", "bar()", "python", file2.to_str().unwrap())
+        .unwrap();
+    assert_eq!(plan2.edits.len(), 1);
+    let diff2 = plan2.generate_diff().unwrap();
+    assert!(
+        diff2.contains(
+            "@@ -1,1 +1,1 @@\n-foo()\n\\ No newline at end of file\n+bar()\n\\ No newline at end of file\n"
+        ),
+        "expected no-newline markers on both sides, got:\n{diff2}"
+    );
+
+    // 3. Positive control: normal newline-terminated file emits no marker
+    let (_dir3, file3) = write_source_file("py", "foo()\n");
+    let plan3 = backend
+        .plan_rewrites("foo()", "bar()", "python", file3.to_str().unwrap())
+        .unwrap();
+    assert_eq!(plan3.edits.len(), 1);
+    let diff3 = plan3.generate_diff().unwrap();
+    assert!(
+        !diff3.contains("\\ No newline at end of file"),
+        "normal newline-terminated diff must not contain marker:\n{diff3}"
+    );
+    assert!(diff3.contains("-foo()\n+bar()\n"), "diff3={diff3}");
+}
+
+#[test]
+fn test_c5_f12_generate_diff_preserves_crlf_and_zero_length_hunk_ranges() {
+    let backend = AstBackend::new();
+
+    // 1. CRLF-vs-LF-only change: "foo()\r\n" -> "foo()\n" must emit a hunk preserving `\r`.
+    let (_dir1, file1) = write_source_file("py", "foo()\r\n");
+    let plan1 = RewritePlan {
+        version: 1,
+        routing_backend: "AstBackend",
+        routing_reason: "ast-native",
+        sidecar_used: false,
+        pattern: "foo()".to_string(),
+        replacement: "foo()".to_string(),
+        lang: "python".to_string(),
+        total_files_scanned: 1,
+        total_edits: 1,
+        edits: vec![RewriteEdit {
+            id: "e1".to_string(),
+            file: file1,
+            planned_mtime_ns: 0,
+            planned_file_sha256: None,
+            line: 1,
+            byte_range: 0..7,
+            original_text: "foo()\r\n".to_string(),
+            replacement_text: "foo()\n".to_string(),
+            metavar_env: HashMap::new(),
+        }],
+        rejected_overlaps: Vec::new(),
+    };
+    let diff1 = plan1.generate_diff().unwrap();
+    assert!(
+        diff1.contains("@@ -1,1 +1,1 @@\n-foo()\r\n+foo()\n"),
+        "expected CRLF vs LF hunk preserving \\r, got:\n{diff1:?}"
+    );
+
+    // 2. Substantive edit in a CRLF file preserves `\r` on context, removal, and addition lines.
+    let (_dir2, file2) = write_source_file("py", "ctx()\r\nfoo()\r\n");
+    let plan2 = backend
+        .plan_rewrites("foo()", "bar()", "python", file2.to_str().unwrap())
+        .unwrap();
+    let diff2 = plan2.generate_diff().unwrap();
+    assert!(
+        diff2.contains("@@ -1,2 +1,2 @@\n ctx()\r\n-foo()\r\n+bar()\r\n"),
+        "expected CRLF context/removal/addition lines to preserve \\r, got:\n{diff2:?}"
+    );
+
+    // 3. Delete-to-empty: "foo()\n" -> "" uses +0,0.
+    let (_dir3, file3) = write_source_file("py", "foo()\n");
+    let plan3 = RewritePlan {
+        version: 1,
+        routing_backend: "AstBackend",
+        routing_reason: "ast-native",
+        sidecar_used: false,
+        pattern: "foo()".to_string(),
+        replacement: "".to_string(),
+        lang: "python".to_string(),
+        total_files_scanned: 1,
+        total_edits: 1,
+        edits: vec![RewriteEdit {
+            id: "e3".to_string(),
+            file: file3,
+            planned_mtime_ns: 0,
+            planned_file_sha256: None,
+            line: 1,
+            byte_range: 0..6,
+            original_text: "foo()\n".to_string(),
+            replacement_text: "".to_string(),
+            metavar_env: HashMap::new(),
+        }],
+        rejected_overlaps: Vec::new(),
+    };
+    let diff3 = plan3.generate_diff().unwrap();
+    assert!(
+        diff3.contains("@@ -1,1 +0,0 @@\n-foo()\n"),
+        "expected delete-to-empty hunk with +0,0, got:\n{diff3}"
+    );
+
+    // 4. Empty-to-content: "" -> "foo()\n" uses -0,0.
+    let (_dir4, file4) = write_source_file("py", "");
+    let plan4 = RewritePlan {
+        version: 1,
+        routing_backend: "AstBackend",
+        routing_reason: "ast-native",
+        sidecar_used: false,
+        pattern: "".to_string(),
+        replacement: "foo()\n".to_string(),
+        lang: "python".to_string(),
+        total_files_scanned: 1,
+        total_edits: 1,
+        edits: vec![RewriteEdit {
+            id: "e4".to_string(),
+            file: file4,
+            planned_mtime_ns: 0,
+            planned_file_sha256: None,
+            line: 1,
+            byte_range: 0..0,
+            original_text: "".to_string(),
+            replacement_text: "foo()\n".to_string(),
+            metavar_env: HashMap::new(),
+        }],
+        rejected_overlaps: Vec::new(),
+    };
+    let diff4 = plan4.generate_diff().unwrap();
+    assert!(
+        diff4.contains("@@ -0,0 +1,1 @@\n+foo()\n"),
+        "expected empty-to-content hunk with -0,0, got:\n{diff4}"
+    );
 }

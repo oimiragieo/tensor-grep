@@ -1760,3 +1760,149 @@ def test_probe_backend_uses_an_os_temp_file_and_always_removes_it(exc_type):
         or os.path.dirname(seen[0]) == tempfile.gettempdir()
     )
     assert not os.path.exists(seen[0])
+
+
+def _setup_ranked_cross_file_corpus(tmp_path):
+    a_lines = ["needle " * 8] + ["spacer"] * 24 + ["pad " * 10] * 5
+    a_lines.append("needle " + ("pad " * 40))
+    a_lines.extend(["pad " * 10] * 4)
+    b_lines = ["pad " * 5, "pad " * 5, "needle needle"] + ["pad " * 5] * 7
+    (tmp_path / "a.py").write_text("\n".join(a_lines) + "\n", encoding="utf-8")
+    (tmp_path / "b.py").write_text("\n".join(b_lines) + "\n", encoding="utf-8")
+    return [
+        MatchLine(line_number=1, text=a_lines[0], file="a.py"),
+        MatchLine(line_number=31, text=a_lines[30], file="a.py"),
+        MatchLine(line_number=3, text="needle needle", file="b.py"),
+    ]
+
+
+def test_tg_search_rank_preserves_global_order_across_files_before_max_results(
+    tmp_path, monkeypatch
+):
+    from tensor_grep.backends.ripgrep_backend import RipgrepBackend
+    from tensor_grep.cli import mcp_server
+    from tensor_grep.core.reranker import rerank_by_bm25
+
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    raw_matches = _setup_ranked_cross_file_corpus(tmp_path)
+    base_result = SearchResult(
+        matches=raw_matches,
+        matched_file_paths=["a.py", "b.py"],
+        total_files=2,
+        total_matches=3,
+        routing_backend="RipgrepBackend",
+        routing_reason="rg_json",
+    )
+    # Prove BM25 actually ranks a.py:1 > b.py:3 > a.py:31 on this fixture.
+    bm25_order = rerank_by_bm25(base_result, "needle", ["a.py", "b.py"])
+    assert [(m.file, m.line_number) for m in bm25_order.matches] == [
+        ("a.py", 1),
+        ("b.py", 3),
+        ("a.py", 31),
+    ]
+
+    backend = RipgrepBackend()
+    backend.search = MagicMock(return_value=base_result)
+    with (
+        patch("tensor_grep.cli.mcp_server.Pipeline") as mock_pipeline,
+        patch("tensor_grep.cli.mcp_server.DirectoryScanner") as mock_scanner,
+    ):
+        pipeline = mock_pipeline.return_value
+        pipeline.get_backend.return_value = backend
+        pipeline.selected_backend_name = "RipgrepBackend"
+        pipeline.selected_backend_reason = "rg_json"
+        pipeline.selected_gpu_device_ids = []
+        pipeline.selected_gpu_chunk_plan_mb = []
+        mock_scanner.return_value.walk.return_value = ["a.py", "b.py"]
+
+        top2 = json.loads(mcp_server.tg_search("needle", str(tmp_path), rank=True, max_results=2))
+        top3 = json.loads(mcp_server.tg_search("needle", str(tmp_path), rank=True, max_results=3))
+        max_files_1 = json.loads(
+            mcp_server.tg_search("needle", str(tmp_path), rank=True, max_files=1, max_results=2)
+        )
+        unranked = json.loads(
+            mcp_server.tg_search("needle", str(tmp_path), rank=False, max_results=2)
+        )
+        plain_top2 = mcp_server.tg_search(
+            "needle", str(tmp_path), rank=True, max_results=2, structured_json=False
+        )
+
+    assert [(m["file"], m["line_number"]) for m in top2["matches"]] == [("a.py", 1), ("b.py", 3)]
+    assert "a.py:" in plain_top2
+    assert "b.py:" in plain_top2
+    assert "  1:" in plain_top2
+    assert "  3:" in plain_top2
+    assert "  31:" not in plain_top2
+    assert top2["rendered_match_count"] == 2
+    assert top2["rendered_file_count"] == 2
+    assert top2["omitted_matches"] == 1
+    assert top2["omitted_files"] == 0
+    assert top2["truncated"] is True
+
+    assert [(m["file"], m["line_number"]) for m in top3["matches"]] == [
+        ("a.py", 1),
+        ("b.py", 3),
+        ("a.py", 31),
+    ]
+    assert [(m["file"], m["line_number"]) for m in max_files_1["matches"]] == [
+        ("a.py", 1),
+        ("a.py", 31),
+    ]
+    assert max_files_1["rendered_file_count"] == 1
+    assert max_files_1["omitted_files"] == 1
+    assert [(m["file"], m["line_number"]) for m in unranked["matches"]] == [
+        ("a.py", 1),
+        ("a.py", 31),
+    ]
+
+
+def test_tg_search_semantic_preserves_global_order_before_max_results(tmp_path, monkeypatch):
+    from tensor_grep.backends.ripgrep_backend import RipgrepBackend
+    from tensor_grep.cli import mcp_server
+
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "a.py").write_text("needle\n", encoding="utf-8")
+    (tmp_path / "b.py").write_text("needle\n", encoding="utf-8")
+
+    raw_result = SearchResult(
+        matches=[
+            MatchLine(line_number=1, text="needle", file="a.py"),
+            MatchLine(line_number=31, text="needle", file="a.py"),
+            MatchLine(line_number=3, text="needle", file="b.py"),
+        ],
+        matched_file_paths=["a.py", "b.py"],
+        total_files=2,
+        total_matches=3,
+    )
+    reranked_result = SearchResult(
+        matches=[
+            MatchLine(line_number=1, text="needle", file="a.py"),
+            MatchLine(line_number=3, text="needle", file="b.py"),
+            MatchLine(line_number=31, text="needle", file="a.py"),
+        ],
+        matched_file_paths=["a.py", "b.py"],
+        total_files=2,
+        total_matches=3,
+    )
+    backend = RipgrepBackend()
+    backend.search = MagicMock(return_value=raw_result)
+    with (
+        patch("tensor_grep.cli.mcp_server.Pipeline") as mock_pipeline,
+        patch("tensor_grep.cli.mcp_server.DirectoryScanner") as mock_scanner,
+        patch("tensor_grep.cli.mcp_server._apply_semantic_rerank", return_value=reranked_result),
+    ):
+        pipeline = mock_pipeline.return_value
+        pipeline.get_backend.return_value = backend
+        pipeline.selected_backend_name = "RipgrepBackend"
+        pipeline.selected_backend_reason = "rg_json"
+        pipeline.selected_gpu_device_ids = []
+        pipeline.selected_gpu_chunk_plan_mb = []
+        mock_scanner.return_value.walk.return_value = ["a.py", "b.py"]
+
+        out = json.loads(
+            mcp_server.tg_search("needle", str(tmp_path), semantic=True, max_results=2)
+        )
+
+    assert [(m["file"], m["line_number"]) for m in out["matches"]] == [("a.py", 1), ("b.py", 3)]

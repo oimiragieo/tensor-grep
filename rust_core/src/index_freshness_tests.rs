@@ -737,3 +737,80 @@ fn test_c3_f1_oversized_file_shrinking_before_stream_extracts_postings() {
 
     assert_eq!(idx.search("shrunk_needle", false, true).unwrap().len(), 1);
 }
+
+#[test]
+fn test_c5_f10_nested_metadata_preserving_swap_invalidates_binary_and_mmap() {
+    let dir = tempdir().unwrap();
+    let nested_dir = dir.path().join("src");
+    fs::create_dir_all(&nested_dir).unwrap();
+    let target = nested_dir.join("x.txt");
+    let keep = nested_dir.join("keep.txt");
+    fs::write(&target, "alpha\n").unwrap();
+    fs::write(&keep, "steady\n").unwrap();
+    let orig_mtime = fs::metadata(&target).unwrap().modified().unwrap();
+
+    let index_path = dir.path().join(".tg_index");
+    let mmap_path = mmap_index_path(&index_path);
+    let idx = TrigramIndex::build(dir.path()).unwrap();
+    idx.save(&index_path).unwrap();
+    let anchored_dir = ensure_dir_anchored(dir.path()).unwrap();
+    MmapIndex::save_from_trigram_index_anchored(
+        &idx,
+        &anchored_dir,
+        mmap_path.file_name().unwrap(),
+    )
+    .unwrap();
+
+    // Same-size, restored-mtime replacement in a nested directory.
+    fs::write(&target, "bravo\n").unwrap();
+    set_modified_time(&target, orig_mtime);
+
+    let loaded_idx = TrigramIndex::load(&index_path).unwrap();
+    let loaded_mmap = MmapIndex::open_confined(&mmap_path).unwrap();
+    assert!(
+        loaded_idx.staleness_reason(false).is_some(),
+        "nested same-size/same-mtime replacement must invalidate TrigramIndex"
+    );
+    assert!(
+        loaded_mmap.staleness_reason(false).is_some(),
+        "nested same-size/same-mtime replacement must invalidate MmapIndex"
+    );
+
+    let update = loaded_idx
+        .rebuild_incremental_with_options(dir.path(), false)
+        .unwrap();
+    assert_eq!(update.stats.modified_files, 1);
+    assert_eq!(update.stats.reused_files, 1);
+
+    update.index.save(&index_path).unwrap();
+    MmapIndex::save_from_trigram_index_anchored(
+        &update.index,
+        &anchored_dir,
+        mmap_path.file_name().unwrap(),
+    )
+    .unwrap();
+
+    let reloaded_idx = TrigramIndex::load(&index_path).unwrap();
+    let reloaded_mmap = MmapIndex::open_confined(&mmap_path).unwrap();
+    assert!(reloaded_idx.staleness_reason(false).is_none());
+    assert!(reloaded_mmap.staleness_reason(false).is_none());
+
+    let bravo_idx = reloaded_idx.search("bravo", false, true).unwrap();
+    assert_eq!(bravo_idx.len(), 1);
+    assert!(bravo_idx[0].file.ends_with("x.txt"));
+
+    let (bravo_mmap, _) = reloaded_mmap
+        .search_with_binary_matches("bravo", false, true)
+        .unwrap();
+    assert_eq!(bravo_mmap.len(), 1);
+    assert!(bravo_mmap[0].file.ends_with("x.txt"));
+
+    assert!(reloaded_idx
+        .search("alpha", false, true)
+        .unwrap()
+        .is_empty());
+    let (alpha_mmap, _) = reloaded_mmap
+        .search_with_binary_matches("alpha", false, true)
+        .unwrap();
+    assert!(alpha_mmap.is_empty());
+}

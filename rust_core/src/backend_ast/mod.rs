@@ -223,7 +223,46 @@ impl BatchRewritePlan {
     }
 }
 
-fn emit_unified_hunks(old: &[&str], new: &[&str], context: usize, out: &mut String) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DiffLine<'a> {
+    text: &'a str,
+    has_newline: bool,
+}
+
+fn split_diff_lines(source: &str) -> Vec<DiffLine<'_>> {
+    source
+        .split_inclusive('\n')
+        .map(|piece| {
+            if let Some(without_lf) = piece.strip_suffix('\n') {
+                DiffLine {
+                    text: without_lf,
+                    has_newline: true,
+                }
+            } else {
+                DiffLine {
+                    text: piece,
+                    has_newline: false,
+                }
+            }
+        })
+        .collect()
+}
+
+fn push_diff_line(out: &mut String, prefix: char, line: DiffLine<'_>) {
+    out.push(prefix);
+    out.push_str(line.text);
+    out.push('\n');
+    if !line.has_newline {
+        out.push_str("\\ No newline at end of file\n");
+    }
+}
+
+fn emit_unified_hunks(
+    old: &[DiffLine<'_>],
+    new: &[DiffLine<'_>],
+    context: usize,
+    out: &mut String,
+) {
     let mut i = 0;
     let mut j = 0;
 
@@ -237,14 +276,14 @@ fn emit_unified_hunks(old: &[&str], new: &[&str], context: usize, out: &mut Stri
         let hunk_start_i = i.saturating_sub(context);
         let hunk_start_j = j.saturating_sub(context);
 
-        let mut hunk_old: Vec<(char, &str)> = Vec::new();
-        let mut hunk_new: Vec<(char, &str)> = Vec::new();
+        let mut hunk_old: Vec<(char, DiffLine<'_>)> = Vec::new();
+        let mut hunk_new: Vec<(char, DiffLine<'_>)> = Vec::new();
 
         for line in &old[hunk_start_i..i] {
-            hunk_old.push((' ', line));
+            hunk_old.push((' ', *line));
         }
         for line in &new[hunk_start_j..j] {
-            hunk_new.push((' ', line));
+            hunk_new.push((' ', *line));
         }
 
         while i < old.len() || j < new.len() {
@@ -274,11 +313,11 @@ fn emit_unified_hunks(old: &[&str], new: &[&str], context: usize, out: &mut Stri
                 i += trailing;
                 j += trailing;
             } else {
-                if i < old.len() && (j >= new.len() || old[i] != *new.get(j).unwrap_or(&"")) {
+                if i < old.len() && (j >= new.len() || Some(&old[i]) != new.get(j)) {
                     hunk_old.push(('-', old[i]));
                     i += 1;
                 }
-                if j < new.len() && (i >= old.len() || new[j] != *old.get(i).unwrap_or(&"")) {
+                if j < new.len() && (i >= old.len() || Some(&new[j]) != old.get(i)) {
                     hunk_new.push(('+', new[j]));
                     j += 1;
                 }
@@ -287,12 +326,19 @@ fn emit_unified_hunks(old: &[&str], new: &[&str], context: usize, out: &mut Stri
 
         let old_count = hunk_old.len();
         let new_count = hunk_new.len();
+        let old_start = if old_count == 0 {
+            hunk_start_i
+        } else {
+            hunk_start_i + 1
+        };
+        let new_start = if new_count == 0 {
+            hunk_start_j
+        } else {
+            hunk_start_j + 1
+        };
         out.push_str(&format!(
             "@@ -{},{} +{},{} @@\n",
-            hunk_start_i + 1,
-            old_count,
-            hunk_start_j + 1,
-            new_count,
+            old_start, old_count, new_start, new_count,
         ));
 
         let mut oi = 0;
@@ -304,16 +350,16 @@ fn emit_unified_hunks(old: &[&str], new: &[&str], context: usize, out: &mut Stri
                 && hunk_new[ni].0 == ' '
                 && hunk_old[oi].1 == hunk_new[ni].1
             {
-                out.push_str(&format!(" {}\n", hunk_old[oi].1));
+                push_diff_line(out, ' ', hunk_old[oi].1);
                 oi += 1;
                 ni += 1;
             } else {
                 while oi < hunk_old.len() && hunk_old[oi].0 == '-' {
-                    out.push_str(&format!("-{}\n", hunk_old[oi].1));
+                    push_diff_line(out, '-', hunk_old[oi].1);
                     oi += 1;
                 }
                 while ni < hunk_new.len() && hunk_new[ni].0 == '+' {
-                    out.push_str(&format!("+{}\n", hunk_new[ni].1));
+                    push_diff_line(out, '+', hunk_new[ni].1);
                     ni += 1;
                 }
                 if oi < hunk_old.len() && hunk_old[oi].0 == ' ' {

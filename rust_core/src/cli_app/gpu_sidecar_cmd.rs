@@ -1052,51 +1052,7 @@ pub(crate) fn format_gpu_sidecar_result_output(
     stdout: &str,
     exit_code: i32,
 ) -> anyhow::Result<(String, i32)> {
-    if (exit_code == 0 || exit_code == 2) && !stdout.trim().is_empty() {
-        if params.ndjson {
-            let (lines, is_incomplete) = render_gpu_sidecar_ndjson_lines(
-                RoutingDecision::gpu_sidecar(),
-                params.query,
-                params.path,
-                params.gpu_device_ids,
-                stdout,
-                params.path_was_implicit,
-                exit_code == 2,
-            )?;
-            let formatted = format!("{}\n", lines.join("\n"));
-            let effective_exit = if is_incomplete || exit_code == 2 {
-                2
-            } else {
-                0
-            };
-            return Ok((formatted, effective_exit));
-        }
-        if params.json {
-            let mut normalized = normalize_gpu_sidecar_json(
-                stdout,
-                params.gpu_device_ids,
-                params.path_was_implicit,
-            )?;
-            if exit_code == 2
-                && normalized.get("result_incomplete") != Some(&serde_json::Value::Bool(true))
-            {
-                normalized["result_incomplete"] = serde_json::json!(true);
-            }
-            let effective_exit = if normalized.get("result_incomplete")
-                == Some(&serde_json::Value::Bool(true))
-                || exit_code == 2
-            {
-                2
-            } else {
-                0
-            };
-            return Ok((
-                format!("{}\n", serde_json::to_string_pretty(&normalized)?),
-                effective_exit,
-            ));
-        }
-    }
-    Ok((stdout.to_string(), exit_code))
+    format_gpu_sidecar_structured_output(params, stdout, exit_code)
 }
 
 pub(crate) fn handle_gpu_sidecar_search(params: GpuSearchParams) -> anyhow::Result<()> {
@@ -1116,7 +1072,11 @@ pub(crate) fn handle_gpu_sidecar_search(params: GpuSearchParams) -> anyhow::Resu
                     let warning = format!("native GPU unavailable: {reason}");
                     return handle_gpu_unavailable_cpu_fallback(params, &warning);
                 }
+                let genuine_no_match = result.exit_code == 1 && result.stderr.trim().is_empty();
                 if result.stdout.trim().is_empty() {
+                    if genuine_no_match && !params.json && !params.ndjson {
+                        std::process::exit(1);
+                    }
                     search_error::exit_gpu_sidecar_error_if_structured(
                         params.json,
                         params.ndjson,
@@ -1124,25 +1084,33 @@ pub(crate) fn handle_gpu_sidecar_search(params: GpuSearchParams) -> anyhow::Resu
                         Some(result.exit_code),
                     );
                 }
-                if result.exit_code == 2 && (params.ndjson || params.json) {
+                if (result.exit_code == 2 || genuine_no_match) && (params.ndjson || params.json) {
                     match format_gpu_sidecar_result_output(
                         &params,
                         &result.stdout,
                         result.exit_code,
                     ) {
-                        Ok((formatted_stdout, _)) => {
+                        Ok((formatted_stdout, effective_exit)) => {
                             print!("{}", formatted_stdout);
                             if !result.stderr.is_empty() {
                                 eprint!("{}", result.stderr);
                             }
-                            std::process::exit(2);
+                            std::process::exit(if result.exit_code == 2 {
+                                2
+                            } else {
+                                effective_exit
+                            });
                         }
                         Err(_) => {
                             search_error::exit_gpu_sidecar_error_if_structured(
                                 params.json,
                                 params.ndjson,
                                 &result.stderr,
-                                Some(2),
+                                Some(if genuine_no_match {
+                                    2
+                                } else {
+                                    result.exit_code
+                                }),
                             );
                         }
                     }
@@ -1153,7 +1121,7 @@ pub(crate) fn handle_gpu_sidecar_search(params: GpuSearchParams) -> anyhow::Resu
                 if !result.stderr.is_empty() {
                     eprint!("{}", result.stderr);
                 }
-                std::process::exit(result.exit_code.max(1));
+                std::process::exit(if genuine_no_match { 1 } else { 2 });
             }
             if result.stdout.trim().is_empty() {
                 let msg = if result.stderr.trim().is_empty() {

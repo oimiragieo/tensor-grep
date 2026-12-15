@@ -303,6 +303,7 @@ fn one_match() -> Vec<NativeSearchMatch> {
         path: PathBuf::from("a.rs"),
         line_number: Some(1),
         raw: b"needle".to_vec(),
+        is_context: false,
     }]
 }
 
@@ -458,6 +459,7 @@ fn search_stats_is_empty_covers_every_countable_field() {
                 path: PathBuf::from("a.rs"),
                 line_number: Some(1),
                 raw: b"hit".to_vec(),
+                is_context: false,
             })
         }),
     ];

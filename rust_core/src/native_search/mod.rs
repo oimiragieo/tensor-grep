@@ -61,6 +61,8 @@ pub struct NativeSearchMatch {
     /// `native_json_text_fields`, which mirrors real `rg --json`'s own `text`/`bytes`
     /// (base64) protocol for exactly this case.
     pub raw: Vec<u8>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_context: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -660,6 +662,7 @@ impl ParallelWalkWorker {
                     path: path_buf.clone(),
                     line_number: Some(line_number),
                     raw: rendered_bytes,
+                    is_context: false,
                 });
             }
             Ok(true)
@@ -697,62 +700,29 @@ impl ParallelWalkWorker {
     }
 
     fn search_ndjson(&mut self, path: &Path) -> Result<FileSearchResult> {
-        let mut matches = Vec::new();
-        let mut match_count = 0usize;
-        let path_buf = path.to_path_buf();
-        let search_path = self.search_path.clone();
-        let output_buffer = &mut self.output_buffer;
-        let matcher = &self.matcher;
-        let mut sink = BinaryAwareSink::new(Bytes(|line_number, line| {
-            let trimmed_line = strip_native_line_terminator_for_config(&self.config, line);
-            let rendered_bytes = render_native_matched_line_bytes_with_matcher(
-                matcher,
-                self.config.replace.as_deref(),
-                trimmed_line,
-            )
-            .map_err(sink_io_error)?
-            .into_owned();
-            let matched = NativeSearchMatch {
-                path: path_buf.clone(),
-                line_number: Some(line_number),
-                raw: rendered_bytes,
-            };
-            append_ndjson_match_bytes(output_buffer, &self.config, &search_path, &matched)
-                .map_err(sink_io_error)?;
-            match_count = match_count.saturating_add(1);
-            matches.push(matched);
-            Ok(true)
-        }));
-
-        search_opened_path(
-            &mut self.searcher_with_line_numbers,
-            &self.matcher,
-            path,
-            &mut sink,
-            "native NDJSON search failed",
-        )?;
-
-        let binary_detected = sink.saw_binary();
-        let binary_byte_offset = sink.binary_byte_offset();
-        let binary_match_detected = binary_file_matches_pattern_with_config(
+        let result = search_file_collect_matches_with_searcher(
             &self.config,
             &self.matcher,
             path,
-            binary_detected,
+            &mut self.searcher_with_line_numbers,
         )?;
-        if binary_detected {
-            matches.clear();
-            match_count = 0;
-            self.output_buffer.clear();
+        if !result.binary_detected {
+            for matched in &result.matches {
+                append_ndjson_match_bytes(
+                    &mut self.output_buffer,
+                    &self.config,
+                    &self.search_path,
+                    matched,
+                )
+                .with_context(|| {
+                    format!(
+                        "failed to write native NDJSON output for {}",
+                        path.display()
+                    )
+                })?;
+            }
         }
-
-        Ok(FileSearchResult {
-            matches,
-            match_count,
-            binary_detected,
-            binary_match_detected,
-            binary_byte_offset,
-        })
+        Ok(result)
     }
 
     fn search_count(&mut self, path: &Path) -> Result<FileSearchResult> {
@@ -996,6 +966,8 @@ struct NativeJsonMatch {
     text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     bytes: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1023,6 +995,8 @@ struct NativeNdjsonMatch<'a> {
     text: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     bytes: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<&'static str>,
 }
 
 /// Whether retrying through another engine would bypass a failed anchored file open.
