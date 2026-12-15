@@ -1184,9 +1184,14 @@ def test_should_require_ci_release_assets_to_gate_on_semantic_release_released_o
         1,
     )
     ci_workflow = ci_workflow.replace(
-        "    if: needs.release.outputs.released == 'true'",
+        "    if: always() && !cancelled() && needs.release.result == 'success' && needs.release.outputs.released == 'true'",
         "    if: needs.release.outputs.release_version != ''",
-        2,
+        1,
+    )
+    ci_workflow = ci_workflow.replace(
+        "    if: always() && !cancelled() && needs.release.result == 'success' && needs.build-release-native-assets.result == 'success' && needs.build-wheels-pypi.result == 'success' && needs.validate-pypi-artifacts.result == 'success' && needs.release.outputs.released == 'true'",
+        "    if: needs.release.outputs.release_version != ''",
+        1,
     )
 
     errors = module.validate_ci_workflow_content(ci_workflow=ci_workflow)

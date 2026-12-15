@@ -1750,7 +1750,7 @@ jobs:
 
   build-wheels-pypi:
     needs: release
-    if: needs.release.outputs.publish_pypi == 'true'
+    if: always() && !cancelled() && needs.release.result == 'success' && needs.release.outputs.publish_pypi == 'true'
     permissions:
       contents: read
     strategy:
@@ -1764,7 +1764,7 @@ jobs:
 
   build-sdist-pypi:
     needs: release
-    if: needs.release.outputs.publish_pypi == 'true'
+    if: always() && !cancelled() && needs.release.result == 'success' && needs.release.outputs.publish_pypi == 'true'
     permissions:
       contents: read
     uses: ./.github/workflows/build-distribution.yml
@@ -1776,7 +1776,7 @@ jobs:
   validate-pypi-artifacts:
     name: validate-pypi-artifacts
     needs: [release, build-wheels-pypi, build-sdist-pypi]
-    if: needs.release.outputs.publish_pypi == 'true'
+    if: always() && !cancelled() && needs.release.result == 'success' && needs.build-wheels-pypi.result == 'success' && needs.build-sdist-pypi.result == 'success' && needs.release.outputs.publish_pypi == 'true'
     timeout-minutes: 30
     runs-on: ubuntu-latest
     permissions:
@@ -1805,7 +1805,7 @@ jobs:
   build-release-native-assets:
     name: build-release-native-assets (${{ matrix.os }}, ${{ matrix.acceleration }})
     needs: release
-    if: needs.release.outputs.released == 'true'
+    if: always() && !cancelled() && needs.release.result == 'success' && needs.release.outputs.released == 'true'
     timeout-minutes: 60
     runs-on: ${{ matrix.os }}
     permissions:
@@ -1980,7 +1980,7 @@ jobs:
     outputs:
       draft_id: ${{ steps.draft.outputs.id }}
     needs: [release, build-release-native-assets, build-wheels-pypi, validate-pypi-artifacts]
-    if: needs.release.outputs.released == 'true'
+    if: always() && !cancelled() && needs.release.result == 'success' && needs.build-release-native-assets.result == 'success' && needs.build-wheels-pypi.result == 'success' && needs.validate-pypi-artifacts.result == 'success' && needs.release.outputs.released == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -2134,7 +2134,7 @@ jobs:
   publish-pypi:
     name: publish-pypi
     needs: [release, build-wheels-pypi, build-sdist-pypi, validate-pypi-artifacts, publish-github-release-assets]
-    if: needs.release.outputs.publish_pypi == 'true'
+    if: always() && !cancelled() && needs.release.result == 'success' && needs.build-wheels-pypi.result == 'success' && needs.build-sdist-pypi.result == 'success' && needs.validate-pypi-artifacts.result == 'success' && needs.publish-github-release-assets.result == 'success' && needs.release.outputs.publish_pypi == 'true'
     timeout-minutes: 30
     runs-on: ubuntu-latest
     environment:
@@ -2171,7 +2171,7 @@ jobs:
 
   finalize-release:
     needs: [release, publish-pypi, publish-github-release-assets]
-    if: needs.release.outputs.released == 'true'
+    if: always() && !cancelled() && needs.release.result == 'success' && needs.publish-pypi.result == 'success' && needs.publish-github-release-assets.result == 'success' && needs.release.outputs.released == 'true'
     permissions:
       contents: write
     timeout-minutes: 5
@@ -2284,7 +2284,7 @@ jobs:
   release-tag-smoke:
     name: release-tag-smoke
     needs: [release, publish-success-gate]
-    if: needs.release.outputs.released == 'true'
+    if: always() && !cancelled() && needs.release.result == 'success' && needs.publish-success-gate.result == 'success' && needs.release.outputs.released == 'true'
     timeout-minutes: 30
     runs-on: ubuntu-latest
     permissions:

@@ -283,3 +283,33 @@ def test_readiness_validators_use_minimal_script_dependencies() -> None:
         assert actual == [shlex.split(command) for command in commands], (
             f"{job} validators must avoid project builds and preserve arguments"
         )
+
+
+def test_downstream_release_jobs_guard_against_skipped_pr_ancestors() -> None:
+    """Every job downstream of `release` must use explicit `always() && !cancelled()` +
+    per-need `.result == 'success'` checks so skipped PR-only ancestors (e.g. `release-intent`)
+    never cause GitHub Actions' implicit `success()` wrapper to skip publication (run 49425200185).
+    """
+    workflow = yaml.safe_load(Path(".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    downstream_jobs = (
+        "build-wheels-pypi",
+        "build-sdist-pypi",
+        "validate-pypi-artifacts",
+        "build-release-native-assets",
+        "publish-github-release-assets",
+        "publish-pypi",
+        "finalize-release",
+        "release-tag-smoke",
+    )
+    for job_name in downstream_jobs:
+        job = workflow["jobs"][job_name]
+        condition = str(job.get("if", ""))
+        assert condition.startswith("always() && !cancelled() && "), (
+            f"{job_name} must start with `always() && !cancelled() && `: {condition!r}"
+        )
+        needs = job.get("needs", [])
+        needs_list = [needs] if isinstance(needs, str) else list(needs)
+        for dep in needs_list:
+            assert f"needs.{dep}.result == 'success'" in condition, (
+                f"{job_name} must explicitly require needs.{dep}.result == 'success': {condition!r}"
+            )

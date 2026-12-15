@@ -197,7 +197,14 @@ def validate_ci_release_security_contract(*, ci_workflow: str) -> list[str]:
             errors.append(f"CI release publisher `{job_name}` must request `{permission}: write`")
     if permissions != expected_permissions:
         errors.append("CI release publisher must request only its sealed permissions")
-    if publisher.get("if") != "needs.release.outputs.released == 'true'":
+    expected_publisher_if = (
+        "always() && !cancelled() && needs.release.result == 'success' && "
+        "needs.build-release-native-assets.result == 'success' && "
+        "needs.build-wheels-pypi.result == 'success' && "
+        "needs.validate-pypi-artifacts.result == 'success' && "
+        "needs.release.outputs.released == 'true'"
+    )
+    if publisher.get("if") != expected_publisher_if:
         errors.append("CI release publisher must run only for a semantic-release tag")
     if publisher.get("name") != "publish-github-release-assets":
         errors.append("CI release publisher must keep its authoritative job name")
