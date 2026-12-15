@@ -22,6 +22,7 @@ from tensor_grep.cli import mcp_tool_contract as _tool_contract
 from tensor_grep.cli.incompleteness import (
     incomplete_class_fragment as _incomplete_class_fragment,
 )
+from tensor_grep.cli.mcp import ranked_selection as _ranked
 from tensor_grep.cli.mcp.query import (
     _apply_scanner_truncation_to_result,
     _apply_selected_gpu_defaults,
@@ -422,27 +423,16 @@ def tg_ast_search(
                 )
 
             # Group by file
-            by_file: dict[str, list[Any]] = {}
-            for match in all_results.matches:
-                if match.file not in by_file:
-                    by_file[match.file] = []
-                by_file[match.file].append(match)
+            by_file = _ranked.group_matches_by_file(all_results.matches)
 
             if structured_json:
-                rendered_file_limit = 15
-                rendered_result_limit = 150
-                rendered_by_file: dict[str, list[Any]] = {}
-                rendered_match_count = 0
-                for filepath, matches in by_file.items():
-                    if len(rendered_by_file) >= rendered_file_limit:
-                        break
-                    rendered_by_file[filepath] = []
-                    for match in matches:
-                        if rendered_match_count >= rendered_result_limit:
-                            break
-                        rendered_by_file[filepath].append(match)
-                        rendered_match_count += 1
-                rendered_file_count = len(rendered_by_file)
+                rendered_by_file, rendered_match_count, rendered_file_count = (
+                    _bounds._select_bounded_matches(
+                        by_file,
+                        rendered_file_limit=15,
+                        rendered_result_limit=150,
+                    )
+                )
                 omitted_matches = max(0, all_results.total_matches - rendered_match_count)
                 omitted_files = max(0, all_results.total_files - rendered_file_count)
                 payload_matches, byte_cap = _bounds._render_rows(rendered_by_file, all_results)
