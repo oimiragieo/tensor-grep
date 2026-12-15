@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING
 
 from tensor_grep.cli import rg_replacement as _rg_replacement
 from tensor_grep.core.case_semantics import case_regex_flags
+from tensor_grep.core.result import is_context_match
 
 if TYPE_CHECKING:
     from tensor_grep.core.config import SearchConfig
@@ -57,32 +58,39 @@ def _replace_line(match: MatchLine, pattern: str, config: SearchConfig) -> Match
 
 
 def _only_matching_line(match: MatchLine, pattern: str, config: SearchConfig) -> list[MatchLine]:
+    compiled = _regex(pattern, config)
     extracted: list[MatchLine] = []
-    for token in _regex(pattern, config).findall(match.text):
-        if isinstance(token, tuple):
-            token = "".join(token)
-        token_text = str(token)
-        if token_text:
-            extracted.append(replace(match, text=token_text))
+    replacement = config.replace_str
+    for found in compiled.finditer(match.text):
+        raw_span = found.group(0)
+        if not raw_span:
+            continue
+        if replacement is not None:
+            if config.fixed_strings and "$" not in replacement:
+                span_text = replacement
+            else:
+                span_text = _rg_replacement.expand_ripgrep_replacement(replacement, found)
+        else:
+            span_text = raw_span
+        extracted.append(replace(match, text=span_text))
     return extracted
 
 
 def post_process_matches(
     matches: list[MatchLine], pattern: str, config: SearchConfig, only_matching: bool
 ) -> list[MatchLine]:
-    """Lines rg rendered (``rg_kind`` set) pass through; engine lines get main's processing."""
+    """Lines rg rendered (``rg_kind`` set) and context rows pass through; engine lines get main's processing."""
     if not (only_matching or config.replace_str is not None):
         return matches
     out: list[MatchLine] = []
     for match in matches:
-        if match.rg_kind is not None:
+        if match.rg_kind is not None or is_context_match(match):
             out.append(match)
             continue
-        current = match
-        if config.replace_str is not None:
-            current = _replace_line(current, pattern, config)
         if only_matching:
-            out.extend(_only_matching_line(current, pattern, config))
+            out.extend(_only_matching_line(match, pattern, config))
+        elif config.replace_str is not None:
+            out.append(_replace_line(match, pattern, config))
         else:
-            out.append(current)
+            out.append(match)
     return out
