@@ -1950,7 +1950,7 @@ dependencies = [
 
 [[package]]
 name = "tensor_grep_rs"
-version = "2.1.14"
+version = "2.1.15"
 dependencies = [
  "aho-corasick",
  "anyhow",
