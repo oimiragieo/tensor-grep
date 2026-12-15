@@ -11,6 +11,7 @@ from __future__ import annotations
 import functools
 import itertools
 import json
+from collections.abc import Iterable, Sequence
 from typing import Any
 
 from tensor_grep.cli.incompleteness import disclosed_incomplete, unified_incomplete_envelope
@@ -316,21 +317,33 @@ def _cap_counts(rows: list[dict[str, Any]], all_results: Any) -> tuple[int, int,
     )
 
 
-def _render_rows_pass(
-    rendered_by_file: dict[str, list[Any]], *, include_context: bool
+def _render_row_items(
+    items: Iterable[tuple[str, Any]], *, include_context: bool
 ) -> tuple[list[dict[str, Any]], bool]:
     rows: list[dict[str, Any]] = []
     used = 0
-    for filepath, matches in rendered_by_file.items():
-        for match in matches:
-            if not include_context and _is_context_item(match):
-                continue
-            row = _bounded_match_row(filepath, match)
-            used += _rendered_row_bytes(row)
-            if used > _MCP_MATCHES_MAX_BYTES:
-                return rows, True
-            rows.append(row)
+    for filepath, match in items:
+        if not include_context and _is_context_item(match):
+            continue
+        row = _bounded_match_row(filepath, match)
+        used += _rendered_row_bytes(row)
+        if used > _MCP_MATCHES_MAX_BYTES:
+            return rows, True
+        rows.append(row)
     return rows, False
+
+
+def _render_items(
+    items: Sequence[tuple[str, Any]], all_results: Any
+) -> tuple[list[dict[str, Any]], tuple[int, int, int] | None]:
+    """Render selected rows lazily, retrying without context rows when the byte budget trips."""
+    rows, capped = _render_row_items(items, include_context=True)
+    if not capped:
+        return rows, None
+    if any(_is_context_item(match) for _, match in items):
+        actual_rows, _actual_capped = _render_row_items(items, include_context=False)
+        return actual_rows, _cap_counts(actual_rows, all_results)
+    return rows, _cap_counts(rows, all_results)
 
 
 def _render_rows(
@@ -340,16 +353,21 @@ def _render_rows(
     ``_cap_match_rows`` uses) and stopping at the first row that would cross the budget: at most
     ``retained + 1`` render calls, however many matches the caller selected. When context rows are
     present and the budget is exceeded, retry rendering actual matches only so matches survive."""
-    rows, capped = _render_rows_pass(rendered_by_file, include_context=True)
-    if not capped:
-        return rows, None
-    has_context = any(
-        _is_context_item(match) for matches in rendered_by_file.values() for match in matches
+    return _render_items(
+        [(filepath, match) for filepath, matches in rendered_by_file.items() for match in matches],
+        all_results,
     )
-    if has_context:
-        actual_rows, _actual_capped = _render_rows_pass(rendered_by_file, include_context=False)
-        return actual_rows, _cap_counts(actual_rows, all_results)
-    return rows, _cap_counts(rows, all_results)
+
+
+def _render_selected_rows(
+    rendered_by_file: dict[str, list[Any]],
+    ranked_matches: list[Any] | None,
+    all_results: Any,
+) -> tuple[list[dict[str, Any]], tuple[int, int, int] | None]:
+    """Render selected rows; ranked mode emits winning matches in global rank order."""
+    if ranked_matches is None:
+        return _render_rows(rendered_by_file, all_results)
+    return _render_items([(match.file, match) for match in ranked_matches], all_results)
 
 
 def _plain_footer_reserved_bytes(
@@ -649,11 +667,48 @@ def _set_rows(doc: dict[str, Any], rows: list[Any], total_rows: int) -> None:
         doc["incomplete"] = unified_incomplete_envelope(doc)
 
 
+def _citation_match_count(item: Any) -> int:
+    if isinstance(item, dict):
+        start = item.get("start_line")
+        end = item.get("end_line", start)
+        if (
+            isinstance(start, int)
+            and not isinstance(start, bool)
+            and isinstance(end, int)
+            and not isinstance(end, bool)
+            and end >= start >= 1
+        ):
+            return end - start + 1
+    return 1
+
+
+def _set_citations(
+    doc: dict[str, Any],
+    kept: list[Any],
+    dropped: list[Any],
+    initial_omitted: int,
+    *,
+    had_truncated: Any = None,
+) -> None:
+    """Install ``kept`` citations and reconcile ``omitted``/``truncated``/``incomplete`` metadata."""
+    doc["citations"] = kept
+    dropped_matches = sum(_citation_match_count(item) for item in dropped)
+    doc["omitted"] = initial_omitted + dropped_matches
+    if dropped:
+        doc["truncated"] = True
+    elif had_truncated is None:
+        doc.pop("truncated", None)
+    else:
+        doc["truncated"] = had_truncated
+    if isinstance(doc.get("incomplete"), dict):
+        doc["incomplete"] = unified_incomplete_envelope(doc)
+
+
 def _bound_json_envelope(doc: dict[str, Any]) -> dict[str, Any] | None:
     """Bound ``doc`` in place when it exceeds the response budget; None when it already fits."""
     if _json_size(doc) <= _MCP_RESPONSE_MAX_BYTES:
         return None
-    _clip_strings(doc, skip=frozenset({"matches"}))
+    _clip_strings(doc, skip=frozenset({"matches", "citations"}))
     doc["output_truncated"] = True  # present while measuring: it is part of the final size
     rows = doc.get("matches")
     if _json_size(doc) > _MCP_RESPONSE_MAX_BYTES and isinstance(rows, list) and rows:
@@ -674,12 +729,45 @@ def _bound_json_envelope(doc: dict[str, Any]) -> dict[str, Any] | None:
             else:
                 hi = mid - 1
         _set_rows(doc, all_rows[:lo], total_rows)
+    citations = doc.get("citations")
+    if _json_size(doc) > _MCP_RESPONSE_MAX_BYTES and isinstance(citations, list) and citations:
+        all_citations = citations
+        total_citations = len(all_citations)
+        raw_omitted = doc.get("omitted", 0)
+        initial_omitted = (
+            raw_omitted if isinstance(raw_omitted, int) and not isinstance(raw_omitted, bool) else 0
+        )
+        had_truncated = doc.get("truncated")
+        lo, hi = 0, total_citations
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            _set_citations(
+                doc,
+                all_citations[:mid],
+                all_citations[mid:],
+                initial_omitted,
+                had_truncated=had_truncated,
+            )
+            if _json_size(doc) <= _MCP_RESPONSE_MAX_BYTES:
+                lo = mid
+            else:
+                hi = mid - 1
+        _set_citations(
+            doc,
+            all_citations[:lo],
+            all_citations[lo:],
+            initial_omitted,
+            had_truncated=had_truncated,
+        )
     return doc
 
 
 def bound_response(text: str) -> str:
     """Final-budget guard for a tool's serialized response (JSON or plain text)."""
-    if len(text) <= 65_000 or len(text.encode("utf-8")) <= _MCP_RESPONSE_MAX_BYTES:
+    if (
+        len(text) * 4 <= _MCP_RESPONSE_MAX_BYTES
+        or len(text.encode("utf-8")) <= _MCP_RESPONSE_MAX_BYTES
+    ):
         return text
     if text.lstrip().startswith("{"):
         try:
