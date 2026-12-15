@@ -1514,3 +1514,31 @@ def test_tg_search_rank_context_deduplicates_overlapping_windows_and_handles_tig
         assert "  2: needle" in plain
         assert "1-" not in plain
         assert "output truncated" in plain
+
+
+def test_bound_json_envelope_counts_omitted_matches_for_merged_citation_ranges() -> None:
+    """Dropping merged multi-line citation ranges adds their underlying match counts to omitted."""
+    from tensor_grep.cli import mcp_search_bounds
+
+    long_path = "a" * 220 + ".py"
+    citations = [
+        {"path": long_path, "start_line": idx * 3 + 1, "end_line": idx * 3 + 2}
+        for idx in range(1000)
+    ]
+    doc: dict[str, object] = {
+        "version": 1,
+        "citations": citations,
+        "result_incomplete": False,
+        "incomplete_reason": None,
+        "omitted": 5,
+    }
+    bounded = mcp_search_bounds._bound_json_envelope(doc)
+    assert bounded is not None
+    assert len(json.dumps(bounded, indent=2).encode("utf-8")) <= (
+        mcp_search_bounds._MCP_RESPONSE_MAX_BYTES
+    )
+    dropped_ranges = 1000 - len(bounded["citations"])
+    assert dropped_ranges > 0
+    assert bounded["omitted"] == 5 + dropped_ranges * 2
+    assert bounded["truncated"] is True
+    assert bounded["output_truncated"] is True

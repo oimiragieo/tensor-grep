@@ -22,6 +22,7 @@ from tensor_grep.cli import mcp_tool_contract as _tool_contract
 from tensor_grep.cli.incompleteness import (
     incomplete_class_fragment as _incomplete_class_fragment,
 )
+from tensor_grep.cli.mcp import ranked_selection as _ranked
 from tensor_grep.cli.mcp.security import (
     _broad_root_scan_refusal_result,
     _confine_mcp_path,
@@ -983,7 +984,7 @@ def tg_search(
                 )
 
             rendered_by_file, ranked_matches, rendered_match_count, rendered_file_count = (
-                _bounds._select_search_matches(
+                _ranked.select_matches(
                     all_results.matches,
                     ranked=bool(rank or semantic),
                     rendered_file_limit=rendered_file_limit,

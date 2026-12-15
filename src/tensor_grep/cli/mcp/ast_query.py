@@ -22,6 +22,7 @@ from tensor_grep.cli import mcp_tool_contract as _tool_contract
 from tensor_grep.cli.incompleteness import (
     incomplete_class_fragment as _incomplete_class_fragment,
 )
+from tensor_grep.cli.mcp import ranked_selection as _ranked
 from tensor_grep.cli.mcp.query import (
     _apply_scanner_truncation_to_result,
     _apply_selected_gpu_defaults,
@@ -422,7 +423,7 @@ def tg_ast_search(
                 )
 
             # Group by file
-            by_file = _bounds._group_matches_by_file(all_results.matches)
+            by_file = _ranked.group_matches_by_file(all_results.matches)
 
             if structured_json:
                 rendered_by_file, rendered_match_count, rendered_file_count = (
