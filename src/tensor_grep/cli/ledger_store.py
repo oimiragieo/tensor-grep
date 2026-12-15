@@ -29,12 +29,22 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
-from typing import Any, TypeGuard
+from typing import Any
 from uuid import uuid4
 
 from tensor_grep.cli._index_lock import atomic_write_bytes_confined, dir_identity, index_lock
 from tensor_grep.cli.evidence_receipt import _repo_revision_identity
 from tensor_grep.cli.evidence_signing import receipt_digest, verify_receipt
+from tensor_grep.cli.ledger_records import (
+    parse_iso as _parse_iso,
+)
+from tensor_grep.cli.ledger_records import (
+    valid_sha256_hex as _valid_sha256_hex,
+)
+from tensor_grep.cli.ledger_records import (
+    validate_claim_records,
+    validate_finding_records,
+)
 from tensor_grep.cli.ledger_revision import finding_revision_matches, ledger_revision_identity
 from tensor_grep.cli.session_root import require_existing_path
 from tensor_grep.cli.session_store import _resolve_literal_dir
@@ -272,18 +282,6 @@ def _new_claim_id() -> str:
     return f"claim-{timestamp}-{uuid4().hex[:8]}"
 
 
-def _parse_iso(value: Any) -> datetime | None:
-    if not isinstance(value, str) or not value:
-        return None
-    try:
-        parsed = datetime.fromisoformat(value)
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=UTC)
-    return parsed
-
-
 def _normalize_relative_file(root: Path, raw: str) -> str:
     """Root-relative path containment check for a caller-supplied ``--files`` entry. Mirrors
     ``session_store._session_payload_path``'s absolute/``..`` traversal refusal. Never touches
@@ -432,7 +430,7 @@ def _supports_kwarg(func: Any, name: str) -> bool:
     return any(p.name == name or p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
 
 
-def _read_bounded_index_bytes(index_path: Path, *, root: Path | None, label: str) -> bytes:
+def _read_bounded_index_bytes(index_path: Path, *, root: Path | None, label: str) -> bytes | None:
     if root is not None:
         _confined.validate_confined_parent_prefix(root, index_path)
     if os.path.lexists(index_path) and index_path.is_symlink():
@@ -441,7 +439,7 @@ def _read_bounded_index_bytes(index_path: Path, *, root: Path | None, label: str
         with open(index_path, "rb") as handle:
             raw = handle.read(_MAX_INDEX_FILE_BYTES + 1)
     except FileNotFoundError:
-        return b""
+        return None
     if len(raw) > _MAX_INDEX_FILE_BYTES:
         raise LedgerIndexTooLargeError(
             f"{label} at {index_path} exceeds the {_MAX_INDEX_FILE_BYTES}-byte bound; "
@@ -450,26 +448,40 @@ def _read_bounded_index_bytes(index_path: Path, *, root: Path | None, label: str
     return raw
 
 
-def _read_index_bytes(index_path: Path, *, root: Path | None = None) -> bytes:
+def _read_index_bytes(index_path: Path, *, root: Path | None = None) -> bytes | None:
     return _read_bounded_index_bytes(index_path, root=root, label="Claims index")
 
 
-def _parse_index_records(raw: bytes, *, index_path: Path, label: str) -> list[dict[str, Any]]:
-    if not raw:
+def _parse_index_records(
+    raw: bytes | None, *, index_path: Path, label: str
+) -> list[dict[str, Any]]:
+    if raw is None:
         return []
+    if not raw:
+        raise LedgerCorruptIndexError(f"{label} at {index_path} is empty (0 bytes)")
     try:
         payload = json.loads(raw.decode("utf-8"))
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise LedgerCorruptIndexError(f"{label} at {index_path} is not valid JSON: {exc}") from exc
     if not isinstance(payload, list):
         raise LedgerCorruptIndexError(f"{label} at {index_path} is not a JSON array")
-    return [entry for entry in payload if isinstance(entry, dict)]
+    if not all(isinstance(entry, dict) for entry in payload):
+        raise LedgerCorruptIndexError(f"{label} at {index_path} contains non-object entries")
+    return payload
 
 
-def _load_index(root: Path) -> list[dict[str, Any]]:
+def _load_index(root: Path, *, require_valid_expiry: bool = False) -> list[dict[str, Any]]:
     index_path = _index_path(root)
-    return _parse_index_records(
+    records = _parse_index_records(
         _read_index_bytes(index_path, root=root), index_path=index_path, label="Claims index"
+    )
+    return validate_claim_records(
+        records,
+        index_path=index_path,
+        label="Claims index",
+        schema_version=LEDGER_SCHEMA_VERSION,
+        error_cls=LedgerCorruptIndexError,
+        require_valid_expiry=require_valid_expiry,
     )
 
 
@@ -660,7 +672,7 @@ def submit_claim(
 
     index_path = _index_path(root)
     with index_lock(index_path, root=root) as parent_fd:
-        existing = _load_index(root)
+        existing = _load_index(root, require_valid_expiry=True)
         live = _prune_expired(existing, now=now)
         overlaps = _find_overlaps(live, record)
         live.append(record.to_dict())
@@ -796,7 +808,7 @@ def release_claim(
     resolved_agent_id = resolve_agent_id(agent_id)
     now = datetime.now(UTC)
     with index_lock(index_path, root=root) as parent_fd:
-        existing = _load_index(root)
+        existing = _load_index(root, require_valid_expiry=True)
         live = _prune_expired(existing, now=now)
         remaining: list[dict[str, Any]] = []
         released: list[dict[str, Any]] = []
@@ -893,26 +905,6 @@ def _blob_path(root: Path, sha256: str) -> Path:
     return _findings_blobs_dir(root) / f"{sha256}.json"
 
 
-def _valid_sha256_hex(value: Any) -> TypeGuard[str]:
-    """True only for a well-formed 64-char lowercase-hex sha256 digest. Every caller that
-    builds a filesystem path from an index-derived `receipt_sha256` (`_verify_finding_blob`,
-    `_distinct_blob_bytes`) MUST gate on this first: `receipt_sha256` is read back from
-    `index.json`, a plain, per-repo, multi-agent-writable JSON file, so a hand-tampered index
-    entry could otherwise smuggle a path-traversal string (e.g. `"../../../elsewhere"`) into
-    `_blob_path` and redirect a read/stat outside `findings/blobs/`. A real sha256 hexdigest
-    can never contain `/`, `.`, or any other path-meaningful character, so this check is a
-    STRUCTURAL guarantee, not a blocklist.
-
-    Typed as a `TypeGuard[str]` (not plain `bool`) so `if not _valid_sha256_hex(x): <exit>`
-    narrows `x` to `str` for mypy at every call site -- `x` starts as `Any | None` (an
-    `entry.get("receipt_sha256")` read off an untyped index record), and mypy does not treat
-    `Any | None` as automatically compatible with the `str`-typed parameters (`_blob_path`,
-    `hmac.compare_digest`, `set[str].add`) those call sites feed it into afterward."""
-    return (
-        isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
-    )
-
-
 def _new_finding_id() -> str:
     # Mirrors _new_claim_id's shape: finding-<UTC-compact-timestamp>-<hex8>.
     timestamp = datetime.now(UTC).strftime("%Y%m%d%H%M%S%f")
@@ -1003,16 +995,28 @@ def _read_blob_artifact(blob_path: Path, finding_id: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _read_findings_index_bytes(index_path: Path, *, root: Path | None = None) -> bytes:
+def _read_findings_index_bytes(index_path: Path, *, root: Path | None = None) -> bytes | None:
     return _read_bounded_index_bytes(index_path, root=root, label="Findings index")
 
 
-def _load_findings_index(root: Path) -> list[dict[str, Any]]:
+def _load_findings_index(
+    root: Path, *, require_valid_sha256_as_corrupt: bool = False
+) -> list[dict[str, Any]]:
     index_path = _findings_index_path(root)
-    return _parse_index_records(
+    records = _parse_index_records(
         _read_findings_index_bytes(index_path, root=root),
         index_path=index_path,
         label="Findings index",
+    )
+    return validate_finding_records(
+        records,
+        index_path=index_path,
+        label="Findings index",
+        schema_version=LEDGER_SCHEMA_VERSION,
+        corrupt_cls=LedgerCorruptIndexError,
+        integrity_cls=LedgerIntegrityError,
+        require_valid_sha256_as_corrupt=require_valid_sha256_as_corrupt,
+        valid_artifact_kinds=_VALID_ARTIFACT_KINDS,
     )
 
 
@@ -1276,7 +1280,7 @@ def record_finding(
 
     index_path = _findings_index_path(root)
     with index_lock(index_path, root=root) as parent_fd:
-        existing = _load_findings_index(root)
+        existing = _load_findings_index(root, require_valid_sha256_as_corrupt=True)
         live = _prune_expired(existing, now=now)
         live.append(record.to_dict())
         live = _evict_findings_over_cap(
