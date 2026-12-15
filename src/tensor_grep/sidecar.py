@@ -499,6 +499,26 @@ def _record_unreadable_candidate(scanner: Any, current_file: str, exc: OSError) 
     scanner._on_walk_error(exc)
 
 
+def _candidate_within_max_filesize(
+    scanner: Any, current_file: str, max_filesize_bytes: int
+) -> bool:
+    try:
+        return Path(current_file).stat().st_size <= max_filesize_bytes
+    except OSError as exc:
+        _record_unreadable_candidate(scanner, current_file, exc)
+        return False
+
+
+def _candidate_is_searchable_text(scanner: Any, current_file: str, config: Any) -> bool:
+    if config.text or config.binary:
+        return True
+    try:
+        return not _is_binary_candidate_file(current_file)
+    except OSError as exc:
+        _record_unreadable_candidate(scanner, current_file, exc)
+        return False
+
+
 def _is_binary_candidate_file(file_path: str) -> bool:
     from tensor_grep.backends import cpu_backend
 
@@ -655,7 +675,7 @@ def _gpu_search(payload: dict[str, Any]) -> tuple[str, str, int]:
     import dataclasses
 
     from tensor_grep.backends.rust_backend import RustCoreBackend
-    from tensor_grep.core.case_semantics import smart_case_is_exact
+    from tensor_grep.core.case_semantics import effective_ignore_case, smart_case_is_exact
     from tensor_grep.core.config import SearchConfig
     from tensor_grep.core.pipeline import ConfigurationError, Pipeline
     from tensor_grep.core.result import SearchResult
@@ -764,11 +784,8 @@ def _gpu_search(payload: dict[str, Any]) -> tuple[str, str, int]:
     )
     if (
         len(search_patterns) > 1
-        and config.smart_case
-        and not config.ignore_case
-        and not config.case_sensitive
         and all(smart_case_is_exact(config, pat) for pat in search_patterns)
-        and any(any(ch.isupper() for ch in pat) for pat in search_patterns)
+        and any(not effective_ignore_case(config, pat) for pat in search_patterns)
     ):
         config = dataclasses.replace(config, ignore_case=False, smart_case=False)
 
@@ -791,15 +808,11 @@ def _gpu_search(payload: dict[str, Any]) -> tuple[str, str, int]:
         scanner = DirectoryScanner(config)
         candidate_files = list(scanner.walk(path))
         if max_filesize_bytes is not None:
-            filtered_files: list[str] = []
-            for current_file in candidate_files:
-                try:
-                    if Path(current_file).stat().st_size <= max_filesize_bytes:
-                        filtered_files.append(current_file)
-                except OSError as exc:
-                    _record_unreadable_candidate(scanner, current_file, exc)
-                    continue
-            candidate_files = filtered_files
+            candidate_files = [
+                current_file
+                for current_file in candidate_files
+                if _candidate_within_max_filesize(scanner, current_file, max_filesize_bytes)
+            ]
 
         all_results = SearchResult(matches=[], total_files=0, total_matches=0)
         all_results.sidecar_used = True
@@ -818,13 +831,8 @@ def _gpu_search(payload: dict[str, Any]) -> tuple[str, str, int]:
         matched_files: set[str] = set()
 
         for current_file in candidate_files:
-            if not (config.text or config.binary):
-                try:
-                    if _is_binary_candidate_file(current_file):
-                        continue
-                except OSError as exc:
-                    _record_unreadable_candidate(scanner, current_file, exc)
-                    continue
+            if not _candidate_is_searchable_text(scanner, current_file, config):
+                continue
 
             file_entries, line_match_count = _collect_gpu_file_entries(
                 backend,
