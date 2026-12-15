@@ -403,29 +403,28 @@ def _await_lsp_response(
 
 
 def _terminate_process_tree(proc: subprocess.Popen[bytes]) -> None:
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                text=True,
+                timeout=_LSP_TREE_KILL_WAIT_S,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+    else:
+        try:
+            # Child was launched with start_new_session=True, so its pgid == proc.pid even after exit.
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
     if proc.poll() is None:
-        if os.name == "nt":
-            try:
-                subprocess.run(
-                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                    capture_output=True,
-                    text=True,
-                    timeout=_LSP_TREE_KILL_WAIT_S,
-                    check=False,
-                )
-            except (OSError, subprocess.SubprocessError):
-                pass
-        else:
-            try:
-                pgid = os.getpgid(proc.pid)
-                os.killpg(pgid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError, OSError):
-                pass
-        if proc.poll() is None:
-            try:
-                proc.kill()
-            except OSError:
-                pass
+        try:
+            proc.kill()
+        except OSError:
+            pass
     try:
         proc.wait(timeout=_LSP_REAP_WAIT_S)
     except subprocess.TimeoutExpired:
@@ -615,12 +614,15 @@ def _verify_lsp_references_include_declaration(
                     f"LSP server exited with code {exit_code} on shutdown: {stderr_text or '<empty>'}"
                 )
         finally:
-            if proc.poll() is None:
-                _terminate_process_tree(proc)
+            _terminate_process_tree(proc)
             reader_thread.join(timeout=float(_LSP_THREAD_JOIN_WAIT_S))
             stderr_thread.join(timeout=float(_LSP_THREAD_JOIN_WAIT_S))
-            for stream in (proc.stdin, proc.stdout, proc.stderr):
-                if stream is not None:
+            for stream, blocked in (
+                (proc.stdin, False),
+                (proc.stdout, reader_thread.is_alive()),
+                (proc.stderr, stderr_thread.is_alive()),
+            ):
+                if stream is not None and not blocked:
                     try:
                         stream.close()
                     except OSError:
