@@ -1276,6 +1276,7 @@ class TestSidecarC5SemanticsRegressions:
         assert [(m["line_number"], m["text"]) for m in max_payload["matches"]] == [
             (1, ""),
             (2, "alpha one alpha"),
+            (3, "context after first"),
         ]
 
         # --context 1 --only-matching: context rows stay intact while hit row extracts spans.
