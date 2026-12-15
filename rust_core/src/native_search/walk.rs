@@ -310,7 +310,6 @@ pub(super) fn sort_search_matches(matches: &mut [NativeSearchMatch]) {
         left.path
             .cmp(&right.path)
             .then_with(|| left.line_number.cmp(&right.line_number))
-            .then_with(|| left.raw.cmp(&right.raw))
     });
 }
 
@@ -444,6 +443,7 @@ pub(super) fn search_file_streaming_plain_sequential(
                 path: path_buf.clone(),
                 line_number: Some(line_number),
                 raw: rendered_bytes,
+                is_context: false,
             });
         }
         Ok(true)
@@ -1093,6 +1093,7 @@ pub(super) fn search_chunk(
                     path: path_buf.clone(),
                     line_number: Some(first_line_number + line_number - 1),
                     raw: rendered_bytes,
+                    is_context: false,
                 });
                 Ok(true)
             }),

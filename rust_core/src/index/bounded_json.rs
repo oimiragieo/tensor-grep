@@ -382,6 +382,7 @@ impl<'de> Visitor<'de> for FileEntryVisitor<'_> {
             mtime_ns: mtime_ns.ok_or_else(|| de::Error::missing_field("mtime_ns"))?,
             size: size.ok_or_else(|| de::Error::missing_field("size"))?,
             deleted: deleted.unwrap_or(false),
+            content_hash: [0u8; 32],
         })
     }
 }

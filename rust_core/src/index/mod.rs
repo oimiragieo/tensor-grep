@@ -12,8 +12,8 @@ mod bounded_json;
 mod fingerprint;
 pub(crate) mod query;
 use bounded_json::DecodeBudget;
-pub(crate) use fingerprint::compute_tree_fingerprint;
 use fingerprint::*;
+pub(crate) use fingerprint::{compute_tree_fingerprint, hash_single_file};
 use std::collections::HashMap;
 use std::fs;
 use std::io;
@@ -110,6 +110,8 @@ pub(crate) struct FileEntry {
     pub(crate) size: u64,
     #[serde(default)]
     pub(crate) deleted: bool,
+    #[serde(default)]
+    pub(crate) content_hash: [u8; 32],
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -189,7 +191,10 @@ const INDEX_MAGIC: &[u8; 4] = b"TGI\x00";
 // added the no_ignore byte.
 // pub so the wire-format tests (tests/test_index.rs) pin the CURRENT version, not a stale
 // hardcoded literal that silently goes wrong on the next bump (A27-twin / provenance rules).
-pub const INDEX_FORMAT_VERSION: u8 = 8;
+// Bumped 8 -> 9 (C5-F10): persist per-file 256-bit SHA-256 `content_hash` on every `FileEntry`
+// so metadata-preserving swaps on nested/unsampled files invalidate and reindex cleanly.
+// Previous bump 7 -> 8 (C3-F1): persist per-sampled-file content hashes after postings.
+pub const INDEX_FORMAT_VERSION: u8 = 9;
 
 mod codec;
 use codec::*;
@@ -382,6 +387,7 @@ impl TrigramIndex {
                     mtime_ns: entry.mtime_ns,
                     size: entry.size,
                     deleted: false,
+                    content_hash: [0u8; 32],
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -408,6 +414,7 @@ impl TrigramIndex {
             let entry = &mut file_entries[file_id as usize];
             entry.size = extracted.size;
             entry.mtime_ns = extracted.mtime_ns;
+            entry.content_hash = extracted.content_digest;
             if is_top_level_sampled_rel_path(&entry.path, root_is_file) {
                 sampled_entries.push((
                     entry.path.clone(),
@@ -470,12 +477,13 @@ impl TrigramIndex {
                     mtime_ns: entry.mtime_ns,
                     size: entry.size,
                     deleted: false,
+                    content_hash: [0u8; 32],
                 })
             })
             .collect::<Result<Vec<_>>>()?;
         let mut probe_sampled_entries =
             compute_tree_fingerprint_entries(&canonical_root, no_ignore)?;
-        let (new_tree_fingerprint, new_sampled_hashes) =
+        let (_new_tree_fingerprint, new_sampled_hashes) =
             aggregate_tree_fingerprint(&mut probe_sampled_entries);
         let current_paths: HashMap<&Path, &FileEntry> = current_entries
             .iter()
@@ -493,6 +501,28 @@ impl TrigramIndex {
         let mut modified_entries = Vec::new();
         let mut added_entries = Vec::new();
 
+        let hash_mismatches: std::collections::HashSet<usize> = current_entries
+            .par_iter()
+            .filter_map(|entry| {
+                let &file_id = active_files.get(entry.path.as_path())?;
+                let existing = &self.files[file_id];
+                if existing.mtime_ns != entry.mtime_ns || existing.size != entry.size {
+                    return None;
+                }
+                if new_sampled_hashes.contains_key(&entry.path)
+                    || existing.size > MAX_INDEXED_FILE_BYTES
+                {
+                    return None;
+                }
+                let path = deref_entry_path(&canonical_root, &entry.path);
+                match hash_single_file(&path) {
+                    Ok(digest) if digest == existing.content_hash => None,
+                    Ok(_) => Some(Ok(file_id)),
+                    Err(err) => Some(Err(err)),
+                }
+            })
+            .collect::<Result<std::collections::HashSet<_>>>()?;
+
         for entry in &current_entries {
             match active_files.get(entry.path.as_path()) {
                 Some(&file_id) => {
@@ -503,12 +533,9 @@ impl TrigramIndex {
                         false
                     } else if let Some(&new_hash) = new_sampled_hashes.get(&entry.path) {
                         self.sampled_file_hashes.get(&entry.path) == Some(&new_hash)
-                    } else if let Some(&old_hash) = self.sampled_file_hashes.get(&entry.path) {
-                        hash_single_file(&deref_entry_path(&canonical_root, &entry.path))?
-                            == old_hash
+                            && existing.content_hash == new_hash
                     } else {
-                        !(self.sampled_file_hashes.is_empty()
-                            && new_tree_fingerprint != self.tree_fingerprint)
+                        !hash_mismatches.contains(&file_id)
                     };
                     if content_valid {
                         stats.reused_files += 1;
@@ -572,6 +599,7 @@ impl TrigramIndex {
         for (file_id, mut entry, extracted) in changed_postings {
             entry.size = extracted.size;
             entry.mtime_ns = extracted.mtime_ns;
+            entry.content_hash = extracted.content_digest;
             if is_top_level_sampled_rel_path(&entry.path, root_is_file) {
                 sampled_by_path.insert(
                     entry.path.clone(),
@@ -610,6 +638,7 @@ impl TrigramIndex {
         for (mut entry, extracted) in new_postings {
             entry.size = extracted.size;
             entry.mtime_ns = extracted.mtime_ns;
+            entry.content_hash = extracted.content_digest;
             if is_top_level_sampled_rel_path(&entry.path, root_is_file) {
                 sampled_by_path.insert(
                     entry.path.clone(),
@@ -878,6 +907,24 @@ impl TrigramIndex {
             _ => {}
         }
 
+        let hash_mismatch = self.files.par_iter().find_map_any(|entry| {
+            if entry.deleted || entry.size > MAX_INDEXED_FILE_BYTES {
+                return None;
+            }
+            let absolute = self.deref_path(&entry.path);
+            match hash_single_file(&absolute) {
+                Ok(digest) if digest == entry.content_hash => None,
+                Ok(_) => Some(format!("file content hash changed: {}", absolute.display())),
+                Err(error) => Some(format!(
+                    "failed to hash indexed file {}: {error:#}",
+                    absolute.display()
+                )),
+            }
+        });
+        if hash_mismatch.is_some() {
+            return hash_mismatch;
+        }
+
         None
     }
 
@@ -1098,6 +1145,7 @@ where
             mtime_ns: metadata_mtime_ns(&meta, &path)?,
             size: meta.len(),
             deleted: false,
+            content_hash: [0u8; 32],
         });
     }
     Ok(files)

@@ -1078,13 +1078,14 @@ fn craft_v6_index_header(canonical_root_len: u32) -> (Vec<u8>, usize) {
     (buf, root_pos)
 }
 
-/// Appends one file entry (path + mtime + size + deleted) to a crafted v6 buffer.
+/// Appends one file entry (path + mtime + size + deleted + content_hash) to a crafted index buffer.
 fn append_crafted_entry(buf: &mut Vec<u8>, path_bytes: &[u8]) {
     buf.extend_from_slice(&(path_bytes.len() as u32).to_le_bytes());
     buf.extend_from_slice(path_bytes);
     buf.extend_from_slice(&0u128.to_le_bytes()); // mtime_ns
     buf.extend_from_slice(&0u64.to_le_bytes()); // size
     buf.push(0); // deleted
+    buf.extend_from_slice(&[0u8; 32]); // content_hash
 }
 
 #[test]

@@ -89,6 +89,7 @@ pub(super) fn bincode_serialize(index: &TrigramIndex) -> Result<Vec<u8>> {
         buf.extend_from_slice(&entry.mtime_ns.to_le_bytes());
         buf.extend_from_slice(&entry.size.to_le_bytes());
         buf.push(u8::from(entry.deleted));
+        buf.extend_from_slice(&entry.content_hash);
     }
 
     let trigram_count = index.postings.len() as u32;
@@ -196,7 +197,7 @@ pub(super) fn bincode_deserialize_with_budget(
     let tree_fingerprint: [u8; 32] = read_exact(data, &mut pos, 32)?.try_into()?;
 
     let files_count = read_u32_le(data, &mut pos)? as usize;
-    bounded_json::ensure_count_fits(files_count, 29, data, pos, "file entries")?;
+    bounded_json::ensure_count_fits(files_count, 61, data, pos, "file entries")?;
 
     let mut files = Vec::new();
     budget.reserve_vec(&mut files, files_count, "binary file entries")?;
@@ -217,11 +218,13 @@ pub(super) fn bincode_deserialize_with_budget(
         let mtime_ns = read_u128_le(data, &mut pos)?;
         let size = read_u64_le(data, &mut pos)?;
         let deleted = read_u8(data, &mut pos)? != 0;
+        let content_hash: [u8; 32] = read_exact(data, &mut pos, 32)?.try_into()?;
         files.push(FileEntry {
             path,
             mtime_ns,
             size,
             deleted,
+            content_hash,
         });
     }
 
