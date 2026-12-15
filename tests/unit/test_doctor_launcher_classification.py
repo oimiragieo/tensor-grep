@@ -119,3 +119,114 @@ def test_doctor_fast_skips_lsp_and_pypi_probes(monkeypatch, tmp_path: Path) -> N
     payload = json.loads(result.stdout)
     assert payload["lsp"]["enabled"] is False
     assert payload["pypi_latest"] is None
+
+
+def test_doctor_stale_managed_bridges_emits_nonfatal_warning_in_json_and_text(
+    monkeypatch, tmp_path: Path
+) -> None:
+    fake_home = tmp_path / "home"
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+
+    managed_tg = fake_home / ".tensor-grep" / "bin" / "tg.exe"
+    managed_tg.parent.mkdir(parents=True)
+    managed_tg.write_text("exe", encoding="utf-8")
+
+    local_bin_tg = fake_home / ".local" / "bin" / "tg.exe"
+    local_bin_tg.parent.mkdir(parents=True)
+    local_bin_tg.write_text("exe", encoding="utf-8")
+    Path(f"{local_bin_tg}.tensor-grep-bridge").write_text("bridge\n", encoding="utf-8")
+
+    user_bin_tg = fake_home / "bin" / "tg.exe"
+    user_bin_tg.parent.mkdir(parents=True)
+    user_bin_tg.write_text("exe", encoding="utf-8")
+    Path(f"{user_bin_tg}.tensor-grep-bridge").write_text("bridge\n", encoding="utf-8")
+
+    candidates = [
+        {"path": str(managed_tg), "version": "tg 2.1.14"},
+        {"path": str(local_bin_tg), "version": "tg 2.1.9"},
+        {"path": str(user_bin_tg), "version": "tg 2.1.9"},
+    ]
+
+    monkeypatch.setattr("tensor_grep.cli.main._doctor_installed_version", lambda: "2.1.14")
+    monkeypatch.setattr("tensor_grep.cli.main.resolve_native_tg_binary", lambda: managed_tg)
+    monkeypatch.setattr("tensor_grep.cli.main._doctor_rust_binary_version", lambda _b: "tg 2.1.14")
+    monkeypatch.setattr(
+        "tensor_grep.cli.main._doctor_session_daemon_status", lambda _p: {"running": False}
+    )
+    monkeypatch.setattr("tensor_grep.cli.main._latest_pypi_tensor_grep_version", lambda: "2.1.14")
+    monkeypatch.setattr(
+        "tensor_grep.cli.main._doctor_path_tg_candidates", lambda path_value=None: candidates
+    )
+    monkeypatch.setattr(
+        "tensor_grep.cli.main._doctor_fresh_shell_path_tg_candidates", lambda: candidates
+    )
+    monkeypatch.setattr(
+        "tensor_grep.cli.main._doctor_python_subprocess_path_tg_candidate",
+        lambda path_value=None: candidates[0],
+    )
+
+    result = CliRunner().invoke(app, ["doctor", str(tmp_path), "--json", "--no-lsp"])
+    assert result.exit_code == 0
+    payload = json.loads(result.stdout)
+    assert payload["installation_health"] == "ok"
+    assert len(payload["stale_managed_bridges"]) == 2
+    warning = payload["stale_managed_bridges_warning"]
+    assert isinstance(warning, str) and warning
+    assert str(local_bin_tg) in warning
+    assert str(user_bin_tg) in warning
+    assert "tg 2.1.9" in warning
+    assert "2.1.14" in warning
+
+    rendered = _render_doctor_payload(payload)
+    assert f"warning: {warning}" in rendered
+    assert "stale_managed_bridges:" in rendered
+
+
+def test_doctor_clean_managed_bridges_emits_no_stale_bridge_warning(
+    monkeypatch, tmp_path: Path
+) -> None:
+    fake_home = tmp_path / "home"
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+
+    managed_tg = fake_home / ".tensor-grep" / "bin" / "tg.exe"
+    managed_tg.parent.mkdir(parents=True)
+    managed_tg.write_text("exe", encoding="utf-8")
+
+    local_bin_tg = fake_home / ".local" / "bin" / "tg.exe"
+    local_bin_tg.parent.mkdir(parents=True)
+    local_bin_tg.write_text("exe", encoding="utf-8")
+    Path(f"{local_bin_tg}.tensor-grep-bridge").write_text("bridge\n", encoding="utf-8")
+
+    candidates = [
+        {"path": str(managed_tg), "version": "tg 2.1.14"},
+        {"path": str(local_bin_tg), "version": "tg 2.1.14"},
+    ]
+
+    monkeypatch.setattr("tensor_grep.cli.main._doctor_installed_version", lambda: "2.1.14")
+    monkeypatch.setattr("tensor_grep.cli.main.resolve_native_tg_binary", lambda: managed_tg)
+    monkeypatch.setattr("tensor_grep.cli.main._doctor_rust_binary_version", lambda _b: "tg 2.1.14")
+    monkeypatch.setattr(
+        "tensor_grep.cli.main._doctor_session_daemon_status", lambda _p: {"running": False}
+    )
+    monkeypatch.setattr("tensor_grep.cli.main._latest_pypi_tensor_grep_version", lambda: "2.1.14")
+    monkeypatch.setattr(
+        "tensor_grep.cli.main._doctor_path_tg_candidates", lambda path_value=None: candidates
+    )
+    monkeypatch.setattr(
+        "tensor_grep.cli.main._doctor_fresh_shell_path_tg_candidates", lambda: candidates
+    )
+    monkeypatch.setattr(
+        "tensor_grep.cli.main._doctor_python_subprocess_path_tg_candidate",
+        lambda path_value=None: candidates[0],
+    )
+
+    result = CliRunner().invoke(app, ["doctor", str(tmp_path), "--json", "--no-lsp"])
+    assert result.exit_code == 0
+    payload = json.loads(result.stdout)
+    assert payload["installation_health"] == "ok"
+    assert payload["stale_managed_bridges"] == []
+    assert payload["stale_managed_bridges_warning"] is None
+
+    rendered = _render_doctor_payload(payload)
+    assert "stale managed tg bridges" not in rendered
+    assert "stale_managed_bridges:" not in rendered

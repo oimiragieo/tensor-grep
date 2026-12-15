@@ -327,12 +327,19 @@ The JSON schemas emitted by `tensor-grep search --json`, `tensor-grep search --n
   Unicode characters. The label is carried in create/list JSON and human-readable list output,
   and is persisted in both checkpoint metadata and `index.json`; omitted labels are `null` in new
   records and absent or malformed stored labels load as `null` without hiding the checkpoint.
-  Labels may repeat and never select
-  restoration: the CLI retains its checkpoint-ID and `--last` forms, while MCP undo requires the
-  checkpoint ID. MCP `tg_checkpoint_create` and
-  `tg_checkpoint(action="create")` accept the same label; supplying it to meta-tool `list` or
-  `undo` returns `error.code = "invalid_input"`. Printable strings are preserved literally
-  over MCP, including `"null"`, numeric text, quoted text and JSON-shaped arrays or objects.
+  Labels may repeat and never select restoration: the CLI (`tg checkpoint create`,
+  `tg checkpoint list`, `tg checkpoint undo`) retains its checkpoint-ID and `--last` forms.
+  **MCP availability:** all MCP checkpoint actions (`tg_checkpoint` actions `create`, `list`, and
+  `undo`, as well as legacy `tg_checkpoint_create`, `tg_checkpoint_list`, and
+  `tg_checkpoint_undo`) are currently **disabled** by the MCP capability descriptor
+  (`available: false` in `tg_mcp_capabilities`, returning `error.code = "unsupported_option"` at
+  runtime until MCP can retain their scope through traversal and restore); current users should
+  use CLI `tg checkpoint` instead. When/if MCP checkpoint actions are re-enabled, MCP undo
+  requires the checkpoint ID, `tg_checkpoint_create` and `tg_checkpoint(action="create")` accept
+  the same label (supplying `label` to meta-tool `list` or `undo`, or omitting `checkpoint_id` on
+  `undo`, still returns `error.code = "invalid_input"` before the disabled-action refusal), and
+  printable strings are preserved literally over MCP, including `"null"`, numeric text, quoted
+  text, and JSON-shaped arrays or objects.
   Non-text values passed directly to the Python handler return `invalid_input`; over MCP,
   schema-invalid types are rejected by protocol argument validation (`isError`) before the
   handler runs. Invalid text that reaches the handler returns structured `invalid_input`.

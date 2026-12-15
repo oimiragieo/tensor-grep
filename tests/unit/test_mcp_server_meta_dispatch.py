@@ -1140,6 +1140,33 @@ def test_tg_checkpoint_unknown_action():
     assert payload["error"]["code"] == "invalid_input"
 
 
+def test_tg_checkpoint_capabilities_runtime_and_docs_agree_unavailable():
+    from tensor_grep.cli import mcp_server
+
+    capabilities = json.loads(mcp_server.tg_mcp_capabilities())
+    tools = {tool["name"]: tool for tool in capabilities["tools"]}
+    checkpoint_entry = tools["tg_checkpoint"]
+    for action in ("create", "list", "undo"):
+        assert checkpoint_entry["actions"][action]["available"] is False
+
+    responses = [
+        json.loads(mcp_server.tg_checkpoint(action="create")),
+        json.loads(mcp_server.tg_checkpoint(action="list")),
+        json.loads(mcp_server.tg_checkpoint(action="undo", checkpoint_id="cp-1")),
+    ]
+    for payload in responses:
+        assert payload["error"]["code"] == "unsupported_option"
+
+    contracts_text = (Path(__file__).resolve().parents[2] / "docs" / "CONTRACTS.md").read_text(
+        encoding="utf-8"
+    )
+    assert "all MCP checkpoint actions (`tg_checkpoint` actions `create`, `list`, and" in (
+        contracts_text
+    )
+    assert 'error.code = "unsupported_option"' in contracts_text
+    assert "use CLI `tg checkpoint` instead" in contracts_text
+
+
 def test_tg_rewrite_dispatches_plan(monkeypatch, tmp_path):
     from tensor_grep.cli import mcp_server
 
