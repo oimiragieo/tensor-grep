@@ -401,14 +401,17 @@ def _extract_only_matching_spans(match: Any, pattern: str, config: Any) -> list[
     compiled = _regex(pattern, config)
     extracted: list[Any] = []
     for found in compiled.finditer(match.text):
-        span_text = found.group(0)
+        raw_span = found.group(0)
+        if not raw_span:
+            continue
         if config.replace_str is not None:
             if config.fixed_strings and "$" not in config.replace_str:
                 span_text = config.replace_str
             else:
                 span_text = _rg_replacement.expand_ripgrep_replacement(config.replace_str, found)
-        if span_text:
-            extracted.append(replace(match, text=span_text))
+        else:
+            span_text = raw_span
+        extracted.append(replace(match, text=span_text))
     return extracted
 
 
