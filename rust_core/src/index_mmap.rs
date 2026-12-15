@@ -18,10 +18,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 const MMAP_INDEX_MAGIC: &[u8; 4] = b"TGMM";
-const MMAP_INDEX_VERSION: u32 = 4;
+const MMAP_INDEX_VERSION: u32 = 5;
 const MMAP_HEADER_LEN: usize = 104;
 const MMAP_HMAC_LEN: usize = 32;
-const MMAP_FILE_RECORD_LEN: usize = 40;
+const MMAP_FILE_RECORD_LEN: usize = 72;
 const MMAP_TRIGRAM_RECORD_LEN: usize = 16;
 const MMAP_HMAC_DOMAIN: &[u8] = b"tensor-grep-mmap-index-v2";
 
@@ -106,6 +106,7 @@ struct MmapFileMeta {
     mtime_ns: u128,
     size: u64,
     deleted: bool,
+    content_hash: [u8; 32],
 }
 
 pub struct MmapIndex {
@@ -194,6 +195,7 @@ impl MmapIndex {
             buf[rec + 24..rec + 32].copy_from_slice(&(str_cursor as u64).to_le_bytes());
             buf[rec + 32..rec + 36].copy_from_slice(&(path_bytes.len() as u32).to_le_bytes());
             buf[rec + 36] = u8::from(entry.deleted);
+            buf[rec + 37..rec + 69].copy_from_slice(&entry.content_hash);
             buf[str_cursor..str_cursor + path_bytes.len()].copy_from_slice(path_bytes);
             str_cursor += path_bytes.len();
         }
@@ -330,6 +332,8 @@ impl MmapIndex {
             let path_off = read_u64_at(&mmap, rec + 24) as usize;
             let path_len = read_u32_at(&mmap, rec + 32) as usize;
             let deleted = mmap[rec + 36] != 0;
+            let mut content_hash = [0u8; 32];
+            content_hash.copy_from_slice(&mmap[rec + 37..rec + 69]);
             let path_end = path_off
                 .checked_add(path_len)
                 .filter(|&end| end <= trigram_table_offset && end <= payload_len)
@@ -343,6 +347,7 @@ impl MmapIndex {
                 mtime_ns,
                 size,
                 deleted,
+                content_hash,
             });
         }
 
@@ -536,6 +541,24 @@ impl MmapIndex {
             }
             Err(error) => return Some(format!("tree fingerprint failed: {error:#}")),
             _ => {}
+        }
+
+        let hash_mismatch = self.files.par_iter().find_map_any(|entry| {
+            if entry.deleted || entry.size > MAX_INDEXED_FILE_BYTES {
+                return None;
+            }
+            let absolute = deref_entry_path(&self.canonical_root, &entry.path);
+            match crate::index::hash_single_file(&absolute) {
+                Ok(digest) if digest == entry.content_hash => None,
+                Ok(_) => Some(format!("file content hash changed: {}", absolute.display())),
+                Err(error) => Some(format!(
+                    "failed to hash indexed file {}: {error:#}",
+                    absolute.display()
+                )),
+            }
+        });
+        if hash_mismatch.is_some() {
+            return hash_mismatch;
         }
 
         None
