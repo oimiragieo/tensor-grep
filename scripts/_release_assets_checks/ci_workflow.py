@@ -725,6 +725,7 @@ def validate_ci_workflow_content(*, ci_workflow: str, distribution_workflow: str
                         "CI workflow build-release-native-assets job must depend on release"
                     )
                 if str(native_assets_job.get("if", "")) != (
+                    "always() && !cancelled() && needs.release.result == 'success' && "
                     "needs.release.outputs.released == 'true'"
                 ):
                     errors.append(
@@ -900,6 +901,10 @@ def validate_ci_workflow_content(*, ci_workflow: str, distribution_workflow: str
                 )
             else:
                 if str(github_assets_job.get("if", "")) != (
+                    "always() && !cancelled() && needs.release.result == 'success' && "
+                    "needs.build-release-native-assets.result == 'success' && "
+                    "needs.build-wheels-pypi.result == 'success' && "
+                    "needs.validate-pypi-artifacts.result == 'success' && "
                     "needs.release.outputs.released == 'true'"
                 ):
                     errors.append(

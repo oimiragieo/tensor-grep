@@ -155,7 +155,13 @@ uv pip sync --python .sbom-python-tools/bin/python --require-hashes \\
                 "name": "publish-github-release-assets",
                 "outputs": {"draft_id": "${{ steps.draft.outputs.id }}"},
                 "timeout-minutes": 30,
-                "if": "needs.release.outputs.released == 'true'",
+                "if": (
+                    "always() && !cancelled() && needs.release.result == 'success' && "
+                    "needs.build-release-native-assets.result == 'success' && "
+                    "needs.build-wheels-pypi.result == 'success' && "
+                    "needs.validate-pypi-artifacts.result == 'success' && "
+                    "needs.release.outputs.released == 'true'"
+                ),
                 "needs": [
                     "release",
                     "build-release-native-assets",
