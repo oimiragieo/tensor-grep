@@ -251,8 +251,8 @@ pub(super) fn generate_diff_for_edits(edits: &[RewriteEdit]) -> Result<String> {
             .with_context(|| format!("failed to read {}", file.display()))?;
         let rewritten = rewrite_source_with_edits(file, &original, &file_edits)?;
 
-        let orig_lines: Vec<&str> = original.lines().collect();
-        let new_lines: Vec<&str> = rewritten.lines().collect();
+        let orig_lines = split_diff_lines(&original);
+        let new_lines = split_diff_lines(&rewritten);
 
         let display_path = file.display();
         output.push_str(&format!("--- a/{display_path}\n"));

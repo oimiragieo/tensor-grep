@@ -1646,3 +1646,285 @@ def test_c3_b3_r1_atomic_list_and_tree_conversion_and_numeric_symbol_kind(
             {"name": "widget", "kind": bad_kind, "location": valid_loc}
         ]
         assert workspace_symbol(server, WorkspaceSymbolParams(query="widget")) == []
+
+
+def test_c5_f3_resource_kind_loader_dirs_unreadable_and_recursive_delete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensor_grep.cli.lsp_position_encoding import translate_workspace_edit
+
+    kinds: dict[str, str] = {
+        "file:///repo/dir": "dir",
+        "file:///repo/dir/child.py": "file",
+        "file:///repo/dir_other/keep.py": "file",
+        "file:///repo/unreadable.bin": "unreadable",
+        "file:///repo/ok.py": "file",
+    }
+    texts: dict[str, str] = {
+        "file:///repo/dir/child.py": "x = 1\n",
+        "file:///repo/dir_other/keep.py": "y = 2\n",
+        "file:///repo/ok.py": "z = 3\n",
+    }
+
+    # 1. Create over existing dir or unreadable fails closed (even with overwrite/ignoreIfExists)
+    for target_uri in ("file:///repo/dir", "file:///repo/unreadable.bin"):
+        for opts in (None, {"overwrite": True}, {"ignoreIfExists": True}):
+            op: dict[str, object] = {"kind": "create", "uri": target_uri}
+            if opts is not None:
+                op["options"] = opts
+            assert (
+                translate_workspace_edit(
+                    {"documentChanges": [op]},
+                    src_encoding="utf-8",
+                    dst_encoding="utf-16",
+                    load_text=texts.get,
+                    resource_kind_loader=lambda u: kinds.get(u, "missing"),
+                )
+                is None
+            )
+
+    # 2. Rename from/to dir or unreadable fails closed
+    for old_u, new_u in (
+        ("file:///repo/dir", "file:///repo/dir2"),
+        ("file:///repo/unreadable.bin", "file:///repo/new.bin"),
+        ("file:///repo/ok.py", "file:///repo/dir"),
+        ("file:///repo/ok.py", "file:///repo/unreadable.bin"),
+    ):
+        assert (
+            translate_workspace_edit(
+                {
+                    "documentChanges": [
+                        {
+                            "kind": "rename",
+                            "oldUri": old_u,
+                            "newUri": new_u,
+                            "options": {"overwrite": True},
+                        }
+                    ]
+                },
+                src_encoding="utf-8",
+                dst_encoding="utf-16",
+                load_text=texts.get,
+                resource_kind_loader=lambda u: kinds.get(u, "missing"),
+            )
+            is None
+        )
+
+    # 3. Delete existing dir without recursive fails closed; with recursive=True succeeds
+    assert (
+        translate_workspace_edit(
+            {"documentChanges": [{"kind": "delete", "uri": "file:///repo/dir"}]},
+            src_encoding="utf-8",
+            dst_encoding="utf-16",
+            load_text=texts.get,
+            resource_kind_loader=lambda u: kinds.get(u, "missing"),
+        )
+        is None
+    )
+    assert (
+        translate_workspace_edit(
+            {
+                "documentChanges": [
+                    {"kind": "delete", "uri": "file:///repo/dir", "options": {"recursive": True}}
+                ]
+            },
+            src_encoding="utf-8",
+            dst_encoding="utf-16",
+            load_text=texts.get,
+            resource_kind_loader=lambda u: kinds.get(u, "missing"),
+        )
+        is not None
+    )
+
+    # 4. Deleting dir (or recursive+ignoreIfNotExists) invalidates descendant edits, not sibling prefixes
+    for delete_opts in (
+        {"recursive": True},
+        {"recursive": True, "ignoreIfNotExists": True},
+    ):
+        assert (
+            translate_workspace_edit(
+                {
+                    "documentChanges": [
+                        {
+                            "kind": "delete",
+                            "uri": "file:///repo/dir",
+                            "options": delete_opts,
+                        },
+                        {
+                            "textDocument": {"uri": "file:///repo/dir/child.py", "version": None},
+                            "edits": [
+                                {
+                                    "range": {
+                                        "start": {"line": 0, "character": 0},
+                                        "end": {"line": 0, "character": 1},
+                                    },
+                                    "newText": "a",
+                                }
+                            ],
+                        },
+                    ]
+                },
+                src_encoding="utf-8",
+                dst_encoding="utf-16",
+                load_text=texts.get,
+                resource_kind_loader=lambda u: kinds.get(u, "missing"),
+            )
+            is None
+        )
+    assert (
+        translate_workspace_edit(
+            {
+                "documentChanges": [
+                    {
+                        "kind": "delete",
+                        "uri": "file:///repo/missing_dir",
+                        "options": {"recursive": True, "ignoreIfNotExists": True},
+                    },
+                    {
+                        "textDocument": {
+                            "uri": "file:///repo/missing_dir/child.py",
+                            "version": None,
+                        },
+                        "edits": [
+                            {
+                                "range": {
+                                    "start": {"line": 0, "character": 0},
+                                    "end": {"line": 0, "character": 1},
+                                },
+                                "newText": "a",
+                            }
+                        ],
+                    },
+                ]
+            },
+            src_encoding="utf-8",
+            dst_encoding="utf-16",
+            load_text={"file:///repo/missing_dir/child.py": "x = 1\n"}.get,
+        )
+        is None
+    )
+
+    # Positive control: deleting dir leaves sibling dir_other/keep.py editable and allows recreating dir/fresh.py
+    pos = translate_workspace_edit(
+        {
+            "documentChanges": [
+                {"kind": "delete", "uri": "file:///repo/dir", "options": {"recursive": True}},
+                {"kind": "create", "uri": "file:///repo/dir/fresh.py"},
+                {
+                    "textDocument": {"uri": "file:///repo/dir/fresh.py", "version": None},
+                    "edits": [
+                        {
+                            "range": {
+                                "start": {"line": 0, "character": 0},
+                                "end": {"line": 0, "character": 0},
+                            },
+                            "newText": "ok",
+                        }
+                    ],
+                },
+                {
+                    "textDocument": {"uri": "file:///repo/dir_other/keep.py", "version": None},
+                    "edits": [
+                        {
+                            "range": {
+                                "start": {"line": 0, "character": 0},
+                                "end": {"line": 0, "character": 1},
+                            },
+                            "newText": "Y",
+                        }
+                    ],
+                },
+            ]
+        },
+        src_encoding="utf-8",
+        dst_encoding="utf-16",
+        load_text=texts.get,
+        resource_kind_loader=lambda u: kinds.get(u, "missing"),
+    )
+    assert pos is not None
+
+    # End-to-end lsp_server wiring check against real dir and invalid-UTF-8 file on disk
+    (tmp_path / "pyproject.toml").write_text(
+        "[project]\nname='demo'\nversion='0.1.0'\n", encoding="utf-8"
+    )
+    main_py = tmp_path / "main.py"
+    main_py.write_text("def widget(): pass\n", encoding="utf-8")
+    subdir = tmp_path / "pkg"
+    subdir.mkdir()
+    child_py = subdir / "child.py"
+    child_py.write_text("x = 1\n", encoding="utf-8")
+    bad_bin = tmp_path / "bad.bin"
+    bad_bin.write_bytes(b"\xff\xfe\x00")
+    payload_box: dict[str, object] = {}
+
+    class _ResourceClient:
+        position_encoding = "utf-16"
+
+        def ensure_document(self, **kwargs: object) -> None:
+            return None
+
+        def request(self, method: str, params: dict[str, object]) -> object:
+            return payload_box["value"]
+
+    server = TensorGrepLSPServer("test", "v1")
+    server.provider_mode = "lsp"
+    monkeypatch.setattr(
+        lsp_module, "_external_client_for_uri", lambda ls, target_uri, **kwargs: _ResourceClient()
+    )
+    main_uri = main_py.resolve().as_uri()
+    did_open(
+        server,
+        DidOpenTextDocumentParams(
+            text_document=TextDocumentItem(
+                uri=main_uri, language_id="python", version=1, text="def widget(): pass\n"
+            )
+        ),
+    )
+
+    for bad_doc_changes in (
+        [{"kind": "create", "uri": subdir.resolve().as_uri()}],
+        [{"kind": "create", "uri": bad_bin.resolve().as_uri(), "options": {"overwrite": True}}],
+        [{"kind": "delete", "uri": subdir.resolve().as_uri()}],
+        [
+            {"kind": "delete", "uri": subdir.resolve().as_uri(), "options": {"recursive": True}},
+            {
+                "textDocument": {"uri": child_py.resolve().as_uri(), "version": None},
+                "edits": [
+                    {
+                        "range": {
+                            "start": {"line": 0, "character": 0},
+                            "end": {"line": 0, "character": 1},
+                        },
+                        "newText": "y",
+                    }
+                ],
+            },
+        ],
+    ):
+        payload_box["value"] = {"documentChanges": bad_doc_changes}
+        assert (
+            rename(
+                server,
+                RenameParams(
+                    text_document=TextDocumentIdentifier(uri=main_uri),
+                    position=Position(line=0, character=4),
+                    new_name="w2",
+                ),
+            )
+            is None
+        )
+
+    payload_box["value"] = {
+        "documentChanges": [
+            {"kind": "delete", "uri": subdir.resolve().as_uri(), "options": {"recursive": True}}
+        ]
+    }
+    ok_edit = rename(
+        server,
+        RenameParams(
+            text_document=TextDocumentIdentifier(uri=main_uri),
+            position=Position(line=0, character=4),
+            new_name="w2",
+        ),
+    )
+    assert ok_edit is not None

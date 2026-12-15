@@ -55,9 +55,13 @@ from tensor_grep.cli.lsp_position_encoding import (
 )
 from tensor_grep.cli.lsp_position_encoding import (
     SUPPORTED_POSITION_ENCODINGS,
+    build_native_reference_locations,
     document_symbols_from_external_payload,
+    location_key,
     locations_from_external_payload,
+    make_confined_resource_loaders,
     provider_position_encoding,
+    resolve_symbol_location_and_span,
     translate_position,
     translate_prepare_rename_result,
     translate_workspace_edit,
@@ -87,7 +91,9 @@ from tensor_grep.cli.lsp_position_encoding import (
 from tensor_grep.cli.lsp_position_encoding import (
     split_lsp_lines as split_lsp_lines,
 )
+from tensor_grep.cli.lsp_provider_setup import canonical_language, supported_lsp_languages
 from tensor_grep.cli.lsp_rename_spans import ConfinedDocument, NativeRenamePlan
+from tensor_grep.cli.navigation.lsp_provider import _provider_language_for_path
 
 # audit I3: max entries per LRU cache dict.
 _DOCUMENTS_CACHE_MAX = 512
@@ -100,6 +106,8 @@ class TensorGrepLSPServer(LanguageServer):  # type: ignore
         # audit I3: use OrderedDict-backed LRU caches so that open documents and
         # repo maps cannot grow without bound.  Eviction is LRU (move_to_end on
         # access, popitem(last=False) when over limit).
+        self.open_documents: dict[str, str] = {}
+        self.document_languages: dict[str, str] = {}
         self.documents_cache: OrderedDict[str, str] = OrderedDict()
         self.repo_map_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self.provider_mode = "native"
@@ -401,8 +409,12 @@ def _external_client_for_uri(
     *,
     deadline_monotonic: float | None = None,
 ) -> Any | None:
-    language = _infer_language(uri)
+    client_language_id = ls.document_languages.get(uri)
+    language = _infer_language(uri, client_language_id=client_language_id)
+    if language is None:
+        return None
     workspace_root = _resolve_repo_root(_uri_to_path(uri))
+    ensure_language_id = client_language_id or language
     try:
         client = ls.external_providers.get_client(language=language, workspace_root=workspace_root)
         deadline = (
@@ -414,7 +426,7 @@ def _external_client_for_uri(
             client,
             deadline,
             lambda: client.ensure_document(
-                uri=uri, text=_document_text(ls, uri), language_id=language
+                uri=uri, text=_document_text(ls, uri), language_id=ensure_language_id
             ),
         )
         return client
@@ -422,8 +434,49 @@ def _external_client_for_uri(
         return None
 
 
+def _canonical_document_uri_key(uri: str) -> str:
+    try:
+        raw_path = _uri_to_path(uri, resolve=False)
+        canonical = (
+            raw_path.parent.resolve() / raw_path.name if raw_path.name else raw_path.resolve()
+        )
+        return f"file:{os.path.normcase(os.path.normpath(str(canonical)))}"
+    except (OSError, ValueError):
+        return uri
+
+
+def _workspace_text_documents(ls: TensorGrepLSPServer) -> dict[str, Any]:
+    try:
+        workspace = ls.workspace
+    except RuntimeError:
+        return {}
+    text_docs = getattr(workspace, "text_documents", None)
+    return text_docs if isinstance(text_docs, dict) else {}
+
+
+def _live_open_document_text(ls: TensorGrepLSPServer, uri: str) -> str | None:
+    if uri in ls.open_documents:
+        return ls.open_documents[uri]
+    doc = _workspace_text_documents(ls).get(uri)
+    source = getattr(doc, "source", None) if doc is not None else None
+    return source if isinstance(source, str) else None
+
+
+def _merged_open_and_cached_buffers(ls: TensorGrepLSPServer) -> dict[str, str]:
+    merged = dict(ls.documents_cache)
+    for doc_uri, doc in _workspace_text_documents(ls).items():
+        source = getattr(doc, "source", None)
+        if isinstance(source, str):
+            merged[doc_uri] = source
+    merged.update(ls.open_documents)
+    return merged
+
+
 def _document_text(ls: TensorGrepLSPServer, uri: str) -> str:
-    # audit I3: promote to MRU on each access.
+    live = _live_open_document_text(ls, uri)
+    if live is not None:
+        return live
+    # audit I3: promote to MRU on each access for reloadable disk cache.
     cached = _lru_get(ls.documents_cache, uri)
     if cached is not None:
         return cast(str, cached)
@@ -435,13 +488,26 @@ def _document_text(ls: TensorGrepLSPServer, uri: str) -> str:
     return ""
 
 
-def _infer_language(uri: str) -> str:
-    normalized = uri.lower()
-    if normalized.endswith(".js") or normalized.endswith(".ts"):
-        return "javascript"
-    if normalized.endswith(".rs"):
-        return "rust"
-    return "python"
+_SUPPORTED_LSP_LANGUAGES = frozenset(supported_lsp_languages())
+_CLIENT_LANGUAGE_ALIASES = {
+    "typescriptreact": "typescript",
+    "javascriptreact": "javascript",
+}
+
+
+def _infer_language(uri: str, *, client_language_id: str | None = None) -> str | None:
+    try:
+        inferred = _provider_language_for_path(_uri_to_path(uri, resolve=False))
+    except (OSError, ValueError):
+        inferred = None
+    if inferred is not None:
+        return inferred
+    if client_language_id:
+        normalized = client_language_id.strip().lower()
+        mapped = _CLIENT_LANGUAGE_ALIASES.get(normalized) or canonical_language(normalized)
+        if mapped in _SUPPORTED_LSP_LANGUAGES:
+            return mapped
+    return None
 
 
 # audit B13: thin wrappers delegating position encoding conversions.
@@ -570,52 +636,33 @@ def _location_from_entry(entry: dict[str, Any]) -> Location:
     )
 
 
+def _external_confined_resource_loaders(
+    ls: TensorGrepLSPServer,
+    workspace_root: Path | None,
+    open_buffers: dict[str, ConfinedDocument] | None = None,
+) -> tuple[Callable[[str], str | None], Callable[[str], str]]:
+    return make_confined_resource_loaders(
+        direct_text=lambda u: (
+            live
+            if (live := _live_open_document_text(ls, u)) is not None
+            else ls.documents_cache.get(u)
+        ),
+        uri_to_path=partial(_uri_to_path, resolve=False),
+        workspace_root=workspace_root,
+        open_buffers=open_buffers,
+        merged_buffers=lambda: list(_merged_open_and_cached_buffers(ls).items()),
+        collect_buffers=lsp_rename_spans.collect_open_buffers,
+        within_root=_path_within_root,
+        read_confined=lsp_rename_spans.read_confined_document,
+    )
+
+
 def _external_document_text_loader(
     ls: TensorGrepLSPServer,
     workspace_root: Path | None,
     open_buffers: dict[str, ConfinedDocument] | None = None,
 ) -> Callable[[str], str | None]:
-    text_cache: dict[str, str | None] = {}
-    resolved_buffers = open_buffers
-
-    def _load(target_uri: str) -> str | None:
-        nonlocal resolved_buffers
-        if target_uri in text_cache:
-            return text_cache[target_uri]
-        cached = ls.documents_cache.get(target_uri)
-        if cached is not None:
-            text_cache[target_uri] = cached
-            return cached
-        try:
-            target_path = _uri_to_path(target_uri, resolve=False)
-        except (OSError, ValueError):
-            text_cache[target_uri] = None
-            return None
-        if workspace_root is None:
-            text_cache[target_uri] = None
-            return None
-        if resolved_buffers is None:
-            resolved_buffers = lsp_rename_spans.collect_open_buffers(
-                list(ls.documents_cache.items()),
-                partial(_uri_to_path, resolve=False),
-                workspace_root,
-            )
-        target_probe = lsp_rename_spans.collect_open_buffers(
-            [(target_uri, "")],
-            partial(_uri_to_path, resolve=False),
-            workspace_root,
-        )
-        target_key = next(iter(target_probe), None)
-        if target_key is not None and target_key in resolved_buffers:
-            text = resolved_buffers[target_key].text
-            text_cache[target_uri] = text
-            return text
-        loaded = lsp_rename_spans.read_confined_document(target_path, workspace_root)
-        loaded_text = None if loaded is None else loaded.text
-        text_cache[target_uri] = loaded_text
-        return loaded_text
-
-    return _load
+    return _external_confined_resource_loaders(ls, workspace_root, open_buffers)[0]
 
 
 def _run_external_lsp_operation(
@@ -708,11 +755,15 @@ def _resolve_workspace_root(ls: TensorGrepLSPServer, path_hint: str | None) -> P
             return _resolve_repo_root(_uri_to_path(path_hint))
         except Exception:
             pass
-    if ls.documents_cache:
-        try:
-            return _resolve_repo_root(_uri_to_path(next(iter(ls.documents_cache))))
-        except Exception:
-            pass
+    for first_uri in (
+        next(iter(ls.open_documents), None),
+        next(iter(ls.documents_cache), None),
+    ):
+        if first_uri:
+            try:
+                return _resolve_repo_root(_uri_to_path(first_uri))
+            except Exception:
+                pass
     # audit B16: fall back to cwd so workspace/symbol works before any doc is open.
     try:
         return _resolve_repo_root(Path.cwd())
@@ -854,16 +905,9 @@ def _external_locations_for_position(
         return [] if ls.provider_mode == "lsp" else native_locations
     if ls.provider_mode == "lsp":
         return external_locations or native_locations
-    deduped: dict[tuple[str, int, int, int, int], Location] = {}
-    for current in [*external_locations, *native_locations]:
-        key = (
-            current.uri,
-            int(current.range.start.line),
-            int(current.range.start.character),
-            int(current.range.end.line),
-            int(current.range.end.character),
-        )
-        deduped[key] = current
+    deduped = {
+        location_key(current): current for current in [*external_locations, *native_locations]
+    }
     return list(deduped.values())
 
 
@@ -887,20 +931,66 @@ def _definitions_for_position(
     )
 
 
+def _safe_document_text(ls: TensorGrepLSPServer, uri: str) -> str | None:
+    try:
+        return _document_text(ls, uri)
+    except (OSError, ValueError):
+        return None
+
+
+def _ast_spans_for_entry(
+    entry: dict[str, Any], _uri: str, text: str
+) -> tuple[dict[int, list[tuple[int, int]]], dict[int, list[tuple[int, int]]]] | None:
+    return lsp_rename_spans.extract_ast_identifier_spans_for_symbol(
+        text, str(entry.get("file", "")), str(entry.get("name", ""))
+    )
+
+
+def _definition_location_from_entry(ls: TensorGrepLSPServer, entry: dict[str, Any]) -> Location:
+    fallback = _location_from_entry(entry)
+    text = _safe_document_text(ls, fallback.uri)
+    return resolve_symbol_location_and_span(
+        entry,
+        fallback,
+        text=text,
+        encoding=ls._position_encoding,
+        is_definition=True,
+        ast_spans=None if text is None else _ast_spans_for_entry(entry, fallback.uri, text),
+    )[0]
+
+
 def _references_for_position(
-    ls: TensorGrepLSPServer, uri: str, position: Position
+    ls: TensorGrepLSPServer,
+    uri: str,
+    position: Position,
+    *,
+    include_declaration: bool = True,
 ) -> list[Location]:
     text = _document_text(ls, uri)
     resolved = _word_range_at_position(text, position, ls)
     if resolved is None:
         return []
     symbol, _ = resolved
-    native_locations = [
-        _location_from_entry(dict(current))
-        for current in repo_map.build_symbol_refs_from_map(_get_repo_map(ls, uri), symbol).get(
-            "references", []
-        )
-    ]
+    current_repo_map = _get_repo_map(ls, uri)
+    native_locations = build_native_reference_locations(
+        [
+            dict(c)
+            for c in repo_map.build_symbol_defs_from_map(current_repo_map, symbol).get(
+                "definitions", []
+            )
+        ],
+        [
+            dict(c)
+            for c in repo_map.build_symbol_refs_from_map(current_repo_map, symbol).get(
+                "references", []
+            )
+        ],
+        fallback_for_entry=_location_from_entry,
+        text_for_uri=partial(_safe_document_text, ls),
+        encoding=ls._position_encoding,
+        include_declaration=include_declaration,
+        ast_spans_for_entry=_ast_spans_for_entry,
+    )
     return _external_locations_for_position(
         ls,
         uri,
@@ -908,7 +998,7 @@ def _references_for_position(
         position,
         "textDocument/references",
         native_locations,
-        extra_params={"context": {"includeDeclaration": True}},
+        extra_params={"context": {"includeDeclaration": include_declaration}},
     )
 
 
@@ -923,7 +1013,7 @@ def _resolve_target_rename_snapshot(
     to_path = partial(_uri_to_path, resolve=False)
     _lru_get(ls.documents_cache, uri)
     open_buffers = lsp_rename_spans.collect_open_buffers(
-        list(ls.documents_cache.items()), to_path, workspace_root
+        list(_merged_open_and_cached_buffers(ls).items()), to_path, workspace_root
     )
     target_probe = lsp_rename_spans.collect_open_buffers([(uri, "")], to_path, workspace_root)
     target_key = next(iter(target_probe), None)
@@ -996,7 +1086,7 @@ def _workspace_edit_for_symbol(
                 # OR any documentChanges member is opaque. The old `edit_uris and all(...)`
                 # guard collected nothing for file-ops and passed vacuously.
                 if not _workspace_edit_refused(result, workspace_root):
-                    load_text = _external_document_text_loader(
+                    load_text, load_kind = _external_confined_resource_loaders(
                         ls, workspace_root, open_buffers=snapshot[1]
                     )
                     converted = translate_workspace_edit(
@@ -1004,6 +1094,8 @@ def _workspace_edit_for_symbol(
                         src_encoding=provider_enc,
                         dst_encoding=ls._position_encoding,
                         load_text=load_text,
+                        uri_canonicalizer=_canonical_document_uri_key,
+                        resource_kind_loader=load_kind,
                     )
                     if converted is None:
                         return None
@@ -1058,34 +1150,44 @@ def _build_workspace_edit_from_plan(
 @server.feature(TEXT_DOCUMENT_DID_OPEN)  # type: ignore
 def did_open(ls: TensorGrepLSPServer, params: DidOpenTextDocumentParams) -> None:
     """Document opened."""
-    # audit I3: use LRU-bounded cache.
+    uri = params.text_document.uri
+    ls.open_documents[uri] = params.text_document.text
+    language_id = getattr(params.text_document, "language_id", None)
+    if isinstance(language_id, str) and language_id.strip():
+        ls.document_languages[uri] = language_id.strip()
+    else:
+        ls.document_languages.pop(uri, None)
+    # audit I3: use LRU-bounded cache for reloadable lookups while keeping live open buffers.
     _lru_put(
         ls.documents_cache,
-        params.text_document.uri,
+        uri,
         params.text_document.text,
         _DOCUMENTS_CACHE_MAX,
     )
-    _invalidate_repo_map_cache(ls, params.text_document.uri)
+    _invalidate_repo_map_cache(ls, uri)
     if ls.provider_mode != "native":
-        _external_client_for_uri(ls, params.text_document.uri)
+        _external_client_for_uri(ls, uri)
 
 
 @server.feature(TEXT_DOCUMENT_DID_CLOSE)  # type: ignore
 def did_close(ls: TensorGrepLSPServer, params: DidCloseTextDocumentParams) -> None:
     """Document closed — evict from all caches (audit I3)."""
     uri = params.text_document.uri
+    ls.open_documents.pop(uri, None)
     ls.documents_cache.pop(uri, None)
+    client_language_id = ls.document_languages.pop(uri, None)
     # repo_map_cache is keyed by repo root, not URI, so we invalidate via the
     # normal helper which resolves the root from the URI.
     _invalidate_repo_map_cache(ls, uri)
     if ls.provider_mode != "native":
         client: Any = None
         try:
-            language = _infer_language(uri)
-            workspace_root = _resolve_repo_root(_uri_to_path(uri))
-            client = ls.external_providers.get_client(
-                language=language, workspace_root=workspace_root
-            )
+            language = _infer_language(uri, client_language_id=client_language_id)
+            if language is not None:
+                workspace_root = _resolve_repo_root(_uri_to_path(uri))
+                client = ls.external_providers.get_client(
+                    language=language, workspace_root=workspace_root
+                )
         except Exception:
             pass
         if client is not None:
@@ -1121,15 +1223,16 @@ def did_change(ls: TensorGrepLSPServer, params: DidChangeTextDocumentParams) -> 
     """Document changed."""
     if params.content_changes:
         uri = params.text_document.uri
-        new_text = _apply_content_changes(
-            ls, _lru_get(ls.documents_cache, uri), params.content_changes
-        )
+        base_text = _live_open_document_text(ls, uri)
+        new_text = _apply_content_changes(ls, base_text, params.content_changes)
         if new_text is None:
             # A ranged edit with no base document: never cache the bare fragment.
             _invalidate_repo_map_cache(ls, uri)
             return
+        if uri in ls.open_documents or base_text is not None:
+            ls.open_documents[uri] = new_text
         # audit I3: use LRU-bounded cache.
-        _lru_put(ls.documents_cache, params.text_document.uri, new_text, _DOCUMENTS_CACHE_MAX)
+        _lru_put(ls.documents_cache, uri, new_text, _DOCUMENTS_CACHE_MAX)
         _invalidate_repo_map_cache(ls, params.text_document.uri)
         if ls.provider_mode != "native":
             client = _external_client_for_uri(ls, params.text_document.uri)
@@ -1164,7 +1267,16 @@ def definition(ls: TensorGrepLSPServer, params: DefinitionParams) -> list[Locati
 @server.feature(TEXT_DOCUMENT_REFERENCES)  # type: ignore
 def references(ls: TensorGrepLSPServer, params: ReferenceParams) -> list[Location]:
     """Return semantic references for the symbol under the cursor."""
-    return _references_for_position(ls, params.text_document.uri, params.position)
+    context = getattr(params, "context", None)
+    include_declaration = (
+        True if context is None else bool(getattr(context, "include_declaration", True))
+    )
+    return _references_for_position(
+        ls,
+        params.text_document.uri,
+        params.position,
+        include_declaration=include_declaration,
+    )
 
 
 def _resolve_native_rename_plan(
@@ -1304,7 +1416,7 @@ def workspace_symbol(
 ) -> list[SymbolInformation]:
     """Return workspace symbols matching the query."""
     # audit B16: _workspace_symbols now resolves the root without open docs.
-    path_hint = next(iter(ls.documents_cache), None)
+    path_hint = next(iter(ls.open_documents), None) or next(iter(ls.documents_cache), None)
     return _workspace_symbols(ls, params.query, path_hint=path_hint)
 
 

@@ -612,7 +612,10 @@ class CheckpointDirectoryOwner:
             current = os.fstat(source_descriptor)
             if (current.st_dev, current.st_ino) != (initial.st_dev, initial.st_ino):
                 raise OSError(f"checkpoint source changed while copying: {relative_path}")
-            os.symlink(target, destination)
+            target_is_directory = bool(
+                getattr(current, "st_file_attributes", 0) & _FILE_ATTRIBUTE_DIRECTORY
+            )
+            os.symlink(target, destination, target_is_directory=target_is_directory)
         finally:
             os.close(source_descriptor)
 

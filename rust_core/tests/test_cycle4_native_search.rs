@@ -631,3 +631,232 @@ fn test_consumed_value_for_in_flag_does_not_trigger_json_heading_conflict() {
         "`--in --json` must treat `--json` as value of `--in`, not an active --json conflict with --heading; stdout={stdout}\nstderr={stderr}"
     );
 }
+
+#[test]
+fn test_c5_f11_native_json_and_ndjson_only_matching_extracts_each_span() {
+    let dir = tempdir().unwrap();
+    let fixture = dir.path().join("only.txt");
+    std::fs::write(&fixture, "<img alt=\"tensor-grep\">\nbeta alpha\n").unwrap();
+
+    let json_out = Command::new(env!("CARGO_BIN_EXE_tg"))
+        .current_dir(dir.path())
+        .args([
+            "search",
+            "--cpu",
+            "--json",
+            "-o",
+            "(tensor-grep|alpha|beta)",
+            fixture.to_str().unwrap(),
+        ])
+        .env("TG_DISABLE_RG", "1")
+        .output()
+        .expect("tg binary must run");
+    assert_eq!(
+        json_out.status.code(),
+        Some(0),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&json_out.stdout),
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let payload: Value = serde_json::from_slice(&json_out.stdout).expect("valid JSON");
+    assert_eq!(payload["total_matches"], 2, "payload={payload}");
+    assert_eq!(
+        payload["match_counts_by_file"][fixture.to_str().unwrap()],
+        2,
+        "payload={payload}"
+    );
+    let texts: Vec<&str> = payload["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(texts, vec!["tensor-grep", "beta", "alpha"]);
+    assert_eq!(payload["matches"][0]["line"], 1);
+    assert_eq!(payload["matches"][1]["line"], 2);
+    assert_eq!(payload["matches"][2]["line"], 2);
+    assert!(payload["matches"][0].get("kind").is_none());
+
+    let ndjson_out = Command::new(env!("CARGO_BIN_EXE_tg"))
+        .current_dir(dir.path())
+        .args([
+            "search",
+            "--cpu",
+            "--ndjson",
+            "-o",
+            "(tensor-grep|alpha|beta)",
+            fixture.to_str().unwrap(),
+        ])
+        .env("TG_DISABLE_RG", "1")
+        .output()
+        .expect("tg binary must run");
+    assert_eq!(ndjson_out.status.code(), Some(0));
+    let ndjson_lines: Vec<Value> = String::from_utf8_lossy(&ndjson_out.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("valid ndjson"))
+        .collect();
+    let ndjson_texts: Vec<&str> = ndjson_lines
+        .iter()
+        .map(|m| m["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(ndjson_texts, vec!["tensor-grep", "beta", "alpha"]);
+}
+
+#[test]
+fn test_c5_f11_native_json_and_ndjson_emit_context_without_inflating_counts() {
+    let dir = tempdir().unwrap();
+    let fixture = dir.path().join("ctx.txt");
+    std::fs::write(&fixture, "before\nneedle\nafter1\nafter2\n").unwrap();
+
+    let json_out = Command::new(env!("CARGO_BIN_EXE_tg"))
+        .current_dir(dir.path())
+        .args([
+            "search",
+            "--cpu",
+            "--json",
+            "-A",
+            "2",
+            "needle",
+            fixture.to_str().unwrap(),
+        ])
+        .env("TG_DISABLE_RG", "1")
+        .output()
+        .expect("tg binary must run");
+    assert_eq!(json_out.status.code(), Some(0));
+    let payload: Value = serde_json::from_slice(&json_out.stdout).expect("valid JSON");
+    assert_eq!(payload["total_matches"], 1, "payload={payload}");
+    assert_eq!(payload["total_files"], 1, "payload={payload}");
+    assert_eq!(
+        payload["match_counts_by_file"][fixture.to_str().unwrap()],
+        1,
+        "payload={payload}"
+    );
+    let matches = payload["matches"].as_array().unwrap();
+    assert_eq!(matches.len(), 3, "payload={payload}");
+    assert_eq!(matches[0]["line"], 2);
+    assert_eq!(matches[0]["text"], "needle");
+    assert!(matches[0].get("kind").is_none());
+    assert_eq!(matches[1]["line"], 3);
+    assert_eq!(matches[1]["text"], "after1");
+    assert_eq!(matches[1]["kind"], "context");
+    assert_eq!(matches[2]["line"], 4);
+    assert_eq!(matches[2]["text"], "after2");
+    assert_eq!(matches[2]["kind"], "context");
+
+    let ndjson_out = Command::new(env!("CARGO_BIN_EXE_tg"))
+        .current_dir(dir.path())
+        .args([
+            "search",
+            "--cpu",
+            "--ndjson",
+            "-B",
+            "1",
+            "-A",
+            "1",
+            "needle",
+            fixture.to_str().unwrap(),
+        ])
+        .env("TG_DISABLE_RG", "1")
+        .output()
+        .expect("tg binary must run");
+    assert_eq!(ndjson_out.status.code(), Some(0));
+    let ndjson_lines: Vec<Value> = String::from_utf8_lossy(&ndjson_out.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("valid ndjson"))
+        .collect();
+    assert_eq!(ndjson_lines.len(), 3, "lines={ndjson_lines:?}");
+    assert_eq!(ndjson_lines[0]["line"], 1);
+    assert_eq!(ndjson_lines[0]["text"], "before");
+    assert_eq!(ndjson_lines[0]["kind"], "context");
+    assert_eq!(ndjson_lines[1]["line"], 2);
+    assert_eq!(ndjson_lines[1]["text"], "needle");
+    assert!(ndjson_lines[1].get("kind").is_none());
+    assert_eq!(ndjson_lines[2]["line"], 3);
+    assert_eq!(ndjson_lines[2]["text"], "after1");
+    assert_eq!(ndjson_lines[2]["kind"], "context");
+}
+
+#[test]
+fn test_c5_f11_native_invert_match_with_only_matching_emits_full_lines() {
+    let dir = tempdir().unwrap();
+    let fixture = dir.path().join("invert_only.txt");
+    std::fs::write(&fixture, "skip me\nkeep alpha\nkeep beta\n").unwrap();
+
+    // File JSON with -v -o -m 1
+    let file_json = Command::new(env!("CARGO_BIN_EXE_tg"))
+        .current_dir(dir.path())
+        .args([
+            "search",
+            "--cpu",
+            "--json",
+            "-v",
+            "-o",
+            "-m",
+            "1",
+            "skip",
+            fixture.to_str().unwrap(),
+        ])
+        .env("TG_DISABLE_RG", "1")
+        .output()
+        .expect("tg binary must run");
+    assert_eq!(file_json.status.code(), Some(0));
+    let payload: Value = serde_json::from_slice(&file_json.stdout).expect("valid JSON");
+    assert_eq!(payload["total_matches"], 1, "payload={payload}");
+    assert_eq!(payload["matches"].as_array().unwrap().len(), 1);
+    assert_eq!(payload["matches"][0]["text"], "keep alpha");
+    assert_eq!(payload["matches"][0]["line"], 2);
+
+    // File NDJSON with -v -o
+    let file_ndjson = Command::new(env!("CARGO_BIN_EXE_tg"))
+        .current_dir(dir.path())
+        .args([
+            "search",
+            "--cpu",
+            "--ndjson",
+            "-v",
+            "-o",
+            "skip",
+            fixture.to_str().unwrap(),
+        ])
+        .env("TG_DISABLE_RG", "1")
+        .output()
+        .expect("tg binary must run");
+    assert_eq!(file_ndjson.status.code(), Some(0));
+    let file_ndjson_lines: Vec<Value> = String::from_utf8_lossy(&file_ndjson.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("valid ndjson"))
+        .collect();
+    let file_texts: Vec<&str> = file_ndjson_lines
+        .iter()
+        .map(|m| m["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(file_texts, vec!["keep alpha", "keep beta"]);
+
+    // Stdin JSON with -v -o -m 1
+    let stdin_json = run_tg_native_with_stdin(
+        dir.path(),
+        &["search", "--cpu", "--json", "-v", "-o", "-m", "1", "skip"],
+        b"skip\nkeep1\nkeep2\n",
+    );
+    assert_eq!(stdin_json.status.code(), Some(0));
+    let stdin_payload: Value = serde_json::from_slice(&stdin_json.stdout).expect("valid JSON");
+    assert_eq!(stdin_payload["total_matches"], 1, "payload={stdin_payload}");
+    assert_eq!(stdin_payload["matches"][0]["text"], "keep1");
+
+    // Stdin NDJSON with -v -o
+    let stdin_ndjson = run_tg_native_with_stdin(
+        dir.path(),
+        &["search", "--cpu", "--ndjson", "-v", "-o", "skip"],
+        b"skip\nkeep1\nkeep2\n",
+    );
+    assert_eq!(stdin_ndjson.status.code(), Some(0));
+    let stdin_lines: Vec<Value> = String::from_utf8_lossy(&stdin_ndjson.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("valid ndjson"))
+        .collect();
+    let stdin_texts: Vec<&str> = stdin_lines
+        .iter()
+        .map(|m| m["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(stdin_texts, vec!["keep1", "keep2"]);
+}

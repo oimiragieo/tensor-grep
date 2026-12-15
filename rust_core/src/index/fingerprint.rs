@@ -41,7 +41,7 @@ pub(super) fn hash_file_stream(file: &mut File, path: &Path) -> Result<([u8; 32]
     Ok((file_hasher.finalize().into(), total_bytes))
 }
 
-pub(super) fn hash_single_file(path: &Path) -> Result<[u8; 32]> {
+pub(crate) fn hash_single_file(path: &Path) -> Result<[u8; 32]> {
     let mut file = File::open(path)
         .with_context(|| format!("failed to open fingerprint file {}", path.display()))?;
     let (digest, _) = hash_file_stream(&mut file, path)?;

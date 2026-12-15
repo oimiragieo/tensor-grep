@@ -1234,3 +1234,311 @@ def test_emit_mcp_plain_search_output_drops_context_lines_before_actual_match(mo
     assert "  2- " not in out
     assert len(out.encode("utf-8")) <= 350
     assert mcp_search_bounds.mcp_plain_search_output_is_incomplete(out) is True
+
+
+def _run_tg_ast_search_files(file_match_counts: list[tuple[str, int]]) -> dict:
+    from pathlib import Path
+
+    from tensor_grep.cli import mcp_server
+
+    by_name = {
+        filepath: [
+            MatchLine(line_number=i + 1, text=f"def f_{i}(): pass", file=filepath)
+            for i in range(count)
+        ]
+        for filepath, count in file_match_counts
+    }
+    files = [filepath for filepath, _ in file_match_counts]
+
+    def _per_file_search(current_file, *_args, **_kwargs):
+        name = Path(current_file).name
+        file_hits = by_name.get(name, [])
+        return SearchResult(
+            matches=file_hits,
+            matched_file_paths=[name] if file_hits else [],
+            total_files=1 if file_hits else 0,
+            total_matches=len(file_hits),
+            routing_backend="AstGrepWrapperBackend",
+            routing_reason="ast",
+        )
+
+    fake = type("AstGrepWrapperBackend", (), {"search": MagicMock(side_effect=_per_file_search)})()
+    with (
+        patch("tensor_grep.cli.mcp_server.Pipeline") as mp,
+        patch("tensor_grep.cli.mcp_server.DirectoryScanner") as ms,
+    ):
+        mp.return_value.get_backend.return_value = fake
+        ms.return_value.scan_truncated = False
+        ms.return_value.walk.return_value = files
+        return json.loads(mcp_server.tg_ast_search("$A", "python", ".", structured_json=True))
+
+
+def test_tg_ast_search_stops_counting_files_once_match_budget_exhausted():
+    payload = _run_tg_ast_search_files([("a.py", 150), ("b.py", 1)])
+    assert payload["rendered_match_count"] == 150
+    assert payload["rendered_file_count"] == 1
+    assert payload["omitted_matches"] == 1
+    assert payload["omitted_files"] == 1
+    assert payload["truncated"] is True
+    assert {row["file"] for row in payload["matches"]} == {"a.py"}
+
+    small = _run_tg_ast_search_files([("a.py", 2), ("b.py", 1)])
+    assert small["rendered_match_count"] == 3
+    assert small["rendered_file_count"] == 2
+    assert small["omitted_matches"] == 0
+    assert small["omitted_files"] == 0
+    assert small["truncated"] is False
+
+
+def test_tg_search_citations_enforces_final_response_byte_budget(tmp_path, monkeypatch):
+    from tensor_grep.cli import mcp_search_bounds, mcp_server
+
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    long_name = ("a" * 77) + ".py"
+    lines = ["needle" if i % 2 == 0 else "spacer" for i in range(4000)]
+    (tmp_path / long_name).write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    raw = mcp_server.tg_search("needle", str(tmp_path), citations=True, max_results=2000)
+    assert len(raw.encode("utf-8")) <= mcp_search_bounds._MCP_RESPONSE_MAX_BYTES
+    payload = json.loads(raw)
+    assert payload["output_truncated"] is True
+    assert payload["truncated"] is True
+    assert 0 < len(payload["citations"]) < 2000
+    assert payload["omitted"] == 2000 - len(payload["citations"])
+
+    small_dir = tmp_path / "small"
+    small_dir.mkdir()
+    (small_dir / "ok.py").write_text("needle\nspacer\nneedle\n", encoding="utf-8")
+    small_raw = mcp_server.tg_search("needle", str(small_dir), citations=True, max_results=2000)
+    small_payload = json.loads(small_raw)
+    assert len(small_payload["citations"]) == 2
+    assert small_payload["omitted"] == 0
+    assert "output_truncated" not in small_payload
+    assert "truncated" not in small_payload
+
+
+def test_bound_json_envelope_trims_citations_with_incomplete_envelope(monkeypatch):
+    from tensor_grep.cli import mcp_search_bounds
+
+    long_path = "dir/" + ("x" * 1200) + ".py"
+    doc = {
+        "version": 1,
+        "citations": [
+            {"path": long_path, "start_line": i * 2 + 1, "end_line": i * 2 + 1} for i in range(20)
+        ],
+        "result_incomplete": False,
+        "incomplete_reason": None,
+        "omitted": 3,
+    }
+    doc["incomplete"] = mcp_search_bounds.unified_incomplete_envelope(doc)
+    monkeypatch.setattr(mcp_search_bounds, "_MCP_RESPONSE_MAX_BYTES", 2000)
+
+    bounded = mcp_search_bounds._bound_json_envelope(doc)
+    assert bounded is not None
+    assert len(json.dumps(bounded, indent=2).encode("utf-8")) <= 2000
+    assert bounded["output_truncated"] is True
+    assert bounded["truncated"] is True
+    assert bounded["omitted"] == 3 + (20 - len(bounded["citations"]))
+    assert bounded["incomplete"]["status"] is True
+    assert all(c["path"] == long_path for c in bounded["citations"])
+    assert "citations_truncated" not in bounded
+
+
+def test_tg_search_rank_and_semantic_preserve_context_rows_without_consuming_budget(
+    tmp_path, monkeypatch
+):
+    from tensor_grep.cli import mcp_server
+
+    (tmp_path / "a.py").write_text(
+        "before_a1\nneedle\nafter_a1\nspacer\nspacer\nbefore_a2\nneedle\nafter_a2\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "b.py").write_text("before_b\nneedle\nafter_b\n", encoding="utf-8")
+
+    # Simulate reranked match order: a.py:2 (rank 1), b.py:2 (rank 2), a.py:7 (rank 3).
+    reranked_result = SearchResult(
+        matches=[
+            MatchLine(line_number=1, text="before_a1", file="a.py", rg_kind="context"),
+            MatchLine(line_number=2, text="needle", file="a.py", rg_kind="match"),
+            MatchLine(line_number=3, text="after_a1", file="a.py", rg_kind="context"),
+            MatchLine(line_number=1, text="before_b", file="b.py", rg_kind="context"),
+            MatchLine(line_number=2, text="needle", file="b.py", rg_kind="match"),
+            MatchLine(line_number=3, text="after_b", file="b.py", rg_kind="context"),
+            MatchLine(line_number=6, text="before_a2", file="a.py", rg_kind="context"),
+            MatchLine(line_number=7, text="needle", file="a.py", rg_kind="match"),
+            MatchLine(line_number=8, text="after_a2", file="a.py", rg_kind="context"),
+        ],
+        matched_file_paths=["a.py", "b.py"],
+        total_files=2,
+        total_matches=3,
+        routing_backend="RipgrepBackend",
+        routing_reason="rg_json",
+    )
+    with (
+        _stub_rg_search_result(reranked_result),
+        patch("tensor_grep.core.reranker.rerank_by_bm25", return_value=reranked_result),
+        patch("tensor_grep.cli.mcp_server._apply_semantic_rerank", return_value=reranked_result),
+    ):
+        top1_json = json.loads(
+            mcp_server.tg_search("needle", str(tmp_path), rank=True, context=1, max_results=1)
+        )
+        top2_json = json.loads(
+            mcp_server.tg_search("needle", str(tmp_path), rank=True, context=1, max_results=2)
+        )
+        top1_plain = mcp_server.tg_search(
+            "needle", str(tmp_path), rank=True, context=1, max_results=1, structured_json=False
+        )
+        sem_json = json.loads(
+            mcp_server.tg_search("needle", str(tmp_path), semantic=True, context=1, max_results=1)
+        )
+
+    assert [(r["file"], r["line_number"], r.get("kind")) for r in top1_json["matches"]] == [
+        ("a.py", 1, "context"),
+        ("a.py", 2, None),
+        ("a.py", 3, "context"),
+    ]
+    assert top1_json["rendered_match_count"] == 1
+    assert top1_json["rendered_file_count"] == 1
+    assert top1_json["omitted_matches"] == 2
+    assert top1_json["omitted_files"] == 1
+
+    assert [(r["file"], r["line_number"], r.get("kind")) for r in top2_json["matches"]] == [
+        ("a.py", 1, "context"),
+        ("a.py", 2, None),
+        ("a.py", 3, "context"),
+        ("b.py", 1, "context"),
+        ("b.py", 2, None),
+        ("b.py", 3, "context"),
+    ]
+    assert top2_json["rendered_match_count"] == 2
+    assert top2_json["rendered_file_count"] == 2
+    assert top2_json["omitted_matches"] == 1
+
+    assert "  1- before_a1" in top1_plain
+    assert "  2: needle" in top1_plain
+    assert "  3- after_a1" in top1_plain
+    assert "before_b" not in top1_plain
+
+    assert [(r["file"], r["line_number"], r.get("kind")) for r in sem_json["matches"]] == [
+        ("a.py", 1, "context"),
+        ("a.py", 2, None),
+        ("a.py", 3, "context"),
+    ]
+
+
+def test_tg_search_rank_context_deduplicates_overlapping_windows_and_handles_tight_budget(
+    tmp_path, monkeypatch
+):
+    from tensor_grep.cli import mcp_search_bounds, mcp_server
+
+    (tmp_path / "a.py").write_text("before\nneedle\nshared\nneedle\nafter\n", encoding="utf-8")
+    # Also test overlapping context windows when two matches share line 3, and tight byte bounds.
+    overlap_result = SearchResult(
+        matches=[
+            MatchLine(line_number=1, text="before", file="a.py", rg_kind="context"),
+            MatchLine(line_number=2, text="needle_1", file="a.py", rg_kind="match"),
+            MatchLine(line_number=3, text="shared", file="a.py", rg_kind="context"),
+            MatchLine(line_number=4, text="needle_2", file="a.py", rg_kind="match"),
+            MatchLine(line_number=5, text="after", file="a.py", rg_kind="context"),
+        ],
+        matched_file_paths=["a.py"],
+        total_files=1,
+        total_matches=2,
+        routing_backend="RipgrepBackend",
+        routing_reason="rg_json",
+    )
+    with (
+        _stub_rg_search_result(overlap_result),
+        patch("tensor_grep.core.reranker.rerank_by_bm25", return_value=overlap_result),
+    ):
+        overlap_json = json.loads(
+            mcp_server.tg_search("needle", str(tmp_path), rank=True, context=1, max_results=2)
+        )
+    assert [(r["line_number"], r.get("kind")) for r in overlap_json["matches"]] == [
+        (1, "context"),
+        (2, None),
+        (3, "context"),
+        (4, None),
+        (5, "context"),
+    ]
+
+    tight_result = SearchResult(
+        matches=[
+            MatchLine(line_number=1, text="b" * 180, file="a.py", rg_kind="context"),
+            MatchLine(line_number=2, text="needle", file="a.py", rg_kind="match"),
+            MatchLine(line_number=3, text="a" * 180, file="a.py", rg_kind="context"),
+        ],
+        matched_file_paths=["a.py"],
+        total_files=1,
+        total_matches=1,
+        routing_backend="RipgrepBackend",
+        routing_reason="rg_json",
+    )
+    single_row_bytes = mcp_search_bounds._rendered_row_bytes({
+        "file": "a.py",
+        "line_number": 2,
+        "text": "needle",
+    })
+    with (
+        _stub_rg_search_result(tight_result),
+        patch("tensor_grep.core.reranker.rerank_by_bm25", return_value=tight_result),
+    ):
+        monkeypatch.setattr(mcp_search_bounds, "_MCP_MATCHES_MAX_BYTES", single_row_bytes + 1)
+        payload = json.loads(
+            mcp_server.tg_search("needle", str(tmp_path), rank=True, context=1, max_results=1)
+        )
+        assert payload["rendered_match_count"] == 1
+        assert payload["omitted_matches"] == 0
+        assert payload["output_truncated"] is True
+        assert payload["truncated"] is True
+        assert [row["text"] for row in payload["matches"]] == ["needle"]
+        assert "kind" not in payload["matches"][0]
+
+        plain_needle_only = (
+            "Found 1 matches across 1 files:\n"
+            "Routing: RipgrepBackend (rg_json)\n"
+            "\na.py:\n"
+            "  2: needle\n"
+            f"{mcp_search_bounds._MCP_OUTPUT_TRUNCATED_NOTICE}\n"
+            "\n... output truncated to 1 results across 1 files; omitted 0 matches across 0 files.\n"
+        )
+        monkeypatch.setattr(
+            mcp_search_bounds,
+            "_MCP_MATCHES_MAX_BYTES",
+            len(plain_needle_only.encode("utf-8")) + 16,
+        )
+        plain = mcp_server.tg_search(
+            "needle", str(tmp_path), rank=True, context=1, max_results=1, structured_json=False
+        )
+        assert "  2: needle" in plain
+        assert "1-" not in plain
+        assert "output truncated" in plain
+
+
+def test_bound_json_envelope_counts_omitted_matches_for_merged_citation_ranges() -> None:
+    """Dropping merged multi-line citation ranges adds their underlying match counts to omitted."""
+    from tensor_grep.cli import mcp_search_bounds
+
+    long_path = "a" * 220 + ".py"
+    citations = [
+        {"path": long_path, "start_line": idx * 3 + 1, "end_line": idx * 3 + 2}
+        for idx in range(1000)
+    ]
+    doc: dict[str, object] = {
+        "version": 1,
+        "citations": citations,
+        "result_incomplete": False,
+        "incomplete_reason": None,
+        "omitted": 5,
+    }
+    bounded = mcp_search_bounds._bound_json_envelope(doc)
+    assert bounded is not None
+    assert len(json.dumps(bounded, indent=2).encode("utf-8")) <= (
+        mcp_search_bounds._MCP_RESPONSE_MAX_BYTES
+    )
+    dropped_ranges = 1000 - len(bounded["citations"])
+    assert dropped_ranges > 0
+    assert bounded["omitted"] == 5 + dropped_ranges * 2
+    assert bounded["truncated"] is True
+    assert bounded["output_truncated"] is True

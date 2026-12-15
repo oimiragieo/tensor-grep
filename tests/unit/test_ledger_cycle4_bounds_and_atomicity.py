@@ -585,3 +585,210 @@ def test_record_finding_does_not_delete_foreign_leaf_appearing_before_blob_publi
 
     assert blob_path.exists()
     assert blob_path.read_bytes() == foreign_bytes
+
+
+@pytest.mark.parametrize("corrupt_bytes", [b"", b"[null]", b"[123]"])
+def test_c5_f2_empty_or_malformed_findings_index_fails_closed_and_preserves_blobs(
+    tmp_path: Path, corrupt_bytes: bytes
+) -> None:
+    root = _make_project(tmp_path, "corrupt_findings_index")
+    artifact_a = tmp_path / "a.json"
+    artifact_a.write_text(json.dumps({"symbol": "alpha", "ok": True}), encoding="utf-8")
+    recorded = ledger_store.record_finding(str(root), receipt_path=str(artifact_a), symbol="alpha")
+    sha_a = recorded["finding"]["receipt_sha256"]
+    blob_a = _findings_blobs_dir(root) / f"{sha_a}.json"
+    assert blob_a.exists()
+
+    _findings_index_path(root).write_bytes(corrupt_bytes)
+
+    artifact_b = tmp_path / "b.json"
+    artifact_b.write_text(json.dumps({"symbol": "beta", "ok": True}), encoding="utf-8")
+    sha_b = receipt_digest({"symbol": "beta", "ok": True})
+    blob_b = _findings_blobs_dir(root) / f"{sha_b}.json"
+
+    with pytest.raises(ledger_store.LedgerCorruptIndexError):
+        ledger_store.find_findings(str(root), symbol="alpha")
+
+    with pytest.raises(ledger_store.LedgerCorruptIndexError):
+        ledger_store.record_finding(str(root), receipt_path=str(artifact_b), symbol="beta")
+
+    assert blob_a.exists(), "existing artifact blob was deleted after corrupt/empty index"
+    assert not blob_b.exists(), "new orphan blob should not be left behind on corrupt index"
+
+
+@pytest.mark.parametrize("corrupt_bytes", [b"", b"[null]", b"[123]"])
+def test_c5_f2_empty_or_malformed_claims_index_fails_closed(
+    tmp_path: Path, corrupt_bytes: bytes
+) -> None:
+    root = _make_project(tmp_path, "corrupt_claims_index")
+    ledger_store.submit_claim(str(root), symbols=["alpha"], agent_id="agent-a")
+    _claims_index_path(root).write_bytes(corrupt_bytes)
+
+    with pytest.raises(ledger_store.LedgerCorruptIndexError):
+        ledger_store.list_claims(str(root))
+
+    with pytest.raises(ledger_store.LedgerCorruptIndexError):
+        ledger_store.submit_claim(str(root), symbols=["beta"], agent_id="agent-b")
+
+    with pytest.raises(ledger_store.LedgerCorruptIndexError):
+        ledger_store.release_claim(str(root), symbol="alpha", agent_id="agent-a")
+
+
+def test_c5_f2_fresh_repo_without_index_files_still_returns_empty_and_allows_writes(
+    tmp_path: Path,
+) -> None:
+    root = _make_project(tmp_path, "fresh_repo")
+    assert ledger_store.list_claims(str(root)) == {"claims": [], "count": 0}
+    assert ledger_store.find_findings(str(root), symbol="alpha") == {
+        "findings": [],
+        "count": 0,
+        "any_fresh": False,
+    }
+    claim_res = ledger_store.submit_claim(str(root), symbols=["alpha"], agent_id="agent-a")
+    assert claim_res["claim"]["symbols"] == ["alpha"]
+    artifact = tmp_path / "a.json"
+    artifact.write_text(json.dumps({"symbol": "alpha", "ok": True}), encoding="utf-8")
+    finding_res = ledger_store.record_finding(str(root), receipt_path=str(artifact), symbol="alpha")
+    assert finding_res["finding"]["symbol"] == "alpha"
+
+
+@pytest.mark.parametrize(
+    "mutator",
+    [
+        pytest.param(lambda _recs: [{}], id="empty-dict"),
+        pytest.param(lambda recs: [recs[0], {}], id="mixed-valid-and-empty-dict"),
+        pytest.param(
+            lambda recs: [{**recs[0], "kind": "claim"}],
+            id="wrong-kind",
+        ),
+        pytest.param(
+            lambda recs: [{**recs[0], "finding_id": ""}],
+            id="empty-finding-id",
+        ),
+        pytest.param(
+            lambda recs: [{**recs[0], "expires_at": "not-a-timestamp"}],
+            id="malformed-expiry",
+        ),
+        pytest.param(
+            lambda recs: [{**recs[0], "expires_at": ""}],
+            id="empty-expiry",
+        ),
+        pytest.param(
+            lambda recs: [{**recs[0], "receipt_sha256": ""}],
+            id="empty-digest",
+        ),
+    ],
+)
+def test_c5_f2_malformed_finding_dict_records_fail_closed_and_preserve_blobs(
+    tmp_path: Path, mutator: Callable[[list[dict[str, object]]], list[dict[str, object]]]
+) -> None:
+    root = _make_project(tmp_path, "malformed_finding_dicts")
+    artifact_a = tmp_path / "a.json"
+    artifact_a.write_text(json.dumps({"symbol": "alpha", "ok": True}), encoding="utf-8")
+    recorded = ledger_store.record_finding(str(root), receipt_path=str(artifact_a), symbol="alpha")
+    sha_a = recorded["finding"]["receipt_sha256"]
+    blob_a = _findings_blobs_dir(root) / f"{sha_a}.json"
+    assert blob_a.exists()
+
+    index_path = _findings_index_path(root)
+    original_records = json.loads(index_path.read_text(encoding="utf-8"))
+    index_path.write_text(json.dumps(mutator(original_records)), encoding="utf-8")
+
+    artifact_b = tmp_path / "b.json"
+    artifact_b.write_text(json.dumps({"symbol": "beta", "ok": True}), encoding="utf-8")
+    sha_b = receipt_digest({"symbol": "beta", "ok": True})
+    blob_b = _findings_blobs_dir(root) / f"{sha_b}.json"
+
+    with pytest.raises(ledger_store.LedgerCorruptIndexError):
+        ledger_store.find_findings(str(root), symbol="alpha")
+
+    with pytest.raises(ledger_store.LedgerCorruptIndexError):
+        ledger_store.record_finding(str(root), receipt_path=str(artifact_b), symbol="beta")
+
+    assert blob_a.exists()
+    assert not blob_b.exists()
+
+
+def test_c5_f2_malformed_finding_digest_fails_closed_on_record_and_find(tmp_path: Path) -> None:
+    root = _make_project(tmp_path, "malformed_finding_digest")
+    artifact_a = tmp_path / "a.json"
+    artifact_a.write_text(json.dumps({"symbol": "alpha", "ok": True}), encoding="utf-8")
+    recorded = ledger_store.record_finding(str(root), receipt_path=str(artifact_a), symbol="alpha")
+    sha_a = recorded["finding"]["receipt_sha256"]
+    blob_a = _findings_blobs_dir(root) / f"{sha_a}.json"
+
+    index_path = _findings_index_path(root)
+    records = json.loads(index_path.read_text(encoding="utf-8"))
+    records[0]["receipt_sha256"] = "not-a-64-hex-digest"
+    index_path.write_text(json.dumps(records), encoding="utf-8")
+
+    with pytest.raises(ledger_store.LedgerCorruptIndexError):
+        ledger_store.record_finding(str(root), receipt_path=str(artifact_a), symbol="beta")
+
+    with pytest.raises(ledger_store.LedgerIntegrityError):
+        ledger_store.find_findings(str(root), symbol="other")
+
+    assert blob_a.exists()
+
+
+@pytest.mark.parametrize(
+    "mutator",
+    [
+        pytest.param(lambda _recs: [{}], id="empty-dict"),
+        pytest.param(lambda recs: [recs[0], {}], id="mixed-valid-and-empty-dict"),
+        pytest.param(
+            lambda recs: [{**recs[0], "kind": "finding"}],
+            id="wrong-kind",
+        ),
+        pytest.param(
+            lambda recs: [{**recs[0], "claim_id": ""}],
+            id="empty-claim-id",
+        ),
+        pytest.param(
+            lambda recs: [{**recs[0], "symbols": "not-a-list"}],
+            id="invalid-symbols-type",
+        ),
+        pytest.param(
+            lambda recs: [{**recs[0], "expires_at": ""}],
+            id="empty-expiry",
+        ),
+    ],
+)
+def test_c5_f2_malformed_claim_dict_records_fail_closed(
+    tmp_path: Path, mutator: Callable[[list[dict[str, object]]], list[dict[str, object]]]
+) -> None:
+    root = _make_project(tmp_path, "malformed_claim_dicts")
+    ledger_store.submit_claim(str(root), symbols=["alpha"], agent_id="agent-a")
+    index_path = _claims_index_path(root)
+    original_records = json.loads(index_path.read_text(encoding="utf-8"))
+    corrupted_text = json.dumps(mutator(original_records))
+    index_path.write_text(corrupted_text, encoding="utf-8")
+
+    with pytest.raises(ledger_store.LedgerCorruptIndexError):
+        ledger_store.list_claims(str(root))
+
+    with pytest.raises(ledger_store.LedgerCorruptIndexError):
+        ledger_store.submit_claim(str(root), symbols=["beta"], agent_id="agent-b")
+
+    with pytest.raises(ledger_store.LedgerCorruptIndexError):
+        ledger_store.release_claim(str(root), symbol="alpha", agent_id="agent-a")
+
+    assert index_path.read_text(encoding="utf-8") == corrupted_text
+
+
+def test_c5_f2_malformed_claim_expiry_string_fails_closed_on_writes(tmp_path: Path) -> None:
+    root = _make_project(tmp_path, "malformed_claim_expiry_write")
+    ledger_store.submit_claim(str(root), symbols=["alpha"], agent_id="agent-a")
+    index_path = _claims_index_path(root)
+    records = json.loads(index_path.read_text(encoding="utf-8"))
+    records[0]["expires_at"] = "not-a-timestamp"
+    corrupted_text = json.dumps(records)
+    index_path.write_text(corrupted_text, encoding="utf-8")
+
+    with pytest.raises(ledger_store.LedgerCorruptIndexError):
+        ledger_store.submit_claim(str(root), symbols=["beta"], agent_id="agent-b")
+
+    with pytest.raises(ledger_store.LedgerCorruptIndexError):
+        ledger_store.release_claim(str(root), symbol="alpha", agent_id="agent-a")
+
+    assert index_path.read_text(encoding="utf-8") == corrupted_text
