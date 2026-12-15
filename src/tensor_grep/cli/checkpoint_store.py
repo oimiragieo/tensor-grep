@@ -355,7 +355,18 @@ class _CheckpointScope:
 
 
 def _detect_checkpoint_scope(path: Path) -> _CheckpointScope:
-    resolved = path.expanduser().resolve()
+    expanded = path.expanduser()
+    if expanded.is_symlink():
+        parent_resolved = expanded.parent.resolve()
+        leaf_path = parent_resolved / expanded.name
+        if not leaf_path.is_dir():
+            return _CheckpointScope(
+                root=parent_resolved,
+                mode="filesystem-snapshot",
+                original_path=leaf_path,
+                target_relative=Path(expanded.name),
+            )
+    resolved = expanded.resolve()
     if resolved.is_file() or (not resolved.exists() and resolved.suffix):
         return _CheckpointScope(
             root=resolved.parent,
@@ -744,7 +755,7 @@ def _git_snapshot_entries(root: Path) -> tuple[dict[str, bool], list[str]]:
         if candidate.is_dir() and not candidate.is_symlink():
             skipped_nested_repos.append(rel)
             continue
-        entries[rel] = candidate.exists()
+        entries[rel] = os.path.lexists(candidate)
     return dict(sorted(entries.items())), sorted(skipped_nested_repos)
 
 
@@ -765,7 +776,9 @@ def _snapshot_entries(scope: _CheckpointScope) -> tuple[dict[str, bool], list[st
     directory entry, so it has no equivalent hazard.
     """
     if scope.target_relative is not None:
-        return {scope.target_relative.as_posix(): (scope.root / scope.target_relative).exists()}, []
+        return {
+            scope.target_relative.as_posix(): os.path.lexists(scope.root / scope.target_relative)
+        }, []
     if scope.mode == "git-worktree-snapshot":
         return _git_snapshot_entries(scope.root)
     return _filesystem_snapshot_entries(scope.root), []
@@ -844,7 +857,7 @@ def create_checkpoint(
     target = Path(path).expanduser().absolute()
     # A missing SUFFIXED path under an existing directory is deliberately file-scoped (undo of a
     # to-be-created file, see _detect_checkpoint_scope); anything else is a typo, not a scope.
-    if not target.exists() and not (target.suffix and target.parent.is_dir()):
+    if not os.path.lexists(target) and not (target.suffix and target.parent.is_dir()):
         raise FileNotFoundError(f"Path not found: {path}")
     require_supported()
     owner = CheckpointDirectoryOwner(target.parent)
