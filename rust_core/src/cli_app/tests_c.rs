@@ -412,6 +412,7 @@ fn ndjson_summary_omits_every_optional_field_when_nothing_is_wrong() {
         incomplete_reason: None,
         path_was_defaulted: None,
         scope_note: None,
+        fallback_reason: None,
     });
 
     assert_eq!(value["type"], serde_json::json!("summary"));
@@ -432,6 +433,7 @@ fn ndjson_summary_omits_every_optional_field_when_nothing_is_wrong() {
         "incomplete_paths_count",
         "path_was_defaulted",
         "scope_note",
+        "fallback_reason",
     ] {
         assert!(
             value.get(key).is_none(),
@@ -465,6 +467,7 @@ fn ndjson_summary_carries_both_disclosure_families_when_they_apply() {
         incomplete_reason: None,
         path_was_defaulted: Some(true),
         scope_note: Some(DEFAULTED_SCOPE_NOTE),
+        fallback_reason: None,
     });
 
     assert_eq!(value["result_incomplete"], serde_json::json!(true));

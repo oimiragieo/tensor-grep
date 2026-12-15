@@ -230,3 +230,12 @@ def merge_runtime_routing(aggregate: SearchResult, result: SearchResult) -> None
         aggregate.incomplete_reason = result.incomplete_reason
     if result.incomplete_reason_class and not aggregate.incomplete_reason_class:
         aggregate.incomplete_reason_class = result.incomplete_reason_class
+    if (
+        isinstance(getattr(result, "fallback_reason", None), str)
+        and result.fallback_reason
+        and not (
+            isinstance(getattr(aggregate, "fallback_reason", None), str)
+            and aggregate.fallback_reason
+        )
+    ):
+        aggregate.fallback_reason = result.fallback_reason

@@ -133,6 +133,7 @@ def test_torch_backend_regex_falls_back_to_cpu(tmp_path):
     assert result.total_matches == 1
     assert result.routing_backend == "CPUBackend"
     assert result.routing_reason == "torch_regex_cpu_fallback"
+    assert result.fallback_reason == "torch_regex_cpu_fallback"
     assert result.routing_gpu_device_ids == []
     assert result.routing_gpu_chunk_plan_mb == []
     assert result.routing_distributed is False

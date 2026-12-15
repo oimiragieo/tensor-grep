@@ -185,6 +185,8 @@ pub(crate) struct SearchSummaryNdjson {
     pub(crate) path_was_defaulted: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) scope_note: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) fallback_reason: Option<String>,
 }
 
 #[cfg(feature = "cuda")]
@@ -560,6 +562,8 @@ pub(crate) struct GpuSidecarSearchPayload {
     pub(crate) incomplete_reason_class: Option<String>,
     #[serde(default)]
     pub(crate) incomplete_reason: Option<String>,
+    #[serde(default)]
+    pub(crate) fallback_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
