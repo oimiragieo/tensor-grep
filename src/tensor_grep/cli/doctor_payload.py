@@ -222,6 +222,25 @@ def _doctor_stale_managed_bridges(
     return stale
 
 
+def _doctor_stale_managed_bridges_warning(
+    stale_managed_bridges: list[dict[str, str | None]],
+    *,
+    installed_version: str,
+) -> str | None:
+    if not stale_managed_bridges:
+        return None
+    formatted = ", ".join(
+        f"{_strip_windows_extended_prefix(str(bridge.get('path') or ''))} "
+        f"({bridge.get('version') or 'unknown'})"
+        for bridge in stale_managed_bridges
+    )
+    return (
+        "stale managed tg bridges detected (older or mismatched vs active install "
+        f"{installed_version}): {formatted}. Clients pinning these paths may run an older "
+        "version; refresh or remove the stale managed launchers."
+    )
+
+
 def _doctor_dense_routing_status() -> dict[str, Any]:
     from tensor_grep.core.retrieval_dense import dense_routing_status
 
@@ -779,6 +798,10 @@ def _build_doctor_payload(
         native_tg_binary=native_tg_binary,
     )
     payload["stale_managed_bridges"] = stale_managed_bridges
+    payload["stale_managed_bridges_warning"] = _doctor_stale_managed_bridges_warning(
+        stale_managed_bridges,
+        installed_version=installed_version,
+    )
     payload["installation_health"] = _doctor_installation_health(
         shadow_launchers,
         installed_version=installed_version,
@@ -995,6 +1018,18 @@ def _render_doctor_payload(payload: dict[str, Any]) -> str:
                 "  one or more versions could not be parsed; install state is unverifiable, "
                 "not clean"
             )
+    stale_managed_bridges = cast(
+        list[dict[str, str | None]],
+        payload.get("stale_managed_bridges", []),
+    )
+    stale_bridges_warning = payload.get("stale_managed_bridges_warning")
+    if not stale_bridges_warning and stale_managed_bridges:
+        stale_bridges_warning = _doctor_stale_managed_bridges_warning(
+            stale_managed_bridges,
+            installed_version=str(payload.get("version") or "unknown"),
+        )
+    if stale_bridges_warning:
+        lines.append(f"warning: {stale_bridges_warning}")
     native_tg_binary = payload.get("native_tg_binary")
     lines.append(f"native_tg_binary: {native_tg_binary or 'missing'}")
     lines.append(f"native_tg_binary_kind: {payload.get('native_tg_binary_kind', 'unknown')}")

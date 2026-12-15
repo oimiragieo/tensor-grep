@@ -43,6 +43,12 @@ _VALIDATOR_ONLY_WORST_CASE = {
         len(module._WINDOWS_LAUNCHER_QUOTED_CASE_LABELS)
         * module._READINESS_SUBPROCESS_CASE_TIMEOUT_S
     ),
+    # Independently derived operation counts:
+    #   checkpoint (8 git + 2 tg) + ledger (2 fresh + 3*4 trials) + lsp (4 waits) = 28 calls
+    #   plus LSP shutdown/EOF/tree-kill/reap/thread-join headroom (10 + 5 + 5 + 5 + 2*2 = 29s).
+    "state-and-lsp-integrity": lambda module: (
+        (8 + 2 + 2 + 3 * 4 + 4) * module._READINESS_SUBPROCESS_CASE_TIMEOUT_S + 29
+    ),
 }
 
 _HARDCASE_LIVE_CASE_COUNT = 3
@@ -73,7 +79,7 @@ def test_validator_only_checks_declare_a_budget_covering_their_subprocess_case_c
         expected_version="1.122.1",
         include_shell_probes=True,
         include_wsl_probe=False,
-        only_shell_probes=True,
+        only_shell_probes=False,
     )
     validator_only = [check for check in checks if check.command == []]
     checked_names = {
@@ -81,12 +87,13 @@ def test_validator_only_checks_declare_a_budget_covering_their_subprocess_case_c
         for name in _VALIDATOR_ONLY_WORST_CASE
         if name in {check.name for check in validator_only}
     }
-    # The census itself must not be vacuous: on IS_WINDOWS=True both known validator-only
+    # The census itself must not be vacuous: on IS_WINDOWS=True all known validator-only
     # checks with a hand-computable worst case must be present and asserted on.
     if is_windows:
         assert checked_names == set(_VALIDATOR_ONLY_WORST_CASE)
     else:
         assert "public-windows-launcher-quoted-patterns" not in checked_names
+        assert "state-and-lsp-integrity" in checked_names
 
     for check in validator_only:
         worst_case_fn = _VALIDATOR_ONLY_WORST_CASE.get(check.name)

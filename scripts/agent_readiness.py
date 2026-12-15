@@ -18,12 +18,22 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = Path(__file__).resolve().parent
 SRC_DIR = ROOT / "src"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 IS_WINDOWS = os.name == "nt"
 ARTIFACT_TAIL_LINE_LIMIT = 20
 ARTIFACT_TAIL_LINE_CHAR_LIMIT = 4000
+
+from agent_readiness_state_lsp import (  # noqa: E402
+    StateLspReadinessError,
+    StateLspReadinessSkip,
+    run_state_and_lsp_integrity_checks,
+    state_and_lsp_integrity_budget_s,
+)
 
 from tensor_grep.cli.dogfood import _isolated_subprocess_env  # noqa: E402
 from tensor_grep.cli.progress import (  # noqa: E402
@@ -879,6 +889,15 @@ def validate_docs_claims(_stdout: str, repo_root: Path, expected_version: str) -
         raise ReadinessError("; ".join(missing))
 
 
+def validate_state_and_lsp_integrity(_stdout: str, repo_root: Path, _expected_version: str) -> None:
+    try:
+        run_state_and_lsp_integrity_checks(repo_root, env=_clean_probe_env())
+    except StateLspReadinessSkip as exc:
+        raise ReadinessSkip(str(exc)) from exc
+    except StateLspReadinessError as exc:
+        raise ReadinessError(str(exc)) from exc
+
+
 def build_check_plan(
     *,
     repo_root: Path,
@@ -1194,6 +1213,17 @@ def build_check_plan(
             # Three live-checkout capsules can each use the 60s cold CLI deadline; reserve
             # another 60s for process startup and fixture cases on either platform.
             timeout_s=240,
+        ),
+        Check(
+            name="state-and-lsp-integrity",
+            command=[],
+            description=(
+                "Verify checkpoint symlink undo, fail-closed invalid ledger index handling, "
+                "and native LSP references includeDeclaration over real stdio."
+            ),
+            timeout_s=120,
+            validator=validate_state_and_lsp_integrity,
+            budget_s=state_and_lsp_integrity_budget_s(),
         ),
         Check(
             name="docs-claim-check",
