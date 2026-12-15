@@ -1080,6 +1080,7 @@ def tg_search(
                         rendered_by_file,
                         reserved_bytes=reserved_bytes,
                         capped_reserved_bytes=capped_reserved_bytes,
+                        ranked_matches=ranked_matches,
                     )
                     if plain_capped:
                         omitted_matches = max(0, all_results.total_matches - rendered_match_count)
