@@ -191,7 +191,7 @@
   },
   {
     "module": "cli/mcp/ast_query.py",
-    "lineno": 867,
+    "lineno": 861,
     "enclosing_symbol": "tg_classify_logs",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1731,7 +1731,7 @@
   },
   {
     "module": "cli/mcp/ast_query.py",
-    "lineno": 880,
+    "lineno": 874,
     "enclosing_symbol": "tg_classify_logs",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
