@@ -532,27 +532,6 @@ pub(super) fn group_edits_by_file(edits: &[RewriteEdit]) -> Vec<(&Path, Vec<&Rew
     files
 }
 
-pub(super) fn apply_edits_to_file_with_writer<W>(
-    file: &Path,
-    edits: &[&RewriteEdit],
-    original_source: Option<&str>,
-    write_file: &W,
-) -> Result<()>
-where
-    W: Fn(&Path, &[u8]) -> Result<()> + Sync,
-{
-    apply_edits_to_file_with_reader(
-        file,
-        edits,
-        original_source,
-        &|file| {
-            std::fs::read_to_string(file)
-                .with_context(|| format!("failed to read {}", file.display()))
-        },
-        write_file,
-    )
-}
-
 pub(super) fn apply_edits_to_file_with_reader<R, W>(
     file: &Path,
     edits: &[&RewriteEdit],

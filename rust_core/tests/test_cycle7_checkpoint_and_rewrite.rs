@@ -448,5 +448,41 @@ fn c7_01_native_git_root_checkpoint_handles_dangling_symlink_and_gitlink_submodu
                 .is_symlink(),
             "snapshotted dangling link must remain a symlink"
         );
+
+        fs::remove_file(&symlink_path).unwrap();
+        let undo_out = Command::new(resolve_python())
+            .current_dir(&main_repo)
+            .args([
+                "-m",
+                "tensor_grep",
+                "checkpoint",
+                "undo",
+                checkpoint_id,
+                ".",
+            ])
+            .env("PYTHONPATH", repo_root().join("src"))
+            .env("TG_DISABLE_NATIVE_TG", "1")
+            .output()
+            .expect("python checkpoint undo must execute");
+        assert_eq!(
+            undo_out.status.code(),
+            Some(0),
+            "stdout={}\nstderr={}",
+            String::from_utf8_lossy(&undo_out.stdout),
+            String::from_utf8_lossy(&undo_out.stderr)
+        );
+        assert_eq!(fs::read_to_string(&app_file).unwrap(), "foo()\n");
+        assert!(
+            fs::symlink_metadata(&symlink_path)
+                .expect("dangling symlink must be restored by undo")
+                .file_type()
+                .is_symlink(),
+            "restored dangling link must remain a symlink"
+        );
+        assert_eq!(
+            fs::read_link(&symlink_path).unwrap(),
+            Path::new("does_not_exist.txt")
+        );
+        assert!(main_repo.join("sub").join("lib.py").is_file());
     }
 }

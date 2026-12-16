@@ -1396,37 +1396,36 @@ mod tests {
         );
     }
 
-    #[test]
-    fn plan_and_apply_post_preflight_size_growth_leaves_earlier_files_untouched() {
+    fn assert_hooked_apply_aborts_without_partial_writes(
+        install: fn(Box<dyn FnOnce()>),
+        mutate: fn(&Path),
+        expected_err: &str,
+    ) {
         let single_dir = tempdir().unwrap();
-        let a_py = single_dir.path().join("a.py");
-        let b_py = single_dir.path().join("b.py");
-        fs::write(&a_py, "foo()\n").unwrap();
-        fs::write(&b_py, "foo()\n").unwrap();
-
-        let b_clone = b_py.clone();
-        set_after_rewrite_preflight_hook(move || {
-            let f = fs::OpenOptions::new().write(true).open(&b_clone).unwrap();
-            f.set_len(MAX_REWRITE_FILE_BYTES + 1).unwrap();
-        });
+        let early: Vec<PathBuf> = (0..8)
+            .map(|i| {
+                let p = single_dir.path().join(format!("a{i}.py"));
+                fs::write(&p, "foo()\n").unwrap();
+                p
+            })
+            .collect();
+        let last_py = single_dir.path().join("z_last.py");
+        fs::write(&last_py, "foo()\n").unwrap();
+        let last_clone = last_py.clone();
+        install(Box::new(move || mutate(&last_clone)));
         let backend = AstBackend::new();
-        let single_err = backend
+        let err = backend
             .plan_and_apply(
                 "foo()",
                 "bar()",
                 "python",
                 single_dir.path().to_str().unwrap(),
             )
-            .expect_err("post-preflight growth over size limit must fail closed");
-        assert!(
-            format!("{single_err:#}").contains("exceeds"),
-            "unexpected error: {single_err:#}"
-        );
-        assert_eq!(
-            fs::read_to_string(&a_py).unwrap(),
-            "foo()\n",
-            "a.py must remain unmodified when b.py grows over limit after preflight"
-        );
+            .expect_err("single apply must fail closed");
+        assert!(format!("{err:#}").contains(expected_err), "err={err:#}");
+        for p in &early {
+            assert_eq!(fs::read_to_string(p).unwrap(), "foo()\n");
+        }
 
         let batch_dir = tempdir().unwrap();
         let first_js = batch_dir.path().join("a.js");
@@ -1434,13 +1433,7 @@ mod tests {
         fs::write(&first_js, "foo();\n").unwrap();
         fs::write(&second_py, "foo()\n").unwrap();
         let second_clone = second_py.clone();
-        set_after_rewrite_preflight_hook(move || {
-            let f = fs::OpenOptions::new()
-                .write(true)
-                .open(&second_clone)
-                .unwrap();
-            f.set_len(MAX_REWRITE_FILE_BYTES + 1).unwrap();
-        });
+        install(Box::new(move || mutate(&second_clone)));
         let rules = vec![
             BatchRewriteRule {
                 pattern: "foo()".to_string(),
@@ -1455,15 +1448,36 @@ mod tests {
         ];
         let batch_err = backend
             .plan_and_apply_batch(&rules, batch_dir.path().to_str().unwrap())
-            .expect_err("post-preflight growth in later language must fail closed");
+            .expect_err("batch apply must fail closed");
         assert!(
-            format!("{batch_err:#}").contains("exceeds"),
-            "unexpected batch error: {batch_err:#}"
+            format!("{batch_err:#}").contains(expected_err),
+            "err={batch_err:#}"
         );
-        assert_eq!(
-            fs::read_to_string(&first_js).unwrap(),
-            "foo();\n",
-            "earlier language file a.js must remain unmodified when later language file b.py grows over limit after preflight"
+        assert_eq!(fs::read_to_string(&first_js).unwrap(), "foo();\n");
+    }
+
+    #[test]
+    fn plan_and_apply_post_preflight_size_growth_leaves_earlier_files_untouched() {
+        assert_hooked_apply_aborts_without_partial_writes(
+            |hook| set_after_rewrite_preflight_hook(hook),
+            |p| {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(p)
+                    .unwrap()
+                    .set_len(MAX_REWRITE_FILE_BYTES + 1)
+                    .unwrap()
+            },
+            "exceeds",
+        );
+    }
+
+    #[test]
+    fn plan_and_apply_post_planning_staleness_leaves_earlier_files_untouched() {
+        assert_hooked_apply_aborts_without_partial_writes(
+            |hook| set_before_rewrite_apply_hook(hook),
+            |p| fs::write(p, "stale_change()\n").unwrap(),
+            "stale",
         );
     }
 }

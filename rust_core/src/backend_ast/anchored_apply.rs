@@ -1,8 +1,7 @@
 use super::{
-    apply_edits_to_file_with_writer, apply_grouped_edit_files_with_reader, group_edits_by_file,
-    planned_file_sha256_for_file, planned_mtime_ns_for_file, rewrite_source_with_edits, sha256_hex,
-    system_time_to_unix_nanos, ApplyExecution, OverlapRejection, PerFileRewriteOutcome,
-    RewriteEdit, MAX_REWRITE_FILE_BYTES,
+    apply_grouped_edit_files_with_reader, group_edits_by_file, planned_file_sha256_for_file,
+    planned_mtime_ns_for_file, rewrite_source_with_edits, sha256_hex, system_time_to_unix_nanos,
+    ApplyExecution, OverlapRejection, PerFileRewriteOutcome, RewriteEdit, MAX_REWRITE_FILE_BYTES,
 };
 use crate::safe_write::AnchoredTarget;
 use anyhow::{Context, Result};
@@ -93,17 +92,26 @@ fn validate_and_load_target_sources(
     results.into_iter().collect()
 }
 
-pub(super) fn apply_prepared_rewrite_file(
+pub(super) struct ValidatedPreparedWrite {
+    target: Arc<AnchoredTarget>,
+    rewritten_bytes: Option<Vec<u8>>,
+    valid_edits: Vec<RewriteEdit>,
+    rejected_overlaps: Vec<OverlapRejection>,
+}
+
+pub(super) fn validate_prepared_rewrite_file(
     target: Arc<AnchoredTarget>,
     file: PathBuf,
     original_source: String,
     valid_edits: Vec<RewriteEdit>,
     rejected_overlaps: Vec<OverlapRejection>,
-) -> Result<Option<PerFileRewriteOutcome>> {
+) -> Result<Option<ValidatedPreparedWrite>> {
     if valid_edits.is_empty() && rejected_overlaps.is_empty() {
         return Ok(None);
     }
-    if !valid_edits.is_empty() {
+    let rewritten_bytes = if valid_edits.is_empty() {
+        None
+    } else {
         let file_edits: Vec<&RewriteEdit> = valid_edits.iter().collect();
         let current_source = validate_and_load_target_source(&file, &file_edits, &target)?;
         if current_source != original_source {
@@ -112,18 +120,47 @@ pub(super) fn apply_prepared_rewrite_file(
                 file.display()
             );
         }
-        let write_file = |_: &Path, bytes: &[u8]| target.write_direct(bytes);
-        apply_edits_to_file_with_writer(
-            &file,
-            &file_edits,
-            Some(current_source.as_str()),
-            &write_file,
-        )?;
-    }
-    Ok(Some(PerFileRewriteOutcome {
-        edits: valid_edits,
+        Some(rewrite_source_with_edits(&file, &current_source, &file_edits)?.into_bytes())
+    };
+    Ok(Some(ValidatedPreparedWrite {
+        target,
+        rewritten_bytes,
+        valid_edits,
         rejected_overlaps,
     }))
+}
+
+pub(super) fn write_prepared_rewrite_file(
+    validated: Option<ValidatedPreparedWrite>,
+) -> Result<Option<PerFileRewriteOutcome>> {
+    let Some(validated) = validated else {
+        return Ok(None);
+    };
+    if let Some(bytes) = validated.rewritten_bytes {
+        validated.target.write_direct(&bytes)?;
+    }
+    Ok(Some(PerFileRewriteOutcome {
+        edits: validated.valid_edits,
+        rejected_overlaps: validated.rejected_overlaps,
+    }))
+}
+
+#[cfg(test)]
+pub(super) fn apply_prepared_rewrite_file(
+    target: Arc<AnchoredTarget>,
+    file: PathBuf,
+    original_source: String,
+    valid_edits: Vec<RewriteEdit>,
+    rejected_overlaps: Vec<OverlapRejection>,
+) -> Result<Option<PerFileRewriteOutcome>> {
+    let validated = validate_prepared_rewrite_file(
+        target,
+        file,
+        original_source,
+        valid_edits,
+        rejected_overlaps,
+    )?;
+    write_prepared_rewrite_file(validated)
 }
 
 fn validate_and_load_target_source(

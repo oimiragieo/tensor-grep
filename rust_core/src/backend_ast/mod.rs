@@ -396,6 +396,8 @@ fn emit_unified_hunks(
 thread_local! {
     static AFTER_REWRITE_PREFLIGHT_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    static BEFORE_REWRITE_APPLY_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -408,6 +410,22 @@ fn set_after_rewrite_preflight_hook(hook: impl FnOnce() + 'static) {
 #[cfg(test)]
 fn invoke_after_rewrite_preflight_hook() {
     AFTER_REWRITE_PREFLIGHT_HOOK.with(|cell| {
+        if let Some(hook) = cell.borrow_mut().take() {
+            hook();
+        }
+    });
+}
+
+#[cfg(test)]
+fn set_before_rewrite_apply_hook(hook: impl FnOnce() + 'static) {
+    BEFORE_REWRITE_APPLY_HOOK.with(|cell| {
+        *cell.borrow_mut() = Some(Box::new(hook));
+    });
+}
+
+#[cfg(test)]
+fn invoke_before_rewrite_apply_hook() {
+    BEFORE_REWRITE_APPLY_HOOK.with(|cell| {
         if let Some(hook) = cell.borrow_mut().take() {
             hook();
         }
@@ -444,14 +462,14 @@ fn prepare_apply_file(
     }))
 }
 
-fn apply_prepared_rewrite_files(
+fn validate_prepared_rewrite_files(
     prepared_files: Vec<Option<PreparedApplyFile>>,
-) -> Vec<Result<Option<PerFileRewriteOutcome>>> {
-    prepared_files
+) -> Result<Vec<Option<anchored_apply::ValidatedPreparedWrite>>> {
+    let results: Vec<Result<Option<anchored_apply::ValidatedPreparedWrite>>> = prepared_files
         .into_par_iter()
         .map(|item| match item {
             None => Ok(None),
-            Some(item) => anchored_apply::apply_prepared_rewrite_file(
+            Some(item) => anchored_apply::validate_prepared_rewrite_file(
                 item.target,
                 item.file,
                 item.original_source,
@@ -459,6 +477,16 @@ fn apply_prepared_rewrite_files(
                 item.rejected_overlaps,
             ),
         })
+        .collect();
+    results.into_iter().collect()
+}
+
+fn write_prepared_rewrite_files(
+    validated_files: Vec<Option<anchored_apply::ValidatedPreparedWrite>>,
+) -> Vec<Result<Option<PerFileRewriteOutcome>>> {
+    validated_files
+        .into_par_iter()
+        .map(anchored_apply::write_prepared_rewrite_file)
         .collect()
 }
 
@@ -737,7 +765,10 @@ impl AstBackend {
         let prepared_files: Vec<Option<PreparedApplyFile>> =
             planned_results.into_iter().collect::<Result<Vec<_>>>()?;
 
-        let file_results = apply_prepared_rewrite_files(prepared_files);
+        #[cfg(test)]
+        invoke_before_rewrite_apply_hook();
+        let validated_files = validate_prepared_rewrite_files(prepared_files)?;
+        let file_results = write_prepared_rewrite_files(validated_files);
         let (mut valid_edits, mut rejected_overlaps) =
             collect_per_file_rewrite_outcomes(&files, file_results, &mut Vec::new())?;
         sort_rewrite_edits(&mut valid_edits);
@@ -796,12 +827,20 @@ impl AstBackend {
             planned_groups.push((files, prepared_files));
         }
 
+        #[cfg(test)]
+        invoke_before_rewrite_apply_hook();
+        let mut validated_groups = Vec::with_capacity(planned_groups.len());
+        for (files, prepared_files) in planned_groups {
+            let validated_files = validate_prepared_rewrite_files(prepared_files)?;
+            validated_groups.push((files, validated_files));
+        }
+
         let mut valid_edits = Vec::new();
         let mut rejected_overlaps = Vec::new();
         let mut written_so_far: Vec<PathBuf> = Vec::new();
 
-        for (files, prepared_files) in planned_groups {
-            let file_results = apply_prepared_rewrite_files(prepared_files);
+        for (files, validated_files) in validated_groups {
+            let file_results = write_prepared_rewrite_files(validated_files);
             let (mut file_edits, mut file_rejections) =
                 collect_per_file_rewrite_outcomes(&files, file_results, &mut written_so_far)?;
             valid_edits.append(&mut file_edits);
