@@ -8,7 +8,7 @@ from tensor_grep.cli.formatters.base import OutputFormatter
 from tensor_grep.cli.formatters.json_fmt import _REGEX_META, _literal_column_index
 from tensor_grep.core.case_semantics import effective_ignore_case
 from tensor_grep.core.config import SearchConfig
-from tensor_grep.core.result import MatchLine, SearchResult
+from tensor_grep.core.result import MatchLine, SearchResult, is_context_match
 
 
 class RipgrepFormatter(OutputFormatter):
@@ -122,7 +122,8 @@ class RipgrepFormatter(OutputFormatter):
                     counts_by_file.update(result.match_counts_by_file)
                 else:
                     for match in result.matches:
-                        counts_by_file[match.file] += 1
+                        if not is_context_match(match):
+                            counts_by_file[match.file] += 1
 
                 if not counts_by_file and result.total_matches > 0:
                     # Fallback if result matches aren't populated but total is
@@ -195,7 +196,7 @@ class RipgrepFormatter(OutputFormatter):
                 prefix_parts.append(str(match.line_number))
 
             text = self._truncate_text(str(match.text))
-            if match.rg_kind == "context":
+            if is_context_match(match):
                 # rg: context lines use `-` between fields and have no column
                 lines.append("-".join([*prefix_parts, text]))
             elif self.config.column:
