@@ -371,8 +371,19 @@ def _execute_search_command(
         raw_patterns = list(regexp_patterns) if len(regexp_patterns) > 1 else file_sourced_patterns
         if not raw_patterns:
             # An empty `-f` pattern file has zero patterns (unlike a blank line `""`) and
-            # matches nothing; never feed `[]` to `_combine_multi_patterns` (which yields `(?:)`).
-            empty_pattern_file_short_circuit = True
+            # matches nothing unless `-v` is active; never feed `[]` to `_combine_multi_patterns`.
+            effective_invert = bool(config.invert_match and not config.no_invert_match)
+            if not effective_invert:
+                empty_pattern_file_short_circuit = True
+            else:
+                pattern = r"[^\s\S]"
+                config = dataclasses.replace(
+                    config,
+                    query_pattern=pattern,
+                    fixed_strings=False,
+                    invert_match=True,
+                    no_invert_match=False,
+                )
         else:
             if config.fixed_strings:
                 # Resolve literal case semantics via case_semantics before escaping into an
@@ -410,12 +421,14 @@ def _execute_search_command(
 
     if debug:
         typer.echo(
-            f"[debug] routing.backend={selected_backend_name} reason={selected_backend_reason}"
+            f"[debug] routing.backend={selected_backend_name} reason={selected_backend_reason}",
+            err=True,
         )
         if selected_gpu_device_ids or selected_gpu_chunk_plan_mb:
             typer.echo(
                 f"[debug] routing.gpu_device_ids={selected_gpu_device_ids} "
-                f"routing.gpu_chunk_plan_mb={selected_gpu_chunk_plan_mb}"
+                f"routing.gpu_chunk_plan_mb={selected_gpu_chunk_plan_mb}",
+                err=True,
             )
 
     if files:
@@ -474,12 +487,29 @@ def _execute_search_command(
                 all_results.match_counts_by_file.get(file_path, 0) + count
             )
 
-    if empty_pattern_file_short_circuit:
+    def _merge_scanner_incompleteness() -> None:
         disclosure = format_scanner_incompleteness(scanner)
-        if disclosure is not None:
-            all_results.incomplete_reason_class, all_results.incomplete_reason = disclosure
+        if disclosure is None:
+            return
+        reason_class, reason = disclosure
+        if not all_results.result_incomplete:
+            all_results.incomplete_reason_class = reason_class
+            all_results.incomplete_reason = reason
             all_results.result_incomplete = True
             sys.stderr.write(f"tg: {all_results.incomplete_reason}\n")
+        elif (
+            reason_class == "unreadable_path"
+            and all_results.incomplete_reason_class != "unreadable_path"
+        ):
+            prior_reason = all_results.incomplete_reason
+            all_results.incomplete_reason_class = "unreadable_path"
+            all_results.incomplete_reason = (
+                f"{reason} (prior budget stop: {prior_reason})" if prior_reason else reason
+            )
+            sys.stderr.write(f"tg: {all_results.incomplete_reason}\n")
+
+    if empty_pattern_file_short_circuit:
+        _merge_scanner_incompleteness()
     elif backend.__class__.__name__ == "RipgrepBackend":
         rg_backend = cast(RipgrepBackend, backend)
         if guarded_broad_root:
@@ -526,6 +556,8 @@ def _execute_search_command(
             for match in result.matches:
                 _record_matched_file(match.file)
             _merge_runtime_routing(result)
+        if files_without_match and not files_with_matches:
+            _merge_scanner_incompleteness()
     else:
         from tensor_grep.backends.cpu_backend import (
             compute_native_walk_deadline,
@@ -586,23 +618,18 @@ def _execute_search_command(
             for match in result.matches:
                 _record_matched_file(match.file)
             _merge_runtime_routing(result)
+        if files_without_match and not files_with_matches:
+            _merge_scanner_incompleteness()
 
         # Task #276 slice 1: the CPU/native route's candidate-file list came from `scanner`
         # (via `_collect_candidate_files` above), NOT from rg's own walk -- so a directory
         # `scanner.walk()` could not read (permission denied) or an entry-count cap it hit
         # (`DirectoryScanner`'s own defensive budget) silently narrowed
         # `candidate_files_ordered` before this loop ever started, with NOTHING to surface it.
-        # The rg-backend branch above doesn't need this: rg re-walks the tree itself and
-        # already reports its own exit-2 soft error (see `RipgrepBackend.search`). Only set
-        # this when nothing already flagged incompleteness (the deadline check above takes
-        # precedence if it already fired -- first-cause-wins, matches `incomplete_reason`'s
-        # merge convention elsewhere). `format_scanner_incompleteness(scanner)` reads
-        # `scanner.scan_truncated`/etc. as BARE attributes so stale test doubles fail loudly.
-        disclosure = format_scanner_incompleteness(scanner)
-        if disclosure is not None and not all_results.result_incomplete:
-            all_results.incomplete_reason_class, all_results.incomplete_reason = disclosure
-            all_results.result_incomplete = True
-            sys.stderr.write(f"tg: {all_results.incomplete_reason}\n")
+        # The rg-backend branch above doesn't need this unless it consumes `candidate_files_*`
+        # (e.g. `--files-without-match` or semantic zero-match fallback). `unreadable_path`
+        # outranks budget causes such as `timeout` per docs/CONTRACTS.md.
+        _merge_scanner_incompleteness()
 
     is_count_mode = bool(config.count or config.count_matches)
     if not is_count_mode:
@@ -663,6 +690,7 @@ def _execute_search_command(
                 else:
                     typer.echo(f"tg: {exc}", err=True)
                 sys.exit(2)
+            _merge_scanner_incompleteness()
     elif config.rank_bm25 and all_results.matches:
         from tensor_grep.core.reranker import rerank_by_bm25
 
