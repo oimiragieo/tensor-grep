@@ -1458,3 +1458,42 @@ fn audit_signing_key_reader_rejects_symlink() {
         "unexpected symlink error: {message}"
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn detect_checkpoint_scope_matches_git_root_and_nested_posix_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(repo.join("pkg")).unwrap();
+    std::fs::write(repo.join("pkg").join("a.py"), "foo()\n").unwrap();
+    std::fs::write(repo.join("untracked.py"), "x = 1\n").unwrap();
+    std::fs::create_dir(repo.join("sub")).unwrap();
+    for a in [
+        "init",
+        "add pkg/a.py",
+        "update-index --add --cacheinfo 160000,e69de29bb2d1d6434b8b29ae775ad8c2e48c5391,sub",
+    ] {
+        let mut cmd = Command::new("git");
+        assert!(cmd
+            .args(a.split(' '))
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+    }
+    let link_ok = std::os::windows::fs::symlink_file("m", repo.join("d")).is_ok();
+    let root_scope = detect_checkpoint_scope(repo.to_str().unwrap());
+    assert_eq!(root_scope.mode, "git-worktree-snapshot");
+    assert!(!root_scope.root.to_string_lossy().starts_with(r"\\?\"));
+    let entries = collect_git_checkpoint_entries(&checkpoint_absolute_path(&repo)).unwrap();
+    assert_eq!(entries.get("pkg/a.py"), Some(&true));
+    assert_eq!(entries.get("untracked.py"), Some(&true));
+    assert_eq!(entries.get("sub"), None);
+    if link_ok {
+        assert_eq!(entries.get("d"), Some(&true));
+    }
+    assert_eq!(
+        detect_checkpoint_scope(repo.join("pkg").to_str().unwrap()).mode,
+        "filesystem-snapshot"
+    );
+}

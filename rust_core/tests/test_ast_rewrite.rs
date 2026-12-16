@@ -839,7 +839,7 @@ fn test_rewrite_planning_skips_binary_files_without_error() {
 }
 
 #[test]
-fn test_tg_run_rewrite_skips_large_files_with_warning_and_processes_other_files() {
+fn test_tg_run_rewrite_refuses_large_files_above_limit() {
     let dir = tempdir().unwrap();
     let small_path = dir.path().join("small.py");
     let large_path = dir.path().join("large.py");
@@ -860,27 +860,25 @@ fn test_tg_run_rewrite_skips_large_files_with_warning_and_processes_other_files(
         .output()
         .unwrap();
 
-    assert!(
-        output.status.success(),
-        "stderr={}",
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "failed rewrite planning must not emit JSON: {}",
+        String::from_utf8_lossy(&output.stdout)
     );
 
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("warning"), "stderr={stderr}");
     assert!(stderr.contains("large.py"), "stderr={stderr}");
     assert!(
-        stderr.contains("100 MB") || stderr.contains("100MB"),
+        stderr.contains("exceeds") && stderr.contains("104857600"),
         "stderr={stderr}"
     );
-
-    let plan: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(plan["total_edits"], 1);
-    assert_eq!(plan["edits"].as_array().unwrap().len(), 1);
-    assert!(plan["edits"][0]["file"]
-        .as_str()
-        .unwrap()
-        .ends_with("small.py"));
 }
 
 #[test]
