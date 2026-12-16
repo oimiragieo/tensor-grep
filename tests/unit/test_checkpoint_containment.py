@@ -810,3 +810,107 @@ def test_checkpoint_disk_budget_ignores_symlink_target_size(
 
     created = checkpoint_store.create_checkpoint(str(repo))
     assert created.file_count == 3
+
+
+@pytest.mark.skipif(
+    os.name != "nt", reason="Windows directory symlinks carry FILE_ATTRIBUTE_DIRECTORY"
+)
+@requires_checkpoint_creation
+def test_create_checkpoint_refuses_dangling_directory_symlink(tmp_path: Path) -> None:
+    """R1 MEDIUM: dangling Windows directory symlinks must be rejected as directory reparse
+    points before scope detection rather than treated as single-file checkpoints."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "keep.py").write_text("keep\n", encoding="utf-8")
+    missing_dir = tmp_path / "missing_dir"
+    dangling_dir_link = repo / "dangling_dir_link"
+    try:
+        dangling_dir_link.symlink_to(missing_dir, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("directory symlink creation requires privilege on this platform")
+
+    assert dangling_dir_link.is_symlink()
+    assert not dangling_dir_link.exists()
+    assert not dangling_dir_link.is_dir()
+
+    with pytest.raises(OSError, match="reparse point"):
+        checkpoint_store.create_checkpoint(str(dangling_dir_link))
+
+    assert not (repo / checkpoint_store._CHECKPOINT_DIRNAME).exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="junctions are a Windows-only reparse-point mechanism")
+@requires_checkpoint_creation
+def test_create_checkpoint_refuses_dangling_windows_junction(tmp_path: Path) -> None:
+    """R1 MEDIUM: dangling Windows directory junctions must be rejected as directory reparse
+    points before scope detection and before touching checkpoint storage."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "keep.py").write_text("keep\n", encoding="utf-8")
+    missing_dir = tmp_path / "missing_dir"
+    dangling_junction = repo / "dangling_junction"
+    result = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(dangling_junction), str(missing_dir)],
+        capture_output=True,
+    )
+    if result.returncode:
+        pytest.skip("junction creation is unavailable in this environment")
+
+    assert not dangling_junction.is_symlink()
+    assert not dangling_junction.exists()
+    assert not dangling_junction.is_dir()
+    assert os.path.lexists(dangling_junction)
+
+    with pytest.raises(OSError, match="reparse point"):
+        checkpoint_store.create_checkpoint(str(dangling_junction))
+
+    assert not (repo / checkpoint_store._CHECKPOINT_DIRNAME).exists()
+
+
+@requires_checkpoint_creation
+def test_create_checkpoint_refuses_dangling_directory_reparse_attributes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cross-platform control: lstat directory attributes on a dangling symlink trigger leaf
+    directory refusal before _detect_checkpoint_scope even when target.is_dir() is False."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "keep.py").write_text("keep\n", encoding="utf-8")
+    dangling = repo / "dangling_dir"
+    try:
+        dangling.symlink_to(tmp_path / "missing_dir", target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation requires privilege on this platform")
+
+    real_lstat = Path.lstat
+    target_abs = dangling.absolute()
+
+    class _DirectoryReparseStat:
+        def __init__(self, inner: os.stat_result) -> None:
+            self._inner = inner
+            self.st_file_attributes = (
+                0x410  # FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY
+            )
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(self._inner, name)
+
+    def mocked_lstat(path: Path) -> object:
+        result = real_lstat(path)
+        if path.absolute() == target_abs:
+            return _DirectoryReparseStat(result)
+        return result
+
+    monkeypatch.setattr(Path, "lstat", mocked_lstat)  # type: ignore[arg-type]
+    monkeypatch.setattr(
+        checkpoint_store,
+        "_detect_checkpoint_scope",
+        lambda _path: pytest.fail(
+            "_detect_checkpoint_scope must not run for directory reparse leaf"
+        ),
+    )
+
+    with pytest.raises(OSError, match=r"reparse point|not a real directory"):
+        checkpoint_store.create_checkpoint(str(dangling))
+
+    assert not (repo / checkpoint_store._CHECKPOINT_DIRNAME).exists()

@@ -354,12 +354,24 @@ class _CheckpointScope:
         return "file" if self.target_relative is not None else "tree"
 
 
+def _is_leaf_directory_entry(info: os.stat_result) -> bool:
+    return stat.S_ISDIR(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_DIRECTORY", 0x10)
+    )
+
+
 def _detect_checkpoint_scope(path: Path) -> _CheckpointScope:
     expanded = path.expanduser()
     if expanded.is_symlink():
         parent_resolved = expanded.parent.resolve()
         leaf_path = parent_resolved / expanded.name
-        if not leaf_path.is_dir():
+        try:
+            leaf_info: os.stat_result | None = leaf_path.lstat()
+        except FileNotFoundError:
+            leaf_info = None
+        if not leaf_path.is_dir() and (
+            leaf_info is None or not _is_leaf_directory_entry(leaf_info)
+        ):
             return _CheckpointScope(
                 root=parent_resolved,
                 mode="filesystem-snapshot",
@@ -862,10 +874,14 @@ def create_checkpoint(
     require_supported()
     owner = CheckpointDirectoryOwner(target.parent)
     try:
-        if target.is_dir():
+        try:
+            target_info: os.stat_result | None = target.lstat()
+        except FileNotFoundError:
+            target_info = None
+        if target.is_dir() or (target_info is not None and _is_leaf_directory_entry(target_info)):
             # Pin an explicit directory operand after its parents. This rejects a directory
-            # symlink/junction at the leaf instead of silently treating its resolved destination
-            # as the caller's scope.
+            # symlink/junction (live or dangling) at the leaf instead of silently treating its
+            # resolved destination or link entry as the caller's scope.
             owner.open_existing(target)
         scope = _detect_checkpoint_scope(target)
         owner.assert_pinned(scope.root)
