@@ -121,7 +121,7 @@ def _score_file_worker(
     text, read_reason = _read_confined_text(root, file_path, max_parse_bytes)
     if text is None:
         if read_reason in ("unreadable", "oversized"):
-            return {"file": str(file_path), "_read_omission": read_reason}
+            return {"file": str(file_path), "path": str(file_path), "_read_omission": read_reason}
         return None
     if _deadline_expired(deadline_monotonic):
         return None
@@ -239,6 +239,7 @@ def _slice_file_spans_worker(
             "full_file_tokens": 0,
         }
         if read_reason in ("unreadable", "oversized"):
+            omission_payload["path"] = str(file_path)
             omission_payload["_read_omission"] = read_reason
         return omission_payload
     if _deadline_expired(deadline_monotonic):
@@ -542,21 +543,26 @@ def run_fast_context_explore(
     partial = deadline_hit or unreadable_hit
 
     # Turn 1: Bounded parallel map + lexical grep scoring
-    omitted_unreadable_files = 0
-    omitted_oversized_files = 0
+    omitted_unreadable_paths: set[str] = set()
+    omitted_oversized_paths: set[str] = set()
 
     def _consume_read_omission(item: dict[str, Any] | None) -> bool:
-        nonlocal omitted_unreadable_files, omitted_oversized_files
         if item is None:
             return True
         omission = item.get("_read_omission")
+        if omission not in ("unreadable", "oversized"):
+            return False
+        raw_path = item.get("path") or item.get("file") or ""
+        norm_path = (
+            os.path.normcase(os.path.abspath(str(raw_path)))
+            if raw_path
+            else f"<unknown:{id(item)}>"
+        )
         if omission == "unreadable":
-            omitted_unreadable_files += 1
-            return True
-        if omission == "oversized":
-            omitted_oversized_files += 1
-            return True
-        return False
+            omitted_unreadable_paths.add(norm_path)
+        else:
+            omitted_oversized_paths.add(norm_path)
+        return True
 
     scored_candidates: list[dict[str, Any]] = []
     if context_files and terms and not partial:
@@ -728,6 +734,8 @@ def run_fast_context_explore(
         for cand in selected_candidates[1:5]
     ]
 
+    omitted_unreadable_files = len(omitted_unreadable_paths)
+    omitted_oversized_files = len(omitted_oversized_paths)
     incomplete_cause: str | None = None
     if unreadable_hit or omitted_unreadable_files > 0:
         incomplete_cause = "unreadable"

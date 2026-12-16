@@ -1064,3 +1064,47 @@ def test_prepare_service_classless_deadline_payload_outranks_fast_context_max_pa
     assert cli_text.exit_code == 2, cli_text.output
     assert "--deadline" in cli_text.stdout
     assert "TENSOR_GREP_MAX_PARSE_BYTES" not in cli_text.stdout
+
+
+def test_fast_context_deduplicates_omitted_files_across_turns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "auth.py").write_text(
+        "def authenticate(user: str) -> bool:\n    return bool(user)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "auth_extra.py").write_bytes(b"x" * 101)
+
+    with monkeypatch.context() as mp:
+        mp.setenv("TENSOR_GREP_MAX_PARSE_BYTES", "100")
+        result = run_fast_context_explore(
+            query="authenticate",
+            path=str(tmp_path),
+            max_turns=3,
+        )
+
+    assert result["turns_used"] == 3
+    assert result["incomplete"]["status"] is True
+    assert result["incomplete"]["cause"] == "max_parse_bytes"
+    assert result["incomplete"]["omitted_oversized_files"] == 1
+
+    orig_read = fast_context.read_confined
+
+    def _deny_extra(root: Path, file_path: Path, limit: int, **kwargs):
+        if file_path.name == "auth_extra.py":
+            raise PermissionError(f"denied: {file_path}")
+        return orig_read(root, file_path, limit, **kwargs)
+
+    (tmp_path / "auth_extra.py").write_text("def extra() -> int:\n    return 1\n", encoding="utf-8")
+    with monkeypatch.context() as mp:
+        mp.setattr(fast_context, "read_confined", _deny_extra)
+        unreadable_result = run_fast_context_explore(
+            query="authenticate",
+            path=str(tmp_path),
+            max_turns=3,
+        )
+
+    assert unreadable_result["turns_used"] == 3
+    assert unreadable_result["incomplete"]["status"] is True
+    assert unreadable_result["incomplete"]["cause"] == "unreadable"
+    assert unreadable_result["incomplete"]["omitted_unreadable_files"] == 1
