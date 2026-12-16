@@ -33,19 +33,23 @@ if TYPE_CHECKING:
 
 def _regex(pattern: str, config: SearchConfig) -> re.Pattern[str]:
     flags = case_regex_flags(config, pattern, strict=False)
-    if config.fixed_strings:
-        return re.compile(re.escape(pattern), flags)
+    body = re.escape(pattern) if config.fixed_strings else pattern
     if config.line_regexp:
-        return re.compile(f"^{pattern}$", flags)
+        body = f"^(?:{body})$"
     if config.word_regexp:
-        return re.compile(rf"\b{pattern}\b", flags)
-    return re.compile(pattern, flags)
+        body = rf"(?<!\w)(?:{body})(?!\w)"
+    return re.compile(body, flags)
 
 
 def _replace_line(match: MatchLine, pattern: str, config: SearchConfig) -> MatchLine:
     replacement = config.replace_str or ""
     regex = _regex(pattern, config)
-    if config.fixed_strings and "$" not in replacement:
+    if (
+        config.fixed_strings
+        and "$" not in replacement
+        and not config.word_regexp
+        and not config.line_regexp
+    ):
         if regex.flags & re.IGNORECASE:
             new_text = re.sub(
                 re.escape(pattern),
@@ -113,7 +117,14 @@ def post_process_matches(
         if (not effective_invert and is_ctx) or (effective_invert and not is_ctx):
             out.append(match)
             continue
-        if only_matching:
+        if match.submatches:
+            submatch_cfg = (
+                replace(config, only_matching=True)
+                if only_matching and not config.only_matching
+                else config
+            )
+            out.extend(apply_rg_submatches_to_match(match, match.submatches, submatch_cfg))
+        elif only_matching:
             out.extend(_only_matching_line(match, pattern, config))
         elif config.replace_str is not None:
             out.append(_replace_line(match, pattern, config))
