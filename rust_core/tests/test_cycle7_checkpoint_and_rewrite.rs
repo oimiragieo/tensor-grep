@@ -1,12 +1,15 @@
 use std::fs;
 use std::io::Write;
+#[cfg(windows)]
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[cfg(windows)]
 use serde_json::Value;
 use tempfile::tempdir;
 use tensor_grep_rs::backend_ast::{AstBackend, BatchRewriteRule, MAX_REWRITE_FILE_BYTES};
 
+#[cfg(windows)]
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -14,6 +17,7 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
+#[cfg(windows)]
 fn resolve_python() -> PathBuf {
     let root = repo_root();
     for candidate in [
@@ -56,6 +60,7 @@ fn resolve_python() -> PathBuf {
     PathBuf::from("python")
 }
 
+#[cfg(windows)]
 fn init_git_repo(repo: &Path) {
     for args in [
         vec!["init"],
@@ -384,8 +389,20 @@ fn c7_01_native_git_root_checkpoint_handles_dangling_symlink_and_gitlink_submodu
     assert!(sub_commit.status.success());
 
     let symlink_path = main_repo.join("dangling.txt");
-    let symlink_created =
-        std::os::windows::fs::symlink_file("does_not_exist.txt", &symlink_path).is_ok();
+    let symlink_created = match std::os::windows::fs::symlink_file(
+        "does_not_exist.txt",
+        &symlink_path,
+    ) {
+        Ok(()) => true,
+        Err(err) => {
+            if std::env::var("TG_REQUIRE_SYMLINK_TESTS").as_deref() == Ok("1") {
+                panic!(
+                        "TG_REQUIRE_SYMLINK_TESTS=1 set: cannot create symlink in this environment: {err}"
+                    );
+            }
+            false
+        }
+    };
     if symlink_created {
         let add_link = Command::new("git")
             .args(["add", "dangling.txt"])
