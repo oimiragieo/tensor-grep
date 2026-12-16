@@ -106,7 +106,7 @@ def apply_semantic_zero_match_bm25_fallback(
     from tensor_grep.core.reranker import rank_chunks, select_deduplicated_find_matches
     from tensor_grep.core.result import MatchLine
     from tensor_grep.core.retrieval_bm25 import Bm25Index
-    from tensor_grep.core.retrieval_chunker import Chunk, chunk_file
+    from tensor_grep.core.retrieval_chunker import Chunk, chunk_file, split_physical_lines
     from tensor_grep.core.retrieval_lexical import split_terms
 
     chunks: list[Chunk] = []
@@ -181,7 +181,7 @@ def apply_semantic_zero_match_bm25_fallback(
         return
 
     def _rep_line(chunk: Chunk, terms: set[str]) -> tuple[int, str]:
-        lines = chunk.text.splitlines() or [""]
+        lines = split_physical_lines(chunk.text) or [""]
         for offset, line in enumerate(lines):
             if terms & set(split_terms(line)):
                 return chunk.start_line + offset, line

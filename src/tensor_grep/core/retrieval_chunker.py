@@ -187,7 +187,7 @@ def decode_text_with_bom(data: bytes) -> str:
         text = data.decode("utf-16", errors="replace").lstrip("\ufeff")
     else:
         text = data.decode("utf-8", errors="replace")
-    return text.replace("\r\n", "\n").replace("\r", "\n")
+    return text.replace("\r\n", "\n")
 
 
 def _read_bounded_file_bytes_with_status(
@@ -250,7 +250,7 @@ def _chunk_file_line_windows_with_status(
         return early_outcome or ChunkFileOutcome(chunks=[])
 
     raw = decode_text_with_bom(data)
-    lines = raw.splitlines(keepends=True)
+    lines = split_physical_lines_keepends(raw)
     total = len(lines)
     if total == 0:
         return ChunkFileOutcome(chunks=[])
@@ -622,7 +622,7 @@ def _chunk_file_structural_with_status(
             return ChunkFileOutcome(chunks=_chunk_file_line_windows(file_path))
 
         text = decode_text_with_bom(source_bytes)
-        lines = text.splitlines(keepends=True)
+        lines = split_physical_lines_keepends(text)
         if not lines:
             return ChunkFileOutcome(chunks=[])
 
@@ -668,6 +668,27 @@ def chunk_file_structural(
     return _chunk_file_structural_with_status(
         file_path, budget=budget, overlap_context=overlap_context
     ).chunks
+
+
+def split_physical_lines(text: str) -> list[str]:
+    """Split text strictly on LF (``\\n``) boundaries, stripping an optional CRLF ``\\r``."""
+    if text == "":
+        return []
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return [line.removesuffix("\r") for line in lines]
+
+
+def split_physical_lines_keepends(text: str) -> list[str]:
+    """Split text strictly on LF (``\\n``) boundaries while preserving ``\\n`` endings."""
+    if text == "":
+        return []
+    raw_lines = text.split("\n")
+    if text.endswith("\n"):
+        raw_lines.pop()
+        return [f"{line}\n" for line in raw_lines]
+    return [*(f"{line}\n" for line in raw_lines[:-1]), raw_lines[-1]]
 
 
 _UNPATCHED_CHUNK_FILE = chunk_file

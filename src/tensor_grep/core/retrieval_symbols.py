@@ -10,7 +10,11 @@ from pathlib import Path
 from typing import Any
 
 from tensor_grep.core.result import SearchResult
-from tensor_grep.core.retrieval_chunker import Chunk, _structural_parser_for_path
+from tensor_grep.core.retrieval_chunker import (
+    Chunk,
+    _structural_parser_for_path,
+    split_physical_lines,
+)
 
 _MAX_CHUNKS = 100_000
 _MAX_FILES = 256
@@ -51,7 +55,7 @@ def _snapshot(chunks: list[Chunk]) -> tuple[str, str | None]:
     for chunk in chunks:
         if chunk.start_line < 1 or chunk.end_line > _MAX_FILE_LINES:
             return "", "line_limit"
-        content = chunk.text.splitlines()
+        content = split_physical_lines(chunk.text)
         if len(content) != chunk.end_line - chunk.start_line + 1:
             return "", "inconsistent_snapshot"
         for number, line in enumerate(content, chunk.start_line):
