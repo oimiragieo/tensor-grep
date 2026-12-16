@@ -32,7 +32,7 @@ import os
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from tensor_grep.core.lang_suffixes import JS_TS_SUFFIXES, TS_SUFFIXES
 
@@ -87,6 +87,15 @@ class Chunk:
     text: str
 
 
+@dataclass(frozen=True)
+class ChunkFileOutcome:
+    """Result of chunking a single file, preserving unreadable or oversized skip status."""
+
+    chunks: list[Chunk]
+    skip_reason: Literal["unreadable", "oversized"] | None = None
+    error: str | None = None
+
+
 def current_chunker_mode(chunk_mode: str | None = None) -> str:
     """The chunker mode :func:`chunk_file` will use right now.
 
@@ -104,6 +113,13 @@ def current_chunker_mode(chunk_mode: str | None = None) -> str:
     return FIXED_WINDOW_CHUNKER_MODE
 
 
+def _bytes_look_like_binary(data: bytes) -> bool:
+    head = data[:8192]
+    if head[:2] in (b"\xff\xfe", b"\xfe\xff") or head.startswith(b"\x00\x00\xfe\xff"):
+        return False
+    return b"\0" in head
+
+
 def _looks_like_binary_file(path: Path) -> bool:
     """Return True if ``path`` contains a NUL byte in its first 8 KiB (excluding UTF-16/32 BOMs)."""
     try:
@@ -111,9 +127,29 @@ def _looks_like_binary_file(path: Path) -> bool:
             data = handle.read(8192)
     except OSError:
         return False
-    if data[:2] in (b"\xff\xfe", b"\xfe\xff") or data.startswith(b"\x00\x00\xfe\xff"):
-        return False
-    return b"\0" in data
+    return _bytes_look_like_binary(data)
+
+
+def chunk_file_with_status(
+    file_path: str,
+    *,
+    chunk_size: int = 30,
+    overlap: int = 5,
+    chunk_mode: str | None = None,
+) -> ChunkFileOutcome:
+    """Split ``file_path`` into chunks while preserving unreadable/oversized skip metadata."""
+    if current_chunker_mode(chunk_mode) == STRUCTURAL_CHUNKER_MODE:
+        budget = max(1, chunk_size) * _STRUCTURAL_CHARS_PER_LINE
+        try:
+            return _chunk_file_structural_with_status(
+                file_path, budget=budget, overlap_context=max(0, overlap)
+            )
+        except Exception:
+            # Last-resort net: structural chunking already fails open internally for every
+            # expected condition; degrade to line windows on unexpected internal errors.
+            pass
+
+    return _chunk_file_line_windows_with_status(file_path, chunk_size=chunk_size, overlap=overlap)
 
 
 def chunk_file(
@@ -133,21 +169,12 @@ def chunk_file(
     char-budget/overlap-context contract) -- see the module docstring. ``chunk_mode="auto"``
     or ``None`` with ``TG_CHUNKER`` unset stays byte-identical to pre-cAST line windows.
     """
-    if current_chunker_mode(chunk_mode) == STRUCTURAL_CHUNKER_MODE:
-        if _looks_like_binary_file(Path(file_path)):
-            return []
-        budget = max(1, chunk_size) * _STRUCTURAL_CHARS_PER_LINE
-        try:
-            return chunk_file_structural(file_path, budget=budget, overlap_context=max(0, overlap))
-        except Exception:
-            # Last-resort net: chunk_file_structural already fails open internally for every
-            # EXPECTED condition (missing grammar, parse error, budget pathology). This catches
-            # only a genuinely unexpected internal bug, so the opt-in flag stays zero-risk even
-            # if the structural path has a defect -- it degrades to the line-window chunker below
-            # rather than ever raising or returning nothing.
-            pass
-
-    return _chunk_file_line_windows(file_path, chunk_size=chunk_size, overlap=overlap)
+    return chunk_file_with_status(
+        file_path,
+        chunk_size=chunk_size,
+        overlap=overlap,
+        chunk_mode=chunk_mode,
+    ).chunks
 
 
 def decode_text_with_bom(data: bytes) -> str:
@@ -163,17 +190,45 @@ def decode_text_with_bom(data: bytes) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
-def _read_bounded_file_bytes(file_path: Path, max_bytes: int | None = None) -> bytes | None:
+def _read_bounded_file_bytes_with_status(
+    file_path: Path, max_bytes: int | None = None
+) -> tuple[bytes | None, Literal["unreadable", "oversized", "binary"] | None, str | None]:
     limit = MAX_CHUNK_FILE_BYTES if max_bytes is None else max_bytes
     try:
         with file_path.open("rb") as handle:
             if os.fstat(handle.fileno()).st_size > limit:
-                return None
+                header = handle.read(8192)
+                if _bytes_look_like_binary(header):
+                    return None, "binary", None
+                return None, "oversized", f"exceeds {limit} byte limit"
             data = handle.read(limit + 1)
-    except OSError:
-        return None
-    if len(data) > limit:
-        return None
+            if len(data) > limit:
+                header = data if len(data) >= 8192 else data + handle.read(8192 - len(data))
+                if _bytes_look_like_binary(header):
+                    return None, "binary", None
+                return None, "oversized", f"exceeds {limit} byte limit"
+    except OSError as exc:
+        return None, "unreadable", str(exc)
+    if _bytes_look_like_binary(data):
+        return None, "binary", None
+    return data, None, None
+
+
+def _read_text_bytes_or_outcome(path_obj: Path) -> tuple[bytes | None, ChunkFileOutcome | None]:
+    data, status, error = _read_bounded_file_bytes_with_status(path_obj)
+    if status == "binary":
+        return None, ChunkFileOutcome(chunks=[])
+    if status == "unreadable" or status == "oversized":
+        return None, ChunkFileOutcome(chunks=[], skip_reason=status, error=error)
+    if not data:
+        return None, ChunkFileOutcome(chunks=[])
+    return data, None
+
+
+def _read_bounded_file_bytes(file_path: Path, max_bytes: int | None = None) -> bytes | None:
+    data, _skip_reason, _error = _read_bounded_file_bytes_with_status(
+        file_path, max_bytes=max_bytes
+    )
     return data
 
 
@@ -184,26 +239,21 @@ def _read_text_with_bom(file_path: Path, max_bytes: int | None = None) -> str | 
     return decode_text_with_bom(data)
 
 
-def _chunk_file_line_windows(
+def _chunk_file_line_windows_with_status(
     file_path: str,
     *,
     chunk_size: int = 30,
     overlap: int = 5,
-) -> list[Chunk]:
-    """The original (pre-cAST) line-window chunker. Kept as a private helper so both
-    :func:`chunk_file`'s default path and :func:`chunk_file_structural`'s fail-open fallback share
-    one implementation."""
-    path_obj = Path(file_path)
-    if _looks_like_binary_file(path_obj):
-        return []
-    raw = _read_text_with_bom(path_obj)
-    if raw is None:
-        return []
+) -> ChunkFileOutcome:
+    data, early_outcome = _read_text_bytes_or_outcome(Path(file_path))
+    if early_outcome is not None or data is None:
+        return early_outcome or ChunkFileOutcome(chunks=[])
 
+    raw = decode_text_with_bom(data)
     lines = raw.splitlines(keepends=True)
     total = len(lines)
     if total == 0:
-        return []
+        return ChunkFileOutcome(chunks=[])
 
     step = max(1, chunk_size - overlap)
     chunks: list[Chunk] = []
@@ -227,7 +277,21 @@ def _chunk_file_line_windows(
             break
         start += step
 
-    return chunks
+    return ChunkFileOutcome(chunks=chunks)
+
+
+def _chunk_file_line_windows(
+    file_path: str,
+    *,
+    chunk_size: int = 30,
+    overlap: int = 5,
+) -> list[Chunk]:
+    """The original (pre-cAST) line-window chunker. Kept as a private helper so both
+    :func:`chunk_file`'s default path and :func:`chunk_file_structural`'s fail-open fallback share
+    one implementation."""
+    return _chunk_file_line_windows_with_status(
+        file_path, chunk_size=chunk_size, overlap=overlap
+    ).chunks
 
 
 # ---------------------------------------------------------------------------
@@ -538,6 +602,48 @@ def _materialize_structural_chunks(
     return chunks
 
 
+def _chunk_file_structural_with_status(
+    file_path: str,
+    *,
+    budget: int = DEFAULT_STRUCTURAL_BUDGET,
+    overlap_context: int = 0,
+) -> ChunkFileOutcome:
+    source_bytes, early_outcome = _read_text_bytes_or_outcome(Path(file_path))
+    if early_outcome is not None or source_bytes is None:
+        return early_outcome or ChunkFileOutcome(chunks=[])
+
+    parser = _structural_parser_for_path(file_path)
+    if parser is None:
+        return ChunkFileOutcome(chunks=_chunk_file_line_windows(file_path))
+
+    try:
+        tree = parser.parse(source_bytes)
+        if tree.root_node.has_error:
+            return ChunkFileOutcome(chunks=_chunk_file_line_windows(file_path))
+
+        text = decode_text_with_bom(source_bytes)
+        lines = text.splitlines(keepends=True)
+        if not lines:
+            return ChunkFileOutcome(chunks=[])
+
+        line_prefix = _line_non_ws_prefix(lines)
+        merged_spans = _cast_chunk_spans(tree.root_node, len(lines), line_prefix, budget)
+        merged_spans = _collapse_same_line_units(merged_spans, line_prefix, budget)
+        if not merged_spans or len(merged_spans) > MAX_CHUNKS:
+            return ChunkFileOutcome(chunks=_chunk_file_line_windows(file_path))
+
+        chunks = _materialize_structural_chunks(file_path, merged_spans, lines, overlap_context)
+    except _MaxChunksExceeded:
+        return ChunkFileOutcome(chunks=_chunk_file_line_windows(file_path))
+    except Exception:
+        return ChunkFileOutcome(chunks=_chunk_file_line_windows(file_path))
+
+    if len(chunks) > MAX_CHUNKS:
+        return ChunkFileOutcome(chunks=_chunk_file_line_windows(file_path))
+
+    return ChunkFileOutcome(chunks=chunks)
+
+
 def chunk_file_structural(
     file_path: str,
     *,
@@ -559,44 +665,9 @@ def chunk_file_structural(
     pathology -- the fallback's own loud MAX_CHUNKS guard still applies to a genuinely oversized
     file).
     """
-    path_obj = Path(file_path)
-    if _looks_like_binary_file(path_obj):
-        return []
+    return _chunk_file_structural_with_status(
+        file_path, budget=budget, overlap_context=overlap_context
+    ).chunks
 
-    parser = _structural_parser_for_path(file_path)
-    if parser is None:
-        return _chunk_file_line_windows(file_path)
 
-    source_bytes = _read_bounded_file_bytes(path_obj)
-    if source_bytes is None:
-        return _chunk_file_line_windows(file_path)
-
-    if not source_bytes:
-        return []
-
-    try:
-        tree = parser.parse(source_bytes)
-        if tree.root_node.has_error:
-            return _chunk_file_line_windows(file_path)
-
-        text = decode_text_with_bom(source_bytes)
-        lines = text.splitlines(keepends=True)
-        if not lines:
-            return []
-
-        line_prefix = _line_non_ws_prefix(lines)
-        merged_spans = _cast_chunk_spans(tree.root_node, len(lines), line_prefix, budget)
-        merged_spans = _collapse_same_line_units(merged_spans, line_prefix, budget)
-        if not merged_spans or len(merged_spans) > MAX_CHUNKS:
-            return _chunk_file_line_windows(file_path)
-
-        chunks = _materialize_structural_chunks(file_path, merged_spans, lines, overlap_context)
-    except _MaxChunksExceeded:
-        return _chunk_file_line_windows(file_path)
-    except Exception:
-        return _chunk_file_line_windows(file_path)
-
-    if len(chunks) > MAX_CHUNKS:
-        return _chunk_file_line_windows(file_path)
-
-    return chunks
+_UNPATCHED_CHUNK_FILE = chunk_file
