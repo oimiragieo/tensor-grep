@@ -29,8 +29,10 @@ _PREPARE_PROTECTED_KEYS: frozenset[str] = frozenset({
     "partial",
     "partial_reason",
     "deadline_limit",
+    "fast_context_limit",
     "result_incomplete",
     "incomplete_reason",
+    "incomplete_reason_class",
     "compact_truncated",
     "omissions",
 })
