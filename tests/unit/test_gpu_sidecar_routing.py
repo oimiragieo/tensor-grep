@@ -1519,7 +1519,7 @@ class TestSidecarC6Regressions:
             ("R", 1, "beta"),
         ]
 
-        # Capture-group replacement per winning pattern expands $1 for each pattern independently.
+        # Capture-group numbering follows rg's combined alternation: ($1) is pattern 0, ($2) is pattern 1.
         stdout, stderr, code = sidecar_mod._dispatch_request({
             "command": "gpu_search",
             "args": [],
@@ -1539,7 +1539,31 @@ class TestSidecarC6Regressions:
             (m["text"], m["pattern_id"], m["pattern_text"]) for m in cap_payload["matches"]
         ] == [
             ("[lpha]", 0, r"a(lpha)"),
-            ("[eta]", 1, r"b(eta)"),
+            ("[]", 1, r"b(eta)"),
+        ]
+
+        # Leftmost non-overlapping alternation matches rg across overlapping patterns (^ab + ab.*?c).
+        overlap = tmp_path / "overlap.txt"
+        overlap.write_text("ababc\n", encoding="utf-8", newline="\n")
+        stdout, stderr, code = sidecar_mod._dispatch_request({
+            "command": "gpu_search",
+            "args": [],
+            "payload": {
+                "patterns": [r"^ab", r"ab.*?c"],
+                "path": str(overlap),
+                "gpu_device_ids": [0],
+                "only_matching": True,
+                "json": True,
+            },
+        })
+        assert code == 0, stderr
+        overlap_payload = json.loads(stdout)
+        assert overlap_payload["total_matches"] == 1
+        assert [
+            (m["text"], m["pattern_id"], m["pattern_text"]) for m in overlap_payload["matches"]
+        ] == [
+            ("ab", 0, r"^ab"),
+            ("abc", 1, r"ab.*?c"),
         ]
 
     def test_c6_19_sidecar_preserves_rg_kind_matches_without_re_extracting(self, tmp_path):
@@ -1571,3 +1595,84 @@ class TestSidecarC6Regressions:
         assert multi_processed[0][0].text == "R"
         assert multi_processed[0][1] == 0
         assert multi_processed[0][2] == "\u03c3"
+
+    def test_c6_19_sidecar_torch_unicode_only_matching_and_replace_single_and_multi(
+        self, tmp_path, monkeypatch
+    ):
+        from tensor_grep import sidecar as sidecar_mod
+        from tensor_grep.backends.ripgrep_backend import RipgrepBackend
+        from tensor_grep.backends.torch_backend import TorchBackend
+
+        if not RipgrepBackend().is_available():
+            pytest.skip("rg not installed")
+
+        class FakeTorchPipeline:
+            def __init__(self, config):
+                self.selected_backend_name = "TorchBackend"
+                self.selected_backend_reason = "gpu_explicit_ids_torch"
+                self.selected_gpu_device_ids = [0]
+                self._backend = TorchBackend(device_ids=[0])
+
+            def get_backend(self):
+                return self._backend
+
+        monkeypatch.setattr(sidecar_mod, "_detect_available_gpu_device_ids", lambda: [0])
+        monkeypatch.setattr("tensor_grep.core.pipeline.Pipeline", FakeTorchPipeline)
+        monkeypatch.setattr(TorchBackend, "is_available", lambda self: True)
+
+        sample = tmp_path / "unicode_spans.txt"
+        sample.write_text("\u03c2 \u03c2 beta\nother\n", encoding="utf-8", newline="\n")
+
+        # Single-pattern Unicode -i -o -r: 1 matching line, 2 replaced spans preserved.
+        stdout, stderr, code = sidecar_mod._dispatch_request({
+            "command": "gpu_search",
+            "args": [],
+            "payload": {
+                "pattern": "\u03c3",
+                "path": str(sample),
+                "gpu_device_ids": [0],
+                "ignore_case": True,
+                "fixed_strings": True,
+                "only_matching": True,
+                "replace": "R",
+                "json": True,
+            },
+        })
+        assert code == 0, stderr
+        single_payload = json.loads(stdout)
+        assert single_payload["total_matches"] == 1
+        assert single_payload["total_files"] == 1
+        assert [(m["line_number"], m["text"]) for m in single_payload["matches"]] == [
+            (1, "R"),
+            (1, "R"),
+        ]
+        assert single_payload["fallback_reason"] == "torch_unicode_case_rg_fallback"
+
+        # Multi-pattern Unicode -i -o -r: 1 matching line, all 3 spans across both patterns preserved.
+        stdout, stderr, code = sidecar_mod._dispatch_request({
+            "command": "gpu_search",
+            "args": [],
+            "payload": {
+                "patterns": ["\u03c3", "beta"],
+                "path": str(sample),
+                "gpu_device_ids": [0],
+                "ignore_case": True,
+                "fixed_strings": True,
+                "only_matching": True,
+                "replace": "R",
+                "json": True,
+            },
+        })
+        assert code == 0, stderr
+        multi_payload = json.loads(stdout)
+        assert multi_payload["total_matches"] == 1
+        assert multi_payload["total_files"] == 1
+        assert [
+            (m["line_number"], m["text"], m["pattern_id"], m["pattern_text"])
+            for m in multi_payload["matches"]
+        ] == [
+            (1, "R", 0, "\u03c3"),
+            (1, "R", 0, "\u03c3"),
+            (1, "R", 1, "beta"),
+        ]
+        assert multi_payload["fallback_reason"] == "torch_unicode_case_rg_fallback"

@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from typing import Any
 
 from tensor_grep.backends.base import BackendExecutionError, ComputeBackend
@@ -193,7 +194,18 @@ class TorchBackend(ComputeBackend):
             and effective_ignore_case(cfg, pattern)
             and not ascii_fold_exact(pattern, file_path)
         ):
-            result = delegate_to_rg(file_path, pattern, cfg)
+            line_cfg = replace(
+                cfg,
+                only_matching=False,
+                replace_str=None,
+                count=False,
+                count_matches=False,
+            )
+            result = delegate_to_rg(file_path, pattern, line_cfg)
+            result.matches = [
+                replace(match, rg_kind=None) if match.rg_kind != "context" else match
+                for match in result.matches
+            ]
             result.routing_reason = "torch_unicode_case_rg_fallback"
             result.fallback_reason = "torch_unicode_case_rg_fallback"
             result.routing_gpu_device_ids = []

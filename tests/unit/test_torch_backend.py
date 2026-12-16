@@ -782,3 +782,26 @@ def test_c6_19_torch_unicode_case_insensitive_delegates_to_rg_or_fails_closed(tm
         assert long_s_result.total_matches == 1
         assert long_s_result.matches[0].text == "\u017f"
         assert long_s_result.fallback_reason == "torch_unicode_case_rg_fallback"
+
+        # Line-level contract: -o/-r flags on direct TorchBackend.search still yield full lines with rg_kind=None.
+        multi_sigma = tmp_path / "multi_sigma.txt"
+        multi_sigma.write_text("\u03c2 \u03c2\n", encoding="utf-8", newline="\n")
+        with (
+            patch.object(TorchBackend, "is_available", return_value=True),
+            patch.dict("sys.modules", {"torch": _FakeTorch()}),
+        ):
+            line_result = backend.search(
+                str(multi_sigma),
+                "\u03c3",
+                SearchConfig(
+                    fixed_strings=True,
+                    ignore_case=True,
+                    only_matching=True,
+                    replace_str="R",
+                ),
+            )
+        assert line_result.total_matches == 1
+        assert len(line_result.matches) == 1
+        assert line_result.matches[0].text == "\u03c2 \u03c2"
+        assert line_result.matches[0].rg_kind is None
+        assert line_result.fallback_reason == "torch_unicode_case_rg_fallback"
