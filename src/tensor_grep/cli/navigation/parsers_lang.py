@@ -864,6 +864,7 @@ def _python_references_and_calls(
                 "text": lines[node.lineno - 1] if 0 < node.lineno <= len(lines) else "",
             })
         elif isinstance(node, _repo_map.ast.Attribute) and node.attr == symbol:
+            attr_line = getattr(node, "end_lineno", None) or node.lineno
             references.append({
                 "name": symbol,
                 "kind": "reference",
@@ -871,23 +872,23 @@ def _python_references_and_calls(
                     node, parent, in_annotation=in_annotation
                 ),
                 "file": str(path),
-                "line": node.lineno,
-                "text": lines[node.lineno - 1] if 0 < node.lineno <= len(lines) else "",
+                "line": attr_line,
+                "text": lines[attr_line - 1] if 0 < attr_line <= len(lines) else "",
             })
         elif isinstance(node, _repo_map.ast.Call):
-            matched = False
+            call_line: int | None = None
             if isinstance(node.func, _repo_map.ast.Name) and node.func.id == symbol:
-                matched = True
+                call_line = node.func.lineno
             elif isinstance(node.func, _repo_map.ast.Attribute) and node.func.attr == symbol:
-                matched = True
-            if matched:
+                call_line = getattr(node.func, "end_lineno", None) or node.func.lineno
+            if call_line is not None:
                 calls.append({
                     "name": symbol,
                     "kind": "call",
                     "ref_kind": "call",
                     "file": str(path),
-                    "line": node.lineno,
-                    "text": lines[node.lineno - 1] if 0 < node.lineno <= len(lines) else "",
+                    "line": call_line,
+                    "text": lines[call_line - 1] if 0 < call_line <= len(lines) else "",
                 })
 
         for field_name, value in _repo_map.ast.iter_fields(node):
