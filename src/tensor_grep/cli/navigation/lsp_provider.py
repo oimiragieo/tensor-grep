@@ -753,9 +753,6 @@ def _external_definitions(
             client = _repo_map._EXTERNAL_LSP_PROVIDER_MANAGER.get_client(
                 language=language, workspace_root=repo_root
             )
-            encoding = provider_position_encoding(client)
-            if encoding is None:
-                continue
             document_uri = current_path.as_uri()
             document_text = _repo_map._read_text_with_receipt(current_path)
             definition_line = int(
@@ -764,13 +761,6 @@ def _external_definitions(
                     native_definition.get("start_line", 1),
                 )
                 or 1
-            )
-            definition_character = _resolve_symbol_character(
-                current_path,
-                definition_line,
-                symbol,
-                encoding=encoding,
-                text=document_text,
             )
 
             def _ensure_document(
@@ -783,6 +773,16 @@ def _external_definitions(
                 current_client.ensure_document(uri=uri, text=text, language_id=language_id)
 
             _repo_map._run_lsp_with_operation_budget(client, deadline_monotonic, _ensure_document)
+            encoding = provider_position_encoding(client)
+            if encoding is None:
+                continue
+            definition_character = _resolve_symbol_character(
+                current_path,
+                definition_line,
+                symbol,
+                encoding=encoding,
+                text=document_text,
+            )
 
             # P0-2 (zero-grace variant): progress-advertising servers wait for their indexing
             # round to end; silent servers proceed instantly (no latency tax on the 2s budget).
@@ -864,19 +864,9 @@ def _external_references(
             client = _repo_map._EXTERNAL_LSP_PROVIDER_MANAGER.get_client(
                 language=language, workspace_root=repo_root
             )
-            encoding = provider_position_encoding(client)
-            if encoding is None:
-                continue
             document_uri = current_path.as_uri()
             document_text = _repo_map._read_text_with_receipt(current_path)
             definition_line = int(definition.get("line", 1))
-            definition_character = _resolve_symbol_character(
-                current_path,
-                definition_line,
-                symbol,
-                encoding=encoding,
-                text=document_text,
-            )
 
             def _ensure_document(
                 *,
@@ -891,6 +881,16 @@ def _external_references(
                 client,
                 deadline_monotonic,
                 _ensure_document,
+            )
+            encoding = provider_position_encoding(client)
+            if encoding is None:
+                continue
+            definition_character = _resolve_symbol_character(
+                current_path,
+                definition_line,
+                symbol,
+                encoding=encoding,
+                text=document_text,
             )
 
             # P0-2 readiness gate: wait for the server's workspace index to settle before the

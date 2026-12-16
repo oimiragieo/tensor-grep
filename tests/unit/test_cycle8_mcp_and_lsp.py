@@ -353,3 +353,77 @@ def test_lsp_provider_has_no_top_level_lsp_position_encoding_import_and_fallback
         [{"file": str(sample), "line": 1}],
     )
     assert refs[0]["text"] == "work()"
+
+
+@pytest.mark.parametrize("initial_encoding", ["utf-16", None])
+def test_external_lsp_reads_position_encoding_after_ensure_document_starts_client(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    initial_encoding: str | None,
+) -> None:
+    file_path = tmp_path / "sample.js"
+    file_path.write_text("/*😀*/ function work() {}\nwork()\n", encoding="utf-8")
+    sent_positions: dict[str, dict[str, int]] = {}
+
+    class _LazyStartClient:
+        request_timeout_seconds = 3.0
+        initialize_timeout_seconds = 3.0
+
+        def __init__(self) -> None:
+            self.position_encoding: str | None = initial_encoding
+            self.capabilities: dict[str, Any] = {}
+
+        def ensure_document(self, **_kwargs: object) -> None:
+            self.position_encoding = "utf-32"
+            self.capabilities = {"positionEncoding": "utf-32"}
+
+        def request(self, method: str, params: dict[str, Any]) -> Any:
+            if method == "workspace/symbol":
+                return []
+            if method == "textDocument/definition":
+                sent_positions["definition"] = dict(params["position"])
+                return [
+                    {
+                        "uri": file_path.resolve().as_uri(),
+                        "range": {
+                            "start": {"line": 0, "character": 15},
+                            "end": {"line": 0, "character": 19},
+                        },
+                    }
+                ]
+            if method == "textDocument/references":
+                sent_positions["references"] = dict(params["position"])
+                return [
+                    {
+                        "uri": file_path.resolve().as_uri(),
+                        "range": {
+                            "start": {"line": 1, "character": 0},
+                            "end": {"line": 1, "character": 4},
+                        },
+                    }
+                ]
+            return []
+
+    class _FakeManager:
+        def get_client(self, *, language: str, workspace_root: Path) -> _LazyStartClient:
+            return _LazyStartClient()
+
+    monkeypatch.setattr(repo_map, "_EXTERNAL_LSP_PROVIDER_MANAGER", _FakeManager())
+
+    defs = lsp_provider._external_definitions(
+        tmp_path,
+        "work",
+        [{"file": str(file_path), "line": 1, "kind": "function"}],
+        repo_map={"symbols": [], "files": [str(file_path)]},
+    )
+    assert sent_positions["definition"] == {"line": 0, "character": 15}
+    assert defs[0]["line"] == 1
+
+    refs = lsp_provider._external_references(
+        tmp_path,
+        "work",
+        [{"file": str(file_path), "line": 1}],
+    )
+    assert sent_positions["references"] == {"line": 0, "character": 15}
+    assert refs[0]["line"] == 2
+    assert refs[0]["text"] == "work()"
