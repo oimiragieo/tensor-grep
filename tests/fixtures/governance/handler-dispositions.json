@@ -2851,7 +2851,7 @@
   },
   {
     "module": "cli/lsp_server.py",
-    "lineno": 377,
+    "lineno": 380,
     "enclosing_symbol": "_invalidate_repo_map_cache",
     "handler_index_within_symbol": 0,
     "category": "SILENT-SWALLOW",
@@ -2861,7 +2861,7 @@
   },
   {
     "module": "cli/lsp_server.py",
-    "lineno": 756,
+    "lineno": 763,
     "enclosing_symbol": "_resolve_workspace_root",
     "handler_index_within_symbol": 0,
     "category": "SILENT-SWALLOW",
@@ -2871,7 +2871,7 @@
   },
   {
     "module": "cli/lsp_server.py",
-    "lineno": 765,
+    "lineno": 773,
     "enclosing_symbol": "_resolve_workspace_root",
     "handler_index_within_symbol": 1,
     "category": "SILENT-SWALLOW",
@@ -2881,7 +2881,7 @@
   },
   {
     "module": "cli/lsp_server.py",
-    "lineno": 775,
+    "lineno": 778,
     "enclosing_symbol": "_resolve_workspace_root",
     "handler_index_within_symbol": 2,
     "category": "SILENT-SWALLOW",
@@ -2891,7 +2891,7 @@
   },
   {
     "module": "cli/lsp_server.py",
-    "lineno": 1107,
+    "lineno": 1098,
     "enclosing_symbol": "_workspace_edit_for_symbol",
     "handler_index_within_symbol": 0,
     "category": "SILENT-SWALLOW",
@@ -2901,7 +2901,7 @@
   },
   {
     "module": "cli/lsp_server.py",
-    "lineno": 1194,
+    "lineno": 1185,
     "enclosing_symbol": "did_close",
     "handler_index_within_symbol": 0,
     "category": "SILENT-SWALLOW",
@@ -2911,7 +2911,7 @@
   },
   {
     "module": "cli/lsp_server.py",
-    "lineno": 1199,
+    "lineno": 1190,
     "enclosing_symbol": "did_close",
     "handler_index_within_symbol": 1,
     "category": "SILENT-SWALLOW",

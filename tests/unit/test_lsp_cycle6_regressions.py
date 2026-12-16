@@ -352,3 +352,82 @@ def test_c6_17_workspace_symbol_anchors_initialized_roots_and_cwd(
         InitializeParams(capabilities=ClientCapabilities(), root_uri="http://evil.example/repo"),
     )
     assert _resolve_workspace_root(srv_bad, None) == repo.resolve()
+
+
+def test_c6_17_initialized_workspace_beats_open_and_cached_docs_and_searches_all_folders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws_a = tmp_path / "ws_a"
+    ws_b = tmp_path / "ws_b"
+    ws_a_sub = ws_a / "pkg"
+    ws_a_sub.mkdir(parents=True)
+    ws_b.mkdir()
+    (ws_a / "pyproject.toml").write_text("[project]\nname='ws_a'\n", encoding="utf-8")
+    (ws_b / "pyproject.toml").write_text("[project]\nname='ws_b'\n", encoding="utf-8")
+
+    (ws_a / "a_mod.py").write_text("def shared_target_alpha():\n    return 1\n", encoding="utf-8")
+    (ws_a_sub / "a_sub.py").write_text(
+        "def shared_target_alpha_sub():\n    return 2\n", encoding="utf-8"
+    )
+    b_mod = ws_b / "b_mod.py"
+    b_text = "def shared_target_beta():\n    return 3\n"
+    b_mod.write_text(b_text, encoding="utf-8")
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    monkeypatch.chdir(outside)
+
+    # (a1) Server initialized for ws_a with an unrelated open doc in ws_b still searches ws_a.
+    srv_open_b = TensorGrepLSPServer("test", "v1")
+    _drive_initialize(
+        srv_open_b,
+        InitializeParams(capabilities=ClientCapabilities(), root_uri=ws_a.as_uri()),
+    )
+    _open_python(srv_open_b, b_mod, b_text)
+    assert _resolve_workspace_root(srv_open_b, None) == ws_a.resolve()
+    assert [
+        s.name for s in workspace_symbol(srv_open_b, WorkspaceSymbolParams(query="shared_target"))
+    ] == ["shared_target_alpha", "shared_target_alpha_sub"]
+
+    # (a2) Server initialized for ws_a with a stale closed-file cache entry from ws_b searches ws_a.
+    srv_cached_b = TensorGrepLSPServer("test", "v1")
+    _drive_initialize(
+        srv_cached_b,
+        InitializeParams(capabilities=ClientCapabilities(), root_uri=ws_a.as_uri()),
+    )
+    srv_cached_b.documents_cache[b_mod.resolve().as_uri()] = b_text
+    assert _resolve_workspace_root(srv_cached_b, None) == ws_a.resolve()
+    assert [
+        s.name for s in workspace_symbol(srv_cached_b, WorkspaceSymbolParams(query="shared_target"))
+    ] == ["shared_target_alpha", "shared_target_alpha_sub"]
+
+    # (b) Multi-folder workspace_folders=[ws_a, ws_a_sub, ws_b] searches all folders & dedupes.
+    srv_multi = TensorGrepLSPServer("test", "v1")
+    _drive_initialize(
+        srv_multi,
+        InitializeParams(
+            capabilities=ClientCapabilities(),
+            workspace_folders=[
+                WorkspaceFolder(uri=ws_a.as_uri(), name="a"),
+                WorkspaceFolder(uri=ws_a_sub.as_uri(), name="a_sub"),
+                WorkspaceFolder(uri=ws_b.as_uri(), name="b"),
+            ],
+        ),
+    )
+    multi_names = [
+        s.name for s in workspace_symbol(srv_multi, WorkspaceSymbolParams(query="shared_target"))
+    ]
+    assert multi_names == [
+        "shared_target_alpha",
+        "shared_target_alpha_sub",
+        "shared_target_beta",
+    ]
+
+    # (c) Uninitialized fallback prefers live open buffer over stale documents_cache.
+    srv_uninit = TensorGrepLSPServer("test", "v1")
+    srv_uninit.documents_cache[b_mod.resolve().as_uri()] = b_text
+    _open_python(srv_uninit, ws_a / "a_mod.py", "def shared_target_alpha():\n    return 1\n")
+    assert _resolve_workspace_root(srv_uninit, None) == ws_a.resolve()
+    assert [
+        s.name for s in workspace_symbol(srv_uninit, WorkspaceSymbolParams(query="shared_target"))
+    ] == ["shared_target_alpha", "shared_target_alpha_sub"]

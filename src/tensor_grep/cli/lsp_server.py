@@ -56,12 +56,15 @@ from tensor_grep.cli.lsp_position_encoding import (
 from tensor_grep.cli.lsp_position_encoding import (
     SUPPORTED_POSITION_ENCODINGS,
     build_native_reference_locations,
+    collect_native_workspace_symbols,
+    dedupe_symbol_informations,
     document_symbols_from_external_payload,
     location_key,
     locations_from_external_payload,
     make_confined_resource_loaders,
     provider_position_encoding,
     resolve_initialized_workspace_paths,
+    resolve_initialized_workspace_roots,
     resolve_initialized_workspace_uris,
     resolve_symbol_location_and_span,
     translate_position,
@@ -396,8 +399,7 @@ def _lru_get(od: OrderedDict[str, Any], key: str) -> Any | None:
     return value
 
 
-def _get_repo_map(ls: TensorGrepLSPServer, uri: str) -> dict[str, Any]:
-    repo_root = _resolve_repo_root(_uri_to_path(uri))
+def _get_repo_map_for_root(ls: TensorGrepLSPServer, repo_root: Path) -> dict[str, Any]:
     cache_key = str(repo_root)
     cached = _lru_get(ls.repo_map_cache, cache_key)
     if cached is not None:
@@ -405,6 +407,10 @@ def _get_repo_map(ls: TensorGrepLSPServer, uri: str) -> dict[str, Any]:
     current = repo_map.build_repo_map(repo_root)
     _lru_put(ls.repo_map_cache, cache_key, current, _REPO_MAP_CACHE_MAX)
     return current
+
+
+def _get_repo_map(ls: TensorGrepLSPServer, uri: str) -> dict[str, Any]:
+    return _get_repo_map_for_root(ls, _resolve_repo_root(_uri_to_path(uri)))
 
 
 def _external_client_for_uri(
@@ -746,8 +752,9 @@ def _resolve_workspace_root(ls: TensorGrepLSPServer, path_hint: str | None) -> P
 
     Resolution order:
     1. Explicit *path_hint* URI (most specific — used by the handler when available).
-    2. Any document currently in the cache.
-    3. Current working directory (last resort — avoids returning None when no
+    2. Any initialized workspace URI/folder/root on *ls*.
+    3. Any live open buffer, then any document in the cache.
+    4. Current working directory (last resort — avoids returning None when no
        documents are open, which blocked workspace/symbol before this fix).
     """
     if path_hint:
@@ -755,19 +762,15 @@ def _resolve_workspace_root(ls: TensorGrepLSPServer, path_hint: str | None) -> P
             return _resolve_repo_root(_uri_to_path(path_hint))
         except Exception:
             pass
-    for first_uri in (
-        next(iter(ls.open_documents), None),
-        next(iter(ls.documents_cache), None),
-    ):
-        if first_uri:
-            try:
-                return _resolve_repo_root(_uri_to_path(first_uri))
-            except Exception:
-                pass
     for ws_uri in resolve_initialized_workspace_uris(ls):
         try:
             return _resolve_repo_root(_uri_to_path(ws_uri))
         except (OSError, ValueError):
+            pass
+    for first_uri in (*_live_open_buffers(ls), *reversed(ls.documents_cache)):
+        try:
+            return _resolve_repo_root(_uri_to_path(first_uri))
+        except Exception:
             pass
     # audit B16: fall back to cwd so workspace/symbol works before any doc is open.
     try:
@@ -777,82 +780,70 @@ def _resolve_workspace_root(ls: TensorGrepLSPServer, path_hint: str | None) -> P
 
 
 def _workspace_symbols(
-    ls: TensorGrepLSPServer, query: str, path_hint: str | None = None
+    ls: TensorGrepLSPServer,
+    query: str,
+    path_hint: str | None = None,
+    *,
+    roots: list[Path] | None = None,
 ) -> list[SymbolInformation]:
     # audit B16: resolve workspace root independently of open docs.
+    if roots is not None:
+        target_roots = list(roots)
+    else:
+        fallback = _resolve_workspace_root(ls, path_hint)
+        target_roots = [fallback] if fallback is not None else []
+    if not target_roots:
+        return []
     if ls.provider_mode != "native":
-        # For external delegation, we still prefer path_hint; if absent we
-        # synthesise a URI from the resolved workspace root.
-        effective_hint = path_hint
-        if effective_hint is None:
-            root = _resolve_workspace_root(ls, None)
-            if root is not None:
-                effective_hint = root.as_uri()
-        if effective_hint is not None:
-            deadline_monotonic = repo_map._lsp_operation_deadline()
+        deadline_monotonic = repo_map._lsp_operation_deadline()
+        live_uris = list(_live_open_buffers(ls))
+        external_all: list[SymbolInformation] = []
+        for root in target_roots:
+            effective_hint = (
+                path_hint
+                if roots is None and path_hint is not None
+                else next((u for u in live_uris if _uri_within_root(u, root)), None)
+                or root.as_uri()
+            )
             client = _external_client_for_uri(
                 ls, effective_hint, deadline_monotonic=deadline_monotonic
             )
-            if client is not None:
-                provider_enc = provider_position_encoding(client)
-                dst_encoding = ls._position_encoding
-                if provider_enc is None or dst_encoding not in SUPPORTED_POSITION_ENCODINGS:
-                    if ls.provider_mode == "lsp":
-                        return []
-                else:
-                    try:
-                        result = _run_external_lsp_operation(
-                            client,
-                            lambda: client.request("workspace/symbol", {"query": query}),
-                            deadline_monotonic=deadline_monotonic,
-                        )
-                    except LSPTransportError:
-                        result = None
-                    else:
-                        load_text = _external_document_text_loader(
-                            ls, _resolve_workspace_root(ls, effective_hint)
-                        )
-                        external_symbols = workspace_symbols_from_external_payload(
-                            result,
-                            src_encoding=provider_enc,
-                            dst_encoding=dst_encoding,
-                            load_text=load_text,
-                        )
-                        if external_symbols is None:
-                            if ls.provider_mode == "lsp":
-                                return []
-                        elif external_symbols:
-                            return external_symbols
-    repo_root = _resolve_workspace_root(ls, path_hint)
-    if repo_root is None:
-        return []
-    current_repo_map = cast(
-        dict[str, Any], _lru_get(ls.repo_map_cache, str(repo_root))
-    ) or repo_map.build_repo_map(repo_root)
-    _lru_put(ls.repo_map_cache, str(repo_root), current_repo_map, _REPO_MAP_CACHE_MAX)
-
-    normalized_query = query.strip().lower()
-    matches: list[dict[str, Any]] = []
-    for current in current_repo_map.get("symbols", []):
-        name = str(current.get("name", ""))
-        if not normalized_query or normalized_query in name.lower():
-            matches.append(dict(current))
-    matches.sort(
-        key=lambda item: (
-            str(item.get("name", "")),
-            str(item.get("file", "")),
-            int(item.get("line", 0)),
-        )
+            if client is None:
+                continue
+            provider_enc = provider_position_encoding(client)
+            dst_encoding = ls._position_encoding
+            if provider_enc is None or dst_encoding not in SUPPORTED_POSITION_ENCODINGS:
+                if ls.provider_mode == "lsp":
+                    return []
+                continue
+            try:
+                result = _run_external_lsp_operation(
+                    client,
+                    partial(client.request, "workspace/symbol", {"query": query}),
+                    deadline_monotonic=deadline_monotonic,
+                )
+            except LSPTransportError:
+                continue
+            external_symbols = workspace_symbols_from_external_payload(
+                result,
+                src_encoding=provider_enc,
+                dst_encoding=dst_encoding,
+                load_text=_external_document_text_loader(ls, root),
+            )
+            if external_symbols is None:
+                if ls.provider_mode == "lsp":
+                    return []
+            elif external_symbols:
+                external_all.extend(external_symbols)
+        if external_all:
+            return dedupe_symbol_informations(external_all)
+    return collect_native_workspace_symbols(
+        target_roots,
+        query,
+        get_repo_map=partial(_get_repo_map_for_root, ls),
+        kind_to_symbol_kind=_kind_to_symbol_kind,
+        location_from_entry=_location_from_entry,
     )
-    return [
-        SymbolInformation(
-            name=str(current.get("name", "")),
-            kind=_kind_to_symbol_kind(str(current.get("kind", "symbol"))),
-            location=_location_from_entry(current),
-            container_name=str(Path(str(current.get("file", ""))).name),
-        )
-        for current in matches
-    ]
 
 
 def _external_locations_for_position(
@@ -1418,8 +1409,13 @@ def workspace_symbol(
     ls: TensorGrepLSPServer, params: WorkspaceSymbolParams
 ) -> list[SymbolInformation]:
     """Return workspace symbols matching the query."""
-    # audit B16: _workspace_symbols now resolves the root without open docs.
-    path_hint = next(iter(ls.open_documents), None) or next(iter(ls.documents_cache), None)
+    # audit B16: resolve initialized roots first; fall back to live buffers/cache/cwd.
+    roots = resolve_initialized_workspace_roots(
+        ls, uri_to_path=_uri_to_path, resolve_repo_root=_resolve_repo_root
+    )
+    if roots:
+        return _workspace_symbols(ls, params.query, roots=roots)
+    path_hint = next(iter(_live_open_buffers(ls)), None) or next(reversed(ls.documents_cache), None)
     return _workspace_symbols(ls, params.query, path_hint=path_hint)
 
 

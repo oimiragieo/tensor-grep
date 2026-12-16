@@ -1426,3 +1426,71 @@ def resolve_initialized_workspace_uris(ls: Any) -> list[str]:
     _append_unique_uri(out, seen, getattr(workspace, "root_uri", None))
     _append_unique_uri(out, seen, getattr(workspace, "root_path", None))
     return out
+
+
+def resolve_initialized_workspace_roots(
+    ls: Any,
+    *,
+    uri_to_path: Callable[[str], Path],
+    resolve_repo_root: Callable[[Path], Path],
+) -> list[Path]:
+    """Resolve and dedupe initialized workspace folder/root URIs to repository roots."""
+    roots: list[Path] = []
+    seen: set[Path] = set()
+    for ws_uri in resolve_initialized_workspace_uris(ls):
+        try:
+            root = resolve_repo_root(uri_to_path(ws_uri))
+        except (OSError, ValueError):
+            continue
+        if root not in seen:
+            seen.add(root)
+            roots.append(root)
+    return roots
+
+
+def dedupe_symbol_informations(symbols: list[SymbolInformation]) -> list[SymbolInformation]:
+    """Deduplicate SymbolInformation results while preserving order."""
+    deduped: list[SymbolInformation] = []
+    seen: set[tuple[str, Any, tuple[str, int, int, int, int]]] = set()
+    for sym in symbols:
+        kind_val = getattr(sym.kind, "value", sym.kind)
+        key = (sym.name, kind_val, location_key(sym.location))
+        if key not in seen:
+            seen.add(key)
+            deduped.append(sym)
+    return deduped
+
+
+def collect_native_workspace_symbols(
+    roots: list[Path],
+    query: str,
+    *,
+    get_repo_map: Callable[[Path], dict[str, Any]],
+    kind_to_symbol_kind: Callable[[str], SymbolKind],
+    location_from_entry: Callable[[dict[str, Any]], Location],
+) -> list[SymbolInformation]:
+    """Search native repo maps across *roots*, sort, and dedupe matching symbols."""
+    normalized_query = query.strip().lower()
+    matches: list[dict[str, Any]] = []
+    for repo_root in roots:
+        current_repo_map = get_repo_map(repo_root)
+        for current in current_repo_map.get("symbols", []):
+            name = str(current.get("name", ""))
+            if not normalized_query or normalized_query in name.lower():
+                matches.append(dict(current))
+    matches.sort(
+        key=lambda item: (
+            str(item.get("name", "")),
+            str(item.get("file", "")),
+            int(item.get("line", 0)),
+        )
+    )
+    return dedupe_symbol_informations([
+        SymbolInformation(
+            name=str(current.get("name", "")),
+            kind=kind_to_symbol_kind(str(current.get("kind", "symbol"))),
+            location=location_from_entry(current),
+            container_name=str(Path(str(current.get("file", ""))).name),
+        )
+        for current in matches
+    ])
