@@ -206,7 +206,8 @@ pub(crate) fn emit_multi_pattern_native_results(
     incomplete_paths: Option<usize>,
     binary_matches: usize,
 ) -> anyhow::Result<()> {
-    let has_matches = !matches.is_empty() || (options.json || options.ndjson) && binary_matches > 0;
+    let has_matches = matches.iter().any(|m| m.kind != Some("context"))
+        || (options.json || options.ndjson) && binary_matches > 0;
     if options.json {
         emit_json_search_results(
             options.decision,
@@ -225,6 +226,7 @@ pub(crate) fn emit_multi_pattern_native_results(
             options.query,
             options.path,
             options.requested_gpu_device_ids,
+            &[],
             matches,
             incomplete_paths,
             options.path_was_implicit,
@@ -643,7 +645,9 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
             fixed_strings: args.fixed_strings,
             invert_match: args.invert_match,
             count: args.count,
-            context: search_effective_context(&args),
+            context: args.context,
+            before_context: args.before_context,
+            after_context: args.after_context,
             max_count: args.max_count,
             word_regexp: args.word_regexp,
             globs: args.globs.clone(),
@@ -727,7 +731,9 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
                 fixed_strings: args.fixed_strings,
                 invert_match: args.invert_match,
                 count: args.count,
-                context: search_effective_context(&args),
+                context: args.context,
+                before_context: args.before_context,
+                after_context: args.after_context,
                 max_count: args.max_count,
                 word_regexp: args.word_regexp,
                 globs: args.globs.clone(),
@@ -1137,6 +1143,7 @@ pub(crate) fn run_index_query(
                 meta_variables: None,
                 pattern_id: include_pattern_metadata.then_some(pattern_id),
                 pattern_text: include_pattern_metadata.then(|| pattern.clone()),
+                kind: None,
             }
         }));
     }
@@ -1164,6 +1171,7 @@ pub(crate) fn run_index_query(
             RoutingDecision::warm_index(),
             query,
             request.primary_path(),
+            &[],
             &[],
             matches,
             // Task 276: this route observed no walk of its own, so it cannot report a

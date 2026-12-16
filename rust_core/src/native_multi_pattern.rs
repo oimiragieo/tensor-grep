@@ -6,22 +6,17 @@ use grep_matcher::Matcher as _;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use std::sync::{Arc, Mutex};
 use tensor_grep_rs::native_search::{
-    build_native_matcher, effective_ignore_case_many,
-    render_native_matched_line_bytes_with_matcher,
-    run_native_fixed_multi_pattern_search_with_stats, NativeOutputTarget,
+    effective_ignore_case_many, run_native_fixed_multi_pattern_search_with_stats,
+    NativeOutputTarget,
 };
 
-fn sort_and_deduplicate_line_matches(matches: &mut Vec<SearchMatchJson>) {
-    matches.sort_by(|left, right| {
-        left.file
-            .cmp(&right.file)
-            .then(left.line.cmp(&right.line))
-            .then(left.raw.cmp(&right.raw))
-            .then(left.pattern_id.cmp(&right.pattern_id))
-    });
-    matches.dedup_by(|left, right| {
-        left.file == right.file && left.line == right.line && left.raw == right.raw
-    });
+fn sort_and_deduplicate_line_matches(matches: &mut Vec<SearchMatchJson>, only_matching: bool) {
+    matches.sort_by(|left, right| left.file.cmp(&right.file).then(left.line.cmp(&right.line)));
+    if !only_matching {
+        matches.dedup_by(|left, right| {
+            left.file == right.file && left.line == right.line && left.kind == right.kind
+        });
+    }
 }
 
 fn build_pattern_attribution_matchers(
@@ -87,6 +82,7 @@ pub(super) fn collect_native_multi_pattern_matches(
                         meta_variables: None,
                         pattern_id: include_pattern_metadata.then_some(matched.pattern_id),
                         pattern_text: include_pattern_metadata.then_some(matched.pattern_text),
+                        kind: None,
                     }
                 })
                 .collect(),
@@ -98,21 +94,18 @@ pub(super) fn collect_native_multi_pattern_matches(
     let mut combined_config = base_config;
     combined_config.json = false;
     combined_config.ndjson = false;
+    combined_config.collect_structured_matches = true;
     combined_config.count = false;
     combined_config.line_number = true;
     combined_config.pattern = patterns.first().cloned().unwrap_or_default();
     combined_config.patterns = patterns.to_vec();
     combined_config.track_binary_match_paths = structured_output;
     combined_config.output_target = NativeOutputTarget::Buffer(Arc::new(Mutex::new(Vec::new())));
-    let original_replace = combined_config.replace.take();
-    let replace_matcher = original_replace
-        .as_ref()
-        .map(|_| build_native_matcher(&combined_config))
-        .transpose()?;
 
     let stats = execute_native_search(combined_config.clone()).map_err(|err| {
         exit_on_native_multi_pattern_ceiling_refusal(err, json_output, &refusal_path)
     })?;
+    let full_span_attribution = combined_config.only_matching && !combined_config.invert_match;
     let attribution_matchers = if include_pattern_metadata && !combined_config.invert_match {
         Some(build_pattern_attribution_matchers(
             patterns,
@@ -126,23 +119,34 @@ pub(super) fn collect_native_multi_pattern_matches(
         .matches
         .into_iter()
         .map(|matched| -> anyhow::Result<SearchMatchJson> {
-            let pattern_id = attribution_matchers.as_ref().and_then(|matchers| {
-                matchers
-                    .iter()
-                    .position(|matcher| matcher.is_match(&matched.raw).unwrap_or(false))
-            });
-            let pattern_text = pattern_id.map(|id| patterns[id].clone());
-            let rendered_raw = if let Some(matcher) = replace_matcher.as_ref() {
-                render_native_matched_line_bytes_with_matcher(
-                    matcher,
-                    original_replace.as_deref(),
-                    &matched.raw,
-                )?
-                .into_owned()
+            let (pattern_id, pattern_text, kind) = if matched.is_context {
+                (None, None, Some("context"))
             } else {
-                matched.raw
+                let orig_line = matched.pre_replace_raw.as_deref().unwrap_or(&matched.raw);
+                let pattern_id =
+                    attribution_matchers.as_ref().and_then(|matchers| {
+                        matchers.iter().position(|matcher| {
+                            if full_span_attribution {
+                                if let Some((start, end)) = matched.match_span {
+                                    matcher
+                                        .find_at(orig_line, start)
+                                        .ok()
+                                        .flatten()
+                                        .is_some_and(|m| m.start() == start && m.end() == end)
+                                } else {
+                                    matcher.find(orig_line).ok().flatten().is_some_and(|m| {
+                                        m.start() == 0 && m.end() == orig_line.len()
+                                    })
+                                }
+                            } else {
+                                matcher.is_match(orig_line).unwrap_or(false)
+                            }
+                        })
+                    });
+                let pattern_text = pattern_id.map(|id| patterns[id].clone());
+                (pattern_id, pattern_text, None)
             };
-            let (text, bytes) = native_json_text_fields(&rendered_raw);
+            let (text, bytes) = native_json_text_fields(&matched.raw);
             let line_number = matched.line_number.ok_or_else(|| {
                 anyhow::anyhow!(
                     "native multi-pattern search missing line number for {}",
@@ -155,16 +159,17 @@ pub(super) fn collect_native_multi_pattern_matches(
                 line,
                 text: text.map(str::to_string),
                 bytes,
-                raw: rendered_raw,
+                raw: matched.raw,
                 range: None,
                 meta_variables: None,
                 pattern_id,
                 pattern_text,
+                kind,
             })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
 
-    sort_and_deduplicate_line_matches(&mut matches);
+    sort_and_deduplicate_line_matches(&mut matches, full_span_attribution);
 
     let binary_match_files = if structured_output {
         stats.binary_match_files
@@ -569,15 +574,18 @@ mod tests {
 
         assert_eq!(incomplete_paths, Some(0));
         assert_eq!(binary_match_files, 0);
-        let lines: Vec<usize> = matches.iter().map(|m| m.line).collect();
+        let matched_rows: Vec<&SearchMatchJson> =
+            matches.iter().filter(|m| m.kind.is_none()).collect();
+        let lines: Vec<usize> = matched_rows.iter().map(|m| m.line).collect();
         assert_eq!(
-            matches.len(),
+            matched_rows.len(),
             3,
             "expected 3 distinct blank lines, got lines {lines:?}"
         );
         assert_eq!(lines, vec![2, 4, 5]);
-        assert!(matches.iter().all(|m| m.text.as_deref() == Some("")));
-        assert!(matches.iter().all(|m| m.pattern_id == Some(0)));
+        assert!(matched_rows.iter().all(|m| m.text.as_deref() == Some("")));
+        assert!(matched_rows.iter().all(|m| m.pattern_id == Some(0)));
+        assert!(matches.iter().any(|m| m.kind == Some("context")));
     }
 
     #[test]
@@ -605,13 +613,16 @@ mod tests {
 
         assert_eq!(incomplete_paths, Some(0));
         assert_eq!(binary_match_files, 0);
-        let lines: Vec<usize> = matches.iter().map(|m| m.line).collect();
+        let matched_rows: Vec<&SearchMatchJson> =
+            matches.iter().filter(|m| m.kind.is_none()).collect();
+        let lines: Vec<usize> = matched_rows.iter().map(|m| m.line).collect();
         assert_eq!(
-            matches.len(),
+            matched_rows.len(),
             2,
             "expected 2 distinct blank lines, got lines {lines:?}"
         );
         assert_eq!(lines, vec![2, 4]);
+        assert!(matches.iter().any(|m| m.kind == Some("context")));
     }
 
     #[test]
@@ -782,5 +793,52 @@ mod tests {
         assert_eq!(stats.total_matches, 1);
         assert_eq!(payload["matches"][0]["line"], serde_json::json!(2));
         assert_eq!(payload["matches"][0]["text"], serde_json::json!("X"));
+    }
+
+    #[test]
+    fn multi_pattern_chunk_parallel_replace_preserves_pattern_attribution() {
+        let dir = tempfile::tempdir().expect("fixture directory must be created");
+        let text = dir.path().join("chunk_replace.txt");
+        let mut contents = String::new();
+        for idx in 0..200 {
+            if idx % 2 == 0 {
+                contents.push_str("alpha line payload\n");
+            } else {
+                contents.push_str("beta line payload\n");
+            }
+        }
+        std::fs::write(&text, contents.as_bytes()).expect("text fixture must be written");
+        let config = NativeSearchConfig {
+            pattern: "alpha".to_string(),
+            paths: vec![text],
+            replace: Some("X".to_string()),
+            json: true,
+            mmap: true,
+            parallel_large_files: true,
+            large_file_chunk_threshold_bytes: 128,
+            chunk_parallelism_threads: Some(2),
+            ..NativeSearchConfig::default()
+        };
+
+        let (matches, incomplete_paths, binary_match_files) = collect_native_multi_pattern_matches(
+            &["alpha".to_string(), "beta".to_string()],
+            config,
+        )
+        .expect("chunk-parallel multi-pattern replace search must complete");
+
+        assert_eq!(incomplete_paths, Some(0));
+        assert_eq!(binary_match_files, 0);
+        assert_eq!(matches.len(), 200);
+        for (idx, matched) in matches.iter().enumerate() {
+            assert_eq!(matched.line, idx + 1);
+            assert_eq!(matched.text.as_deref(), Some("X line payload"));
+            if idx % 2 == 0 {
+                assert_eq!(matched.pattern_id, Some(0));
+                assert_eq!(matched.pattern_text.as_deref(), Some("alpha"));
+            } else {
+                assert_eq!(matched.pattern_id, Some(1));
+                assert_eq!(matched.pattern_text.as_deref(), Some("beta"));
+            }
+        }
     }
 }

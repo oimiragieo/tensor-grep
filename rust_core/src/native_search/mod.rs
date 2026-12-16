@@ -63,6 +63,10 @@ pub struct NativeSearchMatch {
     pub raw: Vec<u8>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_context: bool,
+    #[serde(skip)]
+    pub pre_replace_raw: Option<Vec<u8>>,
+    #[serde(skip)]
+    pub match_span: Option<(usize, usize)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -264,6 +268,7 @@ pub struct NativeSearchConfig {
     pub mmap: bool,
     pub json: bool,
     pub ndjson: bool,
+    pub collect_structured_matches: bool,
     pub verbose: bool,
     pub large_file_chunk_threshold_bytes: usize,
     pub parallel_large_files: bool,
@@ -309,6 +314,7 @@ impl Default for NativeSearchConfig {
             mmap: true,
             json: false,
             ndjson: false,
+            collect_structured_matches: false,
             verbose: false,
             large_file_chunk_threshold_bytes: LARGE_FILE_CHUNK_THRESHOLD_BYTES,
             parallel_large_files: true,
@@ -510,6 +516,7 @@ where
 struct SearchInputs {
     files: Vec<PathBuf>,
     roots: Vec<PathBuf>,
+    explicit_file_identities: std::collections::BTreeSet<PathBuf>,
     read_stdin: bool,
 }
 
@@ -562,7 +569,7 @@ impl ParallelWalkWorker {
 
         let file_result = if self.config.count {
             self.search_count(path)?
-        } else if self.config.json {
+        } else if self.config.json || self.config.collect_structured_matches {
             search_file_collect_matches_with_searcher(
                 &self.config,
                 &self.matcher,
@@ -663,6 +670,8 @@ impl ParallelWalkWorker {
                     line_number: Some(line_number),
                     raw: rendered_bytes,
                     is_context: false,
+                    pre_replace_raw: None,
+                    match_span: None,
                 });
             }
             Ok(true)
@@ -1018,8 +1027,12 @@ pub fn run_native_search(config: NativeSearchConfig) -> Result<SearchStats> {
     let inputs = split_search_inputs(&config)?;
     let mut effective_config = config;
     effective_config.read_stdin |= inputs.read_stdin;
-    effective_config.track_binary_match_paths |= effective_config.json || effective_config.ndjson;
-    effective_config.count &= !(effective_config.json || effective_config.ndjson); // J-06
+    effective_config.track_binary_match_paths |= effective_config.json
+        || effective_config.ndjson
+        || effective_config.collect_structured_matches;
+    effective_config.count &= !(effective_config.json
+        || effective_config.ndjson
+        || effective_config.collect_structured_matches); // J-06
     effective_config.with_filename = should_print_with_filename(&effective_config, &inputs);
     let matcher = build_matcher(&effective_config)?;
     let mut stats = SearchStats::default();
@@ -1049,11 +1062,19 @@ pub fn run_native_search(config: NativeSearchConfig) -> Result<SearchStats> {
 
     if !inputs.roots.is_empty() {
         let root_stats = if should_use_parallel_walk_search(&effective_config) {
-            search_walk_roots_parallel(&effective_config, &inputs.roots)?
+            search_walk_roots_parallel(
+                &effective_config,
+                &inputs.roots,
+                &inputs.explicit_file_identities,
+            )?
         } else {
             // Task 276 slice B3: the serial walk's error count must reach `stats`, or the `--json`
             // envelope reports a COMPLETE scan of an INCOMPLETE walk.
-            let walked = collect_walked_files(&effective_config, &inputs.roots)?;
+            let walked = collect_walked_files_excluding(
+                &effective_config,
+                &inputs.roots,
+                &inputs.explicit_file_identities,
+            )?;
             let mut walk_stats =
                 run_native_search_files(&effective_config, &matcher, walked.files)?;
             walk_stats.walk_errors += walked.walk_errors;
@@ -1073,9 +1094,12 @@ pub fn run_native_search(config: NativeSearchConfig) -> Result<SearchStats> {
 
     sort_search_matches(&mut stats.matches);
 
-    if effective_config.json {
+    if effective_config.json && !effective_config.collect_structured_matches {
         emit_json_matches(&effective_config, &stats)?;
-    } else if effective_config.ndjson && should_emit_ndjson_summary(&effective_config, &stats) {
+    } else if effective_config.ndjson
+        && !effective_config.collect_structured_matches
+        && should_emit_ndjson_summary(&effective_config, &stats)
+    {
         emit_ndjson_binary_summary(&effective_config, &stats)?;
     }
 
@@ -1106,7 +1130,11 @@ pub fn run_native_fixed_multi_pattern_search_with_stats(
     let mut files = inputs.files;
     let mut walk_errors = 0;
     if !inputs.roots.is_empty() {
-        let walked = collect_walked_files(&config, &inputs.roots)?;
+        let walked = collect_walked_files_excluding(
+            &config,
+            &inputs.roots,
+            &inputs.explicit_file_identities,
+        )?;
         files.extend(walked.files);
         walk_errors += walked.walk_errors;
     }
@@ -1290,7 +1318,12 @@ fn record_single_source_search_result(
         if !matches.is_empty() {
             stats.matches.extend(matches);
         }
-        if !config.json && !config.ndjson && !config.count && !config.quiet {
+        if !config.json
+            && !config.ndjson
+            && !config.collect_structured_matches
+            && !config.count
+            && !config.quiet
+        {
             *emitted_stream_output = true;
         }
     }
@@ -1299,7 +1332,12 @@ fn record_single_source_search_result(
         return Ok(true);
     }
 
-    if config.count && !config.json && !config.ndjson && !config.quiet {
+    if config.count
+        && !config.json
+        && !config.ndjson
+        && !config.collect_structured_matches
+        && !config.quiet
+    {
         emit_count_output_from_matches(config, source_path, match_count)?;
     }
 
@@ -1343,6 +1381,7 @@ fn run_native_search_files_with_stream_state(
     let mut stats = SearchStats::default();
     let buffer_standard_context_output = !config.json
         && !config.ndjson
+        && !config.collect_structured_matches
         && !config.count
         && !config.quiet
         && (config.before_context > 0 || config.after_context > 0);
@@ -1371,7 +1410,7 @@ fn run_native_search_files_with_stream_state(
                 }
             }
             file_result
-        } else if config.json {
+        } else if config.json || config.collect_structured_matches {
             search_file(config, matcher, &file_path)?
         } else if config.ndjson {
             search_file_streaming_ndjson(config, matcher, &file_path)?

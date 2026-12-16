@@ -247,6 +247,8 @@ pub(super) fn gpu_params_for_patterns(patterns: &[String]) -> GpuSearchParams<'_
         invert_match: false,
         count: false,
         context: None,
+        before_context: None,
+        after_context: None,
         max_count: None,
         word_regexp: false,
         globs: Vec::new(),
@@ -1381,4 +1383,107 @@ fn test_c3_f12_explicit_index_and_gpu_never_prefer_rg_passthrough_with_max_depth
             "GPU-honored flag must not be in dropped list for {tokens:?}"
         );
     }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn cuda_json_and_ndjson_emit_identical_distinct_line_total_matches() {
+    use tensor_grep_rs::gpu_native::{
+        CudaDeviceInfo, GpuNativeSearchMatch, GpuNativeSearchStats, GpuPipelineStats,
+    };
+
+    let patterns = vec!["alpha".to_string(), "beta".to_string()];
+    let params = GpuSearchParams {
+        patterns: &patterns,
+        query: "alpha|beta",
+        path: "sample.txt",
+        line_number: true,
+        ignore_case: false,
+        smart_case: false,
+        fixed_strings: false,
+        invert_match: false,
+        count: false,
+        context: None,
+        before_context: None,
+        after_context: None,
+        max_count: None,
+        word_regexp: false,
+        globs: Vec::new(),
+        hidden: false,
+        max_depth: None,
+        text: false,
+        no_ignore: false,
+        gpu_device_ids: &[0],
+        json: true,
+        ndjson: false,
+        verbose: false,
+        replace: None,
+        only_matching: false,
+        max_filesize: None,
+        color: None,
+        no_ignore_vcs: false,
+        path_was_implicit: false,
+    };
+    let device = CudaDeviceInfo {
+        device_id: 0,
+        name: "Test GPU".to_string(),
+        compute_capability: (8, 9),
+    };
+    let stats = GpuNativeSearchStats {
+        searched_files: 1,
+        matched_files: 1,
+        total_matches: 2,
+        transfer_bytes: 64,
+        pattern_count: 2,
+        selected_device: device.clone(),
+        selected_devices: vec![device],
+        device_stats: Vec::new(),
+        matches: vec![
+            GpuNativeSearchMatch {
+                path: PathBuf::from("sample.txt"),
+                line_number: 7,
+                raw: b"alpha and beta".to_vec(),
+                pattern_id: 0,
+                pattern_text: "alpha".to_string(),
+            },
+            GpuNativeSearchMatch {
+                path: PathBuf::from("sample.txt"),
+                line_number: 7,
+                raw: b"alpha and beta".to_vec(),
+                pattern_id: 1,
+                pattern_text: "beta".to_string(),
+            },
+        ],
+        pipeline: GpuPipelineStats::default(),
+        walk_errors: 0,
+    };
+
+    let json_str = render_gpu_native_json_string(
+        RoutingDecision::native_gpu_explicit(),
+        &params,
+        &stats,
+        (None, None),
+    )
+    .expect("cuda json must render");
+    let json_payload: serde_json::Value = serde_json::from_str(&json_str).expect("valid cuda json");
+    assert_eq!(json_payload["total_matches"], 1);
+    assert_eq!(json_payload["matches"].as_array().unwrap().len(), 2);
+
+    let ndjson_lines = render_ndjson_search_lines(
+        RoutingDecision::native_gpu_explicit(),
+        params.query,
+        params.path,
+        params.gpu_device_ids,
+        &[0],
+        gpu_native_match_json_entries(&stats),
+        Some(stats.walk_errors),
+        (None, None),
+        None,
+    )
+    .expect("cuda ndjson must render");
+    assert_eq!(ndjson_lines.len(), 3);
+    let summary: serde_json::Value =
+        serde_json::from_str(&ndjson_lines[2]).expect("valid ndjson summary");
+    assert_eq!(summary["type"], "summary");
+    assert_eq!(summary["total_matches"], json_payload["total_matches"]);
 }

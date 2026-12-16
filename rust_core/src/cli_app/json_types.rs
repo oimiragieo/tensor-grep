@@ -462,6 +462,8 @@ pub(crate) struct SearchMatchJson {
     pub(crate) pattern_id: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) pattern_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) kind: Option<&'static str>,
 }
 
 /// Builds the `text`/`bytes`/`raw` trio for a `SearchMatchJson` (or `SearchMatchNdjson`) from a
@@ -547,6 +549,8 @@ pub(crate) struct SearchMatchNdjson<'a> {
     pub(crate) pattern_id: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) pattern_text: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) kind: Option<&'static str>,
 }
 
 #[derive(Deserialize)]

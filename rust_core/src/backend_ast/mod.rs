@@ -114,6 +114,17 @@ pub struct AstCliFileMatches {
     pub matches: Vec<AstCliMatch>,
 }
 
+pub fn format_oversized_ast_warning(oversized_files: usize) -> String {
+    format!("tg: skipped {oversized_files} AST source file(s) exceeding 100 MiB size limit")
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AstSearchStats<T> {
+    pub matches: Vec<T>,
+    pub oversized_files: usize,
+    pub oversized_paths: Vec<PathBuf>,
+}
+
 #[derive(Clone)]
 struct CompiledAstPattern {
     pattern: Pattern,
@@ -402,9 +413,30 @@ impl AstBackend {
         path: &str,
         prefilter_enabled: bool,
     ) -> Result<Vec<AstMatch>> {
+        Ok(self
+            .search_with_prefilter_stats(pattern, lang, path, prefilter_enabled)?
+            .matches)
+    }
+
+    pub fn search_with_stats(
+        &self,
+        pattern: &str,
+        lang: &str,
+        path: &str,
+    ) -> Result<AstSearchStats<AstMatch>> {
+        self.search_with_prefilter_stats(pattern, lang, path, true)
+    }
+
+    fn search_with_prefilter_stats(
+        &self,
+        pattern: &str,
+        lang: &str,
+        path: &str,
+        prefilter_enabled: bool,
+    ) -> Result<AstSearchStats<AstMatch>> {
         let language = resolve_language(lang)?;
         let compiled_pattern = compile_ast_pattern(pattern, language)?;
-        search_path_with_prefilter(
+        search_path_with_prefilter_stats(
             &compiled_pattern,
             language,
             Path::new(path),
@@ -418,9 +450,18 @@ impl AstBackend {
         lang: &str,
         path: &str,
     ) -> Result<Vec<AstCliFileMatches>> {
+        Ok(self.search_for_cli_with_stats(pattern, lang, path)?.matches)
+    }
+
+    pub fn search_for_cli_with_stats(
+        &self,
+        pattern: &str,
+        lang: &str,
+        path: &str,
+    ) -> Result<AstSearchStats<AstCliFileMatches>> {
         let language = resolve_language(lang)?;
         let compiled_pattern = compile_ast_pattern(pattern, language)?;
-        search_path_for_cli(&compiled_pattern, language, Path::new(path), true)
+        search_path_for_cli_stats(&compiled_pattern, language, Path::new(path), true)
     }
 
     pub fn search_many_for_cli(
@@ -429,6 +470,17 @@ impl AstBackend {
         lang: &str,
         files: &[PathBuf],
     ) -> Result<Vec<AstCliFileMatches>> {
+        Ok(self
+            .search_many_for_cli_with_stats(pattern, lang, files)?
+            .matches)
+    }
+
+    pub fn search_many_for_cli_with_stats(
+        &self,
+        pattern: &str,
+        lang: &str,
+        files: &[PathBuf],
+    ) -> Result<AstSearchStats<AstCliFileMatches>> {
         let language = resolve_language(lang)?;
         let compiled_pattern = compile_ast_pattern(pattern, language)?;
 
@@ -443,10 +495,10 @@ impl AstBackend {
             &scope_dir, language, files, query_bits,
         );
 
-        let per_file_matches: Result<Vec<Vec<AstCliMatch>>> = candidate_files
+        let per_file_matches: Result<Vec<(Vec<AstCliMatch>, bool)>> = candidate_files
             .par_iter()
             .map(|file| {
-                AstBackend::search_file_for_cli_static(
+                AstBackend::search_file_for_cli_static_with_status(
                     &compiled_pattern,
                     language,
                     prefilter_literal.as_deref(),
@@ -455,13 +507,21 @@ impl AstBackend {
             })
             .collect();
 
-        Ok(candidate_files
-            .into_iter()
-            .zip(per_file_matches?)
-            .filter_map(|(file, matches)| {
-                (!matches.is_empty()).then_some(AstCliFileMatches { file, matches })
-            })
-            .collect())
+        let mut matches_out = Vec::new();
+        let mut oversized_paths = Vec::new();
+        for (file, (matches, oversized)) in candidate_files.into_iter().zip(per_file_matches?) {
+            if oversized {
+                oversized_paths.push(file.clone());
+            }
+            if !matches.is_empty() {
+                matches_out.push(AstCliFileMatches { file, matches });
+            }
+        }
+        Ok(AstSearchStats {
+            matches: matches_out,
+            oversized_files: oversized_paths.len(),
+            oversized_paths,
+        })
     }
 
     pub fn plan_rewrites(
@@ -892,17 +952,19 @@ impl AstBackend {
         }))
     }
 
-    fn search_file_static(
+    fn search_file_static_with_status(
         pattern: &CompiledAstPattern,
         lang: SupportLang,
         prefilter_literal: Option<&str>,
         file: &Path,
-    ) -> Result<Vec<AstMatch>> {
-        let Some(source) = load_search_source(file)? else {
-            return Ok(Vec::new());
+    ) -> Result<(Vec<AstMatch>, bool)> {
+        let source = match load_search_source_status(file)? {
+            AstSourceLoad::Loaded(source) => source,
+            AstSourceLoad::SkippedEmptyOrBinary => return Ok((Vec::new(), false)),
+            AstSourceLoad::Oversized => return Ok((Vec::new(), true)),
         };
         if prefilter_literal.is_some_and(|literal| !source.contains(literal)) {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
 
         let ast = lang.ast_grep(&source);
@@ -928,20 +990,22 @@ impl AstBackend {
             }
         }
 
-        Ok(matches)
+        Ok((matches, false))
     }
 
-    fn search_file_for_cli_static(
+    fn search_file_for_cli_static_with_status(
         pattern: &CompiledAstPattern,
         lang: SupportLang,
         prefilter_literal: Option<&str>,
         file: &Path,
-    ) -> Result<Vec<AstCliMatch>> {
-        let Some(source) = load_search_source(file)? else {
-            return Ok(Vec::new());
+    ) -> Result<(Vec<AstCliMatch>, bool)> {
+        let source = match load_search_source_status(file)? {
+            AstSourceLoad::Loaded(source) => source,
+            AstSourceLoad::SkippedEmptyOrBinary => return Ok((Vec::new(), false)),
+            AstSourceLoad::Oversized => return Ok((Vec::new(), true)),
         };
         if prefilter_literal.is_some_and(|literal| !source.contains(literal)) {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
 
         let ast = lang.ast_grep(&source);
@@ -978,12 +1042,15 @@ impl AstBackend {
             }
         }
 
-        Ok(matches)
+        Ok((matches, false))
     }
 }
 
 mod helpers;
 mod rewrite;
-pub use helpers::resolve_language;
 use helpers::*;
+pub use helpers::{
+    load_search_source_status, load_search_source_status_with_limit, resolve_language,
+    AstSourceLoad,
+};
 use rewrite::*;

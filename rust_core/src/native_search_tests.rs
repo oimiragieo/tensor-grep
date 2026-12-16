@@ -304,6 +304,8 @@ fn one_match() -> Vec<NativeSearchMatch> {
         line_number: Some(1),
         raw: b"needle".to_vec(),
         is_context: false,
+        pre_replace_raw: None,
+        match_span: None,
     }]
 }
 
@@ -460,6 +462,8 @@ fn search_stats_is_empty_covers_every_countable_field() {
                 line_number: Some(1),
                 raw: b"hit".to_vec(),
                 is_context: false,
+                pre_replace_raw: None,
+                match_span: None,
             })
         }),
     ];

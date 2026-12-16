@@ -158,6 +158,12 @@ pub struct WorkerEndpointMetadata {
     pub repo_root: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AstScanOutcome {
+    pub success: bool,
+    pub oversized_files: usize,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionResponse {
@@ -166,6 +172,8 @@ pub struct SessionResponse {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_len: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oversized_files: Option<usize>,
 }
 
 impl SessionResponse {
@@ -174,6 +182,7 @@ impl SessionResponse {
             success,
             error,
             body_len: None,
+            oversized_files: None,
         }
     }
 }
@@ -269,7 +278,16 @@ pub fn handle_ast_scan(config_path: Option<&str>) -> Result<()> {
     }
 
     let mut stdout = std::io::stdout();
-    if !execute_ast_scan_core(&orchestrator, &data, &backend, &lang_to_files, &mut stdout)? {
+    let mut stderr = std::io::stderr();
+    let outcome = execute_ast_scan_core_with_writers(
+        &orchestrator,
+        &data,
+        &backend,
+        &lang_to_files,
+        &mut stdout,
+        Some(&mut stderr),
+    )?;
+    if !outcome.success {
         std::process::exit(1);
     }
     Ok(())
@@ -282,6 +300,30 @@ pub fn execute_ast_scan_core(
     lang_to_files: &HashMap<String, Vec<PathBuf>>,
     writer: &mut dyn Write,
 ) -> Result<bool> {
+    Ok(
+        execute_ast_scan_core_with_stats(orchestrator, data, backend, lang_to_files, writer)?
+            .success,
+    )
+}
+
+pub fn execute_ast_scan_core_with_stats(
+    orchestrator: &AstWorkflowOrchestrator,
+    data: &ProjectDataV6,
+    backend: &AstBackend,
+    lang_to_files: &HashMap<String, Vec<PathBuf>>,
+    writer: &mut dyn Write,
+) -> Result<AstScanOutcome> {
+    execute_ast_scan_core_with_writers(orchestrator, data, backend, lang_to_files, writer, None)
+}
+
+pub fn execute_ast_scan_core_with_writers(
+    orchestrator: &AstWorkflowOrchestrator,
+    data: &ProjectDataV6,
+    backend: &AstBackend,
+    lang_to_files: &HashMap<String, Vec<PathBuf>>,
+    writer: &mut dyn Write,
+    warn_writer: Option<&mut dyn Write>,
+) -> Result<AstScanOutcome> {
     writeln!(
         writer,
         "Scanning project using adaptive AST routing based on {}...",
@@ -293,12 +335,16 @@ pub fn execute_ast_scan_core(
             writer,
             "Error: No valid rules found in configured rule directories."
         )?;
-        return Ok(false);
+        return Ok(AstScanOutcome {
+            success: false,
+            oversized_files: 0,
+        });
     }
 
     let mut total_matches = 0;
     let mut matched_rules_count = 0;
     let mut backends_used = BTreeSet::new();
+    let mut oversized_paths: HashSet<PathBuf> = HashSet::new();
 
     let backend_hints = data
         .orchestration_hints
@@ -338,16 +384,30 @@ pub fn execute_ast_scan_core(
         let mut per_file_spans: HashMap<PathBuf, HashSet<(usize, usize)>> = HashMap::new();
 
         for member_pattern in members {
-            let file_matches = if backend_name == "AstBackend" {
+            let (file_matches, stats_oversized_paths) = if backend_name == "AstBackend" {
                 if let Some(files) = lang_to_files.get(canonical_lang) {
-                    backend.search_many_for_cli(&member_pattern, canonical_lang, files)?
+                    let stats = backend.search_many_for_cli_with_stats(
+                        &member_pattern,
+                        canonical_lang,
+                        files,
+                    )?;
+                    (stats.matches, stats.oversized_paths)
                 } else {
-                    Vec::new()
+                    (Vec::new(), Vec::new())
                 }
             } else {
                 let root_dir_str = orchestrator.root_dir.to_string_lossy().into_owned();
-                backend.search_for_cli(&member_pattern, canonical_lang, &root_dir_str)?
+                let stats = backend.search_for_cli_with_stats(
+                    &member_pattern,
+                    canonical_lang,
+                    &root_dir_str,
+                )?;
+                (stats.matches, stats.oversized_paths)
             };
+            for path in stats_oversized_paths {
+                let normalized = fs::canonicalize(&path).unwrap_or(path);
+                oversized_paths.insert(normalized);
+            }
 
             for file_match in file_matches {
                 let AstCliFileMatches { file, matches } = file_match;
@@ -381,6 +441,19 @@ pub fn execute_ast_scan_core(
         )?;
     }
 
+    let oversized_files = oversized_paths.len();
+    if oversized_files > 0 {
+        if let Some(err_writer) = warn_writer {
+            writer.flush()?;
+            writeln!(
+                err_writer,
+                "{}",
+                crate::backend_ast::format_oversized_ast_warning(oversized_files)
+            )?;
+            err_writer.flush()?;
+        }
+    }
+
     let backends_str = backends_used.into_iter().collect::<Vec<_>>().join(",");
     writeln!(
         writer,
@@ -395,7 +468,10 @@ pub fn execute_ast_scan_core(
         }
     )?;
 
-    Ok(true)
+    Ok(AstScanOutcome {
+        success: true,
+        oversized_files,
+    })
 }
 
 fn file_matches_language(path: &Path, lang: &str) -> bool {
@@ -948,11 +1024,7 @@ fn handle_worker_connection(
         Err(err) => {
             write_worker_response(
                 stream,
-                &SessionResponse {
-                    success: false,
-                    error: Some(format!("invalid request frame: {err}")),
-                    body_len: None,
-                },
+                &SessionResponse::status(false, Some(format!("invalid request frame: {err}"))),
             );
             return Ok(false);
         }
@@ -963,11 +1035,7 @@ fn handle_worker_connection(
         Err(err) => {
             write_worker_response(
                 stream,
-                &SessionResponse {
-                    success: false,
-                    error: Some(format!("invalid request: {err}")),
-                    body_len: None,
-                },
+                &SessionResponse::status(false, Some(format!("invalid request: {err}"))),
             );
             return Ok(false);
         }
@@ -979,11 +1047,7 @@ fn handle_worker_connection(
     if !bool::from(supplied_token.as_bytes().ct_eq(worker_token.as_bytes())) {
         write_worker_response(
             stream,
-            &SessionResponse {
-                success: false,
-                error: Some("unauthorized".into()),
-                body_len: None,
-            },
+            &SessionResponse::status(false, Some("unauthorized".into())),
         );
         return Ok(false);
     }
@@ -993,11 +1057,7 @@ fn handle_worker_connection(
         Err(err) => {
             write_worker_response(
                 stream,
-                &SessionResponse {
-                    success: false,
-                    error: Some(format!("invalid request: {err}")),
-                    body_len: None,
-                },
+                &SessionResponse::status(false, Some(format!("invalid request: {err}"))),
             );
             return Ok(false);
         }
@@ -1007,11 +1067,7 @@ fn handle_worker_connection(
         Err(err) => {
             write_worker_response(
                 stream,
-                &SessionResponse {
-                    success: false,
-                    error: Some(err.to_string()),
-                    body_len: None,
-                },
+                &SessionResponse::status(false, Some(err.to_string())),
             );
             return Ok(false);
         }
@@ -1020,33 +1076,34 @@ fn handle_worker_connection(
     match request {
         SessionRequest::Scan { config_path } => {
             if let Err(err) = worker.ensure_project(config_path.as_deref()) {
-                let resp = SessionResponse {
-                    success: false,
-                    error: Some(err.to_string()),
-                    body_len: None,
-                };
+                let resp = SessionResponse::status(false, Some(err.to_string()));
                 let _ = serde_json::to_writer(&mut stream, &resp);
                 let _ = writeln!(&mut stream);
             } else {
                 let mut output = Vec::new();
-                let success = match execute_ast_scan_core(
+                let outcome = match execute_ast_scan_core_with_stats(
                     worker.orchestrator.as_ref().unwrap(),
                     worker.data.as_ref().unwrap(),
                     &worker.backend,
                     &worker.lang_to_files,
                     &mut output,
                 ) {
-                    Ok(s) => s,
+                    Ok(outcome) => outcome,
                     Err(err) => {
                         let _ = writeln!(&mut output, "Error: {}", err);
-                        false
+                        AstScanOutcome {
+                            success: false,
+                            oversized_files: 0,
+                        }
                     }
                 };
 
                 let resp = SessionResponse {
-                    success,
+                    success: outcome.success,
                     error: None,
                     body_len: Some(output.len()),
+                    oversized_files: (outcome.oversized_files > 0)
+                        .then_some(outcome.oversized_files),
                 };
                 let _ = serde_json::to_writer(&mut stream, &resp);
                 let _ = writeln!(&mut stream);
@@ -1077,6 +1134,7 @@ fn handle_worker_connection(
                     success,
                     error: None,
                     body_len: Some(output.len()),
+                    oversized_files: None,
                 };
                 let _ = serde_json::to_writer(&mut stream, &resp);
                 let _ = writeln!(&mut stream);
@@ -1090,19 +1148,11 @@ fn handle_worker_connection(
         } => {
             let p = PathBuf::from(path);
             if let Err(err) = worker.ensure_project(p.parent().and_then(|p| p.to_str())) {
-                let resp = SessionResponse {
-                    success: false,
-                    error: Some(err.to_string()),
-                    body_len: None,
-                };
+                let resp = SessionResponse::status(false, Some(err.to_string()));
                 let _ = serde_json::to_writer(&mut stream, &resp);
                 let _ = writeln!(&mut stream);
             } else {
-                let resp = SessionResponse {
-                    success: true,
-                    error: None,
-                    body_len: None,
-                };
+                let resp = SessionResponse::status(true, None);
                 let _ = serde_json::to_writer(&mut stream, &resp);
                 let _ = writeln!(&mut stream);
 
@@ -1126,19 +1176,11 @@ fn handle_worker_connection(
         } => {
             let p = PathBuf::from(path);
             if let Err(err) = worker.ensure_project(p.parent().and_then(|p| p.to_str())) {
-                let resp = SessionResponse {
-                    success: false,
-                    error: Some(err.to_string()),
-                    body_len: None,
-                };
+                let resp = SessionResponse::status(false, Some(err.to_string()));
                 let _ = serde_json::to_writer(&mut stream, &resp);
                 let _ = writeln!(&mut stream);
             } else {
-                let resp = SessionResponse {
-                    success: true,
-                    error: None,
-                    body_len: None,
-                };
+                let resp = SessionResponse::status(true, None);
                 let _ = serde_json::to_writer(&mut stream, &resp);
                 let _ = writeln!(&mut stream);
 
@@ -1158,19 +1200,11 @@ fn handle_worker_connection(
         SessionRequest::Context { path, query } => {
             let p = PathBuf::from(path);
             if let Err(err) = worker.ensure_project(p.parent().and_then(|p| p.to_str())) {
-                let resp = SessionResponse {
-                    success: false,
-                    error: Some(err.to_string()),
-                    body_len: None,
-                };
+                let resp = SessionResponse::status(false, Some(err.to_string()));
                 let _ = serde_json::to_writer(&mut stream, &resp);
                 let _ = writeln!(&mut stream);
             } else {
-                let resp = SessionResponse {
-                    success: true,
-                    error: None,
-                    body_len: None,
-                };
+                let resp = SessionResponse::status(true, None);
                 let _ = serde_json::to_writer(&mut stream, &resp);
                 let _ = writeln!(&mut stream);
 
@@ -1188,11 +1222,7 @@ fn handle_worker_connection(
             }
         }
         SessionRequest::Stop => {
-            let resp = SessionResponse {
-                success: true,
-                error: None,
-                body_len: None,
-            };
+            let resp = SessionResponse::status(true, None);
             let _ = serde_json::to_writer(&mut stream, &resp);
             let _ = writeln!(&mut stream);
             let _ = writeln!(&mut stream, "Stopping");

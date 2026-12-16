@@ -300,6 +300,9 @@ pub(crate) fn try_resident_execution(
     // Once any worker body reaches stdout, cold-path fallback is no longer safe:
     // it would mix two executions. Oversized or interrupted bodies therefore
     // surface an error instead of returning `Ok(None)`.
+    if let Some(oversized_files) = resp.oversized_files.filter(|count| *count > 0) {
+        warn_ast_oversized_files(oversized_files);
+    }
     copy_resident_response_body(
         &mut reader,
         &mut std::io::stdout(),
@@ -518,6 +521,8 @@ pub(crate) fn run_positional_cli(cli: PositionalCli) -> anyhow::Result<()> {
             invert_match: cli.invert_match,
             count: cli.count,
             context: None,
+            before_context: None,
+            after_context: None,
             max_count: cli.max_count,
             word_regexp: cli.word_regexp,
             globs: Vec::new(),
@@ -605,6 +610,8 @@ pub(crate) fn run_positional_cli(cli: PositionalCli) -> anyhow::Result<()> {
                 invert_match: cli.invert_match,
                 count: cli.count,
                 context: None,
+                before_context: None,
+                after_context: None,
                 max_count: cli.max_count,
                 word_regexp: cli.word_regexp,
                 globs: Vec::new(),

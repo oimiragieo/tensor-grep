@@ -46,6 +46,10 @@ fn canonical_search_input_identity(path: &Path) -> PathBuf {
     }
 }
 
+fn is_excluded_explicit_file(path: &Path, excluded: &std::collections::BTreeSet<PathBuf>) -> bool {
+    !excluded.is_empty() && excluded.contains(&canonical_search_input_identity(path))
+}
+
 pub(super) fn split_search_inputs(config: &NativeSearchConfig) -> Result<SearchInputs> {
     let mut inputs = SearchInputs {
         read_stdin: config.read_stdin,
@@ -77,6 +81,7 @@ pub(super) fn split_search_inputs(config: &NativeSearchConfig) -> Result<SearchI
     }
 
     inputs.files.sort_unstable();
+    inputs.explicit_file_identities = seen_files;
     Ok(inputs)
 }
 
@@ -135,6 +140,7 @@ pub(super) fn check_native_implicit_walk_ceiling(
 pub(super) fn search_walk_roots_parallel(
     config: &NativeSearchConfig,
     roots: &[PathBuf],
+    explicit_file_identities: &std::collections::BTreeSet<PathBuf>,
 ) -> Result<SearchStats> {
     if let Some(refusal) = check_native_implicit_walk_ceiling(config, roots) {
         return Err(anyhow!(refusal));
@@ -142,6 +148,7 @@ pub(super) fn search_walk_roots_parallel(
     let shared_stats = Arc::new(Mutex::new(SearchStats::default()));
     let shared_error = Arc::new(Mutex::new(None));
     let should_quit = Arc::new(AtomicBool::new(false));
+    let explicit_file_identities = Arc::new(explicit_file_identities.clone());
     let config = Arc::new(config.clone());
     let walker = build_walk_builder(config.as_ref(), roots)?;
 
@@ -150,6 +157,7 @@ pub(super) fn search_walk_roots_parallel(
         let shared_stats = Arc::clone(&shared_stats);
         let shared_error = Arc::clone(&shared_error);
         let should_quit = Arc::clone(&should_quit);
+        let explicit_file_identities = Arc::clone(&explicit_file_identities);
         let mut worker = ParallelWalkWorker::new(config, shared_stats);
         Box::new(move |entry| {
             if should_quit.load(Ordering::Relaxed) {
@@ -218,6 +226,9 @@ pub(super) fn search_walk_roots_parallel(
                 .map(|kind| kind.is_file())
                 .unwrap_or(false)
             {
+                return WalkState::Continue;
+            }
+            if is_excluded_explicit_file(entry.path(), &explicit_file_identities) {
                 return WalkState::Continue;
             }
 
@@ -444,6 +455,8 @@ pub(super) fn search_file_streaming_plain_sequential(
                 line_number: Some(line_number),
                 raw: rendered_bytes,
                 is_context: false,
+                pre_replace_raw: None,
+                match_span: None,
             });
         }
         Ok(true)
@@ -644,9 +657,18 @@ pub(super) struct WalkedFiles {
     pub(super) walk_errors: usize,
 }
 
+#[cfg(test)]
 pub(super) fn collect_walked_files(
     config: &NativeSearchConfig,
     roots: &[PathBuf],
+) -> Result<WalkedFiles> {
+    collect_walked_files_excluding(config, roots, &std::collections::BTreeSet::new())
+}
+
+pub(super) fn collect_walked_files_excluding(
+    config: &NativeSearchConfig,
+    roots: &[PathBuf],
+    explicit_file_identities: &std::collections::BTreeSet<PathBuf>,
 ) -> Result<WalkedFiles> {
     if let Some(refusal) = check_native_implicit_walk_ceiling(config, roots) {
         return Err(anyhow!(refusal));
@@ -654,6 +676,7 @@ pub(super) fn collect_walked_files(
     let builder = build_walk_builder(config, roots)?;
     let walked_files = Arc::new(Mutex::new(Vec::new()));
     let shared_files = Arc::clone(&walked_files);
+    let explicit_file_identities = Arc::new(explicit_file_identities.clone());
     // Task 276 slice B3. AtomicUsize rather than a Mutex<usize>: this is a pure counter on the
     // hot walker, incremented under contention by every worker thread. Relaxed ordering is
     // sufficient -- no other memory is published through it, and the value is only read after
@@ -663,6 +686,7 @@ pub(super) fn collect_walked_files(
     builder.build_parallel().run(|| {
         let shared_files = Arc::clone(&shared_files);
         let shared_walk_errors = Arc::clone(&shared_walk_errors);
+        let explicit_file_identities = Arc::clone(&explicit_file_identities);
         Box::new(move |entry| {
             let entry = match entry {
                 Ok(entry) => entry,
@@ -710,6 +734,9 @@ pub(super) fn collect_walked_files(
                 .map(|kind| kind.is_file())
                 .unwrap_or(false)
             {
+                if is_excluded_explicit_file(entry.path(), &explicit_file_identities) {
+                    return WalkState::Continue;
+                }
                 if let Ok(mut guard) = shared_files.lock() {
                     guard.push(entry.path().to_path_buf());
                 }
@@ -820,7 +847,7 @@ pub(super) fn should_use_chunk_parallel_search(
         || !config.mmap
         || config.null_data
         || config.ndjson
-        || (!config.json && !config.count && !config.quiet)
+        || (!config.json && !config.count && !config.quiet && !config.collect_structured_matches)
         || config.only_matching
         || config.before_context > 0
         || config.after_context > 0
@@ -1094,6 +1121,8 @@ pub(super) fn search_chunk(
                     line_number: Some(first_line_number + line_number - 1),
                     raw: rendered_bytes,
                     is_context: false,
+                    pre_replace_raw: config.replace.as_ref().map(|_| trimmed_line.to_vec()),
+                    match_span: None,
                 });
                 Ok(true)
             }),

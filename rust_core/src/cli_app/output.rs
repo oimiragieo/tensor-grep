@@ -99,13 +99,64 @@ pub(crate) fn walk_was_incomplete(incomplete_paths: Option<usize>) -> bool {
 ///
 /// ONE place, so the `--json` envelope and the `--ndjson` summary cannot drift -- the #276
 /// family is a long record of one route disclosing while its twin stayed silent.
+pub(crate) fn incomplete_envelope_fields_with_class(
+    incomplete_paths: Option<usize>,
+    reason_class: &'static str,
+) -> (Option<bool>, Option<&'static str>, Option<usize>) {
+    if walk_was_incomplete(incomplete_paths) {
+        return (Some(true), Some(reason_class), incomplete_paths);
+    }
+    (None, None, None)
+}
+
 pub(crate) fn incomplete_envelope_fields(
     incomplete_paths: Option<usize>,
 ) -> (Option<bool>, Option<&'static str>, Option<usize>) {
-    if walk_was_incomplete(incomplete_paths) {
-        return (Some(true), Some("unreadable_path"), incomplete_paths);
+    incomplete_envelope_fields_with_class(incomplete_paths, "unreadable_path")
+}
+
+pub(crate) fn warn_ast_oversized_files(oversized_files: usize) {
+    if oversized_files > 0 {
+        eprintln!(
+            "{}",
+            tensor_grep_rs::backend_ast::format_oversized_ast_warning(oversized_files)
+        );
     }
-    (None, None, None)
+}
+
+fn distinct_non_context_match_count(matches: &[SearchMatchJson]) -> usize {
+    let mut seen = std::collections::HashSet::<(&str, usize)>::new();
+    for matched in matches {
+        if matched.kind == Some("context") {
+            continue;
+        }
+        seen.insert((matched.file.as_str(), matched.line));
+    }
+    seen.len()
+}
+
+pub(crate) fn emit_ast_json_search_results(
+    pattern: &str,
+    path: &str,
+    matches: Vec<SearchMatchJson>,
+    oversized_files: usize,
+    path_was_implicit: bool,
+    ast_context: (&str, Option<&str>),
+) -> anyhow::Result<()> {
+    let total_matches = matches.iter().filter(|m| m.kind != Some("context")).count();
+    let scope_fields = defaulted_scope_fields(path_was_implicit, total_matches);
+    emit_json_search_results_inner(
+        RoutingDecision::ast(),
+        pattern,
+        path,
+        &[],
+        matches,
+        (oversized_files > 0).then_some(oversized_files),
+        "scan_limit",
+        scope_fields,
+        None,
+        Some(ast_context),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -120,6 +171,42 @@ pub(crate) fn emit_json_search_results(
     binary_match_files: Option<usize>,
     ast_context: Option<(&str, Option<&str>)>,
 ) -> anyhow::Result<()> {
+    let total_matches = if ast_context.is_some() {
+        matches.iter().filter(|m| m.kind != Some("context")).count()
+    } else {
+        distinct_non_context_match_count(&matches)
+    };
+    let scope_fields = defaulted_scope_fields(
+        path_was_implicit,
+        total_matches.saturating_add(binary_match_files.unwrap_or_default()),
+    );
+    emit_json_search_results_inner(
+        decision,
+        pattern,
+        path,
+        requested_gpu_device_ids,
+        matches,
+        incomplete_paths,
+        "unreadable_path",
+        scope_fields,
+        binary_match_files,
+        ast_context,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_json_search_results_inner(
+    decision: RoutingDecision,
+    pattern: &str,
+    path: &str,
+    requested_gpu_device_ids: &[i32],
+    matches: Vec<SearchMatchJson>,
+    incomplete_paths: Option<usize>,
+    reason_class: &'static str,
+    scope_fields: (Option<bool>, Option<&'static str>),
+    binary_match_files: Option<usize>,
+    ast_context: Option<(&str, Option<&str>)>,
+) -> anyhow::Result<()> {
     let (ast_lang, ast_selector) = ast_context.map_or((None, None), |(l, s)| (Some(l), s));
     let proof_fields = gpu_proof_fields(
         requested_gpu_device_ids,
@@ -127,20 +214,25 @@ pub(crate) fn emit_json_search_results(
         decision.sidecar_used(),
     );
     let mut match_counts_by_file = std::collections::BTreeMap::<String, usize>::new();
+    let mut seen_lines_by_file = std::collections::HashSet::<(&str, usize)>::new();
     for matched in &matches {
+        if matched.kind == Some("context") {
+            continue;
+        }
+        if ast_context.is_none()
+            && !seen_lines_by_file.insert((matched.file.as_str(), matched.line))
+        {
+            continue;
+        }
         *match_counts_by_file
             .entry(matched.file.clone())
             .or_insert(0) += 1;
     }
+    let total_matches: usize = match_counts_by_file.values().sum();
     let matched_file_paths = match_counts_by_file.keys().cloned().collect::<Vec<_>>();
     let (result_incomplete, incomplete_reason_class, incomplete_paths_count) =
-        incomplete_envelope_fields(incomplete_paths);
-    let (path_was_defaulted, scope_note) = defaulted_scope_fields(
-        path_was_implicit,
-        matches
-            .len()
-            .saturating_add(binary_match_files.unwrap_or_default()),
-    );
+        incomplete_envelope_fields_with_class(incomplete_paths, reason_class);
+    let (path_was_defaulted, scope_note) = scope_fields;
     let payload = SearchResultJson {
         version: JSON_OUTPUT_VERSION,
         routing_backend: decision.routing_backend(),
@@ -155,10 +247,10 @@ pub(crate) fn emit_json_search_results(
         query: pattern,
         path,
         total_files: matched_file_paths.len(),
-        total_matches: matches.len(),
+        total_matches,
         matched_file_paths,
         match_counts_by_file,
-        remediation: ast_run_remediation::json_for_search(pattern, matches.len(), decision.reason),
+        remediation: ast_run_remediation::json_for_search(pattern, total_matches, decision.reason),
         advisory_hints: ast_run_remediation::python_return_type_advisory_for_json(
             ast_lang,
             ast_selector,
@@ -183,6 +275,9 @@ pub(crate) fn unique_line_matches(matches: &[SearchMatchJson]) -> Vec<SearchMatc
     let mut seen = std::collections::BTreeSet::new();
     let mut unique = Vec::new();
     for matched in matches {
+        if matched.kind == Some("context") {
+            continue;
+        }
         // `raw`, not `text` (task #266): two matches with genuinely different non-UTF-8 content
         // both report `text: None`, so keying on `text` would wrongly collapse them into a
         // single deduped entry -- `raw` is the byte-exact source of truth every producer
@@ -315,17 +410,40 @@ pub(crate) fn gpu_native_match_json_entries(stats: &GpuNativeSearchStats) -> Vec
                 meta_variables: None,
                 pattern_id: (stats.pattern_count > 1).then_some(matched.pattern_id),
                 pattern_text: (stats.pattern_count > 1).then(|| matched.pattern_text.clone()),
+                kind: None,
             }
         })
         .collect()
 }
 
 #[cfg(feature = "cuda")]
-pub(crate) fn emit_gpu_native_json_results(
+pub(crate) fn render_gpu_native_json_string(
     decision: RoutingDecision,
     params: &GpuSearchParams<'_>,
     stats: &GpuNativeSearchStats,
-) -> anyhow::Result<()> {
+    scope_fields: (Option<bool>, Option<&'static str>),
+) -> anyhow::Result<String> {
+    let matches = gpu_native_match_json_entries(stats);
+    let total_matches = distinct_non_context_match_count(&matches);
+    render_gpu_native_json_string_with_matches(
+        decision,
+        params,
+        stats,
+        matches,
+        total_matches,
+        scope_fields,
+    )
+}
+
+#[cfg(feature = "cuda")]
+fn render_gpu_native_json_string_with_matches(
+    decision: RoutingDecision,
+    params: &GpuSearchParams<'_>,
+    stats: &GpuNativeSearchStats,
+    matches: Vec<SearchMatchJson>,
+    total_matches: usize,
+    scope_fields: (Option<bool>, Option<&'static str>),
+) -> anyhow::Result<String> {
     let proof_fields = gpu_proof_fields(
         params.gpu_device_ids,
         decision.routing_backend(),
@@ -338,8 +456,7 @@ pub(crate) fn emit_gpu_native_json_results(
     // disagree.
     let (result_incomplete, incomplete_reason_class, incomplete_paths_count) =
         incomplete_envelope_fields(Some(stats.walk_errors));
-    let (path_was_defaulted, scope_note) =
-        defaulted_scope_fields(params.path_was_implicit, stats.total_matches);
+    let (path_was_defaulted, scope_note) = scope_fields;
     let payload = GpuNativeSearchResultJson {
         version: JSON_OUTPUT_VERSION,
         routing_backend: decision.routing_backend(),
@@ -347,7 +464,7 @@ pub(crate) fn emit_gpu_native_json_results(
         sidecar_used: decision.sidecar_used(),
         query: params.query,
         path: params.path,
-        total_matches: stats.total_matches,
+        total_matches,
         total_files: stats.matched_files,
         requested_gpu_device_ids: params.gpu_device_ids.to_vec(),
         routing_gpu_device_ids: stats
@@ -365,10 +482,32 @@ pub(crate) fn emit_gpu_native_json_results(
         path_was_defaulted,
         scope_note,
         pipeline: &stats.pipeline,
-        matches: gpu_native_match_json_entries(stats),
+        matches,
     };
 
-    println!("{}", serde_json::to_string_pretty(&payload)?);
+    Ok(serde_json::to_string_pretty(&payload)?)
+}
+
+#[cfg(feature = "cuda")]
+pub(crate) fn emit_gpu_native_json_results(
+    decision: RoutingDecision,
+    params: &GpuSearchParams<'_>,
+    stats: &GpuNativeSearchStats,
+) -> anyhow::Result<()> {
+    let matches = gpu_native_match_json_entries(stats);
+    let total_matches = distinct_non_context_match_count(&matches);
+    let scope_fields = defaulted_scope_fields(params.path_was_implicit, total_matches);
+    println!(
+        "{}",
+        render_gpu_native_json_string_with_matches(
+            decision,
+            params,
+            stats,
+            matches,
+            total_matches,
+            scope_fields,
+        )?
+    );
     Ok(())
 }
 
@@ -487,7 +626,8 @@ fn build_ndjson_search_lines(
     fallback_reason: Option<String>,
     explicit_total_matches: Option<usize>,
 ) -> anyhow::Result<Vec<String>> {
-    let total_matches = explicit_total_matches.unwrap_or(matches.len());
+    let total_matches =
+        explicit_total_matches.unwrap_or_else(|| distinct_non_context_match_count(&matches));
     let mut lines = Vec::with_capacity(matches.len() + 1);
     for matched in matches {
         let proof_fields = gpu_proof_fields(
@@ -516,6 +656,7 @@ fn build_ndjson_search_lines(
             bytes: matched.bytes.clone(),
             pattern_id: matched.pattern_id,
             pattern_text: matched.pattern_text.as_deref(),
+            kind: matched.kind,
         };
         lines.push(serde_json::to_string(&payload)?);
     }
@@ -561,30 +702,29 @@ fn build_ndjson_search_lines(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn emit_ndjson_search_results(
+pub(crate) fn render_ndjson_search_lines(
     decision: RoutingDecision,
     pattern: &str,
     path: &str,
     requested_gpu_device_ids: &[i32],
+    routing_gpu_device_ids: &[i32],
     matches: Vec<SearchMatchJson>,
     incomplete_paths: Option<usize>,
-    path_was_implicit: bool,
+    scope_fields: (Option<bool>, Option<&'static str>),
     binary_match_files: Option<usize>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<String>> {
     let (result_incomplete, incomplete_reason_class, incomplete_paths_count) =
         incomplete_envelope_fields(incomplete_paths);
-    let (path_was_defaulted, scope_note) = defaulted_scope_fields(
-        path_was_implicit,
-        matches
-            .len()
-            .saturating_add(binary_match_files.unwrap_or_default()),
-    );
-    let lines = build_ndjson_search_lines(
+    let total_matches = distinct_non_context_match_count(&matches);
+    let (path_was_defaulted, scope_note) = scope_fields;
+    let include_summary_routing =
+        !requested_gpu_device_ids.is_empty() || !routing_gpu_device_ids.is_empty();
+    build_ndjson_search_lines(
         decision,
         pattern,
         path,
         requested_gpu_device_ids,
-        &[],
+        routing_gpu_device_ids,
         matches,
         result_incomplete,
         incomplete_reason_class.map(str::to_string),
@@ -593,9 +733,39 @@ pub(crate) fn emit_ndjson_search_results(
         path_was_defaulted,
         scope_note,
         binary_match_files,
-        false,
+        include_summary_routing,
         None,
-        None,
+        Some(total_matches),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_ndjson_search_results(
+    decision: RoutingDecision,
+    pattern: &str,
+    path: &str,
+    requested_gpu_device_ids: &[i32],
+    routing_gpu_device_ids: &[i32],
+    matches: Vec<SearchMatchJson>,
+    incomplete_paths: Option<usize>,
+    path_was_implicit: bool,
+    binary_match_files: Option<usize>,
+) -> anyhow::Result<()> {
+    let total_matches = distinct_non_context_match_count(&matches);
+    let scope_fields = defaulted_scope_fields(
+        path_was_implicit,
+        total_matches.saturating_add(binary_match_files.unwrap_or_default()),
+    );
+    let lines = render_ndjson_search_lines(
+        decision,
+        pattern,
+        path,
+        requested_gpu_device_ids,
+        routing_gpu_device_ids,
+        matches,
+        incomplete_paths,
+        scope_fields,
+        binary_match_files,
     )?;
     for line in lines {
         println!("{line}");
@@ -679,6 +849,7 @@ fn render_gpu_sidecar_ndjson_lines_with_total(
                 meta_variables: None,
                 pattern_id: entry.pattern_id,
                 pattern_text: entry.pattern_text,
+                kind: None,
             }
         })
         .collect();
@@ -891,6 +1062,7 @@ mod tests {
             meta_variables: None,
             pattern_id: None,
             pattern_text: None,
+            kind: None,
         }];
         assert!(!should_emit_with_filename(
             "file1.txt",
@@ -1088,6 +1260,8 @@ mod tests {
             invert_match: false,
             count: false,
             context: None,
+            before_context: None,
+            after_context: None,
             max_count: None,
             word_regexp: false,
             globs: Vec::new(),
@@ -1204,5 +1378,78 @@ mod tests {
         let om_summary: serde_json::Value = serde_json::from_str(om_lines[6]).unwrap();
         assert_eq!(om_summary["type"], "summary");
         assert_eq!(om_summary["total_matches"], 5);
+    }
+
+    #[test]
+    fn c6_21_ndjson_search_lines_include_routed_devices_and_zero_match_summary_routing() {
+        let hit_lines = render_ndjson_search_lines(
+            RoutingDecision::native_gpu_explicit(),
+            "quickstart",
+            "README.md",
+            &[0],
+            &[0],
+            vec![SearchMatchJson {
+                file: "README.md".to_string(),
+                line: 21,
+                text: Some("quickstart".to_string()),
+                bytes: None,
+                raw: b"quickstart".to_vec(),
+                range: None,
+                meta_variables: None,
+                pattern_id: None,
+                pattern_text: None,
+                kind: None,
+            }],
+            Some(0),
+            (None, None),
+            None,
+        )
+        .expect("hit ndjson must render");
+        assert_eq!(hit_lines.len(), 2);
+        let hit_match: serde_json::Value = serde_json::from_str(&hit_lines[0]).unwrap();
+        assert_eq!(hit_match["routing_gpu_device_ids"], serde_json::json!([0]));
+        assert_eq!(hit_match["gpu_proof"], true);
+        let hit_summary: serde_json::Value = serde_json::from_str(&hit_lines[1]).unwrap();
+        assert_eq!(hit_summary["type"], "summary");
+        assert_eq!(
+            hit_summary["routing_gpu_device_ids"],
+            serde_json::json!([0])
+        );
+        assert_eq!(hit_summary["gpu_proof"], true);
+
+        let zero_lines = render_ndjson_search_lines(
+            RoutingDecision::native_gpu_explicit(),
+            "absent",
+            "README.md",
+            &[0],
+            &[0],
+            Vec::new(),
+            Some(0),
+            (None, None),
+            None,
+        )
+        .expect("zero-match ndjson must render");
+        assert_eq!(zero_lines.len(), 1);
+        let zero_summary: serde_json::Value = serde_json::from_str(&zero_lines[0]).unwrap();
+        assert_eq!(zero_summary["type"], "summary");
+        assert_eq!(zero_summary["total_matches"], 0);
+        assert_eq!(
+            zero_summary["routing_backend"],
+            RoutingDecision::native_gpu_explicit().routing_backend()
+        );
+        assert_eq!(
+            zero_summary["routing_reason"],
+            RoutingDecision::native_gpu_explicit().reason
+        );
+        assert_eq!(zero_summary["sidecar_used"], false);
+        assert_eq!(
+            zero_summary["requested_gpu_device_ids"],
+            serde_json::json!([0])
+        );
+        assert_eq!(
+            zero_summary["routing_gpu_device_ids"],
+            serde_json::json!([0])
+        );
+        assert_eq!(zero_summary["gpu_proof"], true);
     }
 }

@@ -809,6 +809,7 @@ mod tests {
             success,
             error,
             body_len: None,
+            oversized_files: None,
         };
         let mut output = String::new();
         if let Err(error) = reader.read_to_string(&mut output) {
@@ -1471,6 +1472,10 @@ mod tests {
         assert_eq!(hints["backend_hints"]["mixed"], "AstGrepWrapperBackend");
     }
 }
+
+#[cfg(test)]
+#[path = "../backend_ast_workflow_scan_tests.rs"]
+mod scan_tests;
 
 #[cfg(test)]
 #[path = "../backend_ast_workflow_scaffold_tests.rs"]
