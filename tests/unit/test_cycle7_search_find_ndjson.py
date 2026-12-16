@@ -166,6 +166,44 @@ def test_c7_03_chunk_file_public_list_contract_preserved() -> None:
     assert retrieval_chunker_mod.chunk_file_structural("definitely_missing_cycle7_file.py") == []
 
 
+@pytest.mark.parametrize("chunker_mode", [None, "structural"])
+def test_c7_03_find_oversized_binary_file_is_benign_skip_unlike_oversized_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, chunker_mode: str | None
+) -> None:
+    _stub_dense_unavailable(monkeypatch)
+    if chunker_mode is None:
+        monkeypatch.delenv("TG_CHUNKER", raising=False)
+    else:
+        monkeypatch.setenv("TG_CHUNKER", chunker_mode)
+
+    monkeypatch.setattr(retrieval_chunker_mod, "MAX_CHUNK_FILE_BYTES", 10)
+    large_binary = tmp_path / "asset.bin"
+    large_binary.write_bytes(b"\x00\x01\x02binary_asset_payload_over_limit")
+
+    bin_outcome = retrieval_chunker_mod.chunk_file_with_status(str(large_binary))
+    assert bin_outcome.chunks == []
+    assert bin_outcome.skip_reason is None
+
+    bin_res = CliRunner().invoke(app, ["find", "fn", str(tmp_path), "--json"])
+    assert bin_res.exit_code == 1, bin_res.output
+    bin_payload = json.loads(bin_res.stdout)
+    assert bin_payload.get("result_incomplete") is not True
+    assert "incomplete_reason_class" not in bin_payload
+
+    large_text = tmp_path / "big.py"
+    large_text.write_text("def fn():\n    return 1\n", encoding="utf-8")
+
+    text_outcome = retrieval_chunker_mod.chunk_file_with_status(str(large_text))
+    assert text_outcome.chunks == []
+    assert text_outcome.skip_reason == "oversized"
+
+    text_res = CliRunner().invoke(app, ["find", "fn", str(tmp_path), "--json"])
+    assert text_res.exit_code == 2, text_res.output
+    text_payload = json.loads(text_res.stdout)
+    assert text_payload.get("result_incomplete") is True
+    assert text_payload.get("incomplete_reason_class") == "scan_limit"
+
+
 # ---------------------------------------------------------------------------
 # C7-04: Multiple fixed-string patterns preserve literal semantics
 # ---------------------------------------------------------------------------

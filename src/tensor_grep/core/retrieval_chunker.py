@@ -192,18 +192,37 @@ def decode_text_with_bom(data: bytes) -> str:
 
 def _read_bounded_file_bytes_with_status(
     file_path: Path, max_bytes: int | None = None
-) -> tuple[bytes | None, Literal["unreadable", "oversized"] | None, str | None]:
+) -> tuple[bytes | None, Literal["unreadable", "oversized", "binary"] | None, str | None]:
     limit = MAX_CHUNK_FILE_BYTES if max_bytes is None else max_bytes
     try:
         with file_path.open("rb") as handle:
             if os.fstat(handle.fileno()).st_size > limit:
+                header = handle.read(8192)
+                if _bytes_look_like_binary(header):
+                    return None, "binary", None
                 return None, "oversized", f"exceeds {limit} byte limit"
             data = handle.read(limit + 1)
+            if len(data) > limit:
+                header = data if len(data) >= 8192 else data + handle.read(8192 - len(data))
+                if _bytes_look_like_binary(header):
+                    return None, "binary", None
+                return None, "oversized", f"exceeds {limit} byte limit"
     except OSError as exc:
         return None, "unreadable", str(exc)
-    if len(data) > limit:
-        return None, "oversized", f"exceeds {limit} byte limit"
+    if _bytes_look_like_binary(data):
+        return None, "binary", None
     return data, None, None
+
+
+def _read_text_bytes_or_outcome(path_obj: Path) -> tuple[bytes | None, ChunkFileOutcome | None]:
+    data, status, error = _read_bounded_file_bytes_with_status(path_obj)
+    if status == "binary":
+        return None, ChunkFileOutcome(chunks=[])
+    if status == "unreadable" or status == "oversized":
+        return None, ChunkFileOutcome(chunks=[], skip_reason=status, error=error)
+    if not data:
+        return None, ChunkFileOutcome(chunks=[])
+    return data, None
 
 
 def _read_bounded_file_bytes(file_path: Path, max_bytes: int | None = None) -> bytes | None:
@@ -226,12 +245,9 @@ def _chunk_file_line_windows_with_status(
     chunk_size: int = 30,
     overlap: int = 5,
 ) -> ChunkFileOutcome:
-    path_obj = Path(file_path)
-    data, skip_reason, error = _read_bounded_file_bytes_with_status(path_obj)
-    if data is None:
-        return ChunkFileOutcome(chunks=[], skip_reason=skip_reason, error=error)
-    if not data or _bytes_look_like_binary(data):
-        return ChunkFileOutcome(chunks=[])
+    data, early_outcome = _read_text_bytes_or_outcome(Path(file_path))
+    if early_outcome is not None or data is None:
+        return early_outcome or ChunkFileOutcome(chunks=[])
 
     raw = decode_text_with_bom(data)
     lines = raw.splitlines(keepends=True)
@@ -592,12 +608,9 @@ def _chunk_file_structural_with_status(
     budget: int = DEFAULT_STRUCTURAL_BUDGET,
     overlap_context: int = 0,
 ) -> ChunkFileOutcome:
-    path_obj = Path(file_path)
-    source_bytes, skip_reason, error = _read_bounded_file_bytes_with_status(path_obj)
-    if source_bytes is None:
-        return ChunkFileOutcome(chunks=[], skip_reason=skip_reason, error=error)
-    if not source_bytes or _bytes_look_like_binary(source_bytes):
-        return ChunkFileOutcome(chunks=[])
+    source_bytes, early_outcome = _read_text_bytes_or_outcome(Path(file_path))
+    if early_outcome is not None or source_bytes is None:
+        return early_outcome or ChunkFileOutcome(chunks=[])
 
     parser = _structural_parser_for_path(file_path)
     if parser is None:
