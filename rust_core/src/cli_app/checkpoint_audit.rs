@@ -595,44 +595,36 @@ pub(crate) fn detect_checkpoint_scope(path: &str) -> CheckpointScope {
 pub(crate) fn collect_git_checkpoint_entries(
     root: &Path,
 ) -> anyhow::Result<BTreeMap<String, bool>> {
-    let tracked = Command::new("git")
-        .args(["-C", &root.to_string_lossy(), "ls-files", "-z"])
-        .output()
-        .context("failed to enumerate git tracked files for checkpoint")?;
-    anyhow::ensure!(
-        tracked.status.success(),
-        "git ls-files failed while building checkpoint"
-    );
-    let untracked = Command::new("git")
-        .args([
-            "-C",
-            &root.to_string_lossy(),
-            "ls-files",
-            "--others",
-            "--exclude-standard",
-            "-z",
-        ])
-        .output()
-        .context("failed to enumerate git untracked files for checkpoint")?;
-    anyhow::ensure!(
-        untracked.status.success(),
-        "git ls-files --others failed while building checkpoint"
-    );
+    let root_s = root.to_string_lossy();
+    let run_ls = |args: &[&str]| -> anyhow::Result<Vec<u8>> {
+        let out = Command::new("git")
+            .args(["-C", &root_s])
+            .args(args)
+            .output()
+            .context("failed to enumerate git files for checkpoint")?;
+        anyhow::ensure!(out.status.success(), "git {} failed", args[0]);
+        Ok(out.stdout)
+    };
+    let tracked = run_ls(&["ls-files", "-z"])?;
+    let untracked = run_ls(&["ls-files", "--others", "--exclude-standard", "-z"])?;
 
     let mut entries = BTreeMap::new();
     for raw in tracked
-        .stdout
-        .split(|byte| *byte == 0)
-        .chain(untracked.stdout.split(|byte| *byte == 0))
+        .split(|b| *b == 0)
+        .chain(untracked.split(|b| *b == 0))
     {
-        if raw.is_empty() {
+        let rel = String::from_utf8_lossy(raw);
+        if raw.is_empty() || rel.split('/').any(|c| c == ".tensor-grep") {
             continue;
         }
-        let rel = String::from_utf8_lossy(raw).to_string();
-        if rel.split('/').any(|component| component == ".tensor-grep") {
+        let meta = std::fs::symlink_metadata(root.join(rel.replace('/', "\\")));
+        if meta
+            .as_ref()
+            .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+        {
             continue;
         }
-        entries.insert(rel.clone(), root.join(rel.replace('/', "\\")).exists());
+        entries.insert(rel.into_owned(), meta.is_ok());
     }
     Ok(entries)
 }
@@ -685,7 +677,10 @@ pub(crate) fn collect_checkpoint_entries(
 ) -> anyhow::Result<BTreeMap<String, bool>> {
     if let Some(relative) = &scope.target_relative {
         let mut entries = BTreeMap::new();
-        entries.insert(relative.clone(), scope.root.join(relative).exists());
+        entries.insert(
+            relative.clone(),
+            std::fs::symlink_metadata(scope.root.join(relative)).is_ok(),
+        );
         Ok(entries)
     } else if scope.mode == "git-worktree-snapshot" {
         collect_git_checkpoint_entries(&scope.root)

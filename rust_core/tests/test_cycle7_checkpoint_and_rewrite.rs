@@ -305,3 +305,148 @@ fn c7_02_plan_and_apply_preflights_oversized_files_before_mutating_disk() {
     assert_eq!(ok_plan.total_edits, 1);
     assert_eq!(fs::read_to_string(&small).unwrap(), "bar()\n");
 }
+
+#[test]
+fn c7_02_plan_and_apply_batch_later_language_planning_error_leaves_earlier_files_untouched() {
+    let dir = tempdir().unwrap();
+    let first_js = dir.path().join("a.js");
+    let invalid_py = dir.path().join("b.py");
+    fs::write(&first_js, "foo();\n").unwrap();
+    fs::write(&invalid_py, b"foo()\n\xff\xfe").unwrap();
+
+    let rules = vec![
+        BatchRewriteRule {
+            pattern: "foo()".to_string(),
+            replacement: "bar()".to_string(),
+            lang: "javascript".to_string(),
+        },
+        BatchRewriteRule {
+            pattern: "foo()".to_string(),
+            replacement: "baz()".to_string(),
+            lang: "python".to_string(),
+        },
+    ];
+    let err = AstBackend::new()
+        .plan_and_apply_batch(&rules, dir.path().to_str().unwrap())
+        .expect_err("invalid UTF-8 in later language must fail batch apply during planning");
+    assert!(
+        format!("{err:#}").contains("invalid UTF-8"),
+        "unexpected error: {err:#}"
+    );
+    assert_eq!(
+        fs::read_to_string(&first_js).unwrap(),
+        "foo();\n",
+        "earlier language file a.js must remain unmodified when later language b.py fails planning"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn c7_01_native_git_root_checkpoint_handles_dangling_symlink_and_gitlink_submodule() {
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+
+    let dir = tempdir().unwrap();
+    let sub_repo = dir.path().join("sub_origin");
+    fs::create_dir_all(&sub_repo).unwrap();
+    fs::write(sub_repo.join("lib.py"), "sub()\n").unwrap();
+    init_git_repo(&sub_repo);
+
+    let main_repo = dir.path().join("main_repo");
+    fs::create_dir_all(main_repo.join("pkg")).unwrap();
+    let app_file = main_repo.join("pkg").join("app.py");
+    fs::write(&app_file, "foo()\n").unwrap();
+    init_git_repo(&main_repo);
+
+    let sub_add = Command::new("git")
+        .args([
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            sub_repo.to_str().unwrap(),
+            "sub",
+        ])
+        .current_dir(&main_repo)
+        .output()
+        .expect("git submodule add must execute");
+    assert!(
+        sub_add.status.success(),
+        "submodule add failed: {}",
+        String::from_utf8_lossy(&sub_add.stderr)
+    );
+    let sub_commit = Command::new("git")
+        .args(["commit", "-m", "add submodule"])
+        .current_dir(&main_repo)
+        .output()
+        .unwrap();
+    assert!(sub_commit.status.success());
+
+    let symlink_path = main_repo.join("dangling.txt");
+    let symlink_created =
+        std::os::windows::fs::symlink_file("does_not_exist.txt", &symlink_path).is_ok();
+    if symlink_created {
+        let add_link = Command::new("git")
+            .args(["add", "dangling.txt"])
+            .current_dir(&main_repo)
+            .output()
+            .unwrap();
+        assert!(add_link.status.success());
+    }
+
+    let root_apply = Command::new(env!("CARGO_BIN_EXE_tg"))
+        .current_dir(&main_repo)
+        .args([
+            "run",
+            "--lang",
+            "python",
+            "--pattern",
+            "foo()",
+            "--rewrite",
+            "bar()",
+            "--apply",
+            "--checkpoint",
+            "--json",
+            ".",
+        ])
+        .output()
+        .expect("tg run on repo with submodule must execute");
+    assert!(
+        root_apply.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&root_apply.stdout),
+        String::from_utf8_lossy(&root_apply.stderr)
+    );
+    let payload: Value = serde_json::from_slice(&root_apply.stdout).expect("valid json");
+    let checkpoint_id = payload["checkpoint"]["checkpoint_id"].as_str().unwrap();
+    assert_eq!(payload["checkpoint"]["mode"], "git-worktree-snapshot");
+
+    let checkpoint_dir = main_repo
+        .join(".tensor-grep")
+        .join("checkpoints")
+        .join(checkpoint_id);
+    let metadata: Value =
+        serde_json::from_slice(&fs::read(checkpoint_dir.join("metadata.json")).unwrap()).unwrap();
+    let entries = metadata["entries"].as_object().unwrap();
+    assert_eq!(
+        entries.get("sub"),
+        None,
+        "gitlink dir must be skipped: {entries:?}"
+    );
+    if symlink_created {
+        assert_eq!(
+            entries.get("dangling.txt"),
+            Some(&Value::Bool(true)),
+            "dangling symlink must record exists=true: {entries:?}"
+        );
+        let snap_link = checkpoint_dir.join("snapshot").join("dangling.txt");
+        assert!(
+            fs::symlink_metadata(&snap_link)
+                .expect("dangling symlink must be preserved in snapshot")
+                .file_type()
+                .is_symlink(),
+            "snapshotted dangling link must remain a symlink"
+        );
+    }
+}

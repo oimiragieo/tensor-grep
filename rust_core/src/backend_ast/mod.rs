@@ -45,6 +45,14 @@ struct PreparedRewriteFile {
     edits: Vec<RewriteEdit>,
 }
 
+struct PreparedApplyFile {
+    file: PathBuf,
+    target: Arc<crate::safe_write::AnchoredTarget>,
+    original_source: String,
+    valid_edits: Vec<RewriteEdit>,
+    rejected_overlaps: Vec<OverlapRejection>,
+}
+
 struct PerFileRewriteOutcome {
     edits: Vec<RewriteEdit>,
     rejected_overlaps: Vec<OverlapRejection>,
@@ -384,6 +392,76 @@ fn emit_unified_hunks(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static AFTER_REWRITE_PREFLIGHT_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn set_after_rewrite_preflight_hook(hook: impl FnOnce() + 'static) {
+    AFTER_REWRITE_PREFLIGHT_HOOK.with(|cell| {
+        *cell.borrow_mut() = Some(Box::new(hook));
+    });
+}
+
+#[cfg(test)]
+fn invoke_after_rewrite_preflight_hook() {
+    AFTER_REWRITE_PREFLIGHT_HOOK.with(|cell| {
+        if let Some(hook) = cell.borrow_mut().take() {
+            hook();
+        }
+    });
+}
+
+fn prepare_apply_file(
+    prepared: Option<PreparedRewriteFile>,
+    batch_mode: bool,
+) -> Result<Option<PreparedApplyFile>> {
+    let Some(mut prepared) = prepared else {
+        return Ok(None);
+    };
+    sort_rewrite_edits(&mut prepared.edits);
+    let (valid_edits, rejected_overlaps) = if batch_mode {
+        validate_batch_no_overlaps(prepared.edits)
+    } else {
+        validate_no_overlaps(prepared.edits)
+    };
+    let target = prepared
+        .target
+        .take()
+        .context("prepared rewrite target was not retained")?;
+    if !valid_edits.is_empty() {
+        let file_edits: Vec<&RewriteEdit> = valid_edits.iter().collect();
+        let _ = rewrite_source_with_edits(&prepared.file, &prepared.original_source, &file_edits)?;
+    }
+    Ok(Some(PreparedApplyFile {
+        file: prepared.file,
+        target,
+        original_source: prepared.original_source,
+        valid_edits,
+        rejected_overlaps,
+    }))
+}
+
+fn apply_prepared_rewrite_files(
+    prepared_files: Vec<Option<PreparedApplyFile>>,
+) -> Vec<Result<Option<PerFileRewriteOutcome>>> {
+    prepared_files
+        .into_par_iter()
+        .map(|item| match item {
+            None => Ok(None),
+            Some(item) => anchored_apply::apply_prepared_rewrite_file(
+                item.target,
+                item.file,
+                item.original_source,
+                item.valid_edits,
+                item.rejected_overlaps,
+            ),
+        })
+        .collect()
+}
+
 pub struct AstBackend;
 
 struct CompiledBatchRewrite {
@@ -640,19 +718,26 @@ impl AstBackend {
         }
         let files = collect_source_files(Path::new(path), language)?;
         ensure_rewrite_files_within_size_limit(&files)?;
+        #[cfg(test)]
+        invoke_after_rewrite_preflight_hook();
         let total_files_scanned = files.len();
-        let file_results: Vec<Result<Option<PerFileRewriteOutcome>>> = files
+        let planned_results: Vec<Result<Option<PreparedApplyFile>>> = files
             .par_iter()
             .map(|file| {
-                Self::plan_and_apply_single_file_rewrite(
+                let prepared = Self::plan_file_rewrites_prepared(
                     &compiled_pattern,
                     replacement,
                     language,
                     file,
-                )
+                    true,
+                )?;
+                prepare_apply_file(prepared, false)
             })
             .collect();
+        let prepared_files: Vec<Option<PreparedApplyFile>> =
+            planned_results.into_iter().collect::<Result<Vec<_>>>()?;
 
+        let file_results = apply_prepared_rewrite_files(prepared_files);
         let (mut valid_edits, mut rejected_overlaps) =
             collect_per_file_rewrite_outcomes(&files, file_results, &mut Vec::new())?;
         sort_rewrite_edits(&mut valid_edits);
@@ -693,17 +778,30 @@ impl AstBackend {
             total_files_scanned += files.len();
             batch_groups.push((language, rules, files));
         }
+        #[cfg(test)]
+        invoke_after_rewrite_preflight_hook();
+
+        let mut planned_groups = Vec::with_capacity(batch_groups.len());
+        for (language, rules, files) in batch_groups {
+            let planned_results: Vec<Result<Option<PreparedApplyFile>>> = files
+                .par_iter()
+                .map(|file| {
+                    let prepared =
+                        Self::plan_file_batch_rewrites_prepared(rules, language, file, true)?;
+                    prepare_apply_file(prepared, true)
+                })
+                .collect();
+            let prepared_files: Vec<Option<PreparedApplyFile>> =
+                planned_results.into_iter().collect::<Result<Vec<_>>>()?;
+            planned_groups.push((files, prepared_files));
+        }
 
         let mut valid_edits = Vec::new();
         let mut rejected_overlaps = Vec::new();
         let mut written_so_far: Vec<PathBuf> = Vec::new();
 
-        for (language, rules, files) in batch_groups {
-            let file_results: Vec<Result<Option<PerFileRewriteOutcome>>> = files
-                .par_iter()
-                .map(|file| Self::plan_and_apply_single_batch_rewrite(rules, language, file))
-                .collect();
-
+        for (files, prepared_files) in planned_groups {
+            let file_results = apply_prepared_rewrite_files(prepared_files);
             let (mut file_edits, mut file_rejections) =
                 collect_per_file_rewrite_outcomes(&files, file_results, &mut written_so_far)?;
             valid_edits.append(&mut file_edits);
@@ -776,57 +874,6 @@ impl AstBackend {
         }
 
         Ok((total_files_scanned, prepared_files))
-    }
-
-    fn plan_and_apply_single_file_rewrite(
-        pattern: &Pattern,
-        replacement: &str,
-        lang: SupportLang,
-        file: &Path,
-    ) -> Result<Option<PerFileRewriteOutcome>> {
-        let Some(mut prepared) =
-            Self::plan_file_rewrites_prepared(pattern, replacement, lang, file, true)?
-        else {
-            return Ok(None);
-        };
-        sort_rewrite_edits(&mut prepared.edits);
-        let (valid_edits, rejected_overlaps) = validate_no_overlaps(prepared.edits);
-        let target = prepared
-            .target
-            .take()
-            .context("prepared rewrite target was not retained")?;
-        anchored_apply::apply_prepared_rewrite_file(
-            target,
-            prepared.file,
-            prepared.original_source,
-            valid_edits,
-            rejected_overlaps,
-        )
-    }
-
-    fn plan_and_apply_single_batch_rewrite(
-        rewrites: &[CompiledBatchRewrite],
-        lang: SupportLang,
-        file: &Path,
-    ) -> Result<Option<PerFileRewriteOutcome>> {
-        let Some(mut prepared) =
-            Self::plan_file_batch_rewrites_prepared(rewrites, lang, file, true)?
-        else {
-            return Ok(None);
-        };
-        sort_rewrite_edits(&mut prepared.edits);
-        let (valid_edits, rejected_overlaps) = validate_batch_no_overlaps(prepared.edits);
-        let target = prepared
-            .target
-            .take()
-            .context("prepared rewrite target was not retained")?;
-        anchored_apply::apply_prepared_rewrite_file(
-            target,
-            prepared.file,
-            prepared.original_source,
-            valid_edits,
-            rejected_overlaps,
-        )
     }
 
     fn plan_file_rewrites_prepared(
