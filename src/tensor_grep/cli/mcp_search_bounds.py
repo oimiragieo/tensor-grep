@@ -407,36 +407,41 @@ def _render_plain_pass(
     *,
     include_context: bool,
     reserved_bytes: int = 0,
+    ranked_matches: Sequence[Any] | None = None,
 ) -> tuple[int, int, bool]:
     budget = max(0, _MCP_MATCHES_MAX_BYTES - max(0, reserved_bytes))
     used = sum(len(line.encode("utf-8")) + 1 for line in output)
     rendered_matches = 0
-    rendered_files = 0
-    for filepath, matches in rendered_by_file.items():
+    seen_files: set[str] = set()
+    current_file: str | None = None
+    items: Iterable[tuple[str, Any]] = (
+        ((match.file, match) for match in ranked_matches)
+        if ranked_matches is not None
+        else (
+            (filepath, match) for filepath, matches in rendered_by_file.items() for match in matches
+        )
+    )
+    for filepath, match in items:
+        is_context = _is_context_item(match)
+        if not include_context and is_context:
+            continue
+        need_header = filepath != current_file
         header = f"\n{filepath}:"
-        header_open = False
-        file_has_actual_match = False
-        for match in matches:
-            is_context = _is_context_item(match)
-            if not include_context and is_context:
-                continue
-            sep = "-" if is_context else ":"
-            line = f"  {match.line_number}{sep} {_plain_match_text(match)}"
-            cost = len(line.encode("utf-8")) + 1 + (0 if header_open else len(header.encode()) + 1)
-            if used + cost > budget:
-                output.append(_MCP_OUTPUT_TRUNCATED_NOTICE)
-                return rendered_matches, rendered_files, True
-            if not header_open:
-                output.append(header)
-                header_open = True
-            if not is_context and not file_has_actual_match:
-                file_has_actual_match = True
-                rendered_files += 1
-            output.append(line)
-            used += cost
-            if not is_context:
-                rendered_matches += 1
-    return rendered_matches, rendered_files, False
+        sep = "-" if is_context else ":"
+        line = f"  {match.line_number}{sep} {_plain_match_text(match)}"
+        cost = len(line.encode("utf-8")) + 1 + (len(header.encode()) + 1 if need_header else 0)
+        if used + cost > budget:
+            output.append(_MCP_OUTPUT_TRUNCATED_NOTICE)
+            return rendered_matches, len(seen_files), True
+        if need_header:
+            output.append(header)
+            current_file = filepath
+        if not is_context:
+            seen_files.add(filepath)
+            rendered_matches += 1
+        output.append(line)
+        used += cost
+    return rendered_matches, len(seen_files), False
 
 
 def _render_plain(
@@ -445,6 +450,7 @@ def _render_plain(
     *,
     reserved_bytes: int = 0,
     capped_reserved_bytes: int | None = None,
+    ranked_matches: Sequence[Any] | None = None,
 ) -> tuple[int, int, bool]:
     """Append file headers and match lines to ``output`` lazily, stopping (and appending the ASCII
     notice) at the first line that would cross the cumulative byte budget. When context rows are
@@ -455,11 +461,16 @@ def _render_plain(
         rendered_by_file,
         include_context=True,
         reserved_bytes=reserved_bytes,
+        ranked_matches=ranked_matches,
     )
     if not capped:
         return rendered_matches, rendered_files, False
-    has_context = any(
-        _is_context_item(match) for matches in rendered_by_file.values() for match in matches
+    has_context = (
+        any(_is_context_item(match) for match in ranked_matches)
+        if ranked_matches is not None
+        else any(
+            _is_context_item(match) for matches in rendered_by_file.values() for match in matches
+        )
     )
     if has_context:
         del output[initial_len:]
@@ -477,6 +488,7 @@ def _render_plain(
             rendered_by_file,
             include_context=False,
             reserved_bytes=total_retry_reserved,
+            ranked_matches=ranked_matches,
         )
         if not actual_capped:
             output.append(_MCP_OUTPUT_TRUNCATED_NOTICE)
@@ -689,11 +701,25 @@ def _set_citations(
     initial_omitted: int,
     *,
     had_truncated: Any = None,
+    citation_only: bool = False,
+    initial_result_incomplete: bool = False,
+    initial_incomplete_reason: str | None = None,
 ) -> None:
     """Install ``kept`` citations and reconcile ``omitted``/``truncated``/``incomplete`` metadata."""
     doc["citations"] = kept
     dropped_matches = sum(_citation_match_count(item) for item in dropped)
     doc["omitted"] = initial_omitted + dropped_matches
+    if citation_only:
+        if dropped:
+            doc["result_incomplete"] = True
+            doc["incomplete_reason"] = (
+                initial_incomplete_reason
+                or "MCP response byte budget exceeded; omitted lower-ranked citations."
+            )
+        else:
+            doc["result_incomplete"] = initial_result_incomplete
+            doc["incomplete_reason"] = initial_incomplete_reason
+        return
     if dropped:
         doc["truncated"] = True
     elif had_truncated is None:
@@ -708,8 +734,16 @@ def _bound_json_envelope(doc: dict[str, Any]) -> dict[str, Any] | None:
     """Bound ``doc`` in place when it exceeds the response budget; None when it already fits."""
     if _json_size(doc) <= _MCP_RESPONSE_MAX_BYTES:
         return None
-    _clip_strings(doc, skip=frozenset({"matches", "citations"}))
-    doc["output_truncated"] = True  # present while measuring: it is part of the final size
+    is_citation_only = (
+        "citations" in doc and "matches" not in doc and not isinstance(doc.get("incomplete"), dict)
+    )
+    if is_citation_only:
+        reason = doc.get("incomplete_reason")
+        if isinstance(reason, str) and len(reason) > _MCP_ECHO_MAX_CHARS:
+            doc["incomplete_reason"] = reason[:_MCP_ECHO_MAX_CHARS]
+    else:
+        _clip_strings(doc, skip=frozenset({"matches", "citations"}))
+        doc["output_truncated"] = True  # present while measuring: it is part of the final size
     rows = doc.get("matches")
     if _json_size(doc) > _MCP_RESPONSE_MAX_BYTES and isinstance(rows, list) and rows:
         total_rows = len(rows)
@@ -738,6 +772,9 @@ def _bound_json_envelope(doc: dict[str, Any]) -> dict[str, Any] | None:
             raw_omitted if isinstance(raw_omitted, int) and not isinstance(raw_omitted, bool) else 0
         )
         had_truncated = doc.get("truncated")
+        initial_result_incomplete = bool(doc.get("result_incomplete", False))
+        raw_reason = doc.get("incomplete_reason")
+        initial_incomplete_reason = raw_reason if isinstance(raw_reason, str) else None
         lo, hi = 0, total_citations
         while lo < hi:
             mid = (lo + hi + 1) // 2
@@ -747,6 +784,9 @@ def _bound_json_envelope(doc: dict[str, Any]) -> dict[str, Any] | None:
                 all_citations[mid:],
                 initial_omitted,
                 had_truncated=had_truncated,
+                citation_only=is_citation_only,
+                initial_result_incomplete=initial_result_incomplete,
+                initial_incomplete_reason=initial_incomplete_reason,
             )
             if _json_size(doc) <= _MCP_RESPONSE_MAX_BYTES:
                 lo = mid
@@ -758,6 +798,9 @@ def _bound_json_envelope(doc: dict[str, Any]) -> dict[str, Any] | None:
             all_citations[lo:],
             initial_omitted,
             had_truncated=had_truncated,
+            citation_only=is_citation_only,
+            initial_result_incomplete=initial_result_incomplete,
+            initial_incomplete_reason=initial_incomplete_reason,
         )
     return doc
 
