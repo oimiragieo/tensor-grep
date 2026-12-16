@@ -1116,9 +1116,9 @@ try {
         "setlocal DisableDelayedExpansion`r`n" +
         "set PYTHONUTF8=1`r`n" +
         "set PYTHONIOENCODING=utf-8`r`n" +
-        "set TG_SIDECAR_PYTHON=%~dp0..\.venv\Scripts\python.exe`r`n" +
-        "set TG_NATIVE_TG_BINARY=%~dp0tg.exe`r`n" +
-        "set TG_CMD_BRIDGE=%~dp0tg-cmd-bridge.py`r`n" +
+        'set "TG_SIDECAR_PYTHON=%~dp0..\.venv\Scripts\python.exe"' + "`r`n" +
+        'set "TG_NATIVE_TG_BINARY=%~dp0tg.exe"' + "`r`n" +
+        'set "TG_CMD_BRIDGE=%~dp0tg-cmd-bridge.py"' + "`r`n" +
         "set TG_NATIVE_FRONTDOOR_REQUESTED_FLAVOR=$nativeFrontdoorRequestedFlavor`r`n" +
         "set TG_NATIVE_FRONTDOOR_FLAVOR=$nativeFrontdoorFlavor`r`n" +
         "set /a TG_CMD_SHIM_ARGC=0`r`n" +
@@ -1288,9 +1288,9 @@ exec "`$TG_PYTHON" -X utf8 -m tensor_grep "`$@"
             "setlocal DisableDelayedExpansion`r`n" +
             "set PYTHONUTF8=1`r`n" +
             "set PYTHONIOENCODING=utf-8`r`n" +
-            "set TG_SIDECAR_PYTHON=%~dp0$shimRelToInstall\.venv\Scripts\python.exe`r`n" +
-            "set TG_NATIVE_TG_BINARY=%~dp0$shimRelToInstall\bin\tg.exe`r`n" +
-            "set TG_CMD_BRIDGE=%~dp0$shimRelToInstall\bin\tg-cmd-bridge.py`r`n" +
+            "set `"TG_SIDECAR_PYTHON=%~dp0$shimRelToInstall\.venv\Scripts\python.exe`"`r`n" +
+            "set `"TG_NATIVE_TG_BINARY=%~dp0$shimRelToInstall\bin\tg.exe`"`r`n" +
+            "set `"TG_CMD_BRIDGE=%~dp0$shimRelToInstall\bin\tg-cmd-bridge.py`"`r`n" +
             "set TG_NATIVE_FRONTDOOR_REQUESTED_FLAVOR=$nativeFrontdoorRequestedFlavor`r`n" +
             "set TG_NATIVE_FRONTDOOR_FLAVOR=$nativeFrontdoorFlavor`r`n" +
             "set /a TG_CMD_SHIM_ARGC=0`r`n" +

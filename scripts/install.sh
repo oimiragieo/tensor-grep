@@ -1220,6 +1220,7 @@ esac
 
 PROFILE_UPDATE_OUT="$(
     PYTHONUTF8=1 \
+    TG_ALIAS_CMD="" \
     TG_PROFILE_TARGET="$PROFILE_TARGET_FOR_PY" \
     TG_BIN_PATH="$INSTALL_DIR/bin/tg" \
     TG_PATH_LOCAL="$PATH_EXPORT_LOCAL" \
@@ -1228,28 +1229,30 @@ PROFILE_UPDATE_OUT="$(
 import errno, os, posixpath, re, secrets, shlex, stat, sys
 
 target_path = os.environ["TG_PROFILE_TARGET"]
-tg_bin_path = os.environ.get("TG_BIN_PATH", "")
-tg_bin_quoted = shlex.quote(tg_bin_path) if tg_bin_path else ""
-alias_cmd = os.environ.get("TG_ALIAS_CMD") or f"alias tg={shlex.quote(tg_bin_quoted)}"
-path_local = os.environ["TG_PATH_LOCAL"]
-path_bin = os.environ["TG_PATH_BIN"]
-
+tg_bin_path = os.environ["TG_BIN_PATH"]
+if not tg_bin_path: raise RuntimeError("TG_BIN_PATH must be non-empty")
+tg_bin_quoted = shlex.quote(tg_bin_path)
+alias_cmd = f"alias tg={shlex.quote(tg_bin_quoted)}"
+path_local, path_bin = os.environ["TG_PATH_LOCAL"], os.environ["TG_PATH_BIN"]
 
 def _alias_stmt_end(line: str) -> int:
     m = re.match(r"^[ \t]*alias[ \t]+tg=", line)
-    if not m:
-        return -1
-    body, i, q = line.rstrip("\r\n"), m.end(), ""
+    if not m: return -1
+    body, i, ctx = line.rstrip("\r\n"), m.end(), []
     while i < len(body):
-        ch = body[i]
-        if q == "'":
-            if ch == "'": q = ""
-        elif q == '"':
-            if ch == "\\" and i + 1 < len(body): i += 1
-            elif ch == '"': q = ""
-        elif ch in ("'", '"'): q = ch
+        ch, top = body[i], (ctx[-1] if ctx else "")
+        if top == "'":
+            if ch == "'": ctx.pop()
         elif ch == "\\" and i + 1 < len(body): i += 1
-        elif ch in " \t;|&>#": break
+        elif top == '"':
+            if ch == '"': ctx.pop()
+            elif ch == "`": ctx.append("`")
+            elif body[i : i + 2] == "$(": ctx.append("$("); i += 1
+        elif top == "`" and ch == "`": ctx.pop()
+        elif ch in ("'", '"', "`"): ctx.append(ch)
+        elif body[i : i + 2] == "$(": ctx.append("$("); i += 1
+        elif ch in ("(", ")") and top in ("$(", "("): ctx.append("(") if ch == "(" else ctx.pop()
+        elif not ctx and ch in " \t;|&>#": break
         i += 1
     return i
 
@@ -1468,7 +1471,7 @@ if (
     updated_flag = _write_temp_and_replace_posix(target_path)
 else:
     updated_flag = _write_temp_and_replace_fallback(target_path)
-print(f"{1 if updated_flag else 0}\n{tg_bin_quoted}" if tg_bin_quoted else ("1" if updated_flag else "0"))
+print(f"{1 if updated_flag else 0}\n{tg_bin_quoted}")
 TG_PROFILE_PY
 )"
 alias_updated="${PROFILE_UPDATE_OUT%%$'\n'*}"

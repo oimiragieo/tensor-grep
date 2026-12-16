@@ -54,8 +54,8 @@ def test_install_ps1_should_download_release_native_frontdoor_and_configure_side
     assert '$nativeFrontdoorPath = Join-Path $frontdoorDir "tg.exe"' in content
     assert "$env:TG_SIDECAR_PYTHON" in content
     assert "$env:TG_NATIVE_TG_BINARY" in content
-    assert "set TG_SIDECAR_PYTHON=" in content
-    assert "set TG_NATIVE_TG_BINARY=" in content
+    assert 'set "TG_SIDECAR_PYTHON=' in content
+    assert 'set "TG_NATIVE_TG_BINARY=' in content
     assert "Remove-Item -LiteralPath $nativeFrontdoorPath -Force" in content
 
 

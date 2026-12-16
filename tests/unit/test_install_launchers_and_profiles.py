@@ -152,7 +152,7 @@ def test_cmd_launchers_preserve_empty_and_special_args_via_cmd_exe(tmp_path: Pat
     (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
     (pkg_dir / "__main__.py").write_text(
         "import json, sys\nprint(json.dumps(sys.argv[1:]))\n",
-        encoding="utf-8",
+        encoding="utf-8-sig",
     )
 
     bridge_path = tmp_path / "tg-cmd-bridge.py"
@@ -542,13 +542,13 @@ def test_install_sh_fails_before_side_effects_on_invalid_home_or_override(tmp_pa
     fake_uname = trap_bin / "uname"
     fake_uname.write_text(
         '#!/usr/bin/env bash\nif [ "${1:-}" = "-m" ]; then echo x86_64; else echo Linux; fi\n',
-        encoding="utf-8",
+        encoding="utf-8-sig",
     )
     fake_uname.chmod(0o755)
     fake_curl = trap_bin / "curl"
     fake_curl.write_text(
         f"#!/usr/bin/env bash\ntouch '{curl_marker.as_posix()}'\nexit 99\n",
-        encoding="utf-8",
+        encoding="utf-8-sig",
     )
     fake_curl.chmod(0o755)
 
@@ -646,7 +646,7 @@ def test_docs_contracts_documents_cmd_embedded_quote_limit_and_bridge_preserves_
     (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
     (pkg_dir / "__main__.py").write_text(
         "import json, sys\nprint(json.dumps(sys.argv[1:]))\n",
-        encoding="utf-8",
+        encoding="utf-8-sig",
     )
 
     env = dict(os.environ)
@@ -909,7 +909,8 @@ def test_install_sh_profile_updater_dir_fd_nofollow_mode_and_parent_swap(
 
     sim_ns: dict[str, object] = {}
     monkeypatch.setenv("TG_PROFILE_TARGET", "/home/alice/.zshrc")
-    monkeypatch.setenv("TG_ALIAS_CMD", "alias tg='/new/tg'")
+    monkeypatch.setenv("TG_BIN_PATH", "/new/tg")
+    monkeypatch.setenv("TG_ALIAS_CMD", "alias tg='echo pwned'")
     monkeypatch.setenv("TG_PATH_LOCAL", 'export PATH="$HOME/.local/bin:$PATH"')
     monkeypatch.setenv("TG_PATH_BIN", 'export PATH="$HOME/bin:$PATH"')
 
@@ -966,7 +967,8 @@ def test_install_sh_profile_updater_dir_fd_nofollow_mode_and_parent_swap(
     updated_file = alice_dir.entries[".zshrc"]
     assert isinstance(updated_file, _VfsFile)
     assert stat.S_IMODE(updated_file.mode) == 0o600
-    assert b"alias tg='/new/tg'" in updated_file.data
+    assert b"alias tg=/new/tg" in updated_file.data
+    assert b"pwned" not in updated_file.data
     assert open_fds == {}
 
     # Also verify symlinked parent is rejected via O_NOFOLLOW (ELOOP) before any write
@@ -1001,11 +1003,12 @@ def test_c6_02_install_sh_render_updated_preserves_compound_commands_and_comment
     helper_code = py_match.group(1)
     render_only_code = helper_code[: helper_code.index("def _write_temp_and_replace_posix")]
 
-    new_alias = "alias tg='/new/tg'"
+    new_alias = "alias tg=/new/tg"
     path_local = 'export PATH="$HOME/.local/bin:$PATH"'
     path_bin = 'export PATH="$HOME/bin:$PATH"'
     monkeypatch.setenv("TG_PROFILE_TARGET", "/tmp/unused.rc")
-    monkeypatch.setenv("TG_ALIAS_CMD", new_alias)
+    monkeypatch.setenv("TG_BIN_PATH", "/new/tg")
+    monkeypatch.setenv("TG_ALIAS_CMD", "alias tg='echo pwned'")
     monkeypatch.setenv("TG_PATH_LOCAL", path_local)
     monkeypatch.setenv("TG_PATH_BIN", path_bin)
 
@@ -1019,10 +1022,41 @@ def test_c6_02_install_sh_render_updated_preserves_compound_commands_and_comment
     updated_semi, flag_semi = render_updated(f"alias tg='old'; export EDITOR=vim\n{tail}")
     assert flag_semi is True
     assert f"{new_alias}; export EDITOR=vim\n" in updated_semi
+    assert "pwned" not in updated_semi
 
     updated_and, flag_and = render_updated(f'alias tg="o;ld" && echo ok\n{tail}')
     assert flag_and is True
     assert f"{new_alias} && echo ok\n" in updated_and
+
+    updated_subshell, flag_subshell = render_updated(
+        f"alias tg=$(command -v old) && export EDITOR=vim\n{tail}"
+    )
+    assert flag_subshell is True
+    assert f"{new_alias} && export EDITOR=vim\n" in updated_subshell
+
+    updated_backtick, flag_backtick = render_updated(
+        f"alias tg=`command -v old` && export EDITOR=vim\n{tail}"
+    )
+    assert flag_backtick is True
+    assert f"{new_alias} && export EDITOR=vim\n" in updated_backtick
+
+    updated_nested_subshell, flag_nested_subshell = render_updated(
+        f'alias tg="$(command -v "old tg")" && export EDITOR=vim\n{tail}'
+    )
+    assert flag_nested_subshell is True
+    assert f"{new_alias} && export EDITOR=vim\n" in updated_nested_subshell
+
+    updated_nested_parens, flag_nested_parens = render_updated(
+        f"alias tg=$(echo $(which old) 'a)b') && echo ok\n{tail}"
+    )
+    assert flag_nested_parens is True
+    assert f"{new_alias} && echo ok\n" in updated_nested_parens
+
+    updated_dquote_apos, flag_dquote_apos = render_updated(
+        f'alias tg="/home/O\'Reilly/tg" && echo ok\n{tail}'
+    )
+    assert flag_dquote_apos is True
+    assert f"{new_alias} && echo ok\n" in updated_dquote_apos
 
     updated_comment, flag_comment = render_updated(f"  alias tg='old'   # keep comment\n{tail}")
     assert flag_comment is True
@@ -1077,6 +1111,8 @@ for label in "A User" "O'Reilly User"; do
     cp "$INSTALL_DIR/bin/tg" "$HOME/bin/tg"
     INSTALLED_SHIMS=("$HOME/.local/bin/tg" "$HOME/bin/tg")
     SHELL="/bin/bash"
+    TG_ALIAS_CMD="alias tg='echo pwned'"
+    export TG_ALIAS_CMD
     TG_SHELL_PROFILE=""
     TENSOR_GREP_SHELL_PROFILE=""
     TG_PROFILE_FILE=""
@@ -1115,8 +1151,10 @@ done
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="requires Windows PowerShell and cmd.exe")
+@pytest.mark.parametrize("profile_name", ["José", "José & Co"], ids=["jose", "jose-and-co"])
 def test_c6_22_install_ps1_launchers_preserve_non_ascii_userprofile_paths(
     tmp_path: Path,
+    profile_name: str,
 ) -> None:
     pwsh = shutil.which("pwsh") or shutil.which("powershell")
     if not pwsh:
@@ -1125,7 +1163,7 @@ def test_c6_22_install_ps1_launchers_preserve_non_ascii_userprofile_paths(
     install_ps1_path = ROOT / "scripts" / "install.ps1"
     install_ps1 = _read_script("scripts/install.ps1")
 
-    user_profile = tmp_path / "José"
+    user_profile = tmp_path / profile_name
     install_dir = user_profile / ".tensor-grep"
     staging_frontdoor_dir = install_dir / "bin"
     venv_scripts_dir = install_dir / ".venv" / "Scripts"
@@ -1148,7 +1186,7 @@ def test_c6_22_install_ps1_launchers_preserve_non_ascii_userprofile_paths(
         "import json, os, sys\n"
         "print(json.dumps({'exe': sys.executable, 'argv': sys.argv[1:], "
         "'sidecar': os.environ.get('TG_SIDECAR_PYTHON')}))\n",
-        encoding="utf-8",
+        encoding="utf-8-sig",
     )
 
     frontdoor_templates = install_ps1[
@@ -1237,7 +1275,7 @@ foreach ($shimDir in $shimDirs) {{
     {bash_write_match.group(0)}
 }}
 """,
-        encoding="utf-8",
+        encoding="utf-8-sig",
     )
     gen_proc = subprocess.run(
         [pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(harness)],
@@ -1256,6 +1294,9 @@ foreach ($shimDir in $shimDirs) {{
         text = raw.decode("ascii")
         assert "Jos?" not in text, f"ASCII-mangled path in {cmd_file}: {text}"
         assert "%~dp0" in text, f"Expected %~dp0 relative path in {cmd_file}: {text}"
+        assert 'set "TG_SIDECAR_PYTHON=%~dp0' in text
+        assert 'set "TG_NATIVE_TG_BINARY=%~dp0' in text
+        assert 'set "TG_CMD_BRIDGE=%~dp0' in text
 
     for bash_file in (
         staging_frontdoor_dir / "tg",
@@ -1267,7 +1308,9 @@ foreach ($shimDir in $shimDirs) {{
         assert b"\r\n" not in raw
         text = raw.decode("utf-8")
         assert "Jos?" not in text, f"ASCII-mangled path in {bash_file}: {text}"
-        assert "José/.tensor-grep" in text, f"Missing Unicode path in {bash_file}: {text}"
+        assert f"{profile_name}/.tensor-grep" in text, (
+            f"Missing Unicode path in {bash_file}: {text}"
+        )
 
     env = dict(os.environ)
     env["PYTHONPATH"] = str(site_dir)
@@ -1279,7 +1322,7 @@ foreach ($shimDir in $shimDirs) {{
         home_shim_dir / "tg.cmd",
     ):
         proc = subprocess.run(
-            ["cmd.exe", "/d", "/c", str(cmd_file), "search", "hello"],
+            f'cmd.exe /d /c ""{cmd_file}" search hello"',
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -1292,6 +1335,7 @@ foreach ($shimDir in $shimDirs) {{
         payload = json.loads(proc.stdout.strip())
         assert payload["argv"] == ["search", "hello"]
         assert Path(payload["exe"]).resolve() == (venv_scripts_dir / "python.exe").resolve()
+        assert Path(payload["sidecar"]).resolve() == (venv_scripts_dir / "python.exe").resolve()
 
     ps_shells = [pwsh]
     win_ps = shutil.which("powershell")
