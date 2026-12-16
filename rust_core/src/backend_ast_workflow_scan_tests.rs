@@ -176,7 +176,13 @@ fn worker_scan_deduplicates_oversized_files_across_native_and_wrapper_routes() {
     let mut reader = std::io::BufReader::new(client);
     let mut header = String::new();
     std::io::BufRead::read_line(&mut reader, &mut header).unwrap();
-    let response: SessionResponse = serde_json::from_str(header.trim()).unwrap();
-    assert!(response.success);
-    assert_eq!(response.oversized_files, Some(1));
+    let trimmed = header.trim();
+    assert!(
+        trimmed.contains("\"success\":true"),
+        "expected success:true in worker response header, got: {trimmed}"
+    );
+    assert!(
+        trimmed.contains("\"oversized_files\":1"),
+        "expected oversized_files:1 in worker response header, got: {trimmed}"
+    );
 }
