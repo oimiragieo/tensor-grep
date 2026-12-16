@@ -2321,21 +2321,21 @@
   },
   {
     "module": "core/retrieval_chunker.py",
-    "lineno": 142,
-    "enclosing_symbol": "chunk_file",
+    "lineno": 147,
+    "enclosing_symbol": "chunk_file_with_status",
     "handler_index_within_symbol": 0,
     "category": "SILENT-SWALLOW",
-    "evidence": "except Exception around chunk_file_structural(...), reached only when TG_CHUNKER=structural is set, discards any error and continues to the line-window chunker. The caller receives valid chunks of the same file with different boundaries, and no signal that the structural pass failed. The MAX_CHUNKS RuntimeError is preserved because the line-window path re-raises it outside this handler.",
+    "evidence": "except Exception around _chunk_file_structural_with_status(...), reached only when TG_CHUNKER=structural is set, discards any error and continues to _chunk_file_line_windows_with_status. The caller receives valid chunks (and skip status) of the same file with line-window boundaries, and no signal that the structural pass failed. The MAX_CHUNKS RuntimeError is preserved because the line-window path re-raises it outside this handler.",
     "reason": "SILENT-SWALLOW: the exception is discarded and the output looks normal. It is tolerable because the structural chunker is an opt-in experimental mode that already fails open for every expected condition by design, the substituted output is the exact default-mode chunker for that file (complete and correct, only differently split), and nothing can be returned empty or wrong. The cost is retrieval-quality only, plus a silent defect in the structural path going unnoticed; there is no disclosure channel for it.",
     "hardened_in": null
   },
   {
     "module": "core/retrieval_chunker.py",
-    "lineno": 596,
-    "enclosing_symbol": "chunk_file_structural",
+    "lineno": 638,
+    "enclosing_symbol": "_chunk_file_structural_with_status",
     "handler_index_within_symbol": 0,
     "category": "SILENT-SWALLOW",
-    "evidence": "except Exception around the tree-sitter parse, text re-read, leaf-unit extraction, merge and chunk materialisation falls back to _chunk_file_line_windows(file_path) with no record of the cause. The docstring documents FAIL-OPEN (never raises). Sibling fallbacks in the same function (no grammar, has_error parse, empty units, over MAX_CHUNKS) are expected conditions; this one also absorbs genuine bugs.",
+    "evidence": "except Exception around the tree-sitter parse, text re-read, leaf-unit extraction, merge and chunk materialisation falls back to ChunkFileOutcome(chunks=_chunk_file_line_windows(file_path)) with no record of the cause. The docstring documents FAIL-OPEN (never raises). Sibling fallbacks in the same function (no grammar, has_error parse, empty units, over MAX_CHUNKS) are expected conditions; this one also absorbs genuine bugs.",
     "reason": "SILENT-SWALLOW: a programming error in the structural path becomes indistinguishable from an ordinary parse-error fallback. Accepted because the mode is opt-in, the fallback produces complete correct line-window chunks, and the index records the chunker mode as a whole, so quality degrades but correctness holds. The line-window MAX_CHUNKS RuntimeError, if it fires inside this try, is re-raised by the second line-window call, so the loud guard still holds.",
     "hardened_in": null
   },
@@ -2621,7 +2621,7 @@
   },
   {
     "module": "sidecar.py",
-    "lineno": 1135,
+    "lineno": 1152,
     "enclosing_symbol": "main",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",

@@ -1102,7 +1102,7 @@ Emitted by `tg.exe search --ndjson ...`.
 
 Example: [`examples/search.ndjson`](examples/search.ndjson)
 
-This is the streaming variant of Search JSON. Each line is a standalone JSON object with the common envelope plus a single match row.
+This is the streaming variant of Search JSON. For standard match-producing searches, each line is a standalone JSON object with the common envelope plus a single match row.
 
 | Field | Type | Notes |
 | --- | --- | --- |
@@ -1119,6 +1119,24 @@ This is the streaming variant of Search JSON. Each line is a standalone JSON obj
 | `text` | `string` | Matching line text. |
 | `pattern_id` | `integer \| null` | Present for multi-pattern routes. |
 | `pattern_text` | `string \| null` | Present when `pattern_id` is present. |
+
+For count-mode NDJSON searches (`--ndjson -c` / `--ndjson --count-matches`), a single `"type": "summary"` record is emitted instead of match rows (including zero-match count searches):
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `type` | `string` | Literal `"summary"`. |
+| `total_matches` | `integer` | Total matched lines (`-c`) or matched occurrences (`--count-matches`). |
+| `total_files` | `integer` | Number of matched files. |
+| `matched_file_paths` | `array<string>` | Matched file paths. |
+| `match_counts_by_file` | `object<string, integer>` | Per-file match counts keyed by path. |
+
+Example count summary line:
+
+```json
+{"version":1,"schema_version":1,"sidecar_used":false,"routing_backend":"RipgrepBackend","routing_reason":"rg_count","requested_gpu_device_ids":[],"routing_gpu_device_ids":[],"routing_gpu_chunk_plan_mb":[],"routing_distributed":false,"routing_worker_count":1,"type":"summary","total_matches":2,"total_files":1,"matched_file_paths":["c.txt"],"match_counts_by_file":{"c.txt":2}}
+```
+
+For non-count searches with zero matches, stdout stays empty when the scan completed cleanly with an explicit scope, or emits a single disclosure record carrying `result_incomplete` / `incomplete_reason` / `incomplete_reason_class`, `path_was_defaulted` / `scope_note`, or `binary_match_files` when any of those disclosures apply.
 
 ## Symbol Defs JSON
 

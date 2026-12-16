@@ -697,6 +697,15 @@ class RipgrepBackend(ComputeBackend):
                 final_delimiter = raw_stdout.rfind(newline)
                 raw_stdout = raw_stdout[:final_delimiter] if final_delimiter >= 0 else b""
             lines = [line for line in raw_stdout.split(newline) if line.strip()]
+        single_file_target: str | None = None
+        if isinstance(file_path, str) and not Path(file_path).is_dir():
+            single_file_target = file_path
+        elif (
+            isinstance(file_path, list | tuple)
+            and len(file_path) == 1
+            and not Path(file_path[0]).is_dir()
+        ):
+            single_file_target = file_path[0]
         total_matches = 0
         total_files = 0
         matched_file_paths: list[str] = []
@@ -723,9 +732,9 @@ class RipgrepBackend(ComputeBackend):
                 if matched_path:
                     matched_file_paths.append(matched_path)
                     match_counts_by_file[matched_path] = count_value
-                elif isinstance(file_path, str):
-                    matched_file_paths.append(file_path)
-                    match_counts_by_file[file_path] = count_value
+                elif single_file_target is not None:
+                    matched_file_paths.append(single_file_target)
+                    match_counts_by_file[single_file_target] = count_value
         return total_matches, total_files, matched_file_paths, match_counts_by_file
 
     def _search_counts(
@@ -1146,7 +1155,7 @@ class RipgrepBackend(ComputeBackend):
         if not pattern_files:
             patterns = patterns or [pattern]
         for current_pattern in patterns:
-            if len(patterns) > 1 or current_pattern.startswith("-"):
+            if pattern_files or len(patterns) > 1 or current_pattern.startswith("-"):
                 cmd.extend(["-e", current_pattern])
             else:
                 cmd.append(current_pattern)
