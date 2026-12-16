@@ -65,6 +65,8 @@ pub struct NativeSearchMatch {
     pub is_context: bool,
     #[serde(skip)]
     pub pre_replace_raw: Option<Vec<u8>>,
+    #[serde(skip)]
+    pub match_span: Option<(usize, usize)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -669,6 +671,7 @@ impl ParallelWalkWorker {
                     raw: rendered_bytes,
                     is_context: false,
                     pre_replace_raw: None,
+                    match_span: None,
                 });
             }
             Ok(true)

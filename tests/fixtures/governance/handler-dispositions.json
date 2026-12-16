@@ -2611,7 +2611,7 @@
   },
   {
     "module": "sidecar.py",
-    "lineno": 870,
+    "lineno": 890,
     "enclosing_symbol": "_gpu_search",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2621,7 +2621,7 @@
   },
   {
     "module": "sidecar.py",
-    "lineno": 948,
+    "lineno": 968,
     "enclosing_symbol": "main",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",

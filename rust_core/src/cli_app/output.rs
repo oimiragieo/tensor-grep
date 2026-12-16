@@ -143,6 +143,8 @@ pub(crate) fn emit_ast_json_search_results(
     path_was_implicit: bool,
     ast_context: (&str, Option<&str>),
 ) -> anyhow::Result<()> {
+    let total_matches = matches.iter().filter(|m| m.kind != Some("context")).count();
+    let scope_fields = defaulted_scope_fields(path_was_implicit, total_matches);
     emit_json_search_results_inner(
         RoutingDecision::ast(),
         pattern,
@@ -151,7 +153,7 @@ pub(crate) fn emit_ast_json_search_results(
         matches,
         (oversized_files > 0).then_some(oversized_files),
         "scan_limit",
-        path_was_implicit,
+        scope_fields,
         None,
         Some(ast_context),
     )
@@ -169,6 +171,15 @@ pub(crate) fn emit_json_search_results(
     binary_match_files: Option<usize>,
     ast_context: Option<(&str, Option<&str>)>,
 ) -> anyhow::Result<()> {
+    let total_matches = if ast_context.is_some() {
+        matches.iter().filter(|m| m.kind != Some("context")).count()
+    } else {
+        distinct_non_context_match_count(&matches)
+    };
+    let scope_fields = defaulted_scope_fields(
+        path_was_implicit,
+        total_matches.saturating_add(binary_match_files.unwrap_or_default()),
+    );
     emit_json_search_results_inner(
         decision,
         pattern,
@@ -177,7 +188,7 @@ pub(crate) fn emit_json_search_results(
         matches,
         incomplete_paths,
         "unreadable_path",
-        path_was_implicit,
+        scope_fields,
         binary_match_files,
         ast_context,
     )
@@ -192,7 +203,7 @@ fn emit_json_search_results_inner(
     matches: Vec<SearchMatchJson>,
     incomplete_paths: Option<usize>,
     reason_class: &'static str,
-    path_was_implicit: bool,
+    scope_fields: (Option<bool>, Option<&'static str>),
     binary_match_files: Option<usize>,
     ast_context: Option<(&str, Option<&str>)>,
 ) -> anyhow::Result<()> {
@@ -221,10 +232,7 @@ fn emit_json_search_results_inner(
     let matched_file_paths = match_counts_by_file.keys().cloned().collect::<Vec<_>>();
     let (result_incomplete, incomplete_reason_class, incomplete_paths_count) =
         incomplete_envelope_fields_with_class(incomplete_paths, reason_class);
-    let (path_was_defaulted, scope_note) = defaulted_scope_fields(
-        path_was_implicit,
-        total_matches.saturating_add(binary_match_files.unwrap_or_default()),
-    );
+    let (path_was_defaulted, scope_note) = scope_fields;
     let payload = SearchResultJson {
         version: JSON_OUTPUT_VERSION,
         routing_backend: decision.routing_backend(),
@@ -413,6 +421,28 @@ pub(crate) fn render_gpu_native_json_string(
     decision: RoutingDecision,
     params: &GpuSearchParams<'_>,
     stats: &GpuNativeSearchStats,
+    scope_fields: (Option<bool>, Option<&'static str>),
+) -> anyhow::Result<String> {
+    let matches = gpu_native_match_json_entries(stats);
+    let total_matches = distinct_non_context_match_count(&matches);
+    render_gpu_native_json_string_with_matches(
+        decision,
+        params,
+        stats,
+        matches,
+        total_matches,
+        scope_fields,
+    )
+}
+
+#[cfg(feature = "cuda")]
+fn render_gpu_native_json_string_with_matches(
+    decision: RoutingDecision,
+    params: &GpuSearchParams<'_>,
+    stats: &GpuNativeSearchStats,
+    matches: Vec<SearchMatchJson>,
+    total_matches: usize,
+    scope_fields: (Option<bool>, Option<&'static str>),
 ) -> anyhow::Result<String> {
     let proof_fields = gpu_proof_fields(
         params.gpu_device_ids,
@@ -426,10 +456,7 @@ pub(crate) fn render_gpu_native_json_string(
     // disagree.
     let (result_incomplete, incomplete_reason_class, incomplete_paths_count) =
         incomplete_envelope_fields(Some(stats.walk_errors));
-    let matches = gpu_native_match_json_entries(stats);
-    let total_matches = distinct_non_context_match_count(&matches);
-    let (path_was_defaulted, scope_note) =
-        defaulted_scope_fields(params.path_was_implicit, total_matches);
+    let (path_was_defaulted, scope_note) = scope_fields;
     let payload = GpuNativeSearchResultJson {
         version: JSON_OUTPUT_VERSION,
         routing_backend: decision.routing_backend(),
@@ -467,9 +494,19 @@ pub(crate) fn emit_gpu_native_json_results(
     params: &GpuSearchParams<'_>,
     stats: &GpuNativeSearchStats,
 ) -> anyhow::Result<()> {
+    let matches = gpu_native_match_json_entries(stats);
+    let total_matches = distinct_non_context_match_count(&matches);
+    let scope_fields = defaulted_scope_fields(params.path_was_implicit, total_matches);
     println!(
         "{}",
-        render_gpu_native_json_string(decision, params, stats)?
+        render_gpu_native_json_string_with_matches(
+            decision,
+            params,
+            stats,
+            matches,
+            total_matches,
+            scope_fields,
+        )?
     );
     Ok(())
 }
@@ -673,16 +710,13 @@ pub(crate) fn render_ndjson_search_lines(
     routing_gpu_device_ids: &[i32],
     matches: Vec<SearchMatchJson>,
     incomplete_paths: Option<usize>,
-    path_was_implicit: bool,
+    scope_fields: (Option<bool>, Option<&'static str>),
     binary_match_files: Option<usize>,
 ) -> anyhow::Result<Vec<String>> {
     let (result_incomplete, incomplete_reason_class, incomplete_paths_count) =
         incomplete_envelope_fields(incomplete_paths);
     let total_matches = distinct_non_context_match_count(&matches);
-    let (path_was_defaulted, scope_note) = defaulted_scope_fields(
-        path_was_implicit,
-        total_matches.saturating_add(binary_match_files.unwrap_or_default()),
-    );
+    let (path_was_defaulted, scope_note) = scope_fields;
     let include_summary_routing =
         !requested_gpu_device_ids.is_empty() || !routing_gpu_device_ids.is_empty();
     build_ndjson_search_lines(
@@ -717,6 +751,11 @@ pub(crate) fn emit_ndjson_search_results(
     path_was_implicit: bool,
     binary_match_files: Option<usize>,
 ) -> anyhow::Result<()> {
+    let total_matches = distinct_non_context_match_count(&matches);
+    let scope_fields = defaulted_scope_fields(
+        path_was_implicit,
+        total_matches.saturating_add(binary_match_files.unwrap_or_default()),
+    );
     let lines = render_ndjson_search_lines(
         decision,
         pattern,
@@ -725,7 +764,7 @@ pub(crate) fn emit_ndjson_search_results(
         routing_gpu_device_ids,
         matches,
         incomplete_paths,
-        path_was_implicit,
+        scope_fields,
         binary_match_files,
     )?;
     for line in lines {
@@ -1362,7 +1401,7 @@ mod tests {
                 kind: None,
             }],
             Some(0),
-            false,
+            (None, None),
             None,
         )
         .expect("hit ndjson must render");
@@ -1386,7 +1425,7 @@ mod tests {
             &[0],
             Vec::new(),
             Some(0),
-            false,
+            (None, None),
             None,
         )
         .expect("zero-match ndjson must render");

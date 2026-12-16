@@ -1458,9 +1458,13 @@ fn cuda_json_and_ndjson_emit_identical_distinct_line_total_matches() {
         walk_errors: 0,
     };
 
-    let json_str =
-        render_gpu_native_json_string(RoutingDecision::native_gpu_explicit(), &params, &stats)
-            .expect("cuda json must render");
+    let json_str = render_gpu_native_json_string(
+        RoutingDecision::native_gpu_explicit(),
+        &params,
+        &stats,
+        (None, None),
+    )
+    .expect("cuda json must render");
     let json_payload: serde_json::Value = serde_json::from_str(&json_str).expect("valid cuda json");
     assert_eq!(json_payload["total_matches"], 1);
     assert_eq!(json_payload["matches"].as_array().unwrap().len(), 2);
@@ -1473,7 +1477,7 @@ fn cuda_json_and_ndjson_emit_identical_distinct_line_total_matches() {
         &[0],
         gpu_native_match_json_entries(&stats),
         Some(stats.walk_errors),
-        params.path_was_implicit,
+        (None, None),
         None,
     )
     .expect("cuda ndjson must render");

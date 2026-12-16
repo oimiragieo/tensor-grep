@@ -52,15 +52,15 @@ impl Sink for StructuredCollectSink<'_> {
                                 replacement.as_bytes(),
                                 &mut dst,
                             );
-                            let pre_replace_raw = caps.get(0).map(|matched| {
-                                trimmed_line[matched.start()..matched.end()].to_vec()
-                            });
+                            let match_span =
+                                caps.get(0).map(|matched| (matched.start(), matched.end()));
                             self.matches.push(NativeSearchMatch {
                                 path: self.path.clone(),
                                 line_number,
                                 raw: dst,
                                 is_context: false,
-                                pre_replace_raw,
+                                pre_replace_raw: Some(trimmed_line.to_vec()),
+                                match_span,
                             });
                             true
                         })
@@ -74,7 +74,8 @@ impl Sink for StructuredCollectSink<'_> {
                                 line_number,
                                 raw: trimmed_line[m.start()..m.end()].to_vec(),
                                 is_context: false,
-                                pre_replace_raw: None,
+                                pre_replace_raw: Some(trimmed_line.to_vec()),
+                                match_span: Some((m.start(), m.end())),
                             });
                             true
                         })
@@ -89,7 +90,8 @@ impl Sink for StructuredCollectSink<'_> {
                             line_number,
                             raw: trimmed_line[m.start()..m.end()].to_vec(),
                             is_context: false,
-                            pre_replace_raw: None,
+                            pre_replace_raw: Some(trimmed_line.to_vec()),
+                            match_span: Some((m.start(), m.end())),
                         });
                         true
                     })
@@ -112,6 +114,7 @@ impl Sink for StructuredCollectSink<'_> {
                 raw: rendered_bytes,
                 is_context: false,
                 pre_replace_raw: self.config.replace.as_ref().map(|_| trimmed_line.to_vec()),
+                match_span: None,
             });
             self.match_count = self.match_count.saturating_add(1);
         }
@@ -137,6 +140,7 @@ impl Sink for StructuredCollectSink<'_> {
                 raw: trimmed_line.to_vec(),
                 is_context: true,
                 pre_replace_raw: None,
+                match_span: None,
             });
         }
         Ok(true)
@@ -329,6 +333,7 @@ pub(super) fn native_match_from_sink(
         raw,
         is_context: false,
         pre_replace_raw: None,
+        match_span: None,
     }
 }
 
@@ -511,6 +516,7 @@ fn render_stdin_match(
         raw: rendered_bytes,
         is_context: false,
         pre_replace_raw: None,
+        match_span: None,
     })
 }
 

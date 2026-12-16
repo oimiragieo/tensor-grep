@@ -678,6 +678,88 @@ fn c6_06_multi_pattern_only_matching_overlapping_patterns_attribute_full_span() 
 }
 
 #[test]
+fn c6_06_multi_pattern_only_matching_preserves_original_line_boundaries_for_anchors() {
+    let dir = tempdir().unwrap();
+
+    // Start anchor `^foo` vs `foo` on `xfoo` (and positive control `foo xfoo`)
+    let start_file = dir.path().join("start_anchor.txt");
+    fs::write(&start_file, "xfoo\nfoo xfoo\n").unwrap();
+    let start_str = start_file.to_str().unwrap();
+
+    for replace_arg in [None, Some("R")] {
+        let mut args = vec!["search", "--cpu", "--json", "-o"];
+        if let Some(rep) = replace_arg {
+            args.extend(["-r", rep]);
+        }
+        args.extend(["-e", "^foo", "-e", "foo", start_str]);
+
+        let out = run_tg(&args, dir.path());
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "stdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let payload: Value = serde_json::from_slice(&out.stdout).expect("valid json");
+        assert_eq!(payload["total_matches"], 2, "payload={payload}");
+        let matches = payload["matches"].as_array().unwrap();
+        assert_eq!(matches.len(), 3, "payload={payload}");
+        // Line 1: "xfoo" -> ^foo did not match at offset 1, must attribute to pattern 1 ("foo")
+        assert_eq!(matches[0]["line"], 1);
+        assert_eq!(matches[0]["text"], replace_arg.unwrap_or("foo"));
+        assert_eq!(matches[0]["pattern_id"], 1);
+        assert_eq!(matches[0]["pattern_text"], "foo");
+        // Line 2: "foo xfoo" -> first span at offset 0 matches "^foo", second at offset 5 matches "foo"
+        assert_eq!(matches[1]["line"], 2);
+        assert_eq!(matches[1]["text"], replace_arg.unwrap_or("foo"));
+        assert_eq!(matches[1]["pattern_id"], 0);
+        assert_eq!(matches[1]["pattern_text"], "^foo");
+        assert_eq!(matches[2]["line"], 2);
+        assert_eq!(matches[2]["text"], replace_arg.unwrap_or("foo"));
+        assert_eq!(matches[2]["pattern_id"], 1);
+        assert_eq!(matches[2]["pattern_text"], "foo");
+    }
+
+    // End anchor `foo$` vs `foo` on `foox` (and positive control `foox foo`)
+    let end_file = dir.path().join("end_anchor.txt");
+    fs::write(&end_file, "foox\nfoox foo\n").unwrap();
+    let end_str = end_file.to_str().unwrap();
+
+    let end_out = run_tg(
+        &[
+            "search", "--cpu", "--json", "-o", "-e", "foo$", "-e", "foo", end_str,
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        end_out.status.code(),
+        Some(0),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&end_out.stdout),
+        String::from_utf8_lossy(&end_out.stderr)
+    );
+    let end_payload: Value = serde_json::from_slice(&end_out.stdout).expect("valid json");
+    assert_eq!(end_payload["total_matches"], 2, "payload={end_payload}");
+    let end_matches = end_payload["matches"].as_array().unwrap();
+    assert_eq!(end_matches.len(), 3, "payload={end_payload}");
+    // Line 1: "foox" -> foo$ did not match, must attribute to pattern 1 ("foo")
+    assert_eq!(end_matches[0]["line"], 1);
+    assert_eq!(end_matches[0]["text"], "foo");
+    assert_eq!(end_matches[0]["pattern_id"], 1);
+    assert_eq!(end_matches[0]["pattern_text"], "foo");
+    // Line 2: "foox foo" -> first span attributes to "foo" (1), second span attributes to "foo$" (0)
+    assert_eq!(end_matches[1]["line"], 2);
+    assert_eq!(end_matches[1]["text"], "foo");
+    assert_eq!(end_matches[1]["pattern_id"], 1);
+    assert_eq!(end_matches[1]["pattern_text"], "foo");
+    assert_eq!(end_matches[2]["line"], 2);
+    assert_eq!(end_matches[2]["text"], "foo");
+    assert_eq!(end_matches[2]["pattern_id"], 0);
+    assert_eq!(end_matches[2]["pattern_text"], "foo$");
+}
+
+#[test]
 fn c6_13_ast_scan_discloses_oversized_file_and_retains_exit_zero() {
     let dir = tempdir().unwrap();
     fs::create_dir_all(dir.path().join("rules")).unwrap();

@@ -456,6 +456,7 @@ pub(super) fn search_file_streaming_plain_sequential(
                 raw: rendered_bytes,
                 is_context: false,
                 pre_replace_raw: None,
+                match_span: None,
             });
         }
         Ok(true)
@@ -1121,6 +1122,7 @@ pub(super) fn search_chunk(
                     raw: rendered_bytes,
                     is_context: false,
                     pre_replace_raw: config.replace.as_ref().map(|_| trimmed_line.to_vec()),
+                    match_span: None,
                 });
                 Ok(true)
             }),

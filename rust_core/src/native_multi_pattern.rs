@@ -122,20 +122,27 @@ pub(super) fn collect_native_multi_pattern_matches(
             let (pattern_id, pattern_text, kind) = if matched.is_context {
                 (None, None, Some("context"))
             } else {
-                let attr_bytes = matched.pre_replace_raw.as_deref().unwrap_or(&matched.raw);
-                let pattern_id = attribution_matchers.as_ref().and_then(|matchers| {
-                    matchers.iter().position(|matcher| {
-                        if full_span_attribution {
-                            matcher
-                                .find(attr_bytes)
-                                .ok()
-                                .flatten()
-                                .is_some_and(|m| m.start() == 0 && m.end() == attr_bytes.len())
-                        } else {
-                            matcher.is_match(attr_bytes).unwrap_or(false)
-                        }
-                    })
-                });
+                let orig_line = matched.pre_replace_raw.as_deref().unwrap_or(&matched.raw);
+                let pattern_id =
+                    attribution_matchers.as_ref().and_then(|matchers| {
+                        matchers.iter().position(|matcher| {
+                            if full_span_attribution {
+                                if let Some((start, end)) = matched.match_span {
+                                    matcher
+                                        .find_at(orig_line, start)
+                                        .ok()
+                                        .flatten()
+                                        .is_some_and(|m| m.start() == start && m.end() == end)
+                                } else {
+                                    matcher.find(orig_line).ok().flatten().is_some_and(|m| {
+                                        m.start() == 0 && m.end() == orig_line.len()
+                                    })
+                                }
+                            } else {
+                                matcher.is_match(orig_line).unwrap_or(false)
+                            }
+                        })
+                    });
                 let pattern_text = pattern_id.map(|id| patterns[id].clone());
                 (pattern_id, pattern_text, None)
             };

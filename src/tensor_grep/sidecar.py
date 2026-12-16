@@ -423,12 +423,23 @@ def _is_context_match(match: Any) -> bool:
 
 
 def _context_window_bounds(config: Any) -> tuple[int, int]:
-    before_lines = getattr(config, "before_context", 0) or 0
-    after_lines = getattr(config, "after_context", 0) or 0
-    if getattr(config, "context", None):
-        before_lines = config.context
-        after_lines = config.context
+    raw_before = getattr(config, "before_context", None)
+    raw_after = getattr(config, "after_context", None)
+    raw_context = getattr(config, "context", None)
+    before_lines = raw_before if raw_before is not None else (raw_context or 0)
+    after_lines = raw_after if raw_after is not None else (raw_context or 0)
     return max(int(before_lines), 0), max(int(after_lines), 0)
+
+
+def _optional_context_int(payload: dict[str, Any], field: str) -> int | None:
+    value = payload.get(field)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(
+            f"gpu_search received invalid {field} {value!r}; expected non-negative integers."
+        )
+    return int(value)
 
 
 def _post_process_gpu_matches(
@@ -758,13 +769,22 @@ def _gpu_search(payload: dict[str, Any]) -> tuple[str, str, int]:
     raw_color = payload.get("color")
     color = str(raw_color) if raw_color is not None else "auto"
 
+    try:
+        context = _optional_context_int(payload, "context")
+        before_context = _optional_context_int(payload, "before_context")
+        after_context = _optional_context_int(payload, "after_context")
+    except ValueError as exc:
+        return "", f"{exc}\n", 2
+
     config = SearchConfig(
         ignore_case=bool(payload.get("ignore_case", False)),
         smart_case=bool(payload.get("smart_case", False)),
         fixed_strings=bool(payload.get("fixed_strings", False)),
         invert_match=bool(payload.get("invert_match", False)),
         count=bool(payload.get("count", False)),
-        context=payload.get("context"),
+        context=context,
+        before_context=before_context,
+        after_context=after_context,
         max_count=payload.get("max_count"),
         word_regexp=bool(payload.get("word_regexp", False)),
         no_ignore=bool(payload.get("no_ignore", False)),

@@ -1416,3 +1416,98 @@ class TestSidecarC5SemanticsRegressions:
             (2, "beta"),
             (3, "alpha hit"),
         ]
+
+    def test_gpu_sidecar_preserves_directional_before_and_after_context(
+        self, tmp_path, monkeypatch
+    ):
+        sidecar_mod = self._patch_cpu_pipeline(monkeypatch)
+        sample = tmp_path / "dir_ctx.txt"
+        sample.write_text(
+            "before1\nbefore2\nneedle hit\nafter1\nafter2\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+
+        # Single-pattern after_context=2 -> lines 3, 4, 5 (never 1, 2)
+        stdout, stderr, code = sidecar_mod._dispatch_request({
+            "command": "gpu_search",
+            "args": [],
+            "payload": {
+                "pattern": "needle",
+                "path": str(sample),
+                "gpu_device_ids": [0],
+                "after_context": 2,
+                "json": True,
+            },
+        })
+        assert code == 0, stderr
+        after_payload = json.loads(stdout)
+        assert after_payload["total_matches"] == 1
+        assert [(m["line_number"], m["text"]) for m in after_payload["matches"]] == [
+            (3, "needle hit"),
+            (4, "after1"),
+            (5, "after2"),
+        ]
+
+        # Single-pattern before_context=1 -> lines 2, 3
+        stdout, stderr, code = sidecar_mod._dispatch_request({
+            "command": "gpu_search",
+            "args": [],
+            "payload": {
+                "pattern": "needle",
+                "path": str(sample),
+                "gpu_device_ids": [0],
+                "before_context": 1,
+                "json": True,
+            },
+        })
+        assert code == 0, stderr
+        before_payload = json.loads(stdout)
+        assert before_payload["total_matches"] == 1
+        assert [(m["line_number"], m["text"]) for m in before_payload["matches"]] == [
+            (2, "before2"),
+            (3, "needle hit"),
+        ]
+
+        # Multi-pattern context=2 + before_context=1 -> 1 before, 2 after (lines 2, 3, 4, 5)
+        stdout, stderr, code = sidecar_mod._dispatch_request({
+            "command": "gpu_search",
+            "args": [],
+            "payload": {
+                "patterns": ["needle", "absent"],
+                "path": str(sample),
+                "gpu_device_ids": [0],
+                "context": 2,
+                "before_context": 1,
+                "json": True,
+            },
+        })
+        assert code == 0, stderr
+        override_payload = json.loads(stdout)
+        assert override_payload["total_matches"] == 1
+        assert [(m["line_number"], m["text"]) for m in override_payload["matches"]] == [
+            (2, "before2"),
+            (3, "needle hit"),
+            (4, "after1"),
+            (5, "after2"),
+        ]
+
+        # Invalid bool / non-int context fields are rejected cleanly with exit code 2.
+        for bad_field, bad_val in [
+            ("before_context", True),
+            ("after_context", "2"),
+            ("context", -1),
+        ]:
+            stdout, stderr, code = sidecar_mod._dispatch_request({
+                "command": "gpu_search",
+                "args": [],
+                "payload": {
+                    "pattern": "needle",
+                    "path": str(sample),
+                    "gpu_device_ids": [0],
+                    bad_field: bad_val,
+                    "json": True,
+                },
+            })
+            assert code == 2
+            assert bad_field in stderr
