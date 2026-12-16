@@ -162,6 +162,39 @@ def test_c7_09_post_process_fixed_word_and_line_regexp_boundaries() -> None:
     assert [m.text for m in out_alt] == ["foo", "bar"]
 
 
+def test_c7_09_post_process_unicode_word_boundaries_match_rust_semantics() -> None:
+    combining_line = [MatchLine(line_number=1, text="a a\u0301", file="f.txt")]
+
+    # Regex -w -o must treat combining acute accent (\u0301, Mn) as a word character
+    cfg_w_o = SearchConfig(query_pattern="a", word_regexp=True, only_matching=True)
+    assert [m.text for m in post_process_matches(combining_line, "a", cfg_w_o, True)] == ["a"]
+
+    # Fixed-string -F -w -o must enforce the same Unicode word boundaries
+    cfg_fw_o = SearchConfig(
+        query_pattern="a", fixed_strings=True, word_regexp=True, only_matching=True
+    )
+    assert [m.text for m in post_process_matches(combining_line, "a", cfg_fw_o, True)] == ["a"]
+
+    # Replacement -w -r and -F -w -r must skip spans adjacent to combining marks
+    cfg_w_r = SearchConfig(query_pattern="a", word_regexp=True, replace_str="X")
+    assert [m.text for m in post_process_matches(combining_line, "a", cfg_w_r, False)] == [
+        "X a\u0301"
+    ]
+    cfg_fw_r = SearchConfig(
+        query_pattern="a", fixed_strings=True, word_regexp=True, replace_str="X"
+    )
+    assert [m.text for m in post_process_matches(combining_line, "a", cfg_fw_r, False)] == [
+        "X a\u0301"
+    ]
+
+    # ZWNJ (\u200c), ZWJ (\u200d), connector punctuation (\u203f, Pc), and accented letters
+    unicode_line = [
+        MatchLine(line_number=1, text="a\u200ca a\u200da a\u203fa \u00e9a a", file="f.txt")
+    ]
+    assert [m.text for m in post_process_matches(unicode_line, "a", cfg_w_o, True)] == ["a"]
+    assert [m.text for m in post_process_matches(unicode_line, "a", cfg_fw_o, True)] == ["a"]
+
+
 def test_c7_09_post_process_forwards_authoritative_submatches_without_rg_kind() -> None:
     match = MatchLine(
         line_number=1,

@@ -701,7 +701,7 @@ class RipgrepBackend(ComputeBackend):
         if isinstance(file_path, str) and not Path(file_path).is_dir():
             single_file_target = file_path
         elif (
-            isinstance(file_path, (list, tuple))
+            isinstance(file_path, list | tuple)
             and len(file_path) == 1
             and not Path(file_path[0]).is_dir()
         ):

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -29,6 +30,21 @@ from tensor_grep.core.result import is_context_match
 if TYPE_CHECKING:
     from tensor_grep.core.config import SearchConfig
     from tensor_grep.core.result import MatchLine
+
+
+def _is_rust_word_char(ch: str) -> bool:
+    return (
+        ch.isalnum()
+        or ch == "_"
+        or ch in ("\u200c", "\u200d")
+        or unicodedata.category(ch) in {"Mn", "Mc", "Me", "Pc"}
+    )
+
+
+def _has_rust_word_boundaries(text: str, start: int, end: int) -> bool:
+    if start > 0 and _is_rust_word_char(text[start - 1]):
+        return False
+    return not (end < len(text) and _is_rust_word_char(text[end]))
 
 
 def _regex(pattern: str, config: SearchConfig) -> re.Pattern[str]:
@@ -61,6 +77,17 @@ def _replace_line(match: MatchLine, pattern: str, config: SearchConfig) -> Match
             new_text = match.text.replace(pattern, replacement)
         return replace(match, text=new_text)
 
+    if config.word_regexp:
+        pieces: list[str] = []
+        cursor = 0
+        for found in iter_rust_regex_matches(regex, match.text, word_regexp=True):
+            start, end = found.span()
+            pieces.append(match.text[cursor:start])
+            pieces.append(_rg_replacement.expand_ripgrep_replacement(replacement, found))
+            cursor = end
+        pieces.append(match.text[cursor:])
+        return replace(match, text="".join(pieces))
+
     def _expand(current: re.Match[str]) -> str:
         return _rg_replacement.expand_ripgrep_replacement(replacement, current)
 
@@ -71,22 +98,9 @@ def _only_matching_line(match: MatchLine, pattern: str, config: SearchConfig) ->
     compiled = _regex(pattern, config)
     extracted: list[MatchLine] = []
     replacement = config.replace_str
-    pos = 0
-    prev_nonempty_end: int | None = None
-    while pos <= len(match.text):
-        found = compiled.search(match.text, pos)
-        if found is None:
-            break
-        start, end = found.span()
-        # Match Rust regex::Regex::find_iter / ripgrep: advance by +1 after any zero-width match,
-        # and skip a zero-width match immediately at the end of a preceding non-empty match.
-        if start == end:
-            pos = end + 1
-            if prev_nonempty_end == start:
-                continue
-        else:
-            pos = end
-            prev_nonempty_end = end
+    for found in iter_rust_regex_matches(
+        compiled, match.text, word_regexp=bool(config.word_regexp)
+    ):
         raw_span = found.group(0)
         if replacement is not None:
             if config.fixed_strings and "$" not in replacement:
@@ -133,7 +147,9 @@ def post_process_matches(
     return out
 
 
-def iter_rust_regex_matches(compiled: re.Pattern[str], text: str) -> list[re.Match[str]]:
+def iter_rust_regex_matches(
+    compiled: re.Pattern[str], text: str, *, word_regexp: bool = False
+) -> list[re.Match[str]]:
     """Return leftmost non-overlapping matches matching Rust regex::Regex::find_iter."""
     matches: list[re.Match[str]] = []
     pos = 0
@@ -147,9 +163,13 @@ def iter_rust_regex_matches(compiled: re.Pattern[str], text: str) -> list[re.Mat
             if last_nonempty_end is not None and start == last_nonempty_end:
                 pos += 1
                 continue
-            matches.append(found)
+            if not word_regexp or _has_rust_word_boundaries(text, start, end):
+                matches.append(found)
             pos = end + 1
         else:
+            if word_regexp and not _has_rust_word_boundaries(text, start, end):
+                pos = end
+                continue
             matches.append(found)
             pos = end
             last_nonempty_end = end
