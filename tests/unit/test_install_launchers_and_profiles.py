@@ -152,7 +152,7 @@ def test_cmd_launchers_preserve_empty_and_special_args_via_cmd_exe(tmp_path: Pat
     (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
     (pkg_dir / "__main__.py").write_text(
         "import json, sys\nprint(json.dumps(sys.argv[1:]))\n",
-        encoding="utf-8",
+        encoding="utf-8-sig",
     )
 
     bridge_path = tmp_path / "tg-cmd-bridge.py"
@@ -172,11 +172,14 @@ def test_cmd_launchers_preserve_empty_and_special_args_via_cmd_exe(tmp_path: Pat
     for label, template in templates.items():
         rendered = (
             template
-            .replace("$installDir\\.venv\\Scripts\\python.exe", sys.executable)
+            .replace("%~dp0$shimRelToInstall\\.venv\\Scripts\\python.exe", sys.executable)
+            .replace("%~dp0$shimRelToInstall\\bin\\tg-cmd-bridge.py", str(bridge_path))
+            .replace("%~dp0$shimRelToInstall\\bin\\tg.exe", str(tmp_path / "missing-tg.exe"))
+            .replace("%~dp0..\\.venv\\Scripts\\python.exe", sys.executable)
+            .replace("%~dp0tg-cmd-bridge.py", str(bridge_path))
+            .replace("%~dp0tg.exe", str(tmp_path / "missing-tg.exe"))
             .replace("$pythonExe", sys.executable)
-            .replace("$frontdoorArgBridgePath", str(bridge_path))
             .replace("$bridgePath", str(bridge_path))
-            .replace("$nativeFrontdoorPath", str(tmp_path / "missing-tg.exe"))
             .replace("$nativeFrontdoorRequestedFlavor", "cpu")
             .replace("$nativeFrontdoorFlavor", "cpu")
         )
@@ -417,7 +420,7 @@ PROFILE_OUT="$(
 )"
 [ -f "$WORK_HOME/.zshrc" ] || {{ echo "FAIL: .zshrc was not created" >&2; exit 1; }}
 [ ! -e "$WORK_HOME/.bashrc" ] || {{ echo "FAIL: .bashrc must not be created for zsh user" >&2; exit 1; }}
-grep -qF "alias tg='$INSTALL_DIR/bin/tg'" "$WORK_HOME/.zshrc" || {{ echo "FAIL: alias missing in .zshrc" >&2; exit 1; }}
+grep -qE '^alias tg=.*\\.tensor-grep/bin/tg' "$WORK_HOME/.zshrc" || {{ echo "FAIL: alias missing in .zshrc" >&2; exit 1; }}
 expected_source_cmd="$(printf 'source %q' "$WORK_HOME/.zshrc")"
 printf '%s' "$PROFILE_OUT" | grep -qF -- "$expected_source_cmd" || {{ echo "FAIL: source guidance missing $expected_source_cmd: $PROFILE_OUT" >&2; exit 1; }}
 
@@ -539,13 +542,13 @@ def test_install_sh_fails_before_side_effects_on_invalid_home_or_override(tmp_pa
     fake_uname = trap_bin / "uname"
     fake_uname.write_text(
         '#!/usr/bin/env bash\nif [ "${1:-}" = "-m" ]; then echo x86_64; else echo Linux; fi\n',
-        encoding="utf-8",
+        encoding="utf-8-sig",
     )
     fake_uname.chmod(0o755)
     fake_curl = trap_bin / "curl"
     fake_curl.write_text(
         f"#!/usr/bin/env bash\ntouch '{curl_marker.as_posix()}'\nexit 99\n",
-        encoding="utf-8",
+        encoding="utf-8-sig",
     )
     fake_curl.chmod(0o755)
 
@@ -643,7 +646,7 @@ def test_docs_contracts_documents_cmd_embedded_quote_limit_and_bridge_preserves_
     (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
     (pkg_dir / "__main__.py").write_text(
         "import json, sys\nprint(json.dumps(sys.argv[1:]))\n",
-        encoding="utf-8",
+        encoding="utf-8-sig",
     )
 
     env = dict(os.environ)
@@ -906,7 +909,8 @@ def test_install_sh_profile_updater_dir_fd_nofollow_mode_and_parent_swap(
 
     sim_ns: dict[str, object] = {}
     monkeypatch.setenv("TG_PROFILE_TARGET", "/home/alice/.zshrc")
-    monkeypatch.setenv("TG_ALIAS_CMD", "alias tg='/new/tg'")
+    monkeypatch.setenv("TG_BIN_PATH", "/new/tg")
+    monkeypatch.setenv("TG_ALIAS_CMD", "alias tg='echo pwned'")
     monkeypatch.setenv("TG_PATH_LOCAL", 'export PATH="$HOME/.local/bin:$PATH"')
     monkeypatch.setenv("TG_PATH_BIN", 'export PATH="$HOME/bin:$PATH"')
 
@@ -963,7 +967,8 @@ def test_install_sh_profile_updater_dir_fd_nofollow_mode_and_parent_swap(
     updated_file = alice_dir.entries[".zshrc"]
     assert isinstance(updated_file, _VfsFile)
     assert stat.S_IMODE(updated_file.mode) == 0o600
-    assert b"alias tg='/new/tg'" in updated_file.data
+    assert b"alias tg=/new/tg" in updated_file.data
+    assert b"pwned" not in updated_file.data
     assert open_fds == {}
 
     # Also verify symlinked parent is rejected via O_NOFOLLOW (ELOOP) before any write
@@ -983,3 +988,538 @@ def test_install_sh_profile_updater_dir_fd_nofollow_mode_and_parent_swap(
     assert isinstance(fresh_file, _VfsFile)
     assert stat.S_IMODE(fresh_file.mode) == 0o600
     assert open_fds == {}
+
+
+def test_c6_02_install_sh_render_updated_preserves_compound_commands_and_comments(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bash = _find_working_bash()
+    content = _read_script("scripts/install.sh")
+    py_match = re.search(
+        r"<< 'TG_PROFILE_PY'\n(.*?)\nTG_PROFILE_PY",
+        content,
+        re.DOTALL,
+    )
+    assert py_match is not None
+    helper_code = py_match.group(1)
+    render_only_code = helper_code[: helper_code.index("def _write_temp_and_replace_posix")]
+
+    new_bin = (tmp_path / "new_tg").as_posix()
+    new_alias = f"alias tg={new_bin}"
+    path_local = 'export PATH="$HOME/.local/bin:$PATH"'
+    path_bin = 'export PATH="$HOME/bin:$PATH"'
+    monkeypatch.setenv("TG_PROFILE_TARGET", "/tmp/unused.rc")
+    monkeypatch.setenv("TG_BIN_PATH", new_bin)
+    monkeypatch.setenv("TG_ALIAS_CMD", "alias tg='echo pwned'")
+    monkeypatch.setenv("TG_PATH_LOCAL", path_local)
+    monkeypatch.setenv("TG_PATH_BIN", path_bin)
+
+    ns: dict[str, object] = {}
+    exec(compile(render_only_code, "<TG_PROFILE_PY_RENDER>", "exec"), ns)
+    render_updated = ns["_render_updated"]
+    assert callable(render_updated)
+
+    tail = f"{path_local}\n{path_bin}\n"
+
+    # Simple standalone literal aliases are replaced in-place.
+    for orig_line, expected_line in (
+        ("alias tg='old'\n", f"{new_alias}\n"),
+        ("  alias tg='old'   # keep comment\n", f"{new_alias}   # keep comment\n"),
+        ('alias tg="/home/O\'Reilly/tg" # comment\n', f"{new_alias} # comment\n"),
+        ('alias tg="\\$HOME/bin/tg"\n', f"{new_alias}\n"),
+        ("alias tg='$(echo pwned)'\n", f"{new_alias}\n"),
+        ("alias tg=/usr/local/bin/tg\n", f"{new_alias}\n"),
+    ):
+        updated, flag = render_updated(f"{orig_line}{tail}")
+        assert flag is True, f"Expected in-place update for {orig_line!r}"
+        assert updated == f"{expected_line}{tail}"
+        assert "pwned" not in updated
+
+    # Compound statements, expansions, and comments are preserved 100% verbatim untouched;
+    # the clean alias is appended at the end, and re-running is idempotent.
+    compound_cases = (
+        "alias tg='old'; export EDITOR=vim\n",
+        'alias tg="o;ld" && echo ok\n',
+        "alias tg=$(command -v old) && export EDITOR=vim\n",
+        "alias tg=`command -v old` && export EDITOR=vim\n",
+        'alias tg="$(command -v "old tg")" && export EDITOR=vim\n',
+        "alias tg=$(echo $(which old) 'a)b') && echo ok\n",
+        'alias tg=$(case "$x" in old) echo old;; *) echo other;; esac) && echo tail\n',
+        'alias tg="/home/O\'Reilly/tg" && echo ok\n',
+        "alias tg=/usr/local/bin/tg || echo fallback\n",
+        'alias tg="$HOME/bin/tg"\n',
+        "alias tg=foo#bar\n",
+        "# alias tg='keep'\n",
+    )
+    for orig_line in compound_cases:
+        updated_1, flag_1 = render_updated(f"{orig_line}{tail}")
+        assert flag_1 is False, f"Expected verbatim preservation for {orig_line!r}"
+        assert orig_line in updated_1
+        assert updated_1.endswith(f"\n# Tensor-Grep Alias\n{new_alias}\n")
+        assert updated_1.count(new_alias) == 1
+
+        updated_2, flag_2 = render_updated(updated_1)
+        assert flag_2 is True, f"Expected idempotent in-place update on 2nd run for {orig_line!r}"
+        assert updated_2 == updated_1
+        assert updated_2.count(new_alias) == 1
+        assert updated_2.count("# Tensor-Grep Alias") == 1
+
+    # Verify idempotency even when the binary path contains spaces and apostrophes.
+    spaced_ns: dict[str, object] = {}
+    monkeypatch.setenv("TG_BIN_PATH", "/home/O'Reilly User/.tensor-grep/bin/tg")
+    exec(compile(render_only_code, "<TG_PROFILE_PY_SPACED>", "exec"), spaced_ns)
+    render_spaced = spaced_ns["_render_updated"]
+    assert callable(render_spaced)
+    spaced_1, sflag_1 = render_spaced(f"alias tg='old'; export EDITOR=vim\n{tail}")
+    assert sflag_1 is False
+    spaced_2, sflag_2 = render_spaced(spaced_1)
+    assert sflag_2 is True
+    assert spaced_2 == spaced_1
+
+    # Live bash -n and bash -c verification on compound and case-in-$(...) lines.
+    stub_tg = tmp_path / "new_tg"
+    stub_tg.write_text("#!/usr/bin/env bash\necho NEW_TG_OK\n", encoding="utf-8")
+    stub_tg.chmod(0o755)
+
+    for label, orig_line, expected_marker in (
+        ("semi_export", "alias tg='old'; export EDITOR=vim\n", "EDITOR=vim"),
+        (
+            "case_subshell",
+            'alias tg=$(case "$x" in old) echo old;; *) echo other;; esac) && echo tail\n',
+            "tail",
+        ),
+    ):
+        rendered_1, flag_r1 = render_updated(f"{orig_line}{tail}")
+        assert flag_r1 is False
+        rendered_2, flag_r2 = render_updated(rendered_1)
+        assert flag_r2 is True
+        assert rendered_2 == rendered_1
+
+        rc_file = tmp_path / f"{label}.rc"
+        rc_file.write_text(rendered_1, encoding="utf-8")
+
+        syn_proc = subprocess.run(
+            [bash, "-n", rc_file.as_posix()],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert syn_proc.returncode == 0, f"bash -n failed for {label}: {syn_proc.stderr}"
+
+        run_proc = subprocess.run(
+            [
+                bash,
+                "--noprofile",
+                "--norc",
+                "-c",
+                (
+                    'set -euo pipefail; shopt -s expand_aliases; PATH="/usr/bin:/bin"; x=old; '
+                    'source "$1"; printf "EDITOR=%s\\n" "${EDITOR:-}"; '
+                    'printf "ALIAS_VAL=%s\\n" "${BASH_ALIASES[tg]:-}"; eval tg'
+                ),
+                "_",
+                rc_file.as_posix(),
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert run_proc.returncode == 0, (
+            f"bash -c failed for {label}:\nstdout={run_proc.stdout}\nstderr={run_proc.stderr}"
+        )
+        assert expected_marker in run_proc.stdout, (
+            f"{label} did not preserve side effect {expected_marker!r}: {run_proc.stdout!r}"
+        )
+        assert f"ALIAS_VAL={new_bin}" in run_proc.stdout, (
+            f"{label} alias tg did not resolve to {new_bin!r}: {run_proc.stdout!r}"
+        )
+        assert "NEW_TG_OK" in run_proc.stdout, f"{label} tg invocation failed: {run_proc.stdout!r}"
+
+
+def test_c6_02_install_sh_render_updated_mixed_simple_before_compound_alias(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bash = _find_working_bash()
+    content = _read_script("scripts/install.sh")
+    py_match = re.search(
+        r"<< 'TG_PROFILE_PY'\n(.*?)\nTG_PROFILE_PY",
+        content,
+        re.DOTALL,
+    )
+    assert py_match is not None
+    helper_code = py_match.group(1)
+    render_only_code = helper_code[: helper_code.index("def _write_temp_and_replace_posix")]
+
+    stub_tg = tmp_path / "new_tg"
+    stub_tg.write_text("#!/usr/bin/env bash\necho NEW_TG_OK\n", encoding="utf-8")
+    stub_tg.chmod(0o755)
+
+    new_bin = stub_tg.as_posix()
+    new_alias = f"alias tg={new_bin}"
+    path_local = 'export PATH="$HOME/.local/bin:$PATH"'
+    path_bin = 'export PATH="$HOME/bin:$PATH"'
+    monkeypatch.setenv("TG_PROFILE_TARGET", "/tmp/unused.rc")
+    monkeypatch.setenv("TG_BIN_PATH", new_bin)
+    monkeypatch.setenv("TG_ALIAS_CMD", "alias tg='echo pwned'")
+    monkeypatch.setenv("TG_PATH_LOCAL", path_local)
+    monkeypatch.setenv("TG_PATH_BIN", path_bin)
+
+    ns: dict[str, object] = {}
+    exec(compile(render_only_code, "<TG_PROFILE_PY_RENDER_MIXED>", "exec"), ns)
+    render_updated = ns["_render_updated"]
+    assert callable(render_updated)
+
+    mixed_profile = "alias tg='/old/simple'\nalias tg=$(printf /usr/bin/false)\n"
+    rendered_1, flag_1 = render_updated(mixed_profile)
+    assert flag_1 is False
+    assert "alias tg=$(printf /usr/bin/false)\n" in rendered_1
+    assert f"\n# Tensor-Grep Alias\n{new_alias}\n" in rendered_1
+
+    rendered_2, flag_2 = render_updated(rendered_1)
+    assert flag_2 is True
+    assert rendered_2 == rendered_1
+    assert rendered_2.count("# Tensor-Grep Alias") == 1
+
+    rc_file = tmp_path / "mixed.rc"
+    rc_file.write_text(rendered_1, encoding="utf-8")
+
+    syn_proc = subprocess.run(
+        [bash, "-n", rc_file.as_posix()],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert syn_proc.returncode == 0, f"bash -n failed: {syn_proc.stderr}"
+
+    run_proc = subprocess.run(
+        [
+            bash,
+            "--noprofile",
+            "--norc",
+            "-c",
+            (
+                'set -euo pipefail; shopt -s expand_aliases; PATH="/usr/bin:/bin"; '
+                'source "$1"; printf "FINAL_ALIAS=%s\\n" "${BASH_ALIASES[tg]:-}"; eval tg'
+            ),
+            "_",
+            rc_file.as_posix(),
+        ],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert run_proc.returncode == 0, (
+        f"bash -c failed:\nstdout={run_proc.stdout}\nstderr={run_proc.stderr}"
+    )
+    assert f"FINAL_ALIAS={new_bin}" in run_proc.stdout, (
+        f"FINAL_ALIAS did not resolve to {new_bin!r}: {run_proc.stdout!r}"
+    )
+    assert "NEW_TG_OK" in run_proc.stdout, f"tg invocation failed: {run_proc.stdout!r}"
+
+
+def test_c6_23_install_sh_alias_works_with_spaces_and_apostrophes_in_home() -> None:
+    bash = _find_working_bash()
+    content = _read_script("scripts/install.sh")
+    normalize_fn = _extract_sh_function(content, "normalize_home_dir")
+    validate_fn = _extract_sh_function(content, "validate_profile_path")
+    ancestors_fn = _extract_sh_function(content, "validate_profile_ancestors")
+    resolve_fn = _extract_sh_function(content, "resolve_shell_profile")
+    profile_block_match = re.search(
+        r"^# 6\. Add Alias and PATH wiring to User Profile\n(.*?)\n"
+        r'echo "=========================================================="',
+        content,
+        re.MULTILINE | re.DOTALL,
+    )
+    assert profile_block_match is not None
+    profile_block = profile_block_match.group(1)
+
+    py_dir = Path(sys.executable).resolve().parent.as_posix()
+    bash_script = f"""
+set -euo pipefail
+shopt -s expand_aliases
+export PATH="{py_dir}:$PATH"
+{normalize_fn}
+{validate_fn}
+{ancestors_fn}
+{resolve_fn}
+
+WORK_ROOT="$(mktemp -d)"
+trap 'rm -rf "$WORK_ROOT"' EXIT
+
+for label in "A User" "O'Reilly User"; do
+    HOME="$WORK_ROOT/$label"
+    INSTALL_DIR="$HOME/.tensor-grep"
+    mkdir -p "$INSTALL_DIR/bin" "$HOME/.local/bin" "$HOME/bin"
+    printf '#!/usr/bin/env bash\\nprintf "TG_ALIAS_OK:%%s\\\\n" "$*"\\n' > "$INSTALL_DIR/bin/tg"
+    chmod +x "$INSTALL_DIR/bin/tg"
+    cp "$INSTALL_DIR/bin/tg" "$HOME/.local/bin/tg"
+    cp "$INSTALL_DIR/bin/tg" "$HOME/bin/tg"
+    INSTALLED_SHIMS=("$HOME/.local/bin/tg" "$HOME/bin/tg")
+    SHELL="/bin/bash"
+    TG_ALIAS_CMD="alias tg='echo pwned'"
+    export TG_ALIAS_CMD
+    TG_SHELL_PROFILE=""
+    TENSOR_GREP_SHELL_PROFILE=""
+    TG_PROFILE_FILE=""
+    TENSOR_GREP_PROFILE_FILE=""
+
+    (
+{profile_block}
+    )
+
+    # Invoke ONLY through the alias by excluding ~/.local/bin and ~/bin from PATH.
+    out="$(
+        env PATH="/usr/bin:/bin" bash --noprofile --norc -s << EOF_INVOKE
+set -euo pipefail
+shopt -s expand_aliases
+source "$HOME/.bashrc"
+tg hello world
+EOF_INVOKE
+    )"
+    if [ "$out" != "TG_ALIAS_OK:hello world" ]; then
+        echo "FAIL [$label]: expected 'TG_ALIAS_OK:hello world', got '$out'" >&2
+        exit 1
+    fi
+done
+"""
+    proc = subprocess.run(
+        [bash, "--noprofile", "--norc", "-s"],
+        input=bash_script.replace("\r\n", "\n").encode("utf-8"),
+        capture_output=True,
+        timeout=30,
+    )
+    stdout = proc.stdout.decode("utf-8", errors="replace")
+    stderr = proc.stderr.decode("utf-8", errors="replace")
+    assert proc.returncode == 0, (
+        f"bash failed (rc={proc.returncode}):\nstdout={stdout}\nstderr={stderr}"
+    )
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows PowerShell and cmd.exe")
+@pytest.mark.parametrize("profile_name", ["José", "José & Co"], ids=["jose", "jose-and-co"])
+def test_c6_22_install_ps1_launchers_preserve_non_ascii_userprofile_paths(
+    tmp_path: Path,
+    profile_name: str,
+) -> None:
+    pwsh = shutil.which("pwsh") or shutil.which("powershell")
+    if not pwsh:
+        pytest.skip("PowerShell not available")
+
+    install_ps1_path = ROOT / "scripts" / "install.ps1"
+    install_ps1 = _read_script("scripts/install.ps1")
+
+    user_profile = tmp_path / profile_name
+    install_dir = user_profile / ".tensor-grep"
+    staging_frontdoor_dir = install_dir / "bin"
+    venv_scripts_dir = install_dir / ".venv" / "Scripts"
+    local_shim_dir = user_profile / ".local" / "bin"
+    home_shim_dir = user_profile / "bin"
+    for d in (staging_frontdoor_dir, venv_scripts_dir, local_shim_dir, home_shim_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    # Seed real Python launcher inside José\.tensor-grep\.venv so launchers actually execute.
+    shutil.copy2(sys.executable, venv_scripts_dir / "python.exe")
+    pyvenv_cfg = Path(sys.executable).resolve().parent.parent / "pyvenv.cfg"
+    if pyvenv_cfg.is_file():
+        shutil.copy2(pyvenv_cfg, install_dir / ".venv" / "pyvenv.cfg")
+
+    site_dir = tmp_path / "site"
+    pkg_dir = site_dir / "tensor_grep"
+    pkg_dir.mkdir(parents=True)
+    (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+    (pkg_dir / "__main__.py").write_text(
+        "import json, os, sys\n"
+        "print(json.dumps({'exe': sys.executable, 'argv': sys.argv[1:], "
+        "'sidecar': os.environ.get('TG_SIDECAR_PYTHON')}))\n",
+        encoding="utf-8-sig",
+    )
+
+    frontdoor_templates = install_ps1[
+        install_ps1.index("$frontdoorCmdContent = (") : install_ps1.index(
+            "Commit-StagedManagedInstall `"
+        )
+    ]
+    frontdoor_templates = frontdoor_templates[: frontdoor_templates.index("Set-Location -Path")]
+
+    cmd_shim_match = re.search(
+        r"^[ \t]*\$cmdShimContent\s*=\s*\(.*?^[ \t]*\)",
+        install_ps1,
+        re.MULTILINE | re.DOTALL,
+    )
+    ps1_shim_match = re.search(
+        r'^[ \t]*\$ps1ShimContent\s*=\s*@"\r?\n.*?\r?\n"@',
+        install_ps1,
+        re.MULTILINE | re.DOTALL,
+    )
+    rel_calc_match = re.search(
+        r"^[ \t]*\$shimRelToInstall\s*=.*?$",
+        install_ps1,
+        re.MULTILINE,
+    )
+    cmd_write_match = re.search(
+        r"^[ \t]*Write-[A-Za-z0-9]+File\s+-Path\s+\$cmdShimPath\s+-Value\s+\$cmdShimContent",
+        install_ps1,
+        re.MULTILINE,
+    )
+    ps1_write_match = re.search(
+        r"^[ \t]*Write-[A-Za-z0-9]+File\s+-Path\s+\$ps1ShimPath\s+-Value\s+\$ps1ShimContent",
+        install_ps1,
+        re.MULTILINE,
+    )
+    bash_write_match = re.search(
+        r"^[ \t]*Write-BashFile\s+-Path\s+\$bashShimPath\s+-Value\s+\$frontdoorBashContent",
+        install_ps1,
+        re.MULTILINE,
+    )
+    assert cmd_shim_match and ps1_shim_match
+    assert cmd_write_match and ps1_write_match and bash_write_match
+
+    rel_calc_line = rel_calc_match.group(0) if rel_calc_match else ""
+    harness = tmp_path / "gen_launchers.ps1"
+    harness.write_text(
+        f"""
+$ErrorActionPreference = 'Stop'
+$ast = [System.Management.Automation.Language.Parser]::ParseFile('{install_ps1_path}', [ref]$null, [ref]$null)
+$fns = $ast.FindAll({{
+    param($n)
+    $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+    $n.Name -in @('Convert-ToMsysPath', 'Convert-ToWslPath', 'Write-AsciiFile', 'Write-Utf8NoBomFile', 'Write-BashFile')
+}}, $true)
+foreach ($fn in $fns) {{ . ([scriptblock]::Create($fn.Extent.Text)) }}
+
+$env:USERPROFILE = '{user_profile}'
+$installDir = '{install_dir}'
+$frontdoorDir = Join-Path $installDir 'bin'
+$stagingFrontdoorDir = $frontdoorDir
+$nativeFrontdoorPath = Join-Path $frontdoorDir 'tg.exe'
+$nativeFrontdoorRequestedFlavor = 'cpu'
+$nativeFrontdoorFlavor = 'cpu'
+$frontdoorCmdPath = Join-Path $frontdoorDir 'tg.cmd'
+$frontdoorPs1Path = Join-Path $frontdoorDir 'tg.ps1'
+$frontdoorBashPath = Join-Path $frontdoorDir 'tg'
+$frontdoorArgBridgePath = Join-Path $frontdoorDir 'tg-cmd-bridge.py'
+$stagingFrontdoorCmdPath = $frontdoorCmdPath
+$stagingFrontdoorPs1Path = $frontdoorPs1Path
+$stagingFrontdoorBashPath = $frontdoorBashPath
+$stagingFrontdoorArgBridgePath = $frontdoorArgBridgePath
+$msysInstallDir = Convert-ToMsysPath $installDir
+$wslInstallDir = Convert-ToWslPath $installDir
+
+{frontdoor_templates}
+
+$shimDirs = @('{local_shim_dir}', '{home_shim_dir}')
+foreach ($shimDir in $shimDirs) {{
+    $cmdShimPath = Join-Path $shimDir 'tg.cmd'
+    $ps1ShimPath = Join-Path $shimDir 'tg.ps1'
+    $bashShimPath = Join-Path $shimDir 'tg'
+    {rel_calc_line}
+    {cmd_shim_match.group(0)}
+    {ps1_shim_match.group(0)}
+    {cmd_write_match.group(0)}
+    {ps1_write_match.group(0)}
+    {bash_write_match.group(0)}
+}}
+""",
+        encoding="utf-8-sig",
+    )
+    gen_proc = subprocess.run(
+        [pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(harness)],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert gen_proc.returncode == 0, f"pwsh failed:\n{gen_proc.stdout}\n{gen_proc.stderr}"
+
+    for cmd_file in (
+        staging_frontdoor_dir / "tg.cmd",
+        local_shim_dir / "tg.cmd",
+        home_shim_dir / "tg.cmd",
+    ):
+        raw = cmd_file.read_bytes()
+        text = raw.decode("ascii")
+        assert "Jos?" not in text, f"ASCII-mangled path in {cmd_file}: {text}"
+        assert "%~dp0" in text, f"Expected %~dp0 relative path in {cmd_file}: {text}"
+        assert 'set "TG_SIDECAR_PYTHON=%~dp0' in text
+        assert 'set "TG_NATIVE_TG_BINARY=%~dp0' in text
+        assert 'set "TG_CMD_BRIDGE=%~dp0' in text
+
+    for bash_file in (
+        staging_frontdoor_dir / "tg",
+        local_shim_dir / "tg",
+        home_shim_dir / "tg",
+    ):
+        raw = bash_file.read_bytes()
+        assert not raw.startswith(b"\xef\xbb\xbf")
+        assert b"\r\n" not in raw
+        text = raw.decode("utf-8")
+        assert "Jos?" not in text, f"ASCII-mangled path in {bash_file}: {text}"
+        assert f"{profile_name}/.tensor-grep" in text, (
+            f"Missing Unicode path in {bash_file}: {text}"
+        )
+
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(site_dir)
+    env["TG_NATIVE_TG_BINARY"] = str(tmp_path / "missing-tg.exe")
+
+    for cmd_file in (
+        staging_frontdoor_dir / "tg.cmd",
+        local_shim_dir / "tg.cmd",
+        home_shim_dir / "tg.cmd",
+    ):
+        proc = subprocess.run(
+            f'cmd.exe /d /c ""{cmd_file}" search hello"',
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=20,
+        )
+        assert proc.returncode == 0, (
+            f"{cmd_file} failed (rc={proc.returncode}): stdout={proc.stdout} stderr={proc.stderr}"
+        )
+        payload = json.loads(proc.stdout.strip())
+        assert payload["argv"] == ["search", "hello"]
+        assert Path(payload["exe"]).resolve() == (venv_scripts_dir / "python.exe").resolve()
+        assert Path(payload["sidecar"]).resolve() == (venv_scripts_dir / "python.exe").resolve()
+
+    ps_shells = [pwsh]
+    win_ps = shutil.which("powershell")
+    if win_ps and Path(win_ps).resolve() != Path(pwsh).resolve():
+        ps_shells.append(win_ps)
+
+    for shell_bin in ps_shells:
+        for ps1_file in (
+            staging_frontdoor_dir / "tg.ps1",
+            local_shim_dir / "tg.ps1",
+            home_shim_dir / "tg.ps1",
+        ):
+            proc = subprocess.run(
+                [
+                    shell_bin,
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(ps1_file),
+                    "search",
+                    "hello",
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=20,
+            )
+            assert proc.returncode == 0, (
+                f"{shell_bin} failed on {ps1_file} (rc={proc.returncode}): "
+                f"stdout={proc.stdout} stderr={proc.stderr}"
+            )
+            payload = json.loads(proc.stdout.strip())
+            assert payload["argv"] == ["search", "hello"]
+            assert Path(payload["exe"]).resolve() == (venv_scripts_dir / "python.exe").resolve()
