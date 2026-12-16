@@ -1010,3 +1010,32 @@ def test_workspace_citations_does_not_re_resolve_swapped_path_in_citation_envelo
         citations.serialize_workspace_citations({str(pkg): payload}, [], src, path_anchor=src)
     )
     assert envelope["citations"] == [{"path": "src/pkg/mod.py", "start_line": 1, "end_line": 1}]
+
+
+@pytest.mark.parametrize(
+    "operand_kind",
+    ["relative_file", "relative_dir", "dot", "absolute_file"],
+)
+def test_search_citations_relative_operands_do_not_duplicate_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operand_kind: str
+) -> None:
+    (tmp_path / ".git").mkdir()
+    pkg = tmp_path / "src" / "pkg"
+    pkg.mkdir(parents=True)
+    mod = pkg / "mod.py"
+    mod.write_text("needle = 1\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+
+    operand = {
+        "relative_file": "src/pkg/mod.py",
+        "relative_dir": "src/pkg",
+        "dot": ".",
+        "absolute_file": str(mod),
+    }[operand_kind]
+
+    result = CliRunner().invoke(
+        app, ["search", "--cpu", "--json", "--citations", "needle", operand]
+    )
+    assert result.exit_code == 0, result.output
+    payload = _assert_citation_envelope(result.stdout)
+    assert payload["citations"] == [{"path": "src/pkg/mod.py", "start_line": 1, "end_line": 1}]

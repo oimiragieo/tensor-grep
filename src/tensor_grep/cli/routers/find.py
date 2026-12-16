@@ -569,7 +569,8 @@ def _execute_find(
     # causes -- walk deadline, --max-repo-files cap, an UNREADABLE subtree, chunking deadline,
     # chunk-count cap, and a per-file parse/read error that doesn't map onto the closed
     # vocabulary at all -- into one `incomplete_reasons` list. `incomplete_reason_class` is a
-    # single field, so first-cause-wins; it stays `None` if only an unclassifiable error occurred.
+    # single field where `unreadable_path` outranks budget causes (`scan_limit`, `deadline`), and
+    # otherwise first-cause-wins; it stays `None` if only an unclassifiable error occurred.
     #
     # This list is NOT a completeness guarantee. Read it as "the causes wired so far", never as
     # "the causes that exist" -- #284 was exactly this defect: the unreadable-path cause was
@@ -623,11 +624,10 @@ def _execute_find(
             "become readable, or scope the search away from them"
         )
         incomplete_reasons.append(reason)
-        # First-cause-wins, matching this function's documented convention above: only claim the
-        # single `incomplete_reason_class` field if a budget cause has not already taken it. The
-        # human-readable `incomplete_reasons` list carries the full picture either way.
-        if incomplete_reason_class is None:
-            incomplete_reason_class = "unreadable_path"
+        # An unreadable path is non-remediable and strictly outranks budget causes
+        # (`scan_limit`, `deadline`) per docs/CONTRACTS.md, while `incomplete_reasons` keeps all
+        # causes in the human-readable explanation.
+        incomplete_reason_class = "unreadable_path"
         sys.stderr.write(f"tg: {reason}\n")
 
     # C2: chunk with a per-file RuntimeError guard + a corpus-wide cap, mirroring
