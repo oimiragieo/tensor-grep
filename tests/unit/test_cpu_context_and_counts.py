@@ -276,11 +276,35 @@ def test_c6_10_cpu_directional_context_precedence_matches_ripgrep(
 
 def test_c6_post_process_invert_match_and_zero_width_unit() -> None:
     inverted = MatchLine(line_number=1, text="alpha", file="sample.txt", citation_matched=True)
-    cfg_invert_o = SearchConfig(query_pattern="beta", invert_match=True, only_matching=True)
-    assert post_process_matches([inverted], "beta", cfg_invert_o, True) == [inverted]
+    inv_ctx = MatchLine(
+        line_number=2, text="function foo", file="sample.txt", citation_matched=False
+    )
+    rg_inv_ctx = MatchLine(line_number=3, text="function", file="sample.txt", rg_kind="context")
+    cfg_invert_o = SearchConfig(query_pattern="function", invert_match=True, only_matching=True)
+    out_inv_o = post_process_matches(
+        [inverted, inv_ctx, rg_inv_ctx], "function", cfg_invert_o, True
+    )
+    assert [(m.text, m.citation_matched, m.rg_kind) for m in out_inv_o] == [
+        ("alpha", True, None),
+        ("function", False, None),
+        ("function", None, "context"),
+    ]
 
-    cfg_invert_r = SearchConfig(query_pattern="beta", invert_match=True, replace_str="X")
-    assert post_process_matches([inverted], "beta", cfg_invert_r, False) == [inverted]
+    cfg_invert_or = SearchConfig(
+        query_pattern="function", invert_match=True, only_matching=True, replace_str="X"
+    )
+    out_inv_or = post_process_matches([inverted, inv_ctx], "function", cfg_invert_or, True)
+    assert [(m.text, m.citation_matched, m.rg_kind) for m in out_inv_or] == [
+        ("alpha", True, None),
+        ("X", False, None),
+    ]
+
+    cfg_invert_r = SearchConfig(query_pattern="function", invert_match=True, replace_str="X")
+    out_inv_r = post_process_matches([inverted, inv_ctx], "function", cfg_invert_r, False)
+    assert [(m.text, m.citation_matched, m.rg_kind) for m in out_inv_r] == [
+        ("alpha", True, None),
+        ("X foo", False, None),
+    ]
 
     # When --no-invert-match negates -v, -o extraction still runs.
     cfg_no_invert = SearchConfig(
@@ -330,6 +354,31 @@ def test_c6_post_process_invert_match_and_zero_width_unit() -> None:
         )
     ] == ["X", "X", "X", "X"]
 
+    # Zero-width alternation: Rust regex advances +1 after empty match, so '^|function' at pos 0
+    # emits only the empty match on 'function foo', while 'xx function' emits '' then 'function'.
+    fn_start = MatchLine(
+        line_number=1, text="function foo", file="sample.txt", citation_matched=True
+    )
+    fn_later = MatchLine(
+        line_number=2, text="xx function", file="sample.txt", citation_matched=True
+    )
+    cfg_alt_zw = SearchConfig(query_pattern="^|function", only_matching=True)
+    assert [m.text for m in post_process_matches([fn_start], "^|function", cfg_alt_zw, True)] == [
+        ""
+    ]
+    assert [m.text for m in post_process_matches([fn_later], "^|function", cfg_alt_zw, True)] == [
+        "",
+        "function",
+    ]
+    cfg_alt_zw_r = SearchConfig(query_pattern="^|function", only_matching=True, replace_str="X")
+    assert [m.text for m in post_process_matches([fn_start], "^|function", cfg_alt_zw_r, True)] == [
+        "X"
+    ]
+    assert [m.text for m in post_process_matches([fn_later], "^|function", cfg_alt_zw_r, True)] == [
+        "X",
+        "X",
+    ]
+
 
 @pytest.mark.parametrize(
     ("cli_args", "pattern"),
@@ -338,6 +387,9 @@ def test_c6_post_process_invert_match_and_zero_width_unit() -> None:
         (["-n", "-v", "-o"], "beta"),
         (["-v", "-o", "-r", "X"], "beta"),
         (["-v", "-r", "X"], "beta"),
+        (["-n", "-v", "-o", "-C", "1"], "function"),
+        (["-n", "-v", "-o", "-r", "X", "-C", "1"], "function"),
+        (["-n", "-v", "-r", "X", "-C", "1"], "function"),
         (["-o"], "^"),
         (["-n", "-o"], "^"),
         (["-o", "-r", "X"], "^"),
@@ -345,6 +397,8 @@ def test_c6_post_process_invert_match_and_zero_width_unit() -> None:
         (["-o", "-r", ""], "^"),
         (["-o"], "a*"),
         (["-o", "-r", "X"], "a*"),
+        (["-o"], "^|function"),
+        (["-o", "-r", "X"], "^|function"),
     ],
 )
 def test_c6_cli_cpu_fallback_invert_and_zero_width_matches_ripgrep(
@@ -354,7 +408,9 @@ def test_c6_cli_cpu_fallback_invert_and_zero_width_matches_ripgrep(
     pattern: str,
 ) -> None:
     target = tmp_path / "sample.txt"
-    target.write_text("alpha\nbeta\ngamma\n", encoding="utf-8", newline="\n")
+    target.write_text(
+        "alpha\nbeta\nfunction foo\ngamma\nxx function\n", encoding="utf-8", newline="\n"
+    )
 
     rg_bin = resolve_ripgrep_binary()
     rg_stdout: str | None = None
@@ -423,4 +479,35 @@ def test_c6_cli_cpu_fallback_invert_and_zero_width_json_and_no_match(
         (1, "X"),
         (2, "X"),
         (3, "X"),
+    ]
+
+    # In -v -o -r X -C 1 mode, context rows (the lines that matched the pattern) get -o/-r
+    # applied while keeping kind="context" and not inflating total_matches.
+    ctx_target = tmp_path / "tiny.txt"
+    ctx_target.write_text("alpha\nbeta\nfunction foo\ngamma\n", encoding="utf-8", newline="\n")
+    res_inv_ctx = _runner.invoke(
+        app,
+        [
+            "search",
+            "--cpu",
+            "--json",
+            "-v",
+            "-o",
+            "-r",
+            "X",
+            "-C",
+            "1",
+            "function",
+            str(ctx_target),
+        ],
+    )
+    assert res_inv_ctx.exit_code == 0, res_inv_ctx.output
+    doc_inv_ctx = json.loads(res_inv_ctx.stdout)
+    assert doc_inv_ctx["total_matches"] == 3
+    assert doc_inv_ctx["match_counts_by_file"] == {str(ctx_target): 3}
+    assert [(m["line"], m["text"], m.get("kind")) for m in doc_inv_ctx["matches"]] == [
+        (1, "alpha", None),
+        (2, "beta", None),
+        (3, "X", "context"),
+        (4, "gamma", None),
     ]
