@@ -37,34 +37,17 @@ EOF
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        -h|--help)
-            show_help
-            exit 0
-            ;;
+        -h|--help) show_help; exit 0 ;;
         -v|--version)
             if [ "$#" -lt 2 ] || [ -z "$2" ]; then
                 echo "ERROR: --version requires a value (e.g. 2.1.15)" >&2
                 exit 1
             fi
-            REQUESTED_VERSION="$2"
-            shift 2
-            ;;
-        --version=*)
-            REQUESTED_VERSION="${1#*=}"
-            shift
-            ;;
-        --verify-cosign)
-            VERIFY_COSIGN="1"
-            shift
-            ;;
-        --no-verify-cosign)
-            VERIFY_COSIGN="0"
-            shift
-            ;;
-        *)
-            echo "ERROR: Unknown option '$1'. Run with --help for usage." >&2
-            exit 1
-            ;;
+            REQUESTED_VERSION="$2"; shift 2 ;;
+        --version=*) REQUESTED_VERSION="${1#*=}"; shift ;;
+        --verify-cosign) VERIFY_COSIGN="1"; shift ;;
+        --no-verify-cosign) VERIFY_COSIGN="0"; shift ;;
+        *) echo "ERROR: Unknown option '$1'. Run with --help for usage." >&2; exit 1 ;;
     esac
 done
 
@@ -83,26 +66,13 @@ validate_profile_path() {
         return 1
     fi
     case "$candidate" in
-        -*)
-            echo "ERROR: Refusing option-like shell profile path: $candidate" >&2
-            return 1
-            ;;
-        /*)
-            ;;
-        *)
-            echo "ERROR: Shell profile path must be absolute: $candidate" >&2
-            return 1
-            ;;
+        -*) echo "ERROR: Refusing option-like shell profile path: $candidate" >&2; return 1 ;;
+        /*) ;;
+        *) echo "ERROR: Shell profile path must be absolute: $candidate" >&2; return 1 ;;
     esac
     case "$candidate" in
-        */../*|*/..)
-            echo "ERROR: Refusing parent-traversal '..' in shell profile path: $candidate" >&2
-            return 1
-            ;;
-        */)
-            echo "ERROR: Refusing directory path as shell profile: $candidate" >&2
-            return 1
-            ;;
+        */../*|*/..) echo "ERROR: Refusing parent-traversal '..' in shell profile path: $candidate" >&2; return 1 ;;
+        */) echo "ERROR: Refusing directory path as shell profile: $candidate" >&2; return 1 ;;
     esac
     if (LC_ALL=C; [[ "$candidate" == *[[:cntrl:]]* ]]); then
         echo "ERROR: Refusing shell profile path containing control characters." >&2
@@ -179,24 +149,14 @@ resolve_shell_profile() {
 
     local resolved=""
     case "$login_shell" in
-        zsh)
-            resolved="$home_prefix/.zshrc"
-            ;;
-        bash)
-            resolved="$home_prefix/.bashrc"
-            ;;
+        zsh) resolved="$home_prefix/.zshrc" ;;
+        bash) resolved="$home_prefix/.bashrc" ;;
         "")
-            if [ -n "${ZSH_VERSION:-}" ]; then
-                resolved="$home_prefix/.zshrc"
-            elif [ -n "${BASH_VERSION:-}" ]; then
-                resolved="$home_prefix/.bashrc"
-            else
-                resolved="$home_prefix/.profile"
-            fi
-            ;;
-        *)
-            resolved="$home_prefix/.profile"
-            ;;
+            if [ -n "${ZSH_VERSION:-}" ]; then resolved="$home_prefix/.zshrc"
+            elif [ -n "${BASH_VERSION:-}" ]; then resolved="$home_prefix/.bashrc"
+            else resolved="$home_prefix/.profile"
+            fi ;;
+        *) resolved="$home_prefix/.profile" ;;
     esac
     validate_profile_path "$resolved" || return 1
     printf '%s\n' "$resolved"
@@ -212,14 +172,8 @@ if [ "$HOME" != "/" ]; then
 fi
 PROFILE_FILE="$(resolve_shell_profile)"
 validate_profile_path "$PROFILE_FILE"
-if [ -L "$PROFILE_FILE" ]; then
-    echo "ERROR: Refusing to modify symlinked shell profile: $PROFILE_FILE" >&2
-    exit 1
-fi
-if [ -e "$PROFILE_FILE" ] && [ ! -f "$PROFILE_FILE" ]; then
-    echo "ERROR: Refusing to modify non-regular shell profile: $PROFILE_FILE" >&2
-    exit 1
-fi
+if [ -L "$PROFILE_FILE" ]; then echo "ERROR: Refusing to modify symlinked shell profile: $PROFILE_FILE" >&2; exit 1; fi
+if [ -e "$PROFILE_FILE" ] && [ ! -f "$PROFILE_FILE" ]; then echo "ERROR: Refusing to modify non-regular shell profile: $PROFILE_FILE" >&2; exit 1; fi
 PROFILE_DIR="$(dirname -- "$PROFILE_FILE")"
 validate_profile_ancestors "$PROFILE_DIR"
 
@@ -261,12 +215,8 @@ native_frontdoor_asset_candidates() {
     local requested_flavor="${TENSOR_GREP_NATIVE_FRONTDOOR_FLAVOR:-${TG_NATIVE_FRONTDOOR_REQUESTED_FLAVOR:-cpu}}"
     requested_flavor="$(printf '%s' "$requested_flavor" | tr '[:upper:]' '[:lower:]')"
     case "$requested_flavor" in
-        nvidia|cuda)
-            printf '%s\n' nvidia cpu
-            ;;
-        cpu)
-            printf '%s\n' cpu
-            ;;
+        nvidia|cuda) printf '%s\n' nvidia cpu ;;
+        cpu) printf '%s\n' cpu ;;
         *)
             echo "      Unknown native front-door asset flavor '$requested_flavor'; using CPU asset." >&2
             printf '%s\n' cpu
@@ -1007,15 +957,8 @@ TG_NATIVE_FRONTDOOR_ASSET_NAME=""
 TG_NATIVE_FRONTDOOR_REQUESTED_FLAVOR="${TENSOR_GREP_NATIVE_FRONTDOOR_FLAVOR:-${TG_NATIVE_FRONTDOOR_REQUESTED_FLAVOR:-cpu}}"
 TG_NATIVE_FRONTDOOR_REQUESTED_FLAVOR="$(printf '%s' "$TG_NATIVE_FRONTDOOR_REQUESTED_FLAVOR" | tr '[:upper:]' '[:lower:]')"
 case "$TG_NATIVE_FRONTDOOR_REQUESTED_FLAVOR" in
-    nvidia|cuda)
-        TG_NATIVE_FRONTDOOR_REQUESTED_FLAVOR="nvidia"
-        ;;
-    cpu)
-        TG_NATIVE_FRONTDOOR_REQUESTED_FLAVOR="cpu"
-        ;;
-    *)
-        TG_NATIVE_FRONTDOOR_REQUESTED_FLAVOR="cpu"
-        ;;
+    nvidia|cuda) TG_NATIVE_FRONTDOOR_REQUESTED_FLAVOR="nvidia" ;;
+    *) TG_NATIVE_FRONTDOOR_REQUESTED_FLAVOR="cpu" ;;
 esac
 if [ -n "$INSTALLED_VERSION" ]; then
     NATIVE_CHECKSUMS_FILE="$STAGING_INSTALL_DIR/bin/CHECKSUMS.txt"
@@ -1027,41 +970,21 @@ if [ -n "$INSTALLED_VERSION" ]; then
     for NATIVE_FLAVOR in $(native_frontdoor_asset_candidates); do
         NATIVE_ASSET=""
         case "$(uname -s):$(uname -m):$NATIVE_FLAVOR" in
-            Linux:x86_64:nvidia|Linux:amd64:nvidia)
-                NATIVE_ASSET="tg-linux-amd64-nvidia"
-                ;;
-            Linux:x86_64:cpu|Linux:amd64:cpu)
-                NATIVE_ASSET="tg-linux-amd64-cpu"
-                ;;
-            Linux:aarch64:cpu|Linux:arm64:cpu)
-                NATIVE_ASSET="tg-linux-arm64-cpu"
-                ;;
-            Darwin:x86_64:cpu|Darwin:amd64:cpu)
-                NATIVE_ASSET="tg-macos-amd64-cpu"
-                ;;
-            Darwin:arm64:cpu|Darwin:aarch64:cpu)
-                NATIVE_ASSET="tg-macos-arm64-cpu"
-                ;;
-            Darwin:*:nvidia)
-                continue
-                ;;
-            *)
-                echo "      No release-native tg asset for $(uname -s)/$(uname -m); using Python front door."
-                ;;
+            Linux:x86_64:nvidia|Linux:amd64:nvidia) NATIVE_ASSET="tg-linux-amd64-nvidia" ;;
+            Linux:x86_64:cpu|Linux:amd64:cpu) NATIVE_ASSET="tg-linux-amd64-cpu" ;;
+            Linux:aarch64:cpu|Linux:arm64:cpu) NATIVE_ASSET="tg-linux-arm64-cpu" ;;
+            Darwin:x86_64:cpu|Darwin:amd64:cpu) NATIVE_ASSET="tg-macos-amd64-cpu" ;;
+            Darwin:arm64:cpu|Darwin:aarch64:cpu) NATIVE_ASSET="tg-macos-arm64-cpu" ;;
+            Darwin:*:nvidia) continue ;;
+            *) echo "      No release-native tg asset for $(uname -s)/$(uname -m); using Python front door." ;;
         esac
-        if [ -z "$NATIVE_ASSET" ]; then
-            continue
-        fi
+        [ -z "$NATIVE_ASSET" ] && continue
         NATIVE_URL="https://github.com/oimiragieo/tensor-grep/releases/download/v${INSTALLED_VERSION}/${NATIVE_ASSET}"
         echo "      Downloading native tg front door asset flavor ${NATIVE_FLAVOR}: $NATIVE_ASSET"
         if curl --proto '=https' --tlsv1.2 -fsSL "$NATIVE_URL" -o "$STAGING_NATIVE_BINARY.tmp"; then
             if ! _verify_native_asset "$STAGING_NATIVE_BINARY.tmp" "$NATIVE_CHECKSUMS_FILE" "$NATIVE_ASSET"; then
                 rm -f "$STAGING_NATIVE_BINARY.tmp"
-                if [ "$NATIVE_FLAVOR" = "nvidia" ]; then
-                    echo "      Falling back to CPU native tg front-door asset after NVIDIA checksum verification failed." >&2
-                    continue
-                fi
-                echo "      Native tg front-door checksum verification failed; using Python fallback." >&2
+                [ "$NATIVE_FLAVOR" = "nvidia" ] && echo "      Falling back to CPU native tg front-door asset after NVIDIA checksum verification failed." >&2 || echo "      Native tg front-door checksum verification failed; using Python fallback." >&2
                 continue
             fi
             if ! _verify_cosign_bundle "$STAGING_NATIVE_BINARY.tmp" "${NATIVE_URL}.sigstore.json" "$STAGING_NATIVE_BINARY.sigstore.json"; then
@@ -1070,11 +993,7 @@ if [ -n "$INSTALLED_VERSION" ]; then
                     echo "ERROR: Required Cosign Sigstore verification failed for $NATIVE_ASSET; aborting install." >&2
                     exit 1
                 fi
-                if [ "$NATIVE_FLAVOR" = "nvidia" ]; then
-                    echo "      Falling back to CPU native tg front-door asset after NVIDIA Cosign verification failed." >&2
-                    continue
-                fi
-                echo "      Native tg front-door Cosign verification failed; using Python fallback." >&2
+                [ "$NATIVE_FLAVOR" = "nvidia" ] && echo "      Falling back to CPU native tg front-door asset after NVIDIA Cosign verification failed." >&2 || echo "      Native tg front-door Cosign verification failed; using Python fallback." >&2
                 continue
             fi
             rm -f "$STAGING_NATIVE_BINARY.sigstore.json"
@@ -1087,18 +1006,12 @@ if [ -n "$INSTALLED_VERSION" ]; then
                 break
             else
                 rm -f "$STAGING_NATIVE_BINARY"
-                if [ "$NATIVE_FLAVOR" = "nvidia" ]; then
-                    echo "      Falling back to CPU native tg front-door asset after NVIDIA smoke test failed: $NATIVE_URL" >&2
-                    continue
-                fi
+                [ "$NATIVE_FLAVOR" = "nvidia" ] && { echo "      Falling back to CPU native tg front-door asset after NVIDIA smoke test failed: $NATIVE_URL" >&2; continue; }
                 echo "      Native tg front-door smoke test failed; using Python fallback." >&2
             fi
         else
             rm -f "$STAGING_NATIVE_BINARY.tmp"
-            if [ "$NATIVE_FLAVOR" = "nvidia" ]; then
-                echo "      Falling back to CPU native tg front-door asset after NVIDIA asset failed: $NATIVE_URL" >&2
-                continue
-            fi
+            [ "$NATIVE_FLAVOR" = "nvidia" ] && { echo "      Falling back to CPU native tg front-door asset after NVIDIA asset failed: $NATIVE_URL" >&2; continue; }
             echo "      Native tg front-door download failed; using Python fallback: $NATIVE_URL" >&2
         fi
     done
@@ -1182,14 +1095,8 @@ done
 PROFILE_FILE="$(resolve_shell_profile)"
 validate_profile_path "$PROFILE_FILE"
 
-if [ -L "$PROFILE_FILE" ]; then
-    echo "ERROR: Refusing to modify symlinked shell profile: $PROFILE_FILE" >&2
-    exit 1
-fi
-if [ -e "$PROFILE_FILE" ] && [ ! -f "$PROFILE_FILE" ]; then
-    echo "ERROR: Refusing to modify non-regular shell profile: $PROFILE_FILE" >&2
-    exit 1
-fi
+if [ -L "$PROFILE_FILE" ]; then echo "ERROR: Refusing to modify symlinked shell profile: $PROFILE_FILE" >&2; exit 1; fi
+if [ -e "$PROFILE_FILE" ] && [ ! -f "$PROFILE_FILE" ]; then echo "ERROR: Refusing to modify non-regular shell profile: $PROFILE_FILE" >&2; exit 1; fi
 
 PATH_EXPORT_LOCAL='export PATH="$HOME/.local/bin:$PATH"'
 PATH_EXPORT_BIN='export PATH="$HOME/bin:$PATH"'
@@ -1198,24 +1105,15 @@ PROFILE_DIR="$(dirname -- "$PROFILE_FILE")"
 validate_profile_ancestors "$PROFILE_DIR"
 
 PROFILE_PYTHON=""
-if [ -x "$INSTALL_DIR/.venv/bin/python" ]; then
-    PROFILE_PYTHON="$INSTALL_DIR/.venv/bin/python"
-elif command -v python3 >/dev/null 2>&1; then
-    PROFILE_PYTHON="$(command -v python3)"
-elif command -v python >/dev/null 2>&1; then
-    PROFILE_PYTHON="$(command -v python)"
-else
-    echo "ERROR: Python interpreter unavailable for safe profile update." >&2
-    exit 1
+if [ -x "$INSTALL_DIR/.venv/bin/python" ]; then PROFILE_PYTHON="$INSTALL_DIR/.venv/bin/python"
+elif command -v python3 >/dev/null 2>&1; then PROFILE_PYTHON="$(command -v python3)"
+elif command -v python >/dev/null 2>&1; then PROFILE_PYTHON="$(command -v python)"
+else echo "ERROR: Python interpreter unavailable for safe profile update." >&2; exit 1
 fi
 
 PROFILE_TARGET_FOR_PY="$PROFILE_FILE"
 case "$(uname -s)" in
-    MINGW*|MSYS*|CYGWIN*)
-        if command -v cygpath >/dev/null 2>&1; then
-            PROFILE_TARGET_FOR_PY="$(cygpath -w -- "$PROFILE_FILE")"
-        fi
-        ;;
+    MINGW*|MSYS*|CYGWIN*) command -v cygpath >/dev/null 2>&1 && PROFILE_TARGET_FOR_PY="$(cygpath -w -- "$PROFILE_FILE")" ;;
 esac
 
 PROFILE_UPDATE_OUT="$(
@@ -1241,23 +1139,155 @@ _SIMPLE_ALIAS_RE = re.compile(
 )
 
 
-def _render_updated(orig_text: str) -> tuple[str, bool]:
-    out_lines: list[str] = []
-    alias_updated = False
-    for line in orig_text.splitlines(keepends=True):
-        m = _SIMPLE_ALIAS_RE.match(line.rstrip("\r\n"))
-        if m:
-            out_lines.append(alias_cmd + line[m.end():])
-            alias_updated = True
-        elif re.match(r"^[ \t]*alias[ \t]+tg=", line):
-            out_lines.append(line)
-            alias_updated = False
+_DELIM_PART_RE = re.compile(r"\$'((?:\\.|[^'\\])*)'|'([^']*)'|\"((?:\\.|[^\"\\])*)\"|\\(.)")
+_ANSIC_ESC = {
+    "a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n",
+    "r": "\r", "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?",
+}
+_ANSIC_RE = re.compile(r"\\([abefnrtvE\\'\"?]|x([0-9a-fA-F]{1,2})|([0-7]{1,3}))")
+_SHELL_TOK_RE = re.compile(
+    r"(?P<ws>[ \t]+)|(?P<sep>[;&|(){}]+)|(?P<hs><<<+)"
+    r"|<<(?P<tabs>-?)[ \t]*(?P<delim>(?:\$'(?:\\.|[^'\\])*'|'[^']*'|\"(?:\\.|[^\"\\])*\"|\\.|[^ \t;&|<>()'\"\\])+)"
+    r"|(?P<redir>[<>])|\\(?P<esc>.)|\\(?P<cont>\Z)|(?P<cmt>#)|(?P<arith>\$\(\()|(?P<ansi>\$')|(?P<q>['\"`])"
+)
+_ARITH_TOK_RE = re.compile(r"\$\(\(|\\.?|[()]")
+_Q_END_RE = {'"': re.compile(r'\\.?|["`]'), "$'": re.compile(r"\\.?|'"), "`": re.compile(r"\\.?|`")}
+_CMD_KW = frozenset(("if", "then", "do", "else", "elif", "!"))
+
+
+def _unquote_delim(raw: str) -> str:
+    def _ansic(m: re.Match[str]) -> str:
+        return chr(int(m[2], 16)) if m[2] else chr(int(m[3], 8)) if m[3] else _ANSIC_ESC[m[1]]
+
+    def _part(m: re.Match[str]) -> str:
+        if m[1] is not None:
+            return _ANSIC_RE.sub(_ansic, m[1])
+        if m[2] is not None:
+            return m[2]
+        return re.sub(r'\\(["\\$`])', r"\1", m[3]) if m[3] is not None else m[4]
+
+    return _DELIM_PART_RE.sub(_part, raw)
+
+
+def _scan_shell_line(
+    body: str, stack: list[str | int], path_targets: tuple[str, ...]
+) -> tuple[list[str | int], bool, list[tuple[str, bool]], set[str]]:
+    cur, i, n, tok_start, cmd_start = list(stack), 0, len(body), True, True
+    heredocs: list[tuple[str, bool]] = []
+    found_paths: set[str] = set()
+    while i < n:
+        if cur and isinstance(cur[-1], int):
+            am = _ARITH_TOK_RE.search(body, i)
+            if am is None:
+                return cur, False, heredocs, found_paths
+            tok = am.group(0)
+            if tok == "\\":
+                return cur, True, heredocs, found_paths
+            i = am.end()
+            if tok == "$((":
+                cur.append(0)
+            elif tok == "(":
+                cur[-1] += 1
+            elif tok == ")":
+                if cur[-1] > 0:
+                    cur[-1] -= 1
+                elif body.startswith("))", am.start()):
+                    cur.pop()
+                    i, tok_start, cmd_start = am.start() + 2, False, False
+        elif cur and cur[-1] == "'":
+            end = body.find("'", i)
+            if end < 0:
+                return cur, False, heredocs, found_paths
+            cur.pop()
+            i, tok_start, cmd_start = end + 1, False, False
+        elif cur:
+            top = str(cur[-1])
+            for qm in _Q_END_RE[top].finditer(body, i):
+                tok = qm.group(0)
+                if tok == "\\":
+                    return cur, top in ('"', "`"), heredocs, found_paths
+                if tok.startswith("\\"):
+                    continue
+                if top == '"' and tok == "`":
+                    cur.append("`")
+                else:
+                    cur.pop()
+                i, tok_start, cmd_start = qm.end(), False, False
+                break
+            else:
+                return cur, False, heredocs, found_paths
         else:
+            if cmd_start:
+                for pl in path_targets:
+                    if pl and body.startswith(pl, i) and (i + len(pl) == n or body[i + len(pl)] in " \t;&|)#"):
+                        found_paths.add(pl)
+            m = _SHELL_TOK_RE.search(body, i)
+            if m is None:
+                return cur, False, heredocs, found_paths
+            if m.start() > i:
+                tok_start = False
+                cmd_start = cmd_start and (body[i : m.start()] in _CMD_KW)
+            i, g = m.end(), m.lastgroup
+            if g == "ws":
+                tok_start = True
+            elif g == "sep":
+                tok_start, cmd_start = True, True
+            elif g in ("redir", "hs"):
+                tok_start, cmd_start = True, False
+            elif g == "cont":
+                return cur, True, heredocs, found_paths
+            elif g == "cmt":
+                if tok_start:
+                    return cur, False, heredocs, found_paths
+                cmd_start = False
+            elif g == "esc":
+                tok_start, cmd_start = False, False
+            elif g == "arith":
+                cur.append(0)
+                tok_start, cmd_start = False, False
+            elif g in ("ansi", "q"):
+                cur.append(m.group(g))
+                tok_start, cmd_start = False, False
+            elif g == "delim":
+                heredocs.append((_unquote_delim(m.group(g)), bool(m.group("tabs"))))
+                tok_start, cmd_start = True, False
+    return cur, False, heredocs, found_paths
+
+
+def _render_updated(orig_text: str) -> tuple[str, bool]:
+    out_lines, pending, found_paths = [], [], set()
+    alias_updated, continued, cont_buf = False, False, ""
+    stack: list[str | int] = []
+    buf_stack: list[str | int] = []
+    path_targets = (path_local, path_bin)
+    for line in orig_text.splitlines(keepends=True):
+        body = line.rstrip("\r\n")
+        if pending and not stack and not continued:
+            delim, strip_tabs = pending[0]
+            if (body.lstrip("\t") if strip_tabs else body) == delim:
+                pending.pop(0)
             out_lines.append(line)
+            continue
+        out_line = line
+        if not stack and not continued:
+            m = _SIMPLE_ALIAS_RE.match(body)
+            if m:
+                out_line, alias_updated = alias_cmd + line[m.end():], True
+            elif re.match(r"^[ \t]*alias[ \t]+tg=", line):
+                alias_updated = False
+        out_lines.append(out_line)
+        buf = cont_buf + body
+        cur, continued, new_hd, new_paths = _scan_shell_line(buf, buf_stack, path_targets)
+        if continued:
+            cont_buf, stack = buf[:-1], cur
+        else:
+            pending.extend(new_hd)
+            found_paths.update(new_paths)
+            cont_buf, stack, buf_stack = "", cur, cur
     base_text = "".join(out_lines)
     updated = base_text if alias_updated else f"{base_text}\n# Tensor-Grep Alias\n{alias_cmd}\n"
-    for path_line in (path_local, path_bin):
-        if path_line not in updated:
+    for path_line in path_targets:
+        if path_line not in found_paths:
             updated += ("" if not updated or updated.endswith("\n") else "\n") + f"{path_line}\n"
     return updated, alias_updated
 
@@ -1318,34 +1348,15 @@ def _write_temp_and_replace_posix(profile_path: str) -> bool:
         updated, alias_updated = _render_updated(orig_text)
         payload = updated.encode("utf-8", errors="surrogateescape")
 
-        tmp_name = ""
-        tmp_fd = -1
-        for _ in range(16):
-            candidate = f".tg-profile.{os.getpid()}.{secrets.token_hex(6)}"
-            try:
-                tmp_fd = os.open(
-                    candidate,
-                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow,
-                    0o666 if orig_mode is None else orig_mode,
-                    dir_fd=cur_fd,
-                )
-                tmp_name = candidate
-                break
-            except FileExistsError:
-                continue
-        if tmp_fd < 0:
-            raise RuntimeError("Failed to allocate unique temporary profile file")
+        tmp_name, tmp_fd = _open_unique_tmp(
+            "", os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow,
+            0o666 if orig_mode is None else orig_mode, cur_fd,
+        )
 
         try:
             if orig_mode is not None and hasattr(os, "fchmod"):
                 os.fchmod(tmp_fd, orig_mode)
-            view = memoryview(payload)
-            written = 0
-            while written < len(view):
-                written += os.write(tmp_fd, view[written:])
-            os.fsync(tmp_fd)
-            os.close(tmp_fd)
-            tmp_fd = -1
+            tmp_fd = _write_fd_all(tmp_fd, payload)
 
             try:
                 leaf_st = os.lstat(profile_name, dir_fd=cur_fd)
@@ -1363,17 +1374,37 @@ def _write_temp_and_replace_posix(profile_path: str) -> bool:
             os.replace(tmp_name, profile_name, src_dir_fd=cur_fd, dst_dir_fd=cur_fd)
             tmp_name = ""
         finally:
-            if tmp_fd >= 0:
-                os.close(tmp_fd)
+            if tmp_fd >= 0: os.close(tmp_fd)
             if tmp_name:
-                try:
-                    os.unlink(tmp_name, dir_fd=cur_fd)
-                except FileNotFoundError:
-                    pass
+                try: os.unlink(tmp_name, dir_fd=cur_fd)
+                except FileNotFoundError: pass
         return alias_updated
     finally:
-        if cur_fd >= 0:
-            os.close(cur_fd)
+        if cur_fd >= 0: os.close(cur_fd)
+
+
+def _open_unique_tmp(
+    parent_dir: str, flags: int, mode: int, dir_fd: int | None = None
+) -> tuple[str, int]:
+    for _ in range(16):
+        name = f".tg-profile.{os.getpid()}.{secrets.token_hex(6)}"
+        cand = name if dir_fd is not None else os.path.join(parent_dir, name)
+        try:
+            fd = os.open(cand, flags, mode, dir_fd=dir_fd) if dir_fd is not None else os.open(cand, flags, mode)
+            return cand, fd
+        except FileExistsError:
+            continue
+    raise RuntimeError("Failed to allocate unique temporary profile file")
+
+
+def _write_fd_all(fd: int, payload: bytes) -> int:
+    view = memoryview(payload)
+    written = 0
+    while written < len(view):
+        written += os.write(fd, view[written:])
+    os.fsync(fd)
+    os.close(fd)
+    return -1
 
 
 def _write_temp_and_replace_fallback(native_path: str) -> bool:
@@ -1409,56 +1440,30 @@ def _write_temp_and_replace_fallback(native_path: str) -> bool:
     updated, alias_updated = _render_updated(orig_text)
     payload = updated.encode("utf-8", errors="surrogateescape")
 
-    tmp_path = ""
-    tmp_fd = -1
-    for _ in range(16):
-        candidate = os.path.join(parent_dir, f".tg-profile.{os.getpid()}.{secrets.token_hex(6)}")
-        try:
-            tmp_fd = os.open(
-                candidate,
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-                0o666 if orig_mode is None else orig_mode,
-            )
-            tmp_path = candidate
-            break
-        except FileExistsError:
-            continue
-    if tmp_fd < 0:
-        raise RuntimeError("Failed to allocate unique temporary profile file")
+    tmp_path, tmp_fd = _open_unique_tmp(
+        parent_dir, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666 if orig_mode is None else orig_mode
+    )
 
     try:
-        view = memoryview(payload)
-        written = 0
-        while written < len(view):
-            written += os.write(tmp_fd, view[written:])
-        os.fsync(tmp_fd)
-        os.close(tmp_fd)
-        tmp_fd = -1
+        tmp_fd = _write_fd_all(tmp_fd, payload)
         if orig_mode is not None:
             os.chmod(tmp_path, orig_mode)
         os.replace(tmp_path, native_path)
         tmp_path = ""
     finally:
-        if tmp_fd >= 0:
-            os.close(tmp_fd)
+        if tmp_fd >= 0: os.close(tmp_fd)
         if tmp_path:
-            try:
-                os.unlink(tmp_path)
-            except FileNotFoundError:
-                pass
+            try: os.unlink(tmp_path)
+            except FileNotFoundError: pass
     return alias_updated
 
 
 supports_dir_fd = getattr(os, "supports_dir_fd", set())
-if (
-    os.name != "nt"
-    and hasattr(os, "O_NOFOLLOW")
-    and os.open in supports_dir_fd
+use_posix = (
+    os.name != "nt" and hasattr(os, "O_NOFOLLOW") and os.open in supports_dir_fd
     and (os.rename in supports_dir_fd or os.replace in supports_dir_fd)
-):
-    updated_flag = _write_temp_and_replace_posix(target_path)
-else:
-    updated_flag = _write_temp_and_replace_fallback(target_path)
+)
+updated_flag = _write_temp_and_replace_posix(target_path) if use_posix else _write_temp_and_replace_fallback(target_path)
 print(f"{1 if updated_flag else 0}\n{tg_bin_quoted}")
 TG_PROFILE_PY
 )"
