@@ -93,6 +93,7 @@ from tensor_grep.cli.runtime_paths import resolve_ripgrep_binary as resolve_ripg
 from tensor_grep.cli.runtime_paths import (
     translate_path_for_windows_binary as translate_path_for_windows_binary,
 )
+from tensor_grep.core.case_semantics import effective_ignore_case
 from tensor_grep.core.observability import nvtx_range
 from tensor_grep.core.result import is_context_match
 from tensor_grep.io.scan_limits import (
@@ -373,17 +374,14 @@ def _execute_search_command(
             # matches nothing; never feed `[]` to `_combine_multi_patterns` (which yields `(?:)`).
             empty_pattern_file_short_circuit = True
         else:
-            if (
-                config.fixed_strings
-                and config.smart_case
-                and not (config.ignore_case or config.case_sensitive)
-            ):
-                # Resolve literal smart-case before escaping into an alternation introduces `\`.
-                all_lower = all(not any(ch.isupper() for ch in p) for p in raw_patterns)
+            if config.fixed_strings:
+                # Resolve literal case semantics via case_semantics before escaping into an
+                # alternation introduces `\` (which would trigger smart_case_needs_rg later).
+                resolved_ignore_case = all(effective_ignore_case(config, p) for p in raw_patterns)
                 config = dataclasses.replace(
                     config,
-                    ignore_case=all_lower,
-                    case_sensitive=not all_lower,
+                    ignore_case=resolved_ignore_case,
+                    case_sensitive=not resolved_ignore_case,
                     smart_case=False,
                 )
             pattern = _combine_multi_patterns(raw_patterns, fixed_strings=config.fixed_strings)

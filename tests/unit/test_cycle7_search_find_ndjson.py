@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -23,6 +25,39 @@ def _stub_dense_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
         "tensor_grep.core.retrieval_dense.dense_available",
         lambda: (False, "semantic ranking unavailable: test stub"),
     )
+
+
+def _disable_native_tg(monkeypatch: pytest.MonkeyPatch) -> None:
+    import tensor_grep.cli.main as cli_main_mod
+    import tensor_grep.cli.routers.search_exec as search_exec_mod
+    import tensor_grep.cli.runtime_paths as runtime_paths_mod
+
+    runtime_paths_mod.resolve_native_tg_binary.cache_clear()
+    monkeypatch.setattr(runtime_paths_mod, "resolve_native_tg_binary", lambda: None)
+    monkeypatch.setattr(search_exec_mod, "resolve_native_tg_binary", lambda: None)
+    monkeypatch.setattr(cli_main_mod, "resolve_native_tg_binary", lambda: None)
+    monkeypatch.setenv("TG_REEXEC_GUARD", "1")
+    monkeypatch.setenv("TG_DISABLE_NATIVE_TG", "1")
+
+
+def _stub_rg_count_backend(
+    monkeypatch: pytest.MonkeyPatch,
+    responder: Callable[[list[str]], tuple[int, bytes]],
+) -> None:
+    from tensor_grep.backends.ripgrep_backend import RipgrepBackend
+
+    monkeypatch.setattr(RipgrepBackend, "is_available", lambda _self: True)
+    monkeypatch.setattr(RipgrepBackend, "_get_binary_name", lambda _self: "rg")
+
+    def _fake_run_subprocess(
+        cmd: list[str], **_kwargs: object
+    ) -> subprocess.CompletedProcess[bytes]:
+        returncode, stdout = responder(cmd)
+        return subprocess.CompletedProcess(
+            args=cmd, returncode=returncode, stdout=stdout, stderr=b""
+        )
+
+    monkeypatch.setattr("tensor_grep.backends.ripgrep_backend.run_subprocess", _fake_run_subprocess)
 
 
 def _deny_file_open(monkeypatch: pytest.MonkeyPatch, denied_files: set[Path]) -> None:
@@ -212,7 +247,7 @@ def test_c7_03_find_oversized_binary_file_is_benign_skip_unlike_oversized_text(
 def test_c7_04_multi_fixed_strings_preserve_literal_semantics(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("TG_DISABLE_NATIVE_TG", "1")
+    _disable_native_tg(monkeypatch)
     corpus = tmp_path / "corpus.txt"
     corpus.write_text(
         "alpha.beta\nalphaXbeta\narray[0]\nplain\n",
@@ -255,7 +290,7 @@ def test_c7_04_multi_fixed_strings_preserve_literal_semantics(
 def test_c7_04_multi_fixed_strings_cpu_and_smart_case_control(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("TG_DISABLE_NATIVE_TG", "1")
+    _disable_native_tg(monkeypatch)
     smart = tmp_path / "smart.txt"
     smart.write_text("FOO.BAR\nfoo.bar\nfooXbar\nBAZ\n", encoding="utf-8", newline="\n")
 
@@ -277,29 +312,54 @@ def test_c7_04_multi_fixed_strings_cpu_and_smart_case_control(
     assert upper_payload["total_matches"] == 0
 
 
-def test_c7_04_pipeline_guards_rust_count_and_stringzilla_on_multi_pattern() -> None:
+def test_c7_04_pipeline_guards_rust_count_and_stringzilla_on_multi_pattern(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensor_grep.backends.ripgrep_backend import RipgrepBackend
+
     count_cfg = SearchConfig(
         query_pattern=".",
         regexp=[".", "qQQQQQ"],
         fixed_strings=True,
         count=True,
     )
-    count_pipeline = Pipeline(config=count_cfg)
-    assert type(count_pipeline.get_backend()).__name__ != "RustCoreBackend"
-
     fixed_cfg = SearchConfig(
         query_pattern=".",
         regexp=[".", "qQQQQQ"],
         fixed_strings=True,
     )
-    fixed_pipeline = Pipeline(config=fixed_cfg)
-    assert type(fixed_pipeline.get_backend()).__name__ != "StringZillaBackend"
+
+    monkeypatch.setattr(RipgrepBackend, "is_available", lambda _self: True)
+    count_pipeline_rg = Pipeline(config=count_cfg)
+    assert count_pipeline_rg.selected_backend_reason != "count_rust_fast_path"
+    assert type(count_pipeline_rg.get_backend()).__name__ != "RustCoreBackend"
+
+    fixed_pipeline_rg = Pipeline(config=fixed_cfg)
+    assert fixed_pipeline_rg.selected_backend_reason != "fixed_strings_stringzilla_fast_path"
+    assert type(fixed_pipeline_rg.get_backend()).__name__ != "StringZillaBackend"
+
+    monkeypatch.setattr(RipgrepBackend, "is_available", lambda _self: False)
+    count_pipeline_no_rg = Pipeline(config=count_cfg)
+    assert count_pipeline_no_rg.selected_backend_reason != "count_rust_fast_path"
+
+    fixed_pipeline_no_rg = Pipeline(config=fixed_cfg)
+    assert fixed_pipeline_no_rg.selected_backend_reason != "fixed_strings_stringzilla_fast_path"
+    assert type(fixed_pipeline_no_rg.get_backend()).__name__ != "StringZillaBackend"
+
+    _disable_native_tg(monkeypatch)
+    corpus = tmp_path / "corpus.txt"
+    corpus.write_text("alpha.beta\nalphaXbeta\n", encoding="utf-8", newline="\n")
+    no_rg_count = CliRunner().invoke(
+        app, ["search", "--json", "-c", "-F", "-e", ".", "-e", "qQQQQQ", str(corpus)]
+    )
+    assert no_rg_count.exit_code == 0, no_rg_count.output
+    assert json.loads(no_rg_count.stdout)["total_matches"] == 1
 
 
 def test_c7_04_negative_control_without_fixed_strings_invalid_regex_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("TG_DISABLE_NATIVE_TG", "1")
+    _disable_native_tg(monkeypatch)
     corpus = tmp_path / "corpus.txt"
     corpus.write_text("array[0]\n", encoding="utf-8", newline="\n")
 
@@ -313,7 +373,7 @@ def test_c7_04_negative_control_without_fixed_strings_invalid_regex_fails(
 def test_c7_04_empty_pattern_file_non_rg_returns_zero_matches_not_match_all(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("TG_DISABLE_NATIVE_TG", "1")
+    _disable_native_tg(monkeypatch)
     corpus = tmp_path / "corpus.txt"
     corpus.write_text("alpha\nbeta\n", encoding="utf-8", newline="\n")
     empty_pats = tmp_path / "empty_pats.txt"
@@ -357,7 +417,7 @@ def test_c7_04_ripgrep_vs_non_rg_receives_raw_fixed_strings_or_deferred_combined
 ) -> None:
     from tensor_grep.backends.ripgrep_backend import RipgrepBackend
 
-    monkeypatch.setenv("TG_DISABLE_NATIVE_TG", "1")
+    _disable_native_tg(monkeypatch)
     corpus = tmp_path / "corpus.txt"
     corpus.write_text("a.b\n", encoding="utf-8", newline="\n")
 
@@ -373,6 +433,8 @@ def test_c7_04_ripgrep_vs_non_rg_receives_raw_fixed_strings_or_deferred_combined
         rg_calls.append((file_path, pattern, config, cmd))
         return SearchResult(matches=[], total_matches=0, total_files=0)
 
+    monkeypatch.setattr(RipgrepBackend, "is_available", lambda _self: True)
+    monkeypatch.setattr(RipgrepBackend, "_get_binary_name", lambda _self: "rg")
     monkeypatch.setattr(RipgrepBackend, "search", _fake_rg_search)
     CliRunner().invoke(app, ["search", "--json", "-F", "-e", ".", "-e", "qQQQQQ", str(corpus)])
     assert len(rg_calls) == 1
@@ -415,9 +477,20 @@ def test_c7_04_ripgrep_vs_non_rg_receives_raw_fixed_strings_or_deferred_combined
 def test_c7_05_count_matches_and_count_with_only_matching_preserve_totals(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("TG_DISABLE_NATIVE_TG", "1")
+    from tensor_grep.backends.ripgrep_backend import RipgrepBackend
+
+    _disable_native_tg(monkeypatch)
     target = tmp_path / "counts.txt"
     target.write_text("the cat and the dog\nthe end\n", encoding="utf-8", newline="\n")
+    if not RipgrepBackend().is_available():
+        _stub_rg_count_backend(
+            monkeypatch,
+            lambda cmd: (
+                (0, f"{target}:3\n".encode())
+                if "-o" in cmd and ("--count-matches" in cmd or "-c" in cmd)
+                else (1, b"")
+            ),
+        )
 
     cm_res = CliRunner().invoke(
         app, ["search", "--json", "-H", "--count-matches", "-o", "the", str(target)]
@@ -442,9 +515,13 @@ def test_c7_05_count_matches_and_count_with_only_matching_preserve_totals(
 def test_c7_05_negative_control_count_matches_only_matching_no_match_exits_1(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("TG_DISABLE_NATIVE_TG", "1")
+    from tensor_grep.backends.ripgrep_backend import RipgrepBackend
+
+    _disable_native_tg(monkeypatch)
     target = tmp_path / "counts.txt"
     target.write_text("the cat\n", encoding="utf-8", newline="\n")
+    if not RipgrepBackend().is_available():
+        _stub_rg_count_backend(monkeypatch, lambda _cmd: (1, b""))
 
     res = CliRunner().invoke(
         app, ["search", "--json", "-H", "--count-matches", "-o", "ZZZ_ABSENT", str(target)]
@@ -464,7 +541,7 @@ def test_c7_05_negative_control_count_matches_only_matching_no_match_exits_1(
 def test_c7_11_search_ndjson_defaulted_path_zero_match_discloses(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("TG_DISABLE_NATIVE_TG", "1")
+    _disable_native_tg(monkeypatch)
     (tmp_path / "a.py").write_text("hello = 1\n", encoding="utf-8", newline="\n")
     monkeypatch.chdir(tmp_path)
 
@@ -499,7 +576,7 @@ def test_c7_11_find_ndjson_incomplete_empty_discloses_exit_2(
 def test_c7_11_negative_control_explicit_path_clean_zero_match_ndjson_stays_silent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("TG_DISABLE_NATIVE_TG", "1")
+    _disable_native_tg(monkeypatch)
     (tmp_path / "a.py").write_text("hello = 1\n", encoding="utf-8", newline="\n")
 
     res = CliRunner().invoke(
@@ -525,9 +602,20 @@ def test_c7_11_negative_control_explicit_path_clean_zero_match_ndjson_stays_sile
 def test_c7_12_ndjson_count_emits_summary_across_backends(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("TG_DISABLE_NATIVE_TG", "1")
+    from tensor_grep.backends.ripgrep_backend import RipgrepBackend
+
+    _disable_native_tg(monkeypatch)
     target = tmp_path / "c.txt"
     target.write_text("the alpha the\nthe beta\n", encoding="utf-8", newline="\n")
+    if not RipgrepBackend().is_available():
+        _stub_rg_count_backend(
+            monkeypatch,
+            lambda cmd: (
+                (0, f"{target}:3\n".encode())
+                if "--count-matches" in cmd
+                else (0, f"{target}:2\n".encode())
+            ),
+        )
 
     rg_c = CliRunner().invoke(app, ["search", "--ndjson", "-H", "-c", "the", str(target)])
     assert rg_c.exit_code == 0, rg_c.output
@@ -598,7 +686,7 @@ def test_c7_12_ndjson_count_emits_summary_across_backends(
 def test_c7_12_ndjson_zero_match_count_emits_zero_summary(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("TG_DISABLE_NATIVE_TG", "1")
+    _disable_native_tg(monkeypatch)
     target = tmp_path / "c.txt"
     target.write_text("the alpha\n", encoding="utf-8", newline="\n")
 
