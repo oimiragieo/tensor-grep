@@ -392,26 +392,61 @@ def _gpu_runtime_error(requested_ids: Sequence[int], exc: Exception) -> str:
     return f"GPU search failed for requested GPU device IDs {requested_text}: {exc}\n"
 
 
+def _format_only_matching_span(found: re.Match[str], config: Any) -> str:
+    if config.replace_str is None:
+        return found.group(0)
+    if config.fixed_strings and "$" not in config.replace_str:
+        return str(config.replace_str)
+    from tensor_grep.cli import rg_replacement as _rg_replacement
+
+    return _rg_replacement.expand_ripgrep_replacement(config.replace_str, found)
+
+
 def _extract_only_matching_spans(match: Any, pattern: str, config: Any) -> list[Any]:
     from dataclasses import replace
 
-    from tensor_grep.cli import rg_replacement as _rg_replacement
-    from tensor_grep.cli.rg_post_process import _regex
+    from tensor_grep.cli.rg_post_process import _regex, iter_rust_regex_matches
 
     compiled = _regex(pattern, config)
-    extracted: list[Any] = []
-    for found in compiled.finditer(match.text):
-        raw_span = found.group(0)
-        if not raw_span:
-            continue
-        if config.replace_str is not None:
-            if config.fixed_strings and "$" not in config.replace_str:
-                span_text = config.replace_str
-            else:
-                span_text = _rg_replacement.expand_ripgrep_replacement(config.replace_str, found)
-        else:
-            span_text = raw_span
-        extracted.append(replace(match, text=span_text))
+    return [
+        replace(match, text=_format_only_matching_span(found, config))
+        for found in iter_rust_regex_matches(compiled, match.text)
+    ]
+
+
+def _extract_multi_pattern_only_matching_spans(
+    match: Any,
+    search_patterns: list[str],
+    combined_regex: re.Pattern[str],
+    compiled_patterns: list[re.Pattern[str]],
+    config: Any,
+    pid: int | None,
+) -> list[tuple[Any, int | None, str | None]]:
+    from dataclasses import replace
+
+    from tensor_grep.cli.rg_post_process import iter_rust_regex_matches
+
+    extracted: list[tuple[Any, int | None, str | None]] = []
+    for found in iter_rust_regex_matches(combined_regex, match.text):
+        span_text = _format_only_matching_span(found, config)
+        out_pid: int | None = None
+        out_ptext: str | None = None
+        if pid is not None:
+            start, end = found.span()
+            for cand_idx, cand_re in enumerate(compiled_patterns):
+                pm = cand_re.match(match.text, start)
+                if pm is not None and pm.end() == end:
+                    out_pid = cand_idx
+                    out_ptext = search_patterns[cand_idx]
+                    break
+            if out_pid is None:
+                for cand_idx, cand_re in enumerate(compiled_patterns):
+                    pm = cand_re.search(match.text, start, end)
+                    if pm is not None and pm.start() == start and pm.end() == end:
+                        out_pid = cand_idx
+                        out_ptext = search_patterns[cand_idx]
+                        break
+        extracted.append((replace(match, text=span_text), out_pid, out_ptext))
     return extracted
 
 
@@ -447,9 +482,19 @@ def _post_process_gpu_matches(
     search_patterns: list[str],
     config: Any,
     pattern_attribution: list[tuple[int | None, str | None]] | None = None,
+    *,
+    per_pattern_spans: dict[tuple[int, int], set[tuple[int, int]]] | None = None,
 ) -> list[tuple[Any, int | None, str | None]]:
     from tensor_grep.cli.error_handling import _combine_multi_patterns
-    from tensor_grep.cli.rg_post_process import _regex, post_process_matches
+    from tensor_grep.cli.rg_post_process import (
+        _regex,
+        apply_rg_submatches_to_match,
+        attribute_rg_submatch_pattern,
+        lookup_rg_match_submatches,
+        needs_rg_span_extraction,
+        post_process_matches,
+    )
+    from tensor_grep.core.case_semantics import effective_ignore_case, smart_case_is_exact
 
     if not matches:
         return []
@@ -462,11 +507,30 @@ def _post_process_gpu_matches(
             for m, (pid, ptext) in zip(matches, pattern_attribution, strict=True)
         ]
 
+    needs_rg = needs_rg_span_extraction(matches, search_patterns, config)
+    rg_file_cache: dict[str, dict[int, tuple[bytes, tuple[dict[str, Any], ...]]]] = {}
+
     if len(search_patterns) == 1:
         out_single: list[tuple[Any, int | None, str | None]] = []
+        literal_replace = config.replace_str is None or (
+            config.fixed_strings and "$" not in config.replace_str
+        )
         for match in matches:
-            if _is_context_match(match):
+            if _is_context_match(match) or getattr(match, "rg_kind", None) is not None:
                 out_single.append((match, None, None))
+            elif needs_rg:
+                match_subs = getattr(match, "submatches", None)
+                if match_subs and literal_replace and "\ufffd" not in match.text:
+                    for pm in apply_rg_submatches_to_match(match, match_subs, config):
+                        out_single.append((pm, None, None))
+                else:
+                    raw_line_bytes, subs = lookup_rg_match_submatches(
+                        match, search_patterns, config, rg_file_cache
+                    )
+                    for pm in apply_rg_submatches_to_match(
+                        match, subs, config, raw_line_bytes=raw_line_bytes
+                    ):
+                        out_single.append((pm, None, None))
             elif config.only_matching:
                 for pm in _extract_only_matching_spans(match, search_patterns[0], config):
                     out_single.append((pm, None, None))
@@ -478,29 +542,86 @@ def _post_process_gpu_matches(
     import dataclasses
 
     combined = _combine_multi_patterns(search_patterns, fixed_strings=config.fixed_strings)
-    post_cfg = dataclasses.replace(config, fixed_strings=False)
+    # Resolve smart-case on the original patterns before _combine_multi_patterns introduces "(?".
+    all_exact = all(smart_case_is_exact(config, pat) for pat in search_patterns)
+    case_flags = {effective_ignore_case(config, pat, strict=False) for pat in search_patterns}
+    if all_exact and len(case_flags) == 1:
+        resolved_ignore = next(iter(case_flags))
+        post_cfg = dataclasses.replace(
+            config, fixed_strings=False, ignore_case=resolved_ignore, smart_case=False
+        )
+    elif all_exact and len(case_flags) > 1:
+        post_cfg = dataclasses.replace(
+            config, fixed_strings=False, ignore_case=False, smart_case=False
+        )
+    else:
+        post_cfg = dataclasses.replace(config, fixed_strings=False)
+
+    combined_regex = _regex(combined, post_cfg) if (config.only_matching and not needs_rg) else None
     compiled_patterns = (
-        [_regex(p, config) for p in search_patterns] if config.only_matching else None
+        [
+            _regex(_combine_multi_patterns([p], fixed_strings=config.fixed_strings), post_cfg)
+            for p in search_patterns
+        ]
+        if config.only_matching
+        else None
     )
     out: list[tuple[Any, int | None, str | None]] = []
+    lazy_rg_pattern_subs: dict[int, dict[int, tuple[bytes, tuple[dict[str, Any], ...]]]] = {}
+    exact_span_cache: dict[tuple[int, int, int, int], bool] = {}
+    resolved_per_pattern_spans = per_pattern_spans or {}
     for idx, match in enumerate(matches):
         if _is_context_match(match):
             out.append((match, None, None))
             continue
         pid, ptext = pattern_attribution[idx] if pattern_attribution is not None else (None, None)
-        if config.only_matching:
-            processed = _extract_only_matching_spans(match, combined, post_cfg)
+        if getattr(match, "rg_kind", None) is not None:
+            out.append((match, pid, ptext))
+            continue
+        if needs_rg:
+            raw_line_bytes, subs = lookup_rg_match_submatches(
+                match, search_patterns, config, rg_file_cache
+            )
+            if not config.only_matching:
+                for pm in apply_rg_submatches_to_match(
+                    match, subs, config, raw_line_bytes=raw_line_bytes
+                ):
+                    out.append((pm, pid, ptext))
+            else:
+                assert compiled_patterns is not None
+                for sub in subs:
+                    span_match = apply_rg_submatches_to_match(
+                        match, [sub], config, raw_line_bytes=raw_line_bytes
+                    )[0]
+                    if pid is not None:
+                        out_pid, out_ptext = attribute_rg_submatch_pattern(
+                            match,
+                            raw_line_bytes,
+                            sub,
+                            search_patterns,
+                            compiled_patterns,
+                            config,
+                            per_pattern_spans=resolved_per_pattern_spans,
+                            lazy_rg_pattern_subs=lazy_rg_pattern_subs,
+                            exact_span_cache=exact_span_cache,
+                        )
+                    else:
+                        out_pid, out_ptext = None, None
+                    out.append((span_match, out_pid, out_ptext))
+        elif combined_regex is not None and compiled_patterns is not None:
+            out.extend(
+                _extract_multi_pattern_only_matching_spans(
+                    match,
+                    search_patterns,
+                    combined_regex,
+                    compiled_patterns,
+                    post_cfg,
+                    pid,
+                )
+            )
         else:
-            processed = post_process_matches([match], combined, post_cfg, False)
-        for pm in processed:
-            out_pid, out_ptext = pid, ptext
-            if compiled_patterns is not None and pid is not None and config.replace_str is None:
-                for cand_idx, cand_re in enumerate(compiled_patterns):
-                    if cand_re.fullmatch(pm.text):
-                        out_pid = cand_idx
-                        out_ptext = search_patterns[cand_idx]
-                        break
-            out.append((pm, out_pid, out_ptext))
+            for pm in post_process_matches([match], combined, post_cfg, False):
+                out.append((pm, pid, ptext))
     return out
 
 
@@ -555,11 +676,21 @@ def _collect_gpu_file_entries(
     from tensor_grep.core.result import MatchLine, merge_runtime_routing, split_source_lines
 
     if len(search_patterns) == 1:
-        result = backend.search(current_file, search_patterns[0], config=config)
+        line_cfg = dataclasses.replace(
+            config,
+            only_matching=False,
+            replace_str=None,
+            count=False,
+            count_matches=False,
+        )
+        result = backend.search(current_file, search_patterns[0], config=line_cfg)
         merge_runtime_routing(all_results, result)
         if config.max_count is not None and config.max_count <= 0:
             return [], 0
-        kept = list(result.matches)
+        kept = [
+            dataclasses.replace(m, rg_kind=None) if getattr(m, "rg_kind", None) == "match" else m
+            for m in result.matches
+        ]
         line_match_count = sum(1 for m in kept if not _is_context_match(m))
         return _post_process_gpu_matches(kept, search_patterns, config), line_match_count
 
@@ -572,6 +703,11 @@ def _collect_gpu_file_entries(
             context=None,
             before_context=None,
             after_context=None,
+            only_matching=False,
+            replace_str=None,
+            count=False,
+            count_matches=False,
+            regexp=None,
         )
         for current_pattern in search_patterns:
             sub_cfg = dataclasses.replace(sub_base, query_pattern=current_pattern)
@@ -629,9 +765,18 @@ def _collect_gpu_file_entries(
                 ))
         return ordered_invert, line_match_count
 
-    sub_base = dataclasses.replace(config, max_count=None)
+    sub_base = dataclasses.replace(
+        config,
+        max_count=None,
+        only_matching=False,
+        replace_str=None,
+        count=False,
+        count_matches=False,
+        regexp=None,
+    )
     match_winners: dict[int, tuple[MatchLine, int, str]] = {}
     context_rows: dict[int, MatchLine] = {}
+    per_pattern_spans: dict[tuple[int, int], set[tuple[int, int]]] = {}
     for pattern_id, current_pattern in enumerate(search_patterns):
         sub_cfg = dataclasses.replace(sub_base, query_pattern=current_pattern)
         result = backend.search(current_file, current_pattern, config=sub_cfg)
@@ -641,11 +786,27 @@ def _collect_gpu_file_entries(
                 if match.line_number not in context_rows:
                     context_rows[match.line_number] = match
             else:
-                if match.line_number not in match_winners:
-                    match_winners[match.line_number] = (match, pattern_id, current_pattern)
-                if match.line_number not in context_rows:
-                    context_rows[match.line_number] = dataclasses.replace(
-                        match, citation_matched=False
+                normalized_match = (
+                    dataclasses.replace(match, rg_kind=None)
+                    if getattr(match, "rg_kind", None) == "match"
+                    else match
+                )
+                if getattr(normalized_match, "submatches", None):
+                    per_pattern_spans.setdefault(
+                        (normalized_match.line_number, pattern_id), set()
+                    ).update(
+                        (int(sub["start"]), int(sub["end"]))
+                        for sub in normalized_match.submatches or ()
+                    )
+                if normalized_match.line_number not in match_winners:
+                    match_winners[normalized_match.line_number] = (
+                        normalized_match,
+                        pattern_id,
+                        current_pattern,
+                    )
+                if normalized_match.line_number not in context_rows:
+                    context_rows[normalized_match.line_number] = dataclasses.replace(
+                        normalized_match, citation_matched=False
                     )
 
     if config.max_count is not None and config.max_count <= 0:
@@ -677,7 +838,13 @@ def _collect_gpu_file_entries(
     matches = [entry[0] for entry in ordered]
     attribution: list[tuple[int | None, str | None]] = [(entry[1], entry[2]) for entry in ordered]
     return (
-        _post_process_gpu_matches(matches, search_patterns, config, attribution),
+        _post_process_gpu_matches(
+            matches,
+            search_patterns,
+            config,
+            attribution,
+            per_pattern_spans=per_pattern_spans,
+        ),
         line_match_count,
     )
 

@@ -94,6 +94,7 @@ from tensor_grep.cli.runtime_paths import (
     translate_path_for_windows_binary as translate_path_for_windows_binary,
 )
 from tensor_grep.core.observability import nvtx_range
+from tensor_grep.core.result import is_context_match
 from tensor_grep.io.scan_limits import (
     BROAD_WORKSPACE_MARKED_ROOT_CHILD_THRESHOLD,
     BROAD_WORKSPACE_PROJECT_CHILD_THRESHOLD,
@@ -588,11 +589,12 @@ def _execute_search_command(
         _exit_search_error("backend_error", str(exc), json_mode=json)
 
     if only_matching:
-        all_results.total_matches = sum(m.rg_kind != "context" for m in all_results.matches)
-        all_results.total_files = len({m.file for m in all_results.matches})
-        matched_file_paths = {m.file for m in all_results.matches}
+        non_context_matches = [m for m in all_results.matches if not is_context_match(m)]
+        all_results.total_matches = len(non_context_matches)
+        all_results.total_files = len({m.file for m in non_context_matches})
+        matched_file_paths = {m.file for m in non_context_matches}
         matched_file_paths_ordered = []
-        for match in all_results.matches:
+        for match in non_context_matches:
             if match.file not in matched_file_paths_ordered:
                 matched_file_paths_ordered.append(match.file)
 
@@ -600,9 +602,10 @@ def _execute_search_command(
     all_results.matched_file_paths = sorted(matched_files)
     if not all_results.match_counts_by_file and all_results.matches:
         for match in all_results.matches:
-            all_results.match_counts_by_file[match.file] = (
-                all_results.match_counts_by_file.get(match.file, 0) + 1
-            )
+            if not is_context_match(match):
+                all_results.match_counts_by_file[match.file] = (
+                    all_results.match_counts_by_file.get(match.file, 0) + 1
+                )
     if config.semantic_rank:
         if all_results.matches:
             try:

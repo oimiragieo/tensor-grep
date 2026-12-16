@@ -558,6 +558,24 @@ def _scan_truncation_warning(payload: dict[str, Any]) -> str | None:
     ``result_incomplete`` False and exit 0. Folding it back in here would flip a paginated display
     to exit 2 — the pagination-as-scan-failure conflation the pagination-caveat slice retires.
     """
+    fast_limit = _fast_context_incomplete_dict(payload)
+    if fast_limit is not None and fast_limit.get("cause") == "unreadable":
+        return _fast_context_truncation_warning(payload, fast_limit)
+    if payload.get("incomplete_reason_class") == "unreadable_path" or (
+        isinstance(payload.get("unreadable_paths"), dict)
+        and bool(payload["unreadable_paths"].get("count"))
+    ):
+        return (
+            "INCOMPLETE RESULT: the scan encountered unreadable paths while exploring the "
+            "repository, so relevant entries may be missing. Remedy: check path permissions or "
+            "confinement; raising --max-repo-files or --deadline does NOT help."
+        )
+    if fast_limit is not None and fast_limit.get("cause") == "deadline":
+        if (fc_warn := _fast_context_truncation_warning(payload, fast_limit)) is not None:
+            return fc_warn
+        return _deadline_warning_from_limit(payload, "FastContext stopped early at its --deadline")
+    if payload.get("incomplete_reason_class") == "deadline":
+        return _deadline_warning_from_limit(payload, "the scan stopped early at its --deadline")
     for key in ("scan_limit", "caller_scan_limit"):
         limit = payload.get(key)
         if not (isinstance(limit, dict) and limit.get("possibly_truncated")):
@@ -574,6 +592,14 @@ def _scan_truncation_warning(payload: dict[str, Any]) -> str | None:
         return _truncation_message(
             f"the scan stopped at a {cap}-file cap (scanned {scanned}) and dropped project files"
         )
+    deadline_limit = payload.get("deadline_limit")
+    deadline_exceeded = (
+        isinstance(deadline_limit, dict) and deadline_limit.get("deadline_exceeded") is True
+    )
+    if payload.get("partial_reason") == "deadline" or deadline_exceeded:
+        return _deadline_warning_from_limit(payload, "the scan stopped early at its --deadline")
+    if (fc_warn := _fast_context_truncation_warning(payload, fast_limit)) is not None:
+        return fc_warn
     # THE DEADLINE SHAPE -- a third cause this function could not see, and the largest ABSENT case
     # in the disclosure class. A `--deadline` cutoff sets `partial` / `deadline_limit`, never a
     # `*_limit.possibly_truncated`, so every branch above missed it and this returned None. Meanwhile
@@ -591,18 +617,9 @@ def _scan_truncation_warning(payload: dict[str, Any]) -> str | None:
     # adding a fourth private notion of "truncated". Re-deriving truncation narrowly IS this defect
     # class (task 332 swept 3 of 3 readers for exactly this), so a new definition would guarantee
     # the next drift.
-    deadline_limit = payload.get("deadline_limit")
     deadline_hit = isinstance(deadline_limit, dict) and deadline_limit.get("deadline_exceeded")
     if deadline_hit or payload.get("partial"):
-        scanned = None
-        if isinstance(deadline_limit, dict):
-            scanned = deadline_limit.get("files_scanned")
-            total = deadline_limit.get("files_total")
-            if scanned is not None and total is not None:
-                return _deadline_truncation_message(
-                    f"the --deadline elapsed after {scanned} of {total} files"
-                )
-        return _deadline_truncation_message("the scan stopped early at its --deadline")
+        return _deadline_warning_from_limit(payload, "the scan stopped early at its --deadline")
     # FAIL-CLOSED TAIL -- the class fix, of which the deadline branch above is one instance.
     #
     # Two predicates decide two halves of the same contract: `_scan_incomplete` decides the EXIT
@@ -645,6 +662,8 @@ def _scan_incomplete(payload: dict[str, Any]) -> bool:
         limit = payload.get(key)
         if isinstance(limit, dict) and limit.get("possibly_truncated"):
             return True
+    if _fast_context_incomplete_dict(payload) is not None:
+        return True
     return bool(payload.get("partial") or payload.get("caller_scan_truncated"))
 
 
@@ -1216,3 +1235,57 @@ def _daemon_blast_radius_no_match_is_unreliable(payload: dict[str, Any]) -> bool
     from tensor_grep.cli.repo_map import _blast_radius_no_match_is_possibly_truncated
 
     return _blast_radius_no_match_is_possibly_truncated(payload)
+
+
+def _fast_context_incomplete_dict(payload: dict[str, Any]) -> dict[str, Any] | None:
+    fast_limit = payload.get("fast_context_limit")
+    if isinstance(fast_limit, dict) and fast_limit.get("status"):
+        return fast_limit
+    fast_context = payload.get("fast_context")
+    if isinstance(fast_context, dict):
+        fast_incomplete = fast_context.get("incomplete")
+        if isinstance(fast_incomplete, dict) and fast_incomplete.get("status"):
+            return fast_incomplete
+    return None
+
+
+def _deadline_warning_from_limit(payload: dict[str, Any], default_what: str) -> str:
+    deadline_limit = payload.get("deadline_limit")
+    if isinstance(deadline_limit, dict):
+        scanned = deadline_limit.get("files_scanned")
+        total = deadline_limit.get("files_total")
+        if scanned is not None and total is not None:
+            return _deadline_truncation_message(
+                f"the --deadline elapsed after {scanned} of {total} files"
+            )
+    return _deadline_truncation_message(default_what)
+
+
+def _fast_context_truncation_warning(
+    payload: dict[str, Any], fast_limit: dict[str, Any] | None
+) -> str | None:
+    if fast_limit is None:
+        return None
+    fast_cause = str(fast_limit.get("cause") or "")
+    if fast_cause == "unreadable":
+        return (
+            "INCOMPLETE RESULT: FastContext encountered unreadable paths while exploring the "
+            "repository, so relevant spans may be missing. Remedy: check path permissions or "
+            "confinement; raising --max-repo-files or --deadline does NOT help."
+        )
+    if fast_cause == "max_parse_bytes":
+        return (
+            "INCOMPLETE RESULT: FastContext skipped oversized files exceeding "
+            "TENSOR_GREP_MAX_PARSE_BYTES, so relevant spans may be missing. Remedy: raise "
+            "TENSOR_GREP_MAX_PARSE_BYTES or scope to a subdirectory."
+        )
+    if fast_cause == "max_repo_files":
+        return _truncation_message(
+            "FastContext stopped at the --max-repo-files cap and dropped project files"
+        )
+    if fast_cause == "deadline" and not (
+        isinstance(payload.get("deadline_limit"), dict)
+        and payload["deadline_limit"].get("files_scanned") is not None
+    ):
+        return _deadline_truncation_message("FastContext stopped early at its --deadline")
+    return None

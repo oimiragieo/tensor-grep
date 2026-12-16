@@ -4,7 +4,7 @@ import os
 from tensor_grep.cli.formatters.base import OutputFormatter
 from tensor_grep.core.case_semantics import effective_ignore_case
 from tensor_grep.core.config import SearchConfig
-from tensor_grep.core.result import MatchLine, SearchResult
+from tensor_grep.core.result import MatchLine, SearchResult, is_context_match
 
 JSON_OUTPUT_VERSION = 1
 
@@ -93,7 +93,7 @@ def _match_payload(match: MatchLine, config: SearchConfig | None = None) -> dict
         "line_number": match.line_number,
         "text": match.text,
     }
-    is_context = match.rg_kind == "context"
+    is_context = is_context_match(match)
     if is_context:
         payload["kind"] = "context"  # additive: only context records carry a kind
     column = None if is_context else _column_for_match(match, config)

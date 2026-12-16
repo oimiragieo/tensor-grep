@@ -1151,11 +1151,11 @@ class CPUBackend(ComputeBackend):
         This is pure line-number bookkeeping -- no regex is evaluated here at all, so it cannot
         ReDoS regardless of how hostile the underlying pattern or file content is.
         """
-        raw_before = getattr(config, "before_context", None)
-        raw_after = getattr(config, "after_context", None)
-        raw_context = getattr(config, "context", None)
-        before_lines = max(int(raw_before if raw_before is not None else (raw_context or 0)), 0)
-        after_lines = max(int(raw_after if raw_after is not None else (raw_context or 0)), 0)
+        default_ctx = config.context if config.context is not None else 0
+        before_lines = config.before_context if config.before_context is not None else default_ctx
+        after_lines = config.after_context if config.after_context is not None else default_ctx
+        before_lines = max(0, before_lines)
+        after_lines = max(0, after_lines)
 
         matches: list[MatchLine] = []
         total_matches_count = 0
