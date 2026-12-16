@@ -223,6 +223,8 @@ def search_arg_error(
     context: int | None,
     max_count: int | None,
     type_filter: str | None,
+    count_matches: bool = False,
+    citations: bool = False,
 ) -> str | None:
     """Return a refusal message for an argument rg would reject (or misparse), else None."""
     if not pattern:
@@ -233,6 +235,8 @@ def search_arg_error(
         return "max_count must be >= 0."
     if type_filter and not RG_TYPE_NAME_RE.fullmatch(type_filter):
         return "type_filter must be a file type name such as 'py' or 'js'."
+    if count_matches and citations:
+        return "citations cannot be combined with count_matches."
     return None
 
 
