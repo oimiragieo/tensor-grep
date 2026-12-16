@@ -278,24 +278,17 @@ pub fn handle_ast_scan(config_path: Option<&str>) -> Result<()> {
     }
 
     let mut stdout = std::io::stdout();
-    let outcome = execute_ast_scan_core_with_stats(
+    let mut stderr = std::io::stderr();
+    let outcome = execute_ast_scan_core_with_writers(
         &orchestrator,
         &data,
         &backend,
         &lang_to_files,
         &mut stdout,
+        Some(&mut stderr),
     )?;
-    if outcome.oversized_files > 0 {
-        eprintln!(
-            "{}",
-            crate::backend_ast::format_oversized_ast_warning(outcome.oversized_files)
-        );
-    }
     if !outcome.success {
         std::process::exit(1);
-    }
-    if outcome.oversized_files > 0 {
-        std::process::exit(2);
     }
     Ok(())
 }
@@ -320,6 +313,17 @@ pub fn execute_ast_scan_core_with_stats(
     lang_to_files: &HashMap<String, Vec<PathBuf>>,
     writer: &mut dyn Write,
 ) -> Result<AstScanOutcome> {
+    execute_ast_scan_core_with_writers(orchestrator, data, backend, lang_to_files, writer, None)
+}
+
+pub fn execute_ast_scan_core_with_writers(
+    orchestrator: &AstWorkflowOrchestrator,
+    data: &ProjectDataV6,
+    backend: &AstBackend,
+    lang_to_files: &HashMap<String, Vec<PathBuf>>,
+    writer: &mut dyn Write,
+    warn_writer: Option<&mut dyn Write>,
+) -> Result<AstScanOutcome> {
     writeln!(
         writer,
         "Scanning project using adaptive AST routing based on {}...",
@@ -340,7 +344,7 @@ pub fn execute_ast_scan_core_with_stats(
     let mut total_matches = 0;
     let mut matched_rules_count = 0;
     let mut backends_used = BTreeSet::new();
-    let mut oversized_by_route: HashMap<(String, String), usize> = HashMap::new();
+    let mut oversized_paths: HashSet<PathBuf> = HashSet::new();
 
     let backend_hints = data
         .orchestration_hints
@@ -380,16 +384,16 @@ pub fn execute_ast_scan_core_with_stats(
         let mut per_file_spans: HashMap<PathBuf, HashSet<(usize, usize)>> = HashMap::new();
 
         for member_pattern in members {
-            let (file_matches, stats_oversized) = if backend_name == "AstBackend" {
+            let (file_matches, stats_oversized_paths) = if backend_name == "AstBackend" {
                 if let Some(files) = lang_to_files.get(canonical_lang) {
                     let stats = backend.search_many_for_cli_with_stats(
                         &member_pattern,
                         canonical_lang,
                         files,
                     )?;
-                    (stats.matches, stats.oversized_files)
+                    (stats.matches, stats.oversized_paths)
                 } else {
-                    (Vec::new(), 0)
+                    (Vec::new(), Vec::new())
                 }
             } else {
                 let root_dir_str = orchestrator.root_dir.to_string_lossy().into_owned();
@@ -398,12 +402,12 @@ pub fn execute_ast_scan_core_with_stats(
                     canonical_lang,
                     &root_dir_str,
                 )?;
-                (stats.matches, stats.oversized_files)
+                (stats.matches, stats.oversized_paths)
             };
-            oversized_by_route
-                .entry((backend_name.to_string(), canonical_lang.to_string()))
-                .and_modify(|count| *count = (*count).max(stats_oversized))
-                .or_insert(stats_oversized);
+            for path in stats_oversized_paths {
+                let normalized = fs::canonicalize(&path).unwrap_or(path);
+                oversized_paths.insert(normalized);
+            }
 
             for file_match in file_matches {
                 let AstCliFileMatches { file, matches } = file_match;
@@ -437,6 +441,19 @@ pub fn execute_ast_scan_core_with_stats(
         )?;
     }
 
+    let oversized_files = oversized_paths.len();
+    if oversized_files > 0 {
+        if let Some(err_writer) = warn_writer {
+            writer.flush()?;
+            writeln!(
+                err_writer,
+                "{}",
+                crate::backend_ast::format_oversized_ast_warning(oversized_files)
+            )?;
+            err_writer.flush()?;
+        }
+    }
+
     let backends_str = backends_used.into_iter().collect::<Vec<_>>().join(",");
     writeln!(
         writer,
@@ -453,7 +470,7 @@ pub fn execute_ast_scan_core_with_stats(
 
     Ok(AstScanOutcome {
         success: true,
-        oversized_files: oversized_by_route.values().sum(),
+        oversized_files,
     })
 }
 

@@ -122,6 +122,7 @@ pub fn format_oversized_ast_warning(oversized_files: usize) -> String {
 pub struct AstSearchStats<T> {
     pub matches: Vec<T>,
     pub oversized_files: usize,
+    pub oversized_paths: Vec<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -507,10 +508,10 @@ impl AstBackend {
             .collect();
 
         let mut matches_out = Vec::new();
-        let mut oversized_files = 0usize;
+        let mut oversized_paths = Vec::new();
         for (file, (matches, oversized)) in candidate_files.into_iter().zip(per_file_matches?) {
             if oversized {
-                oversized_files += 1;
+                oversized_paths.push(file.clone());
             }
             if !matches.is_empty() {
                 matches_out.push(AstCliFileMatches { file, matches });
@@ -518,7 +519,8 @@ impl AstBackend {
         }
         Ok(AstSearchStats {
             matches: matches_out,
-            oversized_files,
+            oversized_files: oversized_paths.len(),
+            oversized_paths,
         })
     }
 

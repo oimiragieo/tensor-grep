@@ -678,7 +678,7 @@ fn c6_06_multi_pattern_only_matching_overlapping_patterns_attribute_full_span() 
 }
 
 #[test]
-fn c6_13_ast_scan_discloses_oversized_file_and_exits_two() {
+fn c6_13_ast_scan_discloses_oversized_file_and_retains_exit_zero() {
     let dir = tempdir().unwrap();
     fs::create_dir_all(dir.path().join("rules")).unwrap();
     fs::write(
@@ -703,7 +703,7 @@ fn c6_13_ast_scan_discloses_oversized_file_and_exits_two() {
     let scan_out = run_tg(&["scan"], dir.path());
     assert_eq!(
         scan_out.status.code(),
-        Some(2),
+        Some(0),
         "stdout={}\nstderr={}",
         String::from_utf8_lossy(&scan_out.stdout),
         String::from_utf8_lossy(&scan_out.stderr)
@@ -714,9 +714,12 @@ fn c6_13_ast_scan_discloses_oversized_file_and_exits_two() {
         stdout.contains("[scan] rule=r1 lang=python matches=1 files=1"),
         "stdout={stdout}"
     );
-    assert!(stderr.contains("100 MiB"), "stderr={stderr}");
+    assert!(
+        stderr.contains("tg: skipped 1 AST source file(s) exceeding 100 MiB size limit"),
+        "stderr={stderr}"
+    );
 
-    // Negative control: removing the oversized file lets `tg scan` exit 0 cleanly
+    // Negative control: removing the oversized file emits no 100 MiB warning and exits 0
     fs::remove_file(&big).unwrap();
     let clean_out = run_tg(&["scan"], dir.path());
     assert_eq!(
@@ -728,4 +731,51 @@ fn c6_13_ast_scan_discloses_oversized_file_and_exits_two() {
     );
     let clean_stderr = String::from_utf8_lossy(&clean_out.stderr);
     assert!(!clean_stderr.contains("100 MiB"), "stderr={clean_stderr}");
+}
+
+#[test]
+fn c6_13_ast_scan_deduplicates_oversized_file_across_native_and_wrapper_rules() {
+    let dir = tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("rules")).unwrap();
+    fs::write(
+        dir.path().join("sgconfig.yml"),
+        "ruleDirs: [rules]\nlanguage: python\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("rules").join("r_native.yml"),
+        "id: r-native\nlanguage: python\nrule:\n  pattern: 'alpha'\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("rules").join("r_wrapper.yml"),
+        "id: r-wrapper\nlanguage: python\nrule:\n  pattern: 'print(123)'\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("small.py"), "alpha = 1\nprint(123)\n").unwrap();
+    let big = dir.path().join("big.py");
+    {
+        let mut f = fs::File::create(&big).unwrap();
+        f.write_all(b"alpha = 2\nprint(123)\n").unwrap();
+        f.set_len(MAX_REWRITE_FILE_BYTES + 1).unwrap();
+    }
+
+    let scan_out = run_tg(&["scan"], dir.path());
+    assert_eq!(
+        scan_out.status.code(),
+        Some(0),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&scan_out.stdout),
+        String::from_utf8_lossy(&scan_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&scan_out.stdout);
+    let stderr = String::from_utf8_lossy(&scan_out.stderr);
+    assert!(
+        stdout.contains("Scan completed. rules=2 matched_rules=2 total_matches=2"),
+        "stdout={stdout}"
+    );
+    assert!(
+        stderr.contains("tg: skipped 1 AST source file(s) exceeding 100 MiB size limit"),
+        "stderr={stderr}"
+    );
 }

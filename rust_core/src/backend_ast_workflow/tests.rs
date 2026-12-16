@@ -1474,5 +1474,9 @@ mod tests {
 }
 
 #[cfg(test)]
+#[path = "../backend_ast_workflow_scan_tests.rs"]
+mod scan_tests;
+
+#[cfg(test)]
 #[path = "../backend_ast_workflow_scaffold_tests.rs"]
 mod scaffold_tests;

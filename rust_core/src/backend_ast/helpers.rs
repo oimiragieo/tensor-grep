@@ -285,9 +285,15 @@ pub(super) fn search_path_with_prefilter_stats(
             prefilter_literal.as_deref(),
             path,
         )?;
+        let oversized_paths = if oversized {
+            vec![path.to_path_buf()]
+        } else {
+            Vec::new()
+        };
         return Ok(AstSearchStats {
             matches,
-            oversized_files: usize::from(oversized),
+            oversized_files: oversized_paths.len(),
+            oversized_paths,
         });
     }
     if !path.exists() {
@@ -301,9 +307,15 @@ pub(super) fn search_path_with_prefilter_stats(
             prefilter_literal.as_deref(),
             path,
         )?;
+        let oversized_paths = if oversized {
+            vec![path.to_path_buf()]
+        } else {
+            Vec::new()
+        };
         return Ok(AstSearchStats {
             matches,
-            oversized_files: usize::from(oversized),
+            oversized_files: oversized_paths.len(),
+            oversized_paths,
         });
     }
 
@@ -331,16 +343,17 @@ pub(super) fn search_path_with_prefilter_stats(
         .collect();
 
     let mut matches = Vec::new();
-    let mut oversized_files = 0usize;
-    for (file_matches, oversized) in per_file_matches? {
+    let mut oversized_paths = Vec::new();
+    for (file, (file_matches, oversized)) in files.into_iter().zip(per_file_matches?) {
         if oversized {
-            oversized_files += 1;
+            oversized_paths.push(file);
         }
         matches.extend(file_matches);
     }
     Ok(AstSearchStats {
         matches,
-        oversized_files,
+        oversized_files: oversized_paths.len(),
+        oversized_paths,
     })
 }
 
@@ -365,6 +378,11 @@ pub(super) fn search_path_for_cli_stats(
             prefilter_literal.as_deref(),
             path,
         )?;
+        let oversized_paths = if oversized {
+            vec![path.to_path_buf()]
+        } else {
+            Vec::new()
+        };
         return Ok(AstSearchStats {
             matches: if matches.is_empty() {
                 Vec::new()
@@ -374,7 +392,8 @@ pub(super) fn search_path_for_cli_stats(
                     matches,
                 }]
             },
-            oversized_files: usize::from(oversized),
+            oversized_files: oversized_paths.len(),
+            oversized_paths,
         });
     }
 
@@ -402,10 +421,10 @@ pub(super) fn search_path_for_cli_stats(
         .collect();
 
     let mut out = Vec::new();
-    let mut oversized_files = 0usize;
+    let mut oversized_paths = Vec::new();
     for (file, (matches, oversized)) in files.into_iter().zip(per_file_matches?) {
         if oversized {
-            oversized_files += 1;
+            oversized_paths.push(file.clone());
         }
         if !matches.is_empty() {
             out.push(AstCliFileMatches { file, matches });
@@ -413,7 +432,8 @@ pub(super) fn search_path_for_cli_stats(
     }
     Ok(AstSearchStats {
         matches: out,
-        oversized_files,
+        oversized_files: oversized_paths.len(),
+        oversized_paths,
     })
 }
 

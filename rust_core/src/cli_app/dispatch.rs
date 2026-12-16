@@ -300,6 +300,9 @@ pub(crate) fn try_resident_execution(
     // Once any worker body reaches stdout, cold-path fallback is no longer safe:
     // it would mix two executions. Oversized or interrupted bodies therefore
     // surface an error instead of returning `Ok(None)`.
+    if let Some(oversized_files) = resp.oversized_files.filter(|count| *count > 0) {
+        warn_ast_oversized_files(oversized_files);
+    }
     copy_resident_response_body(
         &mut reader,
         &mut std::io::stdout(),
@@ -308,13 +311,6 @@ pub(crate) fn try_resident_execution(
     )?;
     std::io::stdout().flush()?;
 
-    if let Some(oversized_files) = resp.oversized_files.filter(|count| *count > 0) {
-        warn_ast_oversized_files(oversized_files);
-        if !resp.success {
-            return Ok(Some(1));
-        }
-        return Ok(Some(2));
-    }
     if !resp.success {
         Ok(Some(1))
     } else {
