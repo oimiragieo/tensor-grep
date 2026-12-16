@@ -984,11 +984,7 @@ if [ -n "$INSTALLED_VERSION" ]; then
         if curl --proto '=https' --tlsv1.2 -fsSL "$NATIVE_URL" -o "$STAGING_NATIVE_BINARY.tmp"; then
             if ! _verify_native_asset "$STAGING_NATIVE_BINARY.tmp" "$NATIVE_CHECKSUMS_FILE" "$NATIVE_ASSET"; then
                 rm -f "$STAGING_NATIVE_BINARY.tmp"
-                if [ "$NATIVE_FLAVOR" = "nvidia" ]; then
-                    echo "      Falling back to CPU native tg front-door asset after NVIDIA checksum verification failed." >&2
-                    continue
-                fi
-                echo "      Native tg front-door checksum verification failed; using Python fallback." >&2
+                [ "$NATIVE_FLAVOR" = "nvidia" ] && echo "      Falling back to CPU native tg front-door asset after NVIDIA checksum verification failed." >&2 || echo "      Native tg front-door checksum verification failed; using Python fallback." >&2
                 continue
             fi
             if ! _verify_cosign_bundle "$STAGING_NATIVE_BINARY.tmp" "${NATIVE_URL}.sigstore.json" "$STAGING_NATIVE_BINARY.sigstore.json"; then
@@ -997,11 +993,7 @@ if [ -n "$INSTALLED_VERSION" ]; then
                     echo "ERROR: Required Cosign Sigstore verification failed for $NATIVE_ASSET; aborting install." >&2
                     exit 1
                 fi
-                if [ "$NATIVE_FLAVOR" = "nvidia" ]; then
-                    echo "      Falling back to CPU native tg front-door asset after NVIDIA Cosign verification failed." >&2
-                    continue
-                fi
-                echo "      Native tg front-door Cosign verification failed; using Python fallback." >&2
+                [ "$NATIVE_FLAVOR" = "nvidia" ] && echo "      Falling back to CPU native tg front-door asset after NVIDIA Cosign verification failed." >&2 || echo "      Native tg front-door Cosign verification failed; using Python fallback." >&2
                 continue
             fi
             rm -f "$STAGING_NATIVE_BINARY.sigstore.json"
@@ -1014,18 +1006,12 @@ if [ -n "$INSTALLED_VERSION" ]; then
                 break
             else
                 rm -f "$STAGING_NATIVE_BINARY"
-                if [ "$NATIVE_FLAVOR" = "nvidia" ]; then
-                    echo "      Falling back to CPU native tg front-door asset after NVIDIA smoke test failed: $NATIVE_URL" >&2
-                    continue
-                fi
+                [ "$NATIVE_FLAVOR" = "nvidia" ] && { echo "      Falling back to CPU native tg front-door asset after NVIDIA smoke test failed: $NATIVE_URL" >&2; continue; }
                 echo "      Native tg front-door smoke test failed; using Python fallback." >&2
             fi
         else
             rm -f "$STAGING_NATIVE_BINARY.tmp"
-            if [ "$NATIVE_FLAVOR" = "nvidia" ]; then
-                echo "      Falling back to CPU native tg front-door asset after NVIDIA asset failed: $NATIVE_URL" >&2
-                continue
-            fi
+            [ "$NATIVE_FLAVOR" = "nvidia" ] && { echo "      Falling back to CPU native tg front-door asset after NVIDIA asset failed: $NATIVE_URL" >&2; continue; }
             echo "      Native tg front-door download failed; using Python fallback: $NATIVE_URL" >&2
         fi
     done
@@ -1119,15 +1105,10 @@ PROFILE_DIR="$(dirname -- "$PROFILE_FILE")"
 validate_profile_ancestors "$PROFILE_DIR"
 
 PROFILE_PYTHON=""
-if [ -x "$INSTALL_DIR/.venv/bin/python" ]; then
-    PROFILE_PYTHON="$INSTALL_DIR/.venv/bin/python"
-elif command -v python3 >/dev/null 2>&1; then
-    PROFILE_PYTHON="$(command -v python3)"
-elif command -v python >/dev/null 2>&1; then
-    PROFILE_PYTHON="$(command -v python)"
-else
-    echo "ERROR: Python interpreter unavailable for safe profile update." >&2
-    exit 1
+if [ -x "$INSTALL_DIR/.venv/bin/python" ]; then PROFILE_PYTHON="$INSTALL_DIR/.venv/bin/python"
+elif command -v python3 >/dev/null 2>&1; then PROFILE_PYTHON="$(command -v python3)"
+elif command -v python >/dev/null 2>&1; then PROFILE_PYTHON="$(command -v python)"
+else echo "ERROR: Python interpreter unavailable for safe profile update." >&2; exit 1
 fi
 
 PROFILE_TARGET_FOR_PY="$PROFILE_FILE"
@@ -1167,8 +1148,9 @@ _ANSIC_RE = re.compile(r"\\([abefnrtvE\\'\"?]|x([0-9a-fA-F]{1,2})|([0-7]{1,3}))"
 _SHELL_TOK_RE = re.compile(
     r"(?P<ws>[ \t]+)|(?P<sep>[;&|(){}]+)|(?P<hs><<<+)"
     r"|<<(?P<tabs>-?)[ \t]*(?P<delim>(?:\$'(?:\\.|[^'\\])*'|'[^']*'|\"(?:\\.|[^\"\\])*\"|\\.|[^ \t;&|<>()'\"\\])+)"
-    r"|(?P<redir>[<>])|\\(?P<esc>.)|\\(?P<cont>\Z)|(?P<cmt>#)|(?P<ansi>\$')|(?P<q>['\"`])"
+    r"|(?P<redir>[<>])|\\(?P<esc>.)|\\(?P<cont>\Z)|(?P<cmt>#)|(?P<arith>\$\(\()|(?P<ansi>\$')|(?P<q>['\"`])"
 )
+_ARITH_TOK_RE = re.compile(r"\$\(\(|\\.?|[()]")
 _Q_END_RE = {'"': re.compile(r'\\.?|["`]'), "$'": re.compile(r"\\.?|'"), "`": re.compile(r"\\.?|`")}
 _CMD_KW = frozenset(("if", "then", "do", "else", "elif", "!"))
 
@@ -1188,20 +1170,38 @@ def _unquote_delim(raw: str) -> str:
 
 
 def _scan_shell_line(
-    body: str, stack: list[str], path_targets: tuple[str, ...]
-) -> tuple[list[str], bool, list[tuple[str, bool]], set[str]]:
+    body: str, stack: list[str | int], path_targets: tuple[str, ...]
+) -> tuple[list[str | int], bool, list[tuple[str, bool]], set[str]]:
     cur, i, n, tok_start, cmd_start = list(stack), 0, len(body), True, True
     heredocs: list[tuple[str, bool]] = []
     found_paths: set[str] = set()
     while i < n:
-        if cur and cur[-1] == "'":
+        if cur and isinstance(cur[-1], int):
+            am = _ARITH_TOK_RE.search(body, i)
+            if am is None:
+                return cur, False, heredocs, found_paths
+            tok = am.group(0)
+            if tok == "\\":
+                return cur, True, heredocs, found_paths
+            i = am.end()
+            if tok == "$((":
+                cur.append(0)
+            elif tok == "(":
+                cur[-1] += 1
+            elif tok == ")":
+                if cur[-1] > 0:
+                    cur[-1] -= 1
+                elif body.startswith("))", am.start()):
+                    cur.pop()
+                    i, tok_start, cmd_start = am.start() + 2, False, False
+        elif cur and cur[-1] == "'":
             end = body.find("'", i)
             if end < 0:
                 return cur, False, heredocs, found_paths
             cur.pop()
             i, tok_start, cmd_start = end + 1, False, False
         elif cur:
-            top = cur[-1]
+            top = str(cur[-1])
             for qm in _Q_END_RE[top].finditer(body, i):
                 tok = qm.group(0)
                 if tok == "\\":
@@ -1242,6 +1242,9 @@ def _scan_shell_line(
                 cmd_start = False
             elif g == "esc":
                 tok_start, cmd_start = False, False
+            elif g == "arith":
+                cur.append(0)
+                tok_start, cmd_start = False, False
             elif g in ("ansi", "q"):
                 cur.append(m.group(g))
                 tok_start, cmd_start = False, False
@@ -1254,8 +1257,8 @@ def _scan_shell_line(
 def _render_updated(orig_text: str) -> tuple[str, bool]:
     out_lines, pending, found_paths = [], [], set()
     alias_updated, continued, cont_buf = False, False, ""
-    stack: list[str] = []
-    buf_stack: list[str] = []
+    stack: list[str | int] = []
+    buf_stack: list[str | int] = []
     path_targets = (path_local, path_bin)
     for line in orig_text.splitlines(keepends=True):
         body = line.rstrip("\r\n")
@@ -1371,17 +1374,13 @@ def _write_temp_and_replace_posix(profile_path: str) -> bool:
             os.replace(tmp_name, profile_name, src_dir_fd=cur_fd, dst_dir_fd=cur_fd)
             tmp_name = ""
         finally:
-            if tmp_fd >= 0:
-                os.close(tmp_fd)
+            if tmp_fd >= 0: os.close(tmp_fd)
             if tmp_name:
-                try:
-                    os.unlink(tmp_name, dir_fd=cur_fd)
-                except FileNotFoundError:
-                    pass
+                try: os.unlink(tmp_name, dir_fd=cur_fd)
+                except FileNotFoundError: pass
         return alias_updated
     finally:
-        if cur_fd >= 0:
-            os.close(cur_fd)
+        if cur_fd >= 0: os.close(cur_fd)
 
 
 def _open_unique_tmp(
@@ -1452,13 +1451,10 @@ def _write_temp_and_replace_fallback(native_path: str) -> bool:
         os.replace(tmp_path, native_path)
         tmp_path = ""
     finally:
-        if tmp_fd >= 0:
-            os.close(tmp_fd)
+        if tmp_fd >= 0: os.close(tmp_fd)
         if tmp_path:
-            try:
-                os.unlink(tmp_path)
-            except FileNotFoundError:
-                pass
+            try: os.unlink(tmp_path)
+            except FileNotFoundError: pass
     return alias_updated
 
 

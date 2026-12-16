@@ -244,6 +244,60 @@ def test_c7_06_control_arms_active_alias_with_heredoc_and_live_bash(
         expected_after = after_heredoc.replace("alias tg='old'", new_alias) + tail
         assert updated_after == expected_after
 
+    # Controls: arithmetic $((...)) left-shifts are NOT heredocs (including nested parens and $((...)) ).
+    for arith_profile in (
+        "alias tg='/old/first'\nmask=$((1 << 2))\nalias tg='/old/last'\n",
+        "alias tg='/old/first'\nmask=$(( (1 << 2) + 1 ))\nalias tg='/old/last'\n",
+        "alias tg='/old/first'\nmask=$(( (1 << 2)))\nalias tg='/old/last'\n",
+        "alias tg='/old/first'\nmask=$((1 + $((2 << 1))))\nalias tg='/old/last'\n",
+        "alias tg='/old/first'\nmask=$((\n  1 << 2\n))\nalias tg='/old/last'\n",
+    ):
+        updated_ar, flag_ar = render_updated(f"{arith_profile}{tail}")
+        assert flag_ar is True, f"Arithmetic << wrongly treated as heredoc in {arith_profile!r}"
+        assert "/old/first" not in updated_ar
+        assert "/old/last" not in updated_ar
+        assert updated_ar.count(new_alias) == 2
+
+    # Live bash -n and bash -c verification for arithmetic shift between aliases.
+    arith_rc = tmp_path / "arith_c7.rc"
+    arith_rendered, arith_flag = render_updated(
+        "alias tg='/old/first'\nmask=$((1 << 2))\nalias tg='/old/last'\n"
+    )
+    assert arith_flag is True
+    arith_rc.write_text(arith_rendered, encoding="utf-8")
+    arith_syn = subprocess.run(
+        [bash, "-n", arith_rc.as_posix()],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert arith_syn.returncode == 0, f"bash -n failed on arith rc: {arith_syn.stderr}"
+    arith_run = subprocess.run(
+        [
+            bash,
+            "--noprofile",
+            "--norc",
+            "-c",
+            (
+                'set -euo pipefail; shopt -s expand_aliases; PATH="/usr/bin:/bin"; '
+                'source "$1"; printf "MASK=%s ALIAS_VAL=%s\\n" "$mask" "${BASH_ALIASES[tg]:-}"; eval tg'
+            ),
+            "_",
+            arith_rc.as_posix(),
+        ],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert arith_run.returncode == 0, (
+        f"bash -c failed on arith rc:\nstdout={arith_run.stdout}\nstderr={arith_run.stderr}"
+    )
+    assert "MASK=4 " in arith_run.stdout
+    assert f"ALIAS_VAL={new_bin}" in arith_run.stdout
+    assert "NEW_TG_OK" in arith_run.stdout
+
     # Live bash -n and bash -c verification on rendered profile with heredoc + multiline + cont.
     mixed_doc = (
         "cat <<'EOF' >/dev/null\n"
