@@ -971,16 +971,23 @@ try {
 
     # 2. Detect GPU Configuration
     Write-Host "[2/4] Detecting hardware for optimal routing..."
-    $gpuQuery = Get-WmiObject Win32_VideoController | Select-Object Name
+    $gpuNames = @()
+    try {
+        $gpuQuery = @(Get-CimInstance -ClassName Win32_VideoController -ErrorAction Stop)
+        $gpuNames = @($gpuQuery | ForEach-Object { $_.Name } | Where-Object { $_ })
+    } catch {
+        $gpuNames = @()
+    }
+    $gpuNamesText = $gpuNames -join "`n"
     $hardwareFlag = "cpu"
     $indexUrl = ""
 
-    if ($gpuQuery.Name -match "NVIDIA") {
+    if ($gpuNamesText -match "NVIDIA") {
         Write-Host "      Detected NVIDIA GPU. Configuring for CUDA 12.8."
         $hardwareFlag = "nvidia"
         $indexArg = "--index-url"
         $indexUrl = "https://download.pytorch.org/whl/cu128"
-    } elseif ($gpuQuery.Name -match "AMD" -or $gpuQuery.Name -match "Radeon") {
+    } elseif ($gpuNamesText -match "AMD|Radeon") {
         Write-Host "      Detected AMD GPU. Windows ROCm support is selected/experimental; configuring CPU fallback."
     } else {
         Write-Host "      No compatible GPU detected. Configuring for CPU-only execution."

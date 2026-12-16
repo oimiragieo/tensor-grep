@@ -156,6 +156,7 @@ pub(crate) fn emit_ast_json_search_results(
         scope_fields,
         None,
         Some(ast_context),
+        false,
     )
 }
 
@@ -170,8 +171,9 @@ pub(crate) fn emit_json_search_results(
     path_was_implicit: bool,
     binary_match_files: Option<usize>,
     ast_context: Option<(&str, Option<&str>)>,
+    count_occurrences: bool,
 ) -> anyhow::Result<()> {
-    let total_matches = if ast_context.is_some() {
+    let total_matches = if ast_context.is_some() || count_occurrences {
         matches.iter().filter(|m| m.kind != Some("context")).count()
     } else {
         distinct_non_context_match_count(&matches)
@@ -191,6 +193,7 @@ pub(crate) fn emit_json_search_results(
         scope_fields,
         binary_match_files,
         ast_context,
+        count_occurrences,
     )
 }
 
@@ -206,6 +209,7 @@ fn emit_json_search_results_inner(
     scope_fields: (Option<bool>, Option<&'static str>),
     binary_match_files: Option<usize>,
     ast_context: Option<(&str, Option<&str>)>,
+    count_occurrences: bool,
 ) -> anyhow::Result<()> {
     let (ast_lang, ast_selector) = ast_context.map_or((None, None), |(l, s)| (Some(l), s));
     let proof_fields = gpu_proof_fields(
@@ -220,6 +224,7 @@ fn emit_json_search_results_inner(
             continue;
         }
         if ast_context.is_none()
+            && !count_occurrences
             && !seen_lines_by_file.insert((matched.file.as_str(), matched.line))
         {
             continue;
@@ -364,11 +369,20 @@ pub(crate) fn emit_count_search_matches(
     path: &str,
     matches: &[SearchMatchJson],
     force_with_filename: bool,
+    count_occurrences: bool,
 ) -> anyhow::Result<()> {
-    let unique = unique_line_matches(matches);
-    let with_filename = should_emit_with_filename(path, &unique, force_with_filename);
+    let counted: Vec<SearchMatchJson> = if count_occurrences {
+        matches
+            .iter()
+            .filter(|m| m.kind != Some("context"))
+            .cloned()
+            .collect()
+    } else {
+        unique_line_matches(matches)
+    };
+    let with_filename = should_emit_with_filename(path, &counted, force_with_filename);
     let mut counts = std::collections::BTreeMap::<String, usize>::new();
-    for matched in unique {
+    for matched in counted {
         *counts.entry(matched.file).or_default() += 1;
     }
 
@@ -530,7 +544,7 @@ pub(crate) fn emit_gpu_native_count_results(
     stats: &GpuNativeSearchStats,
 ) -> anyhow::Result<()> {
     let matches = gpu_native_match_json_entries(stats);
-    emit_count_search_matches(params.path, &matches, false)
+    emit_count_search_matches(params.path, &matches, false, false)
 }
 
 #[cfg(feature = "cuda")]
@@ -608,7 +622,7 @@ pub(crate) fn emit_gpu_native_verbose(stats: &GpuNativeSearchStats) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_ndjson_search_lines(
+pub(crate) fn build_ndjson_search_lines(
     decision: RoutingDecision,
     pattern: &str,
     path: &str,
