@@ -455,3 +455,61 @@ def test_c8_15_ts_omitted_lines_and_focused_rendering_align_physical_lines(tmp_p
         "original_start_line": 5,
         "original_end_line": 5,
     }
+
+
+@pytest.mark.parametrize(
+    ("filename", "block", "doc_line", "code_line"),
+    [
+        (
+            "sample.js",
+            'const s = "a\u2028b";\n/** doc */\nexport function keepMe() { return 1; }\n',
+            "/** doc */",
+            "export function keepMe() { return 1; }",
+        ),
+        (
+            "sample.ts",
+            'const s = "a\u2028b";\n/** doc */\nexport function keepMe(): number { return 1; }\n',
+            "/** doc */",
+            "export function keepMe(): number { return 1; }",
+        ),
+        (
+            "sample.rs",
+            'let s = "a\u2028b";\n/// doc\npub fn keep_me() -> i32 { 1 }\n',
+            "/// doc",
+            "pub fn keep_me() -> i32 { 1 }",
+        ),
+    ],
+)
+def test_c8_15_compact_rendering_preserves_js_ts_rust_line3_after_unicode_sep(
+    tmp_path: Path, filename: str, block: str, doc_line: str, code_line: str
+) -> None:
+    target = tmp_path / filename
+    target.write_text(block, encoding="utf-8")
+    rendered = _render_source_block(
+        {
+            "name": filename,
+            "kind": "file",
+            "file": str(target),
+            "start_line": 1,
+            "end_line": 3,
+            "source": block,
+        },
+        render_profile="compact",
+        optimize_context=False,
+    )
+    assert code_line in rendered["rendered_source"]
+    assert doc_line not in rendered["rendered_source"]
+    assert rendered["line_map"] == [
+        {
+            "rendered_start_line": 1,
+            "rendered_end_line": 1,
+            "original_start_line": 1,
+            "original_end_line": 1,
+        },
+        {
+            "rendered_start_line": 2,
+            "rendered_end_line": 2,
+            "original_start_line": 3,
+            "original_end_line": 3,
+        },
+    ]

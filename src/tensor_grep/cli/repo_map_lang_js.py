@@ -23,6 +23,7 @@ from tensor_grep.cli.repo_map_cache import _SOURCE_READ_CACHE_MAXSIZE as _SOURCE
 from tensor_grep.cli.repo_map_cache import _mtime_aware_cache as _mtime_aware_cache
 from tensor_grep.cli.repo_map_cache import _resolved_path_str as _resolved_path_str
 from tensor_grep.cli.repo_map_shell_inert import Derived, DerivedFilter, Omission, render_command
+from tensor_grep.core.result import split_physical_lines
 
 # Late-bound module attributes preserve the original patch targets. `_self` is
 # `tensor_grep.cli.repo_map`, NOT this module: the test suite patches names there, and a
@@ -1167,7 +1168,7 @@ def _js_ast_omitted_relative_lines(block: str) -> set[int]:
     jsdoc_lines: set[int] = set()
     in_jsdoc = False
 
-    for line_number, line in enumerate(block.splitlines(), start=1):
+    for line_number, line in enumerate(split_physical_lines(block), start=1):
         stripped = line.strip()
         if not in_jsdoc:
             if not stripped.startswith("/**"):

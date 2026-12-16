@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 from tensor_grep.cli import lang_registry
 from tensor_grep.cli.repo_map_cache import _mtime_aware_cache as _mtime_aware_cache
+from tensor_grep.core.result import split_physical_lines
 
 # Late-bound module attributes preserve the original patch targets. `_self` is
 # `tensor_grep.cli.repo_map`, NOT this module: the test suite patches names there, and a
@@ -1053,7 +1054,7 @@ def _rust_ast_omitted_relative_lines(block: str) -> tuple[set[int], set[int]]:
     in_attribute = False
     attribute_bracket_balance = 0
 
-    for line_number, line in enumerate(block.splitlines(), start=1):
+    for line_number, line in enumerate(split_physical_lines(block), start=1):
         stripped = line.strip()
         if stripped.startswith("///") or stripped.startswith("//!"):
             doc_comment_lines.add(line_number)
@@ -1092,7 +1093,7 @@ def _rust_test_function_candidates_from_source(
 ) -> tuple[str, ...]:
     candidates: list[str] = []
     pending_test_attribute = False
-    for line in source.splitlines():
+    for line in split_physical_lines(source):
         attribute_kind = _rust_test_attribute_kind(line)
         if not pending_test_attribute:
             if attribute_kind == "tokio::test" or (not tokio_only and attribute_kind == "test"):
