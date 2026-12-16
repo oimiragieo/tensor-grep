@@ -66,26 +66,13 @@ validate_profile_path() {
         return 1
     fi
     case "$candidate" in
-        -*)
-            echo "ERROR: Refusing option-like shell profile path: $candidate" >&2
-            return 1
-            ;;
-        /*)
-            ;;
-        *)
-            echo "ERROR: Shell profile path must be absolute: $candidate" >&2
-            return 1
-            ;;
+        -*) echo "ERROR: Refusing option-like shell profile path: $candidate" >&2; return 1 ;;
+        /*) ;;
+        *) echo "ERROR: Shell profile path must be absolute: $candidate" >&2; return 1 ;;
     esac
     case "$candidate" in
-        */../*|*/..)
-            echo "ERROR: Refusing parent-traversal '..' in shell profile path: $candidate" >&2
-            return 1
-            ;;
-        */)
-            echo "ERROR: Refusing directory path as shell profile: $candidate" >&2
-            return 1
-            ;;
+        */../*|*/..) echo "ERROR: Refusing parent-traversal '..' in shell profile path: $candidate" >&2; return 1 ;;
+        */) echo "ERROR: Refusing directory path as shell profile: $candidate" >&2; return 1 ;;
     esac
     if (LC_ALL=C; [[ "$candidate" == *[[:cntrl:]]* ]]); then
         echo "ERROR: Refusing shell profile path containing control characters." >&2
@@ -185,14 +172,8 @@ if [ "$HOME" != "/" ]; then
 fi
 PROFILE_FILE="$(resolve_shell_profile)"
 validate_profile_path "$PROFILE_FILE"
-if [ -L "$PROFILE_FILE" ]; then
-    echo "ERROR: Refusing to modify symlinked shell profile: $PROFILE_FILE" >&2
-    exit 1
-fi
-if [ -e "$PROFILE_FILE" ] && [ ! -f "$PROFILE_FILE" ]; then
-    echo "ERROR: Refusing to modify non-regular shell profile: $PROFILE_FILE" >&2
-    exit 1
-fi
+if [ -L "$PROFILE_FILE" ]; then echo "ERROR: Refusing to modify symlinked shell profile: $PROFILE_FILE" >&2; exit 1; fi
+if [ -e "$PROFILE_FILE" ] && [ ! -f "$PROFILE_FILE" ]; then echo "ERROR: Refusing to modify non-regular shell profile: $PROFILE_FILE" >&2; exit 1; fi
 PROFILE_DIR="$(dirname -- "$PROFILE_FILE")"
 validate_profile_ancestors "$PROFILE_DIR"
 
@@ -997,9 +978,7 @@ if [ -n "$INSTALLED_VERSION" ]; then
             Darwin:*:nvidia) continue ;;
             *) echo "      No release-native tg asset for $(uname -s)/$(uname -m); using Python front door." ;;
         esac
-        if [ -z "$NATIVE_ASSET" ]; then
-            continue
-        fi
+        [ -z "$NATIVE_ASSET" ] && continue
         NATIVE_URL="https://github.com/oimiragieo/tensor-grep/releases/download/v${INSTALLED_VERSION}/${NATIVE_ASSET}"
         echo "      Downloading native tg front door asset flavor ${NATIVE_FLAVOR}: $NATIVE_ASSET"
         if curl --proto '=https' --tlsv1.2 -fsSL "$NATIVE_URL" -o "$STAGING_NATIVE_BINARY.tmp"; then
@@ -1130,14 +1109,8 @@ done
 PROFILE_FILE="$(resolve_shell_profile)"
 validate_profile_path "$PROFILE_FILE"
 
-if [ -L "$PROFILE_FILE" ]; then
-    echo "ERROR: Refusing to modify symlinked shell profile: $PROFILE_FILE" >&2
-    exit 1
-fi
-if [ -e "$PROFILE_FILE" ] && [ ! -f "$PROFILE_FILE" ]; then
-    echo "ERROR: Refusing to modify non-regular shell profile: $PROFILE_FILE" >&2
-    exit 1
-fi
+if [ -L "$PROFILE_FILE" ]; then echo "ERROR: Refusing to modify symlinked shell profile: $PROFILE_FILE" >&2; exit 1; fi
+if [ -e "$PROFILE_FILE" ] && [ ! -f "$PROFILE_FILE" ]; then echo "ERROR: Refusing to modify non-regular shell profile: $PROFILE_FILE" >&2; exit 1; fi
 
 PATH_EXPORT_LOCAL='export PATH="$HOME/.local/bin:$PATH"'
 PATH_EXPORT_BIN='export PATH="$HOME/bin:$PATH"'
@@ -1159,11 +1132,7 @@ fi
 
 PROFILE_TARGET_FOR_PY="$PROFILE_FILE"
 case "$(uname -s)" in
-    MINGW*|MSYS*|CYGWIN*)
-        if command -v cygpath >/dev/null 2>&1; then
-            PROFILE_TARGET_FOR_PY="$(cygpath -w -- "$PROFILE_FILE")"
-        fi
-        ;;
+    MINGW*|MSYS*|CYGWIN*) command -v cygpath >/dev/null 2>&1 && PROFILE_TARGET_FOR_PY="$(cygpath -w -- "$PROFILE_FILE")" ;;
 esac
 
 PROFILE_UPDATE_OUT="$(
@@ -1189,75 +1158,133 @@ _SIMPLE_ALIAS_RE = re.compile(
 )
 
 
-_DELIM_PART_RE = re.compile(r"'([^']*)'|\"((?:\\.|[^\"\\])*)\"|\\(.)")
+_DELIM_PART_RE = re.compile(r"\$'((?:\\.|[^'\\])*)'|'([^']*)'|\"((?:\\.|[^\"\\])*)\"|\\(.)")
+_ANSIC_ESC = {
+    "a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n",
+    "r": "\r", "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?",
+}
+_ANSIC_RE = re.compile(r"\\([abefnrtvE\\'\"?]|x([0-9a-fA-F]{1,2})|([0-7]{1,3}))")
 _SHELL_TOK_RE = re.compile(
-    r"\\(?P<esc>.)|\\(?P<cont>\Z)|(?P<cmt>(?:^|(?<=[ \t;&|<>()]))#.*)"
-    r"|(?P<ansi>\$')|(?P<q>['\"])|(?P<hs><<<+)"
-    r"|<<(?P<tabs>-?)[ \t]*(?P<delim>(?:'[^']*'|\"(?:\\.|[^\"\\])*\"|\\.|[^ \t;&|<>()'\"\\])+)"
+    r"(?P<ws>[ \t]+)|(?P<sep>[;&|(){}]+)|(?P<hs><<<+)"
+    r"|<<(?P<tabs>-?)[ \t]*(?P<delim>(?:\$'(?:\\.|[^'\\])*'|'[^']*'|\"(?:\\.|[^\"\\])*\"|\\.|[^ \t;&|<>()'\"\\])+)"
+    r"|(?P<redir>[<>])|\\(?P<esc>.)|\\(?P<cont>\Z)|(?P<cmt>#)|(?P<ansi>\$')|(?P<q>['\"`])"
 )
-_Q_END_RE = {'"': re.compile(r'\\.|"'), "$'": re.compile(r"\\.|'")}
+_Q_END_RE = {'"': re.compile(r'\\.?|["`]'), "$'": re.compile(r"\\.?|'"), "`": re.compile(r"\\.?|`")}
+_CMD_KW = frozenset(("if", "then", "do", "else", "elif", "!"))
 
 
-def _scan_shell_line(body: str, quote: str | None) -> tuple[str | None, bool, list[tuple[str, bool]]]:
-    i, n, heredocs = 0, len(body), []
+def _unquote_delim(raw: str) -> str:
+    def _ansic(m: re.Match[str]) -> str:
+        return chr(int(m[2], 16)) if m[2] else chr(int(m[3], 8)) if m[3] else _ANSIC_ESC[m[1]]
+
+    def _part(m: re.Match[str]) -> str:
+        if m[1] is not None:
+            return _ANSIC_RE.sub(_ansic, m[1])
+        if m[2] is not None:
+            return m[2]
+        return re.sub(r'\\(["\\$`])', r"\1", m[3]) if m[3] is not None else m[4]
+
+    return _DELIM_PART_RE.sub(_part, raw)
+
+
+def _scan_shell_line(
+    body: str, stack: list[str], path_targets: tuple[str, ...]
+) -> tuple[list[str], bool, list[tuple[str, bool]], set[str]]:
+    cur, i, n, tok_start, cmd_start = list(stack), 0, len(body), True, True
+    heredocs: list[tuple[str, bool]] = []
+    found_paths: set[str] = set()
     while i < n:
-        if quote == "'":
+        if cur and cur[-1] == "'":
             end = body.find("'", i)
             if end < 0:
-                return "'", False, heredocs
-            quote, i = None, end + 1
-        elif quote is not None:
-            for qm in _Q_END_RE[quote].finditer(body, i):
-                if qm.group(0) == quote[-1]:
-                    quote, i = None, qm.end()
-                    break
+                return cur, False, heredocs, found_paths
+            cur.pop()
+            i, tok_start, cmd_start = end + 1, False, False
+        elif cur:
+            top = cur[-1]
+            for qm in _Q_END_RE[top].finditer(body, i):
+                tok = qm.group(0)
+                if tok == "\\":
+                    return cur, top in ('"', "`"), heredocs, found_paths
+                if tok.startswith("\\"):
+                    continue
+                if top == '"' and tok == "`":
+                    cur.append("`")
+                else:
+                    cur.pop()
+                i, tok_start, cmd_start = qm.end(), False, False
+                break
             else:
-                return quote, False, heredocs
+                return cur, False, heredocs, found_paths
         else:
+            if cmd_start:
+                for pl in path_targets:
+                    if pl and body.startswith(pl, i) and (i + len(pl) == n or body[i + len(pl)] in " \t;&|)#"):
+                        found_paths.add(pl)
             m = _SHELL_TOK_RE.search(body, i)
             if m is None:
-                return None, False, heredocs
-            i = m.end()
-            if m.group("cont") is not None or m.group("cmt") is not None:
-                return None, m.group("cont") is not None, heredocs
-            if m.group("ansi") is not None or m.group("q") is not None:
-                quote = m.group("ansi") or m.group("q")
-            elif m.group("delim") is not None:
-                delim = _DELIM_PART_RE.sub(
-                    lambda dm: dm.group(1) if dm.group(1) is not None else re.sub(r'\\(["\\$`])', r"\1", dm.group(2)) if dm.group(2) is not None else dm.group(3),
-                    m.group("delim"),
-                )
-                heredocs.append((delim, bool(m.group("tabs"))))
-    return quote, False, heredocs
+                return cur, False, heredocs, found_paths
+            if m.start() > i:
+                tok_start = False
+                cmd_start = cmd_start and (body[i : m.start()] in _CMD_KW)
+            i, g = m.end(), m.lastgroup
+            if g == "ws":
+                tok_start = True
+            elif g == "sep":
+                tok_start, cmd_start = True, True
+            elif g in ("redir", "hs"):
+                tok_start, cmd_start = True, False
+            elif g == "cont":
+                return cur, True, heredocs, found_paths
+            elif g == "cmt":
+                if tok_start:
+                    return cur, False, heredocs, found_paths
+                cmd_start = False
+            elif g == "esc":
+                tok_start, cmd_start = False, False
+            elif g in ("ansi", "q"):
+                cur.append(m.group(g))
+                tok_start, cmd_start = False, False
+            elif g == "delim":
+                heredocs.append((_unquote_delim(m.group(g)), bool(m.group("tabs"))))
+                tok_start, cmd_start = True, False
+    return cur, False, heredocs, found_paths
 
 
 def _render_updated(orig_text: str) -> tuple[str, bool]:
-    out_lines, active_lines, pending = [], [], []
-    alias_updated, quote, continued = False, None, False
+    out_lines, pending, found_paths = [], [], set()
+    alias_updated, continued, cont_buf = False, False, ""
+    stack: list[str] = []
+    buf_stack: list[str] = []
+    path_targets = (path_local, path_bin)
     for line in orig_text.splitlines(keepends=True):
         body = line.rstrip("\r\n")
-        if pending and quote is None and not continued:
+        if pending and not stack and not continued:
             delim, strip_tabs = pending[0]
             if (body.lstrip("\t") if strip_tabs else body) == delim:
                 pending.pop(0)
             out_lines.append(line)
             continue
         out_line = line
-        if quote is None and not continued:
+        if not stack and not continued:
             m = _SIMPLE_ALIAS_RE.match(body)
             if m:
                 out_line, alias_updated = alias_cmd + line[m.end():], True
             elif re.match(r"^[ \t]*alias[ \t]+tg=", line):
                 alias_updated = False
-            active_lines.append(out_line)
         out_lines.append(out_line)
-        quote, continued, new_heredocs = _scan_shell_line(body, quote)
-        pending.extend(new_heredocs)
+        buf = cont_buf + body
+        cur, continued, new_hd, new_paths = _scan_shell_line(buf, buf_stack, path_targets)
+        if continued:
+            cont_buf, stack = buf[:-1], cur
+        else:
+            pending.extend(new_hd)
+            found_paths.update(new_paths)
+            cont_buf, stack, buf_stack = "", cur, cur
     base_text = "".join(out_lines)
     updated = base_text if alias_updated else f"{base_text}\n# Tensor-Grep Alias\n{alias_cmd}\n"
-    active_text = "".join(active_lines)
-    for path_line in (path_local, path_bin):
-        if path_line not in active_text:
+    for path_line in path_targets:
+        if path_line not in found_paths:
             updated += ("" if not updated or updated.endswith("\n") else "\n") + f"{path_line}\n"
     return updated, alias_updated
 
@@ -1318,34 +1345,15 @@ def _write_temp_and_replace_posix(profile_path: str) -> bool:
         updated, alias_updated = _render_updated(orig_text)
         payload = updated.encode("utf-8", errors="surrogateescape")
 
-        tmp_name = ""
-        tmp_fd = -1
-        for _ in range(16):
-            candidate = f".tg-profile.{os.getpid()}.{secrets.token_hex(6)}"
-            try:
-                tmp_fd = os.open(
-                    candidate,
-                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow,
-                    0o666 if orig_mode is None else orig_mode,
-                    dir_fd=cur_fd,
-                )
-                tmp_name = candidate
-                break
-            except FileExistsError:
-                continue
-        if tmp_fd < 0:
-            raise RuntimeError("Failed to allocate unique temporary profile file")
+        tmp_name, tmp_fd = _open_unique_tmp(
+            "", os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow,
+            0o666 if orig_mode is None else orig_mode, cur_fd,
+        )
 
         try:
             if orig_mode is not None and hasattr(os, "fchmod"):
                 os.fchmod(tmp_fd, orig_mode)
-            view = memoryview(payload)
-            written = 0
-            while written < len(view):
-                written += os.write(tmp_fd, view[written:])
-            os.fsync(tmp_fd)
-            os.close(tmp_fd)
-            tmp_fd = -1
+            tmp_fd = _write_fd_all(tmp_fd, payload)
 
             try:
                 leaf_st = os.lstat(profile_name, dir_fd=cur_fd)
@@ -1374,6 +1382,30 @@ def _write_temp_and_replace_posix(profile_path: str) -> bool:
     finally:
         if cur_fd >= 0:
             os.close(cur_fd)
+
+
+def _open_unique_tmp(
+    parent_dir: str, flags: int, mode: int, dir_fd: int | None = None
+) -> tuple[str, int]:
+    for _ in range(16):
+        name = f".tg-profile.{os.getpid()}.{secrets.token_hex(6)}"
+        cand = name if dir_fd is not None else os.path.join(parent_dir, name)
+        try:
+            fd = os.open(cand, flags, mode, dir_fd=dir_fd) if dir_fd is not None else os.open(cand, flags, mode)
+            return cand, fd
+        except FileExistsError:
+            continue
+    raise RuntimeError("Failed to allocate unique temporary profile file")
+
+
+def _write_fd_all(fd: int, payload: bytes) -> int:
+    view = memoryview(payload)
+    written = 0
+    while written < len(view):
+        written += os.write(fd, view[written:])
+    os.fsync(fd)
+    os.close(fd)
+    return -1
 
 
 def _write_temp_and_replace_fallback(native_path: str) -> bool:
@@ -1409,31 +1441,12 @@ def _write_temp_and_replace_fallback(native_path: str) -> bool:
     updated, alias_updated = _render_updated(orig_text)
     payload = updated.encode("utf-8", errors="surrogateescape")
 
-    tmp_path = ""
-    tmp_fd = -1
-    for _ in range(16):
-        candidate = os.path.join(parent_dir, f".tg-profile.{os.getpid()}.{secrets.token_hex(6)}")
-        try:
-            tmp_fd = os.open(
-                candidate,
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-                0o666 if orig_mode is None else orig_mode,
-            )
-            tmp_path = candidate
-            break
-        except FileExistsError:
-            continue
-    if tmp_fd < 0:
-        raise RuntimeError("Failed to allocate unique temporary profile file")
+    tmp_path, tmp_fd = _open_unique_tmp(
+        parent_dir, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666 if orig_mode is None else orig_mode
+    )
 
     try:
-        view = memoryview(payload)
-        written = 0
-        while written < len(view):
-            written += os.write(tmp_fd, view[written:])
-        os.fsync(tmp_fd)
-        os.close(tmp_fd)
-        tmp_fd = -1
+        tmp_fd = _write_fd_all(tmp_fd, payload)
         if orig_mode is not None:
             os.chmod(tmp_path, orig_mode)
         os.replace(tmp_path, native_path)
@@ -1450,15 +1463,11 @@ def _write_temp_and_replace_fallback(native_path: str) -> bool:
 
 
 supports_dir_fd = getattr(os, "supports_dir_fd", set())
-if (
-    os.name != "nt"
-    and hasattr(os, "O_NOFOLLOW")
-    and os.open in supports_dir_fd
+use_posix = (
+    os.name != "nt" and hasattr(os, "O_NOFOLLOW") and os.open in supports_dir_fd
     and (os.rename in supports_dir_fd or os.replace in supports_dir_fd)
-):
-    updated_flag = _write_temp_and_replace_posix(target_path)
-else:
-    updated_flag = _write_temp_and_replace_fallback(target_path)
+)
+updated_flag = _write_temp_and_replace_posix(target_path) if use_posix else _write_temp_and_replace_fallback(target_path)
 print(f"{1 if updated_flag else 0}\n{tg_bin_quoted}")
 TG_PROFILE_PY
 )"

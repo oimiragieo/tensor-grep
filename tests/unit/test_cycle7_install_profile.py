@@ -116,6 +116,10 @@ def test_c7_06_heredoc_delimiters_multiple_heredocs_and_controls(
         'cat <<""\nalias tg=empty_delim\n\n',
         "cat <<EOF \\\n| cat\nalias tg=after_cont\nEOF\n",
         'cat <<EOF "line1\nline2"\nalias tg=after_mq\nEOF\n',
+        "cat <<$'EOF'\nalias tg=example\nEOF\n",
+        "cat <<$'E\\tF'\nalias tg=example\nE\tF\n",
+        "cat <<EO\\\nF\nalias tg=example\nEOF\n",
+        "cat <<\\\nEOF\nalias tg=example\nEOF\n",
     )
     for snippet in heredoc_variants:
         updated, flag = render_updated(f"{snippet}{tail}")
@@ -132,6 +136,33 @@ def test_c7_06_heredoc_delimiters_multiple_heredocs_and_controls(
     assert heredoc_with_path in updated_path
     assert updated_path.count('export PATH="$HOME/.local/bin:$PATH"') == 2
     assert updated_path.count('export PATH="$HOME/bin:$PATH"') == 2
+
+    # Commented or quoted PATH exports must NOT suppress appending the real PATH exports.
+    fake_path_cases = (
+        '# export PATH="$HOME/.local/bin:$PATH"\n# export PATH="$HOME/bin:$PATH"\n',
+        'echo ok # export PATH="$HOME/.local/bin:$PATH"\n',
+        "printf '%s\\n' 'export PATH=\"$HOME/.local/bin:$PATH\"'\n",
+        'echo "export PATH=\\"$HOME/.local/bin:$PATH\\""\n',
+        'echo export PATH="$HOME/.local/bin:$PATH"\n',
+    )
+    for snippet in fake_path_cases:
+        updated_fp, flag_fp = render_updated(snippet)
+        assert flag_fp is False
+        assert snippet in updated_fp
+        assert '\nexport PATH="$HOME/.local/bin:$PATH"\n' in updated_fp, (
+            f"Fake PATH suppressed real export for {snippet!r}: {updated_fp!r}"
+        )
+        assert updated_fp.endswith('export PATH="$HOME/bin:$PATH"\n')
+
+    # Control: active export PATH with leading whitespace, semicolon, or trailing comment IS recognized.
+    active_path_cases = (
+        '  export PATH="$HOME/.local/bin:$PATH" # keep\nexport PATH="$HOME/bin:$PATH"\n',
+        'true; export PATH="$HOME/.local/bin:$PATH"; export PATH="$HOME/bin:$PATH"\n',
+    )
+    for snippet in active_path_cases:
+        updated_ap, _ = render_updated(snippet)
+        assert updated_ap.count('export PATH="$HOME/.local/bin:$PATH"') == 1
+        assert updated_ap.count('export PATH="$HOME/bin:$PATH"') == 1
 
     # Controls: here-string (<<<), commented <<EOF, and quoted "cat <<EOF" do NOT start heredocs.
     control_cases = (
@@ -169,6 +200,9 @@ def test_c7_06_preserves_multiline_quotes_and_line_continuations(
         "sq_backslash='trailing\\\\\nalias tg=example\n'\n",
         "echo ok \\\nalias tg=example\n",
         "echo ok \\\\\\\nalias tg=example\n",
+        "out=`echo ok\nalias tg=example\n`\n",
+        "out=`echo \\`still_in_bt\nalias tg=example\n`\n",
+        'msg="`echo ok\nalias tg=example\n`"\n',
     )
     for snippet in multiline_cases:
         updated, flag = render_updated(f"{snippet}{tail}")
@@ -198,11 +232,17 @@ def test_c7_06_control_arms_active_alias_with_heredoc_and_live_bash(
     assert updated_before == f"{new_alias}\ncat <<'EOF'\nalias tg=example\nEOF\n{tail}"
     assert "# Tensor-Grep Alias" not in updated_before
 
-    # Active alias after heredoc: preserves heredoc, updates trailing active alias in-place.
-    after_heredoc = "cat <<'EOF'\nalias tg=example\nEOF\nalias tg='old'\n"
-    updated_after, flag_after = render_updated(f"{after_heredoc}{tail}")
-    assert flag_after is True
-    assert updated_after == f"cat <<'EOF'\nalias tg=example\nEOF\n{new_alias}\n{tail}"
+    # Active alias after heredoc (including $'EOF' and line-continued <<EO\ + F): updates in-place.
+    for after_heredoc in (
+        "cat <<'EOF'\nalias tg=example\nEOF\nalias tg='old'\n",
+        "cat <<$'EOF'\nalias tg=example\nEOF\nalias tg='old'\n",
+        "cat <<EO\\\nF\nalias tg=example\nEOF\nalias tg='old'\n",
+        "out=`echo ok\nalias tg=example\n`\nalias tg='old'\n",
+    ):
+        updated_after, flag_after = render_updated(f"{after_heredoc}{tail}")
+        assert flag_after is True, f"Scanner stayed pending/stuck for {after_heredoc!r}"
+        expected_after = after_heredoc.replace("alias tg='old'", new_alias) + tail
+        assert updated_after == expected_after
 
     # Live bash -n and bash -c verification on rendered profile with heredoc + multiline + cont.
     mixed_doc = (
@@ -258,6 +298,6 @@ def test_c7_06_control_arms_active_alias_with_heredoc_and_live_bash(
 
 def test_c7_06_install_sh_pure_lf_and_line_budget() -> None:
     raw = (ROOT / "scripts" / "install.sh").read_bytes()
-    assert b"\r\n" not in raw
+    assert b"\r" not in raw
     line_count = len(raw.decode("utf-8").splitlines())
     assert line_count <= 1500, f"scripts/install.sh exceeded 1500 lines: {line_count}"
