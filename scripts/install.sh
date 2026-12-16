@@ -1235,35 +1235,19 @@ tg_bin_quoted = shlex.quote(tg_bin_path)
 alias_cmd = f"alias tg={shlex.quote(tg_bin_quoted)}"
 path_local, path_bin = os.environ["TG_PATH_LOCAL"], os.environ["TG_PATH_BIN"]
 
-def _alias_stmt_end(line: str) -> int:
-    m = re.match(r"^[ \t]*alias[ \t]+tg=", line)
-    if not m: return -1
-    body, i, ctx = line.rstrip("\r\n"), m.end(), []
-    while i < len(body):
-        ch, top = body[i], (ctx[-1] if ctx else "")
-        if top == "'":
-            if ch == "'": ctx.pop()
-        elif ch == "\\" and i + 1 < len(body): i += 1
-        elif top == '"':
-            if ch == '"': ctx.pop()
-            elif ch == "`": ctx.append("`")
-            elif body[i : i + 2] == "$(": ctx.append("$("); i += 1
-        elif top == "`" and ch == "`": ctx.pop()
-        elif ch in ("'", '"', "`"): ctx.append(ch)
-        elif body[i : i + 2] == "$(": ctx.append("$("); i += 1
-        elif ch in ("(", ")") and top in ("$(", "("): ctx.append("(") if ch == "(" else ctx.pop()
-        elif not ctx and ch in " \t;|&>#": break
-        i += 1
-    return i
+_SIMPLE_ALIAS_RE = re.compile(
+    r"^[ \t]*alias[ \t]+tg=(?:'[^']*'|\"(?:\\.|[^\"\\$`])*\"|\\.|[^ \t\r\n'\"\\;&|<>()$`#])*"
+    r"(?=[ \t]*\Z|[ \t]+#.*\Z)"
+)
 
 
 def _render_updated(orig_text: str) -> tuple[str, bool]:
     out_lines: list[str] = []
     alias_updated = False
     for line in orig_text.splitlines(keepends=True):
-        idx = _alias_stmt_end(line)
-        if idx >= 0:
-            out_lines.append(alias_cmd + line[idx:])
+        m = _SIMPLE_ALIAS_RE.match(line.rstrip("\r\n"))
+        if m:
+            out_lines.append(alias_cmd + line[m.end():])
             alias_updated = True
         else:
             out_lines.append(line)
