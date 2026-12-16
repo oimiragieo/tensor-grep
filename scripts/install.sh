@@ -37,34 +37,17 @@ EOF
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        -h|--help)
-            show_help
-            exit 0
-            ;;
+        -h|--help) show_help; exit 0 ;;
         -v|--version)
             if [ "$#" -lt 2 ] || [ -z "$2" ]; then
                 echo "ERROR: --version requires a value (e.g. 2.1.15)" >&2
                 exit 1
             fi
-            REQUESTED_VERSION="$2"
-            shift 2
-            ;;
-        --version=*)
-            REQUESTED_VERSION="${1#*=}"
-            shift
-            ;;
-        --verify-cosign)
-            VERIFY_COSIGN="1"
-            shift
-            ;;
-        --no-verify-cosign)
-            VERIFY_COSIGN="0"
-            shift
-            ;;
-        *)
-            echo "ERROR: Unknown option '$1'. Run with --help for usage." >&2
-            exit 1
-            ;;
+            REQUESTED_VERSION="$2"; shift 2 ;;
+        --version=*) REQUESTED_VERSION="${1#*=}"; shift ;;
+        --verify-cosign) VERIFY_COSIGN="1"; shift ;;
+        --no-verify-cosign) VERIFY_COSIGN="0"; shift ;;
+        *) echo "ERROR: Unknown option '$1'. Run with --help for usage." >&2; exit 1 ;;
     esac
 done
 
@@ -179,24 +162,14 @@ resolve_shell_profile() {
 
     local resolved=""
     case "$login_shell" in
-        zsh)
-            resolved="$home_prefix/.zshrc"
-            ;;
-        bash)
-            resolved="$home_prefix/.bashrc"
-            ;;
+        zsh) resolved="$home_prefix/.zshrc" ;;
+        bash) resolved="$home_prefix/.bashrc" ;;
         "")
-            if [ -n "${ZSH_VERSION:-}" ]; then
-                resolved="$home_prefix/.zshrc"
-            elif [ -n "${BASH_VERSION:-}" ]; then
-                resolved="$home_prefix/.bashrc"
-            else
-                resolved="$home_prefix/.profile"
-            fi
-            ;;
-        *)
-            resolved="$home_prefix/.profile"
-            ;;
+            if [ -n "${ZSH_VERSION:-}" ]; then resolved="$home_prefix/.zshrc"
+            elif [ -n "${BASH_VERSION:-}" ]; then resolved="$home_prefix/.bashrc"
+            else resolved="$home_prefix/.profile"
+            fi ;;
+        *) resolved="$home_prefix/.profile" ;;
     esac
     validate_profile_path "$resolved" || return 1
     printf '%s\n' "$resolved"
@@ -261,12 +234,8 @@ native_frontdoor_asset_candidates() {
     local requested_flavor="${TENSOR_GREP_NATIVE_FRONTDOOR_FLAVOR:-${TG_NATIVE_FRONTDOOR_REQUESTED_FLAVOR:-cpu}}"
     requested_flavor="$(printf '%s' "$requested_flavor" | tr '[:upper:]' '[:lower:]')"
     case "$requested_flavor" in
-        nvidia|cuda)
-            printf '%s\n' nvidia cpu
-            ;;
-        cpu)
-            printf '%s\n' cpu
-            ;;
+        nvidia|cuda) printf '%s\n' nvidia cpu ;;
+        cpu) printf '%s\n' cpu ;;
         *)
             echo "      Unknown native front-door asset flavor '$requested_flavor'; using CPU asset." >&2
             printf '%s\n' cpu
@@ -1007,15 +976,8 @@ TG_NATIVE_FRONTDOOR_ASSET_NAME=""
 TG_NATIVE_FRONTDOOR_REQUESTED_FLAVOR="${TENSOR_GREP_NATIVE_FRONTDOOR_FLAVOR:-${TG_NATIVE_FRONTDOOR_REQUESTED_FLAVOR:-cpu}}"
 TG_NATIVE_FRONTDOOR_REQUESTED_FLAVOR="$(printf '%s' "$TG_NATIVE_FRONTDOOR_REQUESTED_FLAVOR" | tr '[:upper:]' '[:lower:]')"
 case "$TG_NATIVE_FRONTDOOR_REQUESTED_FLAVOR" in
-    nvidia|cuda)
-        TG_NATIVE_FRONTDOOR_REQUESTED_FLAVOR="nvidia"
-        ;;
-    cpu)
-        TG_NATIVE_FRONTDOOR_REQUESTED_FLAVOR="cpu"
-        ;;
-    *)
-        TG_NATIVE_FRONTDOOR_REQUESTED_FLAVOR="cpu"
-        ;;
+    nvidia|cuda) TG_NATIVE_FRONTDOOR_REQUESTED_FLAVOR="nvidia" ;;
+    *) TG_NATIVE_FRONTDOOR_REQUESTED_FLAVOR="cpu" ;;
 esac
 if [ -n "$INSTALLED_VERSION" ]; then
     NATIVE_CHECKSUMS_FILE="$STAGING_INSTALL_DIR/bin/CHECKSUMS.txt"
@@ -1027,27 +989,13 @@ if [ -n "$INSTALLED_VERSION" ]; then
     for NATIVE_FLAVOR in $(native_frontdoor_asset_candidates); do
         NATIVE_ASSET=""
         case "$(uname -s):$(uname -m):$NATIVE_FLAVOR" in
-            Linux:x86_64:nvidia|Linux:amd64:nvidia)
-                NATIVE_ASSET="tg-linux-amd64-nvidia"
-                ;;
-            Linux:x86_64:cpu|Linux:amd64:cpu)
-                NATIVE_ASSET="tg-linux-amd64-cpu"
-                ;;
-            Linux:aarch64:cpu|Linux:arm64:cpu)
-                NATIVE_ASSET="tg-linux-arm64-cpu"
-                ;;
-            Darwin:x86_64:cpu|Darwin:amd64:cpu)
-                NATIVE_ASSET="tg-macos-amd64-cpu"
-                ;;
-            Darwin:arm64:cpu|Darwin:aarch64:cpu)
-                NATIVE_ASSET="tg-macos-arm64-cpu"
-                ;;
-            Darwin:*:nvidia)
-                continue
-                ;;
-            *)
-                echo "      No release-native tg asset for $(uname -s)/$(uname -m); using Python front door."
-                ;;
+            Linux:x86_64:nvidia|Linux:amd64:nvidia) NATIVE_ASSET="tg-linux-amd64-nvidia" ;;
+            Linux:x86_64:cpu|Linux:amd64:cpu) NATIVE_ASSET="tg-linux-amd64-cpu" ;;
+            Linux:aarch64:cpu|Linux:arm64:cpu) NATIVE_ASSET="tg-linux-arm64-cpu" ;;
+            Darwin:x86_64:cpu|Darwin:amd64:cpu) NATIVE_ASSET="tg-macos-amd64-cpu" ;;
+            Darwin:arm64:cpu|Darwin:aarch64:cpu) NATIVE_ASSET="tg-macos-arm64-cpu" ;;
+            Darwin:*:nvidia) continue ;;
+            *) echo "      No release-native tg asset for $(uname -s)/$(uname -m); using Python front door." ;;
         esac
         if [ -z "$NATIVE_ASSET" ]; then
             continue
@@ -1241,23 +1189,75 @@ _SIMPLE_ALIAS_RE = re.compile(
 )
 
 
-def _render_updated(orig_text: str) -> tuple[str, bool]:
-    out_lines: list[str] = []
-    alias_updated = False
-    for line in orig_text.splitlines(keepends=True):
-        m = _SIMPLE_ALIAS_RE.match(line.rstrip("\r\n"))
-        if m:
-            out_lines.append(alias_cmd + line[m.end():])
-            alias_updated = True
-        elif re.match(r"^[ \t]*alias[ \t]+tg=", line):
-            out_lines.append(line)
-            alias_updated = False
+_DELIM_PART_RE = re.compile(r"'([^']*)'|\"((?:\\.|[^\"\\])*)\"|\\(.)")
+_SHELL_TOK_RE = re.compile(
+    r"\\(?P<esc>.)|\\(?P<cont>\Z)|(?P<cmt>(?:^|(?<=[ \t;&|<>()]))#.*)"
+    r"|(?P<ansi>\$')|(?P<q>['\"])|(?P<hs><<<+)"
+    r"|<<(?P<tabs>-?)[ \t]*(?P<delim>(?:'[^']*'|\"(?:\\.|[^\"\\])*\"|\\.|[^ \t;&|<>()'\"\\])+)"
+)
+_Q_END_RE = {'"': re.compile(r'\\.|"'), "$'": re.compile(r"\\.|'")}
+
+
+def _scan_shell_line(body: str, quote: str | None) -> tuple[str | None, bool, list[tuple[str, bool]]]:
+    i, n, heredocs = 0, len(body), []
+    while i < n:
+        if quote == "'":
+            end = body.find("'", i)
+            if end < 0:
+                return "'", False, heredocs
+            quote, i = None, end + 1
+        elif quote is not None:
+            for qm in _Q_END_RE[quote].finditer(body, i):
+                if qm.group(0) == quote[-1]:
+                    quote, i = None, qm.end()
+                    break
+            else:
+                return quote, False, heredocs
         else:
+            m = _SHELL_TOK_RE.search(body, i)
+            if m is None:
+                return None, False, heredocs
+            i = m.end()
+            if m.group("cont") is not None or m.group("cmt") is not None:
+                return None, m.group("cont") is not None, heredocs
+            if m.group("ansi") is not None or m.group("q") is not None:
+                quote = m.group("ansi") or m.group("q")
+            elif m.group("delim") is not None:
+                delim = _DELIM_PART_RE.sub(
+                    lambda dm: dm.group(1) if dm.group(1) is not None else re.sub(r'\\(["\\$`])', r"\1", dm.group(2)) if dm.group(2) is not None else dm.group(3),
+                    m.group("delim"),
+                )
+                heredocs.append((delim, bool(m.group("tabs"))))
+    return quote, False, heredocs
+
+
+def _render_updated(orig_text: str) -> tuple[str, bool]:
+    out_lines, active_lines, pending = [], [], []
+    alias_updated, quote, continued = False, None, False
+    for line in orig_text.splitlines(keepends=True):
+        body = line.rstrip("\r\n")
+        if pending and quote is None and not continued:
+            delim, strip_tabs = pending[0]
+            if (body.lstrip("\t") if strip_tabs else body) == delim:
+                pending.pop(0)
             out_lines.append(line)
+            continue
+        out_line = line
+        if quote is None and not continued:
+            m = _SIMPLE_ALIAS_RE.match(body)
+            if m:
+                out_line, alias_updated = alias_cmd + line[m.end():], True
+            elif re.match(r"^[ \t]*alias[ \t]+tg=", line):
+                alias_updated = False
+            active_lines.append(out_line)
+        out_lines.append(out_line)
+        quote, continued, new_heredocs = _scan_shell_line(body, quote)
+        pending.extend(new_heredocs)
     base_text = "".join(out_lines)
     updated = base_text if alias_updated else f"{base_text}\n# Tensor-Grep Alias\n{alias_cmd}\n"
+    active_text = "".join(active_lines)
     for path_line in (path_local, path_bin):
-        if path_line not in updated:
+        if path_line not in active_text:
             updated += ("" if not updated or updated.endswith("\n") else "\n") + f"{path_line}\n"
     return updated, alias_updated
 
