@@ -660,3 +660,255 @@ def test_prepare_fast_context_preserves_incompleteness_compact_and_cli_exit_2(
     }
     assert "fast_context_limit" not in ok_doc
     assert ok_doc.get("result_incomplete") is not True
+
+
+def test_run_bounded_pool_harvests_completed_unreadable_omission_at_deadline_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_sample_repo(tmp_path)
+    release_slow = threading.Event()
+    unreadable_done = threading.Event()
+    orig_wait = fast_context.wait
+    now = [100.0]
+
+    def _fake_monotonic() -> float:
+        return now[0]
+
+    def _pool_worker(item: str) -> dict[str, Any]:
+        if item == "unreadable":
+            unreadable_done.set()
+            return {"file": "denied.py", "_read_omission": "unreadable"}
+        release_slow.wait(2.0)
+        return {"file": "slow.py", "score": 1}
+
+    def _boundary_wait(fs, *args, **kwargs):
+        # Wait deterministically for the unreadable future to finish, then expire the clock
+        # BEFORE returning (done, pending) -- mimicking completion right at the deadline boundary.
+        assert unreadable_done.wait(2.0)
+        done, pending = orig_wait(fs, timeout=0.5, return_when=fast_context.FIRST_COMPLETED)
+        now[0] = 200.0
+        return done, pending
+
+    with monkeypatch.context() as mp:
+        mp.setattr(fast_context.time, "monotonic", _fake_monotonic)
+        mp.setattr(fast_context, "wait", _boundary_wait)
+        try:
+            results, timed_out = fast_context._run_bounded_pool(
+                _pool_worker,
+                ["unreadable", "slow"],
+                max_workers=2,
+                thread_name_prefix="tg-boundary-test",
+                deadline_monotonic=105.0,
+            )
+        finally:
+            release_slow.set()
+
+    assert timed_out is True
+    assert results == [{"file": "denied.py", "_read_omission": "unreadable"}]
+
+    # End-to-end in run_fast_context_explore: completed unreadable omission beats deadline.
+    now[0] = 100.0
+    unreadable_done.clear()
+    release_slow.clear()
+    orig_score = fast_context._score_file_worker
+
+    def _boundary_score(args):
+        _, fp, *_ = args
+        if fp.name == "auth_gate.py":
+            unreadable_done.set()
+            return {"file": str(fp), "_read_omission": "unreadable"}
+        release_slow.wait(2.0)
+        return orig_score(args)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(fast_context.time, "monotonic", _fake_monotonic)
+        mp.setattr(fast_context, "wait", _boundary_wait)
+        mp.setattr(fast_context, "_score_file_worker", _boundary_score)
+        try:
+            explored = run_fast_context_explore(
+                query="verify_jwt_signature",
+                path=str(tmp_path),
+                max_turns=2,
+                max_workers=2,
+                deadline_monotonic=105.0,
+            )
+        finally:
+            release_slow.set()
+
+    assert explored["incomplete"] == {
+        "status": True,
+        "cause": "unreadable",
+        "budget_remediable": False,
+        "omitted_unreadable_files": 1,
+    }
+
+
+def test_prepare_fast_context_mixed_cause_precedence_unreadable_gt_deadline_gt_scan_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensor_grep.cli import main as cli_main
+    from tensor_grep.cli.fast_context import enrich_prepare_payload_with_fast_context
+    from tensor_grep.cli.output_envelope import _scan_incomplete, _scan_truncation_warning
+    from tensor_grep.cli.prepare_format import format_prepare_compact_json
+
+    _seed_sample_repo(tmp_path)
+    monkeypatch.setenv("TG_SESSION_DAEMON_AUTOSTART", "0")
+
+    def _base_payload() -> dict[str, Any]:
+        return {
+            "version": 1,
+            "schema_version": 1,
+            "routing_backend": "RepoMap",
+            "routing_reason": "prepare",
+            "prepare_version": 1,
+            "path": str(tmp_path),
+            "query": "verify_jwt_signature",
+            "primary_target": {"file": "src/auth_gate.py", "line": 1, "symbol": "verify"},
+            "next_action": {"action": {"type": "inspect"}},
+            "blast_radius_floor": {"callers_count": 0, "source": "repo_map"},
+            "context_consistency": {"status": "consistent"},
+            "ask_user_before_editing": {"required": False},
+            "confidence": {"overall": 0.9},
+            "rollback": {"supported": False},
+            "validation_commands": ["pytest"],
+        }
+
+    # 1. Mixed existing scan_limit + FastContext deadline -> deadline wins across all views.
+    mixed_scan_dl = _base_payload()
+    mixed_scan_dl["scan_limit"] = {
+        "max_repo_files": 5,
+        "scanned_files": 5,
+        "possibly_truncated": True,
+    }
+    mixed_scan_dl["incomplete_reason_class"] = "scan_limit"
+    enrich_prepare_payload_with_fast_context(
+        mixed_scan_dl,
+        query="verify_jwt_signature",
+        path=str(tmp_path),
+        deadline_monotonic=time.monotonic() - 1.0,
+    )
+    assert mixed_scan_dl["incomplete_reason_class"] == "deadline"
+    assert mixed_scan_dl["fast_context_limit"]["cause"] == "deadline"
+    assert mixed_scan_dl["result_incomplete"] is True
+    assert _scan_incomplete(mixed_scan_dl) is True
+    json_doc = json.loads(json.dumps(mixed_scan_dl))
+    assert json_doc["incomplete_reason_class"] == "deadline"
+    compact_doc = json.loads(format_prepare_compact_json(mixed_scan_dl))
+    assert compact_doc["incomplete_reason_class"] == "deadline"
+    assert compact_doc["fast_context_limit"]["cause"] == "deadline"
+    mixed_warn = _scan_truncation_warning(mixed_scan_dl)
+    assert mixed_warn is not None
+    assert "--deadline" in mixed_warn
+    assert "does NOT help" in mixed_warn
+    assert "5-file cap" not in mixed_warn
+
+    # 2. Mixed existing deadline + FastContext max_parse_bytes -> deadline stays on top.
+    mixed_dl_size = _base_payload()
+    mixed_dl_size["partial"] = True
+    mixed_dl_size["partial_reason"] = "deadline"
+    mixed_dl_size["deadline_limit"] = {
+        "deadline_exceeded": True,
+        "files_scanned": 2,
+        "files_total": 10,
+    }
+    mixed_dl_size["incomplete_reason_class"] = "deadline"
+    with monkeypatch.context() as mp:
+        mp.setenv("TENSOR_GREP_MAX_PARSE_BYTES", "100")
+        enrich_prepare_payload_with_fast_context(
+            mixed_dl_size,
+            query="verify_jwt_signature",
+            path=str(tmp_path),
+        )
+    assert mixed_dl_size["incomplete_reason_class"] == "deadline"
+    assert json.loads(format_prepare_compact_json(mixed_dl_size))["incomplete_reason_class"] == (
+        "deadline"
+    )
+    dl_size_warn = _scan_truncation_warning(mixed_dl_size)
+    assert dl_size_warn is not None
+    assert "--deadline" in dl_size_warn
+    assert "TENSOR_GREP_MAX_PARSE_BYTES" not in dl_size_warn
+
+    # 3. Mixed existing unreadable_path + FastContext deadline -> unreadable_path stays on top.
+    mixed_unreadable_dl = _base_payload()
+    mixed_unreadable_dl["incomplete_reason_class"] = "unreadable_path"
+    mixed_unreadable_dl["unreadable_paths"] = {"count": 1, "sample": ["src/secret.py"]}
+    enrich_prepare_payload_with_fast_context(
+        mixed_unreadable_dl,
+        query="verify_jwt_signature",
+        path=str(tmp_path),
+        deadline_monotonic=time.monotonic() - 1.0,
+    )
+    assert mixed_unreadable_dl["incomplete_reason_class"] == "unreadable_path"
+    assert (
+        json.loads(format_prepare_compact_json(mixed_unreadable_dl))["incomplete_reason_class"]
+        == "unreadable_path"
+    )
+    unreadable_warn = _scan_truncation_warning(mixed_unreadable_dl)
+    assert unreadable_warn is not None
+    assert "unreadable paths" in unreadable_warn
+    assert "does NOT help" in unreadable_warn
+
+    # 4. CLI `tg prepare --fast-context` with scan_limit payload + FastContext deadline
+    #    discloses deadline in --json, --json --compact, and text modes.
+    from tensor_grep.cli.routers import agent_planning
+
+    def _scan_limited_prepare(**kwargs):
+        stub = _base_payload()
+        stub["scan_limit"] = {
+            "max_repo_files": 5,
+            "scanned_files": 5,
+            "possibly_truncated": True,
+        }
+        return stub
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cli_main, "_build_prepare_payload", _scan_limited_prepare)
+        mp.setattr(
+            agent_planning,
+            "_cli_deadline_monotonic",
+            lambda _seconds: time.monotonic() - 1.0,
+        )
+        cli_json = CliRunner().invoke(
+            app,
+            [
+                "prepare",
+                str(tmp_path),
+                "verify_jwt_signature",
+                "--fast-context",
+                "--deadline",
+                "0.1",
+                "--json",
+            ],
+        )
+        cli_compact = CliRunner().invoke(
+            app,
+            [
+                "prepare",
+                str(tmp_path),
+                "verify_jwt_signature",
+                "--fast-context",
+                "--deadline",
+                "0.1",
+                "--json",
+                "--compact",
+            ],
+        )
+        cli_text = CliRunner().invoke(
+            app,
+            [
+                "prepare",
+                str(tmp_path),
+                "verify_jwt_signature",
+                "--fast-context",
+                "--deadline",
+                "0.1",
+            ],
+        )
+
+    assert cli_json.exit_code == 2, cli_json.output
+    assert json.loads(cli_json.stdout)["incomplete_reason_class"] == "deadline"
+    assert cli_compact.exit_code == 2, cli_compact.output
+    assert json.loads(cli_compact.stdout)["incomplete_reason_class"] == "deadline"
+    assert cli_text.exit_code == 2, cli_text.output
+    assert "--deadline" in cli_text.stdout
+    assert "5-file cap" not in cli_text.stdout

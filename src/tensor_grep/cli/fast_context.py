@@ -447,19 +447,24 @@ def _run_bounded_pool(
                 if deadline_monotonic is None
                 else max(0.0, deadline_monotonic - time.monotonic())
             )
-            if timeout is not None and timeout <= 0.0:
-                timed_out = True
-                break
             done, pending = wait(pending, timeout=timeout, return_when=FIRST_COMPLETED)
+            # Always harvest completed futures before checking deadline expiry so
+            # unreadable omissions completed at the boundary are never dropped.
+            for fut in done:
+                ordered_results[future_to_idx[fut]] = fut.result()
             if _deadline_expired(deadline_monotonic):
                 timed_out = True
                 break
-            for fut in done:
-                ordered_results[future_to_idx[fut]] = fut.result()
         if timed_out:
+            still_pending: set[Future[Any]] = set()
             for fut in pending:
-                if fut.cancel():
+                if fut.done():
+                    ordered_results[future_to_idx[fut]] = fut.result()
+                elif fut.cancel():
                     _FAST_CONTEXT_WORKER_SEMAPHORE.release()
+                else:
+                    still_pending.add(fut)
+            pending = still_pending
     finally:
         pool.shutdown(wait=not timed_out, cancel_futures=timed_out)
     return [ordered_results[i] for i in sorted(ordered_results)], timed_out
@@ -790,12 +795,41 @@ _FAST_CONTEXT_REASON_CLASS: dict[str, str] = {
     "max_parse_bytes": "scan_limit",
 }
 
+_REASON_CLASS_PRECEDENCE: dict[str, int] = {
+    "unreadable_path": 3,
+    "deadline": 2,
+    "scan_limit": 1,
+}
+
 _FAST_CONTEXT_REASON_TEXT: dict[str, str] = {
     "unreadable": "FastContext encountered unreadable paths while exploring the repository.",
     "deadline": "FastContext stopped early when the --deadline expired.",
     "max_repo_files": "FastContext reached the repository file scan limit (--max-repo-files).",
     "max_parse_bytes": "FastContext skipped oversized files exceeding TENSOR_GREP_MAX_PARSE_BYTES.",
 }
+
+
+def _effective_existing_reason_class(payload: dict[str, Any]) -> str | None:
+    existing_class = payload.get("incomplete_reason_class")
+    best_class = existing_class if isinstance(existing_class, str) and existing_class else None
+    if best_class is not None and best_class not in _REASON_CLASS_PRECEDENCE:
+        return best_class
+
+    def _promote(candidate: str) -> None:
+        nonlocal best_class
+        if best_class is None or (
+            _REASON_CLASS_PRECEDENCE[candidate] > _REASON_CLASS_PRECEDENCE[best_class]
+        ):
+            best_class = candidate
+
+    unreadable_paths = payload.get("unreadable_paths")
+    if isinstance(unreadable_paths, dict) and unreadable_paths.get("count"):
+        _promote("unreadable_path")
+    for limit_key in ("scan_limit", "caller_scan_limit"):
+        limit = payload.get(limit_key)
+        if isinstance(limit, dict) and limit.get("possibly_truncated"):
+            _promote("scan_limit")
+    return best_class
 
 
 def enrich_prepare_payload_with_fast_context(
@@ -832,9 +866,14 @@ def enrich_prepare_payload_with_fast_context(
         payload["result_incomplete"] = True
         cause = str(fast_incomplete.get("cause") or "")
         mapped_class = _FAST_CONTEXT_REASON_CLASS.get(cause, "scan_limit")
-        existing_class = payload.get("incomplete_reason_class")
-        if mapped_class == "unreadable_path" or not existing_class:
+        existing_class = _effective_existing_reason_class(payload)
+        if existing_class is None or (
+            existing_class in _REASON_CLASS_PRECEDENCE
+            and _REASON_CLASS_PRECEDENCE[mapped_class] >= _REASON_CLASS_PRECEDENCE[existing_class]
+        ):
             payload["incomplete_reason_class"] = mapped_class
+        else:
+            payload["incomplete_reason_class"] = existing_class
         reason_text = _FAST_CONTEXT_REASON_TEXT.get(
             cause, f"FastContext exploration was incomplete ({cause or 'unknown'})."
         )
