@@ -545,10 +545,10 @@ def _execute_find(
         _UnreadablePathFlag,
     )
     from tensor_grep.cli.repo_map import _estimate_tokens as _repo_map_estimate_tokens
+    from tensor_grep.core import retrieval_chunker as _retrieval_chunker
     from tensor_grep.core.reranker import rank_chunks
     from tensor_grep.core.result import MatchLine, SearchResult
     from tensor_grep.core.retrieval_bm25 import Bm25Index
-    from tensor_grep.core.retrieval_chunker import chunk_file
     from tensor_grep.core.retrieval_dense import (
         DenseIndex,
         DenseUnavailableError,
@@ -648,8 +648,13 @@ def _execute_find(
                 incomplete_reason_class = "deadline"
             sys.stderr.write(f"tg: {reason}\n")
             break
+        chunk_file = _retrieval_chunker.chunk_file
         try:
-            file_chunks = chunk_file(str(file_path))
+            if chunk_file is not _retrieval_chunker._UNPATCHED_CHUNK_FILE:
+                file_chunks = chunk_file(str(file_path))
+                outcome = _retrieval_chunker.ChunkFileOutcome(chunks=file_chunks)
+            else:
+                outcome = _retrieval_chunker.chunk_file_with_status(str(file_path))
         except RuntimeError as exc:
             # A per-file chunk/parse failure doesn't cleanly map onto the closed vocabulary
             # (it could be a read error, a decode error, or a genuine parser bug) -- leave
@@ -659,6 +664,28 @@ def _execute_find(
             incomplete_reasons.append(reason)
             sys.stderr.write(f"tg: {reason}\n")
             continue
+        if outcome.skip_reason == "unreadable":
+            detail = f" ({outcome.error})" if outcome.error else ""
+            reason = (
+                f"skipped unreadable file {file_path}{detail} -- ranking covers a partial corpus. "
+                "More budget will not fix this: the path(s) need to become readable, or scope the "
+                "search away from them"
+            )
+            incomplete_reasons.append(reason)
+            incomplete_reason_class = "unreadable_path"
+            sys.stderr.write(f"tg: {reason}\n")
+            continue
+        if outcome.skip_reason == "oversized":
+            detail = f" ({outcome.error})" if outcome.error else ""
+            reason = (
+                f"skipped oversized file {file_path}{detail} -- ranking covers a partial corpus"
+            )
+            incomplete_reasons.append(reason)
+            if incomplete_reason_class is None:
+                incomplete_reason_class = "scan_limit"
+            sys.stderr.write(f"tg: {reason}\n")
+            continue
+        file_chunks = outcome.chunks
         chunks.extend(file_chunks)
         chunked_file_count += 1
         if len(chunks) > _self._FIND_CORPUS_CHUNK_CAP:
@@ -910,7 +937,13 @@ def find(
     _citations.exit_if_find_citations(result, path, citations, json_output, ndjson)
 
     if result.is_empty:
-        if json_output:
+        if ndjson:
+            from tensor_grep.cli.formatters.json_fmt import NdjsonFormatter
+
+            rendered = NdjsonFormatter().format(result)
+            if rendered:
+                _safe_stdout_line(rendered)
+        elif json_output:
             from tensor_grep.cli.formatters.json_fmt import JsonFormatter
 
             _safe_stdout_line(JsonFormatter().format(result))

@@ -149,6 +149,8 @@ pub(super) fn search_walk_roots_parallel(
     let shared_error = Arc::new(Mutex::new(None));
     let should_quit = Arc::new(AtomicBool::new(false));
     let explicit_file_identities = Arc::new(explicit_file_identities.clone());
+    let seen_walk_files: Option<Arc<Mutex<std::collections::HashSet<PathBuf>>>> =
+        (roots.len() > 1).then(|| Arc::new(Mutex::new(std::collections::HashSet::new())));
     let config = Arc::new(config.clone());
     let walker = build_walk_builder(config.as_ref(), roots)?;
 
@@ -158,6 +160,7 @@ pub(super) fn search_walk_roots_parallel(
         let shared_error = Arc::clone(&shared_error);
         let should_quit = Arc::clone(&should_quit);
         let explicit_file_identities = Arc::clone(&explicit_file_identities);
+        let seen_walk_files = seen_walk_files.as_ref().map(Arc::clone);
         let mut worker = ParallelWalkWorker::new(config, shared_stats);
         Box::new(move |entry| {
             if should_quit.load(Ordering::Relaxed) {
@@ -230,6 +233,14 @@ pub(super) fn search_walk_roots_parallel(
             }
             if is_excluded_explicit_file(entry.path(), &explicit_file_identities) {
                 return WalkState::Continue;
+            }
+            if let Some(seen_walk_files) = seen_walk_files.as_ref() {
+                let identity = canonical_search_input_identity(entry.path());
+                if let Ok(mut guard) = seen_walk_files.lock() {
+                    if !guard.insert(identity) {
+                        return WalkState::Continue;
+                    }
+                }
             }
 
             let worker = match worker.as_mut() {
@@ -544,11 +555,17 @@ pub(super) fn effective_patterns(config: &NativeSearchConfig) -> Vec<&str> {
 pub(super) fn build_matcher(config: &NativeSearchConfig) -> Result<RegexMatcher> {
     let patterns = effective_patterns(config);
     let mut builder = RegexMatcherBuilder::new();
-    builder.case_insensitive(effective_ignore_case_many(
-        &patterns,
-        config.ignore_case,
-        config.smart_case,
-    ));
+    if config.ignore_case {
+        builder.case_insensitive(true);
+    } else if config.smart_case && patterns.len() == 1 && !config.fixed_strings {
+        builder.case_smart(true);
+    } else {
+        builder.case_insensitive(effective_ignore_case_many(
+            &patterns,
+            false,
+            config.smart_case,
+        ));
+    }
     builder.fixed_strings(config.fixed_strings);
     builder.word(config.word_boundary);
     if config.null_data {
@@ -750,7 +767,12 @@ pub(super) fn collect_walked_files_excluding(
         .map_err(|_| anyhow!("failed to collect native search walk results"))?
         .clone();
     walked_files.sort_unstable();
-    walked_files.dedup();
+    if roots.len() > 1 {
+        let mut seen_identities = std::collections::HashSet::with_capacity(walked_files.len());
+        walked_files.retain(|path| seen_identities.insert(canonical_search_input_identity(path)));
+    } else {
+        walked_files.dedup();
+    }
     Ok(WalkedFiles {
         files: walked_files,
         walk_errors: walk_errors.load(Ordering::Relaxed),

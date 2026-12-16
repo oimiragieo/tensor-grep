@@ -292,6 +292,9 @@ class Pipeline:
             should_try_gpu = self._should_try_gpu(config, needs_python_cpu)
             explicit_gpu_requested = self._should_honor_explicit_gpu_ids(config, needs_python_cpu)
             query_type = self._detect_query_type(config)
+            has_multi_pattern = bool(
+                config and (config.file_patterns or len(config.regexp or []) > 1)
+            )
             rg_available = rg_backend.is_available()
             rust_available = rust_backend.is_available()
 
@@ -503,6 +506,7 @@ class Pipeline:
                 and config.count
                 and rust_available
                 and not config.ltl  # native count ignores LTL: the CPU LTL arm owns it
+                and not has_multi_pattern
                 and not self._count_needs_rg_semantics(config)
             ):
                 # For pure counting, our Rust backend beats rg and everything else
@@ -524,6 +528,7 @@ class Pipeline:
                 and config.fixed_strings
                 and sz_backend.is_available()
                 and not needs_python_cpu
+                and not has_multi_pattern
                 and config.max_filesize is None
             ):
                 # For literal string searches without context boundaries, StringZilla's SIMD destroys C
