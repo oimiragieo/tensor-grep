@@ -377,10 +377,11 @@ def emit_search_citations(
     roots = [Path(item).expanduser().resolve() for item in paths]
     roots = [item.parent if item.is_file() else item for item in roots]
     try:
-        path_anchor = Path(os.path.commonpath([str(item) for item in roots]))
+        operand_anchor = Path(os.path.commonpath([str(item) for item in roots]))
     except ValueError:
-        path_anchor = Path.cwd()
-    repo_root = _repository_root(path_anchor)
+        operand_anchor = Path.cwd().resolve()
+    repo_root = _repository_root(operand_anchor)
+    path_anchor = Path.cwd().resolve()
     typer.echo(
         render_citations(
             result_citations(
