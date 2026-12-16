@@ -14,7 +14,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::convert::TryFrom;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod anchored_apply;
@@ -40,15 +39,17 @@ impl RewriteSource {
 
 struct PreparedRewriteFile {
     file: PathBuf,
-    target: Option<Arc<crate::safe_write::AnchoredTarget>>,
     original_source: String,
+    original_sha256: String,
+    original_mtime_ns: u64,
     edits: Vec<RewriteEdit>,
 }
 
 struct PreparedApplyFile {
     file: PathBuf,
-    target: Arc<crate::safe_write::AnchoredTarget>,
     original_source: String,
+    original_sha256: String,
+    original_mtime_ns: u64,
     valid_edits: Vec<RewriteEdit>,
     rejected_overlaps: Vec<OverlapRejection>,
 }
@@ -445,18 +446,15 @@ fn prepare_apply_file(
     } else {
         validate_no_overlaps(prepared.edits)
     };
-    let target = prepared
-        .target
-        .take()
-        .context("prepared rewrite target was not retained")?;
     if !valid_edits.is_empty() {
         let file_edits: Vec<&RewriteEdit> = valid_edits.iter().collect();
         let _ = rewrite_source_with_edits(&prepared.file, &prepared.original_source, &file_edits)?;
     }
     Ok(Some(PreparedApplyFile {
         file: prepared.file,
-        target,
         original_source: prepared.original_source,
+        original_sha256: prepared.original_sha256,
+        original_mtime_ns: prepared.original_mtime_ns,
         valid_edits,
         rejected_overlaps,
     }))
@@ -464,15 +462,16 @@ fn prepare_apply_file(
 
 fn validate_prepared_rewrite_files(
     prepared_files: Vec<Option<PreparedApplyFile>>,
-) -> Result<Vec<Option<anchored_apply::ValidatedPreparedWrite>>> {
-    let results: Vec<Result<Option<anchored_apply::ValidatedPreparedWrite>>> = prepared_files
+) -> Result<Vec<Option<anchored_apply::ValidatedPreparedRewriteFile>>> {
+    let results: Vec<Result<Option<anchored_apply::ValidatedPreparedRewriteFile>>> = prepared_files
         .into_par_iter()
         .map(|item| match item {
             None => Ok(None),
             Some(item) => anchored_apply::validate_prepared_rewrite_file(
-                item.target,
                 item.file,
                 item.original_source,
+                item.original_sha256,
+                item.original_mtime_ns,
                 item.valid_edits,
                 item.rejected_overlaps,
             ),
@@ -482,7 +481,7 @@ fn validate_prepared_rewrite_files(
 }
 
 fn write_prepared_rewrite_files(
-    validated_files: Vec<Option<anchored_apply::ValidatedPreparedWrite>>,
+    validated_files: Vec<Option<anchored_apply::ValidatedPreparedRewriteFile>>,
 ) -> Vec<Result<Option<PerFileRewriteOutcome>>> {
     validated_files
         .into_par_iter()
@@ -757,7 +756,6 @@ impl AstBackend {
                     replacement,
                     language,
                     file,
-                    true,
                 )?;
                 prepare_apply_file(prepared, false)
             })
@@ -817,8 +815,7 @@ impl AstBackend {
             let planned_results: Vec<Result<Option<PreparedApplyFile>>> = files
                 .par_iter()
                 .map(|file| {
-                    let prepared =
-                        Self::plan_file_batch_rewrites_prepared(rules, language, file, true)?;
+                    let prepared = Self::plan_file_batch_rewrites_prepared(rules, language, file)?;
                     prepare_apply_file(prepared, true)
                 })
                 .collect();
@@ -875,7 +872,7 @@ impl AstBackend {
 
         let file_results: Vec<Result<Option<PreparedRewriteFile>>> = files
             .par_iter()
-            .map(|file| Self::plan_file_rewrites_prepared(pattern, replacement, lang, file, false))
+            .map(|file| Self::plan_file_rewrites_prepared(pattern, replacement, lang, file))
             .collect();
 
         let mut prepared_files = Vec::new();
@@ -902,7 +899,7 @@ impl AstBackend {
 
             let file_results: Vec<Result<Option<PreparedRewriteFile>>> = files
                 .par_iter()
-                .map(|file| Self::plan_file_batch_rewrites_prepared(rules, language, file, false))
+                .map(|file| Self::plan_file_batch_rewrites_prepared(rules, language, file))
                 .collect();
 
             for result in file_results {
@@ -920,10 +917,11 @@ impl AstBackend {
         replacement: &str,
         lang: SupportLang,
         file: &Path,
-        retain_target: bool,
     ) -> Result<Option<PreparedRewriteFile>> {
         let target = crate::safe_write::open_target_or_mcp_primary(file)?;
-        let Some(rewrite_source) = load_rewrite_source(file, &target)? else {
+        let rewrite_source = load_rewrite_source(file, &target)?;
+        drop(target);
+        let Some(rewrite_source) = rewrite_source else {
             return Ok(None);
         };
         let file_owned = file.to_path_buf();
@@ -973,8 +971,9 @@ impl AstBackend {
 
         Ok(Some(PreparedRewriteFile {
             file: file_owned,
-            target: retain_target.then_some(target),
             original_source: rewrite_source.original_source,
+            original_sha256: planned_file_sha256,
+            original_mtime_ns: planned_mtime_ns,
             edits,
         }))
     }
@@ -983,10 +982,11 @@ impl AstBackend {
         rewrites: &[CompiledBatchRewrite],
         lang: SupportLang,
         file: &Path,
-        retain_target: bool,
     ) -> Result<Option<PreparedRewriteFile>> {
         let target = crate::safe_write::open_target_or_mcp_primary(file)?;
-        let Some(rewrite_source) = load_rewrite_source(file, &target)? else {
+        let rewrite_source = load_rewrite_source(file, &target)?;
+        drop(target);
+        let Some(rewrite_source) = rewrite_source else {
             return Ok(None);
         };
         let file_owned = file.to_path_buf();
@@ -1038,8 +1038,9 @@ impl AstBackend {
 
         Ok(Some(PreparedRewriteFile {
             file: file_owned,
-            target: retain_target.then_some(target),
             original_source: rewrite_source.original_source,
+            original_sha256: planned_file_sha256,
+            original_mtime_ns: planned_mtime_ns,
             edits,
         }))
     }
