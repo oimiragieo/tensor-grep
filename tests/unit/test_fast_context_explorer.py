@@ -615,11 +615,53 @@ def test_prepare_fast_context_preserves_incompleteness_compact_and_cli_exit_2(
     assert compact_doc["incomplete_reason_class"] == "scan_limit"
     assert compact_doc["fast_context_limit"]["cause"] == "max_parse_bytes"
 
-    # 3. CLI `tg prepare --fast-context` exits 2 in --json, --compact, and text modes
-    json_res = CliRunner().invoke(
-        app,
-        ["prepare", str(tmp_path), "verify_jwt_signature", "--fast-context", "--json"],
-    )
+    # 3. CLI `tg prepare --fast-context` exits 2 in --json, --compact, and text modes.
+    #    Stub _build_prepare_payload to return a complete base payload so prepare_service's
+    #    pre-existing source_coverage -> partial_reason="deadline" stamp under tiny
+    #    TENSOR_GREP_MAX_PARSE_BYTES does not mask FastContext's scan_limit assertion.
+    from tensor_grep.cli import main as cli_main
+
+    def _clean_prepare_payload(**kwargs: Any) -> dict[str, Any]:
+        return {
+            "version": 1,
+            "schema_version": 1,
+            "routing_backend": "RepoMap",
+            "routing_reason": "prepare",
+            "prepare_version": 1,
+            "path": str(tmp_path),
+            "query": "verify_jwt_signature",
+            "primary_target": {"file": "src/auth_gate.py", "line": 1, "symbol": "verify"},
+            "next_action": {"action": {"type": "inspect"}},
+            "blast_radius_floor": {"callers_count": 0, "source": "repo_map"},
+            "context_consistency": {"status": "consistent"},
+            "ask_user_before_editing": {"required": False},
+            "confidence": {"overall": 0.9},
+            "rollback": {"supported": False},
+            "validation_commands": ["pytest"],
+        }
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cli_main, "_build_prepare_payload", _clean_prepare_payload)
+        json_res = CliRunner().invoke(
+            app,
+            ["prepare", str(tmp_path), "verify_jwt_signature", "--fast-context", "--json"],
+        )
+        compact_res = CliRunner().invoke(
+            app,
+            [
+                "prepare",
+                str(tmp_path),
+                "verify_jwt_signature",
+                "--fast-context",
+                "--json",
+                "--compact",
+            ],
+        )
+        text_res = CliRunner().invoke(
+            app,
+            ["prepare", str(tmp_path), "verify_jwt_signature", "--fast-context"],
+        )
+
     assert json_res.exit_code == 2, json_res.output
     json_doc = json.loads(json_res.stdout)
     assert json_doc["result_incomplete"] is True
@@ -627,20 +669,12 @@ def test_prepare_fast_context_preserves_incompleteness_compact_and_cli_exit_2(
     assert json_doc["fast_context_limit"]["cause"] == "max_parse_bytes"
     assert json_doc["fast_context"]["incomplete"]["cause"] == "max_parse_bytes"
 
-    compact_res = CliRunner().invoke(
-        app,
-        ["prepare", str(tmp_path), "verify_jwt_signature", "--fast-context", "--json", "--compact"],
-    )
     assert compact_res.exit_code == 2, compact_res.output
     compact_cli_doc = json.loads(compact_res.stdout)
     assert compact_cli_doc["result_incomplete"] is True
     assert compact_cli_doc["incomplete_reason_class"] == "scan_limit"
     assert compact_cli_doc["fast_context_limit"]["cause"] == "max_parse_bytes"
 
-    text_res = CliRunner().invoke(
-        app,
-        ["prepare", str(tmp_path), "verify_jwt_signature", "--fast-context"],
-    )
     assert text_res.exit_code == 2, text_res.output
     assert "warning: INCOMPLETE RESULT:" in text_res.stdout
     assert "TENSOR_GREP_MAX_PARSE_BYTES" in text_res.stdout
@@ -912,3 +946,121 @@ def test_prepare_fast_context_mixed_cause_precedence_unreadable_gt_deadline_gt_s
     assert cli_text.exit_code == 2, cli_text.output
     assert "--deadline" in cli_text.stdout
     assert "5-file cap" not in cli_text.stdout
+
+
+def test_prepare_service_classless_deadline_payload_outranks_fast_context_max_parse_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensor_grep.cli import main as cli_main
+    from tensor_grep.cli.fast_context import enrich_prepare_payload_with_fast_context
+    from tensor_grep.cli.output_envelope import _scan_truncation_warning
+    from tensor_grep.cli.prepare_format import format_prepare_compact_json
+
+    _seed_sample_repo(tmp_path)
+    monkeypatch.setenv("TG_SESSION_DAEMON_AUTOSTART", "0")
+
+    def _classless_deadline_prepare() -> dict[str, Any]:
+        return {
+            "version": 1,
+            "schema_version": 1,
+            "routing_backend": "RepoMap",
+            "routing_reason": "prepare",
+            "prepare_version": 1,
+            "path": str(tmp_path),
+            "query": "verify_jwt_signature",
+            "primary_target": {"file": "src/auth_gate.py", "line": 1, "symbol": "verify"},
+            "next_action": {"action": {"type": "inspect"}},
+            "blast_radius_floor": {"callers_count": 0, "source": "repo_map"},
+            "context_consistency": {"status": "consistent"},
+            "ask_user_before_editing": {"required": False},
+            "confidence": {"overall": 0.9},
+            "rollback": {"supported": False},
+            "validation_commands": ["pytest"],
+            "partial": True,
+            "partial_reason": "deadline",
+            "deadline_limit": {
+                "deadline_exceeded": True,
+                "capsule": True,
+                "blast_radius_floor": False,
+            },
+        }
+
+    # Direct _scan_truncation_warning check on class-less prepare_service deadline + max_parse_bytes
+    direct_payload = _classless_deadline_prepare()
+    direct_payload["fast_context_limit"] = {
+        "status": True,
+        "cause": "max_parse_bytes",
+        "budget_remediable": True,
+    }
+    direct_warn = _scan_truncation_warning(direct_payload)
+    assert direct_warn is not None
+    assert "--deadline" in direct_warn
+    assert "TENSOR_GREP_MAX_PARSE_BYTES" not in direct_warn
+
+    # Enriched payload + CLI JSON / compact JSON / text modes
+    enriched = _classless_deadline_prepare()
+    with monkeypatch.context() as mp:
+        mp.setenv("TENSOR_GREP_MAX_PARSE_BYTES", "100")
+        enrich_prepare_payload_with_fast_context(
+            enriched,
+            query="verify_jwt_signature",
+            path=str(tmp_path),
+        )
+    assert enriched["fast_context_limit"]["cause"] == "max_parse_bytes"
+    assert enriched["incomplete_reason_class"] == "deadline"
+    assert json.loads(json.dumps(enriched))["incomplete_reason_class"] == "deadline"
+    assert (
+        json.loads(format_prepare_compact_json(enriched))["incomplete_reason_class"] == "deadline"
+    )
+    enriched_warn = _scan_truncation_warning(enriched)
+    assert enriched_warn is not None
+    assert "--deadline" in enriched_warn
+    assert "TENSOR_GREP_MAX_PARSE_BYTES" not in enriched_warn
+
+    with monkeypatch.context() as mp:
+        mp.setenv("TENSOR_GREP_MAX_PARSE_BYTES", "100")
+        mp.setattr(
+            cli_main, "_build_prepare_payload", lambda **kwargs: _classless_deadline_prepare()
+        )
+        cli_json = CliRunner().invoke(
+            app,
+            [
+                "prepare",
+                str(tmp_path),
+                "verify_jwt_signature",
+                "--fast-context",
+                "--json",
+            ],
+        )
+        cli_compact = CliRunner().invoke(
+            app,
+            [
+                "prepare",
+                str(tmp_path),
+                "verify_jwt_signature",
+                "--fast-context",
+                "--json",
+                "--compact",
+            ],
+        )
+        cli_text = CliRunner().invoke(
+            app,
+            [
+                "prepare",
+                str(tmp_path),
+                "verify_jwt_signature",
+                "--fast-context",
+            ],
+        )
+
+    assert cli_json.exit_code == 2, cli_json.output
+    json_doc = json.loads(cli_json.stdout)
+    assert json_doc["incomplete_reason_class"] == "deadline"
+    assert json_doc["fast_context_limit"]["cause"] == "max_parse_bytes"
+    assert cli_compact.exit_code == 2, cli_compact.output
+    compact_doc = json.loads(cli_compact.stdout)
+    assert compact_doc["incomplete_reason_class"] == "deadline"
+    assert compact_doc["fast_context_limit"]["cause"] == "max_parse_bytes"
+    assert cli_text.exit_code == 2, cli_text.output
+    assert "--deadline" in cli_text.stdout
+    assert "TENSOR_GREP_MAX_PARSE_BYTES" not in cli_text.stdout

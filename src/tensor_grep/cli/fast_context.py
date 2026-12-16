@@ -825,6 +825,11 @@ def _effective_existing_reason_class(payload: dict[str, Any]) -> str | None:
     unreadable_paths = payload.get("unreadable_paths")
     if isinstance(unreadable_paths, dict) and unreadable_paths.get("count"):
         _promote("unreadable_path")
+    deadline_limit = payload.get("deadline_limit")
+    if payload.get("partial_reason") == "deadline" or (
+        isinstance(deadline_limit, dict) and deadline_limit.get("deadline_exceeded") is True
+    ):
+        _promote("deadline")
     for limit_key in ("scan_limit", "caller_scan_limit"):
         limit = payload.get(limit_key)
         if isinstance(limit, dict) and limit.get("possibly_truncated"):

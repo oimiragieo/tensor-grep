@@ -592,6 +592,12 @@ def _scan_truncation_warning(payload: dict[str, Any]) -> str | None:
         return _truncation_message(
             f"the scan stopped at a {cap}-file cap (scanned {scanned}) and dropped project files"
         )
+    deadline_limit = payload.get("deadline_limit")
+    deadline_exceeded = (
+        isinstance(deadline_limit, dict) and deadline_limit.get("deadline_exceeded") is True
+    )
+    if payload.get("partial_reason") == "deadline" or deadline_exceeded:
+        return _deadline_warning_from_limit(payload, "the scan stopped early at its --deadline")
     if (fc_warn := _fast_context_truncation_warning(payload, fast_limit)) is not None:
         return fc_warn
     # THE DEADLINE SHAPE -- a third cause this function could not see, and the largest ABSENT case
@@ -611,7 +617,6 @@ def _scan_truncation_warning(payload: dict[str, Any]) -> str | None:
     # adding a fourth private notion of "truncated". Re-deriving truncation narrowly IS this defect
     # class (task 332 swept 3 of 3 readers for exactly this), so a new definition would guarantee
     # the next drift.
-    deadline_limit = payload.get("deadline_limit")
     deadline_hit = isinstance(deadline_limit, dict) and deadline_limit.get("deadline_exceeded")
     if deadline_hit or payload.get("partial"):
         return _deadline_warning_from_limit(payload, "the scan stopped early at its --deadline")
