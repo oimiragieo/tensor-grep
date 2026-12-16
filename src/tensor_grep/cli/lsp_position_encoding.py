@@ -1195,10 +1195,13 @@ def resolve_symbol_location_and_span(
                 cp_span = spans[0]
         else:
             blocked = (excluded_spans_by_line or {}).get((fallback.uri, line_idx), set())
-            for span in ref_spans.get(line_idx, ()):
+            line_ref_spans = ref_spans.get(line_idx, ())
+            for span in line_ref_spans:
                 if span not in blocked:
                     cp_span = span
                     break
+            if cp_span is None and (line_ref_spans or def_spans.get(line_idx)):
+                return fallback, None
     if cp_span is None:
         masked_line = _mask_lines_strings_and_comments(lines[: line_idx + 1])[line_idx]
         if is_definition:
@@ -1298,16 +1301,46 @@ def build_native_reference_locations(
     for entry in ref_entries:
         fallback = fallback_for_entry(entry)
         text = text_for_uri(fallback.uri)
-        ref_loc, _ = resolve_symbol_location_and_span(
-            entry,
-            fallback,
-            text=text,
-            encoding=encoding,
-            is_definition=False,
-            excluded_spans_by_line=excluded_spans_by_line,
-            ast_spans=_ast_spans(entry, fallback.uri, text),
-        )
-        ref_locations.append(ref_loc)
+        ast_spans = _ast_spans(entry, fallback.uri, text)
+        if entry_explicit_col_span(entry, str(entry.get("name", ""))) is not None:
+            ref_loc, ref_cp_span = resolve_symbol_location_and_span(
+                entry,
+                fallback,
+                text=text,
+                encoding=encoding,
+                is_definition=False,
+                excluded_spans_by_line=excluded_spans_by_line,
+                ast_spans=ast_spans,
+            )
+            ref_locations.append(ref_loc)
+            if ref_cp_span is not None:
+                excluded_spans_by_line.setdefault(
+                    (ref_loc.uri, int(ref_loc.range.start.line)), set()
+                ).add(ref_cp_span)
+            continue
+        emitted = 0
+        while True:
+            ref_loc, ref_cp_span = resolve_symbol_location_and_span(
+                entry,
+                fallback,
+                text=text,
+                encoding=encoding,
+                is_definition=False,
+                excluded_spans_by_line=excluded_spans_by_line,
+                ast_spans=ast_spans,
+            )
+            if ref_cp_span is None:
+                if emitted == 0 and not excluded_spans_by_line.get((
+                    fallback.uri,
+                    int(fallback.range.start.line),
+                )):
+                    ref_locations.append(ref_loc)
+                break
+            ref_locations.append(ref_loc)
+            emitted += 1
+            excluded_spans_by_line.setdefault(
+                (ref_loc.uri, int(ref_loc.range.start.line)), set()
+            ).add(ref_cp_span)
     return apply_include_declaration_to_native_refs(
         ref_locations, def_locations, include_declaration=include_declaration
     )
@@ -1355,3 +1388,109 @@ def make_confined_resource_loaders(
         return resource_cache.setdefault(target_uri, disk_res)
 
     return (lambda u: _resolve(u)[1], lambda u: _resolve(u)[0])
+
+
+def _append_unique_uri(out: list[str], seen: set[str], raw: Any) -> None:
+    if isinstance(raw, str):
+        candidate = raw.strip()
+        if candidate and candidate not in seen:
+            seen.add(candidate)
+            out.append(candidate)
+
+
+def resolve_initialized_workspace_paths(params: Any) -> list[str]:
+    """Extract ordered workspace folder/root URIs or paths from InitializeParams."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for folder in getattr(params, "workspace_folders", None) or ():
+        _append_unique_uri(out, seen, getattr(folder, "uri", None))
+    _append_unique_uri(out, seen, getattr(params, "root_uri", None))
+    _append_unique_uri(out, seen, getattr(params, "root_path", None))
+    return out
+
+
+def resolve_initialized_workspace_uris(ls: Any) -> list[str]:
+    """Return initialized workspace URIs/paths stored on *ls* or its pygls workspace."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in getattr(ls, "workspace_root_uris", None) or ():
+        _append_unique_uri(out, seen, raw)
+    try:
+        workspace = ls.workspace
+    except RuntimeError:
+        return out
+    folders = getattr(workspace, "folders", None)
+    if isinstance(folders, Mapping):
+        for key, folder in folders.items():
+            _append_unique_uri(out, seen, getattr(folder, "uri", None) or key)
+    _append_unique_uri(out, seen, getattr(workspace, "root_uri", None))
+    _append_unique_uri(out, seen, getattr(workspace, "root_path", None))
+    return out
+
+
+def resolve_initialized_workspace_roots(
+    ls: Any,
+    *,
+    uri_to_path: Callable[[str], Path],
+    resolve_repo_root: Callable[[Path], Path],
+) -> list[Path]:
+    """Resolve and dedupe initialized workspace folder/root URIs to repository roots."""
+    roots: list[Path] = []
+    seen: set[Path] = set()
+    for ws_uri in resolve_initialized_workspace_uris(ls):
+        try:
+            root = resolve_repo_root(uri_to_path(ws_uri))
+        except (OSError, ValueError):
+            continue
+        if root not in seen:
+            seen.add(root)
+            roots.append(root)
+    return roots
+
+
+def dedupe_symbol_informations(symbols: list[SymbolInformation]) -> list[SymbolInformation]:
+    """Deduplicate SymbolInformation results while preserving order."""
+    deduped: list[SymbolInformation] = []
+    seen: set[tuple[str, Any, tuple[str, int, int, int, int]]] = set()
+    for sym in symbols:
+        kind_val = getattr(sym.kind, "value", sym.kind)
+        key = (sym.name, kind_val, location_key(sym.location))
+        if key not in seen:
+            seen.add(key)
+            deduped.append(sym)
+    return deduped
+
+
+def collect_native_workspace_symbols(
+    roots: list[Path],
+    query: str,
+    *,
+    get_repo_map: Callable[[Path], dict[str, Any]],
+    kind_to_symbol_kind: Callable[[str], SymbolKind],
+    location_from_entry: Callable[[dict[str, Any]], Location],
+) -> list[SymbolInformation]:
+    """Search native repo maps across *roots*, sort, and dedupe matching symbols."""
+    normalized_query = query.strip().lower()
+    matches: list[dict[str, Any]] = []
+    for repo_root in roots:
+        current_repo_map = get_repo_map(repo_root)
+        for current in current_repo_map.get("symbols", []):
+            name = str(current.get("name", ""))
+            if not normalized_query or normalized_query in name.lower():
+                matches.append(dict(current))
+    matches.sort(
+        key=lambda item: (
+            str(item.get("name", "")),
+            str(item.get("file", "")),
+            int(item.get("line", 0)),
+        )
+    )
+    return dedupe_symbol_informations([
+        SymbolInformation(
+            name=str(current.get("name", "")),
+            kind=kind_to_symbol_kind(str(current.get("kind", "symbol"))),
+            location=location_from_entry(current),
+            container_name=str(Path(str(current.get("file", ""))).name),
+        )
+        for current in matches
+    ])
