@@ -301,3 +301,73 @@ fn c8_06_direct_run_native_search_and_stdin_plain_count_only_matching() {
     let stdin_payload: Value = serde_json::from_slice(&stdin_json.stdout).unwrap();
     assert_eq!(stdin_payload["total_matches"], 3, "payload={stdin_payload}");
 }
+
+#[test]
+fn c8_06_multi_pattern_gpu_fallback_count_only_matching_counts_occurrences() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("gpu_fallback.txt");
+    fs::write(&file, "alpha beta alpha\n").unwrap();
+    let file_str = file.to_str().unwrap();
+
+    let json_out = run_tg(
+        &[
+            "search",
+            "--gpu-device-ids",
+            "0",
+            "--json",
+            "-c",
+            "-o",
+            "-e",
+            "alpha",
+            "-e",
+            "beta",
+            file_str,
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        json_out.status.code(),
+        Some(0),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&json_out.stdout),
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let payload: Value = serde_json::from_slice(&json_out.stdout).expect("valid JSON");
+    assert_eq!(payload["total_matches"], 3, "payload={payload}");
+    assert_eq!(
+        payload["match_counts_by_file"][file_str], 3,
+        "payload={payload}"
+    );
+    assert_eq!(payload["matches"].as_array().unwrap().len(), 3);
+
+    let ndjson_out = run_tg(
+        &[
+            "search",
+            "--gpu-device-ids",
+            "0",
+            "--ndjson",
+            "-c",
+            "-o",
+            "-e",
+            "alpha",
+            "-e",
+            "beta",
+            file_str,
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        ndjson_out.status.code(),
+        Some(0),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&ndjson_out.stdout),
+        String::from_utf8_lossy(&ndjson_out.stderr)
+    );
+    let records: Vec<Value> = String::from_utf8_lossy(&ndjson_out.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("valid ndjson"))
+        .collect();
+    assert_eq!(records.len(), 4, "records={records:?}");
+    assert_eq!(records[3]["type"], "summary");
+    assert_eq!(records[3]["total_matches"], 3, "summary={}", records[3]);
+}

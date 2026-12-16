@@ -19,7 +19,9 @@ def _extract_gpu_detection_block(content: str) -> str:
 
 
 def test_install_ps1_uses_cim_instead_of_wmi_for_gpu_detection():
-    content = INSTALL_PS1.read_text(encoding="utf-8")
+    raw = INSTALL_PS1.read_bytes()
+    assert not raw.startswith(b"\xef\xbb\xbf")
+    content = raw.decode("utf-8")
 
     assert "Get-WmiObject" not in content
     assert "Get-CimInstance" in content
@@ -27,6 +29,7 @@ def test_install_ps1_uses_cim_instead_of_wmi_for_gpu_detection():
     assert '$hardwareFlag -eq "nvidia"' not in content
 
 
+@pytest.mark.parametrize("shell_name", ["pwsh", "powershell"])
 @pytest.mark.parametrize(
     ("mock_body", "expected_flag", "expected_index_url"),
     [
@@ -62,20 +65,21 @@ def test_install_ps1_uses_cim_instead_of_wmi_for_gpu_detection():
         ),
     ],
 )
-def test_install_ps1_hardware_detection_block_behaves_under_pwsh(
+def test_install_ps1_hardware_detection_block_behaves_under_powershell(
     tmp_path: Path,
+    shell_name: str,
     mock_body: str,
     expected_flag: str,
     expected_index_url: str,
 ):
-    pwsh = shutil.which("pwsh")
-    if not pwsh:
-        pytest.skip("PowerShell 7 (pwsh) not installed")
+    shell_bin = shutil.which(shell_name)
+    if not shell_bin:
+        pytest.skip(f"{shell_name} not installed")
 
     content = INSTALL_PS1.read_text(encoding="utf-8")
     detection_block = _extract_gpu_detection_block(content)
 
-    harness = tmp_path / "detect_gpu_harness.ps1"
+    harness = tmp_path / f"detect_gpu_harness_{shell_name}.ps1"
     harness.write_text(
         "\n".join([
             '$ErrorActionPreference = "Stop"',
@@ -94,7 +98,7 @@ def test_install_ps1_hardware_detection_block_behaves_under_pwsh(
 
     proc = subprocess.run(
         [
-            pwsh,
+            shell_bin,
             "-NoProfile",
             "-NonInteractive",
             "-ExecutionPolicy",
@@ -108,7 +112,7 @@ def test_install_ps1_hardware_detection_block_behaves_under_pwsh(
         timeout=30,
     )
     assert proc.returncode == 0, (
-        f"pwsh failed (rc={proc.returncode}):\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+        f"{shell_name} failed (rc={proc.returncode}):\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
     )
 
     json_lines = [line.strip() for line in proc.stdout.splitlines() if line.strip().startswith("{")]
@@ -118,17 +122,21 @@ def test_install_ps1_hardware_detection_block_behaves_under_pwsh(
     assert payload["indexUrl"] == expected_index_url
 
 
-def test_install_ps1_hardware_detection_runs_unmocked_under_pwsh_on_windows(tmp_path: Path):
+@pytest.mark.parametrize("shell_name", ["pwsh", "powershell"])
+def test_install_ps1_hardware_detection_runs_unmocked_under_powershell_on_windows(
+    tmp_path: Path,
+    shell_name: str,
+):
     if sys.platform != "win32":
         pytest.skip("Win32_VideoController CIM probe is Windows-only")
-    pwsh = shutil.which("pwsh")
-    if not pwsh:
-        pytest.skip("PowerShell 7 (pwsh) not installed")
+    shell_bin = shutil.which(shell_name)
+    if not shell_bin:
+        pytest.skip(f"{shell_name} not installed")
 
     content = INSTALL_PS1.read_text(encoding="utf-8")
     detection_block = _extract_gpu_detection_block(content)
 
-    harness = tmp_path / "detect_gpu_live.ps1"
+    harness = tmp_path / f"detect_gpu_live_{shell_name}.ps1"
     harness.write_text(
         "\n".join([
             '$ErrorActionPreference = "Stop"',
@@ -143,7 +151,7 @@ def test_install_ps1_hardware_detection_runs_unmocked_under_pwsh_on_windows(tmp_
 
     proc = subprocess.run(
         [
-            pwsh,
+            shell_bin,
             "-NoProfile",
             "-NonInteractive",
             "-ExecutionPolicy",
@@ -157,7 +165,7 @@ def test_install_ps1_hardware_detection_runs_unmocked_under_pwsh_on_windows(tmp_
         timeout=30,
     )
     assert proc.returncode == 0, (
-        f"pwsh live probe failed (rc={proc.returncode}):\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+        f"{shell_name} live probe failed (rc={proc.returncode}):\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
     )
     json_lines = [line.strip() for line in proc.stdout.splitlines() if line.strip().startswith("{")]
     assert json_lines, f"Expected JSON summary from live probe, got:\n{proc.stdout}"
