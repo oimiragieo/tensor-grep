@@ -272,3 +272,155 @@ def test_c6_10_cpu_directional_context_precedence_matches_ripgrep(
     assert [m["line"] for m in doc["matches"]] == expected_lines
     assert doc["total_matches"] == 1
     assert doc["match_counts_by_file"] == {str(target): 1}
+
+
+def test_c6_post_process_invert_match_and_zero_width_unit() -> None:
+    inverted = MatchLine(line_number=1, text="alpha", file="sample.txt", citation_matched=True)
+    cfg_invert_o = SearchConfig(query_pattern="beta", invert_match=True, only_matching=True)
+    assert post_process_matches([inverted], "beta", cfg_invert_o, True) == [inverted]
+
+    cfg_invert_r = SearchConfig(query_pattern="beta", invert_match=True, replace_str="X")
+    assert post_process_matches([inverted], "beta", cfg_invert_r, False) == [inverted]
+
+    # When --no-invert-match negates -v, -o extraction still runs.
+    cfg_no_invert = SearchConfig(
+        query_pattern="al", invert_match=True, no_invert_match=True, only_matching=True
+    )
+    assert [m.text for m in post_process_matches([inverted], "al", cfg_no_invert, True)] == ["al"]
+
+    # Zero-width matches: plain -o keeps empty span, -o -r X expands to X, -o 'a*' skips
+    # empty spans immediately after a non-empty match (matching Rust regex / ripgrep).
+    assert [
+        m.text
+        for m in post_process_matches(
+            [inverted], "^", SearchConfig(query_pattern="^", only_matching=True), True
+        )
+    ] == [""]
+    assert [
+        m.text
+        for m in post_process_matches(
+            [inverted],
+            "^",
+            SearchConfig(query_pattern="^", only_matching=True, replace_str="X"),
+            True,
+        )
+    ] == ["X"]
+    assert [
+        m.text
+        for m in post_process_matches(
+            [inverted],
+            "^",
+            SearchConfig(query_pattern="^", only_matching=True, replace_str=""),
+            True,
+        )
+    ] == [""]
+    assert [
+        m.text
+        for m in post_process_matches(
+            [inverted], "a*", SearchConfig(query_pattern="a*", only_matching=True), True
+        )
+    ] == ["a", "", "", "a"]
+    assert [
+        m.text
+        for m in post_process_matches(
+            [inverted],
+            "a*",
+            SearchConfig(query_pattern="a*", only_matching=True, replace_str="X"),
+            True,
+        )
+    ] == ["X", "X", "X", "X"]
+
+
+@pytest.mark.parametrize(
+    ("cli_args", "pattern"),
+    [
+        (["-v", "-o"], "beta"),
+        (["-n", "-v", "-o"], "beta"),
+        (["-v", "-o", "-r", "X"], "beta"),
+        (["-v", "-r", "X"], "beta"),
+        (["-o"], "^"),
+        (["-n", "-o"], "^"),
+        (["-o", "-r", "X"], "^"),
+        (["-n", "-o", "-r", "X"], "^"),
+        (["-o", "-r", ""], "^"),
+        (["-o"], "a*"),
+        (["-o", "-r", "X"], "a*"),
+    ],
+)
+def test_c6_cli_cpu_fallback_invert_and_zero_width_matches_ripgrep(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cli_args: list[str],
+    pattern: str,
+) -> None:
+    target = tmp_path / "sample.txt"
+    target.write_text("alpha\nbeta\ngamma\n", encoding="utf-8", newline="\n")
+
+    rg_bin = resolve_ripgrep_binary()
+    rg_stdout: str | None = None
+    rg_rc: int | None = None
+    if rg_bin is not None:
+        rg_proc = subprocess.run(
+            [str(rg_bin), "--no-config", *cli_args, pattern, str(target)],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        rg_stdout = rg_proc.stdout
+        rg_rc = rg_proc.returncode
+
+    _disable_rg_and_native(monkeypatch)
+    cli_res = _runner.invoke(app, ["search", "--cpu", *cli_args, pattern, str(target)])
+    assert cli_res.exit_code == 0, cli_res.output
+    if rg_stdout is not None and rg_rc is not None:
+        assert cli_res.exit_code == rg_rc
+        assert cli_res.stdout == rg_stdout
+
+
+def test_c6_cli_cpu_fallback_invert_and_zero_width_json_and_no_match(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _disable_rg_and_native(monkeypatch)
+    target = tmp_path / "sample.txt"
+    target.write_text("alpha\nbeta\ngamma\n", encoding="utf-8", newline="\n")
+
+    res_inv = _runner.invoke(app, ["search", "--cpu", "--json", "-v", "-o", "beta", str(target)])
+    assert res_inv.exit_code == 0, res_inv.output
+    doc_inv = json.loads(res_inv.stdout)
+    assert doc_inv["total_matches"] == 2
+    assert doc_inv["total_files"] == 1
+    assert doc_inv["match_counts_by_file"] == {str(target): 2}
+    assert [(m["line"], m["text"]) for m in doc_inv["matches"]] == [(1, "alpha"), (3, "gamma")]
+
+    # When -v eliminates every line, -v -o still exits 1 with 0 matches.
+    only_beta = tmp_path / "only_beta.txt"
+    only_beta.write_text("beta\n", encoding="utf-8", newline="\n")
+    res_inv_none = _runner.invoke(
+        app, ["search", "--cpu", "--json", "-v", "-o", "beta", str(only_beta)]
+    )
+    assert res_inv_none.exit_code == 1, res_inv_none.output
+    assert json.loads(res_inv_none.stdout)["total_matches"] == 0
+
+    res_zw = _runner.invoke(app, ["search", "--cpu", "--json", "-o", "^", str(target)])
+    assert res_zw.exit_code == 0, res_zw.output
+    doc_zw = json.loads(res_zw.stdout)
+    assert doc_zw["total_matches"] == 3
+    assert doc_zw["total_files"] == 1
+    assert [(m["line"], m["text"]) for m in doc_zw["matches"]] == [
+        (1, ""),
+        (2, ""),
+        (3, ""),
+    ]
+
+    res_zw_rep = _runner.invoke(
+        app, ["search", "--cpu", "--json", "-o", "-r", "X", "^", str(target)]
+    )
+    assert res_zw_rep.exit_code == 0, res_zw_rep.output
+    doc_zw_rep = json.loads(res_zw_rep.stdout)
+    assert doc_zw_rep["total_matches"] == 3
+    assert [(m["line"], m["text"]) for m in doc_zw_rep["matches"]] == [
+        (1, "X"),
+        (2, "X"),
+        (3, "X"),
+    ]

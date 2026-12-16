@@ -61,10 +61,15 @@ def _only_matching_line(match: MatchLine, pattern: str, config: SearchConfig) ->
     compiled = _regex(pattern, config)
     extracted: list[MatchLine] = []
     replacement = config.replace_str
+    prev_nonempty_end: int | None = None
     for found in compiled.finditer(match.text):
-        raw_span = found.group(0)
-        if not raw_span:
+        start, end = found.span()
+        # Match Rust regex / ripgrep find_iter: skip a zero-width match right after a non-empty match.
+        if start == end and prev_nonempty_end == start:
             continue
+        if end > start:
+            prev_nonempty_end = end
+        raw_span = found.group(0)
         if replacement is not None:
             if config.fixed_strings and "$" not in replacement:
                 span_text = replacement
@@ -79,8 +84,10 @@ def _only_matching_line(match: MatchLine, pattern: str, config: SearchConfig) ->
 def post_process_matches(
     matches: list[MatchLine], pattern: str, config: SearchConfig, only_matching: bool
 ) -> list[MatchLine]:
-    """Lines rg rendered (``rg_kind`` set) and context rows pass through; engine lines get main's processing."""
-    if not (only_matching or config.replace_str is not None):
+    """Lines rg rendered (``rg_kind`` set), context rows, and inverted lines pass through; engine lines get main's processing."""
+    if (config.invert_match and not config.no_invert_match) or not (
+        only_matching or config.replace_str is not None
+    ):
         return matches
     out: list[MatchLine] = []
     for match in matches:
