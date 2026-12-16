@@ -1139,6 +1139,90 @@ def test_c6_02_install_sh_render_updated_preserves_compound_commands_and_comment
         assert "NEW_TG_OK" in run_proc.stdout, f"{label} tg invocation failed: {run_proc.stdout!r}"
 
 
+def test_c6_02_install_sh_render_updated_mixed_simple_before_compound_alias(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bash = _find_working_bash()
+    content = _read_script("scripts/install.sh")
+    py_match = re.search(
+        r"<< 'TG_PROFILE_PY'\n(.*?)\nTG_PROFILE_PY",
+        content,
+        re.DOTALL,
+    )
+    assert py_match is not None
+    helper_code = py_match.group(1)
+    render_only_code = helper_code[: helper_code.index("def _write_temp_and_replace_posix")]
+
+    stub_tg = tmp_path / "new_tg"
+    stub_tg.write_text("#!/usr/bin/env bash\necho NEW_TG_OK\n", encoding="utf-8")
+    stub_tg.chmod(0o755)
+
+    new_bin = stub_tg.as_posix()
+    new_alias = f"alias tg={new_bin}"
+    path_local = 'export PATH="$HOME/.local/bin:$PATH"'
+    path_bin = 'export PATH="$HOME/bin:$PATH"'
+    monkeypatch.setenv("TG_PROFILE_TARGET", "/tmp/unused.rc")
+    monkeypatch.setenv("TG_BIN_PATH", new_bin)
+    monkeypatch.setenv("TG_ALIAS_CMD", "alias tg='echo pwned'")
+    monkeypatch.setenv("TG_PATH_LOCAL", path_local)
+    monkeypatch.setenv("TG_PATH_BIN", path_bin)
+
+    ns: dict[str, object] = {}
+    exec(compile(render_only_code, "<TG_PROFILE_PY_RENDER_MIXED>", "exec"), ns)
+    render_updated = ns["_render_updated"]
+    assert callable(render_updated)
+
+    mixed_profile = "alias tg='/old/simple'\nalias tg=$(printf /usr/bin/false)\n"
+    rendered_1, flag_1 = render_updated(mixed_profile)
+    assert flag_1 is False
+    assert "alias tg=$(printf /usr/bin/false)\n" in rendered_1
+    assert f"\n# Tensor-Grep Alias\n{new_alias}\n" in rendered_1
+
+    rendered_2, flag_2 = render_updated(rendered_1)
+    assert flag_2 is True
+    assert rendered_2 == rendered_1
+    assert rendered_2.count("# Tensor-Grep Alias") == 1
+
+    rc_file = tmp_path / "mixed.rc"
+    rc_file.write_text(rendered_1, encoding="utf-8")
+
+    syn_proc = subprocess.run(
+        [bash, "-n", rc_file.as_posix()],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert syn_proc.returncode == 0, f"bash -n failed: {syn_proc.stderr}"
+
+    run_proc = subprocess.run(
+        [
+            bash,
+            "--noprofile",
+            "--norc",
+            "-c",
+            (
+                'set -euo pipefail; shopt -s expand_aliases; PATH="/usr/bin:/bin"; '
+                'source "$1"; printf "FINAL_ALIAS=%s\\n" "${BASH_ALIASES[tg]:-}"; eval tg'
+            ),
+            "_",
+            rc_file.as_posix(),
+        ],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert run_proc.returncode == 0, (
+        f"bash -c failed:\nstdout={run_proc.stdout}\nstderr={run_proc.stderr}"
+    )
+    assert f"FINAL_ALIAS={new_bin}" in run_proc.stdout, (
+        f"FINAL_ALIAS did not resolve to {new_bin!r}: {run_proc.stdout!r}"
+    )
+    assert "NEW_TG_OK" in run_proc.stdout, f"tg invocation failed: {run_proc.stdout!r}"
+
+
 def test_c6_23_install_sh_alias_works_with_spaces_and_apostrophes_in_home() -> None:
     bash = _find_working_bash()
     content = _read_script("scripts/install.sh")

@@ -1249,9 +1249,13 @@ def _render_updated(orig_text: str) -> tuple[str, bool]:
         if m:
             out_lines.append(alias_cmd + line[m.end():])
             alias_updated = True
+        elif re.match(r"^[ \t]*alias[ \t]+tg=", line):
+            out_lines.append(line)
+            alias_updated = False
         else:
             out_lines.append(line)
-    updated = "".join(out_lines) if alias_updated else f"{orig_text}\n# Tensor-Grep Alias\n{alias_cmd}\n"
+    base_text = "".join(out_lines)
+    updated = base_text if alias_updated else f"{base_text}\n# Tensor-Grep Alias\n{alias_cmd}\n"
     for path_line in (path_local, path_bin):
         if path_line not in updated:
             updated += ("" if not updated or updated.endswith("\n") else "\n") + f"{path_line}\n"
