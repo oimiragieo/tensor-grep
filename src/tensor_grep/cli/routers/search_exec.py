@@ -365,23 +365,29 @@ def _execute_search_command(
             _write_defaulted_scope_note()
         sys.exit(exit_code)
 
+    empty_pattern_file_short_circuit = False
     if backend.__class__.__name__ != "RipgrepBackend" and multi_pattern_source:
         raw_patterns = list(regexp_patterns) if len(regexp_patterns) > 1 else file_sourced_patterns
-        if (
-            config.fixed_strings
-            and config.smart_case
-            and not (config.ignore_case or config.case_sensitive)
-        ):
-            # Resolve literal smart-case before escaping into an alternation introduces `\`.
-            all_lower = all(not any(ch.isupper() for ch in p) for p in raw_patterns)
-            config = dataclasses.replace(
-                config,
-                ignore_case=all_lower,
-                case_sensitive=not all_lower,
-                smart_case=False,
-            )
-        pattern = _combine_multi_patterns(raw_patterns, fixed_strings=config.fixed_strings)
-        config = dataclasses.replace(config, query_pattern=pattern, fixed_strings=False)
+        if not raw_patterns:
+            # An empty `-f` pattern file has zero patterns (unlike a blank line `""`) and
+            # matches nothing; never feed `[]` to `_combine_multi_patterns` (which yields `(?:)`).
+            empty_pattern_file_short_circuit = True
+        else:
+            if (
+                config.fixed_strings
+                and config.smart_case
+                and not (config.ignore_case or config.case_sensitive)
+            ):
+                # Resolve literal smart-case before escaping into an alternation introduces `\`.
+                all_lower = all(not any(ch.isupper() for ch in p) for p in raw_patterns)
+                config = dataclasses.replace(
+                    config,
+                    ignore_case=all_lower,
+                    case_sensitive=not all_lower,
+                    smart_case=False,
+                )
+            pattern = _combine_multi_patterns(raw_patterns, fixed_strings=config.fixed_strings)
+            config = dataclasses.replace(config, query_pattern=pattern, fixed_strings=False)
 
     # F6: at this point neither native delegation, the rg-passthrough fast path, nor the
     # stats-passthrough branch just above is handling this query for real -- the ONLY
@@ -470,7 +476,13 @@ def _execute_search_command(
                 all_results.match_counts_by_file.get(file_path, 0) + count
             )
 
-    if backend.__class__.__name__ == "RipgrepBackend":
+    if empty_pattern_file_short_circuit:
+        disclosure = format_scanner_incompleteness(scanner)
+        if disclosure is not None:
+            all_results.incomplete_reason_class, all_results.incomplete_reason = disclosure
+            all_results.result_incomplete = True
+            sys.stderr.write(f"tg: {all_results.incomplete_reason}\n")
+    elif backend.__class__.__name__ == "RipgrepBackend":
         rg_backend = cast(RipgrepBackend, backend)
         if guarded_broad_root:
             rg_search_config = _config_with_guarded_broad_root_globs(config)

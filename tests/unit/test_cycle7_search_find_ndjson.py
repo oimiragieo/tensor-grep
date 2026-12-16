@@ -272,6 +272,103 @@ def test_c7_04_negative_control_without_fixed_strings_invalid_regex_fails(
     assert payload["error"] == "invalid_regex"
 
 
+def test_c7_04_empty_pattern_file_non_rg_returns_zero_matches_not_match_all(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TG_DISABLE_NATIVE_TG", "1")
+    corpus = tmp_path / "corpus.txt"
+    corpus.write_text("alpha\nbeta\n", encoding="utf-8", newline="\n")
+    empty_pats = tmp_path / "empty_pats.txt"
+    empty_pats.write_text("", encoding="utf-8", newline="\n")
+
+    res = CliRunner().invoke(app, ["search", "--cpu", "--json", "-f", str(empty_pats), str(corpus)])
+    assert res.exit_code == 1, res.output
+    payload = json.loads(res.stdout)
+    assert payload["total_matches"] == 0
+    assert payload["matches"] == []
+
+    count_res = CliRunner().invoke(
+        app, ["search", "--cpu", "--ndjson", "-c", "-f", str(empty_pats), str(corpus)]
+    )
+    assert count_res.exit_code == 1, count_res.output
+    count_row = json.loads(count_res.stdout.strip())
+    assert count_row["type"] == "summary"
+    assert count_row["total_matches"] == 0
+
+    non_empty_pats = tmp_path / "non_empty_pats.txt"
+    non_empty_pats.write_text("alpha\n", encoding="utf-8", newline="\n")
+    ctrl_res = CliRunner().invoke(
+        app, ["search", "--cpu", "--json", "-f", str(non_empty_pats), str(corpus)]
+    )
+    assert ctrl_res.exit_code == 0, ctrl_res.output
+    ctrl_payload = json.loads(ctrl_res.stdout)
+    assert ctrl_payload["total_matches"] == 1
+    assert [m["text"] for m in ctrl_payload["matches"]] == ["alpha"]
+
+    blank_pats = tmp_path / "blank_pats.txt"
+    blank_pats.write_text("\n", encoding="utf-8", newline="\n")
+    blank_res = CliRunner().invoke(
+        app, ["search", "--cpu", "--json", "-f", str(blank_pats), str(corpus)]
+    )
+    assert blank_res.exit_code == 0, blank_res.output
+    assert json.loads(blank_res.stdout)["total_matches"] == 2
+
+
+def test_c7_04_ripgrep_vs_non_rg_receives_raw_fixed_strings_or_deferred_combined_regex(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensor_grep.backends.ripgrep_backend import RipgrepBackend
+
+    monkeypatch.setenv("TG_DISABLE_NATIVE_TG", "1")
+    corpus = tmp_path / "corpus.txt"
+    corpus.write_text("a.b\n", encoding="utf-8", newline="\n")
+
+    rg_calls: list[tuple[object, str, SearchConfig | None, list[str]]] = []
+
+    def _fake_rg_search(
+        self: RipgrepBackend,
+        file_path: str | list[str],
+        pattern: str,
+        config: SearchConfig | None = None,
+    ) -> SearchResult:
+        cmd = self._build_cmd(file_path=file_path, pattern=pattern, config=config, json_mode=True)
+        rg_calls.append((file_path, pattern, config, cmd))
+        return SearchResult(matches=[], total_matches=0, total_files=0)
+
+    monkeypatch.setattr(RipgrepBackend, "search", _fake_rg_search)
+    CliRunner().invoke(app, ["search", "--json", "-F", "-e", ".", "-e", "qQQQQQ", str(corpus)])
+    assert len(rg_calls) == 1
+    _fp, _rg_pat, rg_cfg, rg_cmd = rg_calls[0]
+    assert rg_cfg is not None
+    assert rg_cfg.fixed_strings is True
+    assert rg_cfg.regexp == [".", "qQQQQQ"]
+    assert "-F" in rg_cmd
+    assert rg_cmd.count("-e") == 2
+    assert "." in rg_cmd and "qQQQQQ" in rg_cmd
+
+    non_rg_calls: list[tuple[str, SearchConfig | None]] = []
+
+    def _fake_rust_search(
+        self: RustCoreBackend,
+        file_path: str | list[str],
+        pattern: str,
+        config: SearchConfig | None = None,
+    ) -> SearchResult:
+        non_rg_calls.append((pattern, config))
+        return SearchResult(matches=[], total_matches=0, total_files=0)
+
+    monkeypatch.setattr(RustCoreBackend, "search", _fake_rust_search)
+    CliRunner().invoke(
+        app, ["search", "--cpu", "--json", "-F", "-e", ".", "-e", "qQQQQQ", str(corpus)]
+    )
+    assert len(non_rg_calls) == 1
+    combined_pat, non_rg_cfg = non_rg_calls[0]
+    assert non_rg_cfg is not None
+    assert non_rg_cfg.fixed_strings is False
+    assert combined_pat == r"(?:(?:\.)|(?:qQQQQQ))"
+    assert non_rg_cfg.query_pattern == combined_pat
+
+
 # ---------------------------------------------------------------------------
 # C7-05: --count-matches -o preserves positive results
 # ---------------------------------------------------------------------------
