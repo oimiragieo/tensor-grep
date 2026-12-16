@@ -517,8 +517,7 @@ pub(crate) fn checkpoint_rel_path(path: &Path) -> String {
 
 #[cfg(windows)]
 pub(crate) fn checkpoint_display_path(path: &Path) -> String {
-    let text = path.to_string_lossy();
-    text.strip_prefix(r"\\?\").unwrap_or(&text).to_string()
+    tensor_grep_rs::clean_windows_extended_path(path)
 }
 
 #[cfg(windows)]
@@ -575,8 +574,9 @@ pub(crate) fn detect_checkpoint_scope(path: &str) -> CheckpointScope {
     {
         Ok(output) if output.status.success() => {
             let git_root = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !git_root.is_empty() && Path::new(&git_root) == resolved.as_path() {
-                (PathBuf::from(git_root), "git-worktree-snapshot".to_string())
+            if !git_root.is_empty() && checkpoint_absolute_path(Path::new(&git_root)) == resolved {
+                let display_root = PathBuf::from(checkpoint_display_path(&resolved));
+                (display_root, "git-worktree-snapshot".to_string())
             } else {
                 (probe_root, "filesystem-snapshot".to_string())
             }
@@ -632,7 +632,7 @@ pub(crate) fn collect_git_checkpoint_entries(
         if rel.split('/').any(|component| component == ".tensor-grep") {
             continue;
         }
-        entries.insert(rel.clone(), root.join(&rel).exists());
+        entries.insert(rel.clone(), root.join(rel.replace('/', "\\")).exists());
     }
     Ok(entries)
 }

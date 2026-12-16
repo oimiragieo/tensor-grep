@@ -639,6 +639,7 @@ impl AstBackend {
             anyhow::bail!("Invalid pattern: parse error");
         }
         let files = collect_source_files(Path::new(path), language)?;
+        ensure_rewrite_files_within_size_limit(&files)?;
         let total_files_scanned = files.len();
         let file_results: Vec<Result<Option<PerFileRewriteOutcome>>> = files
             .par_iter()
@@ -684,15 +685,20 @@ impl AstBackend {
 
         let compiled_by_lang = compile_batch_rewrites_by_lang(rewrites)?;
         let mut total_files_scanned = 0usize;
+        let mut batch_groups = Vec::with_capacity(compiled_by_lang.len());
+        for (lang_name, rules) in &compiled_by_lang {
+            let language = resolve_language(lang_name)?;
+            let files = collect_batch_source_files(Path::new(path), language)?;
+            ensure_rewrite_files_within_size_limit(&files)?;
+            total_files_scanned += files.len();
+            batch_groups.push((language, rules, files));
+        }
+
         let mut valid_edits = Vec::new();
         let mut rejected_overlaps = Vec::new();
         let mut written_so_far: Vec<PathBuf> = Vec::new();
 
-        for (lang_name, rules) in &compiled_by_lang {
-            let language = resolve_language(lang_name)?;
-            let files = collect_batch_source_files(Path::new(path), language)?;
-            total_files_scanned += files.len();
-
+        for (language, rules, files) in batch_groups {
             let file_results: Vec<Result<Option<PerFileRewriteOutcome>>> = files
                 .par_iter()
                 .map(|file| Self::plan_and_apply_single_batch_rewrite(rules, language, file))

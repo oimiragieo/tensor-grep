@@ -6,6 +6,36 @@ pub(super) fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+pub(super) fn ensure_rewrite_file_within_size_limit(file: &Path, file_len: u64) -> Result<()> {
+    if file_len > MAX_REWRITE_FILE_BYTES {
+        anyhow::bail!(
+            "rewrite refused: file {} ({} bytes) exceeds {} byte rewrite limit",
+            file.display(),
+            file_len,
+            MAX_REWRITE_FILE_BYTES
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn ensure_rewrite_files_within_size_limit(files: &[PathBuf]) -> Result<()> {
+    let results: Vec<Result<()>> = files
+        .par_iter()
+        .map(|file| {
+            let target = crate::safe_write::open_target_or_mcp_primary(file)?;
+            let file_len = target
+                .metadata()
+                .with_context(|| format!("failed to read metadata for {}", file.display()))?
+                .len();
+            ensure_rewrite_file_within_size_limit(file, file_len)
+        })
+        .collect();
+    for result in results {
+        result?;
+    }
+    Ok(())
+}
+
 pub(super) fn load_rewrite_source(
     file: &Path,
     target: &crate::safe_write::AnchoredTarget,
@@ -19,14 +49,7 @@ pub(super) fn load_rewrite_source(
         .with_context(|| format!("failed to read modified time for {}", file.display()))
         .and_then(|modified| system_time_to_unix_nanos(file, modified))?;
 
-    if file_len > MAX_REWRITE_FILE_BYTES {
-        eprintln!(
-            "warning: skipping large file {} ({} bytes exceeds 100 MB rewrite limit)",
-            file.display(),
-            file_len
-        );
-        return Ok(None);
-    }
+    ensure_rewrite_file_within_size_limit(file, file_len)?;
 
     let bytes = target
         .read_bounded(MAX_REWRITE_FILE_BYTES)

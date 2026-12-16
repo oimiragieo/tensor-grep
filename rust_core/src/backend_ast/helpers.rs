@@ -783,7 +783,7 @@ mod tests {
     }
 
     #[test]
-    fn rewrite_source_skips_files_over_the_existing_size_limit() {
+    fn rewrite_source_refuses_files_over_the_existing_size_limit() {
         let dir = tempdir().unwrap();
         let file = dir.path().join("large.py");
         fs::File::create(&file)
@@ -792,7 +792,25 @@ mod tests {
             .unwrap();
         let target = crate::safe_write::AnchoredTarget::open(&file).unwrap();
 
-        assert!(load_rewrite_source(&file, &target).unwrap().is_none());
+        let err = match load_rewrite_source(&file, &target) {
+            Ok(_) => panic!("oversized rewrite source must fail closed"),
+            Err(err) => err,
+        };
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("exceeds") && msg.contains(&MAX_REWRITE_FILE_BYTES.to_string()),
+            "unexpected error: {msg}"
+        );
+
+        let exact = dir.path().join("exact.py");
+        fs::File::create(&exact)
+            .unwrap()
+            .set_len(MAX_REWRITE_FILE_BYTES)
+            .unwrap();
+        let exact_target = crate::safe_write::AnchoredTarget::open(&exact).unwrap();
+        assert!(load_rewrite_source(&exact, &exact_target)
+            .unwrap()
+            .is_none());
     }
 
     #[test]
