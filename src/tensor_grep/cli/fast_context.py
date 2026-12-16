@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from tensor_grep.cli import repo_map as _repo_map
+from tensor_grep.cli.lang_registry import split_source_lines
 from tensor_grep.core.retrieval_lexical import split_terms
 from tensor_grep.io.confined import read_confined
 
@@ -105,7 +106,7 @@ def _read_confined_text(
         return None, "unreadable"
     if b"\x00" in raw:
         return None, "binary"
-    return raw.decode("utf-8", errors="replace"), None
+    return raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n"), None
 
 
 def _deadline_expired(deadline_monotonic: float | None) -> bool:
@@ -126,7 +127,7 @@ def _score_file_worker(
     if _deadline_expired(deadline_monotonic):
         return None
 
-    lines = text.splitlines()
+    lines = split_source_lines(text)
     full_tokens = max(1, _repo_map._estimate_tokens(text))
     stem_tokens = set(re.findall(r"[a-z0-9]+", file_path.stem.lower()))
     stem_split = set(split_terms(file_path.stem))
@@ -245,7 +246,7 @@ def _slice_file_spans_worker(
     if _deadline_expired(deadline_monotonic):
         return {"file": str(file_path), "spans": [], "full_file_tokens": 0}
 
-    lines = text.splitlines()
+    lines = split_source_lines(text)
     total_lines = len(lines)
     full_file_tokens = max(1, _repo_map._estimate_tokens(text))
     line_hits: list[tuple[int, int, str, str | None]] = list(candidate.get("line_hits") or [])
