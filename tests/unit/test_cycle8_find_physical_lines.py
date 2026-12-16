@@ -221,6 +221,7 @@ def test_split_physical_lines_helpers_preserve_non_lf_separators() -> None:
         assert split_physical_lines_keepends(text) == [f'value = "a{sep}b"\n', "needle = 1\n"]
 
 
+@pytest.mark.requires_grammar
 @pytest.mark.parametrize(("label", "raw_bytes"), _PHYSICAL_CASES)
 def test_structural_split_and_hybrid_rrf_line2_slice_preserve_physical_coordinates(
     tmp_path: Path, label: str, raw_bytes: bytes
