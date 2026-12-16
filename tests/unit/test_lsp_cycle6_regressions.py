@@ -431,3 +431,151 @@ def test_c6_17_initialized_workspace_beats_open_and_cached_docs_and_searches_all
     assert [
         s.name for s in workspace_symbol(srv_uninit, WorkspaceSymbolParams(query="shared_target"))
     ] == ["shared_target_alpha", "shared_target_alpha_sub"]
+
+
+@pytest.mark.parametrize("mode", ["hybrid", "lsp"])
+@pytest.mark.parametrize("ws_a_behavior", ["empty", "none_payload", "no_client"])
+def test_c6_17_multi_root_external_and_hybrid_fallback_per_workspace_folder(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    ws_a_behavior: str,
+) -> None:
+    ws_a = tmp_path / "ws_a"
+    ws_b = tmp_path / "ws_b"
+    ws_a.mkdir()
+    ws_b.mkdir()
+    (ws_a / "pyproject.toml").write_text("[project]\nname='ws_a'\n", encoding="utf-8")
+    (ws_b / "pyproject.toml").write_text("[project]\nname='ws_b'\n", encoding="utf-8")
+
+    a_mod = ws_a / "a_mod.py"
+    b_mod = ws_b / "b_mod.py"
+    a_mod.write_text("def shared_target_alpha():\n    return 1\n", encoding="utf-8")
+    b_mod.write_text("def shared_target_beta():\n    return 2\n", encoding="utf-8")
+
+    class _FakeClient:
+        position_encoding = "utf-16"
+
+        def __init__(self, payload: object) -> None:
+            self._payload = payload
+
+        def request(self, method: str, params: dict[str, object]) -> object:
+            assert method == "workspace/symbol"
+            return self._payload
+
+    b_ext_payload = [
+        {
+            "name": "shared_target_beta_ext",
+            "kind": 12,
+            "location": {
+                "uri": b_mod.resolve().as_uri(),
+                "range": {
+                    "start": {"line": 0, "character": 4},
+                    "end": {"line": 0, "character": 22},
+                },
+            },
+        }
+    ]
+
+    def _fake_external_client(
+        _ls: TensorGrepLSPServer, uri: str, **kwargs: object
+    ) -> _FakeClient | None:
+        if lsp_module._uri_within_root(uri, ws_b.resolve()):
+            return _FakeClient(b_ext_payload)
+        if ws_a_behavior == "no_client":
+            return None
+        return _FakeClient([] if ws_a_behavior == "empty" else None)
+
+    monkeypatch.setattr(lsp_module, "_external_client_for_uri", _fake_external_client)
+
+    server = TensorGrepLSPServer("test", "v1")
+    server.provider_mode = mode
+    _drive_initialize(
+        server,
+        InitializeParams(
+            capabilities=ClientCapabilities(),
+            workspace_folders=[
+                WorkspaceFolder(uri=ws_a.as_uri(), name="a"),
+                WorkspaceFolder(uri=ws_b.as_uri(), name="b"),
+            ],
+        ),
+    )
+
+    syms = workspace_symbol(server, WorkspaceSymbolParams(query="shared_target"))
+    assert [s.name for s in syms] == ["shared_target_beta_ext", "shared_target_alpha"]
+
+
+def test_c6_17_multi_root_invalid_external_payload_respects_mode_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws_a = tmp_path / "ws_a"
+    ws_b = tmp_path / "ws_b"
+    ws_a.mkdir()
+    ws_b.mkdir()
+    (ws_a / "pyproject.toml").write_text("[project]\nname='ws_a'\n", encoding="utf-8")
+    (ws_b / "pyproject.toml").write_text("[project]\nname='ws_b'\n", encoding="utf-8")
+    (ws_a / "a_mod.py").write_text("def shared_target_alpha():\n    return 1\n", encoding="utf-8")
+    b_mod = ws_b / "b_mod.py"
+    b_mod.write_text("def shared_target_beta():\n    return 2\n", encoding="utf-8")
+
+    class _FakeClient:
+        position_encoding = "utf-16"
+
+        def __init__(self, payload: object) -> None:
+            self._payload = payload
+
+        def request(self, method: str, params: dict[str, object]) -> object:
+            assert method == "workspace/symbol"
+            return self._payload
+
+    bad_payload = [
+        {
+            "name": "bad_kind",
+            "kind": 999,
+            "location": {
+                "uri": (ws_a / "a_mod.py").resolve().as_uri(),
+                "range": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 8}},
+            },
+        }
+    ]
+    b_payload = [
+        {
+            "name": "shared_target_beta_ext",
+            "kind": 12,
+            "location": {
+                "uri": b_mod.resolve().as_uri(),
+                "range": {
+                    "start": {"line": 0, "character": 4},
+                    "end": {"line": 0, "character": 22},
+                },
+            },
+        }
+    ]
+
+    monkeypatch.setattr(
+        lsp_module,
+        "_external_client_for_uri",
+        lambda _ls, uri, **kwargs: _FakeClient(
+            b_payload if lsp_module._uri_within_root(uri, ws_b.resolve()) else bad_payload
+        ),
+    )
+
+    server = TensorGrepLSPServer("test", "v1")
+    _drive_initialize(
+        server,
+        InitializeParams(
+            capabilities=ClientCapabilities(),
+            workspace_folders=[
+                WorkspaceFolder(uri=ws_a.as_uri(), name="a"),
+                WorkspaceFolder(uri=ws_b.as_uri(), name="b"),
+            ],
+        ),
+    )
+
+    server.provider_mode = "lsp"
+    assert workspace_symbol(server, WorkspaceSymbolParams(query="shared_target")) == []
+
+    server.provider_mode = "hybrid"
+    assert [
+        s.name for s in workspace_symbol(server, WorkspaceSymbolParams(query="shared_target"))
+    ] == ["shared_target_beta_ext", "shared_target_alpha"]

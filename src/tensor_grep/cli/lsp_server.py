@@ -794,10 +794,13 @@ def _workspace_symbols(
         target_roots = [fallback] if fallback is not None else []
     if not target_roots:
         return []
-    if ls.provider_mode != "native":
+    combined: list[SymbolInformation] = []
+    if ls.provider_mode == "native":
+        native_fallback_roots = target_roots
+    else:
         deadline_monotonic = repo_map._lsp_operation_deadline()
         live_uris = list(_live_open_buffers(ls))
-        external_all: list[SymbolInformation] = []
+        native_fallback_roots = []
         for root in target_roots:
             effective_hint = (
                 path_hint
@@ -809,12 +812,14 @@ def _workspace_symbols(
                 ls, effective_hint, deadline_monotonic=deadline_monotonic
             )
             if client is None:
+                native_fallback_roots.append(root)
                 continue
             provider_enc = provider_position_encoding(client)
             dst_encoding = ls._position_encoding
             if provider_enc is None or dst_encoding not in SUPPORTED_POSITION_ENCODINGS:
                 if ls.provider_mode == "lsp":
                     return []
+                native_fallback_roots.append(root)
                 continue
             try:
                 result = _run_external_lsp_operation(
@@ -823,6 +828,7 @@ def _workspace_symbols(
                     deadline_monotonic=deadline_monotonic,
                 )
             except LSPTransportError:
+                native_fallback_roots.append(root)
                 continue
             external_symbols = workspace_symbols_from_external_payload(
                 result,
@@ -833,17 +839,22 @@ def _workspace_symbols(
             if external_symbols is None:
                 if ls.provider_mode == "lsp":
                     return []
+                native_fallback_roots.append(root)
             elif external_symbols:
-                external_all.extend(external_symbols)
-        if external_all:
-            return dedupe_symbol_informations(external_all)
-    return collect_native_workspace_symbols(
-        target_roots,
-        query,
-        get_repo_map=partial(_get_repo_map_for_root, ls),
-        kind_to_symbol_kind=_kind_to_symbol_kind,
-        location_from_entry=_location_from_entry,
-    )
+                combined.extend(external_symbols)
+            else:
+                native_fallback_roots.append(root)
+    if native_fallback_roots:
+        combined.extend(
+            collect_native_workspace_symbols(
+                native_fallback_roots,
+                query,
+                get_repo_map=partial(_get_repo_map_for_root, ls),
+                kind_to_symbol_kind=_kind_to_symbol_kind,
+                location_from_entry=_location_from_entry,
+            )
+        )
+    return dedupe_symbol_informations(combined)
 
 
 def _external_locations_for_position(
