@@ -282,8 +282,6 @@ def stage_snapshot_entry(
                     and snapshot_dir_resolved not in resolved_leaf.parents
                 ):
                     raise ValueError(f"Refusing checkpoint entry outside root: {rel_path!r}")
-                if not resolved_leaf.exists():
-                    return False, False
                 is_dir_symlink = _is_directory_symlink(info)
                 try:
                     os.symlink(link_target, staged, target_is_directory=is_dir_symlink)
