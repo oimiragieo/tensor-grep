@@ -194,6 +194,39 @@ def test_c7_09_post_process_unicode_word_boundaries_match_rust_semantics() -> No
     assert [m.text for m in post_process_matches(unicode_line, "a", cfg_w_o, True)] == ["a"]
     assert [m.text for m in post_process_matches(unicode_line, "a", cfg_fw_o, True)] == ["a"]
 
+    # Unicode Other_Number (No) like ² and ¼ are NOT Rust word characters
+    no_line = [MatchLine(line_number=1, text="a\u00b2 a\u00bc a_1 a\u0301", file="f.txt")]
+    assert [m.text for m in post_process_matches(no_line, "a", cfg_w_o, True)] == ["a", "a"]
+    assert [m.text for m in post_process_matches(no_line, "a", cfg_fw_o, True)] == ["a", "a"]
+    assert [m.text for m in post_process_matches(no_line, "a", cfg_w_r, False)] == [
+        "X\u00b2 X\u00bc a_1 a\u0301"
+    ]
+    assert [m.text for m in post_process_matches(no_line, "a", cfg_fw_r, False)] == [
+        "X\u00b2 X\u00bc a_1 a\u0301"
+    ]
+
+
+def test_c7_09_sidecar_post_process_gpu_matches_enforces_unicode_word_boundaries() -> None:
+    from tensor_grep.sidecar import _post_process_gpu_matches
+
+    line = MatchLine(
+        line_number=1,
+        text="a a\u0301 a\u200ca a\u200da a\u203fa \u00e9a a",
+        file="f.txt",
+    )
+    for fixed_strings in (False, True):
+        cfg = SearchConfig(
+            query_pattern="a",
+            fixed_strings=fixed_strings,
+            word_regexp=True,
+            only_matching=True,
+        )
+        single_out = _post_process_gpu_matches([line], ["a"], cfg)
+        assert [m.text for m, _, _ in single_out] == ["a", "a"]
+
+        multi_out = _post_process_gpu_matches([line], ["a", "zz"], cfg, [(0, "a")])
+        assert [m.text for m, _, _ in multi_out] == ["a", "a"]
+
 
 def test_c7_09_post_process_forwards_authoritative_submatches_without_rg_kind() -> None:
     match = MatchLine(

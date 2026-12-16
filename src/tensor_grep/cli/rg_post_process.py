@@ -32,12 +32,13 @@ if TYPE_CHECKING:
     from tensor_grep.core.result import MatchLine
 
 
+_PY_WORD_CHAR_RE = re.compile(r"\w")
+
+
 def _is_rust_word_char(ch: str) -> bool:
+    cat = unicodedata.category(ch)
     return (
-        ch.isalnum()
-        or ch == "_"
-        or ch in ("\u200c", "\u200d")
-        or unicodedata.category(ch) in {"Mn", "Mc", "Me", "Pc"}
+        cat[0] == "L" or cat in {"Nd", "Nl", "Mn", "Mc", "Me", "Pc"} or ch in ("\u200c", "\u200d")
     )
 
 
@@ -47,19 +48,39 @@ def _has_rust_word_boundaries(text: str, start: int, end: int) -> bool:
     return not (end < len(text) and _is_rust_word_char(text[end]))
 
 
-def _regex(pattern: str, config: SearchConfig) -> re.Pattern[str]:
+def _word_boundary_lookarounds(text: str | None) -> tuple[str, str]:
+    if not text or text.isascii():
+        return r"(?<!\w)", r"(?!\w)"
+    chars = set(text)
+    excluded = sorted(c for c in chars if not _is_rust_word_char(c) and _PY_WORD_CHAR_RE.match(c))
+    included = sorted(c for c in chars if _is_rust_word_char(c) and not _PY_WORD_CHAR_RE.match(c))
+    left = r"(?<!\w)"
+    right = r"(?!\w)"
+    if excluded:
+        exc_cls = "".join(re.escape(c) for c in excluded)
+        left = rf"(?:(?<!\w)|(?<=[{exc_cls}]))"
+        right = rf"(?:(?!\w)|(?=[{exc_cls}]))"
+    if included:
+        inc_cls = "".join(re.escape(c) for c in included)
+        left = rf"{left}(?<![{inc_cls}])"
+        right = rf"{right}(?![{inc_cls}])"
+    return left, right
+
+
+def _regex(pattern: str, config: SearchConfig, text: str | None = None) -> re.Pattern[str]:
     flags = case_regex_flags(config, pattern, strict=False)
     body = re.escape(pattern) if config.fixed_strings else pattern
     if config.line_regexp:
         body = f"^(?:{body})$"
     if config.word_regexp:
-        body = rf"(?<!\w)(?:{body})(?!\w)"
+        left, right = _word_boundary_lookarounds(text)
+        body = rf"{left}(?:{body}){right}"
     return re.compile(body, flags)
 
 
 def _replace_line(match: MatchLine, pattern: str, config: SearchConfig) -> MatchLine:
     replacement = config.replace_str or ""
-    regex = _regex(pattern, config)
+    regex = _regex(pattern, config, text=match.text)
     if (
         config.fixed_strings
         and "$" not in replacement
@@ -95,7 +116,7 @@ def _replace_line(match: MatchLine, pattern: str, config: SearchConfig) -> Match
 
 
 def _only_matching_line(match: MatchLine, pattern: str, config: SearchConfig) -> list[MatchLine]:
-    compiled = _regex(pattern, config)
+    compiled = _regex(pattern, config, text=match.text)
     extracted: list[MatchLine] = []
     replacement = config.replace_str
     for found in iter_rust_regex_matches(

@@ -407,10 +407,12 @@ def _extract_only_matching_spans(match: Any, pattern: str, config: Any) -> list[
 
     from tensor_grep.cli.rg_post_process import _regex, iter_rust_regex_matches
 
-    compiled = _regex(pattern, config)
+    compiled = _regex(pattern, config, text=match.text)
     return [
         replace(match, text=_format_only_matching_span(found, config))
-        for found in iter_rust_regex_matches(compiled, match.text)
+        for found in iter_rust_regex_matches(
+            compiled, match.text, word_regexp=bool(config.word_regexp)
+        )
     ]
 
 
@@ -427,7 +429,9 @@ def _extract_multi_pattern_only_matching_spans(
     from tensor_grep.cli.rg_post_process import iter_rust_regex_matches
 
     extracted: list[tuple[Any, int | None, str | None]] = []
-    for found in iter_rust_regex_matches(combined_regex, match.text):
+    for found in iter_rust_regex_matches(
+        combined_regex, match.text, word_regexp=bool(config.word_regexp)
+    ):
         span_text = _format_only_matching_span(found, config)
         out_pid: int | None = None
         out_ptext: str | None = None
@@ -557,10 +561,23 @@ def _post_process_gpu_matches(
     else:
         post_cfg = dataclasses.replace(config, fixed_strings=False)
 
-    combined_regex = _regex(combined, post_cfg) if (config.only_matching and not needs_rg) else None
+    word_context_text = (
+        "".join({ch for m in matches if not m.text.isascii() for ch in m.text})
+        if post_cfg.word_regexp and not needs_rg
+        else None
+    )
+    combined_regex = (
+        _regex(combined, post_cfg, text=word_context_text)
+        if (config.only_matching and not needs_rg)
+        else None
+    )
     compiled_patterns = (
         [
-            _regex(_combine_multi_patterns([p], fixed_strings=config.fixed_strings), post_cfg)
+            _regex(
+                _combine_multi_patterns([p], fixed_strings=config.fixed_strings),
+                post_cfg,
+                text=word_context_text,
+            )
             for p in search_patterns
         ]
         if config.only_matching
