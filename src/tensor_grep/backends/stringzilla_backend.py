@@ -450,7 +450,14 @@ class StringZillaBackend(ComputeBackend):
             line = source_lines[line_idx]
             haystack = line.lower() if ignore_case else line
             if normalized_pattern in haystack:
-                matches.append(MatchLine(line_number=line_idx + 1, text=line, file=file_path))
+                matches.append(
+                    MatchLine(
+                        line_number=line_idx + 1,
+                        text=line,
+                        file=file_path,
+                        citation_matched=True,
+                    )
+                )
                 # H6: cap to config.max_count, matching cpu_backend's per-file cap
                 # semantics -- never return every match once the cap is reached.
                 if max_count and len(matches) >= max_count:
@@ -546,7 +553,14 @@ class StringZillaBackend(ComputeBackend):
                 # where the pattern is ABSENT, the complement of the normal result.
                 matched = (not found) if invert_match else found
                 if matched:
-                    matches.append(MatchLine(line_number=i + 1, text=line, file=file_path))
+                    matches.append(
+                        MatchLine(
+                            line_number=i + 1,
+                            text=line,
+                            file=file_path,
+                            citation_matched=True,
+                        )
+                    )
                     # H6: cap to config.max_count, matching cpu_backend's per-file cap
                     # semantics -- never return every match once the cap is reached.
                     if max_count and len(matches) >= max_count:
