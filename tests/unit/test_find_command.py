@@ -367,6 +367,60 @@ def test_find_complete_scan_is_the_control_arm_for_the_unreadable_case(
     assert "incomplete_reason_class" not in payload
 
 
+def test_find_unreadable_subtree_outranks_budget_limits(tmp_path: Path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    _stub_dense_unavailable(monkeypatch)
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "a.py").write_text("def fn():\n    return 1\n", encoding="utf-8")
+    (src / "b.py").write_text("def fn():\n    return 2\n", encoding="utf-8")
+    denied = src / "app"
+    denied.mkdir()
+    (denied / "hidden.py").write_text("def fn():\n    return 3\n", encoding="utf-8")
+
+    # Negative control: --max-repo-files alone reports scan_limit.
+    cap_only = CliRunner().invoke(
+        app, ["find", "fn", str(tmp_path), "--max-repo-files", "1", "--json"]
+    )
+    assert cap_only.exit_code == 2, cap_only.output
+    cap_payload = json.loads(cap_only.stdout)
+    assert cap_payload.get("result_incomplete") is True
+    assert cap_payload.get("incomplete_reason_class") == "scan_limit"
+
+    # Co-occurring unreadable subtree + --max-repo-files must classify unreadable_path.
+    _deny_scandir_for(monkeypatch, denied)
+    both = CliRunner().invoke(app, ["find", "fn", str(tmp_path), "--max-repo-files", "1", "--json"])
+    assert both.exit_code == 2, both.output
+    both_payload = json.loads(both.stdout)
+    assert both_payload.get("result_incomplete") is True
+    assert both_payload.get("incomplete_reason_class") == "unreadable_path"
+    reason = both_payload.get("incomplete_reason") or ""
+    assert "unreadable" in reason
+    assert "--max-repo-files=1" in reason
+
+    # Also when walk deadline hits alongside unreadable subtree, unreadable_path still wins.
+    from tensor_grep.cli import repo_map
+
+    orig_iter = repo_map._iter_repo_files
+
+    def _deadline_and_unreadable(
+        root, *, max_files, deadline_monotonic=None, deadline_hit=None, unreadable_hit=None
+    ):
+        if deadline_hit is not None:
+            deadline_hit.hit = True
+        if unreadable_hit is not None:
+            unreadable_hit.record(denied)
+        return orig_iter(root, max_files=max_files)[:1]
+
+    monkeypatch.setattr(repo_map, "_iter_repo_files", _deadline_and_unreadable)
+    deadline_and_denied = CliRunner().invoke(
+        app, ["find", "fn", str(tmp_path), "--deadline", "5", "--json"]
+    )
+    assert deadline_and_denied.exit_code == 2, deadline_and_denied.output
+    dl_payload = json.loads(deadline_and_denied.stdout)
+    assert dl_payload.get("result_incomplete") is True
+    assert dl_payload.get("incomplete_reason_class") == "unreadable_path"
+
+
 def test_find_no_results_exit_1(tmp_path: Path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
     _stub_dense_unavailable(monkeypatch)
     (tmp_path / "a.py").write_text("def completely_unrelated():\n    return 1\n", encoding="utf-8")
