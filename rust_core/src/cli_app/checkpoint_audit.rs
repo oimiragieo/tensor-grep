@@ -248,6 +248,7 @@ pub(crate) fn ast_match_to_search_json(
         meta_variables: search_meta_variables_json(&matched.meta_variables, &context.line_starts),
         pattern_id: None,
         pattern_text: None,
+        kind: None,
     })
 }
 

@@ -754,25 +754,25 @@ pub(crate) fn handle_ast_run(mut args: RunArgs) -> anyhow::Result<()> {
     let pattern = run_pattern(&args)?;
 
     if args.json {
-        let matches = backend.search(pattern, &args.lang, path)?;
-        let match_count = matches.len();
+        let stats = backend.search_with_stats(pattern, &args.lang, path)?;
+        let match_count = stats.matches.len();
+        warn_ast_oversized_files(stats.oversized_files);
         let mut source_contexts = BTreeMap::new();
-        emit_json_search_results(
-            RoutingDecision::ast(),
+        emit_ast_json_search_results(
             pattern,
             path,
-            &[],
-            matches
+            stats
+                .matches
                 .iter()
                 .map(|matched| ast_match_to_search_json(matched, &mut source_contexts))
                 .collect::<anyhow::Result<Vec<_>>>()?,
-            // Task 276: this route observed no walk of its own, so it cannot report a
-            // count. `None` means "cannot report", NEVER "complete".
-            None,
+            stats.oversized_files,
             path_was_implicit,
-            None,
-            Some((&args.lang, args.selector.as_deref())),
+            (&args.lang, args.selector.as_deref()),
         )?;
+        if stats.oversized_files > 0 {
+            std::process::exit(2);
+        }
         if match_count == 0 {
             ast_run_remediation::warn_windows_single_quote_ast_pattern(pattern);
             std::process::exit(1);
@@ -780,11 +780,13 @@ pub(crate) fn handle_ast_run(mut args: RunArgs) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let matches = backend.search_for_cli(pattern, &args.lang, path)?;
+    let stats = backend.search_for_cli_with_stats(pattern, &args.lang, path)?;
+    let matches = stats.matches;
     let match_count: usize = matches
         .iter()
         .map(|file_matches| file_matches.matches.len())
         .sum();
+    warn_ast_oversized_files(stats.oversized_files);
 
     if args.verbose {
         emit_verbose_metadata(RoutingDecision::ast());
@@ -798,7 +800,7 @@ pub(crate) fn handle_ast_run(mut args: RunArgs) -> anyhow::Result<()> {
         match_count,
     );
     if match_count == 0 {
-        std::process::exit(1);
+        std::process::exit(if stats.oversized_files > 0 { 2 } else { 1 });
     }
     let stdout = io::stdout();
     let mut stdout = io::BufWriter::new(stdout.lock());
@@ -807,6 +809,10 @@ pub(crate) fn handle_ast_run(mut args: RunArgs) -> anyhow::Result<()> {
             if !file_matches.matches.is_empty() {
                 writeln!(stdout, "{}", file_matches.file.display())?;
             }
+        }
+        stdout.flush()?;
+        if stats.oversized_files > 0 {
+            std::process::exit(2);
         }
         return Ok(());
     }
@@ -821,6 +827,10 @@ pub(crate) fn handle_ast_run(mut args: RunArgs) -> anyhow::Result<()> {
                 matched.matched_text
             )?;
         }
+    }
+    stdout.flush()?;
+    if stats.oversized_files > 0 {
+        std::process::exit(2);
     }
 
     Ok(())

@@ -94,6 +94,8 @@ pub(crate) struct GpuSearchParams<'a> {
     pub(crate) invert_match: bool,
     pub(crate) count: bool,
     pub(crate) context: Option<usize>,
+    pub(crate) before_context: Option<usize>,
+    pub(crate) after_context: Option<usize>,
     pub(crate) max_count: Option<usize>,
     pub(crate) word_regexp: bool,
     pub(crate) globs: Vec<String>,
@@ -212,16 +214,9 @@ pub(crate) fn ripgrep_args_for_gpu_params(params: &GpuSearchParams<'_>) -> Ripgr
         no_line_number: !params.line_number,
         only_matching: params.only_matching,
         max_count: params.max_count,
-        // M1 (gate must-fix): GpuSearchParams carries the single collapsed `context`
-        // (`search_effective_context(&args)` at the tg-search sites). Forward it here so a
-        // `--gpu-device-ids N -C 3 --color always` search redirected to rg does not silently drop
-        // `-C 3` -- the native CPU fallback honored it via
-        // `native_search_config_for_gpu_params` (before/after_context = params.context.unwrap_or(0)),
-        // so dropping it in this rg redirect would trade a color-drop for a context-drop = the same
-        // silent-wrong-output class this PR closes. Leaving before_context/after_context at their
-        // `None` default mirrors that symmetric native behavior (GpuSearchParams has no separate
-        // before/after; the collapsed value already folds `-A`/`-B` via search_effective_context).
         context: params.context,
+        before_context: params.before_context,
+        after_context: params.after_context,
         word_regexp: params.word_regexp,
         globs: params.globs.clone(),
         no_ignore: params.no_ignore,
@@ -348,7 +343,10 @@ pub(crate) fn gpu_native_fallback_reason(params: &GpuSearchParams<'_>) -> Option
         Some("line-terminator patterns require CPU or sidecar routing")
     } else if params.invert_match {
         Some("invert-match searches are not yet supported by native GPU routing")
-    } else if params.context.is_some() {
+    } else if params.context.is_some()
+        || params.before_context.is_some()
+        || params.after_context.is_some()
+    {
         Some("context line searches are not yet supported by native GPU routing")
     } else if params.max_count.is_some() {
         Some("max-count searches are not yet supported by native GPU routing")
@@ -733,11 +731,17 @@ pub(crate) fn execute_gpu_native_route(
     if params.json {
         emit_gpu_native_json_results(decision, params, &stats)?;
     } else if params.ndjson {
+        let routed_gpu_device_ids: Vec<i32> = stats
+            .selected_devices
+            .iter()
+            .map(|device| device.device_id)
+            .collect();
         emit_ndjson_search_results(
             decision,
             params.query,
             params.path,
             params.gpu_device_ids,
+            &routed_gpu_device_ids,
             gpu_native_match_json_entries(&stats),
             // Task 316: this used to pass `None` with a comment claiming "this route observed no
             // walk of its own". That was FALSE -- `gpu_native_search_paths_multi` walks via
@@ -888,8 +892,8 @@ pub(crate) fn handle_gpu_native_search(params: GpuSearchParams<'_>) -> anyhow::R
                                 column: false,
                                 only_matching: false,
                                 context: params.context,
-                                before_context: None,
-                                after_context: None,
+                                before_context: params.before_context,
+                                after_context: params.after_context,
                                 max_count: params.max_count,
                                 word_regexp: params.word_regexp,
                                 smart_case: params.smart_case,
@@ -1029,6 +1033,8 @@ pub(crate) fn gpu_sidecar_search_payload(params: &GpuSearchParams<'_>) -> serde_
         "invert_match": params.invert_match,
         "count": params.count,
         "context": params.context,
+        "before_context": params.before_context,
+        "after_context": params.after_context,
         "max_count": params.max_count,
         "word_regexp": params.word_regexp,
         "globs": params.globs,
@@ -1311,6 +1317,8 @@ mod tests {
             invert_match: false,
             count: false,
             context: None,
+            before_context: None,
+            after_context: None,
             max_count: None,
             word_regexp: false,
             globs: Vec::new(),

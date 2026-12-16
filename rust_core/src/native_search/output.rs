@@ -52,11 +52,15 @@ impl Sink for StructuredCollectSink<'_> {
                                 replacement.as_bytes(),
                                 &mut dst,
                             );
+                            let pre_replace_raw = caps.get(0).map(|matched| {
+                                trimmed_line[matched.start()..matched.end()].to_vec()
+                            });
                             self.matches.push(NativeSearchMatch {
                                 path: self.path.clone(),
                                 line_number,
                                 raw: dst,
                                 is_context: false,
+                                pre_replace_raw,
                             });
                             true
                         })
@@ -70,6 +74,7 @@ impl Sink for StructuredCollectSink<'_> {
                                 line_number,
                                 raw: trimmed_line[m.start()..m.end()].to_vec(),
                                 is_context: false,
+                                pre_replace_raw: None,
                             });
                             true
                         })
@@ -84,6 +89,7 @@ impl Sink for StructuredCollectSink<'_> {
                             line_number,
                             raw: trimmed_line[m.start()..m.end()].to_vec(),
                             is_context: false,
+                            pre_replace_raw: None,
                         });
                         true
                     })
@@ -105,6 +111,7 @@ impl Sink for StructuredCollectSink<'_> {
                 line_number,
                 raw: rendered_bytes,
                 is_context: false,
+                pre_replace_raw: self.config.replace.as_ref().map(|_| trimmed_line.to_vec()),
             });
             self.match_count = self.match_count.saturating_add(1);
         }
@@ -129,6 +136,7 @@ impl Sink for StructuredCollectSink<'_> {
                 line_number: context.line_number(),
                 raw: trimmed_line.to_vec(),
                 is_context: true,
+                pre_replace_raw: None,
             });
         }
         Ok(true)
@@ -141,7 +149,8 @@ pub(super) fn search_file_collect_matches_with_searcher(
     path: &Path,
     searcher: &mut Searcher,
 ) -> Result<FileSearchResult> {
-    let stop_on_first_match = config.quiet && !config.json && !config.ndjson;
+    let stop_on_first_match =
+        config.quiet && !config.json && !config.ndjson && !config.collect_structured_matches;
     let mut sink = BinaryAwareSink::new(StructuredCollectSink::new(
         config,
         matcher,
@@ -319,6 +328,7 @@ pub(super) fn native_match_from_sink(
         line_number: mat.line_number(),
         raw,
         is_context: false,
+        pre_replace_raw: None,
     }
 }
 
@@ -500,6 +510,7 @@ fn render_stdin_match(
         line_number: Some(line_number),
         raw: rendered_bytes,
         is_context: false,
+        pre_replace_raw: None,
     })
 }
 
@@ -612,9 +623,10 @@ pub(super) fn search_stdin_reader<R: io::Read>(
         });
     }
 
-    if config.json || config.quiet || config.ndjson {
+    if config.json || config.quiet || config.ndjson || config.collect_structured_matches {
         let mut searcher = build_searcher(config, true);
-        let stop_on_first_match = config.quiet && !config.json && !config.ndjson;
+        let stop_on_first_match =
+            config.quiet && !config.json && !config.ndjson && !config.collect_structured_matches;
         let mut sink = BinaryAwareSink::new(StructuredCollectSink::new(
             config,
             matcher,
@@ -637,7 +649,7 @@ pub(super) fn search_stdin_reader<R: io::Read>(
         let (matches, match_count) = if binary_detected {
             (Vec::new(), 0)
         } else {
-            if config.ndjson {
+            if config.ndjson && !config.collect_structured_matches {
                 let search_path = display_search_path_for_config(config);
                 for matched in &inner.matches {
                     emit_ndjson_match(config, &search_path, matched)

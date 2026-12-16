@@ -247,6 +247,8 @@ pub(super) fn gpu_params_for_patterns(patterns: &[String]) -> GpuSearchParams<'_
         invert_match: false,
         count: false,
         context: None,
+        before_context: None,
+        after_context: None,
         max_count: None,
         word_regexp: false,
         globs: Vec::new(),
