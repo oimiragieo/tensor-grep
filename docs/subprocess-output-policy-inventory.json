@@ -1108,6 +1108,26 @@
     "producer_fingerprint": "4ba97b6e9c15204ab846db40ca2cfa3ae0b17c03ed35fa6de44596cf0e54ebd2"
   },
   {
+    "identity": "cli/rg_post_process.py:rg_run_json_submatches:run_subprocess:e77f7b1bf68d270978f97977d1909b5d413583712ec9a6f148245d76301c6d58:0",
+    "path": "cli/rg_post_process.py",
+    "function": "rg_run_json_submatches",
+    "line": 270,
+    "column": 11,
+    "target": "run_subprocess",
+    "policy": "bytes-protocol",
+    "rationale": "Captured output remains bytes until the consumer applies its protocol or diagnostic decoder.",
+    "text": "False",
+    "encoding": null,
+    "errors": null,
+    "universal_newlines": null,
+    "dynamic_kwargs": [],
+    "output_captured": true,
+    "positional_options": false,
+    "generated_from": null,
+    "call_fingerprint": "e77f7b1bf68d270978f97977d1909b5d413583712ec9a6f148245d76301c6d58",
+    "producer_fingerprint": "fc52c51e8a300eda1fa00907c41ddb040f3b0581350a6ddc18cd92a6716c05b0"
+  },
+  {
     "identity": "cli/routers/ops.py:calibrate:subprocess.run:0e3c30eb8a9529734df7fa56de2a7931f836271d4decc70f20a570c35ff21846:0",
     "path": "cli/routers/ops.py",
     "function": "calibrate",

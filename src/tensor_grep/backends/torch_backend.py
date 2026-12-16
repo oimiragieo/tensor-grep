@@ -1,7 +1,9 @@
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from typing import Any
 
 from tensor_grep.backends.base import BackendExecutionError, ComputeBackend
+from tensor_grep.backends.unicode_fold import ascii_fold_exact, delegate_to_rg
 from tensor_grep.core.case_semantics import effective_ignore_case
 from tensor_grep.core.config import SearchConfig
 from tensor_grep.core.hardware.device_detect import DeviceDetector
@@ -181,6 +183,31 @@ class TorchBackend(ComputeBackend):
             result.routing_backend = "CPUBackend"
             result.routing_reason = "torch_regex_cpu_fallback"
             result.fallback_reason = "torch_regex_cpu_fallback"
+            result.routing_gpu_device_ids = []
+            result.routing_gpu_chunk_plan_mb = []
+            result.routing_distributed = False
+            result.routing_worker_count = 1
+            return result
+
+        if (
+            pattern
+            and effective_ignore_case(cfg, pattern)
+            and not ascii_fold_exact(pattern, file_path)
+        ):
+            line_cfg = replace(
+                cfg,
+                only_matching=False,
+                replace_str=None,
+                count=False,
+                count_matches=False,
+            )
+            result = delegate_to_rg(file_path, pattern, line_cfg)
+            result.matches = [
+                replace(match, rg_kind=None) if match.rg_kind != "context" else match
+                for match in result.matches
+            ]
+            result.routing_reason = "torch_unicode_case_rg_fallback"
+            result.fallback_reason = "torch_unicode_case_rg_fallback"
             result.routing_gpu_device_ids = []
             result.routing_gpu_chunk_plan_mb = []
             result.routing_distributed = False

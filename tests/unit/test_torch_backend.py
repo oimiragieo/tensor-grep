@@ -716,3 +716,92 @@ def test_torch_backend_preserves_line_numbers_across_unicode_separators_and_crlf
     assert [(m.line_number, m.text) for m in torch_result.matches] == [
         (m.line_number, m.text) for m in cpu_result.matches
     ]
+
+
+def test_c6_19_torch_unicode_case_insensitive_delegates_to_rg_or_fails_closed(tmp_path):
+    from tensor_grep.backends.base import BackendExecutionError
+    from tensor_grep.backends.ripgrep_backend import RipgrepBackend
+    from tensor_grep.backends.torch_backend import TorchBackend
+
+    sigma_file = tmp_path / "sigma.txt"
+    sigma_file.write_text("\u03c2\n", encoding="utf-8", newline="\n")
+
+    long_s_file = tmp_path / "long_s.txt"
+    long_s_file.write_text("\u017f\n", encoding="utf-8", newline="\n")
+
+    ascii_file = tmp_path / "ascii.txt"
+    ascii_file.write_text("ERROR one\n", encoding="utf-8", newline="\n")
+
+    backend = TorchBackend(device_ids=[0])
+    cfg_sigma = SearchConfig(fixed_strings=True, ignore_case=True)
+
+    # Negative control: non-ASCII case-insensitive search without rg must fail closed.
+    with (
+        patch.object(TorchBackend, "is_available", return_value=True),
+        patch.object(RipgrepBackend, "is_available", return_value=False),
+        patch.dict("sys.modules", {"torch": _FakeTorch()}),
+    ):
+        with pytest.raises(BackendExecutionError):
+            backend.search(str(sigma_file), "\u03c3", cfg_sigma)
+        with pytest.raises(BackendExecutionError):
+            backend.search(str(long_s_file), "s", cfg_sigma)
+
+    # Positive control (pure ASCII pattern + pure ASCII file) stays on TorchBackend without rg.
+    with (
+        patch.object(TorchBackend, "is_available", return_value=True),
+        patch.object(RipgrepBackend, "search", side_effect=AssertionError("must not use rg")),
+        patch.dict("sys.modules", {"torch": _FakeTorch()}),
+    ):
+        ascii_result = backend.search(
+            str(ascii_file), "error", SearchConfig(fixed_strings=True, ignore_case=True)
+        )
+    assert ascii_result.total_matches == 1
+    assert ascii_result.routing_backend == "TorchBackend"
+    assert ascii_result.routing_reason == "torch_single_gpu"
+    assert ascii_result.fallback_reason is None
+
+    # Disclosed rg delegation when rg is available.
+    if RipgrepBackend().is_available():
+        with (
+            patch.object(TorchBackend, "is_available", return_value=True),
+            patch.dict("sys.modules", {"torch": _FakeTorch()}),
+        ):
+            sigma_result = backend.search(str(sigma_file), "\u03c3", cfg_sigma)
+            long_s_result = backend.search(str(long_s_file), "s", cfg_sigma)
+
+        assert sigma_result.total_matches == 1
+        assert sigma_result.matches[0].text == "\u03c2"
+        assert sigma_result.routing_backend == "RipgrepBackend"
+        assert sigma_result.routing_reason == "torch_unicode_case_rg_fallback"
+        assert sigma_result.fallback_reason == "torch_unicode_case_rg_fallback"
+        assert sigma_result.routing_gpu_device_ids == []
+        assert sigma_result.routing_gpu_chunk_plan_mb == []
+        assert sigma_result.routing_distributed is False
+        assert sigma_result.routing_worker_count == 1
+
+        assert long_s_result.total_matches == 1
+        assert long_s_result.matches[0].text == "\u017f"
+        assert long_s_result.fallback_reason == "torch_unicode_case_rg_fallback"
+
+        # Line-level contract: -o/-r flags on direct TorchBackend.search still yield full lines with rg_kind=None.
+        multi_sigma = tmp_path / "multi_sigma.txt"
+        multi_sigma.write_text("\u03c2 \u03c2\n", encoding="utf-8", newline="\n")
+        with (
+            patch.object(TorchBackend, "is_available", return_value=True),
+            patch.dict("sys.modules", {"torch": _FakeTorch()}),
+        ):
+            line_result = backend.search(
+                str(multi_sigma),
+                "\u03c3",
+                SearchConfig(
+                    fixed_strings=True,
+                    ignore_case=True,
+                    only_matching=True,
+                    replace_str="R",
+                ),
+            )
+        assert line_result.total_matches == 1
+        assert len(line_result.matches) == 1
+        assert line_result.matches[0].text == "\u03c2 \u03c2"
+        assert line_result.matches[0].rg_kind is None
+        assert line_result.fallback_reason == "torch_unicode_case_rg_fallback"
