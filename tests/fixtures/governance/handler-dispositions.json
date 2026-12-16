@@ -2621,7 +2621,7 @@
   },
   {
     "module": "sidecar.py",
-    "lineno": 1135,
+    "lineno": 1152,
     "enclosing_symbol": "main",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
