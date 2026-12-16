@@ -258,3 +258,21 @@ def test_structural_split_and_hybrid_rrf_line2_slice_preserve_physical_coordinat
 
     assert len(hits) == 1
     assert hits[0]["content"] == "needle = 1\n"
+
+
+def test_retrieval_symbols_maps_python_ast_bare_cr_lines_to_physical_lines(
+    tmp_path: Path,
+) -> None:
+    src = tmp_path / "bare_cr_ast.py"
+    src.write_bytes(b'"""a\rb"""\ndef target():\n    pass\n')
+
+    chunks = chunk_file(str(src), chunk_size=1, overlap=0, chunk_mode="fixed-window")
+    assert [(chunk.start_line, chunk.end_line) for chunk in chunks] == [(1, 1), (2, 2), (3, 3)]
+
+    order, evidence = symbol_ranking(chunks, "target")
+    assert order == [1]
+    assert chunks[order[0]].start_line == 2
+    assert chunks[order[0]].text == "def target():\n"
+    assert evidence["parsed_files"] == 1
+    assert evidence["skipped_files"] == {}
+    assert evidence["matched_symbols"] == ["target"]
