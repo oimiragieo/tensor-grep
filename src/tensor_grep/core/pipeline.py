@@ -92,6 +92,11 @@ def _enforce_semantics_support(
     if supported is None:
         return backend, reason  # rg itself, AST, NLP, GPU engines own their semantics
     bad = _unsupported_flags(flags, supported, config, rg_available)
+    if name == "RustCoreBackend" and rg_available:
+        if config.max_filesize is not None and "--max-filesize" not in bad:
+            bad.append("--max-filesize")
+        if config.no_ignore_vcs and "--no-ignore-vcs" not in bad:
+            bad.append("--no-ignore-vcs")
     if not bad:
         return backend, reason
     if rg_available:
