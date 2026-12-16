@@ -23,12 +23,15 @@ _runner = CliRunner()
 
 
 def _disable_rg_and_native(monkeypatch: pytest.MonkeyPatch) -> None:
+    import tensor_grep.cli.main as cli_main_mod
     import tensor_grep.cli.routers.search_exec as search_exec_mod
     import tensor_grep.cli.runtime_paths as runtime_paths_mod
 
     monkeypatch.setattr(RipgrepBackend, "is_available", lambda self: False)
     monkeypatch.setattr(runtime_paths_mod, "resolve_native_tg_binary", lambda: None)
     monkeypatch.setattr(search_exec_mod, "resolve_native_tg_binary", lambda: None)
+    monkeypatch.setattr(cli_main_mod, "resolve_native_tg_binary", lambda: None)
+    monkeypatch.setenv("TG_REEXEC_GUARD", "1")
     monkeypatch.setenv("TG_DISABLE_NATIVE_TG", "1")
 
 
