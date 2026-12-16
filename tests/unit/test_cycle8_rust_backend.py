@@ -237,7 +237,7 @@ def test_c8_02_rust_backend_captured_rg_absent_refuses_unchecked_fallback(
     monkeypatch.setattr(rb, "NativeRustBackend", ForbidFallbackNative)
     monkeypatch.setattr(RipgrepBackend, "is_available", lambda _self: False)
 
-    with pytest.raises(BackendExecutionError, match=match_re):
+    with pytest.raises(PassthroughExecutionError, match=match_re):
         RustCoreBackend().search(str(sample), "alpha", config=SearchConfig(**config_kwargs))  # type: ignore[arg-type]
 
 
@@ -256,7 +256,7 @@ def test_c8_02_rust_backend_captured_pcre2_unsupported_by_rg_refuses_fallback(
     monkeypatch.setattr(RipgrepBackend, "is_available", lambda _self: True)
     monkeypatch.setattr(RipgrepBackend, "supports_pcre2", lambda _self: False)
 
-    with pytest.raises(BackendExecutionError, match="PCRE2"):
+    with pytest.raises(PassthroughExecutionError, match="PCRE2"):
         RustCoreBackend().search(
             str(sample), "alpha", config=SearchConfig(pcre2=True, json_mode=True)
         )
@@ -339,6 +339,64 @@ def test_c8_02_pipeline_keeps_rust_when_rg_absent_negative_control(
     assert pipeline.selected_backend_reason == "force_cpu_rust"
 
 
+@pytest.mark.parametrize(
+    "config_kwargs",
+    [
+        {"max_filesize": "100K"},
+        {"no_ignore_vcs": True},
+    ],
+)
+def test_c8_02_pipeline_preserves_rust_for_non_aggregate_force_cpu_with_rg_available(
+    monkeypatch: pytest.MonkeyPatch, config_kwargs: dict[str, object]
+) -> None:
+    monkeypatch.setattr(RipgrepBackend, "is_available", lambda _self: True)
+    monkeypatch.setattr(RustCoreBackend, "is_available", lambda _self: True)
+
+    pipeline = Pipeline(
+        force_cpu=True,
+        config=SearchConfig(query_pattern="tensor", **config_kwargs),  # type: ignore[arg-type]
+    )
+
+    assert isinstance(pipeline.get_backend(), RustCoreBackend)
+    assert pipeline.selected_backend_reason == "force_cpu_rust"
+
+
+def test_c8_02_cli_cpu_rank_json_invalid_max_filesize_rg_absent_fails_closed_no_cpu_fallback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from tensor_grep.backends.cpu_backend import CPUBackend
+
+    _disable_native_tg(monkeypatch)
+    sample = tmp_path / "doc.txt"
+    sample.write_text("tensor first\ntensor second\n", encoding="utf-8")
+
+    monkeypatch.setattr(RipgrepBackend, "is_available", lambda _self: False)
+    monkeypatch.setattr(
+        CPUBackend,
+        "search",
+        lambda *_args, **_kwargs: pytest.fail("must not fall back to CPUBackend"),
+    )
+
+    runner = CliRunner()
+    res = runner.invoke(
+        app,
+        [
+            "search",
+            "--cpu",
+            "--rank",
+            "--json",
+            "--max-filesize",
+            "invalid",
+            "tensor",
+            str(sample),
+        ],
+    )
+    assert res.exit_code == 2, res.output
+    payload = json.loads(res.stdout)
+    assert payload["error"] == "backend_error"
+    assert "--max-filesize" in payload["detail"]
+
+
 def test_c8_02_cli_cpu_rank_json_max_filesize_and_ndjson_with_stubbed_rg(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -377,7 +435,18 @@ def test_c8_02_cli_cpu_rank_json_max_filesize_and_ndjson_with_stubbed_rg(
 
     res_ndjson = runner.invoke(
         app,
-        ["search", "--cpu", "--ndjson", "--max-filesize", "100K", "-m", "2", "tensor", str(sample)],
+        [
+            "search",
+            "--cpu",
+            "--rank",
+            "--ndjson",
+            "--max-filesize",
+            "100K",
+            "-m",
+            "2",
+            "tensor",
+            str(sample),
+        ],
     )
     assert res_ndjson.exit_code == 0, res_ndjson.output
     ndjson_records = [json.loads(line) for line in res_ndjson.stdout.strip().splitlines()]

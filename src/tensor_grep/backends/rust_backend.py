@@ -356,14 +356,19 @@ class RustCoreBackend(ComputeBackend):
 
                 rg_backend = RipgrepBackend()
                 if rg_backend.is_available() and (not pcre2 or rg_backend.supports_pcre2()):
-                    return rg_backend.search(str(file_path), pattern, config=config)
+                    try:
+                        return rg_backend.search(str(file_path), pattern, config=config)
+                    except BackendExecutionError as exc:
+                        if pcre2 or max_filesize is not None:
+                            raise PassthroughExecutionError(str(exc)) from exc
+                        raise
                 if pcre2:
-                    raise BackendExecutionError(
+                    raise PassthroughExecutionError(
                         "PCRE2 search could not run through RipgrepBackend "
                         "(unavailable or unsupported); refusing fallback."
                     )
                 if max_filesize is not None:
-                    raise BackendExecutionError(
+                    raise PassthroughExecutionError(
                         "--max-filesize search could not run through RipgrepBackend "
                         "(unavailable); refusing unchecked fallback."
                     )
