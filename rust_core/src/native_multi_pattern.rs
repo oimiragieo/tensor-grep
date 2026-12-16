@@ -105,6 +105,7 @@ pub(super) fn collect_native_multi_pattern_matches(
     let stats = execute_native_search(combined_config.clone()).map_err(|err| {
         exit_on_native_multi_pattern_ceiling_refusal(err, json_output, &refusal_path)
     })?;
+    let full_span_attribution = combined_config.only_matching && !combined_config.invert_match;
     let attribution_matchers = if include_pattern_metadata && !combined_config.invert_match {
         Some(build_pattern_attribution_matchers(
             patterns,
@@ -123,9 +124,17 @@ pub(super) fn collect_native_multi_pattern_matches(
             } else {
                 let attr_bytes = matched.pre_replace_raw.as_deref().unwrap_or(&matched.raw);
                 let pattern_id = attribution_matchers.as_ref().and_then(|matchers| {
-                    matchers
-                        .iter()
-                        .position(|matcher| matcher.is_match(attr_bytes).unwrap_or(false))
+                    matchers.iter().position(|matcher| {
+                        if full_span_attribution {
+                            matcher
+                                .find(attr_bytes)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|m| m.start() == 0 && m.end() == attr_bytes.len())
+                        } else {
+                            matcher.is_match(attr_bytes).unwrap_or(false)
+                        }
+                    })
                 });
                 let pattern_text = pattern_id.map(|id| patterns[id].clone());
                 (pattern_id, pattern_text, None)
@@ -153,10 +162,7 @@ pub(super) fn collect_native_multi_pattern_matches(
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
 
-    sort_and_deduplicate_line_matches(
-        &mut matches,
-        combined_config.only_matching && !combined_config.invert_match,
-    );
+    sort_and_deduplicate_line_matches(&mut matches, full_span_attribution);
 
     let binary_match_files = if structured_output {
         stats.binary_match_files
@@ -780,5 +786,52 @@ mod tests {
         assert_eq!(stats.total_matches, 1);
         assert_eq!(payload["matches"][0]["line"], serde_json::json!(2));
         assert_eq!(payload["matches"][0]["text"], serde_json::json!("X"));
+    }
+
+    #[test]
+    fn multi_pattern_chunk_parallel_replace_preserves_pattern_attribution() {
+        let dir = tempfile::tempdir().expect("fixture directory must be created");
+        let text = dir.path().join("chunk_replace.txt");
+        let mut contents = String::new();
+        for idx in 0..200 {
+            if idx % 2 == 0 {
+                contents.push_str("alpha line payload\n");
+            } else {
+                contents.push_str("beta line payload\n");
+            }
+        }
+        std::fs::write(&text, contents.as_bytes()).expect("text fixture must be written");
+        let config = NativeSearchConfig {
+            pattern: "alpha".to_string(),
+            paths: vec![text],
+            replace: Some("X".to_string()),
+            json: true,
+            mmap: true,
+            parallel_large_files: true,
+            large_file_chunk_threshold_bytes: 128,
+            chunk_parallelism_threads: Some(2),
+            ..NativeSearchConfig::default()
+        };
+
+        let (matches, incomplete_paths, binary_match_files) = collect_native_multi_pattern_matches(
+            &["alpha".to_string(), "beta".to_string()],
+            config,
+        )
+        .expect("chunk-parallel multi-pattern replace search must complete");
+
+        assert_eq!(incomplete_paths, Some(0));
+        assert_eq!(binary_match_files, 0);
+        assert_eq!(matches.len(), 200);
+        for (idx, matched) in matches.iter().enumerate() {
+            assert_eq!(matched.line, idx + 1);
+            assert_eq!(matched.text.as_deref(), Some("X line payload"));
+            if idx % 2 == 0 {
+                assert_eq!(matched.pattern_id, Some(0));
+                assert_eq!(matched.pattern_text.as_deref(), Some("alpha"));
+            } else {
+                assert_eq!(matched.pattern_id, Some(1));
+                assert_eq!(matched.pattern_text.as_deref(), Some("beta"));
+            }
+        }
     }
 }

@@ -1120,7 +1120,7 @@ pub(super) fn search_chunk(
                     line_number: Some(first_line_number + line_number - 1),
                     raw: rendered_bytes,
                     is_context: false,
-                    pre_replace_raw: None,
+                    pre_replace_raw: config.replace.as_ref().map(|_| trimmed_line.to_vec()),
                 });
                 Ok(true)
             }),

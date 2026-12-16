@@ -809,6 +809,7 @@ mod tests {
             success,
             error,
             body_len: None,
+            oversized_files: None,
         };
         let mut output = String::new();
         if let Err(error) = reader.read_to_string(&mut output) {

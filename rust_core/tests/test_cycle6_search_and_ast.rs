@@ -606,4 +606,126 @@ fn c6_13_load_search_source_status_distinguishes_loaded_empty_and_oversized() {
         .unwrap();
     assert_eq!(cli_stats.matches.len(), 1);
     assert_eq!(cli_stats.oversized_files, 1);
+
+    let many_stats = backend
+        .search_many_for_cli_with_stats("print(123)", "python", &[small, big])
+        .unwrap();
+    assert_eq!(many_stats.matches.len(), 1);
+    assert_eq!(many_stats.oversized_files, 1);
+}
+
+#[test]
+fn c6_06_multi_pattern_only_matching_overlapping_patterns_attribute_full_span() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("overlap.txt");
+    fs::write(&file, "ab\nb ab\n").unwrap();
+    let file_str = file.to_str().unwrap();
+
+    for replace_arg in [None, Some("X")] {
+        let mut json_args = vec!["search", "--cpu", "--json", "-o"];
+        if let Some(rep) = replace_arg {
+            json_args.extend(["-r", rep]);
+        }
+        json_args.extend(["-e", "b", "-e", "ab", file_str]);
+
+        let json_out = run_tg(&json_args, dir.path());
+        assert_eq!(
+            json_out.status.code(),
+            Some(0),
+            "stdout={}\nstderr={}",
+            String::from_utf8_lossy(&json_out.stdout),
+            String::from_utf8_lossy(&json_out.stderr)
+        );
+        let payload: Value = serde_json::from_slice(&json_out.stdout).expect("valid json");
+        assert_eq!(payload["total_matches"], 2, "payload={payload}");
+        let matches = payload["matches"].as_array().unwrap();
+        assert_eq!(matches.len(), 3, "payload={payload}");
+        assert_eq!(matches[0]["line"], 1);
+        assert_eq!(matches[0]["text"], replace_arg.unwrap_or("ab"));
+        assert_eq!(matches[0]["pattern_id"], 1);
+        assert_eq!(matches[0]["pattern_text"], "ab");
+        assert_eq!(matches[1]["line"], 2);
+        assert_eq!(matches[1]["text"], replace_arg.unwrap_or("b"));
+        assert_eq!(matches[1]["pattern_id"], 0);
+        assert_eq!(matches[1]["pattern_text"], "b");
+        assert_eq!(matches[2]["line"], 2);
+        assert_eq!(matches[2]["text"], replace_arg.unwrap_or("ab"));
+        assert_eq!(matches[2]["pattern_id"], 1);
+        assert_eq!(matches[2]["pattern_text"], "ab");
+
+        let mut ndjson_args = vec!["search", "--cpu", "--ndjson", "-o"];
+        if let Some(rep) = replace_arg {
+            ndjson_args.extend(["-r", rep]);
+        }
+        ndjson_args.extend(["-e", "b", "-e", "ab", file_str]);
+
+        let ndjson_out = run_tg(&ndjson_args, dir.path());
+        assert_eq!(ndjson_out.status.code(), Some(0));
+        let records: Vec<Value> = String::from_utf8_lossy(&ndjson_out.stdout)
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("valid ndjson"))
+            .collect();
+        assert_eq!(records.len(), 4, "records={records:?}");
+        assert_eq!(records[0]["pattern_id"], 1);
+        assert_eq!(records[0]["pattern_text"], "ab");
+        assert_eq!(records[1]["pattern_id"], 0);
+        assert_eq!(records[1]["pattern_text"], "b");
+        assert_eq!(records[2]["pattern_id"], 1);
+        assert_eq!(records[2]["pattern_text"], "ab");
+        assert_eq!(records[3]["type"], "summary");
+        assert_eq!(records[3]["total_matches"], 2);
+    }
+}
+
+#[test]
+fn c6_13_ast_scan_discloses_oversized_file_and_exits_two() {
+    let dir = tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("rules")).unwrap();
+    fs::write(
+        dir.path().join("sgconfig.yml"),
+        "ruleDirs: [rules]\nlanguage: python\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("rules").join("r1.yml"),
+        "id: r1\nlanguage: python\nrule:\n  pattern: 'print(123)'\n",
+    )
+    .unwrap();
+    let small = dir.path().join("small.py");
+    fs::write(&small, "print(123)\n").unwrap();
+    let big = dir.path().join("big.py");
+    {
+        let mut f = fs::File::create(&big).unwrap();
+        f.write_all(b"print(123)\n").unwrap();
+        f.set_len(MAX_REWRITE_FILE_BYTES + 1).unwrap();
+    }
+
+    let scan_out = run_tg(&["scan"], dir.path());
+    assert_eq!(
+        scan_out.status.code(),
+        Some(2),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&scan_out.stdout),
+        String::from_utf8_lossy(&scan_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&scan_out.stdout);
+    let stderr = String::from_utf8_lossy(&scan_out.stderr);
+    assert!(
+        stdout.contains("[scan] rule=r1 lang=python matches=1 files=1"),
+        "stdout={stdout}"
+    );
+    assert!(stderr.contains("100 MiB"), "stderr={stderr}");
+
+    // Negative control: removing the oversized file lets `tg scan` exit 0 cleanly
+    fs::remove_file(&big).unwrap();
+    let clean_out = run_tg(&["scan"], dir.path());
+    assert_eq!(
+        clean_out.status.code(),
+        Some(0),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&clean_out.stdout),
+        String::from_utf8_lossy(&clean_out.stderr)
+    );
+    let clean_stderr = String::from_utf8_lossy(&clean_out.stderr);
+    assert!(!clean_stderr.contains("100 MiB"), "stderr={clean_stderr}");
 }

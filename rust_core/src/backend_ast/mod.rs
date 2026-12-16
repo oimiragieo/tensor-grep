@@ -114,6 +114,10 @@ pub struct AstCliFileMatches {
     pub matches: Vec<AstCliMatch>,
 }
 
+pub fn format_oversized_ast_warning(oversized_files: usize) -> String {
+    format!("tg: skipped {oversized_files} AST source file(s) exceeding 100 MiB size limit")
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AstSearchStats<T> {
     pub matches: Vec<T>,
@@ -465,6 +469,17 @@ impl AstBackend {
         lang: &str,
         files: &[PathBuf],
     ) -> Result<Vec<AstCliFileMatches>> {
+        Ok(self
+            .search_many_for_cli_with_stats(pattern, lang, files)?
+            .matches)
+    }
+
+    pub fn search_many_for_cli_with_stats(
+        &self,
+        pattern: &str,
+        lang: &str,
+        files: &[PathBuf],
+    ) -> Result<AstSearchStats<AstCliFileMatches>> {
         let language = resolve_language(lang)?;
         let compiled_pattern = compile_ast_pattern(pattern, language)?;
 
@@ -479,10 +494,10 @@ impl AstBackend {
             &scope_dir, language, files, query_bits,
         );
 
-        let per_file_matches: Result<Vec<Vec<AstCliMatch>>> = candidate_files
+        let per_file_matches: Result<Vec<(Vec<AstCliMatch>, bool)>> = candidate_files
             .par_iter()
             .map(|file| {
-                AstBackend::search_file_for_cli_static(
+                AstBackend::search_file_for_cli_static_with_status(
                     &compiled_pattern,
                     language,
                     prefilter_literal.as_deref(),
@@ -491,13 +506,20 @@ impl AstBackend {
             })
             .collect();
 
-        Ok(candidate_files
-            .into_iter()
-            .zip(per_file_matches?)
-            .filter_map(|(file, matches)| {
-                (!matches.is_empty()).then_some(AstCliFileMatches { file, matches })
-            })
-            .collect())
+        let mut matches_out = Vec::new();
+        let mut oversized_files = 0usize;
+        for (file, (matches, oversized)) in candidate_files.into_iter().zip(per_file_matches?) {
+            if oversized {
+                oversized_files += 1;
+            }
+            if !matches.is_empty() {
+                matches_out.push(AstCliFileMatches { file, matches });
+            }
+        }
+        Ok(AstSearchStats {
+            matches: matches_out,
+            oversized_files,
+        })
     }
 
     pub fn plan_rewrites(
@@ -967,15 +989,6 @@ impl AstBackend {
         }
 
         Ok((matches, false))
-    }
-
-    fn search_file_for_cli_static(
-        pattern: &CompiledAstPattern,
-        lang: SupportLang,
-        prefilter_literal: Option<&str>,
-        file: &Path,
-    ) -> Result<Vec<AstCliMatch>> {
-        Ok(Self::search_file_for_cli_static_with_status(pattern, lang, prefilter_literal, file)?.0)
     }
 
     fn search_file_for_cli_static_with_status(

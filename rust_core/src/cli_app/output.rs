@@ -117,7 +117,10 @@ pub(crate) fn incomplete_envelope_fields(
 
 pub(crate) fn warn_ast_oversized_files(oversized_files: usize) {
     if oversized_files > 0 {
-        eprintln!("tg: skipped {oversized_files} AST source file(s) exceeding 100 MiB size limit");
+        eprintln!(
+            "{}",
+            tensor_grep_rs::backend_ast::format_oversized_ast_warning(oversized_files)
+        );
     }
 }
 
@@ -406,11 +409,11 @@ pub(crate) fn gpu_native_match_json_entries(stats: &GpuNativeSearchStats) -> Vec
 }
 
 #[cfg(feature = "cuda")]
-pub(crate) fn emit_gpu_native_json_results(
+pub(crate) fn render_gpu_native_json_string(
     decision: RoutingDecision,
     params: &GpuSearchParams<'_>,
     stats: &GpuNativeSearchStats,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<String> {
     let proof_fields = gpu_proof_fields(
         params.gpu_device_ids,
         decision.routing_backend(),
@@ -423,8 +426,10 @@ pub(crate) fn emit_gpu_native_json_results(
     // disagree.
     let (result_incomplete, incomplete_reason_class, incomplete_paths_count) =
         incomplete_envelope_fields(Some(stats.walk_errors));
+    let matches = gpu_native_match_json_entries(stats);
+    let total_matches = distinct_non_context_match_count(&matches);
     let (path_was_defaulted, scope_note) =
-        defaulted_scope_fields(params.path_was_implicit, stats.total_matches);
+        defaulted_scope_fields(params.path_was_implicit, total_matches);
     let payload = GpuNativeSearchResultJson {
         version: JSON_OUTPUT_VERSION,
         routing_backend: decision.routing_backend(),
@@ -432,7 +437,7 @@ pub(crate) fn emit_gpu_native_json_results(
         sidecar_used: decision.sidecar_used(),
         query: params.query,
         path: params.path,
-        total_matches: stats.total_matches,
+        total_matches,
         total_files: stats.matched_files,
         requested_gpu_device_ids: params.gpu_device_ids.to_vec(),
         routing_gpu_device_ids: stats
@@ -450,10 +455,22 @@ pub(crate) fn emit_gpu_native_json_results(
         path_was_defaulted,
         scope_note,
         pipeline: &stats.pipeline,
-        matches: gpu_native_match_json_entries(stats),
+        matches,
     };
 
-    println!("{}", serde_json::to_string_pretty(&payload)?);
+    Ok(serde_json::to_string_pretty(&payload)?)
+}
+
+#[cfg(feature = "cuda")]
+pub(crate) fn emit_gpu_native_json_results(
+    decision: RoutingDecision,
+    params: &GpuSearchParams<'_>,
+    stats: &GpuNativeSearchStats,
+) -> anyhow::Result<()> {
+    println!(
+        "{}",
+        render_gpu_native_json_string(decision, params, stats)?
+    );
     Ok(())
 }
 
@@ -648,7 +665,7 @@ fn build_ndjson_search_lines(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_ndjson_search_lines(
+pub(crate) fn render_ndjson_search_lines(
     decision: RoutingDecision,
     pattern: &str,
     path: &str,
