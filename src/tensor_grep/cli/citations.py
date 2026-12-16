@@ -9,6 +9,8 @@ from typing import Any, cast
 
 import typer
 
+from tensor_grep.core.result import split_physical_lines
+
 
 def _explicit_rg_format_requested(
     argv: list[str] | None = None,
@@ -24,20 +26,13 @@ def _explicit_rg_format_requested(
         tokens = tokens[1:]
     elif tokens and tokens[0] == "search":
         tokens = tokens[1:]
-    index = 0
-    while index < len(tokens):
-        token = tokens[index]
-        if token == "--format":
-            index += 1
-            is_rg = index < len(tokens) and tokens[index] == "rg"
-            if not any_occurrence or is_rg:
-                return is_rg
-        if token.startswith("--format="):
-            is_rg = token.split("=", 1)[1] == "rg"
-            if not any_occurrence or is_rg:
-                return is_rg
-        index += 1
-    return False
+    from tensor_grep.cli import bootstrap_search_guards as _guards
+
+    if not any_occurrence:
+        return _guards.explicit_rg_format(tokens)
+    return any(
+        spelling == "--format" and value == "rg" for spelling, value in _guards._flags(tokens)
+    )
 
 
 def validate_find_citation_modes(citations: bool, ndjson: bool) -> None:
@@ -311,6 +306,19 @@ def result_citations(
             )
             if container:
                 item["start_line"], item["end_line"] = container["range"]
+        if (
+            "end_line" not in item
+            and item["line"] is not None
+            and not isinstance(item["line"], bool)
+        ):
+            raw_end = getattr(match, "end_line", None)
+            if (
+                isinstance(raw_end, int)
+                and not isinstance(raw_end, bool)
+                and raw_end > int(item["line"])
+            ):
+                item["start_line"] = int(item["line"])
+                item["end_line"] = raw_end
         citations.append(item)
     omitted = max(0, int(getattr(result, "total_matches", 0) or 0) - len(citations))
     return citation_envelope(
@@ -411,7 +419,7 @@ def _source_match_lines(source: dict[str, Any], query: str) -> list[int]:
                     lines.append(line)
     rendered = source.get("rendered_source")
     if isinstance(rendered, str) and isinstance(line_map, list):
-        for rendered_line, text in enumerate(rendered.splitlines(), 1):
+        for rendered_line, text in enumerate(split_physical_lines(rendered), 1):
             if query.casefold() not in text.casefold():
                 continue
             for item in line_map:

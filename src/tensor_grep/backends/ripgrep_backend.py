@@ -486,6 +486,14 @@ class RipgrepBackend(ComputeBackend):
                             data_match, "match", render, path_str, delim, probe
                         )
                     else:
+                        end_line = (
+                            line_number + text.count("\n")
+                            if delim == b"\n"
+                            and isinstance(line_number, int)
+                            and line_number > 0
+                            and "\n" in text
+                            else None
+                        )
                         entries = [
                             MatchLine(
                                 line_number=line_number,
@@ -493,6 +501,7 @@ class RipgrepBackend(ComputeBackend):
                                 file=path_str,
                                 submatches=tuple(_subs) if _subs else None,
                                 rg_kind="match",
+                                end_line=end_line,
                             )
                         ]
                     matches.extend(entries)

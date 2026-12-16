@@ -17,6 +17,7 @@ from tensor_grep.cli.agent_capsule_targets import (
 from tensor_grep.cli.agent_capsule_targets import (
     _dedupe as _dedupe,
 )
+from tensor_grep.core.result import split_physical_lines
 
 
 def _alternative_targets(
@@ -86,7 +87,7 @@ def _line_map(source: str, start_line: object) -> list[dict[str, Any]]:
         current_line = 1
     return [
         {"line": current_line + index, "text": line}
-        for index, line in enumerate(source.splitlines())
+        for index, line in enumerate(split_physical_lines(source))
     ]
 
 

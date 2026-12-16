@@ -431,6 +431,7 @@ class AstGrepWrapperBackend(ComputeBackend):
                     end_byte=end_byte,
                     range=match_range,
                     meta_variables=meta_variables,
+                    citation_matched=True,
                 )
             )
             if file_path and file_path not in seen_files:
