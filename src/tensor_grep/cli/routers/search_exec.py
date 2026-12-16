@@ -273,15 +273,10 @@ def _execute_search_command(
             exit_code=2,
         )
 
+    file_sourced_patterns: list[str] = []
     if multi_pattern_source and not regexp_patterns:
-        # The `-f`-alone sub-case (see the comment above the earlier `combined_multi_patterns`
-        # assignment) is deferred until HERE, now that a real search is confirmed to not be
-        # rg-passthrough (the `if can_passthrough_rg: if not stats: ... sys.exit(...)` block
-        # just above already returned when it would have applied). Reading `-f` eagerly broke
-        # `test_python_search_treats_file_option_as_pattern_file_not_regex`, where real `rg`
-        # itself must read the pattern file on the passthrough path, never tg. This must land
-        # before `Pipeline(...)` below, which reads `config.query_pattern` to route (audit #69,
-        # re-do of #441).
+        # Defer reading `-f` until after rg passthrough; defer combining `-e`/`-f` until after
+        # Pipeline selects the backend so RipgrepBackend keeps fixed_strings/regexp/file_patterns.
         file_sourced_patterns = _read_patterns_from_file_list(file or [], json_mode=json)
         try:
             for regex_pattern in file_sourced_patterns:
@@ -302,8 +297,6 @@ def _execute_search_command(
                     _exit_invalid_regex(exc, json_mode=json)
             else:
                 raise
-        pattern = _combine_multi_patterns(file_sourced_patterns, fixed_strings=config.fixed_strings)
-        config = dataclasses.replace(config, query_pattern=pattern, fixed_strings=False)
 
     if ltl:
         # An invalid --ltl query is a USER error, not an engine failure: surface it once,
@@ -371,6 +364,24 @@ def _execute_search_command(
 
             _write_defaulted_scope_note()
         sys.exit(exit_code)
+
+    if backend.__class__.__name__ != "RipgrepBackend" and multi_pattern_source:
+        raw_patterns = list(regexp_patterns) if len(regexp_patterns) > 1 else file_sourced_patterns
+        if (
+            config.fixed_strings
+            and config.smart_case
+            and not (config.ignore_case or config.case_sensitive)
+        ):
+            # Resolve literal smart-case before escaping into an alternation introduces `\`.
+            all_lower = all(not any(ch.isupper() for ch in p) for p in raw_patterns)
+            config = dataclasses.replace(
+                config,
+                ignore_case=all_lower,
+                case_sensitive=not all_lower,
+                smart_case=False,
+            )
+        pattern = _combine_multi_patterns(raw_patterns, fixed_strings=config.fixed_strings)
+        config = dataclasses.replace(config, query_pattern=pattern, fixed_strings=False)
 
     # F6: at this point neither native delegation, the rg-passthrough fast path, nor the
     # stats-passthrough branch just above is handling this query for real -- the ONLY
@@ -583,20 +594,22 @@ def _execute_search_command(
             all_results.result_incomplete = True
             sys.stderr.write(f"tg: {all_results.incomplete_reason}\n")
 
-    try:  # rg's own -o/-r output; a record it cannot represent exactly is a clean exit 2
-        all_results.matches = _rg_out(all_results.matches, pattern, config, only_matching)
-    except BackendExecutionError as exc:
-        _exit_search_error("backend_error", str(exc), json_mode=json)
+    is_count_mode = bool(config.count or config.count_matches)
+    if not is_count_mode:
+        try:  # rg's own -o/-r output; a record it cannot represent exactly is a clean exit 2
+            all_results.matches = _rg_out(all_results.matches, pattern, config, only_matching)
+        except BackendExecutionError as exc:
+            _exit_search_error("backend_error", str(exc), json_mode=json)
 
-    if only_matching:
-        non_context_matches = [m for m in all_results.matches if not is_context_match(m)]
-        all_results.total_matches = len(non_context_matches)
-        all_results.total_files = len({m.file for m in non_context_matches})
-        matched_file_paths = {m.file for m in non_context_matches}
-        matched_file_paths_ordered = []
-        for match in non_context_matches:
-            if match.file not in matched_file_paths_ordered:
-                matched_file_paths_ordered.append(match.file)
+        if only_matching:
+            non_context_matches = [m for m in all_results.matches if not is_context_match(m)]
+            all_results.total_matches = len(non_context_matches)
+            all_results.total_files = len({m.file for m in non_context_matches})
+            matched_file_paths = {m.file for m in non_context_matches}
+            matched_file_paths_ordered = []
+            for match in non_context_matches:
+                if match.file not in matched_file_paths_ordered:
+                    matched_file_paths_ordered.append(match.file)
 
     matched_files = set(matched_file_paths)
     all_results.matched_file_paths = sorted(matched_files)
@@ -844,7 +857,13 @@ def _execute_search_command(
             from tensor_grep.cli.bootstrap import _write_defaulted_scope_note
 
             _write_defaulted_scope_note()
-        if json or format_type == "json":
+        if ndjson:
+            from tensor_grep.cli.formatters.json_fmt import NdjsonFormatter
+
+            rendered = NdjsonFormatter(config=config).format(all_results)
+            if rendered:
+                _safe_stdout_line(rendered)
+        elif json or format_type == "json":
             from tensor_grep.cli.formatters.json_fmt import JsonFormatter
 
             _safe_stdout_line(JsonFormatter().format(all_results))
@@ -879,7 +898,7 @@ def _execute_search_command(
     if ndjson:
         from tensor_grep.cli.formatters.json_fmt import NdjsonFormatter
 
-        formatter = NdjsonFormatter()
+        formatter = NdjsonFormatter(config=config)
     elif json or format_type == "json":
         from tensor_grep.cli.formatters.json_fmt import JsonFormatter
 

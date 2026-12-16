@@ -56,7 +56,6 @@ from tensor_grep.cli._main_binding import _self
 # their actual per-file scan work at 512 regardless of how large this default is -- the
 # chokepoint, not a per-command repoint, is what keeps them fast.
 from tensor_grep.cli.error_handling import (
-    _combine_multi_patterns,
     _eligible_for_pcre2_inline_flag_fallback,
     _emit_broad_scan_refusal,
     _exit_invalid_regex,
@@ -1030,18 +1029,6 @@ def search_command(
                     _exit_invalid_regex(exc, json_mode=json)
             else:
                 raise
-        if combined_multi_patterns is not None:
-            # Build one rg-parity OR-alternation and let 100% of the existing
-            # single-pattern machinery (CPUBackend, the Rust FFI, native-binary delegation)
-            # treat it exactly like a hand-typed `-e "foo|bar"` -- the rg-ROUTED passthrough
-            # path is untouched by this (it reads `config.regexp`/`config.file_patterns`
-            # directly and builds its own rg argv; see ripgrep_backend.py:788). `-F`
-            # multi-literal is `re.escape`'d per branch, so `fixed_strings` must be cleared
-            # here or the combined alternation string would be re-literal-matched whole.
-            pattern = _combine_multi_patterns(
-                combined_multi_patterns, fixed_strings=config.fixed_strings
-            )
-            config = dataclasses.replace(config, query_pattern=pattern, fixed_strings=False)
     guarded_broad_root = _search_paths_include_guarded_broad_root(paths_to_search)
     explicit_hidden_search_root = not config.hidden and any(
         _path_has_hidden_component(path) for path in paths_to_search

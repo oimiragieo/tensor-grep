@@ -288,21 +288,60 @@ class JsonFormatter(OutputFormatter):
 
 
 class NdjsonFormatter(OutputFormatter):
+    def __init__(self, config: SearchConfig | None = None) -> None:
+        self.config = config
+
     def format(self, result: SearchResult) -> str:
         envelope = _routing_envelope(result)
+        is_count_mode = bool(
+            self.config is not None and (self.config.count or self.config.count_matches)
+        )
         rows = []
-        for match in result.matches:
-            row = {
+        if not is_count_mode:
+            for match in result.matches:
+                row = {
+                    **envelope,
+                    **_match_payload(match),
+                    # Rust-native NDJSON exposes `line`; keep `line_number` for
+                    # Python JSON compatibility while preserving the public field.
+                    "line": match.line_number,
+                }
+                if result.binary_match_files > 0:
+                    row["binary_match_files"] = result.binary_match_files
+                rows.append(json.dumps(row))
+        if not rows and (
+            is_count_mode or result.total_matches > 0 or bool(result.match_counts_by_file)
+        ):
+            normalized_counts: dict[str, int] = {}
+            for path_key, count in result.match_counts_by_file.items():
+                norm_key = _normalize_match_path(path_key, self.config)
+                normalized_counts[norm_key] = normalized_counts.get(norm_key, 0) + count
+            if not normalized_counts and result.matches:
+                for match in result.matches:
+                    if not is_context_match(match):
+                        norm_key = _normalize_match_path(match.file, self.config)
+                        normalized_counts[norm_key] = normalized_counts.get(norm_key, 0) + 1
+            normalized_paths = [
+                _normalize_match_path(p, self.config) for p in result.matched_file_paths
+            ]
+            if not normalized_paths and normalized_counts:
+                normalized_paths = sorted(normalized_counts)
+            summary: dict[str, object] = {
                 **envelope,
-                **_match_payload(match),
-                # Rust-native NDJSON exposes `line`; keep `line_number` for
-                # Python JSON compatibility while preserving the public field.
-                "line": match.line_number,
+                "type": "summary",
+                "total_matches": result.total_matches,
+                "total_files": result.total_files,
+                "matched_file_paths": normalized_paths,
+                "match_counts_by_file": normalized_counts,
             }
             if result.binary_match_files > 0:
-                row["binary_match_files"] = result.binary_match_files
-            rows.append(json.dumps(row))
-        if not rows:
+                summary["binary_match_files"] = result.binary_match_files
+            if getattr(result, "path_was_defaulted", False):
+                summary["path_was_defaulted"] = True
+                if getattr(result, "scope_note", None):
+                    summary["scope_note"] = result.scope_note
+            rows.append(json.dumps(summary))
+        elif not rows:
             # ZERO ROWS MEANS ZERO CARRIERS. The envelope above -- which holds
             # `result_incomplete`, `incomplete_reason_class`, `path_was_defaulted` and
             # `scope_note` -- is merged into each MATCH ROW, so on an empty result every one of
