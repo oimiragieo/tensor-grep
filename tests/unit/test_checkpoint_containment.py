@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import uuid
 from datetime import UTC, datetime
@@ -245,12 +246,9 @@ def test_rust_created_out_of_root_symlink_checkpoint_fails_closed_on_undo(tmp_pa
             assert "SECRET-OUT-OF-ROOT" not in path.read_text(encoding="utf-8", errors="ignore")
 
 
-def test_rust_created_dangling_symlink_checkpoint_fails_closed_on_undo(tmp_path: Path) -> None:
-    """audit #178 F1 (companion): a tracked DANGLING symlink (target missing) captured via the
-    Rust create path is likewise refused fail-closed on undo -- the stored snapshot symlink
-    resolves in-root but its target does not exist, so undo's missing-source probe
-    (checkpoint_store.py:1246-1257) raises CheckpointCorruptError before any working-tree file is
-    touched. Pins the dangling half of the round-trip comment's fail-closed claim."""
+def test_rust_created_in_root_dangling_symlink_checkpoint_restores_on_undo(tmp_path: Path) -> None:
+    """C6-01: a tracked in-root DANGLING symlink captured via the Rust create path must
+    restore identically as a dangling symlink on undo (keeping out-of-root symlinks fail-closed)."""
     repo = tmp_path / "repo"
     repo.mkdir()
     keep = repo / "keep.py"
@@ -269,10 +267,12 @@ def test_rust_created_dangling_symlink_checkpoint_fails_closed_on_undo(tmp_path:
 
     _write_rust_format_metadata(repo, checkpoint_id, {"keep.py": True, "link.txt": True})
 
-    with pytest.raises(checkpoint_store.CheckpointCorruptError):
-        checkpoint_store.undo_checkpoint(checkpoint_id, str(repo))
-
-    # Fail-closed: working tree left intact, no partial restore.
+    result = checkpoint_store.undo_checkpoint(checkpoint_id, str(repo))
+    restored_link = repo / "link.txt"
+    assert result.restored_files == 2
+    assert restored_link.is_symlink()
+    assert os.readlink(restored_link) == "missing_sibling"
+    assert not restored_link.exists()
     assert keep.read_text(encoding="utf-8") == "original in-repo content\n"
 
 
@@ -633,3 +633,284 @@ def test_create_checkpoint_refuses_existing_checkpoint_id_before_touching_metada
     assert json.loads(real_target.read_text(encoding="utf-8")) == {"do-not-touch": True}
     assert metadata_path.is_symlink()
     assert metadata_path.parent.is_dir()
+
+
+def _init_git_repo_for_symlink_tests(repo: Path) -> None:
+    if shutil.which("git") is None:
+        pytest.skip("git is required for git-worktree-snapshot symlink checkpoint tests")
+    subprocess.run(["git", "-C", str(repo), "init"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.email", "test@example.com"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.name", "Test User"],
+        check=True,
+        capture_output=True,
+    )
+
+
+@requires_checkpoint_creation
+def test_checkpoint_roundtrip_preserves_untracked_and_tracked_dangling_symlinks(
+    tmp_path: Path,
+) -> None:
+    """C6-01 positive control: no-change create+undo preserves preexisting dangling symlinks."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo_for_symlink_tests(repo)
+
+    real = repo / "real.py"
+    real.write_text("print('ok')\n", encoding="utf-8")
+    tracked_alias = repo / "tracked_alias"
+    untracked_alias = repo / "alias"
+    try:
+        tracked_alias.symlink_to("missing_tracked.txt")
+        untracked_alias.symlink_to("missing.txt")
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation requires privilege on this platform")
+
+    subprocess.run(
+        ["git", "-C", str(repo), "add", "real.py", "tracked_alias"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "init"],
+        check=True,
+        capture_output=True,
+    )
+
+    created = checkpoint_store.create_checkpoint(str(repo))
+    assert created.mode == "git-worktree-snapshot"
+    metadata = checkpoint_store.load_checkpoint_metadata(created.checkpoint_id, str(repo))
+    assert metadata["entries"]["tracked_alias"] is True
+    assert metadata["entries"]["alias"] is True
+
+    checkpoint_store.undo_checkpoint(created.checkpoint_id, str(repo))
+    assert tracked_alias.is_symlink()
+    assert os.readlink(tracked_alias) == "missing_tracked.txt"
+    assert untracked_alias.is_symlink()
+    assert os.readlink(untracked_alias) == "missing.txt"
+
+
+@requires_checkpoint_creation
+def test_checkpoint_undo_restores_deleted_and_overwritten_dangling_symlink(
+    tmp_path: Path,
+) -> None:
+    """C6-01: deleting or overwriting a checkpointed dangling symlink restores the original link."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo_for_symlink_tests(repo)
+
+    (repo / "keep.py").write_text("keep\n", encoding="utf-8")
+    alias = repo / "alias"
+    try:
+        alias.symlink_to("missing.txt")
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation requires privilege on this platform")
+
+    subprocess.run(["git", "-C", str(repo), "add", "keep.py"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True
+    )
+
+    created = checkpoint_store.create_checkpoint(str(repo))
+
+    alias.unlink()
+    checkpoint_store.undo_checkpoint(created.checkpoint_id, str(repo))
+    assert alias.is_symlink()
+    assert os.readlink(alias) == "missing.txt"
+
+    alias.unlink()
+    alias.write_text("overwritten\n", encoding="utf-8")
+    checkpoint_store.undo_checkpoint(created.checkpoint_id, str(repo))
+    assert alias.is_symlink()
+    assert os.readlink(alias) == "missing.txt"
+
+
+@pytest.mark.parametrize("link_name", ["alias.txt", "alias"])
+@requires_checkpoint_creation
+def test_single_file_checkpoint_preserves_dangling_symlink(tmp_path: Path, link_name: str) -> None:
+    """C6-01: single-file checkpoint targeting a dangling symlink captures and restores it."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    alias = repo / link_name
+    try:
+        alias.symlink_to("missing.txt")
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation requires privilege on this platform")
+
+    created = checkpoint_store.create_checkpoint(str(alias))
+    metadata = checkpoint_store.load_checkpoint_metadata(created.checkpoint_id, str(alias))
+    assert metadata["entries"] == {link_name: True}
+
+    alias.unlink()
+    checkpoint_store.undo_checkpoint(created.checkpoint_id, str(alias))
+    assert alias.is_symlink()
+    assert os.readlink(alias) == "missing.txt"
+
+
+def test_undo_refuses_out_of_root_dangling_symlink_in_snapshot(tmp_path: Path) -> None:
+    """C6-01 negative control: an out-of-root dangling symlink in a snapshot still fails closed."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    keep = repo / "keep.py"
+    keep.write_text("original\n", encoding="utf-8")
+
+    outside_missing = tmp_path / "outside" / "missing_secret.txt"
+    checkpoint_id = "ckpt-20260101000000-outdangle"
+    snapshot_dir = checkpoint_store._snapshot_path(repo, checkpoint_id)
+    snapshot_dir.mkdir(parents=True, exist_ok=True)
+    (snapshot_dir / "keep.py").write_text("original\n", encoding="utf-8")
+    try:
+        (snapshot_dir / "escape.txt").symlink_to(outside_missing)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation requires privilege on this platform")
+
+    _write_rust_format_metadata(repo, checkpoint_id, {"keep.py": True, "escape.txt": True})
+
+    with pytest.raises(ValueError, match="outside root"):
+        checkpoint_store.undo_checkpoint(checkpoint_id, str(repo))
+
+    assert keep.read_text(encoding="utf-8") == "original\n"
+    assert not os.path.lexists(repo / "escape.txt")
+    assert not os.path.lexists(outside_missing)
+
+
+@requires_checkpoint_creation
+def test_checkpoint_disk_budget_ignores_symlink_target_size(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C6-01: budget pre-flight must use lstat and not charge symlink target sizes."""
+    monkeypatch.setenv("TG_CHECKPOINT_MAX_FILE_BYTES", "16")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo_for_symlink_tests(repo)
+
+    outside_big = tmp_path / "outside_big.bin"
+    outside_big.write_bytes(b"x" * 1024)
+    (repo / "small.py").write_text("ok\n", encoding="utf-8")
+    live_link = repo / "big_link"
+    dangling_link = repo / "dangling_link"
+    try:
+        live_link.symlink_to(outside_big)
+        dangling_link.symlink_to("missing.txt")
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation requires privilege on this platform")
+
+    subprocess.run(
+        ["git", "-C", str(repo), "add", "small.py", "big_link", "dangling_link"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True
+    )
+
+    created = checkpoint_store.create_checkpoint(str(repo))
+    assert created.file_count == 3
+
+
+@pytest.mark.skipif(
+    os.name != "nt", reason="Windows directory symlinks carry FILE_ATTRIBUTE_DIRECTORY"
+)
+@requires_checkpoint_creation
+def test_create_checkpoint_refuses_dangling_directory_symlink(tmp_path: Path) -> None:
+    """R1 MEDIUM: dangling Windows directory symlinks must be rejected as directory reparse
+    points before scope detection rather than treated as single-file checkpoints."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "keep.py").write_text("keep\n", encoding="utf-8")
+    missing_dir = tmp_path / "missing_dir"
+    dangling_dir_link = repo / "dangling_dir_link"
+    try:
+        dangling_dir_link.symlink_to(missing_dir, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("directory symlink creation requires privilege on this platform")
+
+    assert dangling_dir_link.is_symlink()
+    assert not dangling_dir_link.exists()
+    assert not dangling_dir_link.is_dir()
+
+    with pytest.raises(OSError, match="reparse point"):
+        checkpoint_store.create_checkpoint(str(dangling_dir_link))
+
+    assert not (repo / checkpoint_store._CHECKPOINT_DIRNAME).exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="junctions are a Windows-only reparse-point mechanism")
+@requires_checkpoint_creation
+def test_create_checkpoint_refuses_dangling_windows_junction(tmp_path: Path) -> None:
+    """R1 MEDIUM: dangling Windows directory junctions must be rejected as directory reparse
+    points before scope detection and before touching checkpoint storage."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "keep.py").write_text("keep\n", encoding="utf-8")
+    missing_dir = tmp_path / "missing_dir"
+    dangling_junction = repo / "dangling_junction"
+    result = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(dangling_junction), str(missing_dir)],
+        capture_output=True,
+    )
+    if result.returncode:
+        pytest.skip("junction creation is unavailable in this environment")
+
+    assert not dangling_junction.is_symlink()
+    assert not dangling_junction.exists()
+    assert not dangling_junction.is_dir()
+    assert os.path.lexists(dangling_junction)
+
+    with pytest.raises(OSError, match="reparse point"):
+        checkpoint_store.create_checkpoint(str(dangling_junction))
+
+    assert not (repo / checkpoint_store._CHECKPOINT_DIRNAME).exists()
+
+
+@requires_checkpoint_creation
+def test_create_checkpoint_refuses_dangling_directory_reparse_attributes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cross-platform control: lstat directory attributes on a dangling symlink trigger leaf
+    directory refusal before _detect_checkpoint_scope even when target.is_dir() is False."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "keep.py").write_text("keep\n", encoding="utf-8")
+    dangling = repo / "dangling_dir"
+    try:
+        dangling.symlink_to(tmp_path / "missing_dir", target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation requires privilege on this platform")
+
+    real_lstat = Path.lstat
+    target_abs = dangling.absolute()
+
+    class _DirectoryReparseStat:
+        def __init__(self, inner: os.stat_result) -> None:
+            self._inner = inner
+            self.st_file_attributes = (
+                0x410  # FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY
+            )
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(self._inner, name)
+
+    def mocked_lstat(path: Path) -> object:
+        result = real_lstat(path)
+        if path.absolute() == target_abs:
+            return _DirectoryReparseStat(result)
+        return result
+
+    monkeypatch.setattr(Path, "lstat", mocked_lstat)  # type: ignore[arg-type]
+    monkeypatch.setattr(
+        checkpoint_store,
+        "_detect_checkpoint_scope",
+        lambda _path: pytest.fail(
+            "_detect_checkpoint_scope must not run for directory reparse leaf"
+        ),
+    )
+
+    with pytest.raises(OSError, match=r"reparse point|not a real directory"):
+        checkpoint_store.create_checkpoint(str(dangling))
+
+    assert not (repo / checkpoint_store._CHECKPOINT_DIRNAME).exists()

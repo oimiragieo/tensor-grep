@@ -480,11 +480,14 @@ def _check_checkpoint_disk_budget(root: Path, entries: dict[str, bool]) -> None:
         if not exists:
             continue
         try:
-            size = (root / rel_path).stat().st_size
+            info = (root / rel_path).lstat()
         except OSError:
             # A vanished/unreadable source is reported by the copy loop itself; the budget
             # pre-flight only needs a best-effort size estimate, not definitive readability.
             continue
+        if stat.S_ISLNK(info.st_mode):
+            continue
+        size = info.st_size
         if size > max_file_bytes:
             raise CheckpointBudgetExceededError(
                 f"Checkpoint refused: {rel_path!r} is {size} bytes, over the per-file limit "

@@ -99,6 +99,13 @@ class MatchLine:
     why_ranked: list[str] | None = field(default=None, compare=False)
 
 
+def is_context_match(match: MatchLine) -> bool:
+    """Return True when ``match`` is a -A/-B/-C context row rather than a match."""
+    if match.rg_kind is not None:
+        return match.rg_kind == "context"
+    return match.citation_matched is False
+
+
 @dataclass
 class SearchResult:
     matches: list[MatchLine] = field(default_factory=list)

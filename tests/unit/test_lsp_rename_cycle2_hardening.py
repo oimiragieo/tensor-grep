@@ -1391,8 +1391,8 @@ def test_c2_b4_r15_unconditional_dunder_builtins_import_and_js_dollar_word_resol
     use_js.write_text("console.log(1);\n", encoding="utf-8")
     ls_js = TensorGrepLSPServer("tensor-grep-test", "0.1")
     ls_js.provider_mode = "native"
-    ls_js.documents_cache[def_js.resolve().as_uri()] = "function $foo() { return 1; }\n$foo();\n"
-    ls_js.documents_cache[use_js.resolve().as_uri()] = "console.log($foo());\n"
+    ls_js.open_documents[def_js.resolve().as_uri()] = "function $foo() { return 1; }\n$foo();\n"
+    ls_js.open_documents[use_js.resolve().as_uri()] = "console.log($foo());\n"
     assert (
         rename(
             ls_js,

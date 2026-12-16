@@ -354,8 +354,31 @@ class _CheckpointScope:
         return "file" if self.target_relative is not None else "tree"
 
 
+def _is_leaf_directory_entry(info: os.stat_result) -> bool:
+    return stat.S_ISDIR(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_DIRECTORY", 0x10)
+    )
+
+
 def _detect_checkpoint_scope(path: Path) -> _CheckpointScope:
-    resolved = path.expanduser().resolve()
+    expanded = path.expanduser()
+    if expanded.is_symlink():
+        parent_resolved = expanded.parent.resolve()
+        leaf_path = parent_resolved / expanded.name
+        try:
+            leaf_info: os.stat_result | None = leaf_path.lstat()
+        except FileNotFoundError:
+            leaf_info = None
+        if not leaf_path.is_dir() and (
+            leaf_info is None or not _is_leaf_directory_entry(leaf_info)
+        ):
+            return _CheckpointScope(
+                root=parent_resolved,
+                mode="filesystem-snapshot",
+                original_path=leaf_path,
+                target_relative=Path(expanded.name),
+            )
+    resolved = expanded.resolve()
     if resolved.is_file() or (not resolved.exists() and resolved.suffix):
         return _CheckpointScope(
             root=resolved.parent,
@@ -744,7 +767,7 @@ def _git_snapshot_entries(root: Path) -> tuple[dict[str, bool], list[str]]:
         if candidate.is_dir() and not candidate.is_symlink():
             skipped_nested_repos.append(rel)
             continue
-        entries[rel] = candidate.exists()
+        entries[rel] = os.path.lexists(candidate)
     return dict(sorted(entries.items())), sorted(skipped_nested_repos)
 
 
@@ -765,7 +788,9 @@ def _snapshot_entries(scope: _CheckpointScope) -> tuple[dict[str, bool], list[st
     directory entry, so it has no equivalent hazard.
     """
     if scope.target_relative is not None:
-        return {scope.target_relative.as_posix(): (scope.root / scope.target_relative).exists()}, []
+        return {
+            scope.target_relative.as_posix(): os.path.lexists(scope.root / scope.target_relative)
+        }, []
     if scope.mode == "git-worktree-snapshot":
         return _git_snapshot_entries(scope.root)
     return _filesystem_snapshot_entries(scope.root), []
@@ -844,15 +869,19 @@ def create_checkpoint(
     target = Path(path).expanduser().absolute()
     # A missing SUFFIXED path under an existing directory is deliberately file-scoped (undo of a
     # to-be-created file, see _detect_checkpoint_scope); anything else is a typo, not a scope.
-    if not target.exists() and not (target.suffix and target.parent.is_dir()):
+    if not os.path.lexists(target) and not (target.suffix and target.parent.is_dir()):
         raise FileNotFoundError(f"Path not found: {path}")
     require_supported()
     owner = CheckpointDirectoryOwner(target.parent)
     try:
-        if target.is_dir():
+        try:
+            target_info: os.stat_result | None = target.lstat()
+        except FileNotFoundError:
+            target_info = None
+        if target.is_dir() or (target_info is not None and _is_leaf_directory_entry(target_info)):
             # Pin an explicit directory operand after its parents. This rejects a directory
-            # symlink/junction at the leaf instead of silently treating its resolved destination
-            # as the caller's scope.
+            # symlink/junction (live or dangling) at the leaf instead of silently treating its
+            # resolved destination or link entry as the caller's scope.
             owner.open_existing(target)
         scope = _detect_checkpoint_scope(target)
         owner.assert_pinned(scope.root)

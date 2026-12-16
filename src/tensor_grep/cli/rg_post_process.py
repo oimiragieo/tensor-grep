@@ -24,6 +24,7 @@ from tensor_grep.core.case_semantics import (
     case_regex_flags,
     effective_ignore_case,
 )
+from tensor_grep.core.result import is_context_match
 
 if TYPE_CHECKING:
     from tensor_grep.core.config import SearchConfig
@@ -63,34 +64,61 @@ def _replace_line(match: MatchLine, pattern: str, config: SearchConfig) -> Match
 
 
 def _only_matching_line(match: MatchLine, pattern: str, config: SearchConfig) -> list[MatchLine]:
+    compiled = _regex(pattern, config)
     extracted: list[MatchLine] = []
-    for token in _regex(pattern, config).findall(match.text):
-        if isinstance(token, tuple):
-            token = "".join(token)
-        token_text = str(token)
-        if token_text:
-            extracted.append(replace(match, text=token_text))
+    replacement = config.replace_str
+    pos = 0
+    prev_nonempty_end: int | None = None
+    while pos <= len(match.text):
+        found = compiled.search(match.text, pos)
+        if found is None:
+            break
+        start, end = found.span()
+        # Match Rust regex::Regex::find_iter / ripgrep: advance by +1 after any zero-width match,
+        # and skip a zero-width match immediately at the end of a preceding non-empty match.
+        if start == end:
+            pos = end + 1
+            if prev_nonempty_end == start:
+                continue
+        else:
+            pos = end
+            prev_nonempty_end = end
+        raw_span = found.group(0)
+        if replacement is not None:
+            if config.fixed_strings and "$" not in replacement:
+                span_text = replacement
+            else:
+                span_text = _rg_replacement.expand_ripgrep_replacement(replacement, found)
+        else:
+            span_text = raw_span
+        extracted.append(replace(match, text=span_text))
     return extracted
 
 
 def post_process_matches(
     matches: list[MatchLine], pattern: str, config: SearchConfig, only_matching: bool
 ) -> list[MatchLine]:
-    """Lines rg rendered (``rg_kind`` set) pass through; engine lines get main's processing."""
+    """Lines rg rendered (``rg_kind`` set) pass through; engine lines get `-o` / `-r` processing."""
     if not (only_matching or config.replace_str is not None):
         return matches
+    effective_invert = bool(config.invert_match and not config.no_invert_match)
     out: list[MatchLine] = []
     for match in matches:
         if match.rg_kind is not None:
             out.append(match)
             continue
-        current = match
-        if config.replace_str is not None:
-            current = _replace_line(current, pattern, config)
+        is_ctx = is_context_match(match)
+        # In normal mode, context lines don't match the pattern; in `-v` mode, inverted lines
+        # (non-context) don't match while context lines ARE the lines that matched the pattern.
+        if (not effective_invert and is_ctx) or (effective_invert and not is_ctx):
+            out.append(match)
+            continue
         if only_matching:
-            out.extend(_only_matching_line(current, pattern, config))
+            out.extend(_only_matching_line(match, pattern, config))
+        elif config.replace_str is not None:
+            out.append(_replace_line(match, pattern, config))
         else:
-            out.append(current)
+            out.append(match)
     return out
 
 

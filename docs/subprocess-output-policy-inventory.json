@@ -327,7 +327,7 @@
     "identity": "cli/checkpoint_store.py:_detect_checkpoint_scope:run_subprocess:59880061815496f55484d6995695cadf491a4579a7bc98d788a1bd28c59f5db6:0",
     "path": "cli/checkpoint_store.py",
     "function": "_detect_checkpoint_scope",
-    "line": 369,
+    "line": 392,
     "column": 20,
     "target": "run_subprocess",
     "policy": "filesystem-path-bytes",
@@ -341,13 +341,13 @@
     "positional_options": false,
     "generated_from": null,
     "call_fingerprint": "59880061815496f55484d6995695cadf491a4579a7bc98d788a1bd28c59f5db6",
-    "producer_fingerprint": "c45fc51e0bcfd5fa2e6b0604eed3851c04277767f41414c3232acd5adefa7099"
+    "producer_fingerprint": "76297fa8204641ed8b18878c2d9dd94992e7b635f70810809eddc7bf0a43febf"
   },
   {
     "identity": "cli/checkpoint_store.py:_git_snapshot_entries:run_subprocess:a13ea913262ba0a39290396f5764aa3b31760a0dd7b931624a158d6311d242d1:0",
     "path": "cli/checkpoint_store.py",
     "function": "_git_snapshot_entries",
-    "line": 719,
+    "line": 742,
     "column": 14,
     "target": "run_subprocess",
     "policy": "filesystem-path-bytes",
@@ -361,13 +361,13 @@
     "positional_options": false,
     "generated_from": null,
     "call_fingerprint": "a13ea913262ba0a39290396f5764aa3b31760a0dd7b931624a158d6311d242d1",
-    "producer_fingerprint": "98297e6a516b13e53ca7aa133fbded62e784cb466bda9b216bf24a6ce240e4f3"
+    "producer_fingerprint": "d9612b86f11e9e510e9c6fbf0a0239b8c352fc2fc6a144363e596b0828cb2772"
   },
   {
     "identity": "cli/checkpoint_store.py:_git_snapshot_entries:run_subprocess:1fdc2cbad579ab0cbd9bd59f7fc450e1fdf96f87159b7906786bd5a114d3688e:0",
     "path": "cli/checkpoint_store.py",
     "function": "_git_snapshot_entries",
-    "line": 726,
+    "line": 749,
     "column": 16,
     "target": "run_subprocess",
     "policy": "filesystem-path-bytes",
@@ -381,7 +381,7 @@
     "positional_options": false,
     "generated_from": null,
     "call_fingerprint": "1fdc2cbad579ab0cbd9bd59f7fc450e1fdf96f87159b7906786bd5a114d3688e",
-    "producer_fingerprint": "98297e6a516b13e53ca7aa133fbded62e784cb466bda9b216bf24a6ce240e4f3"
+    "producer_fingerprint": "d9612b86f11e9e510e9c6fbf0a0239b8c352fc2fc6a144363e596b0828cb2772"
   },
   {
     "identity": "cli/codemap.py:_tracked_file_set:run_subprocess:c0b3d4a2ed9e681bc06c297e42a0ef5127a555a550abf8e7b242bf5ead7640bd:0",
@@ -1111,7 +1111,7 @@
     "identity": "cli/rg_post_process.py:rg_run_json_submatches:run_subprocess:e77f7b1bf68d270978f97977d1909b5d413583712ec9a6f148245d76301c6d58:0",
     "path": "cli/rg_post_process.py",
     "function": "rg_run_json_submatches",
-    "line": 242,
+    "line": 270,
     "column": 11,
     "target": "run_subprocess",
     "policy": "bytes-protocol",

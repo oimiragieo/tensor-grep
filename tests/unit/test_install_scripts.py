@@ -54,8 +54,8 @@ def test_install_ps1_should_download_release_native_frontdoor_and_configure_side
     assert '$nativeFrontdoorPath = Join-Path $frontdoorDir "tg.exe"' in content
     assert "$env:TG_SIDECAR_PYTHON" in content
     assert "$env:TG_NATIVE_TG_BINARY" in content
-    assert "set TG_SIDECAR_PYTHON=" in content
-    assert "set TG_NATIVE_TG_BINARY=" in content
+    assert 'set "TG_SIDECAR_PYTHON=' in content
+    assert 'set "TG_NATIVE_TG_BINARY=' in content
     assert "Remove-Item -LiteralPath $nativeFrontdoorPath -Force" in content
 
 
@@ -113,7 +113,7 @@ def test_install_ps1_should_write_frontdoor_inside_staging_before_swap():
     assert "$stagingFrontdoorPs1Path" in content
     assert "$stagingFrontdoorBashPath" in content
     assert "Write-AsciiFile -Path $stagingFrontdoorCmdPath" in content
-    assert "Write-AsciiFile -Path $stagingFrontdoorPs1Path" in content
+    assert "Write-Utf8NoBomFile -Path $stagingFrontdoorPs1Path" in content
     assert "Write-BashFile -Path $stagingFrontdoorBashPath" in content
     staged_frontdoor_write_index = content.index("Write-BashFile -Path $stagingFrontdoorBashPath")
     assert staged_frontdoor_write_index < content.index(
@@ -263,13 +263,16 @@ def test_install_ps1_should_create_argv_safe_utf8_powershell_shims():
     content = _read_script("scripts/install.ps1")
 
     assert "$frontdoorPs1Path" in content
+    assert "Write-Utf8NoBomFile -Path $ps1ShimPath -Value $ps1ShimContent" in content
+    assert "`$tgInstallDir = Split-Path -Parent `$PSScriptRoot" in content
+    assert '`$tgPythonExe = Join-Path `$tgInstallDir ".venv\\Scripts\\python.exe"' in content
     assert '$env:PYTHONUTF8 = "1"' in content
     assert '$env:PYTHONIOENCODING = "utf-8"' in content
-    assert '$env:TG_SIDECAR_PYTHON = "$installDir\\.venv\\Scripts\\python.exe"' in content
-    assert 'if (Test-Path -LiteralPath "$nativeFrontdoorPath") {' in content
-    assert '& "$nativeFrontdoorPath" @args' in content
-    assert '& "$installDir\\.venv\\Scripts\\python.exe" -X utf8 -m tensor_grep @args' in content
-    assert '& "$frontdoorPs1Path" @args' in content
+    assert "$env:TG_SIDECAR_PYTHON = `$tgPythonExe" in content
+    assert "if (Test-Path -LiteralPath `$tgNativeExe) {" in content
+    assert "& `$tgNativeExe @args" in content
+    assert "& `$tgPythonExe -X utf8 -m tensor_grep @args" in content
+    assert '& (Join-Path `$PSScriptRoot "$shimRelToInstall\\bin\\tg.ps1") @args' in content
     assert 'function tg { & `"$frontdoorPs1Path`" @args }' in content
     assert 'Set-Alias -Name tg -Value `"$frontdoorCmdPath`"' not in content
 
@@ -561,9 +564,10 @@ def test_install_sh_should_target_native_frontdoor_instead_of_venv_console_scrip
             'mkdir -p "$STAGING_INSTALL_DIR/bin"',
             'cat > "$INSTALL_DIR/bin/tg" << EOF',
             'cat > "$STAGING_INSTALL_DIR/bin/tg" << EOF',
-            "ALIAS_CMD=\"alias tg='$INSTALL_DIR/bin/tg'\"",
+            'TG_BIN_PATH="$INSTALL_DIR/bin/tg"',
         )
     )
+    assert 'f"alias tg={shlex.quote(tg_bin_quoted)}"' in content
     assert '"$INSTALL_DIR/.venv/bin/tg"' not in content
 
 
