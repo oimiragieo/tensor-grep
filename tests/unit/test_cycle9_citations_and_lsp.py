@@ -661,18 +661,6 @@ def test_c9_13_symbol_ranges_edge_cases_and_bounds() -> None:
         end=Position(line=1, character=0),
     )
 
-    # Unavailable text on multiline entry falls back to (end_line, 0)
-    loc_no_text = clamp_location_from_entry(
-        {"file": "a.py", "line": 2, "end_line": 5, "name": "very_long_name"},
-        text=None,
-        encoding="utf-16",
-        path_to_uri=lambda p: f"file:///{p}",
-    )
-    assert loc_no_text.range == Range(
-        start=Position(line=1, character=0),
-        end=Position(line=4, character=0),
-    )
-
     # Selection range guaranteed inside full range even if parser end_line is truncated
     full_range, sel_range = document_symbol_ranges(
         {"file": "a.py", "line": 1, "end_line": 1, "name": "foo", "column": 10},
@@ -687,6 +675,24 @@ def test_c9_13_symbol_ranges_edge_cases_and_bounds() -> None:
     assert (sel_range.end.line, sel_range.end.character) <= (
         full_range.end.line,
         full_range.end.character,
+    )
+
+
+def test_multiline_symbol_without_source_includes_final_line() -> None:
+    pytest.importorskip("lsprotocol.types")
+    from lsprotocol.types import Position, Range
+
+    from tensor_grep.cli.lsp_symbol_ranges import clamp_location_from_entry
+
+    loc = clamp_location_from_entry(
+        {"file": "a.py", "line": 2, "end_line": 5, "name": "very_long_name"},
+        text=None,
+        encoding="utf-16",
+        path_to_uri=lambda p: f"file:///{p}",
+    )
+    assert loc.range == Range(
+        start=Position(line=1, character=0),
+        end=Position(line=5, character=0),
     )
 
 

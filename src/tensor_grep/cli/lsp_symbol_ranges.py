@@ -141,6 +141,7 @@ def clamp_location_from_entry(
             end_line = 0
             end_character = 0
     elif end_line > start_line:
+        end_line += 1
         end_character = 0
     else:
         raw_text = str(entry.get("text", ""))
