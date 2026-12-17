@@ -755,7 +755,7 @@ mod tests {
     #[test]
     fn python_directory_paths_preserve_non_utf8_file_identity() {
         use super::RustBackend;
-        use pyo3::types::PyString;
+        use pyo3::types::{PyAnyMethods, PyString};
         use pyo3::IntoPyObject;
         use std::collections::HashSet;
         use std::ffi::OsStr;
@@ -779,6 +779,7 @@ mod tests {
         ] {
             let paths: HashSet<_> = results.unwrap().into_iter().map(|m| m.0).collect();
             assert_eq!(paths, files);
+            pyo3::Python::initialize();
             pyo3::Python::attach(|py| {
                 for path in paths {
                     let value = path.clone().into_pyobject(py).unwrap();
