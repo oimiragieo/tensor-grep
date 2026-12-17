@@ -321,6 +321,16 @@ class Pipeline:
             else:
                 fallback_backend = rust_backend
 
+            if (
+                config
+                and not config.ast
+                and _is_occurrence_count_mode(config)
+                and config.gpu_device_ids
+            ):
+                self._raise_explicit_gpu_configuration_error(
+                    config,
+                    "occurrence count (--count-matches / -c -o) search has no GPU backend",
+                )
             if config and config.pcre2:
                 if rg_available and rg_backend.supports_pcre2():
                     self.backend = rg_backend
@@ -397,17 +407,7 @@ class Pipeline:
                         "line-by-line; refusing rather than returning a line-oriented result "
                         "that would look like a complete no-match answer."
                     )
-            elif (
-                config
-                and not config.ast
-                and query_type is not QueryType.NLP
-                and _is_occurrence_count_mode(config)
-            ):
-                if config.gpu_device_ids:
-                    self._raise_explicit_gpu_configuration_error(
-                        config,
-                        "occurrence count (--count-matches / -c -o) search has no GPU backend",
-                    )
+            elif config and not config.ast and _is_occurrence_count_mode(config):
                 if rg_available:
                     self.backend = rg_backend
                     selected_backend_reason = "count_matches_rg_semantics"

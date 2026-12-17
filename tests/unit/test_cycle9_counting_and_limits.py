@@ -84,6 +84,79 @@ def test_c9_01_pipeline_explicit_gpu_rejects_occurrence_counting(
 @pytest.mark.parametrize(
     "config_kwargs",
     [
+        {"count_matches": True, "pcre2": True, "gpu_device_ids": [0]},
+        {"count": True, "only_matching": True, "pcre2": True, "gpu_device_ids": [0]},
+    ],
+)
+def test_c9_01_pipeline_explicit_gpu_with_pcre2_rejects_occurrence_counting(
+    monkeypatch: pytest.MonkeyPatch, config_kwargs: dict[str, object]
+) -> None:
+    monkeypatch.setattr(RipgrepBackend, "is_available", lambda _self: True)
+    monkeypatch.setattr(RipgrepBackend, "supports_pcre2", lambda _self: True)
+    with pytest.raises(ConfigurationError, match="has no GPU backend"):
+        Pipeline(
+            force_cpu=False,
+            config=SearchConfig(query_pattern="tg", **config_kwargs),  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.parametrize(
+    "config_kwargs",
+    [
+        {"count_matches": True},
+        {"count": True, "only_matching": True},
+    ],
+)
+def test_c9_01_pipeline_nlp_autoroute_routes_occurrence_counting_to_ripgrep(
+    monkeypatch: pytest.MonkeyPatch, config_kwargs: dict[str, object]
+) -> None:
+    from tensor_grep.backends.cybert_backend import CybertBackend
+
+    monkeypatch.setenv("TG_NLP_KEYWORD_AUTOROUTE", "1")
+    monkeypatch.setattr(CybertBackend, "is_available", lambda _self: True)
+    monkeypatch.setattr(RipgrepBackend, "is_available", lambda _self: True)
+
+    pipeline = Pipeline(
+        force_cpu=False,
+        config=SearchConfig(query_pattern="classify errors", **config_kwargs),  # type: ignore[arg-type]
+    )
+    assert type(pipeline.backend) is RipgrepBackend
+    assert pipeline.selected_backend_reason == "count_matches_rg_semantics"
+
+    monkeypatch.setattr(RipgrepBackend, "is_available", lambda _self: False)
+    with pytest.raises(BackendExecutionError, match="rg"):
+        Pipeline(
+            force_cpu=False,
+            config=SearchConfig(query_pattern="classify errors", **config_kwargs),  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.parametrize(
+    "config_kwargs",
+    [
+        {"count_matches": True, "gpu_device_ids": [0]},
+        {"count": True, "only_matching": True, "gpu_device_ids": [0]},
+    ],
+)
+def test_c9_01_pipeline_nlp_autoroute_explicit_gpu_rejects_occurrence_counting(
+    monkeypatch: pytest.MonkeyPatch, config_kwargs: dict[str, object]
+) -> None:
+    from tensor_grep.backends.cybert_backend import CybertBackend
+
+    monkeypatch.setenv("TG_NLP_KEYWORD_AUTOROUTE", "1")
+    monkeypatch.setattr(CybertBackend, "is_available", lambda _self: True)
+    monkeypatch.setattr(RipgrepBackend, "is_available", lambda _self: True)
+
+    with pytest.raises(ConfigurationError, match="has no GPU backend"):
+        Pipeline(
+            force_cpu=False,
+            config=SearchConfig(query_pattern="classify errors", **config_kwargs),  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.parametrize(
+    "config_kwargs",
+    [
         {"count_matches": True, "fixed_strings": True},
         {"count": True, "only_matching": True, "fixed_strings": True},
     ],
