@@ -8,7 +8,7 @@ from tensor_grep.backends.base import BackendExecutionError, ComputeBackend
 from tensor_grep.backends.cpu_backend import CPUBackend
 from tensor_grep.backends.cudf_backend import CuDFBackend
 from tensor_grep.backends.ripgrep_backend import RipgrepBackend, _pattern_semantics_flags
-from tensor_grep.backends.rust_backend import RustCoreBackend
+from tensor_grep.backends.rust_backend import RustCoreBackend, _requires_captured_search
 from tensor_grep.backends.stringzilla_backend import StringZillaBackend
 from tensor_grep.core.case_semantics import effective_ignore_case, smart_case_needs_rg
 from tensor_grep.core.config import SearchConfig
@@ -92,6 +92,11 @@ def _enforce_semantics_support(
     if supported is None:
         return backend, reason  # rg itself, AST, NLP, GPU engines own their semantics
     bad = _unsupported_flags(flags, supported, config, rg_available)
+    if name == "RustCoreBackend" and rg_available and _requires_captured_search(config):
+        if config.max_filesize is not None and "--max-filesize" not in bad:
+            bad.append("--max-filesize")
+        if config.no_ignore_vcs and "--no-ignore-vcs" not in bad:
+            bad.append("--no-ignore-vcs")
     if not bad:
         return backend, reason
     if rg_available:

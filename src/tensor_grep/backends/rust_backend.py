@@ -93,6 +93,28 @@ def _file_contains_literal(path: str, needle: bytes, *, chunk_size: int = 65536)
     return False
 
 
+def _requires_captured_search(config: SearchConfig | None) -> bool:
+    if config is None:
+        return False
+    return bool(
+        config.json_mode
+        or config.rank_bm25
+        or config.semantic_rank
+        or config.count
+        or config.count_matches
+        or config.files_with_matches
+        or config.files_without_match
+        or config.only_matching
+        or config.replace_str is not None
+        or config.format_type != "rg"
+        or config.context is not None
+        or config.before_context is not None
+        or config.after_context is not None
+        or config.passthru
+        or config.no_messages
+    )
+
+
 class RustCoreBackend(ComputeBackend):
     """Python wrapper implementing the ComputeBackend interface around the PyO3 Rust extension."""
 
@@ -300,7 +322,8 @@ class RustCoreBackend(ComputeBackend):
 
         if not self._should_search_binary_as_text(config) and self._is_binary_file(str(file_path)):
             matches = []
-            if self._binary_file_matches_pattern(str(file_path), pattern, config):
+            matched = self._binary_file_matches_pattern(str(file_path), pattern, config)
+            if matched and not (config and config.max_count is not None and config.max_count <= 0):
                 matches.append(
                     MatchLine(
                         line_number=1,
@@ -328,107 +351,139 @@ class RustCoreBackend(ComputeBackend):
                 from tensor_grep.backends.cpu_backend import _verify_no_link_ancestry
 
                 _verify_no_link_ancestry(Path(file_path))
-            try:
-                # Every argument is passed by KEYWORD (matching the exact parameter names of
-                # `execute_ripgrep` in rust_core/src/lib.rs) so that any future Rust-side signature
-                # drift (an inserted/reordered/renamed parameter) raises a loud TypeError instead of
-                # silently shifting every trailing bool into the wrong flag (R1a).
-                exit_code = self.inner.execute_ripgrep(
-                    patterns=[pattern],
-                    path=str(file_path),
-                    ignore_case=ignore_case,
-                    fixed_strings=fixed_strings,
-                    invert_match=invert_match,
-                    count=count_only,
-                    count_matches=False,
-                    line_number=config.line_number if config else True,
-                    column=config.column if config else False,
-                    only_matching=config.only_matching if config else False,
-                    context=config.context if config else None,
-                    before_context=config.before_context if config else None,
-                    after_context=config.after_context if config else None,
-                    max_count=config.max_count if config else None,
-                    word_regexp=config.word_regexp if config else False,
-                    smart_case=config.smart_case if config else False,
-                    globs=(config.glob or []) if config else [],
-                    no_ignore=config.no_ignore if config else False,
-                    no_ignore_dot=config.no_ignore_dot if config else False,
-                    no_ignore_exclude=config.no_ignore_exclude if config else False,
-                    no_ignore_files=config.no_ignore_files if config else False,
-                    no_ignore_global=config.no_ignore_global if config else False,
-                    no_ignore_parent=config.no_ignore_parent if config else False,
-                    no_ignore_vcs=no_ignore_vcs,
-                    hidden=config.hidden if config else False,
-                    follow=config.follow if config else False,
-                    text=config.text if config else False,
-                    files_with_matches=False,
-                    files_without_match=False,
-                    file_types=(config.file_type or []) if config else [],
-                    color=config.color if config else None,
-                    replace=config.replace_str if config else None,
-                    passthru=config.passthru if config else False,
-                    no_config=config.no_config if config else False,
-                    pcre2=pcre2,
-                    max_filesize=max_filesize,
-                    # Previously hardcoded in the PyO3 bridge (audit #3) — forward them so a
-                    # passthrough search honors these flags. no_line_number carries the resolved
-                    # "hide" decision (rg_passthrough checks no_line_number before line_number).
-                    no_line_number=not (config.line_number if config else True),
-                    path_separator=config.path_separator if config else None,
-                    vimgrep=config.vimgrep if config else False,
-                    sort_files=config.sort_files if config else False,
-                    max_depth=config.max_depth if config else None,
-                    null=config.null if config else False,
-                    null_data=config.null_data if config else False,
-                )
-                if exit_code not in (0, 1):
-                    raise PassthroughExecutionError(
-                        f"Native ripgrep search on {file_path} failed with exit status {exit_code}; "
-                        "output may be partial; refusing to retry the streamed search."
-                    )
-                # Results are emitted directly to stdout by the ripgrep binary, so the exact match
-                # count is unknowable here. Reflect FOUND-vs-NOT-FOUND via rg's exit code (0 = at
-                # least one match) so the CLI reports the correct exit status / is_empty instead of
-                # treating a non-empty passthrough result as empty (and exiting 1 on a real match).
-                return SearchResult(
-                    matches=[],
-                    total_files=1 if exit_code == 0 else 0,
-                    total_matches=1 if exit_code == 0 else 0,
-                    routing_backend="RustCoreBackend",
-                    routing_reason="rust_pcre2_passthrough" if pcre2 else "rust_limit_passthrough",
-                    routing_distributed=False,
-                    routing_worker_count=1,
-                )
-            except PassthroughExecutionError:
-                raise
-            except Exception as exc:
-                if _is_invalid_regex_error(exc):
-                    raise InvalidRegexError(f"invalid regex pattern: {exc}") from exc
+            if _requires_captured_search(config):
+                from tensor_grep.backends.ripgrep_backend import RipgrepBackend
+
+                rg_backend = RipgrepBackend()
+                if rg_backend.is_available() and (not pcre2 or rg_backend.supports_pcre2()):
+                    try:
+                        return rg_backend.search(str(file_path), pattern, config=config)
+                    except BackendExecutionError as exc:
+                        if pcre2 or max_filesize is not None:
+                            raise PassthroughExecutionError(str(exc)) from exc
+                        raise
                 if pcre2:
-                    # PCRE2 semantics differ from Python `re`; the fall-through native engine cannot
-                    # preserve them, so FAIL CLOSED rather than silently returning wrong matches
-                    # through a different engine (audit #1).
-                    raise BackendExecutionError(
-                        f"PCRE2 search could not run through the native ripgrep bridge "
-                        f"({type(exc).__name__}: {exc}); refusing to fall back to an engine that "
-                        f"does not implement PCRE2 semantics."
-                    ) from exc
+                    raise PassthroughExecutionError(
+                        "PCRE2 search could not run through RipgrepBackend "
+                        "(unavailable or unsupported); refusing fallback."
+                    )
                 if max_filesize is not None:
-                    raise BackendExecutionError(
-                        f"--max-filesize search could not run through the native ripgrep bridge "
-                        f"({type(exc).__name__}: {exc}); refusing an unchecked native fallback."
-                    ) from exc
-                # no_ignore_vcs / null / sort_files: record a VISIBLE fallback reason so routing
-                # metadata reflects the engine swap instead of a silent contract downgrade.
+                    raise PassthroughExecutionError(
+                        "--max-filesize search could not run through RipgrepBackend "
+                        "(unavailable); refusing unchecked fallback."
+                    )
                 logger.warning(
-                    "Native ripgrep passthrough failed (%s: %s); falling back to Python/Rust path",
-                    type(exc).__name__,
-                    exc,
+                    "RipgrepBackend unavailable for captured --no-ignore-vcs search; "
+                    "falling back to Python/Rust path"
                 )
                 bridge_fallback_reason = (
-                    f"native ripgrep passthrough failed ({type(exc).__name__}); "
+                    "RipgrepBackend unavailable; "
                     "limit/sort flags may not be honored by the Python fallback"
                 )
+            else:
+                try:
+                    # Every argument is passed by KEYWORD (matching the exact parameter names of
+                    # `execute_ripgrep` in rust_core/src/lib.rs) so that any future Rust-side signature
+                    # drift (an inserted/reordered/renamed parameter) raises a loud TypeError instead of
+                    # silently shifting every trailing bool into the wrong flag (R1a).
+                    exit_code = self.inner.execute_ripgrep(
+                        patterns=[pattern],
+                        path=str(file_path),
+                        ignore_case=ignore_case,
+                        fixed_strings=fixed_strings,
+                        invert_match=invert_match,
+                        count=count_only,
+                        count_matches=False,
+                        line_number=config.line_number if config else True,
+                        column=config.column if config else False,
+                        only_matching=config.only_matching if config else False,
+                        context=config.context if config else None,
+                        before_context=config.before_context if config else None,
+                        after_context=config.after_context if config else None,
+                        max_count=config.max_count if config else None,
+                        word_regexp=config.word_regexp if config else False,
+                        smart_case=config.smart_case if config else False,
+                        globs=(config.glob or []) if config else [],
+                        no_ignore=config.no_ignore if config else False,
+                        no_ignore_dot=config.no_ignore_dot if config else False,
+                        no_ignore_exclude=config.no_ignore_exclude if config else False,
+                        no_ignore_files=config.no_ignore_files if config else False,
+                        no_ignore_global=config.no_ignore_global if config else False,
+                        no_ignore_parent=config.no_ignore_parent if config else False,
+                        no_ignore_vcs=no_ignore_vcs,
+                        hidden=config.hidden if config else False,
+                        follow=config.follow if config else False,
+                        text=config.text if config else False,
+                        files_with_matches=False,
+                        files_without_match=False,
+                        file_types=(config.file_type or []) if config else [],
+                        color=config.color if config else None,
+                        replace=config.replace_str if config else None,
+                        passthru=config.passthru if config else False,
+                        no_config=config.no_config if config else False,
+                        pcre2=pcre2,
+                        max_filesize=max_filesize,
+                        # Previously hardcoded in the PyO3 bridge (audit #3) — forward them so a
+                        # passthrough search honors these flags. no_line_number carries the resolved
+                        # "hide" decision (rg_passthrough checks no_line_number before line_number).
+                        no_line_number=not (config.line_number if config else True),
+                        path_separator=config.path_separator if config else None,
+                        vimgrep=config.vimgrep if config else False,
+                        sort_files=config.sort_files if config else False,
+                        max_depth=config.max_depth if config else None,
+                        null=config.null if config else False,
+                        null_data=config.null_data if config else False,
+                    )
+                    if exit_code not in (0, 1):
+                        raise PassthroughExecutionError(
+                            f"Native ripgrep search on {file_path} failed with exit status {exit_code}; "
+                            "output may be partial; refusing to retry the streamed search."
+                        )
+                    # Results are emitted directly to stdout by the ripgrep binary, so the exact match
+                    # count is unknowable here. Reflect FOUND-vs-NOT-FOUND via rg's exit code (0 = at
+                    # least one match) so the CLI reports the correct exit status / is_empty instead of
+                    # treating a non-empty passthrough result as empty (and exiting 1 on a real match).
+                    return SearchResult(
+                        matches=[],
+                        total_files=1 if exit_code == 0 else 0,
+                        total_matches=1 if exit_code == 0 else 0,
+                        routing_backend="RustCoreBackend",
+                        routing_reason="rust_pcre2_passthrough"
+                        if pcre2
+                        else "rust_limit_passthrough",
+                        routing_distributed=False,
+                        routing_worker_count=1,
+                    )
+                except PassthroughExecutionError:
+                    raise
+                except Exception as exc:
+                    if _is_invalid_regex_error(exc):
+                        raise InvalidRegexError(f"invalid regex pattern: {exc}") from exc
+                    if pcre2:
+                        # PCRE2 semantics differ from Python `re`; the fall-through native engine cannot
+                        # preserve them, so FAIL CLOSED rather than silently returning wrong matches
+                        # through a different engine (audit #1).
+                        raise BackendExecutionError(
+                            f"PCRE2 search could not run through the native ripgrep bridge "
+                            f"({type(exc).__name__}: {exc}); refusing to fall back to an engine that "
+                            f"does not implement PCRE2 semantics."
+                        ) from exc
+                    if max_filesize is not None:
+                        raise BackendExecutionError(
+                            f"--max-filesize search could not run through the native ripgrep bridge "
+                            f"({type(exc).__name__}: {exc}); refusing an unchecked native fallback."
+                        ) from exc
+                    # no_ignore_vcs / null / sort_files: record a VISIBLE fallback reason so routing
+                    # metadata reflects the engine swap instead of a silent contract downgrade.
+                    logger.warning(
+                        "Native ripgrep passthrough failed (%s: %s); falling back to Python/Rust path",
+                        type(exc).__name__,
+                        exc,
+                    )
+                    bridge_fallback_reason = (
+                        f"native ripgrep passthrough failed ({type(exc).__name__}); "
+                        "limit/sort flags may not be honored by the Python fallback"
+                    )
 
         try:
             if count_only and not invert_match:
@@ -447,6 +502,8 @@ class RustCoreBackend(ComputeBackend):
                     ignore_case=ignore_case,
                     fixed_strings=fixed_strings,
                 )
+                if config and config.max_count is not None and config.max_count <= 0:
+                    total_count = 0
                 return SearchResult(
                     matches=[],  # No lines needed for count
                     matched_file_paths=[str(file_path)] if total_count > 0 else [],
@@ -491,7 +548,7 @@ class RustCoreBackend(ComputeBackend):
             ) from exc
 
         if config and config.max_count is not None:
-            results = results[: config.max_count]
+            results = [] if config.max_count <= 0 else results[: config.max_count]
 
         matches = []
         for line_num, text in results:
