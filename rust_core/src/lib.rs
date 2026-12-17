@@ -311,6 +311,88 @@ impl RustBackend {
             .map_err(|e| rust_backend_py_err("Rust count failed", e))
     }
 
+    /// Search a file or directory and return `(file, line_number, text)` tuples
+    #[allow(clippy::useless_conversion)]
+    fn search_with_paths(
+        &self,
+        pattern: &str,
+        path: &str,
+        ignore_case: bool,
+        fixed_strings: bool,
+        invert_match: bool,
+    ) -> PyResult<Vec<(String, usize, String)>> {
+        self.inner
+            .search_with_paths(pattern, path, ignore_case, fixed_strings, invert_match)
+            .map(|matches| {
+                matches
+                    .into_iter()
+                    .map(|m| (clean_windows_extended_path(&m.file), m.line, m.text))
+                    .collect()
+            })
+            .map_err(|e| rust_backend_py_err("Rust search failed", e))
+    }
+
+    /// Search a file or directory without following explicit leaf symlinks, returning `(file, line_number, text)`
+    #[allow(clippy::useless_conversion)]
+    fn search_with_paths_nofollow(
+        &self,
+        pattern: &str,
+        path: &str,
+        ignore_case: bool,
+        fixed_strings: bool,
+        invert_match: bool,
+    ) -> PyResult<Vec<(String, usize, String)>> {
+        self.inner
+            .search_with_paths_nofollow(pattern, path, ignore_case, fixed_strings, invert_match)
+            .map(|matches| {
+                matches
+                    .into_iter()
+                    .map(|m| (clean_windows_extended_path(&m.file), m.line, m.text))
+                    .collect()
+            })
+            .map_err(|e| rust_backend_py_err("Rust search failed", e))
+    }
+
+    /// Count matching lines per file and return `(file, count)` tuples
+    #[allow(clippy::useless_conversion)]
+    fn count_matches_with_paths(
+        &self,
+        pattern: &str,
+        path: &str,
+        ignore_case: bool,
+        fixed_strings: bool,
+    ) -> PyResult<Vec<(String, usize)>> {
+        self.inner
+            .count_matches_with_paths(pattern, path, ignore_case, fixed_strings, false)
+            .map(|counts| {
+                counts
+                    .into_iter()
+                    .map(|(file, count)| (clean_windows_extended_path(&file), count))
+                    .collect()
+            })
+            .map_err(|e| rust_backend_py_err("Rust count failed", e))
+    }
+
+    /// Count matching lines per file without following explicit leaf symlinks, returning `(file, count)`
+    #[allow(clippy::useless_conversion)]
+    fn count_matches_with_paths_nofollow(
+        &self,
+        pattern: &str,
+        path: &str,
+        ignore_case: bool,
+        fixed_strings: bool,
+    ) -> PyResult<Vec<(String, usize)>> {
+        self.inner
+            .count_matches_with_paths_nofollow(pattern, path, ignore_case, fixed_strings, false)
+            .map(|counts| {
+                counts
+                    .into_iter()
+                    .map(|(file, count)| (clean_windows_extended_path(&file), count))
+                    .collect()
+            })
+            .map_err(|e| rust_backend_py_err("Rust count failed", e))
+    }
+
     /// Passthrough to the system ripgrep binary with full flag support
     #[allow(clippy::too_many_arguments)]
     fn execute_ripgrep(
