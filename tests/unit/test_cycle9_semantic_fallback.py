@@ -11,7 +11,7 @@ from typer.testing import CliRunner
 from tensor_grep.cli.investigation_options import apply_semantic_zero_match_bm25_fallback
 from tensor_grep.cli.main import app
 from tensor_grep.core import retrieval_chunker
-from tensor_grep.core.result import SearchResult
+from tensor_grep.core.result import MatchLine, SearchResult
 from tensor_grep.core.retrieval_chunker import ChunkFileOutcome
 
 
@@ -525,3 +525,145 @@ def test_c9_04_semantic_fallback_clean_corpus_remains_complete(
     assert payload.get("result_incomplete", False) is False
     assert "incomplete_reason_class" not in payload
     assert payload["total_matches"] == 1
+
+
+def test_c9_04_timeout_class_is_not_overwritten_by_scan_limit_and_is_promoted_by_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _bm25_only_semantic(monkeypatch)
+
+    oversized = tmp_path / "oversized.py"
+    oversized.write_text("omega_target = 1\n" + "# pad\n" * 35, encoding="utf-8", newline="\n")
+    monkeypatch.setattr(retrieval_chunker, "MAX_CHUNK_FILE_BYTES", 50)
+
+    res_timeout_oversized = SearchResult(
+        result_incomplete=True,
+        incomplete_reason="native search exceeded timeout",
+        incomplete_reason_class="timeout",
+    )
+    apply_semantic_zero_match_bm25_fallback(
+        res_timeout_oversized,
+        "omega target",
+        [str(oversized)],
+        max_count=10,
+        corpus_chunk_cap=100,
+        set_fallback_reason_fn=None,
+    )
+    assert res_timeout_oversized.result_incomplete is True
+    assert res_timeout_oversized.incomplete_reason_class == "timeout"
+    assert "timeout" in (res_timeout_oversized.incomplete_reason or "")
+    assert "oversized" in (res_timeout_oversized.incomplete_reason or "").lower()
+
+    locked = tmp_path / "locked.py"
+    locked.write_text("omega_target = 1\n", encoding="utf-8", newline="\n")
+    monkeypatch.setattr(
+        retrieval_chunker,
+        "chunk_file_with_status",
+        lambda *_a, **_kw: ChunkFileOutcome(
+            chunks=[], skip_reason="unreadable", error="Permission denied"
+        ),
+    )
+
+    res_timeout_unreadable = SearchResult(
+        result_incomplete=True,
+        incomplete_reason="native search exceeded timeout",
+        incomplete_reason_class="timeout",
+    )
+    apply_semantic_zero_match_bm25_fallback(
+        res_timeout_unreadable,
+        "omega target",
+        [str(locked)],
+        max_count=10,
+        corpus_chunk_cap=100,
+        set_fallback_reason_fn=None,
+    )
+    assert res_timeout_unreadable.result_incomplete is True
+    assert res_timeout_unreadable.incomplete_reason_class == "unreadable_path"
+    assert "timeout" in (res_timeout_unreadable.incomplete_reason or "")
+    assert "unreadable" in (res_timeout_unreadable.incomplete_reason or "").lower()
+
+
+def test_c9_02_semantic_skips_files_with_matches_and_files_without_match(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _disable_native_tg(monkeypatch)
+    _disable_rg(monkeypatch)
+    _bm25_only_semantic(monkeypatch)
+
+    hit = tmp_path / "hit.py"
+    hit.write_text("alpha = 1\n", encoding="utf-8", newline="\n")
+    miss = tmp_path / "miss.py"
+    miss.write_text("omega_target = 1\n", encoding="utf-8", newline="\n")
+
+    res_l_miss = CliRunner().invoke(
+        app, ["search", "--semantic", "-l", "omega target", str(tmp_path)]
+    )
+    assert res_l_miss.exit_code == 1, res_l_miss.output
+    assert res_l_miss.stdout == ""
+
+    res_l_hit = CliRunner().invoke(app, ["search", "--semantic", "-l", "alpha", str(tmp_path)])
+    assert res_l_hit.exit_code == 0, res_l_hit.output
+    assert [Path(p).name for p in res_l_hit.stdout.splitlines() if p.strip()] == ["hit.py"]
+
+    res_without = CliRunner().invoke(
+        app,
+        ["search", "--semantic", "--files-without-match", "omega target", str(tmp_path)],
+    )
+    assert res_without.exit_code == 0, res_without.output
+    listed = sorted(Path(p).name for p in res_without.stdout.splitlines() if p.strip())
+    assert listed == ["hit.py", "miss.py"]
+
+
+def test_c9_02_semantic_skips_zero_match_fallback_when_rg_exit_zero_or_matches_present(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _disable_native_tg(monkeypatch)
+    _bm25_only_semantic(monkeypatch)
+
+    sample = tmp_path / "sample.py"
+    sample.write_text("omega_target = 1\n", encoding="utf-8", newline="\n")
+
+    def _rg_zero_no_rows(
+        _self: object, _paths: object, _pattern: str, **_kwargs: object
+    ) -> SearchResult:
+        return SearchResult(
+            matches=[],
+            total_files=0,
+            total_matches=0,
+            rg_exit_zero=True,
+            routing_backend="RipgrepBackend",
+            routing_reason="rg_stub",
+        )
+
+    _stub_rg_search(monkeypatch, _rg_zero_no_rows)
+    res_rg_zero = CliRunner().invoke(
+        app, ["search", "--json", "--semantic", "omega target", str(sample)]
+    )
+    assert res_rg_zero.exit_code == 0, res_rg_zero.output
+    zero_payload = json.loads(res_rg_zero.stdout)
+    assert zero_payload["total_matches"] == 0
+    assert zero_payload["matches"] == []
+    assert zero_payload["routing_reason"] == "rg_stub"
+
+    def _rg_rendered_match(
+        _self: object, _paths: object, _pattern: str, **_kwargs: object
+    ) -> SearchResult:
+        return SearchResult(
+            matches=[MatchLine(line_number=1, text="rendered", file=str(sample))],
+            matched_file_paths=[str(sample)],
+            match_counts_by_file={str(sample): 1},
+            total_files=1,
+            total_matches=1,
+            routing_backend="RipgrepBackend",
+            routing_reason="rg_stub",
+        )
+
+    _stub_rg_search(monkeypatch, _rg_rendered_match)
+    res_rendered = CliRunner().invoke(
+        app, ["search", "--json", "--semantic", "omega target", str(sample)]
+    )
+    assert res_rendered.exit_code == 0, res_rendered.output
+    rendered_payload = json.loads(res_rendered.stdout)
+    assert rendered_payload["total_matches"] == 1
+    assert rendered_payload["matches"][0]["text"] == "rendered"
+    assert rendered_payload["routing_reason"] == "rg_stub"

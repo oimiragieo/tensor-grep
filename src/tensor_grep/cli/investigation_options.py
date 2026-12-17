@@ -196,7 +196,7 @@ def apply_semantic_zero_match_bm25_fallback(
             or incomplete_reason_class == "unreadable_path"
         ):
             all_results.incomplete_reason_class = "unreadable_path"
-        elif incomplete_reason_class is not None:
+        elif all_results.incomplete_reason_class is None and incomplete_reason_class is not None:
             all_results.incomplete_reason_class = incomplete_reason_class
     if not chunks:
         return
