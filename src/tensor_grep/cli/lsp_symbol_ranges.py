@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+import ast
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 from lsprotocol.types import Location, Position, Range
 
+from tensor_grep.cli import lsp_rename_python, lsp_rename_python_scopes, lsp_rename_spans
 from tensor_grep.cli.lsp_position_encoding import (
     codepoint_to_col,
     resolve_symbol_location_and_span,
@@ -18,6 +21,100 @@ AstSpans = tuple[dict[int, list[tuple[int, int]]], dict[int, list[tuple[int, int
 
 def _pos_key(pos: Position) -> tuple[int, int]:
     return (int(pos.line), int(pos.character))
+
+
+def collect_document_symbol_ast_spans(
+    text: str | None,
+    file_path: str,
+    entries: Sequence[Mapping[str, Any]],
+) -> dict[str, AstSpans]:
+    """Parse *text* once and return ``name -> (def_spans, {})`` for all *entries*."""
+    if text is None or not entries:
+        return {}
+    wanted_names = {str(entry.get("name", "")) for entry in entries if entry.get("name")}
+    if not wanted_names:
+        return {}
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = normalized.split("\n")
+    suffix = Path(file_path).suffix.lower()
+    if suffix in lsp_rename_python._PYTHON_SUFFIXES:
+        try:
+            tree = ast.parse(normalized)
+        except (SyntaxError, ValueError):
+            return {}
+        tokens = lsp_rename_python._python_token_stream(normalized)
+        if tokens is None:
+            return {}
+        py_defs: dict[str, dict[int, list[tuple[int, int]]]] = {}
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if node.name not in wanted_names:
+                    continue
+                resolved = lsp_rename_python_scopes._find_python_def_name_span(
+                    node, lines, tokens, node.name
+                )
+                if resolved is not None:
+                    line_no, span = resolved
+                    py_defs.setdefault(node.name, {}).setdefault(line_no, []).append(span)
+        return {name: (def_spans, {}) for name, def_spans in py_defs.items()}
+
+    try:
+        spec = lsp_rename_spans._spec_for_path_ensured(file_path)
+        parser = spec.parser_for_path(Path(file_path)) if spec and spec.parser_for_path else None
+        source_bytes = normalized.encode("utf-8")
+    except (ImportError, OSError, UnicodeEncodeError, ValueError):
+        return {}
+    if parser is None:
+        return {}
+    ts_tree = parser.parse(source_bytes)
+    if ts_tree is None or ts_tree.root_node is None:
+        return {}
+    leaves = lsp_rename_spans._iter_ts_code_leaves(
+        ts_tree.root_node, source_bytes, lines, lsp_rename_spans._TS_NODE_TYPES
+    )
+    if leaves is None:
+        return {}
+    wanted_by_key: dict[str, set[str]] = {}
+    for name in wanted_names:
+        wanted_by_key.setdefault(lsp_rename_spans._canonical_ts_ident(name, suffix), set()).add(
+            name
+        )
+    ts_defs: dict[str, dict[int, list[tuple[int, int]]]] = {}
+    for node, _node_type, leaf_text, row, sb, eb in leaves:
+        parent = getattr(node, "parent", None)
+        parent_type = str(getattr(parent, "type", "")) if parent is not None else ""
+        if parent_type == "lifetime":
+            continue
+        targets = set(
+            wanted_by_key.get(lsp_rename_spans._canonical_ts_ident(leaf_text, suffix), ())
+        )
+        if leaf_text in wanted_names:
+            targets.add(leaf_text)
+        if not targets:
+            continue
+        is_decl = lsp_rename_spans._ts_is_declaration_site(node) or (
+            parent is not None
+            and parent_type == "method_definition"
+            and parent.child_by_field_name("name") == node
+        )
+        if not is_decl:
+            continue
+        scp = lsp_rename_python_scopes._utf8_byte_col_to_cp(lines[row], sb)
+        ecp = lsp_rename_python_scopes._utf8_byte_col_to_cp(lines[row], eb)
+        if scp is None or ecp is None:
+            continue
+        for name in targets:
+            ts_defs.setdefault(name, {}).setdefault(row, []).append((scp, ecp))
+    return {
+        name: (
+            {
+                row: lsp_rename_python_scopes._merge_sorted_spans(cols)
+                for row, cols in spans.items()
+            },
+            {},
+        )
+        for name, spans in ts_defs.items()
+    }
 
 
 def clamp_location_from_entry(

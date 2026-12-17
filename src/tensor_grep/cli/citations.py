@@ -282,6 +282,7 @@ def result_citations(
     seen_files: set[str] = set()
     collapsed_expansions = 0
     last_source_span: tuple[str, int, int] | None = None
+    cap_reached = False
     for match in getattr(result, "matches", ()):
         if not _match_line_is_citable(
             match, query_pattern=query_pattern, fixed_strings=fixed_strings
@@ -307,16 +308,24 @@ def result_citations(
             and raw_end > line_no
             else (line_no if isinstance(line_no, int) and not isinstance(line_no, bool) else 0)
         )
+        current_span = (
+            (str(path), raw_source_line, end_key)
+            if isinstance(raw_source_line, int) and not isinstance(raw_source_line, bool)
+            else None
+        )
         if (
-            isinstance(raw_source_line, int)
-            and not isinstance(raw_source_line, bool)
+            current_span is not None
             and raw_line != raw_source_line
-            and last_source_span == (str(path), raw_source_line, end_key)
+            and last_source_span == current_span
         ):
             collapsed_expansions += 1
             continue
+        last_source_span = current_span
+        if cap_reached:
+            continue
         if max_results is not None and len(citations) >= max_results:
-            break
+            cap_reached = True
+            continue
         if path not in seen_files:
             if max_files is not None and len(seen_files) >= max_files:
                 continue
@@ -345,10 +354,6 @@ def result_citations(
             ):
                 item["start_line"] = int(item["line"])
                 item["end_line"] = raw_end
-        if isinstance(raw_source_line, int) and not isinstance(raw_source_line, bool):
-            last_source_span = (str(path), raw_source_line, end_key)
-        else:
-            last_source_span = None
         citations.append(item)
     omitted = max(
         0,

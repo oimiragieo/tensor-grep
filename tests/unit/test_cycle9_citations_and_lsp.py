@@ -688,3 +688,253 @@ def test_c9_13_symbol_ranges_edge_cases_and_bounds() -> None:
         full_range.end.line,
         full_range.end.character,
     )
+
+
+def test_c9_11_citations_caps_collapse_subsequent_multiline_expansions(tmp_path: Path) -> None:
+    file_a = tmp_path / "a.txt"
+    file_b = tmp_path / "b.txt"
+    file_a.write_text("alpha\nbeta\ngamma\ndelta\nepsilon\nzeta\n", encoding="utf-8")
+    file_b.write_text("alpha\nbeta\n", encoding="utf-8")
+
+    rec_a1 = _rg_match_record(
+        file_a,
+        1,
+        b"alpha\n",
+        [{"match": {"text": "alpha"}, "replacement": {"text": "x\ny"}, "start": 0, "end": 5}],
+    )
+    rec_a2 = _rg_match_record(
+        file_a,
+        5,
+        b"epsilon\n",
+        [{"match": {"text": "epsilon"}, "replacement": {"text": "p\nq"}, "start": 0, "end": 7}],
+    )
+    entries_a = [
+        *render_json_record(
+            rec_a1,
+            "match",
+            SearchConfig(multiline=True, replace_str="x\ny"),
+            str(file_a),
+            b"\n",
+            probe=lambda _block: True,
+        ),
+        *render_json_record(
+            rec_a2,
+            "match",
+            SearchConfig(multiline=True, replace_str="x\ny"),
+            str(file_a),
+            b"\n",
+            probe=lambda _block: True,
+        ),
+    ]
+    assert len(entries_a) == 4
+
+    env_max_results = citations.result_citations(
+        SearchResult(matches=entries_a, total_matches=len(entries_a), total_files=1),
+        tmp_path,
+        max_results=1,
+    )
+    assert env_max_results["citations"] == [{"path": "a.txt", "start_line": 1, "end_line": 1}]
+    assert env_max_results["omitted"] == 1
+
+    env_zero_results = citations.result_citations(
+        SearchResult(matches=entries_a[:2], total_matches=2, total_files=1),
+        tmp_path,
+        max_results=0,
+    )
+    assert env_zero_results["citations"] == []
+    assert env_zero_results["omitted"] == 1
+
+    rec_b1 = _rg_match_record(
+        file_b,
+        1,
+        b"alpha\n",
+        [{"match": {"text": "alpha"}, "replacement": {"text": "u\nv"}, "start": 0, "end": 5}],
+    )
+    entries_two_files = [
+        *entries_a[:2],
+        *render_json_record(
+            rec_b1,
+            "match",
+            SearchConfig(multiline=True, replace_str="u\nv"),
+            str(file_b),
+            b"\n",
+            probe=lambda _block: True,
+        ),
+    ]
+    assert len(entries_two_files) == 4
+
+    env_max_files = citations.result_citations(
+        SearchResult(
+            matches=entries_two_files, total_matches=len(entries_two_files), total_files=2
+        ),
+        tmp_path,
+        max_files=1,
+    )
+    assert env_max_files["citations"] == [{"path": "a.txt", "start_line": 1, "end_line": 1}]
+    assert env_max_files["omitted"] == 1
+
+    env_zero_files = citations.result_citations(
+        SearchResult(matches=entries_a[:2], total_matches=2, total_files=1),
+        tmp_path,
+        max_files=0,
+    )
+    assert env_zero_files["citations"] == []
+    assert env_zero_files["omitted"] == 1
+
+
+def test_c9_13_document_symbol_parses_once_for_multiple_python_symbols(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("lsprotocol.types")
+    pytest.importorskip("pygls.lsp.server")
+    import ast
+
+    from lsprotocol.types import (
+        DocumentSymbol,
+        DocumentSymbolParams,
+        Position,
+        Range,
+        TextDocumentIdentifier,
+    )
+
+    from tensor_grep.cli import lsp_rename_spans
+    from tensor_grep.cli.lsp_server import TensorGrepLSPServer, document_symbol
+
+    (tmp_path / "pyproject.toml").write_text(
+        "[project]\nname='demo'\nversion='0.1.0'\n", encoding="utf-8"
+    )
+    src = (
+        "def alpha():\n"
+        "    return 1\n\n"
+        "def beta():\n"
+        "    return 2\n\n"
+        "def gamma():\n"
+        "    return 3\n\n"
+        "class Delta:\n"
+        "    pass\n"
+    )
+    mod_path = tmp_path / "multi.py"
+    mod_path.write_text(src, encoding="utf-8")
+
+    server = TensorGrepLSPServer("test", "v1")
+    uri = _lsp_open(server, mod_path, src)
+
+    real_ast_parse = ast.parse
+    parse_calls = 0
+
+    def counting_ast_parse(*args: Any, **kwargs: Any) -> ast.AST:
+        nonlocal parse_calls
+        parse_calls += 1
+        return real_ast_parse(*args, **kwargs)
+
+    per_symbol_calls = 0
+
+    def counting_extract(*args: Any, **kwargs: Any) -> Any:
+        nonlocal per_symbol_calls
+        per_symbol_calls += 1
+        return None
+
+    monkeypatch.setattr(ast, "parse", counting_ast_parse)
+    monkeypatch.setattr(
+        lsp_rename_spans, "extract_ast_identifier_spans_for_symbol", counting_extract
+    )
+
+    symbols = document_symbol(
+        server, DocumentSymbolParams(text_document=TextDocumentIdentifier(uri=uri))
+    )
+    assert len(symbols) == 4
+    assert all(isinstance(sym, DocumentSymbol) for sym in symbols)
+    # 1 parse for cold repo-map build + 1 parse for all 4 symbols' AST spans (never 1 + 4)
+    assert parse_calls == 2
+    assert per_symbol_calls == 0
+
+    parse_calls = 0
+    symbols_warm = document_symbol(
+        server, DocumentSymbolParams(text_document=TextDocumentIdentifier(uri=uri))
+    )
+    assert len(symbols_warm) == 4
+    assert parse_calls == 1
+    assert per_symbol_calls == 0
+    by_name = {sym.name: sym for sym in symbols if isinstance(sym, DocumentSymbol)}
+    assert by_name["alpha"].selection_range == Range(
+        start=Position(line=0, character=4), end=Position(line=0, character=9)
+    )
+    assert by_name["Delta"].selection_range == Range(
+        start=Position(line=9, character=6), end=Position(line=9, character=11)
+    )
+
+
+def test_c9_13_document_symbol_parses_once_for_multiple_js_symbols(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("lsprotocol.types")
+    pytest.importorskip("pygls.lsp.server")
+    pytest.importorskip("tree_sitter_javascript")
+    import dataclasses
+
+    from lsprotocol.types import (
+        DidOpenTextDocumentParams,
+        DocumentSymbol,
+        DocumentSymbolParams,
+        Position,
+        Range,
+        TextDocumentIdentifier,
+        TextDocumentItem,
+    )
+
+    from tensor_grep.cli import lang_registry, lsp_rename_spans
+    from tensor_grep.cli.lsp_server import TensorGrepLSPServer, did_open, document_symbol
+
+    (tmp_path / "package.json").write_text('{"name":"demo","version":"0.1.0"}\n', encoding="utf-8")
+    src = (
+        "function one() {\n  return 1;\n}\n"
+        "function two() {\n  return 2;\n}\n"
+        "function three() {\n  return 3;\n}\n"
+    )
+    js_path = tmp_path / "multi.js"
+    js_path.write_text(src, encoding="utf-8")
+
+    server = TensorGrepLSPServer("test", "v1")
+    uri = js_path.resolve().as_uri()
+    did_open(
+        server,
+        DidOpenTextDocumentParams(
+            text_document=TextDocumentItem(uri=uri, language_id="javascript", version=1, text=src)
+        ),
+    )
+    # Warm repo-map cache so only document_symbol's span extraction parses the JS file
+    assert (
+        len(
+            document_symbol(
+                server, DocumentSymbolParams(text_document=TextDocumentIdentifier(uri=uri))
+            )
+        )
+        == 3
+    )
+
+    spec = lang_registry.spec_for_path(str(js_path))
+    assert spec is not None and spec.parser_for_path is not None
+    real_parser = spec.parser_for_path(js_path)
+    assert real_parser is not None
+    parse_calls = 0
+
+    class _CountingParser:
+        def parse(self, source_bytes: bytes) -> Any:
+            nonlocal parse_calls
+            parse_calls += 1
+            return real_parser.parse(source_bytes)
+
+    counting_spec = dataclasses.replace(spec, parser_for_path=lambda _path: _CountingParser())
+    monkeypatch.setattr(lsp_rename_spans, "_spec_for_path_ensured", lambda _path: counting_spec)
+    symbols = document_symbol(
+        server, DocumentSymbolParams(text_document=TextDocumentIdentifier(uri=uri))
+    )
+    assert len(symbols) == 3
+    assert parse_calls == 1
+    by_name = {sym.name: sym for sym in symbols if isinstance(sym, DocumentSymbol)}
+    assert by_name["one"].selection_range == Range(
+        start=Position(line=0, character=9), end=Position(line=0, character=12)
+    )
+    assert by_name["three"].selection_range == Range(
+        start=Position(line=6, character=9), end=Position(line=6, character=14)
+    )

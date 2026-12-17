@@ -725,6 +725,7 @@ def _document_symbols_for_uri(
     ]
     symbols.sort(key=lambda item: (int(item.get("line", 0)), str(item.get("name", ""))))
     doc_text = _safe_document_text(ls, uri)
+    spans = lsp_symbol_ranges.collect_document_symbol_ast_spans(doc_text, str(path), symbols)
     native_symbols: list[DocumentSymbol | SymbolInformation] = []
     for current in symbols:
         full_range, selection_range = lsp_symbol_ranges.document_symbol_ranges(
@@ -732,7 +733,7 @@ def _document_symbols_for_uri(
             text=doc_text,
             encoding=ls._position_encoding,
             path_to_uri=_path_to_uri,
-            ast_spans=None if doc_text is None else _ast_spans_for_entry(current, uri, doc_text),
+            ast_spans=spans.get(str(current.get("name", ""))),
         )
         native_symbols.append(
             DocumentSymbol(
@@ -954,7 +955,6 @@ def _ast_spans_for_entry(
 
 
 def _definition_location_from_entry(ls: TensorGrepLSPServer, entry: dict[str, Any]) -> Location:
-    """Resolve an identifier-precise definition Location for a repo-map entry."""
     uri = _path_to_uri(str(entry["file"]))
     text = _safe_document_text(ls, uri)
     return lsp_symbol_ranges.definition_location_from_entry(
