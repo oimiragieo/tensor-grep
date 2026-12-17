@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 from typer.testing import CliRunner
@@ -245,6 +247,39 @@ def test_c9_01_cli_occurrence_counting_refuses_when_rg_unavailable(
     assert control.exit_code == 0, control.output
     control_payload = json.loads(control.stdout)
     assert control_payload["total_matches"] == 2
+
+
+@pytest.mark.parametrize("flags", [["-c", "-o", "-v"], ["--count-matches", "-v"]])
+def test_inverted_count_is_line_count_without_rg(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, flags: list[str]
+) -> None:
+    monkeypatch.setattr(cli_main, "resolve_native_tg_binary", lambda: None)
+    monkeypatch.setattr(RipgrepBackend, "_get_binary_name", lambda _self: None)
+    target = tmp_path / "sample.txt"
+    target.write_text("tg tg\nother\nthird\ntg\n", encoding="utf-8")
+
+    result = CliRunner().invoke(app, ["search", "--json", *flags, "tg", str(target)])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["total_matches"] == 2
+
+
+@pytest.mark.parametrize(
+    "config_kwargs",
+    [
+        {"count": True, "only_matching": True, "invert_match": True},
+        {"count_matches": True, "invert_match": True},
+    ],
+)
+def test_inverted_count_backend_guard_allows_line_count(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, config_kwargs: dict[str, bool]
+) -> None:
+    target = tmp_path / "sample.txt"
+    target.write_text("tg tg\nother\nthird\ntg\n", encoding="utf-8")
+    config = SearchConfig(query_pattern="tg", **config_kwargs)
+    assert CPUBackend().search(str(target), "tg", config).total_matches == 2
+    config.fixed_strings = True
+    monkeypatch.setitem(sys.modules, "stringzilla", ModuleType("stringzilla"))
+    assert StringZillaBackend().search(str(target), "tg", config).total_matches == 2
 
 
 # ---------------------------------------------------------------------------

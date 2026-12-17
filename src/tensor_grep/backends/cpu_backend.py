@@ -24,7 +24,7 @@ from tensor_grep.backends.cache_identity import (
 from tensor_grep.backends.unicode_fold import ascii_fold_exact, delegate_to_rg
 from tensor_grep.cli.subprocess_policy import configured_ripgrep_timeout_seconds
 from tensor_grep.core.case_semantics import effective_ignore_case
-from tensor_grep.core.config import SearchConfig, configured_positive_int
+from tensor_grep.core.config import SearchConfig, configured_positive_int, is_occurrence_count_mode
 from tensor_grep.core.result import (
     MatchLine,
     SearchResult,
@@ -520,7 +520,7 @@ class CPUBackend(ComputeBackend):
 
             config = SearchConfig()
 
-        if config.count_matches or (config.count and config.only_matching):
+        if is_occurrence_count_mode(config):
             raise BackendExecutionError(
                 "CPUBackend does not support occurrence counting (--count-matches / -c -o); "
                 "use RipgrepBackend."

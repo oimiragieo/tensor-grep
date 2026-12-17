@@ -115,6 +115,8 @@ Current validated rows:
 - `-U/--multiline`
 - `--multiline-dotall`
 
+With `-v`, `-c -o` and `--count-matches` count inverted lines rather than pattern occurrences.
+
 Character-for-character identity is not required for help formatting, but command presence, supported rows, accepted normalization, and the deterministic parity corpus are part of the public contract. Additional rg-style flags may be exposed in `tg search --help`, but they are not covered by the stable compatibility claim until they are added to the contract suite and benchmark runner.
 
 Agent automation contracts:

@@ -211,6 +211,18 @@ def flag_present(search_args: Sequence[str], names: AbstractSet[str]) -> bool:
     return any(state.values())
 
 
+def has_negative_max_count(search_args: Sequence[str]) -> bool:
+    for name, value in _flags(search_args):
+        if name not in {"-m", "--max-count"} or value is None:
+            continue
+        try:
+            if int(value) < 0:
+                return True
+        except ValueError:
+            pass  # The full parser owns malformed values.
+    return False
+
+
 def effective_rg_follow(search_args: Sequence[str]) -> bool:
     """Return rg's effective follow state after config arguments and raw CLI overrides."""
     from tensor_grep.io.root_probe import effective_rg_follow_policy

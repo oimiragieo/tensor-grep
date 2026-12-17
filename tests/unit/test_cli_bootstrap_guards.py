@@ -1434,6 +1434,47 @@ def test_count_matches_does_not_delegate_to_native_binary() -> None:
     assert bootstrap._can_delegate_to_native_tg_search(["--json", "--count", "foo", "."])
 
 
+@pytest.mark.parametrize(
+    "limit_args",
+    [["-m", "-1"], ["-m-1"], ["-im-1"], ["--max-count", "-1"], ["--max-count=-1"]],
+)
+def test_bootstrap_negative_max_count_json_uses_configuration_error(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    limit_args: list[str],
+) -> None:
+    target = tmp_path / "sample.txt"
+    target.write_text("tg\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["tg", "search", "--json", *limit_args, "tg", str(target)])
+    monkeypatch.setattr(bootstrap, "resolve_native_tg_binary", lambda: "tg.exe")
+    monkeypatch.setattr(cli_main, "resolve_native_tg_binary", lambda: None)
+    monkeypatch.setattr(
+        bootstrap,
+        "_run_native_tg_search",
+        lambda *_args: pytest.fail("negative -m reached native tg"),
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        bootstrap.main_entry()
+    captured = capsys.readouterr()
+    assert excinfo.value.code == 2, captured
+    assert captured.err == ""
+    assert '"error": "configuration_error"' in captured.out
+    assert "-m/--max-count must not be negative" in captured.out
+
+
+@pytest.mark.parametrize(
+    "search_args",
+    [["--json", "-m", "1", "tg"], ["--json", "--", "-m", "-1"], ["--json", "-e", "-m", "-1"]],
+)
+def test_negative_max_count_guard_ignores_nonnegative_and_nonoption_values(
+    search_args: list[str],
+) -> None:
+    from tensor_grep.cli.bootstrap_search_guards import has_negative_max_count
+
+    assert not has_negative_max_count(search_args)
+
+
 def _native_tg_binary_for_lock_test() -> str | None:
     exe_name = "tg.exe" if sys.platform == "win32" else "tg"
     for candidate in (

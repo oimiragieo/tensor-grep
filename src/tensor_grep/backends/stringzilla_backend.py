@@ -14,7 +14,7 @@ from tensor_grep.backends.cache_identity import (
 from tensor_grep.backends.cpu_backend import _open_search_file
 from tensor_grep.backends.unicode_fold import ascii_fold_exact, delegate_to_rg
 from tensor_grep.core.case_semantics import effective_ignore_case
-from tensor_grep.core.config import SearchConfig, configured_positive_int
+from tensor_grep.core.config import SearchConfig, configured_positive_int, is_occurrence_count_mode
 from tensor_grep.core.result import MatchLine, SearchResult, split_source_lines
 
 _STRING_INDEX_CACHE_MAX_ENTRIES_ENV = "TENSOR_GREP_STRING_INDEX_CACHE_MAX_ENTRIES"
@@ -484,7 +484,7 @@ class StringZillaBackend(ComputeBackend):
         # per-file loop only retries on the CPU fallback for BackendExecutionError (`except
         # BackendExecutionError`); an unwrapped native error falls into its broad `except
         # Exception` and re-raises uncaught instead of degrading to CPU.
-        if config is not None and (config.count_matches or (config.count and config.only_matching)):
+        if is_occurrence_count_mode(config):
             raise BackendExecutionError(
                 "StringZillaBackend does not support occurrence counting "
                 "(--count-matches / -c -o); use RipgrepBackend."

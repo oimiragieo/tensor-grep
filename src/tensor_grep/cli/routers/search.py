@@ -819,7 +819,7 @@ def search_command(
     elif max_columns is None and not json and not ndjson and not vimgrep and _self._stdout_isatty():
         max_columns = 300
 
-    from tensor_grep.core.config import SearchConfig
+    from tensor_grep.core.config import SearchConfig, is_occurrence_count_mode
 
     follow, no_follow = _search_follow_options.resolve_flags(follow)
 
@@ -1198,7 +1198,7 @@ def search_command(
 
     rg_backend = RipgrepBackend()
     rg_is_available = rg_backend.is_available()
-    if (config.count_matches or (config.count and config.only_matching)) and not rg_is_available:
+    if is_occurrence_count_mode(config) and not rg_is_available:
         # Backend Fail-Closed Contract (AGENTS.md) / task #121: `--count-matches` reports
         # ripgrep's OCCURRENCE count (every match on a line counts separately), which is
         # semantically different from `-c`/`--count`'s LINE count (one per matching line,

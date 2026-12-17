@@ -207,3 +207,11 @@ class SearchConfig:
         return effective_rg_follow_policy(
             follow=self.follow, no_follow=self.no_follow, no_config=self.no_config
         )
+
+
+def is_occurrence_count_mode(config: SearchConfig | None) -> bool:
+    return bool(
+        config
+        and not config.invert_match
+        and (config.count_matches or (config.count and config.only_matching))
+    )

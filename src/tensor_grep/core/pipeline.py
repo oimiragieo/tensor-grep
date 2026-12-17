@@ -11,7 +11,7 @@ from tensor_grep.backends.ripgrep_backend import RipgrepBackend, _pattern_semant
 from tensor_grep.backends.rust_backend import RustCoreBackend, _requires_captured_search
 from tensor_grep.backends.stringzilla_backend import StringZillaBackend
 from tensor_grep.core.case_semantics import effective_ignore_case, smart_case_needs_rg
-from tensor_grep.core.config import SearchConfig
+from tensor_grep.core.config import SearchConfig, is_occurrence_count_mode
 from tensor_grep.core.hardware.memory_manager import MemoryManager
 from tensor_grep.core.query_analyzer import QueryAnalyzer, QueryType
 
@@ -72,10 +72,6 @@ def _unsupported_flags(
     return bad
 
 
-def _is_occurrence_count_mode(config: SearchConfig | None) -> bool:
-    return bool(config and (config.count_matches or (config.count and config.only_matching)))
-
-
 def _enforce_semantics_support(
     backend: ComputeBackend,
     reason: str,
@@ -95,7 +91,7 @@ def _enforce_semantics_support(
     }.get(name)
     if supported is None:
         return backend, reason  # rg itself, AST, NLP, GPU engines own their semantics
-    if _is_occurrence_count_mode(config):
+    if is_occurrence_count_mode(config):
         if rg_available:
             return rg_backend, "semantics_require_rg"
         raise BackendExecutionError(
@@ -324,7 +320,7 @@ class Pipeline:
             if (
                 config
                 and not config.ast
-                and _is_occurrence_count_mode(config)
+                and is_occurrence_count_mode(config)
                 and config.gpu_device_ids
             ):
                 self._raise_explicit_gpu_configuration_error(
@@ -407,7 +403,7 @@ class Pipeline:
                         "line-by-line; refusing rather than returning a line-oriented result "
                         "that would look like a complete no-match answer."
                     )
-            elif config and not config.ast and _is_occurrence_count_mode(config):
+            elif config and not config.ast and is_occurrence_count_mode(config):
                 if rg_available:
                     self.backend = rg_backend
                     selected_backend_reason = "count_matches_rg_semantics"
