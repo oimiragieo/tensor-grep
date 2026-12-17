@@ -281,7 +281,7 @@ def result_citations(
     citations: list[dict[str, Any]] = []
     seen_files: set[str] = set()
     collapsed_expansions = 0
-    last_source_span: tuple[str, int, int] | None = None
+    last_source_span: tuple[str, int, int, int | None] | None = None
     cap_reached = False
     for match in getattr(result, "matches", ()):
         if not _match_line_is_citable(
@@ -308,8 +308,12 @@ def result_citations(
             and raw_end > line_no
             else (line_no if isinstance(line_no, int) and not isinstance(line_no, bool) else 0)
         )
+        submatches = getattr(match, "submatches", None)
+        submatch_start = (
+            submatches[0].get("start") if submatches and isinstance(submatches[0], dict) else None
+        )
         current_span = (
-            (str(path), raw_source_line, end_key)
+            (str(path), raw_source_line, end_key, submatch_start)
             if isinstance(raw_source_line, int) and not isinstance(raw_source_line, bool)
             else None
         )

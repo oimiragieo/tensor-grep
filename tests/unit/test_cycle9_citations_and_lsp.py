@@ -125,6 +125,57 @@ def test_c9_11_single_line_multiline_replacement_expansion_cites_only_source_lin
     assert env_capped["omitted"] == 0
 
 
+def test_c9_11_same_line_submatches_remain_distinct_under_citation_caps(tmp_path: Path) -> None:
+    file_a = tmp_path / "a.txt"
+    file_b = tmp_path / "b.txt"
+    file_a.write_text("alpha beta\n", encoding="utf-8")
+    file_b.write_text("gamma\n", encoding="utf-8")
+    record = _rg_match_record(
+        file_a,
+        1,
+        b"alpha beta\n",
+        [
+            {"match": {"text": "alpha"}, "replacement": {"text": "x\ny"}, "start": 0, "end": 5},
+            {"match": {"text": "beta"}, "replacement": {"text": "z"}, "start": 6, "end": 10},
+        ],
+    )
+    entries = render_json_record(
+        record,
+        "match",
+        SearchConfig(multiline=True, only_matching=True, replace_str="x\ny"),
+        str(file_a),
+        b"\n",
+        probe=lambda _block: True,
+    )
+    assert [(m.line_number, m.source_line, m.submatches[0]["start"]) for m in entries] == [
+        (1, 1, 0),
+        (2, 1, 0),
+        (2, 1, 4),
+    ]
+
+    other = render_json_record(
+        _rg_match_record(
+            file_b,
+            1,
+            b"gamma\n",
+            [{"match": {"text": "gamma"}, "replacement": {"text": "g"}, "start": 0, "end": 5}],
+        ),
+        "match",
+        SearchConfig(multiline=True, only_matching=True, replace_str="g"),
+        str(file_b),
+        b"\n",
+    )
+    result = SearchResult(matches=[*entries, *other], total_matches=4, total_files=2)
+    capped = citations.result_citations(result, tmp_path, max_results=1)
+    assert capped["citations"] == [{"path": "a.txt", "start_line": 1, "end_line": 1}]
+    assert capped["omitted"] == 2
+
+    files_result = SearchResult(matches=[*other, *entries], total_matches=4, total_files=2)
+    files_capped = citations.result_citations(files_result, tmp_path, max_files=1)
+    assert files_capped["citations"] == [{"path": "b.txt", "start_line": 1, "end_line": 1}]
+    assert files_capped["omitted"] == 2
+
+
 def test_c9_11_multiline_controls_and_empty_replacement(tmp_path: Path) -> None:
     sample = tmp_path / "sample.txt"
     sample.write_text("<!--\nrelease_docs_current_tag\nend\n", encoding="utf-8")
