@@ -17,6 +17,7 @@ from tensor_grep.cli.lsp_position_encoding import (
 )
 
 AstSpans = tuple[dict[int, list[tuple[int, int]]], dict[int, list[tuple[int, int]]]]
+SymbolAstSpanIndex = dict[str | tuple[str, int, int], AstSpans]
 
 
 def _pos_key(pos: Position) -> tuple[int, int]:
@@ -27,11 +28,20 @@ def collect_document_symbol_ast_spans(
     text: str | None,
     file_path: str,
     entries: Sequence[Mapping[str, Any]],
-) -> dict[str, AstSpans]:
-    """Parse *text* once and return ``name -> (def_spans, {})`` for all *entries*."""
+) -> SymbolAstSpanIndex:
+    """Parse *text* once and index declaration spans by name and symbol range."""
     if text is None or not entries:
         return {}
     wanted_names = {str(entry.get("name", "")) for entry in entries if entry.get("name")}
+    entry_keys = {
+        (
+            str(entry["name"]),
+            int(entry.get("line", 0)),
+            int(entry.get("end_line", entry.get("line", 0))),
+        )
+        for entry in entries
+        if entry.get("name")
+    }
     if not wanted_names:
         return {}
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
@@ -46,6 +56,7 @@ def collect_document_symbol_ast_spans(
         if tokens is None:
             return {}
         py_defs: dict[str, dict[int, list[tuple[int, int]]]] = {}
+        py_precise: dict[tuple[str, int, int], dict[int, list[tuple[int, int]]]] = {}
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 if node.name not in wanted_names:
@@ -56,7 +67,13 @@ def collect_document_symbol_ast_spans(
                 if resolved is not None:
                     line_no, span = resolved
                     py_defs.setdefault(node.name, {}).setdefault(line_no, []).append(span)
-        return {name: (def_spans, {}) for name, def_spans in py_defs.items()}
+                    key = (node.name, node.lineno, node.end_lineno or node.lineno)
+                    if key in entry_keys:
+                        py_precise.setdefault(key, {}).setdefault(line_no, []).append(span)
+        return {
+            **{name: (def_spans, {}) for name, def_spans in py_defs.items()},
+            **{key: (def_spans, {}) for key, def_spans in py_precise.items()},
+        }
 
     try:
         spec = lsp_rename_spans._spec_for_path_ensured(file_path)
@@ -80,6 +97,7 @@ def collect_document_symbol_ast_spans(
             name
         )
     ts_defs: dict[str, dict[int, list[tuple[int, int]]]] = {}
+    ts_precise: dict[tuple[str, int, int], dict[int, list[tuple[int, int]]]] = {}
     for node, _node_type, leaf_text, row, sb, eb in leaves:
         parent = getattr(node, "parent", None)
         parent_type = str(getattr(parent, "type", "")) if parent is not None else ""
@@ -105,16 +123,37 @@ def collect_document_symbol_ast_spans(
             continue
         for name in targets:
             ts_defs.setdefault(name, {}).setdefault(row, []).append((scp, ecp))
+            ancestor = parent
+            while ancestor is not None:
+                key = (name, row + 1, int(ancestor.end_point[0]) + 1)
+                if int(ancestor.start_point[0]) == row and key in entry_keys:
+                    ts_precise.setdefault(key, {}).setdefault(row, []).append((scp, ecp))
+                    break
+                ancestor = ancestor.parent
+    all_defs: dict[str | tuple[str, int, int], dict[int, list[tuple[int, int]]]] = {}
+    for name, spans in ts_defs.items():
+        all_defs[name] = spans
+    for key, spans in ts_precise.items():
+        all_defs[key] = spans
     return {
-        name: (
+        key: (
             {
                 row: lsp_rename_python_scopes._merge_sorted_spans(cols)
                 for row, cols in spans.items()
             },
             {},
         )
-        for name, spans in ts_defs.items()
+        for key, spans in all_defs.items()
     }
+
+
+def document_symbol_ast_spans(
+    spans: SymbolAstSpanIndex, entry: Mapping[str, Any]
+) -> AstSpans | None:
+    name = str(entry.get("name", ""))
+    line = int(entry.get("line", 0))
+    key = (name, line, int(entry.get("end_line", line)))
+    return spans.get(key) or spans.get(name)
 
 
 def clamp_location_from_entry(

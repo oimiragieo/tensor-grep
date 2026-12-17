@@ -995,3 +995,37 @@ def test_c9_13_document_symbol_parses_once_for_multiple_js_symbols(
     assert by_name["three"].selection_range == Range(
         start=Position(line=6, character=9), end=Position(line=6, character=14)
     )
+
+
+@pytest.mark.parametrize(
+    ("src", "expected_columns"),
+    [
+        ("function f() {} { function f() {\n return 1;\n} }\n", {0: 9, 2: 27}),
+        ("function f() { function f() {\n return 1;\n}\n}\n", {2: 24, 3: 9}),
+    ],
+)
+def test_document_symbol_same_line_duplicate_names_select_their_own_declaration(
+    tmp_path: Path, src: str, expected_columns: dict[int, int]
+) -> None:
+    pytest.importorskip("tree_sitter_javascript")
+    from lsprotocol.types import DocumentSymbolParams, Position, Range, TextDocumentIdentifier
+
+    from tensor_grep.cli.lsp_server import TensorGrepLSPServer, document_symbol
+
+    (tmp_path / "package.json").write_text('{"name":"demo","version":"0.1.0"}\n')
+    path = tmp_path / "duplicate.js"
+    path.write_text(src)
+    server = TensorGrepLSPServer("test", "v1")
+    symbols = document_symbol(
+        server,
+        DocumentSymbolParams(text_document=TextDocumentIdentifier(uri=path.resolve().as_uri())),
+    )
+
+    assert len(symbols) == 2
+    by_end_line = {symbol.range.end.line: symbol for symbol in symbols}
+    assert set(by_end_line) == set(expected_columns)
+    for end_line, column in expected_columns.items():
+        assert by_end_line[end_line].selection_range == Range(
+            start=Position(line=0, character=column),
+            end=Position(line=0, character=column + 1),
+        )

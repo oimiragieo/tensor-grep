@@ -733,7 +733,7 @@ def _document_symbols_for_uri(
             text=doc_text,
             encoding=ls._position_encoding,
             path_to_uri=_path_to_uri,
-            ast_spans=spans.get(str(current.get("name", ""))),
+            ast_spans=lsp_symbol_ranges.document_symbol_ast_spans(spans, current),
         )
         native_symbols.append(
             DocumentSymbol(
