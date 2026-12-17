@@ -772,8 +772,8 @@ class DirectoryScanner:
 
             case_insensitive = bool(self.config.glob_case_insensitive)
             for raw_glob in raw_globs:
+                is_exclude = raw_glob.startswith("!")
                 for expanded in _expand_glob_braces(raw_glob):
-                    is_exclude = expanded.startswith("!")
                     body = expanded[1:] if is_exclude else expanded
                     if body.startswith(("!", "#")):
                         body = "\\" + body
@@ -806,7 +806,7 @@ class DirectoryScanner:
         # Check explicit globs with ripgrep-compatible boundary, brace, and case rules
         if self.config.glob:
             compiled_globs = self._ensure_compiled_globs()
-            saw_include = False
+            saw_include = any(not glob.startswith("!") for glob in self.config.glob)
             matched_glob: bool | None = None
             candidates: list[str] = []
             if relative_path is not None:
@@ -825,7 +825,6 @@ class DirectoryScanner:
                     candidates.append(cleaned)
 
             for is_exclude, compiled_re in compiled_globs:
-                saw_include = saw_include or not is_exclude
                 if any(
                     (match := compiled_re.search(candidate)) is not None
                     and (is_exclude or match.groupdict().get("ps_d") is None)

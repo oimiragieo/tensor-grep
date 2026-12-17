@@ -116,6 +116,22 @@ class TestCycle9RipgrepGlobs:
         }
         assert escaped_comma == {"a,b.py", "c.py"}
 
+    def test_brace_alternative_bang_is_literal(self, tmp_path: Path) -> None:
+        for name in ("README.md", "other.txt"):
+            (tmp_path / name).write_text("x\n", encoding="utf-8")
+
+        files = {
+            Path(p).name
+            for p in DirectoryScanner(SearchConfig(glob=["{*,!README.md}"])).walk(str(tmp_path))
+        }
+        assert files == {"README.md", "other.txt"}
+
+    def test_all_empty_brace_alternatives_match_nothing(self, tmp_path: Path) -> None:
+        (tmp_path / "README.md").write_text("x\n", encoding="utf-8")
+
+        files = list(DirectoryScanner(SearchConfig(glob=["{,}"])).walk(str(tmp_path)))
+        assert files == []
+
     @pytest.mark.parametrize(
         "bad_glob",
         [
