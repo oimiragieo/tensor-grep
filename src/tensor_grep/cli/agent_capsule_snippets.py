@@ -15,13 +15,14 @@ from tensor_grep.cli.agent_capsule_targets import (
 from tensor_grep.cli.agent_capsule_targets import (
     _as_list_of_dicts as _as_list_of_dicts,
 )
+from tensor_grep.core.result import split_physical_lines
 
 
 def _expanded_line_map(
     source: dict[str, Any],
     rendered_source: str,
 ) -> list[dict[str, Any]]:
-    rendered_lines = rendered_source.splitlines()
+    rendered_lines = split_physical_lines(rendered_source)
     if not rendered_lines:
         return []
 

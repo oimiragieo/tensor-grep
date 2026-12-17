@@ -26,6 +26,7 @@ from tensor_grep.cli.repo_map_lang_python import (
 from tensor_grep.cli.repo_map_lang_rust import (
     _rust_ast_omitted_relative_lines as _rust_ast_omitted_relative_lines,
 )
+from tensor_grep.core.result import split_physical_lines
 
 # Late-bound module attributes preserve the original patch targets. `_self` is
 # `tensor_grep.cli.repo_map`, NOT this module: the test suite patches names there, and a
@@ -396,7 +397,7 @@ def _apply_source_output_budget(
         )
         original_token_total += original_tokens
         original_char_total += len(rendered_source)
-        original_line_count = len(rendered_source.splitlines())
+        original_line_count = len(split_physical_lines(rendered_source))
         if (remaining_tokens is not None and remaining_tokens <= 0) or (
             remaining_chars is not None and remaining_chars <= 0
         ):
@@ -566,7 +567,7 @@ def _render_source_block(
         }
         line_map: list[dict[str, int]] = []
 
-        original_lines = block.splitlines()
+        original_lines = split_physical_lines(block)
         diagnostics["original_line_count"] = len(original_lines)
         if normalized_profile in {"full", "focused"}:
             rendered_source = block

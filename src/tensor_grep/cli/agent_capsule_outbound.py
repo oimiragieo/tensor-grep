@@ -15,6 +15,7 @@ from tensor_grep.cli.agent_capsule_targets import (
 from tensor_grep.cli.agent_capsule_targets import (
     _as_list_of_dicts as _as_list_of_dicts,
 )
+from tensor_grep.core.result import split_physical_lines
 
 
 def _capsule_outbound_dependencies_enabled() -> bool:
@@ -111,7 +112,7 @@ def _outbound_dependency_call_tokens(source: str, start_line: int) -> list[tuple
     """
     seen: set[str] = set()
     tokens: list[tuple[str, int]] = []
-    for offset, line_text in enumerate(source.splitlines()):
+    for offset, line_text in enumerate(split_physical_lines(source)):
         for match in _CAPSULE_OUTBOUND_DEPENDENCY_CALL_TOKEN_RE.finditer(line_text):
             name = match.group(1)
             if name in seen:
@@ -122,7 +123,7 @@ def _outbound_dependency_call_tokens(source: str, start_line: int) -> list[tuple
 
 
 def _outbound_dependency_line_preview(source: str, start_line: int, line: int) -> str:
-    lines = source.splitlines()
+    lines = split_physical_lines(source)
     index = line - start_line
     if 0 <= index < len(lines):
         return lines[index].strip()

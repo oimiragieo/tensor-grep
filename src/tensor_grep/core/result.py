@@ -69,6 +69,22 @@ def split_source_lines(text: str) -> list[str]:
     return lines
 
 
+def split_physical_lines(text: str) -> list[str]:
+    """Split *text* on LF boundaries, stripping optional CRLF ``\\r`` without splitting on
+    Unicode line separators (U+2028/U+2029), form feed, or vertical tab."""
+    return [line.removesuffix("\r") for line in split_source_lines(text)]
+
+
+def split_physical_lines_keepends(text: str) -> list[str]:
+    """Split *text* on ``\\n`` while retaining original line-ending characters verbatim."""
+    if text == "":
+        return []
+    parts = text.split("\n")
+    if text.endswith("\n"):
+        return [f"{line}\n" for line in parts[:-1]]
+    return [*(f"{line}\n" for line in parts[:-1]), parts[-1]]
+
+
 @dataclass(frozen=True)
 class MatchLine:
     line_number: int
@@ -97,6 +113,7 @@ class MatchLine:
     citation_matched: bool | None = field(default=None, compare=False)
     container: dict[str, object] | None = field(default=None, compare=False)
     why_ranked: list[str] | None = field(default=None, compare=False)
+    end_line: int | None = field(default=None, compare=False)
 
 
 def is_context_match(match: MatchLine) -> bool:

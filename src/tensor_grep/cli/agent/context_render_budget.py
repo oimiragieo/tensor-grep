@@ -4,6 +4,7 @@ import math
 from typing import Any
 
 from tensor_grep.cli import repo_map as _repo_map
+from tensor_grep.core.result import split_physical_lines, split_physical_lines_keepends
 
 
 def _estimate_tokens_for_len(length: int) -> int:
@@ -91,7 +92,7 @@ def _truncate_source_text_to_budget(
         max_chars=max_chars,
         _profiling_collector=_profiling_collector,
     ):
-        line_count = len(text.splitlines())
+        line_count = len(split_physical_lines(text))
         return text, list(range(1, line_count + 1)), False
 
     # perf (O(k^2) -> O(k)): `_source_text_within_budget` (and the `_estimate_tokens` it calls) is
@@ -116,7 +117,7 @@ def _truncate_source_text_to_budget(
             return False
         return True
 
-    lines = text.splitlines(keepends=True)
+    lines = split_physical_lines_keepends(text)
     selected_lines: list[str] = []
     selected_indexes: list[int] = []
     running_len = 0
@@ -385,7 +386,7 @@ def _ts_ast_omitted_relative_lines(block: str) -> tuple[set[int], set[int]]:
     type_import_lines: set[int] = set()
     in_type_import = False
 
-    for line_number, line in enumerate(block.splitlines(), start=1):
+    for line_number, line in enumerate(split_physical_lines(block), start=1):
         stripped = line.strip()
         if not in_type_import:
             if not stripped.startswith("import type"):
@@ -557,7 +558,7 @@ def _fallback_file_source(
         text = _repo_map._read_text_with_receipt(path)
     except (OSError, UnicodeDecodeError):
         return None
-    lines = text.splitlines()
+    lines = split_physical_lines(text)
     if not lines:
         return None
     snippet_lines: list[str] = []

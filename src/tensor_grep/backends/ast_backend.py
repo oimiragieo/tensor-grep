@@ -431,6 +431,7 @@ class AstBackend(ComputeBackend):
                     file=str(match["file"]),
                     start_byte=start_byte,
                     end_byte=end_byte,
+                    citation_matched=True,
                 )
             )
 
@@ -688,6 +689,7 @@ class AstBackend(ComputeBackend):
                 file=file_path,
                 start_byte=start_byte,
                 end_byte=end_byte,
+                citation_matched=True,
             )
             for line_number, start_byte, end_byte in spans
             if 0 < line_number <= len(lines)
@@ -1076,6 +1078,7 @@ class AstBackend(ComputeBackend):
                         # accounting can dedupe by NODE SPAN, not line.
                         start_byte=start_byte,
                         end_byte=end_byte,
+                        citation_matched=True,
                     )
                 )
 
