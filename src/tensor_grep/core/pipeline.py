@@ -319,7 +319,7 @@ class Pipeline:
                     "--ltl cannot be combined with occurrence counting (--count-matches or -c -o): "
                     "ripgrep cannot evaluate temporal queries."
                 )
-            if config and config.ltl and config.invert_match:
+            if config and config.ltl and config.invert_match and not config.no_invert_match:
                 raise ConfigurationError("--ltl cannot be combined with --invert-match (-v).")
             if (
                 config

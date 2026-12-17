@@ -635,6 +635,7 @@ class AstGrepWrapperBackend(ComputeBackend):
     def search_many(
         self, file_paths: list[str], pattern: str, config: SearchConfig | None = None
     ) -> SearchResult:
+        validate_max_count(config)
         if not self.is_available():
             raise BackendExecutionError(
                 "AstGrepWrapperBackend requires the 'ast-grep' binary to be installed."

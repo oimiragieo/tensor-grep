@@ -15,6 +15,7 @@ from tensor_grep.backends.ast_wrapper_backend import AstGrepWrapperBackend
 from tensor_grep.backends.base import BackendExecutionError
 from tensor_grep.backends.cpu_backend import CPUBackend
 from tensor_grep.backends.cudf_backend import CuDFBackend
+from tensor_grep.backends.cybert_backend import CybertBackend
 from tensor_grep.backends.ripgrep_backend import RipgrepBackend
 from tensor_grep.backends.rust_backend import RustCoreBackend
 from tensor_grep.backends.stringzilla_backend import StringZillaBackend
@@ -127,6 +128,43 @@ def test_ltl_invert_match_refuses_pipeline_backend_and_cli(
     )
     assert result.exit_code == 2, result.output
     assert json.loads(result.stdout)["error"] == "configuration_error"
+
+
+@pytest.mark.parametrize(
+    ("flags", "inverted"),
+    [
+        (["-v"], True),
+        (["--no-invert-match"], False),
+        (["-v", "--no-invert-match"], False),
+        (["--no-invert-match", "-v"], True),
+    ],
+)
+def test_ltl_cli_resolves_invert_flag_order(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, flags: list[str], inverted: bool
+) -> None:
+    monkeypatch.setattr(cli_main, "resolve_native_tg_binary", lambda: None)
+    target = tmp_path / "sample.txt"
+    target.write_text("alpha\nbeta\n", encoding="utf-8")
+    result = CliRunner().invoke(
+        app, ["search", "--json", "--ltl", *flags, "alpha -> eventually beta", str(target)]
+    )
+    payload = json.loads(result.stdout)
+    if inverted:
+        assert result.exit_code == 2, result.output
+        assert payload["error"] == "configuration_error"
+    else:
+        assert result.exit_code in (0, 1), result.output
+        assert "error" not in payload
+
+
+def test_ltl_direct_config_resolves_no_invert_match(tmp_path: Path) -> None:
+    target = tmp_path / "sample.txt"
+    target.write_text("alpha\nbeta\n", encoding="utf-8")
+    config = SearchConfig(
+        query_pattern="alpha -> eventually beta", ltl=True, invert_match=True, no_invert_match=True
+    )
+    assert isinstance(Pipeline(config=config).backend, CPUBackend)
+    assert CPUBackend().search(str(target), config.query_pattern or "", config).total_matches == 2
 
 
 @pytest.mark.parametrize(
@@ -494,3 +532,11 @@ def test_other_direct_backends_reject_negative_max_count(
     target.write_text("alpha\n", encoding="utf-8")
     with pytest.raises(ConfigurationError, match="max_count"):
         backend_type().search(str(target), "alpha", SearchConfig(max_count=-1))
+
+
+def test_cybert_and_ast_batch_reject_negative_max_count_before_work() -> None:
+    config = SearchConfig(max_count=-1)
+    with pytest.raises(ConfigurationError, match="max_count"):
+        CybertBackend().search("missing.txt", "alpha", config)
+    with pytest.raises(ConfigurationError, match="max_count"):
+        AstGrepWrapperBackend().search_many(["missing.py"], "alpha", config)

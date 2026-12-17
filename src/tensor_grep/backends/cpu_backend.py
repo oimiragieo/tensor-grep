@@ -527,7 +527,7 @@ class CPUBackend(ComputeBackend):
             config = SearchConfig()
 
         validate_max_count(config)
-        if config.ltl and config.invert_match:
+        if config.ltl and config.invert_match and not config.no_invert_match:
             raise ConfigurationError("--ltl cannot be combined with --invert-match (-v).")
 
         if is_occurrence_count_mode(config):
@@ -1241,7 +1241,7 @@ class CPUBackend(ComputeBackend):
         return re.compile(left_expr, flags), re.compile(right_expr, flags)
 
     def _search_ltl(self, path: Path, pattern: str, config: SearchConfig) -> SearchResult:
-        if config.invert_match:
+        if config.invert_match and not config.no_invert_match:
             raise ConfigurationError("--ltl cannot be combined with --invert-match (-v).")
         flags = 0
         if effective_ignore_case(config, pattern):

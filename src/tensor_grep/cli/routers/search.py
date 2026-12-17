@@ -5,6 +5,7 @@ import os
 import sys
 from pathlib import Path
 
+import click
 import typer
 
 from tensor_grep.cli import _index_lock as _index_lock
@@ -168,7 +169,14 @@ _GUARDED_BROAD_ROOT_RG_GLOBS = (
 )
 
 
+def _resolve_invert_flag(ctx: typer.Context, param: click.Parameter, value: bool) -> bool:
+    if value:
+        ctx.meta["search_invert_match"] = param.name == "invert_match"
+    return value
+
+
 def search_command(
+    ctx: typer.Context,
     # POSITIONAL ARGUMENTS
     positionals: list[str] | None = typer.Argument(
         None,
@@ -229,10 +237,14 @@ def search_command(
         False, "-i", "--ignore-case", help="Search case insensitively."
     ),
     invert_match: bool = typer.Option(
-        False, "-v", "--invert-match", help="Invert matching (print lines that don't match)."
+        False,
+        "-v",
+        "--invert-match",
+        callback=_resolve_invert_flag,
+        help="Invert matching (print lines that don't match).",
     ),
     no_invert_match: bool = typer.Option(
-        False, "--no-invert-match", help="Disable inverted matching."
+        False, "--no-invert-match", callback=_resolve_invert_flag, help="Disable inverted matching."
     ),
     line_regexp: bool = typer.Option(
         False, "-x", "--line-regexp", help="Only show matches surrounded by line boundaries."
@@ -868,8 +880,8 @@ def search_command(
         fixed_strings=fixed_strings,
         no_fixed_strings=no_fixed_strings,
         ignore_case=ignore_case,
-        invert_match=invert_match,
-        no_invert_match=no_invert_match,
+        invert_match=ctx.meta.get("search_invert_match", False),
+        no_invert_match=no_invert_match and not ctx.meta.get("search_invert_match", False),
         line_regexp=line_regexp,
         max_count=max_count,
         mmap=mmap,

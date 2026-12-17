@@ -13,7 +13,7 @@ from dataclasses import replace
 from typing import Any
 
 from tensor_grep.backends.base import BackendExecutionError, ComputeBackend
-from tensor_grep.core.config import SearchConfig
+from tensor_grep.core.config import SearchConfig, validate_max_count
 from tensor_grep.core.result import MatchLine, SearchResult
 from tensor_grep.io import reader_fallback as _reader_fallback
 
@@ -232,6 +232,7 @@ class CybertBackend(ComputeBackend):
     def search(
         self, file_path: str, pattern: str, config: SearchConfig | None = None
     ) -> SearchResult:
+        validate_max_count(config)
         _ = pattern
         lines = _read_cybert_lines(file_path)
         if not lines:
