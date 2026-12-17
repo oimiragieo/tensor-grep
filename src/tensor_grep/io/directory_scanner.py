@@ -78,7 +78,7 @@ DEFAULT_GITIGNORE_MAX_BYTES = 1024 * 1024  # 1 MiB is generous for a real .gitig
 _MAX_UNREADABLE_PATH_SAMPLE = 5
 
 
-_IGNORE_SOURCE_NAMES: tuple[str, ...] = (".ignore", ".gitignore", ".rgignore")
+_IGNORE_SOURCE_NAMES: tuple[str, ...] = (".gitignore", ".ignore", ".rgignore")
 _MAX_GLOB_BRACE_EXPANSIONS = 256
 _MAX_GLOB_BRACE_NESTING = 64
 
@@ -545,7 +545,7 @@ class DirectoryScanner:
         dir_specs: "dict[Path, list[GitIgnoreSpec]]",
     ) -> "list[tuple[Path, GitIgnoreSpec]]":
         # Collect loaded ignore specs shallow-first; within each directory, specs are ordered in
-        # ascending precedence (.ignore < .gitignore < .rgignore) so the last match wins.
+        # ascending precedence (.gitignore < .ignore < .rgignore) so the last match wins.
         chain: list[Path] = []
         directory = root_path
         while True:
@@ -775,7 +775,7 @@ class DirectoryScanner:
                 for expanded in _expand_glob_braces(raw_glob):
                     is_exclude = expanded.startswith("!")
                     body = expanded[1:] if is_exclude else expanded
-                    if body.startswith("!"):
+                    if body.startswith(("!", "#")):
                         body = "\\" + body
                     try:
                         pattern_obj = GitIgnoreSpecPattern(body)

@@ -19,6 +19,21 @@ from tensor_grep.io.directory_scanner import DirectoryScanner, format_scanner_in
 
 
 class TestCycle9RipgrepGlobs:
+    @pytest.mark.parametrize(
+        ("glob", "expected"),
+        [("#secret", {"#secret"}), ("!#secret", {"keep.txt"})],
+    )
+    def test_leading_hash_glob_is_literal(
+        self, tmp_path: Path, glob: str, expected: set[str]
+    ) -> None:
+        (tmp_path / "#secret").write_text("secret\n", encoding="utf-8")
+        (tmp_path / "keep.txt").write_text("keep\n", encoding="utf-8")
+
+        files = {
+            Path(p).name for p in DirectoryScanner(SearchConfig(glob=[glob])).walk(str(tmp_path))
+        }
+        assert files == expected
+
     def test_star_does_not_cross_directory_boundary(self, tmp_path: Path) -> None:
         (tmp_path / "cli" / "mcp").mkdir(parents=True)
         main_py = tmp_path / "cli" / "main.py"
@@ -236,14 +251,13 @@ class TestCycle9RipgrepGlobs:
 
 
 class TestCycle9IgnoreSourcesAndPrecedence:
-    def test_gitignore_overrides_ignore_reinclude(self, tmp_path: Path) -> None:
+    def test_ignore_reinclude_overrides_gitignore(self, tmp_path: Path) -> None:
         (tmp_path / ".ignore").write_text("!a.txt\n", encoding="utf-8")
         (tmp_path / ".gitignore").write_text("a.txt\n", encoding="utf-8")
         (tmp_path / "a.txt").write_text("a\n", encoding="utf-8")
-        (tmp_path / "keep.txt").write_text("keep\n", encoding="utf-8")
 
         files = {Path(p).name for p in DirectoryScanner(SearchConfig()).walk(str(tmp_path))}
-        assert files == {"keep.txt"}
+        assert files == {"a.txt"}
 
     @pytest.mark.parametrize("ignore_filename", [".ignore", ".rgignore"])
     def test_dot_ignore_and_rgignore_hide_matching_files(
@@ -264,7 +278,7 @@ class TestCycle9IgnoreSourcesAndPrecedence:
             (tmp_path / name).write_text("x\n", encoding="utf-8")
 
         default_files = {Path(p).name for p in DirectoryScanner(SearchConfig()).walk(str(tmp_path))}
-        assert default_files == {"b.txt", "d.txt", "e.txt"}
+        assert default_files == {"b.txt", "c.txt", "d.txt", "e.txt"}
 
         no_dot = {
             Path(p).name
