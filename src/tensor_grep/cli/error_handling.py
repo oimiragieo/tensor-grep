@@ -58,6 +58,7 @@ from tensor_grep.cli.runtime_paths import (
     translate_path_for_windows_binary as translate_path_for_windows_binary,
 )
 from tensor_grep.core.case_semantics import case_regex_flags
+from tensor_grep.core.result import split_source_lines
 from tensor_grep.io.project_markers import path_has_project_marker as _path_has_project_marker
 from tensor_grep.io.scan_limits import (
     BROAD_WORKSPACE_MARKED_ROOT_CHILD_THRESHOLD,
@@ -341,7 +342,7 @@ def _read_patterns_from_file_list(file_paths: list[str], *, json_mode: bool) -> 
     patterns: list[str] = []
     for file_path in file_paths:
         try:
-            content = Path(file_path).read_text(encoding="utf-8")
+            content = Path(file_path).read_bytes().decode("utf-8")
         except (OSError, UnicodeDecodeError) as exc:
             _exit_search_error(
                 "pattern_file_error",
@@ -350,7 +351,13 @@ def _read_patterns_from_file_list(file_paths: list[str], *, json_mode: bool) -> 
                 exit_code=2,
             )
             return []  # pragma: no cover -- _exit_search_error always calls sys.exit
-        patterns.extend(content.splitlines())
+        if content:
+            lines = split_source_lines(content)
+            if content.endswith("\n"):
+                patterns.extend(line.removesuffix("\r") for line in lines)
+            else:
+                patterns.extend(line.removesuffix("\r") for line in lines[:-1])
+                patterns.append(lines[-1])
     return patterns
 
 
