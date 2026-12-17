@@ -88,6 +88,43 @@ def _positive_int(value: Any) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
 
 
+def _strip_dot_slash(path_str: str) -> str:
+    while path_str.startswith("./"):
+        path_str = path_str[2:]
+    return path_str
+
+
+def _walk_extra_candidates(
+    base_path: Path,
+    file_path: Path,
+    relative_path: Path | None,
+    cwd: Path | None,
+) -> tuple[str, ...]:
+    extras: list[str] = []
+    if not base_path.is_absolute():
+        if base_path != Path("."):
+            rel_target = (base_path / relative_path) if relative_path is not None else base_path
+            rel_posix = _strip_dot_slash(rel_target.as_posix())
+            if rel_posix:
+                extras.append(rel_posix)
+        return tuple(extras)
+
+    if cwd is not None:
+        try:
+            cwd_rel = _strip_dot_slash(file_path.relative_to(cwd).as_posix())
+        except ValueError:
+            cwd_rel = ""
+        if cwd_rel:
+            extras.append(cwd_rel)
+    full_posix = file_path.as_posix()
+    if full_posix:
+        extras.append(full_posix)
+        stripped_root = full_posix.removeprefix("/")
+        if stripped_root and stripped_root != full_posix:
+            extras.append(stripped_root)
+    return tuple(extras)
+
+
 def _ignore_truncation_note(scanner: Any) -> str:
     cap = (
         _positive_int(getattr(scanner, "gitignore_max_bytes", None)) or DEFAULT_GITIGNORE_MAX_BYTES
@@ -468,13 +505,14 @@ class DirectoryScanner:
                     pass
 
         if len(raw) > self.gitignore_max_bytes:
+            overflow_byte = raw[self.gitignore_max_bytes : self.gitignore_max_bytes + 1]
             raw = raw[: self.gitignore_max_bytes]
             self.gitignore_truncated = True
             # Drop a dangling partial final line so a byte-boundary cut mid-pattern (e.g.
-            # "*.b") isn't fed to pathspec as a misleading glob.
-            last_newline = raw.rfind(b"\n")
-            if last_newline != -1:
-                raw = raw[:last_newline]
+            # "*.logger\n" cut to "*.log") isn't fed to pathspec as a misleading glob.
+            if not raw.endswith(b"\n") and overflow_byte != b"\n":
+                last_newline = raw.rfind(b"\n")
+                raw = raw[:last_newline] if last_newline != -1 else b""
 
         return raw.decode("utf-8", errors="replace").splitlines()
 
@@ -608,8 +646,13 @@ class DirectoryScanner:
         if not base_path.exists():
             return
 
+        try:
+            cwd: Path | None = Path.cwd()
+        except OSError:
+            cwd = None
+
         if base_path.is_file():
-            extra_candidates = (base_path.as_posix(),) if not base_path.is_absolute() else ()
+            extra_candidates = _walk_extra_candidates(base_path, base_path, None, cwd)
             if self._should_include_file(
                 base_path, Path(base_path.name), extra_candidates=extra_candidates
             ):
@@ -620,7 +663,6 @@ class DirectoryScanner:
         # exported by rust_core; see HAS_RUST_SCANNER above).
         max_depth = self.config.max_depth
         base_depth = len(base_path.parts)
-        has_rel_prefix = not base_path.is_absolute() and base_path != Path(".")
         # Nested-ignore support: cache each directory's ignore specs as os.walk descends, then
         # test paths against the full ancestor chain so nested ignore files are honored too.
         dir_specs: dict[Path, list[GitIgnoreSpec]] = {base_path: self._load_ignore_spec(base_path)}
@@ -704,9 +746,7 @@ class DirectoryScanner:
                 relative_path = Path(_relative_posix(file_path))
                 if spec_stack and self._path_ignored_by_stack(file_path, False, spec_stack):
                     continue
-                extra_candidates = (
-                    ((base_path / relative_path).as_posix(),) if has_rel_prefix else ()
-                )
+                extra_candidates = _walk_extra_candidates(base_path, file_path, relative_path, cwd)
                 if self._should_include_file(
                     file_path, relative_path, extra_candidates=extra_candidates
                 ):
@@ -765,17 +805,17 @@ class DirectoryScanner:
             matched_glob: bool | None = None
             candidates: list[str] = []
             if relative_path is not None:
-                rel_posix = relative_path.as_posix().lstrip("./")
+                rel_posix = _strip_dot_slash(relative_path.as_posix())
                 if rel_posix:
                     candidates.append(rel_posix)
             elif not file_path.is_absolute():
-                rel_posix = file_path.as_posix().lstrip("./")
+                rel_posix = _strip_dot_slash(file_path.as_posix())
                 if rel_posix:
                     candidates.append(rel_posix)
             elif file_path.name:
                 candidates.append(file_path.name)
             for extra in extra_candidates:
-                cleaned = extra.lstrip("./")
+                cleaned = _strip_dot_slash(extra)
                 if cleaned and cleaned not in candidates:
                     candidates.append(cleaned)
 

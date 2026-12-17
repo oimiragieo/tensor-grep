@@ -168,8 +168,66 @@ class TestCycle9RipgrepGlobs:
         ]
         assert single_file_match == ["src/tensor_grep/cli/main.py"]
 
+        abs_root_match = [
+            Path(p).relative_to(tmp_path).as_posix()
+            for p in DirectoryScanner(SearchConfig(glob=["src/tensor_grep/cli/*.py"])).walk(
+                str(tmp_path / "src" / "tensor_grep")
+            )
+        ]
+        assert abs_root_match == ["src/tensor_grep/cli/main.py"]
+
+        abs_single_file_match = [
+            Path(p).relative_to(tmp_path).as_posix()
+            for p in DirectoryScanner(SearchConfig(glob=["src/tensor_grep/cli/*.py"])).walk(
+                str(tmp_path / "src" / "tensor_grep" / "cli" / "main.py")
+            )
+        ]
+        assert abs_single_file_match == ["src/tensor_grep/cli/main.py"]
+
+        abs_full_pattern = (tmp_path / "src" / "tensor_grep" / "cli" / "*.py").as_posix()
+        monkeypatch.chdir(tmp_path.parent)
+        abs_full_root_match = [
+            Path(p).relative_to(tmp_path).as_posix()
+            for p in DirectoryScanner(SearchConfig(glob=[abs_full_pattern])).walk(
+                str(tmp_path / "src" / "tensor_grep")
+            )
+        ]
+        assert abs_full_root_match == ["src/tensor_grep/cli/main.py"]
+
+        abs_full_single_match = [
+            Path(p).relative_to(tmp_path).as_posix()
+            for p in DirectoryScanner(SearchConfig(glob=[abs_full_pattern])).walk(
+                str(tmp_path / "src" / "tensor_grep" / "cli" / "main.py")
+            )
+        ]
+        assert abs_full_single_match == ["src/tensor_grep/cli/main.py"]
+
         with pytest.raises(ConfigurationError):
             list(DirectoryScanner(SearchConfig(max_depth=-1)).walk("src/tensor_grep"))
+
+    def test_dotfile_globs_preserve_leading_dot(self, tmp_path: Path) -> None:
+        (tmp_path / ".hidden").mkdir()
+        (tmp_path / ".env").write_text("SECRET=1\n", encoding="utf-8")
+        (tmp_path / ".hidden" / ".keep").write_text("ok\n", encoding="utf-8")
+        (tmp_path / "env").write_text("plain\n", encoding="utf-8")
+
+        dot_env = {
+            Path(p).relative_to(tmp_path).as_posix()
+            for p in DirectoryScanner(SearchConfig(hidden=True, glob=[".env"])).walk(str(tmp_path))
+        }
+        assert dot_env == {".env"}
+
+        hidden_keep = {
+            Path(p).relative_to(tmp_path).as_posix()
+            for p in DirectoryScanner(SearchConfig(hidden=True, glob=[".hidden/.keep"])).walk(
+                str(tmp_path)
+            )
+        }
+        assert hidden_keep == {".hidden/.keep"}
+
+        scanner = DirectoryScanner(SearchConfig(hidden=True, glob=[".env"]))
+        assert scanner._should_include_file(tmp_path / ".env", Path("./.env")) is True
+        assert scanner._should_include_file(tmp_path / "env", Path("./env")) is False
 
 
 class TestCycle9IgnoreSourcesAndPrecedence:
@@ -215,17 +273,29 @@ class TestCycle9IgnoreSourcesAndPrecedence:
             assert all_files == {"a.txt", "b.txt", "c.txt", "d.txt", "e.txt"}
 
     @pytest.mark.parametrize("ignore_filename", [".gitignore", ".ignore", ".rgignore"])
-    def test_byte_cap_applies_to_all_ignore_sources(
+    def test_byte_cap_applies_to_all_ignore_sources_and_drops_partial_final_line(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ignore_filename: str
     ) -> None:
-        (tmp_path / ignore_filename).write_text("*.log\n*.tmp\n", encoding="utf-8")
+        # 5-byte cap cuts "*.logger\n" down to "*.log" without a newline: must drop the
+        # incomplete fragment instead of matching "*.log".
+        (tmp_path / ignore_filename).write_text("*.logger\n", encoding="utf-8")
+        (tmp_path / "app.log").write_text("needle\n", encoding="utf-8")
         (tmp_path / "keep.py").write_text("needle\n", encoding="utf-8")
         monkeypatch.setenv("TG_GITIGNORE_MAX_BYTES", "5")
 
         scanner = DirectoryScanner(SearchConfig())
-        files = list(scanner.walk(str(tmp_path)))
-        assert any(Path(p).name == "keep.py" for p in files)
+        names = {Path(p).name for p in scanner.walk(str(tmp_path))}
+        assert names == {"app.log", "keep.py"}
         assert scanner.gitignore_truncated is True
+
+        # When a complete line precedes the truncated final line, only the complete line applies.
+        (tmp_path / ignore_filename).write_text("drop.txt\n*.logger\n", encoding="utf-8")
+        (tmp_path / "drop.txt").write_text("needle\n", encoding="utf-8")
+        monkeypatch.setenv("TG_GITIGNORE_MAX_BYTES", "14")
+        scanner_two = DirectoryScanner(SearchConfig())
+        names_two = {Path(p).name for p in scanner_two.walk(str(tmp_path))}
+        assert names_two == {"app.log", "keep.py"}
+        assert scanner_two.gitignore_truncated is True
 
 
 class TestCycle9IgnoreTruncationCompleteness:
