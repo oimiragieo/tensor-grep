@@ -62,7 +62,7 @@ from tensor_grep.cli.runtime_paths import (
 )
 from tensor_grep.core import retrieval_symbols
 from tensor_grep.core.reranker import route_labels, select_deduplicated_find_matches
-from tensor_grep.core.retrieval_chunker import MAX_CHUNKS
+from tensor_grep.core.retrieval_chunker import MAX_CHUNKS, split_physical_lines
 from tensor_grep.io.scan_limits import (
     BROAD_WORKSPACE_MARKED_ROOT_CHILD_THRESHOLD,
     BROAD_WORKSPACE_PROJECT_CHILD_THRESHOLD,
@@ -481,7 +481,7 @@ def _find_representative_line(chunk: Chunk, query_terms: set[str]) -> tuple[int,
     """
     from tensor_grep.core.retrieval_lexical import split_terms
 
-    lines = chunk.text.splitlines()
+    lines = split_physical_lines(chunk.text)
     if not lines:
         return chunk.start_line, ""
 
