@@ -92,6 +92,68 @@ def test_c9_08_occurrence_counting_delegates_to_rg_or_fails_closed(
 
 
 @pytest.mark.parametrize(
+    ("config_kwargs", "pattern", "expected_texts", "expected_paths"),
+    [
+        ({"files_with_matches": True}, "foo", [], True),
+        ({"files_without_match": True}, "bar", [], True),
+        ({"only_matching": True}, "foo", ["foo", "foo", "foo"], False),
+    ],
+)
+def test_c9_08_output_modes_delegate_with_correct_results_or_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    config_kwargs: dict[str, bool],
+    pattern: str,
+    expected_texts: list[str],
+    expected_paths: bool,
+) -> None:
+    sample = tmp_path / "sample.txt"
+    sample.write_bytes(b"foo x foo\nfoo y\n")
+    cfg = SearchConfig(**config_kwargs)
+
+    if resolve_ripgrep_binary() is not None:
+        res = RustCoreBackend().search(str(sample), pattern, cfg)
+        assert res.routing_backend == "RipgrepBackend"
+        assert res.fallback_reason is not None
+        assert [match.text for match in res.matches] == expected_texts
+        if expected_paths:
+            assert res.matched_file_paths == [str(sample)]
+            assert res.total_matches == 1
+        else:
+            assert res.total_matches == 3
+        if config_kwargs.get("files_without_match"):
+            matched = RustCoreBackend().search(str(sample), "foo", cfg)
+            assert matched.matched_file_paths == []
+            assert matched.total_matches == 0
+
+    monkeypatch.setattr(RipgrepBackend, "_get_binary_name", lambda _self: None)
+    with pytest.raises(BackendExecutionError, match="refusing unchecked native fallback"):
+        RustCoreBackend().search(str(sample), pattern, cfg)
+
+
+@pytest.mark.parametrize(
+    ("config_kwargs", "expected_texts", "expected_count"),
+    [
+        ({"invert_match": True}, ["bar"], 1),
+        ({"count": True}, [], 2),
+    ],
+)
+def test_c9_08_native_output_modes_alone_keep_their_results(
+    tmp_path: Path,
+    config_kwargs: dict[str, bool],
+    expected_texts: list[str],
+    expected_count: int,
+) -> None:
+    sample = tmp_path / "sample.txt"
+    sample.write_bytes(b"foo\nbar\nfoo\n")
+
+    res = RustCoreBackend().search(str(sample), "foo", SearchConfig(**config_kwargs))
+    assert res.routing_backend == "RustCoreBackend"
+    assert [match.text for match in res.matches] == expected_texts
+    assert res.total_matches == expected_count
+
+
+@pytest.mark.parametrize(
     ("pattern", "config_kwargs"),
     [
         (r"foo\S", {"smart_case": True}),

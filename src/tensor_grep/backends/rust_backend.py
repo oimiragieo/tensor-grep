@@ -117,6 +117,12 @@ def _native_unsupported_reason(
         return None
     if _is_occurrence_count_mode(config):
         return "occurrence counting (--count-matches / -c -o)"
+    if config.files_with_matches:
+        return "files with matches (-l)"
+    if config.files_without_match:
+        return "files without match (-L)"
+    if config.only_matching:
+        return "only matching (-o)"
     if config.context or config.before_context or config.after_context:
         return "context lines (-A/-B/-C)"
     if (

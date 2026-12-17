@@ -231,7 +231,7 @@ class RipgrepBackend(ComputeBackend):
             )
         if config and (config.count or config.count_matches):
             return self._search_counts(file_path=file_path, pattern=pattern, config=config)
-        if config and config.files_with_matches:
+        if config and (config.files_with_matches or config.files_without_match):
             return self._search_files_with_matches(
                 file_path=file_path, pattern=pattern, config=config
             )
@@ -576,6 +576,9 @@ class RipgrepBackend(ComputeBackend):
     def _search_files_with_matches(
         self, file_path: str | list[str], pattern: str, config: SearchConfig
     ) -> SearchResult:
+        routing_reason = (
+            "rg_files_without_match" if config.files_without_match else "rg_files_with_matches"
+        )
         cmd = self._build_cmd(file_path=file_path, pattern=pattern, config=config, json_mode=False)
         try:
             result = run_subprocess(
@@ -606,7 +609,7 @@ class RipgrepBackend(ComputeBackend):
                 total_files=len(matched_file_paths),
                 total_matches=len(matched_file_paths),
                 routing_backend="RipgrepBackend",
-                routing_reason="rg_files_with_matches",
+                routing_reason=routing_reason,
                 routing_distributed=False,
                 routing_worker_count=1,
             )
@@ -631,8 +634,9 @@ class RipgrepBackend(ComputeBackend):
                 if not partial_stdout.endswith(separator.decode("ascii")):
                     complete = complete[:-1]
                 matched_file_paths = [path for path in complete if path]
+            mode = "files-without-match" if config.files_without_match else "files-with-matches"
             reason = (
-                "rg files-with-matches search timed out; returning the partial file list. Scope "
+                f"rg {mode} search timed out; returning the partial file list. Scope "
                 "the search to a smaller path (e.g. `tg search PATTERN src/`) or raise "
                 "TG_RG_TIMEOUT_SECONDS."
             )
@@ -644,7 +648,7 @@ class RipgrepBackend(ComputeBackend):
                 total_files=len(matched_file_paths),
                 total_matches=len(matched_file_paths),
                 routing_backend="RipgrepBackend",
-                routing_reason="rg_files_with_matches",
+                routing_reason=routing_reason,
                 routing_distributed=False,
                 routing_worker_count=1,
                 result_incomplete=True,
