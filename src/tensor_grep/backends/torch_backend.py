@@ -5,7 +5,7 @@ from typing import Any
 from tensor_grep.backends.base import BackendExecutionError, ComputeBackend
 from tensor_grep.backends.unicode_fold import ascii_fold_exact, delegate_to_rg
 from tensor_grep.core.case_semantics import effective_ignore_case
-from tensor_grep.core.config import SearchConfig
+from tensor_grep.core.config import SearchConfig, validate_max_count
 from tensor_grep.core.hardware.device_detect import DeviceDetector
 from tensor_grep.core.result import MatchLine, SearchResult, split_source_lines
 
@@ -169,6 +169,7 @@ class TorchBackend(ComputeBackend):
     def search(
         self, file_path: str, pattern: str, config: SearchConfig | None = None
     ) -> SearchResult:
+        validate_max_count(config)
         if not self.is_available():
             raise BackendExecutionError("TorchBackend requires CUDA-enabled PyTorch.")
 

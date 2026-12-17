@@ -1464,15 +1464,67 @@ def test_bootstrap_negative_max_count_json_uses_configuration_error(
 
 
 @pytest.mark.parametrize(
+    ("limit_args", "label"),
+    [
+        ([short, "-1"], label)
+        for short, label in (
+            ("-d", "-d/--max-depth"),
+            ("-C", "-C/--context"),
+            ("-B", "-B/--before-context"),
+            ("-A", "-A/--after-context"),
+            ("-M", "-M/--max-columns"),
+            ("-j", "-j/--threads"),
+        )
+    ]
+    + [
+        ([long + "=-1"], label)
+        for long, label in (
+            ("--max-depth", "-d/--max-depth"),
+            ("--maxdepth", "-d/--max-depth"),
+            ("--context", "-C/--context"),
+            ("--before-context", "-B/--before-context"),
+            ("--after-context", "-A/--after-context"),
+            ("--max-columns", "-M/--max-columns"),
+            ("--threads", "-j/--threads"),
+        )
+    ],
+)
+def test_bootstrap_negative_numeric_limits_use_python_json_error(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    limit_args: list[str],
+    label: str,
+) -> None:
+    target = tmp_path / "sample.txt"
+    target.write_text("tg\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["tg", "search", "--json", *limit_args, "tg", str(target)])
+    monkeypatch.setattr(bootstrap, "resolve_native_tg_binary", lambda: "tg.exe")
+    monkeypatch.setattr(cli_main, "resolve_native_tg_binary", lambda: None)
+    monkeypatch.setattr(
+        bootstrap,
+        "_run_native_tg_search",
+        lambda *_: pytest.fail("negative limit reached native tg"),
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        bootstrap.main_entry()
+    captured = capsys.readouterr()
+    assert excinfo.value.code == 2, captured
+    assert captured.err == ""
+    assert '"error": "configuration_error"' in captured.out
+    assert f"{label} must not be negative" in captured.out
+
+
+@pytest.mark.parametrize(
     "search_args",
     [["--json", "-m", "1", "tg"], ["--json", "--", "-m", "-1"], ["--json", "-e", "-m", "-1"]],
 )
 def test_negative_max_count_guard_ignores_nonnegative_and_nonoption_values(
     search_args: list[str],
 ) -> None:
-    from tensor_grep.cli.bootstrap_search_guards import has_negative_max_count
+    from tensor_grep.cli.bootstrap_search_guards import has_negative_numeric_limit
 
-    assert not has_negative_max_count(search_args)
+    assert not has_negative_numeric_limit(search_args)
 
 
 def _native_tg_binary_for_lock_test() -> str | None:

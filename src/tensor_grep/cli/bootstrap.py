@@ -1385,11 +1385,11 @@ def main_entry() -> None:
     search_args = _normalize_search_invocation(argv)
     if search_args is not None:
         from tensor_grep.cli.bootstrap_search_guards import (
-            has_negative_max_count,
+            has_negative_numeric_limit,
             scope_note_applies,
         )
 
-        if has_negative_max_count(search_args):
+        if has_negative_numeric_limit(search_args):
             _run_full_cli()
             return
 

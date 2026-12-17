@@ -10,10 +10,15 @@ from types import ModuleType
 import pytest
 from typer.testing import CliRunner
 
+from tensor_grep.backends.ast_backend import AstBackend
+from tensor_grep.backends.ast_wrapper_backend import AstGrepWrapperBackend
 from tensor_grep.backends.base import BackendExecutionError
 from tensor_grep.backends.cpu_backend import CPUBackend
+from tensor_grep.backends.cudf_backend import CuDFBackend
 from tensor_grep.backends.ripgrep_backend import RipgrepBackend
+from tensor_grep.backends.rust_backend import RustCoreBackend
 from tensor_grep.backends.stringzilla_backend import StringZillaBackend
+from tensor_grep.backends.torch_backend import TorchBackend
 from tensor_grep.cli import main as cli_main
 from tensor_grep.cli.main import app
 from tensor_grep.core.config import SearchConfig
@@ -96,6 +101,32 @@ def test_ltl_occurrence_count_cli_refuses_cleanly(
     assert payload["error"] == "configuration_error"
     assert "--ltl" in payload["detail"]
     assert "occurrence count" in payload["detail"]
+
+
+def test_ltl_invert_match_refuses_pipeline_backend_and_cli(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    target = tmp_path / "sample.txt"
+    target.write_text("alpha\nbeta\nother\n", encoding="utf-8")
+    config = SearchConfig(query_pattern="alpha -> eventually beta", ltl=True, invert_match=True)
+    with pytest.raises(ConfigurationError, match=r"--ltl.*invert"):
+        Pipeline(config=config)
+    with pytest.raises(ConfigurationError, match=r"--ltl.*invert"):
+        CPUBackend().search(str(target), config.query_pattern or "", config)
+    with pytest.raises(ConfigurationError, match=r"--ltl.*invert"):
+        CPUBackend()._search_ltl(target, config.query_pattern or "", config)
+    with pytest.raises(ConfigurationError, match=r"--ltl.*invert"):
+        CPUBackend().search(
+            str(target),
+            config.query_pattern or "",
+            SearchConfig(ltl=True, invert_match=True, count_matches=True),
+        )
+    monkeypatch.setattr(cli_main, "resolve_native_tg_binary", lambda: None)
+    result = CliRunner().invoke(
+        app, ["search", "--json", "--ltl", "-v", "--count", config.query_pattern, str(target)]
+    )
+    assert result.exit_code == 2, result.output
+    assert json.loads(result.stdout)["error"] == "configuration_error"
 
 
 @pytest.mark.parametrize(
@@ -417,39 +448,49 @@ def test_c9_10_cli_accepts_max_columns_zero_positive_control(
         {"max_count": -1, "fixed_strings": True},
     ],
 )
-def test_c9_10_cpu_backend_negative_max_count_returns_zero_matches(
+def test_c9_10_cpu_backend_negative_max_count_raises(
     tmp_path: Path, config_kwargs: dict[str, object]
 ) -> None:
     target = tmp_path / "sample.txt"
     target.write_text("alpha\nbeta\nalpha\nbeta\n", encoding="utf-8")
     pattern = "alpha -> eventually beta" if config_kwargs.get("ltl") else "alpha"
 
-    res = CPUBackend().search(
-        str(target),
-        pattern,
-        config=SearchConfig(**config_kwargs),  # type: ignore[arg-type]
-    )
-    assert res.total_matches == 0
-    assert res.matches == []
+    with pytest.raises(ConfigurationError, match="max_count"):
+        CPUBackend().search(
+            str(target),
+            pattern,
+            config=SearchConfig(**config_kwargs),  # type: ignore[arg-type]
+        )
 
 
-def test_c9_10_stringzilla_negative_max_count_returns_zero_matches(
+def test_c9_10_stringzilla_negative_max_count_raises(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     target = tmp_path / "sample.txt"
     target.write_text("alpha\nalpha\nalpha\n", encoding="utf-8")
 
     # Indexed path (len >= 3)
-    res_indexed = StringZillaBackend().search(
-        str(target), "alpha", config=SearchConfig(fixed_strings=True, max_count=-1)
-    )
-    assert res_indexed.total_matches == 0
-    assert res_indexed.matches == []
+    with pytest.raises(ConfigurationError, match="max_count"):
+        StringZillaBackend().search(
+            str(target), "alpha", config=SearchConfig(fixed_strings=True, max_count=-1)
+        )
 
     # Non-indexed path
     monkeypatch.setenv("TENSOR_GREP_STRING_INDEX", "0")
-    res_plain = StringZillaBackend().search(
-        str(target), "alpha", config=SearchConfig(fixed_strings=True, max_count=-1)
-    )
-    assert res_plain.total_matches == 0
-    assert res_plain.matches == []
+    with pytest.raises(ConfigurationError, match="max_count"):
+        StringZillaBackend().search(
+            str(target), "alpha", config=SearchConfig(fixed_strings=True, max_count=-1)
+        )
+
+
+@pytest.mark.parametrize(
+    "backend_type",
+    [RustCoreBackend, AstBackend, AstGrepWrapperBackend, CuDFBackend, TorchBackend],
+)
+def test_other_direct_backends_reject_negative_max_count(
+    backend_type: type, tmp_path: Path
+) -> None:
+    target = tmp_path / "sample.txt"
+    target.write_text("alpha\n", encoding="utf-8")
+    with pytest.raises(ConfigurationError, match="max_count"):
+        backend_type().search(str(target), "alpha", SearchConfig(max_count=-1))

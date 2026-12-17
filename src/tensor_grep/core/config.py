@@ -2,6 +2,15 @@ import os
 from dataclasses import dataclass
 
 
+class ConfigurationError(RuntimeError):
+    """Raised when explicit user routing intent cannot be satisfied."""
+
+
+def validate_max_count(config: "SearchConfig | None") -> None:
+    if config is not None and config.max_count is not None and config.max_count < 0:
+        raise ConfigurationError(f"max_count must not be negative (got {config.max_count}).")
+
+
 def configured_positive_int(env_var: str, default: int) -> int:
     raw_value = os.environ.get(env_var)
     if raw_value is None:

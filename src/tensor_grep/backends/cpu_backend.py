@@ -24,7 +24,13 @@ from tensor_grep.backends.cache_identity import (
 from tensor_grep.backends.unicode_fold import ascii_fold_exact, delegate_to_rg
 from tensor_grep.cli.subprocess_policy import configured_ripgrep_timeout_seconds
 from tensor_grep.core.case_semantics import effective_ignore_case
-from tensor_grep.core.config import SearchConfig, configured_positive_int, is_occurrence_count_mode
+from tensor_grep.core.config import (
+    ConfigurationError,
+    SearchConfig,
+    configured_positive_int,
+    is_occurrence_count_mode,
+    validate_max_count,
+)
 from tensor_grep.core.result import (
     MatchLine,
     SearchResult,
@@ -519,6 +525,10 @@ class CPUBackend(ComputeBackend):
             from tensor_grep.core.config import SearchConfig
 
             config = SearchConfig()
+
+        validate_max_count(config)
+        if config.ltl and config.invert_match:
+            raise ConfigurationError("--ltl cannot be combined with --invert-match (-v).")
 
         if is_occurrence_count_mode(config):
             raise BackendExecutionError(
@@ -1231,6 +1241,8 @@ class CPUBackend(ComputeBackend):
         return re.compile(left_expr, flags), re.compile(right_expr, flags)
 
     def _search_ltl(self, path: Path, pattern: str, config: SearchConfig) -> SearchResult:
+        if config.invert_match:
+            raise ConfigurationError("--ltl cannot be combined with --invert-match (-v).")
         flags = 0
         if effective_ignore_case(config, pattern):
             flags |= re.IGNORECASE

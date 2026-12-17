@@ -11,7 +11,7 @@ from tensor_grep.backends.base import (
 )
 from tensor_grep.backends.cpu_backend import InvalidRegexError
 from tensor_grep.core.case_semantics import effective_ignore_case
-from tensor_grep.core.config import SearchConfig
+from tensor_grep.core.config import SearchConfig, validate_max_count
 from tensor_grep.core.result import MatchLine, SearchResult, strip_line_terminator
 from tensor_grep.core.subprocess_decoding import decode_diagnostic_output
 
@@ -272,6 +272,7 @@ class RustCoreBackend(ComputeBackend):
     def search(
         self, file_path: str, pattern: str, config: SearchConfig | None = None
     ) -> SearchResult:
+        validate_max_count(config)
         if not self.inner:
             # audit #14: is_available() (HAVE_RUST) gates pipeline selection of this backend,
             # so this is normally unreachable -- but a direct caller that skips the

@@ -14,7 +14,12 @@ from tensor_grep.backends.cache_identity import (
 from tensor_grep.backends.cpu_backend import _open_search_file
 from tensor_grep.backends.unicode_fold import ascii_fold_exact, delegate_to_rg
 from tensor_grep.core.case_semantics import effective_ignore_case
-from tensor_grep.core.config import SearchConfig, configured_positive_int, is_occurrence_count_mode
+from tensor_grep.core.config import (
+    SearchConfig,
+    configured_positive_int,
+    is_occurrence_count_mode,
+    validate_max_count,
+)
 from tensor_grep.core.result import MatchLine, SearchResult, split_source_lines
 
 _STRING_INDEX_CACHE_MAX_ENTRIES_ENV = "TENSOR_GREP_STRING_INDEX_CACHE_MAX_ENTRIES"
@@ -476,6 +481,7 @@ class StringZillaBackend(ComputeBackend):
     def search(
         self, file_path: str, pattern: str, config: SearchConfig | None = None
     ) -> SearchResult:
+        validate_max_count(config)
         # audit D3: removed the outer `try/except Exception: raise e` wrapper — it only
         # obscured the original traceback without providing any fallback behaviour.
         # audit #10: replaced with a wrap that converts a native StringZilla fault (or any
