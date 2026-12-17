@@ -35,7 +35,7 @@ impl Sink for StructuredCollectSink<'_> {
         let line_number = mat.line_number();
         let trimmed_line = strip_native_line_terminator_for_config(self.config, mat.bytes());
         if self.config.only_matching && !self.config.invert_match {
-            let mut found_any = false;
+            let start_len = self.matches.len();
             if let Some(replacement) = self.config.replace.as_deref() {
                 if std::str::from_utf8(trimmed_line).is_ok() {
                     let mut caps = self
@@ -44,7 +44,6 @@ impl Sink for StructuredCollectSink<'_> {
                         .map_err(|err| io::Error::other(err.to_string()))?;
                     self.matcher
                         .captures_iter(trimmed_line, &mut caps, |caps| {
-                            found_any = true;
                             let mut dst = Vec::new();
                             caps.interpolate(
                                 |name| self.matcher.capture_index(name),
@@ -68,7 +67,6 @@ impl Sink for StructuredCollectSink<'_> {
                 } else {
                     self.matcher
                         .find_iter(trimmed_line, |m| {
-                            found_any = true;
                             self.matches.push(NativeSearchMatch {
                                 path: self.path.clone(),
                                 line_number,
@@ -84,7 +82,6 @@ impl Sink for StructuredCollectSink<'_> {
             } else {
                 self.matcher
                     .find_iter(trimmed_line, |m| {
-                        found_any = true;
                         self.matches.push(NativeSearchMatch {
                             path: self.path.clone(),
                             line_number,
@@ -97,8 +94,14 @@ impl Sink for StructuredCollectSink<'_> {
                     })
                     .map_err(|err| io::Error::other(err.to_string()))?;
             }
-            if found_any {
-                self.match_count = self.match_count.saturating_add(1);
+            let emitted_spans = self.matches.len().saturating_sub(start_len);
+            if emitted_spans > 0 {
+                let delta = if self.config.count_only_occurrences {
+                    emitted_spans
+                } else {
+                    1
+                };
+                self.match_count = self.match_count.saturating_add(delta);
             }
         } else {
             let rendered_bytes = render_native_matched_line_bytes_with_matcher(
@@ -218,6 +221,22 @@ pub(super) fn search_file_count_with_searcher(
     )
 }
 
+fn count_line_occurrences(
+    config: &NativeSearchConfig,
+    matcher: &RegexMatcher,
+    line: &[u8],
+) -> io::Result<usize> {
+    let trimmed_line = strip_native_line_terminator_for_config(config, line);
+    let mut occurrences = 0usize;
+    matcher
+        .find_iter(trimmed_line, |_| {
+            occurrences = occurrences.saturating_add(1);
+            true
+        })
+        .map_err(|err| io::Error::other(err.to_string()))?;
+    Ok(occurrences)
+}
+
 pub(super) fn search_file_count_with_config_and_searcher(
     config: &NativeSearchConfig,
     matcher: &RegexMatcher,
@@ -225,8 +244,14 @@ pub(super) fn search_file_count_with_config_and_searcher(
     searcher: &mut Searcher,
 ) -> Result<FileSearchResult> {
     let mut match_count = 0usize;
-    let mut sink = BinaryAwareSink::new(Bytes(|_, _| {
-        match_count = match_count.saturating_add(1);
+    let count_occurrences = config.only_matching && !config.invert_match;
+    let mut sink = BinaryAwareSink::new(Bytes(|_, line| {
+        let delta = if count_occurrences {
+            count_line_occurrences(config, matcher, line)?
+        } else {
+            1
+        };
+        match_count = match_count.saturating_add(delta);
         Ok(true)
     }));
     search_opened_path(
@@ -350,7 +375,8 @@ pub(super) fn emit_json_matches(config: &NativeSearchConfig, stats: &SearchStats
         if matched.is_context {
             continue;
         }
-        if matched.line_number.is_some()
+        if !config.count_only_occurrences
+            && matched.line_number.is_some()
             && !seen_lines_by_file.insert((matched.path.as_path(), matched.line_number))
         {
             continue;
@@ -601,8 +627,14 @@ pub(super) fn search_stdin_reader<R: io::Read>(
     if config.count {
         let mut searcher = build_searcher(config, true);
         let mut match_count = 0usize;
-        let mut sink = BinaryAwareSink::new(Bytes(|_, _| {
-            match_count = match_count.saturating_add(1);
+        let count_occurrences = config.only_matching && !config.invert_match;
+        let mut sink = BinaryAwareSink::new(Bytes(|_, line| {
+            let delta = if count_occurrences {
+                count_line_occurrences(config, matcher, line)?
+            } else {
+                1
+            };
+            match_count = match_count.saturating_add(delta);
             Ok(true)
         }));
         searcher

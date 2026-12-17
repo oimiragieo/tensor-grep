@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import inspect
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 from urllib.parse import unquote, urlparse
 
 from tensor_grep.cli import repo_map as _repo_map
 from tensor_grep.cli.lsp_session import proof_request as _proof_request
+
+_SUPPORTED_POSITION_ENCODINGS = frozenset({"utf-16", "utf-8", "utf-32"})
+_LSP_EOL_RE = re.compile(r"\r\n|\r|\n")
 
 
 def _normalize_semantic_provider(provider: str) -> str:
@@ -94,15 +98,200 @@ def _lsp_symbol_kind_name(value: object) -> str:
     return "symbol"
 
 
-def _symbol_character_in_file(path: _repo_map.Path, line_number: int, symbol: str) -> int:
+def _fallback_split_lsp_lines(text: str) -> list[str]:
+    return _LSP_EOL_RE.split(text)
+
+
+def _fallback_provider_position_encoding(client: Any) -> str | None:
+    raw_encoding = getattr(client, "position_encoding", None)
+    if raw_encoding is not None:
+        if not isinstance(raw_encoding, str):
+            return None
+        normalized = raw_encoding.strip().lower()
+        return normalized if normalized in _SUPPORTED_POSITION_ENCODINGS else None
+    capabilities = getattr(client, "capabilities", None)
+    if isinstance(capabilities, Mapping) and "positionEncoding" in capabilities:
+        raw_cap = capabilities.get("positionEncoding")
+        if raw_cap is None or (isinstance(raw_cap, str) and not raw_cap.strip()):
+            return "utf-16"
+        if not isinstance(raw_cap, str):
+            return None
+        normalized = raw_cap.strip().lower()
+        return normalized if normalized in _SUPPORTED_POSITION_ENCODINGS else None
+    return "utf-16"
+
+
+def _fallback_codepoint_to_col(encoding: str, line_text: str, cp_col: int) -> int:
+    if encoding == "utf-16":
+        return sum(2 if ord(ch) > 0xFFFF else 1 for ch in line_text[:cp_col])
+    if encoding == "utf-8":
+        return len(line_text[:cp_col].encode("utf-8"))
+    return cp_col
+
+
+def _fallback_mask_strings_and_comments(line_text: str) -> str:
+    out = list(line_text)
+    n = len(line_text)
+    i = 0
+    while i < n:
+        ch = line_text[i]
+        if ch == "/" and i + 1 < n and line_text[i + 1] == "/":
+            for k in range(i, n):
+                out[k] = " "
+            break
+        if ch == "/" and i + 1 < n and line_text[i + 1] == "*":
+            end = line_text.find("*/", i + 2)
+            stop = n if end == -1 else end + 2
+            for k in range(i, stop):
+                out[k] = " "
+            i = stop
+            continue
+        if (
+            ch == "#"
+            and (i == 0 or line_text[i - 1].isspace())
+            and not line_text.startswith(
+                ("#[", "#![", "#include", "#define", "#pragma", "#if", "#elif", "#else", "#endif"),
+                i,
+            )
+        ):
+            for k in range(i, n):
+                out[k] = " "
+            break
+        if ch in ('"', "`"):
+            out[i] = " "
+            i += 1
+            while i < n:
+                cur = line_text[i]
+                out[i] = " "
+                if cur == "\\":
+                    i += 1
+                    if i < n:
+                        out[i] = " "
+                        i += 1
+                    continue
+                i += 1
+                if cur == ch:
+                    break
+            continue
+        if ch == "'":
+            j = i + 1
+            closed = False
+            while j < n:
+                cur = line_text[j]
+                if cur == "\\":
+                    j += 2
+                    continue
+                if cur == "'":
+                    closed = True
+                    j += 1
+                    break
+                j += 1
+            if closed:
+                for k in range(i, j):
+                    out[k] = " "
+                i = j
+                continue
+        i += 1
+    return "".join(out)
+
+
+def _fallback_find_definition_name_span(line_text: str, name: str) -> tuple[int, int] | None:
+    masked = _fallback_mask_strings_and_comments(line_text)
+    escaped = re.escape(name)
+    keyword_pattern = (
+        rf"\b(?:async\s+def|def|class|function\s*\*?|const|let|var|fn|struct|enum|trait|type|"
+        rf"func(?:\s*\([^)]*\))?|interface|mod|namespace|protocol|actor|val|fun|record)\s+"
+        rf"({escaped})(?![\w$])"
+    )
+    typed_pattern = (
+        rf"(?:^|[;{{}}])\s*(?:(?:public|private|protected|internal|static|final|abstract|"
+        rf"override|virtual|async|inline|extern|export|pub(?:\([^)]*\))?)\s+)*"
+        rf"[A-Za-z_][\w<>\[\],.*&\s]*?\s+({escaped})\s*(?=\(|=|:|;|$)"
+    )
+    assign_pattern = rf"(?:^|[;{{}}])\s*({escaped})\s*(?::[^=;{{}}]+)?=(?!=)"
+    for pattern in (keyword_pattern, typed_pattern, assign_pattern):
+        match = re.search(pattern, masked)
+        if match is not None:
+            return match.span(1)
+    fallback = re.search(rf"(?<![\w$]){escaped}(?![\w$])", masked)
+    return None if fallback is None else fallback.span(0)
+
+
+def _lsp_encoding_helpers() -> tuple[
+    Callable[[str], list[str]],
+    Callable[[Any], str | None],
+    Callable[[str, str], tuple[int, int] | None],
+    Callable[[str, str, int], int],
+]:
     try:
-        lines = _repo_map._read_text_with_receipt(path).splitlines()
-    except (FileNotFoundError, OSError, UnicodeDecodeError):
+        from tensor_grep.cli.lsp_position_encoding import (
+            codepoint_to_col,
+            find_definition_name_span,
+            provider_position_encoding,
+            split_lsp_lines,
+        )
+
+        return (
+            split_lsp_lines,
+            provider_position_encoding,
+            find_definition_name_span,
+            codepoint_to_col,
+        )
+    except ImportError:
+        return (
+            _fallback_split_lsp_lines,
+            _fallback_provider_position_encoding,
+            _fallback_find_definition_name_span,
+            _fallback_codepoint_to_col,
+        )
+
+
+def _symbol_character_in_file(
+    path: _repo_map.Path,
+    line_number: int,
+    symbol: str,
+    *,
+    encoding: str = "utf-16",
+    text: str | None = None,
+) -> int:
+    if not symbol:
         return 0
+    split_lsp_lines, _, find_definition_name_span, codepoint_to_col = _lsp_encoding_helpers()
+    if text is None:
+        try:
+            raw_text = _repo_map._read_text_with_receipt(path)
+        except (FileNotFoundError, OSError, UnicodeDecodeError):
+            return 0
+    else:
+        raw_text = text
+    lines = split_lsp_lines(raw_text)
     if line_number <= 0 or line_number > len(lines):
         return 0
-    line = lines[line_number - 1]
-    return max(0, line.find(symbol))
+    line_text = lines[line_number - 1]
+    span = find_definition_name_span(line_text, symbol)
+    cp_col = span[0] if span is not None else max(0, line_text.find(symbol))
+    return codepoint_to_col(encoding, line_text, cp_col)
+
+
+def _resolve_symbol_character(
+    path: _repo_map.Path,
+    line_number: int,
+    symbol: str,
+    *,
+    encoding: str,
+    text: str,
+) -> int:
+    fn = _repo_map._symbol_character_in_file
+    if fn is _symbol_character_in_file:
+        return fn(path, line_number, symbol, encoding=encoding, text=text)
+    params = inspect.signature(fn).parameters
+    accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    kwargs: dict[str, Any] = {}
+    if accepts_kwargs or "encoding" in params:
+        kwargs["encoding"] = encoding
+    if accepts_kwargs or "text" in params:
+        kwargs["text"] = text
+    return int(fn(path, line_number, symbol, **kwargs))
 
 
 def _provider_languages_for_symbol(
@@ -549,6 +738,7 @@ def _external_definitions(
         return workspace_matches
 
     definitions: list[dict[str, Any]] = []
+    _, provider_position_encoding, _, _ = _lsp_encoding_helpers()
     deadline_monotonic = _repo_map._lsp_operation_deadline()
     for native_definition in native_definitions:
         if _repo_map._remaining_lsp_budget_seconds(deadline_monotonic) <= 0:
@@ -572,11 +762,6 @@ def _external_definitions(
                 )
                 or 1
             )
-            definition_character = _repo_map._symbol_character_in_file(
-                current_path,
-                definition_line,
-                symbol,
-            )
 
             def _ensure_document(
                 *,
@@ -588,6 +773,16 @@ def _external_definitions(
                 current_client.ensure_document(uri=uri, text=text, language_id=language_id)
 
             _repo_map._run_lsp_with_operation_budget(client, deadline_monotonic, _ensure_document)
+            encoding = provider_position_encoding(client)
+            if encoding is None:
+                continue
+            definition_character = _resolve_symbol_character(
+                current_path,
+                definition_line,
+                symbol,
+                encoding=encoding,
+                text=document_text,
+            )
 
             # P0-2 (zero-grace variant): progress-advertising servers wait for their indexing
             # round to end; silent servers proceed instantly (no latency tax on the 2s budget).
@@ -656,6 +851,7 @@ def _external_references(
     repo_root: _repo_map.Path, symbol: str, definitions: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
     references: list[dict[str, Any]] = []
+    split_lsp_lines, provider_position_encoding, _, _ = _lsp_encoding_helpers()
     deadline_monotonic = _repo_map._lsp_operation_deadline()
     for definition in definitions:
         if _repo_map._remaining_lsp_budget_seconds(deadline_monotonic) <= 0:
@@ -671,9 +867,6 @@ def _external_references(
             document_uri = current_path.as_uri()
             document_text = _repo_map._read_text_with_receipt(current_path)
             definition_line = int(definition.get("line", 1))
-            definition_character = _repo_map._symbol_character_in_file(
-                current_path, definition_line, symbol
-            )
 
             def _ensure_document(
                 *,
@@ -688,6 +881,16 @@ def _external_references(
                 client,
                 deadline_monotonic,
                 _ensure_document,
+            )
+            encoding = provider_position_encoding(client)
+            if encoding is None:
+                continue
+            definition_character = _resolve_symbol_character(
+                current_path,
+                definition_line,
+                symbol,
+                encoding=encoding,
+                text=document_text,
             )
 
             # P0-2 readiness gate: wait for the server's workspace index to settle before the
@@ -764,7 +967,7 @@ def _external_references(
             if resolved_path is None:
                 continue
             try:
-                lines = _repo_map._read_text_with_receipt(resolved_path).splitlines()
+                lines = split_lsp_lines(_repo_map._read_text_with_receipt(resolved_path))
             except (FileNotFoundError, OSError, UnicodeDecodeError):
                 lines = []
             line_number = int(start.get("line", 0)) + 1

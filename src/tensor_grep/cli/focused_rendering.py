@@ -6,6 +6,7 @@ import re
 import textwrap
 from typing import Any
 
+from tensor_grep.core.result import split_physical_lines
 from tensor_grep.core.retrieval_chunker import _structural_parser_for_path
 
 _MAX_SOURCE_CHARS = 1_000_000
@@ -78,7 +79,7 @@ def focus_source(source: dict[str, Any], query: str | None) -> dict[str, Any]:
         or len(query or "") > _MAX_QUERY_CHARS
     ):
         return fallback("focus_input_limit")
-    lines = block.splitlines()
+    lines = split_physical_lines(block)
     if not query or not (terms := _tokens(query)):
         return fallback("no_query_terms")
     if len(terms) > 64:
