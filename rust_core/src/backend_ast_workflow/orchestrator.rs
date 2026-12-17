@@ -39,7 +39,7 @@ impl AstWorkflowOrchestrator {
             (canonical_config, canonical_root)
         };
 
-        if !resolved_config.exists() {
+        if !resolved_config.is_file() {
             anyhow::bail!(
                 "Config file {:?} not found. Use `tg new` to create one.",
                 resolved_config

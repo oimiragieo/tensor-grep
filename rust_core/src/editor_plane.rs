@@ -473,10 +473,14 @@ fn find_references(
 
             if !is_definition {
                 let range = matched.range();
-                let line = source[..range.start].lines().count();
+                let line = 1 + source.as_bytes()[..range.start]
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count();
                 let text = source
-                    .lines()
-                    .nth(line.saturating_sub(1))
+                    .split('\n')
+                    .nth(line - 1)
+                    .map(|raw| raw.strip_suffix('\r').unwrap_or(raw))
                     .unwrap_or("")
                     .to_string();
 
@@ -510,7 +514,7 @@ fn file_matches_language_type(path: &Path, lang: ast_grep_language::SupportLang)
     )
 }
 
-fn find_config_file(path: &Path) -> Result<Option<PathBuf>> {
+pub(crate) fn find_config_file(path: &Path) -> Result<Option<PathBuf>> {
     let mut current = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -519,15 +523,18 @@ fn find_config_file(path: &Path) -> Result<Option<PathBuf>> {
 
     loop {
         let config = current.join("sgconfig.yml");
-        if config.exists() {
+        if config.is_file() {
             return Ok(Some(config));
         }
         let config_yaml = current.join("sgconfig.yaml");
-        if config_yaml.exists() {
+        if config_yaml.is_file() {
             return Ok(Some(config_yaml));
         }
 
         if let Some(parent) = current.parent() {
+            if parent == current {
+                break;
+            }
             current = parent.to_path_buf();
         } else {
             break;
@@ -652,5 +659,58 @@ mod graph_completeness_tests {
             empty.graph_completeness, found.graph_completeness,
             "the response's value must track the definition count, not a constant"
         );
+    }
+}
+
+#[cfg(test)]
+mod cycle9_col0_tests {
+    use super::{find_references, AstBackend};
+    use crate::backend_ast_workflow::{ProjectDataV6, ValidationMetadata};
+    use std::collections::HashMap;
+    use std::fs;
+    use tempfile::tempdir;
+
+    fn project_data_for_file(file: &std::path::Path) -> ProjectDataV6 {
+        ProjectDataV6 {
+            project_cfg: serde_json::json!({
+                "ruleDirs": ["rules"],
+                "testDirs": ["tests"],
+                "language": "python"
+            }),
+            rule_specs: Vec::new(),
+            candidate_files: vec![file.to_string_lossy().into_owned()],
+            test_data: Vec::new(),
+            orchestration_hints: serde_json::json!({}),
+            validation_metadata: ValidationMetadata {
+                rule_files: HashMap::new(),
+                test_files: HashMap::new(),
+                tree_dirs: HashMap::new(),
+                rule_file_sha256: HashMap::new(),
+                test_file_sha256: HashMap::new(),
+            },
+            cache_schema_version: 4,
+            config_path: String::new(),
+            config_sha256: String::new(),
+        }
+    }
+
+    #[test]
+    fn references_at_column_zero_report_one_based_physical_lines() {
+        let dir = tempdir().unwrap();
+        let cases = [
+            ("line2.py", "x = 1\ntarget()\n", 2usize, "target()"),
+            ("line1.py", "target()\n", 1usize, "target()"),
+            ("blank_before.py", "x = 1\n\ntarget()\n", 3usize, "target()"),
+            ("crlf.py", "x = 1\r\ntarget()\r\n", 2usize, "target()"),
+        ];
+        let backend = AstBackend::new();
+        for (name, source, expected_line, expected_text) in cases {
+            let file = dir.path().join(name);
+            fs::write(&file, source).unwrap();
+            let refs = find_references(&backend, &project_data_for_file(&file), "target").unwrap();
+            assert_eq!(refs.len(), 1, "expected 1 ref in {name}, got {refs:?}");
+            assert_eq!(refs[0].line, expected_line, "wrong line for {name}");
+            assert_eq!(refs[0].text, expected_text, "wrong text for {name}");
+        }
     }
 }

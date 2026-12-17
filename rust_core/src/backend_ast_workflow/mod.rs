@@ -1011,6 +1011,18 @@ fn confine_session_request(request: SessionRequest, worker_root: &Path) -> Resul
     })
 }
 
+fn resolve_session_target_config(target: &Path, worker_root: &Path) -> Result<Option<String>> {
+    let Some(config) = crate::editor_plane::find_config_file(target)? else {
+        return Ok(None);
+    };
+    let canonical = fs::canonicalize(&config)
+        .with_context(|| format!("failed to resolve config path {}", config.display()))?;
+    if !canonical.starts_with(worker_root) {
+        return Ok(None);
+    }
+    Ok(canonical.to_str().map(str::to_owned))
+}
+
 fn handle_worker_connection(
     mut stream: &mut std::net::TcpStream,
     worker_root: &Path,
@@ -1147,7 +1159,9 @@ fn handle_worker_connection(
             provider: _provider,
         } => {
             let p = PathBuf::from(path);
-            if let Err(err) = worker.ensure_project(p.parent().and_then(|p| p.to_str())) {
+            if let Err(err) = resolve_session_target_config(&p, worker_root)
+                .and_then(|cfg| worker.ensure_project(cfg.as_deref()))
+            {
                 let resp = SessionResponse::status(false, Some(err.to_string()));
                 let _ = serde_json::to_writer(&mut stream, &resp);
                 let _ = writeln!(&mut stream);
@@ -1175,7 +1189,9 @@ fn handle_worker_connection(
             provider: _provider,
         } => {
             let p = PathBuf::from(path);
-            if let Err(err) = worker.ensure_project(p.parent().and_then(|p| p.to_str())) {
+            if let Err(err) = resolve_session_target_config(&p, worker_root)
+                .and_then(|cfg| worker.ensure_project(cfg.as_deref()))
+            {
                 let resp = SessionResponse::status(false, Some(err.to_string()));
                 let _ = serde_json::to_writer(&mut stream, &resp);
                 let _ = writeln!(&mut stream);
@@ -1199,7 +1215,9 @@ fn handle_worker_connection(
         }
         SessionRequest::Context { path, query } => {
             let p = PathBuf::from(path);
-            if let Err(err) = worker.ensure_project(p.parent().and_then(|p| p.to_str())) {
+            if let Err(err) = resolve_session_target_config(&p, worker_root)
+                .and_then(|cfg| worker.ensure_project(cfg.as_deref()))
+            {
                 let resp = SessionResponse::status(false, Some(err.to_string()));
                 let _ = serde_json::to_writer(&mut stream, &resp);
                 let _ = writeln!(&mut stream);
@@ -1285,3 +1303,119 @@ fn read_worker_request_frame(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod cycle9_worker_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use tempfile::tempdir;
+
+    fn send_worker_request(
+        root: &Path,
+        worker: &mut ResidentAstWorker,
+        request: SessionRequest,
+    ) -> (SessionResponse, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+
+        let mut payload = serde_json::to_vec(&AuthenticatedSessionRequest {
+            token: "worker-secret".to_string(),
+            request,
+        })
+        .unwrap();
+        payload.push(b'\n');
+        client.write_all(&payload).unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+
+        let canonical_root = fs::canonicalize(root).unwrap();
+        let stopped =
+            handle_worker_connection(&mut server, &canonical_root, "worker-secret", worker)
+                .unwrap();
+        drop(server);
+        assert!(!stopped);
+
+        let mut reader = BufReader::new(client);
+        let mut header = String::new();
+        reader.read_line(&mut header).unwrap();
+        let resp: SessionResponse = serde_json::from_str(header.trim()).unwrap();
+        let mut body = String::new();
+        reader.read_to_string(&mut body).unwrap();
+        (resp, body)
+    }
+
+    #[test]
+    fn resident_worker_defs_refs_context_resolve_root_sgconfig_from_nested_file() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("rules")).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("sgconfig.yml"),
+            "ruleDirs: [rules]\ntestDirs: []\nlanguage: python\n",
+        )
+        .unwrap();
+        let target_file = root.join("src").join("main.py");
+        fs::write(&target_file, "def foo():\n    pass\nfoo()\n").unwrap();
+        let target_str = target_file.to_string_lossy().into_owned();
+
+        let mut worker = ResidentAstWorker::new();
+        for (label, req) in [
+            (
+                "defs",
+                SessionRequest::Defs {
+                    path: target_str.clone(),
+                    symbol: "foo".to_string(),
+                    provider: "native".to_string(),
+                },
+            ),
+            (
+                "refs",
+                SessionRequest::Refs {
+                    path: target_str.clone(),
+                    symbol: "foo".to_string(),
+                    provider: "native".to_string(),
+                },
+            ),
+            (
+                "context",
+                SessionRequest::Context {
+                    path: target_str,
+                    query: "foo".to_string(),
+                },
+            ),
+        ] {
+            let (resp, body) = send_worker_request(root, &mut worker, req);
+            assert!(
+                resp.success,
+                "{label} worker request failed: {:?} (body={body:?})",
+                resp.error
+            );
+            assert!(
+                body.contains("\"foo\""),
+                "{label} response body missing symbol output: {body:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn orchestrator_rejects_directory_before_reading_config_bytes() {
+        let dir = tempdir().unwrap();
+        let src_dir = dir.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let err = AstWorkflowOrchestrator::new(Some(src_dir.to_str().unwrap()))
+            .err()
+            .expect("directory config_path must be rejected");
+        let msg = format!("{err:#}");
+        assert!(
+            !msg.contains("Failed to read sgconfig.yml"),
+            "directory should fail before fs::read(): {msg}"
+        );
+        assert!(
+            msg.contains("not found"),
+            "expected missing/non-file config error, got: {msg}"
+        );
+    }
+}
