@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -395,6 +397,40 @@ def test_c9_09_directory_count_preserves_child_paths_and_per_file_max_count(
     assert zero.total_matches == 0
     assert zero.matched_file_paths == []
     assert zero.match_counts_by_file == {}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permits non-UTF-8 filenames")
+def test_c9_09_non_utf8_directory_paths_remain_distinct(tmp_path: Path) -> None:
+    if not rb.HAVE_RUST:
+        pytest.skip("native Rust extension unavailable")
+
+    file_paths = {
+        os.fsencode(tmp_path) + b"/name-\xff.txt",
+        os.fsencode(tmp_path) + b"/name-\xfe.txt",
+    }
+    for path in file_paths:
+        with open(path, "wb") as handle:
+            handle.write(b"needle\nneedle\n")
+    expected = {os.fsdecode(path) for path in file_paths}
+
+    native = rb.NativeRustBackend()
+    for method in (native.search_with_paths, native.search_with_paths_nofollow):
+        matches = method("needle", str(tmp_path), False, True, False)
+        assert {path for path, _, _ in matches} == expected
+        assert all(
+            isinstance(path, str) and os.fsencode(path) in file_paths for path, _, _ in matches
+        )
+    for method in (native.count_matches_with_paths, native.count_matches_with_paths_nofollow):
+        assert dict(method("needle", str(tmp_path), False, True)) == dict.fromkeys(expected, 2)
+
+    backend = RustCoreBackend()
+    for count_mode in (False, True):
+        result = backend.search(
+            str(tmp_path), "needle", SearchConfig(count=count_mode, max_count=1)
+        )
+        assert result.total_files == 2
+        assert result.total_matches == 2
+        assert result.match_counts_by_file == dict.fromkeys(expected, 1)
 
 
 @pytest.mark.parametrize("count_mode", [False, True])

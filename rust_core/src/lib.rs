@@ -88,8 +88,20 @@ use arrow_array::Array;
 use arrow_array::StringArray;
 use mmap_arrow::create_arrow_string_array_from_mmap;
 use pyo3::prelude::*;
-use std::path::Path;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+fn python_search_path(path: PathBuf) -> OsString {
+    #[cfg(windows)]
+    {
+        clean_windows_extended_path(&path).into()
+    }
+    #[cfg(not(windows))]
+    {
+        path.into_os_string()
+    }
+}
 
 #[pyfunction]
 fn _open_search_file_handle(path: &str) -> PyResult<usize> {
@@ -320,13 +332,13 @@ impl RustBackend {
         ignore_case: bool,
         fixed_strings: bool,
         invert_match: bool,
-    ) -> PyResult<Vec<(String, usize, String)>> {
+    ) -> PyResult<Vec<(OsString, usize, String)>> {
         self.inner
             .search_with_paths(pattern, path, ignore_case, fixed_strings, invert_match)
             .map(|matches| {
                 matches
                     .into_iter()
-                    .map(|m| (clean_windows_extended_path(&m.file), m.line, m.text))
+                    .map(|m| (python_search_path(m.file), m.line, m.text))
                     .collect()
             })
             .map_err(|e| rust_backend_py_err("Rust search failed", e))
@@ -341,13 +353,13 @@ impl RustBackend {
         ignore_case: bool,
         fixed_strings: bool,
         invert_match: bool,
-    ) -> PyResult<Vec<(String, usize, String)>> {
+    ) -> PyResult<Vec<(OsString, usize, String)>> {
         self.inner
             .search_with_paths_nofollow(pattern, path, ignore_case, fixed_strings, invert_match)
             .map(|matches| {
                 matches
                     .into_iter()
-                    .map(|m| (clean_windows_extended_path(&m.file), m.line, m.text))
+                    .map(|m| (python_search_path(m.file), m.line, m.text))
                     .collect()
             })
             .map_err(|e| rust_backend_py_err("Rust search failed", e))
@@ -361,13 +373,13 @@ impl RustBackend {
         path: &str,
         ignore_case: bool,
         fixed_strings: bool,
-    ) -> PyResult<Vec<(String, usize)>> {
+    ) -> PyResult<Vec<(OsString, usize)>> {
         self.inner
             .count_matches_with_paths(pattern, path, ignore_case, fixed_strings, false)
             .map(|counts| {
                 counts
                     .into_iter()
-                    .map(|(file, count)| (clean_windows_extended_path(&file), count))
+                    .map(|(file, count)| (python_search_path(file), count))
                     .collect()
             })
             .map_err(|e| rust_backend_py_err("Rust count failed", e))
@@ -381,13 +393,13 @@ impl RustBackend {
         path: &str,
         ignore_case: bool,
         fixed_strings: bool,
-    ) -> PyResult<Vec<(String, usize)>> {
+    ) -> PyResult<Vec<(OsString, usize)>> {
         self.inner
             .count_matches_with_paths_nofollow(pattern, path, ignore_case, fixed_strings, false)
             .map(|counts| {
                 counts
                     .into_iter()
-                    .map(|(file, count)| (clean_windows_extended_path(&file), count))
+                    .map(|(file, count)| (python_search_path(file), count))
                     .collect()
             })
             .map_err(|e| rust_backend_py_err("Rust count failed", e))
@@ -737,5 +749,51 @@ mod tests {
             clean_windows_extended_path(Path::new(r"\\?\GLOBALROOT\Device\Harddisk0")),
             r"\\?\GLOBALROOT\Device\Harddisk0"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn python_directory_paths_preserve_non_utf8_file_identity() {
+        use super::RustBackend;
+        use pyo3::types::PyString;
+        use pyo3::IntoPyObject;
+        use std::collections::HashSet;
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let files: HashSet<_> = [b"name-\xff.txt".as_slice(), b"name-\xfe.txt".as_slice()]
+            .into_iter()
+            .map(|name| {
+                let path = dir.path().join(OsStr::from_bytes(name));
+                std::fs::write(&path, b"needle\nneedle\n").unwrap();
+                path.into_os_string()
+            })
+            .collect();
+        let backend = RustBackend::new();
+        let directory = dir.path().to_str().unwrap();
+
+        for results in [
+            backend.search_with_paths("needle", directory, false, true, false),
+            backend.search_with_paths_nofollow("needle", directory, false, true, false),
+        ] {
+            let paths: HashSet<_> = results.unwrap().into_iter().map(|m| m.0).collect();
+            assert_eq!(paths, files);
+            pyo3::Python::attach(|py| {
+                for path in paths {
+                    let value = path.clone().into_pyobject(py).unwrap();
+                    assert!(value.is_instance_of::<PyString>());
+                    assert_eq!(value.extract::<std::ffi::OsString>().unwrap(), path);
+                }
+            });
+        }
+        for results in [
+            backend.count_matches_with_paths("needle", directory, false, true),
+            backend.count_matches_with_paths_nofollow("needle", directory, false, true),
+        ] {
+            let counts: std::collections::HashMap<_, _> = results.unwrap().into_iter().collect();
+            assert_eq!(counts.len(), 2);
+            assert!(files.iter().all(|path| counts.get(path) == Some(&2)));
+        }
     }
 }
