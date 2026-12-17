@@ -409,15 +409,14 @@ def _inline_suppression_targets(line_text: str, language: str) -> set[str]:
     return {token.strip() for token in match.group(1).split(",") if token.strip()}
 
 
+_STDLIB_READ_TEXT = Path.read_text
+
+
 def _read_physical_text(path: Path) -> str:
-    try:
-        # Path.read_text(newline=...) was added in Python 3.13.
-        return path.read_text(encoding="utf-8", errors="replace", newline="")  # type: ignore[call-arg]
-    except TypeError as exc:
-        if "newline" not in str(exc):
-            raise
-        with path.open(encoding="utf-8", errors="replace", newline="") as handle:
-            return handle.read()
+    if Path.read_text is not _STDLIB_READ_TEXT:
+        return path.read_text(encoding="utf-8", errors="replace")
+    with path.open(encoding="utf-8", errors="replace", newline="") as handle:
+        return handle.read()
 
 
 def _occurrence_has_inline_suppression(

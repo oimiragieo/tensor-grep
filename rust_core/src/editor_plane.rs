@@ -544,6 +544,227 @@ pub(crate) fn find_config_file(path: &Path) -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
+const MAX_CONFINED_YAML_BYTES: u64 = 16 * 1024 * 1024;
+
+pub(crate) fn read_yaml_from_opened_file(
+    file: fs::File,
+    display_path: &Path,
+) -> Result<(String, std::time::SystemTime, String)> {
+    use anyhow::Context as _;
+    use sha2::{Digest, Sha256};
+    use std::io::Read as _;
+
+    let modified = file
+        .metadata()
+        .with_context(|| format!("Failed to stat opened YAML file {}", display_path.display()))?
+        .modified()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_CONFINED_YAML_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("Failed to read YAML file {}", display_path.display()))?;
+    if bytes.len() as u64 > MAX_CONFINED_YAML_BYTES {
+        anyhow::bail!(
+            "YAML file exceeds {MAX_CONFINED_YAML_BYTES} byte limit: {}",
+            display_path.display()
+        );
+    }
+    let sha256 = format!("{:x}", Sha256::digest(&bytes));
+    let content = String::from_utf8(bytes)
+        .with_context(|| format!("Invalid UTF-8 in YAML file {}", display_path.display()))?;
+    Ok((content, modified, sha256))
+}
+
+pub(crate) fn read_confined_yaml_with_path_under_root(
+    root_dir: &Path,
+    path: &Path,
+) -> Result<(String, std::time::SystemTime, String, String)> {
+    use anyhow::Context as _;
+    use std::path::Component;
+
+    let canonical_root = fs::canonicalize(root_dir)
+        .with_context(|| format!("Failed to canonicalize project root {}", root_dir.display()))?;
+    let clean_root = PathBuf::from(crate::clean_windows_extended_path(&canonical_root));
+    let rel = if path.is_absolute() {
+        let clean_path = PathBuf::from(crate::clean_windows_extended_path(path));
+        clean_path
+            .strip_prefix(&clean_root)
+            .or_else(|_| path.strip_prefix(&canonical_root))
+            .or_else(|_| path.strip_prefix(root_dir))
+            .map(Path::to_path_buf)
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "Refusing YAML read outside project root {}: {}",
+                    canonical_root.display(),
+                    path.display()
+                )
+            })?
+    } else {
+        path.to_path_buf()
+    };
+
+    let mut normal_parts: Vec<&std::ffi::OsStr> = Vec::new();
+    for component in rel.components() {
+        match component {
+            Component::Normal(part) => normal_parts.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                anyhow::bail!(
+                    "Refusing escaping YAML path under project root {}: {}",
+                    canonical_root.display(),
+                    path.display()
+                );
+            }
+        }
+    }
+    let Some((file_name, parent_parts)) = normal_parts.split_last() else {
+        anyhow::bail!(
+            "Refusing empty YAML file path under {}",
+            canonical_root.display()
+        );
+    };
+
+    let mut dir = crate::safe_write::AnchoredDirectory::open(&canonical_root)?;
+    let mut anchored = canonical_root.clone();
+    for part in parent_parts {
+        dir = dir.open_child(part).with_context(|| {
+            format!(
+                "Refusing symlink/junction or inaccessible parent directory while reading {}",
+                path.display()
+            )
+        })?;
+        anchored.push(part);
+    }
+    let file = dir.open_regular_file(file_name).with_context(|| {
+        format!(
+            "Refusing symlink/non-regular or inaccessible YAML file {}",
+            path.display()
+        )
+    })?;
+    anchored.push(file_name);
+    let (content, modified, sha256) = read_yaml_from_opened_file(file, path)?;
+    Ok((
+        content,
+        modified,
+        sha256,
+        crate::clean_windows_extended_path(&anchored),
+    ))
+}
+
+fn worker_relative_parts(worker_root: &Path, path: &str) -> Result<Vec<std::ffi::OsString>> {
+    use std::path::Component;
+
+    let requested = Path::new(path);
+    let rel = if requested.is_absolute() {
+        let clean_root = PathBuf::from(crate::clean_windows_extended_path(worker_root));
+        let clean_req = PathBuf::from(crate::clean_windows_extended_path(requested));
+        clean_req
+            .strip_prefix(&clean_root)
+            .or_else(|_| requested.strip_prefix(worker_root))
+            .map(Path::to_path_buf)
+            .or_else(|_| {
+                requested
+                    .ancestors()
+                    .find_map(|anc| {
+                        let matched = fs::canonicalize(anc).ok()? == worker_root;
+                        matched.then(|| requested.strip_prefix(anc).ok()).flatten()
+                    })
+                    .map(Path::to_path_buf)
+                    .ok_or_else(|| anyhow::anyhow!("worker path escapes repository root"))
+            })?
+    } else {
+        requested.to_path_buf()
+    };
+
+    let mut parts = Vec::new();
+    for component in rel.components() {
+        match component {
+            Component::Normal(part) => parts.push(part.to_os_string()),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                anyhow::bail!("worker path escapes repository root");
+            }
+        }
+    }
+    Ok(parts)
+}
+
+pub(crate) fn confine_worker_path(worker_root: &Path, path: &str) -> Result<PathBuf> {
+    let parts = worker_relative_parts(worker_root, path)?;
+    let mut dir = crate::safe_write::AnchoredDirectory::open(worker_root)?;
+    let mut out = worker_root.to_path_buf();
+    if let Some((leaf, parents)) = parts.split_last() {
+        for part in parents {
+            dir = dir.open_child(part)?;
+            out.push(part);
+        }
+        if dir.open_child(leaf).is_err() {
+            let _ = dir.open_regular_file(leaf)?;
+        }
+        out.push(leaf);
+    }
+    Ok(out)
+}
+
+pub(crate) fn open_worker_config_handle(
+    worker_root: &Path,
+    config_path: Option<&str>,
+) -> Result<(PathBuf, PathBuf, fs::File)> {
+    let parts = match config_path {
+        Some(path) => worker_relative_parts(worker_root, path)?,
+        None => vec![std::ffi::OsString::from("sgconfig.yml")],
+    };
+    let Some((file_name, parents)) = parts.split_last() else {
+        anyhow::bail!(
+            "Config path must name a file under {}",
+            worker_root.display()
+        );
+    };
+    let mut dir = crate::safe_write::AnchoredDirectory::open(worker_root)?;
+    let mut config_root = worker_root.to_path_buf();
+    for part in parents {
+        dir = dir.open_child(part)?;
+        config_root.push(part);
+    }
+    let file = dir.open_regular_file(file_name)?;
+    Ok((config_root.clone(), config_root.join(file_name), file))
+}
+
+pub(crate) fn open_worker_target_config_handle(
+    worker_root: &Path,
+    target: &Path,
+) -> Result<(PathBuf, PathBuf, fs::File)> {
+    let parts = worker_relative_parts(worker_root, &target.to_string_lossy())?;
+    let root_dir = crate::safe_write::AnchoredDirectory::open(worker_root)?;
+    let mut cur_path = worker_root.to_path_buf();
+    let mut stack = vec![(cur_path.clone(), root_dir)];
+    for (idx, part) in parts.iter().enumerate() {
+        let (_, parent_dir) = stack.last().unwrap();
+        if idx + 1 < parts.len() {
+            let dir = parent_dir.open_child(part)?;
+            cur_path.push(part);
+            stack.push((cur_path.clone(), dir));
+        } else if let Ok(subdir) = parent_dir.open_child(part) {
+            cur_path.push(part);
+            stack.push((cur_path.clone(), subdir));
+        } else {
+            let _ = parent_dir.open_regular_file(part)?;
+        }
+    }
+    for (dir_path, dir) in stack.iter().rev() {
+        for name in ["sgconfig.yml", "sgconfig.yaml"] {
+            match dir.open_regular_file(std::ffi::OsStr::new(name)) {
+                Ok(file) => return Ok((dir_path.clone(), dir_path.join(name), file)),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+    anyhow::bail!(
+        "Config file sgconfig.yml not found under {}",
+        worker_root.display()
+    )
+}
+
 #[cfg(test)]
 mod symbol_guard_tests {
     use super::validate_symbol_is_not_a_pattern;

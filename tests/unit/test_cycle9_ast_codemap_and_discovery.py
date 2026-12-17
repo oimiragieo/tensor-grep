@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pytest
 
+from tensor_grep.backends.ast_wrapper_backend import AstGrepWrapperBackend
+
 
 def _scan_single_file(
     tmp_path: Path,
@@ -98,7 +100,10 @@ def test_c9_16_unsuppressed_physical_line_two_remains_active(tmp_path: Path) -> 
     )
 
 
-@pytest.mark.requires_grammar
+@pytest.mark.skipif(
+    not AstGrepWrapperBackend().is_available(),
+    reason="requires ast-grep wrapper binary",
+)
 @pytest.mark.parametrize(
     "source",
     [
