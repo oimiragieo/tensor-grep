@@ -416,7 +416,7 @@ class TestCycle9IgnoreTruncationCompleteness:
         assert search_payload["scan_limit"]["truncation_cause"] == "scan_limit"
         assert search_payload["scan_limit"]["budget_remediable"] is True
         assert search_payload["scan_limit"]["gitignore_truncated"] is True
-        assert search_payload["mcp_contract_version"] == "1.42.0"
+        assert search_payload["mcp_contract_version"] == mcp_server._TG_MCP_SERVER_CONTRACT_VERSION
         assert search_payload["result_incomplete"] is True
         assert search_payload["incomplete_reason_class"] == "scan_limit"
         assert "TG_GITIGNORE_MAX_BYTES" in search_payload["incomplete_reason"]
@@ -428,7 +428,7 @@ class TestCycle9IgnoreTruncationCompleteness:
         assert query_payload["scan_limit"]["truncation_cause"] == "scan_limit"
         assert query_payload["scan_limit"]["budget_remediable"] is True
         assert query_payload["scan_limit"]["gitignore_truncated"] is True
-        assert query_payload["mcp_contract_version"] == "1.42.0"
+        assert query_payload["mcp_contract_version"] == mcp_server._TG_MCP_SERVER_CONTRACT_VERSION
         assert query_payload["result_incomplete"] is True
         assert query_payload["incomplete_reason_class"] == "scan_limit"
         assert "TG_GITIGNORE_MAX_BYTES" in query_payload["incomplete_reason"]
