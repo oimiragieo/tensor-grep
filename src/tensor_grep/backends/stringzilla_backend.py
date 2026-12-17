@@ -460,7 +460,7 @@ class StringZillaBackend(ComputeBackend):
                 )
                 # H6: cap to config.max_count, matching cpu_backend's per-file cap
                 # semantics -- never return every match once the cap is reached.
-                if max_count and len(matches) >= max_count:
+                if max_count is not None and max_count > 0 and len(matches) >= max_count:
                     break
 
         return SearchResult(
@@ -484,13 +484,18 @@ class StringZillaBackend(ComputeBackend):
         # per-file loop only retries on the CPU fallback for BackendExecutionError (`except
         # BackendExecutionError`); an unwrapped native error falls into its broad `except
         # Exception` and re-raises uncaught instead of degrading to CPU.
+        if config is not None and (config.count_matches or (config.count and config.only_matching)):
+            raise BackendExecutionError(
+                "StringZillaBackend does not support occurrence counting "
+                "(--count-matches / -c -o); use RipgrepBackend."
+            )
         try:
             # Import kept for its availability-gate side effect (raises ImportError when
             # stringzilla is genuinely absent, caught below) even though `sz.Str` is no
             # longer used for line-splitting -- see the split_source_lines comment below.
             import stringzilla as sz  # noqa: F401
 
-            if config is not None and config.max_count == 0:
+            if config is not None and config.max_count is not None and config.max_count <= 0:
                 # rg/cpu_backend parity: `-m 0` searches nothing.
                 return SearchResult(
                     matches=[],
@@ -563,7 +568,7 @@ class StringZillaBackend(ComputeBackend):
                     )
                     # H6: cap to config.max_count, matching cpu_backend's per-file cap
                     # semantics -- never return every match once the cap is reached.
-                    if max_count and len(matches) >= max_count:
+                    if max_count is not None and max_count > 0 and len(matches) >= max_count:
                         break
 
             return SearchResult(

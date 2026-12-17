@@ -72,6 +72,10 @@ def _unsupported_flags(
     return bad
 
 
+def _is_occurrence_count_mode(config: SearchConfig | None) -> bool:
+    return bool(config and (config.count_matches or (config.count and config.only_matching)))
+
+
 def _enforce_semantics_support(
     backend: ComputeBackend,
     reason: str,
@@ -91,6 +95,13 @@ def _enforce_semantics_support(
     }.get(name)
     if supported is None:
         return backend, reason  # rg itself, AST, NLP, GPU engines own their semantics
+    if _is_occurrence_count_mode(config):
+        if rg_available:
+            return rg_backend, "semantics_require_rg"
+        raise BackendExecutionError(
+            f"{name} cannot honour occurrence counting (--count-matches / -c -o) and the "
+            "'rg' backend is unavailable; refusing to substitute a line count."
+        )
     bad = _unsupported_flags(flags, supported, config, rg_available)
     if name == "RustCoreBackend" and rg_available and _requires_captured_search(config):
         if config.max_filesize is not None and "--max-filesize" not in bad:
@@ -385,6 +396,25 @@ class Pipeline:
                         "not available here. Install ripgrep, or drop the flag and search "
                         "line-by-line; refusing rather than returning a line-oriented result "
                         "that would look like a complete no-match answer."
+                    )
+            elif (
+                config
+                and not config.ast
+                and query_type is not QueryType.NLP
+                and _is_occurrence_count_mode(config)
+            ):
+                if config.gpu_device_ids:
+                    self._raise_explicit_gpu_configuration_error(
+                        config,
+                        "occurrence count (--count-matches / -c -o) search has no GPU backend",
+                    )
+                if rg_available:
+                    self.backend = rg_backend
+                    selected_backend_reason = "count_matches_rg_semantics"
+                else:
+                    raise BackendExecutionError(
+                        "occurrence counting (--count-matches or -c -o) requires the 'rg' backend, "
+                        "which is unavailable; refusing to substitute a line count."
                     )
             elif (
                 config

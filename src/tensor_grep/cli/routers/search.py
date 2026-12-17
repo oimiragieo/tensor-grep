@@ -798,6 +798,22 @@ def search_command(
         line_number = False
     elif line_number is None:
         line_number = sys.stdout.isatty()
+    for flag_name, limit_value in (
+        ("-m/--max-count", max_count),
+        ("-d/--max-depth", max_depth),
+        ("-C/--context", context),
+        ("-B/--before-context", before_context),
+        ("-A/--after-context", after_context),
+        ("-M/--max-columns", max_columns),
+        ("-j/--threads", threads),
+    ):
+        if limit_value is not None and limit_value < 0:
+            _exit_search_error(
+                "configuration_error",
+                f"{flag_name} must not be negative (got {limit_value}).",
+                json_mode=json,
+                exit_code=2,
+            )
     if max_columns == 0:
         max_columns = None
     elif max_columns is None and not json and not ndjson and not vimgrep and _self._stdout_isatty():
@@ -1182,7 +1198,7 @@ def search_command(
 
     rg_backend = RipgrepBackend()
     rg_is_available = rg_backend.is_available()
-    if config.count_matches and not rg_is_available:
+    if (config.count_matches or (config.count and config.only_matching)) and not rg_is_available:
         # Backend Fail-Closed Contract (AGENTS.md) / task #121: `--count-matches` reports
         # ripgrep's OCCURRENCE count (every match on a line counts separately), which is
         # semantically different from `-c`/`--count`'s LINE count (one per matching line,
@@ -1203,8 +1219,8 @@ def search_command(
         _exit_search_error(
             "count_matches_requires_ripgrep",
             (
-                "--count-matches reports ripgrep's per-occurrence match count, which "
-                "requires the 'rg' binary; rg was not found (checked TG_RG_PATH, PATH, "
+                "--count-matches (and -c -o) reports ripgrep's per-occurrence match count, "
+                "which requires the 'rg' binary; rg was not found (checked TG_RG_PATH, PATH, "
                 "and the bundled fallback). Install ripgrep "
                 "(https://github.com/BurntSushi/ripgrep#installation), set TG_RG_PATH, "
                 "or use --count (-c) for a line count that works without rg."
