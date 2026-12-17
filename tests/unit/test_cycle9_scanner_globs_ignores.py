@@ -127,6 +127,11 @@ class TestCycle9RipgrepGlobs:
         assert payload["ok"] is False
         assert payload["error"] == "configuration_error"
 
+    def test_deeply_nested_braces_raise_configuration_error(self, tmp_path: Path) -> None:
+        nested_glob = "{" * 600 + "a" + "}" * 600
+        with pytest.raises(ConfigurationError, match="Glob brace nesting exceeds limit"):
+            list(DirectoryScanner(SearchConfig(glob=[nested_glob])).walk(str(tmp_path)))
+
     def test_globs_are_case_sensitive_by_default_even_on_windows(self, tmp_path: Path) -> None:
         (tmp_path / "core").mkdir()
         result_py = tmp_path / "core" / "result.py"
@@ -231,6 +236,15 @@ class TestCycle9RipgrepGlobs:
 
 
 class TestCycle9IgnoreSourcesAndPrecedence:
+    def test_gitignore_overrides_ignore_reinclude(self, tmp_path: Path) -> None:
+        (tmp_path / ".ignore").write_text("!a.txt\n", encoding="utf-8")
+        (tmp_path / ".gitignore").write_text("a.txt\n", encoding="utf-8")
+        (tmp_path / "a.txt").write_text("a\n", encoding="utf-8")
+        (tmp_path / "keep.txt").write_text("keep\n", encoding="utf-8")
+
+        files = {Path(p).name for p in DirectoryScanner(SearchConfig()).walk(str(tmp_path))}
+        assert files == {"keep.txt"}
+
     @pytest.mark.parametrize("ignore_filename", [".ignore", ".rgignore"])
     def test_dot_ignore_and_rgignore_hide_matching_files(
         self, tmp_path: Path, ignore_filename: str
@@ -250,7 +264,7 @@ class TestCycle9IgnoreSourcesAndPrecedence:
             (tmp_path / name).write_text("x\n", encoding="utf-8")
 
         default_files = {Path(p).name for p in DirectoryScanner(SearchConfig()).walk(str(tmp_path))}
-        assert default_files == {"b.txt", "c.txt", "d.txt", "e.txt"}
+        assert default_files == {"b.txt", "d.txt", "e.txt"}
 
         no_dot = {
             Path(p).name
@@ -371,6 +385,8 @@ class TestCycle9IgnoreTruncationCompleteness:
         assert search_payload["scan_limit"]["possibly_truncated"] is True
         assert search_payload["scan_limit"]["truncation_cause"] == "scan_limit"
         assert search_payload["scan_limit"]["budget_remediable"] is True
+        assert search_payload["scan_limit"]["gitignore_truncated"] is True
+        assert search_payload["mcp_contract_version"] == "1.42.0"
         assert search_payload["result_incomplete"] is True
         assert search_payload["incomplete_reason_class"] == "scan_limit"
         assert "TG_GITIGNORE_MAX_BYTES" in search_payload["incomplete_reason"]
@@ -381,6 +397,8 @@ class TestCycle9IgnoreTruncationCompleteness:
         assert query_payload["scan_limit"]["possibly_truncated"] is True
         assert query_payload["scan_limit"]["truncation_cause"] == "scan_limit"
         assert query_payload["scan_limit"]["budget_remediable"] is True
+        assert query_payload["scan_limit"]["gitignore_truncated"] is True
+        assert query_payload["mcp_contract_version"] == "1.42.0"
         assert query_payload["result_incomplete"] is True
         assert query_payload["incomplete_reason_class"] == "scan_limit"
         assert "TG_GITIGNORE_MAX_BYTES" in query_payload["incomplete_reason"]
@@ -421,6 +439,23 @@ class TestCycle9IgnoreTruncationCompleteness:
         assert result.result_incomplete is True
         assert result.incomplete_reason_class == "unreadable_path"
         assert "TG_GITIGNORE_MAX_BYTES" in (result.incomplete_reason or "")
+
+    def test_mcp_scan_limit_reports_both_truncation_sources(self) -> None:
+        scanner = SimpleNamespace(
+            scan_truncated=True,
+            scan_truncation_cause="max-scan-entries",
+            gitignore_truncated=True,
+        )
+        payload, scan_capped, scanner_truncated = _build_scan_limit_payload(
+            scanner,
+            normalized_max_repo_files=100,
+            files_scanned=3,
+            scan_capped=False,
+        )
+        assert scan_capped is True
+        assert scanner_truncated is True
+        assert payload["gitignore_truncated"] is True
+        assert payload["entry_limit_truncated"] is True
 
     def test_contract_pins_bare_scan_truncated_weird_cause_and_magicmock_safety(self) -> None:
         attributeless = SimpleNamespace()

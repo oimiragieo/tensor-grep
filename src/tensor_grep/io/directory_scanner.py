@@ -78,8 +78,9 @@ DEFAULT_GITIGNORE_MAX_BYTES = 1024 * 1024  # 1 MiB is generous for a real .gitig
 _MAX_UNREADABLE_PATH_SAMPLE = 5
 
 
-_IGNORE_SOURCE_NAMES: tuple[str, ...] = (".gitignore", ".ignore", ".rgignore")
+_IGNORE_SOURCE_NAMES: tuple[str, ...] = (".ignore", ".gitignore", ".rgignore")
 _MAX_GLOB_BRACE_EXPANSIONS = 256
+_MAX_GLOB_BRACE_NESTING = 64
 
 _configured_positive_int = configured_positive_int
 
@@ -346,7 +347,7 @@ def _expand_glob_braces(
             )
         return [a + b for a in left for b in right]
 
-    def _parse_seq(idx: int, *, stop_on_brace_end: bool) -> tuple[list[str], int]:
+    def _parse_seq(idx: int, *, stop_on_brace_end: bool, depth: int = 0) -> tuple[list[str], int]:
         results = [""]
         lit: list[str] = []
 
@@ -369,8 +370,12 @@ def _expand_glob_braces(
                     idx += 1
                 continue
             if ch == "{":
+                if depth >= _MAX_GLOB_BRACE_NESTING:
+                    raise ConfigurationError(
+                        f"Glob brace nesting exceeds limit of {_MAX_GLOB_BRACE_NESTING}: {pattern!r}"
+                    )
                 _flush_lit()
-                group_items, idx = _parse_group(idx + 1)
+                group_items, idx = _parse_group(idx + 1, depth + 1)
                 results = _combine(results, group_items)
                 continue
             if ch == "}":
@@ -389,10 +394,10 @@ def _expand_glob_braces(
         _flush_lit()
         return results, idx
 
-    def _parse_group(idx: int) -> tuple[list[str], int]:
+    def _parse_group(idx: int, depth: int) -> tuple[list[str], int]:
         branches: list[str] = []
         while True:
-            seq_items, idx = _parse_seq(idx, stop_on_brace_end=True)
+            seq_items, idx = _parse_seq(idx, stop_on_brace_end=True, depth=depth)
             if len(branches) + len(seq_items) > max_expanded:
                 raise ConfigurationError(
                     f"Glob brace expansion exceeds limit of {max_expanded} patterns: {pattern!r}"
@@ -540,7 +545,7 @@ class DirectoryScanner:
         dir_specs: "dict[Path, list[GitIgnoreSpec]]",
     ) -> "list[tuple[Path, GitIgnoreSpec]]":
         # Collect loaded ignore specs shallow-first; within each directory, specs are ordered in
-        # ascending precedence (.gitignore < .ignore < .rgignore) so the last match wins.
+        # ascending precedence (.ignore < .gitignore < .rgignore) so the last match wins.
         chain: list[Path] = []
         directory = root_path
         while True:
