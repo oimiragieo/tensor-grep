@@ -192,6 +192,22 @@ if TYPE_CHECKING:
     from tensor_grep.core.result import SearchResult
 
 
+class _UnreadableCandidates:
+    """Collects candidates whose size could not be read so the caller can disclose them."""
+
+    __slots__ = ("reasons",)
+
+    def __init__(self) -> None:
+        self.reasons: list[str] = []
+
+    def record(self, file_path: str, exc: OSError) -> None:
+        self.reasons.append(
+            f"skipped unreadable file {file_path} during --max-filesize check ({exc}) "
+            "-- keeping partial results. More budget will not fix this: the path(s) need "
+            "to become readable, or scope the search away from them"
+        )
+
+
 def _filter_candidates_by_max_filesize(
     candidate_files_ordered: list[str],
     max_filesize: str | None,
@@ -215,26 +231,24 @@ def _filter_candidates_by_max_filesize(
         )
         return []
     filtered: list[str] = []
+    unreadable = _UnreadableCandidates()
     for file_path in candidate_files_ordered:
         try:
             size = Path(file_path).stat().st_size
         except OSError as exc:
-            reason = (
-                f"skipped unreadable file {file_path} during --max-filesize check ({exc}) "
-                "-- keeping partial results. More budget will not fix this: the path(s) need "
-                "to become readable, or scope the search away from them"
-            )
-            all_results.result_incomplete = True
-            all_results.incomplete_reason_class = "unreadable_path"
-            all_results.incomplete_reason = (
-                f"{all_results.incomplete_reason}; {reason}"
-                if all_results.incomplete_reason
-                else reason
-            )
-            sys.stderr.write(f"tg: {reason}\n")
+            unreadable.record(file_path, exc)
             continue
         if size <= limit_bytes:
             filtered.append(file_path)
+    for reason in unreadable.reasons:
+        all_results.result_incomplete = True
+        all_results.incomplete_reason_class = "unreadable_path"
+        all_results.incomplete_reason = (
+            f"{all_results.incomplete_reason}; {reason}"
+            if all_results.incomplete_reason
+            else reason
+        )
+        sys.stderr.write(f"tg: {reason}\n")
     return filtered
 
 
