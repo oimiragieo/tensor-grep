@@ -755,6 +755,7 @@ pub(crate) fn open_worker_target_config_handle(
             match dir.open_regular_file(std::ffi::OsStr::new(name)) {
                 Ok(file) => return Ok((dir_path.clone(), dir_path.join(name), file)),
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) if dir.open_child(std::ffi::OsStr::new(name)).is_ok() => continue,
                 Err(err) => return Err(err.into()),
             }
         }
@@ -763,6 +764,65 @@ pub(crate) fn open_worker_target_config_handle(
         "Config file sgconfig.yml not found under {}",
         worker_root.display()
     )
+}
+
+#[cfg(test)]
+mod worker_config_tests {
+    use super::open_worker_target_config_handle;
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn directory_candidate_uses_yaml_sibling() {
+        let root = tempdir().unwrap();
+        fs::create_dir(root.path().join("sgconfig.yml")).unwrap();
+        fs::write(root.path().join("sgconfig.yaml"), "language: python\n").unwrap();
+        let target = root.path().join("source.py");
+        fs::write(&target, "pass\n").unwrap();
+
+        let (config_root, config_path, _) =
+            open_worker_target_config_handle(root.path(), &target).unwrap();
+        assert_eq!(config_root, root.path());
+        assert_eq!(config_path, root.path().join("sgconfig.yaml"));
+    }
+
+    #[test]
+    fn directory_candidate_uses_parent_config() {
+        let root = tempdir().unwrap();
+        fs::write(root.path().join("sgconfig.yml"), "language: python\n").unwrap();
+        let nested = root.path().join("nested");
+        fs::create_dir(&nested).unwrap();
+        fs::create_dir(nested.join("sgconfig.yml")).unwrap();
+        let target = nested.join("source.py");
+        fs::write(&target, "pass\n").unwrap();
+
+        let (config_root, config_path, _) =
+            open_worker_target_config_handle(root.path(), &target).unwrap();
+        assert_eq!(config_root, root.path());
+        assert_eq!(config_path, root.path().join("sgconfig.yml"));
+    }
+
+    #[test]
+    fn symlink_candidate_refuses_yaml_sibling_fallback() {
+        let root = tempdir().unwrap();
+        let real_config = root.path().join("real.yml");
+        fs::write(&real_config, "language: python\n").unwrap();
+        fs::write(root.path().join("sgconfig.yaml"), "language: python\n").unwrap();
+        let linked_config = root.path().join("sgconfig.yml");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_config, &linked_config).unwrap();
+        #[cfg(windows)]
+        if let Err(err) = std::os::windows::fs::symlink_file(&real_config, &linked_config) {
+            if err.raw_os_error() == Some(1314) {
+                return;
+            }
+            panic!("failed to create test symlink: {err}");
+        }
+        let target = root.path().join("source.py");
+        fs::write(&target, "pass\n").unwrap();
+
+        assert!(open_worker_target_config_handle(root.path(), &target).is_err());
+    }
 }
 
 #[cfg(test)]

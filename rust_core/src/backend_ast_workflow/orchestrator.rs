@@ -22,29 +22,27 @@ impl AstWorkflowOrchestrator {
                 .parent()
                 .context("Config file must have a parent directory")?
                 .to_path_buf();
+            if !resolved.is_file() {
+                anyhow::bail!(
+                    "Config file {:?} not found. Use `tg new` to create one.",
+                    resolved
+                );
+            }
             (resolved, root)
         } else {
             let canonical_root = fs::canonicalize(current_dir)
                 .context("Failed to resolve the project root for sgconfig.yml")?;
             let default_config = canonical_root.join("sgconfig.yml");
-            let canonical_config = fs::canonicalize(&default_config).with_context(|| {
-                format!(
-                    "Config file {:?} not found. Use `tg new` to create one.",
+            crate::safe_write::AnchoredDirectory::open(&canonical_root)?
+                .open_regular_file(std::ffi::OsStr::new("sgconfig.yml"))
+                .with_context(|| {
+                    format!(
+                    "Config file {:?} not found or not a regular file. Use `tg new` to create one.",
                     default_config
                 )
-            })?;
-            if !canonical_config.starts_with(&canonical_root) {
-                anyhow::bail!("default sgconfig.yml escapes the project root");
-            }
-            (canonical_config, canonical_root)
+                })?;
+            (default_config, canonical_root)
         };
-
-        if !resolved_config.is_file() {
-            anyhow::bail!(
-                "Config file {:?} not found. Use `tg new` to create one.",
-                resolved_config
-            );
-        }
 
         Ok(Self {
             root_dir,
@@ -1255,6 +1253,29 @@ fn verify_authenticated_project_cache(content: &[u8], mac_key: &[u8; 32]) -> Opt
 mod confined_yaml_tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn default_config_refuses_in_root_symlink() {
+        let root = tempdir().unwrap();
+        let real_config = root.path().join("real.yml");
+        fs::write(&real_config, "language: python\n").unwrap();
+        let default_config = root.path().join("sgconfig.yml");
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_config, &default_config).unwrap();
+        #[cfg(windows)]
+        if let Err(err) = std::os::windows::fs::symlink_file(&real_config, &default_config) {
+            if err.raw_os_error() == Some(1314) {
+                return;
+            }
+            panic!("failed to create test symlink: {err}");
+        }
+
+        assert!(
+            AstWorkflowOrchestrator::new_from(None, root.path()).is_err(),
+            "default config must refuse a symlink even when its target is in the project"
+        );
+    }
 
     fn swap_dir_with_external_link(target: &Path, outside: &Path) -> bool {
         fs::remove_dir_all(target).unwrap();
