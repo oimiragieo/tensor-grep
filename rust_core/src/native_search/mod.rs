@@ -249,6 +249,7 @@ pub struct NativeSearchConfig {
     pub text: bool,
     pub null_data: bool,
     pub count: bool,
+    pub count_only_occurrences: bool,
     pub crlf: bool,
     pub no_ignore: bool,
     /// Task #267: mirrors `RipgrepSearchArgs::no_ignore_vcs` / `rg_passthrough::
@@ -305,6 +306,7 @@ impl Default for NativeSearchConfig {
             text: false,
             null_data: false,
             count: false,
+            count_only_occurrences: false,
             crlf: false,
             no_ignore: false,
             no_ignore_vcs: false,
@@ -1030,6 +1032,10 @@ pub fn run_native_search(config: NativeSearchConfig) -> Result<SearchStats> {
     effective_config.track_binary_match_paths |= effective_config.json
         || effective_config.ndjson
         || effective_config.collect_structured_matches;
+    effective_config.count_only_occurrences = (effective_config.count
+        || effective_config.count_only_occurrences)
+        && effective_config.only_matching
+        && !effective_config.invert_match;
     effective_config.count &= !(effective_config.json
         || effective_config.ndjson
         || effective_config.collect_structured_matches); // J-06

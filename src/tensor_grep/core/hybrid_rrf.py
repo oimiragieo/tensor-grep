@@ -874,7 +874,10 @@ class HybridSQLiteIndex:
         if missing_ids:
             import os
 
-            from tensor_grep.core.retrieval_chunker import decode_text_with_bom
+            from tensor_grep.core.retrieval_chunker import (
+                decode_text_with_bom,
+                split_physical_lines_keepends,
+            )
             from tensor_grep.io.confined import validate_confined_parent_prefix
             from tensor_grep.io.root_probe import open_regular_nontraversing_fd
 
@@ -920,7 +923,9 @@ class HybridSQLiteIndex:
                             with os.fdopen(fd, "rb") as handle:
                                 raw_bytes = handle.read(_MAX_RECONSTRUCT_BYTES + 1)
                             if len(raw_bytes) <= _MAX_RECONSTRUCT_BYTES:
-                                lines = decode_text_with_bom(raw_bytes).splitlines(keepends=True)
+                                lines = split_physical_lines_keepends(
+                                    decode_text_with_bom(raw_bytes)
+                                )
                     except OSError:
                         lines = []
                     file_lines_cache[file_path_str] = lines

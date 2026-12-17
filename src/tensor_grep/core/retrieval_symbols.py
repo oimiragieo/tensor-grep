@@ -10,7 +10,11 @@ from pathlib import Path
 from typing import Any
 
 from tensor_grep.core.result import SearchResult
-from tensor_grep.core.retrieval_chunker import Chunk, _structural_parser_for_path
+from tensor_grep.core.retrieval_chunker import (
+    Chunk,
+    _structural_parser_for_path,
+    split_physical_lines,
+)
 
 _MAX_CHUNKS = 100_000
 _MAX_FILES = 256
@@ -51,7 +55,7 @@ def _snapshot(chunks: list[Chunk]) -> tuple[str, str | None]:
     for chunk in chunks:
         if chunk.start_line < 1 or chunk.end_line > _MAX_FILE_LINES:
             return "", "line_limit"
-        content = chunk.text.splitlines()
+        content = split_physical_lines(chunk.text)
         if len(content) != chunk.end_line - chunk.start_line + 1:
             return "", "inconsistent_snapshot"
         for number, line in enumerate(content, chunk.start_line):
@@ -63,6 +67,24 @@ def _snapshot(chunks: list[Chunk]) -> tuple[str, str | None]:
     return "\n".join(lines[number] for number in range(1, len(lines) + 1)), None
 
 
+def _python_ast_line_to_physical_line(source: str) -> list[int]:
+    phys = 1
+    mapping = [0, 1]
+    index = 0
+    while index < len(source):
+        char = source[index]
+        if char == "\r":
+            if index + 1 < len(source) and source[index + 1] == "\n":
+                phys += 1
+                index += 1
+            mapping.append(phys)
+        elif char == "\n":
+            phys += 1
+            mapping.append(phys)
+        index += 1
+    return mapping
+
+
 def _definitions(path: str, text: str) -> tuple[list[tuple[str, int]], str | None]:
     definitions: list[tuple[str, int]] = []
     if Path(path).suffix.lower() == ".py":
@@ -70,11 +92,13 @@ def _definitions(path: str, text: str) -> tuple[list[tuple[str, int]], str | Non
             tree = ast.parse(text)
         except (SyntaxError, ValueError, RecursionError):
             return [], "incomplete_parse"
+        line_map = _python_ast_line_to_physical_line(text) if "\r" in text else None
         for count, node in enumerate(ast.walk(tree)):
             if count >= _MAX_NODES:
                 return [], "node_limit"
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                definitions.append((node.name, node.lineno))
+                line = line_map[node.lineno] if line_map is not None else node.lineno
+                definitions.append((node.name, line))
         return definitions, None
     try:
         parser = _structural_parser_for_path(path)

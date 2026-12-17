@@ -206,6 +206,22 @@ pub(crate) fn emit_multi_pattern_native_results(
     incomplete_paths: Option<usize>,
     binary_matches: usize,
 ) -> anyhow::Result<()> {
+    emit_multi_pattern_native_results_with_count_mode(
+        options,
+        matches,
+        incomplete_paths,
+        binary_matches,
+        false,
+    )
+}
+
+pub(crate) fn emit_multi_pattern_native_results_with_count_mode(
+    options: NativeSearchOutputOptions<'_>,
+    matches: Vec<SearchMatchJson>,
+    incomplete_paths: Option<usize>,
+    binary_matches: usize,
+    count_occurrences: bool,
+) -> anyhow::Result<()> {
     let has_matches = matches.iter().any(|m| m.kind != Some("context"))
         || (options.json || options.ndjson) && binary_matches > 0;
     if options.json {
@@ -219,21 +235,59 @@ pub(crate) fn emit_multi_pattern_native_results(
             options.path_was_implicit,
             (binary_matches > 0).then_some(binary_matches),
             None,
+            count_occurrences,
         )?;
     } else if options.ndjson {
-        emit_ndjson_search_results(
-            options.decision,
-            options.query,
-            options.path,
-            options.requested_gpu_device_ids,
-            &[],
-            matches,
-            incomplete_paths,
-            options.path_was_implicit,
-            (binary_matches > 0).then_some(binary_matches),
-        )?;
+        let binary_match_files = (binary_matches > 0).then_some(binary_matches);
+        if count_occurrences {
+            let total_matches = matches.iter().filter(|m| m.kind != Some("context")).count();
+            let (result_incomplete, incomplete_reason_class, incomplete_paths_count) =
+                incomplete_envelope_fields(incomplete_paths);
+            let (path_was_defaulted, scope_note) = defaulted_scope_fields(
+                options.path_was_implicit,
+                total_matches.saturating_add(binary_matches),
+            );
+            let lines = build_ndjson_search_lines(
+                options.decision,
+                options.query,
+                options.path,
+                options.requested_gpu_device_ids,
+                &[],
+                matches,
+                result_incomplete,
+                incomplete_reason_class.map(str::to_string),
+                incomplete_paths_count,
+                None,
+                path_was_defaulted,
+                scope_note,
+                binary_match_files,
+                !options.requested_gpu_device_ids.is_empty(),
+                None,
+                Some(total_matches),
+            )?;
+            for line in lines {
+                println!("{line}");
+            }
+        } else {
+            emit_ndjson_search_results(
+                options.decision,
+                options.query,
+                options.path,
+                options.requested_gpu_device_ids,
+                &[],
+                matches,
+                incomplete_paths,
+                options.path_was_implicit,
+                binary_match_files,
+            )?;
+        }
     } else if options.count {
-        emit_count_search_matches(options.path, &matches, options.input_path_count > 1)?;
+        emit_count_search_matches(
+            options.path,
+            &matches,
+            options.input_path_count > 1,
+            count_occurrences,
+        )?;
     } else {
         emit_plain_search_matches_with_line_number(
             options.path,
@@ -809,7 +863,7 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
                             return Err(err);
                         }
                     };
-                return emit_multi_pattern_native_results(
+                return emit_multi_pattern_native_results_with_count_mode(
                     NativeSearchOutputOptions {
                         decision,
                         query: &query,
@@ -825,6 +879,7 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
                     matches,
                     incomplete_paths,
                     binary_match_files,
+                    args.count && args.only_matching && !args.invert_match,
                 );
             }
 
@@ -1163,6 +1218,7 @@ pub(crate) fn run_index_query(
             request.path_was_implicit,
             binary_match_files,
             None,
+            false,
         );
     }
 
@@ -1208,7 +1264,7 @@ pub(crate) fn run_index_query(
         // rg-compat target); the native CPU engine's separate grep-style zero-count emission is its
         // own pre-existing divergence, deliberately not replicated on the index fast path.
         if !matches.is_empty() || binary_matches.is_empty() {
-            emit_count_search_matches(request.primary_path(), &matches, false)?;
+            emit_count_search_matches(request.primary_path(), &matches, false, false)?;
         }
         // fold-in (a): rg exit-parity. `rg -c` (and the native CPU / multi-pattern engines) exit 1
         // on zero matches; run_index_query never did, so `--index --count` on a no-match query
