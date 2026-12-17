@@ -131,6 +131,24 @@ def test_c9_08_output_modes_delegate_with_correct_results_or_fail_closed(
         RustCoreBackend().search(str(sample), pattern, cfg)
 
 
+def test_c9_08_count_with_files_without_match_lists_nonmatching_file(tmp_path: Path) -> None:
+    _rg_or_skip()
+    sample = tmp_path / "sample.txt"
+    sample.write_text("hay\n", encoding="utf-8")
+    config = SearchConfig(count=True, files_without_match=True)
+
+    result = RustCoreBackend().search(str(sample), "needle", config)
+    assert result.matched_file_paths == [str(sample)]
+    assert result.match_counts_by_file == {str(sample): 1}
+    assert result.total_files == result.total_matches == 1
+    assert result.routing_reason == "rg_files_without_match"
+
+    sample.write_text("needle\n", encoding="utf-8")
+    matched = RustCoreBackend().search(str(sample), "needle", config)
+    assert matched.matched_file_paths == []
+    assert matched.total_matches == 0
+
+
 @pytest.mark.parametrize(
     ("config_kwargs", "expected_texts", "expected_count"),
     [

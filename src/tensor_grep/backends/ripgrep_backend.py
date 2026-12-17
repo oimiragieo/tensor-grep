@@ -229,7 +229,7 @@ class RipgrepBackend(ComputeBackend):
                 routing_backend="RipgrepBackend",
                 routing_reason="rg_empty_paths",
             )
-        if config and (config.count or config.count_matches):
+        if config and (config.count or config.count_matches) and not config.files_without_match:
             return self._search_counts(file_path=file_path, pattern=pattern, config=config)
         if config and (config.files_with_matches or config.files_without_match):
             return self._search_files_with_matches(
