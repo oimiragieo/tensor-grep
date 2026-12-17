@@ -143,6 +143,70 @@ def test_c9_08_file_patterns_delegates_to_rg_or_fails_closed(
         RustCoreBackend().search(str(sample), "alpha", cfg)
 
 
+def test_c9_08_delegation_sets_fallback_reason_and_preserves_routing_reason(
+    tmp_path: Path,
+) -> None:
+    _rg_or_skip()
+    sample = tmp_path / "sample.txt"
+    sample.write_text("MatchLine\n", encoding="utf-8")
+
+    res = RustCoreBackend().search(str(sample), "MatchLin", SearchConfig(word_regexp=True))
+    assert res.routing_backend == "RipgrepBackend"
+    assert res.routing_reason == "rg_json"
+    assert res.fallback_reason is not None
+    assert "-w" in res.fallback_reason
+
+
+@pytest.mark.parametrize(
+    ("pattern", "config_kwargs"),
+    [
+        ("foo", {"word_regexp": True}),
+        ("foo", {"line_regexp": True}),
+        ("foo", {"multiline": True}),
+        ("foo", {"regexp": ["foo", "bar"]}),
+        ("café", {"ignore_case": True}),
+    ],
+)
+def test_c9_08_binary_file_with_unsupported_semantics_does_not_bypass_gate(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    pattern: str,
+    config_kwargs: dict[str, object],
+) -> None:
+    binary_file = tmp_path / "payload.bin"
+    binary_file.write_bytes(b"\x00foo\ncaf\xc3\xa9\n")
+    cfg = SearchConfig(**config_kwargs)  # type: ignore[arg-type]
+
+    if resolve_ripgrep_binary() is not None:
+        res = RustCoreBackend().search(str(binary_file), pattern, cfg)
+        assert res.routing_backend == "RipgrepBackend"
+        assert res.routing_reason == "rg_json"
+        assert res.fallback_reason is not None
+
+    monkeypatch.setattr(RipgrepBackend, "_get_binary_name", lambda _self: None)
+    with pytest.raises(BackendExecutionError):
+        RustCoreBackend().search(str(binary_file), pattern, cfg)
+
+
+def test_c9_08_binary_file_with_file_patterns_does_not_bypass_gate(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    binary_file = tmp_path / "payload.bin"
+    binary_file.write_bytes(b"\x00foo\n")
+    patterns_file = tmp_path / "patterns.txt"
+    patterns_file.write_text("foo\n", encoding="utf-8")
+    cfg = SearchConfig(file_patterns=[str(patterns_file)])
+
+    if resolve_ripgrep_binary() is not None:
+        res = RustCoreBackend().search(str(binary_file), "bar", cfg)
+        assert res.routing_backend == "RipgrepBackend"
+        assert res.fallback_reason is not None
+
+    monkeypatch.setattr(RipgrepBackend, "_get_binary_name", lambda _self: None)
+    with pytest.raises(BackendExecutionError):
+        RustCoreBackend().search(str(binary_file), "bar", cfg)
+
+
 def test_c9_08_regression_controls_preserved(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

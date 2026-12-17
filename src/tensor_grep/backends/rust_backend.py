@@ -144,6 +144,26 @@ def _native_unsupported_reason(
     return None
 
 
+def _strip_pcre2_flags(semantics_flags: list[str]) -> list[str]:
+    stripped: list[str] = []
+    skip_next = False
+    for idx, flag in enumerate(semantics_flags):
+        if skip_next:
+            skip_next = False
+            continue
+        if flag == "-P":
+            continue
+        if (
+            flag == "--engine"
+            and idx + 1 < len(semantics_flags)
+            and semantics_flags[idx + 1] == "pcre2"
+        ):
+            skip_next = True
+            continue
+        stripped.append(flag)
+    return stripped
+
+
 def _delegate_to_ripgrep(
     file_path: str,
     pattern: str,
@@ -161,7 +181,10 @@ def _delegate_to_ripgrep(
 
     rg_backend = RipgrepBackend()
     if rg_backend.is_available() and (not pcre2 or rg_backend.supports_pcre2()):
-        return rg_backend.search(str(file_path), pattern, config=config)
+        result = rg_backend.search(str(file_path), pattern, config=config)
+        if not result.fallback_reason:
+            result.fallback_reason = f"RustCoreBackend delegated {reason} to RipgrepBackend"
+        return result
     raise BackendExecutionError(
         f"RustCoreBackend cannot honour {reason} and RipgrepBackend is unavailable or "
         "unsupported; refusing unchecked native fallback."
@@ -402,6 +425,19 @@ class RustCoreBackend(ComputeBackend):
                 no_ignore_vcs = True
 
         follow_symlinks = bool(config and getattr(config, "follow", False))
+        passthrough_unsupported = _native_unsupported_reason(
+            pattern, config, semantics_flags, for_passthrough=True
+        )
+        native_unsupported = _native_unsupported_reason(pattern, config, semantics_flags)
+        non_pcre2_unsupported = _native_unsupported_reason(
+            pattern, config, _strip_pcre2_flags(semantics_flags)
+        )
+        will_use_passthrough = (
+            (pcre2 or max_filesize is not None or no_ignore_vcs)
+            and not _requires_captured_search(config)
+            and passthrough_unsupported is None
+        )
+
         if _is_occurrence_count_mode(config):
             return _delegate_to_ripgrep(
                 str(file_path),
@@ -410,6 +446,16 @@ class RustCoreBackend(ComputeBackend):
                 follow_symlinks=follow_symlinks,
                 pcre2=pcre2,
                 reason="occurrence counting (--count-matches / -c -o)",
+            )
+
+        if not will_use_passthrough and non_pcre2_unsupported is not None:
+            return _delegate_to_ripgrep(
+                str(file_path),
+                pattern,
+                config,
+                follow_symlinks=follow_symlinks,
+                pcre2=pcre2,
+                reason=non_pcre2_unsupported,
             )
 
         if max_filesize is not None and self._file_exceeds_max_filesize(
@@ -426,6 +472,25 @@ class RustCoreBackend(ComputeBackend):
             )
 
         if not self._should_search_binary_as_text(config) and self._is_binary_file(str(file_path)):
+            if non_pcre2_unsupported is not None:
+                return _delegate_to_ripgrep(
+                    str(file_path),
+                    pattern,
+                    config,
+                    follow_symlinks=follow_symlinks,
+                    pcre2=pcre2,
+                    reason=non_pcre2_unsupported,
+                )
+            is_pcre2_requested = pcre2 or (
+                config is not None and str(config.engine or "default").lower() == "pcre2"
+            )
+            if is_pcre2_requested:
+                rg_backend = RipgrepBackend()
+                if not (rg_backend.is_available() and rg_backend.supports_pcre2()):
+                    raise BackendExecutionError(
+                        "PCRE2 search could not run on binary target because RipgrepBackend "
+                        "is unavailable or lacks PCRE2 support; refusing fallback."
+                    )
             matches = []
             matched = self._binary_file_matches_pattern(str(file_path), pattern, config)
             if matched and not (config and config.max_count is not None and config.max_count <= 0):
@@ -450,10 +515,6 @@ class RustCoreBackend(ComputeBackend):
 
         # PCRE2 or advanced limits always route to ripgrep passthrough via Rust
         bridge_fallback_reason: str | None = None
-        passthrough_unsupported = _native_unsupported_reason(
-            pattern, config, semantics_flags, for_passthrough=True
-        )
-        native_unsupported = _native_unsupported_reason(pattern, config, semantics_flags)
         if pcre2 or max_filesize is not None or no_ignore_vcs:
             if not follow_symlinks:
                 from tensor_grep.backends.cpu_backend import _verify_no_link_ancestry
@@ -463,7 +524,13 @@ class RustCoreBackend(ComputeBackend):
                 rg_backend = RipgrepBackend()
                 if rg_backend.is_available() and (not pcre2 or rg_backend.supports_pcre2()):
                     try:
-                        return rg_backend.search(str(file_path), pattern, config=config)
+                        result = rg_backend.search(str(file_path), pattern, config=config)
+                        if passthrough_unsupported is not None and not result.fallback_reason:
+                            result.fallback_reason = (
+                                f"RustCoreBackend delegated {passthrough_unsupported} "
+                                "to RipgrepBackend"
+                            )
+                        return result
                     except BackendExecutionError as exc:
                         if pcre2 or max_filesize is not None:
                             raise PassthroughExecutionError(str(exc)) from exc
