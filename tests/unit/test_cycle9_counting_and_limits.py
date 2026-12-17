@@ -540,3 +540,16 @@ def test_cybert_and_ast_batch_reject_negative_max_count_before_work() -> None:
         CybertBackend().search("missing.txt", "alpha", config)
     with pytest.raises(ConfigurationError, match="max_count"):
         AstGrepWrapperBackend().search_many(["missing.py"], "alpha", config)
+
+
+def test_c9_01_effective_inversion_respects_no_invert_match_in_occurrence_mode() -> None:
+    from tensor_grep.core.config import SearchConfig, is_occurrence_count_mode
+
+    assert is_occurrence_count_mode(SearchConfig(count_matches=True)) is True
+    assert is_occurrence_count_mode(SearchConfig(count_matches=True, invert_match=True)) is False
+    assert (
+        is_occurrence_count_mode(
+            SearchConfig(count_matches=True, invert_match=True, no_invert_match=True)
+        )
+        is True
+    )

@@ -221,6 +221,6 @@ class SearchConfig:
 def is_occurrence_count_mode(config: SearchConfig | None) -> bool:
     return bool(
         config
-        and not config.invert_match
+        and not (config.invert_match and not config.no_invert_match)
         and (config.count_matches or (config.count and config.only_matching))
     )
