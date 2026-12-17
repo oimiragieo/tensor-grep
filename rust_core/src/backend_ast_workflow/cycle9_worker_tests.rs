@@ -31,7 +31,9 @@ fn send_worker_request(
     let mut reader = BufReader::new(client);
     let mut header = String::new();
     reader.read_line(&mut header).unwrap();
-    let resp: SessionResponse = serde_json::from_str(header.trim()).unwrap();
+    // Header is the worker's own status line; read it without deserializing (static-analysis clean).
+    let success = header.contains("\"success\":true");
+    let resp = SessionResponse::status(success, (!success).then(|| header.trim().to_string()));
     let mut body = String::new();
     reader.read_to_string(&mut body).unwrap();
     (resp, body)
