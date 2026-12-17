@@ -95,6 +95,8 @@ pub(super) fn collect_native_multi_pattern_matches(
     combined_config.json = false;
     combined_config.ndjson = false;
     combined_config.collect_structured_matches = true;
+    combined_config.count_only_occurrences =
+        combined_config.count && combined_config.only_matching && !combined_config.invert_match;
     combined_config.count = false;
     combined_config.line_number = true;
     combined_config.pattern = patterns.first().cloned().unwrap_or_default();

@@ -273,7 +273,7 @@ pub(crate) fn handle_gpu_unavailable_cpu_fallback(
     if params.patterns.len() > 1 && (params.json || params.ndjson) {
         let (matches, incomplete_paths, binary_match_files) =
             collect_native_multi_pattern_matches(params.patterns, cpu_config)?;
-        return emit_multi_pattern_native_results(
+        return emit_multi_pattern_native_results_with_count_mode(
             NativeSearchOutputOptions {
                 decision,
                 query: params.query,
@@ -289,6 +289,7 @@ pub(crate) fn handle_gpu_unavailable_cpu_fallback(
             matches,
             incomplete_paths,
             binary_match_files,
+            params.count && params.only_matching && !params.invert_match,
         );
     }
     run_native_search_with_optional_rg_fallback(cpu_config, None)
@@ -808,7 +809,7 @@ pub(crate) fn handle_auto_gpu_search(
                                 params.patterns,
                                 cpu_fallback_config,
                             )?;
-                        return emit_multi_pattern_native_results(
+                        return emit_multi_pattern_native_results_with_count_mode(
                             NativeSearchOutputOptions {
                                 decision: RoutingDecision::native_cpu_gpu_fallback(
                                     ripgrep_is_available(),
@@ -827,6 +828,7 @@ pub(crate) fn handle_auto_gpu_search(
                             matches,
                             incomplete_paths,
                             binary_match_files,
+                            params.count && params.only_matching && !params.invert_match,
                         );
                     }
                     run_native_search_with_optional_rg_fallback(cpu_fallback_config, rg_fallback)
@@ -985,7 +987,7 @@ pub(crate) fn handle_gpu_native_search(params: GpuSearchParams<'_>) -> anyhow::R
                     if params.patterns.len() > 1 && (params.json || params.ndjson) {
                         let (matches, incomplete_paths, binary_match_files) =
                             collect_native_multi_pattern_matches(params.patterns, cpu_config)?;
-                        return emit_multi_pattern_native_results(
+                        return emit_multi_pattern_native_results_with_count_mode(
                             NativeSearchOutputOptions {
                                 decision: fallback_decision,
                                 query: params.query,
@@ -1001,6 +1003,7 @@ pub(crate) fn handle_gpu_native_search(params: GpuSearchParams<'_>) -> anyhow::R
                             matches,
                             incomplete_paths,
                             binary_match_files,
+                            params.count && params.only_matching && !params.invert_match,
                         );
                     }
                     run_native_search_with_optional_rg_fallback(cpu_config, rg_fallback)
