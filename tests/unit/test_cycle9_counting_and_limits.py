@@ -137,6 +137,8 @@ def test_ltl_invert_match_refuses_pipeline_backend_and_cli(
         (["--no-invert-match"], False),
         (["-v", "--no-invert-match"], False),
         (["--no-invert-match", "-v"], True),
+        (["--no-invert-match", "-v", "--no-invert-match"], False),
+        (["-v", "--no-invert-match", "-v"], True),
     ],
 )
 def test_ltl_cli_resolves_invert_flag_order(
@@ -155,6 +157,21 @@ def test_ltl_cli_resolves_invert_flag_order(
     else:
         assert result.exit_code in (0, 1), result.output
         assert "error" not in payload
+
+
+def test_aggregate_json_last_repeated_no_invert_match_wins(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(cli_main, "resolve_native_tg_binary", lambda: None)
+    target = tmp_path / "sample.txt"
+    target.write_text("hit\nhit\nmiss\n", encoding="utf-8")
+
+    result = CliRunner().invoke(
+        app,
+        ["search", "--json", "--no-invert-match", "-v", "--no-invert-match", "hit", str(target)],
+    )
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["total_matches"] == 2
 
 
 def test_ltl_direct_config_resolves_no_invert_match(tmp_path: Path) -> None:
