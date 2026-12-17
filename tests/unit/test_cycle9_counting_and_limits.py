@@ -66,6 +66,39 @@ def test_c9_01_pipeline_refuses_occurrence_counting_when_ripgrep_unavailable(
 
 
 @pytest.mark.parametrize(
+    "config_kwargs", [{"count_matches": True}, {"count": True, "only_matching": True}]
+)
+def test_ltl_occurrence_count_refuses_before_ripgrep_routing(
+    monkeypatch: pytest.MonkeyPatch, config_kwargs: dict[str, bool]
+) -> None:
+    monkeypatch.setattr(RipgrepBackend, "is_available", lambda _self: True)
+    with pytest.raises(ConfigurationError, match=r"--ltl.*occurrence count"):
+        Pipeline(
+            config=SearchConfig(query_pattern="alpha -> eventually beta", ltl=True, **config_kwargs)
+        )
+
+
+@pytest.mark.parametrize("flags", [["--count-matches"], ["-c", "-o"]])
+def test_ltl_occurrence_count_cli_refuses_cleanly(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, flags: list[str]
+) -> None:
+    if not RipgrepBackend().is_available():
+        pytest.skip("rg is not available")
+    monkeypatch.setattr(cli_main, "resolve_native_tg_binary", lambda: None)
+    target = tmp_path / "sample.txt"
+    target.write_text("alpha\nbeta\n", encoding="utf-8")
+
+    result = CliRunner().invoke(
+        app, ["search", "--json", "--ltl", *flags, "alpha -> eventually beta", str(target)]
+    )
+    assert result.exit_code == 2, result.output
+    payload = json.loads(result.stdout)
+    assert payload["error"] == "configuration_error"
+    assert "--ltl" in payload["detail"]
+    assert "occurrence count" in payload["detail"]
+
+
+@pytest.mark.parametrize(
     "config_kwargs",
     [
         {"count_matches": True, "gpu_device_ids": [0]},

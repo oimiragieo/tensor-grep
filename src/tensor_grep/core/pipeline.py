@@ -317,6 +317,11 @@ class Pipeline:
             else:
                 fallback_backend = rust_backend
 
+            if config and config.ltl and is_occurrence_count_mode(config):
+                raise ConfigurationError(
+                    "--ltl cannot be combined with occurrence counting (--count-matches or -c -o): "
+                    "ripgrep cannot evaluate temporal queries."
+                )
             if (
                 config
                 and not config.ast
