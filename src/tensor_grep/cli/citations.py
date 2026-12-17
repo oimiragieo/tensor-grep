@@ -317,11 +317,7 @@ def result_citations(
             if isinstance(raw_source_line, int) and not isinstance(raw_source_line, bool)
             else None
         )
-        if (
-            current_span is not None
-            and raw_line != raw_source_line
-            and last_source_span == current_span
-        ):
+        if current_span is not None and last_source_span == current_span:
             collapsed_expansions += 1
             continue
         last_source_span = current_span

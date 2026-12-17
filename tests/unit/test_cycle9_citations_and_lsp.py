@@ -167,13 +167,63 @@ def test_c9_11_same_line_submatches_remain_distinct_under_citation_caps(tmp_path
     )
     result = SearchResult(matches=[*entries, *other], total_matches=4, total_files=2)
     capped = citations.result_citations(result, tmp_path, max_results=1)
-    assert capped["citations"] == [{"path": "a.txt", "start_line": 1, "end_line": 1}]
+    assert [Path(item["path"]).name for item in capped["citations"]] == ["a.txt"]
+    assert [(item["start_line"], item["end_line"]) for item in capped["citations"]] == [(1, 1)]
     assert capped["omitted"] == 2
 
     files_result = SearchResult(matches=[*other, *entries], total_matches=4, total_files=2)
     files_capped = citations.result_citations(files_result, tmp_path, max_files=1)
-    assert files_capped["citations"] == [{"path": "b.txt", "start_line": 1, "end_line": 1}]
+    assert [Path(item["path"]).name for item in files_capped["citations"]] == ["b.txt"]
+    assert [(item["start_line"], item["end_line"]) for item in files_capped["citations"]] == [
+        (1, 1)
+    ]
     assert files_capped["omitted"] == 2
+
+
+def test_c9_11_contracted_prefix_does_not_hide_expanded_match_citation(tmp_path: Path) -> None:
+    sample = tmp_path / "sample.txt"
+    sample.write_bytes(b"a\nb\ncd\ne\n")
+    record = _rg_match_record(
+        sample,
+        1,
+        b"a\nb\ncd\n",
+        [
+            {"match": {"text": "a\nb\nc"}, "replacement": {"text": "X\nY"}, "start": 0, "end": 5},
+            {"match": {"text": "d"}, "replacement": {"text": "X\nY"}, "start": 5, "end": 6},
+        ],
+    )
+    entries = render_json_record(
+        record,
+        "match",
+        SearchConfig(multiline=True, only_matching=True, replace_str="X\nY"),
+        str(sample),
+        b"\n",
+    )
+    entries += render_json_record(
+        _rg_match_record(
+            sample,
+            4,
+            b"e\n",
+            [{"match": {"text": "e"}, "replacement": {"text": "X\nY"}, "start": 0, "end": 1}],
+        ),
+        "match",
+        SearchConfig(multiline=True, only_matching=True, replace_str="X\nY"),
+        str(sample),
+        b"\n",
+        probe=lambda _block: True,
+    )
+    assert [(m.line_number, m.source_line, m.submatches[0]["start"]) for m in entries] == [
+        (1, 1, 0),
+        (2, 1, 0),
+        (2, 3, 3),
+        (3, 3, 3),
+        (4, 4, 0),
+        (5, 4, 0),
+    ]
+    result = SearchResult(matches=entries, total_matches=len(entries), total_files=1)
+    capped = citations.result_citations(result, tmp_path, max_results=3)
+    assert [(item["start_line"], item["end_line"]) for item in capped["citations"]] == [(1, 4)]
+    assert capped["omitted"] == 0
 
 
 def test_c9_11_multiline_controls_and_empty_replacement(tmp_path: Path) -> None:
