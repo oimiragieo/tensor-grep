@@ -547,7 +547,7 @@ pub(crate) fn find_config_file(path: &Path) -> Result<Option<PathBuf>> {
 const MAX_CONFINED_YAML_BYTES: u64 = 16 * 1024 * 1024;
 
 pub(crate) fn read_yaml_from_opened_file(
-    file: fs::File,
+    file: &mut fs::File,
     display_path: &Path,
 ) -> Result<(String, std::time::SystemTime, String)> {
     use anyhow::Context as _;
@@ -574,6 +574,20 @@ pub(crate) fn read_yaml_from_opened_file(
     Ok((content, modified, sha256))
 }
 
+pub(crate) fn read_yaml_from_anchored_file(
+    dir: &crate::safe_write::AnchoredDirectory,
+    mut file: fs::File,
+    path: &Path,
+) -> Result<(String, std::time::SystemTime, String)> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("YAML path has no file name"))?;
+    dir.validate_open_regular_file(name, &file)?;
+    let read = read_yaml_from_opened_file(&mut file, path)?;
+    dir.validate_open_regular_file(name, &file)?;
+    Ok(read)
+}
+
 pub(crate) fn read_confined_yaml_with_path_under_root(
     root_dir: &Path,
     path: &Path,
@@ -581,8 +595,10 @@ pub(crate) fn read_confined_yaml_with_path_under_root(
     use anyhow::Context as _;
     use std::path::Component;
 
+    let mut dir = crate::safe_write::AnchoredDirectory::open(root_dir)?;
     let canonical_root = fs::canonicalize(root_dir)
         .with_context(|| format!("Failed to canonicalize project root {}", root_dir.display()))?;
+    dir.validate_current()?;
     let clean_root = PathBuf::from(crate::clean_windows_extended_path(&canonical_root));
     let rel = if path.is_absolute() {
         let clean_path = PathBuf::from(crate::clean_windows_extended_path(path));
@@ -623,7 +639,6 @@ pub(crate) fn read_confined_yaml_with_path_under_root(
         );
     };
 
-    let mut dir = crate::safe_write::AnchoredDirectory::open(&canonical_root)?;
     let mut anchored = canonical_root.clone();
     for part in parent_parts {
         dir = dir.open_child(part).with_context(|| {
@@ -641,7 +656,7 @@ pub(crate) fn read_confined_yaml_with_path_under_root(
         )
     })?;
     anchored.push(file_name);
-    let (content, modified, sha256) = read_yaml_from_opened_file(file, path)?;
+    let (content, modified, sha256) = read_yaml_from_anchored_file(&dir, file, path)?;
     Ok((
         content,
         modified,
@@ -708,7 +723,12 @@ pub(crate) fn confine_worker_path(worker_root: &Path, path: &str) -> Result<Path
 pub(crate) fn open_worker_config_handle(
     worker_root: &Path,
     config_path: Option<&str>,
-) -> Result<(PathBuf, PathBuf, fs::File)> {
+) -> Result<(
+    PathBuf,
+    PathBuf,
+    fs::File,
+    crate::safe_write::AnchoredDirectory,
+)> {
     let parts = match config_path {
         Some(path) => worker_relative_parts(worker_root, path)?,
         None => vec![std::ffi::OsString::from("sgconfig.yml")],
@@ -726,13 +746,18 @@ pub(crate) fn open_worker_config_handle(
         config_root.push(part);
     }
     let file = dir.open_regular_file(file_name)?;
-    Ok((config_root.clone(), config_root.join(file_name), file))
+    Ok((config_root.clone(), config_root.join(file_name), file, dir))
 }
 
 pub(crate) fn open_worker_target_config_handle(
     worker_root: &Path,
     target: &Path,
-) -> Result<(PathBuf, PathBuf, fs::File)> {
+) -> Result<(
+    PathBuf,
+    PathBuf,
+    fs::File,
+    crate::safe_write::AnchoredDirectory,
+)> {
     let parts = worker_relative_parts(worker_root, &target.to_string_lossy())?;
     let root_dir = crate::safe_write::AnchoredDirectory::open(worker_root)?;
     let mut cur_path = worker_root.to_path_buf();
@@ -753,7 +778,14 @@ pub(crate) fn open_worker_target_config_handle(
     for (dir_path, dir) in stack.iter().rev() {
         for name in ["sgconfig.yml", "sgconfig.yaml"] {
             match dir.open_regular_file(std::ffi::OsStr::new(name)) {
-                Ok(file) => return Ok((dir_path.clone(), dir_path.join(name), file)),
+                Ok(file) => {
+                    return Ok((
+                        dir_path.clone(),
+                        dir_path.join(name),
+                        file,
+                        dir.try_clone()?,
+                    ))
+                }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(_) if dir.open_child(std::ffi::OsStr::new(name)).is_ok() => continue,
                 Err(err) => return Err(err.into()),
@@ -780,7 +812,7 @@ mod worker_config_tests {
         let target = root.path().join("source.py");
         fs::write(&target, "pass\n").unwrap();
 
-        let (config_root, config_path, _) =
+        let (config_root, config_path, _, _) =
             open_worker_target_config_handle(root.path(), &target).unwrap();
         assert_eq!(config_root, root.path());
         assert_eq!(config_path, root.path().join("sgconfig.yaml"));
@@ -796,7 +828,7 @@ mod worker_config_tests {
         let target = nested.join("source.py");
         fs::write(&target, "pass\n").unwrap();
 
-        let (config_root, config_path, _) =
+        let (config_root, config_path, _, _) =
             open_worker_target_config_handle(root.path(), &target).unwrap();
         assert_eq!(config_root, root.path());
         assert_eq!(config_path, root.path().join("sgconfig.yml"));

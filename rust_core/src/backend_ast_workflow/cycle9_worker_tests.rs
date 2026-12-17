@@ -145,6 +145,69 @@ fn remove_dir_link(link: &Path) {
 }
 
 #[test]
+fn worker_refuses_config_after_opened_parent_moves_outside_root() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let parent = root.join("nested");
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(&parent).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(
+        parent.join("sgconfig.yml"),
+        "ruleDirs: []\ntestDirs: []\nlanguage: python\n",
+    )
+    .unwrap();
+    fs::write(parent.join("main.py"), "def foo(): pass\n").unwrap();
+    let target = parent.join("main.py");
+    let (_, config_path, file, anchor) =
+        crate::editor_plane::open_worker_target_config_handle(&root, &target).unwrap();
+    let (content, _, _) =
+        crate::editor_plane::read_yaml_from_anchored_file(&anchor, file, &config_path)
+            .expect("positive control: config inside root");
+    assert!(content.contains("language: python"));
+
+    drop(anchor);
+    let (_, config_path, file, anchor) =
+        crate::editor_plane::open_worker_target_config_handle(&root, &target).unwrap();
+    let moved = outside.join("nested");
+    if fs::rename(&parent, &moved).is_err() {
+        // Windows held handles deny renames; exercise the last pre-open boundary instead.
+        drop(file);
+        drop(anchor);
+        fs::rename(&parent, &moved).unwrap();
+        assert!(make_dir_link(&parent, &moved));
+        assert!(crate::editor_plane::open_worker_target_config_handle(&root, &target).is_err());
+        remove_dir_link(&parent);
+        return;
+    }
+    assert!(make_dir_link(&parent, &moved));
+    assert!(
+        crate::editor_plane::read_yaml_from_anchored_file(&anchor, file, &config_path).is_err(),
+        "worker must refuse YAML after its opened parent moves outside the root"
+    );
+    remove_dir_link(&parent);
+}
+
+#[test]
+fn orchestrator_refuses_config_after_root_becomes_outside_link() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    let config = root.join("sgconfig.yml");
+    fs::write(&config, "language: python\n").unwrap();
+    let orchestrator = AstWorkflowOrchestrator::new(Some(config.to_str().unwrap())).unwrap();
+    assert!(orchestrator.load_config_with_identity().is_ok());
+
+    let moved = outside.join("repo");
+    fs::rename(&root, &moved).unwrap();
+    assert!(make_dir_link(&root, &moved));
+    assert!(orchestrator.load_config_with_identity().is_err());
+    remove_dir_link(&root);
+}
+
+#[test]
 fn resident_worker_and_orchestrator_refuse_symlink_and_junction_configs() {
     let dir = tempdir().unwrap();
     let (root, real_sub, outside) = (

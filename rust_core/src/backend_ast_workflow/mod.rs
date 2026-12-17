@@ -221,10 +221,11 @@ impl ResidentAstWorker {
         config_root: PathBuf,
         config_path: PathBuf,
         file: fs::File,
+        dir: crate::safe_write::AnchoredDirectory,
     ) -> Result<()> {
         let canonical_config_path = crate::clean_windows_extended_path(&config_path);
         let (content, mtime, sha256) =
-            crate::editor_plane::read_yaml_from_opened_file(file, &config_path)?;
+            crate::editor_plane::read_yaml_from_anchored_file(&dir, file, &config_path)?;
         let (cfg, canonical_config_path, sha256) =
             parse_config_yaml(&content, canonical_config_path, sha256)?;
         let orchestrator = AstWorkflowOrchestrator {
@@ -1066,8 +1067,8 @@ fn dispatch_editor_worker_request<F>(
     F: FnOnce(&ProjectDataV6, &AstBackend, &mut std::net::TcpStream) -> Result<()>,
 {
     let opened = crate::editor_plane::open_worker_target_config_handle(worker_root, target)
-        .and_then(|(config_root, config_path, file)| {
-            worker.ensure_project_with_opened_config(config_root, config_path, file)
+        .and_then(|(config_root, config_path, file, dir)| {
+            worker.ensure_project_with_opened_config(config_root, config_path, file, dir)
         });
     if let Err(err) = opened {
         write_worker_response(
@@ -1148,8 +1149,8 @@ fn handle_worker_connection(
         SessionRequest::Scan { config_path } => {
             let opened =
                 crate::editor_plane::open_worker_config_handle(worker_root, config_path.as_deref())
-                    .and_then(|(config_root, cfg_path, file)| {
-                        worker.ensure_project_with_opened_config(config_root, cfg_path, file)
+                    .and_then(|(config_root, cfg_path, file, dir)| {
+                        worker.ensure_project_with_opened_config(config_root, cfg_path, file, dir)
                     });
             if let Err(err) = opened {
                 let resp = SessionResponse::status(false, Some(err.to_string()));
@@ -1189,8 +1190,8 @@ fn handle_worker_connection(
         SessionRequest::Test { config_path } => {
             let opened =
                 crate::editor_plane::open_worker_config_handle(worker_root, config_path.as_deref())
-                    .and_then(|(config_root, cfg_path, file)| {
-                        worker.ensure_project_with_opened_config(config_root, cfg_path, file)
+                    .and_then(|(config_root, cfg_path, file, dir)| {
+                        worker.ensure_project_with_opened_config(config_root, cfg_path, file, dir)
                     });
             if let Err(err) = opened {
                 let resp = SessionResponse::status(false, Some(err.to_string()));
