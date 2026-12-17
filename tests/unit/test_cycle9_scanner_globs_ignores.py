@@ -126,6 +126,25 @@ class TestCycle9RipgrepGlobs:
         }
         assert files == {"README.md", "other.txt"}
 
+    @pytest.mark.parametrize(
+        ("glob", "expected"),
+        [
+            ("[{].txt", {"{.txt"}),
+            ("[{}].txt", {"{.txt", "}.txt"}),
+            ("{a,b}[{}].txt", {"a{.txt", "a}.txt", "b{.txt", "b}.txt"}),
+        ],
+    )
+    def test_braces_in_character_class_remain_literal(
+        self, tmp_path: Path, glob: str, expected: set[str]
+    ) -> None:
+        for name in ("{.txt", "}.txt", "a{.txt", "a}.txt", "b{.txt", "b}.txt"):
+            (tmp_path / name).write_text("x\n", encoding="utf-8")
+
+        files = {
+            Path(p).name for p in DirectoryScanner(SearchConfig(glob=[glob])).walk(str(tmp_path))
+        }
+        assert files == expected
+
     def test_all_empty_brace_alternatives_match_nothing(self, tmp_path: Path) -> None:
         (tmp_path / "README.md").write_text("x\n", encoding="utf-8")
 
@@ -267,6 +286,23 @@ class TestCycle9RipgrepGlobs:
 
 
 class TestCycle9IgnoreSourcesAndPrecedence:
+    @pytest.mark.parametrize(
+        ("ancestor_source", "nested_source"),
+        [(".rgignore", ".ignore"), (".ignore", ".gitignore")],
+    )
+    def test_ancestor_higher_priority_reinclude_outweighs_nested_ignore(
+        self, tmp_path: Path, ancestor_source: str, nested_source: str
+    ) -> None:
+        (tmp_path / ancestor_source).write_text("!a.txt\n", encoding="utf-8")
+        (tmp_path / "sub").mkdir()
+        (tmp_path / "sub" / nested_source).write_text("a.txt\n", encoding="utf-8")
+        (tmp_path / "sub" / "a.txt").write_text("x\n", encoding="utf-8")
+
+        files = {
+            Path(p).relative_to(tmp_path).as_posix() for p in DirectoryScanner().walk(str(tmp_path))
+        }
+        assert files == {"sub/a.txt"}
+
     def test_ignore_reinclude_overrides_gitignore(self, tmp_path: Path) -> None:
         (tmp_path / ".ignore").write_text("!a.txt\n", encoding="utf-8")
         (tmp_path / ".gitignore").write_text("a.txt\n", encoding="utf-8")

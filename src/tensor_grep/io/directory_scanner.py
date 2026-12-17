@@ -350,6 +350,7 @@ def _expand_glob_braces(
     def _parse_seq(idx: int, *, stop_on_brace_end: bool, depth: int = 0) -> tuple[list[str], int]:
         results = [""]
         lit: list[str] = []
+        in_class = False
 
         def _flush_lit() -> None:
             nonlocal results
@@ -368,6 +369,14 @@ def _expand_glob_braces(
                 else:
                     lit.append("\\")
                     idx += 1
+                continue
+            if ch == "[":
+                in_class = True
+            if in_class:
+                lit.append(ch)
+                if ch == "]":
+                    in_class = False
+                idx += 1
                 continue
             if ch == "{":
                 if depth >= _MAX_GLOB_BRACE_NESTING:
@@ -521,31 +530,30 @@ class DirectoryScanner:
 
         return raw.decode("utf-8", errors="replace").splitlines()
 
-    def _load_ignore_spec(self, base_path: Path) -> "list[GitIgnoreSpec]":
+    def _load_ignore_spec(self, base_path: Path) -> "list[tuple[int, GitIgnoreSpec]]":
         if self.config.no_ignore or self.config.no_ignore_files or self.config.unrestricted > 0:
             return []
 
         import pathspec
 
-        specs: list[GitIgnoreSpec] = []
-        for ignore_name in _IGNORE_SOURCE_NAMES:
+        specs: list[tuple[int, GitIgnoreSpec]] = []
+        for priority, ignore_name in enumerate(_IGNORE_SOURCE_NAMES):
             if ignore_name == ".gitignore" and self.config.no_ignore_vcs:
                 continue
             if ignore_name != ".gitignore" and self.config.no_ignore_dot:
                 continue
             patterns = self._read_capped_ignore_lines(base_path / ignore_name)
             if patterns is not None:
-                specs.append(pathspec.GitIgnoreSpec.from_lines(patterns))
+                specs.append((priority, pathspec.GitIgnoreSpec.from_lines(patterns)))
         return specs
 
     @staticmethod
     def _ancestor_spec_stack(
         base_path: Path,
         root_path: Path,
-        dir_specs: "dict[Path, list[GitIgnoreSpec]]",
-    ) -> "list[tuple[Path, GitIgnoreSpec]]":
-        # Collect loaded ignore specs shallow-first; within each directory, specs are ordered in
-        # ascending precedence (.gitignore < .ignore < .rgignore) so the last match wins.
+        dir_specs: "dict[Path, list[tuple[int, GitIgnoreSpec]]]",
+    ) -> "list[tuple[Path, int, GitIgnoreSpec]]":
+        # Source precedence applies across ancestors; depth breaks ties within a source.
         chain: list[Path] = []
         directory = root_path
         while True:
@@ -554,20 +562,21 @@ class DirectoryScanner:
                 break
             directory = directory.parent
         chain.reverse()
-        return [(d, spec) for d in chain for spec in dir_specs.get(d, ())]
+        stack = [(d, priority, spec) for d in chain for priority, spec in dir_specs.get(d, ())]
+        stack.sort(key=lambda item: item[1])
+        return stack
 
     def _path_ignored_by_stack(
         self,
         path: Path,
         is_dir: bool,
-        spec_stack: "list[tuple[Path, GitIgnoreSpec]]",
+        spec_stack: "list[tuple[Path, int, GitIgnoreSpec]]",
     ) -> bool:
-        # Apply the ancestor .gitignore specs shallowest-first; the DEEPEST spec with an opinion
-        # wins (git precedence: a nested .gitignore overrides a parent's). pathspec's tri-state
+        # Apply lower-priority sources first, then shallowest-first within each source. pathspec's tri-state
         # check_file returns include=True (matched an ignore) / False (negated re-include) / None
         # (no match), so a deeper `!keep.log` correctly overrides a parent's `*.log` ignore.
         decision: bool | None = None
-        for spec_dir, spec in spec_stack:
+        for spec_dir, _, spec in spec_stack:
             try:
                 rel = path.relative_to(spec_dir).as_posix()
             except ValueError:
@@ -670,7 +679,9 @@ class DirectoryScanner:
         base_depth = len(base_path.parts)
         # Nested-ignore support: cache each directory's ignore specs as os.walk descends, then
         # test paths against the full ancestor chain so nested ignore files are honored too.
-        dir_specs: dict[Path, list[GitIgnoreSpec]] = {base_path: self._load_ignore_spec(base_path)}
+        dir_specs: dict[Path, list[tuple[int, GitIgnoreSpec]]] = {
+            base_path: self._load_ignore_spec(base_path)
+        }
 
         def _relative_posix(path: Path) -> str:
             return path.relative_to(base_path).as_posix()
