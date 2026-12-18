@@ -91,6 +91,8 @@ def apply_semantic_zero_match_bm25_fallback(
     set_fallback_reason_fn: object,
 ) -> None:
     """Populate hybrid (or BM25 fallback) hits when ``tg search --semantic`` found 0 regex matches."""
+    if max_count is not None and max_count <= 0:
+        return
     from tensor_grep.core.retrieval_dense import (
         DenseIndex,
         DenseUnavailableError,
@@ -103,29 +105,68 @@ def apply_semantic_zero_match_bm25_fallback(
         set_fallback_reason_fn(all_results)
     if not candidate_files_ordered:
         return
+    from tensor_grep.core import retrieval_chunker as _retrieval_chunker
     from tensor_grep.core.reranker import rank_chunks, select_deduplicated_find_matches
     from tensor_grep.core.result import MatchLine
     from tensor_grep.core.retrieval_bm25 import Bm25Index
-    from tensor_grep.core.retrieval_chunker import Chunk, chunk_file, split_physical_lines
+    from tensor_grep.core.retrieval_chunker import Chunk, split_physical_lines
     from tensor_grep.core.retrieval_lexical import split_terms
 
     chunks: list[Chunk] = []
     corpus_cap_exceeded = False
-    for file_path in candidate_files_ordered:
+    corpus_cap_truncated = False
+    incomplete_reasons: list[str] = []
+    incomplete_reason_class: str | None = None
+    total_candidates = len(candidate_files_ordered)
+    for file_idx, file_path in enumerate(candidate_files_ordered, start=1):
+        chunk_file = _retrieval_chunker.chunk_file
         try:
-            file_chunks = chunk_file(file_path)
-        except RuntimeError:
+            if chunk_file is not _retrieval_chunker._UNPATCHED_CHUNK_FILE:
+                file_chunks = chunk_file(str(file_path))
+                outcome = _retrieval_chunker.ChunkFileOutcome(chunks=file_chunks)
+            else:
+                outcome = _retrieval_chunker.chunk_file_with_status(str(file_path))
+        except OSError as exc:
+            reason = (
+                f"skipped unreadable file {file_path} ({exc}) -- ranking covers a partial corpus. "
+                "More budget will not fix this: the path(s) need to become readable, or scope the "
+                "search away from them"
+            )
+            incomplete_reasons.append(reason)
+            incomplete_reason_class = "unreadable_path"
+            sys.stderr.write(f"tg: {reason}\n")
             continue
-        chunks.extend(file_chunks)
+        except RuntimeError as exc:
+            reason = f"skipped {file_path}: {exc}"
+            incomplete_reasons.append(reason)
+            sys.stderr.write(f"tg: {reason}\n")
+            continue
+        if outcome.skip_reason == "unreadable":
+            detail = f" ({outcome.error})" if outcome.error else ""
+            reason = (
+                f"skipped unreadable file {file_path}{detail} -- ranking covers a partial corpus. "
+                "More budget will not fix this: the path(s) need to become readable, or scope the "
+                "search away from them"
+            )
+            incomplete_reasons.append(reason)
+            incomplete_reason_class = "unreadable_path"
+            sys.stderr.write(f"tg: {reason}\n")
+            continue
+        if outcome.skip_reason == "oversized":
+            detail = f" ({outcome.error})" if outcome.error else ""
+            reason = (
+                f"skipped oversized file {file_path}{detail} -- ranking covers a partial corpus"
+            )
+            incomplete_reasons.append(reason)
+            if incomplete_reason_class is None:
+                incomplete_reason_class = "scan_limit"
+            sys.stderr.write(f"tg: {reason}\n")
+            continue
+        chunks.extend(outcome.chunks)
         if len(chunks) > corpus_chunk_cap:
             corpus_cap_exceeded = True
+            corpus_cap_truncated = file_idx < total_candidates
             break
-    if not chunks:
-        return
-    query_terms = set(split_terms(pattern))
-    top_k = max_count if (max_count is not None and max_count > 0) else 20
-    bm25_index = Bm25Index(chunks)
-    dense_index: DenseIndex | None = None
     if corpus_cap_exceeded:
         reason = (
             "semantic ranking unavailable: corpus chunk cap "
@@ -138,7 +179,32 @@ def apply_semantic_zero_match_bm25_fallback(
             else reason
         )
         sys.stderr.write(f"tg: {reason}\n")
-    elif available:
+        if corpus_cap_truncated:
+            incomplete_reasons.append(reason)
+            if incomplete_reason_class is None:
+                incomplete_reason_class = "scan_limit"
+    if incomplete_reasons:
+        all_results.result_incomplete = True
+        merged_reason = "; ".join(incomplete_reasons)
+        all_results.incomplete_reason = (
+            f"{all_results.incomplete_reason}; {merged_reason}"
+            if all_results.incomplete_reason
+            else merged_reason
+        )
+        if (
+            all_results.incomplete_reason_class == "unreadable_path"
+            or incomplete_reason_class == "unreadable_path"
+        ):
+            all_results.incomplete_reason_class = "unreadable_path"
+        elif all_results.incomplete_reason_class is None and incomplete_reason_class is not None:
+            all_results.incomplete_reason_class = incomplete_reason_class
+    if not chunks:
+        return
+    query_terms = set(split_terms(pattern))
+    top_k = max_count if (max_count is not None and max_count > 0) else 20
+    bm25_index = Bm25Index(chunks)
+    dense_index: DenseIndex | None = None
+    if not corpus_cap_exceeded and available:
         try:
             model, dense_meta = load_preferred_dense_model()
             if dense_meta.get("fallback_reason"):
