@@ -160,6 +160,7 @@ def _process_chunk_on_device(
                 line_number=int(idx) + 1,
                 text=_strip_line_ending(str(text)),
                 file=file_path,
+                citation_matched=True,
             )
         )
 
@@ -491,6 +492,7 @@ class CuDFBackend(ComputeBackend):
                                 line_number=int(idx) + 1,
                                 text=_strip_line_ending(str(text)),
                                 file=file_path,
+                                citation_matched=True,
                             )
                         )
                 except ImportError:
@@ -509,6 +511,7 @@ class CuDFBackend(ComputeBackend):
                                 line_number=int(idx) + 1,
                                 text=_strip_line_ending(str(text)),
                                 file=file_path,
+                                citation_matched=True,
                             )
                         )
                 except Exception as exc:
@@ -530,6 +533,7 @@ class CuDFBackend(ComputeBackend):
                                 line_number=int(idx) + 1,
                                 text=_strip_line_ending(str(text)),
                                 file=file_path,
+                                citation_matched=True,
                             )
                         )
 
@@ -636,6 +640,7 @@ class CuDFBackend(ComputeBackend):
                                     line_number=int(idx) + 1 + line_offset,
                                     text=_strip_line_ending(str(text)),
                                     file=file_path,
+                                    citation_matched=True,
                                 )
                             )
 
