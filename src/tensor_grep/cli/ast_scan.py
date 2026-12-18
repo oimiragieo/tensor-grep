@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, cast
 from tensor_grep.cli import _ast_scan_paths
 from tensor_grep.cli._index_lock import WriteAuthorizationError, atomic_write_bytes_anchored
 from tensor_grep.cli._main_binding import _self as _self
+from tensor_grep.core.result import split_physical_lines
 
 if TYPE_CHECKING:
     from tensor_grep.backends.base import ComputeBackend
@@ -408,6 +409,16 @@ def _inline_suppression_targets(line_text: str, language: str) -> set[str]:
     return {token.strip() for token in match.group(1).split(",") if token.strip()}
 
 
+_STDLIB_READ_TEXT = Path.read_text
+
+
+def _read_physical_text(path: Path) -> str:
+    if Path.read_text is not _STDLIB_READ_TEXT:
+        return path.read_text(encoding="utf-8", errors="replace")
+    with path.open(encoding="utf-8", errors="replace", newline="") as handle:
+        return handle.read()
+
+
 def _occurrence_has_inline_suppression(
     *,
     occurrence_file: str,
@@ -421,9 +432,7 @@ def _occurrence_has_inline_suppression(
         source_path = _resolve_ruleset_source_path(occurrence_file, root_dir)
         cache_key = str(source_path)
         if cache_key not in source_cache:
-            source_cache[cache_key] = source_path.read_text(
-                encoding="utf-8", errors="replace"
-            ).splitlines()
+            source_cache[cache_key] = split_physical_lines(_read_physical_text(source_path))
         source_lines = source_cache[cache_key]
     except OSError:
         return False
@@ -1290,9 +1299,7 @@ def _run_ast_scan_payload(
             if not _regex_rule_targets_file(rule_language, current_file):
                 continue
             try:
-                lines = (
-                    Path(current_file).read_text(encoding="utf-8", errors="replace").splitlines()
-                )
+                lines = split_physical_lines(_read_physical_text(Path(current_file)))
             except OSError as exc:
                 # Task #299. Skipping here is correct -- an unreadable file cannot be scanned --
                 # but doing it SILENTLY made the payload claim a completeness it never had: the

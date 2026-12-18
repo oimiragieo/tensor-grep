@@ -49,6 +49,10 @@ from tensor_grep.cli.mcp_path_errors import PathConfinementError, SnapshotAdmiss
 from tensor_grep.core.config import SearchConfig
 from tensor_grep.core.pipeline import ConfigurationError
 from tensor_grep.core.result import SearchResult, merge_runtime_routing
+from tensor_grep.io.directory_scanner import (
+    apply_scan_limit_truncation_to_result,
+    classify_scanner_incompleteness,
+)
 
 AuditAction = _tool_contract.AuditAction
 CheckpointAction = _tool_contract.CheckpointAction
@@ -220,16 +224,8 @@ def _build_scan_limit_payload(
     scan_capped: bool,
 ) -> tuple[dict[str, Any], bool, bool]:
     """Build `scan_limit` disclosure dict and fold scanner truncation into `scan_capped`."""
-    raw_unreadable = getattr(scanner, "unreadable_path_count", 0)
-    unreadable_count = (
-        raw_unreadable
-        if isinstance(raw_unreadable, int)
-        and not isinstance(raw_unreadable, bool)
-        and raw_unreadable > 0
-        else 0
-    )
-    # Coerce to a real bool: a mocked scanner in a test can auto-vivify a truthy non-bool.
-    scanner_truncated = bool(getattr(scanner, "scan_truncated", False)) or unreadable_count > 0
+    info = classify_scanner_incompleteness(scanner, strict_attributes=False)
+    scanner_truncated = bool(info["truncated"])
     effective_scan_capped = scan_capped or scanner_truncated
     payload: dict[str, Any] = {
         "max_repo_files": normalized_max_repo_files,
@@ -237,19 +233,14 @@ def _build_scan_limit_payload(
         "possibly_truncated": effective_scan_capped,
     }
     if scanner_truncated:
-        cause = getattr(scanner, "scan_truncation_cause", None)
-        # Unreadable paths always win over entry limits (raising budgets cannot restore access).
-        if cause == "unreadable_path" or unreadable_count > 0:
-            payload["truncation_cause"] = "unreadable_path"
-            payload["budget_remediable"] = False
-        elif cause == "max-scan-entries":
-            payload["truncation_cause"] = "scan_limit"
-            payload["budget_remediable"] = True
-        else:
-            payload["truncation_cause"] = "unknown"
-            payload["budget_remediable"] = False
-        if unreadable_count > 0:
-            payload["unreadable_path_count"] = unreadable_count
+        payload["truncation_cause"] = info["truncation_cause"]
+        payload["budget_remediable"] = info["budget_remediable"]
+        if info["unreadable_path_count"] > 0:
+            payload["unreadable_path_count"] = info["unreadable_path_count"]
+        if info["gitignore_truncated"]:
+            payload["gitignore_truncated"] = True
+            if info["entry_limit_truncated"]:
+                payload["entry_limit_truncated"] = True
     return payload, effective_scan_capped, scanner_truncated
 
 
@@ -260,33 +251,12 @@ def _apply_scanner_truncation_to_result(
     scanner_truncated: bool,
     surface_label: str,
 ) -> None:
-    if not scanner_truncated:
-        return
-    all_results.result_incomplete = True
-    trunc_cause = scan_limit_payload.get("truncation_cause")
-    unreadable_count = scan_limit_payload.get("unreadable_path_count", 0)
-    if trunc_cause == "unreadable_path" or unreadable_count:
-        scan_limit_payload["budget_remediable"] = False
-        if all_results.incomplete_reason is None or all_results.incomplete_reason_class in {
-            "scan_limit",
-            "deadline",
-            "timeout",
-        }:
-            all_results.incomplete_reason = (
-                f"{surface_label} encountered unreadable path(s); returning partial results."
-            )
-            all_results.incomplete_reason_class = "unreadable_path"
-    elif trunc_cause == "scan_limit":
-        if all_results.incomplete_reason is None:
-            all_results.incomplete_reason = (
-                f"{surface_label} stopped at the scanner entry limit "
-                "(TG_DIR_SCAN_MAX_ENTRIES); returning partial results."
-            )
-            all_results.incomplete_reason_class = "scan_limit"
-        elif all_results.incomplete_reason_class is None:
-            scan_limit_payload["budget_remediable"] = False
-    elif all_results.incomplete_reason is None:
-        all_results.incomplete_reason = f"{surface_label} stopped early; returning partial results."
+    apply_scan_limit_truncation_to_result(
+        all_results,
+        scan_limit_payload,
+        scanner_truncated=scanner_truncated,
+        surface_label=surface_label,
+    )
 
 
 def _find_invalid_input(query: str, path: str, message: str) -> str:

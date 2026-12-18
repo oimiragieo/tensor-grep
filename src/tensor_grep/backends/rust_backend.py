@@ -3,6 +3,7 @@ import os
 import re
 import stat
 from pathlib import Path
+from typing import Any
 
 from tensor_grep.backends.base import (
     BackendExecutionError,
@@ -10,7 +11,11 @@ from tensor_grep.backends.base import (
     PassthroughExecutionError,
 )
 from tensor_grep.backends.cpu_backend import InvalidRegexError
-from tensor_grep.core.case_semantics import effective_ignore_case
+from tensor_grep.core.case_semantics import (
+    effective_ignore_case,
+    smart_case_is_exact,
+    smart_case_needs_rg,
+)
 from tensor_grep.core.config import SearchConfig, validate_max_count
 from tensor_grep.core.result import MatchLine, SearchResult, strip_line_terminator
 from tensor_grep.core.subprocess_decoding import decode_diagnostic_output
@@ -91,6 +96,119 @@ def _file_contains_literal(path: str, needle: bytes, *, chunk_size: int = 65536)
                 return True
             tail = window[-keep:] if keep else b""
     return False
+
+
+_NATIVE_SUPPORTED_FLAGS = frozenset({"-F", "-i", "-s", "-S", "-v", "--max-filesize"})
+_PASSTHROUGH_SUPPORTED_FLAGS = _NATIVE_SUPPORTED_FLAGS | frozenset({"-P", "--null-data", "-w"})
+
+
+def _is_occurrence_count_mode(config: SearchConfig | None) -> bool:
+    return bool(config and (config.count_matches or (config.count and config.only_matching)))
+
+
+def _native_unsupported_reason(
+    pattern: str,
+    config: SearchConfig | None,
+    semantics_flags: list[str],
+    *,
+    for_passthrough: bool = False,
+) -> str | None:
+    if config is None:
+        return None
+    if _is_occurrence_count_mode(config):
+        return "occurrence counting (--count-matches / -c -o)"
+    if config.files_with_matches:
+        return "files with matches (-l)"
+    if config.files_without_match:
+        return "files without match (-L)"
+    if config.only_matching:
+        return "only matching (-o)"
+    if config.context or config.before_context or config.after_context:
+        return "context lines (-A/-B/-C)"
+    if (
+        config.file_patterns
+        or len(config.regexp or []) > 1
+        or (config.regexp and config.regexp[0] != pattern)
+    ):
+        return "multi-pattern (-e/-f)"
+    allowed = _PASSTHROUGH_SUPPORTED_FLAGS if for_passthrough else _NATIVE_SUPPORTED_FLAGS
+    unsupported_flags = [flag for flag in semantics_flags if flag not in allowed]
+    if unsupported_flags:
+        return f"semantics flags {unsupported_flags}"
+    if (
+        not for_passthrough
+        and "-S" in semantics_flags
+        and (smart_case_needs_rg(config) or not smart_case_is_exact(config, pattern))
+    ):
+        return "smart case (-S) on ambiguous regex"
+    if not for_passthrough:
+        patterns = [p for p in (pattern, config.query_pattern or "", *(config.regexp or [])) if p]
+        if any(not p.isascii() for p in patterns) and any(
+            effective_ignore_case(config, p, strict=False) for p in patterns
+        ):
+            return "non-ascii case-insensitive pattern"
+    return None
+
+
+def _strip_pcre2_flags(semantics_flags: list[str]) -> list[str]:
+    stripped: list[str] = []
+    skip_next = False
+    for idx, flag in enumerate(semantics_flags):
+        if skip_next:
+            skip_next = False
+            continue
+        if flag == "-P":
+            continue
+        if (
+            flag == "--engine"
+            and idx + 1 < len(semantics_flags)
+            and semantics_flags[idx + 1] == "pcre2"
+        ):
+            skip_next = True
+            continue
+        stripped.append(flag)
+    return stripped
+
+
+def _delegate_to_ripgrep(
+    file_path: str,
+    pattern: str,
+    config: SearchConfig | None,
+    *,
+    follow_symlinks: bool,
+    pcre2: bool,
+    reason: str,
+) -> SearchResult:
+    if not follow_symlinks:
+        from tensor_grep.backends.cpu_backend import _verify_no_link_ancestry
+
+        _verify_no_link_ancestry(Path(file_path))
+    from tensor_grep.backends.ripgrep_backend import RipgrepBackend
+
+    rg_backend = RipgrepBackend()
+    if rg_backend.is_available() and (not pcre2 or rg_backend.supports_pcre2()):
+        result = rg_backend.search(str(file_path), pattern, config=config)
+        if not result.fallback_reason:
+            result.fallback_reason = f"RustCoreBackend delegated {reason} to RipgrepBackend"
+        return result
+    raise BackendExecutionError(
+        f"RustCoreBackend cannot honour {reason} and RipgrepBackend is unavailable or "
+        "unsupported; refusing unchecked native fallback."
+    )
+
+
+def _resolve_native_method(inner: Any, base_name: str, follow_symlinks: bool) -> Any:
+    method_name = base_name if follow_symlinks else f"{base_name}_nofollow"
+    method = getattr(inner, method_name, None)
+    if method is None:
+        if follow_symlinks:
+            raise BackendExecutionError(
+                f"Rust extension lacks {method_name}(); refusing incomplete native fallback"
+            )
+        raise BackendExecutionError(
+            f"Rust extension lacks {method_name}(); refusing link-following fallback"
+        )
+    return method
 
 
 def _requires_captured_search(config: SearchConfig | None) -> bool:
@@ -285,6 +403,11 @@ class RustCoreBackend(ComputeBackend):
                 "which is not available (HAVE_RUST is False)."
             )
 
+        from tensor_grep.backends.ripgrep_backend import RipgrepBackend, _pattern_semantics_flags
+
+        # Validate --engine up front before any target probing or native execution.
+        semantics_flags = _pattern_semantics_flags(config)
+
         ignore_case = False
         fixed_strings = False
         invert_match = False
@@ -294,7 +417,7 @@ class RustCoreBackend(ComputeBackend):
         no_ignore_vcs = False
 
         if config:
-            ignore_case = effective_ignore_case(config, pattern)
+            ignore_case = effective_ignore_case(config, pattern, strict=False)
             if config.fixed_strings:
                 fixed_strings = True
             if config.invert_match:
@@ -307,6 +430,40 @@ class RustCoreBackend(ComputeBackend):
                 max_filesize = config.max_filesize
             if config.no_ignore_vcs:
                 no_ignore_vcs = True
+
+        follow_symlinks = bool(config and getattr(config, "follow", False))
+        passthrough_unsupported = _native_unsupported_reason(
+            pattern, config, semantics_flags, for_passthrough=True
+        )
+        native_unsupported = _native_unsupported_reason(pattern, config, semantics_flags)
+        non_pcre2_unsupported = _native_unsupported_reason(
+            pattern, config, _strip_pcre2_flags(semantics_flags)
+        )
+        will_use_passthrough = (
+            (pcre2 or max_filesize is not None or no_ignore_vcs)
+            and not _requires_captured_search(config)
+            and passthrough_unsupported is None
+        )
+
+        if _is_occurrence_count_mode(config):
+            return _delegate_to_ripgrep(
+                str(file_path),
+                pattern,
+                config,
+                follow_symlinks=follow_symlinks,
+                pcre2=pcre2,
+                reason="occurrence counting (--count-matches / -c -o)",
+            )
+
+        if not will_use_passthrough and non_pcre2_unsupported is not None:
+            return _delegate_to_ripgrep(
+                str(file_path),
+                pattern,
+                config,
+                follow_symlinks=follow_symlinks,
+                pcre2=pcre2,
+                reason=non_pcre2_unsupported,
+            )
 
         if max_filesize is not None and self._file_exceeds_max_filesize(
             str(file_path), max_filesize
@@ -322,6 +479,25 @@ class RustCoreBackend(ComputeBackend):
             )
 
         if not self._should_search_binary_as_text(config) and self._is_binary_file(str(file_path)):
+            if non_pcre2_unsupported is not None:
+                return _delegate_to_ripgrep(
+                    str(file_path),
+                    pattern,
+                    config,
+                    follow_symlinks=follow_symlinks,
+                    pcre2=pcre2,
+                    reason=non_pcre2_unsupported,
+                )
+            is_pcre2_requested = pcre2 or (
+                config is not None and str(config.engine or "default").lower() == "pcre2"
+            )
+            if is_pcre2_requested:
+                rg_backend = RipgrepBackend()
+                if not (rg_backend.is_available() and rg_backend.supports_pcre2()):
+                    raise BackendExecutionError(
+                        "PCRE2 search could not run on binary target because RipgrepBackend "
+                        "is unavailable or lacks PCRE2 support; refusing fallback."
+                    )
             matches = []
             matched = self._binary_file_matches_pattern(str(file_path), pattern, config)
             if matched and not (config and config.max_count is not None and config.max_count <= 0):
@@ -344,7 +520,6 @@ class RustCoreBackend(ComputeBackend):
                 routing_worker_count=1,
             )
 
-        follow_symlinks = bool(config and getattr(config, "follow", False))
         # PCRE2 or advanced limits always route to ripgrep passthrough via Rust
         bridge_fallback_reason: str | None = None
         if pcre2 or max_filesize is not None or no_ignore_vcs:
@@ -352,13 +527,17 @@ class RustCoreBackend(ComputeBackend):
                 from tensor_grep.backends.cpu_backend import _verify_no_link_ancestry
 
                 _verify_no_link_ancestry(Path(file_path))
-            if _requires_captured_search(config):
-                from tensor_grep.backends.ripgrep_backend import RipgrepBackend
-
+            if _requires_captured_search(config) or passthrough_unsupported is not None:
                 rg_backend = RipgrepBackend()
                 if rg_backend.is_available() and (not pcre2 or rg_backend.supports_pcre2()):
                     try:
-                        return rg_backend.search(str(file_path), pattern, config=config)
+                        result = rg_backend.search(str(file_path), pattern, config=config)
+                        if passthrough_unsupported is not None and not result.fallback_reason:
+                            result.fallback_reason = (
+                                f"RustCoreBackend delegated {passthrough_unsupported} "
+                                "to RipgrepBackend"
+                            )
+                        return result
                     except BackendExecutionError as exc:
                         if pcre2 or max_filesize is not None:
                             raise PassthroughExecutionError(str(exc)) from exc
@@ -372,6 +551,11 @@ class RustCoreBackend(ComputeBackend):
                     raise PassthroughExecutionError(
                         "--max-filesize search could not run through RipgrepBackend "
                         "(unavailable); refusing unchecked fallback."
+                    )
+                if native_unsupported is not None:
+                    raise BackendExecutionError(
+                        f"RustCoreBackend cannot honour {native_unsupported} and RipgrepBackend "
+                        "is unavailable; refusing unchecked native fallback."
                     )
                 logger.warning(
                     "RipgrepBackend unavailable for captured --no-ignore-vcs search; "
@@ -474,6 +658,11 @@ class RustCoreBackend(ComputeBackend):
                             f"--max-filesize search could not run through the native ripgrep bridge "
                             f"({type(exc).__name__}: {exc}); refusing an unchecked native fallback."
                         ) from exc
+                    if native_unsupported is not None:
+                        raise BackendExecutionError(
+                            f"RustCoreBackend cannot honour {native_unsupported} after passthrough "
+                            f"failed ({type(exc).__name__}: {exc}); refusing unchecked native fallback."
+                        ) from exc
                     # no_ignore_vcs / null / sort_files: record a VISIBLE fallback reason so routing
                     # metadata reflects the engine swap instead of a silent contract downgrade.
                     logger.warning(
@@ -486,25 +675,70 @@ class RustCoreBackend(ComputeBackend):
                         "limit/sort flags may not be honored by the Python fallback"
                     )
 
+        if native_unsupported is not None:
+            return _delegate_to_ripgrep(
+                str(file_path),
+                pattern,
+                config,
+                follow_symlinks=follow_symlinks,
+                pcre2=pcre2,
+                reason=native_unsupported,
+            )
+
+        is_dir = Path(str(file_path)).is_dir()
+        if count_only and not invert_match:
+            count_fn = _resolve_native_method(
+                self.inner,
+                "count_matches_with_paths" if is_dir else "count_matches",
+                follow_symlinks,
+            )
+            search_fn = None
+        else:
+            count_fn = None
+            search_fn = _resolve_native_method(
+                self.inner,
+                "search_with_paths" if is_dir else "search",
+                follow_symlinks,
+            )
+
         try:
-            if count_only and not invert_match:
-                # Use highly-optimized Rayon parallel count fast-path
-                if not follow_symlinks:
-                    if not hasattr(self.inner, "count_matches_nofollow"):
-                        raise BackendExecutionError(
-                            "Rust extension lacks count_matches_nofollow(); refusing link-following fallback"
-                        )
-                    count_fn = self.inner.count_matches_nofollow
-                else:
-                    count_fn = self.inner.count_matches
+            if count_fn is not None:
+                if is_dir:
+                    raw_counts = count_fn(
+                        pattern=pattern,
+                        path=str(file_path),
+                        ignore_case=ignore_case,
+                        fixed_strings=fixed_strings,
+                    )
+                    match_counts_by_file: dict[str, int] = {}
+                    for f_path, cnt in raw_counts:
+                        if config and config.max_count is not None:
+                            cnt = 0 if config.max_count <= 0 else min(cnt, config.max_count)
+                        if cnt > 0:
+                            match_counts_by_file[f_path] = match_counts_by_file.get(f_path, 0) + cnt
+                    matched_file_paths = list(match_counts_by_file.keys())
+                    total_count = sum(match_counts_by_file.values())
+                    return SearchResult(
+                        matches=[],
+                        matched_file_paths=matched_file_paths,
+                        match_counts_by_file=match_counts_by_file,
+                        total_files=len(matched_file_paths),
+                        total_matches=total_count,
+                        routing_backend="RustCoreBackend",
+                        routing_reason="rust_count",
+                        routing_distributed=False,
+                        routing_worker_count=1,
+                        fallback_reason=bridge_fallback_reason,
+                    )
+
                 total_count = count_fn(
                     pattern=pattern,
                     path=str(file_path),
                     ignore_case=ignore_case,
                     fixed_strings=fixed_strings,
                 )
-                if config and config.max_count is not None and config.max_count <= 0:
-                    total_count = 0
+                if config and config.max_count is not None:
+                    total_count = 0 if config.max_count <= 0 else min(total_count, config.max_count)
                 return SearchResult(
                     matches=[],  # No lines needed for count
                     matched_file_paths=[str(file_path)] if total_count > 0 else [],
@@ -518,19 +752,7 @@ class RustCoreBackend(ComputeBackend):
                     fallback_reason=bridge_fallback_reason,
                 )
 
-            # Single signature, keyword args: the extension has supported `invert_match` since
-            # before this bridge shipped, so the old 4-arg fallback (R7a) targeted a checkpoint
-            # that no longer exists and — worse — swallowed a real TypeError raised *inside* the
-            # Rust function under the same exception type, which would silently drop
-            # invert_match and return wrong results instead of surfacing the failure.
-            if not follow_symlinks:
-                if not hasattr(self.inner, "search_nofollow"):
-                    raise BackendExecutionError(
-                        "Rust extension lacks search_nofollow(); refusing link-following fallback"
-                    )
-                search_fn = self.inner.search_nofollow
-            else:
-                search_fn = self.inner.search
+            assert search_fn is not None
             results = search_fn(
                 pattern=pattern,
                 path=str(file_path),
@@ -547,6 +769,38 @@ class RustCoreBackend(ComputeBackend):
             raise BackendExecutionError(
                 f"RustCoreBackend failed to search {file_path}: {exc}"
             ) from exc
+
+        if is_dir:
+            max_count = config.max_count if config else None
+            matches = []
+            dir_counts_by_file: dict[str, int] = {}
+            if max_count is None or max_count > 0:
+                for f_path, line_num, text in results:
+                    seen_for_file = dir_counts_by_file.get(f_path, 0)
+                    if max_count is not None and seen_for_file >= max_count:
+                        continue
+                    dir_counts_by_file[f_path] = seen_for_file + 1
+                    matches.append(
+                        MatchLine(
+                            line_number=line_num,
+                            text=strip_line_terminator(text),
+                            file=f_path,
+                            citation_matched=True,
+                        )
+                    )
+            matched_paths = list(dir_counts_by_file.keys())
+            return SearchResult(
+                matches=matches,
+                matched_file_paths=matched_paths,
+                match_counts_by_file=dir_counts_by_file,
+                total_files=len(matched_paths),
+                total_matches=len(matches),
+                routing_backend="RustCoreBackend",
+                routing_reason="rust_regex",
+                routing_distributed=False,
+                routing_worker_count=1,
+                fallback_reason=bridge_fallback_reason,
+            )
 
         if config and config.max_count is not None:
             results = [] if config.max_count <= 0 else results[: config.max_count]
