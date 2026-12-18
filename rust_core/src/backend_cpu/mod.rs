@@ -468,6 +468,24 @@ impl CpuBackend {
         )
     }
 
+    pub fn search_with_paths_nofollow(
+        &self,
+        pattern: &str,
+        path: &str,
+        ignore_case: bool,
+        fixed_strings: bool,
+        invert_match: bool,
+    ) -> anyhow::Result<Vec<CpuMatch>> {
+        self.search_policy(
+            pattern,
+            path,
+            ignore_case,
+            fixed_strings,
+            invert_match,
+            false,
+        )
+    }
+
     pub fn search_nofollow(
         &self,
         pattern: &str,
@@ -1055,6 +1073,42 @@ impl CpuBackend {
         )
     }
 
+    pub fn count_matches_with_paths(
+        &self,
+        pattern: &str,
+        path: &str,
+        ignore_case: bool,
+        fixed_strings: bool,
+        invert_match: bool,
+    ) -> anyhow::Result<Vec<(PathBuf, usize)>> {
+        self.count_matches_with_paths_policy(
+            pattern,
+            path,
+            ignore_case,
+            fixed_strings,
+            invert_match,
+            true,
+        )
+    }
+
+    pub fn count_matches_with_paths_nofollow(
+        &self,
+        pattern: &str,
+        path: &str,
+        ignore_case: bool,
+        fixed_strings: bool,
+        invert_match: bool,
+    ) -> anyhow::Result<Vec<(PathBuf, usize)>> {
+        self.count_matches_with_paths_policy(
+            pattern,
+            path,
+            ignore_case,
+            fixed_strings,
+            invert_match,
+            false,
+        )
+    }
+
     fn count_policy(
         &self,
         pattern: &str,
@@ -1064,14 +1118,40 @@ impl CpuBackend {
         invert_match: bool,
         follow_explicit_leaf_link: bool,
     ) -> anyhow::Result<usize> {
-        let mut total_count = 0;
+        Ok(self
+            .count_matches_with_paths_policy(
+                pattern,
+                path,
+                ignore_case,
+                fixed_strings,
+                invert_match,
+                follow_explicit_leaf_link,
+            )?
+            .into_iter()
+            .map(|(_, count)| count)
+            .sum())
+    }
+
+    fn count_matches_with_paths_policy(
+        &self,
+        pattern: &str,
+        path: &str,
+        ignore_case: bool,
+        fixed_strings: bool,
+        invert_match: bool,
+        follow_explicit_leaf_link: bool,
+    ) -> anyhow::Result<Vec<(PathBuf, usize)>> {
+        let mut counts = Vec::new();
         let target_path = Path::new(path);
         if fixed_strings && !ignore_case {
             let pat_bytes = pattern.as_bytes();
             for target in collect_search_targets(target_path, follow_explicit_leaf_link)? {
-                total_count += self.count_file_memmem(pat_bytes, &target, invert_match)?;
+                let count = self.count_file_memmem(pat_bytes, &target, invert_match)?;
+                if count > 0 {
+                    counts.push((target, count));
+                }
             }
-            return Ok(total_count);
+            return Ok(counts);
         }
         let re = build_cpu_regex(pattern, ignore_case, fixed_strings)?;
         let matcher = crate::hyperflex_dfa::HyperflexMatcher::from_regex(
@@ -1081,9 +1161,12 @@ impl CpuBackend {
             re,
         );
         for target in collect_search_targets(target_path, follow_explicit_leaf_link)? {
-            total_count += self.count_file_hyperflex(&matcher, &target, invert_match)?;
+            let count = self.count_file_hyperflex(&matcher, &target, invert_match)?;
+            if count > 0 {
+                counts.push((target, count));
+            }
         }
-        Ok(total_count)
+        Ok(counts)
     }
 
     fn count_file_memmem(
@@ -1160,3 +1243,53 @@ impl CpuBackend {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod tests_c9 {
+    use super::*;
+
+    #[test]
+    fn c9_09_search_and_count_with_paths_nofollow_preserve_distinct_child_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub_a = dir.path().join("a");
+        let sub_b = dir.path().join("b");
+        std::fs::create_dir_all(&sub_a).unwrap();
+        std::fs::create_dir_all(&sub_b).unwrap();
+        let one = sub_a.join("one.txt");
+        let two = sub_b.join("two.txt");
+        let empty = sub_b.join("zero.txt");
+        std::fs::write(&one, "alpha\nalpha\n").unwrap();
+        std::fs::write(&two, "alpha\n").unwrap();
+        std::fs::write(&empty, "beta\n").unwrap();
+
+        let backend = CpuBackend::new();
+        let dir_str = dir.path().to_str().unwrap();
+
+        let matches = backend
+            .search_with_paths_nofollow("alpha", dir_str, false, false, false)
+            .unwrap();
+        assert_eq!(matches.len(), 3);
+        let match_names: Vec<String> = matches
+            .iter()
+            .map(|m| m.file.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert!(match_names.contains(&"one.txt".to_string()));
+        assert!(match_names.contains(&"two.txt".to_string()));
+
+        let mut counts = backend
+            .count_matches_with_paths_nofollow("alpha", dir_str, false, false, false)
+            .unwrap();
+        counts.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(counts.len(), 2);
+        assert_eq!(
+            counts[0].0.file_name().unwrap().to_string_lossy(),
+            "one.txt"
+        );
+        assert_eq!(counts[0].1, 2);
+        assert_eq!(
+            counts[1].0.file_name().unwrap().to_string_lossy(),
+            "two.txt"
+        );
+        assert_eq!(counts[1].1, 1);
+    }
+}

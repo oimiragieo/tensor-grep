@@ -473,10 +473,14 @@ fn find_references(
 
             if !is_definition {
                 let range = matched.range();
-                let line = source[..range.start].lines().count();
+                let line = 1 + source.as_bytes()[..range.start]
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count();
                 let text = source
-                    .lines()
-                    .nth(line.saturating_sub(1))
+                    .split('\n')
+                    .nth(line - 1)
+                    .map(|raw| raw.strip_suffix('\r').unwrap_or(raw))
                     .unwrap_or("")
                     .to_string();
 
@@ -510,7 +514,7 @@ fn file_matches_language_type(path: &Path, lang: ast_grep_language::SupportLang)
     )
 }
 
-fn find_config_file(path: &Path) -> Result<Option<PathBuf>> {
+pub(crate) fn find_config_file(path: &Path) -> Result<Option<PathBuf>> {
     let mut current = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -519,15 +523,18 @@ fn find_config_file(path: &Path) -> Result<Option<PathBuf>> {
 
     loop {
         let config = current.join("sgconfig.yml");
-        if config.exists() {
+        if config.is_file() {
             return Ok(Some(config));
         }
         let config_yaml = current.join("sgconfig.yaml");
-        if config_yaml.exists() {
+        if config_yaml.is_file() {
             return Ok(Some(config_yaml));
         }
 
         if let Some(parent) = current.parent() {
+            if parent == current {
+                break;
+            }
             current = parent.to_path_buf();
         } else {
             break;
@@ -535,6 +542,319 @@ fn find_config_file(path: &Path) -> Result<Option<PathBuf>> {
     }
 
     Ok(None)
+}
+
+const MAX_CONFINED_YAML_BYTES: u64 = 16 * 1024 * 1024;
+
+pub(crate) fn read_yaml_from_opened_file(
+    file: &mut fs::File,
+    display_path: &Path,
+) -> Result<(String, std::time::SystemTime, String)> {
+    use anyhow::Context as _;
+    use sha2::{Digest, Sha256};
+    use std::io::Read as _;
+
+    let modified = file
+        .metadata()
+        .with_context(|| format!("Failed to stat opened YAML file {}", display_path.display()))?
+        .modified()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_CONFINED_YAML_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("Failed to read YAML file {}", display_path.display()))?;
+    if bytes.len() as u64 > MAX_CONFINED_YAML_BYTES {
+        anyhow::bail!(
+            "YAML file exceeds {MAX_CONFINED_YAML_BYTES} byte limit: {}",
+            display_path.display()
+        );
+    }
+    let sha256 = format!("{:x}", Sha256::digest(&bytes));
+    let content = String::from_utf8(bytes)
+        .with_context(|| format!("Invalid UTF-8 in YAML file {}", display_path.display()))?;
+    Ok((content, modified, sha256))
+}
+
+pub(crate) fn read_yaml_from_anchored_file(
+    dir: &crate::safe_write::AnchoredDirectory,
+    mut file: fs::File,
+    path: &Path,
+) -> Result<(String, std::time::SystemTime, String)> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("YAML path has no file name"))?;
+    dir.validate_open_regular_file(name, &file)?;
+    let read = read_yaml_from_opened_file(&mut file, path)?;
+    dir.validate_open_regular_file(name, &file)?;
+    Ok(read)
+}
+
+pub(crate) fn read_confined_yaml_with_path_under_root(
+    root_dir: &Path,
+    path: &Path,
+) -> Result<(String, std::time::SystemTime, String, String)> {
+    use anyhow::Context as _;
+    use std::path::Component;
+
+    let mut dir = crate::safe_write::AnchoredDirectory::open(root_dir)?;
+    let canonical_root = fs::canonicalize(root_dir)
+        .with_context(|| format!("Failed to canonicalize project root {}", root_dir.display()))?;
+    dir.validate_current()?;
+    let clean_root = PathBuf::from(crate::clean_windows_extended_path(&canonical_root));
+    let rel = if path.is_absolute() {
+        let clean_path = PathBuf::from(crate::clean_windows_extended_path(path));
+        clean_path
+            .strip_prefix(&clean_root)
+            .or_else(|_| path.strip_prefix(&canonical_root))
+            .or_else(|_| path.strip_prefix(root_dir))
+            .map(Path::to_path_buf)
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "Refusing YAML read outside project root {}: {}",
+                    canonical_root.display(),
+                    path.display()
+                )
+            })?
+    } else {
+        path.to_path_buf()
+    };
+
+    let mut normal_parts: Vec<&std::ffi::OsStr> = Vec::new();
+    for component in rel.components() {
+        match component {
+            Component::Normal(part) => normal_parts.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                anyhow::bail!(
+                    "Refusing escaping YAML path under project root {}: {}",
+                    canonical_root.display(),
+                    path.display()
+                );
+            }
+        }
+    }
+    let Some((file_name, parent_parts)) = normal_parts.split_last() else {
+        anyhow::bail!(
+            "Refusing empty YAML file path under {}",
+            canonical_root.display()
+        );
+    };
+
+    let mut anchored = canonical_root.clone();
+    for part in parent_parts {
+        dir = dir.open_child(part).with_context(|| {
+            format!(
+                "Refusing symlink/junction or inaccessible parent directory while reading {}",
+                path.display()
+            )
+        })?;
+        anchored.push(part);
+    }
+    let file = dir.open_regular_file(file_name).with_context(|| {
+        format!(
+            "Refusing symlink/non-regular or inaccessible YAML file {}",
+            path.display()
+        )
+    })?;
+    anchored.push(file_name);
+    let (content, modified, sha256) = read_yaml_from_anchored_file(&dir, file, path)?;
+    Ok((
+        content,
+        modified,
+        sha256,
+        crate::clean_windows_extended_path(&anchored),
+    ))
+}
+
+fn worker_relative_parts(worker_root: &Path, path: &str) -> Result<Vec<std::ffi::OsString>> {
+    use std::path::Component;
+
+    let requested = Path::new(path);
+    let rel = if requested.is_absolute() {
+        let clean_root = PathBuf::from(crate::clean_windows_extended_path(worker_root));
+        let clean_req = PathBuf::from(crate::clean_windows_extended_path(requested));
+        clean_req
+            .strip_prefix(&clean_root)
+            .or_else(|_| requested.strip_prefix(worker_root))
+            .map(Path::to_path_buf)
+            .or_else(|_| {
+                requested
+                    .ancestors()
+                    .find_map(|anc| {
+                        let matched = fs::canonicalize(anc).ok()? == worker_root;
+                        matched.then(|| requested.strip_prefix(anc).ok()).flatten()
+                    })
+                    .map(Path::to_path_buf)
+                    .ok_or_else(|| anyhow::anyhow!("worker path escapes repository root"))
+            })?
+    } else {
+        requested.to_path_buf()
+    };
+
+    let mut parts = Vec::new();
+    for component in rel.components() {
+        match component {
+            Component::Normal(part) => parts.push(part.to_os_string()),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                anyhow::bail!("worker path escapes repository root");
+            }
+        }
+    }
+    Ok(parts)
+}
+
+pub(crate) fn confine_worker_path(worker_root: &Path, path: &str) -> Result<PathBuf> {
+    let parts = worker_relative_parts(worker_root, path)?;
+    let mut dir = crate::safe_write::AnchoredDirectory::open(worker_root)?;
+    let mut out = worker_root.to_path_buf();
+    if let Some((leaf, parents)) = parts.split_last() {
+        for part in parents {
+            dir = dir.open_child(part)?;
+            out.push(part);
+        }
+        if dir.open_child(leaf).is_err() {
+            let _ = dir.open_regular_file(leaf)?;
+        }
+        out.push(leaf);
+    }
+    Ok(out)
+}
+
+pub(crate) fn open_worker_config_handle(
+    worker_root: &Path,
+    config_path: Option<&str>,
+) -> Result<(
+    PathBuf,
+    PathBuf,
+    fs::File,
+    crate::safe_write::AnchoredDirectory,
+)> {
+    let parts = match config_path {
+        Some(path) => worker_relative_parts(worker_root, path)?,
+        None => vec![std::ffi::OsString::from("sgconfig.yml")],
+    };
+    let Some((file_name, parents)) = parts.split_last() else {
+        anyhow::bail!(
+            "Config path must name a file under {}",
+            worker_root.display()
+        );
+    };
+    let mut dir = crate::safe_write::AnchoredDirectory::open(worker_root)?;
+    let mut config_root = worker_root.to_path_buf();
+    for part in parents {
+        dir = dir.open_child(part)?;
+        config_root.push(part);
+    }
+    let file = dir.open_regular_file(file_name)?;
+    Ok((config_root.clone(), config_root.join(file_name), file, dir))
+}
+
+pub(crate) fn open_worker_target_config_handle(
+    worker_root: &Path,
+    target: &Path,
+) -> Result<(
+    PathBuf,
+    PathBuf,
+    fs::File,
+    crate::safe_write::AnchoredDirectory,
+)> {
+    let parts = worker_relative_parts(worker_root, &target.to_string_lossy())?;
+    let root_dir = crate::safe_write::AnchoredDirectory::open(worker_root)?;
+    let mut cur_path = worker_root.to_path_buf();
+    let mut stack = vec![(cur_path.clone(), root_dir)];
+    for (idx, part) in parts.iter().enumerate() {
+        let (_, parent_dir) = stack.last().unwrap();
+        if idx + 1 < parts.len() {
+            let dir = parent_dir.open_child(part)?;
+            cur_path.push(part);
+            stack.push((cur_path.clone(), dir));
+        } else if let Ok(subdir) = parent_dir.open_child(part) {
+            cur_path.push(part);
+            stack.push((cur_path.clone(), subdir));
+        } else {
+            let _ = parent_dir.open_regular_file(part)?;
+        }
+    }
+    for (dir_path, dir) in stack.iter().rev() {
+        for name in ["sgconfig.yml", "sgconfig.yaml"] {
+            match dir.open_regular_file(std::ffi::OsStr::new(name)) {
+                Ok(file) => {
+                    return Ok((
+                        dir_path.clone(),
+                        dir_path.join(name),
+                        file,
+                        dir.try_clone()?,
+                    ))
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) if dir.open_child(std::ffi::OsStr::new(name)).is_ok() => continue,
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+    anyhow::bail!(
+        "Config file sgconfig.yml not found under {}",
+        worker_root.display()
+    )
+}
+
+#[cfg(test)]
+mod worker_config_tests {
+    use super::open_worker_target_config_handle;
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn directory_candidate_uses_yaml_sibling() {
+        let root = tempdir().unwrap();
+        fs::create_dir(root.path().join("sgconfig.yml")).unwrap();
+        fs::write(root.path().join("sgconfig.yaml"), "language: python\n").unwrap();
+        let target = root.path().join("source.py");
+        fs::write(&target, "pass\n").unwrap();
+
+        let (config_root, config_path, _, _) =
+            open_worker_target_config_handle(root.path(), &target).unwrap();
+        assert_eq!(config_root, root.path());
+        assert_eq!(config_path, root.path().join("sgconfig.yaml"));
+    }
+
+    #[test]
+    fn directory_candidate_uses_parent_config() {
+        let root = tempdir().unwrap();
+        fs::write(root.path().join("sgconfig.yml"), "language: python\n").unwrap();
+        let nested = root.path().join("nested");
+        fs::create_dir(&nested).unwrap();
+        fs::create_dir(nested.join("sgconfig.yml")).unwrap();
+        let target = nested.join("source.py");
+        fs::write(&target, "pass\n").unwrap();
+
+        let (config_root, config_path, _, _) =
+            open_worker_target_config_handle(root.path(), &target).unwrap();
+        assert_eq!(config_root, root.path());
+        assert_eq!(config_path, root.path().join("sgconfig.yml"));
+    }
+
+    #[test]
+    fn symlink_candidate_refuses_yaml_sibling_fallback() {
+        let root = tempdir().unwrap();
+        let real_config = root.path().join("real.yml");
+        fs::write(&real_config, "language: python\n").unwrap();
+        fs::write(root.path().join("sgconfig.yaml"), "language: python\n").unwrap();
+        let linked_config = root.path().join("sgconfig.yml");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_config, &linked_config).unwrap();
+        #[cfg(windows)]
+        if let Err(err) = std::os::windows::fs::symlink_file(&real_config, &linked_config) {
+            if err.raw_os_error() == Some(1314) {
+                return;
+            }
+            panic!("failed to create test symlink: {err}");
+        }
+        let target = root.path().join("source.py");
+        fs::write(&target, "pass\n").unwrap();
+
+        assert!(open_worker_target_config_handle(root.path(), &target).is_err());
+    }
 }
 
 #[cfg(test)]
@@ -652,5 +972,58 @@ mod graph_completeness_tests {
             empty.graph_completeness, found.graph_completeness,
             "the response's value must track the definition count, not a constant"
         );
+    }
+}
+
+#[cfg(test)]
+mod cycle9_col0_tests {
+    use super::{find_references, AstBackend};
+    use crate::backend_ast_workflow::{ProjectDataV6, ValidationMetadata};
+    use std::collections::HashMap;
+    use std::fs;
+    use tempfile::tempdir;
+
+    fn project_data_for_file(file: &std::path::Path) -> ProjectDataV6 {
+        ProjectDataV6 {
+            project_cfg: serde_json::json!({
+                "ruleDirs": ["rules"],
+                "testDirs": ["tests"],
+                "language": "python"
+            }),
+            rule_specs: Vec::new(),
+            candidate_files: vec![file.to_string_lossy().into_owned()],
+            test_data: Vec::new(),
+            orchestration_hints: serde_json::json!({}),
+            validation_metadata: ValidationMetadata {
+                rule_files: HashMap::new(),
+                test_files: HashMap::new(),
+                tree_dirs: HashMap::new(),
+                rule_file_sha256: HashMap::new(),
+                test_file_sha256: HashMap::new(),
+            },
+            cache_schema_version: 4,
+            config_path: String::new(),
+            config_sha256: String::new(),
+        }
+    }
+
+    #[test]
+    fn references_at_column_zero_report_one_based_physical_lines() {
+        let dir = tempdir().unwrap();
+        let cases = [
+            ("line2.py", "x = 1\ntarget()\n", 2usize, "target()"),
+            ("line1.py", "target()\n", 1usize, "target()"),
+            ("blank_before.py", "x = 1\n\ntarget()\n", 3usize, "target()"),
+            ("crlf.py", "x = 1\r\ntarget()\r\n", 2usize, "target()"),
+        ];
+        let backend = AstBackend::new();
+        for (name, source, expected_line, expected_text) in cases {
+            let file = dir.path().join(name);
+            fs::write(&file, source).unwrap();
+            let refs = find_references(&backend, &project_data_for_file(&file), "target").unwrap();
+            assert_eq!(refs.len(), 1, "expected 1 ref in {name}, got {refs:?}");
+            assert_eq!(refs[0].line, expected_line, "wrong line for {name}");
+            assert_eq!(refs[0].text, expected_text, "wrong text for {name}");
+        }
     }
 }
