@@ -48,7 +48,7 @@ from lsprotocol.types import (
 )
 from pygls.lsp.server import LanguageServer
 
-from tensor_grep.cli import lsp_rename_spans, repo_map
+from tensor_grep.cli import lsp_rename_spans, lsp_symbol_ranges, repo_map
 from tensor_grep.cli.lsp_external_provider import ExternalLSPProviderManager, LSPTransportError
 from tensor_grep.cli.lsp_position_encoding import (
     _LSP_EOL_RE as _LSP_EOL_RE,
@@ -66,7 +66,6 @@ from tensor_grep.cli.lsp_position_encoding import (
     resolve_initialized_workspace_paths,
     resolve_initialized_workspace_roots,
     resolve_initialized_workspace_uris,
-    resolve_symbol_location_and_span,
     translate_position,
     translate_prepare_rename_result,
     translate_workspace_edit,
@@ -633,16 +632,9 @@ def _line_rename_edits(
 
 
 def _location_from_entry(entry: dict[str, Any]) -> Location:
-    start_line = max(0, int(entry.get("line", 1)) - 1)
-    end_line = max(start_line, int(entry.get("end_line", entry.get("line", 1))) - 1)
-    text = str(entry.get("text", ""))
-    end_character = max(1, len(text.strip()) or len(str(entry.get("name", ""))))
-    return Location(
-        uri=_path_to_uri(str(entry["file"])),
-        range=Range(
-            start=Position(line=start_line, character=0),
-            end=Position(line=end_line, character=end_character),
-        ),
+    """Build a Location from a repo-map entry with multiline end-column clamping."""
+    return lsp_symbol_ranges.clamp_location_from_entry(
+        entry, text=None, encoding="utf-16", path_to_uri=_path_to_uri
     )
 
 
@@ -689,6 +681,7 @@ def _run_external_lsp_operation(
 def _document_symbols_for_uri(
     ls: TensorGrepLSPServer, uri: str
 ) -> list[DocumentSymbol | SymbolInformation]:
+    """Return external or native document symbols for *uri*."""
     if ls.provider_mode != "native":
         deadline_monotonic = repo_map._lsp_operation_deadline()
         client = _external_client_for_uri(ls, uri, deadline_monotonic=deadline_monotonic)
@@ -731,15 +724,23 @@ def _document_symbols_for_uri(
         if str(Path(str(current.get("file", ""))).resolve()) == str(path)
     ]
     symbols.sort(key=lambda item: (int(item.get("line", 0)), str(item.get("name", ""))))
+    doc_text = _safe_document_text(ls, uri)
+    spans = lsp_symbol_ranges.collect_document_symbol_ast_spans(doc_text, str(path), symbols)
     native_symbols: list[DocumentSymbol | SymbolInformation] = []
     for current in symbols:
-        location = _location_from_entry(current)
+        full_range, selection_range = lsp_symbol_ranges.document_symbol_ranges(
+            current,
+            text=doc_text,
+            encoding=ls._position_encoding,
+            path_to_uri=_path_to_uri,
+            ast_spans=lsp_symbol_ranges.document_symbol_ast_spans(spans, current),
+        )
         native_symbols.append(
             DocumentSymbol(
                 name=str(current.get("name", "")),
                 kind=_kind_to_symbol_kind(str(current.get("kind", "symbol"))),
-                range=location.range,
-                selection_range=location.range,
+                range=full_range,
+                selection_range=selection_range,
                 detail=str(current.get("kind", "")) or None,
                 children=None,
             )
@@ -928,7 +929,7 @@ def _definitions_for_position(
         return []
     symbol, _ = resolved
     native_locations = [
-        _location_from_entry(dict(current))
+        _definition_location_from_entry(ls, dict(current))
         for current in repo_map.build_symbol_defs_from_map(_get_repo_map(ls, uri), symbol).get(
             "definitions", []
         )
@@ -954,16 +955,15 @@ def _ast_spans_for_entry(
 
 
 def _definition_location_from_entry(ls: TensorGrepLSPServer, entry: dict[str, Any]) -> Location:
-    fallback = _location_from_entry(entry)
-    text = _safe_document_text(ls, fallback.uri)
-    return resolve_symbol_location_and_span(
+    uri = _path_to_uri(str(entry["file"]))
+    text = _safe_document_text(ls, uri)
+    return lsp_symbol_ranges.definition_location_from_entry(
         entry,
-        fallback,
         text=text,
         encoding=ls._position_encoding,
-        is_definition=True,
-        ast_spans=None if text is None else _ast_spans_for_entry(entry, fallback.uri, text),
-    )[0]
+        path_to_uri=_path_to_uri,
+        ast_spans=None if text is None else _ast_spans_for_entry(entry, uri, text),
+    )
 
 
 def _references_for_position(

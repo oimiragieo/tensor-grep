@@ -183,7 +183,14 @@ def render_json_record(
             lines_mode = True
 
     def entry(
-        text_raw: bytes, row: int, col0: int, *, ended: bool = False, split: bool = False
+        text_raw: bytes,
+        row: int,
+        col0: int,
+        *,
+        ended: bool = False,
+        split: bool = False,
+        source_line: int | None = None,
+        end_line: int | None = None,
     ) -> MatchLine:
         # under --crlf rg ends every printed line with CRLF -- unless the text already ended with
         # the terminator it would have added
@@ -194,13 +201,38 @@ def render_json_record(
         )
         token = _strict(text_raw + tail, path, row)
         sub = {"match": {"text": token}, "start": col0, "end": col0 + len(text_raw)}
-        return MatchLine(line_number=row, text=token, file=path, rg_kind=label, submatches=(sub,))
+        return MatchLine(
+            line_number=row,
+            text=token,
+            file=path,
+            rg_kind=label,
+            submatches=(sub,),
+            end_line=end_line,
+            source_line=source_line,
+        )
 
+    has_source_lines = kind != "context" and delim == b"\n" and line_number > 0
     if not config.only_matching:  # -r alone: the replaced block, at the first match's column
+        src_line = line_number if has_source_lines else None
+        src_end = (
+            line_number + strip_record_terminator(block, delim).count(delim)
+            if has_source_lines
+            else 0
+        )
+        end_line = src_end if src_line is not None and src_end > src_line else None
         ended = replaced.endswith(delim)
         printed_block = strip_record_terminator(replaced, delim)
         if not lines_mode:
-            return [entry(printed_block, line_number, new_starts[0], ended=ended)]
+            return [
+                entry(
+                    printed_block,
+                    line_number,
+                    new_starts[0],
+                    ended=ended,
+                    source_line=src_line,
+                    end_line=end_line,
+                )
+            ]
         if not replaced:  # an entirely empty replaced buffer prints nothing in lines mode
             return []
         pieces_out = printed_block.split(delim)
@@ -210,6 +242,8 @@ def render_json_record(
                 line_number + offset,
                 new_starts[0],
                 split=True,
+                source_line=src_line,
+                end_line=end_line,
             )
             for offset, piece in enumerate(pieces_out)
         ]
@@ -220,12 +254,29 @@ def render_json_record(
     for (start, end, match_raw, repl_raw), col0 in zip(spans, new_starts, strict=True):
         counter += block.count(delim, previous_end, start)  # terminators in the unmatched gap
         previous_end = end
+        if has_source_lines:
+            src_start = line_number + block.count(delim, 0, start)
+            src_end = src_start + strip_record_terminator(match_raw, delim).count(delim)
+            span_source_line: int | None = src_start
+            span_end_line: int | None = src_end if src_end > src_start else None
+        else:
+            span_source_line = None
+            span_end_line = None
         printed = repl_raw if replacing else match_raw
         if lines_mode:  # one entry per non-empty piece
             pieces_out = printed.split(delim)
             for offset, piece in enumerate(pieces_out):
                 if piece:  # each piece is a line the -o printer terminates itself
-                    out.append(entry(piece, counter + offset, col0, split=True))
+                    out.append(
+                        entry(
+                            piece,
+                            counter + offset,
+                            col0,
+                            split=True,
+                            source_line=span_source_line,
+                            end_line=span_end_line,
+                        )
+                    )
             counter += printed.count(delim)
         else:  # verbatim: one entry, at most one trailing terminator dropped
             out.append(
@@ -234,6 +285,8 @@ def render_json_record(
                     counter,
                     col0,
                     ended=printed.endswith(delim),
+                    source_line=span_source_line,
+                    end_line=span_end_line,
                 )
             )
     return out

@@ -114,6 +114,7 @@ class MatchLine:
     container: dict[str, object] | None = field(default=None, compare=False)
     why_ranked: list[str] | None = field(default=None, compare=False)
     end_line: int | None = field(default=None, compare=False)
+    source_line: int | None = field(default=None, compare=False)
 
 
 def is_context_match(match: MatchLine) -> bool:
