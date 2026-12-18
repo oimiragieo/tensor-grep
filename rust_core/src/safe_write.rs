@@ -1294,6 +1294,22 @@ impl AnchoredDirectory {
     pub fn validate_current(&self) -> anyhow::Result<()> {
         anchored_directory::validate_current(self)
     }
+
+    /// Confirms that an opened file still names the same child within this anchored chain.
+    pub(crate) fn validate_open_regular_file(
+        &self,
+        name: &OsStr,
+        file: &File,
+    ) -> anyhow::Result<()> {
+        self.validate_current()?;
+        let current = self.open_regular_file(name)?;
+        anyhow::ensure!(
+            leaf_identity::from_file(file)? == leaf_identity::from_file(&current)?,
+            "anchored file path changed: {}",
+            self.path.join(name).display()
+        );
+        Ok(())
+    }
 }
 
 fn require_child_name(name: &OsStr) -> anyhow::Result<()> {

@@ -323,7 +323,7 @@ def _source_line_signature(
         source = _repo_map._read_source_text_cached(path_str)
     except OSError:
         return ""
-    lines = source.splitlines()
+    lines = lang_registry.split_source_lines(source)
     if start_line < 1 or start_line > len(lines):
         return ""
     return _truncate_ascii(lines[start_line - 1].strip(), limit)
@@ -336,7 +336,7 @@ def _rust_doc_comment(path_str: str, start_line: int) -> str:
         source = _repo_map._read_source_text_cached(path_str)
     except OSError:
         return ""
-    lines = source.splitlines()
+    lines = lang_registry.split_source_lines(source)
     doc_lines: list[str] = []
     idx = start_line - 2  # 0-indexed line directly above start_line (start_line is 1-indexed)
     while idx >= 0:
@@ -385,7 +385,7 @@ def _first_markdown_heading(path_str: str) -> str:
         source = _repo_map._read_source_text_cached(path_str)
     except OSError:
         return ""
-    for line in source.splitlines():
+    for line in lang_registry.split_source_lines(source):
         stripped = line.strip()
         if stripped.startswith("#"):
             return stripped.lstrip("#").strip()

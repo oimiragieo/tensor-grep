@@ -683,7 +683,7 @@ mod tests {
         let error = AstWorkflowOrchestrator::new_from(None, root.path())
             .err()
             .expect("out-of-root default config symlink must be refused");
-        assert!(error.to_string().contains("escapes the project root"));
+        assert!(error.to_string().contains("not a regular file"));
     }
 
     #[test]

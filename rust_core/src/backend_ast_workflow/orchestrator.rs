@@ -22,29 +22,27 @@ impl AstWorkflowOrchestrator {
                 .parent()
                 .context("Config file must have a parent directory")?
                 .to_path_buf();
+            if !resolved.is_file() {
+                anyhow::bail!(
+                    "Config file {:?} not found. Use `tg new` to create one.",
+                    resolved
+                );
+            }
             (resolved, root)
         } else {
             let canonical_root = fs::canonicalize(current_dir)
                 .context("Failed to resolve the project root for sgconfig.yml")?;
             let default_config = canonical_root.join("sgconfig.yml");
-            let canonical_config = fs::canonicalize(&default_config).with_context(|| {
-                format!(
-                    "Config file {:?} not found. Use `tg new` to create one.",
+            crate::safe_write::AnchoredDirectory::open(&canonical_root)?
+                .open_regular_file(std::ffi::OsStr::new("sgconfig.yml"))
+                .with_context(|| {
+                    format!(
+                    "Config file {:?} not found or not a regular file. Use `tg new` to create one.",
                     default_config
                 )
-            })?;
-            if !canonical_config.starts_with(&canonical_root) {
-                anyhow::bail!("default sgconfig.yml escapes the project root");
-            }
-            (canonical_config, canonical_root)
+                })?;
+            (default_config, canonical_root)
         };
-
-        if !resolved_config.exists() {
-            anyhow::bail!(
-                "Config file {:?} not found. Use `tg new` to create one.",
-                resolved_config
-            );
-        }
 
         Ok(Self {
             root_dir,
@@ -76,21 +74,21 @@ impl AstWorkflowOrchestrator {
     }
 
     pub fn load_config_with_identity(&self) -> Result<(AstProjectConfig, String, String)> {
-        use sha2::{Digest, Sha256};
+        let (cfg, path, sha256, _) = self.load_config_with_identity_and_mtime()?;
+        Ok((cfg, path, sha256))
+    }
 
-        let raw_bytes = fs::read(&self.config_path).context("Failed to read sgconfig.yml")?;
-        let canonical_config_path = self.canonical_config_path_string()?;
-        let config_sha256 = format!("{:x}", Sha256::digest(&raw_bytes));
-        let content = std::str::from_utf8(&raw_bytes).context("Failed to read sgconfig.yml")?;
-        let mut value: serde_yaml::Value =
-            serde_yaml::from_str(content).context("Failed to parse sgconfig.yml")?;
-        value
-            .apply_merge()
-            .context("Failed to parse sgconfig.yml")?;
-        let mut config: AstProjectConfig =
-            serde_yaml::from_value(value).context("Failed to parse sgconfig.yml")?;
-        config.language = scaffold::canonicalize_ast_language(&config.language)?.to_string();
-        Ok((config, canonical_config_path, config_sha256))
+    pub(super) fn load_config_with_identity_and_mtime(
+        &self,
+    ) -> Result<(AstProjectConfig, String, String, SystemTime)> {
+        let (content, mtime, config_sha256, canonical_config_path) =
+            crate::editor_plane::read_confined_yaml_with_path_under_root(
+                &self.root_dir,
+                &self.config_path,
+            )?;
+        let (config, canonical_config_path, config_sha256) =
+            parse_config_yaml(&content, canonical_config_path, config_sha256)?;
+        Ok((config, canonical_config_path, config_sha256, mtime))
     }
 
     pub fn load_config(&self) -> Result<AstProjectConfig> {
@@ -139,6 +137,17 @@ impl AstWorkflowOrchestrator {
     }
 
     pub fn load_cache(&self) -> Result<Option<ProjectDataV6>> {
+        let (cfg, path, sha256, mtime) = self.load_config_with_identity_and_mtime()?;
+        self.load_cache_with_config(&cfg, &path, &sha256, mtime)
+    }
+
+    pub(super) fn load_cache_with_config(
+        &self,
+        current_cfg: &AstProjectConfig,
+        current_config_path: &str,
+        current_config_sha256: &str,
+        config_mtime: SystemTime,
+    ) -> Result<Option<ProjectDataV6>> {
         const MAX_PROJECT_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 
         let cache_path = self.get_cache_file();
@@ -178,17 +187,13 @@ impl AstWorkflowOrchestrator {
             return Ok(None);
         }
 
-        let (current_cfg, current_config_path, current_config_sha256) =
-            self.load_config_with_identity()?;
-        let current_project_cfg = serde_json::to_value(&current_cfg)?;
+        let current_project_cfg = serde_json::to_value(current_cfg)?;
         if data.config_path != current_config_path
             || data.config_sha256 != current_config_sha256
             || data.project_cfg != current_project_cfg
         {
             return Ok(None);
         }
-
-        let config_mtime = fs::metadata(&self.config_path)?.modified()?;
 
         if config_mtime > cache_mtime {
             return Ok(None);
@@ -796,6 +801,21 @@ impl AstWorkflowOrchestrator {
         )
     }
 
+    pub(super) fn load_project_data_with_config(
+        &self,
+        config: AstProjectConfig,
+        config_path: String,
+        config_sha256: String,
+        config_mtime: SystemTime,
+    ) -> Result<ProjectDataV6> {
+        self.load_project_data_inner(
+            Some((config, config_path, config_sha256, config_mtime)),
+            |cfg| self.discover_rules_with_digests(cfg),
+            |cfg| self.discover_tests_with_digests(cfg),
+            |cfg| self.discover_files(cfg),
+        )
+    }
+
     pub(super) fn load_project_data_with<FR, FT, FF>(
         &self,
         discover_rules_fn: FR,
@@ -807,11 +827,37 @@ impl AstWorkflowOrchestrator {
         FT: FnOnce(&AstProjectConfig) -> YamlDiscoveryResult<Vec<serde_json::Value>>,
         FF: FnOnce(&AstProjectConfig) -> Result<(Vec<String>, HashMap<String, u64>)>,
     {
-        if let Some(cached) = self.load_cache().ok().flatten() {
+        self.load_project_data_inner(
+            None,
+            discover_rules_fn,
+            discover_tests_fn,
+            discover_files_fn,
+        )
+    }
+
+    fn load_project_data_inner<FR, FT, FF>(
+        &self,
+        preloaded: Option<(AstProjectConfig, String, String, SystemTime)>,
+        discover_rules_fn: FR,
+        discover_tests_fn: FT,
+        discover_files_fn: FF,
+    ) -> Result<ProjectDataV6>
+    where
+        FR: FnOnce(&AstProjectConfig) -> YamlDiscoveryResult<Vec<AstRuleSpec>>,
+        FT: FnOnce(&AstProjectConfig) -> YamlDiscoveryResult<Vec<serde_json::Value>>,
+        FF: FnOnce(&AstProjectConfig) -> Result<(Vec<String>, HashMap<String, u64>)>,
+    {
+        let (config, config_path, config_sha256, config_mtime) = match preloaded {
+            Some(loaded) => loaded,
+            None => self.load_config_with_identity_and_mtime()?,
+        };
+        if let Some(cached) = self
+            .load_cache_with_config(&config, &config_path, &config_sha256, config_mtime)
+            .ok()
+            .flatten()
+        {
             return Ok(cached);
         }
-
-        let (config, config_path, config_sha256) = self.load_config_with_identity()?;
         let (rule_specs, rule_files_meta, rule_file_sha256) = discover_rules_fn(&config)?;
         let (test_data, test_files_meta, test_file_sha256) = discover_tests_fn(&config)?;
         let (candidate_files, tree_dirs_meta) = discover_files_fn(&config)?;
@@ -1095,94 +1141,13 @@ fn collect_any_member_patterns_json(any_arr: &[serde_json::Value]) -> Option<Vec
     (!out.is_empty()).then_some(out)
 }
 
-const MAX_CONFINED_YAML_BYTES: u64 = 16 * 1024 * 1024;
-
 pub(super) fn read_confined_yaml_under_root(
     root_dir: &Path,
     path: &Path,
 ) -> Result<(String, u64, String)> {
-    use sha2::{Digest, Sha256};
-    use std::io::Read as _;
-    use std::path::Component;
-
-    let canonical_root = fs::canonicalize(root_dir)
-        .with_context(|| format!("Failed to canonicalize project root {}", root_dir.display()))?;
-    let clean_root = PathBuf::from(crate::clean_windows_extended_path(&canonical_root));
-
-    let rel = if path.is_absolute() {
-        let clean_path = PathBuf::from(crate::clean_windows_extended_path(path));
-        clean_path
-            .strip_prefix(&clean_root)
-            .or_else(|_| path.strip_prefix(&canonical_root))
-            .or_else(|_| path.strip_prefix(root_dir))
-            .map(Path::to_path_buf)
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "Refusing YAML read outside project root {}: {}",
-                    canonical_root.display(),
-                    path.display()
-                )
-            })?
-    } else {
-        path.to_path_buf()
-    };
-
-    let mut normal_parts: Vec<&std::ffi::OsStr> = Vec::new();
-    for component in rel.components() {
-        match component {
-            Component::Normal(part) => normal_parts.push(part),
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                anyhow::bail!(
-                    "Refusing escaping YAML path under project root {}: {}",
-                    canonical_root.display(),
-                    path.display()
-                );
-            }
-        }
-    }
-    let Some((file_name, parent_parts)) = normal_parts.split_last() else {
-        anyhow::bail!(
-            "Refusing empty YAML file path under {}",
-            canonical_root.display()
-        );
-    };
-
-    let mut dir = crate::safe_write::AnchoredDirectory::open(&canonical_root)?;
-    for part in parent_parts {
-        dir = dir.open_child(part).with_context(|| {
-            format!(
-                "Refusing symlink/junction or inaccessible parent directory while reading {}",
-                path.display()
-            )
-        })?;
-    }
-    let file = dir.open_regular_file(file_name).with_context(|| {
-        format!(
-            "Refusing symlink/non-regular or inaccessible YAML file {}",
-            path.display()
-        )
-    })?;
-    let meta = file
-        .metadata()
-        .with_context(|| format!("Failed to stat opened YAML file {}", path.display()))?;
-    let mtime_ns = meta
-        .modified()?
-        .duration_since(SystemTime::UNIX_EPOCH)?
-        .as_nanos() as u64;
-    let mut bytes = Vec::new();
-    file.take(MAX_CONFINED_YAML_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("Failed to read YAML file {}", path.display()))?;
-    if bytes.len() as u64 > MAX_CONFINED_YAML_BYTES {
-        anyhow::bail!(
-            "YAML file exceeds {MAX_CONFINED_YAML_BYTES} byte limit: {}",
-            path.display()
-        );
-    }
-    let sha256 = format!("{:x}", Sha256::digest(&bytes));
-    let content = String::from_utf8(bytes)
-        .with_context(|| format!("Invalid UTF-8 in YAML file {}", path.display()))?;
+    let (content, modified, sha256, _) =
+        crate::editor_plane::read_confined_yaml_with_path_under_root(root_dir, path)?;
+    let mtime_ns = modified.duration_since(SystemTime::UNIX_EPOCH)?.as_nanos() as u64;
     Ok((content, mtime_ns, sha256))
 }
 
@@ -1288,6 +1253,29 @@ fn verify_authenticated_project_cache(content: &[u8], mac_key: &[u8; 32]) -> Opt
 mod confined_yaml_tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn default_config_refuses_in_root_symlink() {
+        let root = tempdir().unwrap();
+        let real_config = root.path().join("real.yml");
+        fs::write(&real_config, "language: python\n").unwrap();
+        let default_config = root.path().join("sgconfig.yml");
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_config, &default_config).unwrap();
+        #[cfg(windows)]
+        if let Err(err) = std::os::windows::fs::symlink_file(&real_config, &default_config) {
+            if err.raw_os_error() == Some(1314) {
+                return;
+            }
+            panic!("failed to create test symlink: {err}");
+        }
+
+        assert!(
+            AstWorkflowOrchestrator::new_from(None, root.path()).is_err(),
+            "default config must refuse a symlink even when its target is in the project"
+        );
+    }
 
     fn swap_dir_with_external_link(target: &Path, outside: &Path) -> bool {
         fs::remove_dir_all(target).unwrap();
