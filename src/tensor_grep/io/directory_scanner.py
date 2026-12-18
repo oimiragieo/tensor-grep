@@ -1,5 +1,5 @@
-import fnmatch
 import os
+import re
 import stat
 import sys
 from collections.abc import Iterator
@@ -78,51 +78,349 @@ DEFAULT_GITIGNORE_MAX_BYTES = 1024 * 1024  # 1 MiB is generous for a real .gitig
 _MAX_UNREADABLE_PATH_SAMPLE = 5
 
 
+_IGNORE_SOURCE_NAMES: tuple[str, ...] = (".gitignore", ".ignore", ".rgignore")
+_MAX_GLOB_BRACE_EXPANSIONS = 256
+_MAX_GLOB_BRACE_NESTING = 64
+
 _configured_positive_int = configured_positive_int
 
 
-def format_scanner_incompleteness(scanner: Any) -> tuple[str, str] | None:
-    """Return ``(incomplete_reason_class, incomplete_reason)`` for a truncated walk, else ``None``.
+def _positive_int(value: Any) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
 
-    Reads ``scanner.scan_truncated`` and its companion attributes as BARE attribute reads (never
-    ``getattr(..., default)``) so a stale test double missing the contract raises ``AttributeError``
-    instead of silently reporting a complete scan.
-    """
-    if not scanner.scan_truncated:
-        return None
-    unreadable_count = scanner.unreadable_path_count
-    cause = scanner.scan_truncation_cause
-    if cause not in ("max-scan-entries", "unreadable_path"):
-        # `scanner.scan_truncated=True` and `scan_truncation_cause` is neither `"max-scan-entries"`
-        # nor `"unreadable_path"` -- fail LOUDLY rather than silently mislabeling a future cause into
-        # the documented closed vocabulary (docs/CONTRACTS.md).
-        raise AssertionError(
-            "DirectoryScanner reported scan_truncated=True with an unrecognized "
-            f"scan_truncation_cause={cause!r}; add an explicit "
-            "incomplete_reason_class mapping for this cause before shipping it."
-        )
-    if unreadable_count > 0 or cause == "unreadable_path":
-        sample = ", ".join(scanner.unreadable_path_sample) or "an unreadable path"
-        reason = (
-            f"directory scan skipped {unreadable_count} unreadable path(s) "
-            f"(e.g. {sample}) and returned partial results. More budget will not fix "
-            "this: the path(s) need to become readable, or scope the search away from "
-            "them."
-        )
-        if cause == "max-scan-entries":
-            reason += (
-                f" (the scan also exceeded its entry budget of {scanner.max_scan_entries} "
-                "entries and stopped early; raise TG_DIR_SCAN_MAX_ENTRIES or narrow the "
-                "path after resolving the unreadable path(s))."
-            )
-        return ("unreadable_path", reason)
-    reason = (
-        "directory scan exceeded its entry budget "
-        f"({scanner.max_scan_entries} entries) and was stopped; returning partial "
-        "results. Scope the search to a smaller path, or raise "
-        "TG_DIR_SCAN_MAX_ENTRIES."
+
+def _strip_dot_slash(path_str: str) -> str:
+    while path_str.startswith("./"):
+        path_str = path_str[2:]
+    return path_str
+
+
+def _walk_extra_candidates(
+    base_path: Path,
+    file_path: Path,
+    relative_path: Path | None,
+    cwd: Path | None,
+) -> tuple[str, ...]:
+    extras: list[str] = []
+    if not base_path.is_absolute():
+        if base_path != Path("."):
+            rel_target = (base_path / relative_path) if relative_path is not None else base_path
+            rel_posix = _strip_dot_slash(rel_target.as_posix())
+            if rel_posix:
+                extras.append(rel_posix)
+        return tuple(extras)
+
+    if cwd is not None:
+        try:
+            cwd_rel = _strip_dot_slash(file_path.relative_to(cwd).as_posix())
+        except ValueError:
+            cwd_rel = ""
+        if cwd_rel:
+            extras.append(cwd_rel)
+    full_posix = file_path.as_posix()
+    if full_posix:
+        extras.append(full_posix)
+        stripped_root = full_posix.removeprefix("/")
+        if stripped_root and stripped_root != full_posix:
+            extras.append(stripped_root)
+    return tuple(extras)
+
+
+def _ignore_truncation_note(scanner: Any) -> str:
+    cap = (
+        _positive_int(getattr(scanner, "gitignore_max_bytes", None)) or DEFAULT_GITIGNORE_MAX_BYTES
     )
-    return ("scan_limit", reason)
+    return (
+        f"ignore file (.gitignore/.ignore/.rgignore) exceeded TG_GITIGNORE_MAX_BYTES "
+        f"({cap} bytes) and was truncated; raise TG_GITIGNORE_MAX_BYTES to honor the full file"
+    )
+
+
+def classify_scanner_incompleteness(
+    scanner: Any,
+    *,
+    strict_attributes: bool = True,
+    surface_label: str = "directory scan",
+) -> dict[str, Any]:
+    """Classify scanner truncation signals with strict precedence and MagicMock safety."""
+    # Read `scanner.scan_truncated` FIRST as a bare attribute read when strict so missing-attr
+    # test doubles raise AttributeError rather than silently appearing complete.
+    scan_truncated = (
+        scanner.scan_truncated
+        if strict_attributes
+        else bool(getattr(scanner, "scan_truncated", False))
+    )
+    ignore_truncated = getattr(scanner, "gitignore_truncated", False) is True
+    if strict_attributes and scan_truncated:
+        unreadable_count = _positive_int(scanner.unreadable_path_count)
+        cause = scanner.scan_truncation_cause
+        if cause not in ("max-scan-entries", "unreadable_path"):
+            raise AssertionError(
+                "DirectoryScanner reported scan_truncated=True with an unrecognized "
+                f"scan_truncation_cause={cause!r}; add an explicit "
+                "incomplete_reason_class mapping for this cause before shipping it."
+            )
+    else:
+        unreadable_count = _positive_int(getattr(scanner, "unreadable_path_count", 0))
+        cause = getattr(scanner, "scan_truncation_cause", None) if scan_truncated else None
+
+    if not (scan_truncated or unreadable_count > 0 or ignore_truncated):
+        return {
+            "truncated": False,
+            "truncation_cause": None,
+            "reason_class": None,
+            "budget_remediable": None,
+            "unreadable_path_count": 0,
+            "gitignore_truncated": False,
+            "entry_limit_truncated": False,
+            "reason": None,
+        }
+
+    ignore_note = _ignore_truncation_note(scanner) if ignore_truncated else ""
+    max_entries = (
+        scanner.max_scan_entries
+        if strict_attributes and scan_truncated
+        else _positive_int(getattr(scanner, "max_scan_entries", None)) or DEFAULT_MAX_SCAN_ENTRIES
+    )
+    if unreadable_count > 0 or cause == "unreadable_path":
+        if surface_label == "directory scan":
+            sample_iter = (
+                scanner.unreadable_path_sample
+                if strict_attributes and scan_truncated
+                else getattr(scanner, "unreadable_path_sample", ())
+            )
+            sample = ", ".join(sample_iter or ()) or "an unreadable path"
+            reason = (
+                f"directory scan skipped {unreadable_count} unreadable path(s) "
+                f"(e.g. {sample}) and returned partial results. More budget will not fix "
+                "this: the path(s) need to become readable, or scope the search away from "
+                "them."
+            )
+            if cause == "max-scan-entries":
+                reason += (
+                    f" (the scan also exceeded its entry budget of {max_entries} "
+                    "entries and stopped early; raise TG_DIR_SCAN_MAX_ENTRIES or narrow the "
+                    "path after resolving the unreadable path(s))."
+                )
+        else:
+            reason = f"{surface_label} encountered unreadable path(s); returning partial results."
+        if ignore_note:
+            reason += f" Additionally, {ignore_note}."
+        return {
+            "truncated": True,
+            "truncation_cause": "unreadable_path",
+            "reason_class": "unreadable_path",
+            "budget_remediable": False,
+            "unreadable_path_count": unreadable_count,
+            "gitignore_truncated": ignore_truncated,
+            "entry_limit_truncated": cause == "max-scan-entries",
+            "reason": reason,
+        }
+
+    if cause == "max-scan-entries":
+        if surface_label == "directory scan":
+            reason = (
+                "directory scan exceeded its entry budget "
+                f"({max_entries} entries) and was stopped; returning partial "
+                "results. Scope the search to a smaller path, or raise "
+                "TG_DIR_SCAN_MAX_ENTRIES."
+            )
+        else:
+            reason = (
+                f"{surface_label} stopped at the scanner entry limit "
+                "(TG_DIR_SCAN_MAX_ENTRIES); returning partial results."
+            )
+        if ignore_note:
+            reason += f" Additionally, {ignore_note}."
+        return {
+            "truncated": True,
+            "truncation_cause": "scan_limit",
+            "reason_class": "scan_limit",
+            "budget_remediable": True,
+            "unreadable_path_count": 0,
+            "gitignore_truncated": ignore_truncated,
+            "entry_limit_truncated": True,
+            "reason": reason,
+        }
+
+    if ignore_truncated and not scan_truncated:
+        return {
+            "truncated": True,
+            "truncation_cause": "scan_limit",
+            "reason_class": "scan_limit",
+            "budget_remediable": True,
+            "unreadable_path_count": 0,
+            "gitignore_truncated": True,
+            "entry_limit_truncated": False,
+            "reason": f"{surface_label} truncated an {ignore_note}; returning partial results.",
+        }
+
+    return {
+        "truncated": True,
+        "truncation_cause": "unknown",
+        "reason_class": None,
+        "budget_remediable": False,
+        "unreadable_path_count": 0,
+        "gitignore_truncated": ignore_truncated,
+        "entry_limit_truncated": False,
+        "reason": f"{surface_label} stopped early; returning partial results.",
+    }
+
+
+def apply_scan_limit_truncation_to_result(
+    all_results: Any,
+    scan_limit_payload: dict[str, Any],
+    *,
+    scanner_truncated: bool,
+    surface_label: str,
+) -> None:
+    """Propagate MCP scan_limit truncation metadata onto a SearchResult."""
+    if not scanner_truncated:
+        return
+    all_results.result_incomplete = True
+    trunc_cause = scan_limit_payload.get("truncation_cause")
+    unreadable_count = scan_limit_payload.get("unreadable_path_count", 0)
+    ignore_truncated = scan_limit_payload.get("gitignore_truncated") is True
+    ignore_suffix = (
+        " Additionally, ignore file (.gitignore/.ignore/.rgignore) exceeded "
+        "TG_GITIGNORE_MAX_BYTES and was truncated."
+        if ignore_truncated
+        else ""
+    )
+    if trunc_cause == "unreadable_path" or unreadable_count:
+        scan_limit_payload["budget_remediable"] = False
+        if all_results.incomplete_reason is None or all_results.incomplete_reason_class in {
+            "scan_limit",
+            "deadline",
+            "timeout",
+        }:
+            all_results.incomplete_reason = (
+                f"{surface_label} encountered unreadable path(s); returning partial results."
+                f"{ignore_suffix}"
+            )
+            all_results.incomplete_reason_class = "unreadable_path"
+    elif trunc_cause == "scan_limit":
+        if all_results.incomplete_reason is None:
+            if ignore_truncated and not scan_limit_payload.get("entry_limit_truncated", False):
+                all_results.incomplete_reason = (
+                    f"{surface_label} truncated an ignore file (.gitignore/.ignore/.rgignore) "
+                    "at TG_GITIGNORE_MAX_BYTES; returning partial results."
+                )
+            else:
+                all_results.incomplete_reason = (
+                    f"{surface_label} stopped at the scanner entry limit "
+                    f"(TG_DIR_SCAN_MAX_ENTRIES); returning partial results.{ignore_suffix}"
+                )
+            all_results.incomplete_reason_class = "scan_limit"
+        elif all_results.incomplete_reason_class is None:
+            scan_limit_payload["budget_remediable"] = False
+    elif all_results.incomplete_reason is None:
+        all_results.incomplete_reason = f"{surface_label} stopped early; returning partial results."
+
+
+def format_scanner_incompleteness(scanner: Any) -> tuple[str, str] | None:
+    """Return ``(incomplete_reason_class, incomplete_reason)`` for a truncated walk, else ``None``."""
+    info = classify_scanner_incompleteness(
+        scanner, strict_attributes=True, surface_label="directory scan"
+    )
+    if not info["truncated"] or info["reason_class"] is None or info["reason"] is None:
+        return None
+    return (str(info["reason_class"]), str(info["reason"]))
+
+
+def _expand_glob_braces(
+    pattern: str, *, max_expanded: int = _MAX_GLOB_BRACE_EXPANSIONS
+) -> list[str]:
+    """Expand ripgrep-style ``{a,b}`` glob alternations with escape, nesting, and fanout bounds."""
+    if "{" not in pattern and "}" not in pattern:
+        return [pattern]
+    from tensor_grep.core.pipeline import ConfigurationError
+
+    prefix = "!" if pattern.startswith("!") else ""
+    body = pattern[1:] if prefix else pattern
+    length = len(body)
+
+    def _combine(left: list[str], right: list[str]) -> list[str]:
+        if len(left) * len(right) > max_expanded:
+            raise ConfigurationError(
+                f"Glob brace expansion exceeds limit of {max_expanded} patterns: {pattern!r}"
+            )
+        return [a + b for a in left for b in right]
+
+    def _parse_seq(idx: int, *, stop_on_brace_end: bool, depth: int = 0) -> tuple[list[str], int]:
+        results = [""]
+        lit: list[str] = []
+        in_class = False
+
+        def _flush_lit() -> None:
+            nonlocal results
+            if lit:
+                chunk = "".join(lit)
+                lit.clear()
+                results = [r + chunk for r in results]
+
+        while idx < length:
+            ch = body[idx]
+            if ch == "\\":
+                if idx + 1 < length:
+                    nxt = body[idx + 1]
+                    lit.append("," if (stop_on_brace_end and nxt == ",") else "\\" + nxt)
+                    idx += 2
+                else:
+                    lit.append("\\")
+                    idx += 1
+                continue
+            if ch == "[":
+                in_class = True
+            if in_class:
+                lit.append(ch)
+                if ch == "]":
+                    in_class = False
+                idx += 1
+                continue
+            if ch == "{":
+                if depth >= _MAX_GLOB_BRACE_NESTING:
+                    raise ConfigurationError(
+                        f"Glob brace nesting exceeds limit of {_MAX_GLOB_BRACE_NESTING}: {pattern!r}"
+                    )
+                _flush_lit()
+                group_items, idx = _parse_group(idx + 1, depth + 1)
+                results = _combine(results, group_items)
+                continue
+            if ch == "}":
+                if stop_on_brace_end:
+                    _flush_lit()
+                    return results, idx
+                raise ConfigurationError(f"Unbalanced '}}' in glob pattern {pattern!r}")
+            if stop_on_brace_end and ch == ",":
+                _flush_lit()
+                return results, idx
+            lit.append(ch)
+            idx += 1
+
+        if stop_on_brace_end:
+            raise ConfigurationError(f"Unbalanced '{{' in glob pattern {pattern!r}")
+        _flush_lit()
+        return results, idx
+
+    def _parse_group(idx: int, depth: int) -> tuple[list[str], int]:
+        branches: list[str] = []
+        while True:
+            seq_items, idx = _parse_seq(idx, stop_on_brace_end=True, depth=depth)
+            if len(branches) + len(seq_items) > max_expanded:
+                raise ConfigurationError(
+                    f"Glob brace expansion exceeds limit of {max_expanded} patterns: {pattern!r}"
+                )
+            branches.extend(seq_items)
+            if idx >= length:
+                raise ConfigurationError(f"Unbalanced '{{' in glob pattern {pattern!r}")
+            if body[idx] == ",":
+                idx += 1
+                continue
+            return branches, idx + 1
+
+    expanded, _ = _parse_seq(0, stop_on_brace_end=False)
+    return [f"{prefix}{item}" for item in expanded]
 
 
 class DirectoryScanner:
@@ -154,15 +452,13 @@ class DirectoryScanner:
         # is a bounded preview for a human-readable message.
         self.unreadable_path_count = 0
         self.unreadable_path_sample: list[str] = []
+        self._compiled_globs_key: tuple[tuple[str, ...], bool] | None = None
+        self._compiled_globs: list[tuple[bool, re.Pattern[str]]] = []
 
-    def _load_ignore_spec(self, base_path: Path) -> "GitIgnoreSpec | None":
-        if self.config.no_ignore or self.config.no_ignore_vcs or self.config.no_ignore_files:
-            return None
-
-        gitignore = base_path / ".gitignore"
+    def _read_capped_ignore_lines(self, ignore_path: Path) -> list[str] | None:
         fd: int | None = None
         try:
-            st_link = gitignore.lstat()
+            st_link = ignore_path.lstat()
             if not stat.S_ISREG(st_link.st_mode) or (
                 getattr(st_link, "st_file_attributes", 0) & 0x400
             ):
@@ -188,7 +484,7 @@ class DirectoryScanner:
                 close_handle.argtypes = [wintypes.HANDLE]
                 close_handle.restype = wintypes.BOOL
                 handle = create_file(
-                    os.path.abspath(gitignore),
+                    os.path.abspath(ignore_path),
                     0x80000000,
                     0x00000007,
                     None,
@@ -206,7 +502,7 @@ class DirectoryScanner:
                         close_handle(handle)
             else:
                 flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-                fd = os.open(str(gitignore), flags)
+                fd = os.open(str(ignore_path), flags)
             st_fd = os.fstat(fd)
             if not stat.S_ISREG(st_fd.st_mode) or (getattr(st_fd, "st_file_attributes", 0) & 0x400):
                 return None
@@ -222,29 +518,42 @@ class DirectoryScanner:
                 except OSError:
                     pass
 
-        import pathspec
-
         if len(raw) > self.gitignore_max_bytes:
+            overflow_byte = raw[self.gitignore_max_bytes : self.gitignore_max_bytes + 1]
             raw = raw[: self.gitignore_max_bytes]
             self.gitignore_truncated = True
             # Drop a dangling partial final line so a byte-boundary cut mid-pattern (e.g.
-            # "*.b") isn't fed to pathspec as a misleading glob.
-            last_newline = raw.rfind(b"\n")
-            if last_newline != -1:
-                raw = raw[:last_newline]
+            # "*.logger\n" cut to "*.log") isn't fed to pathspec as a misleading glob.
+            if not raw.endswith(b"\n") and overflow_byte != b"\n":
+                last_newline = raw.rfind(b"\n")
+                raw = raw[:last_newline] if last_newline != -1 else b""
 
-        patterns = raw.decode("utf-8", errors="replace").splitlines()
-        return pathspec.GitIgnoreSpec.from_lines(patterns)
+        return raw.decode("utf-8", errors="replace").splitlines()
+
+    def _load_ignore_spec(self, base_path: Path) -> "list[tuple[int, GitIgnoreSpec]]":
+        if self.config.no_ignore or self.config.no_ignore_files or self.config.unrestricted > 0:
+            return []
+
+        import pathspec
+
+        specs: list[tuple[int, GitIgnoreSpec]] = []
+        for priority, ignore_name in enumerate(_IGNORE_SOURCE_NAMES):
+            if ignore_name == ".gitignore" and self.config.no_ignore_vcs:
+                continue
+            if ignore_name != ".gitignore" and self.config.no_ignore_dot:
+                continue
+            patterns = self._read_capped_ignore_lines(base_path / ignore_name)
+            if patterns is not None:
+                specs.append((priority, pathspec.GitIgnoreSpec.from_lines(patterns)))
+        return specs
 
     @staticmethod
     def _ancestor_spec_stack(
         base_path: Path,
         root_path: Path,
-        dir_specs: "dict[Path, GitIgnoreSpec | None]",
-    ) -> "list[tuple[Path, GitIgnoreSpec]]":
-        # Collect the loaded .gitignore specs from base_path down to root_path (shallow-first).
-        # os.walk is top-down, so every ancestor of root_path was visited (and its spec loaded)
-        # before root_path is processed.
+        dir_specs: "dict[Path, list[tuple[int, GitIgnoreSpec]]]",
+    ) -> "list[tuple[Path, int, GitIgnoreSpec]]":
+        # Source precedence applies across ancestors; depth breaks ties within a source.
         chain: list[Path] = []
         directory = root_path
         while True:
@@ -253,20 +562,21 @@ class DirectoryScanner:
                 break
             directory = directory.parent
         chain.reverse()
-        return [(d, spec) for d in chain if (spec := dir_specs.get(d)) is not None]
+        stack = [(d, priority, spec) for d in chain for priority, spec in dir_specs.get(d, ())]
+        stack.sort(key=lambda item: item[1])
+        return stack
 
     def _path_ignored_by_stack(
         self,
         path: Path,
         is_dir: bool,
-        spec_stack: "list[tuple[Path, GitIgnoreSpec]]",
+        spec_stack: "list[tuple[Path, int, GitIgnoreSpec]]",
     ) -> bool:
-        # Apply the ancestor .gitignore specs shallowest-first; the DEEPEST spec with an opinion
-        # wins (git precedence: a nested .gitignore overrides a parent's). pathspec's tri-state
+        # Apply lower-priority sources first, then shallowest-first within each source. pathspec's tri-state
         # check_file returns include=True (matched an ignore) / False (negated re-include) / None
         # (no match), so a deeper `!keep.log` correctly overrides a parent's `*.log` ignore.
         decision: bool | None = None
-        for spec_dir, spec in spec_stack:
+        for spec_dir, _, spec in spec_stack:
             try:
                 rel = path.relative_to(spec_dir).as_posix()
             except ValueError:
@@ -281,7 +591,7 @@ class DirectoryScanner:
         return bool(decision)
 
     def _should_descend_dir(self, base_path: Path, root: Path, directory: str) -> bool:
-        if self.config.no_ignore or self.config.no_ignore_files:
+        if self.config.no_ignore or self.config.no_ignore_files or self.config.unrestricted > 0:
             return True
         normalized = directory.lower()
         candidate = root / directory
@@ -339,13 +649,27 @@ class DirectoryScanner:
                         f"{flag} type {type_name!r} is not supported by the Python scanner"
                     )
 
+        if self.config.max_depth is not None and self.config.max_depth < 0:
+            raise ConfigurationError(
+                f"--max-depth must not be negative (got {self.config.max_depth})"
+            )
+        self._ensure_compiled_globs()
+
         base_path = Path(path_str)
 
         if not base_path.exists():
             return
 
+        try:
+            cwd: Path | None = Path.cwd()
+        except OSError:
+            cwd = None
+
         if base_path.is_file():
-            if self._should_include_file(base_path, Path(base_path.name)):
+            extra_candidates = _walk_extra_candidates(base_path, base_path, None, cwd)
+            if self._should_include_file(
+                base_path, Path(base_path.name), extra_candidates=extra_candidates
+            ):
                 yield str(base_path)
             return
 
@@ -353,10 +677,11 @@ class DirectoryScanner:
         # exported by rust_core; see HAS_RUST_SCANNER above).
         max_depth = self.config.max_depth
         base_depth = len(base_path.parts)
-        # Nested-.gitignore support: cache each directory's own spec as os.walk descends, then test
-        # paths against the full ancestor chain so a nested subdir/.gitignore is honored, not just
-        # the root one. base_path's spec is loaded up front; each deeper dir loads lazily on entry.
-        dir_specs: dict[Path, GitIgnoreSpec | None] = {base_path: self._load_ignore_spec(base_path)}
+        # Nested-ignore support: cache each directory's ignore specs as os.walk descends, then
+        # test paths against the full ancestor chain so nested ignore files are honored too.
+        dir_specs: dict[Path, list[tuple[int, GitIgnoreSpec]]] = {
+            base_path: self._load_ignore_spec(base_path)
+        }
 
         def _relative_posix(path: Path) -> str:
             return path.relative_to(base_path).as_posix()
@@ -437,28 +762,85 @@ class DirectoryScanner:
                 relative_path = Path(_relative_posix(file_path))
                 if spec_stack and self._path_ignored_by_stack(file_path, False, spec_stack):
                     continue
-                if self._should_include_file(file_path, relative_path):
+                extra_candidates = _walk_extra_candidates(base_path, file_path, relative_path, cwd)
+                if self._should_include_file(
+                    file_path, relative_path, extra_candidates=extra_candidates
+                ):
                     yield str(file_path)
 
-    def _should_include_file(self, file_path: Path, relative_path: Path | None = None) -> bool:
-        # Check explicit globs
-        if self.config.glob:
-            saw_include = False
-            matched_glob: bool | None = None
-            candidates = [file_path.name, str(file_path), file_path.as_posix()]
-            if relative_path is not None:
-                candidates.append(relative_path.as_posix())
-            if self.config.glob_case_insensitive:
-                candidates = [candidate.lower() for candidate in candidates]
-            for g in self.config.glob:
-                # Simplistic handling: if it starts with !, it's an exclusion
-                is_exclude = g.startswith("!")
-                pattern = g[1:] if is_exclude else g
-                saw_include = saw_include or not is_exclude
-                if self.config.glob_case_insensitive:
-                    pattern = pattern.lower()
+    def _ensure_compiled_globs(self) -> list[tuple[bool, re.Pattern[str]]]:
+        raw_globs = tuple(self.config.glob or ())
+        cache_key = (raw_globs, bool(self.config.glob_case_insensitive))
+        if self._compiled_globs_key == cache_key:
+            return self._compiled_globs
 
-                if any(fnmatch.fnmatch(candidate, pattern) for candidate in candidates):
+        compiled: list[tuple[bool, re.Pattern[str]]] = []
+        if raw_globs:
+            from pathspec.patterns.gitignore.base import GitIgnorePatternError
+            from pathspec.patterns.gitignore.spec import GitIgnoreSpecPattern
+
+            from tensor_grep.core.pipeline import ConfigurationError
+
+            case_insensitive = bool(self.config.glob_case_insensitive)
+            for raw_glob in raw_globs:
+                is_exclude = raw_glob.startswith("!")
+                for expanded in _expand_glob_braces(raw_glob):
+                    body = expanded[1:] if is_exclude else expanded
+                    if body.startswith(("!", "#")):
+                        body = "\\" + body
+                    try:
+                        pattern_obj = GitIgnoreSpecPattern(body)
+                    except GitIgnorePatternError as exc:
+                        raise ConfigurationError(
+                            f"Invalid glob pattern {raw_glob!r}: {exc}"
+                        ) from exc
+                    if pattern_obj.regex is None:
+                        continue
+                    flags = (
+                        pattern_obj.regex.flags | re.IGNORECASE
+                        if case_insensitive
+                        else pattern_obj.regex.flags & ~re.IGNORECASE
+                    )
+                    compiled.append((is_exclude, re.compile(pattern_obj.regex.pattern, flags)))
+
+        self._compiled_globs_key = cache_key
+        self._compiled_globs = compiled
+        return compiled
+
+    def _should_include_file(
+        self,
+        file_path: Path,
+        relative_path: Path | None = None,
+        *,
+        extra_candidates: tuple[str, ...] = (),
+    ) -> bool:
+        # Check explicit globs with ripgrep-compatible boundary, brace, and case rules
+        if self.config.glob:
+            compiled_globs = self._ensure_compiled_globs()
+            saw_include = any(not glob.startswith("!") for glob in self.config.glob)
+            matched_glob: bool | None = None
+            candidates: list[str] = []
+            if relative_path is not None:
+                rel_posix = _strip_dot_slash(relative_path.as_posix())
+                if rel_posix:
+                    candidates.append(rel_posix)
+            elif not file_path.is_absolute():
+                rel_posix = _strip_dot_slash(file_path.as_posix())
+                if rel_posix:
+                    candidates.append(rel_posix)
+            elif file_path.name:
+                candidates.append(file_path.name)
+            for extra in extra_candidates:
+                cleaned = _strip_dot_slash(extra)
+                if cleaned and cleaned not in candidates:
+                    candidates.append(cleaned)
+
+            for is_exclude, compiled_re in compiled_globs:
+                if any(
+                    (match := compiled_re.search(candidate)) is not None
+                    and (is_exclude or match.groupdict().get("ps_d") is None)
+                    for candidate in candidates
+                ):
                     matched_glob = not is_exclude
 
             if matched_glob is False or (matched_glob is None and saw_include):
