@@ -122,6 +122,9 @@ Agent automation contracts:
   `RuntimeError`; on these direct paths `RustCoreBackend` raises `BackendExecutionError`.
   Existing empty files and directories remain successful empty results, and regex syntax
   is validated before root lookup.
+- Direct `RustCoreBackend.search` delegates `--files-with-matches`, `--files-without-match`,
+  `--only-matching`, and occurrence counts to ripgrep with a disclosed fallback reason;
+  it fails closed if ripgrep is unavailable.
 - The Python Rust bridge treats streamed ripgrep status `0` as found, `1` as no match, and every other status as an execution error. A completed child with an exit status other than `0` or `1` is never retried through native regex or CPU fallback because output may already be partial and requested semantics must be preserved. Bridge invocation exceptions retain their existing fallback behavior. Direct backend PCRE2 bridge tests do not establish normal CLI routing: the CLI normally selects `RipgrepBackend` for explicit PCRE2.
 - `tg search PATTERN` defaults to the current directory when no path is provided.
 - Invalid regex syntax exits as an error distinct from no-match and emits a diagnostic that recommends `--fixed-strings` for literal searches.
