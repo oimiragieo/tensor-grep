@@ -4,8 +4,10 @@ import dataclasses
 import os
 import sys
 from pathlib import Path
+from typing import Any
 
 import typer
+from typer.core import TyperCommand
 
 from tensor_grep.cli import _index_lock as _index_lock
 from tensor_grep.cli import citations as _citations
@@ -168,6 +170,17 @@ _GUARDED_BROAD_ROOT_RG_GLOBS = (
 )
 
 
+class _RawArgsSearchCommand(TyperCommand):
+    """Expose the raw argv to the command body so repeated flags resolve last-wins like rg.
+
+    Click invokes each option callback once (ordered by first occurrence), so the final value of
+    a repeated ``-v`` / ``--no-invert-match`` pair cannot be recovered from the parsed params."""
+
+    def parse_args(self, ctx: Any, args: list[str]) -> list[str]:
+        ctx.meta["search_raw_args"] = list(args)
+        return super().parse_args(ctx, args)
+
+
 def search_command(
     ctx: typer.Context,
     # POSITIONAL ARGUMENTS
@@ -229,11 +242,11 @@ def search_command(
     ignore_case: bool = typer.Option(
         False, "-i", "--ignore-case", help="Search case insensitively."
     ),
-    invert_match: bool | None = typer.Option(
-        None,
-        "-v",
-        "--invert-match/--no-invert-match",
-        help="Invert matching (print lines that don't match).",
+    invert_match: bool = typer.Option(
+        False, "-v", "--invert-match", help="Invert matching (print lines that don't match)."
+    ),
+    no_invert_match: bool = typer.Option(
+        False, "--no-invert-match", help="Disable inverted matching."
     ),
     line_regexp: bool = typer.Option(
         False, "-x", "--line-regexp", help="Only show matches surrounded by line boundaries."
@@ -849,6 +862,13 @@ def search_command(
         )
     )
 
+    raw_search_args = ctx.meta.get("search_raw_args")
+    if raw_search_args is None:
+        effective_invert = invert_match and not no_invert_match
+    else:
+        from tensor_grep.cli.bootstrap_search_guards import flag_present
+
+        effective_invert = flag_present(raw_search_args, {"-v", "--invert-match"})
     config = SearchConfig(
         rank_bm25=rank,
         semantic_rank=semantic,
@@ -869,8 +889,8 @@ def search_command(
         fixed_strings=fixed_strings,
         no_fixed_strings=no_fixed_strings,
         ignore_case=ignore_case,
-        invert_match=invert_match is True,
-        no_invert_match=invert_match is False,
+        invert_match=effective_invert,
+        no_invert_match=no_invert_match and not effective_invert,
         line_regexp=line_regexp,
         max_count=max_count,
         mmap=mmap,
@@ -1312,4 +1332,5 @@ def register(app: typer.Typer) -> None:
     app.command(
         name="search",
         help="Search files for a regex pattern. GPU routing is experimental and opt-in via --gpu-device-ids; CPU/ripgrep is the default and the current speed baseline.\nThe stable text-search contract is the validated common rg-compatible subset documented in docs/CONTRACTS.md.\nUse --format rg --json when a tool needs ripgrep JSON Lines events; plain --json is tensor-grep aggregate JSON.\n\n**Other Available Subcommands:**\n- `tg calibrate`: Measure CPU vs GPU crossover thresholds\n- `tg devices`: Print routable GPU device IDs and VRAM inventory\n- `tg mcp`: Start the AI-assistant Model Context Protocol (MCP) server\n- `tg classify`: Run log classification with local heuristics by default, or CyBERT when explicitly enabled\n- `tg run`: Run a validated AST slice for structural search and guarded rewrites\n- `tg scan` / `tg test` / `tg lsp`: Auxiliary AST workflows\n- `tg upgrade` / `tg update`: Upgrade tensor-grep in place\n",
+        cls=_RawArgsSearchCommand,
     )(search_command)

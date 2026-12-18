@@ -40,6 +40,8 @@ _NEGATED_BY = {
     "--pcre2": "--no-pcre2",
     "-.": "--no-hidden",
     "--hidden": "--no-hidden",
+    "-v": "--no-invert-match",
+    "--invert-match": "--no-invert-match",
 }
 _AGREED_RE_ERRORS = (
     "unbalanced parenthesis",
@@ -234,11 +236,11 @@ def has_negative_numeric_limit(search_args: Sequence[str]) -> bool:
     for name, value in _flags(search_args):
         if name not in _NUMERIC_LIMIT_FLAGS or value is None:
             continue
-        try:
-            if int(value) < 0:
-                return True
-        except ValueError:
-            pass  # The full parser owns malformed values.
+        # String check, not int(): the front door must not numerically convert user argv. A bare
+        # leading "-" followed by digits is enough to hand the request to the full CLI, which owns
+        # the real validation (including non-numeric and out-of-range values).
+        if value.startswith("-") and value[1:].isdecimal():
+            return True
     return False
 
 

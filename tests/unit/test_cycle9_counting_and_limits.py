@@ -163,6 +163,10 @@ def test_aggregate_json_last_repeated_no_invert_match_wins(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setattr(cli_main, "resolve_native_tg_binary", lambda: None)
+    from tensor_grep.cli.runtime_paths import resolve_ripgrep_binary
+
+    if resolve_ripgrep_binary() is None:
+        pytest.skip("--no-invert-match is forwarded to rg; this case needs the rg binary")
     target = tmp_path / "sample.txt"
     target.write_text("hit\nhit\nmiss\n", encoding="utf-8")
 
