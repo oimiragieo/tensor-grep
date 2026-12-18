@@ -22,7 +22,7 @@ from tensor_grep.cli.subprocess_policy import (
 )
 from tensor_grep.cli.subprocess_policy import decode_diagnostic_output, decode_protocol_output
 from tensor_grep.cli.subprocess_policy import run_subprocess as run_subprocess
-from tensor_grep.core.config import SearchConfig
+from tensor_grep.core.config import SearchConfig, validate_max_count
 from tensor_grep.core.result import MatchLine, SearchResult
 
 
@@ -215,6 +215,7 @@ class RipgrepBackend(ComputeBackend):
     def search(
         self, file_path: str | list[str], pattern: str, config: SearchConfig | None = None
     ) -> SearchResult:
+        validate_max_count(config)
         # Audit MED: an explicitly-empty file_path list means "no candidate files" and must
         # yield no matches. Without this guard, _append_search_paths no-ops on the empty list,
         # leaving rg with zero path args -> rg defaults to a full recursive CWD scan (a
@@ -576,6 +577,7 @@ class RipgrepBackend(ComputeBackend):
     def _search_files_with_matches(
         self, file_path: str | list[str], pattern: str, config: SearchConfig
     ) -> SearchResult:
+        validate_max_count(config)
         routing_reason = (
             "rg_files_without_match" if config.files_without_match else "rg_files_with_matches"
         )
@@ -753,6 +755,7 @@ class RipgrepBackend(ComputeBackend):
     def _search_counts(
         self, file_path: str | list[str], pattern: str, config: SearchConfig
     ) -> SearchResult:
+        validate_max_count(config)
         cmd = self._build_cmd(file_path=file_path, pattern=pattern, config=config, json_mode=False)
         try:
             result = run_subprocess(
@@ -821,6 +824,7 @@ class RipgrepBackend(ComputeBackend):
         Execute ripgrep directly and stream output to stdout/stderr without JSON re-parsing.
         Returns rg's native exit code.
         """
+        validate_max_count(config)
         try:
             cmd = self._build_cmd(
                 file_path=file_path,

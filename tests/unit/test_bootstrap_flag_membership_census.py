@@ -130,6 +130,7 @@ _PTH_SITES = {
     "_names_stdin_path",
 }
 _PARSED_SITES = {
+    "has_negative_numeric_limit",
     "regex_patterns",
     "engine_selects_pcre2",
     "effective_rg_follow",

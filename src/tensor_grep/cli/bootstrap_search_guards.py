@@ -40,6 +40,8 @@ _NEGATED_BY = {
     "--pcre2": "--no-pcre2",
     "-.": "--no-hidden",
     "--hidden": "--no-hidden",
+    "-v": "--no-invert-match",
+    "--invert-match": "--no-invert-match",
 }
 _AGREED_RE_ERRORS = (
     "unbalanced parenthesis",
@@ -209,6 +211,37 @@ def flag_present(search_args: Sequence[str], names: AbstractSet[str]) -> bool:
         for name in cancels.get(spelling, ()):
             state[name] = False
     return any(state.values())
+
+
+_NUMERIC_LIMIT_FLAGS = frozenset({
+    "-m",
+    "--max-count",
+    "-d",
+    "--max-depth",
+    "--maxdepth",
+    "-C",
+    "--context",
+    "-B",
+    "--before-context",
+    "-A",
+    "--after-context",
+    "-M",
+    "--max-columns",
+    "-j",
+    "--threads",
+})
+
+
+def has_negative_numeric_limit(search_args: Sequence[str]) -> bool:
+    for name, value in _flags(search_args):
+        if name not in _NUMERIC_LIMIT_FLAGS or value is None:
+            continue
+        # String check, not int(): the front door must not numerically convert user argv. A bare
+        # leading "-" followed by digits is enough to hand the request to the full CLI, which owns
+        # the real validation (including non-numeric and out-of-range values).
+        if value.startswith("-") and value[1:].isdecimal():
+            return True
+    return False
 
 
 def effective_rg_follow(search_args: Sequence[str]) -> bool:

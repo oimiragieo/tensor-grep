@@ -83,7 +83,7 @@
     "identity": "backends/ripgrep_backend.py:RipgrepBackend.search:run_subprocess:a1512c0dc537c06c6d3fc51015e7926e1b42913da9a9f09d5345875dd4b0a8ca:0",
     "path": "backends/ripgrep_backend.py",
     "function": "RipgrepBackend.search",
-    "line": 253,
+    "line": 254,
     "column": 21,
     "target": "run_subprocess",
     "policy": "bytes-protocol",
@@ -97,13 +97,13 @@
     "positional_options": false,
     "generated_from": null,
     "call_fingerprint": "a1512c0dc537c06c6d3fc51015e7926e1b42913da9a9f09d5345875dd4b0a8ca",
-    "producer_fingerprint": "9f5aebb50fe4a606da904065e40444b0c7e2fb43b0c6a6d6c5aebb1f764a660a"
+    "producer_fingerprint": "28ee1bfbfb9074fbbddfa084ad4975fe4ef9d941111558dd24ca8b0285055e5d"
   },
   {
     "identity": "backends/ripgrep_backend.py:RipgrepBackend._multiline_strategy_probe.probe:run_subprocess:a1512c0dc537c06c6d3fc51015e7926e1b42913da9a9f09d5345875dd4b0a8ca:0",
     "path": "backends/ripgrep_backend.py",
     "function": "RipgrepBackend._multiline_strategy_probe.probe",
-    "line": 409,
+    "line": 410,
     "column": 23,
     "target": "run_subprocess",
     "policy": "bytes-protocol",
@@ -123,7 +123,7 @@
     "identity": "backends/ripgrep_backend.py:RipgrepBackend._search_files_with_matches:run_subprocess:a1512c0dc537c06c6d3fc51015e7926e1b42913da9a9f09d5345875dd4b0a8ca:0",
     "path": "backends/ripgrep_backend.py",
     "function": "RipgrepBackend._search_files_with_matches",
-    "line": 584,
+    "line": 586,
     "column": 21,
     "target": "run_subprocess",
     "policy": "filesystem-path-bytes",
@@ -137,13 +137,13 @@
     "positional_options": false,
     "generated_from": null,
     "call_fingerprint": "a1512c0dc537c06c6d3fc51015e7926e1b42913da9a9f09d5345875dd4b0a8ca",
-    "producer_fingerprint": "329372e2250e98c5eeb79b8c7e0db33fceb236ab261a9f44717c386ae9b9a5cc"
+    "producer_fingerprint": "413c2b911570c1d46a30e133c3473a8bce14dbcceb94e55e8b1dd7f0b02d05fa"
   },
   {
     "identity": "backends/ripgrep_backend.py:RipgrepBackend._search_counts:run_subprocess:a1512c0dc537c06c6d3fc51015e7926e1b42913da9a9f09d5345875dd4b0a8ca:0",
     "path": "backends/ripgrep_backend.py",
     "function": "RipgrepBackend._search_counts",
-    "line": 758,
+    "line": 761,
     "column": 21,
     "target": "run_subprocess",
     "policy": "filesystem-path-bytes",
@@ -157,13 +157,13 @@
     "positional_options": false,
     "generated_from": null,
     "call_fingerprint": "a1512c0dc537c06c6d3fc51015e7926e1b42913da9a9f09d5345875dd4b0a8ca",
-    "producer_fingerprint": "029507cf4c4745c37fb8df5c6e6f6623e142fa8d631c6e37e3a13f47db34d8cf"
+    "producer_fingerprint": "1f97e0171235db7a70a321617b5536acade7966e539ddf65c55eab0179e495c0"
   },
   {
     "identity": "backends/ripgrep_backend.py:RipgrepBackend.search_passthrough:run_subprocess:0466d9009748b7cd3bb05dbf6b91fb37a7f15b73411cf2a14da8056c35fab990:0",
     "path": "backends/ripgrep_backend.py",
     "function": "RipgrepBackend.search_passthrough",
-    "line": 858,
+    "line": 862,
     "column": 21,
     "target": "run_subprocess",
     "policy": "no-capture",
@@ -177,7 +177,7 @@
     "positional_options": false,
     "generated_from": null,
     "call_fingerprint": "0466d9009748b7cd3bb05dbf6b91fb37a7f15b73411cf2a14da8056c35fab990",
-    "producer_fingerprint": "3a50a021fe2f0c3fd9a0d4535fee042d2009cf38c780f1309cddfeb9b4752c75"
+    "producer_fingerprint": "7f916156610cfa7ddc695060542e22e6ef6550a673065e2d1a355087607a394a"
   },
   {
     "identity": "cli/agent_capsule.py:_run_agent_gpu_json_command:subprocess.run:c182ff6519e755aac6c1532f4c68438efe64db2070fcee8ff38d3529dcb418cf:0",

@@ -100,7 +100,7 @@ Current validated rows:
 - `--ndjson`
 - `-F/--fixed-strings`
 - `-w/--word-regexp`
-- `-m/--max-count` (zero returns no matching lines, including Torch literal searches)
+- `-m/--max-count` (zero returns no matching lines, including Torch literal searches; negative limits are configuration errors)
 - `--files`
 - `-t/--type`
 - `-./--hidden`
@@ -114,6 +114,9 @@ Current validated rows:
 - `-0/--null`
 - `-U/--multiline`
 - `--multiline-dotall`
+
+With `-v`, `-c -o` and `--count-matches` count inverted lines rather than pattern occurrences.
+`--ltl` rejects `-v/--invert-match`, `--count-matches`, and `-c -o`; temporal queries cannot be counted as ripgrep pattern occurrences. Plain `--ltl -c` counts LTL matching lines.
 
 Character-for-character identity is not required for help formatting, but command presence, supported rows, accepted normalization, and the deterministic parity corpus are part of the public contract. Additional rg-style flags may be exposed in `tg search --help`, but they are not covered by the stable compatibility claim until they are added to the contract suite and benchmark runner.
 

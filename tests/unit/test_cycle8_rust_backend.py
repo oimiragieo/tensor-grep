@@ -517,8 +517,8 @@ def test_c8_02_cli_cpu_json_no_ignore_vcs_and_citations_with_real_rg(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("max_count", [0, -1])
-def test_c8_09_rust_backend_binary_file_honors_zero_and_nonpositive_max_count(
+@pytest.mark.parametrize("max_count", [0])
+def test_c8_09_rust_backend_binary_file_honors_zero_max_count(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, max_count: int
 ) -> None:
     monkeypatch.setattr(rb, "HAVE_RUST", True)
@@ -577,8 +577,8 @@ def test_c8_09_rust_backend_binary_max_count_zero_still_validates_regex_and_engi
 
 
 @pytest.mark.parametrize("count_mode", [True, False])
-@pytest.mark.parametrize("max_count", [0, -1])
-def test_c8_09_rust_backend_text_and_count_honor_zero_and_nonpositive_max_count_after_validation(
+@pytest.mark.parametrize("max_count", [0])
+def test_c8_09_rust_backend_text_and_count_honor_zero_max_count_after_validation(
     tmp_path: Path, count_mode: bool, max_count: int
 ) -> None:
     sample = tmp_path / "sample.txt"

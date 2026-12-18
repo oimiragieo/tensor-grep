@@ -11,7 +11,8 @@ from tensor_grep.backends.ripgrep_backend import RipgrepBackend, _pattern_semant
 from tensor_grep.backends.rust_backend import RustCoreBackend, _requires_captured_search
 from tensor_grep.backends.stringzilla_backend import StringZillaBackend
 from tensor_grep.core.case_semantics import effective_ignore_case, smart_case_needs_rg
-from tensor_grep.core.config import SearchConfig
+from tensor_grep.core.config import ConfigurationError as ConfigurationError
+from tensor_grep.core.config import SearchConfig, is_occurrence_count_mode
 from tensor_grep.core.hardware.memory_manager import MemoryManager
 from tensor_grep.core.query_analyzer import QueryAnalyzer, QueryType
 
@@ -21,10 +22,6 @@ _TS_QUERY_STRING_OR_COMMENT_RE = re.compile(r'"(?:\\.|[^"\\])*"|;[^\r\n]*')
 _AST_GREP_METAVARIABLE_RE = re.compile(
     r"(?<![A-Za-z0-9_$])(?:\$\$\$(?:[A-Z_][A-Z0-9_]*)?|\$\$?[A-Z_][A-Z0-9_]*)(?![A-Za-z0-9_$])"
 )
-
-
-class ConfigurationError(RuntimeError):
-    """Raised when explicit user routing intent cannot be satisfied."""
 
 
 # Flags (normally emitted by ripgrep_backend._pattern_semantics_flags) each NON-rg engine
@@ -91,6 +88,13 @@ def _enforce_semantics_support(
     }.get(name)
     if supported is None:
         return backend, reason  # rg itself, AST, NLP, GPU engines own their semantics
+    if is_occurrence_count_mode(config):
+        if rg_available:
+            return rg_backend, "semantics_require_rg"
+        raise BackendExecutionError(
+            f"{name} cannot honour occurrence counting (--count-matches / -c -o) and the "
+            "'rg' backend is unavailable; refusing to substitute a line count."
+        )
     bad = _unsupported_flags(flags, supported, config, rg_available)
     if name == "RustCoreBackend" and rg_available and _requires_captured_search(config):
         if config.max_filesize is not None and "--max-filesize" not in bad:
@@ -310,6 +314,23 @@ class Pipeline:
             else:
                 fallback_backend = rust_backend
 
+            if config and config.ltl and is_occurrence_count_mode(config):
+                raise ConfigurationError(
+                    "--ltl cannot be combined with occurrence counting (--count-matches or -c -o): "
+                    "ripgrep cannot evaluate temporal queries."
+                )
+            if config and config.ltl and config.invert_match and not config.no_invert_match:
+                raise ConfigurationError("--ltl cannot be combined with --invert-match (-v).")
+            if (
+                config
+                and not config.ast
+                and is_occurrence_count_mode(config)
+                and config.gpu_device_ids
+            ):
+                self._raise_explicit_gpu_configuration_error(
+                    config,
+                    "occurrence count (--count-matches / -c -o) search has no GPU backend",
+                )
             if config and config.pcre2:
                 if rg_available and rg_backend.supports_pcre2():
                     self.backend = rg_backend
@@ -385,6 +406,15 @@ class Pipeline:
                         "not available here. Install ripgrep, or drop the flag and search "
                         "line-by-line; refusing rather than returning a line-oriented result "
                         "that would look like a complete no-match answer."
+                    )
+            elif config and not config.ast and is_occurrence_count_mode(config):
+                if rg_available:
+                    self.backend = rg_backend
+                    selected_backend_reason = "count_matches_rg_semantics"
+                else:
+                    raise BackendExecutionError(
+                        "occurrence counting (--count-matches or -c -o) requires the 'rg' backend, "
+                        "which is unavailable; refusing to substitute a line count."
                     )
             elif (
                 config

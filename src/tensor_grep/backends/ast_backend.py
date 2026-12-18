@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 from tensor_grep.backends.base import BackendExecutionError, ComputeBackend
-from tensor_grep.core.config import SearchConfig, configured_positive_int
+from tensor_grep.core.config import SearchConfig, configured_positive_int, validate_max_count
 from tensor_grep.core.lang_suffixes import JS_TS_SUFFIXES, TS_SUFFIXES
 from tensor_grep.core.result import MatchLine, SearchResult, split_source_lines
 
@@ -912,6 +912,7 @@ class AstBackend(ComputeBackend):
     def search(
         self, file_path: str, pattern: str, config: SearchConfig | None = None
     ) -> SearchResult:
+        validate_max_count(config)
         if not self.is_available():
             # Backend Fail-Closed Contract (base.py): a real failure must raise
             # BackendExecutionError, never fall through to a silent-empty result.

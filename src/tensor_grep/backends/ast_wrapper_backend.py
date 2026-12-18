@@ -10,7 +10,7 @@ from typing import Any
 
 from tensor_grep.backends.ast_backend import normalize_ast_language
 from tensor_grep.backends.base import BackendExecutionError, ComputeBackend
-from tensor_grep.core.config import SearchConfig
+from tensor_grep.core.config import SearchConfig, validate_max_count
 from tensor_grep.core.result import MatchLine, SearchResult
 from tensor_grep.core.subprocess_decoding import decode_diagnostic_output, decode_protocol_output
 
@@ -635,6 +635,7 @@ class AstGrepWrapperBackend(ComputeBackend):
     def search_many(
         self, file_paths: list[str], pattern: str, config: SearchConfig | None = None
     ) -> SearchResult:
+        validate_max_count(config)
         if not self.is_available():
             raise BackendExecutionError(
                 "AstGrepWrapperBackend requires the 'ast-grep' binary to be installed."
@@ -693,6 +694,7 @@ class AstGrepWrapperBackend(ComputeBackend):
     def search(
         self, file_path: str, pattern: str, config: SearchConfig | None = None
     ) -> SearchResult:
+        validate_max_count(config)
         if not self.is_available():
             raise BackendExecutionError(
                 "AstGrepWrapperBackend requires the 'ast-grep' binary to be installed."

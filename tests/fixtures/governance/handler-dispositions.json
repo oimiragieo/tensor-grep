@@ -1241,7 +1241,7 @@
   },
   {
     "module": "backends/cpu_backend.py",
-    "lineno": 979,
+    "lineno": 992,
     "enclosing_symbol": "_decode_line",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",

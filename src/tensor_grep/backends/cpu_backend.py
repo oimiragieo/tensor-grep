@@ -24,7 +24,13 @@ from tensor_grep.backends.cache_identity import (
 from tensor_grep.backends.unicode_fold import ascii_fold_exact, delegate_to_rg
 from tensor_grep.cli.subprocess_policy import configured_ripgrep_timeout_seconds
 from tensor_grep.core.case_semantics import effective_ignore_case
-from tensor_grep.core.config import SearchConfig, configured_positive_int
+from tensor_grep.core.config import (
+    ConfigurationError,
+    SearchConfig,
+    configured_positive_int,
+    is_occurrence_count_mode,
+    validate_max_count,
+)
 from tensor_grep.core.result import (
     MatchLine,
     SearchResult,
@@ -520,13 +526,18 @@ class CPUBackend(ComputeBackend):
 
             config = SearchConfig()
 
-        # A `--max-count 0` request means "return zero matches" (ripgrep's contract, matched by the
-        # rg-routed path and the Rust-delegated `rust_results[: config.max_count]` slice below). The
-        # pure-Python loops check the cap AFTER appending, and `config.max_count and ...` treats a 0
-        # cap as falsy -- so without this guard `-m 0` on the pure-Python path (forced by
-        # -C/-A/-B/-w/-x or an LTL query) would emit EVERY match instead of none. Short-circuit here
-        # so all three CPUBackend paths agree on zero.
-        if config.max_count == 0:
+        validate_max_count(config)
+        if config.ltl and config.invert_match and not config.no_invert_match:
+            raise ConfigurationError("--ltl cannot be combined with --invert-match (-v).")
+
+        if is_occurrence_count_mode(config):
+            raise BackendExecutionError(
+                "CPUBackend does not support occurrence counting (--count-matches / -c -o); "
+                "use RipgrepBackend."
+            )
+
+        # Short-circuit non-positive caps so all CPUBackend paths agree on zero matches.
+        if config.max_count is not None and config.max_count <= 0:
             return SearchResult(
                 matches=[],
                 total_files=0,
@@ -655,8 +666,7 @@ class CPUBackend(ComputeBackend):
                         f"cannot read {file_path!r} after native search: {exc}"
                     ) from exc
 
-            if config.max_count is not None:
-                rust_results = rust_results[: config.max_count]
+            rust_results = self._slice_max_count(rust_results, config.max_count)
 
             matches = [
                 MatchLine(
@@ -913,7 +923,7 @@ class CPUBackend(ComputeBackend):
                         )
                         total_matches_count += 1
 
-                        if config.max_count and total_matches_count >= config.max_count:
+                        if self._max_count_reached(total_matches_count, config.max_count):
                             break
             else:
                 with _open_search_file(path) as f:
@@ -946,7 +956,7 @@ class CPUBackend(ComputeBackend):
                         )
                         total_matches_count += 1
 
-                        if config.max_count and total_matches_count >= config.max_count:
+                        if self._max_count_reached(total_matches_count, config.max_count):
                             break
         except BackendExecutionError:
             raise
@@ -1115,8 +1125,7 @@ class CPUBackend(ComputeBackend):
         )
 
         if not needs_context:
-            if config.max_count is not None:
-                rust_results = rust_results[: config.max_count]
+            rust_results = self._slice_max_count(rust_results, config.max_count)
             matches = [
                 MatchLine(
                     line_number=r[0],
@@ -1190,7 +1199,7 @@ class CPUBackend(ComputeBackend):
                     total_matches_count += 1
                     context_after_remaining = after_lines
 
-                    if config.max_count and total_matches_count >= config.max_count:
+                    if self._max_count_reached(total_matches_count, config.max_count):
                         limit_reached = True
                         if context_after_remaining == 0:
                             break
@@ -1232,6 +1241,8 @@ class CPUBackend(ComputeBackend):
         return re.compile(left_expr, flags), re.compile(right_expr, flags)
 
     def _search_ltl(self, path: Path, pattern: str, config: SearchConfig) -> SearchResult:
+        if config.invert_match and not config.no_invert_match:
+            raise ConfigurationError("--ltl cannot be combined with --invert-match (-v).")
         flags = 0
         if effective_ignore_case(config, pattern):
             flags |= re.IGNORECASE
@@ -1319,7 +1330,7 @@ class CPUBackend(ComputeBackend):
             )
             sequence_count += 1
 
-            if config.max_count and sequence_count >= config.max_count:
+            if self._max_count_reached(sequence_count, config.max_count):
                 break
 
         return SearchResult(
@@ -1332,3 +1343,17 @@ class CPUBackend(ComputeBackend):
             routing_distributed=False,
             routing_worker_count=1,
         )
+
+    @staticmethod
+    def _slice_max_count(
+        rows: list[tuple[int, str]], max_count: int | None
+    ) -> list[tuple[int, str]]:
+        if max_count is None:
+            return rows
+        if max_count <= 0:
+            return []
+        return rows[:max_count]
+
+    @staticmethod
+    def _max_count_reached(count: int, max_count: int | None) -> bool:
+        return max_count is not None and max_count > 0 and count >= max_count

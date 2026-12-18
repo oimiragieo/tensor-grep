@@ -14,7 +14,7 @@ from tensor_grep.backends.cpu_backend import InvalidRegexError
 from tensor_grep.backends.ripgrep_backend import RipgrepBackend
 from tensor_grep.backends.rust_backend import RustCoreBackend
 from tensor_grep.cli.runtime_paths import resolve_ripgrep_binary
-from tensor_grep.core.config import SearchConfig
+from tensor_grep.core.config import ConfigurationError, SearchConfig
 
 
 def _rg_or_skip() -> None:
@@ -316,14 +316,17 @@ def test_c9_08_regression_controls_preserved(
     assert inv_res.matches[0].text == "beta"
 
     monkeypatch.undo()
-    # 2. max_count=0/-1 validates InvalidRegexError and missing root BackendExecutionError
-    for mc in (0, -1):
+    # 2. max_count=0 validates InvalidRegexError and missing root BackendExecutionError;
+    # a negative max_count is rejected up front as a ConfigurationError (cycle 9 PR 1 contract).
+    for mc in (0,):
         with pytest.raises(InvalidRegexError):
             RustCoreBackend().search(str(sample), "(", SearchConfig(max_count=mc))
         with pytest.raises(BackendExecutionError):
             RustCoreBackend().search(
                 str(tmp_path / "missing.txt"), "alpha", SearchConfig(max_count=mc)
             )
+    with pytest.raises(ConfigurationError):
+        RustCoreBackend().search(str(sample), "alpha", SearchConfig(max_count=-1))
 
 
 # ---------------------------------------------------------------------------

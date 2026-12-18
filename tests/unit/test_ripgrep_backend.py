@@ -5,7 +5,16 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from tensor_grep.backends.ripgrep_backend import RipgrepBackend
-from tensor_grep.core.config import SearchConfig
+from tensor_grep.core.config import ConfigurationError, SearchConfig
+
+
+@pytest.mark.parametrize(
+    "entry_point", ["search", "search_passthrough", "_search_counts", "_search_files_with_matches"]
+)
+def test_direct_search_rejects_negative_max_count_before_rg(entry_point: str) -> None:
+    backend = RipgrepBackend()
+    with pytest.raises(ConfigurationError, match="max_count must not be negative"):
+        getattr(backend, entry_point)([], "needle", SearchConfig(max_count=-1))
 
 
 def test_should_include_before_and_after_context_flags():

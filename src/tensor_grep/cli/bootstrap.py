@@ -1384,7 +1384,14 @@ def main_entry() -> None:
 
     search_args = _normalize_search_invocation(argv)
     if search_args is not None:
-        from tensor_grep.cli.bootstrap_search_guards import scope_note_applies
+        from tensor_grep.cli.bootstrap_search_guards import (
+            has_negative_numeric_limit,
+            scope_note_applies,
+        )
+
+        if has_negative_numeric_limit(search_args):
+            _run_full_cli()
+            return
 
         passthrough_search_args = _strip_noop_rg_format(search_args)
         if passthrough_search_args is None:
