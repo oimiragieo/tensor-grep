@@ -280,6 +280,9 @@ def result_citations(
 ) -> dict[str, Any]:
     citations: list[dict[str, Any]] = []
     seen_files: set[str] = set()
+    collapsed_expansions = 0
+    last_source_span: tuple[str, int, int, int | None] | None = None
+    cap_reached = False
     for match in getattr(result, "matches", ()):
         if not _match_line_is_citable(
             match, query_pattern=query_pattern, fixed_strings=fixed_strings
@@ -288,15 +291,48 @@ def result_citations(
         path = getattr(match, "file", None)
         if not path:
             continue
+        raw_source_line = getattr(match, "source_line", None)
+        raw_line = getattr(match, "line_number", None)
+        line_no = (
+            raw_source_line
+            if isinstance(raw_source_line, int) and not isinstance(raw_source_line, bool)
+            else raw_line
+        )
+        raw_end = getattr(match, "end_line", None)
+        end_key = (
+            raw_end
+            if isinstance(raw_end, int)
+            and not isinstance(raw_end, bool)
+            and isinstance(line_no, int)
+            and not isinstance(line_no, bool)
+            and raw_end > line_no
+            else (line_no if isinstance(line_no, int) and not isinstance(line_no, bool) else 0)
+        )
+        submatches = getattr(match, "submatches", None)
+        submatch_start = (
+            submatches[0].get("start") if submatches and isinstance(submatches[0], dict) else None
+        )
+        current_span = (
+            (str(path), raw_source_line, end_key, submatch_start)
+            if isinstance(raw_source_line, int) and not isinstance(raw_source_line, bool)
+            else None
+        )
+        if current_span is not None and last_source_span == current_span:
+            collapsed_expansions += 1
+            continue
+        last_source_span = current_span
+        if cap_reached:
+            continue
         if max_results is not None and len(citations) >= max_results:
-            break
+            cap_reached = True
+            continue
         if path not in seen_files:
             if max_files is not None and len(seen_files) >= max_files:
                 continue
             seen_files.add(path)
         item: dict[str, Any] = {
             "path": path,
-            "line": getattr(match, "line_number", None),
+            "line": line_no,
         }
         if symbols and item["path"] and item["line"]:
             from tensor_grep.cli.ast_enrichment import enrich_match_with_container
@@ -311,7 +347,6 @@ def result_citations(
             and item["line"] is not None
             and not isinstance(item["line"], bool)
         ):
-            raw_end = getattr(match, "end_line", None)
             if (
                 isinstance(raw_end, int)
                 and not isinstance(raw_end, bool)
@@ -320,7 +355,10 @@ def result_citations(
                 item["start_line"] = int(item["line"])
                 item["end_line"] = raw_end
         citations.append(item)
-    omitted = max(0, int(getattr(result, "total_matches", 0) or 0) - len(citations))
+    omitted = max(
+        0,
+        int(getattr(result, "total_matches", 0) or 0) - collapsed_expansions - len(citations),
+    )
     return citation_envelope(
         citations,
         root=root,
