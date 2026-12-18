@@ -192,6 +192,66 @@ if TYPE_CHECKING:
     from tensor_grep.core.result import SearchResult
 
 
+class _UnreadableCandidates:
+    """Collects candidates whose size could not be read so the caller can disclose them."""
+
+    __slots__ = ("reasons",)
+
+    def __init__(self) -> None:
+        self.reasons: list[str] = []
+
+    def record(self, file_path: str, exc: OSError) -> None:
+        self.reasons.append(
+            f"skipped unreadable file {file_path} during --max-filesize check ({exc}) "
+            "-- keeping partial results. More budget will not fix this: the path(s) need "
+            "to become readable, or scope the search away from them"
+        )
+
+
+def _filter_candidates_by_max_filesize(
+    candidate_files_ordered: list[str],
+    max_filesize: str | None,
+    all_results: SearchResult,
+    *,
+    json_mode: bool,
+) -> list[str]:
+    if max_filesize is None:
+        return candidate_files_ordered
+    from tensor_grep.backends.rust_backend import RustCoreBackend
+
+    limit_bytes = RustCoreBackend._parse_max_filesize_bytes(max_filesize)
+    if limit_bytes is None:
+        if re.fullmatch(r"0+[KMG]?", max_filesize):
+            return candidate_files_ordered
+        _exit_search_error(
+            "configuration_error",
+            f"invalid --max-filesize value: {max_filesize!r}",
+            json_mode=json_mode,
+            exit_code=2,
+        )
+        return []
+    filtered: list[str] = []
+    unreadable = _UnreadableCandidates()
+    for file_path in candidate_files_ordered:
+        try:
+            size = Path(file_path).stat().st_size
+        except OSError as exc:
+            unreadable.record(file_path, exc)
+            continue
+        if size <= limit_bytes:
+            filtered.append(file_path)
+    for reason in unreadable.reasons:
+        all_results.result_incomplete = True
+        all_results.incomplete_reason_class = "unreadable_path"
+        all_results.incomplete_reason = (
+            f"{all_results.incomplete_reason}; {reason}"
+            if all_results.incomplete_reason
+            else reason
+        )
+        sys.stderr.write(f"tg: {reason}\n")
+    return filtered
+
+
 def _execute_search_command(
     *,
     allow_broad_generated_scan: Any,
@@ -656,41 +716,55 @@ def _execute_search_command(
                 all_results.match_counts_by_file[match.file] = (
                     all_results.match_counts_by_file.get(match.file, 0) + 1
                 )
+    eligible_for_semantic_mode = (
+        config.semantic_rank
+        and not is_count_mode
+        and not files_with_matches
+        and not files_without_match
+        and (max_count is None or max_count > 0)
+    )
     if config.semantic_rank:
-        if all_results.matches:
-            try:
-                all_results = _apply_semantic_rerank(all_results, pattern)
-            except BackendExecutionError as exc:
-                # F4 : a genuine dense-backend fault (e.g. a corrupt model
-                # directory) must exit cleanly with a `tg:` message, never a raw traceback --
-                # `_apply_semantic_rerank` deliberately does NOT catch this (see its docstring);
-                # this is the CLI boundary the Backend Fail-Closed Contract requires.
-                if json:
-                    _emit_search_error_json("semantic_backend_error", str(exc))
-                else:
-                    typer.echo(f"tg: {exc}", err=True)
-                sys.exit(2)
-        else:
-            from tensor_grep.cli.investigation_options import (
-                apply_semantic_zero_match_bm25_fallback,
-            )
-
-            try:
-                apply_semantic_zero_match_bm25_fallback(
-                    all_results,
-                    pattern,
-                    candidate_files_ordered,
-                    max_count=max_count,
-                    corpus_chunk_cap=_self._SEMANTIC_CORPUS_CHUNK_CAP,
-                    set_fallback_reason_fn=_set_semantic_rank_fallback_reason,
+        if eligible_for_semantic_mode:
+            if all_results.matches:
+                try:
+                    all_results = _apply_semantic_rerank(all_results, pattern)
+                except BackendExecutionError as exc:
+                    # F4 : a genuine dense-backend fault (e.g. a corrupt model
+                    # directory) must exit cleanly with a `tg:` message, never a raw traceback --
+                    # `_apply_semantic_rerank` deliberately does NOT catch this (see its docstring);
+                    # this is the CLI boundary the Backend Fail-Closed Contract requires.
+                    if json:
+                        _emit_search_error_json("semantic_backend_error", str(exc))
+                    else:
+                        typer.echo(f"tg: {exc}", err=True)
+                    sys.exit(2)
+            elif all_results.total_matches == 0 and not all_results.rg_exit_zero:
+                from tensor_grep.cli.investigation_options import (
+                    apply_semantic_zero_match_bm25_fallback,
                 )
-            except BackendExecutionError as exc:
-                if json:
-                    _emit_search_error_json("semantic_backend_error", str(exc))
-                else:
-                    typer.echo(f"tg: {exc}", err=True)
-                sys.exit(2)
-            _merge_scanner_incompleteness()
+
+                filtered_candidates = _filter_candidates_by_max_filesize(
+                    candidate_files_ordered,
+                    config.max_filesize,
+                    all_results,
+                    json_mode=json,
+                )
+                try:
+                    apply_semantic_zero_match_bm25_fallback(
+                        all_results,
+                        pattern,
+                        filtered_candidates,
+                        max_count=max_count,
+                        corpus_chunk_cap=_self._SEMANTIC_CORPUS_CHUNK_CAP,
+                        set_fallback_reason_fn=_set_semantic_rank_fallback_reason,
+                    )
+                except BackendExecutionError as exc:
+                    if json:
+                        _emit_search_error_json("semantic_backend_error", str(exc))
+                    else:
+                        typer.echo(f"tg: {exc}", err=True)
+                    sys.exit(2)
+                _merge_scanner_incompleteness()
     elif config.rank_bm25 and all_results.matches:
         from tensor_grep.core.reranker import rerank_by_bm25
 

@@ -40,7 +40,7 @@ _STOPWORDS = frozenset({
 _CATALOG_SPEC = """\
 tg_navigate|Symbol defs, source, refs, callers, and file imports/importers.|action,symbol,file,path,provider,max_repo_files,deadline|navigate symbol defs source refs callers imports importers|0
 tg_impact|Symbol change-impact, blast radius, plan, and rendered bundle.|action,symbol,path,max_depth,max_files,max_tokens,deadline|impact blast radius callers transitive dependencies plan render|0
-tg_query|Text regex, AST structural, whole-repo semantic find, or trigram index search.|action,pattern,query,lang,path,workspace_roots,citations|query search text regex ast find semantic index trigram|0
+tg_query|Text regex, AST structural, or whole-repo semantic find; index search is unavailable on MCP.|action,pattern,query,lang,path,workspace_roots,citations|query search text regex ast find semantic index trigram unavailable|0
 tg_context|Ranked edit-planning context pack, edit plan, render, or agent capsule.|action,query,path,max_files,max_tokens,plan_hops,citations|context pack edit plan render agent capsule|0
 tg_explore|Repository orientation and repo map snapshots; doctor is unavailable pending snapshot support.|action,path,max_tokens,max_central_files,with_lsp|explore orient repo map diagnostics gpu devices|0
 tg_session|Unavailable on MCP until session indexes and payloads are read from retained confined snapshots.|action,session_id,query,symbol,file,path,refresh_on_stale|session cache open list show refresh context blast radius importers unavailable|1
