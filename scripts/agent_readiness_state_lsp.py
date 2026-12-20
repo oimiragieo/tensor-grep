@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import re
 import shutil
 import signal
 import subprocess
@@ -664,3 +665,41 @@ def run_state_and_lsp_integrity_checks(
 
     if skip_reasons:
         raise StateLspReadinessSkip("; ".join(skip_reasons))
+
+
+_PYTEST_SKIPPED_RE = re.compile(r"\b(\d+)\s+skipped\b")
+
+
+def extract_nested_skipped_count(stdout: str) -> int:
+    for line in reversed(stdout.splitlines()):
+        match = _PYTEST_SKIPPED_RE.search(line)
+        if match is not None and ("passed" in line or "failed" in line or " in " in line):
+            return int(match.group(1))
+    return 0
+
+
+def build_readiness_summary(results: list[dict[str, Any]]) -> dict[str, int]:
+    nested_skipped = sum(
+        result["nested_skipped"]
+        for result in results
+        if isinstance(result, dict)
+        and isinstance(result.get("nested_skipped"), int)
+        and not isinstance(result.get("nested_skipped"), bool)
+        and result["nested_skipped"] > 0
+    )
+    summary = {
+        "passed": sum(
+            1 for result in results if isinstance(result, dict) and result.get("status") == "passed"
+        ),
+        "failed": sum(
+            1 for result in results if isinstance(result, dict) and result.get("status") == "failed"
+        ),
+        "skipped": sum(
+            1
+            for result in results
+            if isinstance(result, dict) and result.get("status") == "skipped"
+        ),
+    }
+    if nested_skipped > 0:
+        summary["nested_skipped"] = nested_skipped
+    return summary
