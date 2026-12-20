@@ -632,6 +632,97 @@ pub fn smart_case_pattern_is_case_insensitive(pattern: &str) -> bool {
     !pattern.chars().any(|ch| ch.is_uppercase())
 }
 
+/// Regex-aware smart-case matching `grep-regex`'s `case_smart(true)` contract:
+/// - In fixed-strings (`-F`) mode, preserves raw literal uppercase detection.
+/// - In regex mode, parses the pattern AST so class escapes like `\S`, `\D`, `\W`, `\pL`
+///   do not disable case folding, and requires at least one literal character.
+pub fn smart_case_pattern_is_case_insensitive_for_mode(pattern: &str, fixed_strings: bool) -> bool {
+    if fixed_strings {
+        return smart_case_pattern_is_case_insensitive(pattern);
+    }
+    let Ok(ast) = regex_syntax::ast::parse::Parser::new().parse(pattern) else {
+        return false;
+    };
+    let mut analysis = SmartCaseAstAnalysis::default();
+    analysis.visit_ast(&ast);
+    analysis.any_literal && !analysis.any_uppercase
+}
+
+#[derive(Default)]
+struct SmartCaseAstAnalysis {
+    any_literal: bool,
+    any_uppercase: bool,
+}
+
+impl SmartCaseAstAnalysis {
+    fn done(&self) -> bool {
+        self.any_literal && self.any_uppercase
+    }
+
+    fn visit_literal(&mut self, lit: &regex_syntax::ast::Literal) {
+        self.any_literal = true;
+        self.any_uppercase |= lit.c.is_uppercase();
+    }
+
+    fn visit_ast(&mut self, ast: &regex_syntax::ast::Ast) {
+        use regex_syntax::ast::Ast;
+        if self.done() {
+            return;
+        }
+        match ast {
+            Ast::Empty(_)
+            | Ast::Flags(_)
+            | Ast::Dot(_)
+            | Ast::Assertion(_)
+            | Ast::ClassUnicode(_)
+            | Ast::ClassPerl(_) => {}
+            Ast::Literal(lit) => self.visit_literal(lit),
+            Ast::ClassBracketed(class) => self.visit_class_set(&class.kind),
+            Ast::Repetition(rep) => self.visit_ast(&rep.ast),
+            Ast::Group(group) => self.visit_ast(&group.ast),
+            Ast::Alternation(alt) => alt.asts.iter().for_each(|sub| self.visit_ast(sub)),
+            Ast::Concat(concat) => concat.asts.iter().for_each(|sub| self.visit_ast(sub)),
+        }
+    }
+
+    fn visit_class_set(&mut self, set: &regex_syntax::ast::ClassSet) {
+        use regex_syntax::ast::ClassSet;
+        if self.done() {
+            return;
+        }
+        match set {
+            ClassSet::Item(item) => self.visit_class_set_item(item),
+            ClassSet::BinaryOp(op) => {
+                self.visit_class_set(&op.lhs);
+                self.visit_class_set(&op.rhs);
+            }
+        }
+    }
+
+    fn visit_class_set_item(&mut self, item: &regex_syntax::ast::ClassSetItem) {
+        use regex_syntax::ast::ClassSetItem;
+        if self.done() {
+            return;
+        }
+        match item {
+            ClassSetItem::Empty(_)
+            | ClassSetItem::Ascii(_)
+            | ClassSetItem::Unicode(_)
+            | ClassSetItem::Perl(_) => {}
+            ClassSetItem::Literal(lit) => self.visit_literal(lit),
+            ClassSetItem::Range(range) => {
+                self.visit_literal(&range.start);
+                self.visit_literal(&range.end);
+            }
+            ClassSetItem::Bracketed(class) => self.visit_class_set(&class.kind),
+            ClassSetItem::Union(union) => union
+                .items
+                .iter()
+                .for_each(|sub| self.visit_class_set_item(sub)),
+        }
+    }
+}
+
 pub(super) fn build_searcher(config: &NativeSearchConfig, line_number: bool) -> Searcher {
     let mut builder = SearcherBuilder::new();
     builder.line_number(line_number);

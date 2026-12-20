@@ -105,3 +105,24 @@ fn test_c3_f25_prefilter_disables_trigrams_for_replacement_char_literals() {
     assert!(fixed_string_prefilter_trigrams("needle", false).is_some());
     assert!(fixed_string_prefilter_trigrams("caf\u{00E9}", false).is_some());
 }
+
+#[test]
+fn smart_case_regex_ignores_uppercase_class_escapes_and_preserves_fixed_literals() {
+    use crate::native_search::smart_case_pattern_is_case_insensitive_for_mode;
+
+    assert!(smart_case_pattern_is_case_insensitive_for_mode(
+        r"\Sfoo", false
+    ));
+    assert!(smart_case_pattern_is_case_insensitive_for_mode(
+        r"\pLfoo", false
+    ));
+    assert!(!smart_case_pattern_is_case_insensitive_for_mode(
+        "Foo", false
+    ));
+    assert!(!smart_case_pattern_is_case_insensitive_for_mode(
+        r"\S", false
+    ));
+    assert!(!smart_case_pattern_is_case_insensitive_for_mode(
+        r"\Sfoo", true
+    ));
+}
