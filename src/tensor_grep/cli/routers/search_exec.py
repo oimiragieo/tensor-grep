@@ -530,15 +530,14 @@ def _execute_search_command(
     all_results.fallback_reason = getattr(pipeline, "fallback_reason", None)
     search_start = time.perf_counter()
     matched_file_paths: set[str] = set()
-    matched_file_identities: set[tuple[Any, ...]] = set()
+    matched_file_identities: set[str] = set()
     matched_file_paths_ordered: list[str] = []
     binary_match_file_paths: set[str] = set()
-    follow_symlinks = bool(config.follow and not config.no_follow)
 
     def _record_matched_file(file_path: str | None) -> None:
         if not file_path:
             return
-        identity = _candidate_file_identity(file_path, follow_symlinks=follow_symlinks)
+        identity = _candidate_file_identity(file_path)
         if identity in matched_file_identities:
             return
         matched_file_identities.add(identity)
@@ -729,8 +728,7 @@ def _execute_search_command(
             all_results.total_files = len({m.file for m in non_context_matches})
             matched_file_paths = {m.file for m in non_context_matches}
             matched_file_identities = {
-                _candidate_file_identity(path, follow_symlinks=follow_symlinks)
-                for path in matched_file_paths
+                _candidate_file_identity(path) for path in matched_file_paths
             }
             matched_file_paths_ordered = []
             for match in non_context_matches:
@@ -941,8 +939,7 @@ def _execute_search_command(
         unmatched_candidates = {
             path
             for path in candidate_files_set
-            if _candidate_file_identity(path, follow_symlinks=follow_symlinks)
-            not in matched_file_identities
+            if _candidate_file_identity(path) not in matched_file_identities
         }
         if not (config.text or config.binary):
             unmatched_candidates = {

@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from types import SimpleNamespace
 
 from typer.testing import CliRunner
 
@@ -149,19 +148,34 @@ def test_m3_collect_candidate_files_and_search_dedup_equivalent_paths(
     assert ordered == ["README.md"]
     assert seen == {"README.md"}
 
-    # Missing paths still fall back to normalized absolute spelling without raising
-    missing_id = _candidate_file_identity("missing_file_xyz.txt", follow_symlinks=False)
-    assert missing_id[0] == "path"
+    # Missing paths normalize to absolute case-folded spelling without raising
+    missing_id = _candidate_file_identity("missing_file_xyz.txt")
+    assert missing_id == os.path.normcase(os.path.abspath("missing_file_xyz.txt"))
 
-    # Non-following lstat identity check keeps stubbed follow_symlinks=False distinct from target
-    stub_scanner = SimpleNamespace(
-        config=SimpleNamespace(follow=False, no_follow=False),
-        walk=lambda p: iter([p]),
+    # Distinct hardlinks must NOT be collapsed into a single candidate
+    hl_a = tmp_path / "hardlink_a.txt"
+    hl_b = tmp_path / "hardlink_b.txt"
+    hl_a.write_text("hardlink needle\n", encoding="utf-8")
+    os.link(hl_a, hl_b)
+    hl_ordered, _ = _collect_candidate_files(scanner, [str(hl_a), str(hl_b)])
+    assert hl_ordered == [str(hl_a), str(hl_b)]
+
+    res_hl_files = runner.invoke(app, ["search", "--cpu", "--files", str(hl_a), str(hl_b)])
+    assert res_hl_files.exit_code == 0, res_hl_files.output
+    assert [line.strip() for line in res_hl_files.stdout.splitlines() if line.strip()] == [
+        str(hl_a),
+        str(hl_b),
+    ]
+
+    res_hl_search = runner.invoke(
+        app, ["search", "--cpu", "--json", "hardlink needle", str(hl_a), str(hl_b)]
     )
-    ordered_stub, _ = _collect_candidate_files(stub_scanner, ["README.md", str(target)])
-    assert ordered_stub == ["README.md"]
+    assert res_hl_search.exit_code == 0, res_hl_search.output
+    hl_payload = json.loads(res_hl_search.stdout)
+    assert hl_payload["total_files"] == 2
+    assert hl_payload["total_matches"] == 2
 
-    # CLI JSON search counts the file exactly once
+    # CLI JSON search counts equivalent spellings of the same file exactly once
     res = runner.invoke(app, ["search", "--cpu", "--json", "tensor-grep", *alt_spellings])
     assert res.exit_code == 0, res.output
     payload = json.loads(res.stdout)

@@ -432,27 +432,19 @@ def _delegate_to_native_tg_search(
     return int(completed.returncode)
 
 
-def _candidate_file_identity(path: str, *, follow_symlinks: bool = False) -> tuple[Any, ...]:
-    try:
-        st = os.stat(path) if follow_symlinks else os.lstat(path)
-    except OSError:
-        return ("path", os.path.normcase(os.path.abspath(path)))
-    if st.st_ino:
-        return ("inode", st.st_dev, st.st_ino)
-    return ("path", os.path.normcase(os.path.abspath(path)))
+def _candidate_file_identity(path: str) -> str:
+    return os.path.normcase(os.path.abspath(path))
 
 
 def _collect_candidate_files(
     scanner: DirectoryScanner, paths: list[str]
 ) -> tuple[list[str], set[str]]:
-    cfg = getattr(scanner, "config", None)
-    follow_symlinks = bool(getattr(cfg, "follow", False) and not getattr(cfg, "no_follow", False))
     ordered: list[str] = []
     seen: set[str] = set()
-    seen_identities: set[tuple[Any, ...]] = set()
+    seen_identities: set[str] = set()
     for p in paths:
         for current_file in scanner.walk(p):
-            identity = _candidate_file_identity(current_file, follow_symlinks=follow_symlinks)
+            identity = _candidate_file_identity(current_file)
             if identity not in seen_identities:
                 seen_identities.add(identity)
                 seen.add(current_file)
