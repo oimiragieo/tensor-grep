@@ -1,3 +1,4 @@
+import errno
 import os
 import re
 import stat
@@ -658,6 +659,9 @@ class DirectoryScanner:
         base_path = Path(path_str)
 
         if not base_path.exists():
+            self._on_walk_error(
+                FileNotFoundError(errno.ENOENT, "search path does not exist", path_str)
+            )
             return
 
         try:
