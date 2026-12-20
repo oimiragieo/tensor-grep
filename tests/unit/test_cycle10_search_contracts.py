@@ -131,6 +131,7 @@ def test_m2_max_filesize_applied_to_files_and_files_without_match(tmp_path: Path
 def test_m3_collect_candidate_files_and_search_dedup_equivalent_paths(
     tmp_path: Path, monkeypatch
 ) -> None:
+    monkeypatch.setattr("tensor_grep.cli.main.resolve_native_tg_binary", lambda: None)
     target = tmp_path / "README.md"
     target.write_text("tensor-grep test line\n", encoding="utf-8")
 
@@ -140,7 +141,7 @@ def test_m3_collect_candidate_files_and_search_dedup_equivalent_paths(
         str(target),
         os.path.join(".", "README.md"),
     ]
-    if os.name == "nt":
+    if (tmp_path / "readme.md").exists():
         alt_spellings.append("readme.md")
 
     scanner = DirectoryScanner()
