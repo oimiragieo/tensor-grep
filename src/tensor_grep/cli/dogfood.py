@@ -203,7 +203,15 @@ def _timeout_agent_readiness_report(
         "stdout_tail": _bounded_tail_lines(stdout),
         "stderr_tail": _bounded_tail_lines(stderr),
     })
-    agent_readiness["summary"] = {
+    nested_skipped = sum(
+        result["nested_skipped"]
+        for result in results
+        if isinstance(result, dict)
+        and isinstance(result.get("nested_skipped"), int)
+        and not isinstance(result.get("nested_skipped"), bool)
+        and result["nested_skipped"] > 0
+    )
+    summary: dict[str, int] = {
         "passed": sum(
             1 for result in results if isinstance(result, dict) and result.get("status") == "passed"
         ),
@@ -216,6 +224,9 @@ def _timeout_agent_readiness_report(
             if isinstance(result, dict) and result.get("status") == "skipped"
         ),
     }
+    if nested_skipped > 0:
+        summary["nested_skipped"] = nested_skipped
+    agent_readiness["summary"] = summary
     return agent_readiness
 
 

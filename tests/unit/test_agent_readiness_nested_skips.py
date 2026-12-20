@@ -47,3 +47,48 @@ def test_agent_readiness_reports_nested_pytest_skips_in_summary(monkeypatch, tmp
         "skipped": 0,
         "nested_skipped": 2,
     }
+
+
+def test_timeout_readiness_report_preserves_nested_skipped(tmp_path: Path) -> None:
+    import json
+
+    from tensor_grep.cli.dogfood import _timeout_agent_readiness_report
+
+    partial = tmp_path / "partial.json"
+    partial.write_text(
+        json.dumps({
+            "artifact": "agent_readiness_report",
+            "status": "running",
+            "expected_version": "2.1.17",
+            "root": str(tmp_path),
+            "summary": {"passed": 1, "failed": 0, "skipped": 0, "nested_skipped": 2},
+            "results": [
+                {
+                    "name": "agent-capsule-hardcases",
+                    "status": "passed",
+                    "duration_s": 1.0,
+                    "command": [],
+                    "message": "ok (2 skipped)",
+                    "nested_skipped": 2,
+                }
+            ],
+        }),
+        encoding="utf-8",
+    )
+
+    timed_out = _timeout_agent_readiness_report(
+        repo_root=tmp_path,
+        expected_version="2.1.17",
+        partial_output=partial,
+        timeout_s=10.0,
+        stdout="",
+        stderr="",
+        killed_process_ids=[],
+    )
+    assert timed_out["status"] == "timed_out"
+    assert timed_out["summary"] == {
+        "passed": 1,
+        "failed": 1,
+        "skipped": 0,
+        "nested_skipped": 2,
+    }

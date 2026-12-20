@@ -679,11 +679,26 @@ def extract_nested_skipped_count(stdout: str) -> int:
 
 
 def build_readiness_summary(results: list[dict[str, Any]]) -> dict[str, int]:
-    nested_skipped = sum(int(result.get("nested_skipped", 0) or 0) for result in results)
+    nested_skipped = sum(
+        result["nested_skipped"]
+        for result in results
+        if isinstance(result, dict)
+        and isinstance(result.get("nested_skipped"), int)
+        and not isinstance(result.get("nested_skipped"), bool)
+        and result["nested_skipped"] > 0
+    )
     summary = {
-        "passed": sum(1 for result in results if result["status"] == "passed"),
-        "failed": sum(1 for result in results if result["status"] == "failed"),
-        "skipped": sum(1 for result in results if result["status"] == "skipped"),
+        "passed": sum(
+            1 for result in results if isinstance(result, dict) and result.get("status") == "passed"
+        ),
+        "failed": sum(
+            1 for result in results if isinstance(result, dict) and result.get("status") == "failed"
+        ),
+        "skipped": sum(
+            1
+            for result in results
+            if isinstance(result, dict) and result.get("status") == "skipped"
+        ),
     }
     if nested_skipped > 0:
         summary["nested_skipped"] = nested_skipped
