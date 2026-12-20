@@ -280,7 +280,8 @@ fn prepare_audit_manifest_target(
             Err(error) => return Err(error.into()),
         }
     }
-    let mut parent = AnchoredDirectory::open(existing_parent)?;
+    let mut parent = AnchoredDirectory::open(existing_parent)
+        .context("audit manifest parent refused by anchored directory open")?;
     for name in missing_names.iter().rev() {
         parent = parent.create_child(name)?;
     }

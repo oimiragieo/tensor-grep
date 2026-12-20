@@ -96,11 +96,15 @@ fn apply_audit_manifest_refuses_relative_path_through_junction_windows() {
     assert!(created, "failed to create test junction via mklink /J");
 
     let output = run_apply_with_manifest(dir.path(), "linked/audit.json");
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         !output.status.success(),
-        "apply must refuse relative audit manifest through a junction; stdout={}\nstderr={}",
+        "apply must refuse relative audit manifest through a junction; stdout={}\nstderr={stderr}",
         String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stderr.contains("audit manifest parent refused by anchored directory open"),
+        "expected anchored directory refusal context in stderr, got: {stderr}"
     );
     assert!(
         !outside.path().join("audit.json").exists(),
@@ -123,20 +127,26 @@ fn apply_audit_manifest_refuses_relative_path_through_symlink_unix() {
     write_sample(dir.path());
 
     let linked_dir = dir.path().join("linked");
-    if let Err(err) = symlink(outside.path(), &linked_dir) {
-        eprintln!("skipping symlink dir test: {err}");
-        return;
-    }
+    symlink(outside.path(), &linked_dir).unwrap();
 
     let output = run_apply_with_manifest(dir.path(), "linked/audit.json");
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         !output.status.success(),
-        "apply must refuse relative audit manifest through a symlink directory; stdout={}\nstderr={}",
+        "apply must refuse relative audit manifest through a symlink directory; stdout={}\nstderr={stderr}",
         String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stderr.contains("audit manifest parent refused by anchored directory open"),
+        "expected anchored directory refusal context in stderr, got: {stderr}"
     );
     assert!(
         !outside.path().join("audit.json").exists(),
         "audit manifest must not be created through the symlink"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("sample file.py")).unwrap(),
+        "def add(x, y): return x + y\n",
+        "source file must remain untouched when manifest preparation refuses a symlink"
     );
 }
