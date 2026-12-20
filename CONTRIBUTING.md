@@ -82,7 +82,7 @@ docker build --build-arg TG_VERSION=<version> -f scripts/dogfood/Dockerfile -t t
   && docker run --rm tg-dogfood
 ```
 
-The harness at `scripts/dogfood/` installs the real PyPI wheel and runs every public `tg` command through the installed `tg` binary. This catches routing bugs that are invisible to `CliRunner`-based unit tests because the bootstrap front door (which forwards plain searches to ripgrep before the Typer app) is bypassed by `CliRunner`. A flag that works in unit tests can still crash with `rg: unrecognized flag` for real users if it is missing from the bootstrap or native front-door allowlists.
+The harness at `scripts/dogfood/` installs the real PyPI wheel and runs representative feature checks via `tg dogfood --features` (feature sampling, not exhaustive execution of every registered command or subcommand) through the installed `tg` binary. This catches routing bugs that are invisible to `CliRunner`-based unit tests because the bootstrap front door (which forwards plain searches to ripgrep before the Typer app) is bypassed by `CliRunner`. A flag that works in unit tests can still crash with `rg: unrecognized flag` for real users if it is missing from the bootstrap or native front-door allowlists.
 
 Important surfaces include:
 - `tests/unit/test_release_assets_validation_*.py`

@@ -435,3 +435,73 @@ def test_subdirectory_scope_anchors_symbol_cache_to_project_root(tmp_path: Path)
     assert str((tmp_path / "src").resolve()) in scopes
     assert str((tmp_path / "src").resolve()) in file_scopes
     assert src_file.exists()
+
+
+def test_warm_map_preserves_freshness_and_coverage_until_source_changes(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Warm `tg map` must not rewrite an unchanged symbol DB or stale `symbols_v1`."""
+    import hashlib
+    import json
+    import os
+    import subprocess
+
+    from typer.testing import CliRunner
+
+    from tensor_grep.cli.main import app
+
+    monkeypatch.setenv("TG_SESSION_DAEMON_AUTOSTART", "0")
+    source = tmp_path / "invoice.py"
+    source.write_text("def calculate_total(amount):\n    return amount * 2\n", encoding="utf-8")
+    (tmp_path / "caller.py").write_text(
+        "from invoice import calculate_total\n\ndef run():\n    return calculate_total(2)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "test_invoice.py").write_text(
+        "from invoice import calculate_total\n\n"
+        "def test_total():\n    assert calculate_total(2) == 4\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname="fixture"\nversion="0.0.0"\n', encoding="utf-8"
+    )
+    (tmp_path / ".gitignore").write_text(".tg_cache/\n.tensor-grep/\n", encoding="utf-8")
+    subprocess.run(["git", "init", "--quiet", str(tmp_path)], check=True)
+    subprocess.run(
+        ["git", "-C", str(tmp_path), "config", "user.email", "test@example.com"], check=True
+    )
+    subprocess.run(["git", "-C", str(tmp_path), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "commit", "--quiet", "-m", "fixture"], check=True)
+
+    runner = CliRunner()
+    prep = runner.invoke(app, ["prepare", str(tmp_path), "calculate_total", "--json"])
+    assert prep.exit_code == 0, prep.output
+    db_path = tmp_path / ".tg_cache" / "symbols_v1" / "metadata.sqlite3"
+    db_hash_before = hashlib.sha256(db_path.read_bytes()).hexdigest()
+
+    assert runner.invoke(app, ["freshness", str(tmp_path), "--json"]).exit_code == 0
+    assert runner.invoke(app, ["coverage", str(tmp_path), "--json"]).exit_code == 0
+
+    warm_map = runner.invoke(app, ["map", str(tmp_path), "--json"])
+    assert warm_map.exit_code == 0, warm_map.output
+    map_payload = json.loads(warm_map.stdout)
+    assert map_payload["symbol_cache"]["hits"] == 4
+    assert map_payload["symbol_cache"]["misses"] == 0
+    assert hashlib.sha256(db_path.read_bytes()).hexdigest() == db_hash_before
+
+    fresh_after = runner.invoke(app, ["freshness", str(tmp_path), "--json"])
+    assert fresh_after.exit_code == 0, fresh_after.stdout
+    cov_after = runner.invoke(app, ["coverage", str(tmp_path), "--json"])
+    assert cov_after.exit_code == 0, cov_after.stdout
+
+    # Same-length, same-mtime edit must still invalidate freshness and coverage.
+    stat = source.stat()
+    original = source.read_text(encoding="utf-8")
+    edited = original.replace("* 2", "* 3")
+    assert len(edited) == len(original)
+    source.write_text(edited, encoding="utf-8")
+    os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+
+    assert runner.invoke(app, ["freshness", str(tmp_path), "--json"]).exit_code == 2
+    assert runner.invoke(app, ["coverage", str(tmp_path), "--json"]).exit_code == 2

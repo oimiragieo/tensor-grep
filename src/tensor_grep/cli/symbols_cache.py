@@ -610,9 +610,11 @@ class SymbolGeneration:
             except FileExistsError:
                 read_confined(self.root, ignore_path, 65536)
             with cache_lock(self.root, self.path, self.deadline):
+                rebuilt = False
                 try:
                     connection = _database(self.root, self.path, deadline=self.deadline)
                 except (sqlite3.Error, ValueError):
+                    rebuilt = True
                     connection = _database(
                         self.root, self.path, rebuild=True, deadline=self.deadline
                     )
@@ -621,6 +623,32 @@ class SymbolGeneration:
                     if self.deadline is not None:
                         end = min(end, self.deadline)
                     connection.set_progress_handler(lambda: int(time.monotonic() >= end), 1000)
+                    # Skip rewriting an unchanged warm DB so its SHA-256 fingerprint stays
+                    # aligned with manifest_v1.json across read-only warm `map` runs.
+                    if (
+                        not rebuilt
+                        and self.cache_status == "ready"
+                        and self.path.exists()
+                        and not self.entries
+                    ):
+                        latest = connection.execute(
+                            "SELECT merkle, complete FROM generations "
+                            "WHERE scope=? ORDER BY id DESC LIMIT 1",
+                            (self.scope,),
+                        ).fetchone()
+                        if latest == (merkle, int(complete)):
+                            existing_files = {
+                                (row[0], row[1], row[2])
+                                for row in connection.execute(
+                                    "SELECT path, content, entry_key FROM files WHERE scope=?",
+                                    (self.scope,),
+                                )
+                            }
+                            current_files = {
+                                (path, digest, key) for path, (digest, key) in self.files.items()
+                            }
+                            if existing_files == current_files:
+                                return
                     with connection:
                         generation = connection.execute(
                             "INSERT INTO generations(scope,merkle,complete,created) VALUES(?,?,?,?)",

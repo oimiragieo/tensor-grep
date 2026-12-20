@@ -42,3 +42,30 @@ def test_dogfood_cache_probes_require_real_raw_map_hits(
     assert receipts[1]["hits"] > 0
     assert records["AST cache cold declaration"]
     assert records["AST cache warm declaration"] is (not suppress_warm_hits)
+
+
+def test_dogfood_warm_cache_distinguishes_missing_signing_key_prerequisite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TG_SESSION_DAEMON_AUTOSTART", "0")
+    records: dict[str, tuple[bool, str]] = {}
+
+    def run(args: list[str], **kwargs: Any) -> tuple[int, str, str]:
+        if args[0] != "map":
+            return 1, "{}", ""
+        result = CliRunner().invoke(app, args)
+        assert result.exit_code == 0, result.output
+        payload = json.loads(result.stdout)
+        payload["symbol_cache"]["hits"] = 0
+        payload["symbol_cache"]["entry_authentication"] = "unavailable"
+        payload["symbol_cache"]["status"] = "not-persisted: machine signing key unavailable"
+        return result.exit_code, json.dumps(payload), ""
+
+    def record(ok: bool, name: str, code: int, detail: str = "", *args: Any) -> None:
+        records[name] = (ok, detail)
+
+    run_regressions(tmp_path, run=run, record=record)
+    warm_ok, warm_detail = records["AST cache warm declaration"]
+    assert warm_ok is False
+    assert "prerequisite unavailable" in warm_detail
+    assert "machine signing key unavailable" in warm_detail

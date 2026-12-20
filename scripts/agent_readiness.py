@@ -31,6 +31,8 @@ ARTIFACT_TAIL_LINE_CHAR_LIMIT = 4000
 from agent_readiness_state_lsp import (  # noqa: E402
     StateLspReadinessError,
     StateLspReadinessSkip,
+    build_readiness_summary,
+    extract_nested_skipped_count,
     run_state_and_lsp_integrity_checks,
     state_and_lsp_integrity_budget_s,
 )
@@ -1267,6 +1269,7 @@ def _bounded_tail_lines(
 
 def run_check(check: Check, *, repo_root: Path, expected_version: str) -> dict[str, Any]:
     started = time.monotonic()
+    nested_skipped = 0
     if not _command_available(check.command):
         if check.required:
             status = "failed"
@@ -1355,8 +1358,8 @@ def run_check(check: Check, *, repo_root: Path, expected_version: str) -> dict[s
         status = "failed"
         message = str(exc)
     else:
-        status = "passed"
-        message = "ok"
+        status, nested_skipped = "passed", extract_nested_skipped_count(stdout)
+        message = f"ok ({nested_skipped} skipped)" if nested_skipped > 0 else "ok"
 
     return {
         "name": check.name,
@@ -1368,6 +1371,7 @@ def run_check(check: Check, *, repo_root: Path, expected_version: str) -> dict[s
         "stdout_tail": _bounded_tail_lines(stdout),
         "stderr_tail": _bounded_tail_lines(stderr),
         "attempts": attempts,
+        **({"nested_skipped": nested_skipped} if status == "passed" and nested_skipped else {}),
     }
 
 
@@ -1384,11 +1388,7 @@ def build_report(
         "status": status,
         "expected_version": expected_version,
         "root": str(repo_root.resolve()),
-        "summary": {
-            "passed": sum(1 for result in results if result["status"] == "passed"),
-            "failed": sum(1 for result in results if result["status"] == "failed"),
-            "skipped": sum(1 for result in results if result["status"] == "skipped"),
-        },
+        "summary": build_readiness_summary(results),
         "results": results,
     }
     if current_check is not None:

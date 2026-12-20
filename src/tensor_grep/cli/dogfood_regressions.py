@@ -74,13 +74,36 @@ def run_regressions(
             map_has_target(payload) and int(payload.get("symbol_cache", {}).get("misses", 0)) > 0
         ),
     )
-    probe(
-        "AST cache warm declaration",
-        raw_map,
-        lambda payload: (
-            map_has_target(payload) and int(payload.get("symbol_cache", {}).get("hits", 0)) > 0
-        ),
-    )
+    warm_code, warm_out, warm_err = run(raw_map, extra_env=None)
+    warm_ok = warm_code == 0
+    warm_detail = ""
+    if not warm_ok:
+        warm_detail = f"exit {warm_code} != 0"
+    else:
+        try:
+            warm_payload = json.loads(warm_out)
+            symbol_cache = warm_payload.get("symbol_cache", {})
+            if not map_has_target(warm_payload):
+                warm_ok = False
+                warm_detail = "symbol declaration missing from map output"
+            elif int(symbol_cache.get("hits", 0)) > 0:
+                warm_ok = True
+            else:
+                warm_ok = False
+                cache_status = str(symbol_cache.get("status", ""))
+                entry_auth = str(symbol_cache.get("entry_authentication", ""))
+                if entry_auth == "unavailable" or cache_status.startswith("not-persisted:"):
+                    warm_detail = (
+                        "prerequisite unavailable: symbol cache persistence disabled "
+                        f"({cache_status or 'entry_authentication unavailable'}); "
+                        "symbols were returned correctly"
+                    )
+                else:
+                    warm_detail = "output did not establish the required evidence"
+        except (ValueError, TypeError, KeyError) as exc:
+            warm_ok = False
+            warm_detail = str(exc)
+    record(warm_ok, "AST cache warm declaration", warm_code, warm_detail, warm_out + warm_err)
 
     find = ["find", "calculate_total", path, "--json"]
     probe(
