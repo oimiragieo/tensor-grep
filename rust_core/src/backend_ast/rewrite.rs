@@ -217,6 +217,19 @@ pub(super) fn populate_expected_file_sha256(
     Ok(())
 }
 
+pub fn refresh_expected_file_sha256(
+    edits: &mut [RewriteEdit],
+    files: &std::collections::BTreeSet<PathBuf>,
+) -> Result<()> {
+    let mut original_sources = HashMap::with_capacity(files.len());
+    for file in files {
+        let content = crate::safe_write::read_utf8_regular_file(file, MAX_REWRITE_FILE_BYTES)
+            .with_context(|| format!("failed to read {}", file.display()))?;
+        original_sources.insert(file.clone(), content);
+    }
+    populate_expected_file_sha256(edits, &original_sources)
+}
+
 pub(super) fn verify_rewrite_edits(edits: &[RewriteEdit]) -> Result<VerifyResult> {
     let mut mismatches = Vec::new();
     let mut verified = 0usize;

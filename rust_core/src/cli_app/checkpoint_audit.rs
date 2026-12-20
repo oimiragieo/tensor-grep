@@ -852,24 +852,57 @@ pub(crate) fn filter_rewrite_edits(
     if !args.apply_edit_ids.is_empty() {
         let allowed: std::collections::BTreeSet<&str> =
             args.apply_edit_ids.iter().map(String::as_str).collect();
-        return Ok(edits
+        let mut filtered: Vec<_> = edits
             .iter()
             .filter(|edit| allowed.contains(edit.id.as_str()))
             .cloned()
-            .collect());
+            .collect();
+        refresh_filtered_expected_sha256(edits, &mut filtered)?;
+        return Ok(filtered);
     }
 
     if !args.reject_edit_ids.is_empty() {
         let rejected: std::collections::BTreeSet<&str> =
             args.reject_edit_ids.iter().map(String::as_str).collect();
-        return Ok(edits
+        let mut filtered: Vec<_> = edits
             .iter()
             .filter(|edit| !rejected.contains(edit.id.as_str()))
             .cloned()
-            .collect());
+            .collect();
+        refresh_filtered_expected_sha256(edits, &mut filtered)?;
+        return Ok(filtered);
     }
 
     Ok(edits.to_vec())
+}
+
+fn refresh_filtered_expected_sha256(
+    original: &[tensor_grep_rs::backend_ast::RewriteEdit],
+    filtered: &mut [tensor_grep_rs::backend_ast::RewriteEdit],
+) -> anyhow::Result<()> {
+    let mut original_counts: std::collections::BTreeMap<&std::path::Path, usize> =
+        std::collections::BTreeMap::new();
+    for edit in original {
+        *original_counts.entry(edit.file.as_path()).or_default() += 1;
+    }
+    let mut filtered_counts: std::collections::BTreeMap<&std::path::Path, usize> =
+        std::collections::BTreeMap::new();
+    for edit in filtered.iter() {
+        *filtered_counts.entry(edit.file.as_path()).or_default() += 1;
+    }
+    let affected: std::collections::BTreeSet<std::path::PathBuf> = filtered
+        .iter()
+        .filter(|edit| {
+            edit.expected_file_sha256.is_some()
+                && filtered_counts.get(edit.file.as_path())
+                    != original_counts.get(edit.file.as_path())
+        })
+        .map(|edit| edit.file.clone())
+        .collect();
+    if affected.is_empty() {
+        return Ok(());
+    }
+    tensor_grep_rs::backend_ast::refresh_expected_file_sha256(filtered, &affected)
 }
 
 pub(crate) fn filter_rewrite_plan(

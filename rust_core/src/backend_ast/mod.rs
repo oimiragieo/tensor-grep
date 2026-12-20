@@ -1162,4 +1162,6 @@ pub use helpers::{
     load_search_source_status, load_search_source_status_with_limit, resolve_language,
     AstSourceLoad,
 };
+#[doc(hidden)]
+pub use rewrite::refresh_expected_file_sha256;
 use rewrite::*;
