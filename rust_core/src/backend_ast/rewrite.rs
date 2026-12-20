@@ -230,6 +230,35 @@ pub fn refresh_expected_file_sha256(
     populate_expected_file_sha256(edits, &original_sources)
 }
 
+pub fn refresh_filtered_expected_sha256(
+    original: &[RewriteEdit],
+    filtered: &mut [RewriteEdit],
+) -> Result<()> {
+    let mut original_counts: std::collections::BTreeMap<&std::path::Path, usize> =
+        std::collections::BTreeMap::new();
+    for edit in original {
+        *original_counts.entry(edit.file.as_path()).or_default() += 1;
+    }
+    let mut filtered_counts: std::collections::BTreeMap<&std::path::Path, usize> =
+        std::collections::BTreeMap::new();
+    for edit in filtered.iter() {
+        *filtered_counts.entry(edit.file.as_path()).or_default() += 1;
+    }
+    let affected: std::collections::BTreeSet<PathBuf> = filtered
+        .iter()
+        .filter(|edit| {
+            edit.expected_file_sha256.is_some()
+                && filtered_counts.get(edit.file.as_path())
+                    != original_counts.get(edit.file.as_path())
+        })
+        .map(|edit| edit.file.clone())
+        .collect();
+    if affected.is_empty() {
+        return Ok(());
+    }
+    refresh_expected_file_sha256(filtered, &affected)
+}
+
 pub(super) fn verify_rewrite_edits(edits: &[RewriteEdit]) -> Result<VerifyResult> {
     let mut mismatches = Vec::new();
     let mut verified = 0usize;
