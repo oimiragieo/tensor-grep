@@ -243,10 +243,15 @@ fn prepare_audit_manifest_target(
 
     use tensor_grep_rs::safe_write::AnchoredDirectory;
 
-    let parent_path = path
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()?.join(path)
+    };
+    let parent_path = absolute
         .parent()
         .ok_or_else(|| anyhow::anyhow!("audit manifest has no parent directory"))?;
-    let leaf_name = path
+    let leaf_name = absolute
         .file_name()
         .ok_or_else(|| anyhow::anyhow!("audit manifest has no file name"))?;
     let mut existing_parent = parent_path;
@@ -275,7 +280,8 @@ fn prepare_audit_manifest_target(
             Err(error) => return Err(error.into()),
         }
     }
-    let mut parent = AnchoredDirectory::open(existing_parent)?;
+    let mut parent = AnchoredDirectory::open(existing_parent)
+        .context("audit manifest parent refused by anchored directory open")?;
     for name in missing_names.iter().rev() {
         parent = parent.create_child(name)?;
     }
