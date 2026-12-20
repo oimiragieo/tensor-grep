@@ -56,8 +56,8 @@ use tensor_grep_rs::index::TrigramIndex;
 use tensor_grep_rs::index_mmap::{mmap_index_path, LoadedIndex, MmapIndex};
 use tensor_grep_rs::native_search::{
     defaulted_scope_fields, emit_index_binary_match_warning, native_json_text_fields,
-    native_search_pattern_compiles, run_native_search, smart_case_pattern_is_case_insensitive,
-    NativeSearchConfig, SearchStats,
+    native_search_pattern_compiles, run_native_search,
+    smart_case_pattern_is_case_insensitive_for_mode, NativeSearchConfig, SearchStats,
 };
 use tensor_grep_rs::python_sidecar::{
     execute_python_passthrough_command, execute_python_passthrough_command_captured,
@@ -1163,7 +1163,8 @@ pub(crate) fn run_index_query(
         // in index.rs -- for the resolved case. This single chokepoint covers BOTH explicit
         // --index and warm auto-routing (both reach run_index_query).
         let ignore_case = args.ignore_case
-            || (args.smart_case && smart_case_pattern_is_case_insensitive(pattern));
+            || (args.smart_case
+                && smart_case_pattern_is_case_insensitive_for_mode(pattern, args.fixed_strings));
         let (results, binary) =
             index.search_with_binary_matches(pattern, ignore_case, args.fixed_strings)?;
         for (path, offset) in binary {

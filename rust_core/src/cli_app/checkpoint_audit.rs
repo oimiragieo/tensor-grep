@@ -852,21 +852,25 @@ pub(crate) fn filter_rewrite_edits(
     if !args.apply_edit_ids.is_empty() {
         let allowed: std::collections::BTreeSet<&str> =
             args.apply_edit_ids.iter().map(String::as_str).collect();
-        return Ok(edits
+        let mut filtered: Vec<_> = edits
             .iter()
             .filter(|edit| allowed.contains(edit.id.as_str()))
             .cloned()
-            .collect());
+            .collect();
+        tensor_grep_rs::backend_ast::refresh_filtered_expected_sha256(edits, &mut filtered)?;
+        return Ok(filtered);
     }
 
     if !args.reject_edit_ids.is_empty() {
         let rejected: std::collections::BTreeSet<&str> =
             args.reject_edit_ids.iter().map(String::as_str).collect();
-        return Ok(edits
+        let mut filtered: Vec<_> = edits
             .iter()
             .filter(|edit| !rejected.contains(edit.id.as_str()))
             .cloned()
-            .collect());
+            .collect();
+        tensor_grep_rs::backend_ast::refresh_filtered_expected_sha256(edits, &mut filtered)?;
+        return Ok(filtered);
     }
 
     Ok(edits.to_vec())

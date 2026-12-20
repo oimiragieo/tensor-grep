@@ -129,6 +129,7 @@ fn test_rewrite_source_with_edits_refuses_original_text_mismatch_even_without_di
             file: a_path.clone(),
             planned_mtime_ns,
             planned_file_sha256: None,
+            expected_file_sha256: None,
             line: 1,
             byte_range: 4..9,
             original_text: "foo()".to_string(),
@@ -241,6 +242,7 @@ fn test_verify_rewrite_edits_preserves_offset_delta_after_out_of_bounds_or_misma
                 file: a_path.clone(),
                 planned_mtime_ns,
                 planned_file_sha256: None,
+                expected_file_sha256: None,
                 line: 1,
                 byte_range: 0..100,
                 original_text: "x".repeat(100),
@@ -253,6 +255,7 @@ fn test_verify_rewrite_edits_preserves_offset_delta_after_out_of_bounds_or_misma
                 file: a_path.clone(),
                 planned_mtime_ns,
                 planned_file_sha256: None,
+                expected_file_sha256: None,
                 line: 2,
                 byte_range: 75..76,
                 original_text: "y".to_string(),
@@ -265,6 +268,7 @@ fn test_verify_rewrite_edits_preserves_offset_delta_after_out_of_bounds_or_misma
                 file: a_path.clone(),
                 planned_mtime_ns,
                 planned_file_sha256: None,
+                expected_file_sha256: None,
                 line: 3,
                 byte_range: 76..78,
                 original_text: "zz".to_string(),
@@ -649,6 +653,7 @@ fn test_apply_rewrites_refuses_aliased_paths_to_same_physical_file() {
                 file: alias_path,
                 planned_mtime_ns,
                 planned_file_sha256: None,
+                expected_file_sha256: None,
                 line: 1,
                 byte_range: 4..9,
                 original_text: "foo()".to_string(),
@@ -660,6 +665,7 @@ fn test_apply_rewrites_refuses_aliased_paths_to_same_physical_file() {
                 file: abs_path.clone(),
                 planned_mtime_ns,
                 planned_file_sha256: None,
+                expected_file_sha256: None,
                 line: 2,
                 byte_range: 14..19,
                 original_text: "foo()".to_string(),
@@ -769,4 +775,52 @@ fn test_tg_run_rejects_lone_existing_path_without_pattern() {
     );
     assert_eq!(fs::read_to_string(&existing).unwrap(), "existing()\n");
     assert_eq!(fs::read_to_string(&other).unwrap(), "other()\n");
+}
+
+#[test]
+fn test_verify_rewrite_rejects_unapplied_shortening_and_passes_after_apply() {
+    let dir = tempdir().unwrap();
+    let file_path = dir.path().join("shorten.py");
+    fs::write(&file_path, "foo()").unwrap();
+
+    let backend = AstBackend::new();
+    let plan = backend
+        .plan_rewrites("foo()", "foo", "python", file_path.to_str().unwrap())
+        .unwrap();
+    assert_eq!(plan.total_edits, 1);
+
+    let before = plan.verify(&backend).unwrap();
+    assert_eq!(before.verified, 0);
+    assert_eq!(before.mismatches.len(), 1);
+
+    AstBackend::apply_rewrites(&plan).unwrap();
+    assert_eq!(fs::read_to_string(&file_path).unwrap(), "foo");
+
+    let after = plan.verify(&backend).unwrap();
+    assert_eq!(after.verified, 1);
+    assert!(after.mismatches.is_empty());
+}
+
+#[test]
+fn test_verify_rewrite_rejects_unapplied_deletion_and_passes_after_apply() {
+    let dir = tempdir().unwrap();
+    let file_path = dir.path().join("delete.py");
+    fs::write(&file_path, "foo()").unwrap();
+
+    let backend = AstBackend::new();
+    let plan = backend
+        .plan_rewrites("foo()", "", "python", file_path.to_str().unwrap())
+        .unwrap();
+    assert_eq!(plan.total_edits, 1);
+
+    let before = plan.verify(&backend).unwrap();
+    assert_eq!(before.verified, 0);
+    assert_eq!(before.mismatches.len(), 1);
+
+    AstBackend::apply_rewrites(&plan).unwrap();
+    assert_eq!(fs::read_to_string(&file_path).unwrap(), "");
+
+    let after = plan.verify(&backend).unwrap();
+    assert_eq!(after.verified, 1);
+    assert!(after.mismatches.is_empty());
 }

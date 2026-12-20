@@ -195,6 +195,70 @@ where
     }
 }
 
+pub(super) fn populate_expected_file_sha256(
+    edits: &mut [RewriteEdit],
+    original_sources: &HashMap<PathBuf, String>,
+) -> Result<()> {
+    let mut file_indices: BTreeMap<PathBuf, Vec<usize>> = BTreeMap::new();
+    for (idx, edit) in edits.iter().enumerate() {
+        file_indices.entry(edit.file.clone()).or_default().push(idx);
+    }
+    for (file, indices) in file_indices {
+        let Some(original) = original_sources.get(&file) else {
+            continue;
+        };
+        let file_edits: Vec<&RewriteEdit> = indices.iter().map(|&idx| &edits[idx]).collect();
+        let expected = rewrite_source_with_edits(&file, original, &file_edits)?;
+        let digest = sha256_hex(expected.as_bytes());
+        for idx in indices {
+            edits[idx].expected_file_sha256 = Some(digest.clone());
+        }
+    }
+    Ok(())
+}
+
+pub fn refresh_expected_file_sha256(
+    edits: &mut [RewriteEdit],
+    files: &std::collections::BTreeSet<PathBuf>,
+) -> Result<()> {
+    let mut original_sources = HashMap::with_capacity(files.len());
+    for file in files {
+        let content = crate::safe_write::read_utf8_regular_file(file, MAX_REWRITE_FILE_BYTES)
+            .with_context(|| format!("failed to read {}", file.display()))?;
+        original_sources.insert(file.clone(), content);
+    }
+    populate_expected_file_sha256(edits, &original_sources)
+}
+
+pub fn refresh_filtered_expected_sha256(
+    original: &[RewriteEdit],
+    filtered: &mut [RewriteEdit],
+) -> Result<()> {
+    let mut original_counts: std::collections::BTreeMap<&std::path::Path, usize> =
+        std::collections::BTreeMap::new();
+    for edit in original {
+        *original_counts.entry(edit.file.as_path()).or_default() += 1;
+    }
+    let mut filtered_counts: std::collections::BTreeMap<&std::path::Path, usize> =
+        std::collections::BTreeMap::new();
+    for edit in filtered.iter() {
+        *filtered_counts.entry(edit.file.as_path()).or_default() += 1;
+    }
+    let affected: std::collections::BTreeSet<PathBuf> = filtered
+        .iter()
+        .filter(|edit| {
+            edit.expected_file_sha256.is_some()
+                && filtered_counts.get(edit.file.as_path())
+                    != original_counts.get(edit.file.as_path())
+        })
+        .map(|edit| edit.file.clone())
+        .collect();
+    if affected.is_empty() {
+        return Ok(());
+    }
+    refresh_expected_file_sha256(filtered, &affected)
+}
+
 pub(super) fn verify_rewrite_edits(edits: &[RewriteEdit]) -> Result<VerifyResult> {
     let mut mismatches = Vec::new();
     let mut verified = 0usize;
@@ -204,9 +268,22 @@ pub(super) fn verify_rewrite_edits(edits: &[RewriteEdit]) -> Result<VerifyResult
             .with_context(|| format!("verify: failed to read {}", file.display()))?;
         let content_bytes = content.as_bytes();
 
+        let expected_sha256 = expected_file_sha256_for_file(file, &file_edits)?;
+        let actual_sha256 = expected_sha256.map(|_| sha256_hex(content_bytes));
+        if let (Some(expected_digest), Some(actual_digest)) =
+            (expected_sha256, actual_sha256.as_deref())
+        {
+            if actual_digest == expected_digest {
+                verified += file_edits.len();
+                continue;
+            }
+        }
+
+        let file_verified_start = verified;
+        let file_mismatch_start = mismatches.len();
         let mut byte_offset_delta: i128 = 0;
 
-        for edit in file_edits {
+        for edit in &file_edits {
             let signed_start = (edit.byte_range.start as i128).checked_add(byte_offset_delta);
             let adjusted_range = signed_start
                 .and_then(|start| usize::try_from(start).ok())
@@ -257,6 +334,25 @@ pub(super) fn verify_rewrite_edits(edits: &[RewriteEdit]) -> Result<VerifyResult
             let edit_delta: i128 =
                 (edit.replacement_text.len() as i128) - (edit.byte_range.len() as i128);
             byte_offset_delta = byte_offset_delta.saturating_add(edit_delta);
+        }
+
+        // Full-content digest mismatch with all slice checks passing (e.g. an unapplied
+        // shortening or deletion such as `foo()` -> `foo` or `foo()` -> ``).
+        if let (Some(expected_digest), Some(actual_digest)) =
+            (expected_sha256, actual_sha256.as_deref())
+        {
+            if mismatches.len() == file_mismatch_start {
+                verified = file_verified_start;
+                for edit in file_edits {
+                    mismatches.push(VerifyMismatch {
+                        edit_id: edit.id.clone(),
+                        file: edit.file.clone(),
+                        line: edit.line,
+                        expected: format!("sha256:{expected_digest}"),
+                        actual: format!("sha256:{actual_digest}"),
+                    });
+                }
+            }
         }
     }
 
@@ -333,27 +429,26 @@ pub(super) fn planned_mtime_ns_for_file(file: &Path, edits: &[&RewriteEdit]) -> 
     Ok(planned_mtime_ns)
 }
 
-pub(super) fn planned_file_sha256_for_file<'a>(
+fn consistent_optional_sha256<'a, F>(
     file: &Path,
+    label: &str,
     edits: &[&'a RewriteEdit],
-) -> Result<Option<&'a str>> {
+    get: F,
+) -> Result<Option<&'a str>>
+where
+    F: Fn(&'a RewriteEdit) -> Option<&'a str>,
+{
     let mut expected: Option<&'a str> = None;
     let mut saw_none = false;
     for edit in edits {
-        match edit.planned_file_sha256.as_deref() {
+        match get(edit) {
             Some(digest) => {
                 if saw_none {
-                    anyhow::bail!(
-                        "inconsistent planned file SHA-256 metadata for {}",
-                        file.display()
-                    );
+                    anyhow::bail!("inconsistent {label} metadata for {}", file.display());
                 }
                 match expected {
                     Some(first) if first != digest => {
-                        anyhow::bail!(
-                            "inconsistent planned file SHA-256 metadata for {}",
-                            file.display()
-                        );
+                        anyhow::bail!("inconsistent {label} metadata for {}", file.display());
                     }
                     None => expected = Some(digest),
                     Some(_) => {}
@@ -361,16 +456,31 @@ pub(super) fn planned_file_sha256_for_file<'a>(
             }
             None => {
                 if expected.is_some() {
-                    anyhow::bail!(
-                        "inconsistent planned file SHA-256 metadata for {}",
-                        file.display()
-                    );
+                    anyhow::bail!("inconsistent {label} metadata for {}", file.display());
                 }
                 saw_none = true;
             }
         }
     }
     Ok(expected)
+}
+
+pub(super) fn planned_file_sha256_for_file<'a>(
+    file: &Path,
+    edits: &[&'a RewriteEdit],
+) -> Result<Option<&'a str>> {
+    consistent_optional_sha256(file, "planned file SHA-256", edits, |edit| {
+        edit.planned_file_sha256.as_deref()
+    })
+}
+
+pub(super) fn expected_file_sha256_for_file<'a>(
+    file: &Path,
+    edits: &[&'a RewriteEdit],
+) -> Result<Option<&'a str>> {
+    consistent_optional_sha256(file, "expected file SHA-256", edits, |edit| {
+        edit.expected_file_sha256.as_deref()
+    })
 }
 
 #[cfg(test)]

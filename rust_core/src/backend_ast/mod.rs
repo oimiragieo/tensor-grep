@@ -155,6 +155,8 @@ pub struct RewriteEdit {
     pub planned_mtime_ns: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub planned_file_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_file_sha256: Option<String>,
     pub line: usize,
     pub byte_range: Range<usize>,
     pub original_text: String,
@@ -446,9 +448,15 @@ fn prepare_apply_file(
     } else {
         validate_no_overlaps(prepared.edits)
     };
+    let mut valid_edits = valid_edits;
     if !valid_edits.is_empty() {
         let file_edits: Vec<&RewriteEdit> = valid_edits.iter().collect();
-        let _ = rewrite_source_with_edits(&prepared.file, &prepared.original_source, &file_edits)?;
+        let rewritten =
+            rewrite_source_with_edits(&prepared.file, &prepared.original_source, &file_edits)?;
+        let expected_digest = sha256_hex(rewritten.as_bytes());
+        for edit in &mut valid_edits {
+            edit.expected_file_sha256 = Some(expected_digest.clone());
+        }
     }
     Ok(Some(PreparedApplyFile {
         file: prepared.file,
@@ -649,13 +657,16 @@ impl AstBackend {
             Path::new(path),
         )?;
         let mut edits = Vec::new();
+        let mut original_sources = HashMap::with_capacity(prepared_files.len());
         for prepared in prepared_files {
+            original_sources.insert(prepared.file, prepared.original_source);
             edits.extend(prepared.edits);
         }
 
         sort_rewrite_edits(&mut edits);
         assign_edit_ids(&mut edits);
-        let (valid_edits, rejected_overlaps) = validate_no_overlaps(edits);
+        let (mut valid_edits, rejected_overlaps) = validate_no_overlaps(edits);
+        populate_expected_file_sha256(&mut valid_edits, &original_sources)?;
 
         Ok(RewritePlan {
             version: 1,
@@ -685,13 +696,16 @@ impl AstBackend {
         let (total_files_scanned, prepared_files) =
             Self::collect_prepared_batch_rewrite_files(Path::new(path), &compiled_by_lang)?;
         let mut edits = Vec::new();
+        let mut original_sources = HashMap::with_capacity(prepared_files.len());
         for prepared in prepared_files {
+            original_sources.insert(prepared.file, prepared.original_source);
             edits.extend(prepared.edits);
         }
 
         sort_rewrite_edits(&mut edits);
         assign_edit_ids(&mut edits);
-        let (valid_edits, rejected_overlaps) = validate_batch_no_overlaps(edits);
+        let (mut valid_edits, rejected_overlaps) = validate_batch_no_overlaps(edits);
+        populate_expected_file_sha256(&mut valid_edits, &original_sources)?;
 
         Ok(BatchRewritePlan {
             version: 1,
@@ -954,6 +968,7 @@ impl AstBackend {
                     file: file_owned.clone(),
                     planned_mtime_ns,
                     planned_file_sha256: Some(planned_file_sha256.clone()),
+                    expected_file_sha256: None,
                     line: line_number_for_byte(ls, byte_range.start),
                     byte_range: (byte_range.start + bom_len)..(byte_range.end + bom_len),
                     original_text,
@@ -1020,6 +1035,7 @@ impl AstBackend {
                         file: file_owned.clone(),
                         planned_mtime_ns,
                         planned_file_sha256: Some(planned_file_sha256.clone()),
+                        expected_file_sha256: None,
                         line: line_number_for_byte(ls, byte_range.start),
                         byte_range: (byte_range.start + bom_len)..(byte_range.end + bom_len),
                         original_text,
@@ -1147,3 +1163,5 @@ pub use helpers::{
     AstSourceLoad,
 };
 use rewrite::*;
+#[doc(hidden)]
+pub use rewrite::{refresh_expected_file_sha256, refresh_filtered_expected_sha256};

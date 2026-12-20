@@ -1448,7 +1448,7 @@ use output::*;
 use walk::*;
 pub use walk::{
     effective_ignore_case, effective_ignore_case_many, native_search_pattern_compiles,
-    smart_case_pattern_is_case_insensitive,
+    smart_case_pattern_is_case_insensitive, smart_case_pattern_is_case_insensitive_for_mode,
 };
 
 #[cfg(test)]
