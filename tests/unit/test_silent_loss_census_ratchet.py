@@ -67,7 +67,15 @@ _FS_CALLS = frozenset(
 )  # fmt: skip
 
 # A handler that does any of these has DISCLOSED the loss, so it is not silent.
-_DISCLOSING_CALLS = frozenset({"record", "warning", "error", "exception", "critical"})
+# `_on_walk_error` is DirectoryScanner's disclosure hook (sets scan_truncated + unreadable_path_*).
+_DISCLOSING_CALLS = frozenset({
+    "record",
+    "warning",
+    "error",
+    "exception",
+    "critical",
+    "_on_walk_error",
+})
 
 # Methods that accumulate into a collection the loop will hand back to a caller.
 _ACCUMULATORS = frozenset({"append", "add", "update", "extend", "setdefault"})

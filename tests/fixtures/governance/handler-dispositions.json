@@ -1271,7 +1271,7 @@
   },
   {
     "module": "backends/ripgrep_backend.py",
-    "lineno": 211,
+    "lineno": 223,
     "enclosing_symbol": "supports_pcre2",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1281,7 +1281,7 @@
   },
   {
     "module": "backends/ripgrep_backend.py",
-    "lineno": 309,
+    "lineno": 372,
     "enclosing_symbol": "search",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1291,7 +1291,7 @@
   },
   {
     "module": "backends/ripgrep_backend.py",
-    "lineno": 599,
+    "lineno": 707,
     "enclosing_symbol": "_search_files_with_matches",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1301,7 +1301,7 @@
   },
   {
     "module": "backends/ripgrep_backend.py",
-    "lineno": 766,
+    "lineno": 884,
     "enclosing_symbol": "_search_counts",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",

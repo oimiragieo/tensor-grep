@@ -465,8 +465,9 @@ class RipgrepBackend(ComputeBackend):
         match_counts_by_file: dict[str, int] = {}
         total_matches = 0
 
-        # Track seen NDJSON records by file identity so overlapping operands (e.g. dir + dir/file)
-        # do not double-count matches while distinct hardlink names and occurrences stay intact.
+        # Track seen NDJSON records by file identity when multiple search operands may overlap
+        # (e.g. dir + dir/file) so duplicates are dropped while distinct hardlink names stay intact.
+        dedup_overlapping = isinstance(file_path, (list, tuple)) and len(file_path) > 1
         seen_records: set[tuple[Any, ...]] = set()
 
         # split on rg's NDJSON record delimiter (\n) — NOT str.splitlines(), which also
@@ -493,16 +494,17 @@ class RipgrepBackend(ComputeBackend):
                     decoded_path = _decode_rg_path_field(_path_obj)
                     path_str = decoded_path or (file_path if isinstance(file_path, str) else "")
 
-                    record_key = (
-                        _path_identity(path_str) if path_str else "",
-                        "match",
-                        line_number,
-                        data_match.get("absolute_offset"),
-                        text,
-                    )
-                    if record_key in seen_records:
-                        continue
-                    seen_records.add(record_key)
+                    if dedup_overlapping:
+                        record_key = (
+                            _path_identity(path_str) if path_str else "",
+                            "match",
+                            line_number,
+                            data_match.get("absolute_offset"),
+                            text,
+                        )
+                        if record_key in seen_records:
+                            continue
+                        seen_records.add(record_key)
 
                     # Stash rg's per-occurrence byte offsets (submatches[]) for --vimgrep/
                     # --column output shaping. Counting stays one-per-matching-line (below) so
@@ -548,16 +550,17 @@ class RipgrepBackend(ComputeBackend):
                     _path_obj = data_match.get("path", {})
                     decoded_path = _decode_rg_path_field(_path_obj)
                     path_str = decoded_path or (file_path if isinstance(file_path, str) else "")
-                    record_key = (
-                        _path_identity(path_str) if path_str else "",
-                        "context",
-                        line_number,
-                        data_match.get("absolute_offset"),
-                        text,
-                    )
-                    if record_key in seen_records:
-                        continue
-                    seen_records.add(record_key)
+                    if dedup_overlapping:
+                        record_key = (
+                            _path_identity(path_str) if path_str else "",
+                            "context",
+                            line_number,
+                            data_match.get("absolute_offset"),
+                            text,
+                        )
+                        if record_key in seen_records:
+                            continue
+                        seen_records.add(record_key)
                     if render is not None:
                         matches.extend(
                             render_json_record(

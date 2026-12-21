@@ -26,7 +26,10 @@ class TestH1StatsDisabledForInternalCollectors:
             captured_cmds.append(cmd)
             return subprocess.CompletedProcess(cmd, 1, b"", b"")
 
-        with patch("tensor_grep.backends.ripgrep_backend.run_subprocess", side_effect=fake_run):
+        with (
+            patch.object(backend, "_get_binary_name", return_value="rg"),
+            patch("tensor_grep.backends.ripgrep_backend.run_subprocess", side_effect=fake_run),
+        ):
             result = backend.search(
                 str(target),
                 "NO_MATCH",
@@ -49,7 +52,10 @@ class TestH1StatsDisabledForInternalCollectors:
             captured_cmds.append(cmd)
             return subprocess.CompletedProcess(cmd, 1, b"", b"")
 
-        with patch("tensor_grep.backends.ripgrep_backend.run_subprocess", side_effect=fake_run):
+        with (
+            patch.object(backend, "_get_binary_name", return_value="rg"),
+            patch("tensor_grep.backends.ripgrep_backend.run_subprocess", side_effect=fake_run),
+        ):
             result = backend.search(
                 str(target),
                 "NO_MATCH",
@@ -65,23 +71,25 @@ class TestH1StatsDisabledForInternalCollectors:
 class TestH2NoJsonDoesNotBreakInternalProtocol:
     def test_build_cmd_omits_no_json_in_json_mode(self) -> None:
         backend = RipgrepBackend()
-        cmd = backend._build_cmd(
-            file_path="a.txt",
-            pattern="needle",
-            config=SearchConfig(no_json=True),
-            json_mode=True,
-        )
+        with patch.object(backend, "_get_binary_name", return_value="rg"):
+            cmd = backend._build_cmd(
+                file_path="a.txt",
+                pattern="needle",
+                config=SearchConfig(no_json=True),
+                json_mode=True,
+            )
         assert "--json" in cmd
         assert "--no-json" not in cmd
 
     def test_build_cmd_forwards_no_json_in_passthrough_mode(self) -> None:
         backend = RipgrepBackend()
-        cmd = backend._build_cmd(
-            file_path="a.txt",
-            pattern="needle",
-            config=SearchConfig(no_json=True),
-            json_mode=False,
-        )
+        with patch.object(backend, "_get_binary_name", return_value="rg"):
+            cmd = backend._build_cmd(
+                file_path="a.txt",
+                pattern="needle",
+                config=SearchConfig(no_json=True),
+                json_mode=False,
+            )
         assert "--no-json" in cmd
 
 
