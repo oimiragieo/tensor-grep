@@ -561,11 +561,31 @@ class DirectoryScanner:
 
         return raw.decode("utf-8", errors="replace").splitlines()
 
+    def _compile_ignore_spec(self, patterns: list[str]) -> "GitIgnoreSpec":
+        import pathspec
+        from pathspec.patterns.gitignore.spec import GitIgnoreSpecPattern
+
+        case_insensitive = bool(
+            self.config.ignore_file_case_insensitive
+            and not self.config.no_ignore_file_case_insensitive
+        )
+        if not case_insensitive:
+            return pathspec.GitIgnoreSpec.from_lines(patterns)
+
+        compiled: list[GitIgnoreSpecPattern] = []
+        for raw_line in patterns:
+            pat = GitIgnoreSpecPattern(raw_line)
+            if pat.regex is not None:
+                pat = GitIgnoreSpecPattern(
+                    re.compile(pat.regex.pattern, pat.regex.flags | re.IGNORECASE),
+                    include=pat.include,
+                )
+            compiled.append(pat)
+        return pathspec.GitIgnoreSpec(compiled)
+
     def _load_ignore_spec(
         self, base_path: Path, *, is_root: bool = False
     ) -> "list[tuple[int, GitIgnoreSpec]]":
-        import pathspec
-
         specs: list[tuple[int, GitIgnoreSpec]] = []
         if not (
             self.config.no_ignore or self.config.no_ignore_files or self.config.unrestricted > 0
@@ -577,7 +597,7 @@ class DirectoryScanner:
                     continue
                 patterns = self._read_capped_ignore_lines(base_path / ignore_name)
                 if patterns is not None:
-                    specs.append((priority, pathspec.GitIgnoreSpec.from_lines(patterns)))
+                    specs.append((priority, self._compile_ignore_spec(patterns)))
 
         # Explicit --ignore-file entries apply once at the search root, survive --no-ignore/-u,
         # and take higher precedence than discovered ignore files (matching rg --ignore-file).
@@ -592,7 +612,7 @@ class DirectoryScanner:
                         OSError(errno.ENOENT, "ignore file could not be read", str(ignore_path))
                     )
                     continue
-                specs.append((base_priority + idx, pathspec.GitIgnoreSpec.from_lines(patterns)))
+                specs.append((base_priority + idx, self._compile_ignore_spec(patterns)))
         return specs
 
     @staticmethod
@@ -729,7 +749,7 @@ class DirectoryScanner:
         max_depth = self.config.max_depth
         base_depth = len(base_path.parts)
         include_hidden = bool(
-            self.config.hidden or (self.config.unrestricted >= 2 and not self.config.no_hidden)
+            (self.config.hidden or self.config.unrestricted >= 2) and not self.config.no_hidden
         )
         follow_symlinks = bool(self.config.follow and not self.config.no_follow)
         hidden_dir_globs, hidden_file_globs = (

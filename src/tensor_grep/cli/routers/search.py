@@ -86,6 +86,7 @@ from tensor_grep.cli.output_envelope import _cli_package_version, _path_has_hidd
 from tensor_grep.cli.prepare_service import _build_prepare_payload as _build_prepare_payload
 from tensor_grep.cli.routers.search_exec import _execute_search_command
 from tensor_grep.cli.routers.search_helpers import (
+    _PLAIN_JSON_INCOMPATIBLE_RENDER_FLAGS,
     _generate_shell_completion_script,
     _parse_gpu_device_ids_cli,
     _run_rg_compatible_info_action,
@@ -865,10 +866,26 @@ def search_command(
     raw_search_args = ctx.meta.get("search_raw_args")
     if raw_search_args is None:
         effective_invert = invert_match and not no_invert_match
+        effective_hidden = hidden and not no_hidden
+        effective_no_hidden = no_hidden and not effective_hidden
+        effective_ignore_file_ci = (
+            ignore_file_case_insensitive and not no_ignore_file_case_insensitive
+        )
+        effective_no_ignore_file_ci = (
+            no_ignore_file_case_insensitive and not effective_ignore_file_ci
+        )
     else:
         from tensor_grep.cli.bootstrap_search_guards import flag_present
 
         effective_invert = flag_present(raw_search_args, {"-v", "--invert-match"})
+        effective_hidden = flag_present(raw_search_args, {"-.", "--hidden"})
+        effective_no_hidden = (
+            flag_present(raw_search_args, {"--no-hidden"}) and not effective_hidden
+        )
+        effective_ignore_file_ci = flag_present(raw_search_args, {"--ignore-file-case-insensitive"})
+        effective_no_ignore_file_ci = flag_present(
+            raw_search_args, {"--no-ignore-file-case-insensitive"}
+        )
     config = SearchConfig(
         rank_bm25=rank,
         semantic_rank=semantic,
@@ -922,11 +939,11 @@ def search_command(
         glob=glob,
         glob_case_insensitive=glob_case_insensitive,
         no_glob_case_insensitive=no_glob_case_insensitive,
-        hidden=hidden,
+        hidden=effective_hidden,
         iglob=iglob,
         ignore_file=ignore_file,
-        ignore_file_case_insensitive=ignore_file_case_insensitive,
-        no_ignore_file_case_insensitive=no_ignore_file_case_insensitive,
+        ignore_file_case_insensitive=effective_ignore_file_ci,
+        no_ignore_file_case_insensitive=effective_no_ignore_file_ci,
         max_depth=max_depth,
         max_filesize=max_filesize,
         ignore=ignore,
@@ -945,7 +962,7 @@ def search_command(
         no_ignore_vcs=no_ignore_vcs,
         no_require_git=no_require_git,
         require_git=require_git,
-        no_hidden=no_hidden,
+        no_hidden=effective_no_hidden,
         one_file_system=one_file_system,
         no_one_file_system=no_one_file_system,
         file_type=type,
@@ -1146,30 +1163,35 @@ def search_command(
         )
         raise typer.Exit(2)
 
+    structured_json = bool(json or format_type == "json")
     explicit_rg_format = _citations.validate_search_citation_from_locals(locals())
-    # C3: plain `--json` emits one aggregate object and cannot render ripgrep's
-    # text-shaping flags. Honoring them is impossible and silently dropping them is a
+    # C3: plain `--json` (or `--format json`) emits one aggregate object and cannot render
+    # ripgrep's text-shaping flags. Honoring them is impossible and silently dropping them is a
     # footgun that also lets the front-door launcher spawn an undrained text-render
     # child (-> deadlock). Fail fast and deterministically before any child is spawned.
-    if json and not explicit_rg_format:
-        # Detect from PARSED typer params (not sys.argv): reading sys.argv mis-fires when
-        # the typer app is invoked in-process (e.g. CliRunner under pytest, whose argv
-        # carries -p/--pretty-looking flags). The ambiguous-default flags (--heading and
-        # the separators) are caught for the real CLI by the bootstrap launcher guard
-        # (_json_aggregate_blocks_passthrough), so the secondary net here only needs the
-        # unambiguously-set render flags (audit C3).
-        incompatible_render_flags = [
-            spelling
-            for present, spelling in (
-                (passthru, "--passthru"),
-                (trim, "--trim"),
-                (byte_offset, "-b"),
-                (max_columns is not None, "-M"),
-                (max_columns_preview, "--max-columns-preview"),
-                (pretty, "-p"),
-            )
-            if present
-        ]
+    if structured_json and not explicit_rg_format:
+        if raw_search_args is not None:
+            from tensor_grep.cli.bootstrap_search_guards import flag_present
+
+            incompatible_render_flags = [
+                group[0]
+                for group in _PLAIN_JSON_INCOMPATIBLE_RENDER_FLAGS
+                if flag_present(raw_search_args, set(group))
+            ]
+        else:
+            # Fallback when invoked directly without Typer's raw-arg capture.
+            incompatible_render_flags = [
+                spelling
+                for present, spelling in (
+                    (passthru, "--passthru"),
+                    (trim, "--trim"),
+                    (byte_offset, "-b"),
+                    (max_columns is not None, "-M"),
+                    (max_columns_preview, "--max-columns-preview"),
+                    (pretty, "-p"),
+                )
+                if present
+            ]
         if incompatible_render_flags:
             flag_list = ", ".join(incompatible_render_flags)
             _exit_search_error(
@@ -1264,7 +1286,6 @@ def search_command(
     # -l` must still refuse rather than drop the ndjson contract (codex round-3 finding). Plain
     # `-l`/`--files-with-matches` WITHOUT --json/--ndjson keeps working (it
     # routes to rg passthrough below; pinned by test_cli_modes.py::test_files_with_matches_*).
-    structured_json = bool(json or format_type == "json")
     if (
         (structured_json or ndjson)
         and not (structured_json and explicit_rg_format and not ndjson)

@@ -135,6 +135,7 @@ _PARSED_SITES = {
     "engine_selects_pcre2",
     "effective_rg_follow",
     "explicit_rg_format",
+    "explicit_json_format",
     "strip_noop_rg_format",
 }
 _V_SITES = {

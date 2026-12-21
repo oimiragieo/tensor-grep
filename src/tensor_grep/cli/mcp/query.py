@@ -1235,6 +1235,7 @@ def _tg_query_dispatch(
             path=path,
             structured_json=structured_json,
             max_repo_files=max_repo_files,
+            citations=citations,
         )
     if action == "find":
         query_text = query if query is not None else pattern
@@ -1434,7 +1435,7 @@ def tg_query(
                 except json.JSONDecodeError:
                     results_by_root[root] = single_text
 
-            if citations and action in {"text", "search", "find"}:
+            if citations and action in {"text", "search", "find", "ast"}:
                 from tensor_grep.cli.citations import serialize_workspace_citations
 
                 return serialize_workspace_citations(

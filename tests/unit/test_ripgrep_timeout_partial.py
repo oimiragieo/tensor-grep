@@ -47,7 +47,7 @@ def test_search_files_with_matches_recovers_partial_list_on_timeout(
     monkeypatch, tmp_path: Path
 ) -> None:
     def _timeout(cmd, **kwargs):  # type: ignore[no-untyped-def]
-        raise subprocess.TimeoutExpired(cmd, timeout=1, output="src/a.py\nsrc/b.py\n")
+        raise subprocess.TimeoutExpired(cmd, timeout=1, output="src/a.py\x00src/b.py\x00")
 
     monkeypatch.setattr(rb, "run_subprocess", _timeout)
     result = RipgrepBackend()._search_files_with_matches(str(tmp_path), "x", SearchConfig())
