@@ -429,7 +429,10 @@ def _execute_search_command(
         sys.exit(exit_code)
 
     empty_pattern_file_short_circuit = False
-    if backend.__class__.__name__ != "RipgrepBackend" and multi_pattern_source:
+    stdin_pattern_file = bool(file and "-" in file)
+    if multi_pattern_source and (
+        backend.__class__.__name__ != "RipgrepBackend" or stdin_pattern_file
+    ):
         raw_patterns = list(regexp_patterns) if len(regexp_patterns) > 1 else file_sourced_patterns
         if not raw_patterns:
             # An empty `-f` pattern file has zero patterns (unlike a blank line `""`) and
@@ -445,8 +448,9 @@ def _execute_search_command(
                     fixed_strings=False,
                     invert_match=True,
                     no_invert_match=False,
+                    file_patterns=None if stdin_pattern_file else config.file_patterns,
                 )
-        else:
+        elif backend.__class__.__name__ != "RipgrepBackend":
             if config.fixed_strings:
                 # Resolve literal case semantics via case_semantics before escaping into an
                 # alternation introduces `\` (which would trigger smart_case_needs_rg later).
@@ -459,6 +463,14 @@ def _execute_search_command(
                 )
             pattern = _combine_multi_patterns(raw_patterns, fixed_strings=config.fixed_strings)
             config = dataclasses.replace(config, query_pattern=pattern, fixed_strings=False)
+        else:
+            # Preserve exact stdin patterns already consumed by _read_patterns_from_file_list
+            # instead of letting RipgrepBackend re-read an exhausted stdin pipe.
+            config = dataclasses.replace(
+                config,
+                file_patterns=None,
+                regexp=list(raw_patterns),
+            )
 
     # F6: at this point neither native delegation, the rg-passthrough fast path, nor the
     # stats-passthrough branch just above is handling this query for real -- the ONLY

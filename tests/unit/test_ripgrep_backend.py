@@ -991,7 +991,7 @@ def test_search_should_parse_files_with_matches_without_json():
     mock_result = MagicMock()
     mock_result.returncode = 0
     mock_result.stderr = ""
-    mock_result.stdout = "a.log\nb.log\n"
+    mock_result.stdout = "a.log\0b.log\0"
 
     with (
         patch.object(backend, "_get_binary_name", return_value="rg"),
@@ -1213,7 +1213,7 @@ def test_ripgrep_execution_paths_classify_exit_codes_and_signals(
         )
     elif method == "files_with_matches":
         config = SearchConfig(files_with_matches=True)
-        stdout = b"a.log\n" if has_stdout else b""
+        stdout = b"a.log\0" if has_stdout else b""
     else:
         config = SearchConfig(count=True)
         stdout = b"a.log\x002\n" if has_stdout else b""

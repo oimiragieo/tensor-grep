@@ -82,6 +82,7 @@ def validate_search_citation_modes(
     trace: bool = False,
     count: bool = False,
     count_matches: bool = False,
+    null_data: bool = False,
 ) -> None:
     if citations and (ndjson or explicit_rg_format):
         typer.echo("--citations cannot be combined with --ndjson or --format rg", err=True)
@@ -97,6 +98,7 @@ def validate_search_citation_modes(
             (trace, "--trace"),
             (count, "--count"),
             (count_matches, "--count-matches"),
+            (null_data, "--null-data"),
         )
         if present
     ]
@@ -118,6 +120,7 @@ def validate_search_citation_cli(
     trace: bool = False,
     count: bool = False,
     count_matches: bool = False,
+    null_data: bool = False,
 ) -> bool:
     """Return whether an explicit ``--format rg`` was requested (for downstream search routing)."""
     explicit_rg_format = _explicit_rg_format_requested(format_value=format_type)
@@ -133,6 +136,7 @@ def validate_search_citation_cli(
         trace=trace,
         count=count,
         count_matches=count_matches,
+        null_data=null_data,
     )
     return explicit_rg_format
 
@@ -151,6 +155,7 @@ def validate_search_citation_from_locals(scope: dict[str, Any]) -> bool:
         trace=bool(scope.get("trace")),
         count=bool(scope.get("count")),
         count_matches=bool(scope.get("count_matches")),
+        null_data=bool(scope.get("null_data")),
     )
 
 

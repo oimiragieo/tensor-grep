@@ -342,7 +342,14 @@ def _read_patterns_from_file_list(file_paths: list[str], *, json_mode: bool) -> 
     patterns: list[str] = []
     for file_path in file_paths:
         try:
-            content = Path(file_path).read_bytes().decode("utf-8")
+            if file_path == "-":
+                stdin_buffer = getattr(sys.stdin, "buffer", None)
+                if stdin_buffer is not None:
+                    content = stdin_buffer.read().decode("utf-8")
+                else:
+                    content = sys.stdin.read()
+            else:
+                content = Path(file_path).read_bytes().decode("utf-8")
         except (OSError, UnicodeDecodeError) as exc:
             _exit_search_error(
                 "pattern_file_error",

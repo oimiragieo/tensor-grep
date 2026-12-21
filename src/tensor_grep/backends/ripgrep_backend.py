@@ -627,7 +627,13 @@ class RipgrepBackend(ComputeBackend):
         routing_reason = (
             "rg_files_without_match" if config.files_without_match else "rg_files_with_matches"
         )
-        list_config = dataclasses.replace(config, stats=False)
+        list_config = dataclasses.replace(
+            config,
+            color="never",
+            path_separator=None,
+            null=True,
+            stats=False,
+        )
         cmd = self._build_cmd(
             file_path=file_path, pattern=pattern, config=list_config, json_mode=False
         )
@@ -640,7 +646,7 @@ class RipgrepBackend(ComputeBackend):
                 stdin=None if _has_stdin_operand(file_path) else subprocess.DEVNULL,
                 timeout_seconds=configured_ripgrep_timeout_seconds(),
             )
-            separator = b"\0" if config.null else b"\n"
+            separator = b"\0"
             stdout = result.stdout
             if isinstance(stdout, bytes):
                 raw_paths = [os.fsdecode(path) for path in stdout.split(separator) if path]
@@ -678,7 +684,7 @@ class RipgrepBackend(ComputeBackend):
             # hard-erroring, mirroring search()'s TimeoutExpired handling. Fail-graceful, not
             # fail-crash: a `tg search -l` on a huge tree returns partial + result_incomplete.
             partial_stdout = e.stdout or b""
-            separator = b"\0" if config.null else b"\n"
+            separator = b"\0"
             if isinstance(partial_stdout, bytes):
                 # Only complete delimiter-terminated names are usable after timeout. The
                 # trailing fragment may be a truncated path, not a complete rg record.
@@ -728,6 +734,7 @@ class RipgrepBackend(ComputeBackend):
         path so a timed-out count still tallies whatever rg had flushed."""
         raw_stdout = os.fsencode(stdout)
         newline, nul, colon = b"\n", b"\0", b":"
+        record_delim = nul if config.null_data else newline
         multi_file = (
             (isinstance(file_path, (list, tuple)) and len(file_path) > 1)
             or (isinstance(file_path, str) and Path(file_path).is_dir())
@@ -739,8 +746,9 @@ class RipgrepBackend(ComputeBackend):
         )
         path_prefixed = (multi_file or config.with_filename) and not config.no_filename
         if config.null and path_prefixed:
-            # In --null mode rg emits `path NUL count LF`; filenames may contain
-            # whitespace and CR/LF, so only the count field may be stripped/split.
+            # In --null mode rg emits `path NUL count LF` (or `path NUL count NUL` under
+            # --null-data); filenames may contain whitespace and CR/LF, so only the count field
+            # may be stripped/split.
             lines: list[bytes] = []
             remaining = raw_stdout
             while remaining:
@@ -749,7 +757,7 @@ class RipgrepBackend(ComputeBackend):
                     break
                 path_record = remaining[:separator]
                 count_start = separator + 1
-                record_end = remaining.find(newline, count_start)
+                record_end = remaining.find(record_delim, count_start)
                 if record_end < 0:
                     if complete_records_only:
                         break
@@ -761,12 +769,12 @@ class RipgrepBackend(ComputeBackend):
                 if count_record.strip():
                     lines.append(path_record + nul + count_record.strip())
         else:
-            # Without --null, newline is rg's path/count framing and a filename
+            # Without --null, record_delim is rg's path/count framing and a filename
             # containing LF cannot be represented unambiguously by this format.
             if complete_records_only:
-                final_delimiter = raw_stdout.rfind(newline)
+                final_delimiter = raw_stdout.rfind(record_delim)
                 raw_stdout = raw_stdout[:final_delimiter] if final_delimiter >= 0 else b""
-            lines = [line for line in raw_stdout.split(newline) if line.strip()]
+            lines = [line for line in raw_stdout.split(record_delim) if line.strip()]
         single_file_target: str | None = None
         if isinstance(file_path, str) and not Path(file_path).is_dir():
             single_file_target = file_path

@@ -40,6 +40,7 @@ _NEGATED_BY = {
     "--pcre2": "--no-pcre2",
     "-.": "--no-hidden",
     "--hidden": "--no-hidden",
+    "--ignore-file-case-insensitive": "--no-ignore-file-case-insensitive",
     "-v": "--no-invert-match",
     "--invert-match": "--no-invert-match",
 }

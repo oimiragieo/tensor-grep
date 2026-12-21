@@ -105,6 +105,7 @@ def tg_ast_search(
     path: str = ".",
     structured_json: bool = True,
     max_repo_files: int = _DEFAULT_MCP_REPO_SCAN_LIMIT,
+    citations: bool = False,
 ) -> str:
     """
     Search source code structurally using the ast-grep/tree-sitter backend.
@@ -367,9 +368,6 @@ def tg_ast_search(
                 ),
                 selected_backend_reason=getattr(pipeline, "selected_backend_reason", "unknown"),
             )
-            all_results = _mcp_snapshot.remap_search_result_paths(all_results, snapshot_path_map)
-            _finalize_aggregate_result(all_results)
-
             if all_results.total_matches == 0:
                 # E-03: ast-grep exits 0 with `[]` for a malformed pattern; ask it ONLY on zero
                 # matches (a warned pattern that still matches is returned normally).
@@ -380,6 +378,23 @@ def tg_ast_search(
                     return _ast_error_result(
                         "invalid_input", message, pattern, lang, path, structured_json
                     )
+
+            if citations:
+                from tensor_grep.cli.citations import result_citations_json
+                from tensor_grep.cli.mcp_snapshot_support import remap_mcp_snapshot_citations
+
+                citation_result = result_citations_json(
+                    all_results,
+                    str(snapshot.scan_path),
+                    scan_limit=scan_limit_payload,
+                )
+                return json.dumps(
+                    remap_mcp_snapshot_citations(json.loads(citation_result), snapshot),
+                    indent=2,
+                )
+
+            all_results = _mcp_snapshot.remap_search_result_paths(all_results, snapshot_path_map)
+            _finalize_aggregate_result(all_results)
 
             if all_results.is_empty:
                 if structured_json:
