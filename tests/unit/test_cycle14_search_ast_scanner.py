@@ -197,6 +197,7 @@ def test_files_mode_rejects_structured_json_and_ndjson(tmp_path: Path) -> None:
             ["search", "--files", "--json", str(tmp_path)],
             ["search", "--files", "--ndjson", str(tmp_path)],
             ["search", "--files", "--format", "json", str(tmp_path)],
+            ["search", "--format", "rg", "--json", "--files", str(tmp_path)],
         ):
             result = runner.invoke(app, args)
             assert result.exit_code == 2, args
@@ -263,3 +264,97 @@ def test_directory_scanner_respects_no_glob_case_insensitive(tmp_path: Path) -> 
     )
     cs_names = {Path(p).name for p in cs_scanner.walk(str(tmp_path))}
     assert cs_names == {"lower.py", ".env"}
+
+
+def test_files_without_match_fails_closed_on_timeout_plus_unreadable_path(tmp_path: Path) -> None:
+    f1 = tmp_path / "a.py"
+    f1.write_text("needle\n", encoding="utf-8")
+    f2 = tmp_path / "b.py"
+    f2.write_text("other\n", encoding="utf-8")
+
+    class _FakeTimeoutPipeline:
+        selected_backend_name = "CPUBackend"
+        selected_backend_reason = "test"
+        selected_gpu_device_ids = ()
+        selected_gpu_chunk_plan_mb = ()
+        fallback_reason = None
+
+        def get_backend(self):
+            class _FakeBackend:
+                def search(self, _path, _pattern, config=None):
+                    return SearchResult(
+                        matches=[],
+                        total_files=0,
+                        total_matches=0,
+                        result_incomplete=True,
+                        incomplete_reason="search exceeded configured timeout",
+                        incomplete_reason_class="timeout",
+                    )
+
+            return _FakeBackend()
+
+    def _collect_with_unreadable(scanner, _paths):
+        scanner.scan_truncated = True
+        scanner.scan_truncation_cause = "unreadable_path"
+        scanner.unreadable_path_count = 1
+        scanner.unreadable_path_sample = [str(tmp_path / "secret")]
+        return [str(f1), str(f2)], {str(f1), str(f2)}
+
+    runner = CliRunner()
+    with (
+        patch("tensor_grep.core.pipeline.Pipeline", return_value=_FakeTimeoutPipeline()),
+        patch(
+            "tensor_grep.cli.main.resolve_native_tg_binary",
+            return_value=None,
+        ),
+        patch(
+            "tensor_grep.backends.ripgrep_backend.RipgrepBackend.is_available",
+            return_value=False,
+        ),
+        patch(
+            "tensor_grep.cli.routers.search_exec._collect_candidate_files",
+            side_effect=_collect_with_unreadable,
+        ),
+    ):
+        result = runner.invoke(app, ["search", "--files-without-match", "needle", str(tmp_path)])
+
+    assert result.exit_code == 2
+    assert result.stdout == ""
+
+
+def test_ast_scan_configured_project_propagates_scanner_truncation(tmp_path: Path, capsys) -> None:
+    rules_dir = tmp_path / "rules"
+    rules_dir.mkdir()
+    (rules_dir / "find-foo.yml").write_text(
+        "id: find-foo\nlanguage: python\nrule:\n  pattern: foo()\n",
+        encoding="utf-8",
+    )
+    py_file = tmp_path / "a.py"
+    py_file.write_text("foo()\n", encoding="utf-8")
+    cfg_path = tmp_path / "sgconfig.yml"
+    cfg_path.write_text("ruleDirs:\n  - rules\nlanguage: python\n", encoding="utf-8")
+
+    fake_backend = MagicMock()
+    fake_backend.search.return_value = SearchResult(matches=[], total_files=0, total_matches=0)
+
+    def _truncating_collect(scanner, _paths):
+        scanner.scan_truncated = True
+        scanner.scan_truncation_cause = "max-scan-entries"
+        return [str(py_file)], {str(py_file)}, set()
+
+    with (
+        patch.object(ast_workflows, "_select_ast_backend_for_rule", return_value=fake_backend),
+        patch(
+            "tensor_grep.cli.ast_workflow_rules._collect_candidate_files",
+            side_effect=_truncating_collect,
+        ),
+    ):
+        code = ast_workflows.scan_command(
+            config=str(cfg_path),
+            json_mode=True,
+        )
+
+    assert code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["partial"] is True
+    assert payload["total_matches"] == 1

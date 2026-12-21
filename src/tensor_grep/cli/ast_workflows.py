@@ -916,6 +916,9 @@ def scan_command(
             print(f"Error: {exc}", file=sys.stderr)
             return 1
 
+        scanner_incompleteness = cast(
+            tuple[str, str] | None, project_cfg.get("scanner_incompleteness")
+        )
         if not json_mode:
             print(
                 f"Scanning project using adaptive AST routing based on {project_cfg.get('config_path', config or 'sgconfig.yml')}..."

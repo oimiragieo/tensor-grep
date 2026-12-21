@@ -494,15 +494,15 @@ def _load_ast_project_data(
     # Load test data and track files
     test_data, _test_files_meta = _load_test_data_and_meta(project_cfg)
 
-    # File discovery (for scan)
     from tensor_grep.core.config import SearchConfig
-    from tensor_grep.io.directory_scanner import DirectoryScanner
+    from tensor_grep.io.directory_scanner import DirectoryScanner, format_scanner_incompleteness
 
-    cfg = SearchConfig(ast=True, ast_prefer_native=True, lang=cast(str, project_cfg["language"]))
-    scanner = DirectoryScanner(cfg)
+    scanner = DirectoryScanner(
+        SearchConfig(ast=True, ast_prefer_native=True, lang=cast(str, project_cfg["language"]))
+    )
     candidate_files, _, _ = _collect_candidate_files(scanner, [str(root_dir)])
-
-    # Precompute orchestration hints
+    if (inc := format_scanner_incompleteness(scanner)) is not None:
+        project_cfg["scanner_incompleteness"] = inc
     orchestration_hints = _precompute_orchestration_hints(project_cfg, rule_specs, test_data)
 
     # Note: Python no longer saves to the unified cache.

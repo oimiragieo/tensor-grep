@@ -544,6 +544,7 @@ def _execute_search_command(
     all_results.routing_gpu_chunk_plan_mb = selected_gpu_chunk_plan_mb
     all_results.fallback_reason = getattr(pipeline, "fallback_reason", None)
     search_start = time.perf_counter()
+    search_timed_out = False
     matched_file_paths: set[str] = set()
     matched_file_identities: set[str] = set()
     matched_file_paths_ordered: list[str] = []
@@ -581,6 +582,7 @@ def _execute_search_command(
             )
 
     def _merge_scanner_incompleteness() -> None:
+        nonlocal search_timed_out
         disclosure = format_scanner_incompleteness(scanner)
         if disclosure is None:
             return
@@ -594,6 +596,8 @@ def _execute_search_command(
             reason_class == "unreadable_path"
             and all_results.incomplete_reason_class != "unreadable_path"
         ):
+            if all_results.incomplete_reason_class == "timeout":
+                search_timed_out = True
             prior_reason = all_results.incomplete_reason
             all_results.incomplete_reason_class = "unreadable_path"
             all_results.incomplete_reason = (
@@ -989,7 +993,9 @@ def _execute_search_command(
         sys.exit(2 if exit_incomplete else 1)
 
     if files_without_match:
-        if all_results.result_incomplete and all_results.incomplete_reason_class == "timeout":
+        if all_results.result_incomplete and (
+            all_results.incomplete_reason_class == "timeout" or search_timed_out
+        ):
             _emit_stats()
             sys.exit(2)
         unmatched_candidates = {
