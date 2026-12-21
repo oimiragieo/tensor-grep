@@ -29,7 +29,7 @@ def _mock_rg_binary(monkeypatch):
 
 def test_search_counts_recovers_partial_tally_on_timeout(monkeypatch, tmp_path: Path) -> None:
     def _timeout(cmd, **kwargs):  # type: ignore[no-untyped-def]
-        raise subprocess.TimeoutExpired(cmd, timeout=1, output="src/a.py:3\nsrc/b.py:2\n")
+        raise subprocess.TimeoutExpired(cmd, timeout=1, output="src/a.py\x003\nsrc/b.py\x002\n")
 
     monkeypatch.setattr(rb, "run_subprocess", _timeout)
     result = RipgrepBackend()._search_counts(str(tmp_path), "x", SearchConfig())
@@ -121,7 +121,7 @@ def test_search_counts_timeout_with_no_flushed_output_is_empty_not_crash(
             ["one", "two"],
             b"one\0 2\ntwo\0 12",
         ),
-        (SearchConfig(count=True), ["one", "two"], b"one:2\ntwo:12"),
+        (SearchConfig(count=True), ["one", "two"], b"one\0 2\ntwo\0 12"),
     ],
 )
 def test_count_timeout_discards_unterminated_final_record(
