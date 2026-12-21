@@ -1401,14 +1401,15 @@ fn indexed_search_smart_case_matches_xfoo_for_regex_class_escape_only() {
         "expected --index -S '\\Sfoo' to match \\Sfoo, got {regex_texts:?}"
     );
 
-    // Regex -S 'Foo' must stay case-sensitive (misses XFOO and foo).
+    // Regex -S 'Foo' must stay case-sensitive (misses XFOO and foo) and exit 1 on zero matches.
     let out_upper = tg()
         .args(["search", "--index", "--json", "-S", "Foo", dir_arg])
         .output()
         .unwrap();
-    assert!(
-        out_upper.status.success(),
-        "stderr={}",
+    assert_eq!(
+        out_upper.status.code(),
+        Some(1),
+        "expected exit 1 on zero-match indexed JSON query; stderr={}",
         String::from_utf8_lossy(&out_upper.stderr)
     );
     let parsed_upper: serde_json::Value = serde_json::from_slice(&out_upper.stdout).unwrap();
@@ -1441,4 +1442,44 @@ fn indexed_search_smart_case_matches_xfoo_for_regex_class_escape_only() {
         vec![r"\Sfoo"],
         "expected --index -F -S '\\Sfoo' to stay case-sensitive"
     );
+}
+
+#[test]
+fn indexed_structured_search_exits_1_on_miss_and_0_on_hit() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("data.txt"), "present\n").unwrap();
+    let d = dir.path().to_str().unwrap();
+    let cases: &[(&[&str], i32, bool)] = &[
+        (&["--index", "--json", "absent", d], 1, false),
+        (&["--json", "absent", d], 1, false),
+        (&["--index", "--ndjson", "absent", d], 1, true),
+        (&["--index", "--json", "-c", "absent", d], 1, false),
+        (&["--index", "--json", "-F", "absent", d], 1, false),
+        (&["--index", "--json", "present", d], 0, false),
+        (&["--json", "present", d], 0, false),
+        (&["--index", "--ndjson", "present", d], 0, true),
+        (&["--index", "--json", "-c", "present", d], 0, false),
+        (&["--index", "--json", "-F", "present", d], 0, false),
+    ];
+    for (args, expected_exit, is_ndjson) in cases {
+        let out = tg().arg("search").args(*args).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(*expected_exit),
+            "args={args:?} stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: serde_json::Value = if *is_ndjson {
+            serde_json::from_str(String::from_utf8_lossy(&out.stdout).lines().last().unwrap())
+                .unwrap()
+        } else {
+            serde_json::from_slice(&out.stdout).unwrap()
+        };
+        assert_eq!(
+            parsed["total_matches"].as_u64().unwrap(),
+            if *expected_exit == 0 { 1 } else { 0 },
+            "args={args:?} payload={parsed}"
+        );
+    }
 }

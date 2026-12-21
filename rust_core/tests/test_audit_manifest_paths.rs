@@ -79,6 +79,61 @@ fn apply_audit_manifest_accepts_relative_and_absolute_paths() {
     assert_eq!(parsed["kind"], "rewrite-audit-manifest");
 }
 
+#[test]
+fn apply_verify_bare_filename_runs_validation_hooks_with_and_without_manifest() {
+    #[cfg(windows)]
+    let hook_cmd = "cmd.exe /d /c echo validated";
+    #[cfg(not(windows))]
+    let hook_cmd = "sh -c 'echo validated'";
+
+    for (hook_flag, manifest_arg) in [
+        ("--lint-cmd", None),
+        ("--test-cmd", None),
+        ("--lint-cmd", Some("audit.json")),
+        ("--test-cmd", Some("out/audit.json")),
+    ] {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("x.py");
+        fs::write(&file, "foo(3)\n").unwrap();
+
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_tg"));
+        cmd.current_dir(dir.path()).args([
+            "run",
+            "--lang",
+            "python",
+            "--pattern",
+            "foo($A)",
+            "--rewrite",
+            "bar($A)",
+            "--apply",
+            "--verify",
+            hook_flag,
+            hook_cmd,
+            "--json",
+        ]);
+        if let Some(manifest) = manifest_arg {
+            cmd.args(["--audit-manifest", manifest]);
+        }
+        cmd.arg("x.py");
+
+        let output = cmd.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "hook={hook_flag} manifest={manifest_arg:?} failed: stdout={stdout}\nstderr={stderr}"
+        );
+        let parsed: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(parsed["validation"]["success"], true, "payload={parsed}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "bar(3)\n");
+        if let Some(manifest) = manifest_arg {
+            let manifest_json: Value =
+                serde_json::from_slice(&fs::read(dir.path().join(manifest)).unwrap()).unwrap();
+            assert_eq!(manifest_json["kind"], "rewrite-audit-manifest");
+        }
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn apply_audit_manifest_refuses_relative_path_through_junction_windows() {

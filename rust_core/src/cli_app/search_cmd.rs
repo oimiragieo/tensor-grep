@@ -1205,9 +1205,11 @@ pub(crate) fn run_index_query(
     }
 
     let binary_match_files = (!binary_matches.is_empty()).then_some(binary_matches.len());
+    let has_matches = !matches.is_empty() || !binary_matches.is_empty();
+    let incomplete_paths = None;
 
     if args.json {
-        return emit_json_search_results(
+        emit_json_search_results(
             RoutingDecision::warm_index(),
             query,
             request.primary_path(),
@@ -1215,16 +1217,23 @@ pub(crate) fn run_index_query(
             matches,
             // Task 276: this route observed no walk of its own, so it cannot report a
             // count. `None` means "cannot report", NEVER "complete".
-            None,
+            incomplete_paths,
             request.path_was_implicit,
             binary_match_files,
             None,
             false,
-        );
+        )?;
+        if walk_was_incomplete(incomplete_paths) {
+            std::process::exit(2);
+        }
+        if !has_matches {
+            std::process::exit(1);
+        }
+        return Ok(());
     }
 
     if args.ndjson {
-        return emit_ndjson_search_results(
+        emit_ndjson_search_results(
             RoutingDecision::warm_index(),
             query,
             request.primary_path(),
@@ -1233,10 +1242,17 @@ pub(crate) fn run_index_query(
             matches,
             // Task 276: this route observed no walk of its own, so it cannot report a
             // count. `None` means "cannot report", NEVER "complete".
-            None,
+            incomplete_paths,
             request.path_was_implicit,
             binary_match_files,
-        );
+        )?;
+        if walk_was_incomplete(incomplete_paths) {
+            std::process::exit(2);
+        }
+        if !has_matches {
+            std::process::exit(1);
+        }
+        return Ok(());
     }
 
     let with_filename = Path::new(request.primary_path()).is_dir()

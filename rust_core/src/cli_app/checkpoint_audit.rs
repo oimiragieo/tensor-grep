@@ -966,13 +966,8 @@ pub(crate) fn validation_working_dir(path: &str) -> PathBuf {
     if path.is_dir() {
         return path.to_path_buf();
     }
-    if path.is_file() {
-        return path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."));
-    }
     path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."))
 }
