@@ -529,23 +529,100 @@ pub(crate) fn emit_gpu_native_json_results(
 }
 
 #[cfg(feature = "cuda")]
-fn gpu_native_plain_match_entries(stats: &GpuNativeSearchStats) -> Vec<SearchMatchJson> {
-    stats
-        .matches
+fn unique_gpu_native_matches<'a>(
+    matches: &'a [tensor_grep_rs::gpu_native::GpuNativeSearchMatch],
+) -> Vec<&'a tensor_grep_rs::gpu_native::GpuNativeSearchMatch> {
+    let mut seen = BTreeSet::<(&Path, usize, &[u8])>::new();
+    let mut unique = Vec::new();
+    for matched in matches {
+        if seen.insert((
+            matched.path.as_path(),
+            matched.line_number,
+            matched.raw.as_slice(),
+        )) {
+            unique.push(matched);
+        }
+    }
+    unique
+}
+
+#[cfg(feature = "cuda")]
+fn should_emit_gpu_native_with_filename(
+    path: &str,
+    unique: &[&tensor_grep_rs::gpu_native::GpuNativeSearchMatch],
+) -> bool {
+    unique
         .iter()
-        .map(|matched| SearchMatchJson {
-            file: matched.path.to_string_lossy().into_owned(),
-            line: matched.line_number,
-            text: None,
-            bytes: None,
-            raw: matched.raw.clone(),
-            range: None,
-            meta_variables: None,
-            pattern_id: (stats.pattern_count > 1).then_some(matched.pattern_id),
-            pattern_text: (stats.pattern_count > 1).then(|| matched.pattern_text.clone()),
-            kind: None,
-        })
-        .collect()
+        .map(|matched| matched.path.as_path())
+        .collect::<BTreeSet<_>>()
+        .len()
+        > 1
+        || Path::new(path).is_dir()
+}
+
+#[cfg(feature = "cuda")]
+fn write_gpu_native_plain_results(
+    path: &str,
+    stats: &GpuNativeSearchStats,
+    line_number: bool,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
+    let unique = unique_gpu_native_matches(&stats.matches);
+    let with_filename = should_emit_gpu_native_with_filename(path, &unique);
+    for matched in unique {
+        let display_file = matched.path.to_string_lossy();
+        let mut line = Vec::with_capacity(matched.raw.len() + display_file.len() + 32);
+        match (with_filename, line_number) {
+            (true, true) => {
+                write!(line, "{display_file}:{}:", matched.line_number)?;
+            }
+            (true, false) => {
+                write!(line, "{display_file}:")?;
+            }
+            (false, true) => {
+                write!(line, "{}:", matched.line_number)?;
+            }
+            (false, false) => {}
+        }
+        line.extend_from_slice(&matched.raw);
+        line.push(b'\n');
+        if let Err(err) = out.write_all(&line) {
+            if err.kind() == io::ErrorKind::BrokenPipe {
+                return Ok(());
+            }
+            return Err(err.into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+fn write_gpu_native_count_results(
+    path: &str,
+    stats: &GpuNativeSearchStats,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
+    let unique = unique_gpu_native_matches(&stats.matches);
+    let with_filename = should_emit_gpu_native_with_filename(path, &unique);
+    let mut counts = BTreeMap::<&Path, usize>::new();
+    for matched in unique {
+        *counts.entry(matched.path.as_path()).or_default() += 1;
+    }
+
+    let write_result = if with_filename {
+        counts
+            .into_iter()
+            .try_for_each(|(file, count)| writeln!(out, "{}:{count}", file.to_string_lossy()))
+    } else {
+        writeln!(out, "{}", counts.values().copied().next().unwrap_or(0))
+    };
+    if let Err(err) = write_result {
+        if err.kind() == io::ErrorKind::BrokenPipe {
+            return Ok(());
+        }
+        return Err(err.into());
+    }
+    Ok(())
 }
 
 #[cfg(feature = "cuda")]
@@ -553,12 +630,12 @@ pub(crate) fn emit_gpu_native_plain_results(
     params: &GpuSearchParams<'_>,
     stats: &GpuNativeSearchStats,
 ) -> anyhow::Result<()> {
-    // Task #131 F3: this used to call the now-removed `emit_plain_search_matches`, which
-    // hardcoded `line_number: true` regardless of `-N`/`--no-line-number` -- the double bug
-    // (`GpuSearchParams::line_number` was ALSO hardcoded at every construction site until this
-    // same fix). Thread the real, derived value through instead.
-    let matches = gpu_native_plain_match_entries(stats);
-    emit_plain_search_matches_with_line_number(params.path, &matches, params.line_number, false)
+    // Task #131 F3: thread the real, derived `params.line_number` value through instead of
+    // hardcoding `line_number: true`. Deduplicate and count by `&Path` so colliding lossy
+    // display strings on non-UTF-8 Unix filenames cannot merge matches or counts.
+    let stdout = io::stdout();
+    let mut stdout = stdout.lock();
+    write_gpu_native_plain_results(params.path, stats, params.line_number, &mut stdout)
 }
 
 #[cfg(feature = "cuda")]
@@ -566,8 +643,9 @@ pub(crate) fn emit_gpu_native_count_results(
     params: &GpuSearchParams<'_>,
     stats: &GpuNativeSearchStats,
 ) -> anyhow::Result<()> {
-    let matches = gpu_native_plain_match_entries(stats);
-    emit_count_search_matches(params.path, &matches, false, false)
+    let stdout = io::stdout();
+    let mut stdout = stdout.lock();
+    write_gpu_native_count_results(params.path, stats, &mut stdout)
 }
 
 #[cfg(feature = "cuda")]
@@ -1488,5 +1566,68 @@ mod tests {
             serde_json::json!([0])
         );
         assert_eq!(zero_summary["gpu_proof"], true);
+    }
+
+    #[cfg(all(feature = "cuda", unix))]
+    #[test]
+    fn gpu_native_plain_and_count_do_not_merge_colliding_non_utf8_unix_paths() {
+        use std::os::unix::ffi::OsStrExt;
+        use tensor_grep_rs::gpu_native::{CudaDeviceInfo, GpuNativeSearchMatch};
+
+        let path_a = PathBuf::from(OsStr::from_bytes(b"dir/\xfe.txt"));
+        let path_b = PathBuf::from(OsStr::from_bytes(b"dir/\xff.txt"));
+        assert_ne!(path_a, path_b);
+        assert_eq!(path_a.to_string_lossy(), path_b.to_string_lossy());
+
+        let stats = GpuNativeSearchStats {
+            searched_files: 2,
+            matched_files: 2,
+            total_matches: 2,
+            transfer_bytes: 16,
+            pattern_count: 1,
+            selected_device: CudaDeviceInfo {
+                device_id: 0,
+                name: "test".to_string(),
+                compute_capability: (8, 0),
+            },
+            selected_devices: Vec::new(),
+            device_stats: Vec::new(),
+            matches: vec![
+                GpuNativeSearchMatch {
+                    path: path_a,
+                    line_number: 1,
+                    raw: b"needle".to_vec(),
+                    pattern_id: 0,
+                    pattern_text: "needle".to_string(),
+                },
+                GpuNativeSearchMatch {
+                    path: path_b,
+                    line_number: 1,
+                    raw: b"needle".to_vec(),
+                    pattern_id: 0,
+                    pattern_text: "needle".to_string(),
+                },
+            ],
+            pipeline: GpuPipelineStats::default(),
+            walk_errors: 0,
+        };
+
+        let mut plain_buf = Vec::new();
+        write_gpu_native_plain_results("nonexistent-single-path", &stats, true, &mut plain_buf)
+            .expect("plain output must succeed");
+        let plain_out = String::from_utf8(plain_buf).expect("display output must be valid UTF-8");
+        let plain_lines: Vec<&str> = plain_out.lines().collect();
+        assert_eq!(plain_lines.len(), 2);
+        assert_eq!(plain_lines[0], "dir/\u{FFFD}.txt:1:needle");
+        assert_eq!(plain_lines[1], "dir/\u{FFFD}.txt:1:needle");
+
+        let mut count_buf = Vec::new();
+        write_gpu_native_count_results("nonexistent-single-path", &stats, &mut count_buf)
+            .expect("count output must succeed");
+        let count_out = String::from_utf8(count_buf).expect("display output must be valid UTF-8");
+        let count_lines: Vec<&str> = count_out.lines().collect();
+        assert_eq!(count_lines.len(), 2);
+        assert_eq!(count_lines[0], "dir/\u{FFFD}.txt:1");
+        assert_eq!(count_lines[1], "dir/\u{FFFD}.txt:1");
     }
 }

@@ -57,6 +57,26 @@ def compute_fingerprint(file_paths: list[str]) -> str:
     return digest.hexdigest()
 
 
+def _compute_content_digest(file_paths: list[str]) -> str:
+    """SHA-256 over sorted file paths, byte lengths, and file contents."""
+    digest = hashlib.sha256()
+    for path in sorted(file_paths):
+        digest.update(path.encode("utf-8", errors="replace"))
+        digest.update(b"\x00")
+        try:
+            file_digest = hashlib.sha256()
+            size = 0
+            with open(path, "rb") as handle:
+                while chunk := handle.read(65536):
+                    size += len(chunk)
+                    file_digest.update(chunk)
+            digest.update(f"{size}:".encode("ascii"))
+            digest.update(file_digest.digest())
+        except OSError:
+            digest.update(b"\x00missing")
+    return digest.hexdigest()
+
+
 def build_and_save(
     file_paths: list[str],
     index_dir: Path,
@@ -68,11 +88,13 @@ def build_and_save(
     if chunk_size <= 0:
         raise ValueError(f"chunk_size must be positive, got {chunk_size}")
     before_fingerprint = compute_fingerprint(file_paths)
+    before_content = _compute_content_digest(file_paths)
     chunks: list[Chunk] = []
     for path in file_paths:
         chunks.extend(chunk_file(path, chunk_size=chunk_size, overlap=overlap))
     after_fingerprint = compute_fingerprint(file_paths)
-    if after_fingerprint != before_fingerprint:
+    after_content = _compute_content_digest(file_paths)
+    if after_fingerprint != before_fingerprint or after_content != before_content:
         raise ValueError(
             "Source files changed during semantic index construction; "
             "refusing to publish stale chunks."

@@ -91,6 +91,31 @@ def test_semantic_index_build_rejects_mid_build_file_change(
     assert not (index_dir / "bm25_meta.json").exists()
 
 
+def test_semantic_index_build_rejects_mid_build_content_change_with_preserved_mtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src = tmp_path / "sample.py"
+    src.write_text("alpha = 1\n", encoding="utf-8")
+    preserved_ns = os.stat(src).st_mtime_ns
+    index_dir = tmp_path / "idx"
+    real_chunk_file = semantic_index.chunk_file
+
+    def _mutate_content_keep_mtime(path: str, *, chunk_size: int = 30, overlap: int = 5):
+        chunks = real_chunk_file(path, chunk_size=chunk_size, overlap=overlap)
+        target = Path(path)
+        target.write_text("gamma = 9\n", encoding="utf-8")
+        os.utime(target, ns=(preserved_ns, preserved_ns))
+        return chunks
+
+    monkeypatch.setattr(semantic_index, "chunk_file", _mutate_content_keep_mtime)
+
+    with pytest.raises(ValueError, match="changed during semantic index construction"):
+        semantic_index.build_and_save([str(src)], index_dir)
+
+    assert not (index_dir / "bm25_chunks.json").exists()
+    assert not (index_dir / "bm25_meta.json").exists()
+
+
 @pytest.mark.parametrize(
     ("exc", "expected"),
     [
