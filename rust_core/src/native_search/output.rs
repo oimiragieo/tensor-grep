@@ -362,13 +362,24 @@ pub(super) fn native_match_from_sink(
     }
 }
 
+/// Returns a lossless UTF-8 path string for structured JSON/NDJSON output, failing closed on
+/// non-UTF-8 paths so distinct Unix filenames can never collapse via `to_string_lossy()`.
+pub fn structured_output_path_str(path: &Path) -> Result<String> {
+    path.to_str().map(str::to_owned).ok_or_else(|| {
+        anyhow!(
+            "cannot represent non-UTF-8 path in structured JSON/NDJSON output: {}",
+            path.display()
+        )
+    })
+}
+
 pub(super) fn emit_json_matches(config: &NativeSearchConfig, stats: &SearchStats) -> Result<()> {
     let proof_fields = gpu_proof_fields(
         &config.requested_gpu_device_ids,
         config.routing_backend,
         config.sidecar_used,
     );
-    let mut match_counts_by_file: BTreeMap<String, usize> = BTreeMap::new();
+    let mut match_counts_by_raw_path: BTreeMap<&Path, usize> = BTreeMap::new();
     let mut seen_lines_by_file: std::collections::HashSet<(&Path, Option<u64>)> =
         std::collections::HashSet::new();
     for matched in &stats.matches {
@@ -381,8 +392,14 @@ pub(super) fn emit_json_matches(config: &NativeSearchConfig, stats: &SearchStats
         {
             continue;
         }
-        let path = matched.path.to_string_lossy().into_owned();
-        *match_counts_by_file.entry(path).or_insert(0) += 1;
+        *match_counts_by_raw_path
+            .entry(matched.path.as_path())
+            .or_insert(0) += 1;
+    }
+    let mut match_counts_by_file: BTreeMap<String, usize> = BTreeMap::new();
+    for (raw_path, count) in match_counts_by_raw_path {
+        let key = structured_output_path_str(raw_path)?;
+        match_counts_by_file.insert(key, count);
     }
     let matched_file_paths = match_counts_by_file.keys().cloned().collect::<Vec<_>>();
     let (path_was_defaulted, scope_note) = if config.read_stdin {
@@ -454,7 +471,7 @@ pub(super) fn append_ndjson_match_bytes(
     matched: &NativeSearchMatch,
 ) -> Result<()> {
     let line = native_match_line_number(matched)?;
-    let file = matched.path.to_string_lossy().into_owned();
+    let file = structured_output_path_str(&matched.path)?;
     let proof_fields = gpu_proof_fields(
         &config.requested_gpu_device_ids,
         config.routing_backend,
@@ -490,7 +507,7 @@ pub(super) fn append_ndjson_match_bytes(
 pub(super) fn native_match_to_json(matched: &NativeSearchMatch) -> Result<NativeJsonMatch> {
     let (text, bytes) = native_json_text_fields(&matched.raw);
     Ok(NativeJsonMatch {
-        file: matched.path.to_string_lossy().into_owned(),
+        file: structured_output_path_str(&matched.path)?,
         line: native_match_line_number(matched)?,
         text: text.map(str::to_string),
         bytes,
@@ -937,6 +954,62 @@ mod tests {
         assert!(
             buffer.lock().unwrap().is_empty(),
             "quiet mode must suppress binary match warning"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn structured_output_rejects_non_utf8_unix_paths_instead_of_collapsing() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let path_fe = PathBuf::from(OsStr::from_bytes(b"a\xfe.txt"));
+        let path_ff = PathBuf::from(OsStr::from_bytes(b"a\xff.txt"));
+        assert!(structured_output_path_str(&path_fe).is_err());
+        assert!(structured_output_path_str(&path_ff).is_err());
+
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let config = NativeSearchConfig {
+            pattern: "needle".to_string(),
+            json: true,
+            output_target: NativeOutputTarget::Buffer(Arc::clone(&buffer)),
+            ..NativeSearchConfig::default()
+        };
+        let stats = SearchStats {
+            matched_files: 2,
+            total_matches: 2,
+            matches: vec![
+                NativeSearchMatch {
+                    path: path_fe.clone(),
+                    line_number: Some(1),
+                    raw: b"needle".to_vec(),
+                    is_context: false,
+                    pre_replace_raw: None,
+                    match_span: None,
+                },
+                NativeSearchMatch {
+                    path: path_ff,
+                    line_number: Some(1),
+                    raw: b"needle".to_vec(),
+                    is_context: false,
+                    pre_replace_raw: None,
+                    match_span: None,
+                },
+            ],
+            ..SearchStats::default()
+        };
+        let err = emit_json_matches(&config, &stats)
+            .expect_err("non-UTF-8 Unix paths must fail closed in JSON output");
+        assert!(
+            err.to_string().contains("non-UTF-8"),
+            "unexpected error: {err}"
+        );
+        let ndjson_err =
+            append_ndjson_match_bytes(&mut Vec::new(), &config, ".", &stats.matches[0])
+                .expect_err("non-UTF-8 Unix path must fail closed in NDJSON output");
+        assert!(
+            ndjson_err.to_string().contains("non-UTF-8"),
+            "unexpected error: {ndjson_err}"
         );
     }
 }

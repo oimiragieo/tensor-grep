@@ -7,7 +7,7 @@ use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use std::sync::{Arc, Mutex};
 use tensor_grep_rs::native_search::{
     effective_ignore_case_many_for_mode, run_native_fixed_multi_pattern_search_with_stats,
-    NativeOutputTarget,
+    structured_output_path_str, NativeOutputTarget,
 };
 
 fn sort_and_deduplicate_line_matches(matches: &mut Vec<SearchMatchJson>, only_matching: bool) {
@@ -76,8 +76,8 @@ pub(super) fn collect_native_multi_pattern_matches(
                 .into_iter()
                 .map(|matched| {
                     let (text, bytes) = native_json_text_fields(&matched.raw);
-                    SearchMatchJson {
-                        file: matched.path.to_string_lossy().into_owned(),
+                    Ok(SearchMatchJson {
+                        file: structured_output_path_str(&matched.path)?,
                         line: matched.line_number as usize,
                         text: text.map(str::to_string),
                         bytes,
@@ -87,9 +87,9 @@ pub(super) fn collect_native_multi_pattern_matches(
                         pattern_id: include_pattern_metadata.then_some(matched.pattern_id),
                         pattern_text: include_pattern_metadata.then_some(matched.pattern_text),
                         kind: None,
-                    }
+                    })
                 })
-                .collect(),
+                .collect::<anyhow::Result<Vec<_>>>()?,
             Some(result.walk_errors),
             0,
         ));
@@ -161,7 +161,7 @@ pub(super) fn collect_native_multi_pattern_matches(
             })?;
             let line = usize::try_from(line_number)?;
             Ok(SearchMatchJson {
-                file: matched.path.to_string_lossy().into_owned(),
+                file: structured_output_path_str(&matched.path)?,
                 line,
                 text: text.map(str::to_string),
                 bytes,

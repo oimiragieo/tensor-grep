@@ -80,9 +80,12 @@ def build_and_save(
         }
         for c in chunks
     ]
-    (index_dir / _CHUNKS_NAME).write_text(json.dumps(chunk_records), encoding="utf-8")
+    chunks_payload = json.dumps(chunk_records).encode("utf-8")
+    chunks_sha256 = hashlib.sha256(chunks_payload).hexdigest()
+    (index_dir / _CHUNKS_NAME).write_bytes(chunks_payload)
     meta = {
         "fingerprint": compute_fingerprint(file_paths),
+        "chunks_sha256": chunks_sha256,
         "file_count": len(file_paths),
         "chunk_count": len(chunks),
         "version": INDEX_VERSION,
@@ -135,7 +138,18 @@ def load_or_warn(index_dir: Path) -> Bm25Index | None:
         )
         return None
 
-    chunk_records = json.loads(chunks_path.read_text(encoding="utf-8"))
+    chunks_bytes = chunks_path.read_bytes()
+    expected_sha256 = meta.get("chunks_sha256")
+    actual_sha256 = hashlib.sha256(chunks_bytes).hexdigest()
+    if not isinstance(expected_sha256, str) or actual_sha256 != expected_sha256:
+        print(
+            f"tg: semantic index at {index_dir} failed chunk integrity check "
+            "(chunks_sha256 mismatch); falling back to in-memory ranking.",
+            file=sys.stderr,
+        )
+        return None
+
+    chunk_records = json.loads(chunks_bytes.decode("utf-8"))
     chunks = [
         Chunk(
             file_path=r["file_path"],

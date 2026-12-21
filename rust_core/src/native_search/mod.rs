@@ -1444,6 +1444,7 @@ fn run_native_search_files_with_stream_state(
 
 mod output;
 mod walk;
+pub use output::structured_output_path_str;
 use output::*;
 use walk::*;
 pub use walk::{
