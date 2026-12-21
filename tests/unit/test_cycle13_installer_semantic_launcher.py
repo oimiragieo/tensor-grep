@@ -207,3 +207,40 @@ def test_nonpositive_chunk_size_rejected(tmp_path: Path, bad_size: int) -> None:
         semantic_index.build_and_save([str(src)], index_dir, chunk_size=bad_size)
 
     assert not index_dir.exists()
+
+
+def test_content_digest_skips_oversized_and_bounds_growing_files(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    from types import SimpleNamespace
+
+    limit = 1024
+    opened = False
+
+    def _fail_open(*_args: object, **_kwargs: object) -> object:
+        nonlocal opened
+        opened = True
+        raise AssertionError("should not open stat-oversized file")
+
+    monkeypatch.setattr(semantic_index.os, "stat", lambda _p: SimpleNamespace(st_size=limit + 50))
+    monkeypatch.setattr("builtins.open", _fail_open)
+    digest_oversized = semantic_index._compute_content_digest(["huge.py"], max_bytes=limit)
+    assert isinstance(digest_oversized, str) and len(digest_oversized) == 64
+    assert not opened
+
+    class _TracedBytes(io.BytesIO):
+        def __init__(self, data: bytes) -> None:
+            super().__init__(data)
+            self.consumed = 0
+
+        def close(self) -> None:
+            self.consumed = self.tell()
+            super().close()
+
+    stream = _TracedBytes(b"x" * (limit + 200))
+    monkeypatch.setattr(semantic_index.os, "stat", lambda _p: SimpleNamespace(st_size=limit))
+    monkeypatch.setattr("builtins.open", lambda *_a, **_kw: stream)
+    digest_grown = semantic_index._compute_content_digest(["grew.py"], max_bytes=limit)
+    assert isinstance(digest_grown, str) and len(digest_grown) == 64
+    assert stream.consumed == limit + 1
