@@ -200,7 +200,7 @@ where
         // `created_at` (newest first), NOT list position: the timestamp is stamped before the
         // lock, so a concurrent writer can make insertion order disagree with creation order.
         let limits = budget::checkpoint_limits();
-        records.sort_by(|left, right| record_created_at(right).cmp(record_created_at(left)));
+        records.sort_by(|left, right| record_sort_key(right).cmp(&record_sort_key(left)));
         let mut dropped_ids: Vec<String> = Vec::new();
         if records.len() > limits.max_records {
             for record in records.drain(limits.max_records..) {
@@ -476,6 +476,106 @@ fn record_created_at(record: &serde_json::Value) -> &str {
         .get("created_at")
         .and_then(|value| value.as_str())
         .unwrap_or("")
+}
+
+#[cfg(windows)]
+fn record_sort_key(record: &serde_json::Value) -> (Option<i128>, &str) {
+    let raw = record_created_at(record);
+    (parse_checkpoint_timestamp_nanos(raw), raw)
+}
+
+#[cfg(windows)]
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = i64::from(month);
+    let d = i64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+#[cfg(windows)]
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+#[cfg(windows)]
+fn parse_checkpoint_timestamp_nanos(raw: &str) -> Option<i128> {
+    let value = raw.trim();
+    if value.is_empty() {
+        return None;
+    }
+    if value.bytes().all(|b| b.is_ascii_digit()) {
+        let secs: i128 = value.parse().ok()?;
+        return secs.checked_mul(1_000_000_000);
+    }
+    // ISO-8601 / RFC-3339: YYYY-MM-DD[T ]HH:MM:SS[.frac][Z|±HH:MM|±HHMM]
+    let bytes = value.as_bytes();
+    if bytes.len() < 19 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    if bytes[10] != b'T' && bytes[10] != b't' && bytes[10] != b' ' {
+        return None;
+    }
+    if bytes[13] != b':' || bytes[16] != b':' {
+        return None;
+    }
+    let year: i64 = value.get(0..4)?.parse().ok()?;
+    let month: u32 = value.get(5..7)?.parse().ok()?;
+    let day: u32 = value.get(8..10)?.parse().ok()?;
+    let hour: u32 = value.get(11..13)?.parse().ok()?;
+    let minute: u32 = value.get(14..16)?.parse().ok()?;
+    let second: u32 = value.get(17..19)?.parse().ok()?;
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if day == 0 || day > max_day || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let mut rest = &value[19..];
+    let mut nanos: i128 = 0;
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let frac_len = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if frac_len == 0 {
+            return None;
+        }
+        let mut scale: i128 = 100_000_000;
+        for b in after_dot.bytes().take(frac_len.min(9)) {
+            nanos += i128::from(b - b'0') * scale;
+            scale /= 10;
+        }
+        rest = &after_dot[frac_len..];
+    }
+    let offset_secs: i64 = if rest.is_empty() || rest == "Z" || rest == "z" {
+        0
+    } else if let Some(off) = rest.strip_prefix('+').or_else(|| rest.strip_prefix('-')) {
+        let sign = if rest.starts_with('-') { -1i64 } else { 1i64 };
+        let (off_h, off_m): (i64, i64) = if off.len() == 5 && off.as_bytes()[2] == b':' {
+            (off[0..2].parse().ok()?, off[3..5].parse().ok()?)
+        } else if off.len() == 4 && off.bytes().all(|b| b.is_ascii_digit()) {
+            (off[0..2].parse().ok()?, off[2..4].parse().ok()?)
+        } else {
+            return None;
+        };
+        if off_h > 23 || off_m > 59 {
+            return None;
+        }
+        sign * (off_h * 3_600 + off_m * 60)
+    } else {
+        return None;
+    };
+    let days = days_from_civil(year, month, day);
+    let secs = days * 86_400 + i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second)
+        - offset_secs;
+    i128::from(secs)
+        .checked_mul(1_000_000_000)?
+        .checked_add(nanos)
 }
 
 /// A checkpoint id must be exactly ONE plain, portable path component before the shared,

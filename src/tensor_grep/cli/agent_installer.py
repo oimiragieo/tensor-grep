@@ -7,7 +7,6 @@ to use tensor-grep's built-in MCP server and adds search guidance rules.
 from __future__ import annotations
 
 import json
-import re
 import shutil
 import sys
 from pathlib import Path
@@ -534,32 +533,78 @@ def _update_toml_codex(path: Path, add_entry: bool = True, *, home_dir: Path | N
     return False
 
 
+def _find_managed_guidance_span(content: str) -> tuple[int, int] | None:
+    """Return the (start, end) span of the tensor-grep managed block outside fenced code."""
+    fence_char: str | None = None
+    fence_len = 0
+    block_start: int | None = None
+    offset = 0
+    for line in content.splitlines(keepends=True):
+        stripped = line.lstrip(" ")
+        leading_spaces = len(line) - len(stripped)
+        if leading_spaces <= 3 and (stripped.startswith("```") or stripped.startswith("~~~")):
+            marker = stripped[0]
+            count = len(stripped) - len(stripped.lstrip(marker))
+            if fence_char is None:
+                fence_char = marker
+                fence_len = count
+            elif marker == fence_char and count >= fence_len and stripped[count:].strip() == "":
+                fence_char = None
+                fence_len = 0
+        elif fence_char is None:
+            if block_start is None:
+                idx = line.find(START_SENTINEL)
+                if idx != -1:
+                    block_start = offset + idx
+            else:
+                idx = line.find(END_SENTINEL)
+                if idx != -1:
+                    return (block_start, offset + idx + len(END_SENTINEL))
+        offset += len(line)
+    return None
+
+
 def _update_markdown_guidance(path: Path, add_entry: bool = True) -> bool:
     content = path.read_text(encoding="utf-8-sig") if path.exists() else ""
-    pattern = re.compile(
-        re.escape(START_SENTINEL) + r"[\s\S]*?" + re.escape(END_SENTINEL),
-        re.MULTILINE,
-    )
+    span = _find_managed_guidance_span(content)
 
     if add_entry:
-        if pattern.search(content):
-            new_content = pattern.sub(lambda _m: GUIDANCE_BLOCK, content)
+        if span is not None:
+            start, end = span
+            new_content = content[:start] + GUIDANCE_BLOCK + content[end:]
+        elif not content or not content.strip():
+            new_content = GUIDANCE_BLOCK + "\n"
         else:
-            new_content = (content.rstrip() + "\n\n" + GUIDANCE_BLOCK + "\n").lstrip()
+            separator = (
+                "" if content.endswith("\n\n") else ("\n" if content.endswith("\n") else "\n\n")
+            )
+            new_content = content + separator + GUIDANCE_BLOCK + "\n"
         if new_content != content:
             _atomic_write_text(path, new_content)
             return True
-    else:
-        if pattern.search(content):
-            new_content = pattern.sub("", content)
-            new_content = re.sub(r"\n{3,}", "\n\n", new_content).strip()
-            if not new_content:
-                path.unlink(missing_ok=True)
-                return True
-            new_content = new_content + "\n"
-            if new_content != content:
-                _atomic_write_text(path, new_content)
-                return True
+    elif span is not None:
+        start, end = span
+        before = content[:start]
+        after = content[end:]
+        if not before.strip() and not after.strip():
+            path.unlink(missing_ok=True)
+            return True
+        if after.startswith("\r\n"):
+            after = after[2:]
+        elif after.startswith("\n"):
+            after = after[1:]
+        if before.endswith("\r\n\r\n"):
+            before = before[:-2]
+        elif before.endswith("\n\n"):
+            before = before[:-1]
+        elif before.endswith("\r\n") and not after:
+            before = before[:-2]
+        elif before.endswith("\n") and not after:
+            before = before[:-1]
+        new_content = before + after
+        if new_content != content:
+            _atomic_write_text(path, new_content)
+            return True
     return False
 
 
