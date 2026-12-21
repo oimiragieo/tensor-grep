@@ -113,7 +113,7 @@ def test_search_timeout_recovers_partial_matches_from_flushed_stdout(monkeypatch
 
 
 def test_files_with_matches_exit2_keeps_partial(monkeypatch) -> None:
-    _patch_rg(monkeypatch, _fake(2, "a.log\nc.log\n", "rg: b.log: No such file"))
+    _patch_rg(monkeypatch, _fake(2, "a.log\x00c.log\x00", "rg: b.log: No such file"))
     result = RipgrepBackend()._search_files_with_matches(
         "x", "ERROR", SearchConfig(files_with_matches=True)
     )
