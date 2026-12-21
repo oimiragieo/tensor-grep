@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from tensor_grep.cli.main import app
@@ -221,3 +222,32 @@ def test_m5_quiet_suppresses_files_files_with_matches_and_citations(tmp_path: Pa
     )
     assert res_cit_miss.exit_code == 1, res_cit_miss.output
     assert res_cit_miss.stdout == ""
+
+
+def test_candidate_file_identity_resolves_parent_across_directory_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    other = tmp_path / "other"
+    child = other / "child"
+    child.mkdir(parents=True)
+    direct = tmp_path / "sample.txt"
+    via_other = other / "sample.txt"
+    direct.write_text("direct\n", encoding="utf-8")
+    via_other.write_text("other\n", encoding="utf-8")
+
+    link = tmp_path / "link"
+    try:
+        os.symlink(child, link, target_is_directory=True)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"directory symlinks unsupported on host: {exc}")
+
+    monkeypatch.chdir(tmp_path)
+    via_link_parent = os.path.join("link", "..", "sample.txt")
+    if os.name == "nt":
+        # Win32 lexically collapses link\.. before dereferencing link, so both open direct.
+        assert Path(via_link_parent).read_text(encoding="utf-8") == "direct\n"
+        assert _candidate_file_identity(via_link_parent) == _candidate_file_identity("sample.txt")
+    else:
+        assert Path(via_link_parent).read_text(encoding="utf-8") == "other\n"
+        assert _candidate_file_identity("sample.txt") != _candidate_file_identity(via_link_parent)
+        assert _candidate_file_identity(via_link_parent) == _candidate_file_identity(str(via_other))

@@ -433,7 +433,12 @@ def _delegate_to_native_tg_search(
 
 
 def _candidate_file_identity(path: str) -> str:
-    return os.path.normcase(os.path.abspath(path))
+    seps = os.sep + (os.altsep or "")
+    trimmed = path.rstrip(seps)
+    parent, name = os.path.split(trimmed or path)
+    if not name or name in (".", ".."):
+        return os.path.normcase(os.path.realpath(path))
+    return os.path.normcase(os.path.join(os.path.realpath(parent or "."), name))
 
 
 def _collect_candidate_files(
