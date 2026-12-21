@@ -294,6 +294,7 @@ def _execute_search_command(
         format_scanner_incompleteness,
     )
 
+    json = bool(json or format_type == "json")
     can_passthrough_rg = (
         not citations
         and not guarded_broad_root
@@ -600,6 +601,10 @@ def _execute_search_command(
             rg_search_config = dataclasses.replace(
                 rg_search_config,
                 files_without_match=False,
+                with_filename=True,
+                no_filename=False,
+                color="never",
+                path_separator=None,
             )
         search_targets = (
             paths_to_search
@@ -608,6 +613,14 @@ def _execute_search_command(
             if files_without_match
             else paths_to_search
         )
+        deduped_targets: list[str] = []
+        seen_target_identities: set[str] = set()
+        for target in search_targets:
+            identity = _candidate_file_identity(target)
+            if identity not in seen_target_identities:
+                seen_target_identities.add(identity)
+                deduped_targets.append(target)
+        search_targets = deduped_targets
         span_ctx = (
             tracer.start_as_current_span("search.file") if tracer is not None else nullcontext()
         )
@@ -1014,6 +1027,8 @@ def _execute_search_command(
             from tensor_grep.cli.bootstrap import _write_defaulted_scope_note
 
             _write_defaulted_scope_note()
+        if quiet:
+            sys.exit(2 if exit_incomplete else int(not all_results.rg_exit_zero))
         if ndjson:
             from tensor_grep.cli.formatters.json_fmt import NdjsonFormatter
 

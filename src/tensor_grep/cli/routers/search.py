@@ -1264,9 +1264,10 @@ def search_command(
     # -l` must still refuse rather than drop the ndjson contract (codex round-3 finding). Plain
     # `-l`/`--files-with-matches` WITHOUT --json/--ndjson keeps working (it
     # routes to rg passthrough below; pinned by test_cli_modes.py::test_files_with_matches_*).
+    structured_json = bool(json or format_type == "json")
     if (
-        (json or ndjson)
-        and not (json and explicit_rg_format and not ndjson)
+        (structured_json or ndjson)
+        and not (structured_json and explicit_rg_format and not ndjson)
         and (files_with_matches or files_without_match)
     ):
         flag_list = ", ".join(
@@ -1285,7 +1286,7 @@ def search_command(
                 f"refusing rather than silently ignoring it. Drop --json/--ndjson (or {flag_list}) "
                 "to get the raw path list."
             ),
-            json_mode=json,
+            json_mode=structured_json,
         )
     if index:
         typer.echo(
