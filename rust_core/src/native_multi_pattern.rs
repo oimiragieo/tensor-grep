@@ -898,4 +898,32 @@ mod tests {
         assert_eq!(upper_matches[0].text.as_deref(), Some("Foo"));
         assert_eq!(upper_matches[0].pattern_id, Some(0));
     }
+
+    #[test]
+    fn multi_pattern_smart_case_aggregates_literals_across_class_only_pattern() {
+        let dir = tempfile::tempdir().expect("fixture directory must be created");
+        let text = dir.path().join("smart_case_class_only.txt");
+        std::fs::write(&text, b"FOO\n123\nbar\n").expect("fixture must be written");
+        let config = NativeSearchConfig {
+            pattern: "foo".to_string(),
+            paths: vec![text],
+            smart_case: true,
+            json: true,
+            ..NativeSearchConfig::default()
+        };
+
+        let (matches, incomplete_paths, binary_match_files) =
+            collect_native_multi_pattern_matches(&["foo".to_string(), r"\d+".to_string()], config)
+                .expect("smart-case multi-pattern search with class-only pattern must complete");
+
+        assert_eq!(incomplete_paths, Some(0));
+        assert_eq!(binary_match_files, 0);
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0].line, 1);
+        assert_eq!(matches[0].text.as_deref(), Some("FOO"));
+        assert_eq!(matches[0].pattern_id, Some(0));
+        assert_eq!(matches[1].line, 2);
+        assert_eq!(matches[1].text.as_deref(), Some("123"));
+        assert_eq!(matches[1].pattern_id, Some(1));
+    }
 }

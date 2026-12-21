@@ -635,11 +635,26 @@ pub fn effective_ignore_case_many_for_mode(
     smart_case: bool,
     fixed_strings: bool,
 ) -> bool {
-    ignore_case
-        || (smart_case
-            && patterns.iter().all(|pattern| {
-                smart_case_pattern_is_case_insensitive_for_mode(pattern, fixed_strings)
-            }))
+    if ignore_case {
+        return true;
+    }
+    if !smart_case {
+        return false;
+    }
+    if fixed_strings {
+        return !patterns.iter().any(|p| p.chars().any(char::is_uppercase));
+    }
+    let mut analysis = SmartCaseAstAnalysis::default();
+    for pattern in patterns {
+        let Ok(ast) = regex_syntax::ast::parse::Parser::new().parse(pattern) else {
+            return false;
+        };
+        analysis.visit_ast(&ast);
+        if analysis.any_uppercase {
+            return false;
+        }
+    }
+    analysis.any_literal && !analysis.any_uppercase
 }
 
 pub fn smart_case_pattern_is_case_insensitive(pattern: &str) -> bool {
