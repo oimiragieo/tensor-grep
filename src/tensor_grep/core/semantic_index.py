@@ -65,9 +65,18 @@ def build_and_save(
     overlap: int = 5,
 ) -> Bm25Index:
     """Chunk all files, build a :class:`Bm25Index`, and persist it (+ fingerprint) to ``index_dir``."""
+    if chunk_size <= 0:
+        raise ValueError(f"chunk_size must be positive, got {chunk_size}")
+    before_fingerprint = compute_fingerprint(file_paths)
     chunks: list[Chunk] = []
     for path in file_paths:
         chunks.extend(chunk_file(path, chunk_size=chunk_size, overlap=overlap))
+    after_fingerprint = compute_fingerprint(file_paths)
+    if after_fingerprint != before_fingerprint:
+        raise ValueError(
+            "Source files changed during semantic index construction; "
+            "refusing to publish stale chunks."
+        )
     index = Bm25Index(chunks)
 
     index_dir.mkdir(parents=True, exist_ok=True)
@@ -84,7 +93,7 @@ def build_and_save(
     chunks_sha256 = hashlib.sha256(chunks_payload).hexdigest()
     (index_dir / _CHUNKS_NAME).write_bytes(chunks_payload)
     meta = {
-        "fingerprint": compute_fingerprint(file_paths),
+        "fingerprint": after_fingerprint,
         "chunks_sha256": chunks_sha256,
         "file_count": len(file_paths),
         "chunk_count": len(chunks),

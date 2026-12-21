@@ -54,6 +54,7 @@ fn format_walked_path(path: &Path, strip_dot_prefix: bool) -> String {
 
 pub(crate) fn supports_native_files_search(args: &SearchArgs) -> bool {
     args.file_type.is_empty()
+        && args.max_filesize.is_none()
         && args.sort.is_none()
         && args.sort_reverse.is_none()
         && !args.sort_files
@@ -269,4 +270,28 @@ pub(crate) fn run_native_files_search(args: &SearchArgs) -> Result<()> {
         std::process::exit(if total_errors > 0 { 2 } else { 1 });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::supports_native_files_search;
+    use crate::{CommandCli, Commands};
+    use clap::Parser;
+
+    #[test]
+    fn max_filesize_is_not_eligible_for_native_files_search() {
+        let with_limit =
+            CommandCli::try_parse_from(["tg", "search", "--files", "--max-filesize", "10K"])
+                .unwrap();
+        let Commands::Search(args_with_limit) = with_limit.command else {
+            panic!("expected search command");
+        };
+        assert!(!supports_native_files_search(&args_with_limit));
+
+        let without_limit = CommandCli::try_parse_from(["tg", "search", "--files"]).unwrap();
+        let Commands::Search(args_without_limit) = without_limit.command else {
+            panic!("expected search command");
+        };
+        assert!(supports_native_files_search(&args_without_limit));
+    }
 }

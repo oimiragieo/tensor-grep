@@ -138,6 +138,8 @@ def chunk_file_with_status(
     chunk_mode: str | None = None,
 ) -> ChunkFileOutcome:
     """Split ``file_path`` into chunks while preserving unreadable/oversized skip metadata."""
+    if chunk_size <= 0:
+        raise ValueError(f"chunk_size must be positive, got {chunk_size}")
     if current_chunker_mode(chunk_mode) == STRUCTURAL_CHUNKER_MODE:
         budget = max(1, chunk_size) * _STRUCTURAL_CHARS_PER_LINE
         try:
@@ -245,6 +247,8 @@ def _chunk_file_line_windows_with_status(
     chunk_size: int = 30,
     overlap: int = 5,
 ) -> ChunkFileOutcome:
+    if chunk_size <= 0:
+        raise ValueError(f"chunk_size must be positive, got {chunk_size}")
     data, early_outcome = _read_text_bytes_or_outcome(Path(file_path))
     if early_outcome is not None or data is None:
         return early_outcome or ChunkFileOutcome(chunks=[])

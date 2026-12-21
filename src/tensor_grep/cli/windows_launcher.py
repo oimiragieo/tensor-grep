@@ -830,6 +830,8 @@ def _windows_fixed_dir_lacks_tg_exe(directory: Path, candidate: Path) -> bool:
         current = current / part
         try:
             dir_info = os.lstat(current)
+        except (FileNotFoundError, NotADirectoryError):
+            return True
         except OSError:
             return False
         if not stat.S_ISDIR(dir_info.st_mode) or (

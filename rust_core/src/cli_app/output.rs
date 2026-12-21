@@ -529,6 +529,26 @@ pub(crate) fn emit_gpu_native_json_results(
 }
 
 #[cfg(feature = "cuda")]
+fn gpu_native_plain_match_entries(stats: &GpuNativeSearchStats) -> Vec<SearchMatchJson> {
+    stats
+        .matches
+        .iter()
+        .map(|matched| SearchMatchJson {
+            file: matched.path.to_string_lossy().into_owned(),
+            line: matched.line_number,
+            text: None,
+            bytes: None,
+            raw: matched.raw.clone(),
+            range: None,
+            meta_variables: None,
+            pattern_id: (stats.pattern_count > 1).then_some(matched.pattern_id),
+            pattern_text: (stats.pattern_count > 1).then(|| matched.pattern_text.clone()),
+            kind: None,
+        })
+        .collect()
+}
+
+#[cfg(feature = "cuda")]
 pub(crate) fn emit_gpu_native_plain_results(
     params: &GpuSearchParams<'_>,
     stats: &GpuNativeSearchStats,
@@ -537,7 +557,7 @@ pub(crate) fn emit_gpu_native_plain_results(
     // hardcoded `line_number: true` regardless of `-N`/`--no-line-number` -- the double bug
     // (`GpuSearchParams::line_number` was ALSO hardcoded at every construction site until this
     // same fix). Thread the real, derived value through instead.
-    let matches = gpu_native_match_json_entries(stats)?;
+    let matches = gpu_native_plain_match_entries(stats);
     emit_plain_search_matches_with_line_number(params.path, &matches, params.line_number, false)
 }
 
@@ -546,7 +566,7 @@ pub(crate) fn emit_gpu_native_count_results(
     params: &GpuSearchParams<'_>,
     stats: &GpuNativeSearchStats,
 ) -> anyhow::Result<()> {
-    let matches = gpu_native_match_json_entries(stats)?;
+    let matches = gpu_native_plain_match_entries(stats);
     emit_count_search_matches(params.path, &matches, false, false)
 }
 
