@@ -207,6 +207,15 @@ class TestM3HiddenFilesAndExplicitGlobs:
         assert ".env" not in found
         assert ".hidden_dir/nested.py" not in found
 
+    def test_case_insensitive_dotfile_glob_admits_lowercase_dotfile(self, tmp_path: Path) -> None:
+        (tmp_path / ".gitignore").write_text("*.log\n", encoding="utf-8")
+        (tmp_path / ".env").write_text("SECRET=1\n", encoding="utf-8")
+
+        scanner = DirectoryScanner(SearchConfig(glob=[".GITIGNORE"], glob_case_insensitive=True))
+        found = {Path(p).relative_to(tmp_path).as_posix() for p in scanner.walk(str(tmp_path))}
+        assert ".gitignore" in found
+        assert ".env" not in found
+
 
 class TestM4IgnoreFileRespectedByScanner:
     def test_ignore_file_excludes_matching_paths_even_with_no_ignore(self, tmp_path: Path) -> None:
@@ -229,6 +238,20 @@ class TestM4IgnoreFileRespectedByScanner:
         _ = list(scanner.walk(str(tmp_path)))
         assert scanner.scan_truncated
         assert scanner.scan_truncation_cause == "unreadable_path"
+
+    def test_no_ignore_files_disables_explicit_ignore_file(self, tmp_path: Path) -> None:
+        (tmp_path / "keep.txt").write_text("ok\n", encoding="utf-8")
+        (tmp_path / "skip.tmp").write_text("no\n", encoding="utf-8")
+        ignore_file = tmp_path / "custom.ignore"
+        ignore_file.write_text("*.tmp\n", encoding="utf-8")
+
+        scanner = DirectoryScanner(
+            SearchConfig(no_ignore_files=True, ignore_file=[str(ignore_file)])
+        )
+        found = {Path(p).name for p in scanner.walk(str(tmp_path))}
+        assert "keep.txt" in found
+        assert "skip.tmp" in found
+        assert not scanner.scan_truncated
 
 
 class TestM5FollowSymlinksWithCycleDetection:
@@ -258,3 +281,30 @@ class TestM5FollowSymlinksWithCycleDetection:
             for p in DirectoryScanner(SearchConfig(follow=True)).walk(str(root))
         }
         assert "link.txt" in follow_found
+
+    def test_follow_symlinks_traverses_two_aliases_and_stops_ancestor_cycle(
+        self, tmp_path: Path
+    ) -> None:
+        root = tmp_path / "root"
+        root.mkdir()
+        shared = tmp_path / "shared"
+        shared.mkdir()
+        (shared / "inside.txt").write_text("shared\n", encoding="utf-8")
+
+        alias1 = root / "alias1"
+        alias2 = root / "alias2"
+        cycle = shared / "cycle_to_root"
+        try:
+            os.symlink(shared, alias1, target_is_directory=True)
+            os.symlink(shared, alias2, target_is_directory=True)
+            os.symlink(root, cycle, target_is_directory=True)
+        except OSError as exc:
+            pytest.skip(f"symlinks unavailable: {exc}")
+
+        found = {
+            Path(p).relative_to(root).as_posix()
+            for p in DirectoryScanner(SearchConfig(follow=True)).walk(str(root))
+        }
+        assert "alias1/inside.txt" in found
+        assert "alias2/inside.txt" in found
+        assert all("cycle_to_root" not in p for p in found)

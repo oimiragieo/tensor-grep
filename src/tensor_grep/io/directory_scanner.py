@@ -581,7 +581,8 @@ class DirectoryScanner:
 
         # Explicit --ignore-file entries apply once at the search root, survive --no-ignore/-u,
         # and take higher precedence than discovered ignore files (matching rg --ignore-file).
-        if is_root and self.config.ignore_file:
+        # --no-ignore-files disables ALL --ignore-file flags in ripgrep, including later ones.
+        if is_root and self.config.ignore_file and not self.config.no_ignore_files:
             base_priority = len(_IGNORE_SOURCE_NAMES)
             for idx, raw_ignore in enumerate(self.config.ignore_file):
                 ignore_path = Path(raw_ignore)
@@ -739,8 +740,10 @@ class DirectoryScanner:
         def _hidden_name_allowed(name: str, patterns: tuple[str, ...]) -> bool:
             if not patterns:
                 return False
-            candidate = name.lower() if glob_case_insensitive else name
-            return any(fnmatch.fnmatchcase(candidate, pat) for pat in patterns)
+            if glob_case_insensitive:
+                candidate = name.lower()
+                return any(fnmatch.fnmatchcase(candidate, pat.lower()) for pat in patterns)
+            return any(fnmatch.fnmatchcase(name, pat) for pat in patterns)
 
         # Nested-ignore support: cache each directory's ignore specs as os.walk descends, then
         # test paths against the full ancestor chain so nested ignore files are honored too.
@@ -751,11 +754,11 @@ class DirectoryScanner:
         def _relative_posix(path: Path) -> str:
             return path.relative_to(base_path).as_posix()
 
-        visited_dirs: set[tuple[int, int]] = set()
+        dir_ancestors: dict[Path, frozenset[tuple[int, int]]] = {}
         if follow_symlinks:
             try:
                 root_stat = os.stat(base_path)
-                visited_dirs.add((root_stat.st_dev, root_stat.st_ino))
+                dir_ancestors[base_path] = frozenset({(root_stat.st_dev, root_stat.st_ino)})
             except OSError as exc:
                 self._on_walk_error(exc)
                 return
@@ -809,6 +812,7 @@ class DirectoryScanner:
                 ]
 
             if follow_symlinks:
+                current_ancestors = dir_ancestors.pop(root_path, frozenset())
                 next_dirs: list[str] = []
                 for directory in dirs:
                     candidate = root_path / directory
@@ -818,9 +822,9 @@ class DirectoryScanner:
                         self._on_walk_error(exc)
                         continue
                     dir_key = (st.st_dev, st.st_ino)
-                    if dir_key in visited_dirs:
+                    if dir_key in current_ancestors:
                         continue
-                    visited_dirs.add(dir_key)
+                    dir_ancestors[candidate] = current_ancestors | {dir_key}
                     next_dirs.append(directory)
                 dirs[:] = next_dirs
 
