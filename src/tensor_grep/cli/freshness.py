@@ -330,7 +330,16 @@ def _build_freshness_remediation(payload: dict[str, Any], root: Path) -> str | N
         return None
     unified_stale = bool(payload.get("unified_cache_stale"))
     stale_sessions = int(payload.get("stale_session_count") or 0)
+    raw_stale_views = payload.get("stale_views")
+    symbols_stale = isinstance(raw_stale_views, list) and "symbols_v1" in raw_stale_views
     if unified_stale and stale_sessions == 0:
+        if symbols_stale:
+            return (
+                "Unified cache (.tg_cache/manifest_v1.json) is out of date with the working tree "
+                "(symbols_v1 is stale). Rebuild symbols with 'tg map <path>' and then rerun "
+                "'tg prepare <path> \"<query>\"' (or 'tg search --index \"<pattern>\" <path>' "
+                "for trigram views) to align the manifest."
+            )
         return (
             "Unified cache (.tg_cache/manifest_v1.json) is out of date with the working tree. "
             "Run 'tg prepare <path> \"<query>\"' (or 'tg search --index \"<pattern>\" <path>' "
@@ -342,6 +351,14 @@ def _build_freshness_remediation(payload: dict[str, Any], root: Path) -> str | N
             "Run 'tg session refresh <session_id> <path>' for each stale session to refresh it."
         )
     if unified_stale and stale_sessions > 0:
+        if symbols_stale:
+            return (
+                "Unified cache (.tg_cache/manifest_v1.json) and saved session snapshot(s) are "
+                "out of date with the working tree (symbols_v1 is stale). Rebuild symbols with "
+                "'tg map <path>', rerun 'tg prepare <path> \"<query>\"' (or 'tg search "
+                '--index "<pattern>" <path>\' for trigram views) to align the manifest, and run '
+                "'tg session refresh <session_id> <path>' for each stale session."
+            )
         return (
             "Unified cache (.tg_cache/manifest_v1.json) and saved session snapshot(s) are out of "
             "date with the working tree. Run 'tg prepare <path> \"<query>\"' (or 'tg search "
