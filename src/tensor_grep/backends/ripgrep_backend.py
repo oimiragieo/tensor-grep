@@ -27,6 +27,16 @@ from tensor_grep.core.config import SearchConfig, validate_max_count
 from tensor_grep.core.result import MatchLine, SearchResult
 
 
+def _path_identity(path: str) -> str:
+    """Resolve parent directory while preserving the leaf name (matches _candidate_file_identity)."""
+    seps = os.sep + (os.altsep or "")
+    trimmed = path.rstrip(seps)
+    parent, name = os.path.split(trimmed or path)
+    if not name or name in (".", ".."):
+        return os.path.normcase(os.path.realpath(path))
+    return os.path.normcase(os.path.join(os.path.realpath(parent or "."), name))
+
+
 def _decode_rg_field(field: dict[str, object] | None) -> str:
     """Decode an rg ``--json`` text-or-bytes field object.
 
@@ -455,6 +465,10 @@ class RipgrepBackend(ComputeBackend):
         match_counts_by_file: dict[str, int] = {}
         total_matches = 0
 
+        # Track seen NDJSON records by file identity so overlapping operands (e.g. dir + dir/file)
+        # do not double-count matches while distinct hardlink names and occurrences stay intact.
+        seen_records: set[tuple[Any, ...]] = set()
+
         # split on rg's NDJSON record delimiter (\n) — NOT str.splitlines(), which also
         # breaks on U+2028/U+2029/U+0085 that rg emits UNESCAPED inside a match's line text,
         # fracturing the JSON record so it fails json.loads and is silently dropped.
@@ -478,6 +492,17 @@ class RipgrepBackend(ComputeBackend):
                     _path_obj = data_match.get("path", {})
                     decoded_path = _decode_rg_path_field(_path_obj)
                     path_str = decoded_path or (file_path if isinstance(file_path, str) else "")
+
+                    record_key = (
+                        _path_identity(path_str) if path_str else "",
+                        "match",
+                        line_number,
+                        data_match.get("absolute_offset"),
+                        text,
+                    )
+                    if record_key in seen_records:
+                        continue
+                    seen_records.add(record_key)
 
                     # Stash rg's per-occurrence byte offsets (submatches[]) for --vimgrep/
                     # --column output shaping. Counting stays one-per-matching-line (below) so
@@ -523,6 +548,16 @@ class RipgrepBackend(ComputeBackend):
                     _path_obj = data_match.get("path", {})
                     decoded_path = _decode_rg_path_field(_path_obj)
                     path_str = decoded_path or (file_path if isinstance(file_path, str) else "")
+                    record_key = (
+                        _path_identity(path_str) if path_str else "",
+                        "context",
+                        line_number,
+                        data_match.get("absolute_offset"),
+                        text,
+                    )
+                    if record_key in seen_records:
+                        continue
+                    seen_records.add(record_key)
                     if render is not None:
                         matches.extend(
                             render_json_record(
@@ -582,7 +617,10 @@ class RipgrepBackend(ComputeBackend):
         routing_reason = (
             "rg_files_without_match" if config.files_without_match else "rg_files_with_matches"
         )
-        cmd = self._build_cmd(file_path=file_path, pattern=pattern, config=config, json_mode=False)
+        list_config = dataclasses.replace(config, stats=False)
+        cmd = self._build_cmd(
+            file_path=file_path, pattern=pattern, config=list_config, json_mode=False
+        )
         try:
             result = run_subprocess(
                 cmd,
@@ -594,13 +632,18 @@ class RipgrepBackend(ComputeBackend):
             separator = b"\0" if config.null else b"\n"
             stdout = result.stdout
             if isinstance(stdout, bytes):
-                matched_file_paths = [os.fsdecode(path) for path in stdout.split(separator) if path]
+                raw_paths = [os.fsdecode(path) for path in stdout.split(separator) if path]
             else:
                 # Keep compatibility with existing patched-run tests. The real child stays in
                 # bytes mode so path records retain filesystem identity and CR/LF bytes.
-                matched_file_paths = [
-                    path for path in stdout.split(separator.decode("ascii")) if path
-                ]
+                raw_paths = [path for path in stdout.split(separator.decode("ascii")) if path]
+            matched_file_paths: list[str] = []
+            seen_identities: set[str] = set()
+            for matched in raw_paths:
+                identity = _path_identity(matched)
+                if identity not in seen_identities:
+                    seen_identities.add(identity)
+                    matched_file_paths.append(matched)
             # rg exit 2 with some matched files = soft partial error: keep them, flag incomplete.
             partial = self._classify_rg_returncode(
                 result, has_partial_output=bool(matched_file_paths)
@@ -726,6 +769,7 @@ class RipgrepBackend(ComputeBackend):
         total_files = 0
         matched_file_paths: list[str] = []
         match_counts_by_file: dict[str, int] = {}
+        seen_file_identities: set[str] = set()
         # Audit HIGH: rg emits `path:count` whenever it prints the filename, which is driven by
         # -H/--no-filename (config.with_filename/no_filename), NOT only by the multi-file heuristic.
         for line in lines:
@@ -742,6 +786,12 @@ class RipgrepBackend(ComputeBackend):
                 count_value = int(count_text.strip().decode("ascii"))
             except ValueError:
                 continue
+            target_path = matched_path or single_file_target
+            if target_path is not None:
+                identity = _path_identity(target_path)
+                if identity in seen_file_identities:
+                    continue
+                seen_file_identities.add(identity)
             total_matches += count_value
             if count_value > 0:
                 total_files += 1
@@ -766,6 +816,7 @@ class RipgrepBackend(ComputeBackend):
             color="never",
             path_separator=None,
             null=True,
+            stats=False,
         )
         cmd = self._build_cmd(
             file_path=file_path, pattern=pattern, config=count_config, json_mode=False
@@ -1169,7 +1220,7 @@ class RipgrepBackend(ComputeBackend):
                 cmd.append("--search-zip")
             if config.no_search_zip:
                 cmd.append("--no-search-zip")
-            if config.no_json:
+            if config.no_json and not json_mode:
                 cmd.append("--no-json")
             if config.max_filesize is not None:
                 cmd.extend(["--max-filesize", config.max_filesize])
