@@ -560,10 +560,11 @@ pub(super) fn build_matcher(config: &NativeSearchConfig) -> Result<RegexMatcher>
     } else if config.smart_case && patterns.len() == 1 && !config.fixed_strings {
         builder.case_smart(true);
     } else {
-        builder.case_insensitive(effective_ignore_case_many(
+        builder.case_insensitive(effective_ignore_case_many_for_mode(
             &patterns,
             false,
             config.smart_case,
+            config.fixed_strings,
         ));
     }
     builder.fixed_strings(config.fixed_strings);
@@ -626,6 +627,34 @@ pub fn effective_ignore_case_many(patterns: &[&str], ignore_case: bool, smart_ca
             && patterns
                 .iter()
                 .all(|pattern| smart_case_pattern_is_case_insensitive(pattern)))
+}
+
+pub fn effective_ignore_case_many_for_mode(
+    patterns: &[&str],
+    ignore_case: bool,
+    smart_case: bool,
+    fixed_strings: bool,
+) -> bool {
+    if ignore_case {
+        return true;
+    }
+    if !smart_case {
+        return false;
+    }
+    if fixed_strings {
+        return !patterns.iter().any(|p| p.chars().any(char::is_uppercase));
+    }
+    let mut analysis = SmartCaseAstAnalysis::default();
+    for pattern in patterns {
+        let Ok(ast) = regex_syntax::ast::parse::Parser::new().parse(pattern) else {
+            return false;
+        };
+        analysis.visit_ast(&ast);
+        if analysis.any_uppercase {
+            return false;
+        }
+    }
+    analysis.any_literal && !analysis.any_uppercase
 }
 
 pub fn smart_case_pattern_is_case_insensitive(pattern: &str) -> bool {

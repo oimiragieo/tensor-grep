@@ -1157,6 +1157,7 @@ impl AstBackend {
 
 mod helpers;
 mod rewrite;
+pub(crate) use helpers::file_matches_language;
 use helpers::*;
 pub use helpers::{
     load_search_source_status, load_search_source_status_with_limit, resolve_language,
@@ -1165,3 +1166,127 @@ pub use helpers::{
 use rewrite::*;
 #[doc(hidden)]
 pub use rewrite::{refresh_expected_file_sha256, refresh_filtered_expected_sha256};
+
+#[cfg(test)]
+mod discovery_parity_tests {
+    use super::*;
+    use std::fs;
+    use tempfile::tempdir;
+
+    fn write_fixture(dir: &Path, relative_path: &str, contents: &str) -> PathBuf {
+        let path = dir.join(relative_path);
+        fs::write(&path, contents).unwrap();
+        path
+    }
+
+    fn search_type_matches(path: &Path, lang: SupportLang) -> bool {
+        build_ast_search_types(lang)
+            .unwrap()
+            .matched(path, false)
+            .is_whitelist()
+    }
+
+    #[test]
+    fn rgignore_excludes_generated_file_from_search_and_rewrites() {
+        let dir = tempdir().unwrap();
+        let kept = write_fixture(dir.path(), "app.py", "foo()\n");
+        let generated = write_fixture(dir.path(), "generated.py", "foo()\n");
+        fs::write(dir.path().join(".rgignore"), "generated.py\n").unwrap();
+
+        let backend = AstBackend::new();
+        let search_matches = backend
+            .search_for_cli("foo()", "python", dir.path().to_str().unwrap())
+            .unwrap();
+        let matched_paths: Vec<PathBuf> =
+            search_matches.into_iter().map(|entry| entry.file).collect();
+        assert_eq!(matched_paths, vec![kept.clone()]);
+
+        let plan = backend
+            .plan_and_apply("foo()", "bar()", "python", dir.path().to_str().unwrap())
+            .unwrap();
+        assert_eq!(plan.total_files_scanned, 1);
+        assert_eq!(fs::read_to_string(&kept).unwrap(), "bar()\n");
+        assert_eq!(fs::read_to_string(&generated).unwrap(), "foo()\n");
+
+        let rules = vec![BatchRewriteRule {
+            pattern: "bar()".to_string(),
+            replacement: "baz()".to_string(),
+            lang: "python".to_string(),
+        }];
+        let batch_plan = backend
+            .plan_and_apply_batch(&rules, dir.path().to_str().unwrap())
+            .unwrap();
+        assert_eq!(batch_plan.total_files_scanned, 1);
+        assert_eq!(fs::read_to_string(&kept).unwrap(), "baz()\n");
+        assert_eq!(fs::read_to_string(&generated).unwrap(), "foo()\n");
+    }
+
+    #[test]
+    fn rewrite_discovery_matches_search_supported_extensions() {
+        let dir = tempdir().unwrap();
+        let pyw = write_fixture(dir.path(), "gui.pyw", "foo()\n");
+        let py_upper = write_fixture(dir.path(), "UPPER.PY", "foo()\n");
+        let py_mixed = write_fixture(dir.path(), "Widget.Py", "foo()\n");
+        let tsx = write_fixture(dir.path(), "component.tsx", "foo();\n");
+        let ts_upper = write_fixture(dir.path(), "TYPES.TS", "foo();\n");
+        let js_upper = write_fixture(dir.path(), "SCRIPT.JS", "foo();\n");
+        let rs_upper = write_fixture(dir.path(), "LIB.RS", "foo();\n");
+
+        for (path, lang) in [
+            (&pyw, SupportLang::Python),
+            (&py_upper, SupportLang::Python),
+            (&py_mixed, SupportLang::Python),
+            (&tsx, SupportLang::TypeScript),
+            (&ts_upper, SupportLang::TypeScript),
+            (&js_upper, SupportLang::JavaScript),
+            (&rs_upper, SupportLang::Rust),
+        ] {
+            assert!(
+                search_type_matches(path, lang),
+                "search types must include {}",
+                path.display()
+            );
+            assert!(
+                file_matches_language(path, lang),
+                "rewrite predicate must include {}",
+                path.display()
+            );
+        }
+
+        let mut expected_py = vec![pyw.clone(), py_upper.clone(), py_mixed.clone()];
+        expected_py.sort_unstable();
+        assert_eq!(
+            collect_source_files(dir.path(), SupportLang::Python).unwrap(),
+            expected_py
+        );
+
+        let mut expected_ts = vec![tsx.clone(), ts_upper.clone()];
+        expected_ts.sort_unstable();
+        assert_eq!(
+            collect_source_files(dir.path(), SupportLang::TypeScript).unwrap(),
+            expected_ts
+        );
+
+        assert_eq!(
+            collect_source_files(dir.path(), SupportLang::JavaScript).unwrap(),
+            vec![js_upper]
+        );
+        assert_eq!(
+            collect_source_files(dir.path(), SupportLang::Rust).unwrap(),
+            vec![rs_upper]
+        );
+
+        let backend = AstBackend::new();
+        backend
+            .plan_and_apply("foo()", "bar()", "python", dir.path().to_str().unwrap())
+            .unwrap();
+        assert_eq!(fs::read_to_string(&pyw).unwrap(), "bar()\n");
+        assert_eq!(fs::read_to_string(&py_upper).unwrap(), "bar()\n");
+        assert_eq!(fs::read_to_string(&py_mixed).unwrap(), "bar()\n");
+        backend
+            .plan_and_apply("foo()", "bar()", "typescript", dir.path().to_str().unwrap())
+            .unwrap();
+        assert_eq!(fs::read_to_string(&tsx).unwrap(), "bar();\n");
+        assert_eq!(fs::read_to_string(&ts_upper).unwrap(), "bar();\n");
+    }
+}

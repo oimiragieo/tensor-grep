@@ -6,7 +6,7 @@ use grep_matcher::Matcher as _;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use std::sync::{Arc, Mutex};
 use tensor_grep_rs::native_search::{
-    effective_ignore_case_many, run_native_fixed_multi_pattern_search_with_stats,
+    effective_ignore_case_many_for_mode, run_native_fixed_multi_pattern_search_with_stats,
     NativeOutputTarget,
 };
 
@@ -24,8 +24,12 @@ fn build_pattern_attribution_matchers(
     config: &NativeSearchConfig,
 ) -> anyhow::Result<Vec<RegexMatcher>> {
     let pattern_slices: Vec<&str> = patterns.iter().map(String::as_str).collect();
-    let case_insensitive =
-        effective_ignore_case_many(&pattern_slices, config.ignore_case, config.smart_case);
+    let case_insensitive = effective_ignore_case_many_for_mode(
+        &pattern_slices,
+        config.ignore_case,
+        config.smart_case,
+        config.fixed_strings,
+    );
     patterns
         .iter()
         .map(|pattern| {
@@ -842,5 +846,84 @@ mod tests {
                 assert_eq!(matched.pattern_text.as_deref(), Some("beta"));
             }
         }
+    }
+
+    #[test]
+    fn multi_pattern_smart_case_ignores_regex_class_escapes_and_preserves_uppercase_literals() {
+        let dir = tempfile::tempdir().expect("fixture directory must be created");
+        let text = dir.path().join("CONTRIBUTING.md");
+        std::fs::write(&text, b"# Contributing to tensor-grep\nfoo\nBAR\nFoo\n")
+            .expect("fixture must be written");
+
+        let smart_escape_config = NativeSearchConfig {
+            pattern: "^# contribut\\S+".to_string(),
+            paths: vec![text.clone()],
+            smart_case: true,
+            json: true,
+            ..NativeSearchConfig::default()
+        };
+        let (escape_matches, incomplete_paths, binary_match_files) =
+            collect_native_multi_pattern_matches(
+                &["^# contribut\\S+".to_string(), "qzzz".to_string()],
+                smart_escape_config,
+            )
+            .expect("smart-case multi-pattern regex search must complete");
+        assert_eq!(incomplete_paths, Some(0));
+        assert_eq!(binary_match_files, 0);
+        assert_eq!(escape_matches.len(), 1);
+        assert_eq!(escape_matches[0].line, 1);
+        assert_eq!(
+            escape_matches[0].text.as_deref(),
+            Some("# Contributing to tensor-grep")
+        );
+        assert_eq!(escape_matches[0].pattern_id, Some(0));
+
+        let smart_upper_config = NativeSearchConfig {
+            pattern: "Foo".to_string(),
+            paths: vec![text],
+            smart_case: true,
+            json: true,
+            ..NativeSearchConfig::default()
+        };
+        let (upper_matches, incomplete_paths, binary_match_files) =
+            collect_native_multi_pattern_matches(
+                &["Foo".to_string(), "bar".to_string()],
+                smart_upper_config,
+            )
+            .expect("smart-case multi-pattern uppercase search must complete");
+        assert_eq!(incomplete_paths, Some(0));
+        assert_eq!(binary_match_files, 0);
+        assert_eq!(upper_matches.len(), 1);
+        assert_eq!(upper_matches[0].line, 4);
+        assert_eq!(upper_matches[0].text.as_deref(), Some("Foo"));
+        assert_eq!(upper_matches[0].pattern_id, Some(0));
+    }
+
+    #[test]
+    fn multi_pattern_smart_case_aggregates_literals_across_class_only_pattern() {
+        let dir = tempfile::tempdir().expect("fixture directory must be created");
+        let text = dir.path().join("smart_case_class_only.txt");
+        std::fs::write(&text, b"FOO\n123\nbar\n").expect("fixture must be written");
+        let config = NativeSearchConfig {
+            pattern: "foo".to_string(),
+            paths: vec![text],
+            smart_case: true,
+            json: true,
+            ..NativeSearchConfig::default()
+        };
+
+        let (matches, incomplete_paths, binary_match_files) =
+            collect_native_multi_pattern_matches(&["foo".to_string(), r"\d+".to_string()], config)
+                .expect("smart-case multi-pattern search with class-only pattern must complete");
+
+        assert_eq!(incomplete_paths, Some(0));
+        assert_eq!(binary_match_files, 0);
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0].line, 1);
+        assert_eq!(matches[0].text.as_deref(), Some("FOO"));
+        assert_eq!(matches[0].pattern_id, Some(0));
+        assert_eq!(matches[1].line, 2);
+        assert_eq!(matches[1].text.as_deref(), Some("123"));
+        assert_eq!(matches[1].pattern_id, Some(1));
     }
 }
