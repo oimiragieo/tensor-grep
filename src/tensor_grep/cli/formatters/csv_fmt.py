@@ -18,6 +18,11 @@ class CsvFormatter(OutputFormatter):
     def format(self, result: SearchResult) -> str:
         output = io.StringIO()
         writer = csv.writer(output)
+        if not result.matches and result.match_counts_by_file:
+            writer.writerow(["file", "count"])
+            for file_path, count in result.match_counts_by_file.items():
+                writer.writerow([_safe_cell(file_path), count])
+            return output.getvalue().rstrip("\r\n")
         writer.writerow(["file", "line_number", "text"])
         for match in result.matches:
             writer.writerow([
@@ -25,4 +30,4 @@ class CsvFormatter(OutputFormatter):
                 match.line_number,
                 _safe_cell(match.text.rstrip("\r\n")),
             ])
-        return output.getvalue().strip()
+        return output.getvalue().rstrip("\r\n")

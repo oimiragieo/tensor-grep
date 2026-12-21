@@ -1,5 +1,6 @@
 import base64
 import binascii
+import dataclasses
 import os
 import subprocess
 import sys
@@ -756,7 +757,17 @@ class RipgrepBackend(ComputeBackend):
         self, file_path: str | list[str], pattern: str, config: SearchConfig
     ) -> SearchResult:
         validate_max_count(config)
-        cmd = self._build_cmd(file_path=file_path, pattern=pattern, config=config, json_mode=False)
+        # Force machine-readable, filename-bearing, uncolored count output internally so
+        # count parsing and --files-without-match always get unambiguous file identities.
+        count_config = dataclasses.replace(
+            config,
+            with_filename=True,
+            no_filename=False,
+            color="never",
+        )
+        cmd = self._build_cmd(
+            file_path=file_path, pattern=pattern, config=count_config, json_mode=False
+        )
         try:
             result = run_subprocess(
                 cmd,
@@ -766,7 +777,7 @@ class RipgrepBackend(ComputeBackend):
                 timeout_seconds=configured_ripgrep_timeout_seconds(),
             )
             total_matches, total_files, matched_file_paths, match_counts_by_file = (
-                self._parse_count_stdout(result.stdout, config, file_path)
+                self._parse_count_stdout(result.stdout, count_config, file_path)
             )
 
             partial = self._classify_rg_returncode(result, has_partial_output=total_matches > 0)
@@ -791,7 +802,7 @@ class RipgrepBackend(ComputeBackend):
             partial_stdout = e.stdout or b""
             total_matches, total_files, matched_file_paths, match_counts_by_file = (
                 self._parse_count_stdout(
-                    partial_stdout, config, file_path, complete_records_only=True
+                    partial_stdout, count_config, file_path, complete_records_only=True
                 )
             )
             routing_reason = "rg_count_matches" if config.count_matches else "rg_count"
@@ -1048,13 +1059,15 @@ class RipgrepBackend(ComputeBackend):
             if config.type_clear:
                 cmd.extend(["--type-clear", config.type_clear])
 
-            if config.context is not None:
-                cmd.extend(["-C", str(config.context)])
+            before = config.before_context if config.before_context is not None else config.context
+            after = config.after_context if config.after_context is not None else config.context
+            if config.context is not None and before == after:
+                cmd.extend(["-C", str(before)])
             else:
-                if config.before_context is not None:
-                    cmd.extend(["-B", str(config.before_context)])
-                if config.after_context is not None:
-                    cmd.extend(["-A", str(config.after_context)])
+                if before is not None:
+                    cmd.extend(["-B", str(before)])
+                if after is not None:
+                    cmd.extend(["-A", str(after)])
 
             if config.max_count is not None:
                 cmd.extend(["-m", str(config.max_count)])

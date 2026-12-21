@@ -11,6 +11,8 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
+from packaging.utils import canonicalize_name
+
 from tensor_grep.core.pipeline import ConfigurationError
 
 MAX_METADATA_BYTES = 256 * 1024
@@ -229,7 +231,10 @@ def dependency_grounding(
                     else _lock_rows(filename, data)
                 )
                 for ecosystem, name, version in rows:
-                    key = ecosystem, name.lower().replace("_", "-") if ecosystem == "pypi" else name
+                    key = (
+                        ecosystem,
+                        canonicalize_name(name) if ecosystem == "pypi" else name,
+                    )
                     if key not in dependencies and len(dependencies) >= MAX_DEPENDENCIES:
                         omitted += 1
                         continue
