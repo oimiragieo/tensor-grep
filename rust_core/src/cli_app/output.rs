@@ -57,7 +57,7 @@ use tensor_grep_rs::index_mmap::{mmap_index_path, LoadedIndex, MmapIndex};
 use tensor_grep_rs::native_search::{
     defaulted_scope_fields, emit_index_binary_match_warning, native_json_text_fields,
     native_search_pattern_compiles, run_native_search, smart_case_pattern_is_case_insensitive,
-    NativeSearchConfig, SearchStats,
+    structured_output_path_str, NativeSearchConfig, SearchStats,
 };
 use tensor_grep_rs::python_sidecar::{
     execute_python_passthrough_command, execute_python_passthrough_command_captured,
@@ -405,17 +405,20 @@ pub(crate) fn emit_count_search_matches(
 }
 
 #[cfg(feature = "cuda")]
-pub(crate) fn gpu_native_match_json_entries(stats: &GpuNativeSearchStats) -> Vec<SearchMatchJson> {
-    // Preserve raw bytes; lossy conversion corrupts structured output. CUDA CI type-checks these
-    // targets with `--all-targets` but does not execute the CUDA-gated tests.
+pub(crate) fn gpu_native_match_json_entries(
+    stats: &GpuNativeSearchStats,
+) -> anyhow::Result<Vec<SearchMatchJson>> {
+    // Preserve raw bytes and fail closed on non-UTF-8 paths; lossy conversion corrupts
+    // structured output. CUDA CI type-checks these targets with `--all-targets` but does not
+    // execute the CUDA-gated tests.
     stats
         .matches
         .iter()
         .map(|matched| {
             let (text, bytes) = native_json_text_fields(&matched.raw);
             let text = text.map(str::to_string);
-            SearchMatchJson {
-                file: matched.path.to_string_lossy().into_owned(),
+            Ok(SearchMatchJson {
+                file: structured_output_path_str(&matched.path)?,
                 line: matched.line_number,
                 text,
                 bytes,
@@ -425,7 +428,7 @@ pub(crate) fn gpu_native_match_json_entries(stats: &GpuNativeSearchStats) -> Vec
                 pattern_id: (stats.pattern_count > 1).then_some(matched.pattern_id),
                 pattern_text: (stats.pattern_count > 1).then(|| matched.pattern_text.clone()),
                 kind: None,
-            }
+            })
         })
         .collect()
 }
@@ -437,7 +440,7 @@ pub(crate) fn render_gpu_native_json_string(
     stats: &GpuNativeSearchStats,
     scope_fields: (Option<bool>, Option<&'static str>),
 ) -> anyhow::Result<String> {
-    let matches = gpu_native_match_json_entries(stats);
+    let matches = gpu_native_match_json_entries(stats)?;
     let total_matches = distinct_non_context_match_count(&matches);
     render_gpu_native_json_string_with_matches(
         decision,
@@ -508,7 +511,7 @@ pub(crate) fn emit_gpu_native_json_results(
     params: &GpuSearchParams<'_>,
     stats: &GpuNativeSearchStats,
 ) -> anyhow::Result<()> {
-    let matches = gpu_native_match_json_entries(stats);
+    let matches = gpu_native_match_json_entries(stats)?;
     let total_matches = distinct_non_context_match_count(&matches);
     let scope_fields = defaulted_scope_fields(params.path_was_implicit, total_matches);
     println!(
@@ -534,7 +537,7 @@ pub(crate) fn emit_gpu_native_plain_results(
     // hardcoded `line_number: true` regardless of `-N`/`--no-line-number` -- the double bug
     // (`GpuSearchParams::line_number` was ALSO hardcoded at every construction site until this
     // same fix). Thread the real, derived value through instead.
-    let matches = gpu_native_match_json_entries(stats);
+    let matches = gpu_native_match_json_entries(stats)?;
     emit_plain_search_matches_with_line_number(params.path, &matches, params.line_number, false)
 }
 
@@ -543,7 +546,7 @@ pub(crate) fn emit_gpu_native_count_results(
     params: &GpuSearchParams<'_>,
     stats: &GpuNativeSearchStats,
 ) -> anyhow::Result<()> {
-    let matches = gpu_native_match_json_entries(stats);
+    let matches = gpu_native_match_json_entries(stats)?;
     emit_count_search_matches(params.path, &matches, false, false)
 }
 

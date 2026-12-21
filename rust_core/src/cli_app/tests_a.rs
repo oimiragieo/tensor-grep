@@ -1475,7 +1475,7 @@ fn cuda_json_and_ndjson_emit_identical_distinct_line_total_matches() {
         params.path,
         params.gpu_device_ids,
         &[0],
-        gpu_native_match_json_entries(&stats),
+        gpu_native_match_json_entries(&stats).expect("cuda entries must render"),
         Some(stats.walk_errors),
         (None, None),
         None,

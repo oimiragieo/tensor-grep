@@ -199,20 +199,205 @@ def _parse_toml_table_header(line: str) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
+def _toml_key_path(parsed: dict[str, Any]) -> tuple[str, ...] | None:
+    """Extract a single nested key path from a parsed TOML table header or assignment."""
+    parts: list[str] = []
+    node: Any = parsed
+    while isinstance(node, dict) and len(node) == 1:
+        key, nxt = next(iter(node.items()))
+        parts.append(str(key))
+        if isinstance(nxt, list) and len(nxt) == 1 and isinstance(nxt[0], dict):
+            node = nxt[0]
+        else:
+            node = nxt
+    return tuple(parts) if parts else None
+
+
+def _toml_assignment_key_path(line: str) -> tuple[str, ...] | None:
+    """Parse the dotted key path on the left side of a top-level TOML assignment line."""
+    import tomllib
+
+    stripped = line.lstrip(" \t")
+    if not stripped or stripped.startswith(("#", "[")):
+        return None
+    in_str = False
+    in_lit = False
+    esc = False
+    eq_idx: int | None = None
+    for i, ch in enumerate(stripped):
+        if esc:
+            esc = False
+        elif in_str:
+            if ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        elif in_lit:
+            if ch == "'":
+                in_lit = False
+        elif ch == '"':
+            in_str = True
+        elif ch == "'":
+            in_lit = True
+        elif ch == "#":
+            break
+        elif ch == "=":
+            eq_idx = i
+            break
+    if eq_idx is None:
+        return None
+    key_part = stripped[:eq_idx].strip()
+    if not key_part:
+        return None
+    try:
+        parsed = tomllib.loads(f"{key_part} = 0\n")
+    except tomllib.TOMLDecodeError:
+        return None
+    return _toml_key_path(parsed) if isinstance(parsed, dict) else None
+
+
+def _split_toml_inline_table_span(line: str) -> tuple[str, str, str] | None:
+    """Split `<prefix>{<body}> <suffix>` for a top-level `mcp_servers = { ... }` line."""
+    eq_idx = line.find("=")
+    if eq_idx < 0:
+        return None
+    brace_start = line.find("{", eq_idx + 1)
+    if brace_start < 0 or line[eq_idx + 1 : brace_start].strip():
+        return None
+    depth = 0
+    in_str = False
+    in_lit = False
+    esc = False
+    for i in range(brace_start, len(line)):
+        ch = line[i]
+        if esc:
+            esc = False
+        elif in_str:
+            if ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        elif in_lit:
+            if ch == "'":
+                in_lit = False
+        elif ch == '"':
+            in_str = True
+        elif ch == "'":
+            in_lit = True
+        elif ch == "#":
+            return None
+        elif ch in "{[":
+            depth += 1
+        elif ch in "}]":
+            depth -= 1
+            if depth == 0:
+                if ch != "}":
+                    return None
+                return line[: brace_start + 1], line[brace_start + 1 : i], line[i:]
+    return None
+
+
+def _split_inline_table_entries(body: str) -> list[str]:
+    """Split top-level comma-separated entries inside a TOML inline table body."""
+    entries: list[str] = []
+    start = 0
+    depth = 0
+    in_str = False
+    in_lit = False
+    esc = False
+    for i, ch in enumerate(body):
+        if esc:
+            esc = False
+        elif in_str:
+            if ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        elif in_lit:
+            if ch == "'":
+                in_lit = False
+        elif ch == '"':
+            in_str = True
+        elif ch == "'":
+            in_lit = True
+        elif ch in "{[":
+            depth += 1
+        elif ch in "}]" and depth > 0:
+            depth -= 1
+        elif ch == "," and depth == 0:
+            entry = body[start:i].strip()
+            if entry:
+                entries.append(entry)
+            start = i + 1
+    tail = body[start:].strip()
+    if tail:
+        entries.append(tail)
+    return entries
+
+
+def _rewrite_inline_mcp_servers_line(
+    line: str,
+    *,
+    insert_entry: str | None = None,
+) -> str | None:
+    """Strip `tensor_grep` from a `mcp_servers = { ... }` line and optionally insert a new entry."""
+    span = _split_toml_inline_table_span(line)
+    if span is None:
+        return line
+    prefix, body, suffix = span
+    removed = False
+    kept = []
+    for entry in _split_inline_table_entries(body):
+        entry_key = _toml_assignment_key_path(entry)
+        if entry_key is not None and entry_key[0] == "tensor_grep":
+            removed = True
+            continue
+        kept.append(entry)
+    if insert_entry is not None:
+        kept.append(insert_entry)
+    elif not removed:
+        return line
+    if not kept:
+        return None
+    return f"{prefix} {', '.join(kept)} {suffix}"
+
+
 def _strip_toml_tensor_grep_sections(content: str) -> str:
-    """Remove [mcp_servers.tensor_grep] and its subtables without cutting arrays/strings."""
+    """Remove [mcp_servers.tensor_grep] sections, subtables, dotted keys, and inline tables."""
     kept: list[str] = []
-    skipping = False
+    current_table: tuple[str, ...] = ()
+    skipping_section = False
+    skipping_key = False
     depth = 0
     in_ml_str = False
     in_ml_lit = False
     for line in content.splitlines(keepends=True):
+        skip_line = skipping_section or skipping_key
         if depth == 0 and not in_ml_str and not in_ml_lit:
             parsed_hdr = _parse_toml_table_header(line.rstrip("\r\n"))
             if parsed_hdr is not None:
-                mcp_servers = parsed_hdr.get("mcp_servers")
-                skipping = isinstance(mcp_servers, dict) and "tensor_grep" in mcp_servers
-        if not skipping:
+                hdr_path = _toml_key_path(parsed_hdr) or ()
+                current_table = hdr_path
+                skipping_section = hdr_path[:2] == ("mcp_servers", "tensor_grep")
+                skip_line = skipping_section
+            elif not skipping_section:
+                key_path = _toml_assignment_key_path(line)
+                if key_path is not None and (current_table + key_path)[:2] == (
+                    "mcp_servers",
+                    "tensor_grep",
+                ):
+                    skipping_key = True
+                    skip_line = True
+                elif (
+                    key_path is not None
+                    and current_table + key_path == ("mcp_servers",)
+                    and _split_toml_inline_table_span(line) is not None
+                ):
+                    rewritten = _rewrite_inline_mcp_servers_line(line)
+                    if rewritten is not None:
+                        kept.append(rewritten)
+                    skip_line = True
+        if not skip_line:
             kept.append(line)
         i, n = 0, len(line)
         in_str = False
@@ -260,27 +445,62 @@ def _strip_toml_tensor_grep_sections(content: str) -> str:
                 in_lit = True
             elif ch == "#":
                 break
-            elif ch == "[":
+            elif ch in "[{":
                 depth += 1
-            elif ch == "]" and depth > 0:
+            elif ch in "]}" and depth > 0:
                 depth -= 1
             i += 1
+        if depth == 0 and not in_ml_str and not in_ml_lit:
+            skipping_key = False
     return "".join(kept)
 
 
 def _update_toml_codex(path: Path, add_entry: bool = True, *, home_dir: Path | None = None) -> bool:
+    import tomllib
+
     content = path.read_text(encoding="utf-8") if path.exists() else ""
     stripped = _strip_toml_tensor_grep_sections(content).strip()
     tg_cmd_toml = json.dumps(_resolve_tg_command(home_dir), ensure_ascii=False)
     if add_entry:
-        block = f'[mcp_servers.tensor_grep]\ncommand = {tg_cmd_toml}\nargs = ["mcp"]\n'
-        new_content = f"{stripped}\n\n{block}" if stripped else block
+        tg_inline = f'tensor_grep = {{ command = {tg_cmd_toml}, args = ["mcp"] }}'
+        lines = stripped.splitlines(keepends=True) if stripped else []
+        updated_inline = False
+        current_table: tuple[str, ...] = ()
+        for idx, line in enumerate(lines):
+            parsed_hdr = _parse_toml_table_header(line.rstrip("\r\n"))
+            if parsed_hdr is not None:
+                current_table = _toml_key_path(parsed_hdr) or ()
+                continue
+            key_path = _toml_assignment_key_path(line)
+            if (
+                key_path is not None
+                and current_table + key_path == ("mcp_servers",)
+                and _split_toml_inline_table_span(line) is not None
+            ):
+                rewritten = _rewrite_inline_mcp_servers_line(line, insert_entry=tg_inline)
+                if rewritten is not None:
+                    lines[idx] = rewritten
+                    updated_inline = True
+                    break
+        if updated_inline:
+            new_content = "".join(lines) + "\n"
+        else:
+            block = f'[mcp_servers.tensor_grep]\ncommand = {tg_cmd_toml}\nargs = ["mcp"]\n'
+            new_content = f"{stripped}\n\n{block}" if stripped else block
     else:
         new_content = f"{stripped}\n" if (stripped and stripped != content.strip()) else content
         if stripped != content.strip() and not stripped:
             new_content = ""
 
     if new_content != content:
+        if new_content:
+            try:
+                tomllib.loads(new_content)
+            except tomllib.TOMLDecodeError as exc:
+                raise ValueError(
+                    f"Cannot safely update Codex TOML configuration '{path}': {exc}. "
+                    "Refusing to write invalid TOML."
+                ) from exc
         _atomic_write_text(path, new_content)
         return True
     return False
@@ -306,11 +526,7 @@ def _update_markdown_guidance(path: Path, add_entry: bool = True) -> bool:
             new_content = pattern.sub("", content)
             new_content = re.sub(r"\n{3,}", "\n\n", new_content).strip()
             if not new_content:
-                if path.exists():
-                    try:
-                        path.unlink()
-                    except OSError:
-                        pass
+                path.unlink(missing_ok=True)
                 return True
             new_content = new_content + "\n"
             if new_content != content:
