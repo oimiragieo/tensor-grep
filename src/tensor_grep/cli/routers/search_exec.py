@@ -72,6 +72,7 @@ from tensor_grep.cli.rg_post_process import post_process_matches as _rg_out
 from tensor_grep.cli.routers.find import _apply_semantic_rerank
 from tensor_grep.cli.routers.search_helpers import (
     _can_passthrough_rg,
+    _candidate_file_identity,
     _collect_candidate_files,
     _scope_filtered,
     _selected_gpu_execution_defaults,
@@ -492,11 +493,23 @@ def _execute_search_command(
             )
 
     if files:
-        if candidate_files_ordered:
+        file_list_incomplete = False
+        if config.max_filesize is not None:
+            file_list_results = SearchResult(matches=[], total_files=0, total_matches=0)
+            candidate_files_ordered = _filter_candidates_by_max_filesize(
+                candidate_files_ordered,
+                config.max_filesize,
+                file_list_results,
+                json_mode=json,
+            )
+            file_list_incomplete = file_list_results.result_incomplete
+        if candidate_files_ordered and not quiet:
             _write_path_list(candidate_files_ordered, use_nul=null)
         disclosure = format_scanner_incompleteness(scanner)
         if disclosure is not None:
             sys.stderr.write(f"tg: {disclosure[1]}\n")
+            sys.exit(2)
+        if file_list_incomplete:
             sys.exit(2)
         sys.exit(0 if candidate_files_ordered else 1)
 
@@ -517,12 +530,17 @@ def _execute_search_command(
     all_results.fallback_reason = getattr(pipeline, "fallback_reason", None)
     search_start = time.perf_counter()
     matched_file_paths: set[str] = set()
+    matched_file_identities: set[str] = set()
     matched_file_paths_ordered: list[str] = []
     binary_match_file_paths: set[str] = set()
 
     def _record_matched_file(file_path: str | None) -> None:
-        if not file_path or file_path in matched_file_paths:
+        if not file_path:
             return
+        identity = _candidate_file_identity(file_path)
+        if identity in matched_file_identities:
+            return
+        matched_file_identities.add(identity)
         matched_file_paths.add(file_path)
         matched_file_paths_ordered.append(file_path)
 
@@ -625,6 +643,11 @@ def _execute_search_command(
         )
         from tensor_grep.cli.subprocess_policy import configured_ripgrep_timeout_seconds
 
+        file_search_config = (
+            dataclasses.replace(config, files_without_match=False)
+            if files_without_match
+            else config
+        )
         native_walk_deadline = compute_native_walk_deadline()
         for current_file in candidate_files_ordered:
             if native_walk_deadline_exceeded(native_walk_deadline):
@@ -650,13 +673,13 @@ def _execute_search_command(
                     span.set_attribute("backend", backend.__class__.__name__)
                     span.set_attribute("path", current_file)
                 try:
-                    result = backend.search(current_file, pattern, config=config)
+                    result = backend.search(current_file, pattern, config=file_search_config)
                 except PassthroughExecutionError as exc:
                     _self._exit_search_error("backend_error", str(exc), json_mode=json)
                 except BackendExecutionError as exc:
                     try:
                         result = _self._search_with_cpu_fallback(
-                            current_file, pattern, config, exc, backend
+                            current_file, pattern, file_search_config, exc, backend
                         )
                     except BackendExecutionError as fallback_exc:
                         _self._exit_search_error("backend_error", str(fallback_exc), json_mode=json)
@@ -692,7 +715,8 @@ def _execute_search_command(
         _merge_scanner_incompleteness()
 
     is_count_mode = bool(config.count or config.count_matches)
-    if not is_count_mode:
+    is_file_list_mode = bool(files_with_matches or files_without_match)
+    if not is_count_mode and not is_file_list_mode:
         try:  # rg's own -o/-r output; a record it cannot represent exactly is a clean exit 2
             all_results.matches = _rg_out(all_results.matches, pattern, config, only_matching)
         except BackendExecutionError as exc:
@@ -703,6 +727,9 @@ def _execute_search_command(
             all_results.total_matches = len(non_context_matches)
             all_results.total_files = len({m.file for m in non_context_matches})
             matched_file_paths = {m.file for m in non_context_matches}
+            matched_file_identities = {
+                _candidate_file_identity(path) for path in matched_file_paths
+            }
             matched_file_paths_ordered = []
             for match in non_context_matches:
                 if match.file not in matched_file_paths_ordered:
@@ -898,29 +925,47 @@ def _execute_search_command(
     if files_with_matches:
         if matched_files:
             _emit_stats()
-            output_paths = _ordered_path_output(
-                matched_file_paths_ordered or sorted(matched_files),
-                config,
-            )
-            _write_path_list(output_paths, use_nul=null)
+            if not quiet:
+                output_paths = _ordered_path_output(
+                    matched_file_paths_ordered or sorted(matched_files),
+                    config,
+                )
+                _write_path_list(output_paths, use_nul=null)
             sys.exit(2 if exit_incomplete else 0)
         _emit_stats()
         sys.exit(2 if exit_incomplete else 1)
 
     if files_without_match:
-        unmatched_candidates = candidate_files_set - matched_files
+        unmatched_candidates = {
+            path
+            for path in candidate_files_set
+            if _candidate_file_identity(path) not in matched_file_identities
+        }
         if not (config.text or config.binary):
             unmatched_candidates = {
                 path for path in unmatched_candidates if not _looks_like_binary_path(path)
             }
+        if config.max_filesize is not None:
+            unmatched_candidates = set(
+                _filter_candidates_by_max_filesize(
+                    sorted(unmatched_candidates),
+                    config.max_filesize,
+                    all_results,
+                    json_mode=json,
+                )
+            )
+            exit_incomplete = all_results.result_incomplete
         unmatched = _ordered_path_output(sorted(unmatched_candidates), config)
         if unmatched:
             _emit_stats()
-            _write_path_list(unmatched, use_nul=null)
+            if not quiet:
+                _write_path_list(unmatched, use_nul=null)
             sys.exit(2 if exit_incomplete else 0)
         _emit_stats()
         sys.exit(2 if exit_incomplete else 1)
 
+    if citations and quiet:
+        sys.exit(2 if exit_incomplete else (1 if all_results.is_empty else 0))
     _citations.exit_if_search_citations(
         all_results,
         paths_to_search,

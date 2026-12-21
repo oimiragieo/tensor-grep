@@ -432,14 +432,27 @@ def _delegate_to_native_tg_search(
     return int(completed.returncode)
 
 
+def _candidate_file_identity(path: str | os.PathLike[str]) -> str:
+    path_str = os.fspath(path)
+    seps = os.sep + (os.altsep or "")
+    trimmed = path_str.rstrip(seps)
+    parent, name = os.path.split(trimmed or path_str)
+    if not name or name in (".", ".."):
+        return os.path.normcase(os.path.realpath(path_str))
+    return os.path.normcase(os.path.join(os.path.realpath(parent or "."), name))
+
+
 def _collect_candidate_files(
     scanner: DirectoryScanner, paths: list[str]
 ) -> tuple[list[str], set[str]]:
-    ordered = []
-    seen = set()
+    ordered: list[str] = []
+    seen: set[str] = set()
+    seen_identities: set[str] = set()
     for p in paths:
         for current_file in scanner.walk(p):
-            if current_file not in seen:
+            identity = _candidate_file_identity(current_file)
+            if identity not in seen_identities:
+                seen_identities.add(identity)
                 seen.add(current_file)
                 ordered.append(current_file)
     return ordered, seen
