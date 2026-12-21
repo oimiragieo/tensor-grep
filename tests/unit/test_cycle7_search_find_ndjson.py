@@ -486,7 +486,7 @@ def test_c7_05_count_matches_and_count_with_only_matching_preserve_totals(
         _stub_rg_count_backend(
             monkeypatch,
             lambda cmd: (
-                (0, f"{target}:3\n".encode())
+                (0, f"{target}\x003\n".encode())
                 if "-o" in cmd and ("--count-matches" in cmd or "-c" in cmd)
                 else (1, b"")
             ),
@@ -611,9 +611,9 @@ def test_c7_12_ndjson_count_emits_summary_across_backends(
         _stub_rg_count_backend(
             monkeypatch,
             lambda cmd: (
-                (0, f"{target}:3\n".encode())
+                (0, f"{target}\x003\n".encode())
                 if "--count-matches" in cmd
-                else (0, f"{target}:2\n".encode())
+                else (0, f"{target}\x002\n".encode())
             ),
         )
 

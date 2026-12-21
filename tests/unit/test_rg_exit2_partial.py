@@ -123,7 +123,7 @@ def test_files_with_matches_exit2_keeps_partial(monkeypatch) -> None:
 
 
 def test_counts_exit2_keeps_partial(monkeypatch) -> None:
-    _patch_rg(monkeypatch, _fake(2, "3\n", "rg: b.log: No such file"))
+    _patch_rg(monkeypatch, _fake(2, "a.log\x003\n", "rg: b.log: No such file"))
     result = RipgrepBackend()._search_counts("a.log", "ERROR", SearchConfig(count=True))
     assert result.total_matches == 3
     assert result.result_incomplete is True
