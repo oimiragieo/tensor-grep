@@ -142,9 +142,7 @@ def test_windows_repair_skips_empty_path_dir_before_managed_bin(
     managed_native = managed_dir / "tg.exe"
     managed_native.write_bytes(b"managed")
 
-    executed = _stub_windows_repair(
-        monkeypatch, managed_native, f"{empty_dir}{os.pathsep}{managed_dir}"
-    )
+    executed = _stub_windows_repair(monkeypatch, managed_native, f"{empty_dir};{managed_dir}")
 
     result = windows_launcher._repair_windows_python_subprocess_launcher(allow_foreign_rename=False)
     assert result["status"] == "already_ok"
@@ -164,9 +162,7 @@ def test_windows_repair_reports_real_conflicting_exe_before_managed_bin(
     managed_native = managed_dir / "tg.exe"
     managed_native.write_bytes(b"managed")
 
-    executed = _stub_windows_repair(
-        monkeypatch, managed_native, f"{foreign_dir}{os.pathsep}{managed_dir}"
-    )
+    executed = _stub_windows_repair(monkeypatch, managed_native, f"{foreign_dir};{managed_dir}")
 
     result = windows_launcher._repair_windows_python_subprocess_launcher(allow_foreign_rename=True)
     assert result["status"] == "blocked_untrusted_path_candidate"
@@ -186,7 +182,7 @@ def test_windows_fresh_shell_blocker_skips_empty_dir_before_managed_bin(
 
     blocker = windows_launcher._windows_python_subprocess_resolution_blocker(
         managed_dir=managed_dir,
-        path_value=f"{empty_dir}{os.pathsep}{managed_dir}",
+        path_value=f"{empty_dir};{managed_dir}",
     )
     assert blocker is None
 
