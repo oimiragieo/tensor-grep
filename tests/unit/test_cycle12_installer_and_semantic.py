@@ -226,3 +226,14 @@ def test_semantic_index_rejects_missing_chunks_sha256(
     assert load_or_warn(idx_dir) is None
     err = capsys.readouterr().err.lower()
     assert "chunks_sha256" in err or "integrity" in err
+
+
+def test_codex_uninstall_preserves_empty_inline_mcp_servers_table(tmp_path: Path) -> None:
+    codex_dir = tmp_path / ".codex"
+    codex_dir.mkdir(parents=True, exist_ok=True)
+    cfg = codex_dir / "config.toml"
+    original = 'model = "gpt-5"\nmcp_servers = {}\n'
+    cfg.write_text(original, encoding="utf-8")
+
+    uninstall_agent_integration("codex", home_dir=tmp_path)
+    assert cfg.read_text(encoding="utf-8") == original

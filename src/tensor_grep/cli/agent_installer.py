@@ -345,14 +345,18 @@ def _rewrite_inline_mcp_servers_line(
     if span is None:
         return line
     prefix, body, suffix = span
+    removed = False
     kept = []
     for entry in _split_inline_table_entries(body):
         entry_key = _toml_assignment_key_path(entry)
         if entry_key is not None and entry_key[0] == "tensor_grep":
+            removed = True
             continue
         kept.append(entry)
     if insert_entry is not None:
         kept.append(insert_entry)
+    elif not removed:
+        return line
     if not kept:
         return None
     return f"{prefix} {', '.join(kept)} {suffix}"
