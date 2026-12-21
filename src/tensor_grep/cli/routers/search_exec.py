@@ -604,6 +604,7 @@ def _execute_search_command(
                 with_filename=True,
                 no_filename=False,
                 color="never",
+                path_separator=None,
             )
         search_targets = (
             paths_to_search

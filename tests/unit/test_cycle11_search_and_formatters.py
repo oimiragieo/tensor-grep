@@ -218,6 +218,30 @@ def test_m7_dependency_grounding_canonicalizes_pypi_package_names(tmp_path: Path
 
 
 @pytest.mark.skipif(resolve_ripgrep_binary() is None, reason="rg not installed")
+def test_m1_cli_files_without_match_count_matches_path_separator(
+    tmp_path: Path,
+) -> None:
+    nested = tmp_path / "pkg" / "sub"
+    nested.mkdir(parents=True)
+    hit = nested / "hit.txt"
+    miss = nested / "miss.txt"
+    hit.write_text("needle line\n", encoding="utf-8")
+    miss.write_text("other line\n", encoding="utf-8")
+
+    proc = _run_python_cli(
+        "--files-without-match",
+        "--count-matches",
+        "--path-separator=@",
+        "needle",
+        str(tmp_path),
+    )
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    lines = [line for line in proc.stdout.splitlines() if line]
+    assert len(lines) == 1
+    assert lines[0].endswith("miss.txt")
+
+
+@pytest.mark.skipif(resolve_ripgrep_binary() is None, reason="rg not installed")
 def test_l1_quiet_json_no_match_emits_no_stdout_and_exits_1(tmp_path: Path) -> None:
     target = tmp_path / "README.md"
     target.write_text("tensor grep\n", encoding="utf-8")
