@@ -362,6 +362,66 @@ def _rewrite_inline_mcp_servers_line(
     return f"{prefix} {', '.join(kept)} {suffix}"
 
 
+def _advance_toml_lex_state(
+    line: str,
+    depth: int,
+    in_ml_str: bool,
+    in_ml_lit: bool,
+) -> tuple[int, bool, bool]:
+    i, n = 0, len(line)
+    in_str = False
+    in_lit = False
+    esc = False
+    while i < n:
+        ch = line[i]
+        if esc:
+            esc = False
+        elif in_ml_str:
+            if ch == "\\":
+                esc = True
+            elif line.startswith('"""', i):
+                extra = 0
+                while extra < 2 and i + 3 < n and line[i + 3] == '"':
+                    i += 1
+                    extra += 1
+                in_ml_str = False
+                i += 2
+        elif in_ml_lit:
+            if line.startswith("'''", i):
+                extra = 0
+                while extra < 2 and i + 3 < n and line[i + 3] == "'":
+                    i += 1
+                    extra += 1
+                in_ml_lit = False
+                i += 2
+        elif in_str:
+            if ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        elif in_lit:
+            if ch == "'":
+                in_lit = False
+        elif line.startswith('"""', i):
+            in_ml_str = True
+            i += 2
+        elif line.startswith("'''", i):
+            in_ml_lit = True
+            i += 2
+        elif ch == '"':
+            in_str = True
+        elif ch == "'":
+            in_lit = True
+        elif ch == "#":
+            break
+        elif ch in "[{":
+            depth += 1
+        elif ch in "]}" and depth > 0:
+            depth -= 1
+        i += 1
+    return depth, in_ml_str, in_ml_lit
+
+
 def _strip_toml_tensor_grep_sections(content: str) -> str:
     """Remove [mcp_servers.tensor_grep] sections, subtables, dotted keys, and inline tables."""
     kept: list[str] = []
@@ -399,57 +459,7 @@ def _strip_toml_tensor_grep_sections(content: str) -> str:
                     skip_line = True
         if not skip_line:
             kept.append(line)
-        i, n = 0, len(line)
-        in_str = False
-        in_lit = False
-        esc = False
-        while i < n:
-            ch = line[i]
-            if esc:
-                esc = False
-            elif in_ml_str:
-                if ch == "\\":
-                    esc = True
-                elif line.startswith('"""', i):
-                    extra = 0
-                    while extra < 2 and i + 3 < n and line[i + 3] == '"':
-                        i += 1
-                        extra += 1
-                    in_ml_str = False
-                    i += 2
-            elif in_ml_lit:
-                if line.startswith("'''", i):
-                    extra = 0
-                    while extra < 2 and i + 3 < n and line[i + 3] == "'":
-                        i += 1
-                        extra += 1
-                    in_ml_lit = False
-                    i += 2
-            elif in_str:
-                if ch == "\\":
-                    esc = True
-                elif ch == '"':
-                    in_str = False
-            elif in_lit:
-                if ch == "'":
-                    in_lit = False
-            elif line.startswith('"""', i):
-                in_ml_str = True
-                i += 2
-            elif line.startswith("'''", i):
-                in_ml_lit = True
-                i += 2
-            elif ch == '"':
-                in_str = True
-            elif ch == "'":
-                in_lit = True
-            elif ch == "#":
-                break
-            elif ch in "[{":
-                depth += 1
-            elif ch in "]}" and depth > 0:
-                depth -= 1
-            i += 1
+        depth, in_ml_str, in_ml_lit = _advance_toml_lex_state(line, depth, in_ml_str, in_ml_lit)
         if depth == 0 and not in_ml_str and not in_ml_lit:
             skipping_key = False
     return "".join(kept)
@@ -466,22 +476,30 @@ def _update_toml_codex(path: Path, add_entry: bool = True, *, home_dir: Path | N
         lines = stripped.splitlines(keepends=True) if stripped else []
         updated_inline = False
         current_table: tuple[str, ...] = ()
+        depth = 0
+        in_ml_str = False
+        in_ml_lit = False
         for idx, line in enumerate(lines):
-            parsed_hdr = _parse_toml_table_header(line.rstrip("\r\n"))
-            if parsed_hdr is not None:
-                current_table = _toml_key_path(parsed_hdr) or ()
-                continue
-            key_path = _toml_assignment_key_path(line)
-            if (
-                key_path is not None
-                and current_table + key_path == ("mcp_servers",)
-                and _split_toml_inline_table_span(line) is not None
-            ):
-                rewritten = _rewrite_inline_mcp_servers_line(line, insert_entry=tg_inline)
-                if rewritten is not None:
-                    lines[idx] = rewritten
-                    updated_inline = True
-                    break
+            if depth == 0 and not in_ml_str and not in_ml_lit:
+                parsed_hdr = _parse_toml_table_header(line.rstrip("\r\n"))
+                if parsed_hdr is not None:
+                    current_table = _toml_key_path(parsed_hdr) or ()
+                    depth, in_ml_str, in_ml_lit = _advance_toml_lex_state(
+                        line, depth, in_ml_str, in_ml_lit
+                    )
+                    continue
+                key_path = _toml_assignment_key_path(line)
+                if (
+                    key_path is not None
+                    and current_table + key_path == ("mcp_servers",)
+                    and _split_toml_inline_table_span(line) is not None
+                ):
+                    rewritten = _rewrite_inline_mcp_servers_line(line, insert_entry=tg_inline)
+                    if rewritten is not None:
+                        lines[idx] = rewritten
+                        updated_inline = True
+                        break
+            depth, in_ml_str, in_ml_lit = _advance_toml_lex_state(line, depth, in_ml_str, in_ml_lit)
         if updated_inline:
             new_content = "".join(lines) + "\n"
         else:
@@ -495,12 +513,22 @@ def _update_toml_codex(path: Path, add_entry: bool = True, *, home_dir: Path | N
     if new_content != content:
         if new_content:
             try:
-                tomllib.loads(new_content)
+                parsed = tomllib.loads(new_content)
             except tomllib.TOMLDecodeError as exc:
                 raise ValueError(
                     f"Cannot safely update Codex TOML configuration '{path}': {exc}. "
                     "Refusing to write invalid TOML."
                 ) from exc
+            if add_entry:
+                servers = parsed.get("mcp_servers")
+                if not isinstance(servers, dict) or not isinstance(
+                    servers.get("tensor_grep"), dict
+                ):
+                    raise ValueError(
+                        f"Cannot safely update Codex TOML configuration '{path}': "
+                        "updated TOML does not contain [mcp_servers.tensor_grep]. "
+                        "Refusing to write invalid TOML."
+                    )
         _atomic_write_text(path, new_content)
         return True
     return False

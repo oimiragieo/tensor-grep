@@ -57,6 +57,42 @@ def compute_fingerprint(file_paths: list[str]) -> str:
     return digest.hexdigest()
 
 
+_MAX_DIGEST_FILE_BYTES = 16 * 1024 * 1024
+
+
+def _compute_content_digest(
+    file_paths: list[str], *, max_bytes: int = _MAX_DIGEST_FILE_BYTES
+) -> str:
+    """SHA-256 over sorted file paths, byte lengths, and bounded file contents (<= max_bytes)."""
+    digest = hashlib.sha256()
+    for path in sorted(file_paths):
+        digest.update(path.encode("utf-8", errors="replace"))
+        digest.update(b"\x00")
+        try:
+            st = os.stat(path)
+            if st.st_size > max_bytes:
+                digest.update(f"\x00oversized:{st.st_size}".encode("ascii"))
+                continue
+            file_digest = hashlib.sha256()
+            size = 0
+            oversized = False
+            with open(path, "rb") as handle:
+                while chunk := handle.read(min(65536, max_bytes + 1 - size)):
+                    size += len(chunk)
+                    if size > max_bytes:
+                        oversized = True
+                        break
+                    file_digest.update(chunk)
+            if oversized:
+                digest.update(b"\x00oversized")
+            else:
+                digest.update(f"{size}:".encode("ascii"))
+                digest.update(file_digest.digest())
+        except OSError:
+            digest.update(b"\x00missing")
+    return digest.hexdigest()
+
+
 def build_and_save(
     file_paths: list[str],
     index_dir: Path,
@@ -65,9 +101,20 @@ def build_and_save(
     overlap: int = 5,
 ) -> Bm25Index:
     """Chunk all files, build a :class:`Bm25Index`, and persist it (+ fingerprint) to ``index_dir``."""
+    if chunk_size <= 0:
+        raise ValueError(f"chunk_size must be positive, got {chunk_size}")
+    before_fingerprint = compute_fingerprint(file_paths)
+    before_content = _compute_content_digest(file_paths)
     chunks: list[Chunk] = []
     for path in file_paths:
         chunks.extend(chunk_file(path, chunk_size=chunk_size, overlap=overlap))
+    after_fingerprint = compute_fingerprint(file_paths)
+    after_content = _compute_content_digest(file_paths)
+    if after_fingerprint != before_fingerprint or after_content != before_content:
+        raise ValueError(
+            "Source files changed during semantic index construction; "
+            "refusing to publish stale chunks."
+        )
     index = Bm25Index(chunks)
 
     index_dir.mkdir(parents=True, exist_ok=True)
@@ -84,7 +131,7 @@ def build_and_save(
     chunks_sha256 = hashlib.sha256(chunks_payload).hexdigest()
     (index_dir / _CHUNKS_NAME).write_bytes(chunks_payload)
     meta = {
-        "fingerprint": compute_fingerprint(file_paths),
+        "fingerprint": after_fingerprint,
         "chunks_sha256": chunks_sha256,
         "file_count": len(file_paths),
         "chunk_count": len(chunks),

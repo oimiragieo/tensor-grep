@@ -821,6 +821,10 @@ def _windows_fixed_dir_lacks_tg_exe(directory: Path, candidate: Path) -> bool:
             return False
         if ctypes.windll.kernel32.GetDriveTypeW(f"{directory.drive}\\") != 3:  # type: ignore[attr-defined]
             return False
+    elif ":\\" in str(directory) or ":/" in str(directory):
+        # Non-Windows host with a simulated Windows drive-letter path (e.g. Z:\mapped-bin):
+        # drive type cannot be verified via GetDriveTypeW, so stay fail-closed.
+        return False
     # Check every ancestor component with lstat so a parent junction/reparse point is never traversed.
     parts = directory.parts
     if not parts:
@@ -830,6 +834,8 @@ def _windows_fixed_dir_lacks_tg_exe(directory: Path, candidate: Path) -> bool:
         current = current / part
         try:
             dir_info = os.lstat(current)
+        except (FileNotFoundError, NotADirectoryError):
+            return True
         except OSError:
             return False
         if not stat.S_ISDIR(dir_info.st_mode) or (
