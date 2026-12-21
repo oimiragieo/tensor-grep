@@ -743,7 +743,7 @@ pub(crate) fn execute_gpu_native_route(
             params.path,
             params.gpu_device_ids,
             &routed_gpu_device_ids,
-            gpu_native_match_json_entries(&stats),
+            gpu_native_match_json_entries(&stats)?,
             // Task 316: this used to pass `None` with a comment claiming "this route observed no
             // walk of its own". That was FALSE -- `gpu_native_search_paths_multi` walks via
             // `collect_search_files` -> `collect_walked_files`; the count simply had nowhere to go.
@@ -1457,5 +1457,40 @@ mod tests {
         assert!(parsed_complete.get("result_incomplete").is_none());
         assert!(parsed_complete.get("incomplete_reason_class").is_none());
         assert!(parsed_complete.get("incomplete_reason").is_none());
+    }
+
+    #[cfg(all(feature = "cuda", unix))]
+    #[test]
+    fn gpu_native_match_json_entries_rejects_non_utf8_unix_path() {
+        use std::os::unix::ffi::OsStrExt;
+        use tensor_grep_rs::gpu_native::{GpuDeviceInfo, GpuNativeSearchMatch};
+
+        let stats = GpuNativeSearchStats {
+            selected_device: GpuDeviceInfo {
+                device_id: 0,
+                name: "test".to_string(),
+                total_memory_bytes: 0,
+            },
+            selected_devices: Vec::new(),
+            device_stats: Vec::new(),
+            searched_files: 1,
+            matched_files: 1,
+            total_matches: 1,
+            transfer_bytes: 0,
+            pattern_count: 1,
+            matches: vec![GpuNativeSearchMatch {
+                path: PathBuf::from(OsStr::from_bytes(b"dir/\xfe.txt")),
+                line_number: 1,
+                raw: b"hit".to_vec(),
+                pattern_id: 0,
+                pattern_text: "hit".to_string(),
+            }],
+            pipeline: GpuPipelineStats::default(),
+            walk_errors: 0,
+        };
+        assert!(
+            gpu_native_match_json_entries(&stats).is_err(),
+            "CUDA JSON/NDJSON match entries must fail closed on non-UTF-8 Unix paths"
+        );
     }
 }

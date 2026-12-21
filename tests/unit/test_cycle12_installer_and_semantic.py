@@ -106,19 +106,55 @@ def test_codex_install_and_uninstall_inside_mcp_servers_table(
     assert "tensor_grep" not in after["mcp_servers"]
 
 
-def test_codex_install_refuses_to_write_invalid_toml(
+def test_codex_install_and_uninstall_enclosing_inline_table(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(agent_installer, "_resolve_tg_command", lambda _home=None: "/new/tg")
     codex_cfg = tmp_path / ".codex" / "config.toml"
     codex_cfg.parent.mkdir(parents=True, exist_ok=True)
-    original = 'mcp_servers = { tensor_grep = { command = "old" }, other = { command = "o" } }\n'
-    codex_cfg.write_text(original, encoding="utf-8")
+    codex_cfg.write_text(
+        'model = "gpt-5"\n'
+        'mcp_servers = { tensor_grep = { command = "old" }, other = { command = "o" } }\n',
+        encoding="utf-8",
+    )
 
-    with pytest.raises(ValueError, match="Refusing to write invalid TOML"):
-        install_agent_integration("codex", home_dir=tmp_path)
+    res = install_agent_integration("codex", home_dir=tmp_path)
+    assert res["status"] == "installed"
+    parsed = tomllib.loads(codex_cfg.read_text(encoding="utf-8"))
+    assert parsed["model"] == "gpt-5"
+    assert parsed["mcp_servers"]["other"] == {"command": "o"}
+    assert parsed["mcp_servers"]["tensor_grep"] == {"command": "/new/tg", "args": ["mcp"]}
 
-    assert codex_cfg.read_text(encoding="utf-8") == original
+    res_un = uninstall_agent_integration("codex", home_dir=tmp_path)
+    assert res_un["status"] == "uninstalled"
+    after = tomllib.loads(codex_cfg.read_text(encoding="utf-8"))
+    assert after["model"] == "gpt-5"
+    assert after["mcp_servers"]["other"] == {"command": "o"}
+    assert "tensor_grep" not in after["mcp_servers"]
+
+
+def test_codex_install_and_uninstall_single_entry_enclosing_inline_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(agent_installer, "_resolve_tg_command", lambda _home=None: "/new/tg")
+    codex_cfg = tmp_path / ".codex" / "config.toml"
+    codex_cfg.parent.mkdir(parents=True, exist_ok=True)
+    codex_cfg.write_text(
+        'model = "gpt-5"\nmcp_servers = { tensor_grep = { command = "old" } }\n',
+        encoding="utf-8",
+    )
+
+    res = install_agent_integration("codex", home_dir=tmp_path)
+    assert res["status"] == "installed"
+    parsed = tomllib.loads(codex_cfg.read_text(encoding="utf-8"))
+    assert parsed["model"] == "gpt-5"
+    assert parsed["mcp_servers"]["tensor_grep"] == {"command": "/new/tg", "args": ["mcp"]}
+
+    res_un = uninstall_agent_integration("codex", home_dir=tmp_path)
+    assert res_un["status"] == "uninstalled"
+    after = tomllib.loads(codex_cfg.read_text(encoding="utf-8"))
+    assert after["model"] == "gpt-5"
+    assert "mcp_servers" not in after
 
 
 def test_uninstall_propagates_permission_error_on_empty_guidance_unlink(
