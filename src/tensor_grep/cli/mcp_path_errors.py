@@ -12,8 +12,8 @@ from __future__ import annotations
 class PathConfinementError(ValueError):
     """Raised when a path escapes the allowed MCP root anchor."""
 
-    def __init__(self, label: str):
-        super().__init__(f"{label} must stay within the MCP root (refused)")
+    def __init__(self, label: str, *, message: str | None = None):
+        super().__init__(message or f"{label} must stay within the MCP root (refused)")
 
 
 class SnapshotAdmissionError(RuntimeError):

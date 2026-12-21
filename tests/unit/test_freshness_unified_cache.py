@@ -554,3 +554,133 @@ def test_freshness_tampered_manifest_discloses_manifest_v1_and_keeps_incomplete_
     assert payload["result_incomplete"] is True
     assert payload["stale_views"] == ["manifest_v1"]
     assert "UNRESOLVED" in payload["remediation"]
+
+
+def test_prepare_edit_prepare_freshness_coverage_map_sequence(tmp_path: Path) -> None:
+    import hashlib
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".git").mkdir()
+    (repo / "tests").mkdir()
+    invoice = repo / "invoice.py"
+    invoice.write_text("def calculate_total(amount):\n    return amount * 2\n", encoding="utf-8")
+    (repo / "client.py").write_text(
+        "from invoice import calculate_total\nprint(calculate_total(1))\n", encoding="utf-8"
+    )
+    (repo / "tests" / "test_invoice.py").write_text(
+        "from invoice import calculate_total\ndef test_ok():\n    assert calculate_total(2) == 4\n",
+        encoding="utf-8",
+    )
+    (repo / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
+    (repo / ".gitignore").write_text(".tg_cache/\n.tensor-grep/\n", encoding="utf-8")
+
+    runner = CliRunner()
+    assert runner.invoke(app, ["prepare", str(repo), "calculate_total", "--json"]).exit_code == 0
+    assert runner.invoke(app, ["freshness", str(repo), "--json"]).exit_code == 0
+    assert runner.invoke(app, ["coverage", str(repo), "--json"]).exit_code == 0
+
+    invoice.write_text(
+        "# comment\ndef calculate_total(amount):\n    return amount * 2\n", encoding="utf-8"
+    )
+    assert runner.invoke(app, ["freshness", str(repo), "--json"]).exit_code == 2
+    assert runner.invoke(app, ["coverage", str(repo), "--json"]).exit_code == 2
+
+    # Repeat prepare must not report stale symbols_v1 as fresh when coverage is still stale.
+    assert runner.invoke(app, ["prepare", str(repo), "calculate_total", "--json"]).exit_code == 0
+    fresh_after_prepare = runner.invoke(app, ["freshness", str(repo), "--json"])
+    cov_after_prepare = runner.invoke(app, ["coverage", str(repo), "--json"])
+    assert fresh_after_prepare.exit_code == 2, fresh_after_prepare.output
+    fresh_after_prepare_payload = json.loads(fresh_after_prepare.stdout)
+    assert "symbols_v1" in fresh_after_prepare_payload["stale_views"]
+    assert "tg map" in fresh_after_prepare_payload["remediation"]
+    assert "tg prepare" in fresh_after_prepare_payload["remediation"]
+    assert cov_after_prepare.exit_code == 2, cov_after_prepare.output
+
+    # Incremental map must keep reused entries visible to coverage (no false "added").
+    assert runner.invoke(app, ["map", str(repo), "--json"]).exit_code == 0
+    cov_after_map = runner.invoke(app, ["coverage", str(repo), "--json"])
+    assert cov_after_map.exit_code == 0, cov_after_map.output
+    cov_payload = json.loads(cov_after_map.stdout)
+    assert cov_payload["stale"] == []
+    assert cov_payload["unindexed"] == []
+
+    # Prepare after map aligns manifest_v1 so both freshness and coverage pass.
+    assert runner.invoke(app, ["prepare", str(repo), "calculate_total", "--json"]).exit_code == 0
+    assert runner.invoke(app, ["freshness", str(repo), "--json"]).exit_code == 0
+    assert runner.invoke(app, ["coverage", str(repo), "--json"]).exit_code == 0
+
+    # Unchanged warm map must preserve symbols_v1 SQLite bytes and keep both checks green.
+    db_path = repo / ".tg_cache" / "symbols_v1" / "metadata.sqlite3"
+    db_sha_before = hashlib.sha256(db_path.read_bytes()).hexdigest()
+    assert runner.invoke(app, ["map", str(repo), "--json"]).exit_code == 0
+    assert hashlib.sha256(db_path.read_bytes()).hexdigest() == db_sha_before
+    assert runner.invoke(app, ["freshness", str(repo), "--json"]).exit_code == 0
+    assert runner.invoke(app, ["coverage", str(repo), "--json"]).exit_code == 0
+
+
+def test_prepare_add_file_prepare_marks_symbols_stale_until_map(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".git").mkdir()
+    invoice = repo / "invoice.py"
+    invoice.write_text("def calculate_total(amount):\n    return amount * 2\n", encoding="utf-8")
+    (repo / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
+    (repo / ".gitignore").write_text(".tg_cache/\n.tensor-grep/\n", encoding="utf-8")
+
+    runner = CliRunner()
+    assert runner.invoke(app, ["prepare", str(repo), "calculate_total", "--json"]).exit_code == 0
+    assert runner.invoke(app, ["freshness", str(repo), "--json"]).exit_code == 0
+    assert runner.invoke(app, ["coverage", str(repo), "--json"]).exit_code == 0
+
+    added = repo / "added.py"
+    added.write_text("def new_helper():\n    return 7\n", encoding="utf-8")
+
+    # Warm prepare after adding a new source file must not mark stale symbols_v1 fresh.
+    assert runner.invoke(app, ["prepare", str(repo), "calculate_total", "--json"]).exit_code == 0
+    fresh_after_prepare = runner.invoke(app, ["freshness", str(repo), "--json"])
+    cov_after_prepare = runner.invoke(app, ["coverage", str(repo), "--json"])
+    assert fresh_after_prepare.exit_code == 2, fresh_after_prepare.output
+    assert "symbols_v1" in json.loads(fresh_after_prepare.stdout)["stale_views"]
+    assert cov_after_prepare.exit_code == 2, cov_after_prepare.output
+
+    # Refreshing map + prepare brings both freshness and coverage back to exit 0.
+    assert runner.invoke(app, ["map", str(repo), "--json"]).exit_code == 0
+    assert runner.invoke(app, ["prepare", str(repo), "calculate_total", "--json"]).exit_code == 0
+    assert runner.invoke(app, ["freshness", str(repo), "--json"]).exit_code == 0
+    assert runner.invoke(app, ["coverage", str(repo), "--json"]).exit_code == 0
+
+
+def test_symbols_view_matches_snapshot_respects_expired_deadline_without_reading(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import time
+
+    from tensor_grep.cli import unified_cache
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".git").mkdir()
+    mod_py = repo / "mod.py"
+    mod_py.write_text("def alpha() -> int:\n    return 1\n", encoding="utf-8")
+
+    runner = CliRunner()
+    assert runner.invoke(app, ["map", str(repo), "--json"]).exit_code == 0
+
+    called = False
+
+    def fail_if_read(*_args, **_kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("should not read files after deadline expires")
+
+    monkeypatch.setattr(unified_cache, "_confined_regular_op", fail_if_read)
+    assert (
+        unified_cache.symbols_view_matches_snapshot(
+            repo,
+            allow_empty_seed=True,
+            deadline_monotonic=time.monotonic() - 1.0,
+        )
+        is False
+    )
+    assert called is False

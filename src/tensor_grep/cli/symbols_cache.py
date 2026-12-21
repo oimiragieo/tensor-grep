@@ -659,6 +659,14 @@ class SymbolGeneration:
                                 "INSERT OR REPLACE INTO entries VALUES(?,?,?,?)",
                                 (key, data, receipt, generation),
                             )
+                        reused_keys = [
+                            key for _digest, key in self.files.values() if key not in self.entries
+                        ]
+                        if reused_keys:
+                            connection.executemany(
+                                "UPDATE entries SET generation=? WHERE key=?",
+                                [(generation, key) for key in reused_keys],
+                            )
                         connection.execute("DELETE FROM files WHERE scope=?", (self.scope,))
                         connection.executemany(
                             "INSERT INTO files VALUES(?,?,?,?,?)",

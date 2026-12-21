@@ -220,9 +220,10 @@ def tg_rewrite_apply(
             lint_cmd is not None or test_cmd is not None
         ) and not _mcp_validation_commands_allowed():
             return _rewrite_error(
-                "lint_cmd/test_cmd execute a shell command and are disabled on the MCP "
-                "surface by default. Set TG_MCP_ALLOW_VALIDATION_COMMANDS=1 in the server "
-                "environment to opt in (the agent-safe edit loop does not require them).",
+                "lint_cmd/test_cmd execute a shell command and are unsupported for MCP "
+                "file-scoped rewrites. Run validation via the CLI (`tg run --apply "
+                "--lint-cmd ... / --test-cmd ...`) instead (the agent-safe edit loop "
+                "does not require them).",
                 code="unsupported_option",
                 retryable=False,
             )

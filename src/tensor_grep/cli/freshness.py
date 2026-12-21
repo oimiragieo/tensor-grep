@@ -118,6 +118,18 @@ def _unified_cache_status(root: Path) -> tuple[dict[str, Any] | None, str | None
         stale_views = [name for name in ready_views if not fresh_map.get(name, False)]
         status = _STATUS_STALE
         detail = f"stale cache view(s): {', '.join(stale_views)}"
+    elif (
+        "symbols_v1" in views_dict
+        and "symbols_v1" not in ready_views
+        and (cache_root / ".tg_cache" / "symbols_v1" / "metadata.sqlite3").is_file()
+    ):
+        from tensor_grep.cli.unified_cache import symbols_view_matches_snapshot
+
+        if not symbols_view_matches_snapshot(cache_root, allow_empty_seed=True):
+            status = _STATUS_STALE
+            detail = "stale cache view(s): symbols_v1"
+        else:
+            status = _STATUS_CURRENT
     else:
         status = _STATUS_CURRENT
 
@@ -318,7 +330,16 @@ def _build_freshness_remediation(payload: dict[str, Any], root: Path) -> str | N
         return None
     unified_stale = bool(payload.get("unified_cache_stale"))
     stale_sessions = int(payload.get("stale_session_count") or 0)
+    raw_stale_views = payload.get("stale_views")
+    symbols_stale = isinstance(raw_stale_views, list) and "symbols_v1" in raw_stale_views
     if unified_stale and stale_sessions == 0:
+        if symbols_stale:
+            return (
+                "Unified cache (.tg_cache/manifest_v1.json) is out of date with the working tree "
+                "(symbols_v1 is stale). Rebuild symbols with 'tg map <path>' and then rerun "
+                "'tg prepare <path> \"<query>\"' (or 'tg search --index \"<pattern>\" <path>' "
+                "for trigram views) to align the manifest."
+            )
         return (
             "Unified cache (.tg_cache/manifest_v1.json) is out of date with the working tree. "
             "Run 'tg prepare <path> \"<query>\"' (or 'tg search --index \"<pattern>\" <path>' "
@@ -330,6 +351,14 @@ def _build_freshness_remediation(payload: dict[str, Any], root: Path) -> str | N
             "Run 'tg session refresh <session_id> <path>' for each stale session to refresh it."
         )
     if unified_stale and stale_sessions > 0:
+        if symbols_stale:
+            return (
+                "Unified cache (.tg_cache/manifest_v1.json) and saved session snapshot(s) are "
+                "out of date with the working tree (symbols_v1 is stale). Rebuild symbols with "
+                "'tg map <path>', rerun 'tg prepare <path> \"<query>\"' (or 'tg search "
+                '--index "<pattern>" <path>\' for trigram views) to align the manifest, and run '
+                "'tg session refresh <session_id> <path>' for each stale session."
+            )
         return (
             "Unified cache (.tg_cache/manifest_v1.json) and saved session snapshot(s) are out of "
             "date with the working tree. Run 'tg prepare <path> \"<query>\"' (or 'tg search "

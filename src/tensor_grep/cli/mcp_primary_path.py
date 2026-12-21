@@ -85,7 +85,13 @@ def _primary_path_authorization(
     if target_kind != stat.S_IFREG or link_count != 1:
         # MCP rewrite currently authorizes a single pinned file. Directory walks need an
         # anchored descendant walker; refusing them here prevents name-based child reopen.
-        raise PathConfinementError("path")
+        raise PathConfinementError(
+            "path",
+            message=(
+                "MCP rewrite requires one regular single-link file (refused); "
+                "directory targets are only supported via the CLI (`tg run`)."
+            ),
+        )
     scope = target.parent
     if os.name == "nt":
         from tensor_grep.cli import session_daemon_winsec as winsec

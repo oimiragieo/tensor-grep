@@ -220,7 +220,7 @@ def _ast_cache_entries(root: Path, floor: Path | None = None) -> dict[str, tuple
         rows = connection.execute(
             "SELECT f.path, f.content, f.entry_key, e.payload, e.receipt "
             "FROM files AS f LEFT JOIN entries AS e ON e.key=f.entry_key "
-            "AND e.generation=f.generation WHERE f.scope=? AND f.generation=? LIMIT 8193",
+            "WHERE f.scope=? AND f.generation=? LIMIT 8193",
             (str(gen_scope), int(generation[0])),
         ).fetchall()
         if len(rows) > 8192:
@@ -282,6 +282,11 @@ def _unified_manifest_covers_scope(
     ]
     if not ({"symbols_v1", "prepare_v1"} & set(ready_views)):
         return True, False
+    if "symbols_v1" in raw_views and "symbols_v1" not in ready_views:
+        from tensor_grep.cli.unified_cache import symbols_view_matches_snapshot
+
+        if not symbols_view_matches_snapshot(cache_root, allow_empty_seed=True):
+            return True, False
 
     del files, is_directory
     contract = compute_canonical_merkle_contract(cache_root)

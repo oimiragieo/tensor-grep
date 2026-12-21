@@ -712,12 +712,102 @@ def load_unified_manifest(
     return data
 
 
+def symbols_view_matches_snapshot(
+    repo_root: Path,
+    *,
+    file_meta: Mapping[str, Mapping[str, Any]] | None = None,
+    allow_empty_seed: bool = True,
+    deadline_monotonic: float | None = None,
+) -> bool:
+    """Return False when ``symbols_v1/metadata.sqlite3`` lags the current source snapshot."""
+    import sqlite3
+
+    from tensor_grep.cli import repo_map, symbols_cache
+
+    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+        return False
+    resolved_root = Path(repo_root).expanduser().resolve()
+    cache_root = resolve_canonical_cache_root(resolved_root)
+    cache_path = cache_root / ".tg_cache" / "symbols_v1" / "metadata.sqlite3"
+    if not cache_path.is_file():
+        return False
+    try:
+        connection = symbols_cache._database(cache_root, cache_path)
+    except (OSError, ValueError, sqlite3.Error):
+        return False
+    try:
+        deadline = time.monotonic() + 0.25
+        if deadline_monotonic is not None:
+            deadline = min(deadline, deadline_monotonic)
+        connection.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+        generation = connection.execute(
+            "SELECT id, complete, scope FROM generations "
+            "WHERE scope IN (?, ?) ORDER BY id DESC LIMIT 1",
+            (str(resolved_root), str(cache_root)),
+        ).fetchone()
+        if generation is None:
+            return allow_empty_seed
+        if int(generation[1]) != 1:
+            return False
+        gen_id = int(generation[0])
+        gen_scope = str(generation[2])
+        rows = connection.execute(
+            "SELECT path, content FROM files WHERE scope=? AND generation=? LIMIT 8193",
+            (gen_scope, gen_id),
+        ).fetchall()
+        if len(rows) > 8192:
+            return False
+        stored: dict[str, str] = {str(Path(str(p)).resolve()): str(d) for p, d in rows}
+    except (OSError, ValueError, sqlite3.Error):
+        return False
+    finally:
+        connection.close()
+
+    if file_meta is not None:
+        expected = {
+            str(Path(p).resolve()): str(m["sha256"])
+            for p, m in file_meta.items()
+            if isinstance(m, Mapping) and isinstance(m.get("sha256"), str)
+        }
+        return all(stored.get(p) == digest for p, digest in expected.items()) and all(
+            p in expected for p in stored
+        )
+
+    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+        return False
+    _walk_root, _code_files, context_files, incomplete = collect_canonical_repo_files(
+        cache_root, deadline_monotonic=deadline_monotonic
+    )
+    if incomplete:
+        return False
+    current_context_paths = {str(p.resolve()) for p in context_files}
+    if current_context_paths != set(stored):
+        return False
+
+    max_bytes = repo_map._max_parse_bytes()
+    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+        return False
+    for path_str, stored_digest in stored.items():
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            return False
+        try:
+            content = _confined_regular_op(
+                cache_root, Path(path_str), mode="read", max_bytes=max_bytes
+            )
+        except (OSError, ValueError):
+            return False
+        if hashlib.sha256(content).hexdigest() != stored_digest:
+            return False
+    return True
+
+
 def check_view_freshness(
     manifest: Mapping[str, Any] | None,
     current_merkle_root: str,
     views: Iterable[str] = CACHE_VIEWS,
     *,
     repo_root: Path | None = None,
+    deadline_monotonic: float | None = None,
 ) -> dict[str, bool]:
     """Return per-view freshness booleans against ``current_merkle_root``."""
     requested = tuple(views)
@@ -758,6 +848,12 @@ def check_view_freshness(
                     entry.get("artifact_fingerprint") if isinstance(entry, Mapping) else None
                 )
                 if fp is None or not isinstance(recorded_fp, str) or recorded_fp != fp:
+                    is_fresh = False
+                elif view_name == "symbols_v1" and not symbols_view_matches_snapshot(
+                    resolved_root,
+                    allow_empty_seed=True,
+                    deadline_monotonic=deadline_monotonic,
+                ):
                     is_fresh = False
         result[view_name] = is_fresh
     return result
@@ -918,11 +1014,20 @@ def sync_prepare_core_views(
     deadline_monotonic: float | None = None,
 ) -> dict[str, Any] | None:
     """Sync ``symbols_v1`` and ``graph_v1`` while preserving healthy ``hybrid_v1``/``index_v1``."""
+    if symbols_ready and not symbols_view_matches_snapshot(
+        repo_root, allow_empty_seed=False, deadline_monotonic=deadline_monotonic
+    ):
+        symbols_ready = False
     view_updates: dict[str, tuple[bool, int]] = {
         "symbols_v1": (symbols_ready, 1),
         "graph_v1": (graph_ready, 1),
     }
-    other_view_fresh = check_view_freshness(manifest, merkle_root, ("hybrid_v1", "index_v1"))
+    other_view_fresh = check_view_freshness(
+        manifest,
+        merkle_root,
+        ("hybrid_v1", "index_v1"),
+        deadline_monotonic=deadline_monotonic,
+    )
     loaded_views = (
         manifest.get("views")
         if isinstance(manifest, Mapping)
@@ -1003,9 +1108,13 @@ def sync_prepare_post_commit_views(
     post_updates: dict[str, tuple[bool, int]] = {}
     post_fps: dict[str, str | None] = {}
     prepare_fresh = (
-        check_view_freshness(manifest, merkle_root, ("prepare_v1",), repo_root=repo_root).get(
-            "prepare_v1"
-        )
+        check_view_freshness(
+            manifest,
+            merkle_root,
+            ("prepare_v1",),
+            repo_root=repo_root,
+            deadline_monotonic=deadline_monotonic,
+        ).get("prepare_v1")
         if prepare_ready
         else False
     )

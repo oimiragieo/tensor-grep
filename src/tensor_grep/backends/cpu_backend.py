@@ -527,6 +527,11 @@ class CPUBackend(ComputeBackend):
             config = SearchConfig()
 
         validate_max_count(config)
+        if config.pre and not config.no_pre:
+            raise ConfigurationError(
+                "CPUBackend does not support --pre / --pre-glob; install ripgrep (rg) "
+                "or pass --no-pre."
+            )
         if config.ltl and config.invert_match and not config.no_invert_match:
             raise ConfigurationError("--ltl cannot be combined with --invert-match (-v).")
 
