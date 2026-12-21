@@ -505,10 +505,17 @@ def run_command(
             all_results.total_files = max(all_results.total_files, result.total_files)
             merge_runtime_routing(all_results, result)
         else:
-            from tensor_grep.io.directory_scanner import DirectoryScanner
+            from tensor_grep.io.directory_scanner import (
+                DirectoryScanner,
+                format_scanner_incompleteness,
+            )
 
             scanner = DirectoryScanner(cfg)
             candidate_files, _, _ = _collect_candidate_files(scanner, [search_path])
+            disclosure = format_scanner_incompleteness(scanner)
+            if disclosure is not None:
+                all_results.incomplete_reason_class, all_results.incomplete_reason = disclosure
+                all_results.result_incomplete = True
             for current_file in candidate_files:
                 result = backend.search(current_file, pattern, config=cfg)
                 all_results.matches.extend(result.matches)
@@ -800,6 +807,7 @@ def scan_command(
     from tensor_grep.core.config import SearchConfig
     from tensor_grep.core.result import SearchResult, merge_runtime_routing
 
+    scanner_incompleteness: tuple[str, str] | None = None
     if inline_rules:
         yaml_mod, loader = _get_yaml()
         try:
@@ -822,7 +830,10 @@ def scan_command(
                 "root_dir": root_dir,
             }
             hints: dict[str, Any] = {}
-            from tensor_grep.io.directory_scanner import DirectoryScanner
+            from tensor_grep.io.directory_scanner import (
+                DirectoryScanner,
+                format_scanner_incompleteness,
+            )
 
             cfg = SearchConfig(
                 ast=True,
@@ -836,6 +847,7 @@ def scan_command(
             candidate_files, _, _ = _collect_candidate_files(
                 scanner, [str(project_cfg["root_dir"])]
             )
+            scanner_incompleteness = format_scanner_incompleteness(scanner)
             if not json_mode:
                 print("Scanning project using inline rules...")
         except yaml_mod.YAMLError as exc:
@@ -869,7 +881,10 @@ def scan_command(
                 "language": ruleset_meta["language"],
             }
             hints = {}
-            from tensor_grep.io.directory_scanner import DirectoryScanner
+            from tensor_grep.io.directory_scanner import (
+                DirectoryScanner,
+                format_scanner_incompleteness,
+            )
 
             cfg = SearchConfig(
                 ast=True,
@@ -883,6 +898,7 @@ def scan_command(
             candidate_files, _, _ = _collect_candidate_files(
                 scanner, [str(project_cfg["root_dir"])]
             )
+            scanner_incompleteness = format_scanner_incompleteness(scanner)
             if not json_mode:
                 print(
                     f"Scanning project using built-in ruleset {ruleset_meta['name']} ({ruleset_meta['language']})..."
@@ -920,6 +936,9 @@ def scan_command(
     root_dir = cast(Path, project_cfg["root_dir"])
     backend_names_used: set[str] = set()
     scan_result = SearchResult(matches=[], total_files=0, total_matches=0)
+    if scanner_incompleteness is not None:
+        scan_result.incomplete_reason_class, scan_result.incomplete_reason = scanner_incompleteness
+        scan_result.result_incomplete = True
     backend_hints = hints.get("backend_hints", {})
 
     wrapper_rules: list[dict[str, Any]] = []
@@ -1079,6 +1098,12 @@ def scan_command(
                 matched_files.update(result.matched_file_paths)
                 if not matched_files and result.total_files > 0:
                     matched_files.update(match.file for match in result.matches if match.file)
+                for m in result.matches:
+                    if m.file:
+                        composite_ev_data.setdefault(m.file, []).append({
+                            "line_number": m.line_number,
+                            "text": m.text[:max_evidence_snippet_chars],
+                        })
             else:
                 for current_file in candidate_files:
                     try:
@@ -1096,21 +1121,13 @@ def scan_command(
                         rule_matches += result.total_matches
                     if result.total_files > 0 or result.total_matches > 0:
                         matched_files.add(current_file)
-
-            member_ev: dict[str, list[dict[str, Any]]] = {}
-            for m in result.matches:
-                if m.file:
-                    member_ev.setdefault(m.file, []).append({
-                        "line_number": m.line_number,
-                        "text": m.text[:max_evidence_snippet_chars],
-                    })
-            if composite:
-                for f, snips in member_ev.items():
-                    composite_ev_data.setdefault(f, []).extend(snips)
-            else:
-                # Legacy single-pattern semantics: evidence comes from the
-                # (single) member result exactly as before.
-                composite_ev_data = member_ev
+                    for m in result.matches:
+                        ev_file = m.file or current_file
+                        if ev_file:
+                            composite_ev_data.setdefault(ev_file, []).append({
+                                "line_number": m.line_number,
+                                "text": m.text[:max_evidence_snippet_chars],
+                            })
 
         if composite:
             rule_matches = len(seen_identities)

@@ -1289,11 +1289,12 @@ def search_command(
     if (
         (structured_json or ndjson)
         and not (structured_json and explicit_rg_format and not ndjson)
-        and (files_with_matches or files_without_match)
+        and (files or files_with_matches or files_without_match)
     ):
         flag_list = ", ".join(
             spelling
             for present, spelling in (
+                (files, "--files"),
                 (files_with_matches, "-l/--files-with-matches"),
                 (files_without_match, "--files-without-match"),
             )

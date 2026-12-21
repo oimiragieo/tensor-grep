@@ -519,7 +519,7 @@ def _execute_search_command(
             )
             file_list_incomplete = file_list_results.result_incomplete
         if candidate_files_ordered and not quiet:
-            _write_path_list(candidate_files_ordered, use_nul=null)
+            _write_path_list(_ordered_path_output(candidate_files_ordered, config), use_nul=null)
         disclosure = format_scanner_incompleteness(scanner)
         if disclosure is not None:
             sys.stderr.write(f"tg: {disclosure[1]}\n")
@@ -989,6 +989,9 @@ def _execute_search_command(
         sys.exit(2 if exit_incomplete else 1)
 
     if files_without_match:
+        if all_results.result_incomplete and all_results.incomplete_reason_class == "timeout":
+            _emit_stats()
+            sys.exit(2)
         unmatched_candidates = {
             path
             for path in candidate_files_set
