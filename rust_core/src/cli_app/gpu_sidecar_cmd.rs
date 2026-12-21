@@ -1463,13 +1463,13 @@ mod tests {
     #[test]
     fn gpu_native_match_json_entries_rejects_non_utf8_unix_path() {
         use std::os::unix::ffi::OsStrExt;
-        use tensor_grep_rs::gpu_native::{GpuDeviceInfo, GpuNativeSearchMatch};
+        use tensor_grep_rs::gpu_native::{CudaDeviceInfo, GpuNativeSearchMatch};
 
         let stats = GpuNativeSearchStats {
-            selected_device: GpuDeviceInfo {
+            selected_device: CudaDeviceInfo {
                 device_id: 0,
                 name: "test".to_string(),
-                total_memory_bytes: 0,
+                compute_capability: (8, 0),
             },
             selected_devices: Vec::new(),
             device_stats: Vec::new(),
