@@ -508,14 +508,20 @@ pub(super) fn build_ast_search_types(lang: SupportLang) -> Result<Types> {
     let (type_name, extensions) = ast_language_type_spec(lang)?;
 
     for ext in extensions {
-        for glob in [
-            format!("*.{ext}"),
-            format!("*.{}", ext.to_ascii_uppercase()),
-        ] {
-            builder
-                .add(type_name, &glob)
-                .with_context(|| format!("failed to register AST file type glob '{glob}'"))?;
+        let mut glob = String::from("*.");
+        for ch in ext.chars() {
+            if ch.is_ascii_alphabetic() {
+                glob.push('[');
+                glob.push(ch.to_ascii_lowercase());
+                glob.push(ch.to_ascii_uppercase());
+                glob.push(']');
+            } else {
+                glob.push(ch);
+            }
         }
+        builder
+            .add(type_name, &glob)
+            .with_context(|| format!("failed to register AST file type glob '{glob}'"))?;
     }
     builder.select(type_name);
     builder

@@ -1226,6 +1226,7 @@ mod discovery_parity_tests {
         let dir = tempdir().unwrap();
         let pyw = write_fixture(dir.path(), "gui.pyw", "foo()\n");
         let py_upper = write_fixture(dir.path(), "UPPER.PY", "foo()\n");
+        let py_mixed = write_fixture(dir.path(), "Widget.Py", "foo()\n");
         let tsx = write_fixture(dir.path(), "component.tsx", "foo();\n");
         let ts_upper = write_fixture(dir.path(), "TYPES.TS", "foo();\n");
         let js_upper = write_fixture(dir.path(), "SCRIPT.JS", "foo();\n");
@@ -1234,6 +1235,7 @@ mod discovery_parity_tests {
         for (path, lang) in [
             (&pyw, SupportLang::Python),
             (&py_upper, SupportLang::Python),
+            (&py_mixed, SupportLang::Python),
             (&tsx, SupportLang::TypeScript),
             (&ts_upper, SupportLang::TypeScript),
             (&js_upper, SupportLang::JavaScript),
@@ -1251,7 +1253,7 @@ mod discovery_parity_tests {
             );
         }
 
-        let mut expected_py = vec![pyw.clone(), py_upper.clone()];
+        let mut expected_py = vec![pyw.clone(), py_upper.clone(), py_mixed.clone()];
         expected_py.sort_unstable();
         assert_eq!(
             collect_source_files(dir.path(), SupportLang::Python).unwrap(),
@@ -1280,6 +1282,7 @@ mod discovery_parity_tests {
             .unwrap();
         assert_eq!(fs::read_to_string(&pyw).unwrap(), "bar()\n");
         assert_eq!(fs::read_to_string(&py_upper).unwrap(), "bar()\n");
+        assert_eq!(fs::read_to_string(&py_mixed).unwrap(), "bar()\n");
         backend
             .plan_and_apply("foo()", "bar()", "typescript", dir.path().to_str().unwrap())
             .unwrap();
