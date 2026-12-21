@@ -90,3 +90,20 @@ def test_cpu_backend_refuses_active_pre_and_allows_no_pre(tmp_path: Path) -> Non
             config=SearchConfig(pre="replace.cmd", no_pre=True),
         )
     assert res.total_matches == 1
+
+
+@patch("tensor_grep.core.pipeline.RipgrepBackend")
+@patch("tensor_grep.core.pipeline.RustCoreBackend")
+def test_pipeline_ast_with_pre_raises_configuration_error(mock_rust, mock_rg) -> None:
+    mock_rg.return_value.is_available.return_value = True
+    mock_rust.return_value.is_available.return_value = True
+
+    with pytest.raises(ConfigurationError, match="--pre is not supported with --ast"):
+        Pipeline(
+            force_cpu=True,
+            config=SearchConfig(
+                ast=True,
+                pre="replace.cmd",
+                query_pattern="def $F(): $$$",
+            ),
+        )

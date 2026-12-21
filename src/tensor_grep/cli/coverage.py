@@ -282,6 +282,11 @@ def _unified_manifest_covers_scope(
     ]
     if not ({"symbols_v1", "prepare_v1"} & set(ready_views)):
         return True, False
+    if "symbols_v1" in raw_views and "symbols_v1" not in ready_views:
+        from tensor_grep.cli.unified_cache import symbols_view_matches_snapshot
+
+        if not symbols_view_matches_snapshot(cache_root, allow_empty_seed=True):
+            return True, False
 
     del files, is_directory
     contract = compute_canonical_merkle_contract(cache_root)

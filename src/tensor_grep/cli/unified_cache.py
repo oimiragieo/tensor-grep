@@ -768,6 +768,13 @@ def symbols_view_matches_snapshot(
             p in expected for p in stored
         )
 
+    _walk_root, _code_files, context_files, incomplete = collect_canonical_repo_files(cache_root)
+    if incomplete:
+        return False
+    current_context_paths = {str(p.resolve()) for p in context_files}
+    if current_context_paths != set(stored):
+        return False
+
     max_bytes = repo_map._max_parse_bytes()
     for path_str, stored_digest in stored.items():
         try:

@@ -339,7 +339,9 @@ class Pipeline:
                     raise ConfigurationError(
                         "PCRE2 requested but no PCRE2-capable 'rg' backend is available."
                     )
-            elif config and config.pre and not config.no_pre and not config.ast:
+            elif config and config.pre and not config.no_pre:
+                if config.ast:
+                    raise ConfigurationError("--pre is not supported with --ast")
                 if config.ltl:
                     raise ConfigurationError(
                         "--pre cannot be combined with --ltl: LTL semantics run on the "
