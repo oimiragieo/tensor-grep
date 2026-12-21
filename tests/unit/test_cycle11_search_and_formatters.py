@@ -46,7 +46,7 @@ def test_m1_search_counts_forces_with_filename_and_no_color(
         seen_cmds.append(list(cmd))
         return SimpleNamespace(
             returncode=0,
-            stdout=f"{tmp_path / 'hit.txt'}:2\n".encode(),
+            stdout=f"{tmp_path / 'hit.txt'}\x002\n".encode(),
             stderr=b"",
         )
 
@@ -60,6 +60,7 @@ def test_m1_search_counts_forces_with_filename_and_no_color(
     cmd = seen_cmds[0]
     assert "--with-filename" in cmd
     assert "--no-filename" not in cmd
+    assert "-0" in cmd or "--null" in cmd
     color_idx = cmd.index("--color")
     assert cmd[color_idx + 1] == "never"
     assert result.total_matches == 2

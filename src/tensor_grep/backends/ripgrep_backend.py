@@ -765,6 +765,7 @@ class RipgrepBackend(ComputeBackend):
             no_filename=False,
             color="never",
             path_separator=None,
+            null=True,
         )
         cmd = self._build_cmd(
             file_path=file_path, pattern=pattern, config=count_config, json_mode=False
