@@ -173,3 +173,44 @@ def test_windows_repair_reports_real_conflicting_exe_before_managed_bin(
     assert result["foreign_path"] == str(foreign_tg)
     assert executed == []
     assert foreign_tg.read_bytes() == b"foreign"
+
+
+def test_windows_fresh_shell_blocker_skips_empty_dir_before_managed_bin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    empty_dir = tmp_path / "empty-bin"
+    empty_dir.mkdir()
+    managed_dir = tmp_path / "managed-bin"
+    managed_dir.mkdir()
+    monkeypatch.setattr(windows_launcher.sys, "platform", "win32")
+
+    blocker = windows_launcher._windows_python_subprocess_resolution_blocker(
+        managed_dir=managed_dir,
+        path_value=f"{empty_dir}{os.pathsep}{managed_dir}",
+    )
+    assert blocker is None
+
+
+def test_windows_fixed_dir_lacks_tg_exe_refuses_reparse_ancestor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    parent = tmp_path / "junction-parent"
+    child = parent / "sub"
+    child.mkdir(parents=True)
+    candidate = child / "tg.exe"
+
+    real_lstat = os.lstat
+
+    def _fake_lstat(path: os.PathLike[str] | str) -> os.stat_result:
+        res = real_lstat(path)
+        if Path(path) == parent:
+
+            class _ReparseStat:
+                st_mode = res.st_mode
+                st_file_attributes = getattr(res, "st_file_attributes", 0) | 0x400
+
+            return _ReparseStat()  # type: ignore[return-value]
+        return res
+
+    monkeypatch.setattr(windows_launcher.os, "lstat", _fake_lstat)
+    assert windows_launcher._windows_fixed_dir_lacks_tg_exe(child, candidate) is False

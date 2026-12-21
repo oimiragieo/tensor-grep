@@ -785,6 +785,10 @@ def _windows_python_subprocess_resolution_blocker(
         if directory is None:
             continue
         candidate = Path(os.path.abspath(directory / "tg.exe"))
+        if _windows_path_part_key(str(directory)) != _windows_path_part_key(
+            str(managed_dir)
+        ) and _windows_fixed_dir_lacks_tg_exe(directory, candidate):
+            continue
         foreign_path = candidate
         break
     if foreign_path is None or _windows_path_part_key(str(foreign_path.parent)) == (
@@ -817,14 +821,21 @@ def _windows_fixed_dir_lacks_tg_exe(directory: Path, candidate: Path) -> bool:
             return False
         if ctypes.windll.kernel32.GetDriveTypeW(f"{directory.drive}\\") != 3:  # type: ignore[attr-defined]
             return False
-    try:
-        dir_info = os.lstat(directory)
-    except (FileNotFoundError, NotADirectoryError):
+    # Check every ancestor component with lstat so a parent junction/reparse point is never traversed.
+    parts = directory.parts
+    if not parts:
         return False
-    except OSError:
-        return False
-    if not stat.S_ISDIR(dir_info.st_mode) or (getattr(dir_info, "st_file_attributes", 0) & 0x400):
-        return False
+    current = Path(parts[0])
+    for part in parts[1:]:
+        current = current / part
+        try:
+            dir_info = os.lstat(current)
+        except OSError:
+            return False
+        if not stat.S_ISDIR(dir_info.st_mode) or (
+            getattr(dir_info, "st_file_attributes", 0) & 0x400
+        ):
+            return False
     try:
         os.lstat(candidate)
     except (FileNotFoundError, NotADirectoryError):
