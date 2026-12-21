@@ -220,7 +220,7 @@ def _ast_cache_entries(root: Path, floor: Path | None = None) -> dict[str, tuple
         rows = connection.execute(
             "SELECT f.path, f.content, f.entry_key, e.payload, e.receipt "
             "FROM files AS f LEFT JOIN entries AS e ON e.key=f.entry_key "
-            "AND e.generation=f.generation WHERE f.scope=? AND f.generation=? LIMIT 8193",
+            "WHERE f.scope=? AND f.generation=? LIMIT 8193",
             (str(gen_scope), int(generation[0])),
         ).fetchall()
         if len(rows) > 8192:

@@ -115,6 +115,8 @@ def _native_unsupported_reason(
 ) -> str | None:
     if config is None:
         return None
+    if config.pre and not config.no_pre:
+        return "preprocessor (--pre / --pre-glob)"
     if _is_occurrence_count_mode(config):
         return "occurrence counting (--count-matches / -c -o)"
     if config.files_with_matches:

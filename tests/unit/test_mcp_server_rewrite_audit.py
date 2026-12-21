@@ -723,8 +723,30 @@ def test_tg_rewrite_apply_rejects_lint_cmd_without_explicit_optin(monkeypatch):
     parsed = json.loads(out)
     assert parsed["error"]["code"] == "unsupported_option"
     assert parsed["error"]["retryable"] is False
-    assert "TG_MCP_ALLOW_VALIDATION_COMMANDS" in parsed["error"]["message"]
+    assert "file-scoped rewrites" in parsed["error"]["message"]
+    assert "CLI" in parsed["error"]["message"]
+    assert "TG_MCP_ALLOW_VALIDATION_COMMANDS" not in parsed["error"]["message"]
     mock_apply.assert_not_called()
+
+
+def test_tg_rewrite_plan_directory_target_reports_regular_file_required(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from tensor_grep.cli import mcp_server
+
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+    out = mcp_server.tg_rewrite_plan(
+        pattern="foo($A)",
+        replacement="bar($A)",
+        lang="python",
+        path=".",
+    )
+    parsed = json.loads(out)
+    assert parsed["error"]["code"] == "invalid_input"
+    assert "regular single-link file" in parsed["error"]["message"]
+    assert "must stay within the MCP root" not in parsed["error"]["message"]
 
 
 def test_tg_rewrite_apply_rejects_test_cmd_without_explicit_optin(monkeypatch):

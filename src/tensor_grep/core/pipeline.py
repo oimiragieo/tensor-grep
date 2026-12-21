@@ -339,6 +339,25 @@ class Pipeline:
                     raise ConfigurationError(
                         "PCRE2 requested but no PCRE2-capable 'rg' backend is available."
                     )
+            elif config and config.pre and not config.no_pre and not config.ast:
+                if config.ltl:
+                    raise ConfigurationError(
+                        "--pre cannot be combined with --ltl: LTL semantics run on the "
+                        "Python CPU backend, which does not run preprocessors."
+                    )
+                if config.gpu_device_ids:
+                    self._raise_explicit_gpu_configuration_error(
+                        config, "preprocessed (--pre) search has no GPU backend"
+                    )
+                if rg_available:
+                    self.backend = rg_backend
+                    selected_backend_reason = "pre_explicit_ripgrep"
+                else:
+                    raise ConfigurationError(
+                        "--pre/--pre-glob requires the 'rg' backend, which is not available "
+                        "here. Install ripgrep, or pass --no-pre; refusing rather than "
+                        "searching raw bytes."
+                    )
             elif config and (config.multiline or config.multiline_dotall) and not config.ast:
                 # Fail loud, as pcre2 already does above. `multiline` has exactly ONE consumer
                 # in the package -- backends/ripgrep_backend.py:585-592 -- so any other

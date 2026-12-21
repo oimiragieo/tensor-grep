@@ -712,6 +712,75 @@ def load_unified_manifest(
     return data
 
 
+def symbols_view_matches_snapshot(
+    repo_root: Path,
+    *,
+    file_meta: Mapping[str, Mapping[str, Any]] | None = None,
+    allow_empty_seed: bool = True,
+) -> bool:
+    """Return False when ``symbols_v1/metadata.sqlite3`` lags the current source snapshot."""
+    import sqlite3
+
+    from tensor_grep.cli import repo_map, symbols_cache
+
+    resolved_root = Path(repo_root).expanduser().resolve()
+    cache_root = resolve_canonical_cache_root(resolved_root)
+    cache_path = cache_root / ".tg_cache" / "symbols_v1" / "metadata.sqlite3"
+    if not cache_path.is_file():
+        return False
+    try:
+        connection = symbols_cache._database(cache_root, cache_path)
+    except (OSError, ValueError, sqlite3.Error):
+        return False
+    try:
+        deadline = time.monotonic() + 0.25
+        connection.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+        generation = connection.execute(
+            "SELECT id, complete, scope FROM generations "
+            "WHERE scope IN (?, ?) ORDER BY id DESC LIMIT 1",
+            (str(resolved_root), str(cache_root)),
+        ).fetchone()
+        if generation is None:
+            return allow_empty_seed
+        if int(generation[1]) != 1:
+            return False
+        gen_id = int(generation[0])
+        gen_scope = str(generation[2])
+        rows = connection.execute(
+            "SELECT path, content FROM files WHERE scope=? AND generation=? LIMIT 8193",
+            (gen_scope, gen_id),
+        ).fetchall()
+        if len(rows) > 8192:
+            return False
+        stored: dict[str, str] = {str(Path(str(p)).resolve()): str(d) for p, d in rows}
+    except (OSError, ValueError, sqlite3.Error):
+        return False
+    finally:
+        connection.close()
+
+    if file_meta is not None:
+        expected = {
+            str(Path(p).resolve()): str(m["sha256"])
+            for p, m in file_meta.items()
+            if isinstance(m, Mapping) and isinstance(m.get("sha256"), str)
+        }
+        return all(stored.get(p) == digest for p, digest in expected.items()) and all(
+            p in expected for p in stored
+        )
+
+    max_bytes = repo_map._max_parse_bytes()
+    for path_str, stored_digest in stored.items():
+        try:
+            content = _confined_regular_op(
+                cache_root, Path(path_str), mode="read", max_bytes=max_bytes
+            )
+        except (OSError, ValueError):
+            return False
+        if hashlib.sha256(content).hexdigest() != stored_digest:
+            return False
+    return True
+
+
 def check_view_freshness(
     manifest: Mapping[str, Any] | None,
     current_merkle_root: str,
@@ -758,6 +827,10 @@ def check_view_freshness(
                     entry.get("artifact_fingerprint") if isinstance(entry, Mapping) else None
                 )
                 if fp is None or not isinstance(recorded_fp, str) or recorded_fp != fp:
+                    is_fresh = False
+                elif view_name == "symbols_v1" and not symbols_view_matches_snapshot(
+                    resolved_root, allow_empty_seed=True
+                ):
                     is_fresh = False
         result[view_name] = is_fresh
     return result
@@ -918,6 +991,8 @@ def sync_prepare_core_views(
     deadline_monotonic: float | None = None,
 ) -> dict[str, Any] | None:
     """Sync ``symbols_v1`` and ``graph_v1`` while preserving healthy ``hybrid_v1``/``index_v1``."""
+    if symbols_ready and not symbols_view_matches_snapshot(repo_root, allow_empty_seed=False):
+        symbols_ready = False
     view_updates: dict[str, tuple[bool, int]] = {
         "symbols_v1": (symbols_ready, 1),
         "graph_v1": (graph_ready, 1),

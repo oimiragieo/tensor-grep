@@ -118,6 +118,18 @@ def _unified_cache_status(root: Path) -> tuple[dict[str, Any] | None, str | None
         stale_views = [name for name in ready_views if not fresh_map.get(name, False)]
         status = _STATUS_STALE
         detail = f"stale cache view(s): {', '.join(stale_views)}"
+    elif (
+        "symbols_v1" in views_dict
+        and "symbols_v1" not in ready_views
+        and (cache_root / ".tg_cache" / "symbols_v1" / "metadata.sqlite3").is_file()
+    ):
+        from tensor_grep.cli.unified_cache import symbols_view_matches_snapshot
+
+        if not symbols_view_matches_snapshot(cache_root, allow_empty_seed=True):
+            status = _STATUS_STALE
+            detail = "stale cache view(s): symbols_v1"
+        else:
+            status = _STATUS_CURRENT
     else:
         status = _STATUS_CURRENT
 
