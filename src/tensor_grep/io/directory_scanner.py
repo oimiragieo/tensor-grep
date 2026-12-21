@@ -1,4 +1,5 @@
 import errno
+import fnmatch
 import os
 import re
 import stat
@@ -88,6 +89,35 @@ _configured_positive_int = configured_positive_int
 
 def _positive_int(value: Any) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
+def _explicit_hidden_glob_segments(
+    raw_globs: list[str] | None,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Extract hidden dir/file segment patterns from positive globs (e.g. ``-g .gitignore``)."""
+    if not raw_globs:
+        return (), ()
+    dir_pats: list[str] = []
+    file_pats: list[str] = []
+    for raw_glob in raw_globs:
+        if raw_glob.startswith("!"):
+            continue
+        for expanded in _expand_glob_braces(raw_glob):
+            parts = [
+                p for p in expanded.replace("\\", "/").split("/") if p and p not in (".", "..")
+            ]
+            if not parts:
+                continue
+            for seg in parts[:-1]:
+                if seg.startswith(".") and seg not in dir_pats:
+                    dir_pats.append(seg)
+            last = parts[-1]
+            if last.startswith("."):
+                if last not in file_pats:
+                    file_pats.append(last)
+                if last not in dir_pats:
+                    dir_pats.append(last)
+    return tuple(dir_pats), tuple(file_pats)
 
 
 def _strip_dot_slash(path_str: str) -> str:
@@ -531,21 +561,38 @@ class DirectoryScanner:
 
         return raw.decode("utf-8", errors="replace").splitlines()
 
-    def _load_ignore_spec(self, base_path: Path) -> "list[tuple[int, GitIgnoreSpec]]":
-        if self.config.no_ignore or self.config.no_ignore_files or self.config.unrestricted > 0:
-            return []
-
+    def _load_ignore_spec(
+        self, base_path: Path, *, is_root: bool = False
+    ) -> "list[tuple[int, GitIgnoreSpec]]":
         import pathspec
 
         specs: list[tuple[int, GitIgnoreSpec]] = []
-        for priority, ignore_name in enumerate(_IGNORE_SOURCE_NAMES):
-            if ignore_name == ".gitignore" and self.config.no_ignore_vcs:
-                continue
-            if ignore_name != ".gitignore" and self.config.no_ignore_dot:
-                continue
-            patterns = self._read_capped_ignore_lines(base_path / ignore_name)
-            if patterns is not None:
-                specs.append((priority, pathspec.GitIgnoreSpec.from_lines(patterns)))
+        if not (
+            self.config.no_ignore or self.config.no_ignore_files or self.config.unrestricted > 0
+        ):
+            for priority, ignore_name in enumerate(_IGNORE_SOURCE_NAMES):
+                if ignore_name == ".gitignore" and self.config.no_ignore_vcs:
+                    continue
+                if ignore_name != ".gitignore" and self.config.no_ignore_dot:
+                    continue
+                patterns = self._read_capped_ignore_lines(base_path / ignore_name)
+                if patterns is not None:
+                    specs.append((priority, pathspec.GitIgnoreSpec.from_lines(patterns)))
+
+        # Explicit --ignore-file entries apply once at the search root, survive --no-ignore/-u,
+        # and take higher precedence than discovered ignore files (matching rg --ignore-file).
+        # --no-ignore-files disables ALL --ignore-file flags in ripgrep, including later ones.
+        if is_root and self.config.ignore_file and not self.config.no_ignore_files:
+            base_priority = len(_IGNORE_SOURCE_NAMES)
+            for idx, raw_ignore in enumerate(self.config.ignore_file):
+                ignore_path = Path(raw_ignore)
+                patterns = self._read_capped_ignore_lines(ignore_path)
+                if patterns is None:
+                    self._on_walk_error(
+                        OSError(errno.ENOENT, "ignore file could not be read", str(ignore_path))
+                    )
+                    continue
+                specs.append((base_priority + idx, pathspec.GitIgnoreSpec.from_lines(patterns)))
         return specs
 
     @staticmethod
@@ -681,18 +728,46 @@ class DirectoryScanner:
         # exported by rust_core; see HAS_RUST_SCANNER above).
         max_depth = self.config.max_depth
         base_depth = len(base_path.parts)
+        include_hidden = bool(
+            self.config.hidden or (self.config.unrestricted >= 2 and not self.config.no_hidden)
+        )
+        follow_symlinks = bool(self.config.follow and not self.config.no_follow)
+        hidden_dir_globs, hidden_file_globs = (
+            ((), ()) if include_hidden else _explicit_hidden_glob_segments(self.config.glob)
+        )
+        glob_case_insensitive = bool(self.config.glob_case_insensitive)
+
+        def _hidden_name_allowed(name: str, patterns: tuple[str, ...]) -> bool:
+            if not patterns:
+                return False
+            if glob_case_insensitive:
+                candidate = name.lower()
+                return any(fnmatch.fnmatchcase(candidate, pat.lower()) for pat in patterns)
+            return any(fnmatch.fnmatchcase(name, pat) for pat in patterns)
+
         # Nested-ignore support: cache each directory's ignore specs as os.walk descends, then
         # test paths against the full ancestor chain so nested ignore files are honored too.
         dir_specs: dict[Path, list[tuple[int, GitIgnoreSpec]]] = {
-            base_path: self._load_ignore_spec(base_path)
+            base_path: self._load_ignore_spec(base_path, is_root=True)
         }
 
         def _relative_posix(path: Path) -> str:
             return path.relative_to(base_path).as_posix()
 
+        dir_ancestors: dict[Path, frozenset[tuple[int, int]]] = {}
+        if follow_symlinks:
+            try:
+                root_stat = os.stat(base_path)
+                dir_ancestors[base_path] = frozenset({(root_stat.st_dev, root_stat.st_ino)})
+            except OSError as exc:
+                self._on_walk_error(exc)
+                return
+
         entries_visited = 0
 
-        for root, dirs, files in os.walk(base_path, onerror=self._on_walk_error):
+        for root, dirs, files in os.walk(
+            base_path, onerror=self._on_walk_error, followlinks=follow_symlinks
+        ):
             # Traversal budget (Q14): count this root plus every dir/file entry it exposes
             # BEFORE any filtering, since those are the entries the walk had to stat via
             # readdir. Once the budget is exceeded, stop descending and surface truncation
@@ -711,8 +786,12 @@ class DirectoryScanner:
                 continue
 
             # Filter directories (hidden, etc)
-            if not self.config.hidden:
-                dirs[:] = [d for d in dirs if not d.startswith(".")]
+            if not include_hidden:
+                dirs[:] = [
+                    d
+                    for d in dirs
+                    if not d.startswith(".") or _hidden_name_allowed(d, hidden_dir_globs)
+                ]
 
             root_path = Path(root)
             if root_path not in dir_specs:
@@ -732,9 +811,30 @@ class DirectoryScanner:
                     if not self._path_ignored_by_stack(root_path / directory, True, spec_stack)
                 ]
 
+            if follow_symlinks:
+                current_ancestors = dir_ancestors.pop(root_path, frozenset())
+                next_dirs: list[str] = []
+                for directory in dirs:
+                    candidate = root_path / directory
+                    try:
+                        st = os.stat(candidate)
+                    except OSError as exc:
+                        self._on_walk_error(exc)
+                        continue
+                    dir_key = (st.st_dev, st.st_ino)
+                    if dir_key in current_ancestors:
+                        continue
+                    dir_ancestors[candidate] = current_ancestors | {dir_key}
+                    next_dirs.append(directory)
+                dirs[:] = next_dirs
+
             for file_name in files:
                 # Filter hidden files
-                if not self.config.hidden and file_name.startswith("."):
+                if (
+                    not include_hidden
+                    and file_name.startswith(".")
+                    and not _hidden_name_allowed(file_name, hidden_file_globs)
+                ):
                     continue
 
                 file_path = Path(root) / file_name
@@ -762,7 +862,8 @@ class DirectoryScanner:
                 # a resolve-then-compare would have to get root-containment exactly right on every
                 # platform to avoid reintroducing the escape.
                 if file_path.is_symlink():
-                    continue
+                    if not follow_symlinks or not file_path.is_file():
+                        continue
                 relative_path = Path(_relative_posix(file_path))
                 if spec_stack and self._path_ignored_by_stack(file_path, False, spec_stack):
                     continue

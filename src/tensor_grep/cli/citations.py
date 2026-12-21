@@ -402,7 +402,8 @@ def emit_result_citations(
         render_citations(result_citations(result, root, symbols=symbols), json_output=json_output),
         nl=json_output,
     )
-    return 2 if bool(getattr(result, "result_incomplete", False)) else (1 if result.is_empty else 0)
+    has_match = not result.is_empty or bool(getattr(result, "rg_exit_zero", False))
+    return 2 if bool(getattr(result, "result_incomplete", False)) else (0 if has_match else 1)
 
 
 def emit_find_citations(result: Any, path: str | Path, json_output: bool, ndjson: bool) -> int:
@@ -441,7 +442,8 @@ def emit_search_citations(
         ),
         nl=json_output,
     )
-    return 2 if bool(getattr(result, "result_incomplete", False)) else (1 if result.is_empty else 0)
+    has_match = not result.is_empty or bool(getattr(result, "rg_exit_zero", False))
+    return 2 if bool(getattr(result, "result_incomplete", False)) else (0 if has_match else 1)
 
 
 def _source_match_lines(source: dict[str, Any], query: str) -> list[int]:

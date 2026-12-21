@@ -978,7 +978,8 @@ def _execute_search_command(
         sys.exit(2 if exit_incomplete else 1)
 
     if citations and quiet:
-        sys.exit(2 if exit_incomplete else (1 if all_results.is_empty else 0))
+        has_match = not all_results.is_empty or all_results.rg_exit_zero
+        sys.exit(2 if exit_incomplete else (0 if has_match else 1))
     _citations.exit_if_search_citations(
         all_results,
         paths_to_search,
