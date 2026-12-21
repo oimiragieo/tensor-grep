@@ -185,13 +185,16 @@ def search_paths_include_generated_root(
     return False
 
 
-def _cancelled_by(name: str) -> str | None:
-    """The flag that switches ``name`` back off (rg's last-wins pairs): ``-F`` and
-    ``--fixed-strings`` by ``--no-fixed-strings``, and every ``--no-X`` by ``--X`` (so
-    ``--no-ignore`` by ``--ignore``, ``--no-ignore-vcs`` by ``--ignore-vcs``)."""
+def _cancelled_by(name: str) -> tuple[str, ...]:
+    """The flag(s) that switch ``name`` back off (rg's last-wins pairs): ``-F`` and
+    ``--fixed-strings`` by ``--no-fixed-strings``, ``--no-hidden`` by ``-.``/``--hidden``, and
+    every other ``--no-X`` by ``--X`` (so ``--no-ignore`` by ``--ignore``, ``--no-ignore-vcs`` by
+    ``--ignore-vcs``)."""
     if name in _NEGATED_BY:
-        return _NEGATED_BY[name]
-    return "--" + name[5:] if name.startswith("--no-") else None
+        return (_NEGATED_BY[name],)
+    if name == "--no-hidden":
+        return ("-.", "--hidden")
+    return ("--" + name[5:],) if name.startswith("--no-") else ()
 
 
 def flag_present(search_args: Sequence[str], names: AbstractSet[str]) -> bool:
@@ -202,9 +205,9 @@ def flag_present(search_args: Sequence[str], names: AbstractSet[str]) -> bool:
     ``--no-ignore --ignore`` is off, while ``--no-ignore --ignore-dot`` leaves ``--no-ignore`` on."""
     cancels: dict[str, list[str]] = {}
     for name in names:
-        off = _cancelled_by(name)
-        if off is not None and off not in names:
-            cancels.setdefault(off, []).append(name)
+        for off in _cancelled_by(name):
+            if off not in names:
+                cancels.setdefault(off, []).append(name)
     state = dict.fromkeys(names, False)
     for spelling, _ in _flags(search_args):
         if spelling in names:
@@ -382,6 +385,14 @@ def explicit_rg_format(search_args: Sequence[str]) -> bool:
     for spelling, value in _flags(search_args):
         if spelling == "--format":
             return value == "rg"
+    return False
+
+
+def explicit_json_format(search_args: Sequence[str]) -> bool:
+    """The FIRST ``--format`` in option position says ``json`` (``--format json`` / ``--format=json``)."""
+    for spelling, value in _flags(search_args):
+        if spelling == "--format":
+            return value == "json"
     return False
 
 

@@ -542,6 +542,12 @@ def _explicit_json_requested(search_args: list[str]) -> bool:
     return _flag_present(search_args, {"--json"})
 
 
+def _explicit_json_format_requested(search_args: list[str]) -> bool:
+    from tensor_grep.cli.bootstrap_search_guards import explicit_json_format
+
+    return explicit_json_format(search_args)
+
+
 # Render-only flags the aggregate plain-``--json`` path cannot honor. Mirrors
 # main._PLAIN_JSON_INCOMPATIBLE_RENDER_FLAGS; kept here so the fast launcher does not
 # import the heavy full CLI just to route.
@@ -560,12 +566,14 @@ _JSON_INCOMPATIBLE_RENDER_FLAGS: tuple[tuple[str, ...], ...] = (
 
 
 def _json_aggregate_blocks_passthrough(search_args: list[str]) -> bool:
-    """Plain ``--json`` (not ``--format rg``) combined with a render-only flag the
-    aggregate JSON path cannot honor must NOT be delegated to the native binary or rg
+    """Plain ``--json`` or ``--format json`` (not ``--format rg``) combined with a render-only
+    flag the aggregate JSON path cannot honor must NOT be delegated to the native binary or rg
     passthrough — the native front door deadlocks/fork-bombs on e.g. ``--json -b``.
     Route to the full Python CLI, which rejects the combo with a structured exit 2
     (audit C3)."""
-    if not _explicit_json_requested(search_args) or _explicit_rg_format_requested(search_args):
+    if not (
+        _explicit_json_requested(search_args) or _explicit_json_format_requested(search_args)
+    ) or _explicit_rg_format_requested(search_args):
         return False
     # (P) cluster-, value- and `--`-aware: `-nb` is `-b`; `-e -b` and `-- -b` are patterns.
     return any(_flag_present(search_args, set(g)) for g in _JSON_INCOMPATIBLE_RENDER_FLAGS)

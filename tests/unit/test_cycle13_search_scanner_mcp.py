@@ -305,6 +305,48 @@ def test_c13_9_aggregate_search_reads_patterns_from_stdin(tmp_path: Path) -> Non
     assert payload["total_matches"] == 2
 
 
+def test_c13_7_cli_no_hidden_then_dash_dot_includes_hidden_files(tmp_path: Path) -> None:
+    (tmp_path / "visible.txt").write_text("needle\n", encoding="utf-8")
+    (tmp_path / ".secret.txt").write_text("needle\n", encoding="utf-8")
+    captured_configs: list[SearchConfig] = []
+
+    class FakeBackend:
+        def search(self, file_path: str, pattern: str, config: SearchConfig | None = None):
+            if config is not None:
+                captured_configs.append(config)
+            return SearchResult(
+                matches=[MatchLine(line_number=1, text="needle", file=file_path)],
+                matched_file_paths=[file_path],
+                match_counts_by_file={file_path: 1},
+                total_files=1,
+                total_matches=1,
+                routing_backend="CPUBackend",
+                routing_reason="fake",
+            )
+
+    fake_pipeline = MagicMock()
+    fake_pipeline.get_backend.return_value = FakeBackend()
+    fake_pipeline.selected_backend_name = "CPUBackend"
+    fake_pipeline.selected_backend_reason = "fake"
+    fake_pipeline.selected_gpu_device_ids = []
+    fake_pipeline.selected_gpu_chunk_plan_mb = []
+    fake_pipeline.fallback_reason = None
+
+    with patch("tensor_grep.core.pipeline.Pipeline", return_value=fake_pipeline):
+        result = runner.invoke(
+            app,
+            ["search", "--cpu", "--no-hidden", "-.", "--json", "needle", str(tmp_path)],
+        )
+
+    assert result.exit_code == 0, result.output
+    assert captured_configs
+    assert captured_configs[0].hidden is True
+    assert captured_configs[0].no_hidden is False
+    payload = json.loads(result.stdout)
+    matched_names = {Path(m["file"]).name for m in payload.get("matches", [])}
+    assert matched_names == {"visible.txt", ".secret.txt"}
+
+
 def test_c13_10_format_json_rejects_passthru(tmp_path: Path) -> None:
     target = tmp_path / "a.txt"
     target.write_text("hello\n", encoding="utf-8")
@@ -315,5 +357,32 @@ def test_c13_10_format_json_rejects_passthru(tmp_path: Path) -> None:
     )
 
     assert result.exit_code == 2
+    payload = json.loads(result.stdout)
+    assert payload["error"] == "unsupported_flag"
+
+
+@pytest.mark.parametrize(
+    "extra_args",
+    [
+        ["--heading"],
+        ["--field-match-separator", "XX"],
+    ],
+)
+def test_c13_10_format_json_rejects_render_flags(tmp_path: Path, extra_args: list[str]) -> None:
+    from tensor_grep.cli import bootstrap
+
+    target = tmp_path / "a.txt"
+    target.write_text("hello\n", encoding="utf-8")
+
+    assert bootstrap._json_aggregate_blocks_passthrough(["--format", "json", *extra_args]) is True
+    assert bootstrap._json_aggregate_blocks_passthrough(["--format=json", *extra_args]) is True
+    assert bootstrap._json_aggregate_blocks_passthrough(["--format", "rg", *extra_args]) is False
+
+    result = runner.invoke(
+        app,
+        ["search", "--format", "json", *extra_args, "hello", str(target)],
+    )
+
+    assert result.exit_code == 2, result.output
     payload = json.loads(result.stdout)
     assert payload["error"] == "unsupported_flag"

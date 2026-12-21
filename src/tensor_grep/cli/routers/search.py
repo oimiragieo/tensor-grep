@@ -86,6 +86,7 @@ from tensor_grep.cli.output_envelope import _cli_package_version, _path_has_hidd
 from tensor_grep.cli.prepare_service import _build_prepare_payload as _build_prepare_payload
 from tensor_grep.cli.routers.search_exec import _execute_search_command
 from tensor_grep.cli.routers.search_helpers import (
+    _PLAIN_JSON_INCOMPATIBLE_RENDER_FLAGS,
     _generate_shell_completion_script,
     _parse_gpu_device_ids_cli,
     _run_rg_compatible_info_action,
@@ -878,7 +879,9 @@ def search_command(
 
         effective_invert = flag_present(raw_search_args, {"-v", "--invert-match"})
         effective_hidden = flag_present(raw_search_args, {"-.", "--hidden"})
-        effective_no_hidden = flag_present(raw_search_args, {"--no-hidden"})
+        effective_no_hidden = (
+            flag_present(raw_search_args, {"--no-hidden"}) and not effective_hidden
+        )
         effective_ignore_file_ci = flag_present(raw_search_args, {"--ignore-file-case-insensitive"})
         effective_no_ignore_file_ci = flag_present(
             raw_search_args, {"--no-ignore-file-case-insensitive"}
@@ -1167,24 +1170,28 @@ def search_command(
     # footgun that also lets the front-door launcher spawn an undrained text-render
     # child (-> deadlock). Fail fast and deterministically before any child is spawned.
     if structured_json and not explicit_rg_format:
-        # Detect from PARSED typer params (not sys.argv): reading sys.argv mis-fires when
-        # the typer app is invoked in-process (e.g. CliRunner under pytest, whose argv
-        # carries -p/--pretty-looking flags). The ambiguous-default flags (--heading and
-        # the separators) are caught for the real CLI by the bootstrap launcher guard
-        # (_json_aggregate_blocks_passthrough), so the secondary net here only needs the
-        # unambiguously-set render flags (audit C3).
-        incompatible_render_flags = [
-            spelling
-            for present, spelling in (
-                (passthru, "--passthru"),
-                (trim, "--trim"),
-                (byte_offset, "-b"),
-                (max_columns is not None, "-M"),
-                (max_columns_preview, "--max-columns-preview"),
-                (pretty, "-p"),
-            )
-            if present
-        ]
+        if raw_search_args is not None:
+            from tensor_grep.cli.bootstrap_search_guards import flag_present
+
+            incompatible_render_flags = [
+                group[0]
+                for group in _PLAIN_JSON_INCOMPATIBLE_RENDER_FLAGS
+                if flag_present(raw_search_args, set(group))
+            ]
+        else:
+            # Fallback when invoked directly without Typer's raw-arg capture.
+            incompatible_render_flags = [
+                spelling
+                for present, spelling in (
+                    (passthru, "--passthru"),
+                    (trim, "--trim"),
+                    (byte_offset, "-b"),
+                    (max_columns is not None, "-M"),
+                    (max_columns_preview, "--max-columns-preview"),
+                    (pretty, "-p"),
+                )
+                if present
+            ]
         if incompatible_render_flags:
             flag_list = ", ".join(incompatible_render_flags)
             _exit_search_error(
