@@ -668,15 +668,8 @@ pub fn execute_ripgrep_search(args: &RipgrepSearchArgs) -> anyhow::Result<i32> {
     } else if args.line_number {
         command.arg("-n");
     }
-    if let Some(context) = args.context {
-        command.arg("-C").arg(context.to_string());
-    } else {
-        if let Some(before_context) = args.before_context {
-            command.arg("-B").arg(before_context.to_string());
-        }
-        if let Some(after_context) = args.after_context {
-            command.arg("-A").arg(after_context.to_string());
-        }
+    for operand in context_args(args) {
+        command.arg(operand);
     }
     if let Some(max_count) = args.max_count {
         command.arg("-m").arg(max_count.to_string());
@@ -807,6 +800,24 @@ pub fn execute_ripgrep_search(args: &RipgrepSearchArgs) -> anyhow::Result<i32> {
 /// a positional path, escalating toward arbitrary command execution via `--pre`. Extracted so the
 /// sentinel placement is unit-testable without spawning rg (#326's helper was lost in a refactor;
 /// the raw path loop had silently shipped since).
+fn context_args(args: &RipgrepSearchArgs) -> Vec<String> {
+    let (before, after) = (
+        args.before_context.or(args.context),
+        args.after_context.or(args.context),
+    );
+    if args.context.is_some() && before == after {
+        return before.map_or_else(Vec::new, |c| vec!["-C".into(), c.to_string()]);
+    }
+    let mut operands = Vec::new();
+    if let Some(b) = before {
+        operands.extend(["-B".into(), b.to_string()]);
+    }
+    if let Some(a) = after {
+        operands.extend(["-A".into(), a.to_string()]);
+    }
+    operands
+}
+
 fn ripgrep_operand_args(args: &RipgrepSearchArgs) -> Vec<String> {
     let mut operands: Vec<String> = Vec::new();
     if !args.files {
@@ -1452,5 +1463,19 @@ mod tests {
         assert!(!is_unbounded_implicit_search_walk_refusal(
             "native search path does not exist: /nope"
         ));
+    }
+
+    #[test]
+    fn context_args_preserve_directional_overrides_with_context_flag() {
+        let mut args = args_with(vec!["needle"], vec!["ctx.txt"], false);
+        args.context = Some(1);
+        args.after_context = Some(4);
+        assert_eq!(context_args(&args), ["-B", "1", "-A", "4"]);
+        args.after_context = None;
+        args.before_context = Some(3);
+        assert_eq!(context_args(&args), ["-B", "3", "-A", "1"]);
+        args.before_context = None;
+        args.context = Some(2);
+        assert_eq!(context_args(&args), ["-C", "2"]);
     }
 }

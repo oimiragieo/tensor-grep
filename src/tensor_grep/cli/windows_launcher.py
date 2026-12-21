@@ -804,6 +804,36 @@ def _windows_python_subprocess_resolution_blocker(
     )
 
 
+def _windows_fixed_dir_lacks_tg_exe(directory: Path, candidate: Path) -> bool:
+    """Return True only when a non-reparse fixed local directory has no tg.exe entry.
+
+    Mapped drives and reparse-point directories stay unprobed (fail-closed) so PATH
+    diagnostics never traverse network shares or junctions pointing at UNC paths.
+    """
+    if os.name == "nt":
+        import ctypes
+
+        if not directory.drive:
+            return False
+        if ctypes.windll.kernel32.GetDriveTypeW(f"{directory.drive}\\") != 3:  # type: ignore[attr-defined]
+            return False
+    try:
+        dir_info = os.lstat(directory)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return False
+    if not stat.S_ISDIR(dir_info.st_mode) or (getattr(dir_info, "st_file_attributes", 0) & 0x400):
+        return False
+    try:
+        os.lstat(candidate)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return False
+    return False
+
+
 def _repair_windows_python_subprocess_launcher(*, allow_foreign_rename: bool) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "status": "not_windows",
@@ -857,6 +887,8 @@ def _repair_windows_python_subprocess_launcher(*, allow_foreign_rename: bool) ->
         if directory is None:
             continue
         candidate = Path(os.path.abspath(directory / "tg.exe"))
+        if _windows_fixed_dir_lacks_tg_exe(directory, candidate):
+            continue
         candidate_path = candidate
         break
     if candidate_path is None:
