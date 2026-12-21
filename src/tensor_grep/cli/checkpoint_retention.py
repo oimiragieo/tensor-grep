@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
+import re
 import shutil
 import stat
 from collections.abc import Iterable
 from dataclasses import asdict
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -20,6 +23,31 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 _EVICTED_TOMBSTONE_FILE = ".evicted.json"
 _MAX_TOMBSTONE_BYTES = 1024 * 1024
+_EPOCH_NUMBER_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
+
+
+def _created_at_sort_key(created_at: str) -> tuple[int, float, str]:
+    """Return a UTC chronological sort key for Unix epoch and ISO-8601/RFC-3339 strings."""
+    raw = str(created_at).strip()
+    if _EPOCH_NUMBER_RE.fullmatch(raw):
+        try:
+            epoch = float(raw)
+        except ValueError:
+            return (0, 0.0, raw)
+        if math.isfinite(epoch):
+            return (1, epoch, raw)
+        return (0, 0.0, raw)
+    normalized = f"{raw[:-1]}+00:00" if raw.endswith(("Z", "z")) else raw
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return (0, 0.0, raw)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    try:
+        return (1, parsed.astimezone(UTC).timestamp(), raw)
+    except (OSError, OverflowError, ValueError):
+        return (0, 0.0, raw)
 
 
 def _configured_checkpoint_max() -> int:
@@ -53,13 +81,13 @@ def _select_retained_checkpoints(
         records,
         key=lambda record: (
             preserve_id is not None and record.checkpoint_id == preserve_id,
-            record.created_at,
+            _created_at_sort_key(record.created_at),
         ),
         reverse=True,
     )
     retained = ordered[:limit]
     if preserve_id is not None:
-        retained.sort(key=lambda record: record.created_at, reverse=True)
+        retained.sort(key=lambda record: _created_at_sort_key(record.created_at), reverse=True)
     _LOGGER.warning(
         "checkpoint retention selected %d index record(s) outside the retention limit; "
         "their directories are retained because the shared index cannot prove cleanup ownership",

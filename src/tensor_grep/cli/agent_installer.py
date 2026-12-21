@@ -541,8 +541,7 @@ def _find_managed_guidance_span(content: str) -> tuple[int, int] | None:
     offset = 0
     for line in content.splitlines(keepends=True):
         stripped = line.lstrip(" ")
-        leading_spaces = len(line) - len(stripped)
-        if leading_spaces <= 3 and (stripped.startswith("```") or stripped.startswith("~~~")):
+        if stripped.startswith("```") or stripped.startswith("~~~"):
             marker = stripped[0]
             count = len(stripped) - len(stripped.lstrip(marker))
             if fence_char is None:
@@ -565,20 +564,19 @@ def _find_managed_guidance_span(content: str) -> tuple[int, int] | None:
 
 
 def _update_markdown_guidance(path: Path, add_entry: bool = True) -> bool:
-    content = path.read_text(encoding="utf-8-sig") if path.exists() else ""
+    content = path.read_bytes().decode("utf-8-sig") if path.exists() else ""
     span = _find_managed_guidance_span(content)
+    eol = "\r\n" if "\r\n" in content else "\n"
+    block = GUIDANCE_BLOCK.replace("\n", eol)
 
     if add_entry:
         if span is not None:
             start, end = span
-            new_content = content[:start] + GUIDANCE_BLOCK + content[end:]
+            new_content = content[:start] + block + content[end:]
         elif not content or not content.strip():
-            new_content = GUIDANCE_BLOCK + "\n"
+            new_content = block + eol
         else:
-            separator = (
-                "" if content.endswith("\n\n") else ("\n" if content.endswith("\n") else "\n\n")
-            )
-            new_content = content + separator + GUIDANCE_BLOCK + "\n"
+            new_content = content + eol + block + eol
         if new_content != content:
             _atomic_write_text(path, new_content)
             return True
@@ -593,13 +591,9 @@ def _update_markdown_guidance(path: Path, add_entry: bool = True) -> bool:
             after = after[2:]
         elif after.startswith("\n"):
             after = after[1:]
-        if before.endswith("\r\n\r\n"):
+        if before.endswith("\r\n"):
             before = before[:-2]
-        elif before.endswith("\n\n"):
-            before = before[:-1]
-        elif before.endswith("\r\n") and not after:
-            before = before[:-2]
-        elif before.endswith("\n") and not after:
+        elif before.endswith("\n"):
             before = before[:-1]
         new_content = before + after
         if new_content != content:
