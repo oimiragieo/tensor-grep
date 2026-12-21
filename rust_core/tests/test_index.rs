@@ -1313,8 +1313,9 @@ fn test_tg_search_explicit_index_ascii_pattern_matches_unicode_casefold_equivale
             .arg(dir.path())
             .output()
             .unwrap();
-        assert!(
-            fresh_output.status.success(),
+        assert_eq!(
+            fresh_output.status.code(),
+            expected_cold_code,
             "fresh index stderr={} pattern={pattern} flags={flags:?}",
             String::from_utf8_lossy(&fresh_output.stderr)
         );
@@ -1350,8 +1351,9 @@ fn test_tg_search_explicit_index_ascii_pattern_matches_unicode_casefold_equivale
             .arg(dir.path())
             .output()
             .unwrap();
-        assert!(
-            reopened_output.status.success(),
+        assert_eq!(
+            reopened_output.status.code(),
+            expected_cold_code,
             "reopened index stderr={} pattern={pattern} flags={flags:?}",
             String::from_utf8_lossy(&reopened_output.stderr)
         );
