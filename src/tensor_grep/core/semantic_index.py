@@ -57,21 +57,37 @@ def compute_fingerprint(file_paths: list[str]) -> str:
     return digest.hexdigest()
 
 
-def _compute_content_digest(file_paths: list[str]) -> str:
-    """SHA-256 over sorted file paths, byte lengths, and file contents."""
+_MAX_DIGEST_FILE_BYTES = 16 * 1024 * 1024
+
+
+def _compute_content_digest(
+    file_paths: list[str], *, max_bytes: int = _MAX_DIGEST_FILE_BYTES
+) -> str:
+    """SHA-256 over sorted file paths, byte lengths, and bounded file contents (<= max_bytes)."""
     digest = hashlib.sha256()
     for path in sorted(file_paths):
         digest.update(path.encode("utf-8", errors="replace"))
         digest.update(b"\x00")
         try:
+            st = os.stat(path)
+            if st.st_size > max_bytes:
+                digest.update(f"\x00oversized:{st.st_size}".encode("ascii"))
+                continue
             file_digest = hashlib.sha256()
             size = 0
+            oversized = False
             with open(path, "rb") as handle:
-                while chunk := handle.read(65536):
+                while chunk := handle.read(min(65536, max_bytes + 1 - size)):
                     size += len(chunk)
+                    if size > max_bytes:
+                        oversized = True
+                        break
                     file_digest.update(chunk)
-            digest.update(f"{size}:".encode("ascii"))
-            digest.update(file_digest.digest())
+            if oversized:
+                digest.update(b"\x00oversized")
+            else:
+                digest.update(f"{size}:".encode("ascii"))
+                digest.update(file_digest.digest())
         except OSError:
             digest.update(b"\x00missing")
     return digest.hexdigest()
