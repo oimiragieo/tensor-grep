@@ -49,15 +49,19 @@ fn payload(output: &Output) -> Value {
     })
 }
 
-fn json_search(root: &Path, flags: &[&str], needle: &str) -> Value {
+fn json_search_expect_exit(root: &Path, flags: &[&str], needle: &str, code: i64) -> Value {
     let mut args = vec!["search", "--json", "-F"];
     args.extend_from_slice(flags);
     args.extend_from_slice(&[needle, "."]);
     let output = run(root, &args);
-    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.status.code(), Some(code));
     let value = payload(&output);
     assert_eq!(value["sidecar_used"], false);
     value
+}
+
+fn json_search(root: &Path, flags: &[&str], needle: &str) -> Value {
+    json_search_expect_exit(root, flags, needle, 0)
 }
 
 fn assert_rows(rows: &[IndexQueryResult], names: &[&str]) {
@@ -221,7 +225,7 @@ fn oversized_native_cold_explicit_and_warm_index() {
         1
     );
     assert_eq!(
-        json_search(root.path(), &["--index"], "absentneedle")["total_matches"],
+        json_search_expect_exit(root.path(), &["--index"], "absentneedle", 1)["total_matches"],
         0
     );
 }
@@ -538,7 +542,7 @@ fn supported_output_and_no_match_and_missing_path_controls() {
     assert_eq!(no_match.status.code(), Some(1));
     assert_eq!(json_search(root.path(), &[], "needle")["total_matches"], 1);
     assert_eq!(
-        json_search(root.path(), &["--index"], "missingneedle")["total_matches"],
+        json_search_expect_exit(root.path(), &["--index"], "missingneedle", 1)["total_matches"],
         0
     );
     let ndjson = run(root.path(), &["search", "--ndjson", "-F", "needle", "."]);
@@ -741,8 +745,8 @@ fn binary_detection_is_not_a_query_match_cold_explicit_and_warm() {
         args.extend_from_slice(flags);
         args.extend_from_slice(&["genuinelyabsentneedle", "."]);
         let absent = run(root.path(), &args);
-        // Preserve existing cold no-match exit1 versus indexed aggregate empty exit0.
-        assert_eq!(absent.status.code(), Some(if step == 0 { 1 } else { 0 }));
+        // Zero-match JSON exits 1 on both cold and indexed routes.
+        assert_eq!(absent.status.code(), Some(1));
         let empty = payload(&absent);
         assert_eq!(
             binary_count(&empty),
@@ -828,7 +832,7 @@ fn oversized_binary_uses_bounded_probe_not_unbounded_tail_match() {
         args.extend_from_slice(flags);
         args.extend_from_slice(&["beyondcapneedle", "."]);
         let absent = run(root.path(), &args);
-        assert_eq!(absent.status.code(), Some(if step == 0 { 1 } else { 0 }));
+        assert_eq!(absent.status.code(), Some(1));
         let value = payload(&absent);
         assert_eq!(
             binary_count(&value),
@@ -876,7 +880,7 @@ fn assert_ignore_override(root: &Path, home: &Path) {
         &["search", "--index", "--json", "-F", "secretneedle", "."],
         home,
     ));
-    assert!(ignored.status.success());
+    assert_eq!(ignored.status.code(), Some(1));
     assert_eq!(
         payload(&ignored)["total_matches"],
         0,
