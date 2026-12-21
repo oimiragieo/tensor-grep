@@ -821,7 +821,7 @@ def _windows_fixed_dir_lacks_tg_exe(directory: Path, candidate: Path) -> bool:
             return False
         if ctypes.windll.kernel32.GetDriveTypeW(f"{directory.drive}\\") != 3:  # type: ignore[attr-defined]
             return False
-    elif len(str(directory)) >= 2 and str(directory)[1] == ":":
+    elif ":\\" in str(directory) or ":/" in str(directory):
         # Non-Windows host with a simulated Windows drive-letter path (e.g. Z:\mapped-bin):
         # drive type cannot be verified via GetDriveTypeW, so stay fail-closed.
         return False
