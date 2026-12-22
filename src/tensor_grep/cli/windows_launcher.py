@@ -539,7 +539,12 @@ def _windows_stale_tensor_grep_com_bridges(
             or _windows_path_part_key(str(candidate_path.parent)) not in managed_compat_dirs
         ):
             continue
-        target = _capture_windows_bridge_target(candidate_path)
+        if not os.path.lexists(candidate_path.parent):
+            continue
+        try:
+            target = _capture_windows_bridge_target(candidate_path)
+        except FileNotFoundError:
+            continue
         marker = target.get("marker")
         if not isinstance(marker, dict) or marker.get("file_identity") is None:
             continue

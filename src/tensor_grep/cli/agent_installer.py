@@ -131,7 +131,7 @@ def _update_json_mcp(
     data: dict[str, Any] = {}
     if path.exists():
         raw_text = path.read_text(encoding="utf-8")
-        if raw_text.strip():
+        if raw_text.lstrip("\ufeff").strip():
             try:
                 data = json.loads(raw_text)
             except (json.JSONDecodeError, ValueError):
@@ -266,11 +266,33 @@ def _split_toml_inline_table_span(line: str) -> tuple[str, str, str] | None:
     depth = 0
     in_str = False
     in_lit = False
+    in_ml_str = False
+    in_ml_lit = False
     esc = False
-    for i in range(brace_start, len(line)):
+    i = brace_start
+    n = len(line)
+    while i < n:
         ch = line[i]
         if esc:
             esc = False
+        elif in_ml_str:
+            if ch == "\\":
+                esc = True
+            elif line.startswith('"""', i):
+                extra = 0
+                while extra < 2 and i + 3 < n and line[i + 3] == '"':
+                    i += 1
+                    extra += 1
+                in_ml_str = False
+                i += 2
+        elif in_ml_lit:
+            if line.startswith("'''", i):
+                extra = 0
+                while extra < 2 and i + 3 < n and line[i + 3] == "'":
+                    i += 1
+                    extra += 1
+                in_ml_lit = False
+                i += 2
         elif in_str:
             if ch == "\\":
                 esc = True
@@ -279,6 +301,12 @@ def _split_toml_inline_table_span(line: str) -> tuple[str, str, str] | None:
         elif in_lit:
             if ch == "'":
                 in_lit = False
+        elif line.startswith('"""', i):
+            in_ml_str = True
+            i += 2
+        elif line.startswith("'''", i):
+            in_ml_lit = True
+            i += 2
         elif ch == '"':
             in_str = True
         elif ch == "'":
@@ -293,6 +321,7 @@ def _split_toml_inline_table_span(line: str) -> tuple[str, str, str] | None:
                 if ch != "}":
                     return None
                 return line[: brace_start + 1], line[brace_start + 1 : i], line[i:]
+        i += 1
     return None
 
 
@@ -303,10 +332,33 @@ def _split_inline_table_entries(body: str) -> list[str]:
     depth = 0
     in_str = False
     in_lit = False
+    in_ml_str = False
+    in_ml_lit = False
     esc = False
-    for i, ch in enumerate(body):
+    i = 0
+    n = len(body)
+    while i < n:
+        ch = body[i]
         if esc:
             esc = False
+        elif in_ml_str:
+            if ch == "\\":
+                esc = True
+            elif body.startswith('"""', i):
+                extra = 0
+                while extra < 2 and i + 3 < n and body[i + 3] == '"':
+                    i += 1
+                    extra += 1
+                in_ml_str = False
+                i += 2
+        elif in_ml_lit:
+            if body.startswith("'''", i):
+                extra = 0
+                while extra < 2 and i + 3 < n and body[i + 3] == "'":
+                    i += 1
+                    extra += 1
+                in_ml_lit = False
+                i += 2
         elif in_str:
             if ch == "\\":
                 esc = True
@@ -315,6 +367,12 @@ def _split_inline_table_entries(body: str) -> list[str]:
         elif in_lit:
             if ch == "'":
                 in_lit = False
+        elif body.startswith('"""', i):
+            in_ml_str = True
+            i += 2
+        elif body.startswith("'''", i):
+            in_ml_lit = True
+            i += 2
         elif ch == '"':
             in_str = True
         elif ch == "'":
@@ -328,6 +386,7 @@ def _split_inline_table_entries(body: str) -> list[str]:
             if entry:
                 entries.append(entry)
             start = i + 1
+        i += 1
     tail = body[start:].strip()
     if tail:
         entries.append(tail)
@@ -447,15 +506,18 @@ def _strip_toml_tensor_grep_sections(content: str) -> str:
                 ):
                     skipping_key = True
                     skip_line = True
-                elif (
-                    key_path is not None
-                    and current_table + key_path == ("mcp_servers",)
-                    and _split_toml_inline_table_span(line) is not None
-                ):
-                    rewritten = _rewrite_inline_mcp_servers_line(line)
-                    if rewritten is not None:
-                        kept.append(rewritten)
-                    skip_line = True
+                elif key_path is not None and current_table + key_path == ("mcp_servers",):
+                    rhs = line.split("=", 1)[1].lstrip() if "=" in line else ""
+                    if rhs.startswith("{"):
+                        if _split_toml_inline_table_span(line) is None:
+                            raise ValueError(
+                                "Cannot safely parse inline or multiline 'mcp_servers' table. "
+                                "Convert it to standard [mcp_servers.*] tables before modifying."
+                            )
+                        rewritten = _rewrite_inline_mcp_servers_line(line)
+                        if rewritten is not None:
+                            kept.append(rewritten)
+                        skip_line = True
         if not skip_line:
             kept.append(line)
         depth, in_ml_str, in_ml_lit = _advance_toml_lex_state(line, depth, in_ml_str, in_ml_lit)
@@ -488,16 +550,19 @@ def _update_toml_codex(path: Path, add_entry: bool = True, *, home_dir: Path | N
                     )
                     continue
                 key_path = _toml_assignment_key_path(line)
-                if (
-                    key_path is not None
-                    and current_table + key_path == ("mcp_servers",)
-                    and _split_toml_inline_table_span(line) is not None
-                ):
-                    rewritten = _rewrite_inline_mcp_servers_line(line, insert_entry=tg_inline)
-                    if rewritten is not None:
-                        lines[idx] = rewritten
-                        updated_inline = True
-                        break
+                if key_path is not None and current_table + key_path == ("mcp_servers",):
+                    rhs = line.split("=", 1)[1].lstrip() if "=" in line else ""
+                    if rhs.startswith("{"):
+                        if _split_toml_inline_table_span(line) is None:
+                            raise ValueError(
+                                f"Cannot safely update Codex TOML configuration '{path}': "
+                                "inline or multiline 'mcp_servers' table cannot be parsed."
+                            )
+                        rewritten = _rewrite_inline_mcp_servers_line(line, insert_entry=tg_inline)
+                        if rewritten is not None:
+                            lines[idx] = rewritten
+                            updated_inline = True
+                            break
             depth, in_ml_str, in_ml_lit = _advance_toml_lex_state(line, depth, in_ml_str, in_ml_lit)
         if updated_inline:
             new_content = "".join(lines) + "\n"

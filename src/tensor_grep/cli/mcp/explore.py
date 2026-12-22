@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -407,6 +408,7 @@ def tg_explore(
                 if deadline is not None and (
                     isinstance(deadline, bool)
                     or not isinstance(deadline, (int, float))
+                    or not math.isfinite(deadline)
                     or deadline <= 0
                 ):
                     return _meta_invalid_input_error(

@@ -781,7 +781,7 @@ def _extract_rule_member_patterns(rule_data: dict[str, object]) -> list[str] | N
     if isinstance(rule_node, dict):
         nested = rule_node.get("pattern")
         if isinstance(nested, str) and nested.strip():
-            return [nested.strip()]
+            return [nested.strip()] if set(rule_node.keys()) <= {"pattern"} else None
         any_members = rule_node.get("any")
         if isinstance(any_members, list) and any_members:
             members = []
