@@ -252,3 +252,97 @@ fn c16_b1_test_case_with_all_or_not_rule_does_not_fall_back_to_rule_id() {
         String::from_utf8_lossy(&out)
     );
 }
+
+#[test]
+fn c17_f02_discover_tests_expands_yaml_merge_keys() {
+    let dir = tempdir().unwrap();
+    let tests_dir = dir.path().join("tests");
+    fs::create_dir_all(&tests_dir).unwrap();
+    let orch = orchestrator(dir.path());
+    let cfg = config();
+    let rule_specs = vec![AstRuleSpec {
+        id: "r1".to_string(),
+        pattern: "foo()".to_string(),
+        patterns: Vec::new(),
+        severity: "warning".to_string(),
+        message: String::new(),
+        language: "python".to_string(),
+    }];
+    let run_tests = |file_name: &str, body: &str| {
+        for entry in fs::read_dir(&tests_dir).unwrap() {
+            fs::remove_file(entry.unwrap().path()).unwrap();
+        }
+        fs::write(tests_dir.join(file_name), body).unwrap();
+        let (test_data, _) = orch.discover_tests(&cfg).unwrap();
+        let data = ProjectDataV6 {
+            project_cfg: serde_json::json!({ "language": "python" }),
+            rule_specs: rule_specs.clone(),
+            candidate_files: Vec::new(),
+            test_data,
+            orchestration_hints: serde_json::json!({}),
+            validation_metadata: ValidationMetadata {
+                rule_files: HashMap::new(),
+                test_files: HashMap::new(),
+                tree_dirs: HashMap::new(),
+                rule_file_sha256: HashMap::new(),
+                test_file_sha256: HashMap::new(),
+            },
+            cache_schema_version: PROJECT_DATA_V6_SCHEMA_VERSION,
+            config_path: String::new(),
+            config_sha256: String::new(),
+        };
+        let mut out = Vec::new();
+        let passed = execute_ast_test_core(&orch, &data, &AstBackend::new(), &mut out).unwrap();
+        (passed, String::from_utf8_lossy(&out).into_owned())
+    };
+
+    let (rule_passed, rule_out) = run_tests(
+        "constrained_rule_merge.yml",
+        "defaults: &defaults\n\
+         \x20 rule:\n\
+         \x20   any:\n\
+         \x20     - pattern: foo()\n\
+         \x20   not:\n\
+         \x20     pattern: bar()\n\
+         tests:\n\
+         \x20 - <<: *defaults\n\
+         \x20   id: c1\n\
+         \x20   ruleId: r1\n\
+         \x20   invalid: [\"foo()\"]\n",
+    );
+    assert!(
+        !rule_passed && rule_out.contains("unsupported constraints"),
+        "expected merged constrained rule rejection, got passed={rule_passed}: {rule_out}"
+    );
+
+    let (constraints_passed, constraints_out) = run_tests(
+        "constraints_merge.yml",
+        "defaults: &defaults\n\
+         \x20 constraints:\n\
+         \x20   A:\n\
+         \x20     regex: ^foo\n\
+         tests:\n\
+         \x20 - <<: *defaults\n\
+         \x20   id: c2\n\
+         \x20   ruleId: r1\n\
+         \x20   invalid: [\"foo()\"]\n",
+    );
+    assert!(
+        !constraints_passed && constraints_out.contains("unsupported top-level constraints"),
+        "expected merged constraints rejection, got passed={constraints_passed}: {constraints_out}"
+    );
+
+    let (plain_passed, plain_out) = run_tests(
+        "plain_merge.yml",
+        "defaults: &defaults\n\
+         \x20 ruleId: r1\n\
+         tests:\n\
+         \x20 - <<: *defaults\n\
+         \x20   id: ok1\n\
+         \x20   invalid: [\"foo()\"]\n",
+    );
+    assert!(
+        plain_passed,
+        "expected plain merged test case to pass, got: {plain_out}"
+    );
+}

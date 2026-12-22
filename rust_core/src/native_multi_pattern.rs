@@ -11,7 +11,11 @@ use tensor_grep_rs::native_search::{
 };
 
 fn sort_and_deduplicate_line_matches(matches: &mut Vec<SearchMatchJson>, only_matching: bool) {
-    matches.sort_by(|left, right| left.file.cmp(&right.file).then(left.line.cmp(&right.line)));
+    matches.sort_by(|left, right| {
+        std::path::Path::new(&left.file)
+            .cmp(std::path::Path::new(&right.file))
+            .then(left.line.cmp(&right.line))
+    });
     if !only_matching {
         matches.dedup_by(|left, right| {
             left.file == right.file && left.line == right.line && left.kind == right.kind
@@ -925,5 +929,34 @@ mod tests {
         assert_eq!(matches[1].line, 2);
         assert_eq!(matches[1].text.as_deref(), Some("123"));
         assert_eq!(matches[1].pattern_id, Some(1));
+    }
+
+    #[test]
+    fn c17_f04_sort_and_deduplicate_orders_paths_component_wise() {
+        let row = |file: &str, line: usize| SearchMatchJson {
+            file: file.to_string(),
+            line,
+            text: Some("hit".to_string()),
+            bytes: None,
+            raw: Vec::new(),
+            range: None,
+            meta_variables: None,
+            pattern_id: None,
+            pattern_text: None,
+            kind: None,
+        };
+        let mut matches = vec![
+            row("a-b/c.txt", 1),
+            row("a/z.txt", 2),
+            row("a/z.txt", 1),
+            row("a/z.txt", 1),
+        ];
+        sort_and_deduplicate_line_matches(&mut matches, false);
+        let ordered: Vec<(&str, usize)> =
+            matches.iter().map(|m| (m.file.as_str(), m.line)).collect();
+        assert_eq!(
+            ordered,
+            vec![("a/z.txt", 1), ("a/z.txt", 2), ("a-b/c.txt", 1)]
+        );
     }
 }
