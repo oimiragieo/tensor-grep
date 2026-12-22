@@ -365,6 +365,16 @@ def test_reject_constrained_rule_catches_mixed_and_nested_any_members(tmp_path: 
             "id: ok\nlanguage: python\npattern: ok()\n---\n"
             "id: bad\nlanguage: python\nrule:\n  any:\n    - rule:\n        not:\n          pattern: bar\n",
         ),
+        (
+            "any_non_dict_member",
+            "id: ok\nlanguage: python\npattern: ok()\n---\n"
+            "id: bad\nlanguage: python\nrule:\n  any:\n    - pattern: foo\n    - bar\n",
+        ),
+        (
+            "any_empty_inner_rule",
+            "id: ok\nlanguage: python\npattern: ok()\n---\n"
+            "id: bad\nlanguage: python\nrule:\n  any:\n    - rule: {}\n",
+        ),
     ]
     for name, yaml_text in cases:
         with pytest.raises(ValueError, match="unsupported constraints"):

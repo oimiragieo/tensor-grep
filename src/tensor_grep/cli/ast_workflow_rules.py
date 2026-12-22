@@ -755,7 +755,7 @@ def _reject_constrained_rule(rule_data: dict[str, object], rule_id: str) -> None
         _fail(f"alongside rule.any: {extra}")
     for member in any_members:
         if not isinstance(member, dict):
-            continue
+            _fail(f"inside rule.any: {type(member).__name__}")
         key = "pattern" if "pattern" in member else ("rule" if "rule" in member else None)
         if key is None:
             _fail(f"inside rule.any: {sorted(str(k) for k in member)}")
@@ -765,8 +765,8 @@ def _reject_constrained_rule(rule_data: dict[str, object], rule_id: str) -> None
         inner_rule = member.get("rule") if key == "rule" else None
         if isinstance(inner_rule, dict):
             inner_extra = sorted(str(k) for k in inner_rule if k != "pattern")
-            if inner_extra:
-                _fail(f"inside rule.any.rule: {inner_extra}")
+            if inner_extra or "pattern" not in inner_rule:
+                _fail(f"inside rule.any.rule: {inner_extra or ['missing pattern']}")
 
 
 def _extract_rule_member_patterns(rule_data: dict[str, object]) -> list[str] | None:
