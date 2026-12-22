@@ -2,6 +2,11 @@ use std::ffi::OsString;
 
 pub(crate) const SEARCH_OPTION_FIRST_FLAGS: &[&str] = &[
     "--count-matches",
+    "--max-filesize",
+    "--path-separator",
+    "--vimgrep",
+    "--color",
+    "--column",
     "--format",
     "--sort",
     "--sortr",
@@ -680,5 +685,21 @@ mod tests {
             collect_search_option_tokens(&max_bytes_args),
             vec![("--max-bytes", Some("100")), ("needle", None)]
         );
+    }
+
+    #[test]
+    fn f03_positional_dropped_flags_normalize_to_search_route() {
+        for flag in [
+            "--max-filesize",
+            "--path-separator",
+            "--vimgrep",
+            "--color",
+            "--column",
+        ] {
+            assert!(
+                SEARCH_OPTION_FIRST_FLAGS.contains(&flag),
+                "{flag} must normalize positional invocations to guarded tg search"
+            );
+        }
     }
 }

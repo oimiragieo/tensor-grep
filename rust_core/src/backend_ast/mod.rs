@@ -138,6 +138,7 @@ pub struct AstSearchStats<T> {
 struct CompiledAstPattern {
     pattern: Pattern,
     tsx_pattern: Option<Pattern>,
+    tsx_only: bool,
     rust_function_signature_fallback: Option<RustFunctionSignatureFallback>,
 }
 
@@ -504,6 +505,7 @@ struct CompiledBatchRewrite {
     replacement: String,
     pattern: Pattern,
     tsx_pattern: Option<Pattern>,
+    tsx_only: bool,
 }
 
 impl Default for AstBackend {
@@ -647,15 +649,12 @@ impl AstBackend {
         path: &str,
     ) -> Result<RewritePlan> {
         let language = resolve_language(lang)?;
-        let compiled_pattern = Pattern::try_new(pattern, language)
-            .map_err(|err| anyhow::anyhow!("Invalid pattern: {err}"))?;
-        if compiled_pattern.has_error() {
-            anyhow::bail!("Invalid pattern: parse error");
-        }
-        let tsx_pattern = compile_tsx_pattern_if_applicable(pattern, language);
+        let (compiled_pattern, tsx_pattern, tsx_only) =
+            compile_rewrite_pattern_with_tsx_fallback(pattern, language)?;
         let (total_files_scanned, prepared_files) = Self::collect_prepared_single_rewrite_files(
             &compiled_pattern,
             tsx_pattern.as_ref(),
+            tsx_only,
             replacement,
             language,
             Path::new(path),
@@ -756,12 +755,8 @@ impl AstBackend {
         path: &str,
     ) -> Result<RewritePlan> {
         let language = resolve_language(lang)?;
-        let compiled_pattern = Pattern::try_new(pattern, language)
-            .map_err(|err| anyhow::anyhow!("Invalid pattern: {err}"))?;
-        if compiled_pattern.has_error() {
-            anyhow::bail!("Invalid pattern: parse error");
-        }
-        let tsx_pattern = compile_tsx_pattern_if_applicable(pattern, language);
+        let (compiled_pattern, tsx_pattern, tsx_only) =
+            compile_rewrite_pattern_with_tsx_fallback(pattern, language)?;
         let files = collect_source_files(Path::new(path), language)?;
         ensure_rewrite_files_within_size_limit(&files)?;
         #[cfg(test)]
@@ -773,6 +768,7 @@ impl AstBackend {
                 let prepared = Self::plan_file_rewrites_prepared(
                     &compiled_pattern,
                     tsx_pattern.as_ref(),
+                    tsx_only,
                     replacement,
                     language,
                     file,
@@ -818,51 +814,63 @@ impl AstBackend {
         }
 
         let compiled_by_lang = compile_batch_rewrites_by_lang(rewrites)?;
-        let mut total_files_scanned = 0usize;
+        let mut seen_files = std::collections::BTreeSet::new();
         let mut batch_groups = Vec::with_capacity(compiled_by_lang.len());
         for (lang_name, rules) in &compiled_by_lang {
             let language = resolve_language(lang_name)?;
             let files = collect_batch_source_files(Path::new(path), language)?;
             ensure_rewrite_files_within_size_limit(&files)?;
-            total_files_scanned += files.len();
+            seen_files.extend(files.iter().cloned());
             batch_groups.push((language, rules, files));
         }
+        let total_files_scanned = seen_files.len();
         #[cfg(test)]
         invoke_after_rewrite_preflight_hook();
 
-        let mut planned_groups = Vec::with_capacity(batch_groups.len());
+        let mut merged_by_file: BTreeMap<PathBuf, PreparedRewriteFile> = BTreeMap::new();
         for (language, rules, files) in batch_groups {
-            let planned_results: Vec<Result<Option<PreparedApplyFile>>> = files
+            let planned_results: Vec<Result<Option<PreparedRewriteFile>>> = files
                 .par_iter()
-                .map(|file| {
-                    let prepared = Self::plan_file_batch_rewrites_prepared(rules, language, file)?;
-                    prepare_apply_file(prepared, true)
-                })
+                .map(|file| Self::plan_file_batch_rewrites_prepared(rules, language, file))
                 .collect();
-            let prepared_files: Vec<Option<PreparedApplyFile>> =
-                planned_results.into_iter().collect::<Result<Vec<_>>>()?;
-            planned_groups.push((files, prepared_files));
+            for planned in planned_results {
+                if let Some(prepared) = planned? {
+                    match merged_by_file.get_mut(&prepared.file) {
+                        Some(existing) => {
+                            if existing.original_sha256 != prepared.original_sha256
+                                || existing.original_mtime_ns != prepared.original_mtime_ns
+                            {
+                                anyhow::bail!(
+                                    "stale file modified between batch rewrite groups: {}",
+                                    prepared.file.display()
+                                );
+                            }
+                            existing.edits.extend(prepared.edits);
+                        }
+                        None => {
+                            merged_by_file.insert(prepared.file.clone(), prepared);
+                        }
+                    }
+                }
+            }
         }
+
+        let merged_files: Vec<PathBuf> = merged_by_file.keys().cloned().collect();
+        let prepared_results: Vec<Result<Option<PreparedApplyFile>>> = merged_by_file
+            .into_values()
+            .collect::<Vec<_>>()
+            .into_par_iter()
+            .map(|prepared| prepare_apply_file(Some(prepared), true))
+            .collect();
+        let prepared_files: Vec<Option<PreparedApplyFile>> =
+            prepared_results.into_iter().collect::<Result<Vec<_>>>()?;
 
         #[cfg(test)]
         invoke_before_rewrite_apply_hook();
-        let mut validated_groups = Vec::with_capacity(planned_groups.len());
-        for (files, prepared_files) in planned_groups {
-            let validated_files = validate_prepared_rewrite_files(prepared_files)?;
-            validated_groups.push((files, validated_files));
-        }
-
-        let mut valid_edits = Vec::new();
-        let mut rejected_overlaps = Vec::new();
-        let mut written_so_far: Vec<PathBuf> = Vec::new();
-
-        for (files, validated_files) in validated_groups {
-            let file_results = write_prepared_rewrite_files(validated_files);
-            let (mut file_edits, mut file_rejections) =
-                collect_per_file_rewrite_outcomes(&files, file_results, &mut written_so_far)?;
-            valid_edits.append(&mut file_edits);
-            rejected_overlaps.append(&mut file_rejections);
-        }
+        let validated_files = validate_prepared_rewrite_files(prepared_files)?;
+        let file_results = write_prepared_rewrite_files(validated_files);
+        let (mut valid_edits, mut rejected_overlaps) =
+            collect_per_file_rewrite_outcomes(&merged_files, file_results, &mut Vec::new())?;
 
         sort_rewrite_edits(&mut valid_edits);
         sort_overlap_rejections(&mut rejected_overlaps);
@@ -884,6 +892,7 @@ impl AstBackend {
     fn collect_prepared_single_rewrite_files(
         pattern: &Pattern,
         tsx_pattern: Option<&Pattern>,
+        tsx_only: bool,
         replacement: &str,
         lang: SupportLang,
         path: &Path,
@@ -894,7 +903,14 @@ impl AstBackend {
         let file_results: Vec<Result<Option<PreparedRewriteFile>>> = files
             .par_iter()
             .map(|file| {
-                Self::plan_file_rewrites_prepared(pattern, tsx_pattern, replacement, lang, file)
+                Self::plan_file_rewrites_prepared(
+                    pattern,
+                    tsx_pattern,
+                    tsx_only,
+                    replacement,
+                    lang,
+                    file,
+                )
             })
             .collect();
 
@@ -912,13 +928,13 @@ impl AstBackend {
         search_root: &Path,
         compiled_by_lang: &BTreeMap<String, Vec<CompiledBatchRewrite>>,
     ) -> Result<(usize, Vec<PreparedRewriteFile>)> {
-        let mut total_files_scanned = 0usize;
+        let mut seen_files = std::collections::BTreeSet::new();
         let mut prepared_files = Vec::new();
 
         for (lang_name, rules) in compiled_by_lang {
             let language = resolve_language(lang_name)?;
             let files = collect_batch_source_files(search_root, language)?;
-            total_files_scanned += files.len();
+            seen_files.extend(files.iter().cloned());
 
             let file_results: Vec<Result<Option<PreparedRewriteFile>>> = files
                 .par_iter()
@@ -932,16 +948,21 @@ impl AstBackend {
             }
         }
 
-        Ok((total_files_scanned, prepared_files))
+        Ok((seen_files.len(), prepared_files))
     }
 
     fn plan_file_rewrites_prepared(
         pattern: &Pattern,
         tsx_pattern: Option<&Pattern>,
+        tsx_only: bool,
         replacement: &str,
         lang: SupportLang,
         file: &Path,
     ) -> Result<Option<PreparedRewriteFile>> {
+        let file_lang = ast_language_for_file(lang, file);
+        if tsx_only && file_lang != SupportLang::Tsx {
+            return Ok(None);
+        }
         let target = crate::safe_write::open_target_or_mcp_primary(file)?;
         let rewrite_source = load_rewrite_source(file, &target)?;
         drop(target);
@@ -958,7 +979,6 @@ impl AstBackend {
                 return Ok(None);
             }
 
-            let file_lang = ast_language_for_file(lang, file);
             let active_pattern = if file_lang == SupportLang::Tsx {
                 tsx_pattern.unwrap_or(pattern)
             } else {
@@ -1036,6 +1056,9 @@ impl AstBackend {
             let mut edits = Vec::new();
 
             for rewrite in rewrites {
+                if rewrite.tsx_only && file_lang != SupportLang::Tsx {
+                    continue;
+                }
                 let active_pattern = if file_lang == SupportLang::Tsx {
                     rewrite.tsx_pattern.as_ref().unwrap_or(&rewrite.pattern)
                 } else {
@@ -1099,6 +1122,9 @@ impl AstBackend {
         }
 
         let file_lang = ast_language_for_file(lang, file);
+        if pattern.tsx_only && file_lang != SupportLang::Tsx {
+            return Ok((Vec::new(), false));
+        }
         let active_pattern = if file_lang == SupportLang::Tsx {
             pattern.tsx_pattern.as_ref().unwrap_or(&pattern.pattern)
         } else {
@@ -1146,6 +1172,9 @@ impl AstBackend {
         }
 
         let file_lang = ast_language_for_file(lang, file);
+        if pattern.tsx_only && file_lang != SupportLang::Tsx {
+            return Ok((Vec::new(), false));
+        }
         let active_pattern = if file_lang == SupportLang::Tsx {
             pattern.tsx_pattern.as_ref().unwrap_or(&pattern.pattern)
         } else {
@@ -1172,8 +1201,8 @@ impl AstBackend {
                 collect_rust_function_signature_matches(fallback, ast.root(), file, &source, ls)
             {
                 if !matches.iter().any(|existing| {
-                    existing.line == fallback_match.line
-                        && existing.matched_text == fallback_match.matched_text
+                    existing.start_byte == fallback_match.candidate.byte_range.start
+                        && existing.end_byte == fallback_match.candidate.byte_range.end
                 }) {
                     matches.push(AstCliMatch {
                         line: fallback_match.line,
@@ -1218,6 +1247,43 @@ fn compile_tsx_pattern_if_applicable(pattern: &str, language: SupportLang) -> Op
     Pattern::try_new(pattern, SupportLang::Tsx)
         .ok()
         .filter(|compiled| !compiled.has_error())
+}
+
+fn compile_tsx_fallback_only(pattern: &str, language: SupportLang) -> Option<Pattern> {
+    compile_tsx_pattern_if_applicable(pattern, language)
+}
+
+fn tsx_only_compiled_pattern(tsx: Pattern) -> CompiledAstPattern {
+    CompiledAstPattern {
+        pattern: tsx.clone(),
+        tsx_pattern: Some(tsx),
+        tsx_only: true,
+        rust_function_signature_fallback: None,
+    }
+}
+
+pub(super) fn compile_rewrite_pattern_with_tsx_fallback(
+    pattern: &str,
+    language: SupportLang,
+) -> Result<(Pattern, Option<Pattern>, bool)> {
+    let ts_attempt = Pattern::try_new(pattern, language);
+    match ts_attempt {
+        Ok(compiled_pattern) if !compiled_pattern.has_error() => {
+            let tsx_pattern = compile_tsx_pattern_if_applicable(pattern, language);
+            Ok((compiled_pattern, tsx_pattern, false))
+        }
+        Ok(_) | Err(_) if language == SupportLang::TypeScript => {
+            if let Some(tsx) = compile_tsx_fallback_only(pattern, language) {
+                return Ok((tsx.clone(), Some(tsx), true));
+            }
+            match ts_attempt {
+                Err(err) => Err(anyhow::anyhow!("Invalid pattern: {err}")),
+                Ok(_) => anyhow::bail!("Invalid pattern: parse error"),
+            }
+        }
+        Err(err) => Err(anyhow::anyhow!("Invalid pattern: {err}")),
+        Ok(_) => anyhow::bail!("Invalid pattern: parse error"),
+    }
 }
 #[doc(hidden)]
 pub use rewrite::{refresh_expected_file_sha256, refresh_filtered_expected_sha256};
