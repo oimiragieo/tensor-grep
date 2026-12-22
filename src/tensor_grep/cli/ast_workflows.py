@@ -512,7 +512,7 @@ def run_command(
 
             scanner = DirectoryScanner(cfg)
             candidate_files, _, _ = _collect_candidate_files(scanner, [search_path])
-            disclosure = format_scanner_incompleteness(scanner)
+            disclosure = format_scanner_incompleteness(scanner, strict_attributes=False)
             if disclosure is not None:
                 all_results.incomplete_reason_class, all_results.incomplete_reason = disclosure
                 all_results.result_incomplete = True
@@ -847,7 +847,7 @@ def scan_command(
             candidate_files, _, _ = _collect_candidate_files(
                 scanner, [str(project_cfg["root_dir"])]
             )
-            scanner_incompleteness = format_scanner_incompleteness(scanner)
+            scanner_incompleteness = format_scanner_incompleteness(scanner, strict_attributes=False)
             if not json_mode:
                 print("Scanning project using inline rules...")
         except yaml_mod.YAMLError as exc:
@@ -898,7 +898,7 @@ def scan_command(
             candidate_files, _, _ = _collect_candidate_files(
                 scanner, [str(project_cfg["root_dir"])]
             )
-            scanner_incompleteness = format_scanner_incompleteness(scanner)
+            scanner_incompleteness = format_scanner_incompleteness(scanner, strict_attributes=False)
             if not json_mode:
                 print(
                     f"Scanning project using built-in ruleset {ruleset_meta['name']} ({ruleset_meta['language']})..."

@@ -349,10 +349,12 @@ def apply_scan_limit_truncation_to_result(
         all_results.incomplete_reason = f"{surface_label} stopped early; returning partial results."
 
 
-def format_scanner_incompleteness(scanner: Any) -> tuple[str, str] | None:
+def format_scanner_incompleteness(
+    scanner: Any, *, strict_attributes: bool = True
+) -> tuple[str, str] | None:
     """Return ``(incomplete_reason_class, incomplete_reason)`` for a truncated walk, else ``None``."""
     info = classify_scanner_incompleteness(
-        scanner, strict_attributes=True, surface_label="directory scan"
+        scanner, strict_attributes=strict_attributes, surface_label="directory scan"
     )
     if not info["truncated"] or info["reason_class"] is None or info["reason"] is None:
         return None

@@ -220,9 +220,9 @@ def test_files_mode_honors_sort_and_sortr_path(tmp_path: Path, capfd) -> None:
         return_value=None,
     ):
         asc = runner.invoke(app, ["search", "--files", "--sort", "path", str(tmp_path)])
-        asc_out = capfd.readouterr().out
+        asc_out = asc.stdout or capfd.readouterr().out
         desc = runner.invoke(app, ["search", "--files", "--sortr", "path", str(tmp_path)])
-        desc_out = capfd.readouterr().out
+        desc_out = desc.stdout or capfd.readouterr().out
 
     assert asc.exit_code == 0
     assert [Path(line).name for line in asc_out.strip().splitlines()] == [

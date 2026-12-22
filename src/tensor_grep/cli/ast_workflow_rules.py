@@ -501,7 +501,7 @@ def _load_ast_project_data(
         SearchConfig(ast=True, ast_prefer_native=True, lang=cast(str, project_cfg["language"]))
     )
     candidate_files, _, _ = _collect_candidate_files(scanner, [str(root_dir)])
-    if (inc := format_scanner_incompleteness(scanner)) is not None:
+    if (inc := format_scanner_incompleteness(scanner, strict_attributes=False)) is not None:
         project_cfg["scanner_incompleteness"] = inc
     orchestration_hints = _precompute_orchestration_hints(project_cfg, rule_specs, test_data)
 
