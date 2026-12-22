@@ -184,10 +184,12 @@ fn c17_f01_windows_symlink_root_matches_cwd_anchored_glob() {
     fs::create_dir_all(&sub).unwrap();
     let target_file = sub.join("x.rs");
     fs::write(&target_file, "needle\n").unwrap();
-    if std::os::windows::fs::symlink_dir(&dir_a, &link).is_err() {
+    let dir_a_target = std::env::current_dir().unwrap().join(&dir_a);
+    if std::os::windows::fs::symlink_dir(&dir_a_target, &link).is_err() {
         eprintln!("skipping c17_f01 symlink_dir test: links unavailable");
         return;
     }
+    assert!(link.join("sub").join("x.rs").is_file());
 
     let pos_glob = format!("{rel_dir}/dir_a/sub/*.rs");
     for root in [
