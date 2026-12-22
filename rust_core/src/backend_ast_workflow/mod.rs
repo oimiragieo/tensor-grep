@@ -290,7 +290,7 @@ impl ResidentAstWorker {
         self.lang_to_files.clear();
         for path_str in &data.candidate_files {
             let path = PathBuf::from(path_str);
-            for lang in &["python", "javascript", "typescript", "rust"] {
+            for lang in &["python", "javascript", "typescript", "tsx", "rust"] {
                 if file_matches_language(&path, lang) {
                     self.lang_to_files
                         .entry(lang.to_string())
@@ -311,7 +311,7 @@ pub fn handle_ast_scan(config_path: Option<&str>) -> Result<()> {
     let mut lang_to_files: HashMap<String, Vec<PathBuf>> = HashMap::new();
     for path_str in &data.candidate_files {
         let path = PathBuf::from(path_str);
-        for lang in &["python", "javascript", "typescript", "rust"] {
+        for lang in &["python", "javascript", "typescript", "tsx", "rust"] {
             if file_matches_language(&path, lang) {
                 lang_to_files
                     .entry(lang.to_string())
@@ -405,7 +405,7 @@ pub fn execute_ast_scan_core_with_writers(
         if backend_name == "AstBackend"
             && !matches!(
                 canonical_lang,
-                "python" | "javascript" | "typescript" | "rust"
+                "python" | "javascript" | "typescript" | "tsx" | "rust"
             )
         {
             crate::backend_ast::resolve_language(canonical_lang)?;
@@ -528,6 +528,7 @@ fn file_matches_language(path: &Path, lang: &str) -> bool {
         "python" => matches!(extension.as_str(), "py" | "py3" | "pyi" | "pyw" | "bzl"),
         "javascript" => matches!(extension.as_str(), "js" | "jsx" | "cjs" | "mjs"),
         "typescript" => matches!(extension.as_str(), "ts" | "tsx" | "cts" | "mts"),
+        "tsx" => extension == "tsx",
         "rust" => extension == "rs",
         _ => false,
     }

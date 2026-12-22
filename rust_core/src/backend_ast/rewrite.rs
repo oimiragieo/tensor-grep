@@ -576,25 +576,33 @@ pub(super) fn sort_rewrite_edits(edits: &mut [RewriteEdit]) {
     }
 }
 
+pub(super) fn canonical_language_key(lang: SupportLang) -> &'static str {
+    match lang {
+        SupportLang::Python => "python",
+        SupportLang::JavaScript => "javascript",
+        SupportLang::TypeScript => "typescript",
+        SupportLang::Tsx => "tsx",
+        SupportLang::Rust => "rust",
+        _ => "unknown",
+    }
+}
+
 pub(super) fn compile_batch_rewrites_by_lang(
     rewrites: &[BatchRewriteRule],
 ) -> Result<BTreeMap<String, Vec<CompiledBatchRewrite>>> {
     let mut compiled_by_lang: BTreeMap<String, Vec<CompiledBatchRewrite>> = BTreeMap::new();
     for rewrite in rewrites {
         let language = resolve_language(&rewrite.lang)?;
-        let compiled_pattern = Pattern::try_new(&rewrite.pattern, language)
-            .map_err(|err| anyhow::anyhow!("Invalid pattern: {err}"))?;
-        if compiled_pattern.has_error() {
-            anyhow::bail!("Invalid pattern: parse error");
-        }
-        let tsx_pattern = compile_tsx_pattern_if_applicable(&rewrite.pattern, language);
+        let (compiled_pattern, tsx_pattern, tsx_only) =
+            compile_rewrite_pattern_with_tsx_fallback(&rewrite.pattern, language)?;
         compiled_by_lang
-            .entry(rewrite.lang.clone())
+            .entry(canonical_language_key(language).to_string())
             .or_default()
             .push(CompiledBatchRewrite {
                 replacement: rewrite.replacement.clone(),
                 pattern: compiled_pattern,
                 tsx_pattern,
+                tsx_only,
             });
     }
 
@@ -739,4 +747,112 @@ pub(super) fn validate_batch_no_overlaps(
     }
 
     (valid, rejected)
+}
+
+#[cfg(test)]
+mod c15_tests {
+    use super::*;
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn f01_batch_rewrite_merges_language_aliases_into_single_group() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("app.py");
+        fs::write(&file, "alpha()\nbeta()\n").unwrap();
+
+        let rules = vec![
+            BatchRewriteRule {
+                pattern: "alpha()".to_string(),
+                replacement: "ALPHA()".to_string(),
+                lang: "py".to_string(),
+            },
+            BatchRewriteRule {
+                pattern: "beta()".to_string(),
+                replacement: "BETA()".to_string(),
+                lang: "python".to_string(),
+            },
+        ];
+
+        let backend = AstBackend::new();
+        let planned = backend
+            .plan_batch_rewrites(&rules, dir.path().to_str().unwrap())
+            .unwrap();
+        assert_eq!(planned.total_files_scanned, 1);
+        assert_eq!(planned.total_edits, 2);
+
+        let applied = backend
+            .plan_and_apply_batch(&rules, dir.path().to_str().unwrap())
+            .unwrap();
+        assert_eq!(applied.total_files_scanned, 1);
+        assert_eq!(applied.total_edits, 2);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "ALPHA()\nBETA()\n");
+    }
+
+    #[test]
+    fn f05_resolve_language_and_file_match_support_tsx() {
+        let lang = resolve_language("tsx").unwrap();
+        assert_eq!(lang, SupportLang::Tsx);
+        assert!(file_matches_language(Path::new("component.tsx"), lang));
+        assert!(!file_matches_language(Path::new("module.ts"), lang));
+        assert_eq!(canonical_language_key(lang), "tsx");
+    }
+
+    #[test]
+    fn f06_jsx_pattern_under_typescript_scopes_to_tsx_files_only() {
+        let dir = tempdir().unwrap();
+        let tsx = dir.path().join("view.tsx");
+        let ts = dir.path().join("logic.ts");
+        fs::write(&tsx, "export const V = () => <div>{hello}</div>;\n").unwrap();
+        fs::write(&ts, "export const x = 1 < 2;\n").unwrap();
+
+        let backend = AstBackend::new();
+        let matches = backend
+            .search("<div>$X</div>", "typescript", dir.path().to_str().unwrap())
+            .unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].file, tsx);
+
+        let cli_matches = backend
+            .search_for_cli("<div>$X</div>", "typescript", dir.path().to_str().unwrap())
+            .unwrap();
+        assert_eq!(cli_matches.len(), 1);
+        assert_eq!(cli_matches[0].file, tsx);
+
+        let plan = backend
+            .plan_and_apply(
+                "<div>$X</div>",
+                "<span>$X</span>",
+                "typescript",
+                dir.path().to_str().unwrap(),
+            )
+            .unwrap();
+        assert_eq!(plan.total_edits, 1);
+        assert_eq!(
+            fs::read_to_string(&tsx).unwrap(),
+            "export const V = () => <span>{hello}</span>;\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&ts).unwrap(),
+            "export const x = 1 < 2;\n"
+        );
+    }
+
+    #[test]
+    fn f08_rust_fn_signature_fallback_dedupes_by_byte_range() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("lib.rs");
+        fs::write(&file, "mod a { fn f() {} } mod b { fn f() {} }\n").unwrap();
+
+        let backend = AstBackend::new();
+        let cli_matches = backend
+            .search_for_cli("fn f()", "rust", dir.path().to_str().unwrap())
+            .unwrap();
+        assert_eq!(cli_matches.len(), 1);
+        assert_eq!(cli_matches[0].matches.len(), 2);
+        assert_ne!(
+            cli_matches[0].matches[0].start_byte,
+            cli_matches[0].matches[1].start_byte
+        );
+    }
 }

@@ -998,6 +998,18 @@ pub(crate) fn native_structured_dropped_search_flags(args: &SearchArgs) -> Vec<&
     if args.max_filesize.is_some() {
         dropped.push("--max-filesize");
     }
+    if args.path_separator.is_some() {
+        dropped.push("--path-separator");
+    }
+    if args.vimgrep {
+        dropped.push("--vimgrep");
+    }
+    if args.sort.as_deref().is_some_and(|v| v != "path") {
+        dropped.push("--sort");
+    }
+    if args.sort_reverse.is_some() {
+        dropped.push("--sortr");
+    }
     dropped
 }
 
@@ -1348,5 +1360,81 @@ pub(crate) fn native_search_config_for_gpu_params(
         // have no way to know whether the PATH was implicit at all).
         path_was_implicit: params.path_was_implicit,
         ..NativeSearchConfig::default()
+    }
+}
+
+#[cfg(test)]
+mod c15_tests {
+    use super::*;
+    use clap::Parser;
+    use std::fs;
+    use tempfile::tempdir;
+
+    fn parse_search(tokens: &[&str]) -> SearchArgs {
+        match CommandCli::try_parse_from(tokens).unwrap().command {
+            Commands::Search(args) => args,
+            _ => panic!("expected search command"),
+        }
+    }
+
+    #[test]
+    fn f02_native_structured_refuses_path_separator_vimgrep_sortr_and_non_path_sort() {
+        for (tokens, expected) in [
+            (
+                ["tg", "search", "--json", "--path-separator", "/", "n", "."].as_slice(),
+                vec!["--path-separator"],
+            ),
+            (
+                ["tg", "search", "--ndjson", "--vimgrep", "n", "."].as_slice(),
+                vec!["--vimgrep"],
+            ),
+            (
+                ["tg", "search", "--json", "--sort", "modified", "n", "."].as_slice(),
+                vec!["--sort"],
+            ),
+            (
+                ["tg", "search", "--ndjson", "--sortr", "path", "n", "."].as_slice(),
+                vec!["--sortr"],
+            ),
+        ] {
+            assert_eq!(
+                native_structured_dropped_search_flags(&parse_search(tokens)),
+                expected,
+                "expected refusal for {tokens:?}"
+            );
+        }
+        assert!(native_structured_dropped_search_flags(&parse_search(&[
+            "tg", "search", "--json", "--sort", "path", "n", "."
+        ]))
+        .is_empty());
+        assert!(native_structured_dropped_search_flags(&parse_search(&[
+            "tg",
+            "search",
+            "--json",
+            "--sort-files",
+            "n",
+            "."
+        ]))
+        .is_empty());
+    }
+
+    #[test]
+    fn f09_ast_match_to_search_json_rejects_empty_file_via_bounded_loader() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("sample.py");
+        fs::write(&file, "").unwrap();
+        let matched = AstMatch {
+            file: file.clone(),
+            line: 1,
+            matched_text: "foo".to_string(),
+            candidate: tensor_grep_rs::backend_ast::EditCandidate {
+                file,
+                byte_range: 0..3,
+                metavar_env: Default::default(),
+            },
+            meta_variables: Default::default(),
+        };
+        let mut contexts = BTreeMap::new();
+        assert!(ast_match_to_search_json(&matched, &mut contexts).is_err());
     }
 }
