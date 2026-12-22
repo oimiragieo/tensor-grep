@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -140,8 +141,45 @@ def build_and_save(
         "files": sorted(file_paths),
     }
     meta_payload = json.dumps(meta).encode("utf-8")
-    _atomic_write_bytes(index_dir / _CHUNKS_NAME, chunks_payload)
-    _atomic_write_bytes(index_dir / _META_NAME, meta_payload)
+    chunks_path = index_dir / _CHUNKS_NAME
+    meta_path = index_dir / _META_NAME
+    chunks_backup_path: Path | None = None
+    had_prior_chunks = chunks_path.exists()
+    if had_prior_chunks:
+        with tempfile.NamedTemporaryFile(
+            dir=index_dir, prefix=f".{_CHUNKS_NAME}.", suffix=".bak", delete=False
+        ) as bak:
+            chunks_backup_path = Path(bak.name)
+        try:
+            shutil.copyfile(chunks_path, chunks_backup_path)
+        except BaseException:
+            try:
+                chunks_backup_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+    try:
+        _atomic_write_bytes(chunks_path, chunks_payload)
+        try:
+            _atomic_write_bytes(meta_path, meta_payload)
+        except BaseException:
+            if chunks_backup_path is not None and chunks_backup_path.exists():
+                try:
+                    os.replace(chunks_backup_path, chunks_path)
+                except OSError:
+                    pass
+            elif not had_prior_chunks:
+                try:
+                    chunks_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
+    finally:
+        if chunks_backup_path is not None:
+            try:
+                chunks_backup_path.unlink(missing_ok=True)
+            except OSError:
+                pass
     return index
 
 

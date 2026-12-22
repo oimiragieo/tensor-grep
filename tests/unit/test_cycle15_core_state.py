@@ -184,6 +184,43 @@ def test_scopes_from_index_paths_skips_corrupt_root(tmp_path: Path) -> None:
     assert [s.root for s in scopes] == [str(good_root)]
 
 
+def test_scopes_from_index_paths_skips_malformed_entry_shape(tmp_path: Path) -> None:
+    bad_root = tmp_path / "bad"
+    good_root = tmp_path / "good"
+    bad_index = (
+        bad_root
+        / checkpoint_store._CHECKPOINT_DIRNAME
+        / checkpoint_store._CHECKPOINTS_SUBDIR
+        / checkpoint_store._INDEX_FILE
+    )
+    good_index = (
+        good_root
+        / checkpoint_store._CHECKPOINT_DIRNAME
+        / checkpoint_store._CHECKPOINTS_SUBDIR
+        / checkpoint_store._INDEX_FILE
+    )
+    bad_index.parent.mkdir(parents=True)
+    good_index.parent.mkdir(parents=True)
+    bad_index.write_text(json.dumps(["bad"]), encoding="utf-8")
+    good_index.write_text(
+        json.dumps([
+            {
+                "version": 1,
+                "checkpoint_id": "ckpt-good",
+                "mode": "filesystem-snapshot",
+                "root": str(good_root),
+                "created_at": "2026-01-01T00:00:00+00:00",
+                "file_count": 1,
+            }
+        ]),
+        encoding="utf-8",
+    )
+
+    scopes = checkpoint_store._scopes_from_index_paths({bad_index, good_index})
+
+    assert [s.root for s in scopes] == [str(good_root)]
+
+
 # 5. [MEDIUM] undo_checkpoint runs rollback_removes on non-OSError and survives rmdir OSError.
 def test_undo_checkpoint_runs_rollback_removes_on_non_oserror(tmp_path: Path) -> None:
     root = tmp_path / "repo"
@@ -215,6 +252,36 @@ def test_undo_checkpoint_runs_rollback_removes_on_non_oserror(tmp_path: Path) ->
         checkpoint_store.undo_checkpoint(ckpt.checkpoint_id, str(root))
 
     assert removed_called is True
+
+
+def test_undo_checkpoint_reports_rollback_remove_failures_with_overwrite_error(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    target = root / "a.txt"
+    target.write_text("v1", encoding="utf-8")
+    ckpt = checkpoint_store.create_checkpoint(str(root))
+    target.write_text("v2", encoding="utf-8")
+
+    unrestored = root / "unrestored.py"
+
+    def boom_overwrites(*_args: Any, **_kwargs: Any) -> list[Path]:
+        raise RuntimeError("unexpected overwrite rollback error")
+
+    def fail_removes(*_args: Any, **_kwargs: Any) -> list[Path]:
+        return [unrestored]
+
+    def boom_publish(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError("disk full")
+
+    with (
+        patch.object(checkpoint_store, "publish_restored_file", side_effect=boom_publish),
+        patch.object(checkpoint_store, "rollback_overwrites", side_effect=boom_overwrites),
+        patch.object(checkpoint_store, "rollback_removes", side_effect=fail_removes),
+        pytest.raises(checkpoint_store.CheckpointUndoUnsafeError, match=r"unrestored\.py"),
+    ):
+        checkpoint_store.undo_checkpoint(ckpt.checkpoint_id, str(root))
 
 
 def test_undo_checkpoint_post_commit_cleanup_oserror_still_refreshes(tmp_path: Path) -> None:
@@ -434,6 +501,39 @@ def test_semantic_index_build_and_save_atomic_no_leftover_tmp(tmp_path: Path) ->
     names = sorted(p.name for p in index_dir.iterdir())
     assert names == sorted([semantic_index._CHUNKS_NAME, semantic_index._META_NAME])
     assert semantic_index.load_or_warn(index_dir) is not None
+
+
+def test_semantic_index_build_and_save_rolls_back_chunks_on_meta_replace_failure(
+    tmp_path: Path,
+) -> None:
+    import os
+
+    src1 = tmp_path / "first.py"
+    src1.write_text("def alpha_initial():\n    return 1\n", encoding="utf-8")
+    src2 = tmp_path / "second.py"
+    src2.write_text("def beta_second():\n    return 2\n", encoding="utf-8")
+    index_dir = tmp_path / "sem_idx"
+    semantic_index.build_and_save([str(src1)], index_dir)
+
+    real_replace = os.replace
+    meta_path = index_dir / semantic_index._META_NAME
+
+    def fail_meta_replace(src: Any, dst: Any) -> None:
+        if Path(dst) == meta_path:
+            raise OSError("simulated meta replace failure")
+        real_replace(src, dst)
+
+    with (
+        patch.object(semantic_index.os, "replace", side_effect=fail_meta_replace),
+        pytest.raises(OSError, match="simulated meta replace failure"),
+    ):
+        semantic_index.build_and_save([str(src1), str(src2)], index_dir)
+
+    names = sorted(p.name for p in index_dir.iterdir())
+    assert names == sorted([semantic_index._CHUNKS_NAME, semantic_index._META_NAME])
+    loaded = semantic_index.load_or_warn(index_dir)
+    assert loaded is not None
+    assert [c.file_path for c in loaded.chunks] == [str(src1)]
 
 
 # 13. [LOW] create_checkpoint_with_owner reads datetime.now(UTC) once.
