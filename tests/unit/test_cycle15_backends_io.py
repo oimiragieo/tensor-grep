@@ -790,6 +790,50 @@ def test_torch_backend_max_count_zero_returns_before_opening_file(tmp_path: Path
         assert res.matches == []
 
 
+def test_torch_backend_max_count_zero_checks_drive_relative_parent(tmp_path: Path) -> None:
+    if os.name != "nt":
+        pytest.skip("Windows drive-relative path semantics")
+    drive = tmp_path.drive
+    assert drive
+    # Fake a drive-relative path whose drive-cwd contains a reparse component.
+    drive_cwd = Path(f"{drive}\\fake_cwd_junction\\sub")
+    rel_target = f"{drive}file.txt"
+    checked: list[Path] = []
+    real_abspath = os.path.abspath
+    real_lstat = os.lstat
+
+    def _fake_abspath(value: os.PathLike[str] | str) -> str:
+        if str(value) == drive:
+            return str(drive_cwd)
+        return real_abspath(value)
+
+    def _fake_lstat(value: os.PathLike[str] | str, *args: object, **kwargs: object):
+        p = Path(value)
+        checked.append(p)
+        if p == Path(f"{drive}\\fake_cwd_junction"):
+            return types.SimpleNamespace(st_mode=0o040755, st_file_attributes=0x400)
+        return real_lstat(value, *args, **kwargs)
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.device = lambda s: s  # type: ignore[attr-defined]
+    fake_detector = MagicMock()
+    fake_detector.enumerate_device_ids.return_value = [0]
+
+    backend = TorchBackend()
+    backend.device_detector = fake_detector
+    with (
+        patch.dict(sys.modules, {"torch": fake_torch}),
+        patch.object(backend, "is_available", return_value=True),
+        patch("tensor_grep.backends.torch_backend.os.path.abspath", side_effect=_fake_abspath),
+        patch("tensor_grep.backends.torch_backend.os.lstat", side_effect=_fake_lstat),
+        patch("builtins.open", side_effect=AssertionError("open must not be called")),
+        patch("os.open", side_effect=AssertionError("os.open must not be called")),
+        pytest.raises(BackendExecutionError, match="refusing symbolic link"),
+    ):
+        backend.search(rel_target, "hello", SearchConfig(max_count=0))
+    assert Path(f"{drive}\\fake_cwd_junction") in checked
+
+
 def test_torch_backend_enforces_follow_policy_for_reparse_and_symlink(tmp_path: Path) -> None:
     import errno
 

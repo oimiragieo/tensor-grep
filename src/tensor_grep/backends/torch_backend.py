@@ -274,9 +274,12 @@ class TorchBackend(ComputeBackend):
                             f"search target is not a regular file: {file_path}"
                         )
                 else:
-                    resolved = (
-                        target_path if target_path.is_absolute() else Path.cwd() / target_path
-                    )
+                    if target_path.is_absolute():
+                        resolved = target_path
+                    else:
+                        anchor = Path(os.path.abspath(target_path.anchor or "."))
+                        skip = 1 if target_path.anchor else 0
+                        resolved = anchor.joinpath(*target_path.parts[skip:])
                     current = Path(resolved.anchor) if resolved.anchor else Path(".")
                     for part in resolved.parts[1:] if resolved.anchor else resolved.parts:
                         current = current / part
