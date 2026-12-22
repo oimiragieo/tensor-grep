@@ -182,7 +182,10 @@ def build_and_save(
                     )
                     if isinstance(meta_err, Exception) and isinstance(restore_err, OSError):
                         raise OSError(detail) from meta_err
-                    print(f"[tensor-grep] {detail}", file=sys.stderr)
+                    try:
+                        print(f"[tensor-grep] {detail}", file=sys.stderr)
+                    except OSError:
+                        pass
                     if isinstance(restore_err, OSError):
                         raise meta_err from restore_err
                     raise

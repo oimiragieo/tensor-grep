@@ -624,6 +624,13 @@ def test_semantic_index_build_and_save_reports_missing_backup_and_interrupt(
     assert len(backups) == 1
     assert f"retained backup at {backups[0]}" in err
 
+    with (
+        patch.object(semantic_index.os, "replace", side_effect=interrupt_meta_fail_restore),
+        patch("builtins.print", side_effect=OSError("broken stderr")),
+        pytest.raises(KeyboardInterrupt, match="stop"),
+    ):
+        semantic_index.build_and_save([str(src1), str(src2)], index_dir)
+
 
 # 13. [LOW] create_checkpoint_with_owner reads datetime.now(UTC) once.
 def test_create_checkpoint_uses_single_timestamp(tmp_path: Path) -> None:
