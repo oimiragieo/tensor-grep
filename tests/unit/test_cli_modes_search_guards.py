@@ -150,8 +150,8 @@ def test_files_mode_json_does_not_passthrough_to_rg(monkeypatch, tmp_path: Path)
 
     result = CliRunner().invoke(app, ["search", "--files", "--json", str(tmp_path)])
 
-    assert result.exit_code == 0
-    assert "app.py" in result.stdout
+    assert result.exit_code == 2
+    assert "unsupported_flag" in result.stdout
 
 
 def test_files_mode_refuses_cwd_generated_root_scan(monkeypatch, tmp_path: Path):

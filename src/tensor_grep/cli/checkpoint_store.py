@@ -664,6 +664,8 @@ def _load_index(root: Path) -> list[CheckpointRecord]:
     if not index_path.exists():
         return []
     payload = json.loads(index_path.read_text(encoding="utf-8"))
+    if not isinstance(payload, list) or not all(isinstance(entry, dict) for entry in payload):
+        raise ValueError(f"Checkpoint index has invalid entry shape: {index_path}")
     return checkpoint_labels.records_from_entries_with_labels(CheckpointRecord, payload)
 
 
@@ -707,7 +709,9 @@ def _rebuild_index_from_checkpoint_metadata(root: Path) -> Path | None:
                 label=checkpoint_labels.stored_checkpoint_label(payload.get("label")),
             )
         )
-    records.sort(key=lambda record: record.created_at, reverse=True)
+    from tensor_grep.cli.checkpoint_retention import _created_at_sort_key
+
+    records.sort(key=lambda record: _created_at_sort_key(record.created_at), reverse=True)
     if not records:
         return None
     return commit_rebuilt_index(root, records)
@@ -1019,7 +1023,10 @@ def _scopes_from_index_paths(index_paths: set[Path]) -> list[CheckpointScopeResu
         if root in seen_roots:
             continue
         seen_roots.add(root)
-        records = _load_index(root)
+        try:
+            records = _load_index(root)
+        except (OSError, json.JSONDecodeError, ValueError, TypeError, AttributeError):
+            continue
         if not records:
             continue
         mode = records[0].mode if records else "filesystem-snapshot"
@@ -1403,19 +1410,29 @@ def undo_checkpoint(
         except BaseException as original_error:
             rollback_interruptions: list[BaseException] = []
             phase_interruption: BaseException | None = None
+            overwrite_error: BaseException | None = None
             while True:
+                rollback_failures: list[Path] = []
                 try:
-                    rollback_failures = rollback_overwrites(
-                        root, committed_overwrites, interruptions=rollback_interruptions
-                    )
-                    rollback_failures.extend(
-                        rollback_removes(
-                            root,
-                            committed_removes,
-                            restored_removes,
-                            interruptions=rollback_interruptions,
+                    try:
+                        rollback_failures.extend(
+                            rollback_overwrites(
+                                root, committed_overwrites, interruptions=rollback_interruptions
+                            )
                         )
-                    )
+                    except (KeyboardInterrupt, SystemExit):
+                        raise
+                    except BaseException as exc:
+                        overwrite_error = exc
+                    finally:
+                        rollback_failures.extend(
+                            rollback_removes(
+                                root,
+                                committed_removes,
+                                restored_removes,
+                                interruptions=rollback_interruptions,
+                            )
+                        )
                     break
                 except (KeyboardInterrupt, SystemExit) as interruption:
                     if phase_interruption is None:
@@ -1427,11 +1444,14 @@ def undo_checkpoint(
                     continue
             if rollback_failures:
                 failed_path = rollback_failures[0]
+                cause = overwrite_error if overwrite_error is not None else original_error
                 raise CheckpointUndoUnsafeError(
                     "Checkpoint undo rollback is incomplete. Original files could not all be "
                     f"restored safely; check {failed_path} before retrying.",
                     path=str(failed_path),
-                ) from original_error
+                ) from cause
+            if overwrite_error is not None:
+                raise overwrite_error from original_error
             if rollback_interruptions:
                 raise rollback_interruptions[0] from original_error
             raise
@@ -1446,16 +1466,10 @@ def undo_checkpoint(
         staging_dir_obj.cleanup()
 
     if scope_kind != "file" and mode != "git-worktree-snapshot":
+        storage_parent = _checkpoint_storage_dir(root).parent
         for directory in undo_prune_candidates(root, [entry[0] for entry in committed_removes]):
-            # Never follow or remove a symlink during the empty-dir cleanup sweep: is_dir() follows
-            # the link (True for a symlink -> dir), so an rmdir here could delete a user-placed
-            # directory symlink (or, on some platforms, act through it) -- the symlink-follow
-            # deletion class from the AGENTS.md hardening lens. Only real dirs we created are pruned.
-            if directory.is_symlink():
-                continue
-            if not directory.is_dir():
-                continue
-            if directory == _checkpoint_storage_dir(root).parent:
+            # Never follow/remove symlinks: is_dir() follows links to dirs.
+            if directory.is_symlink() or not directory.is_dir() or directory == storage_parent:
                 continue
             try:
                 relative = directory.relative_to(root)
@@ -1463,12 +1477,14 @@ def undo_checkpoint(
                 continue
             if any(part in {".git", _CHECKPOINT_DIRNAME} for part in relative.parts):
                 continue
-            if scoped_paths is not None and not matches_scoped_paths(
-                relative.as_posix(), scoped_paths
-            ):
+            rel = relative.as_posix()
+            if scoped_paths is not None and not matches_scoped_paths(rel, scoped_paths):
                 continue
-            if not any(directory.iterdir()):
-                directory.rmdir()
+            try:
+                if not any(directory.iterdir()):
+                    directory.rmdir()
+            except OSError:
+                pass
 
     _refresh_bounded_discovery_caches_for_root(root)
 

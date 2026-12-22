@@ -333,7 +333,7 @@ def run_command(
             file=sys.stderr,
         )
         return 1
-    if interactive and not rewrite:
+    if interactive and rewrite is None:
         print("--interactive requires --rewrite.", file=sys.stderr)
         return 1
     semantic_run_options = bool(selector or strictness or stdin or globs)
@@ -505,10 +505,17 @@ def run_command(
             all_results.total_files = max(all_results.total_files, result.total_files)
             merge_runtime_routing(all_results, result)
         else:
-            from tensor_grep.io.directory_scanner import DirectoryScanner
+            from tensor_grep.io.directory_scanner import (
+                DirectoryScanner,
+                format_scanner_incompleteness,
+            )
 
             scanner = DirectoryScanner(cfg)
             candidate_files, _, _ = _collect_candidate_files(scanner, [search_path])
+            disclosure = format_scanner_incompleteness(scanner, strict_attributes=False)
+            if disclosure is not None:
+                all_results.incomplete_reason_class, all_results.incomplete_reason = disclosure
+                all_results.result_incomplete = True
             for current_file in candidate_files:
                 result = backend.search(current_file, pattern, config=cfg)
                 all_results.matches.extend(result.matches)
@@ -540,7 +547,7 @@ def run_command(
         )
         all_results.total_files = len(all_results.matched_file_paths)
 
-    if interactive and rewrite:
+    if interactive and rewrite is not None:
         # Perform interactive rewrites
         if all_results.result_incomplete:
             _emit_ast_run_incomplete(all_results.incomplete_reason)
@@ -800,6 +807,7 @@ def scan_command(
     from tensor_grep.core.config import SearchConfig
     from tensor_grep.core.result import SearchResult, merge_runtime_routing
 
+    scanner_incompleteness: tuple[str, str] | None = None
     if inline_rules:
         yaml_mod, loader = _get_yaml()
         try:
@@ -822,7 +830,10 @@ def scan_command(
                 "root_dir": root_dir,
             }
             hints: dict[str, Any] = {}
-            from tensor_grep.io.directory_scanner import DirectoryScanner
+            from tensor_grep.io.directory_scanner import (
+                DirectoryScanner,
+                format_scanner_incompleteness,
+            )
 
             cfg = SearchConfig(
                 ast=True,
@@ -836,6 +847,7 @@ def scan_command(
             candidate_files, _, _ = _collect_candidate_files(
                 scanner, [str(project_cfg["root_dir"])]
             )
+            scanner_incompleteness = format_scanner_incompleteness(scanner, strict_attributes=False)
             if not json_mode:
                 print("Scanning project using inline rules...")
         except yaml_mod.YAMLError as exc:
@@ -869,7 +881,10 @@ def scan_command(
                 "language": ruleset_meta["language"],
             }
             hints = {}
-            from tensor_grep.io.directory_scanner import DirectoryScanner
+            from tensor_grep.io.directory_scanner import (
+                DirectoryScanner,
+                format_scanner_incompleteness,
+            )
 
             cfg = SearchConfig(
                 ast=True,
@@ -883,6 +898,7 @@ def scan_command(
             candidate_files, _, _ = _collect_candidate_files(
                 scanner, [str(project_cfg["root_dir"])]
             )
+            scanner_incompleteness = format_scanner_incompleteness(scanner, strict_attributes=False)
             if not json_mode:
                 print(
                     f"Scanning project using built-in ruleset {ruleset_meta['name']} ({ruleset_meta['language']})..."
@@ -900,6 +916,9 @@ def scan_command(
             print(f"Error: {exc}", file=sys.stderr)
             return 1
 
+        scanner_incompleteness = cast(
+            tuple[str, str] | None, project_cfg.get("scanner_incompleteness")
+        )
         if not json_mode:
             print(
                 f"Scanning project using adaptive AST routing based on {project_cfg.get('config_path', config or 'sgconfig.yml')}..."
@@ -920,6 +939,9 @@ def scan_command(
     root_dir = cast(Path, project_cfg["root_dir"])
     backend_names_used: set[str] = set()
     scan_result = SearchResult(matches=[], total_files=0, total_matches=0)
+    if scanner_incompleteness is not None:
+        scan_result.incomplete_reason_class, scan_result.incomplete_reason = scanner_incompleteness
+        scan_result.result_incomplete = True
     backend_hints = hints.get("backend_hints", {})
 
     wrapper_rules: list[dict[str, Any]] = []
@@ -944,15 +966,17 @@ def scan_command(
     if wrapper_rules:
         wrapper_backend = _get_cached_backend("AstGrepWrapperBackend")
         backend_names_used.add("AstGrepWrapperBackend")
-        try:
-            wrapper_project_results = wrapper_backend.search_project(
-                str(root_dir), str(project_cfg.get("config_path", config or ""))
-            )
-            project_aggregate = getattr(wrapper_project_results, "aggregate", None)
-            if isinstance(project_aggregate, SearchResult):
-                merge_runtime_routing(scan_result, project_aggregate)
-        except Exception:
-            # Fallback to individual search_many if search_project fails
+        if not ruleset and not inline_rules:
+            try:
+                wrapper_project_results = wrapper_backend.search_project(
+                    str(root_dir), str(project_cfg.get("config_path", config or ""))
+                )
+                project_aggregate = getattr(wrapper_project_results, "aggregate", None)
+                if isinstance(project_aggregate, SearchResult):
+                    merge_runtime_routing(scan_result, project_aggregate)
+            except Exception:
+                wrapper_project_results = None
+        if wrapper_project_results is None:
             for rule in wrapper_rules:
                 rule_cfg = (
                     cfg if rule["language"] == cfg.lang else replace(cfg, lang=rule["language"])
@@ -1070,15 +1094,23 @@ def scan_command(
                 except RuntimeError as exc:
                     print(f"Error: {exc}", file=sys.stderr)
                     return 1
-                if composite:
-                    seen_identities.update(
-                        _match_node_identity(match) for match in result.matches if match.file
-                    )
-                else:
+                if not composite:
                     rule_matches += result.total_matches
                 matched_files.update(result.matched_file_paths)
                 if not matched_files and result.total_files > 0:
                     matched_files.update(match.file for match in result.matches if match.file)
+                for m in result.matches:
+                    if not m.file:
+                        continue
+                    if composite:
+                        identity = _match_node_identity(m)
+                        if identity in seen_identities:
+                            continue
+                        seen_identities.add(identity)
+                    composite_ev_data.setdefault(m.file, []).append({
+                        "line_number": m.line_number,
+                        "text": m.text[:max_evidence_snippet_chars],
+                    })
             else:
                 for current_file in candidate_files:
                     try:
@@ -1087,30 +1119,22 @@ def scan_command(
                     except RuntimeError as exc:
                         print(f"Error: {exc}", file=sys.stderr)
                         return 1
-                    if composite:
-                        seen_identities.update(
-                            _match_node_identity(match, fallback_file=current_file)
-                            for match in result.matches
-                        )
-                    else:
+                    if not composite:
                         rule_matches += result.total_matches
                     if result.total_files > 0 or result.total_matches > 0:
                         matched_files.add(current_file)
-
-            member_ev: dict[str, list[dict[str, Any]]] = {}
-            for m in result.matches:
-                if m.file:
-                    member_ev.setdefault(m.file, []).append({
-                        "line_number": m.line_number,
-                        "text": m.text[:max_evidence_snippet_chars],
-                    })
-            if composite:
-                for f, snips in member_ev.items():
-                    composite_ev_data.setdefault(f, []).extend(snips)
-            else:
-                # Legacy single-pattern semantics: evidence comes from the
-                # (single) member result exactly as before.
-                composite_ev_data = member_ev
+                    for m in result.matches:
+                        ev_file = m.file or current_file
+                        if composite:
+                            identity = _match_node_identity(m, fallback_file=current_file)
+                            if identity in seen_identities:
+                                continue
+                            seen_identities.add(identity)
+                        if ev_file:
+                            composite_ev_data.setdefault(ev_file, []).append({
+                                "line_number": m.line_number,
+                                "text": m.text[:max_evidence_snippet_chars],
+                            })
 
         if composite:
             rule_matches = len(seen_identities)

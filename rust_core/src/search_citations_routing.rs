@@ -31,6 +31,7 @@ pub(crate) fn search_invocation_requests_citations(
 }
 
 fn explicit_rg_format_requested(args: &[String]) -> bool {
+    let mut last: Option<&str> = None;
     let mut index = 0usize;
     while index < args.len() {
         let token = args[index].as_str();
@@ -39,10 +40,14 @@ fn explicit_rg_format_requested(args: &[String]) -> bool {
         }
         if token == "--format" {
             index += 1;
-            return args.get(index).map(String::as_str) == Some("rg");
+            last = args.get(index).map(String::as_str);
+            index += 1;
+            continue;
         }
         if let Some(value) = token.strip_prefix("--format=") {
-            return value == "rg";
+            last = Some(value);
+            index += 1;
+            continue;
         }
         if token_takes_next_search_arg(token) {
             index += 2;
@@ -50,5 +55,35 @@ fn explicit_rg_format_requested(args: &[String]) -> bool {
         }
         index += 1;
     }
-    false
+    last == Some("rg")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::explicit_rg_format_requested;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn explicit_rg_format_uses_last_wins() {
+        assert!(explicit_rg_format_requested(&args(&[
+            "--format", "json", "--format", "rg"
+        ])));
+        assert!(!explicit_rg_format_requested(&args(&[
+            "--format", "rg", "--format", "json"
+        ])));
+        assert!(explicit_rg_format_requested(&args(&[
+            "--format=json",
+            "--format=rg"
+        ])));
+        assert!(!explicit_rg_format_requested(&args(&[
+            "--format=rg",
+            "--format=json"
+        ])));
+        assert!(!explicit_rg_format_requested(&args(&[
+            "--format", "rg", "--format"
+        ])));
+    }
 }

@@ -43,13 +43,21 @@ fn collect_files_paths(args: &SearchArgs) -> Vec<String> {
     paths
 }
 
-fn format_walked_path(path: &Path, strip_dot_prefix: bool) -> String {
+fn write_walked_path(out: &mut Vec<u8>, path: &Path, strip_dot_prefix: bool) {
     let display = if strip_dot_prefix {
         path.strip_prefix(".").unwrap_or(path)
     } else {
         path
     };
-    display.to_string_lossy().into_owned()
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        out.extend_from_slice(display.as_os_str().as_bytes());
+    }
+    #[cfg(not(unix))]
+    {
+        out.extend_from_slice(display.to_string_lossy().as_bytes());
+    }
 }
 
 pub(crate) fn supports_native_files_search(args: &SearchArgs) -> bool {
@@ -216,8 +224,7 @@ pub(crate) fn run_native_files_search(args: &SearchArgs) -> Result<()> {
             match entry {
                 Ok(entry) => {
                     if entry.file_type().is_some_and(|ft| ft.is_file()) {
-                        let formatted = format_walked_path(entry.path(), strip_dot_prefix);
-                        state.local.extend_from_slice(formatted.as_bytes());
+                        write_walked_path(&mut state.local, entry.path(), strip_dot_prefix);
                         state.local.extend_from_slice(state.terminator);
                         state.emitted.fetch_add(1, Ordering::Relaxed);
                         if state.local.len() >= 16384 {
@@ -266,17 +273,36 @@ pub(crate) fn run_native_files_search(args: &SearchArgs) -> Result<()> {
     if total_errors > 0 {
         eprintln!("tg: {total_errors} traversal error(s) encountered during --files walk");
     }
-    if total_emitted == 0 {
-        std::process::exit(if total_errors > 0 { 2 } else { 1 });
+    let exit_code = files_search_exit_code(total_emitted, total_errors);
+    if exit_code != 0 {
+        std::process::exit(exit_code);
     }
     Ok(())
 }
 
+fn files_search_exit_code(total_emitted: usize, total_errors: usize) -> i32 {
+    if total_errors > 0 {
+        2
+    } else if total_emitted == 0 {
+        1
+    } else {
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::supports_native_files_search;
+    use super::{files_search_exit_code, supports_native_files_search};
     use crate::{CommandCli, Commands};
     use clap::Parser;
+
+    #[test]
+    fn partial_traversal_errors_exit_with_code_two() {
+        assert_eq!(files_search_exit_code(5, 1), 2);
+        assert_eq!(files_search_exit_code(0, 1), 2);
+        assert_eq!(files_search_exit_code(0, 0), 1);
+        assert_eq!(files_search_exit_code(5, 0), 0);
+    }
 
     #[test]
     fn max_filesize_is_not_eligible_for_native_files_search() {
@@ -293,5 +319,23 @@ mod tests {
             panic!("expected search command");
         };
         assert!(supports_native_files_search(&args_without_limit));
+    }
+
+    #[test]
+    fn f07_write_walked_path_strips_dot_prefix_and_preserves_bytes() {
+        use std::path::Path;
+        let mut out = Vec::new();
+        super::write_walked_path(&mut out, Path::new("./src/main.rs"), true);
+        assert_eq!(out, b"src/main.rs");
+
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let mut raw = Vec::new();
+            let path = Path::new(OsStr::from_bytes(b"./a\xfe.rs"));
+            super::write_walked_path(&mut raw, path, true);
+            assert_eq!(raw, b"a\xfe.rs");
+        }
     }
 }

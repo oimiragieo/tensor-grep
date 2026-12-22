@@ -67,6 +67,7 @@ def _load_inline_rule_specs(
     import yaml
 
     from tensor_grep.backends.ast_backend import normalize_ast_language
+    from tensor_grep.cli.ast_workflow_rules import _reject_constrained_rule
     from tensor_grep.cli.ast_workflows import _extract_rule_member_patterns
 
     class _NoAliasSafeLoader(yaml.SafeLoader):
@@ -106,12 +107,11 @@ def _load_inline_rule_specs(
             for rule_index, item in enumerate(raw_rules, start=1):
                 if not isinstance(item, dict):
                     continue
-                # M16 F2: composite (multi-pattern any-of) rules are carried by
-                # the SAME member extraction the project-config path uses, so
-                # `--rule`/`--inline-rules` no longer silently drop rule.any /
-                # pattern-list members. pattern = FIRST member; patterns = ALL.
                 member_patterns = _extract_rule_member_patterns(item)
                 if not member_patterns:
+                    _reject_constrained_rule(
+                        item, str(item.get("id") or f"inline-rule-{document_index}-{rule_index}")
+                    )
                     continue
                 spec = {
                     "id": str(item.get("id") or f"inline-rule-{document_index}-{rule_index}"),
@@ -123,9 +123,7 @@ def _load_inline_rule_specs(
                         or "python"
                     ),
                 }
-                # `engine` is carried VERBATIM: the per-rule router reads
-                # `rule.get("engine") == "regex"` to skip AST backend selection, and
-                # dropping it here silently routed every inline rule through AST.
+                # Preserve `engine` verbatim so regex rules skip AST backend selection.
                 for metadata_key in ("severity", "message", "engine"):
                     if item.get(metadata_key) is not None:
                         spec[metadata_key] = str(item[metadata_key])
@@ -138,6 +136,9 @@ def _load_inline_rule_specs(
 
         member_patterns = _extract_rule_member_patterns(payload)
         if not member_patterns:
+            _reject_constrained_rule(
+                payload, str(payload.get("id") or f"inline-rule-{document_index}")
+            )
             continue
         spec = {
             "id": str(payload.get("id") or f"inline-rule-{document_index}"),

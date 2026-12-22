@@ -90,12 +90,18 @@ class DeviceDetector:
                     import ctypes
 
                     nvml = ctypes.WinDLL(nvml_path)
-                    nvml.nvmlInit_v2()
-                    count = ctypes.c_uint()
-                    nvml.nvmlDeviceGetCount_v2(ctypes.byref(count))
-                    if count.value > 0:
-                        self._has_gpu_cache = True
-                        return True
+                    if nvml.nvmlInit_v2() == 0:
+                        try:
+                            count = ctypes.c_uint()
+                            if nvml.nvmlDeviceGetCount_v2(ctypes.byref(count)) == 0:
+                                if count.value > 0:
+                                    self._has_gpu_cache = True
+                                    return True
+                        finally:
+                            try:
+                                nvml.nvmlShutdown()
+                            except Exception:
+                                pass
                 except Exception:
                     pass
         else:
@@ -110,12 +116,18 @@ class DeviceDetector:
                         import ctypes
 
                         nvml = ctypes.CDLL(p)
-                        nvml.nvmlInit_v2()
-                        count = ctypes.c_uint()
-                        nvml.nvmlDeviceGetCount_v2(ctypes.byref(count))
-                        if count.value > 0:
-                            self._has_gpu_cache = True
-                            return True
+                        if nvml.nvmlInit_v2() == 0:
+                            try:
+                                count = ctypes.c_uint()
+                                if nvml.nvmlDeviceGetCount_v2(ctypes.byref(count)) == 0:
+                                    if count.value > 0:
+                                        self._has_gpu_cache = True
+                                        return True
+                            finally:
+                                try:
+                                    nvml.nvmlShutdown()
+                                except Exception:
+                                    pass
                     except Exception:
                         pass
                     break
@@ -160,11 +172,19 @@ class DeviceDetector:
                 if not nvml:
                     raise Exception("NVML not found")
 
-            nvml.nvmlInit_v2()
-            count = ctypes.c_uint()
-            nvml.nvmlDeviceGetCount_v2(ctypes.byref(count))
-            self._device_count_cache = int(count.value)
-            return self._device_count_cache
+            if nvml.nvmlInit_v2() != 0:
+                raise RuntimeError("nvmlInit_v2 failed")
+            try:
+                count = ctypes.c_uint()
+                if nvml.nvmlDeviceGetCount_v2(ctypes.byref(count)) != 0:
+                    raise RuntimeError("nvmlDeviceGetCount_v2 failed")
+                self._device_count_cache = int(count.value)
+                return self._device_count_cache
+            finally:
+                try:
+                    nvml.nvmlShutdown()
+                except Exception:
+                    pass
         except Exception:
             pass
 
@@ -189,8 +209,7 @@ class DeviceDetector:
         if explicit_ids is None:
             return list(range(count))
 
-        filtered_ids = [device_id for device_id in explicit_ids if device_id < count]
-        return filtered_ids if filtered_ids else list(range(count))
+        return [device_id for device_id in explicit_ids if device_id < count]
 
     def enumerate_device_ids(self) -> list[int]:
         """
@@ -249,26 +268,35 @@ class DeviceDetector:
                 if not nvml:
                     raise Exception("NVML not found")
 
-            nvml.nvmlInit_v2()
+            if nvml.nvmlInit_v2() != 0:
+                raise RuntimeError("nvmlInit_v2 failed")
+            try:
 
-            class c_nvmlMemory(ctypes.Structure):
-                pass
+                class c_nvmlMemory(ctypes.Structure):
+                    pass
 
-            c_nvmlMemory._fields_ = [
-                ("total", ctypes.c_ulonglong),
-                ("free", ctypes.c_ulonglong),
-                ("used", ctypes.c_ulonglong),
-            ]
+                c_nvmlMemory._fields_ = [
+                    ("total", ctypes.c_ulonglong),
+                    ("free", ctypes.c_ulonglong),
+                    ("used", ctypes.c_ulonglong),
+                ]
 
-            handle = ctypes.c_void_p()
-            nvml.nvmlDeviceGetHandleByIndex_v2(device_id, ctypes.byref(handle))
+                handle = ctypes.c_void_p()
+                if nvml.nvmlDeviceGetHandleByIndex_v2(device_id, ctypes.byref(handle)) != 0:
+                    raise RuntimeError("nvmlDeviceGetHandleByIndex_v2 failed")
 
-            memInfo = c_nvmlMemory()
-            nvml.nvmlDeviceGetMemoryInfo(handle, ctypes.byref(memInfo))
+                memInfo = c_nvmlMemory()
+                if nvml.nvmlDeviceGetMemoryInfo(handle, ctypes.byref(memInfo)) != 0:
+                    raise RuntimeError("nvmlDeviceGetMemoryInfo failed")
 
-            vram_mb = int(memInfo.total // (1024 * 1024))
-            self._vram_capacity_cache_mb[device_id] = vram_mb
-            return vram_mb
+                vram_mb = int(memInfo.total // (1024 * 1024))
+                self._vram_capacity_cache_mb[device_id] = vram_mb
+                return vram_mb
+            finally:
+                try:
+                    nvml.nvmlShutdown()
+                except Exception:
+                    pass
         except Exception:
             pass
 

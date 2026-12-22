@@ -42,7 +42,7 @@ class TestDeviceDetector:
         assert device_ids == [3, 1]
 
     @patch.object(DeviceDetector, "get_device_count", return_value=2)
-    def test_should_fallback_to_detected_ids_when_all_explicit_ids_invalid(self, _mock_count):
+    def test_should_return_empty_when_all_explicit_ids_invalid(self, _mock_count):
         with patch.dict(
             "os.environ",
             {"TENSOR_GREP_DEVICE_IDS": "7, 9"},
@@ -51,7 +51,7 @@ class TestDeviceDetector:
             detector = DeviceDetector()
             device_ids = detector.get_device_ids()
 
-        assert device_ids == [0, 1]
+        assert device_ids == []
 
     @patch.object(DeviceDetector, "get_vram_capacity_mb")
     @patch.object(DeviceDetector, "get_device_count", return_value=2)

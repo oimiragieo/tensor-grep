@@ -600,3 +600,51 @@ fn existing_restricted_index_dacl_survives_atomic_replacement_when_icacls_is_ava
     .unwrap();
     assert_eq!(entries(&path).unwrap(), before);
 }
+
+#[cfg(windows)]
+#[test]
+fn retention_sort_orders_mixed_checkpoint_timestamps_chronologically() {
+    use super::{parse_checkpoint_timestamp_nanos, record_sort_key};
+
+    // Same instant in Z, +00:00, non-UTC offset, and bare Unix epoch must agree.
+    let z = "2024-06-10T06:13:20Z";
+    let plus_zero = "2024-06-10T06:13:20+00:00";
+    let plus_two = "2024-06-10T08:13:20+02:00";
+    let epoch = "1718000000";
+    assert_eq!(
+        parse_checkpoint_timestamp_nanos(z),
+        parse_checkpoint_timestamp_nanos(plus_zero)
+    );
+    assert_eq!(
+        parse_checkpoint_timestamp_nanos(z),
+        parse_checkpoint_timestamp_nanos(plus_two)
+    );
+    assert_eq!(
+        parse_checkpoint_timestamp_nanos(z),
+        parse_checkpoint_timestamp_nanos(epoch)
+    );
+
+    // Fractional second AFTER whole-second Z must sort newer (lexicographic sort got '.' < 'Z' backwards).
+    let mut records = vec![
+        serde_json::json!({"checkpoint_id": "bad", "created_at": "not-a-timestamp"}),
+        serde_json::json!({"checkpoint_id": "whole-z", "created_at": "2026-11-07T12:00:00Z"}),
+        serde_json::json!({"checkpoint_id": "epoch-2027", "created_at": "1800000000"}),
+        serde_json::json!({"checkpoint_id": "frac-later", "created_at": "2026-11-07T12:00:00.5+00:00"}),
+        serde_json::json!({"checkpoint_id": "offset-earlier", "created_at": "2026-11-07T13:59:59+02:00"}),
+    ];
+    records.sort_by(|left, right| record_sort_key(right).cmp(&record_sort_key(left)));
+    let ordered: Vec<&str> = records
+        .iter()
+        .map(|r| r["checkpoint_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ordered,
+        vec![
+            "epoch-2027",
+            "frac-later",
+            "whole-z",
+            "offset-earlier",
+            "bad"
+        ]
+    );
+}

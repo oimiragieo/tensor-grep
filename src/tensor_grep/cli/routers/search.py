@@ -705,6 +705,7 @@ def search_command(
     args = positionals or []
     pattern = ""
     regexp_patterns = regexp or []
+    structured_json = bool(json or format_type == "json")
     if generate is not None:
         typer.echo(_generate_shell_completion_script(generator=generate))
         raise typer.Exit(0)
@@ -730,7 +731,7 @@ def search_command(
             _exit_search_error(
                 "empty_pattern",
                 "PATTERN must not be empty.",
-                json_mode=json,
+                json_mode=structured_json,
             )
         paths_to_search = args or ["."]
         paths_defaulted = not args
@@ -747,7 +748,7 @@ def search_command(
             _exit_search_error(
                 "empty_pattern",
                 "PATTERN must not be empty.",
-                json_mode=json,
+                json_mode=structured_json,
             )
         paths_to_search = args[1:] or ["."]
         paths_defaulted = not args[1:]
@@ -786,7 +787,7 @@ def search_command(
                     f"{flag_list} not supported with {source} (no single combined-pattern regex "
                     "is built from them); drop the flag(s), or provide a single -e/--regexp pattern."
                 ),
-                json_mode=json,
+                json_mode=structured_json,
                 exit_code=2,
             )
 
@@ -795,7 +796,7 @@ def search_command(
             path for path in paths_to_search if path != "-" and not Path(path).exists()
         ]
         if missing_paths:
-            if json:
+            if structured_json:
                 detail = "search path does not exist: " + ", ".join(missing_paths)
                 _exit_search_error("path_not_found", detail, json_mode=True)
             else:
@@ -826,7 +827,7 @@ def search_command(
             _exit_search_error(
                 "configuration_error",
                 f"{flag_name} must not be negative (got {limit_value}).",
-                json_mode=json,
+                json_mode=structured_json,
                 exit_code=2,
             )
     if max_columns == 0:
@@ -843,7 +844,7 @@ def search_command(
     parsed_gpu_device_ids = parse_gpu_device_ids_or_exit(
         gpu_device_ids,
         parse_fn=_parse_gpu_device_ids_cli,
-        json_mode=json,
+        json_mode=structured_json,
         exit_error_fn=_exit_search_error,
     )
     _warn_unavailable_gpu_device_ids(parsed_gpu_device_ids)
@@ -1080,7 +1081,7 @@ def search_command(
                         err=True,
                     )
                 else:
-                    _exit_invalid_regex(exc, json_mode=json)
+                    _exit_invalid_regex(exc, json_mode=structured_json)
             else:
                 raise
     guarded_broad_root = _search_paths_include_guarded_broad_root(paths_to_search)
@@ -1096,7 +1097,7 @@ def search_command(
     if refuse_generated_scan:
         _emit_broad_scan_refusal(
             _format_broad_generated_scan_error(generated_scan_dirs),
-            json_output=json,
+            json_output=structured_json,
             path=str(paths_to_search[0]) if paths_to_search else ".",
         )
         raise typer.Exit(2)
@@ -1109,7 +1110,7 @@ def search_command(
     if refuse_workspace_scan:
         _emit_broad_scan_refusal(
             _format_broad_workspace_scan_error(workspace_project_dirs),
-            json_output=json,
+            json_output=structured_json,
             path=str(paths_to_search[0]) if paths_to_search else ".",
             incomplete_reason_class="workspace_root_refused",
             error_code="workspace_root_refused",
@@ -1124,7 +1125,7 @@ def search_command(
     if refuse_vendored_scan:
         _emit_broad_scan_refusal(
             _format_unbounded_vendored_root_scan_error(vendored_root_dirs),
-            json_output=json,
+            json_output=structured_json,
             path=str(paths_to_search[0]) if paths_to_search else ".",
         )
         raise typer.Exit(2)
@@ -1158,12 +1159,11 @@ def search_command(
     ):
         _emit_broad_scan_refusal(
             _format_unbounded_large_root_scan_error(_self._LARGE_ROOT_SCAN_FILE_CEILING),
-            json_output=json,
+            json_output=structured_json,
             path=str(paths_to_search[0]) if paths_to_search else ".",
         )
         raise typer.Exit(2)
 
-    structured_json = bool(json or format_type == "json")
     explicit_rg_format = _citations.validate_search_citation_from_locals(locals())
     # C3: plain `--json` (or `--format json`) emits one aggregate object and cannot render
     # ripgrep's text-shaping flags. Honoring them is impossible and silently dropping them is a
@@ -1268,7 +1268,7 @@ def search_command(
                 "(https://github.com/BurntSushi/ripgrep#installation), set TG_RG_PATH, "
                 "or use --count (-c) for a line count that works without rg."
             ),
-            json_mode=json,
+            json_mode=structured_json,
         )
     # P5·H2 (audit verdict / codex Finding 1): `-l`/`--files-with-matches`/`--files-without-match`
     # are RAW PATH-OUTPUT modes. The tensor-grep aggregate `--json`/`--ndjson` envelope has no
@@ -1278,22 +1278,25 @@ def search_command(
     # `tg search --json -l PAT DIR` emits the path, exit 0). Fail closed, mirroring the native
     # `exit_native_structured_flag_dropped` refusal (rust_core/src/main.rs) and the
     # `count_matches_requires_ripgrep` refusal above (same `_exit_search_error` contract).
-    # `--format rg --json` (rg passthrough) is deliberately excluded: `_can_passthrough_rg` returns
-    # False for files + rg_json_passthrough, so that route never reaches these emitters as an
-    # additive same-JSON contract issue (its raw-paths behavior is pre-existing and tracked
-    # separately). The exemption REQUIRES `not ndjson`: `--ndjson` has no rg-passthrough twin
+    # `--format rg --json` (rg passthrough) is deliberately excluded for `-l`/`--files-without-match`
+    # only: `--files` with `--json` cannot use ripgrep JSON passthrough and would otherwise emit bare
+    # filenames while the caller asked for JSON, so `--files` is always refused under
+    # `--json`/`--ndjson`. The exemption REQUIRES `not ndjson`: `--ndjson` has no rg-passthrough twin
     # (rg's `--json` events are not the tensor-grep ndjson schema), so `--json --ndjson --format rg
     # -l` must still refuse rather than drop the ndjson contract (codex round-3 finding). Plain
     # `-l`/`--files-with-matches` WITHOUT --json/--ndjson keeps working (it
     # routes to rg passthrough below; pinned by test_cli_modes.py::test_files_with_matches_*).
-    if (
-        (structured_json or ndjson)
-        and not (structured_json and explicit_rg_format and not ndjson)
-        and (files_with_matches or files_without_match)
+    if (structured_json or ndjson) and (
+        files
+        or (
+            not (structured_json and explicit_rg_format and not ndjson)
+            and (files_with_matches or files_without_match)
+        )
     ):
         flag_list = ", ".join(
             spelling
             for present, spelling in (
+                (files, "--files"),
                 (files_with_matches, "-l/--files-with-matches"),
                 (files_without_match, "--files-without-match"),
             )

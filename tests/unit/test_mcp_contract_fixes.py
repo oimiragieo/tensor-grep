@@ -395,9 +395,8 @@ def test_m12_normalize_checkpoint_epoch_to_iso() -> None:
     ckpt = result["checkpoint"]
     assert "T" in ckpt["created_at"], "created_at not in ISO-8601 format"
     assert "Z" in ckpt["created_at"] or "+" in ckpt["created_at"] or "+00:00" in ckpt["created_at"]
-    # checkpoint_id should now use datetime, not epoch digits
-    assert ckpt["checkpoint_id"].startswith("ckpt-")
-    assert epoch not in ckpt["checkpoint_id"]
+    # checkpoint_id must be preserved verbatim so rollback/undo resolves the on-disk record.
+    assert ckpt["checkpoint_id"] == f"ckpt-{epoch}-deadbeef"
 
 
 def test_m12_normalize_checkpoint_iso_unchanged() -> None:

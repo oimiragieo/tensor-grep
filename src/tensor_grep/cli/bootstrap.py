@@ -1243,9 +1243,11 @@ def _scan_requires_full_cli(scan_args: list[str]) -> bool:
 # These flags require the Python AST workflow; delegating its sidecar back to native would loop.
 # Keep them synchronized with `ast_run_requires_python_passthrough` in the Rust front door.
 _RUN_AST_WORKFLOW_FLAGS = (
-    "--selector --strictness --stdin --globs --filter --interactive -i".split()
+    "--selector --strictness --stdin --globs --filter --policy --interactive -i".split()
 )
-_RUN_AST_WORKFLOW_FLAG_PREFIXES = tuple("--selector= --strictness= --globs= --filter=".split())
+_RUN_AST_WORKFLOW_FLAG_PREFIXES = tuple(
+    "--selector= --strictness= --globs= --filter= --policy=".split()
+)
 
 
 def _run_requires_ast_workflow(run_args: list[str]) -> bool:

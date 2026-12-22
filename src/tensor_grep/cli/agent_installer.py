@@ -7,7 +7,6 @@ to use tensor-grep's built-in MCP server and adds search guidance rules.
 from __future__ import annotations
 
 import json
-import re
 import shutil
 import sys
 from pathlib import Path
@@ -132,7 +131,7 @@ def _update_json_mcp(
     data: dict[str, Any] = {}
     if path.exists():
         raw_text = path.read_text(encoding="utf-8")
-        if raw_text.strip():
+        if raw_text.lstrip("\ufeff").strip():
             try:
                 data = json.loads(raw_text)
             except (json.JSONDecodeError, ValueError):
@@ -256,45 +255,108 @@ def _toml_assignment_key_path(line: str) -> tuple[str, ...] | None:
     return _toml_key_path(parsed) if isinstance(parsed, dict) else None
 
 
-def _split_toml_inline_table_span(line: str) -> tuple[str, str, str] | None:
-    """Split `<prefix>{<body}> <suffix>` for a top-level `mcp_servers = { ... }` line."""
-    eq_idx = line.find("=")
+def _split_toml_inline_table_lines(
+    lines: list[str], start_idx: int
+) -> tuple[tuple[str, str, str], int] | None:
+    """Split `<prefix>{<body>}<suffix>` for a top-level `mcp_servers = { ... }` inline table.
+
+    Physical newlines are allowed only inside TOML triple-quoted strings.
+    """
+    first = lines[start_idx]
+    eq_idx = first.find("=")
     if eq_idx < 0:
         return None
-    brace_start = line.find("{", eq_idx + 1)
-    if brace_start < 0 or line[eq_idx + 1 : brace_start].strip():
+    brace_start = first.find("{", eq_idx + 1)
+    if brace_start < 0 or first[eq_idx + 1 : brace_start].strip():
         return None
     depth = 0
     in_str = False
     in_lit = False
+    in_ml_str = False
+    in_ml_lit = False
     esc = False
-    for i in range(brace_start, len(line)):
-        ch = line[i]
-        if esc:
-            esc = False
-        elif in_str:
-            if ch == "\\":
-                esc = True
-            elif ch == '"':
-                in_str = False
-        elif in_lit:
-            if ch == "'":
-                in_lit = False
-        elif ch == '"':
-            in_str = True
-        elif ch == "'":
-            in_lit = True
-        elif ch == "#":
-            return None
-        elif ch in "{[":
-            depth += 1
-        elif ch in "}]":
-            depth -= 1
-            if depth == 0:
-                if ch != "}":
+    for end_idx in range(start_idx, len(lines)):
+        line = lines[end_idx]
+        i = brace_start if end_idx == start_idx else 0
+        n = len(line)
+        while i < n:
+            ch = line[i]
+            if esc:
+                esc = False
+            elif in_ml_str:
+                if ch == "\\":
+                    esc = True
+                elif line.startswith('"""', i):
+                    extra = 0
+                    while extra < 2 and i + 3 < n and line[i + 3] == '"':
+                        i += 1
+                        extra += 1
+                    in_ml_str = False
+                    i += 2
+            elif in_ml_lit:
+                if line.startswith("'''", i):
+                    extra = 0
+                    while extra < 2 and i + 3 < n and line[i + 3] == "'":
+                        i += 1
+                        extra += 1
+                    in_ml_lit = False
+                    i += 2
+            elif in_str:
+                if ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+                elif ch in "\r\n":
                     return None
-                return line[: brace_start + 1], line[brace_start + 1 : i], line[i:]
+            elif in_lit:
+                if ch == "'":
+                    in_lit = False
+                elif ch in "\r\n":
+                    return None
+            elif ch in "\r\n":
+                return None
+            elif line.startswith('"""', i):
+                in_ml_str = True
+                i += 2
+            elif line.startswith("'''", i):
+                in_ml_lit = True
+                i += 2
+            elif ch == '"':
+                in_str = True
+            elif ch == "'":
+                in_lit = True
+            elif ch == "#":
+                return None
+            elif ch in "{[":
+                depth += 1
+            elif ch in "}]":
+                depth -= 1
+                if depth == 0:
+                    if ch != "}":
+                        return None
+                    prefix = first[: brace_start + 1]
+                    if end_idx == start_idx:
+                        body = first[brace_start + 1 : i]
+                    else:
+                        body = (
+                            first[brace_start + 1 :]
+                            + "".join(lines[start_idx + 1 : end_idx])
+                            + line[:i]
+                        )
+                    return (prefix, body, line[i:]), end_idx
+            i += 1
+        if in_str or in_lit or (not in_ml_str and not in_ml_lit):
+            return None
     return None
+
+
+def _split_toml_inline_table_span(line: str) -> tuple[str, str, str] | None:
+    """Split `<prefix>{<body>}<suffix>` for a top-level `mcp_servers = { ... }` assignment."""
+    lines = line.splitlines(keepends=True)
+    if not lines:
+        return None
+    found = _split_toml_inline_table_lines(lines, 0)
+    return found[0] if found is not None else None
 
 
 def _split_inline_table_entries(body: str) -> list[str]:
@@ -304,10 +366,33 @@ def _split_inline_table_entries(body: str) -> list[str]:
     depth = 0
     in_str = False
     in_lit = False
+    in_ml_str = False
+    in_ml_lit = False
     esc = False
-    for i, ch in enumerate(body):
+    i = 0
+    n = len(body)
+    while i < n:
+        ch = body[i]
         if esc:
             esc = False
+        elif in_ml_str:
+            if ch == "\\":
+                esc = True
+            elif body.startswith('"""', i):
+                extra = 0
+                while extra < 2 and i + 3 < n and body[i + 3] == '"':
+                    i += 1
+                    extra += 1
+                in_ml_str = False
+                i += 2
+        elif in_ml_lit:
+            if body.startswith("'''", i):
+                extra = 0
+                while extra < 2 and i + 3 < n and body[i + 3] == "'":
+                    i += 1
+                    extra += 1
+                in_ml_lit = False
+                i += 2
         elif in_str:
             if ch == "\\":
                 esc = True
@@ -316,6 +401,12 @@ def _split_inline_table_entries(body: str) -> list[str]:
         elif in_lit:
             if ch == "'":
                 in_lit = False
+        elif body.startswith('"""', i):
+            in_ml_str = True
+            i += 2
+        elif body.startswith("'''", i):
+            in_ml_lit = True
+            i += 2
         elif ch == '"':
             in_str = True
         elif ch == "'":
@@ -329,6 +420,7 @@ def _split_inline_table_entries(body: str) -> list[str]:
             if entry:
                 entries.append(entry)
             start = i + 1
+        i += 1
     tail = body[start:].strip()
     if tail:
         entries.append(tail)
@@ -425,13 +517,16 @@ def _advance_toml_lex_state(
 def _strip_toml_tensor_grep_sections(content: str) -> str:
     """Remove [mcp_servers.tensor_grep] sections, subtables, dotted keys, and inline tables."""
     kept: list[str] = []
+    lines = content.splitlines(keepends=True)
     current_table: tuple[str, ...] = ()
     skipping_section = False
     skipping_key = False
     depth = 0
     in_ml_str = False
     in_ml_lit = False
-    for line in content.splitlines(keepends=True):
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
         skip_line = skipping_section or skipping_key
         if depth == 0 and not in_ml_str and not in_ml_lit:
             parsed_hdr = _parse_toml_table_header(line.rstrip("\r\n"))
@@ -448,20 +543,28 @@ def _strip_toml_tensor_grep_sections(content: str) -> str:
                 ):
                     skipping_key = True
                     skip_line = True
-                elif (
-                    key_path is not None
-                    and current_table + key_path == ("mcp_servers",)
-                    and _split_toml_inline_table_span(line) is not None
-                ):
-                    rewritten = _rewrite_inline_mcp_servers_line(line)
-                    if rewritten is not None:
-                        kept.append(rewritten)
-                    skip_line = True
+                elif key_path is not None and current_table + key_path == ("mcp_servers",):
+                    rhs = line.split("=", 1)[1].lstrip() if "=" in line else ""
+                    if rhs.startswith("{"):
+                        found = _split_toml_inline_table_lines(lines, idx)
+                        if found is None:
+                            raise ValueError(
+                                "Cannot safely parse inline or multiline 'mcp_servers' table. "
+                                "Convert it to standard [mcp_servers.*] tables before modifying."
+                            )
+                        _, end_idx = found
+                        block = "".join(lines[idx : end_idx + 1])
+                        rewritten = _rewrite_inline_mcp_servers_line(block)
+                        if rewritten is not None:
+                            kept.append(rewritten)
+                        idx = end_idx + 1
+                        continue
         if not skip_line:
             kept.append(line)
         depth, in_ml_str, in_ml_lit = _advance_toml_lex_state(line, depth, in_ml_str, in_ml_lit)
         if depth == 0 and not in_ml_str and not in_ml_lit:
             skipping_key = False
+        idx += 1
     return "".join(kept)
 
 
@@ -479,7 +582,9 @@ def _update_toml_codex(path: Path, add_entry: bool = True, *, home_dir: Path | N
         depth = 0
         in_ml_str = False
         in_ml_lit = False
-        for idx, line in enumerate(lines):
+        idx = 0
+        while idx < len(lines):
+            line = lines[idx]
             if depth == 0 and not in_ml_str and not in_ml_lit:
                 parsed_hdr = _parse_toml_table_header(line.rstrip("\r\n"))
                 if parsed_hdr is not None:
@@ -487,19 +592,27 @@ def _update_toml_codex(path: Path, add_entry: bool = True, *, home_dir: Path | N
                     depth, in_ml_str, in_ml_lit = _advance_toml_lex_state(
                         line, depth, in_ml_str, in_ml_lit
                     )
+                    idx += 1
                     continue
                 key_path = _toml_assignment_key_path(line)
-                if (
-                    key_path is not None
-                    and current_table + key_path == ("mcp_servers",)
-                    and _split_toml_inline_table_span(line) is not None
-                ):
-                    rewritten = _rewrite_inline_mcp_servers_line(line, insert_entry=tg_inline)
-                    if rewritten is not None:
-                        lines[idx] = rewritten
-                        updated_inline = True
-                        break
+                if key_path is not None and current_table + key_path == ("mcp_servers",):
+                    rhs = line.split("=", 1)[1].lstrip() if "=" in line else ""
+                    if rhs.startswith("{"):
+                        found = _split_toml_inline_table_lines(lines, idx)
+                        if found is None:
+                            raise ValueError(
+                                f"Cannot safely update Codex TOML configuration '{path}': "
+                                "inline or multiline 'mcp_servers' table cannot be parsed."
+                            )
+                        _, end_idx = found
+                        block = "".join(lines[idx : end_idx + 1])
+                        rewritten = _rewrite_inline_mcp_servers_line(block, insert_entry=tg_inline)
+                        if rewritten is not None:
+                            lines[idx : end_idx + 1] = [rewritten]
+                            updated_inline = True
+                            break
             depth, in_ml_str, in_ml_lit = _advance_toml_lex_state(line, depth, in_ml_str, in_ml_lit)
+            idx += 1
         if updated_inline:
             new_content = "".join(lines) + "\n"
         else:
@@ -534,32 +647,72 @@ def _update_toml_codex(path: Path, add_entry: bool = True, *, home_dir: Path | N
     return False
 
 
+def _find_managed_guidance_span(content: str) -> tuple[int, int] | None:
+    """Return the (start, end) span of the tensor-grep managed block outside fenced code."""
+    fence_char: str | None = None
+    fence_len = 0
+    block_start: int | None = None
+    offset = 0
+    for line in content.splitlines(keepends=True):
+        stripped = line.lstrip(" ")
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            marker = stripped[0]
+            count = len(stripped) - len(stripped.lstrip(marker))
+            if fence_char is None:
+                fence_char = marker
+                fence_len = count
+            elif marker == fence_char and count >= fence_len and stripped[count:].strip() == "":
+                fence_char = None
+                fence_len = 0
+        elif fence_char is None:
+            if block_start is None:
+                idx = line.find(START_SENTINEL)
+                if idx != -1:
+                    block_start = offset + idx
+            else:
+                idx = line.find(END_SENTINEL)
+                if idx != -1:
+                    return (block_start, offset + idx + len(END_SENTINEL))
+        offset += len(line)
+    return None
+
+
 def _update_markdown_guidance(path: Path, add_entry: bool = True) -> bool:
-    content = path.read_text(encoding="utf-8-sig") if path.exists() else ""
-    pattern = re.compile(
-        re.escape(START_SENTINEL) + r"[\s\S]*?" + re.escape(END_SENTINEL),
-        re.MULTILINE,
-    )
+    content = path.read_bytes().decode("utf-8-sig") if path.exists() else ""
+    span = _find_managed_guidance_span(content)
+    eol = "\r\n" if "\r\n" in content else "\n"
+    block = GUIDANCE_BLOCK.replace("\n", eol)
 
     if add_entry:
-        if pattern.search(content):
-            new_content = pattern.sub(lambda _m: GUIDANCE_BLOCK, content)
+        if span is not None:
+            start, end = span
+            new_content = content[:start] + block + content[end:]
+        elif not content or not content.strip():
+            new_content = block + eol
         else:
-            new_content = (content.rstrip() + "\n\n" + GUIDANCE_BLOCK + "\n").lstrip()
+            new_content = content + eol + block + eol
         if new_content != content:
             _atomic_write_text(path, new_content)
             return True
-    else:
-        if pattern.search(content):
-            new_content = pattern.sub("", content)
-            new_content = re.sub(r"\n{3,}", "\n\n", new_content).strip()
-            if not new_content:
-                path.unlink(missing_ok=True)
-                return True
-            new_content = new_content + "\n"
-            if new_content != content:
-                _atomic_write_text(path, new_content)
-                return True
+    elif span is not None:
+        start, end = span
+        before = content[:start]
+        after = content[end:]
+        if not before.strip() and not after.strip():
+            path.unlink(missing_ok=True)
+            return True
+        if after.startswith("\r\n"):
+            after = after[2:]
+        elif after.startswith("\n"):
+            after = after[1:]
+        if before.endswith("\r\n"):
+            before = before[:-2]
+        elif before.endswith("\n"):
+            before = before[:-1]
+        new_content = before + after
+        if new_content != content:
+            _atomic_write_text(path, new_content)
+            return True
     return False
 
 

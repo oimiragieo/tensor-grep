@@ -140,11 +140,17 @@ def chunk_file_with_status(
     """Split ``file_path`` into chunks while preserving unreadable/oversized skip metadata."""
     if chunk_size <= 0:
         raise ValueError(f"chunk_size must be positive, got {chunk_size}")
+    if overlap < 0:
+        raise ValueError(f"overlap must be non-negative, got {overlap}")
     if current_chunker_mode(chunk_mode) == STRUCTURAL_CHUNKER_MODE:
         budget = max(1, chunk_size) * _STRUCTURAL_CHARS_PER_LINE
         try:
             return _chunk_file_structural_with_status(
-                file_path, budget=budget, overlap_context=max(0, overlap)
+                file_path,
+                budget=budget,
+                overlap_context=overlap,
+                chunk_size=chunk_size,
+                overlap=overlap,
             )
         except Exception:
             # Last-resort net: structural chunking already fails open internally for every
@@ -611,6 +617,8 @@ def _chunk_file_structural_with_status(
     *,
     budget: int = DEFAULT_STRUCTURAL_BUDGET,
     overlap_context: int = 0,
+    chunk_size: int = 30,
+    overlap: int = 5,
 ) -> ChunkFileOutcome:
     source_bytes, early_outcome = _read_text_bytes_or_outcome(Path(file_path))
     if early_outcome is not None or source_bytes is None:
@@ -618,12 +626,16 @@ def _chunk_file_structural_with_status(
 
     parser = _structural_parser_for_path(file_path)
     if parser is None:
-        return ChunkFileOutcome(chunks=_chunk_file_line_windows(file_path))
+        return ChunkFileOutcome(
+            chunks=_chunk_file_line_windows(file_path, chunk_size=chunk_size, overlap=overlap)
+        )
 
     try:
         tree = parser.parse(source_bytes)
         if tree.root_node.has_error:
-            return ChunkFileOutcome(chunks=_chunk_file_line_windows(file_path))
+            return ChunkFileOutcome(
+                chunks=_chunk_file_line_windows(file_path, chunk_size=chunk_size, overlap=overlap)
+            )
 
         text = decode_text_with_bom(source_bytes)
         lines = split_physical_lines_keepends(text)
@@ -634,16 +646,24 @@ def _chunk_file_structural_with_status(
         merged_spans = _cast_chunk_spans(tree.root_node, len(lines), line_prefix, budget)
         merged_spans = _collapse_same_line_units(merged_spans, line_prefix, budget)
         if not merged_spans or len(merged_spans) > MAX_CHUNKS:
-            return ChunkFileOutcome(chunks=_chunk_file_line_windows(file_path))
+            return ChunkFileOutcome(
+                chunks=_chunk_file_line_windows(file_path, chunk_size=chunk_size, overlap=overlap)
+            )
 
         chunks = _materialize_structural_chunks(file_path, merged_spans, lines, overlap_context)
     except _MaxChunksExceeded:
-        return ChunkFileOutcome(chunks=_chunk_file_line_windows(file_path))
+        return ChunkFileOutcome(
+            chunks=_chunk_file_line_windows(file_path, chunk_size=chunk_size, overlap=overlap)
+        )
     except Exception:
-        return ChunkFileOutcome(chunks=_chunk_file_line_windows(file_path))
+        return ChunkFileOutcome(
+            chunks=_chunk_file_line_windows(file_path, chunk_size=chunk_size, overlap=overlap)
+        )
 
     if len(chunks) > MAX_CHUNKS:
-        return ChunkFileOutcome(chunks=_chunk_file_line_windows(file_path))
+        return ChunkFileOutcome(
+            chunks=_chunk_file_line_windows(file_path, chunk_size=chunk_size, overlap=overlap)
+        )
 
     return ChunkFileOutcome(chunks=chunks)
 

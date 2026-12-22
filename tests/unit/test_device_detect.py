@@ -46,9 +46,7 @@ class TestDeviceDetect:
     @patch.dict("sys.modules", {"torch": MagicMock(), "ctypes": MagicMock()})
     @patch.dict("os.environ", {"TENSOR_GREP_DEVICE_IDS": "9,10"})
     @patch("os.path.exists", return_value=False)
-    def test_should_fallback_to_contiguous_ids_when_override_out_of_range(
-        self, mock_exists, mock_sys
-    ):
+    def test_should_return_empty_when_override_out_of_range(self, mock_exists, mock_sys):
         import torch
 
         mock_sys.platform = "linux"
@@ -56,7 +54,7 @@ class TestDeviceDetect:
         torch.cuda.device_count.return_value = 2
 
         detector = DeviceDetector()
-        assert detector.get_device_ids() == [0, 1]
+        assert detector.get_device_ids() == []
 
     @patch.dict("sys.modules", {"torch": MagicMock()})
     @patch("os.path.exists", return_value=False)

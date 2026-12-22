@@ -1221,7 +1221,7 @@
   },
   {
     "module": "backends/cpu_backend.py",
-    "lineno": 751,
+    "lineno": 790,
     "enclosing_symbol": "search",
     "handler_index_within_symbol": 0,
     "category": "LOGGED-DEGRADE",
@@ -1231,7 +1231,7 @@
   },
   {
     "module": "backends/cpu_backend.py",
-    "lineno": 950,
+    "lineno": 994,
     "enclosing_symbol": "search",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1241,7 +1241,7 @@
   },
   {
     "module": "backends/cpu_backend.py",
-    "lineno": 992,
+    "lineno": 1023,
     "enclosing_symbol": "_decode_line",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1251,7 +1251,7 @@
   },
   {
     "module": "backends/cpu_backend.py",
-    "lineno": 1097,
+    "lineno": 1145,
     "enclosing_symbol": "_search_word_line_context_via_rust",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1261,7 +1261,7 @@
   },
   {
     "module": "backends/cpu_backend.py",
-    "lineno": 1249,
+    "lineno": 1319,
     "enclosing_symbol": "_search_ltl",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1311,7 +1311,7 @@
   },
   {
     "module": "backends/ast_backend.py",
-    "lineno": 754,
+    "lineno": 768,
     "enclosing_symbol": "_get_parser",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1321,7 +1321,7 @@
   },
   {
     "module": "backends/ast_backend.py",
-    "lineno": 953,
+    "lineno": 1015,
     "enclosing_symbol": "search",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1331,7 +1331,7 @@
   },
   {
     "module": "backends/ast_wrapper_backend.py",
-    "lineno": 553,
+    "lineno": 560,
     "enclosing_symbol": "search_project",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1341,7 +1341,7 @@
   },
   {
     "module": "backends/ast_wrapper_backend.py",
-    "lineno": 687,
+    "lineno": 703,
     "enclosing_symbol": "search_many",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1351,7 +1351,7 @@
   },
   {
     "module": "backends/ast_wrapper_backend.py",
-    "lineno": 722,
+    "lineno": 739,
     "enclosing_symbol": "search",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1361,7 +1361,7 @@
   },
   {
     "module": "backends/rust_backend.py",
-    "lineno": 400,
+    "lineno": 758,
     "enclosing_symbol": "search",
     "handler_index_within_symbol": 0,
     "category": "LOGGED-DEGRADE",
@@ -1371,7 +1371,7 @@
   },
   {
     "module": "backends/rust_backend.py",
-    "lineno": 473,
+    "lineno": 877,
     "enclosing_symbol": "search",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1381,7 +1381,7 @@
   },
   {
     "module": "backends/stringzilla_backend.py",
-    "lineno": 564,
+    "lineno": 600,
     "enclosing_symbol": "search",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1461,7 +1461,7 @@
   },
   {
     "module": "backends/torch_backend.py",
-    "lineno": 106,
+    "lineno": 108,
     "enclosing_symbol": "is_available",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1471,7 +1471,7 @@
   },
   {
     "module": "backends/torch_backend.py",
-    "lineno": 121,
+    "lineno": 123,
     "enclosing_symbol": "is_available",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1481,7 +1481,7 @@
   },
   {
     "module": "backends/torch_backend.py",
-    "lineno": 125,
+    "lineno": 127,
     "enclosing_symbol": "is_available",
     "handler_index_within_symbol": 2,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1491,7 +1491,7 @@
   },
   {
     "module": "backends/torch_backend.py",
-    "lineno": 229,
+    "lineno": 232,
     "enclosing_symbol": "search",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1501,7 +1501,7 @@
   },
   {
     "module": "backends/torch_backend.py",
-    "lineno": 331,
+    "lineno": 338,
     "enclosing_symbol": "search",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1511,7 +1511,7 @@
   },
   {
     "module": "backends/cybert_backend.py",
-    "lineno": 129,
+    "lineno": 133,
     "enclosing_symbol": "_triton_model_ready",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1521,7 +1521,7 @@
   },
   {
     "module": "backends/cybert_backend.py",
-    "lineno": 187,
+    "lineno": 191,
     "enclosing_symbol": "tokenize",
     "handler_index_within_symbol": 0,
     "category": "LOGGED-DEGRADE",
@@ -1531,7 +1531,7 @@
   },
   {
     "module": "backends/cybert_backend.py",
-    "lineno": 203,
+    "lineno": 207,
     "enclosing_symbol": "tokenize",
     "handler_index_within_symbol": 1,
     "category": "LOGGED-DEGRADE",
@@ -1541,7 +1541,7 @@
   },
   {
     "module": "backends/cybert_backend.py",
-    "lineno": 224,
+    "lineno": 228,
     "enclosing_symbol": "is_available",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1551,7 +1551,7 @@
   },
   {
     "module": "backends/cybert_backend.py",
-    "lineno": 260,
+    "lineno": 272,
     "enclosing_symbol": "search",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1561,7 +1561,7 @@
   },
   {
     "module": "backends/cybert_backend.py",
-    "lineno": 354,
+    "lineno": 378,
     "enclosing_symbol": "_classify_impl",
     "handler_index_within_symbol": 0,
     "category": "LOGGED-DEGRADE",
@@ -1571,7 +1571,7 @@
   },
   {
     "module": "backends/cybert_backend.py",
-    "lineno": 382,
+    "lineno": 411,
     "enclosing_symbol": "_classify_impl",
     "handler_index_within_symbol": 1,
     "category": "LOGGED-DEGRADE",
@@ -1581,21 +1581,11 @@
   },
   {
     "module": "backends/cybert_backend.py",
-    "lineno": 404,
+    "lineno": 448,
     "enclosing_symbol": "_classify_impl",
     "handler_index_within_symbol": 2,
     "category": "LOGGED-DEGRADE",
-    "evidence": "src/tensor_grep/backends/cybert_backend.py:378-382 logs debug on traced inference failure and retries infer.",
-    "reason": "Traced inference failure logs debug disclosure and retries client infer directly.",
-    "hardened_in": "HANDLER-CENSUS-W2-b"
-  },
-  {
-    "module": "backends/cybert_backend.py",
-    "lineno": 412,
-    "enclosing_symbol": "_classify_impl",
-    "handler_index_within_symbol": 3,
-    "category": "LOGGED-DEGRADE",
-    "evidence": "src/tensor_grep/backends/cybert_backend.py:386-393 returns fallback_reason if not raise_on_provider_error else raises RuntimeError.",
+    "evidence": "src/tensor_grep/backends/cybert_backend.py:448-460 returns fallback_reason if not raise_on_provider_error else raises RuntimeError.",
     "reason": "Triton inference failure returns heuristic classification with fallback_reason or raises RuntimeError.",
     "hardened_in": null
   },
@@ -2111,9 +2101,19 @@
   },
   {
     "module": "core/hardware/device_detect.py",
-    "lineno": 99,
+    "lineno": 103,
     "enclosing_symbol": "has_gpu",
     "handler_index_within_symbol": 0,
+    "category": "INTENTIONAL-BOUNDARY",
+    "evidence": "except Exception: pass around nvml.nvmlShutdown() in the Windows finally block so a shutdown error cannot mask a probe result or primary error.",
+    "reason": "Best-effort NVML teardown after the Windows GPU probe; propagating a shutdown failure would discard the probe result or replace the root exception.",
+    "hardened_in": null
+  },
+  {
+    "module": "core/hardware/device_detect.py",
+    "lineno": 105,
+    "enclosing_symbol": "has_gpu",
+    "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
     "evidence": "except Exception: pass around the Windows nvml.dll probe (WinDLL load, nvmlInit_v2, device-count call). A failed or absent NVML leaves the cache unset and execution falls through to the torch.cuda.is_available() probe, which itself ends in False on ImportError.",
     "reason": "has_gpu is a hardware probe whose contract is a boolean 'is a GPU usable'; an NVML failure is evidence of absence, not an error to surface. The handler is one rung of a deliberate NVML-then-torch-then-False ladder, and the only thing a caller can do with a degraded answer (take the CPU route) is the safe direction.",
@@ -2121,9 +2121,19 @@
   },
   {
     "module": "core/hardware/device_detect.py",
-    "lineno": 119,
+    "lineno": 129,
     "enclosing_symbol": "has_gpu",
-    "handler_index_within_symbol": 1,
+    "handler_index_within_symbol": 2,
+    "category": "INTENTIONAL-BOUNDARY",
+    "evidence": "except Exception: pass around nvml.nvmlShutdown() in the Linux/WSL finally block so a shutdown error cannot mask a probe result or primary error.",
+    "reason": "Best-effort NVML teardown after the Linux/WSL GPU probe; propagating a shutdown failure would discard the probe result or replace the root exception.",
+    "hardened_in": null
+  },
+  {
+    "module": "core/hardware/device_detect.py",
+    "lineno": 131,
+    "enclosing_symbol": "has_gpu",
+    "handler_index_within_symbol": 3,
     "category": "INTENTIONAL-BOUNDARY",
     "evidence": "except Exception: pass around the Linux/WSL libnvidia-ml.so probe (CDLL load, init, count). It is followed by a bare break so only the first existing library path is tried, then the same torch fallback as the Windows arm.",
     "reason": "Same probe-ladder boundary as the Windows arm, differing only in the loader. A broken NVML library means 'cannot prove a GPU here' and must degrade to the torch probe and finally to False rather than abort capability detection for the whole process.",
@@ -2131,9 +2141,19 @@
   },
   {
     "module": "core/hardware/device_detect.py",
-    "lineno": 168,
+    "lineno": 186,
     "enclosing_symbol": "get_device_count",
     "handler_index_within_symbol": 0,
+    "category": "INTENTIONAL-BOUNDARY",
+    "evidence": "except Exception: pass around nvml.nvmlShutdown() in the finally block so a shutdown error cannot mask the device count or trigger the torch fallback unnecessarily.",
+    "reason": "Best-effort NVML teardown after reading the device count; propagating a shutdown error would discard the measured count or mask the primary failure.",
+    "hardened_in": null
+  },
+  {
+    "module": "core/hardware/device_detect.py",
+    "lineno": 188,
+    "enclosing_symbol": "get_device_count",
+    "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
     "evidence": "except Exception: pass around the fast NVML count path (it also raises a bare Exception('NVML not found') when no library path exists). The failure is not reported; control continues to the torch.cuda.device_count() path below.",
     "reason": "The handler is the fast-path half of a two-path cascade, and the slow path still gets a full attempt, so no information is lost by moving on. The count that eventually results is still produced by a real probe, never invented.",
@@ -2141,9 +2161,9 @@
   },
   {
     "module": "core/hardware/device_detect.py",
-    "lineno": 176,
+    "lineno": 196,
     "enclosing_symbol": "get_device_count",
-    "handler_index_within_symbol": 1,
+    "handler_index_within_symbol": 2,
     "category": "INTENTIONAL-BOUNDARY",
     "evidence": "except Exception on the torch.cuda.device_count() fallback: caches 0 and returns 0 even though has_gpu() already returned True, so a transient failure is remembered for the life of the detector and looks like a machine with no routable GPUs.",
     "reason": "Classified a boundary on the strength of its direction, not its disclosure: a zero count yields no device IDs, so an explicit --gpu-device-ids request is refused by the pipeline and automatic routing stays on CPU; nothing is fabricated. Lower-confidence call -- the cached 0 hides the cause and the has_gpu()/count disagreement, so a follow-up could surface a reason without changing the safe value.",
@@ -2151,9 +2171,19 @@
   },
   {
     "module": "core/hardware/device_detect.py",
-    "lineno": 272,
+    "lineno": 298,
     "enclosing_symbol": "get_vram_capacity_mb",
     "handler_index_within_symbol": 0,
+    "category": "INTENTIONAL-BOUNDARY",
+    "evidence": "except Exception: pass around nvml.nvmlShutdown() in the finally block so a shutdown error cannot mask the VRAM measurement or trigger the torch fallback unnecessarily.",
+    "reason": "Best-effort NVML teardown after querying VRAM capacity; propagating a shutdown error would discard the measured capacity or mask the primary failure.",
+    "hardened_in": null
+  },
+  {
+    "module": "core/hardware/device_detect.py",
+    "lineno": 300,
+    "enclosing_symbol": "get_vram_capacity_mb",
+    "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
     "evidence": "except Exception: pass around the NVML memory-info query (handle lookup and nvmlDeviceGetMemoryInfo into a ctypes struct). On failure nothing is cached and control proceeds to torch.cuda.get_device_properties.",
     "reason": "Fast-path-then-fallback again: the NVML read is an optimisation over torch and the fallback gets a genuine attempt before any degraded value is produced. Swallowing here cannot turn into a wrong number, only into a second measurement.",
@@ -2161,9 +2191,9 @@
   },
   {
     "module": "core/hardware/device_detect.py",
-    "lineno": 282,
+    "lineno": 310,
     "enclosing_symbol": "get_vram_capacity_mb",
-    "handler_index_within_symbol": 1,
+    "handler_index_within_symbol": 2,
     "category": "SILENT-SWALLOW",
     "evidence": "except Exception: return 0 after both NVML and torch failed to read VRAM. The value is not cached, and 0 is also the legitimate answer for 'no GPU', so a caller (get_vram_budget_mb, then get_recommended_chunk_size_mb) cannot tell a failed read from an empty device.",
     "reason": "SILENT-SWALLOW, left as is and justified rather than hardened: the error is discarded and the caller sees a normal-looking 0, but the 0 budget is the conservative direction (chunk size falls back to the system-RAM estimate bounded to 256-1024 MB) and cannot route work to a different device. Hardening would mean a visible reason on the budget; that is a follow-up, not a change made in this slice.",
@@ -2171,7 +2201,7 @@
   },
   {
     "module": "core/hardware/device_detect.py",
-    "lineno": 293,
+    "lineno": 321,
     "enclosing_symbol": "has_gds",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",

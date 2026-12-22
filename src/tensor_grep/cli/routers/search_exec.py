@@ -336,6 +336,14 @@ def _execute_search_command(
             exit_code=2,
         )
 
+    if file and "-" in file and "-" in paths_to_search:
+        _exit_search_error(
+            "unsupported_flag",
+            "attempted to read patterns from stdin while also searching stdin",
+            json_mode=json,
+            exit_code=2,
+        )
+
     file_sourced_patterns: list[str] = []
     if multi_pattern_source and not regexp_patterns:
         # Defer reading `-f` until after rg passthrough; defer combining `-e`/`-f` until after
@@ -377,6 +385,14 @@ def _execute_search_command(
 
     from tensor_grep.core.pipeline import ConfigurationError
 
+    if "-" in paths_to_search and (effective_force_cpu or not rg_is_available):
+        _exit_search_error(
+            "unsupported_flag",
+            "searching stdin ('-') requires ripgrep (rg); remove --cpu or ensure rg is available.",
+            json_mode=json,
+            exit_code=2,
+        )
+
     scanner = DirectoryScanner(config)
     try:
         candidate_files_ordered, candidate_files_set = _collect_candidate_files(
@@ -404,6 +420,13 @@ def _execute_search_command(
         _exit_search_error("configuration_error", str(exc), json_mode=json)
         raise
     backend = pipeline.get_backend()
+    if "-" in paths_to_search and backend.__class__.__name__ != "RipgrepBackend":
+        _exit_search_error(
+            "unsupported_flag",
+            f"searching stdin ('-') requires RipgrepBackend (selected {backend.__class__.__name__}).",
+            json_mode=json,
+            exit_code=2,
+        )
     selected_backend_name = getattr(pipeline, "selected_backend_name", backend.__class__.__name__)
     selected_backend_reason = getattr(pipeline, "selected_backend_reason", "unknown")
     selected_gpu_device_ids = list(getattr(pipeline, "selected_gpu_device_ids", []) or [])
@@ -519,7 +542,7 @@ def _execute_search_command(
             )
             file_list_incomplete = file_list_results.result_incomplete
         if candidate_files_ordered and not quiet:
-            _write_path_list(candidate_files_ordered, use_nul=null)
+            _write_path_list(_ordered_path_output(candidate_files_ordered, config), use_nul=null)
         disclosure = format_scanner_incompleteness(scanner)
         if disclosure is not None:
             sys.stderr.write(f"tg: {disclosure[1]}\n")
@@ -544,6 +567,7 @@ def _execute_search_command(
     all_results.routing_gpu_chunk_plan_mb = selected_gpu_chunk_plan_mb
     all_results.fallback_reason = getattr(pipeline, "fallback_reason", None)
     search_start = time.perf_counter()
+    search_timed_out = False
     matched_file_paths: set[str] = set()
     matched_file_identities: set[str] = set()
     matched_file_paths_ordered: list[str] = []
@@ -581,6 +605,7 @@ def _execute_search_command(
             )
 
     def _merge_scanner_incompleteness() -> None:
+        nonlocal search_timed_out
         disclosure = format_scanner_incompleteness(scanner)
         if disclosure is None:
             return
@@ -594,6 +619,8 @@ def _execute_search_command(
             reason_class == "unreadable_path"
             and all_results.incomplete_reason_class != "unreadable_path"
         ):
+            if all_results.incomplete_reason_class == "timeout":
+                search_timed_out = True
             prior_reason = all_results.incomplete_reason
             all_results.incomplete_reason_class = "unreadable_path"
             all_results.incomplete_reason = (
@@ -989,6 +1016,11 @@ def _execute_search_command(
         sys.exit(2 if exit_incomplete else 1)
 
     if files_without_match:
+        if all_results.result_incomplete and (
+            all_results.incomplete_reason_class == "timeout" or search_timed_out
+        ):
+            _emit_stats()
+            sys.exit(2)
         unmatched_candidates = {
             path
             for path in candidate_files_set
