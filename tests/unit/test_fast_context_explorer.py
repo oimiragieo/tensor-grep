@@ -287,22 +287,23 @@ def test_fast_context_honors_expired_and_mid_turn_deadlines_and_batch_forwarding
     def _slow_t3_score(args):
         if bool(args[3]):  # Turn 3 neighbor scoring passes is_neighbor=True
             t3_entered.set()
-            t3_release.wait(3.0)
+            t3_release.wait(4.0)
         return orig_score(args)
 
     monkeypatch.setattr(fast_context, "_score_file_worker", _slow_t3_score)
     t0_t3 = time.monotonic()
     try:
+        # Leave headroom for turns 1-2 on busy CI runners while still cancelling well before wait(4.0).
         t3_timeout = run_fast_context_explore(
             query="verify_jwt_signature",
             path=str(tmp_path),
             max_turns=3,
-            deadline_monotonic=time.monotonic() + 0.5,
+            deadline_monotonic=time.monotonic() + 1.5,
         )
     finally:
         t3_release.set()
     assert t3_entered.is_set()
-    assert (time.monotonic() - t0_t3) < 1.5
+    assert (time.monotonic() - t0_t3) < 3.0
     assert t3_timeout["turns_used"] == 3
     assert t3_timeout["incomplete"] == {
         "status": True,

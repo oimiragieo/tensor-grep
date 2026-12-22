@@ -75,7 +75,7 @@ def test_rust_passthrough_clears_smart_case_when_case_sensitive_or_ignore_case(
     backend.inner = fake_inner
 
     for cfg in (
-        SearchConfig(case_sensitive=True, smart_case=True, no_ignore_vcs=True),
+        SearchConfig(case_sensitive=True, smart_case=True, no_ignore_vcs=True, no_config=True),
         SearchConfig(ignore_case=True, smart_case=True, no_ignore_vcs=True),
     ):
         with (
