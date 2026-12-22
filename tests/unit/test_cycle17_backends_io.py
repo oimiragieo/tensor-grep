@@ -482,12 +482,23 @@ def test_cybert_timeout_rejects_nan_and_preserves_valid_values(
 
 def test_ripgrep_build_cmd_forwards_pretty_hyperlink_and_hostname_in_text_mode_only() -> None:
     backend = RipgrepBackend()
-    cfg = SearchConfig(pretty=True, hyperlink_format="default", hostname_bin="myhost")
+    cfg = SearchConfig(
+        pretty=True,
+        line_number=False,
+        heading=False,
+        color="never",
+        hyperlink_format="default",
+        hostname_bin="myhost",
+    )
     with patch.object(backend, "_get_binary_name", return_value="rg"):
         text_cmd = backend._build_cmd("a.txt", "hello", cfg, json_mode=False)
         json_cmd = backend._build_cmd("a.txt", "hello", cfg, json_mode=True)
 
     assert "--pretty" in text_cmd
+    pretty_idx = text_cmd.index("--pretty")
+    assert pretty_idx < text_cmd.index("--no-line-number")
+    assert pretty_idx < text_cmd.index("--color")
+    assert pretty_idx < text_cmd.index("--no-heading")
     assert text_cmd[text_cmd.index("--hyperlink-format") + 1] == "default"
     assert text_cmd[text_cmd.index("--hostname-bin") + 1] == "myhost"
 

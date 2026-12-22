@@ -1101,6 +1101,8 @@ class RipgrepBackend(ComputeBackend):
                 cmd.append("--follow")
             if config.no_follow:
                 cmd.append("--no-follow")
+            if config.pretty and not json_mode:
+                cmd.append("--pretty")
             if config.line_number is not None and not json_mode:
                 if config.line_number:
                     cmd.append("-n")
@@ -1215,8 +1217,6 @@ class RipgrepBackend(ComputeBackend):
                 cmd.append("--trim")
             if config.no_trim and not json_mode:
                 cmd.append("--no-trim")
-            if config.pretty and not json_mode:
-                cmd.append("--pretty")
             if config.hyperlink_format is not None and not json_mode:
                 cmd.extend(["--hyperlink-format", config.hyperlink_format])
             if config.hostname_bin is not None and not json_mode:
