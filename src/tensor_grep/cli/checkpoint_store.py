@@ -1466,11 +1466,10 @@ def undo_checkpoint(
         staging_dir_obj.cleanup()
 
     if scope_kind != "file" and mode != "git-worktree-snapshot":
+        storage_parent = _checkpoint_storage_dir(root).parent
         for directory in undo_prune_candidates(root, [entry[0] for entry in committed_removes]):
             # Never follow/remove symlinks: is_dir() follows links to dirs.
-            if directory.is_symlink() or not directory.is_dir():
-                continue
-            if directory == _checkpoint_storage_dir(root).parent:
+            if directory.is_symlink() or not directory.is_dir() or directory == storage_parent:
                 continue
             try:
                 relative = directory.relative_to(root)
@@ -1478,9 +1477,8 @@ def undo_checkpoint(
                 continue
             if any(part in {".git", _CHECKPOINT_DIRNAME} for part in relative.parts):
                 continue
-            if scoped_paths is not None and not matches_scoped_paths(
-                relative.as_posix(), scoped_paths
-            ):
+            rel = relative.as_posix()
+            if scoped_paths is not None and not matches_scoped_paths(rel, scoped_paths):
                 continue
             try:
                 if not any(directory.iterdir()):
