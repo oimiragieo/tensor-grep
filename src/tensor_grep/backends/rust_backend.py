@@ -740,6 +740,17 @@ class RustCoreBackend(ComputeBackend):
                         "(unavailable or unsupported); refusing fallback."
                     )
                 if max_filesize is not None:
+                    if (
+                        not _requires_captured_search(config)
+                        and passthrough_unsupported == "--with-filename (-H)"
+                        and native_unsupported is None
+                    ):
+                        # Preserve directory-loop CPU fallback when rg is absent;
+                        # _file_exceeds_max_filesize already ran above.
+                        raise BackendExecutionError(
+                            "--max-filesize search with --with-filename could not run through "
+                            "RipgrepBackend (unavailable); falling back to CPU backend."
+                        )
                     raise PassthroughExecutionError(
                         "--max-filesize search could not run through RipgrepBackend "
                         "(unavailable); refusing unchecked fallback."
