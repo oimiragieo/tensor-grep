@@ -681,11 +681,18 @@ fn compute_signature_and_stat_from_disk(file: &Path, lang: SupportLang) -> Cache
             bits: u64::MAX,
         };
     };
+    // JSX syntax in `.tsx` files is parsed with the TSX grammar rather than `TypeScript`;
+    // fail open in the TypeScript Bloom filter so `.tsx` call sites inside JSX are never dropped.
+    let bits = if crate::backend_ast::ast_language_for_file(lang, file) != lang {
+        u64::MAX
+    } else {
+        compute_ast_signature(source, lang)
+    };
     CachedFileEntry {
         mtime_ns,
         change_time_ns,
         size: actual_size,
-        bits: compute_ast_signature(source, lang),
+        bits,
     }
 }
 

@@ -137,6 +137,7 @@ pub struct AstSearchStats<T> {
 #[derive(Clone)]
 struct CompiledAstPattern {
     pattern: Pattern,
+    tsx_pattern: Option<Pattern>,
     rust_function_signature_fallback: Option<RustFunctionSignatureFallback>,
 }
 
@@ -502,6 +503,7 @@ pub struct AstBackend;
 struct CompiledBatchRewrite {
     replacement: String,
     pattern: Pattern,
+    tsx_pattern: Option<Pattern>,
 }
 
 impl Default for AstBackend {
@@ -650,8 +652,10 @@ impl AstBackend {
         if compiled_pattern.has_error() {
             anyhow::bail!("Invalid pattern: parse error");
         }
+        let tsx_pattern = compile_tsx_pattern_if_applicable(pattern, language);
         let (total_files_scanned, prepared_files) = Self::collect_prepared_single_rewrite_files(
             &compiled_pattern,
+            tsx_pattern.as_ref(),
             replacement,
             language,
             Path::new(path),
@@ -757,6 +761,7 @@ impl AstBackend {
         if compiled_pattern.has_error() {
             anyhow::bail!("Invalid pattern: parse error");
         }
+        let tsx_pattern = compile_tsx_pattern_if_applicable(pattern, language);
         let files = collect_source_files(Path::new(path), language)?;
         ensure_rewrite_files_within_size_limit(&files)?;
         #[cfg(test)]
@@ -767,6 +772,7 @@ impl AstBackend {
             .map(|file| {
                 let prepared = Self::plan_file_rewrites_prepared(
                     &compiled_pattern,
+                    tsx_pattern.as_ref(),
                     replacement,
                     language,
                     file,
@@ -877,6 +883,7 @@ impl AstBackend {
 
     fn collect_prepared_single_rewrite_files(
         pattern: &Pattern,
+        tsx_pattern: Option<&Pattern>,
         replacement: &str,
         lang: SupportLang,
         path: &Path,
@@ -886,7 +893,9 @@ impl AstBackend {
 
         let file_results: Vec<Result<Option<PreparedRewriteFile>>> = files
             .par_iter()
-            .map(|file| Self::plan_file_rewrites_prepared(pattern, replacement, lang, file))
+            .map(|file| {
+                Self::plan_file_rewrites_prepared(pattern, tsx_pattern, replacement, lang, file)
+            })
             .collect();
 
         let mut prepared_files = Vec::new();
@@ -928,6 +937,7 @@ impl AstBackend {
 
     fn plan_file_rewrites_prepared(
         pattern: &Pattern,
+        tsx_pattern: Option<&Pattern>,
         replacement: &str,
         lang: SupportLang,
         file: &Path,
@@ -948,11 +958,17 @@ impl AstBackend {
                 return Ok(None);
             }
 
-            let ast = lang.ast_grep(source);
+            let file_lang = ast_language_for_file(lang, file);
+            let active_pattern = if file_lang == SupportLang::Tsx {
+                tsx_pattern.unwrap_or(pattern)
+            } else {
+                pattern
+            };
+            let ast = file_lang.ast_grep(source);
             let mut line_starts: Option<Vec<usize>> = None;
             let mut edits = Vec::new();
 
-            for matched in ast.root().find_all(pattern.clone()) {
+            for matched in ast.root().find_all(active_pattern.clone()) {
                 let ls = line_starts.get_or_insert_with(|| build_line_starts(source));
                 let byte_range = matched.range();
                 ensure_valid_utf8_range(source, file, &byte_range)?;
@@ -1014,12 +1030,18 @@ impl AstBackend {
                 return Ok(None);
             }
 
-            let ast = lang.ast_grep(source);
+            let file_lang = ast_language_for_file(lang, file);
+            let ast = file_lang.ast_grep(source);
             let mut line_starts: Option<Vec<usize>> = None;
             let mut edits = Vec::new();
 
             for rewrite in rewrites {
-                for matched in ast.root().find_all(rewrite.pattern.clone()) {
+                let active_pattern = if file_lang == SupportLang::Tsx {
+                    rewrite.tsx_pattern.as_ref().unwrap_or(&rewrite.pattern)
+                } else {
+                    &rewrite.pattern
+                };
+                for matched in ast.root().find_all(active_pattern.clone()) {
                     let ls = line_starts.get_or_insert_with(|| build_line_starts(source));
                     let byte_range = matched.range();
                     ensure_valid_utf8_range(source, file, &byte_range)?;
@@ -1076,12 +1098,18 @@ impl AstBackend {
             return Ok((Vec::new(), false));
         }
 
-        let ast = lang.ast_grep(&source);
+        let file_lang = ast_language_for_file(lang, file);
+        let active_pattern = if file_lang == SupportLang::Tsx {
+            pattern.tsx_pattern.as_ref().unwrap_or(&pattern.pattern)
+        } else {
+            &pattern.pattern
+        };
+        let ast = file_lang.ast_grep(&source);
         let file_owned = file.to_path_buf();
         let mut line_starts: Option<Vec<usize>> = None;
         let mut matches = Vec::new();
 
-        for matched in ast.root().find_all(pattern.pattern.clone()) {
+        for matched in ast.root().find_all(active_pattern.clone()) {
             let ls = line_starts.get_or_insert_with(|| build_line_starts(&source));
             matches.push(build_match(&file_owned, &source, ls, matched));
         }
@@ -1117,11 +1145,17 @@ impl AstBackend {
             return Ok((Vec::new(), false));
         }
 
-        let ast = lang.ast_grep(&source);
+        let file_lang = ast_language_for_file(lang, file);
+        let active_pattern = if file_lang == SupportLang::Tsx {
+            pattern.tsx_pattern.as_ref().unwrap_or(&pattern.pattern)
+        } else {
+            &pattern.pattern
+        };
+        let ast = file_lang.ast_grep(&source);
         let mut line_starts: Option<Vec<usize>> = None;
         let mut matches = Vec::new();
 
-        for matched in ast.root().find_all(pattern.pattern.clone()) {
+        for matched in ast.root().find_all(active_pattern.clone()) {
             let ls = line_starts.get_or_insert_with(|| build_line_starts(&source));
             let byte_range = matched.range();
             matches.push(AstCliMatch {
@@ -1164,6 +1198,27 @@ pub use helpers::{
     AstSourceLoad,
 };
 use rewrite::*;
+
+pub(crate) fn ast_language_for_file(lang: SupportLang, file: &Path) -> SupportLang {
+    if lang == SupportLang::TypeScript
+        && file
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("tsx"))
+    {
+        return SupportLang::Tsx;
+    }
+    lang
+}
+
+fn compile_tsx_pattern_if_applicable(pattern: &str, language: SupportLang) -> Option<Pattern> {
+    if language != SupportLang::TypeScript {
+        return None;
+    }
+    Pattern::try_new(pattern, SupportLang::Tsx)
+        .ok()
+        .filter(|compiled| !compiled.has_error())
+}
 #[doc(hidden)]
 pub use rewrite::{refresh_expected_file_sha256, refresh_filtered_expected_sha256};
 
@@ -1288,5 +1343,36 @@ mod discovery_parity_tests {
             .unwrap();
         assert_eq!(fs::read_to_string(&tsx).unwrap(), "bar();\n");
         assert_eq!(fs::read_to_string(&ts_upper).unwrap(), "bar();\n");
+    }
+
+    #[test]
+    fn tsx_jsx_call_site_is_searched_and_rewritten_with_tsx_grammar() {
+        let dir = tempdir().unwrap();
+        let component = write_fixture(
+            dir.path(),
+            "component.tsx",
+            "export const H = () => (<b>{foo(2)}</b>);\n",
+        );
+        let backend = AstBackend::new();
+
+        let matches = backend
+            .search("foo($A)", "typescript", dir.path().to_str().unwrap())
+            .unwrap();
+        assert_eq!(matches.len(), 1, "expected JSX call site match in .tsx");
+        assert_eq!(matches[0].matched_text, "foo(2)");
+
+        let plan = backend
+            .plan_and_apply(
+                "foo($A)",
+                "bar($A)",
+                "typescript",
+                dir.path().to_str().unwrap(),
+            )
+            .unwrap();
+        assert_eq!(plan.total_edits, 1);
+        assert_eq!(
+            fs::read_to_string(&component).unwrap(),
+            "export const H = () => (<b>{bar(2)}</b>);\n"
+        );
     }
 }

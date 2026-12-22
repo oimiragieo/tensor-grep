@@ -117,6 +117,8 @@ def _native_unsupported_reason(
         return None
     if config.pre and not config.no_pre:
         return "preprocessor (--pre / --pre-glob)"
+    if config.ignore_file and not config.no_ignore_files:
+        return "ignore file (--ignore-file)"
     if _is_occurrence_count_mode(config):
         return "occurrence counting (--count-matches / -c -o)"
     if config.files_with_matches:

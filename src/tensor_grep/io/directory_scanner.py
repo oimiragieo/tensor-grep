@@ -599,11 +599,11 @@ class DirectoryScanner:
                 if patterns is not None:
                     specs.append((priority, self._compile_ignore_spec(patterns)))
 
-        # Explicit --ignore-file entries apply once at the search root, survive --no-ignore/-u,
-        # and take higher precedence than discovered ignore files (matching rg --ignore-file).
-        # --no-ignore-files disables ALL --ignore-file flags in ripgrep, including later ones.
+        # Explicit --ignore-file entries apply once at cwd with lower precedence than discovered
+        # ignore files (handled by _load_explicit_ignore_specs during walk()). Keep a fallback here
+        # only when callers invoke _load_ignore_spec directly.
         if is_root and self.config.ignore_file and not self.config.no_ignore_files:
-            base_priority = len(_IGNORE_SOURCE_NAMES)
+            base_priority = -len(self.config.ignore_file)
             for idx, raw_ignore in enumerate(self.config.ignore_file):
                 ignore_path = Path(raw_ignore)
                 patterns = self._read_capped_ignore_lines(ignore_path)
@@ -615,11 +615,33 @@ class DirectoryScanner:
                 specs.append((base_priority + idx, self._compile_ignore_spec(patterns)))
         return specs
 
+    def _load_explicit_ignore_specs(
+        self, anchor_dir: Path
+    ) -> "list[tuple[Path, int, GitIgnoreSpec]]":
+        # Explicit --ignore-file entries survive --no-ignore/-u, are anchored to cwd (not the
+        # search root), and have LOWER precedence than discovered ignore files (matching rg).
+        # --no-ignore-files disables ALL --ignore-file flags in ripgrep, including later ones.
+        if not (self.config.ignore_file and not self.config.no_ignore_files):
+            return []
+        specs: list[tuple[Path, int, GitIgnoreSpec]] = []
+        base_priority = -len(self.config.ignore_file)
+        for idx, raw_ignore in enumerate(self.config.ignore_file):
+            ignore_path = Path(raw_ignore)
+            patterns = self._read_capped_ignore_lines(ignore_path)
+            if patterns is None:
+                self._on_walk_error(
+                    OSError(errno.ENOENT, "ignore file could not be read", str(ignore_path))
+                )
+                continue
+            specs.append((anchor_dir, base_priority + idx, self._compile_ignore_spec(patterns)))
+        return specs
+
     @staticmethod
     def _ancestor_spec_stack(
         base_path: Path,
         root_path: Path,
         dir_specs: "dict[Path, list[tuple[int, GitIgnoreSpec]]]",
+        explicit_specs: "list[tuple[Path, int, GitIgnoreSpec]] | None" = None,
     ) -> "list[tuple[Path, int, GitIgnoreSpec]]":
         # Source precedence applies across ancestors; depth breaks ties within a source.
         chain: list[Path] = []
@@ -630,7 +652,10 @@ class DirectoryScanner:
                 break
             directory = directory.parent
         chain.reverse()
-        stack = [(d, priority, spec) for d in chain for priority, spec in dir_specs.get(d, ())]
+        stack = [
+            *(explicit_specs or ()),
+            *((d, priority, spec) for d in chain for priority, spec in dir_specs.get(d, ())),
+        ]
         stack.sort(key=lambda item: item[1])
         return stack
 
@@ -646,7 +671,12 @@ class DirectoryScanner:
         decision: bool | None = None
         for spec_dir, _, spec in spec_stack:
             try:
-                rel = path.relative_to(spec_dir).as_posix()
+                rel_path = (
+                    Path(os.path.abspath(path)).relative_to(Path(os.path.abspath(spec_dir)))
+                    if path.is_absolute() != spec_dir.is_absolute()
+                    else path.relative_to(spec_dir)
+                )
+                rel = rel_path.as_posix()
             except ValueError:
                 continue
             if not rel or rel == ".":
@@ -767,8 +797,16 @@ class DirectoryScanner:
 
         # Nested-ignore support: cache each directory's ignore specs as os.walk descends, then
         # test paths against the full ancestor chain so nested ignore files are honored too.
+        explicit_anchor = base_path
+        if cwd is not None:
+            try:
+                Path(os.path.abspath(base_path)).relative_to(Path(os.path.abspath(cwd)))
+                explicit_anchor = cwd
+            except ValueError:
+                explicit_anchor = base_path
+        explicit_ignore_specs = self._load_explicit_ignore_specs(explicit_anchor)
         dir_specs: dict[Path, list[tuple[int, GitIgnoreSpec]]] = {
-            base_path: self._load_ignore_spec(base_path, is_root=True)
+            base_path: self._load_ignore_spec(base_path, is_root=False)
         }
 
         def _relative_posix(path: Path) -> str:
@@ -816,7 +854,9 @@ class DirectoryScanner:
             root_path = Path(root)
             if root_path not in dir_specs:
                 dir_specs[root_path] = self._load_ignore_spec(root_path)
-            spec_stack = self._ancestor_spec_stack(base_path, root_path, dir_specs)
+            spec_stack = self._ancestor_spec_stack(
+                base_path, root_path, dir_specs, explicit_ignore_specs
+            )
 
             dirs[:] = [
                 directory

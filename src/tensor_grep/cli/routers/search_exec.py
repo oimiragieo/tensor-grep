@@ -430,6 +430,7 @@ def _execute_search_command(
 
     empty_pattern_file_short_circuit = False
     stdin_pattern_file = bool(file and "-" in file)
+    stdin_patterns_for_rg: list[str] | None = None
     if multi_pattern_source and (
         backend.__class__.__name__ != "RipgrepBackend" or stdin_pattern_file
     ):
@@ -465,11 +466,12 @@ def _execute_search_command(
             config = dataclasses.replace(config, query_pattern=pattern, fixed_strings=False)
         else:
             # Preserve exact stdin patterns already consumed by _read_patterns_from_file_list
-            # instead of letting RipgrepBackend re-read an exhausted stdin pipe.
+            # via a temp file instead of `-e` args (avoids WinError 206 on large stdin lists).
+            stdin_patterns_for_rg = list(raw_patterns)
             config = dataclasses.replace(
                 config,
                 file_patterns=None,
-                regexp=list(raw_patterns),
+                regexp=None,
             )
 
     # F6: at this point neither native delegation, the rg-passthrough fast path, nor the
@@ -636,20 +638,46 @@ def _execute_search_command(
         span_ctx = (
             tracer.start_as_current_span("search.file") if tracer is not None else nullcontext()
         )
-        with span_ctx as span, nvtx_range("search.file", color="cyan"):
-            if span is not None:
-                span.set_attribute("backend", backend.__class__.__name__)
-                span.set_attribute("path_count", len(search_targets))
-            try:
-                result = rg_backend.search(search_targets, pattern, config=rg_search_config)
-            except Exception as exc:
-                if _is_invalid_regex_error(exc):
-                    _exit_invalid_regex(exc, json_mode=json)
-                if isinstance(exc, BackendExecutionError):  # e.g. rg output not representable
-                    _exit_search_error("backend_error", str(exc), json_mode=json)
-                raise
-            if span is not None:
-                span.set_attribute("matches", result.total_matches)
+        stdin_patterns_tmp_path: str | None = None
+        try:
+            if stdin_patterns_for_rg is not None:
+                import tempfile
+
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    newline="\n",
+                    suffix=".patterns",
+                    delete=False,
+                ) as tmp_pat_file:
+                    tmp_pat_file.write("\n".join(stdin_patterns_for_rg))
+                    tmp_pat_file.write("\n")
+                    stdin_patterns_tmp_path = tmp_pat_file.name
+                rg_search_config = dataclasses.replace(
+                    rg_search_config,
+                    file_patterns=[stdin_patterns_tmp_path],
+                    regexp=None,
+                )
+            with span_ctx as span, nvtx_range("search.file", color="cyan"):
+                if span is not None:
+                    span.set_attribute("backend", backend.__class__.__name__)
+                    span.set_attribute("path_count", len(search_targets))
+                try:
+                    result = rg_backend.search(search_targets, pattern, config=rg_search_config)
+                except Exception as exc:
+                    if _is_invalid_regex_error(exc):
+                        _exit_invalid_regex(exc, json_mode=json)
+                    if isinstance(exc, BackendExecutionError):  # e.g. rg output not representable
+                        _exit_search_error("backend_error", str(exc), json_mode=json)
+                    raise
+                if span is not None:
+                    span.set_attribute("matches", result.total_matches)
+        finally:
+            if stdin_patterns_tmp_path is not None:
+                try:
+                    os.unlink(stdin_patterns_tmp_path)
+                except OSError:
+                    pass
             all_results.matches.extend(result.matches)
             for matched_path in result.matched_file_paths:
                 _record_matched_file(matched_path)
