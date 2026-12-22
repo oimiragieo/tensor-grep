@@ -429,15 +429,27 @@ class AstBackend(ComputeBackend):
                 if (
                     isinstance(raw_line_number, bool)
                     or not isinstance(raw_line_number, int)
+                    or raw_line_number < 1
                     or (
                         raw_start_byte is not None
                         and (
-                            isinstance(raw_start_byte, bool) or not isinstance(raw_start_byte, int)
+                            isinstance(raw_start_byte, bool)
+                            or not isinstance(raw_start_byte, int)
+                            or raw_start_byte < 0
                         )
                     )
                     or (
                         raw_end_byte is not None
-                        and (isinstance(raw_end_byte, bool) or not isinstance(raw_end_byte, int))
+                        and (
+                            isinstance(raw_end_byte, bool)
+                            or not isinstance(raw_end_byte, int)
+                            or raw_end_byte < 0
+                        )
+                    )
+                    or (
+                        raw_start_byte is not None
+                        and raw_end_byte is not None
+                        and raw_end_byte < raw_start_byte
                     )
                 ):
                     return None

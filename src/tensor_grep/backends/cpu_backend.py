@@ -1408,13 +1408,18 @@ class CPUBackend(ComputeBackend):
             ) from exc
 
         lines: list[tuple[int, str]] = []
-        with (
-            _open_search_file(path, follow_symlinks=True)
-            if follow_symlinks
-            else _open_search_file(path)
-        ) as file_obj:
-            for line_idx, line_bytes in enumerate(file_obj, 1):
-                lines.append((line_idx, self._decode_line(line_bytes)))
+        try:
+            with (
+                _open_search_file(path, follow_symlinks=True)
+                if follow_symlinks
+                else _open_search_file(path)
+            ) as file_obj:
+                for line_idx, line_bytes in enumerate(file_obj, 1):
+                    lines.append((line_idx, self._decode_line(line_bytes)))
+        except OSError as exc:
+            raise BackendExecutionError(
+                f"cannot read {str(path)!r} for --ltl search: {exc}"
+            ) from exc
 
         matches: list[MatchLine] = []
         sequence_count = 0

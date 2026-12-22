@@ -191,6 +191,7 @@ def _passthrough_unsupported_flag_reason(config: SearchConfig) -> str | None:
         (config.max_columns is not None, "--max-columns (-M)"),
         (bool(config.trim), "--trim"),
         (bool(config.no_filename), "--no-filename (-I)"),
+        (bool(config.with_filename), "--with-filename (-H)"),
         (bool(config.no_column), "--no-column"),
         (bool(config.include_zero or config.no_include_zero), "--include-zero"),
         (bool(config.messages or config.ignore_messages), "--messages / --ignore-messages"),

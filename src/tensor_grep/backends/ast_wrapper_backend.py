@@ -417,10 +417,10 @@ class AstGrepWrapperBackend(ComputeBackend):
             if not isinstance(end, dict):
                 end = {}
             raw_line = start.get("line", 0)
-            if isinstance(raw_line, bool) or not isinstance(raw_line, int):
+            if isinstance(raw_line, bool) or not isinstance(raw_line, int) or raw_line < 0:
                 raise BackendExecutionError(
                     "ast-grep returned an unexpected range.start.line value on stdout (exit 0): "
-                    f"expected an integer, got {type(raw_line).__name__}"
+                    f"expected a non-negative integer, got {raw_line!r}"
                 )
             line_num = raw_line + 1  # 0-indexed to 1-indexed
             # M16 F1: ast-grep's REAL JSON wire carries the node's byte span
@@ -443,11 +443,14 @@ class AstGrepWrapperBackend(ComputeBackend):
                     or not isinstance(raw_start_byte, int)
                     or isinstance(raw_end_byte, bool)
                     or not isinstance(raw_end_byte, int)
+                    or raw_start_byte < 0
+                    or raw_end_byte < 0
+                    or raw_end_byte < raw_start_byte
                 ):
                     raise BackendExecutionError(
                         "ast-grep returned an unexpected range.byteOffset value on stdout "
-                        f"(exit 0): expected integers, got "
-                        f"({type(raw_start_byte).__name__}, {type(raw_end_byte).__name__})"
+                        f"(exit 0): expected non-negative integers with end >= start, got "
+                        f"({raw_start_byte!r}, {raw_end_byte!r})"
                     )
                 start_byte = raw_start_byte
                 end_byte = raw_end_byte

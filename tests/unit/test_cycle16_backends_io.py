@@ -132,6 +132,7 @@ def _make_fake_torch() -> types.ModuleType:
         (SearchConfig(hostname_bin="hostname", no_ignore_vcs=True), "--hostname-bin"),
         (SearchConfig(hostname_bin="", no_ignore_vcs=True), "--hostname-bin"),
         (SearchConfig(case_sensitive=True, no_ignore_vcs=True), "--case-sensitive"),
+        (SearchConfig(with_filename=True, no_ignore_vcs=True), "--with-filename"),
     ],
 )
 def test_passthrough_blocks_unforwarded_flags(cfg: SearchConfig, expected_fragment: str) -> None:
@@ -140,7 +141,7 @@ def test_passthrough_blocks_unforwarded_flags(cfg: SearchConfig, expected_fragme
     assert expected_fragment in reason
 
 
-def test_passthrough_allows_defaults_with_filename_and_case_sensitive_no_config() -> None:
+def test_passthrough_allows_defaults_and_case_sensitive_no_config() -> None:
     assert _passthrough_unsupported_flag_reason(SearchConfig()) is None
     assert (
         _passthrough_unsupported_flag_reason(
@@ -152,7 +153,6 @@ def test_passthrough_allows_defaults_with_filename_and_case_sensitive_no_config(
                 field_match_separator=":",
                 color="auto",
                 heading=True,
-                with_filename=True,
             )
         )
         is None
@@ -163,6 +163,52 @@ def test_passthrough_allows_defaults_with_filename_and_case_sensitive_no_config(
         )
         is None
     )
+
+
+def test_rust_passthrough_with_filename_honors_single_file_and_fails_closed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from tensor_grep.backends.ripgrep_backend import RipgrepBackend
+    from tensor_grep.cli.formatters.ripgrep_fmt import RipgrepFormatter
+
+    sample = tmp_path / "sample.txt"
+    sample.write_text("hello\n", encoding="utf-8", newline="\n")
+
+    backend = RustCoreBackend()
+    fake_inner = MagicMock()
+    cfg = SearchConfig(no_ignore_vcs=True, with_filename=True)
+
+    # Without RipgrepBackend, refuse rather than emit filename-less passthrough output.
+    backend.inner = fake_inner
+    with (
+        patch.object(backend, "_is_binary_file", return_value=False),
+        patch("tensor_grep.backends.cpu_backend._verify_no_link_ancestry"),
+        patch(
+            "tensor_grep.backends.ripgrep_backend.RipgrepBackend.is_available",
+            return_value=False,
+        ),
+        pytest.raises(BackendExecutionError, match="--with-filename"),
+    ):
+        backend.search(str(sample), "hello", cfg)
+    fake_inner.execute_ripgrep.assert_not_called()
+
+    # Positive control: single-file -H delegates to RipgrepBackend and preserves filename.
+    if RipgrepBackend().is_available():
+        real_backend = RustCoreBackend()
+        real_backend.inner = fake_inner
+        fake_inner.execute_ripgrep.reset_mock()
+        with (
+            patch.object(real_backend, "_is_binary_file", return_value=False),
+            patch("tensor_grep.backends.cpu_backend._verify_no_link_ancestry"),
+        ):
+            res = real_backend.search(str(sample), "hello", cfg)
+        fake_inner.execute_ripgrep.assert_not_called()
+        assert capsys.readouterr().out == ""
+        assert res.total_matches == 1
+        assert res.matches[0].file == str(sample)
+        assert "--with-filename" in (res.fallback_reason or "")
+        formatted = RipgrepFormatter(cfg).format(res)
+        assert "sample.txt" in formatted
 
 
 def test_rust_passthrough_refuses_case_sensitive_without_rg(tmp_path: Path) -> None:
@@ -322,6 +368,49 @@ def test_cpu_backend_follow_and_oserror_wrapping(tmp_path: Path, monkeypatch) ->
         assert ic_cached.routing_reason == "cpu_python_regex_prefilter_cache"
 
 
+@pytest.mark.parametrize("follow", [False, True])
+def test_cpu_ltl_open_oserror_wrapped_in_backend_execution_error(
+    tmp_path: Path, follow: bool
+) -> None:
+    sample = tmp_path / "ltl.txt"
+    sample.write_text("open\nclose\n", encoding="utf-8", newline="\n")
+
+    cpu = CPUBackend()
+
+    def _match_set(
+        file_path: str,
+        pattern: str,
+        ignore_case: bool,
+        fixed_strings: bool,
+        invert_match: bool,
+        *,
+        follow_symlinks: bool = False,
+    ) -> list[tuple[int, str]]:
+        return [(1, "open")] if pattern == "open" else [(2, "close")]
+
+    with (
+        patch.object(cpu, "_rust_match_set", side_effect=_match_set),
+        patch(
+            "tensor_grep.backends.cpu_backend._open_search_file",
+            side_effect=OSError("disk error"),
+        ),
+        pytest.raises(BackendExecutionError, match="cannot read") as exc_info,
+    ):
+        cpu.search(str(sample), "open -> eventually close", SearchConfig(ltl=True, follow=follow))
+    assert isinstance(exc_info.value.__cause__, OSError)
+
+    # Positive control: follow=True succeeds when the symlink target is readable.
+    if follow:
+        link = tmp_path / "ltl_link.txt"
+        _make_symlink_or_skip(link, sample)
+        with patch.object(cpu, "_rust_match_set", side_effect=_match_set):
+            res = cpu.search(
+                str(link), "open -> eventually close", SearchConfig(ltl=True, follow=True)
+            )
+        assert res.total_matches == 2
+        assert [(m.line_number, m.text) for m in res.matches] == [(1, "open"), (2, "close")]
+
+
 def test_stringzilla_backend_follow_paths(tmp_path: Path, monkeypatch) -> None:
     target = tmp_path / "target.txt"
     target.write_text("hello world\n", encoding="utf-8", newline="\n")
@@ -413,8 +502,13 @@ def test_ast_backend_rejects_malformed_result_cache_entries(tmp_path: Path) -> N
         {"matches": [{"line_number": 1, "file": str(sample)}]},
         {"matches": [{"line_number": 1, "text": "x = 1"}]},
         {"matches": [{**valid_match, "line_number": True}]},
+        {"matches": [{**valid_match, "line_number": 0}]},
+        {"matches": [{**valid_match, "line_number": -1}]},
         {"matches": [{**valid_match, "start_byte": True}]},
+        {"matches": [{**valid_match, "start_byte": -1}]},
         {"matches": [{**valid_match, "end_byte": False}]},
+        {"matches": [{**valid_match, "end_byte": -1}]},
+        {"matches": [{**valid_match, "start_byte": 5, "end_byte": 4}]},
         {"matches": [valid_match], "total_files": "bad"},
         {"matches": [valid_match], "total_files": True},
         {"matches": [valid_match], "total_matches": "bad"},
@@ -635,6 +729,7 @@ def test_is_invalid_regex_error_recognizes_pcre2_compile_errors(tmp_path: Path) 
     [
         {"file": "a.py", "text": "x", "range": {"start": {"line": "bad"}}},
         {"file": "a.py", "text": "x", "range": {"start": {"line": True}}},
+        {"file": "a.py", "text": "x", "range": {"start": {"line": -1}}},
         {
             "file": "a.py",
             "text": "x",
@@ -649,6 +744,21 @@ def test_is_invalid_regex_error_recognizes_pcre2_compile_errors(tmp_path: Path) 
             "file": "a.py",
             "text": "x",
             "range": {"start": {"line": 0}, "byteOffset": {"start": 0}},
+        },
+        {
+            "file": "a.py",
+            "text": "x",
+            "range": {"start": {"line": 0}, "byteOffset": {"start": -1, "end": 0}},
+        },
+        {
+            "file": "a.py",
+            "text": "x",
+            "range": {"start": {"line": 0}, "byteOffset": {"start": 0, "end": -1}},
+        },
+        {
+            "file": "a.py",
+            "text": "x",
+            "range": {"start": {"line": 0}, "byteOffset": {"start": 5, "end": 4}},
         },
     ],
 )
@@ -669,16 +779,26 @@ def test_ast_wrapper_parse_result_accepts_valid_and_omitted_ranges() -> None:
                 "text": "x",
                 "range": {"start": {"line": 2}, "byteOffset": {"start": 4, "end": 5}},
             },
+            {
+                "file": "c.py",
+                "text": "z",
+                "range": {"start": {"line": 0}, "byteOffset": {"start": 4, "end": 4}},
+            },
             {"file": "b.py", "text": "y"},
         ])
     )
-    assert res.total_matches == 2
+    assert res.total_matches == 3
     assert (res.matches[0].line_number, res.matches[0].start_byte, res.matches[0].end_byte) == (
         3,
         4,
         5,
     )
     assert (res.matches[1].line_number, res.matches[1].start_byte, res.matches[1].end_byte) == (
+        1,
+        4,
+        4,
+    )
+    assert (res.matches[2].line_number, res.matches[2].start_byte, res.matches[2].end_byte) == (
         1,
         None,
         None,
