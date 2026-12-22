@@ -1221,7 +1221,7 @@
   },
   {
     "module": "backends/cpu_backend.py",
-    "lineno": 774,
+    "lineno": 790,
     "enclosing_symbol": "search",
     "handler_index_within_symbol": 0,
     "category": "LOGGED-DEGRADE",
@@ -1231,7 +1231,7 @@
   },
   {
     "module": "backends/cpu_backend.py",
-    "lineno": 978,
+    "lineno": 994,
     "enclosing_symbol": "search",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1241,7 +1241,7 @@
   },
   {
     "module": "backends/cpu_backend.py",
-    "lineno": 1007,
+    "lineno": 1023,
     "enclosing_symbol": "_decode_line",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1251,7 +1251,7 @@
   },
   {
     "module": "backends/cpu_backend.py",
-    "lineno": 1129,
+    "lineno": 1145,
     "enclosing_symbol": "_search_word_line_context_via_rust",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1261,7 +1261,7 @@
   },
   {
     "module": "backends/cpu_backend.py",
-    "lineno": 1303,
+    "lineno": 1319,
     "enclosing_symbol": "_search_ltl",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1361,7 +1361,7 @@
   },
   {
     "module": "backends/rust_backend.py",
-    "lineno": 757,
+    "lineno": 758,
     "enclosing_symbol": "search",
     "handler_index_within_symbol": 0,
     "category": "LOGGED-DEGRADE",
@@ -1371,7 +1371,7 @@
   },
   {
     "module": "backends/rust_backend.py",
-    "lineno": 876,
+    "lineno": 877,
     "enclosing_symbol": "search",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1461,7 +1461,7 @@
   },
   {
     "module": "backends/torch_backend.py",
-    "lineno": 106,
+    "lineno": 108,
     "enclosing_symbol": "is_available",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1471,7 +1471,7 @@
   },
   {
     "module": "backends/torch_backend.py",
-    "lineno": 121,
+    "lineno": 123,
     "enclosing_symbol": "is_available",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1481,7 +1481,7 @@
   },
   {
     "module": "backends/torch_backend.py",
-    "lineno": 125,
+    "lineno": 127,
     "enclosing_symbol": "is_available",
     "handler_index_within_symbol": 2,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1491,7 +1491,7 @@
   },
   {
     "module": "backends/torch_backend.py",
-    "lineno": 230,
+    "lineno": 232,
     "enclosing_symbol": "search",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1501,7 +1501,7 @@
   },
   {
     "module": "backends/torch_backend.py",
-    "lineno": 335,
+    "lineno": 338,
     "enclosing_symbol": "search",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",

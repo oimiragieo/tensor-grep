@@ -64,9 +64,17 @@ _FileSignature = tuple[int, int, int, int, int, str]
 
 
 @contextmanager
-def _open_search_file(path: Path) -> Iterator[BinaryIO]:
-    """Open one regular file without following any path component."""
-    if sys.platform == "win32":
+def _open_search_file(path: Path, *, follow_symlinks: bool = False) -> Iterator[BinaryIO]:
+    """Open one regular file; refuse link components unless ``follow_symlinks`` is True."""
+    if follow_symlinks:
+        descriptor = os.open(
+            path,
+            os.O_RDONLY
+            | getattr(os, "O_BINARY", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0),
+        )
+    elif sys.platform == "win32":
         if _native_open_search_file_handle is None:
             raise OSError("safe search-file opening requires the native extension on Windows")
         import msvcrt
@@ -91,7 +99,9 @@ def _open_search_file(path: Path) -> Iterator[BinaryIO]:
         descriptor = _open_search_file_posix(path)
     try:
         opened = os.fstat(descriptor)
-        if not stat.S_ISREG(opened.st_mode) or getattr(opened, "st_file_attributes", 0) & 0x400:
+        if not stat.S_ISREG(opened.st_mode) or (
+            not follow_symlinks and getattr(opened, "st_file_attributes", 0) & 0x400
+        ):
             raise OSError(f"refusing non-regular search target: {path}")
         with os.fdopen(descriptor, "rb") as stream:
             descriptor = -1
@@ -279,9 +289,13 @@ class CPUBackend(ComputeBackend):
         return bool(config and (config.text or config.binary))
 
     @staticmethod
-    def _is_binary_file(path: Path) -> bool:
+    def _is_binary_file(path: Path, *, follow_symlinks: bool = False) -> bool:
         try:
-            with _open_search_file(path) as file_obj:
+            with (
+                _open_search_file(path, follow_symlinks=True)
+                if follow_symlinks
+                else _open_search_file(path)
+            ) as file_obj:
                 return b"\x00" in file_obj.read(4096)
         except OSError as exc:
             raise BackendExecutionError(
@@ -597,7 +611,9 @@ class CPUBackend(ComputeBackend):
                 routing_worker_count=1,
             )
 
-        if not self._should_search_binary_as_text(config) and self._is_binary_file(path):
+        if not self._should_search_binary_as_text(config) and self._is_binary_file(
+            path, follow_symlinks=follow_symlinks
+        ):
             return SearchResult(
                 matches=[],
                 total_files=0,
@@ -1312,7 +1328,11 @@ class CPUBackend(ComputeBackend):
             ) from exc
 
         lines: list[tuple[int, str]] = []
-        with _open_search_file(path) as file_obj:
+        with (
+            _open_search_file(path, follow_symlinks=True)
+            if follow_symlinks
+            else _open_search_file(path)
+        ) as file_obj:
             for line_idx, line_bytes in enumerate(file_obj, 1):
                 lines.append((line_idx, self._decode_line(line_bytes)))
 

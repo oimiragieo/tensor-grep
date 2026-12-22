@@ -659,9 +659,10 @@ class RustCoreBackend(ComputeBackend):
                         "--max-filesize search could not run through RipgrepBackend "
                         "(unavailable); refusing unchecked fallback."
                     )
-                if native_unsupported is not None:
+                unsupported_reason = native_unsupported or passthrough_unsupported
+                if unsupported_reason is not None:
                     raise BackendExecutionError(
-                        f"RustCoreBackend cannot honour {native_unsupported} and RipgrepBackend "
+                        f"RustCoreBackend cannot honour {unsupported_reason} and RipgrepBackend "
                         "is unavailable; refusing unchecked native fallback."
                     )
                 logger.warning(

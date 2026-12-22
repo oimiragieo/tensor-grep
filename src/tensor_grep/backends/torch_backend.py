@@ -1,8 +1,10 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 from tensor_grep.backends.base import BackendExecutionError, ComputeBackend
+from tensor_grep.backends.cpu_backend import _open_search_file
 from tensor_grep.backends.unicode_fold import ascii_fold_exact, delegate_to_rg
 from tensor_grep.core.case_semantics import effective_ignore_case
 from tensor_grep.core.config import SearchConfig, validate_max_count
@@ -260,26 +262,27 @@ class TorchBackend(ComputeBackend):
                 routing_chunk_plan_mb = list(
                     zip(resolved_device_ids, normalized_chunk_sizes, strict=False)
                 )
-            if not pattern_bytes or cfg.max_count == 0:
-                import os
-
-                os.stat(file_path)
-                return SearchResult(
-                    matches=[],
-                    total_files=0,
-                    total_matches=0,
-                    routing_backend="TorchBackend",
-                    routing_reason=(
-                        "torch_multi_gpu_fanout" if len(devices) > 1 else "torch_single_gpu"
-                    ),
-                    routing_gpu_device_ids=list(resolved_device_ids),
-                    routing_gpu_chunk_plan_mb=routing_chunk_plan_mb,
-                    routing_distributed=len(devices) > 1,
-                    routing_worker_count=len(devices),
-                )
-
-            with open(file_path, encoding="utf-8", errors="replace", newline="") as handle:
-                lines = split_source_lines(handle.read())
+            follow_symlinks = bool(getattr(cfg, "follow", False))
+            with (
+                _open_search_file(Path(file_path), follow_symlinks=True)
+                if follow_symlinks
+                else _open_search_file(Path(file_path))
+            ) as handle:
+                if not pattern_bytes or cfg.max_count == 0:
+                    return SearchResult(
+                        matches=[],
+                        total_files=0,
+                        total_matches=0,
+                        routing_backend="TorchBackend",
+                        routing_reason=(
+                            "torch_multi_gpu_fanout" if len(devices) > 1 else "torch_single_gpu"
+                        ),
+                        routing_gpu_device_ids=list(resolved_device_ids),
+                        routing_gpu_chunk_plan_mb=routing_chunk_plan_mb,
+                        routing_distributed=len(devices) > 1,
+                        routing_worker_count=len(devices),
+                    )
+                lines = split_source_lines(handle.read().decode("utf-8", errors="replace"))
             pattern_len = len(pattern_bytes)
             pattern_tensors = [
                 torch.tensor(list(pattern_bytes), dtype=torch.uint8, device=device)

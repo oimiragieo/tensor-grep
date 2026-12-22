@@ -96,6 +96,56 @@ def test_rust_passthrough_clears_smart_case_when_case_sensitive_or_ignore_case(
     assert kwargs["smart_case"] is True
 
 
+def test_rust_passthrough_unsupported_flag_fails_closed_when_rg_unavailable(
+    tmp_path: Path,
+) -> None:
+    sample = tmp_path / "sample.txt"
+    sample.write_text("hello\n", encoding="utf-8")
+
+    backend = RustCoreBackend()
+    fake_inner = MagicMock()
+    backend.inner = fake_inner
+    cfg = SearchConfig(no_ignore_vcs=True, no_hidden=True)
+
+    with (
+        patch.object(backend, "_is_binary_file", return_value=False),
+        patch("tensor_grep.backends.cpu_backend._verify_no_link_ancestry"),
+        patch(
+            "tensor_grep.backends.ripgrep_backend.RipgrepBackend.is_available", return_value=False
+        ),
+        pytest.raises(BackendExecutionError, match="--no-hidden"),
+    ):
+        backend.search(str(sample), "hello", cfg)
+    fake_inner.execute_ripgrep.assert_not_called()
+    fake_inner.search_nofollow.assert_not_called()
+
+    # Positive control: when RipgrepBackend is available, it delegates and discloses why.
+    from tensor_grep.core.result import SearchResult
+
+    delegated = SearchResult(
+        matches=[],
+        total_files=0,
+        total_matches=0,
+        routing_backend="RipgrepBackend",
+        routing_reason="ripgrep",
+        routing_distributed=False,
+        routing_worker_count=1,
+    )
+    with (
+        patch.object(backend, "_is_binary_file", return_value=False),
+        patch("tensor_grep.backends.cpu_backend._verify_no_link_ancestry"),
+        patch(
+            "tensor_grep.backends.ripgrep_backend.RipgrepBackend.is_available", return_value=True
+        ),
+        patch(
+            "tensor_grep.backends.ripgrep_backend.RipgrepBackend.search", return_value=delegated
+        ) as mock_rg,
+    ):
+        res = backend.search(str(sample), "hello", cfg)
+    mock_rg.assert_called_once()
+    assert res.fallback_reason is not None and "--no-hidden" in res.fallback_reason
+
+
 # ---------------------------------------------------------------------------
 # Finding 2: AstGrepWrapperBackend multiline YAML encoding
 # ---------------------------------------------------------------------------
@@ -520,13 +570,81 @@ def test_cpu_search_ltl_wraps_re_error_and_passes_follow_symlinks(tmp_path: Path
         ) as mock_match,
         patch(
             "tensor_grep.backends.cpu_backend._open_search_file",
-            side_effect=lambda p: open(p, "rb"),
+            side_effect=lambda p, **_: open(p, "rb"),
         ),
     ):
         backend._search_ltl(sample, "start -> eventually end", SearchConfig(ltl=True, follow=True))
         assert mock_match.call_count == 2
         for call in mock_match.call_args_list:
             assert call.kwargs.get("follow_symlinks") is True
+
+
+def test_cpu_ltl_follow_reads_symlink_target_and_default_refuses_symlink(tmp_path: Path) -> None:
+    import errno
+
+    target = tmp_path / "target.log"
+    target.write_text("start\nmiddle\nend\n", encoding="utf-8", newline="\n")
+    link = tmp_path / "link.log"
+    try:
+        link.symlink_to(target)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314 or exc.errno == errno.EPERM:
+            pytest.skip(f"symlink creation not permitted: {exc}")
+        raise
+
+    backend = CPUBackend()
+    with pytest.raises(BackendExecutionError, match="symbolic link"):
+        backend.search(str(link), "start -> eventually end", SearchConfig(ltl=True, follow=False))
+
+    res = backend.search(str(link), "start -> eventually end", SearchConfig(ltl=True, follow=True))
+    assert res.total_matches == 2
+    assert [(m.line_number, m.text) for m in res.matches] == [(1, "start"), (3, "end")]
+    assert res.routing_reason == "cpu_ltl_python"
+
+
+def test_cpu_ltl_follow_reads_through_junction_and_default_refuses(tmp_path: Path) -> None:
+    if sys.platform != "win32":
+        pytest.skip("Windows directory junction test")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    target = outside / "app.log"
+    target.write_text("start\nmiddle\nend\n", encoding="utf-8", newline="\n")
+    junction = tmp_path / "junction"
+    proc = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(junction), str(outside)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        pytest.skip(f"junction creation unavailable: {proc.stderr}")
+
+    from tensor_grep.backends.cpu_backend import _open_search_file
+
+    linked_file = junction / target.name
+    backend = CPUBackend()
+    # Default no-follow refuses parent junctions in both _open_search_file and _search_ltl.
+    with pytest.raises(OSError):
+        with _open_search_file(linked_file):
+            pytest.fail("_open_search_file must refuse parent junctions by default")
+    with pytest.raises(BackendExecutionError):
+        backend._search_ltl(
+            linked_file, "start -> eventually end", SearchConfig(ltl=True, follow=False)
+        )
+
+    # Note: rust_core's resolve_explicit_search_root only canonicalizes explicit leaf links,
+    # so isolate _search_ltl's Python line-read path here without mocking _open_search_file.
+    with patch.object(
+        backend, "_rust_match_set", side_effect=[[(1, "start")], [(3, "end")]]
+    ) as mock_match:
+        res = backend._search_ltl(
+            linked_file, "start -> eventually end", SearchConfig(ltl=True, follow=True)
+        )
+    assert mock_match.call_count == 2
+    assert all(call.kwargs.get("follow_symlinks") is True for call in mock_match.call_args_list)
+    assert res.total_matches == 2
+    assert [(m.line_number, m.text) for m in res.matches] == [(1, "start"), (3, "end")]
+    assert res.routing_reason == "cpu_ltl_python"
 
 
 # ---------------------------------------------------------------------------
@@ -552,6 +670,60 @@ def test_checkpoint_directory_rejects_backslash_on_windows_and_allows_colon_on_p
             mock_create.assert_called_once_with(tmp_path / "snap" / "a:b")
     finally:
         owner.close()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows handle-bound metadata path")
+def test_checkpoint_windows_copy_uses_handle_metadata_not_path_chmod_or_utime(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    snap = tmp_path / "snap"
+    snap.mkdir()
+    ro_src = root / "readonly.txt"
+    ro_src.write_bytes(b"readonly payload\n")
+    rw_src = root / "writable.txt"
+    rw_src.write_bytes(b"writable payload\n")
+    atime_s = 1_700_000_000
+    mtime_s = 1_700_000_100
+    os.utime(ro_src, (atime_s, mtime_s))
+    os.utime(rw_src, (atime_s, mtime_s))
+    os.chmod(ro_src, 0o444)
+
+    owner = CheckpointDirectoryOwner(root)
+    dest_ro = snap / "readonly.txt"
+    dest_rw = snap / "writable.txt"
+    try:
+        owner.open_existing(snap)
+        owner.set_snapshot_byte_limits(1024, 4096)
+        with (
+            patch(
+                "tensor_grep.io.checkpoint_directory.os.chmod",
+                side_effect=AssertionError("path-based os.chmod must not be called"),
+            ),
+            patch(
+                "tensor_grep.io.checkpoint_directory.os.utime",
+                side_effect=AssertionError("path-based os.utime must not be called"),
+            ),
+        ):
+            owner.copy_snapshot_file(root, snap, "readonly.txt")
+            owner.copy_snapshot_file(root, snap, "writable.txt")
+        # Inspect timestamps before read_bytes(), which updates NTFS st_atime.
+        ro_stat = dest_ro.lstat()
+        rw_stat = dest_rw.lstat()
+        assert getattr(ro_stat, "st_file_attributes", 0) & 0x1
+        assert int(ro_stat.st_mtime) == mtime_s
+        assert int(ro_stat.st_atime) == atime_s
+        assert not (getattr(rw_stat, "st_file_attributes", 0) & 0x1)
+        assert int(rw_stat.st_mtime) == mtime_s
+        assert int(rw_stat.st_atime) == atime_s
+        assert dest_ro.read_bytes() == b"readonly payload\n"
+        assert dest_rw.read_bytes() == b"writable payload\n"
+    finally:
+        owner.close()
+        for path in (ro_src, dest_ro):
+            if path.exists():
+                os.chmod(path, 0o666)
 
 
 # ---------------------------------------------------------------------------
@@ -611,3 +783,107 @@ def test_torch_backend_max_count_zero_returns_before_opening_file(tmp_path: Path
         res = backend.search(str(sample), "hello", SearchConfig(max_count=0))
         assert res.total_matches == 0
         assert res.matches == []
+
+
+def test_torch_backend_enforces_follow_policy_for_reparse_and_symlink(tmp_path: Path) -> None:
+    import errno
+
+    class _FakeScalar:
+        def __init__(self, value: bool) -> None:
+            self._value = value
+
+        def item(self) -> bool:
+            return self._value
+
+    class _FakeAny:
+        def __init__(self, values: list[bool]) -> None:
+            self._values = values
+
+        def any(self) -> _FakeScalar:
+            return _FakeScalar(any(self._values))
+
+    class _FakeCompare:
+        def __init__(self, windows: list[list[int]], pattern: list[int]) -> None:
+            self._windows = windows
+            self._pattern = pattern
+
+        def all(self, dim: int = 1) -> _FakeAny:
+            return _FakeAny([w == self._pattern for w in self._windows])
+
+    class _FakeWindows:
+        def __init__(self, windows: list[list[int]]) -> None:
+            self._windows = windows
+
+        def __eq__(self, other: object) -> _FakeCompare:
+            return _FakeCompare(self._windows, other.data)  # type: ignore[attr-defined]
+
+    class _FakeTensor:
+        def __init__(self, data: list[int]) -> None:
+            self.data = data
+
+        def unfold(self, dim: int, size: int, step: int) -> _FakeWindows:
+            return _FakeWindows([
+                self.data[i : i + size] for i in range(0, max(len(self.data) - size + 1, 0), step)
+            ])
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.uint8 = "uint8"  # type: ignore[attr-defined]
+    fake_torch.device = lambda s: s  # type: ignore[attr-defined]
+    fake_torch.tensor = lambda values, dtype=None, device=None: _FakeTensor(list(values))  # type: ignore[attr-defined]
+
+    backend = TorchBackend(device_ids=[0])
+
+    linked_targets: list[Path] = []
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    real_file = outside / "target.txt"
+    real_file.write_text("hello world\n", encoding="utf-8", newline="\n")
+
+    file_link = tmp_path / "link.txt"
+    try:
+        file_link.symlink_to(real_file)
+        linked_targets.append(file_link)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314 and exc.errno != errno.EPERM:
+            raise
+
+    if sys.platform == "win32":
+        junction = tmp_path / "junction"
+        proc = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(junction), str(outside)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            linked_targets.append(junction / real_file.name)
+
+    if not linked_targets:
+        pytest.skip("neither file symlink nor directory junction available")
+
+    with (
+        patch.dict(sys.modules, {"torch": fake_torch}),
+        patch.object(backend, "is_available", return_value=True),
+    ):
+        for candidate in linked_targets:
+            for cfg in (
+                SearchConfig(fixed_strings=True, max_count=0, follow=False),
+                SearchConfig(fixed_strings=True, max_count=None, follow=False),
+            ):
+                with pytest.raises(BackendExecutionError, match="TorchBackend compute failed"):
+                    backend.search(str(candidate), "hello", cfg)
+            with pytest.raises(BackendExecutionError, match="TorchBackend compute failed"):
+                backend.search(str(candidate), "", SearchConfig(fixed_strings=True, follow=False))
+
+            res_zero = backend.search(
+                str(candidate), "hello", SearchConfig(fixed_strings=True, max_count=0, follow=True)
+            )
+            assert res_zero.total_matches == 0
+
+            res_hit = backend.search(
+                str(candidate),
+                "hello",
+                SearchConfig(fixed_strings=True, max_count=None, follow=True),
+            )
+            assert res_hit.total_matches == 1
+            assert res_hit.matches[0].text == "hello world"
