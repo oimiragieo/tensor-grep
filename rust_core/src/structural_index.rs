@@ -766,6 +766,12 @@ pub fn filter_candidates_with_stats(
     let mut cache_hits = 0usize;
 
     for item in keyed_stats {
+        // JSX syntax in `.tsx` files is parsed with the TSX grammar rather than `TypeScript`;
+        // fail open even when a warmed cache holds an older signature for the file.
+        if crate::backend_ast::ast_language_for_file(lang, &files[item.idx]) != lang {
+            file_bits[item.idx] = u64::MAX;
+            continue;
+        }
         if let Some((mtime_ns, change_time_ns, size)) = item.stat {
             if change_time_ns != 0 {
                 if let Some(entry) = cache.entries.get(&(tag, item.rel_key.clone())) {
@@ -1187,5 +1193,53 @@ mod tests {
         );
         assert_eq!(survivors, vec![py_file]);
         assert_eq!(stats.cache_misses, 1);
+    }
+
+    #[test]
+    fn swhforest_cache_fails_open_for_tsx_with_warmed_stale_signature() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path();
+        fs::create_dir_all(repo.join(".git")).unwrap();
+
+        let tsx_file = repo.join("component.tsx");
+        fs::write(&tsx_file, "export const H = () => (<b>{foo(2)}</b>);\n").unwrap();
+
+        let (repo_root, canonical_scope, cache_path) = resolve_swhforest_cache_path(repo);
+        let key = machine_mac_key(&repo_root).unwrap();
+        let (mtime_ns, change_time_ns, size) = file_stat_metadata(&tsx_file).unwrap();
+        let rel_key = normalize_entry_key(&tsx_file, &canonical_scope);
+        let tag = lang_tag(SupportLang::TypeScript);
+
+        let mut cache = SwhForestCache::default();
+        cache.entries.insert(
+            (tag, rel_key),
+            CachedFileEntry {
+                mtime_ns,
+                change_time_ns,
+                size,
+                bits: 0,
+            },
+        );
+        save_confined_cache(
+            &repo_root,
+            cache_path.file_name().unwrap(),
+            &mut cache,
+            &key,
+        )
+        .unwrap();
+
+        let pat = Pattern::try_new("foo($A)", SupportLang::TypeScript).unwrap();
+        let q_bits = extract_pattern_query_bits(&pat, SupportLang::TypeScript, false);
+        assert_ne!(q_bits, 0);
+
+        let (survivors, stats) = filter_candidates_with_stats(
+            repo,
+            SupportLang::TypeScript,
+            std::slice::from_ref(&tsx_file),
+            q_bits,
+        );
+        assert_eq!(survivors, vec![tsx_file]);
+        assert_eq!(stats.pruned_files, 0);
+        assert_eq!(stats.cache_hits, 0);
     }
 }

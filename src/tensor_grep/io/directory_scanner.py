@@ -678,6 +678,20 @@ class DirectoryScanner:
                 )
                 rel = rel_path.as_posix()
             except ValueError:
+                # Path is outside spec_dir (e.g. explicit --ignore-file anchored to cwd while
+                # searching a sibling directory): evaluate only unrooted patterns against the
+                # basename so cwd-rooted patterns like `/keep.txt` never re-anchor to base_path.
+                if not path.name:
+                    continue
+                rel = f"{path.name}/" if is_dir else path.name
+                for pat in spec.patterns:
+                    pat_regex = getattr(pat, "regex", None)
+                    if pat.include is None or pat_regex is None:
+                        continue
+                    if not pat_regex.pattern.startswith("^(?:.+/)?"):
+                        continue
+                    if pat_regex.match(rel) is not None:
+                        decision = pat.include
                 continue
             if not rel or rel == ".":
                 continue
@@ -797,13 +811,7 @@ class DirectoryScanner:
 
         # Nested-ignore support: cache each directory's ignore specs as os.walk descends, then
         # test paths against the full ancestor chain so nested ignore files are honored too.
-        explicit_anchor = base_path
-        if cwd is not None:
-            try:
-                Path(os.path.abspath(base_path)).relative_to(Path(os.path.abspath(cwd)))
-                explicit_anchor = cwd
-            except ValueError:
-                explicit_anchor = base_path
+        explicit_anchor = cwd if cwd is not None else base_path
         explicit_ignore_specs = self._load_explicit_ignore_specs(explicit_anchor)
         dir_specs: dict[Path, list[tuple[int, GitIgnoreSpec]]] = {
             base_path: self._load_ignore_spec(base_path, is_root=False)

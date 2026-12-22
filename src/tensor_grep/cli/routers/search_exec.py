@@ -678,15 +678,15 @@ def _execute_search_command(
                     os.unlink(stdin_patterns_tmp_path)
                 except OSError:
                     pass
-            all_results.matches.extend(result.matches)
-            for matched_path in result.matched_file_paths:
-                _record_matched_file(matched_path)
-            _merge_count_metadata(result)
-            all_results.total_matches += result.total_matches
-            all_results.total_files += result.total_files
-            for match in result.matches:
-                _record_matched_file(match.file)
-            _merge_runtime_routing(result)
+        all_results.matches.extend(result.matches)
+        for matched_path in result.matched_file_paths:
+            _record_matched_file(matched_path)
+        _merge_count_metadata(result)
+        all_results.total_matches += result.total_matches
+        all_results.total_files += result.total_files
+        for match in result.matches:
+            _record_matched_file(match.file)
+        _merge_runtime_routing(result)
         if files_without_match and not files_with_matches:
             _merge_scanner_incompleteness()
     else:

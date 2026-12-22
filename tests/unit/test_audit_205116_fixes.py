@@ -5,10 +5,12 @@ from pathlib import Path
 
 from typer.testing import CliRunner
 
+from tensor_grep.backends.ripgrep_backend import RipgrepBackend
 from tensor_grep.backends.rust_backend import _native_unsupported_reason
 from tensor_grep.cli.agent_installer import _update_toml_codex
 from tensor_grep.cli.main import app
 from tensor_grep.core.config import SearchConfig
+from tensor_grep.core.pipeline import BackendExecutionError
 from tensor_grep.io.directory_scanner import DirectoryScanner
 
 
@@ -99,3 +101,51 @@ def test_update_toml_codex_handles_utf8_bom(tmp_path: Path) -> None:
     text = config.read_text(encoding="utf-8")
     assert 'model = "gpt-5"' in text
     assert "[mcp_servers.tensor_grep]" in text
+
+
+def test_stdin_pattern_file_cleans_up_and_preserves_backend_error(
+    tmp_path: Path, monkeypatch
+) -> None:
+    target = tmp_path / "haystack.txt"
+    target.write_text("alpha\n", encoding="utf-8", newline="\n")
+    patterns = "\n".join(f"pattern_{i:06d}" for i in range(6000)) + "\n"
+    captured_tmp_paths: list[Path] = []
+
+    def _fail_search(self, paths, pattern, config=None):
+        assert config is not None and config.file_patterns
+        tmp_pat_path = Path(config.file_patterns[0])
+        assert tmp_pat_path.exists()
+        captured_tmp_paths.append(tmp_pat_path)
+        raise BackendExecutionError("ripgrep boom")
+
+    monkeypatch.setattr(RipgrepBackend, "search", _fail_search)
+
+    runner = CliRunner()
+    result = runner.invoke(app, ["search", "--json", "-f", "-", str(tmp_path)], input=patterns)
+    assert result.exit_code != 0
+    assert len(captured_tmp_paths) == 1
+    assert not captured_tmp_paths[0].exists()
+    assert not isinstance(result.exception, UnboundLocalError)
+    assert "UnboundLocalError" not in result.output
+    assert "ripgrep boom" in result.output
+
+
+def test_scanner_ignore_file_outside_cwd_skips_rooted_pattern_but_applies_unrooted(
+    tmp_path: Path, monkeypatch
+) -> None:
+    cwd_dir = tmp_path / "cwd"
+    sibling_dir = tmp_path / "sibling"
+    cwd_dir.mkdir()
+    sibling_dir.mkdir()
+    monkeypatch.chdir(cwd_dir)
+
+    (sibling_dir / "keep.txt").write_text("needle\n", encoding="utf-8")
+    (sibling_dir / "drop.log").write_text("needle\n", encoding="utf-8")
+    ig = cwd_dir / "cwd.ignore"
+    ig.write_text("/keep.txt\n*.log\n", encoding="utf-8")
+
+    files = sorted(
+        Path(p).name
+        for p in DirectoryScanner(SearchConfig(ignore_file=[str(ig)])).walk(str(sibling_dir))
+    )
+    assert files == ["keep.txt"]
