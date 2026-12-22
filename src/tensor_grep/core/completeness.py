@@ -159,15 +159,20 @@ def from_legacy_envelope(envelope: dict[str, Any]) -> CompletenessEvidence:
         # exactly, unlike Cause.UNKNOWN which round-trips to the literal string "unknown" --
         # collapsing this case into UNKNOWN would fabricate a cause the source never gave.
         known_cause: Cause | None = Cause.NONE
-    else:
+        unknown_text: str | None = None
+    elif isinstance(raw_cause, str):
         known_cause = _LEGACY_STRING_TO_CAUSE.get(raw_cause)
+        unknown_text = raw_cause if known_cause is None else None
+    else:
+        known_cause = None
+        unknown_text = str(raw_cause)
     cause = known_cause if known_cause is not None else Cause.UNKNOWN
     remediable = bool(envelope.get("budget_remediable", False))
     return CompletenessEvidence(
         scan_state=ScanState.INCOMPLETE,
         cause=cause,
         retry_kind=RetryKind.BUDGET_REMEDIABLE if remediable else RetryKind.NOT_REMEDIABLE,
-        unknown_cause_text=raw_cause if known_cause is None and raw_cause else None,
+        unknown_cause_text=unknown_text,
     )
 
 

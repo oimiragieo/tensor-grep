@@ -22,6 +22,7 @@ import hashlib
 import json
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 from tensor_grep.core.retrieval_bm25 import Bm25Index
@@ -129,7 +130,6 @@ def build_and_save(
     ]
     chunks_payload = json.dumps(chunk_records).encode("utf-8")
     chunks_sha256 = hashlib.sha256(chunks_payload).hexdigest()
-    (index_dir / _CHUNKS_NAME).write_bytes(chunks_payload)
     meta = {
         "fingerprint": after_fingerprint,
         "chunks_sha256": chunks_sha256,
@@ -139,8 +139,28 @@ def build_and_save(
         "chunker_mode": current_chunker_mode(),
         "files": sorted(file_paths),
     }
-    (index_dir / _META_NAME).write_text(json.dumps(meta), encoding="utf-8")
+    meta_payload = json.dumps(meta).encode("utf-8")
+    _atomic_write_bytes(index_dir / _CHUNKS_NAME, chunks_payload)
+    _atomic_write_bytes(index_dir / _META_NAME, meta_payload)
     return index
+
+
+def _atomic_write_bytes(target: Path, payload: bytes) -> None:
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+            tmp.write(payload)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
 
 
 def load_or_warn(index_dir: Path) -> Bm25Index | None:
@@ -154,7 +174,22 @@ def load_or_warn(index_dir: Path) -> Bm25Index | None:
         )
         return None
 
-    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError, TypeError):
+        print(
+            f"tg: semantic index metadata at {index_dir} is unreadable or corrupt; "
+            "falling back to in-memory ranking.",
+            file=sys.stderr,
+        )
+        return None
+    if not isinstance(meta, dict):
+        print(
+            f"tg: semantic index metadata at {index_dir} has invalid shape; "
+            "falling back to in-memory ranking.",
+            file=sys.stderr,
+        )
+        return None
 
     if meta.get("version") != INDEX_VERSION:
         print(
@@ -176,7 +211,15 @@ def load_or_warn(index_dir: Path) -> Bm25Index | None:
         )
         return None
 
-    current = compute_fingerprint(list(meta.get("files", [])))
+    raw_files = meta.get("files", [])
+    if not isinstance(raw_files, list) or not all(isinstance(p, str) for p in raw_files):
+        print(
+            f"tg: semantic index metadata at {index_dir} has invalid files list; "
+            "falling back to in-memory ranking.",
+            file=sys.stderr,
+        )
+        return None
+    current = compute_fingerprint(raw_files)
     if current != meta.get("fingerprint"):
         print(
             f"tg: semantic index at {index_dir} is stale (files changed since indexing); "
@@ -185,7 +228,15 @@ def load_or_warn(index_dir: Path) -> Bm25Index | None:
         )
         return None
 
-    chunks_bytes = chunks_path.read_bytes()
+    try:
+        chunks_bytes = chunks_path.read_bytes()
+    except OSError:
+        print(
+            f"tg: semantic index chunks at {index_dir} are unreadable; "
+            "falling back to in-memory ranking.",
+            file=sys.stderr,
+        )
+        return None
     expected_sha256 = meta.get("chunks_sha256")
     actual_sha256 = hashlib.sha256(chunks_bytes).hexdigest()
     if not isinstance(expected_sha256, str) or actual_sha256 != expected_sha256:
@@ -196,14 +247,24 @@ def load_or_warn(index_dir: Path) -> Bm25Index | None:
         )
         return None
 
-    chunk_records = json.loads(chunks_bytes.decode("utf-8"))
-    chunks = [
-        Chunk(
-            file_path=r["file_path"],
-            start_line=r["start_line"],
-            end_line=r["end_line"],
-            text=r["text"],
+    try:
+        chunk_records = json.loads(chunks_bytes.decode("utf-8"))
+        if not isinstance(chunk_records, list):
+            raise ValueError("chunks payload must be a list")
+        chunks = [
+            Chunk(
+                file_path=r["file_path"],
+                start_line=r["start_line"],
+                end_line=r["end_line"],
+                text=r["text"],
+            )
+            for r in chunk_records
+        ]
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, KeyError, TypeError):
+        print(
+            f"tg: semantic index chunks at {index_dir} are corrupt; "
+            "falling back to in-memory ranking.",
+            file=sys.stderr,
         )
-        for r in chunk_records
-    ]
+        return None
     return Bm25Index(chunks)

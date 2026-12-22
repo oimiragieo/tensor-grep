@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import getpass
 import json
+import math
 import os as os
 import secrets
 import socket
@@ -1230,7 +1231,7 @@ def _daemon_response_timeout() -> float:
         value = float(raw)
     except (TypeError, ValueError):
         return _DAEMON_RESPONSE_TIMEOUT_SECONDS
-    return value if value > 0 else _DAEMON_RESPONSE_TIMEOUT_SECONDS
+    return value if math.isfinite(value) and value > 0 else _DAEMON_RESPONSE_TIMEOUT_SECONDS
 
 
 def request_session_daemon(path: str, request: dict[str, Any]) -> dict[str, Any]:

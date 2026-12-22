@@ -782,9 +782,9 @@ def _legacy_index_lock(
                                 lock_path.unlink()
                             else:
                                 os.unlink(lock_path.name, dir_fd=parent_fd)
+                            continue
                         except OSError:
                             pass
-                        continue
                 except OSError:
                     pass
             except PermissionError:

@@ -756,7 +756,9 @@ def rank_chunks(
         if not _LATE_RERANK_IN_FLIGHT.acquire(blocking=False):
             late_fallback_reason = "late rerank unavailable: another rerank is in progress"
             sys.stderr.write(f"tg: {late_fallback_reason}\n")
-            reasons = [reason for reason in (symbol_reason, late_fallback_reason) if reason]
+            reasons = [
+                reason for reason in (symbol_reason, hybrid_reason, late_fallback_reason) if reason
+            ]
             return fused_order, "; ".join(reasons) or None
         try:
             worker.start()

@@ -192,7 +192,7 @@ def _doctor_lsp_probe_timeout_seconds() -> float:
             parsed_timeout = float(raw_timeout)
         except ValueError:
             parsed_timeout = 0.0
-        if parsed_timeout > 0:
+        if math.isfinite(parsed_timeout) and parsed_timeout > 0:
             return parsed_timeout
     if sys.platform.startswith("win"):
         return _self._DOCTOR_LSP_WINDOWS_PROBE_TIMEOUT_SECONDS
@@ -1410,8 +1410,11 @@ def _doctor_ast_cache_status(root_path: str, config_path: str) -> dict[str, Any]
     root = Path(root_path).resolve()
     cache_file = root / ".tg_cache" / "ast" / ast_cache_filename(config_path, root=root)
     status: dict[str, Any] = {"exists": False}
-    if cache_file.exists():
+    try:
         stat = cache_file.lstat()
+    except FileNotFoundError:
+        stat = None
+    if stat is not None:
         status["exists"] = True
         status["size_bytes"] = stat.st_size
         status["mtime"] = stat.st_mtime

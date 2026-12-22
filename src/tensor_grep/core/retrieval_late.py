@@ -52,6 +52,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import shutil
 import sys
@@ -422,7 +423,13 @@ def _download_bounded(url: str, *, max_bytes: int, timeout_s: float) -> bytes:
     cap, or the wall-clock deadline). The caller (:func:`fetch_late_model`) wraps ALL of this
     uniformly into :class:`~tensor_grep.backends.base.BackendExecutionError`.
     """
-    deadline_s = float(os.environ.get("TG_RERANK_FETCH_DEADLINE_S", "300"))
+    raw_deadline = os.environ.get("TG_RERANK_FETCH_DEADLINE_S", "300")
+    try:
+        deadline_s = float(raw_deadline)
+    except (TypeError, ValueError):
+        deadline_s = 300.0
+    if not (math.isfinite(deadline_s) and deadline_s > 0):
+        deadline_s = 300.0
     start = time.monotonic()
     request = urllib.request.Request(url, headers={"User-Agent": "tensor-grep-rerank-fetch"})
     with urllib.request.urlopen(request, timeout=timeout_s) as resp:

@@ -1021,7 +1021,10 @@ def _scopes_from_index_paths(index_paths: set[Path]) -> list[CheckpointScopeResu
         if root in seen_roots:
             continue
         seen_roots.add(root)
-        records = _load_index(root)
+        try:
+            records = _load_index(root)
+        except (OSError, json.JSONDecodeError, ValueError):
+            continue
         if not records:
             continue
         mode = records[0].mode if records else "filesystem-snapshot"
@@ -1406,18 +1409,23 @@ def undo_checkpoint(
             rollback_interruptions: list[BaseException] = []
             phase_interruption: BaseException | None = None
             while True:
+                rollback_failures: list[Path] = []
                 try:
-                    rollback_failures = rollback_overwrites(
-                        root, committed_overwrites, interruptions=rollback_interruptions
-                    )
-                    rollback_failures.extend(
-                        rollback_removes(
-                            root,
-                            committed_removes,
-                            restored_removes,
-                            interruptions=rollback_interruptions,
+                    try:
+                        rollback_failures.extend(
+                            rollback_overwrites(
+                                root, committed_overwrites, interruptions=rollback_interruptions
+                            )
                         )
-                    )
+                    finally:
+                        rollback_failures.extend(
+                            rollback_removes(
+                                root,
+                                committed_removes,
+                                restored_removes,
+                                interruptions=rollback_interruptions,
+                            )
+                        )
                     break
                 except (KeyboardInterrupt, SystemExit) as interruption:
                     if phase_interruption is None:
@@ -1469,8 +1477,11 @@ def undo_checkpoint(
                 relative.as_posix(), scoped_paths
             ):
                 continue
-            if not any(directory.iterdir()):
-                directory.rmdir()
+            try:
+                if not any(directory.iterdir()):
+                    directory.rmdir()
+            except OSError:
+                pass
 
     _refresh_bounded_discovery_caches_for_root(root)
 
