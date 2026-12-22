@@ -1,4 +1,6 @@
-use crate::backend_ast::{file_matches_language, resolve_language, AstBackend};
+use crate::backend_ast::{
+    ast_language_for_file, file_matches_language, resolve_language, AstBackend,
+};
 use crate::backend_ast_workflow::{AstWorkflowOrchestrator, ProjectDataV6};
 use anyhow::Result;
 use ast_grep_core::tree_sitter::LanguageExt;
@@ -442,7 +444,8 @@ fn find_references(
         }
 
         let source = fs::read_to_string(file_path)?;
-        let ast = language.ast_grep(&source);
+        let file_lang = ast_language_for_file(language, file_path);
+        let ast = file_lang.ast_grep(&source);
         let root = ast.root();
 
         for matched in root.find_all(pattern) {

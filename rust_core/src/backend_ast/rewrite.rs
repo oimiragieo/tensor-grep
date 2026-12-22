@@ -587,12 +587,14 @@ pub(super) fn compile_batch_rewrites_by_lang(
         if compiled_pattern.has_error() {
             anyhow::bail!("Invalid pattern: parse error");
         }
+        let tsx_pattern = compile_tsx_pattern_if_applicable(&rewrite.pattern, language);
         compiled_by_lang
             .entry(rewrite.lang.clone())
             .or_default()
             .push(CompiledBatchRewrite {
                 replacement: rewrite.replacement.clone(),
                 pattern: compiled_pattern,
+                tsx_pattern,
             });
     }
 

@@ -42,8 +42,10 @@ pub(super) fn compile_ast_pattern(
     if compiled_pattern.has_error() && fallback.is_none() {
         anyhow::bail!("Invalid pattern: parse error");
     }
+    let tsx_pattern = compile_tsx_pattern_if_applicable(pattern, language);
     Ok(CompiledAstPattern {
         pattern: compiled_pattern,
+        tsx_pattern,
         rust_function_signature_fallback: fallback,
     })
 }

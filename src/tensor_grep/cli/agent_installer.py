@@ -468,7 +468,7 @@ def _strip_toml_tensor_grep_sections(content: str) -> str:
 def _update_toml_codex(path: Path, add_entry: bool = True, *, home_dir: Path | None = None) -> bool:
     import tomllib
 
-    content = path.read_text(encoding="utf-8") if path.exists() else ""
+    content = path.read_text(encoding="utf-8-sig") if path.exists() else ""
     stripped = _strip_toml_tensor_grep_sections(content).strip()
     tg_cmd_toml = json.dumps(_resolve_tg_command(home_dir), ensure_ascii=False)
     if add_entry:
@@ -535,7 +535,7 @@ def _update_toml_codex(path: Path, add_entry: bool = True, *, home_dir: Path | N
 
 
 def _update_markdown_guidance(path: Path, add_entry: bool = True) -> bool:
-    content = path.read_text(encoding="utf-8") if path.exists() else ""
+    content = path.read_text(encoding="utf-8-sig") if path.exists() else ""
     pattern = re.compile(
         re.escape(START_SENTINEL) + r"[\s\S]*?" + re.escape(END_SENTINEL),
         re.MULTILINE,
