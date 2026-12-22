@@ -690,9 +690,15 @@ def _rebuild_index_from_checkpoint_metadata(root: Path) -> Path | None:
             continue
         try:
             payload = json.loads(metadata_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-            continue
-        if not isinstance(payload, dict) or payload.get("active", True) is False:
+            if not isinstance(payload, dict) or payload.get("active", True) is False:
+                continue
+            raw_version = payload.get("version")
+            raw_file_count = payload.get("file_count")
+            if isinstance(raw_version, bool) or isinstance(raw_file_count, bool):
+                continue
+            version = _CHECKPOINT_VERSION if raw_version is None else int(raw_version)
+            file_count = 0 if raw_file_count is None else int(raw_file_count)
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError, ValueError, TypeError):
             continue
         checkpoint_id = str(payload.get("checkpoint_id") or metadata_path.parent.name)
         created_at = str(payload.get("created_at") or "")
@@ -700,12 +706,12 @@ def _rebuild_index_from_checkpoint_metadata(root: Path) -> Path | None:
             continue
         records.append(
             CheckpointRecord(
-                version=int(payload.get("version") or _CHECKPOINT_VERSION),
+                version=version,
                 checkpoint_id=checkpoint_id,
                 mode=str(payload.get("mode") or "filesystem-snapshot"),
                 root=str(Path(str(payload.get("root") or root)).expanduser().resolve()),
                 created_at=created_at,
-                file_count=int(payload.get("file_count") or 0),
+                file_count=file_count,
                 label=checkpoint_labels.stored_checkpoint_label(payload.get("label")),
             )
         )
@@ -1162,12 +1168,7 @@ def _paths_modified_since_checkpoint(
             if target.is_file() and target.stat().st_mtime > threshold:
                 diverged.append(rel_path)
         except OSError:
-            # RECORDED, not skipped. The first cut of this used a bare `continue`, and the
-            # silent-loss census ratchet caught it (checkpoint_store.py 6 -> 7): a file whose
-            # mtime could not be read is a file this function CANNOT say anything about, and
-            # dropping it produces the same output as "checked it, it was fine". That is the
-            # exact confusion #292 exists to remove, so the unreadable ones are carried out
-            # separately and disclosed rather than folded into silence.
+            # Record unreadable files so missing mtime evidence is disclosed instead of dropped.
             unchecked.append(rel_path)
     return sorted(diverged), sorted(unchecked)
 
@@ -1184,6 +1185,8 @@ def undo_checkpoint(
     metadata_path = _existing_metadata_path(root, checkpoint_id)
 
     metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    if not isinstance(metadata, dict) or not isinstance(metadata.get("entries"), dict):
+        raise CheckpointCorruptError(f"checkpoint metadata is malformed: {metadata_path}")
     recorded_mode = metadata.get("mode")
     if recorded_mode is not None and recorded_mode != mode:
         raise CheckpointCorruptError(
@@ -1198,16 +1201,8 @@ def undo_checkpoint(
 
     # --- PRE-FLIGHT PHASE (read-only; abort before touching any working-tree file) ---
 
-    # 1. Validate every metadata entry stays inside the checkpoint root (S1) AND that its
-    #    snapshot SOURCE stays inside the snapshot dir (audit H3). Target containment alone
-    #    left the source composition (`snapshot_dir / rel_path`) unguarded: shutil.copy2(...,
-    #    follow_symlinks=False) only refuses a symlink at the FINAL path component, so a
-    #    snapshot tree with a symlinked (or, on Windows, junctioned) ANCESTOR directory --
-    #    e.g. `snapshot/subdir` pointing outside the snapshot -- is transparently traversed by
-    #    the OS, reading host-file content through the link and copying it into a confined
-    #    working-tree target (arbitrary-file-read-into-working-tree). Reuse the same
-    #    containment helper used for targets, scoped to snapshot_dir, so any entry whose
-    #    resolved source escapes the snapshot is refused before any file is touched.
+    # 1. Pre-flight target and snapshot source containment (including symlinked/junctioned
+    #    ancestors, audit H3) before touching any working-tree file.
     resolved_targets = {
         rel_path: _resolve_leaf_under_confined_parent(root, root_resolved, rel_path)
         for rel_path in entries

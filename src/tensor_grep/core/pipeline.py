@@ -232,7 +232,8 @@ class Pipeline:
     def _should_try_gpu(cls, config: SearchConfig | None, needs_python_cpu: bool) -> bool:
         if config is None:
             return False
-        if config.ast or config.count or config.fixed_strings:
+        engine = str(config.engine or "default").lower()
+        if config.ast or config.count or config.fixed_strings or engine in {"pcre2", "auto"}:
             return False
         if needs_python_cpu:
             return False
@@ -331,10 +332,12 @@ class Pipeline:
                     config,
                     "occurrence count (--count-matches / -c -o) search has no GPU backend",
                 )
-            if config and config.pcre2:
+            engine = str(config.engine or "default").lower() if config else "default"
+            if config and (config.pcre2 or engine == "pcre2"):
                 if config.gpu_device_ids:
+                    flag_label = "--pcre2" if config.pcre2 else "--engine pcre2"
                     self._raise_explicit_gpu_configuration_error(
-                        config, "PCRE2 (--pcre2) search has no GPU backend"
+                        config, f"PCRE2 ({flag_label}) search has no GPU backend"
                     )
                 if rg_available and rg_backend.supports_pcre2():
                     self.backend = rg_backend
@@ -343,6 +346,10 @@ class Pipeline:
                     raise ConfigurationError(
                         "PCRE2 requested but no PCRE2-capable 'rg' backend is available."
                     )
+            elif config and engine == "auto" and config.gpu_device_ids:
+                self._raise_explicit_gpu_configuration_error(
+                    config, "hybrid regex (--engine auto) search has no GPU backend"
+                )
             elif config and config.pre and not config.no_pre:
                 if config.ast:
                     raise ConfigurationError("--pre is not supported with --ast")

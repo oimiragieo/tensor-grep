@@ -463,10 +463,10 @@ def _write_daemon_metadata_windows(path: Path, payload: dict[str, Any]) -> None:
             # M6: fsync the data before the rename so a crash can never publish a truncated
             # token file (mirrors _write_json_atomic, audit I5).
             os.fsync(handle.fileno())
+        replace_with_retry(tmp_path, path)
     except BaseException:
         tmp_path.unlink(missing_ok=True)  # don't leave a partial/unlocked temp behind
         raise
-    replace_with_retry(tmp_path, path)
     # Best-effort directory-durability fsync, mirroring _write_json_atomic; a no-op/unsupported
     # on Windows so failures here are expected and non-fatal.
     try:
