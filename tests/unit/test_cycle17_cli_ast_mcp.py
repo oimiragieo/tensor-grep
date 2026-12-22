@@ -17,6 +17,7 @@ from tensor_grep.cli import (
 )
 from tensor_grep.cli.main import app
 from tensor_grep.cli.mcp import context as mcp_context
+from tensor_grep.cli.runtime_paths import resolve_ripgrep_binary
 from tensor_grep.cli.sarif import scan_payload_to_sarif
 from tensor_grep.core.result import SearchResult
 
@@ -132,6 +133,7 @@ def test_search_cpu_multi_pattern_clears_regexp_and_file_patterns(
     assert json.loads(res_empty.stdout)["total_matches"] == 0
 
 
+@pytest.mark.skipif(resolve_ripgrep_binary() is None, reason="rg not installed")
 def test_search_non_passthrough_opposing_mode_flags_last_wins(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -183,6 +185,53 @@ def test_search_non_passthrough_opposing_mode_flags_last_wins(
         app, ["search", "--json", "-P", "--no-pcre2", r"foo(?=X)", str(target)]
     )
     assert res_no_p.exit_code == 2
+
+
+def test_search_opposing_mode_flags_last_wins_config_without_rg(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _disable_native_tg(monkeypatch)
+    target = tmp_path / "t.txt"
+    target.write_text("foo.bar\n", encoding="utf-8")
+    seen: list[object] = []
+
+    class _FakePipeline:
+        selected_backend_name = "StubBackend"
+        selected_backend_reason = "test"
+
+        def __init__(self, *, force_cpu: bool = False, config: object = None) -> None:
+            self.selected_gpu_device_ids: list[int] = []
+            self.selected_gpu_chunk_plan_mb: list[int] = []
+            seen.append(config)
+
+        def get_backend(self) -> object:
+            return SimpleNamespace(
+                search=lambda *_a, **_kw: SearchResult(matches=[], total_files=0, total_matches=0)
+            )
+
+    monkeypatch.setattr("tensor_grep.core.pipeline.Pipeline", _FakePipeline)
+    monkeypatch.setattr(
+        "tensor_grep.backends.ripgrep_backend.RipgrepBackend.is_available", lambda self: False
+    )
+    runner = CliRunner()
+    cases = [
+        (["--no-fixed-strings", "-F"], {"fixed_strings": True, "no_fixed_strings": False}),
+        (["-F", "--no-fixed-strings"], {"fixed_strings": False, "no_fixed_strings": True}),
+        (["-s", "-i"], {"ignore_case": True, "case_sensitive": False, "smart_case": False}),
+        (["-i", "-s"], {"ignore_case": False, "case_sensitive": True, "smart_case": False}),
+        (["-i", "-S"], {"ignore_case": False, "case_sensitive": False, "smart_case": True}),
+        (["-S", "-i"], {"ignore_case": True, "case_sensitive": False, "smart_case": False}),
+        (["-S", "-s"], {"ignore_case": False, "case_sensitive": True, "smart_case": False}),
+        (["--no-pcre2", "-P"], {"pcre2": True, "no_pcre2": False}),
+        (["-P", "--no-pcre2"], {"pcre2": False, "no_pcre2": True}),
+    ]
+    for flags, expected in cases:
+        seen.clear()
+        res = runner.invoke(app, ["search", "--json", *flags, "foo.bar", str(target)])
+        assert res.exit_code == 1, f"{flags}: rc={res.exit_code} out={res.output!r}"
+        assert len(seen) == 1
+        for field, value in expected.items():
+            assert getattr(seen[0], field) is value, f"{flags}: {field}={getattr(seen[0], field)!r}"
 
 
 def test_scan_config_threads_scanner_incompleteness(
