@@ -667,7 +667,7 @@ def _doctor_version_tuple(version_text: str | None) -> tuple[int, ...] | None:
             break
     if not stripped:
         return None
-    if not all(ch.isdigit() or ch == "." for ch in stripped):
+    if not all((ch.isascii() and ch.isdigit()) or ch == "." for ch in stripped):
         return None
     if stripped.startswith(".") or stripped.endswith(".") or ".." in stripped:
         return None

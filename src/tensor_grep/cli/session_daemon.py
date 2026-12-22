@@ -526,9 +526,10 @@ def _configured_lifecycle_seconds(env_var: str, default: float) -> float:
     if raw_value is None:
         return default
     try:
-        return float(raw_value)
+        value = float(raw_value)
     except (TypeError, ValueError):
         return default
+    return value if math.isfinite(value) else default
 
 
 def _confine_path_to_root(root: Path, candidate: Path) -> Path:

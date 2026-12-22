@@ -130,13 +130,14 @@ def _update_json_mcp(
 ) -> bool:
     data: dict[str, Any] = {}
     if path.exists():
-        raw_text = path.read_text(encoding="utf-8")
-        if raw_text.lstrip("\ufeff").strip():
+        raw_text = path.read_text(encoding="utf-8").lstrip("\ufeff")
+        if raw_text.strip():
             try:
                 data = json.loads(raw_text)
             except (json.JSONDecodeError, ValueError):
                 try:
-                    data = json.loads(_strip_json_comments_and_trailing_commas(raw_text))
+                    stripped = _strip_json_comments_and_trailing_commas(raw_text)
+                    data = {} if not stripped.strip() else json.loads(stripped)
                 except (json.JSONDecodeError, ValueError) as exc:
                     raise ValueError(
                         f"Cannot safely parse existing configuration file '{path}': {exc}. "

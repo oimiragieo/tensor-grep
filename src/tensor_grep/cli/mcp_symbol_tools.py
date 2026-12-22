@@ -13,6 +13,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from tensor_grep.cli.incompleteness import is_positive_finite_deadline
 from tensor_grep.cli.mcp_snapshot_support import (
     confined_mcp_scan_snapshot,
     remap_mcp_snapshot_payload,
@@ -64,6 +65,20 @@ _PATH_REFUSAL_INCOMPLETE = {
     "budget_remediable": False,
 }
 _MCP_SOURCE_INPUT_MAX_BYTES = 16 * 1024 * 1024
+
+
+def _invalid_deadline_response(routing_reason: str, **fields: Any) -> str:
+    payload = _envelope_base(
+        routing_backend="RepoMap",
+        routing_reason=routing_reason,
+        include_schema_version=False,
+    )
+    payload.update(fields)
+    payload["error"] = {
+        "code": "invalid_input",
+        "message": "deadline must be a positive number of seconds.",
+    }
+    return json.dumps(payload, indent=2)
 
 
 def _snapshot_payload(
@@ -424,6 +439,9 @@ def tg_symbol_impact(
             payload["incomplete"] = _PATH_REFUSAL_INCOMPLETE
             return json.dumps(payload, indent=2)
 
+        if deadline is not None and not is_positive_finite_deadline(deadline):
+            return _invalid_deadline_response("symbol-impact", symbol=symbol, path=path)
+
         bounded_repo_files = min(max(1, int(max_repo_files)), 50_000)
         try:
             return _self._inject_mcp_contract_fields(
@@ -515,6 +533,9 @@ def tg_symbol_refs(
             payload["incomplete"] = _PATH_REFUSAL_INCOMPLETE
             return json.dumps(payload, indent=2)
 
+        if deadline is not None and not is_positive_finite_deadline(deadline):
+            return _invalid_deadline_response("symbol-refs", symbol=symbol, path=path)
+
         try:
             return _self._inject_mcp_contract_fields(
                 json.dumps(
@@ -604,6 +625,9 @@ def tg_symbol_callers(
             payload["error"] = {"code": "invalid_input", "message": str(exc)}
             payload["incomplete"] = _PATH_REFUSAL_INCOMPLETE
             return json.dumps(payload, indent=2)
+
+        if deadline is not None and not is_positive_finite_deadline(deadline):
+            return _invalid_deadline_response("symbol-callers", symbol=symbol, path=path)
 
         try:
             return _self._inject_mcp_contract_fields(
@@ -803,6 +827,9 @@ def tg_file_importers(
             payload["error"] = {"code": "invalid_input", "message": str(exc)}
             return json.dumps(payload, indent=2)
 
+        if deadline is not None and not is_positive_finite_deadline(deadline):
+            return _invalid_deadline_response("file-importers", file=file, path=path)
+
         try:
             return _self._inject_mcp_contract_fields(
                 json.dumps(
@@ -891,6 +918,14 @@ def tg_symbol_blast_radius(
             payload["error"] = {"code": "invalid_input", "message": str(exc)}
             payload["incomplete"] = _PATH_REFUSAL_INCOMPLETE
             return json.dumps(payload, indent=2)
+
+        if deadline is not None and not is_positive_finite_deadline(deadline):
+            return _invalid_deadline_response(
+                "symbol-blast-radius",
+                symbol=symbol,
+                max_depth=max(0, int(max_depth)),
+                path=path,
+            )
 
         try:
             return _self._inject_mcp_contract_fields(

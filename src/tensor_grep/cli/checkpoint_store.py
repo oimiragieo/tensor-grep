@@ -1410,9 +1410,9 @@ def undo_checkpoint(
         except BaseException as original_error:
             rollback_interruptions: list[BaseException] = []
             phase_interruption: BaseException | None = None
-            overwrite_error: BaseException | None = None
             while True:
                 rollback_failures: list[Path] = []
+                overwrite_error: BaseException | None = None
                 try:
                     try:
                         rollback_failures.extend(
