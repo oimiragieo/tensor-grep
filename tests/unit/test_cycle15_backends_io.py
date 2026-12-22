@@ -167,6 +167,29 @@ def test_ast_wrapper_multiline_pattern_emits_valid_yaml_for_leading_indent(
             assert "  pattern: |" not in rule_text
 
 
+def test_ast_wrapper_multiline_pattern_preserves_non_bmp_and_line_breaks(
+    tmp_path: Path,
+) -> None:
+    import yaml
+
+    backend = AstGrepWrapperBackend()
+    cases = [
+        'print("😀")\nprint("done")',
+        'def foo():\n  return "😀"\n',
+        "a\r\nb\x85c\u2028d\u2029e",
+    ]
+    with patch.object(backend, "_get_binary_name", return_value="ast-grep"):
+        for pattern in cases:
+            cmd, ctx = backend._build_command(
+                pattern, [str(tmp_path / "a.py")], SearchConfig(ast=True, lang="python")
+            )
+            with ctx:
+                rule_text = Path(cmd[cmd.index("--rule") + 1]).read_text(encoding="utf-8")
+                assert r"\ud83d" not in rule_text.lower()
+                parsed = yaml.safe_load(rule_text)
+                assert parsed["rule"]["pattern"] == pattern
+
+
 # ---------------------------------------------------------------------------
 # Finding 3 & 7: CybertBackend max_count and single infer() call
 # ---------------------------------------------------------------------------

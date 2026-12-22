@@ -231,12 +231,19 @@ class AstGrepWrapperBackend(ComputeBackend):
         temp_dir = Path(context.name)
         rule_file = temp_dir / "inline_rule.yml"
         lang_value = lang or "python"
+        encoded_pattern = (
+            json
+            .dumps(pattern, ensure_ascii=False)
+            .replace("\x85", "\\u0085")
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
+        )
         rule_file.write_text(
             "\n".join([
                 "id: inline-rule",
                 f"language: {lang_value}",
                 "rule:",
-                f"  pattern: {json.dumps(pattern)}",
+                f"  pattern: {encoded_pattern}",
                 "",
             ]),
             encoding="utf-8",
