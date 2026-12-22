@@ -106,7 +106,9 @@ def _is_occurrence_count_mode(config: SearchConfig | None) -> bool:
     return bool(config and (config.count_matches or (config.count and config.only_matching)))
 
 
-def _passthrough_unsupported_flag_reason(config: SearchConfig) -> str | None:
+def _passthrough_unsupported_flag_reason(
+    config: SearchConfig, *, target_is_dir: bool = False
+) -> str | None:
     checks: tuple[tuple[bool, str], ...] = (
         (bool(config.no_hidden), "--no-hidden"),
         (bool(config.type_not), "--type-not (-T)"),
@@ -168,7 +170,7 @@ def _passthrough_unsupported_flag_reason(config: SearchConfig) -> str | None:
         (config.max_columns is not None, "--max-columns (-M)"),
         (bool(config.trim), "--trim"),
         (bool(config.no_filename), "--no-filename (-I)"),
-        (bool(config.with_filename), "--with-filename (-H)"),
+        (bool(config.with_filename) and not target_is_dir, "--with-filename (-H)"),
         (bool(config.no_column), "--no-column"),
         (bool(config.include_zero or config.no_include_zero), "--include-zero"),
         (bool(config.messages or config.ignore_messages), "--messages / --ignore-messages"),
@@ -186,6 +188,7 @@ def _native_unsupported_reason(
     semantics_flags: list[str],
     *,
     for_passthrough: bool = False,
+    target_is_dir: bool = False,
 ) -> str | None:
     if config is None:
         return None
@@ -210,7 +213,7 @@ def _native_unsupported_reason(
     ):
         return "multi-pattern (-e/-f)"
     if for_passthrough:
-        missing = _passthrough_unsupported_flag_reason(config)
+        missing = _passthrough_unsupported_flag_reason(config, target_is_dir=target_is_dir)
         if missing is not None:
             return missing
     allowed = _PASSTHROUGH_SUPPORTED_FLAGS if for_passthrough else _NATIVE_SUPPORTED_FLAGS
@@ -539,8 +542,13 @@ class RustCoreBackend(ComputeBackend):
                 no_ignore_vcs = True
 
         follow_symlinks = bool(config and getattr(config, "follow", False))
+        try:
+            target_stat = os.stat(file_path) if follow_symlinks else os.lstat(file_path)
+            target_is_dir = stat.S_ISDIR(target_stat.st_mode)
+        except OSError:
+            target_is_dir = False
         passthrough_unsupported = _native_unsupported_reason(
-            pattern, config, semantics_flags, for_passthrough=True
+            pattern, config, semantics_flags, for_passthrough=True, target_is_dir=target_is_dir
         )
         native_unsupported = _native_unsupported_reason(pattern, config, semantics_flags)
         non_pcre2_unsupported = _native_unsupported_reason(

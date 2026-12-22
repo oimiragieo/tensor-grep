@@ -1294,28 +1294,22 @@ class CPUBackend(ComputeBackend):
         follow_symlinks = bool(getattr(config, "follow", False))
 
         try:
-            left_match_lines = {
-                int(r[0])
-                for r in self._rust_match_set(
-                    str(path),
-                    left_regex.pattern,
-                    ignore_case,
-                    False,
-                    False,
-                    follow_symlinks=follow_symlinks,
+            if follow_symlinks:
+                left_rows = self._rust_match_set(
+                    str(path), left_regex.pattern, ignore_case, False, False, follow_symlinks=True
                 )
-            }
-            right_match_lines = {
-                int(r[0])
-                for r in self._rust_match_set(
-                    str(path),
-                    right_regex.pattern,
-                    ignore_case,
-                    False,
-                    False,
-                    follow_symlinks=follow_symlinks,
+                right_rows = self._rust_match_set(
+                    str(path), right_regex.pattern, ignore_case, False, False, follow_symlinks=True
                 )
-            }
+            else:
+                left_rows = self._rust_match_set(
+                    str(path), left_regex.pattern, ignore_case, False, False
+                )
+                right_rows = self._rust_match_set(
+                    str(path), right_regex.pattern, ignore_case, False, False
+                )
+            left_match_lines = {int(r[0]) for r in left_rows}
+            right_match_lines = {int(r[0]) for r in right_rows}
         except Exception as exc:
             # THE RESIDUAL (rust-absent or any Rust-side failure): Python `re` is the only other
             # engine, but running it unbounded on --ltl sub-expressions is exactly the hazard

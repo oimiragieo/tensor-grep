@@ -937,11 +937,15 @@ class DirectoryScanner:
                 # platform to avoid reintroducing the escape.
                 try:
                     file_lstat = os.lstat(file_path)
+                except FileNotFoundError:
+                    is_link = False
+                except OSError as exc:
+                    self._on_walk_error(exc)
+                    continue
+                else:
                     is_link = stat.S_ISLNK(file_lstat.st_mode) or bool(
                         getattr(file_lstat, "st_file_attributes", 0) & 0x400
                     )
-                except OSError:
-                    continue
                 if is_link:
                     if not follow_symlinks or not file_path.is_file():
                         continue
