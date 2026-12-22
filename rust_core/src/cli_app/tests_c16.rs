@@ -1,0 +1,240 @@
+use super::*;
+use clap::{CommandFactory, Parser};
+use std::ffi::OsString;
+use tensor_grep_rs::rg_passthrough::apply_last_hidden_wins;
+use tensor_grep_rs::routing::RoutingDecision;
+
+fn os(tokens: &[&str]) -> Vec<OsString> {
+    tokens.iter().map(OsString::from).collect()
+}
+
+fn parse_search_with_hidden(tokens: &[&str]) -> SearchArgs {
+    let mut args = match CommandCli::try_parse_from(tokens).unwrap().command {
+        Commands::Search(args) => args,
+        _ => panic!("expected search command"),
+    };
+    let matches = CommandCli::command().try_get_matches_from(tokens).unwrap();
+    if let Some(sub) = matches.subcommand_matches("search") {
+        apply_last_hidden_wins(sub, &mut args.hidden, &mut args.no_hidden);
+        crate::apply_last_column_wins(sub, &mut args.column, &mut args.no_column);
+    }
+    args
+}
+
+#[test]
+fn c16_f01_native_search_config_sets_sort_by_path() {
+    let decision = RoutingDecision::native_cpu_json(false);
+    let sort_path =
+        parse_search_with_hidden(&["tg", "search", "--ndjson", "--sort", "path", "n", "."]);
+    assert!(
+        native_search_config_for_command(&sort_path, "n", &[".".to_string()], false, decision)
+            .sort_by_path
+    );
+    let sort_files =
+        parse_search_with_hidden(&["tg", "search", "--ndjson", "--sort-files", "n", "."]);
+    assert!(
+        native_search_config_for_command(&sort_files, "n", &[".".to_string()], false, decision)
+            .sort_by_path
+    );
+    let plain = parse_search_with_hidden(&["tg", "search", "--ndjson", "n", "."]);
+    assert!(
+        !native_search_config_for_command(&plain, "n", &[".".to_string()], false, decision)
+            .sort_by_path
+    );
+}
+
+#[test]
+fn c16_f02_native_structured_refuses_column_unless_negated_or_rg_format() {
+    for tokens in [
+        ["tg", "search", "--json", "--column", "n", "."].as_slice(),
+        ["tg", "search", "--ndjson", "--column", "n", "."].as_slice(),
+        [
+            "tg",
+            "search",
+            "--json",
+            "--no-column",
+            "--column",
+            "n",
+            ".",
+        ]
+        .as_slice(),
+        [
+            "tg",
+            "search",
+            "--ndjson",
+            "--no-column",
+            "--column",
+            "n",
+            ".",
+        ]
+        .as_slice(),
+    ] {
+        let parsed = parse_search_with_hidden(tokens);
+        assert!(parsed.column && !parsed.no_column, "for {tokens:?}");
+        assert_eq!(
+            native_structured_dropped_search_flags(&parsed),
+            vec!["--column"],
+            "expected refusal for {tokens:?}"
+        );
+    }
+    for tokens in [
+        ["tg", "search", "--json", "--no-column", "n", "."].as_slice(),
+        [
+            "tg",
+            "search",
+            "--json",
+            "--column",
+            "--no-column",
+            "n",
+            ".",
+        ]
+        .as_slice(),
+        [
+            "tg",
+            "search",
+            "--ndjson",
+            "--column",
+            "--no-column",
+            "n",
+            ".",
+        ]
+        .as_slice(),
+    ] {
+        let parsed = parse_search_with_hidden(tokens);
+        assert!(!parsed.column && parsed.no_column, "for {tokens:?}");
+        assert!(
+            native_structured_dropped_search_flags(&parsed).is_empty(),
+            "expected acceptance for {tokens:?}"
+        );
+    }
+    let rg_col = parse_search_with_hidden(&[
+        "tg",
+        "search",
+        "--format",
+        "rg",
+        "--json",
+        "--no-column",
+        "--column",
+        "n",
+        ".",
+    ]);
+    assert!(rg_col.column && !rg_col.no_column);
+    assert!(search_requires_ripgrep_passthrough(&rg_col));
+    assert!(native_structured_dropped_search_flags(&rg_col).is_empty());
+}
+
+#[test]
+fn c16_f03_last_hidden_wins_and_mappers_honor_no_hidden() {
+    let h_then_nh =
+        parse_search_with_hidden(&["tg", "search", "--hidden", "--no-hidden", "n", "."]);
+    assert!(!h_then_nh.hidden && h_then_nh.no_hidden);
+    let nh_then_h =
+        parse_search_with_hidden(&["tg", "search", "--no-hidden", "--hidden", "n", "."]);
+    assert!(nh_then_h.hidden && !nh_then_h.no_hidden);
+    let only_h = parse_search_with_hidden(&["tg", "search", "--hidden", "n", "."]);
+    assert!(only_h.hidden && !only_h.no_hidden);
+    let only_nh = parse_search_with_hidden(&["tg", "search", "--no-hidden", "n", "."]);
+    assert!(!only_nh.hidden && only_nh.no_hidden);
+    let neither = parse_search_with_hidden(&["tg", "search", "n", "."]);
+    assert!(!neither.hidden && !neither.no_hidden);
+
+    // Direct mapper defense when both booleans arrive set without post-parse normalization.
+    let mut raw_both =
+        match CommandCli::try_parse_from(["tg", "search", "--hidden", "--no-hidden", "n", "."])
+            .unwrap()
+            .command
+        {
+            Commands::Search(args) => args,
+            _ => panic!("expected search command"),
+        };
+    raw_both.hidden = true;
+    raw_both.no_hidden = true;
+    let req = resolve_search_request(&raw_both).unwrap();
+    let rg_args = command_ripgrep_args(&raw_both, &req);
+    assert!(!rg_args.hidden && rg_args.no_hidden);
+    let native_cfg = native_search_config_for_command(
+        &raw_both,
+        "n",
+        &req.paths,
+        req.path_was_implicit,
+        RoutingDecision::native_cpu_json(false),
+    );
+    assert!(!native_cfg.hidden);
+}
+
+#[test]
+fn c16_f09_early_rg_format_guards_use_last_wins() {
+    assert_eq!(
+        json_aggregate_render_flag_conflicts(&os(&[
+            "tg",
+            "search",
+            "--format",
+            "rg",
+            "--format",
+            "json",
+            "--json",
+            "--heading",
+            "n",
+            "."
+        ])),
+        vec!["--heading"]
+    );
+    assert!(json_aggregate_render_flag_conflicts(&os(&[
+        "tg",
+        "search",
+        "--format",
+        "json",
+        "--format",
+        "rg",
+        "--json",
+        "--heading",
+        "n",
+        "."
+    ]))
+    .is_empty());
+    assert!(search_format_python_passthrough_args(&os(&[
+        "tg", "search", "--format", "rg", "--format", "json", "n", "."
+    ]))
+    .is_some());
+    assert!(search_format_python_passthrough_args(&os(&[
+        "tg", "search", "--format", "json", "--format", "rg", "n", "."
+    ]))
+    .is_none());
+    assert!(search_format_python_passthrough_args(&os(&["tg", "search", "n", "."])).is_none());
+
+    // Full native front-door and Clap parser must accept repeated --format with last-wins semantics.
+    let (_, explicit_rg) =
+        crate::cli_app::plain_text::parse_default_search_frontdoor_args_with_metadata(&os(&[
+            "tg", "search", "--format", "json", "--format", "rg", "n", "f.txt",
+        ]))
+        .expect("repeated --format ending in rg should stay on native front door");
+    assert!(explicit_rg);
+    let (_, explicit_rg_eq) =
+        crate::cli_app::plain_text::parse_default_search_frontdoor_args_with_metadata(&os(&[
+            "tg",
+            "search",
+            "--format=json",
+            "--format=rg",
+            "--json",
+            "n",
+            "f.txt",
+        ]))
+        .expect("repeated --format= ending in rg should stay on native front door");
+    assert!(explicit_rg_eq);
+    assert!(
+        crate::cli_app::plain_text::parse_early_ripgrep_args_with_metadata(&os(&[
+            "tg", "search", "--format", "rg", "--format", "json", "n", "f.txt"
+        ]))
+        .is_none()
+    );
+    let clap_last_rg = match CommandCli::try_parse_from([
+        "tg", "search", "--format", "json", "--format", "rg", "n", "f.txt",
+    ])
+    .expect("Clap must accept repeated --format with last-wins")
+    .command
+    {
+        Commands::Search(args) => args,
+        _ => panic!("expected search command"),
+    };
+    assert_eq!(clap_last_rg.format.as_deref(), Some("rg"));
+}

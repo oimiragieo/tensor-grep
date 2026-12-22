@@ -49,15 +49,7 @@ fn write_walked_path(out: &mut Vec<u8>, path: &Path, strip_dot_prefix: bool) {
     } else {
         path
     };
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        out.extend_from_slice(display.as_os_str().as_bytes());
-    }
-    #[cfg(not(unix))]
-    {
-        out.extend_from_slice(display.to_string_lossy().as_bytes());
-    }
+    tensor_grep_rs::write_path_bytes(out, display);
 }
 
 pub(crate) fn supports_native_files_search(args: &SearchArgs) -> bool {
@@ -153,7 +145,10 @@ pub(crate) fn run_native_files_search(args: &SearchArgs) -> Result<()> {
     }
 
     if !args.globs.is_empty() {
-        let mut overrides = OverrideBuilder::new(&first_root);
+        let mut overrides = OverrideBuilder::new(
+            std::env::current_dir()
+                .context("failed to resolve current directory for glob overrides")?,
+        );
         for glob in &args.globs {
             overrides
                 .add(glob)

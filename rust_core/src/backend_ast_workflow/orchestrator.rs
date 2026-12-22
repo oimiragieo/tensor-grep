@@ -561,9 +561,6 @@ impl AstWorkflowOrchestrator {
         path: &Path,
         idx: Option<usize>,
     ) -> Result<Option<AstRuleSpec>> {
-        let Some(members) = self.extract_rule_member_patterns(item) else {
-            return Ok(None);
-        };
         let id = item
             .get("id")
             .and_then(|v| v.as_str())
@@ -575,6 +572,10 @@ impl AstWorkflowOrchestrator {
                     None => stem.to_string(),
                 }
             });
+        let Some(members) = self.extract_rule_member_patterns(item) else {
+            super::workflow_rules::reject_constrained_rule_yaml(item, &id)?;
+            return Ok(None);
+        };
 
         let raw_language = item
             .get("language")
@@ -935,33 +936,11 @@ impl AstWorkflowOrchestrator {
     /// native per-pattern matcher cannot express; they also return None, which
     /// keeps them dropped exactly as the Python twin drops them.
     pub fn extract_rule_member_patterns(&self, item: &serde_yaml::Value) -> Option<Vec<String>> {
-        if let Some(p) = item.get("pattern") {
-            if let Some(s) = p.as_str() {
-                let trimmed = s.trim();
-                if !trimmed.is_empty() {
-                    return Some(vec![trimmed.to_string()]);
-                }
-            } else if let Some(seq) = p.as_sequence() {
-                return collect_pattern_strings(seq);
-            }
-        }
-        if let Some(rule) = item.get("rule").and_then(|v| v.as_mapping()) {
-            if let Some(s) = rule
-                .get(serde_yaml::Value::String("pattern".to_string()))
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.trim().is_empty())
-            {
-                let trimmed = s.trim();
-                return Some(vec![trimmed.to_string()]);
-            }
-            if let Some(any_seq) = rule
-                .get(serde_yaml::Value::String("any".to_string()))
-                .and_then(|v| v.as_sequence())
-            {
-                return collect_any_member_patterns(any_seq);
-            }
-        }
-        None
+        super::workflow_rules::yaml_member_patterns_checked(
+            item,
+            collect_any_member_patterns,
+            collect_pattern_strings,
+        )
     }
 
     pub fn extract_rule_pattern_json(&self, item: &serde_json::Value) -> Option<String> {
@@ -973,29 +952,11 @@ impl AstWorkflowOrchestrator {
         &self,
         item: &serde_json::Value,
     ) -> Option<Vec<String>> {
-        if let Some(p) = item.get("pattern") {
-            if let Some(s) = p.as_str() {
-                let trimmed = s.trim();
-                if !trimmed.is_empty() {
-                    return Some(vec![trimmed.to_string()]);
-                }
-            } else if let Some(arr) = p.as_array() {
-                return collect_pattern_strings_json(arr);
-            }
-        }
-        if let Some(rule) = item.get("rule").and_then(|v| v.as_object()) {
-            if let Some(s) = rule
-                .get("pattern")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.trim().is_empty())
-            {
-                return Some(vec![s.trim().to_string()]);
-            }
-            if let Some(any_arr) = rule.get("any").and_then(|v| v.as_array()) {
-                return collect_any_member_patterns_json(any_arr);
-            }
-        }
-        None
+        super::workflow_rules::json_member_patterns_checked(
+            item,
+            collect_any_member_patterns_json,
+            collect_pattern_strings_json,
+        )
     }
 
     pub fn normalize_string_list(&self, val: Option<&serde_json::Value>) -> Vec<String> {
@@ -1089,13 +1050,20 @@ fn collect_any_member_patterns(any_seq: &[serde_yaml::Value]) -> Option<Vec<Stri
     let mut out = Vec::with_capacity(any_seq.len());
     for member in any_seq {
         let m = member.as_mapping()?;
+        if m.len() != 1 {
+            return None;
+        }
         let pattern_value = m
             .get(serde_yaml::Value::String("pattern".to_string()))
             .and_then(|v| v.as_str())
             .or_else(|| {
-                m.get(serde_yaml::Value::String("rule".to_string()))
-                    .and_then(|v| v.as_mapping())
-                    .and_then(|r| r.get(serde_yaml::Value::String("pattern".to_string())))
+                let r = m
+                    .get(serde_yaml::Value::String("rule".to_string()))
+                    .and_then(|v| v.as_mapping())?;
+                if r.len() != 1 {
+                    return None;
+                }
+                r.get(serde_yaml::Value::String("pattern".to_string()))
                     .and_then(|v| v.as_str())
             });
         let trimmed = pattern_value?.trim();
@@ -1104,10 +1072,7 @@ fn collect_any_member_patterns(any_seq: &[serde_yaml::Value]) -> Option<Vec<Stri
         }
         out.push(trimmed.to_string());
     }
-    if out.is_empty() {
-        return None;
-    }
-    Some(out)
+    (!out.is_empty()).then_some(out)
 }
 
 fn collect_pattern_strings_json(arr: &[serde_json::Value]) -> Option<Vec<String>> {
@@ -1126,11 +1091,15 @@ fn collect_any_member_patterns_json(any_arr: &[serde_json::Value]) -> Option<Vec
     let mut out = Vec::with_capacity(any_arr.len());
     for member in any_arr {
         let m = member.as_object()?;
+        if m.len() != 1 {
+            return None;
+        }
         let pattern_value = m.get("pattern").and_then(|v| v.as_str()).or_else(|| {
-            m.get("rule")
-                .and_then(|v| v.as_object())
-                .and_then(|r| r.get("pattern"))
-                .and_then(|v| v.as_str())
+            let r = m.get("rule").and_then(|v| v.as_object())?;
+            if r.len() != 1 {
+                return None;
+            }
+            r.get("pattern").and_then(|v| v.as_str())
         });
         let trimmed = pattern_value?.trim();
         if trimmed.is_empty() {

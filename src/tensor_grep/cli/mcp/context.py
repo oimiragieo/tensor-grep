@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from tensor_grep.cli import mcp_arg_validation as _av
 from tensor_grep.cli import mcp_tool_contract as _tool_contract
+from tensor_grep.cli.incompleteness import is_positive_finite_deadline
 from tensor_grep.cli.mcp.security import (
     _envelope_base,
     _log_tool_exception,
@@ -358,6 +359,13 @@ def tg_agent_capsule(
         refusal = _av.investigation_options_refusal(grounding, rerank)
         if refusal is not None:
             return _agent_capsule_error(refusal, code="invalid_input", query=query, path=path)
+        if deadline is not None and not is_positive_finite_deadline(deadline):
+            return _agent_capsule_error(
+                "deadline must be a positive number of seconds.",
+                code="invalid_input",
+                query=query,
+                path=path,
+            )
 
         try:
             from tensor_grep.cli.agent_capsule import build_agent_capsule

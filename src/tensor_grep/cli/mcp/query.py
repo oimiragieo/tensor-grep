@@ -6,6 +6,7 @@ import contextvars
 import json
 import os
 import stat
+import sys
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -22,6 +23,7 @@ from tensor_grep.cli import mcp_tool_contract as _tool_contract
 from tensor_grep.cli.incompleteness import (
     incomplete_class_fragment as _incomplete_class_fragment,
 )
+from tensor_grep.cli.incompleteness import is_positive_finite_deadline
 from tensor_grep.cli.mcp import ranked_selection as _ranked
 from tensor_grep.cli.mcp.security import (
     _broad_root_scan_refusal_result,
@@ -335,6 +337,10 @@ def tg_find(
         )
         if refusal is not None:
             return _find_invalid_input(query, public_path, refusal)
+        if deadline is not None and not is_positive_finite_deadline(deadline):
+            return _find_invalid_input(
+                query, public_path, "deadline must be a positive number of seconds."
+            )
 
         try:
             snapshot_context = _mcp_snapshot.confined_mcp_snapshot(
@@ -1310,6 +1316,10 @@ def tg_query(
         refusal = _av.investigation_options_refusal(grounding, rerank)
         if refusal is not None:
             return _meta_invalid_input_error("tg_query", action, refusal)
+        if deadline is not None and not is_positive_finite_deadline(deadline):
+            return _meta_invalid_input_error(
+                "tg_query", action, "deadline must be a positive number of seconds."
+            )
         confined_roots: list[tuple[str, bool, tuple[int, ...]]] | None = None
         if workspace_roots:
             max_roots = _self._MAX_WORKSPACE_ROOTS
@@ -1384,7 +1394,10 @@ def tg_query(
                 root_deadline = (
                     None
                     if loop_deadline_monotonic is None
-                    else max(0.1, loop_deadline_monotonic - time.monotonic())
+                    else min(
+                        sys.float_info.max,
+                        max(0.1, loop_deadline_monotonic - time.monotonic()),
+                    )
                 )
                 receipt_state = {
                     "path_key": os.path.normcase(os.path.abspath(root)),

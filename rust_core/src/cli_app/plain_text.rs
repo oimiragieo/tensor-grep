@@ -544,6 +544,7 @@ pub(crate) fn parse_early_ripgrep_args_with_metadata(
 
     let mut positionals: Vec<String> = Vec::new();
     let mut explicit_rg_format = false;
+    let mut non_rg_format = false;
     let tokens = raw_args
         .iter()
         .skip(2)
@@ -706,16 +707,14 @@ pub(crate) fn parse_early_ripgrep_args_with_metadata(
             }
             "--format" => {
                 index += 1;
-                if tokens.get(index)? != "rg" {
-                    return None;
-                }
-                explicit_rg_format = true;
+                let is_rg = tokens.get(index)? == "rg";
+                explicit_rg_format = is_rg;
+                non_rg_format = !is_rg;
             }
             _ if token.starts_with("--format=") => {
-                if token.split_once('=').map(|(_, value)| value) != Some("rg") {
-                    return None;
-                }
-                explicit_rg_format = true;
+                let is_rg = token.split_once('=').map(|(_, value)| value) == Some("rg");
+                explicit_rg_format = is_rg;
+                non_rg_format = !is_rg;
             }
             "--sort" => {
                 index += 1;
@@ -795,6 +794,9 @@ pub(crate) fn parse_early_ripgrep_args_with_metadata(
         if args.path_was_implicit && !stdin_should_search_implicit_path() {
             args.paths.push(".".to_string());
         }
+    }
+    if non_rg_format {
+        return None;
     }
     Some((args, explicit_rg_format))
 }

@@ -108,7 +108,10 @@ def test_defs_cold_wrapper_backstop_catches_late_return(tmp_path: Path, monkeypa
         repo_map, "build_symbol_defs_from_map", lambda *a, **k: dict(fake_defs_result)
     )
 
-    result = repo_map.build_symbol_defs("helper", str(project), deadline_seconds=-1000.0)
+    monkeypatch.setattr(
+        repo_map, "_deadline_monotonic_from_seconds", lambda _seconds: time.monotonic() - 1000.0
+    )
+    result = repo_map.build_symbol_defs("helper", str(project), deadline_seconds=5.0)
 
     assert result.get("partial") is True
     assert isinstance(result.get("deadline_limit"), dict)

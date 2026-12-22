@@ -11,6 +11,7 @@ import anyio
 from pydantic import Field
 
 from tensor_grep.cli import mcp_search_scope
+from tensor_grep.cli.incompleteness import is_positive_finite_deadline
 from tensor_grep.cli.mcp_batch_pipeline import (
     PipelineRefError,
     compact_final_batch_response,
@@ -273,7 +274,12 @@ def _reject(message: str) -> NoReturn:
 def _validate(queries: object, item_deadline: float, deadline: float) -> list[dict[str, object]]:
     if not isinstance(queries, list) or len(queries) > 16:
         _reject("queries must be a list containing at most 16 items")
-    if not 0 < item_deadline <= 120 or not 0 < deadline <= 120:
+    if not (
+        is_positive_finite_deadline(item_deadline)
+        and item_deadline <= 120
+        and is_positive_finite_deadline(deadline)
+        and deadline <= 120
+    ):
         _reject("item_deadline and deadline must be greater than 0 and at most 120 seconds")
     items: list[dict[str, object]] = []
     seen: set[str] = set()
@@ -303,14 +309,10 @@ def _run_item(
     arguments.setdefault("path", common_path)
     if kind in _DEADLINE_KINDS and remaining is not None:
         caller_deadline = arguments.get("deadline")
-        if caller_deadline is None:
+        if is_positive_finite_deadline(caller_deadline):
+            arguments["deadline"] = min(cast(float, caller_deadline), remaining)
+        else:
             arguments["deadline"] = remaining
-        elif (
-            isinstance(caller_deadline, (int, float))
-            and not isinstance(caller_deadline, bool)
-            and caller_deadline > 0
-        ):
-            arguments["deadline"] = min(caller_deadline, remaining)
     try:
         output = getattr(server, tool_name)(**arguments)
         if kind == "search" and arguments.get("structured_json") is False:

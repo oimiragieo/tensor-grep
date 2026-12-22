@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 import time
 from typing import Any
 
@@ -16,6 +17,7 @@ from tensor_grep.cli.agent_capsule_targets import (
 from tensor_grep.cli.agent_capsule_targets import (
     _target_symbol_was_explicitly_requested as _target_symbol_was_explicitly_requested,
 )
+from tensor_grep.cli.incompleteness import is_positive_finite_deadline
 
 
 def _related_call_site_record(
@@ -99,7 +101,19 @@ def _collect_capsule_call_site_evidence(
     # convert the shared ABSOLUTE deadline_monotonic to whatever budget remains at this call site.
     deadline_seconds_remaining: float | None = None
     if deadline_monotonic is not None:
-        deadline_seconds_remaining = max(0.1, deadline_monotonic - time.monotonic())
+        if (
+            isinstance(deadline_monotonic, bool)
+            or not isinstance(deadline_monotonic, (int, float))
+            or not (-sys.float_info.max <= deadline_monotonic <= sys.float_info.max)
+        ):
+            raise ValueError("deadline_monotonic must be a finite number.")
+        remaining = deadline_monotonic - time.monotonic()
+        if is_positive_finite_deadline(remaining):
+            deadline_seconds_remaining = remaining
+        else:
+            deadline_seconds_remaining = (
+                sys.float_info.max if remaining > sys.float_info.max else 0.1
+            )
     try:
         radius_payload = repo_map.build_symbol_blast_radius(
             target_symbol,

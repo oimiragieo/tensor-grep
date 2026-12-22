@@ -1,21 +1,7 @@
-"""AST-workflow rule/project-data loading helpers, split out of `ast_workflows.py`
-(enterprise file-size campaign, Wave 1) to bring that module under the 1500-line
-core limit.
+"""AST-workflow rule/project-data loading helpers, split out of `ast_workflows.py`.
 
-None of the functions here are directly monkeypatched by tests (verified via
-`scripts/monkeypatch_binding_audit.py --module cli.ast_workflows`), so they are
-re-exported by value from `ast_workflows.py` (`from .ast_workflow_rules import
-...`). What they DO consume from the facade (`_load_yaml_dict`,
-`_normalize_string_list`, `_get_cache_dir`, `_PROJECT_DATA_CACHE_SCHEMA_VERSION`,
-`_SUFFIX_CACHE`, `_fast_norm`, `_get_yaml`) stays defined in `ast_workflows.py`
-because two of those globals (`_YAML_MODULE`/`_YAML_LOADER`) ARE monkeypatched
-directly by tests as `ast_workflows._YAML_MODULE` / `ast_workflows._YAML_LOADER`.
-This module therefore imports the FACADE MODULE (not `from ast_workflows import
-X`) and reaches those symbols via late attribute lookup
-(`ast_workflows._load_yaml_dict(...)`) so a test patch on the facade is always
-visible here, and so the two-module import cycle (facade imports this module for
-its 16 re-exports; this module needs the facade's yaml-cache helpers) resolves
-without a partial-initialization ImportError.
+Imports `ast_workflows` locally inside helpers to avoid a module-level cycle and keep
+monkeypatches to `ast_workflows._YAML_MODULE` / `_YAML_LOADER` visible.
 """
 
 from __future__ import annotations
@@ -36,15 +22,7 @@ from tensor_grep.backends.ast_backend import is_native_ast_language, normalize_a
 from tensor_grep.cli import terminal_output as _terminal_output
 from tensor_grep.cli._index_lock import atomic_write_bytes
 
-# NOTE: `tensor_grep.cli.ast_workflows` (the facade) is deliberately NOT imported
-# at module level here. The facade imports this module for its re-exports, so a
-# top-level `from tensor_grep.cli import ast_workflows` here creates a true
-# import cycle: whichever module a caller imports FIRST ends up trying to read
-# attributes off the OTHER one before it has finished executing (a
-# partial-initialization ImportError). Each function below that needs a facade
-# symbol imports `ast_workflows` locally on its own first line instead -- the
-# import is cached after the first call, so this costs nothing at runtime, and
-# it defers the attribute lookup until both modules are fully loaded.
+# NOTE: `ast_workflows` is imported locally in callers below to avoid an import cycle.
 
 if TYPE_CHECKING:
     from tensor_grep.core.config import SearchConfig
@@ -750,55 +728,79 @@ def _extract_rule_pattern(rule_data: dict[str, object]) -> str | None:
 
 
 def _reject_constrained_rule(rule_data: dict[str, object], rule_id: str) -> None:
+    def _fail(msg: str) -> None:
+        raise ValueError(f"Rule '{rule_id}' uses unsupported constraints {msg}")
+
+    if "constraints" in rule_data:
+        _fail(": ['constraints']")
+    if "pattern" in rule_data and "rule" in rule_data:
+        _fail("combining pattern with rule")
     node = rule_data.get("rule")
-    if isinstance(node, dict) and isinstance(node.get("pattern"), str) and node["pattern"].strip():
+    if not isinstance(node, dict):
+        return
+    if isinstance(node.get("pattern"), str) and node["pattern"].strip():
         extra = sorted(str(k) for k in node if k != "pattern")
         if extra:
-            raise ValueError(
-                f"Rule '{rule_id}' uses unsupported constraints alongside rule.pattern: {extra}"
-            )
+            _fail(f"alongside rule.pattern: {extra}")
+    any_members = node.get("any")
+    if not isinstance(any_members, list) or not any_members:
+        return
+    extra = sorted(str(k) for k in node if k != "any")
+    if extra:
+        _fail(f"alongside rule.any: {extra}")
+    for member in any_members:
+        if not isinstance(member, dict):
+            continue
+        key = "pattern" if "pattern" in member else ("rule" if "rule" in member else None)
+        if key is None:
+            continue
+        member_extra = sorted(str(k) for k in member if k != key)
+        if member_extra:
+            _fail(f"inside rule.any: {member_extra}")
+        inner_rule = member.get("rule") if key == "rule" else None
+        if isinstance(inner_rule, dict) and "pattern" in inner_rule:
+            inner_extra = sorted(str(k) for k in inner_rule if k != "pattern")
+            if inner_extra:
+                _fail(f"inside rule.any.rule: {inner_extra}")
 
 
 def _extract_rule_member_patterns(rule_data: dict[str, object]) -> list[str] | None:
     """Extract flat pattern, rule.pattern, or rule.any (mirrors Rust twin)."""
+    if "constraints" in rule_data or ("pattern" in rule_data and "rule" in rule_data):
+        return None
     direct = rule_data.get("pattern")
-    if isinstance(direct, str):
-        trimmed = direct.strip()
-        if trimmed:
-            return [trimmed]
-    elif isinstance(direct, list):
-        members: list[str] = []
-        for item in direct:
-            if not isinstance(item, str) or not item.strip():
-                return None
-            members.append(item.strip())
-        if members:
-            return members
-
+    if isinstance(direct, str) and direct.strip():
+        return [direct.strip()]
+    if isinstance(direct, list):
+        members = [item.strip() for item in direct if isinstance(item, str) and item.strip()]
+        return members if members and len(members) == len(direct) else None
     rule_node = rule_data.get("rule")
-    if isinstance(rule_node, dict):
-        nested = rule_node.get("pattern")
-        if isinstance(nested, str) and nested.strip():
-            return [nested.strip()] if set(rule_node.keys()) <= {"pattern"} else None
-        any_members = rule_node.get("any")
-        if isinstance(any_members, list) and any_members:
-            members = []
-            for member in any_members:
-                if not isinstance(member, dict):
-                    return None
-                member_pattern: object = member.get("pattern")
-                if not isinstance(member_pattern, str) or not member_pattern.strip():
-                    inner_rule = member.get("rule")
-                    if isinstance(inner_rule, dict):
-                        member_pattern = inner_rule.get("pattern")
-                    else:
-                        member_pattern = None
-                if not isinstance(member_pattern, str) or not member_pattern.strip():
-                    return None
-                members.append(member_pattern.strip())
-            if members:
-                return members
-    return None
+    if not isinstance(rule_node, dict):
+        return None
+    nested = rule_node.get("pattern")
+    if isinstance(nested, str) and nested.strip():
+        return [nested.strip()] if set(rule_node.keys()) <= {"pattern"} else None
+    any_members = rule_node.get("any")
+    if not isinstance(any_members, list) or not any_members or set(rule_node.keys()) > {"any"}:
+        return None
+    members = []
+    for member in any_members:
+        if not isinstance(member, dict):
+            return None
+        keys = set(member.keys())
+        if keys == {"pattern"}:
+            member_pattern: object = member.get("pattern")
+        elif keys == {"rule"}:
+            inner_rule = member.get("rule")
+            if not isinstance(inner_rule, dict) or set(inner_rule.keys()) != {"pattern"}:
+                return None
+            member_pattern = inner_rule.get("pattern")
+        else:
+            return None
+        if not isinstance(member_pattern, str) or not member_pattern.strip():
+            return None
+        members.append(member_pattern.strip())
+    return members or None
 
 
 def _empty_rule_ids(project_cfg: dict[str, Any]) -> set[str]:
@@ -842,11 +844,7 @@ def _load_test_rule_index(
 
 
 def _rule_member_patterns(rule: Mapping[str, object]) -> list[str]:
-    """The member patterns a rule scans with (M16): `patterns` (composite
-    any-of members, set by `_load_rule_specs_and_meta` when a rule carries more
-    than one) when present, else the single `pattern`. Mirrors
-    `ast_rule_member_patterns` in the Rust scan core.
-    """
+    """Return rule member patterns (composite `patterns` or single `pattern`)."""
     patterns = rule.get("patterns")
     if isinstance(patterns, list) and patterns:
         return [str(pattern) for pattern in patterns]
@@ -856,14 +854,7 @@ def _rule_member_patterns(rule: Mapping[str, object]) -> list[str]:
 def _match_node_identity(
     match: MatchLine, fallback_file: str | None = None
 ) -> tuple[str, int, int]:
-    """Stable AST-node identity for composite-rule union dedupe (M16 F1): the
-    node BYTE SPAN (file, start_byte, end_byte) when the backend supplied one,
-    else a per-(file, line) fallback (-1 sentinel). Only the SAME node matched
-    by multiple members may be deduplicated — two distinct nodes on one line
-    are distinct matches, matching whole-config ast-grep's per-node `any`
-    semantics. Rust twin: the `(start_byte, end_byte)` spans the scan core
-    unions per file.
-    """
+    """Composite-rule dedupe key: (file, start_byte, end_byte), else (file, -1, line)."""
     file_path = match.file or fallback_file or ""
     if match.start_byte is not None and match.end_byte is not None:
         return (file_path, match.start_byte, match.end_byte)

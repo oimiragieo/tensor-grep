@@ -332,6 +332,10 @@ class Pipeline:
                     "occurrence count (--count-matches / -c -o) search has no GPU backend",
                 )
             if config and config.pcre2:
+                if config.gpu_device_ids:
+                    self._raise_explicit_gpu_configuration_error(
+                        config, "PCRE2 (--pcre2) search has no GPU backend"
+                    )
                 if rg_available and rg_backend.supports_pcre2():
                     self.backend = rg_backend
                     selected_backend_reason = "pcre2_explicit_ripgrep"

@@ -20,7 +20,19 @@ cannot fail.
 
 from __future__ import annotations
 
+import sys
 from typing import Any
+
+
+def is_positive_finite_deadline(value: object) -> bool:
+    """Return True when ``value`` is a positive finite real number usable as a deadline."""
+    # Range check avoids OverflowError from math.isfinite() on huge ints like 10**400.
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and 0 < value <= sys.float_info.max
+    )
+
 
 # Two homes, because the marker's location differs by route and BOTH are load-bearing:
 #   * the JSON envelope's keys, written only when the result is genuinely incomplete

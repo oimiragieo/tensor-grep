@@ -19,6 +19,8 @@ mod tests_b;
 #[cfg(test)]
 mod tests_c;
 #[cfg(test)]
+mod tests_c16;
+#[cfg(test)]
 mod tests_d;
 
 pub(crate) use args::*;

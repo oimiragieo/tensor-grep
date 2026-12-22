@@ -660,6 +660,7 @@ fn test_native_structured_search_suppresses_binary_warnings() {
     .unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_tg"))
+        .current_dir(dir.path())
         .arg("search")
         .arg("--json")
         .arg("--glob")
