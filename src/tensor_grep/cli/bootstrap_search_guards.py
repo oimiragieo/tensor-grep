@@ -381,19 +381,21 @@ def obviously_invalid_regex(search_args: Sequence[str]) -> bool:
 
 
 def explicit_rg_format(search_args: Sequence[str]) -> bool:
-    """The FIRST ``--format`` in option position says ``rg`` (``--format rg`` / ``--format=rg``)."""
+    """The LAST ``--format`` in option position says ``rg`` (``--format rg`` / ``--format=rg``)."""
+    last: str | None = None
     for spelling, value in _flags(search_args):
         if spelling == "--format":
-            return value == "rg"
-    return False
+            last = value
+    return last == "rg"
 
 
 def explicit_json_format(search_args: Sequence[str]) -> bool:
-    """The FIRST ``--format`` in option position says ``json`` (``--format json`` / ``--format=json``)."""
+    """The LAST ``--format`` in option position says ``json`` (``--format json`` / ``--format=json``)."""
+    last: str | None = None
     for spelling, value in _flags(search_args):
         if spelling == "--format":
-            return value == "json"
-    return False
+            last = value
+    return last == "json"
 
 
 def strip_noop_rg_format(search_args: Sequence[str]) -> list[str] | None:

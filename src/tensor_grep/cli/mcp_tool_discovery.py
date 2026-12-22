@@ -42,7 +42,7 @@ tg_navigate|Symbol defs, source, refs, callers, and file imports/importers.|acti
 tg_impact|Symbol change-impact, blast radius, plan, and rendered bundle.|action,symbol,path,max_depth,max_files,max_tokens,deadline|impact blast radius callers transitive dependencies plan render|0
 tg_query|Text regex, AST structural, or whole-repo semantic find; index search is unavailable on MCP.|action,pattern,query,lang,path,workspace_roots,citations|query search text regex ast find semantic index trigram unavailable|0
 tg_context|Ranked edit-planning context pack, edit plan, render, or agent capsule.|action,query,path,max_files,max_tokens,plan_hops,citations|context pack edit plan render agent capsule|0
-tg_explore|Repository orientation and repo map snapshots; doctor is unavailable pending snapshot support.|action,path,max_tokens,max_central_files,with_lsp|explore orient repo map diagnostics gpu devices|0
+tg_explore|Repository orientation, repo map, and fast context snapshots; doctor is unavailable pending snapshot support.|action,query,path,max_tokens,max_central_files,with_lsp|explore orient repo map fast context diagnostics gpu devices|0
 tg_session|Unavailable on MCP until session indexes and payloads are read from retained confined snapshots.|action,session_id,query,symbol,file,path,refresh_on_stale|session cache open list show refresh context blast radius importers unavailable|1
 tg_scan|Run built-in or inline ast-grep security ruleset scans and list rulesets.|action,ruleset,inline_rules,path,language,baseline_path|scan ruleset security lint ast-grep compliance|0
 tg_audit|Verify and diff rewrite manifests and create or verify review bundles; MCP history and checkpoint artifacts are unavailable.|action,manifest_path,previous_manifest,current_manifest,bundle_path|audit manifest verify diff review bundle history unavailable|0
@@ -156,7 +156,7 @@ _META_ACTIONS_MAP: dict[str, tuple[str, ...]] = {
     "tg_impact": ("impact", "blast_radius", "blast_radius_plan", "blast_radius_render"),
     "tg_query": ("text", "search", "ast", "find", "index"),
     "tg_context": ("pack", "edit_plan", "render", "capsule"),
-    "tg_explore": ("orient", "repo_map", "doctor", "devices"),
+    "tg_explore": ("orient", "repo_map", "fast_context", "doctor", "devices"),
     "tg_session": (
         "open",
         "list",

@@ -336,6 +336,14 @@ def _execute_search_command(
             exit_code=2,
         )
 
+    if file and "-" in file and "-" in paths_to_search:
+        _exit_search_error(
+            "unsupported_flag",
+            "attempted to read patterns from stdin while also searching stdin",
+            json_mode=json,
+            exit_code=2,
+        )
+
     file_sourced_patterns: list[str] = []
     if multi_pattern_source and not regexp_patterns:
         # Defer reading `-f` until after rg passthrough; defer combining `-e`/`-f` until after
@@ -377,6 +385,14 @@ def _execute_search_command(
 
     from tensor_grep.core.pipeline import ConfigurationError
 
+    if "-" in paths_to_search and (effective_force_cpu or not rg_is_available):
+        _exit_search_error(
+            "unsupported_flag",
+            "searching stdin ('-') requires ripgrep (rg); remove --cpu or ensure rg is available.",
+            json_mode=json,
+            exit_code=2,
+        )
+
     scanner = DirectoryScanner(config)
     try:
         candidate_files_ordered, candidate_files_set = _collect_candidate_files(
@@ -404,6 +420,13 @@ def _execute_search_command(
         _exit_search_error("configuration_error", str(exc), json_mode=json)
         raise
     backend = pipeline.get_backend()
+    if "-" in paths_to_search and backend.__class__.__name__ != "RipgrepBackend":
+        _exit_search_error(
+            "unsupported_flag",
+            f"searching stdin ('-') requires RipgrepBackend (selected {backend.__class__.__name__}).",
+            json_mode=json,
+            exit_code=2,
+        )
     selected_backend_name = getattr(pipeline, "selected_backend_name", backend.__class__.__name__)
     selected_backend_reason = getattr(pipeline, "selected_backend_reason", "unknown")
     selected_gpu_device_ids = list(getattr(pipeline, "selected_gpu_device_ids", []) or [])

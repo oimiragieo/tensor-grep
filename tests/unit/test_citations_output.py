@@ -306,11 +306,28 @@ def test_search_citations_refuse_raw_or_debug_output_modes(
     assert any(flag in result.output for flag in extra)
 
 
-def test_search_without_citations_preserves_first_format_json_refusal(
+def test_search_without_citations_uses_last_format_for_json_refusal(
     tmp_path: Path, monkeypatch
 ) -> None:
     (tmp_path / "sample.txt").write_text("needle\n", encoding="utf-8")
-    args = [
+    refused_args = [
+        "search",
+        "needle",
+        str(tmp_path),
+        "--json",
+        "--cpu",
+        "--format",
+        "rg",
+        "--format",
+        "json",
+        "--trim",
+    ]
+    monkeypatch.setattr("sys.argv", ["tg", *refused_args])
+    refused = CliRunner().invoke(app, refused_args)
+    assert refused.exit_code == 2, refused.output
+    assert "--trim" in refused.output
+
+    accepted_args = [
         "search",
         "needle",
         str(tmp_path),
@@ -322,10 +339,9 @@ def test_search_without_citations_preserves_first_format_json_refusal(
         "rg",
         "--trim",
     ]
-    monkeypatch.setattr("sys.argv", ["tg", *args])
-    result = CliRunner().invoke(app, args)
-    assert result.exit_code == 2, result.output
-    assert "--trim" in result.output
+    monkeypatch.setattr("sys.argv", ["tg", *accepted_args])
+    accepted = CliRunner().invoke(app, accepted_args)
+    assert accepted.exit_code == 0, accepted.output
 
 
 def test_search_citations_refuse_repeated_format(tmp_path: Path, monkeypatch) -> None:

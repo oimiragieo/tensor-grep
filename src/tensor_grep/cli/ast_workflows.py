@@ -333,7 +333,7 @@ def run_command(
             file=sys.stderr,
         )
         return 1
-    if interactive and not rewrite:
+    if interactive and rewrite is None:
         print("--interactive requires --rewrite.", file=sys.stderr)
         return 1
     semantic_run_options = bool(selector or strictness or stdin or globs)
@@ -547,7 +547,7 @@ def run_command(
         )
         all_results.total_files = len(all_results.matched_file_paths)
 
-    if interactive and rewrite:
+    if interactive and rewrite is not None:
         # Perform interactive rewrites
         if all_results.result_incomplete:
             _emit_ast_run_incomplete(all_results.incomplete_reason)
@@ -966,15 +966,17 @@ def scan_command(
     if wrapper_rules:
         wrapper_backend = _get_cached_backend("AstGrepWrapperBackend")
         backend_names_used.add("AstGrepWrapperBackend")
-        try:
-            wrapper_project_results = wrapper_backend.search_project(
-                str(root_dir), str(project_cfg.get("config_path", config or ""))
-            )
-            project_aggregate = getattr(wrapper_project_results, "aggregate", None)
-            if isinstance(project_aggregate, SearchResult):
-                merge_runtime_routing(scan_result, project_aggregate)
-        except Exception:
-            # Fallback to individual search_many if search_project fails
+        if not ruleset and not inline_rules:
+            try:
+                wrapper_project_results = wrapper_backend.search_project(
+                    str(root_dir), str(project_cfg.get("config_path", config or ""))
+                )
+                project_aggregate = getattr(wrapper_project_results, "aggregate", None)
+                if isinstance(project_aggregate, SearchResult):
+                    merge_runtime_routing(scan_result, project_aggregate)
+            except Exception:
+                wrapper_project_results = None
+        if wrapper_project_results is None:
             for rule in wrapper_rules:
                 rule_cfg = (
                     cfg if rule["language"] == cfg.lang else replace(cfg, lang=rule["language"])
@@ -1092,21 +1094,23 @@ def scan_command(
                 except RuntimeError as exc:
                     print(f"Error: {exc}", file=sys.stderr)
                     return 1
-                if composite:
-                    seen_identities.update(
-                        _match_node_identity(match) for match in result.matches if match.file
-                    )
-                else:
+                if not composite:
                     rule_matches += result.total_matches
                 matched_files.update(result.matched_file_paths)
                 if not matched_files and result.total_files > 0:
                     matched_files.update(match.file for match in result.matches if match.file)
                 for m in result.matches:
-                    if m.file:
-                        composite_ev_data.setdefault(m.file, []).append({
-                            "line_number": m.line_number,
-                            "text": m.text[:max_evidence_snippet_chars],
-                        })
+                    if not m.file:
+                        continue
+                    if composite:
+                        identity = _match_node_identity(m)
+                        if identity in seen_identities:
+                            continue
+                        seen_identities.add(identity)
+                    composite_ev_data.setdefault(m.file, []).append({
+                        "line_number": m.line_number,
+                        "text": m.text[:max_evidence_snippet_chars],
+                    })
             else:
                 for current_file in candidate_files:
                     try:
@@ -1115,17 +1119,17 @@ def scan_command(
                     except RuntimeError as exc:
                         print(f"Error: {exc}", file=sys.stderr)
                         return 1
-                    if composite:
-                        seen_identities.update(
-                            _match_node_identity(match, fallback_file=current_file)
-                            for match in result.matches
-                        )
-                    else:
+                    if not composite:
                         rule_matches += result.total_matches
                     if result.total_files > 0 or result.total_matches > 0:
                         matched_files.add(current_file)
                     for m in result.matches:
                         ev_file = m.file or current_file
+                        if composite:
+                            identity = _match_node_identity(m, fallback_file=current_file)
+                            if identity in seen_identities:
+                                continue
+                            seen_identities.add(identity)
                         if ev_file:
                             composite_ev_data.setdefault(ev_file, []).append({
                                 "line_number": m.line_number,

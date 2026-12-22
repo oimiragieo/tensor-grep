@@ -620,6 +620,9 @@ def _load_rule_specs_and_meta(
                     continue
                 member_patterns = _extract_rule_member_patterns(item)
                 if not member_patterns:
+                    _reject_constrained_rule(
+                        item, str(item.get("id") or f"{rule_file.stem}-{idx + 1}")
+                    )
                     continue
                 spec = {
                     "id": str(item.get("id") or f"{rule_file.stem}-{idx + 1}"),
@@ -640,6 +643,7 @@ def _load_rule_specs_and_meta(
 
         member_patterns = _extract_rule_member_patterns(payload)
         if not member_patterns:
+            _reject_constrained_rule(payload, str(payload.get("id") or rule_file.stem))
             continue
         spec = {
             "id": str(payload.get("id") or rule_file.stem),
@@ -745,24 +749,18 @@ def _extract_rule_pattern(rule_data: dict[str, object]) -> str | None:
     return None
 
 
+def _reject_constrained_rule(rule_data: dict[str, object], rule_id: str) -> None:
+    node = rule_data.get("rule")
+    if isinstance(node, dict) and isinstance(node.get("pattern"), str) and node["pattern"].strip():
+        extra = sorted(str(k) for k in node if k != "pattern")
+        if extra:
+            raise ValueError(
+                f"Rule '{rule_id}' uses unsupported constraints alongside rule.pattern: {extra}"
+            )
+
+
 def _extract_rule_member_patterns(rule_data: dict[str, object]) -> list[str] | None:
-    """Extract the member patterns of a rule item (M16; Rust twin:
-    `AstWorkflowOrchestrator::extract_rule_member_patterns` in
-    `rust_core/src/backend_ast_workflow.rs`).
-
-    Supported ast-grep rule-YAML shapes:
-    - a flat ``pattern:`` STRING,
-    - a ``pattern:`` LIST of strings,
-    - a ``rule:`` mapping whose ``pattern`` is a string,
-    - a ``rule:`` mapping whose ``any:`` sequence lists sub-rules (each
-      sub-rule's ``pattern`` string, or its nested ``rule.pattern`` string).
-
-    A composite member that does not carry exactly one extractable pattern
-    fails the WHOLE rule closed (None) rather than under-matching. ``all:`` /
-    ``not:`` composite bodies require same-node intersection semantics the
-    per-pattern matchers cannot express; they also return None and the rule is
-    dropped, exactly as the Rust twin drops them.
-    """
+    """Extract flat pattern, rule.pattern, or rule.any (mirrors Rust twin)."""
     direct = rule_data.get("pattern")
     if isinstance(direct, str):
         trimmed = direct.strip()
@@ -781,7 +779,7 @@ def _extract_rule_member_patterns(rule_data: dict[str, object]) -> list[str] | N
     if isinstance(rule_node, dict):
         nested = rule_node.get("pattern")
         if isinstance(nested, str) and nested.strip():
-            return [nested.strip()]
+            return [nested.strip()] if set(rule_node.keys()) <= {"pattern"} else None
         any_members = rule_node.get("any")
         if isinstance(any_members, list) and any_members:
             members = []
