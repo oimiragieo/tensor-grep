@@ -64,9 +64,17 @@ _FileSignature = tuple[int, int, int, int, int, str]
 
 
 @contextmanager
-def _open_search_file(path: Path) -> Iterator[BinaryIO]:
-    """Open one regular file without following any path component."""
-    if sys.platform == "win32":
+def _open_search_file(path: Path, *, follow_symlinks: bool = False) -> Iterator[BinaryIO]:
+    """Open one regular file; refuse link components unless ``follow_symlinks`` is True."""
+    if follow_symlinks:
+        descriptor = os.open(
+            path,
+            os.O_RDONLY
+            | getattr(os, "O_BINARY", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0),
+        )
+    elif sys.platform == "win32":
         if _native_open_search_file_handle is None:
             raise OSError("safe search-file opening requires the native extension on Windows")
         import msvcrt
@@ -91,7 +99,9 @@ def _open_search_file(path: Path) -> Iterator[BinaryIO]:
         descriptor = _open_search_file_posix(path)
     try:
         opened = os.fstat(descriptor)
-        if not stat.S_ISREG(opened.st_mode) or getattr(opened, "st_file_attributes", 0) & 0x400:
+        if not stat.S_ISREG(opened.st_mode) or (
+            not follow_symlinks and getattr(opened, "st_file_attributes", 0) & 0x400
+        ):
             raise OSError(f"refusing non-regular search target: {path}")
         with os.fdopen(descriptor, "rb") as stream:
             descriptor = -1
@@ -279,9 +289,13 @@ class CPUBackend(ComputeBackend):
         return bool(config and (config.text or config.binary))
 
     @staticmethod
-    def _is_binary_file(path: Path) -> bool:
+    def _is_binary_file(path: Path, *, follow_symlinks: bool = False) -> bool:
         try:
-            with _open_search_file(path) as file_obj:
+            with (
+                _open_search_file(path, follow_symlinks=True)
+                if follow_symlinks
+                else _open_search_file(path)
+            ) as file_obj:
                 return b"\x00" in file_obj.read(4096)
         except OSError as exc:
             raise BackendExecutionError(
@@ -407,6 +421,8 @@ class CPUBackend(ComputeBackend):
             payload = json.loads(read_persisted_search_cache(cache_path).decode("utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             return None
+        if not isinstance(payload, dict):
+            return None
         if payload.get("format_version") != _CPU_LITERAL_INDEX_CACHE_FORMAT_VERSION:
             # Stale (pre-#262, or any future incompatible) cache -- treat as a miss so the
             # caller recomputes and overwrites this file with the current format.
@@ -422,7 +438,15 @@ class CPUBackend(ComputeBackend):
         for trigram, values in raw_index.items():
             if not isinstance(trigram, str) or not isinstance(values, list):
                 return None
-            trigram_index[trigram] = [int(v) for v in values]
+            try:
+                parsed_values: list[int] = []
+                for v in values:
+                    if isinstance(v, bool):
+                        return None
+                    parsed_values.append(int(v))
+            except (TypeError, ValueError):
+                return None
+            trigram_index[trigram] = parsed_values
         self._remember_literal_index(cache_key, (cache_signature, lines, trigram_index))
         return lines, trigram_index
 
@@ -587,7 +611,9 @@ class CPUBackend(ComputeBackend):
                 routing_worker_count=1,
             )
 
-        if not self._should_search_binary_as_text(config) and self._is_binary_file(path):
+        if not self._should_search_binary_as_text(config) and self._is_binary_file(
+            path, follow_symlinks=follow_symlinks
+        ):
             return SearchResult(
                 matches=[],
                 total_files=0,
@@ -1243,7 +1269,10 @@ class CPUBackend(ComputeBackend):
         if ltl_match is None:
             raise ValueError("Unsupported LTL query. Use: 'A -> eventually B'")
         left_expr, right_expr = ltl_match.group(1), ltl_match.group(2)
-        return re.compile(left_expr, flags), re.compile(right_expr, flags)
+        try:
+            return re.compile(left_expr, flags), re.compile(right_expr, flags)
+        except re.error as exc:
+            raise InvalidRegexError(f"invalid regex pattern: {exc}") from exc
 
     def _search_ltl(self, path: Path, pattern: str, config: SearchConfig) -> SearchResult:
         if config.invert_match and not config.no_invert_match:
@@ -1262,20 +1291,25 @@ class CPUBackend(ComputeBackend):
         # driven by set-membership instead of a live regex call.
         left_regex, right_regex = self._compile_ltl(pattern, flags)
         ignore_case = bool(flags & re.IGNORECASE)
+        follow_symlinks = bool(getattr(config, "follow", False))
 
         try:
-            left_match_lines = {
-                int(r[0])
-                for r in self._rust_match_set(
+            if follow_symlinks:
+                left_rows = self._rust_match_set(
+                    str(path), left_regex.pattern, ignore_case, False, False, follow_symlinks=True
+                )
+                right_rows = self._rust_match_set(
+                    str(path), right_regex.pattern, ignore_case, False, False, follow_symlinks=True
+                )
+            else:
+                left_rows = self._rust_match_set(
                     str(path), left_regex.pattern, ignore_case, False, False
                 )
-            }
-            right_match_lines = {
-                int(r[0])
-                for r in self._rust_match_set(
+                right_rows = self._rust_match_set(
                     str(path), right_regex.pattern, ignore_case, False, False
                 )
-            }
+            left_match_lines = {int(r[0]) for r in left_rows}
+            right_match_lines = {int(r[0]) for r in right_rows}
         except Exception as exc:
             # THE RESIDUAL (rust-absent or any Rust-side failure): Python `re` is the only other
             # engine, but running it unbounded on --ltl sub-expressions is exactly the hazard
@@ -1288,7 +1322,11 @@ class CPUBackend(ComputeBackend):
             ) from exc
 
         lines: list[tuple[int, str]] = []
-        with _open_search_file(path) as file_obj:
+        with (
+            _open_search_file(path, follow_symlinks=True)
+            if follow_symlinks
+            else _open_search_file(path)
+        ) as file_obj:
             for line_idx, line_bytes in enumerate(file_obj, 1):
                 lines.append((line_idx, self._decode_line(line_bytes)))
 

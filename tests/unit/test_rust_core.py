@@ -397,7 +397,7 @@ def test_rust_regex_error_decodes_malformed_stderr_for_diagnostics(monkeypatch, 
         rg_backend,
         "run_subprocess",
         lambda *_args, **_kwargs: subprocess.CompletedProcess(
-            args=["rg"], returncode=2, stdout=b"", stderr=b"bad pattern \xff"
+            args=["rg"], returncode=2, stdout=b"", stderr=b"regex parse error: bad pattern \xff"
         ),
     )
     with pytest.raises(InvalidRegexError, match="bad pattern ") as captured:
