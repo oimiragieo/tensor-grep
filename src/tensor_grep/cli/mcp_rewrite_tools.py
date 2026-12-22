@@ -793,12 +793,11 @@ def _normalize_apply_result_payload(payload: dict[str, Any]) -> dict[str, Any]:
                 plan_edits = plan.get("edits") if isinstance(plan, dict) else None
                 payload["applied_edits"] = len(plan_edits) if isinstance(plan_edits, list) else 0
 
-    # M12 part 2: normalize checkpoint created_at to ISO-8601 and checkpoint_id
-    # from ckpt-{epoch}-{hex} to ckpt-{datetime}-{hex}.
+    # M12 part 2: normalize checkpoint created_at to ISO-8601 while preserving
+    # checkpoint_id verbatim so callers can pass it back to rollback/undo.
     ckpt = payload.get("checkpoint")
     if isinstance(ckpt, dict):
         created_at = ckpt.get("created_at")
-        ckpt_id = ckpt.get("checkpoint_id") or ""
         # Detect epoch string: all digits, 8-12 chars (covers seconds since 1970 for years
         # 2001-2286).
         if (
@@ -807,14 +806,7 @@ def _normalize_apply_result_payload(payload: dict[str, Any]) -> dict[str, Any]:
             and 8 <= len(created_at.strip()) <= 12
         ):
             epoch_s = int(created_at.strip())
-            iso_str = datetime.fromtimestamp(epoch_s, tz=UTC).isoformat()
-            ckpt["created_at"] = iso_str
-            # Rewrite ckpt-{epoch}-{hex} → ckpt-{datetime}-{hex}
-            prefix = f"ckpt-{created_at.strip()}-"
-            if ckpt_id.startswith(prefix):
-                hex_suffix = ckpt_id[len(prefix) :]
-                dt_part = datetime.fromtimestamp(epoch_s, tz=UTC).strftime("%Y%m%d%H%M%S")
-                ckpt["checkpoint_id"] = f"ckpt-{dt_part}-{hex_suffix}"
+            ckpt["created_at"] = datetime.fromtimestamp(epoch_s, tz=UTC).isoformat()
 
     return payload
 

@@ -707,7 +707,9 @@ def _rebuild_index_from_checkpoint_metadata(root: Path) -> Path | None:
                 label=checkpoint_labels.stored_checkpoint_label(payload.get("label")),
             )
         )
-    records.sort(key=lambda record: record.created_at, reverse=True)
+    from tensor_grep.cli.checkpoint_retention import _created_at_sort_key
+
+    records.sort(key=lambda record: _created_at_sort_key(record.created_at), reverse=True)
     if not records:
         return None
     return commit_rebuilt_index(root, records)
