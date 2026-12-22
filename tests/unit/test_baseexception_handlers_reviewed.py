@@ -111,6 +111,11 @@ _REVIEWED_NON_RERAISING: dict[tuple[str, str, int], str] = {
     ("cli/windows_launcher.py", "_restore_windows_bridge_target", 1): (
         "bridge target restore collects marker restore errors for BaseExceptionGroup"
     ),
+    ("cli/checkpoint_store.py", "undo_checkpoint", 1): (
+        "rollback captures an unexpected rollback_overwrites() failure so rollback_removes() still "
+        "runs; raises CheckpointUndoUnsafeError chained from overwrite_error if any removes fail, "
+        "otherwise re-raises overwrite_error chained from original_error"
+    ),
 }
 
 
