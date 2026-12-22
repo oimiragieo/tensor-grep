@@ -251,9 +251,6 @@ class TorchBackend(ComputeBackend):
         try:
             devices = [torch.device(f"cuda:{device_id}") for device_id in resolved_device_ids]
 
-            with open(file_path, encoding="utf-8", errors="replace", newline="") as handle:
-                lines = split_source_lines(handle.read())
-
             matches: list[MatchLine] = []
             query = pattern.lower() if effective_ignore_case(cfg, pattern) else pattern
 
@@ -264,6 +261,9 @@ class TorchBackend(ComputeBackend):
                     zip(resolved_device_ids, normalized_chunk_sizes, strict=False)
                 )
             if not pattern_bytes or cfg.max_count == 0:
+                import os
+
+                os.stat(file_path)
                 return SearchResult(
                     matches=[],
                     total_files=0,
@@ -277,6 +277,9 @@ class TorchBackend(ComputeBackend):
                     routing_distributed=len(devices) > 1,
                     routing_worker_count=len(devices),
                 )
+
+            with open(file_path, encoding="utf-8", errors="replace", newline="") as handle:
+                lines = split_source_lines(handle.read())
             pattern_len = len(pattern_bytes)
             pattern_tensors = [
                 torch.tensor(list(pattern_bytes), dtype=torch.uint8, device=device)

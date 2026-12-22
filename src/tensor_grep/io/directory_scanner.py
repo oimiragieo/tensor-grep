@@ -852,6 +852,8 @@ class DirectoryScanner:
             current_depth = len(Path(root).parts) - base_depth
 
             if max_depth is not None and current_depth >= max_depth:
+                if follow_symlinks:
+                    dir_ancestors.pop(Path(root), None)
                 dirs.clear()  # Stop walking deeper
                 continue
 
@@ -933,7 +935,14 @@ class DirectoryScanner:
                 # still reachable by its real path, so skipping loses no legitimate content while
                 # a resolve-then-compare would have to get root-containment exactly right on every
                 # platform to avoid reintroducing the escape.
-                if file_path.is_symlink():
+                try:
+                    file_lstat = os.lstat(file_path)
+                    is_link = stat.S_ISLNK(file_lstat.st_mode) or bool(
+                        getattr(file_lstat, "st_file_attributes", 0) & 0x400
+                    )
+                except OSError:
+                    continue
+                if is_link:
                     if not follow_symlinks or not file_path.is_file():
                         continue
                 relative_path = Path(_relative_posix(file_path))

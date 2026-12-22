@@ -401,6 +401,9 @@ class AstBackend(ComputeBackend):
         except (OSError, json.JSONDecodeError):
             return None
 
+        if not isinstance(payload, dict):
+            return None
+
         signature = payload.get("file_signature")
         if signature != list(self._build_file_signature(file_path)):
             return None
@@ -596,6 +599,9 @@ class AstBackend(ComputeBackend):
         except (OSError, json.JSONDecodeError):
             return None
 
+        if not isinstance(payload, dict):
+            return None
+
         if payload.get("file_signature") != list(cache_signature):
             return None
 
@@ -617,7 +623,7 @@ class AstBackend(ComputeBackend):
                 if (
                     not isinstance(span, list)
                     or len(span) != 3
-                    or any(not isinstance(value, int) for value in span)
+                    or any(isinstance(value, bool) or not isinstance(value, int) for value in span)
                 ):
                     return None
                 normalized_spans.append((int(span[0]), int(span[1]), int(span[2])))

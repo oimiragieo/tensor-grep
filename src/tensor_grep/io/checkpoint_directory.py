@@ -418,11 +418,16 @@ class CheckpointDirectoryOwner:
                 return
 
     def pin_source_parent(self, root: Path, relative_path: str) -> None:
-        candidate = Path(relative_path)
+        from pathlib import PurePosixPath
+
+        candidate = PurePosixPath(relative_path)
         if (
             candidate.is_absolute()
-            or candidate.drive
-            or any(part == ".." for part in candidate.parts)
+            or not candidate.parts
+            or any(
+                part in ("", ".", "..") or (os.name == "nt" and (":" in part or "\\" in part))
+                for part in candidate.parts
+            )
         ):
             raise ValueError(f"Refusing checkpoint entry outside root: {relative_path!r}")
         parent = root
@@ -477,7 +482,10 @@ class CheckpointDirectoryOwner:
         if (
             relative.is_absolute()
             or not relative.parts
-            or any(part in ("", ".", "..") for part in relative.parts)
+            or any(
+                part in ("", ".", "..") or (os.name == "nt" and (":" in part or "\\" in part))
+                for part in relative.parts
+            )
         ):
             raise ValueError(f"invalid checkpoint snapshot path: {relative_path!r}")
         self.pin_source_parent(root, relative_path)
@@ -694,9 +702,11 @@ class CheckpointDirectoryOwner:
         )
 
     def create_snapshot_parents(self, snapshot: Path, relative_path: str) -> None:
+        from pathlib import PurePosixPath
+
         parent = snapshot
-        for part in Path(relative_path).parts[:-1]:
-            if part in ("", ".", "..") or ":" in part:
+        for part in PurePosixPath(relative_path).parts[:-1]:
+            if part in ("", ".", "..") or (os.name == "nt" and (":" in part or "\\" in part)):
                 raise OSError(f"invalid checkpoint snapshot path: {relative_path!r}")
             parent = parent / part
             if self._key(parent) not in self._handles:

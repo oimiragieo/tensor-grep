@@ -106,6 +106,80 @@ def _is_occurrence_count_mode(config: SearchConfig | None) -> bool:
     return bool(config and (config.count_matches or (config.count and config.only_matching)))
 
 
+def _passthrough_unsupported_flag_reason(config: SearchConfig) -> str | None:
+    checks: tuple[tuple[bool, str], ...] = (
+        (bool(config.no_hidden), "--no-hidden"),
+        (bool(config.type_not), "--type-not (-T)"),
+        (bool(config.type_add), "--type-add"),
+        (bool(config.type_clear), "--type-clear"),
+        (bool(config.iglob), "--iglob"),
+        (bool(config.unrestricted), "--unrestricted (-u)"),
+        (bool(config.no_follow), "--no-follow"),
+        (bool(config.no_text), "--no-text"),
+        (bool(config.no_binary), "--no-binary"),
+        (bool(config.binary), "--binary"),
+        (bool(config.glob_case_insensitive), "--glob-case-insensitive"),
+        (bool(config.no_glob_case_insensitive), "--no-glob-case-insensitive"),
+        (bool(config.ignore_file_case_insensitive), "--ignore-file-case-insensitive"),
+        (bool(config.no_ignore_file_case_insensitive), "--no-ignore-file-case-insensitive"),
+        (config.sort_by != "none", "--sort"),
+        (config.sort_by_reverse != "none", "--sortr"),
+        (bool(config.no_fixed_strings), "--no-fixed-strings"),
+        (bool(config.no_invert_match), "--no-invert-match"),
+        (
+            bool(
+                config.multiline
+                or config.no_multiline
+                or config.multiline_dotall
+                or config.no_multiline_dotall
+            ),
+            "--multiline",
+        ),
+        (
+            bool(config.no_pcre2 or config.pcre2_unicode or config.no_pcre2_unicode),
+            "--pcre2-unicode / --no-pcre2",
+        ),
+        (bool(config.crlf or config.no_crlf), "--crlf / --no-crlf"),
+        (
+            bool((config.encoding and config.encoding != "auto") or config.no_encoding),
+            "--encoding / --no-encoding",
+        ),
+        (bool(config.dfa_size_limit), "--dfa-size-limit"),
+        (bool(config.regex_size_limit), "--regex-size-limit"),
+        (bool(config.no_search_zip), "--no-search-zip"),
+        (bool(config.auto_hybrid_regex or config.no_auto_hybrid_regex), "--auto-hybrid-regex"),
+        (bool(config.unicode or config.no_unicode), "--unicode / --no-unicode"),
+        (
+            bool(
+                config.ignore
+                or config.ignore_dot
+                or config.ignore_exclude
+                or config.ignore_files
+                or config.ignore_global
+                or config.ignore_parent
+                or config.ignore_vcs
+            ),
+            "positive ignore override flag",
+        ),
+        (bool(config.require_git or config.no_require_git), "--require-git"),
+        (bool(config.one_file_system or config.no_one_file_system), "--one-file-system"),
+        (bool(config.line_regexp), "--line-regexp (-x)"),
+        (bool(config.byte_offset), "--byte-offset (-b)"),
+        (config.max_columns is not None, "--max-columns (-M)"),
+        (bool(config.trim), "--trim"),
+        (bool(config.no_filename), "--no-filename (-I)"),
+        (bool(config.with_filename), "--with-filename (-H)"),
+        (bool(config.no_column), "--no-column"),
+        (bool(config.include_zero or config.no_include_zero), "--include-zero"),
+        (bool(config.messages or config.ignore_messages), "--messages / --ignore-messages"),
+        (bool(config.stats or config.no_stats), "--stats / --no-stats"),
+    )
+    for active, label in checks:
+        if active:
+            return f"passthrough-unsupported flag {label}"
+    return None
+
+
 def _native_unsupported_reason(
     pattern: str,
     config: SearchConfig | None,
@@ -135,6 +209,10 @@ def _native_unsupported_reason(
         or (config.regexp and config.regexp[0] != pattern)
     ):
         return "multi-pattern (-e/-f)"
+    if for_passthrough:
+        missing = _passthrough_unsupported_flag_reason(config)
+        if missing is not None:
+            return missing
     allowed = _PASSTHROUGH_SUPPORTED_FLAGS if for_passthrough else _NATIVE_SUPPORTED_FLAGS
     unsupported_flags = [flag for flag in semantics_flags if flag not in allowed]
     if unsupported_flags:
@@ -356,14 +434,35 @@ class RustCoreBackend(ComputeBackend):
                 ) from exc
         rg = RipgrepBackend()._get_binary_name()
         if rg is None:
-            # No rg: keep main's route (Python re over the bytes) rather than turning a request
-            # main served into an error; the semantics differ only for exotic regex syntax.
+            # No rg: keep the bounded Python re route for supported flags, fail closed otherwise.
+            is_fixed = False
+            is_invert = False
+            unsupported: list[str] = []
+            for flag in flags:
+                if flag == "-F":
+                    is_fixed = True
+                elif flag == "--no-fixed-strings":
+                    is_fixed = False
+                elif flag == "-v":
+                    is_invert = True
+                elif flag == "--no-invert-match":
+                    is_invert = False
+                elif flag in ("-i", "-s", "-S"):
+                    continue
+                else:
+                    unsupported.append(flag)
+            if is_invert:
+                unsupported.append("-v")
+            if unsupported:
+                raise BackendExecutionError(
+                    f"cannot evaluate binary-file match flags {unsupported} without ripgrep"
+                )
             haystack = _read_bounded_binary_bytes(file_path)
             ignore_case = effective_ignore_case(config, pattern)
             try:
                 return (
                     re.search(
-                        (re.escape(pattern) if "-F" in flags else pattern).encode(
+                        (re.escape(pattern) if is_fixed else pattern).encode(
                             "utf-8", errors="surrogateescape"
                         ),
                         haystack,
@@ -389,7 +488,11 @@ class RustCoreBackend(ComputeBackend):
         if proc.returncode == 1:
             return False
         stderr = decode_diagnostic_output(proc.stderr).strip()[:300]
-        raise InvalidRegexError(f"invalid regex pattern: {stderr}")
+        if proc.returncode == 2 and _is_invalid_regex_error(ValueError(stderr)):
+            raise InvalidRegexError(f"invalid regex pattern: {stderr}")
+        raise BackendExecutionError(
+            f"ripgrep binary-file match check failed (exit {proc.returncode}): {stderr}"
+        )
 
     def search(
         self, file_path: str, pattern: str, config: SearchConfig | None = None
@@ -591,7 +694,13 @@ class RustCoreBackend(ComputeBackend):
                         after_context=config.after_context if config else None,
                         max_count=config.max_count if config else None,
                         word_regexp=config.word_regexp if config else False,
-                        smart_case=config.smart_case if config else False,
+                        smart_case=(
+                            False
+                            if (config.case_sensitive or config.ignore_case)
+                            else config.smart_case
+                        )
+                        if config
+                        else False,
                         globs=(config.glob or []) if config else [],
                         no_ignore=config.no_ignore if config else False,
                         no_ignore_dot=config.no_ignore_dot if config else False,
