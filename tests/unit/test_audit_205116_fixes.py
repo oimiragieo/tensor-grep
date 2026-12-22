@@ -73,11 +73,34 @@ def test_scanner_ignore_file_anchored_to_cwd_not_search_root(tmp_path: Path, mon
     assert files == ["keep.txt"]
 
 
-def test_large_stdin_pattern_file_json_search_avoids_winerror_206(tmp_path: Path) -> None:
+def test_large_stdin_pattern_file_json_search_avoids_winerror_206(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from tensor_grep.core.result import MatchLine, SearchResult
+
     target = tmp_path / "haystack.txt"
     target.write_text("alpha\npattern_005999\nomega\n", encoding="utf-8", newline="\n")
 
     patterns = "\n".join(f"pattern_{i:06d}" for i in range(6000)) + "\n"
+    captured_tmp_paths: list[Path] = []
+
+    def _fake_search(self, paths, pattern, config=None):
+        assert config is not None
+        assert config.regexp is None
+        assert config.file_patterns and len(config.file_patterns) == 1
+        tmp_pat_path = Path(config.file_patterns[0])
+        assert tmp_pat_path.exists()
+        assert len(tmp_pat_path.read_text(encoding="utf-8").splitlines()) == 6000
+        captured_tmp_paths.append(tmp_pat_path)
+        return SearchResult(
+            matches=[MatchLine(line_number=2, text="pattern_005999", file=str(target))],
+            total_files=1,
+            total_matches=1,
+            routing_backend="RipgrepBackend",
+        )
+
+    monkeypatch.setattr(RipgrepBackend, "is_available", lambda self: True)
+    monkeypatch.setattr(RipgrepBackend, "search", _fake_search)
 
     runner = CliRunner()
     result = runner.invoke(app, ["search", "--json", "-f", "-", str(tmp_path)], input=patterns)
@@ -85,6 +108,8 @@ def test_large_stdin_pattern_file_json_search_avoids_winerror_206(tmp_path: Path
     payload = json.loads(result.output)
     assert payload["total_matches"] == 1
     assert payload["matches"][0]["text"] == "pattern_005999"
+    assert len(captured_tmp_paths) == 1
+    assert not captured_tmp_paths[0].exists()
 
 
 def test_update_toml_codex_handles_utf8_bom(tmp_path: Path) -> None:
@@ -118,6 +143,7 @@ def test_stdin_pattern_file_cleans_up_and_preserves_backend_error(
         captured_tmp_paths.append(tmp_pat_path)
         raise BackendExecutionError("ripgrep boom")
 
+    monkeypatch.setattr(RipgrepBackend, "is_available", lambda self: True)
     monkeypatch.setattr(RipgrepBackend, "search", _fail_search)
 
     runner = CliRunner()
