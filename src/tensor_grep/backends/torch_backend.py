@@ -1,3 +1,5 @@
+import os
+import stat
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
@@ -263,25 +265,50 @@ class TorchBackend(ComputeBackend):
                     zip(resolved_device_ids, normalized_chunk_sizes, strict=False)
                 )
             follow_symlinks = bool(getattr(cfg, "follow", False))
-            with (
-                _open_search_file(Path(file_path), follow_symlinks=True)
-                if follow_symlinks
-                else _open_search_file(Path(file_path))
-            ) as handle:
-                if not pattern_bytes or cfg.max_count == 0:
-                    return SearchResult(
-                        matches=[],
-                        total_files=0,
-                        total_matches=0,
-                        routing_backend="TorchBackend",
-                        routing_reason=(
-                            "torch_multi_gpu_fanout" if len(devices) > 1 else "torch_single_gpu"
-                        ),
-                        routing_gpu_device_ids=list(resolved_device_ids),
-                        routing_gpu_chunk_plan_mb=routing_chunk_plan_mb,
-                        routing_distributed=len(devices) > 1,
-                        routing_worker_count=len(devices),
+            target_path = Path(file_path)
+            if not pattern_bytes or cfg.max_count == 0:
+                if follow_symlinks:
+                    info = os.stat(target_path)
+                    if not stat.S_ISREG(info.st_mode):
+                        raise BackendExecutionError(
+                            f"search target is not a regular file: {file_path}"
+                        )
+                else:
+                    resolved = (
+                        target_path if target_path.is_absolute() else Path.cwd() / target_path
                     )
+                    current = Path(resolved.anchor) if resolved.anchor else Path(".")
+                    for part in resolved.parts[1:] if resolved.anchor else resolved.parts:
+                        current = current / part
+                        info = os.lstat(current)
+                        if stat.S_ISLNK(info.st_mode) or bool(
+                            getattr(info, "st_file_attributes", 0) & 0x400
+                        ):
+                            raise BackendExecutionError(
+                                f"refusing symbolic link search target: {current}"
+                            )
+                    if not stat.S_ISREG(info.st_mode):
+                        raise BackendExecutionError(
+                            f"search target is not a regular file: {file_path}"
+                        )
+                return SearchResult(
+                    matches=[],
+                    total_files=0,
+                    total_matches=0,
+                    routing_backend="TorchBackend",
+                    routing_reason=(
+                        "torch_multi_gpu_fanout" if len(devices) > 1 else "torch_single_gpu"
+                    ),
+                    routing_gpu_device_ids=list(resolved_device_ids),
+                    routing_gpu_chunk_plan_mb=routing_chunk_plan_mb,
+                    routing_distributed=len(devices) > 1,
+                    routing_worker_count=len(devices),
+                )
+            with (
+                _open_search_file(target_path, follow_symlinks=True)
+                if follow_symlinks
+                else _open_search_file(target_path)
+            ) as handle:
                 lines = split_source_lines(handle.read().decode("utf-8", errors="replace"))
             pattern_len = len(pattern_bytes)
             pattern_tensors = [

@@ -779,6 +779,11 @@ def test_torch_backend_max_count_zero_returns_before_opening_file(tmp_path: Path
         patch.dict(sys.modules, {"torch": fake_torch}),
         patch.object(backend, "is_available", return_value=True),
         patch("builtins.open", side_effect=AssertionError("open must not be called")),
+        patch("os.open", side_effect=AssertionError("os.open must not be called")),
+        patch(
+            "tensor_grep.backends.torch_backend._open_search_file",
+            side_effect=AssertionError("_open_search_file must not be called"),
+        ),
     ):
         res = backend.search(str(sample), "hello", SearchConfig(max_count=0))
         assert res.total_matches == 0
