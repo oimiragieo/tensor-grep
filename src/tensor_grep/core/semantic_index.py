@@ -165,17 +165,26 @@ def build_and_save(
             _atomic_write_bytes(meta_path, meta_payload)
         except BaseException as meta_err:
             if chunks_backup_path is not None:
+                backup_path = chunks_backup_path
                 try:
-                    os.replace(chunks_backup_path, chunks_path)
+                    os.replace(backup_path, chunks_path)
                     chunks_backup_path = None
                 except BaseException as restore_err:
                     preserve_backup = True
+                    backup_status = (
+                        f"retained backup at {backup_path}"
+                        if backup_path.exists()
+                        else f"backup missing at {backup_path}"
+                    )
+                    detail = (
+                        f"Metadata write failed ({meta_err!r}) and restoring prior "
+                        f"{_CHUNKS_NAME} failed ({restore_err!r}); {backup_status}"
+                    )
                     if isinstance(meta_err, Exception) and isinstance(restore_err, OSError):
-                        raise OSError(
-                            f"Metadata write failed ({meta_err}) and restoring prior "
-                            f"{_CHUNKS_NAME} failed ({restore_err}); retained backup at "
-                            f"{chunks_backup_path}"
-                        ) from meta_err
+                        raise OSError(detail) from meta_err
+                    print(f"[tensor-grep] {detail}", file=sys.stderr)
+                    if isinstance(restore_err, OSError):
+                        raise meta_err from restore_err
                     raise
             elif not had_prior_chunks:
                 try:

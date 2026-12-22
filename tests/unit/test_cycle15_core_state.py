@@ -570,7 +570,59 @@ def test_semantic_index_build_and_save_preserves_backup_when_restore_also_fails(
     assert "simulated backup restore failure" in str(exc_info.value)
     backups = list(index_dir.glob(f".{semantic_index._CHUNKS_NAME}.*.bak"))
     assert len(backups) == 1
+    assert str(backups[0]) in str(exc_info.value)
     assert backups[0].read_bytes() == original_chunks
+
+
+def test_semantic_index_build_and_save_reports_missing_backup_and_interrupt(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import os
+
+    src1 = tmp_path / "first.py"
+    src1.write_text("def alpha_initial():\n    return 1\n", encoding="utf-8")
+    src2 = tmp_path / "second.py"
+    src2.write_text("def beta_second():\n    return 2\n", encoding="utf-8")
+    index_dir = tmp_path / "sem_idx"
+    semantic_index.build_and_save([str(src1)], index_dir)
+    real_replace = os.replace
+    meta_path = index_dir / semantic_index._META_NAME
+    chunks_path = index_dir / semantic_index._CHUNKS_NAME
+    captured_bak: list[Path] = []
+
+    def vanish_backup(src: Any, dst: Any) -> None:
+        if Path(dst) == meta_path:
+            raise OSError("meta boom")
+        if Path(dst) == chunks_path and Path(src).name.endswith(".bak"):
+            captured_bak.append(Path(src))
+            Path(src).unlink()
+            raise FileNotFoundError("backup vanished")
+        real_replace(src, dst)
+
+    with (
+        patch.object(semantic_index.os, "replace", side_effect=vanish_backup),
+        pytest.raises(OSError, match="backup missing at") as exc_missing,
+    ):
+        semantic_index.build_and_save([str(src1), str(src2)], index_dir)
+    assert captured_bak and str(captured_bak[0]) in str(exc_missing.value)
+    assert "retained backup" not in str(exc_missing.value)
+
+    def interrupt_meta_fail_restore(src: Any, dst: Any) -> None:
+        if Path(dst) == meta_path:
+            raise KeyboardInterrupt("stop")
+        if Path(dst) == chunks_path and Path(src).name.endswith(".bak"):
+            raise OSError("restore denied")
+        real_replace(src, dst)
+
+    with (
+        patch.object(semantic_index.os, "replace", side_effect=interrupt_meta_fail_restore),
+        pytest.raises(KeyboardInterrupt, match="stop"),
+    ):
+        semantic_index.build_and_save([str(src1), str(src2)], index_dir)
+    err = capsys.readouterr().err
+    backups = list(index_dir.glob(f".{semantic_index._CHUNKS_NAME}.*.bak"))
+    assert len(backups) == 1
+    assert f"retained backup at {backups[0]}" in err
 
 
 # 13. [LOW] create_checkpoint_with_owner reads datetime.now(UTC) once.
