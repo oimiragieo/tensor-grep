@@ -84,10 +84,9 @@ def create_checkpoint_with_owner(
             scoped_rel_paths.add(relative)
         scoped_paths = sorted(scoped_rel_paths)
 
-    created_at = store.datetime.now(store.UTC).isoformat()
-    checkpoint_id = (
-        f"ckpt-{store.datetime.now(store.UTC).strftime('%Y%m%d%H%M%S')}-{store.uuid4().hex[:8]}"
-    )
+    now = store.datetime.now(store.UTC)
+    created_at = now.isoformat()
+    checkpoint_id = f"ckpt-{now.strftime('%Y%m%d%H%M%S')}-{store.uuid4().hex[:8]}"
     entries, skipped_nested_repos = store._snapshot_entries(scope)
 
     if scoped_paths is not None:

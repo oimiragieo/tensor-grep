@@ -93,7 +93,10 @@ def adaptive_idf_rrf_score(
     """
     if k <= 0:
         raise ValueError(f"k must be positive, got {k}")
-    w_f = max(0.0, min(1.0, float(idf_weight)))
+    idf_val = float(idf_weight)
+    if not math.isfinite(idf_val):
+        raise ValueError(f"idf_weight must be finite, got {idf_weight}")
+    w_f = max(0.0, min(1.0, idf_val))
     w_v = 1.0 - w_f
     score = 0.0
     if fts_rank is not None and fts_rank >= 1:
@@ -432,6 +435,7 @@ class HybridSQLiteIndex:
                 file_path = ""
                 start_line = 0
                 end_line = 0
+            content = content.replace("\r\n", "\n")
             c_hash = _content_hash(content)
             emb_blob = None if quantize_only else _pack_embedding(emb)
             bin_blob = pack_heaviside_1bit(emb)
@@ -811,6 +815,9 @@ class HybridSQLiteIndex:
                 sim = float(np.dot(q_arr, vec) / (q_norm * v_norm)) if v_norm > 0.0 else 0.0
                 scored.append((doc_id, sim))
         else:
+            q_norm = math.sqrt(sum(float(x) * float(x) for x in q_list))
+            if q_norm == 0.0:
+                return {}
             for doc_id, emb_blob, h_sim in survivors:
                 if emb_blob is None:
                     if h_sim is not None:
@@ -818,6 +825,8 @@ class HybridSQLiteIndex:
                     continue
                 try:
                     vec_py = _unpack_embedding_py(emb_blob)
+                    if len(vec_py) != len(q_list):
+                        continue
                     sim = _cosine_similarity_py(q_list, vec_py)
                 except (ValueError, TypeError):
                     if h_sim is not None:
