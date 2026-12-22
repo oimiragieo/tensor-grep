@@ -698,6 +698,8 @@ def _rebuild_index_from_checkpoint_metadata(root: Path) -> Path | None:
                 continue
             version = _CHECKPOINT_VERSION if raw_version is None else int(raw_version)
             file_count = 0 if raw_file_count is None else int(raw_file_count)
+            if version < 1 or file_count < 0:
+                continue
         except (OSError, json.JSONDecodeError, UnicodeDecodeError, ValueError, TypeError):
             continue
         checkpoint_id = str(payload.get("checkpoint_id") or metadata_path.parent.name)
@@ -1185,7 +1187,10 @@ def undo_checkpoint(
     metadata_path = _existing_metadata_path(root, checkpoint_id)
 
     metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-    if not isinstance(metadata, dict) or not isinstance(metadata.get("entries"), dict):
+    raw_entries = metadata.get("entries") if isinstance(metadata, dict) else None
+    if not isinstance(raw_entries, dict) or not all(
+        isinstance(k, str) and isinstance(v, bool) for k, v in raw_entries.items()
+    ):
         raise CheckpointCorruptError(f"checkpoint metadata is malformed: {metadata_path}")
     recorded_mode = metadata.get("mode")
     if recorded_mode is not None and recorded_mode != mode:
@@ -1193,7 +1198,7 @@ def undo_checkpoint(
             f"checkpoint was created in {recorded_mode!r} mode but this tree detects "
             f"{mode!r}; no files were modified"
         )
-    entries: dict[str, bool] = metadata["entries"]
+    entries: dict[str, bool] = raw_entries
     scoped_paths: list[str] | None = metadata.get("scoped_paths")
     snapshot_dir = _snapshot_path(root, checkpoint_id)
     root_resolved = root.resolve()

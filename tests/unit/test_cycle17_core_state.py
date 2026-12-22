@@ -125,6 +125,18 @@ def test_write_daemon_metadata_windows_unlinks_temp_on_replace_failure(
     assert list(path.parent.glob("*.tmp")) == []
     assert not path.exists()
 
+    # An unlink failure during cleanup must not mask the original replace error.
+    orig_unlink = Path.unlink
+
+    def _fail_unlink(self: Path, missing_ok: bool = False) -> None:
+        if self.name.endswith(".tmp"):
+            raise OSError("unlink locked")
+        orig_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", _fail_unlink)
+    with pytest.raises(PermissionError, match="target locked"):
+        session_daemon._write_daemon_metadata_windows(path, {"token": "super-secret"})
+
 
 def test_write_daemon_metadata_windows_publishes_on_success(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -284,6 +296,9 @@ def test_registry_receipts_allows_future_and_none_deadline(
     "bad_fields",
     [
         {"file_count": "oops"},
+        {"file_count": -1},
+        {"version": 0},
+        {"version": -1},
         {"version": "oops"},
         {"file_count": True},
         {"version": False},
@@ -319,7 +334,15 @@ def test_rebuild_index_skips_malformed_version_and_file_count(
 
 # 7. [LOW] undo_checkpoint raises CheckpointCorruptError on non-dict or entries-less metadata.json.
 @pytest.mark.parametrize(
-    "raw_json", ["[]", '"bad"', '{"mode": "filesystem-snapshot"}', '{"entries": []}']
+    "raw_json",
+    [
+        "[]",
+        '"bad"',
+        '{"mode": "filesystem-snapshot"}',
+        '{"entries": []}',
+        '{"entries": {"a.txt": null}}',
+        '{"entries": {"a.txt": 1}}',
+    ],
 )
 def test_undo_checkpoint_rejects_malformed_metadata_shape(tmp_path: Path, raw_json: str) -> None:
     root = tmp_path / "repo"
@@ -331,6 +354,7 @@ def test_undo_checkpoint_rejects_malformed_metadata_shape(tmp_path: Path, raw_js
 
     with pytest.raises(checkpoint_store.CheckpointCorruptError, match="malformed"):
         checkpoint_store.undo_checkpoint(ckpt.checkpoint_id, str(root))
+    assert (root / "a.txt").read_text(encoding="utf-8") == "v1"
 
 
 # 8. [LOW] L2 normalization avoids float32 overflow; late encoder rejects non-finite outputs.
