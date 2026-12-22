@@ -481,6 +481,11 @@ def _load_ast_project_data(
     candidate_files, _, _ = _collect_candidate_files(scanner, [str(root_dir)])
     if (inc := format_scanner_incompleteness(scanner, strict_attributes=False)) is not None:
         project_cfg["scanner_incompleteness"] = inc
+        if getattr(scanner, "unreadable_path_count", 0):
+            project_cfg["scanner_unreadable_paths"] = {
+                "count": int(scanner.unreadable_path_count),
+                "sample": list(getattr(scanner, "unreadable_path_sample", [])),
+            }
     orchestration_hints = _precompute_orchestration_hints(project_cfg, rule_specs, test_data)
 
     # Note: Python no longer saves to the unified cache.
@@ -753,12 +758,12 @@ def _reject_constrained_rule(rule_data: dict[str, object], rule_id: str) -> None
             continue
         key = "pattern" if "pattern" in member else ("rule" if "rule" in member else None)
         if key is None:
-            continue
+            _fail(f"inside rule.any: {sorted(str(k) for k in member)}")
         member_extra = sorted(str(k) for k in member if k != key)
         if member_extra:
             _fail(f"inside rule.any: {member_extra}")
         inner_rule = member.get("rule") if key == "rule" else None
-        if isinstance(inner_rule, dict) and "pattern" in inner_rule:
+        if isinstance(inner_rule, dict):
             inner_extra = sorted(str(k) for k in inner_rule if k != "pattern")
             if inner_extra:
                 _fail(f"inside rule.any.rule: {inner_extra}")

@@ -851,7 +851,7 @@
   },
   {
     "module": "cli/output_envelope.py",
-    "lineno": 967,
+    "lineno": 1004,
     "enclosing_symbol": "_maybe_swap_reversed_session_path",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",

@@ -472,7 +472,8 @@ def _execute_search_command(
                     fixed_strings=False,
                     invert_match=True,
                     no_invert_match=False,
-                    file_patterns=None if stdin_pattern_file else config.file_patterns,
+                    file_patterns=None,
+                    regexp=None,
                 )
         elif backend.__class__.__name__ != "RipgrepBackend":
             if config.fixed_strings:
@@ -486,7 +487,13 @@ def _execute_search_command(
                     smart_case=False,
                 )
             pattern = _combine_multi_patterns(raw_patterns, fixed_strings=config.fixed_strings)
-            config = dataclasses.replace(config, query_pattern=pattern, fixed_strings=False)
+            config = dataclasses.replace(
+                config,
+                query_pattern=pattern,
+                fixed_strings=False,
+                regexp=None,
+                file_patterns=None,
+            )
         else:
             # Preserve exact stdin patterns already consumed by _read_patterns_from_file_list
             # via a temp file instead of `-e` args (avoids WinError 206 on large stdin lists).
