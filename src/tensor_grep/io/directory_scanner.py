@@ -349,10 +349,12 @@ def apply_scan_limit_truncation_to_result(
         all_results.incomplete_reason = f"{surface_label} stopped early; returning partial results."
 
 
-def format_scanner_incompleteness(scanner: Any) -> tuple[str, str] | None:
+def format_scanner_incompleteness(
+    scanner: Any, *, strict_attributes: bool = True
+) -> tuple[str, str] | None:
     """Return ``(incomplete_reason_class, incomplete_reason)`` for a truncated walk, else ``None``."""
     info = classify_scanner_incompleteness(
-        scanner, strict_attributes=True, surface_label="directory scan"
+        scanner, strict_attributes=strict_attributes, surface_label="directory scan"
     )
     if not info["truncated"] or info["reason_class"] is None or info["reason"] is None:
         return None
@@ -799,7 +801,9 @@ class DirectoryScanner:
         hidden_dir_globs, hidden_file_globs = (
             ((), ()) if include_hidden else _explicit_hidden_glob_segments(self.config.glob)
         )
-        glob_case_insensitive = bool(self.config.glob_case_insensitive)
+        glob_case_insensitive = bool(
+            self.config.glob_case_insensitive and not self.config.no_glob_case_insensitive
+        )
 
         def _hidden_name_allowed(name: str, patterns: tuple[str, ...]) -> bool:
             if not patterns:
@@ -943,7 +947,10 @@ class DirectoryScanner:
 
     def _ensure_compiled_globs(self) -> list[tuple[bool, re.Pattern[str]]]:
         raw_globs = tuple(self.config.glob or ())
-        cache_key = (raw_globs, bool(self.config.glob_case_insensitive))
+        case_insensitive = bool(
+            self.config.glob_case_insensitive and not self.config.no_glob_case_insensitive
+        )
+        cache_key = (raw_globs, case_insensitive)
         if self._compiled_globs_key == cache_key:
             return self._compiled_globs
 
@@ -954,7 +961,6 @@ class DirectoryScanner:
 
             from tensor_grep.core.pipeline import ConfigurationError
 
-            case_insensitive = bool(self.config.glob_case_insensitive)
             for raw_glob in raw_globs:
                 is_exclude = raw_glob.startswith("!")
                 for expanded in _expand_glob_braces(raw_glob):

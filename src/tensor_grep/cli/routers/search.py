@@ -1278,22 +1278,25 @@ def search_command(
     # `tg search --json -l PAT DIR` emits the path, exit 0). Fail closed, mirroring the native
     # `exit_native_structured_flag_dropped` refusal (rust_core/src/main.rs) and the
     # `count_matches_requires_ripgrep` refusal above (same `_exit_search_error` contract).
-    # `--format rg --json` (rg passthrough) is deliberately excluded: `_can_passthrough_rg` returns
-    # False for files + rg_json_passthrough, so that route never reaches these emitters as an
-    # additive same-JSON contract issue (its raw-paths behavior is pre-existing and tracked
-    # separately). The exemption REQUIRES `not ndjson`: `--ndjson` has no rg-passthrough twin
+    # `--format rg --json` (rg passthrough) is deliberately excluded for `-l`/`--files-without-match`
+    # only: `--files` with `--json` cannot use ripgrep JSON passthrough and would otherwise emit bare
+    # filenames while the caller asked for JSON, so `--files` is always refused under
+    # `--json`/`--ndjson`. The exemption REQUIRES `not ndjson`: `--ndjson` has no rg-passthrough twin
     # (rg's `--json` events are not the tensor-grep ndjson schema), so `--json --ndjson --format rg
     # -l` must still refuse rather than drop the ndjson contract (codex round-3 finding). Plain
     # `-l`/`--files-with-matches` WITHOUT --json/--ndjson keeps working (it
     # routes to rg passthrough below; pinned by test_cli_modes.py::test_files_with_matches_*).
-    if (
-        (structured_json or ndjson)
-        and not (structured_json and explicit_rg_format and not ndjson)
-        and (files_with_matches or files_without_match)
+    if (structured_json or ndjson) and (
+        files
+        or (
+            not (structured_json and explicit_rg_format and not ndjson)
+            and (files_with_matches or files_without_match)
+        )
     ):
         flag_list = ", ".join(
             spelling
             for present, spelling in (
+                (files, "--files"),
                 (files_with_matches, "-l/--files-with-matches"),
                 (files_without_match, "--files-without-match"),
             )

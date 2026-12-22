@@ -947,6 +947,7 @@ class RipgrepBackend(ComputeBackend):
                 cmd,
                 check=False,
                 timeout_seconds=configured_ripgrep_timeout_seconds(),
+                stdin=None if _has_stdin_operand(file_path) else subprocess.DEVNULL,
             )
         except subprocess.TimeoutExpired:
             # ripgrep never self-terminates a search; this timeout is tg-imposed. Exit
