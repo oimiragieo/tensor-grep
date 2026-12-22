@@ -158,16 +158,25 @@ def build_and_save(
             except OSError:
                 pass
             raise
+    preserve_backup = False
     try:
         _atomic_write_bytes(chunks_path, chunks_payload)
         try:
             _atomic_write_bytes(meta_path, meta_payload)
-        except BaseException:
-            if chunks_backup_path is not None and chunks_backup_path.exists():
+        except BaseException as meta_err:
+            if chunks_backup_path is not None:
                 try:
                     os.replace(chunks_backup_path, chunks_path)
-                except OSError:
-                    pass
+                    chunks_backup_path = None
+                except BaseException as restore_err:
+                    preserve_backup = True
+                    if isinstance(meta_err, Exception) and isinstance(restore_err, OSError):
+                        raise OSError(
+                            f"Metadata write failed ({meta_err}) and restoring prior "
+                            f"{_CHUNKS_NAME} failed ({restore_err}); retained backup at "
+                            f"{chunks_backup_path}"
+                        ) from meta_err
+                    raise
             elif not had_prior_chunks:
                 try:
                     chunks_path.unlink(missing_ok=True)
@@ -175,7 +184,7 @@ def build_and_save(
                     pass
             raise
     finally:
-        if chunks_backup_path is not None:
+        if chunks_backup_path is not None and not preserve_backup:
             try:
                 chunks_backup_path.unlink(missing_ok=True)
             except OSError:
