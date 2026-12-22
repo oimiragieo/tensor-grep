@@ -39,10 +39,23 @@ def _search_lines(payload: dict[str, object]) -> list[str]:
     return [str(m["text"]).strip() for m in matches]
 
 
+def _disable_native_tg(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensor_grep.cli import main as cli_main_mod
+    from tensor_grep.cli import runtime_paths as runtime_paths_mod
+    from tensor_grep.cli.routers import search_exec as search_exec_mod
+
+    runtime_paths_mod.resolve_native_tg_binary.cache_clear()
+    monkeypatch.setattr(runtime_paths_mod, "resolve_native_tg_binary", lambda: None)
+    monkeypatch.setattr(search_exec_mod, "resolve_native_tg_binary", lambda: None)
+    monkeypatch.setattr(cli_main_mod, "resolve_native_tg_binary", lambda: None)
+    monkeypatch.setenv("TG_REEXEC_GUARD", "1")
+    monkeypatch.setenv("TG_DISABLE_NATIVE_TG", "1")
+
+
 def test_search_cpu_multi_pattern_clears_regexp_and_file_patterns(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("TG_DISABLE_NATIVE_TG", "1")
+    _disable_native_tg(monkeypatch)
     target = tmp_path / "t.txt"
     target.write_text("foo.bar\nfooXbar\nbaz\nFOO.BAR\n", encoding="utf-8")
     lit_file = tmp_path / "lit.pat"
@@ -122,7 +135,7 @@ def test_search_cpu_multi_pattern_clears_regexp_and_file_patterns(
 def test_search_non_passthrough_opposing_mode_flags_last_wins(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("TG_DISABLE_NATIVE_TG", "1")
+    _disable_native_tg(monkeypatch)
     target = tmp_path / "t.txt"
     target.write_text("foo.bar\nfooXbar\nFoo.bar\nFOO.BAR\n", encoding="utf-8")
     runner = CliRunner()
