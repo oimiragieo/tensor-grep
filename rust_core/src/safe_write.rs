@@ -1052,7 +1052,12 @@ impl AnchoredDirectory {
             let name = match component {
                 std::path::Component::RootDir | std::path::Component::CurDir => continue,
                 std::path::Component::Normal(value) => value,
-                std::path::Component::ParentDir => std::ffi::OsStr::new(".."),
+                std::path::Component::ParentDir => {
+                    if handles.len() > 1 {
+                        handles.pop();
+                    }
+                    continue;
+                }
                 std::path::Component::Prefix(_) => continue,
             };
             let name = CString::new(name.as_bytes())?;

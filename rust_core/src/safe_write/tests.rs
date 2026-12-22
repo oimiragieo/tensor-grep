@@ -819,3 +819,25 @@ fn anchored_remove_preserves_a_regular_successor_swapped_after_identity_check() 
         b"123456\nowned-token\n"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn c16_f06_unix_anchored_directory_pops_parent_dir_via_handles() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a");
+    let b = dir.path().join("b");
+    std::fs::create_dir(&a).unwrap();
+    std::fs::create_dir(&b).unwrap();
+    let anchored = AnchoredDirectory::open(&a.join("..").join("b")).unwrap();
+    let expected = std::fs::metadata(&b).unwrap();
+    let actual = {
+        use std::os::unix::io::FromRawFd;
+        let dup = unsafe { libc::dup(anchored.raw_fd()) };
+        assert!(dup >= 0);
+        let file = unsafe { std::fs::File::from_raw_fd(dup) };
+        file.metadata().unwrap()
+    };
+    assert_eq!(actual.dev(), expected.dev());
+    assert_eq!(actual.ino(), expected.ino());
+}

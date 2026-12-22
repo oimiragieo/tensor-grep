@@ -578,6 +578,21 @@ pub fn execute_ast_test_core(
                 let linked_rule_id = case.get("ruleId").and_then(|v| v.as_str());
 
                 let mut patterns = orchestrator.extract_rule_member_patterns_json(case);
+                if patterns.is_none() {
+                    if let Err(err) = workflow_rules::reject_constrained_rule_json(case, case_id) {
+                        failures.push(format!("{}:{}: {}", test_file_path, case_id, err));
+                        continue;
+                    }
+                    if case.get("rule").is_some_and(|v| !v.is_null())
+                        || case.get("constraints").is_some_and(|v| !v.is_null())
+                    {
+                        failures.push(format!(
+                            "{}:{}: Rule '{}' uses unsupported rule body",
+                            test_file_path, case_id, case_id
+                        ));
+                        continue;
+                    }
+                }
                 let case_lang = case
                     .get("language")
                     .and_then(|v| v.as_str())
@@ -1332,6 +1347,9 @@ fn read_worker_request_frame(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod c16_tests;
 
 #[cfg(test)]
 mod cycle9_worker_tests;

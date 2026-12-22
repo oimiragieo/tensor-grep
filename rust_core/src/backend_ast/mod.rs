@@ -45,6 +45,29 @@ struct PreparedRewriteFile {
     edits: Vec<RewriteEdit>,
 }
 
+fn merge_prepared_rewrite_file(
+    merged_by_file: &mut BTreeMap<PathBuf, PreparedRewriteFile>,
+    prepared: PreparedRewriteFile,
+) -> Result<()> {
+    match merged_by_file.get_mut(&prepared.file) {
+        Some(existing) => {
+            if existing.original_sha256 != prepared.original_sha256
+                || existing.original_mtime_ns != prepared.original_mtime_ns
+            {
+                anyhow::bail!(
+                    "stale file modified between batch rewrite groups: {}",
+                    prepared.file.display()
+                );
+            }
+            existing.edits.extend(prepared.edits);
+        }
+        None => {
+            merged_by_file.insert(prepared.file.clone(), prepared);
+        }
+    }
+    Ok(())
+}
+
 struct PreparedApplyFile {
     file: PathBuf,
     original_source: String,
@@ -659,10 +682,14 @@ impl AstBackend {
             language,
             Path::new(path),
         )?;
-        let mut edits = Vec::new();
-        let mut original_sources = HashMap::with_capacity(prepared_files.len());
+        let mut merged_by_file: BTreeMap<PathBuf, PreparedRewriteFile> = BTreeMap::new();
         for prepared in prepared_files {
-            original_sources.insert(prepared.file, prepared.original_source);
+            merge_prepared_rewrite_file(&mut merged_by_file, prepared)?;
+        }
+        let mut edits = Vec::new();
+        let mut original_sources = HashMap::with_capacity(merged_by_file.len());
+        for (file, prepared) in merged_by_file {
+            original_sources.insert(file, prepared.original_source);
             edits.extend(prepared.edits);
         }
 
@@ -698,10 +725,14 @@ impl AstBackend {
         let compiled_by_lang = compile_batch_rewrites_by_lang(rewrites)?;
         let (total_files_scanned, prepared_files) =
             Self::collect_prepared_batch_rewrite_files(Path::new(path), &compiled_by_lang)?;
-        let mut edits = Vec::new();
-        let mut original_sources = HashMap::with_capacity(prepared_files.len());
+        let mut merged_by_file: BTreeMap<PathBuf, PreparedRewriteFile> = BTreeMap::new();
         for prepared in prepared_files {
-            original_sources.insert(prepared.file, prepared.original_source);
+            merge_prepared_rewrite_file(&mut merged_by_file, prepared)?;
+        }
+        let mut edits = Vec::new();
+        let mut original_sources = HashMap::with_capacity(merged_by_file.len());
+        for (file, prepared) in merged_by_file {
+            original_sources.insert(file, prepared.original_source);
             edits.extend(prepared.edits);
         }
 
@@ -835,22 +866,7 @@ impl AstBackend {
                 .collect();
             for planned in planned_results {
                 if let Some(prepared) = planned? {
-                    match merged_by_file.get_mut(&prepared.file) {
-                        Some(existing) => {
-                            if existing.original_sha256 != prepared.original_sha256
-                                || existing.original_mtime_ns != prepared.original_mtime_ns
-                            {
-                                anyhow::bail!(
-                                    "stale file modified between batch rewrite groups: {}",
-                                    prepared.file.display()
-                                );
-                            }
-                            existing.edits.extend(prepared.edits);
-                        }
-                        None => {
-                            merged_by_file.insert(prepared.file.clone(), prepared);
-                        }
-                    }
+                    merge_prepared_rewrite_file(&mut merged_by_file, prepared)?;
                 }
             }
         }

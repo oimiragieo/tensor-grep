@@ -296,7 +296,7 @@ pub struct SearchArgs {
     pub replace: Option<String>,
 
     /// Output format. `rg` is handled by the native front door; other formats stay on Python.
-    #[arg(long = "format")]
+    #[arg(long = "format", overrides_with = "format")]
     pub format: Option<String>,
 
     /// Sort results by field (for rg-compatible passthrough output)

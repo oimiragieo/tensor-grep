@@ -17,8 +17,8 @@ use std::io;
 pub(crate) use tensor_grep_rs::native_search::{native_json_text_fields, NativeSearchConfig};
 use tensor_grep_rs::python_sidecar::execute_python_passthrough_command;
 use tensor_grep_rs::rg_passthrough::{
-    apply_last_ignore_wins, execute_ripgrep_pcre2_version, execute_ripgrep_type_list,
-    ripgrep_is_available,
+    apply_last_hidden_wins, apply_last_ignore_wins, execute_ripgrep_pcre2_version,
+    execute_ripgrep_type_list, last_flag_wins, ripgrep_is_available,
 };
 use tensor_grep_rs::search_error::handle_search_runtime_error;
 mod cli_app;
@@ -216,6 +216,18 @@ fn main_inner() -> anyhow::Result<()> {
     run_command_cli(parse_command_cli_with_ignore(&raw_args))
 }
 
+pub(crate) fn apply_last_column_wins(
+    matches: &clap::ArgMatches,
+    column: &mut bool,
+    no_column: &mut bool,
+) {
+    let resolved = last_flag_wins(matches, "column", "no_column", *column && !*no_column);
+    if *column || *no_column {
+        *column = resolved;
+        *no_column = !resolved;
+    }
+}
+
 fn parse_command_cli_with_ignore(args: &[OsString]) -> CommandCli {
     let mut cli = CommandCli::parse_from(args);
     if let (Commands::Search(ref mut s), Ok(m)) = (
@@ -224,6 +236,8 @@ fn parse_command_cli_with_ignore(args: &[OsString]) -> CommandCli {
     ) {
         if let Some(sub) = m.subcommand_matches("search") {
             apply_last_ignore_wins(sub, &mut s.no_ignore, &mut s.ignore);
+            apply_last_hidden_wins(sub, &mut s.hidden, &mut s.no_hidden);
+            apply_last_column_wins(sub, &mut s.column, &mut s.no_column);
         }
     }
     cli

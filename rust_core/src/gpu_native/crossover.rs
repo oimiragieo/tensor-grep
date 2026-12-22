@@ -404,7 +404,10 @@ pub(super) fn build_walk_builder(
     }
 
     if !config.glob.is_empty() {
-        let mut overrides = OverrideBuilder::new(&first_root);
+        let mut overrides = OverrideBuilder::new(
+            std::env::current_dir()
+                .context("failed to resolve current directory for GPU native glob overrides")?,
+        );
         for glob in &config.glob {
             overrides
                 .add(glob)

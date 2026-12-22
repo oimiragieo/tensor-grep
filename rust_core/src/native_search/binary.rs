@@ -281,7 +281,8 @@ pub(super) fn emit_binary_match_warning(
 
     let mut bytes = Vec::new();
     if with_filename {
-        write!(bytes, "{}: ", path.display())?;
+        crate::write_path_bytes(&mut bytes, path);
+        bytes.extend_from_slice(b": ");
     }
     match binary_byte_offset {
         // `\\0` (not `/0`, task #263's second defect): real `rg` spells the NUL escape
@@ -657,5 +658,30 @@ mod tests {
             16,
         )
         .unwrap());
+    }
+
+    #[test]
+    fn c16_f07_binary_match_warning_preserves_raw_path_bytes() {
+        let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let target = NativeOutputTarget::Buffer(std::sync::Arc::clone(&output));
+        #[cfg(unix)]
+        let path = {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            Path::new(OsStr::from_bytes(b"bad-\xff-bin.dat"))
+        };
+        #[cfg(not(unix))]
+        let path = Path::new("sample.dat");
+
+        emit_binary_match_warning(&target, path, Some(5), false, true).unwrap();
+        let actual = output.lock().unwrap().clone();
+        #[cfg(unix)]
+        let expected =
+            b"bad-\xff-bin.dat: binary file matches (found \"\\0\" byte around offset 5)\n"
+                .as_slice();
+        #[cfg(not(unix))]
+        let expected =
+            b"sample.dat: binary file matches (found \"\\0\" byte around offset 5)\n".as_slice();
+        assert_eq!(actual, expected);
     }
 }
