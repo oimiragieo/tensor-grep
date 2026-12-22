@@ -105,6 +105,8 @@ def build_and_save(
     """Chunk all files, build a :class:`Bm25Index`, and persist it (+ fingerprint) to ``index_dir``."""
     if chunk_size <= 0:
         raise ValueError(f"chunk_size must be positive, got {chunk_size}")
+    if overlap < 0:
+        raise ValueError(f"overlap must be non-negative, got {overlap}")
     before_fingerprint = compute_fingerprint(file_paths)
     before_content = _compute_content_digest(file_paths)
     chunks: list[Chunk] = []
@@ -310,15 +312,32 @@ def load_or_warn(index_dir: Path) -> Bm25Index | None:
         chunk_records = json.loads(chunks_bytes.decode("utf-8"))
         if not isinstance(chunk_records, list):
             raise ValueError("chunks payload must be a list")
-        chunks = [
-            Chunk(
-                file_path=r["file_path"],
-                start_line=r["start_line"],
-                end_line=r["end_line"],
-                text=r["text"],
+        chunks: list[Chunk] = []
+        for r in chunk_records:
+            if not isinstance(r, dict):
+                raise ValueError("chunk record must be an object")
+            file_path = r["file_path"]
+            start_line = r["start_line"]
+            end_line = r["end_line"]
+            text = r["text"]
+            if (
+                not isinstance(file_path, str)
+                or not isinstance(text, str)
+                or isinstance(start_line, bool)
+                or not isinstance(start_line, int)
+                or isinstance(end_line, bool)
+                or not isinstance(end_line, int)
+            ):
+                raise TypeError("chunk record fields have invalid types")
+            chunks.append(
+                Chunk(
+                    file_path=file_path,
+                    start_line=start_line,
+                    end_line=end_line,
+                    text=text,
+                )
             )
-            for r in chunk_records
-        ]
+        return Bm25Index(chunks)
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError, KeyError, TypeError):
         print(
             f"tg: semantic index chunks at {index_dir} are corrupt; "
@@ -326,4 +345,3 @@ def load_or_warn(index_dir: Path) -> Bm25Index | None:
             file=sys.stderr,
         )
         return None
-    return Bm25Index(chunks)

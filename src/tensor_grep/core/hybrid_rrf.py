@@ -139,9 +139,13 @@ def _cosine_similarity_py(a: Sequence[float], b: Sequence[float]) -> float:
     dot = sum(x * y for x, y in zip(a, b, strict=True))
     norm_a = math.sqrt(sum(x * x for x in a))
     norm_b = math.sqrt(sum(y * y for y in b))
-    if norm_a == 0.0 or norm_b == 0.0:
+    if not math.isfinite(norm_a) or not math.isfinite(norm_b) or norm_a == 0.0 or norm_b == 0.0:
         return 0.0
-    return dot / (norm_a * norm_b)
+    denom = norm_a * norm_b
+    if not math.isfinite(denom) or denom == 0.0:
+        return 0.0
+    sim = dot / denom
+    return sim if math.isfinite(sim) else 0.0
 
 
 def _content_hash(content: str) -> str:
@@ -791,8 +795,9 @@ class HybridSQLiteIndex:
         scored: list[tuple[str, float]] = []
         if np is not None:
             q_arr = np.asarray(q_list, dtype=np.float64)
-            q_norm = float(np.linalg.norm(q_arr))
-            if q_norm == 0.0:
+            with np.errstate(over="ignore", invalid="ignore"):
+                q_norm = float(np.linalg.norm(q_arr))
+            if not math.isfinite(q_norm) or q_norm == 0.0:
                 return {}
             for doc_id, emb_blob, h_sim in survivors:
                 if emb_blob is None:
@@ -811,12 +816,23 @@ class HybridSQLiteIndex:
                     continue
                 if vec.shape != q_arr.shape:
                     continue
-                v_norm = float(np.linalg.norm(vec))
-                sim = float(np.dot(q_arr, vec) / (q_norm * v_norm)) if v_norm > 0.0 else 0.0
+                with np.errstate(over="ignore", invalid="ignore"):
+                    v_norm = float(np.linalg.norm(vec))
+                    if not math.isfinite(v_norm):
+                        continue
+                    if v_norm == 0.0:
+                        sim = 0.0
+                    else:
+                        denom = q_norm * v_norm
+                        if not math.isfinite(denom) or denom == 0.0:
+                            continue
+                        sim = float(np.dot(q_arr, vec) / denom)
+                if not math.isfinite(sim):
+                    continue
                 scored.append((doc_id, sim))
         else:
             q_norm = math.sqrt(sum(float(x) * float(x) for x in q_list))
-            if q_norm == 0.0:
+            if not math.isfinite(q_norm) or q_norm == 0.0:
                 return {}
             for doc_id, emb_blob, h_sim in survivors:
                 if emb_blob is None:
@@ -831,6 +847,8 @@ class HybridSQLiteIndex:
                 except (ValueError, TypeError):
                     if h_sim is not None:
                         scored.append((doc_id, h_sim))
+                    continue
+                if not math.isfinite(sim):
                     continue
                 scored.append((doc_id, sim))
 

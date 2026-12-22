@@ -69,6 +69,7 @@ _RERANK_BUDGET_MS_ENV: str = "TG_RERANK_BUDGET_MS"
 _DEFAULT_RERANK_POOL_K: int = 50
 _MAX_RERANK_POOL_K: int = 100
 _DEFAULT_RERANK_BUDGET_MS: int = 2000
+_MAX_RERANK_BUDGET_MS: int = 60_000
 _LATE_RERANK_IN_FLIGHT = threading.Lock()
 
 # #128d (backlog cluster-1 P0-CORRECTNESS, MED-1): retrieval_chunker.MAX_CHUNKS bounds a single
@@ -728,7 +729,12 @@ def rank_chunks(
         pool_k = max(
             0, min(_int_env(_RERANK_POOL_K_ENV, _DEFAULT_RERANK_POOL_K), _MAX_RERANK_POOL_K)
         )
-        budget_ms = _int_env(_RERANK_BUDGET_MS_ENV, _DEFAULT_RERANK_BUDGET_MS)
+        raw_budget_ms = _int_env(_RERANK_BUDGET_MS_ENV, _DEFAULT_RERANK_BUDGET_MS)
+        budget_ms = (
+            _DEFAULT_RERANK_BUDGET_MS
+            if raw_budget_ms <= 0
+            else min(raw_budget_ms, _MAX_RERANK_BUDGET_MS)
+        )
         head = fused_order[:pool_k]
         rerank_result: list[list[int]] = []
         rerank_error: list[BaseException] = []
