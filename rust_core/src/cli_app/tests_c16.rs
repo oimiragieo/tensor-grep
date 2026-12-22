@@ -201,4 +201,40 @@ fn c16_f09_early_rg_format_guards_use_last_wins() {
     ]))
     .is_none());
     assert!(search_format_python_passthrough_args(&os(&["tg", "search", "n", "."])).is_none());
+
+    // Full native front-door and Clap parser must accept repeated --format with last-wins semantics.
+    let (_, explicit_rg) =
+        crate::cli_app::plain_text::parse_default_search_frontdoor_args_with_metadata(&os(&[
+            "tg", "search", "--format", "json", "--format", "rg", "n", "f.txt",
+        ]))
+        .expect("repeated --format ending in rg should stay on native front door");
+    assert!(explicit_rg);
+    let (_, explicit_rg_eq) =
+        crate::cli_app::plain_text::parse_default_search_frontdoor_args_with_metadata(&os(&[
+            "tg",
+            "search",
+            "--format=json",
+            "--format=rg",
+            "--json",
+            "n",
+            "f.txt",
+        ]))
+        .expect("repeated --format= ending in rg should stay on native front door");
+    assert!(explicit_rg_eq);
+    assert!(
+        crate::cli_app::plain_text::parse_early_ripgrep_args_with_metadata(&os(&[
+            "tg", "search", "--format", "rg", "--format", "json", "n", "f.txt"
+        ]))
+        .is_none()
+    );
+    let clap_last_rg = match CommandCli::try_parse_from([
+        "tg", "search", "--format", "json", "--format", "rg", "n", "f.txt",
+    ])
+    .expect("Clap must accept repeated --format with last-wins")
+    .command
+    {
+        Commands::Search(args) => args,
+        _ => panic!("expected search command"),
+    };
+    assert_eq!(clap_last_rg.format.as_deref(), Some("rg"));
 }
