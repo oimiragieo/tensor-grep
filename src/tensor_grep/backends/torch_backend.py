@@ -194,7 +194,7 @@ class TorchBackend(ComputeBackend):
             result.routing_worker_count = 1
             return result
 
-        follow_symlinks = bool(getattr(cfg, "follow", False))
+        follow_symlinks = bool(cfg.follow and not cfg.no_follow)
         if (
             pattern
             and cfg.max_count != 0
@@ -270,7 +270,7 @@ class TorchBackend(ComputeBackend):
                 routing_chunk_plan_mb = list(
                     zip(resolved_device_ids, normalized_chunk_sizes, strict=False)
                 )
-            follow_symlinks = bool(getattr(cfg, "follow", False))
+            follow_symlinks = bool(cfg.follow and not cfg.no_follow)
             target_path = Path(file_path)
             if not pattern_bytes or cfg.max_count == 0:
                 if follow_symlinks:

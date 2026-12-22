@@ -470,7 +470,9 @@ class StringZillaBackend(ComputeBackend):
             return None
 
         treat_binary_as_text = self._should_search_binary_as_text(config)
-        follow_symlinks = bool(config and getattr(config, "follow", False))
+        follow_symlinks = bool(
+            config and getattr(config, "follow", False) and not getattr(config, "no_follow", False)
+        )
         try:
             content, cache_signature = (
                 self._read_search_file(
@@ -623,7 +625,11 @@ class StringZillaBackend(ComputeBackend):
                     routing_distributed=False,
                     routing_worker_count=1,
                 )
-            follow_symlinks = bool(config and getattr(config, "follow", False))
+            follow_symlinks = bool(
+                config
+                and getattr(config, "follow", False)
+                and not getattr(config, "no_follow", False)
+            )
             ignore_case = effective_ignore_case(config, pattern)
             if ignore_case and not (
                 ascii_fold_exact(pattern, file_path, follow_symlinks=True)

@@ -691,12 +691,19 @@ class RipgrepBackend(ComputeBackend):
                 complete = partial_stdout.split(separator)
                 if not partial_stdout.endswith(separator):
                     complete = complete[:-1]
-                matched_file_paths = [os.fsdecode(path) for path in complete if path]
+                raw_paths = [os.fsdecode(path) for path in complete if path]
             else:
                 complete = partial_stdout.split(separator.decode("ascii"))
                 if not partial_stdout.endswith(separator.decode("ascii")):
                     complete = complete[:-1]
-                matched_file_paths = [path for path in complete if path]
+                raw_paths = [path for path in complete if path]
+            matched_file_paths = []
+            seen_identities = set()
+            for matched in raw_paths:
+                identity = _path_identity(matched)
+                if identity not in seen_identities:
+                    seen_identities.add(identity)
+                    matched_file_paths.append(matched)
             mode = "files-without-match" if config.files_without_match else "files-with-matches"
             reason = (
                 f"rg {mode} search timed out; returning the partial file list. Scope "
@@ -1208,6 +1215,12 @@ class RipgrepBackend(ComputeBackend):
                 cmd.append("--trim")
             if config.no_trim and not json_mode:
                 cmd.append("--no-trim")
+            if config.pretty and not json_mode:
+                cmd.append("--pretty")
+            if config.hyperlink_format is not None and not json_mode:
+                cmd.extend(["--hyperlink-format", config.hyperlink_format])
+            if config.hostname_bin is not None and not json_mode:
+                cmd.extend(["--hostname-bin", config.hostname_bin])
             if config.with_filename and not json_mode:
                 cmd.append("--with-filename")
             if config.no_filename and not json_mode:
