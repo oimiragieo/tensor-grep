@@ -1268,7 +1268,13 @@ def test_command(config: str | None = "sgconfig.yml", *, json_output: bool = Fal
                 try:
                     _reject_constrained_rule(case, case_id)
                     language = normalize_ast_language(case.get("language") or cfg.lang or "python")
-                    if not member_patterns and ("pattern" in case or "rule" in case):
+                    raw_case_pattern = case.get("pattern")
+                    has_explicit_pattern = raw_case_pattern is not None and raw_case_pattern != ""
+                    if not member_patterns and (
+                        has_explicit_pattern
+                        or case.get("rule") is not None
+                        or case.get("constraints") is not None
+                    ):
                         failures.append(
                             f"{test_file}:{case_id}: unsupported or invalid inline rule/pattern"
                         )
