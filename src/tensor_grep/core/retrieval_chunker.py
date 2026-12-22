@@ -690,7 +690,7 @@ def chunk_file_structural(
     file).
     """
     return _chunk_file_structural_with_status(
-        file_path, budget=budget, overlap_context=overlap_context
+        file_path, budget=budget, overlap_context=max(0, overlap_context)
     ).chunks
 
 

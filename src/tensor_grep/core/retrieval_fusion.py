@@ -25,6 +25,7 @@ Two ways to COMBINE those per-leg terms into one fused score are supported (``co
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
@@ -70,6 +71,10 @@ def reciprocal_rank_fusion(
         )
     if combine not in ("sum", "max"):
         raise ValueError(f"combine must be 'sum' or 'max', got {combine!r}")
+    if weights is not None:
+        for weight in weights:
+            if isinstance(weight, bool) or not math.isfinite(weight) or weight < 0:
+                raise ValueError(f"weights must be finite and non-negative, got {weight!r}")
 
     scores: dict[int, float] = {}
     for leg_index, ranking in enumerate(rankings):
