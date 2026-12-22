@@ -30,7 +30,7 @@ pub(crate) fn search_invocation_requests_citations(
         .is_some_and(|args| search_args_contain_any_flag(&args, &["--citations"]))
 }
 
-fn explicit_rg_format_requested(args: &[String]) -> bool {
+pub(crate) fn explicit_rg_format_requested(args: &[String]) -> bool {
     let mut last: Option<&str> = None;
     let mut index = 0usize;
     while index < args.len() {

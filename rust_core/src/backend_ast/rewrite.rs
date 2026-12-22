@@ -897,4 +897,45 @@ mod c15_tests {
             "const value = newCall(1);\nexport const V = () => <span>{value}</span>;\n"
         );
     }
+
+    #[test]
+    fn c16_f08_merge_prepared_rewrite_file_checks_snapshot_consistency() {
+        let file = PathBuf::from("component.tsx");
+        let make_edit = |id: &str| RewriteEdit {
+            id: id.to_string(),
+            file: file.clone(),
+            planned_mtime_ns: 100,
+            planned_file_sha256: Some("sha-a".to_string()),
+            expected_file_sha256: None,
+            line: 1,
+            byte_range: 0..3,
+            original_text: "foo".to_string(),
+            replacement_text: "bar".to_string(),
+            metavar_env: HashMap::new(),
+        };
+        let make_prepared = |sha: &str, mtime: u64, id: &str| PreparedRewriteFile {
+            file: file.clone(),
+            original_source: "foo".to_string(),
+            original_sha256: sha.to_string(),
+            original_mtime_ns: mtime,
+            edits: vec![make_edit(id)],
+        };
+
+        let mut merged = BTreeMap::new();
+        merge_prepared_rewrite_file(&mut merged, make_prepared("sha-a", 100, "e1")).unwrap();
+        merge_prepared_rewrite_file(&mut merged, make_prepared("sha-a", 100, "e2")).unwrap();
+        assert_eq!(merged[&file].edits.len(), 2);
+
+        let sha_err = merge_prepared_rewrite_file(&mut merged, make_prepared("sha-b", 100, "e3"))
+            .unwrap_err();
+        assert!(sha_err
+            .to_string()
+            .contains("stale file modified between batch rewrite groups"));
+
+        let mtime_err = merge_prepared_rewrite_file(&mut merged, make_prepared("sha-a", 200, "e4"))
+            .unwrap_err();
+        assert!(mtime_err
+            .to_string()
+            .contains("stale file modified between batch rewrite groups"));
+    }
 }

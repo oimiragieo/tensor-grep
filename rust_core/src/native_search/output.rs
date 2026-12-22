@@ -305,7 +305,8 @@ pub(super) fn append_count_output_bytes(
     count: usize,
 ) -> Result<()> {
     if config.with_filename {
-        writeln!(bytes, "{}:{count}", path.display())?;
+        crate::write_path_bytes(bytes, path);
+        writeln!(bytes, ":{count}")?;
     } else {
         writeln!(bytes, "{count}")?;
     }
@@ -323,14 +324,16 @@ pub(super) fn can_stream_plain_matches(config: &NativeSearchConfig) -> bool {
 pub(super) fn append_standard_match_bytes(
     bytes: &mut Vec<u8>,
     config: &NativeSearchConfig,
-    path_display: &str,
+    path: &Path,
     line_number: u64,
     text: &[u8],
 ) -> Result<()> {
     if config.with_filename && config.line_number {
-        write!(bytes, "{path_display}:{line_number}:")?;
+        crate::write_path_bytes(bytes, path);
+        write!(bytes, ":{line_number}:")?;
     } else if config.with_filename {
-        write!(bytes, "{path_display}:")?;
+        crate::write_path_bytes(bytes, path);
+        bytes.push(b':');
     } else if config.line_number {
         write!(bytes, "{line_number}:")?;
     }
@@ -728,13 +731,12 @@ pub(super) fn search_stdin_reader<R: io::Read>(
         let mut match_count = 0usize;
         let mut pending_output = Vec::with_capacity(STREAMING_OUTPUT_FLUSH_BYTES);
         let mut searcher = build_searcher(config, true);
-        let path_display = stdin_path.display().to_string();
         let mut sink = BinaryAwareSink::new(Bytes(|line_number, line| {
             let matched = render_stdin_match(config, matcher, stdin_path, line_number, line)?;
             append_standard_match_bytes(
                 &mut pending_output,
                 config,
-                &path_display,
+                stdin_path,
                 line_number,
                 &matched.raw,
             )

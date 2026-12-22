@@ -349,15 +349,11 @@ pub(crate) fn search_format_python_passthrough_args(raw_args: &[OsString]) -> Op
     {
         return Some(args);
     }
-    for (token, value) in &option_tokens {
-        if *token == "--format" && *value != Some("rg") {
-            return Some(args);
-        }
-        if let Some(inline_value) = token.strip_prefix("--format=") {
-            if inline_value != "rg" {
-                return Some(args);
-            }
-        }
+    let has_format = option_tokens
+        .iter()
+        .any(|(tok, _)| *tok == "--format" || tok.starts_with("--format="));
+    if has_format && !crate::search_citations_routing::explicit_rg_format_requested(&args) {
+        return Some(args);
     }
     None
 }
@@ -393,14 +389,10 @@ pub(crate) fn json_aggregate_render_flag_conflicts(raw_args: &[OsString]) -> Vec
     if !option_tokens.iter().any(|(tok, _)| *tok == "--json") {
         return Vec::new();
     }
-    // `--format rg` emits ripgrep JSON Lines, which carry render metadata — allowed.
-    // `collect_search_option_tokens` stops at the real `--` end-of-options token and skips
-    // option values, so literal `--json` / `--format rg` patterns never spoof or suppress a
-    // conflict.
-    if option_tokens
-        .iter()
-        .any(|(tok, val)| (*tok == "--format" && *val == Some("rg")) || *tok == "--format=rg")
-    {
+    // `--format rg` (last-wins) emits ripgrep JSON Lines, which carry render metadata — allowed.
+    // `explicit_rg_format_requested` stops at `--` and skips option values, matching the
+    // citations guard so repeated `--format` flags cannot bypass this refusal.
+    if crate::search_citations_routing::explicit_rg_format_requested(&args) {
         return Vec::new();
     }
     let mut flagged: Vec<String> = Vec::new();

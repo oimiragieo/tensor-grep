@@ -230,6 +230,7 @@ pub struct NativeSearchConfig {
     pub quiet: bool,
     pub only_matching: bool,
     pub max_depth: Option<usize>,
+    pub sort_by_path: bool,
     pub glob: Vec<String>,
     pub hidden: bool,
     /// Whether the caller omitted an explicit PATH positional (the search root defaulted to `.`
@@ -299,6 +300,7 @@ impl Default for NativeSearchConfig {
             quiet: false,
             only_matching: false,
             max_depth: None,
+            sort_by_path: false,
             glob: Vec::new(),
             hidden: false,
             path_was_implicit: false,
@@ -645,7 +647,6 @@ impl ParallelWalkWorker {
         let mut matches = Vec::new();
         let mut match_count = 0usize;
         let path_buf = path.to_path_buf();
-        let path_display = path.display().to_string();
         let output_buffer = &mut self.output_buffer;
         let matcher = &self.matcher;
         let mut sink = BinaryAwareSink::new(Bytes(|line_number, line| {
@@ -660,7 +661,7 @@ impl ParallelWalkWorker {
             append_standard_match_bytes(
                 output_buffer,
                 &self.config,
-                &path_display,
+                path,
                 line_number,
                 &rendered_bytes,
             )

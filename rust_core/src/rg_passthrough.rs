@@ -16,6 +16,18 @@ fn cmdline_indices(matches: &clap::ArgMatches, id: &str) -> Vec<usize> {
         .unwrap_or_default()
 }
 
+fn last_flag_wins(matches: &clap::ArgMatches, winner: &str, loser: &str, default: bool) -> bool {
+    match (
+        cmdline_indices(matches, winner).iter().max(),
+        cmdline_indices(matches, loser).iter().max(),
+    ) {
+        (Some(w), Some(l)) => w > l,
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (None, None) => default,
+    }
+}
+
 pub fn apply_last_ignore_wins(matches: &clap::ArgMatches, no_ignore: &mut bool, ignore: &mut bool) {
     *no_ignore = resolve_no_ignore_from_matches(matches, *no_ignore);
     if *no_ignore {
@@ -23,15 +35,16 @@ pub fn apply_last_ignore_wins(matches: &clap::ArgMatches, no_ignore: &mut bool, 
     }
 }
 
-pub fn resolve_no_ignore_from_matches(matches: &clap::ArgMatches, parsed_no_ignore: bool) -> bool {
-    let no_idx = cmdline_indices(matches, "no_ignore");
-    let ig_idx = cmdline_indices(matches, "ignore");
-    match (no_idx.iter().max(), ig_idx.iter().max()) {
-        (Some(n), Some(i)) => n > i,
-        (Some(_), None) => true,
-        (None, Some(_)) => false,
-        (None, None) => parsed_no_ignore,
+pub fn apply_last_hidden_wins(matches: &clap::ArgMatches, hidden: &mut bool, no_hidden: &mut bool) {
+    let resolved = last_flag_wins(matches, "hidden", "no_hidden", *hidden && !*no_hidden);
+    if *hidden || *no_hidden {
+        *hidden = resolved;
+        *no_hidden = !resolved;
     }
+}
+
+pub fn resolve_no_ignore_from_matches(matches: &clap::ArgMatches, parsed_no_ignore: bool) -> bool {
+    last_flag_wins(matches, "no_ignore", "ignore", parsed_no_ignore)
 }
 
 pub fn implicit_search_paths(
@@ -706,7 +719,7 @@ pub fn execute_ripgrep_search(args: &RipgrepSearchArgs) -> anyhow::Result<i32> {
     for operand in root_ignore_file_args(args) {
         command.arg(operand);
     }
-    if args.hidden {
+    if args.hidden && !args.no_hidden {
         command.arg("--hidden");
     } else if args.no_hidden {
         command.arg("--no-hidden");

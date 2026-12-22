@@ -86,7 +86,7 @@ pub(super) fn split_search_inputs(config: &NativeSearchConfig) -> Result<SearchI
 }
 
 pub(super) fn should_use_parallel_walk_search(config: &NativeSearchConfig) -> bool {
-    !config.quiet
+    !(config.quiet || (config.ndjson && config.sort_by_path))
         && config.before_context == 0
         && config.after_context == 0
         && !config.only_matching
@@ -426,7 +426,6 @@ pub(super) fn search_file_streaming_plain_sequential(
     let mut pending_output = Vec::with_capacity(streaming_output_flush_bytes);
     let mut emitted_first_chunk = false;
     let path_buf = path.to_path_buf();
-    let path_display = path.display().to_string();
     let mut searcher = build_searcher(config, true);
     let mut sink = BinaryAwareSink::new(Bytes(|line_number, line| {
         let trimmed_line = strip_native_line_terminator_for_config(config, line);
@@ -440,7 +439,7 @@ pub(super) fn search_file_streaming_plain_sequential(
         append_standard_match_bytes(
             &mut pending_output,
             config,
-            &path_display,
+            path,
             line_number,
             &rendered_bytes,
         )
@@ -965,7 +964,10 @@ pub(super) fn build_walk_builder(
     }
 
     if !config.glob.is_empty() {
-        let mut overrides = OverrideBuilder::new(&first_root);
+        let mut overrides = OverrideBuilder::new(
+            std::env::current_dir()
+                .context("failed to resolve current directory for glob overrides")?,
+        );
         for glob in &config.glob {
             overrides
                 .add(glob)

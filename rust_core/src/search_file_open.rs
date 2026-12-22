@@ -27,15 +27,28 @@ pub(crate) fn open_native_search_file(path: &Path) -> Result<File> {
     open_search_file_nofollow(path).with_context(|| NativeSearchOpenFailure(path.to_path_buf()))
 }
 
-pub(crate) fn resolve_explicit_search_root(path: &Path) -> Result<PathBuf> {
-    let metadata =
-        fs::symlink_metadata(path).with_context(|| NativeSearchOpenFailure(path.to_path_buf()))?;
+fn is_symlink_or_reparse(metadata: &fs::Metadata) -> bool {
     let link = metadata.file_type().is_symlink();
     #[cfg(windows)]
     let link = {
         use std::os::windows::fs::MetadataExt;
         link || metadata.file_attributes() & 0x400 != 0
     };
+    link
+}
+
+pub(crate) fn resolve_explicit_search_root(path: &Path) -> Result<PathBuf> {
+    let metadata =
+        fs::symlink_metadata(path).with_context(|| NativeSearchOpenFailure(path.to_path_buf()))?;
+    let mut link = is_symlink_or_reparse(&metadata);
+    if !link {
+        let leaf_path: PathBuf = path.components().collect();
+        if leaf_path.as_os_str() != path.as_os_str() {
+            let leaf_meta = fs::symlink_metadata(&leaf_path)
+                .with_context(|| NativeSearchOpenFailure(path.to_path_buf()))?;
+            link = is_symlink_or_reparse(&leaf_meta);
+        }
+    }
     if link {
         Ok(fs::canonicalize(path).with_context(|| NativeSearchOpenFailure(path.to_path_buf()))?)
     } else {
@@ -303,6 +316,43 @@ mod tests {
             assert!(open_search_file_nofollow(&link).is_err());
         } else {
             eprintln!("skipping leaf-link refusal: links unavailable");
+        }
+    }
+
+    #[test]
+    fn c16_f04_resolve_explicit_search_root_canonicalizes_trailing_dot_and_sep() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target_dir");
+        let link = dir.path().join("dir_link");
+        std::fs::create_dir(&target).unwrap();
+        assert!(super::resolve_explicit_search_root(&dir.path().join("missing")).is_err());
+        let real_with_dot = target.join(".");
+        assert_eq!(
+            super::resolve_explicit_search_root(&real_with_dot).unwrap(),
+            real_with_dot
+        );
+
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&target, &link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&target, &link).is_ok();
+        #[cfg(not(any(unix, windows)))]
+        let linked = false;
+        if !linked {
+            eprintln!("skipping dir-link root test: links unavailable");
+            return;
+        }
+        let expected = std::fs::canonicalize(&target).unwrap();
+        for variant in [
+            link.clone(),
+            link.join("."),
+            std::path::PathBuf::from(format!("{}{}", link.display(), std::path::MAIN_SEPARATOR)),
+        ] {
+            assert_eq!(
+                super::resolve_explicit_search_root(&variant).unwrap(),
+                expected,
+                "expected canonicalized target for {variant:?}"
+            );
         }
     }
 }

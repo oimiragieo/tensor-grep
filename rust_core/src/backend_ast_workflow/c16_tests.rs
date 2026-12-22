@@ -1,0 +1,150 @@
+use super::*;
+use tempfile::tempdir;
+
+fn orchestrator(root: &Path) -> AstWorkflowOrchestrator {
+    AstWorkflowOrchestrator {
+        root_dir: root.to_path_buf(),
+        config_path: root.join("sgconfig.yml"),
+    }
+}
+
+fn config() -> AstProjectConfig {
+    AstProjectConfig {
+        rule_dirs: vec!["rules".to_string()],
+        test_dirs: vec!["tests".to_string()],
+        language: "python".to_string(),
+    }
+}
+
+const CONSTRAINED_RULES: &[&str] = &[
+    "id: r1\nlanguage: python\nrule:\n  any:\n    - pattern: foo()\n  not:\n    pattern: bar()\n",
+    "id: r2\nlanguage: python\nrule:\n  any:\n    - pattern: foo()\n      not:\n        pattern: bar()\n",
+    "id: r3\nlanguage: python\nrule:\n  any:\n    - rule:\n        pattern: foo()\n        not:\n          pattern: bar()\n",
+    "id: r4\nlanguage: python\nrule:\n  any:\n    - rule:\n        pattern: foo()\n      not:\n        pattern: bar()\n",
+    "id: r5\nlanguage: python\nrule:\n  pattern: $A\nconstraints:\n  A:\n    regex: ^foo\n",
+    "id: r6\nlanguage: python\npattern: foo()\nrule:\n  not:\n    pattern: bar()\n",
+    "id: r7\nlanguage: python\nrule:\n  pattern: foo()\n  not:\n    pattern: bar()\n",
+];
+
+#[test]
+fn c16_b1_rejects_constrained_rules_in_yaml_and_json() {
+    let dir = tempdir().unwrap();
+    let orch = orchestrator(dir.path());
+    let cfg = config();
+
+    for raw in CONSTRAINED_RULES {
+        let yaml_val: serde_yaml::Value = serde_yaml::from_str(raw).unwrap();
+        assert!(
+            orch.extract_rule_member_patterns(&yaml_val).is_none(),
+            "YAML must fail closed for:\n{raw}"
+        );
+        assert!(
+            orch.parse_rule_item(&yaml_val, &yaml_val, &cfg, Path::new("r.yml"), Some(0))
+                .is_err(),
+            "parse_rule_item must error rather than silently drop:\n{raw}"
+        );
+
+        let json_val: serde_json::Value = serde_json::to_value(&yaml_val).unwrap();
+        assert!(
+            orch.extract_rule_member_patterns_json(&json_val).is_none(),
+            "JSON must fail closed for:\n{raw}"
+        );
+        assert!(
+            workflow_rules::reject_constrained_rule_json(&json_val, "case-1").is_err(),
+            "reject_constrained_rule_json must error for:\n{raw}"
+        );
+    }
+
+    // Positive controls remain accepted.
+    for simple in [
+        "id: ok1\nlanguage: python\nrule:\n  pattern: foo()\n",
+        "id: ok2\nlanguage: python\nrule:\n  any:\n    - pattern: foo()\n    - rule:\n        pattern: bar()\n",
+    ] {
+        let yaml_val: serde_yaml::Value = serde_yaml::from_str(simple).unwrap();
+        let json_val: serde_json::Value = serde_json::to_value(&yaml_val).unwrap();
+        assert!(orch.extract_rule_member_patterns(&yaml_val).is_some());
+        assert!(orch.extract_rule_member_patterns_json(&json_val).is_some());
+    }
+}
+
+#[test]
+fn c16_b1_mixed_rule_file_errors_instead_of_dropping_constrained_rule() {
+    let dir = tempdir().unwrap();
+    let rules_dir = dir.path().join("rules");
+    fs::create_dir_all(&rules_dir).unwrap();
+    fs::write(
+        rules_dir.join("mixed.yml"),
+        "rules:\n\
+         \x20 - id: simple\n\
+         \x20   language: python\n\
+         \x20   pattern: ok()\n\
+         \x20 - id: constrained\n\
+         \x20   language: python\n\
+         \x20   rule:\n\
+         \x20     any:\n\
+         \x20       - pattern: bad()\n\
+         \x20     not:\n\
+         \x20       pattern: safe()\n",
+    )
+    .unwrap();
+    let orch = orchestrator(dir.path());
+    let err = orch
+        .discover_rules(&config())
+        .expect_err("mixed file must error rather than silently drop constrained rule");
+    assert!(
+        err.to_string().contains("constrained"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn c16_b1_test_case_with_constrained_rule_does_not_fall_back_to_rule_id() {
+    let dir = tempdir().unwrap();
+    let orch = orchestrator(dir.path());
+    let data = ProjectDataV6 {
+        project_cfg: serde_json::json!({ "language": "python" }),
+        rule_specs: vec![AstRuleSpec {
+            id: "r1".to_string(),
+            pattern: "foo()".to_string(),
+            patterns: Vec::new(),
+            severity: "warning".to_string(),
+            message: String::new(),
+            language: "python".to_string(),
+        }],
+        candidate_files: Vec::new(),
+        test_data: vec![serde_json::json!({
+            "file": "tests/t.yml",
+            "cases": [{
+                "id": "c1",
+                "ruleId": "r1",
+                "rule": {
+                    "any": [{ "pattern": "foo()" }],
+                    "not": { "pattern": "bar()" }
+                },
+                "invalid": ["foo()"]
+            }]
+        })],
+        orchestration_hints: serde_json::json!({}),
+        validation_metadata: ValidationMetadata {
+            rule_files: HashMap::new(),
+            test_files: HashMap::new(),
+            tree_dirs: HashMap::new(),
+            rule_file_sha256: HashMap::new(),
+            test_file_sha256: HashMap::new(),
+        },
+        cache_schema_version: PROJECT_DATA_V6_SCHEMA_VERSION,
+        config_path: String::new(),
+        config_sha256: String::new(),
+    };
+    let mut out = Vec::new();
+    let passed = execute_ast_test_core(&orch, &data, &AstBackend::new(), &mut out).unwrap();
+    assert!(
+        !passed,
+        "constrained test case must fail closed, not pass via ruleId fallback"
+    );
+    let rendered = String::from_utf8_lossy(&out);
+    assert!(
+        rendered.contains("unsupported constraints"),
+        "expected unsupported constraints message, got: {rendered}"
+    );
+}

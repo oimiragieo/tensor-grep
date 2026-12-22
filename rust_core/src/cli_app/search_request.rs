@@ -656,7 +656,10 @@ pub(crate) fn count_search_corpus_bytes(
     }
 
     if !globs.is_empty() {
-        let mut overrides = OverrideBuilder::new(&roots[0]);
+        let mut overrides = OverrideBuilder::new(
+            std::env::current_dir()
+                .context("failed to resolve current directory for glob overrides")?,
+        );
         for glob in globs {
             overrides
                 .add(glob)
@@ -849,7 +852,7 @@ pub(crate) fn command_ripgrep_args(
         no_ignore_parent: args.no_ignore_parent,
         no_ignore_vcs: args.no_ignore_vcs,
         require_git: args.require_git,
-        hidden: args.hidden,
+        hidden: args.hidden && !args.no_hidden,
         no_hidden: args.no_hidden,
         follow: args.follow,
         text: args.text,
@@ -998,6 +1001,9 @@ pub(crate) fn native_structured_dropped_search_flags(args: &SearchArgs) -> Vec<&
     }
     if args.max_filesize.is_some() {
         dropped.push("--max-filesize");
+    }
+    if args.column && !args.no_column {
+        dropped.push("--column");
     }
     if args.path_separator.is_some() {
         dropped.push("--path-separator");
@@ -1281,8 +1287,9 @@ pub(crate) fn native_search_config_for_command(
         after_context: search_after_context(args),
         max_count: args.max_count.map(|value| value as u64),
         glob: args.globs.clone(),
-        hidden: args.hidden,
+        hidden: args.hidden && !args.no_hidden,
         max_depth: args.max_depth,
+        sort_by_path: args.sort.as_deref() == Some("path") || args.sort_files,
         count: args.count,
         no_ignore: args.no_ignore,
         // Task #267: without this, `--json`/`--ndjson` (this function's `structured_output`
