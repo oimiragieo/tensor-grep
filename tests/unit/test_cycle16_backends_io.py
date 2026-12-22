@@ -211,6 +211,38 @@ def test_rust_passthrough_with_filename_honors_single_file_and_fails_closed(
         assert "sample.txt" in formatted
 
 
+def test_rust_max_filesize_with_filename_fallback_vs_captured_refusal(tmp_path: Path) -> None:
+    from tensor_grep.backends.base import PassthroughExecutionError
+
+    sample = tmp_path / "sample.txt"
+    sample.write_text("hello\n", encoding="utf-8", newline="\n")
+    backend = RustCoreBackend()
+    backend.inner = MagicMock()
+
+    with (
+        patch.object(backend, "_is_binary_file", return_value=False),
+        patch("tensor_grep.backends.cpu_backend._verify_no_link_ancestry"),
+        patch(
+            "tensor_grep.backends.ripgrep_backend.RipgrepBackend.is_available",
+            return_value=False,
+        ),
+    ):
+        with pytest.raises(BackendExecutionError, match="--with-filename") as exc_info:
+            backend.search(
+                str(sample),
+                "hello",
+                SearchConfig(max_filesize="100K", with_filename=True),
+            )
+        assert not isinstance(exc_info.value, PassthroughExecutionError)
+
+        with pytest.raises(PassthroughExecutionError, match="--max-filesize"):
+            backend.search(
+                str(sample),
+                "hello",
+                SearchConfig(max_filesize="100K", with_filename=True, json_mode=True),
+            )
+
+
 def test_rust_passthrough_refuses_case_sensitive_without_rg(tmp_path: Path) -> None:
     sample = tmp_path / "sample.txt"
     sample.write_text("hello\nHELLO\n", encoding="utf-8")

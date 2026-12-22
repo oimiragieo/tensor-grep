@@ -742,7 +742,8 @@ class RustCoreBackend(ComputeBackend):
                 if max_filesize is not None:
                     if (
                         not _requires_captured_search(config)
-                        and passthrough_unsupported == "--with-filename (-H)"
+                        and passthrough_unsupported
+                        == "passthrough-unsupported flag --with-filename (-H)"
                         and native_unsupported is None
                     ):
                         # Preserve directory-loop CPU fallback when rg is absent;
