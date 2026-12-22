@@ -928,13 +928,13 @@ impl AstBackend {
         search_root: &Path,
         compiled_by_lang: &BTreeMap<String, Vec<CompiledBatchRewrite>>,
     ) -> Result<(usize, Vec<PreparedRewriteFile>)> {
-        let mut total_files_scanned = 0usize;
+        let mut seen_files = std::collections::BTreeSet::new();
         let mut prepared_files = Vec::new();
 
         for (lang_name, rules) in compiled_by_lang {
             let language = resolve_language(lang_name)?;
             let files = collect_batch_source_files(search_root, language)?;
-            total_files_scanned += files.len();
+            seen_files.extend(files.iter().cloned());
 
             let file_results: Vec<Result<Option<PreparedRewriteFile>>> = files
                 .par_iter()
@@ -948,7 +948,7 @@ impl AstBackend {
             }
         }
 
-        Ok((total_files_scanned, prepared_files))
+        Ok((seen_files.len(), prepared_files))
     }
 
     fn plan_file_rewrites_prepared(

@@ -880,6 +880,12 @@ mod c15_tests {
         ];
 
         let backend = AstBackend::new();
+        let planned = backend
+            .plan_batch_rewrites(&rules, dir.path().to_str().unwrap())
+            .unwrap();
+        assert_eq!(planned.total_files_scanned, 1);
+        assert_eq!(planned.total_edits, 2);
+        assert!(planned.rejected_overlaps.is_empty());
         let applied = backend
             .plan_and_apply_batch(&rules, dir.path().to_str().unwrap())
             .unwrap();
