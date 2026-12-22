@@ -814,51 +814,63 @@ impl AstBackend {
         }
 
         let compiled_by_lang = compile_batch_rewrites_by_lang(rewrites)?;
-        let mut total_files_scanned = 0usize;
+        let mut seen_files = std::collections::BTreeSet::new();
         let mut batch_groups = Vec::with_capacity(compiled_by_lang.len());
         for (lang_name, rules) in &compiled_by_lang {
             let language = resolve_language(lang_name)?;
             let files = collect_batch_source_files(Path::new(path), language)?;
             ensure_rewrite_files_within_size_limit(&files)?;
-            total_files_scanned += files.len();
+            seen_files.extend(files.iter().cloned());
             batch_groups.push((language, rules, files));
         }
+        let total_files_scanned = seen_files.len();
         #[cfg(test)]
         invoke_after_rewrite_preflight_hook();
 
-        let mut planned_groups = Vec::with_capacity(batch_groups.len());
+        let mut merged_by_file: BTreeMap<PathBuf, PreparedRewriteFile> = BTreeMap::new();
         for (language, rules, files) in batch_groups {
-            let planned_results: Vec<Result<Option<PreparedApplyFile>>> = files
+            let planned_results: Vec<Result<Option<PreparedRewriteFile>>> = files
                 .par_iter()
-                .map(|file| {
-                    let prepared = Self::plan_file_batch_rewrites_prepared(rules, language, file)?;
-                    prepare_apply_file(prepared, true)
-                })
+                .map(|file| Self::plan_file_batch_rewrites_prepared(rules, language, file))
                 .collect();
-            let prepared_files: Vec<Option<PreparedApplyFile>> =
-                planned_results.into_iter().collect::<Result<Vec<_>>>()?;
-            planned_groups.push((files, prepared_files));
+            for planned in planned_results {
+                if let Some(prepared) = planned? {
+                    match merged_by_file.get_mut(&prepared.file) {
+                        Some(existing) => {
+                            if existing.original_sha256 != prepared.original_sha256
+                                || existing.original_mtime_ns != prepared.original_mtime_ns
+                            {
+                                anyhow::bail!(
+                                    "stale file modified between batch rewrite groups: {}",
+                                    prepared.file.display()
+                                );
+                            }
+                            existing.edits.extend(prepared.edits);
+                        }
+                        None => {
+                            merged_by_file.insert(prepared.file.clone(), prepared);
+                        }
+                    }
+                }
+            }
         }
+
+        let merged_files: Vec<PathBuf> = merged_by_file.keys().cloned().collect();
+        let prepared_results: Vec<Result<Option<PreparedApplyFile>>> = merged_by_file
+            .into_values()
+            .collect::<Vec<_>>()
+            .into_par_iter()
+            .map(|prepared| prepare_apply_file(Some(prepared), true))
+            .collect();
+        let prepared_files: Vec<Option<PreparedApplyFile>> =
+            prepared_results.into_iter().collect::<Result<Vec<_>>>()?;
 
         #[cfg(test)]
         invoke_before_rewrite_apply_hook();
-        let mut validated_groups = Vec::with_capacity(planned_groups.len());
-        for (files, prepared_files) in planned_groups {
-            let validated_files = validate_prepared_rewrite_files(prepared_files)?;
-            validated_groups.push((files, validated_files));
-        }
-
-        let mut valid_edits = Vec::new();
-        let mut rejected_overlaps = Vec::new();
-        let mut written_so_far: Vec<PathBuf> = Vec::new();
-
-        for (files, validated_files) in validated_groups {
-            let file_results = write_prepared_rewrite_files(validated_files);
-            let (mut file_edits, mut file_rejections) =
-                collect_per_file_rewrite_outcomes(&files, file_results, &mut written_so_far)?;
-            valid_edits.append(&mut file_edits);
-            rejected_overlaps.append(&mut file_rejections);
-        }
+        let validated_files = validate_prepared_rewrite_files(prepared_files)?;
+        let file_results = write_prepared_rewrite_files(validated_files);
+        let (mut valid_edits, mut rejected_overlaps) =
+            collect_per_file_rewrite_outcomes(&merged_files, file_results, &mut Vec::new())?;
 
         sort_rewrite_edits(&mut valid_edits);
         sort_overlap_rejections(&mut rejected_overlaps);

@@ -855,4 +855,40 @@ mod c15_tests {
             cli_matches[0].matches[1].start_byte
         );
     }
+
+    #[test]
+    fn plan_and_apply_batch_merges_overlapping_tsx_and_typescript_rules() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("view.tsx");
+        fs::write(
+            &file,
+            "const value = oldCall(1);\nexport const V = () => <div>{value}</div>;\n",
+        )
+        .unwrap();
+
+        let rules = vec![
+            BatchRewriteRule {
+                pattern: "<div>$X</div>".to_string(),
+                replacement: "<span>$X</span>".to_string(),
+                lang: "tsx".to_string(),
+            },
+            BatchRewriteRule {
+                pattern: "oldCall($A)".to_string(),
+                replacement: "newCall($A)".to_string(),
+                lang: "typescript".to_string(),
+            },
+        ];
+
+        let backend = AstBackend::new();
+        let applied = backend
+            .plan_and_apply_batch(&rules, dir.path().to_str().unwrap())
+            .unwrap();
+        assert_eq!(applied.total_files_scanned, 1);
+        assert_eq!(applied.total_edits, 2);
+        assert!(applied.rejected_overlaps.is_empty());
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "const value = newCall(1);\nexport const V = () => <span>{value}</span>;\n"
+        );
+    }
 }

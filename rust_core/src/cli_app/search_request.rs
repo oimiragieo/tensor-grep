@@ -955,7 +955,8 @@ pub(crate) fn search_requires_ripgrep_passthrough(args: &SearchArgs) -> bool {
                 || args.null_data
                 || args.multiline
                 || args.multiline_dotall
-                || !args.file_type.is_empty()))
+                || !args.file_type.is_empty()
+                || gpu_color_is_unhonorable(args.color.as_deref())))
 }
 
 /// P5·H2 (Backend Fail-Closed Contract): `search_requires_ripgrep_passthrough`'s whole hard-flag
@@ -1009,6 +1010,9 @@ pub(crate) fn native_structured_dropped_search_flags(args: &SearchArgs) -> Vec<&
     }
     if args.sort_reverse.is_some() {
         dropped.push("--sortr");
+    }
+    if gpu_color_is_unhonorable(args.color.as_deref()) {
+        dropped.push("--color");
     }
     dropped
 }
@@ -1436,5 +1440,42 @@ mod c15_tests {
         };
         let mut contexts = BTreeMap::new();
         assert!(ast_match_to_search_json(&matched, &mut contexts).is_err());
+    }
+
+    #[test]
+    fn f03_color_always_and_ansi_route_to_rg_or_refuse_on_native() {
+        for mode in ["always", "ansi"] {
+            let cpu_args = parse_search(&["tg", "search", "--cpu", "--color", mode, "n", "."]);
+            let cpu_req = resolve_search_request(&cpu_args).unwrap();
+            assert!(search_requires_ripgrep_passthrough(&cpu_args));
+            assert!(search_prefers_ripgrep_passthrough(
+                &cpu_args, &cpu_req, true
+            ));
+
+            let json_args = parse_search(&["tg", "search", "--json", "--color", mode, "n", "."]);
+            assert_eq!(
+                native_structured_dropped_search_flags(&json_args),
+                vec!["--color"]
+            );
+
+            let ndjson_args =
+                parse_search(&["tg", "search", "--ndjson", "--color", mode, "n", "."]);
+            assert_eq!(
+                native_structured_dropped_search_flags(&ndjson_args),
+                vec!["--color"]
+            );
+
+            let rg_json_args = parse_search(&[
+                "tg", "search", "--format", "rg", "--json", "--color", mode, "n", ".",
+            ]);
+            assert!(search_requires_ripgrep_passthrough(&rg_json_args));
+            assert!(native_structured_dropped_search_flags(&rg_json_args).is_empty());
+        }
+        for mode in ["never", "auto"] {
+            let cpu_args = parse_search(&["tg", "search", "--cpu", "--color", mode, "n", "."]);
+            assert!(!search_requires_ripgrep_passthrough(&cpu_args));
+            let json_args = parse_search(&["tg", "search", "--json", "--color", mode, "n", "."]);
+            assert!(native_structured_dropped_search_flags(&json_args).is_empty());
+        }
     }
 }
