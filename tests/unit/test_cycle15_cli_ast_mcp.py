@@ -161,6 +161,87 @@ def test_agent_installer_toml_multiline_inline_table_fails_loudly(tmp_path: Path
         agent_installer._update_toml_codex(config, add_entry=False, home_dir=tmp_path)
 
 
+def test_agent_installer_toml_multiline_triple_quoted_strings_in_inline_table(
+    tmp_path: Path,
+) -> None:
+    config = tmp_path / "config.toml"
+    original = (
+        "# header comment\n"
+        'mcp_servers = { other = { args = ["""line1\n'
+        'line2 \\"quoted\\", tensor_grep = 1 }"""] }, '
+        "lit = { args = ['''C:\\dir\\\n"
+        "next'''] }, "
+        'tensor_grep = { command = "old" } } # trailing comment\n'
+        "\n"
+        "[features]\n"
+        "enabled = true\n"
+    )
+    parsed_original = tomllib.loads(original)
+    config.write_text(original, encoding="utf-8")
+
+    changed = agent_installer._update_toml_codex(config, add_entry=True, home_dir=tmp_path)
+    assert changed is True
+    installed_text = config.read_text(encoding="utf-8")
+    assert "# header comment" in installed_text
+    assert "# trailing comment" in installed_text
+    parsed = tomllib.loads(installed_text)
+    assert parsed["features"] == {"enabled": True}
+    assert parsed["mcp_servers"]["other"] == parsed_original["mcp_servers"]["other"]
+    assert parsed["mcp_servers"]["lit"] == parsed_original["mcp_servers"]["lit"]
+    assert "tensor_grep" in parsed["mcp_servers"]
+    assert parsed["mcp_servers"]["tensor_grep"]["args"] == ["mcp"]
+
+    removed = agent_installer._update_toml_codex(config, add_entry=False, home_dir=tmp_path)
+    assert removed is True
+    removed_text = config.read_text(encoding="utf-8")
+    assert "# header comment" in removed_text
+    assert "# trailing comment" in removed_text
+    parsed_after = tomllib.loads(removed_text)
+    assert parsed_after["features"] == {"enabled": True}
+    assert parsed_after["mcp_servers"]["other"] == parsed_original["mcp_servers"]["other"]
+    assert parsed_after["mcp_servers"]["lit"] == parsed_original["mcp_servers"]["lit"]
+    assert "tensor_grep" not in parsed_after["mcp_servers"]
+
+
+def test_agent_installer_toml_multiline_trailing_quotes_and_unclosed_string(
+    tmp_path: Path,
+) -> None:
+    config = tmp_path / "config.toml"
+    original = (
+        'mcp_servers = { other = { args = ["""line1\n'
+        'end""""", """x\n'
+        'y\\""""] }, '
+        "lit = { args = ['''a\n"
+        "b''''' , '''c\n"
+        "d\\'''] }, "
+        'tensor_grep = { command = "old" } }\n'
+    )
+    parsed_original = tomllib.loads(original)
+    config.write_text(original, encoding="utf-8")
+
+    assert agent_installer._update_toml_codex(config, add_entry=True, home_dir=tmp_path) is True
+    parsed = tomllib.loads(config.read_text(encoding="utf-8"))
+    assert parsed["mcp_servers"]["other"] == parsed_original["mcp_servers"]["other"]
+    assert parsed["mcp_servers"]["lit"] == parsed_original["mcp_servers"]["lit"]
+    assert "tensor_grep" in parsed["mcp_servers"]
+
+    assert agent_installer._update_toml_codex(config, add_entry=False, home_dir=tmp_path) is True
+    parsed_after = tomllib.loads(config.read_text(encoding="utf-8"))
+    assert "tensor_grep" not in parsed_after["mcp_servers"]
+    assert parsed_after["mcp_servers"]["other"] == parsed_original["mcp_servers"]["other"]
+    assert parsed_after["mcp_servers"]["lit"] == parsed_original["mcp_servers"]["lit"]
+
+    unclosed = tmp_path / "unclosed.toml"
+    unclosed.write_text(
+        'mcp_servers = { other = { args = ["""line1\nunclosed } }\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="inline or multiline"):
+        agent_installer._update_toml_codex(unclosed, add_entry=True, home_dir=tmp_path)
+    with pytest.raises(ValueError, match="inline or multiline"):
+        agent_installer._update_toml_codex(unclosed, add_entry=False, home_dir=tmp_path)
+
+
 def test_agent_installer_json_bom_whitespace_only(tmp_path: Path) -> None:
     config = tmp_path / "mcp.json"
     config.write_bytes(b"\xef\xbb\xbf   ")
@@ -267,12 +348,18 @@ def test_mcp_tool_discovery_includes_fast_context() -> None:
     assert any(item["name"] == "tg_explore" for item in discovered["tools"])
 
 
-def test_mcp_explore_fast_context_rejects_non_finite_deadline(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "bad_deadline",
+    [float("nan"), float("inf"), float("-inf"), 0, -1, True, 10**400, -(10**400)],
+)
+def test_mcp_explore_fast_context_rejects_invalid_deadline(
+    tmp_path: Path, bad_deadline: object
+) -> None:
     raw = mcp_explore.tg_explore(
         action="fast_context",
         query="hello",
         path=str(tmp_path),
-        deadline=float("nan"),
+        deadline=bad_deadline,  # type: ignore[arg-type]
     )
     payload = json.loads(raw)
     assert payload["error"]["code"] == "invalid_input"

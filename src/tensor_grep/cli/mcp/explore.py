@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-import math
+import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -408,8 +408,8 @@ def tg_explore(
                 if deadline is not None and (
                     isinstance(deadline, bool)
                     or not isinstance(deadline, (int, float))
-                    or not math.isfinite(deadline)
-                    or deadline <= 0
+                    # Range check avoids OverflowError from math.isfinite() on huge ints like 10**400.
+                    or not (0 < deadline <= sys.float_info.max)
                 ):
                     return _meta_invalid_input_error(
                         "tg_explore", action, "deadline must be a positive number of seconds."
