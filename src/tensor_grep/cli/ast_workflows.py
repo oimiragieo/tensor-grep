@@ -22,6 +22,7 @@ from tensor_grep.cli.ast_workflow_rules import (
     _emit_ast_run_search_results,
     _inject_run_json_fields,
     _load_test_rule_index,
+    _reject_constrained_rule,
     _rule_needs_ast_grep_wrapper,
     _safe_stdout_line,
     _stamp_ast_scan_incompleteness,
@@ -809,14 +810,13 @@ def scan_command(
 
     scanner_incompleteness: tuple[str, str] | None = None
     if inline_rules:
-        yaml_mod, loader = _get_yaml()
+        from tensor_grep.cli import ast_scan
+
         try:
-            rules = yaml_mod.load(inline_rules, Loader=loader)
-            if not isinstance(rules, list):
-                rules = [rules]
-            for rule in rules:
-                if isinstance(rule, dict):
-                    rule["language"] = normalize_ast_language(rule.get("language") or "python")
+            rules = ast_scan._load_inline_rule_specs(inline_rules)
+            if not rules:
+                print("Error: No valid rules found in inline rules.", file=sys.stderr)
+                return 1
             root_dir = Path(path or ".").resolve()
             ensure_scan_not_broad(
                 [str(root_dir)],
@@ -850,10 +850,6 @@ def scan_command(
             scanner_incompleteness = format_scanner_incompleteness(scanner, strict_attributes=False)
             if not json_mode:
                 print("Scanning project using inline rules...")
-        except yaml_mod.YAMLError as exc:
-            detail = str(exc).splitlines()[0] if str(exc).strip() else "parse error"
-            print(f"Error: Invalid inline rules YAML: {detail}", file=sys.stderr)
-            return 1
         except BroadScanRefusedError as exc:
             print(str(exc), file=sys.stderr)
             return 2
@@ -1270,7 +1266,13 @@ def test_command(config: str | None = "sgconfig.yml", *, json_output: bool = Fal
                 linked_rule = case.get("ruleId")
                 member_patterns = _extract_rule_member_patterns(case)
                 try:
+                    _reject_constrained_rule(case, case_id)
                     language = normalize_ast_language(case.get("language") or cfg.lang or "python")
+                    if not member_patterns and ("pattern" in case or "rule" in case):
+                        failures.append(
+                            f"{test_file}:{case_id}: unsupported or invalid inline rule/pattern"
+                        )
+                        continue
                     if (
                         not member_patterns
                         and isinstance(linked_rule, str)

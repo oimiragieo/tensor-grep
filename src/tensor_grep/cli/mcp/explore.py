@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -403,14 +402,10 @@ def tg_explore(
                 if not query or not query.strip():
                     return _meta_missing_param_error("tg_explore", action, "query")
                 from tensor_grep.cli.fast_context import run_fast_context_explore
+                from tensor_grep.cli.incompleteness import is_positive_finite_deadline
                 from tensor_grep.cli.repo_map import _deadline_monotonic_from_seconds
 
-                if deadline is not None and (
-                    isinstance(deadline, bool)
-                    or not isinstance(deadline, (int, float))
-                    # Range check avoids OverflowError from math.isfinite() on huge ints like 10**400.
-                    or not (0 < deadline <= sys.float_info.max)
-                ):
+                if deadline is not None and not is_positive_finite_deadline(deadline):
                     return _meta_invalid_input_error(
                         "tg_explore", action, "deadline must be a positive number of seconds."
                     )

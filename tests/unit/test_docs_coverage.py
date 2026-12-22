@@ -5,6 +5,7 @@ only (not semantic), lenient path-or-basename match so it under-reports gaps rat
 """
 
 import io
+import time
 
 import pytest
 from typer.testing import CliRunner
@@ -297,11 +298,16 @@ def test_render_text_is_ascii_and_lists_uncovered(tmp_path):
 # ==================================================================================================
 
 
-def test_deadline_already_expired_returns_partial_immediately(tmp_path):
+def test_deadline_already_expired_returns_partial_immediately(tmp_path, monkeypatch):
+    from tensor_grep.cli import docs_coverage
+
     (tmp_path / "src").mkdir()
     for index in range(6):
         (tmp_path / "src" / f"m{index}.py").write_text(f"x = {index}\n", encoding="utf-8")
-    result = build_docs_coverage(str(tmp_path), deadline_seconds=-1.0)
+    monkeypatch.setattr(
+        docs_coverage, "_deadline_monotonic_from_seconds", lambda _seconds: time.monotonic() - 1.0
+    )
+    result = build_docs_coverage(str(tmp_path), deadline_seconds=5.0)
     assert result.get("partial") is True
     assert result["deadline_limit"]["deadline_exceeded"] is True
 
@@ -314,9 +320,14 @@ def test_deadline_none_is_no_op(tmp_path):
     assert "deadline_limit" not in result
 
 
-def test_stale_deadline_already_expired_returns_partial_immediately(tmp_path):
+def test_stale_deadline_already_expired_returns_partial_immediately(tmp_path, monkeypatch):
+    from tensor_grep.cli import docs_coverage
+
     (tmp_path / "CLAUDE.md").write_text("See `src/gone.py`.\n", encoding="utf-8")
-    result = build_docs_stale_references(str(tmp_path), deadline_seconds=-1.0)
+    monkeypatch.setattr(
+        docs_coverage, "_deadline_monotonic_from_seconds", lambda _seconds: time.monotonic() - 1.0
+    )
+    result = build_docs_stale_references(str(tmp_path), deadline_seconds=5.0)
     assert result.get("partial") is True
     assert result["deadline_limit"]["deadline_exceeded"] is True
 

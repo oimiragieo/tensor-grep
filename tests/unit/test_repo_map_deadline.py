@@ -109,9 +109,14 @@ def test_step3_deadline_none_leaves_builders_unbounded(tmp_path: Path) -> None:
 # either one's OWN wiring -- not just the shared loop above -- fails with an unambiguous name). ---
 
 
-def test_m1_source_deadline_already_expired_returns_partial_immediately(tmp_path: Path) -> None:
+def test_m1_source_deadline_already_expired_returns_partial_immediately(
+    tmp_path: Path, monkeypatch
+) -> None:
     _make_repo(tmp_path, 6)
-    result = repo_map.build_symbol_source("f1", str(tmp_path), deadline_seconds=-1.0)
+    monkeypatch.setattr(
+        repo_map, "_deadline_monotonic_from_seconds", lambda _seconds: time.monotonic() - 1.0
+    )
+    result = repo_map.build_symbol_source("f1", str(tmp_path), deadline_seconds=5.0)
     assert isinstance(result, dict)
     assert result.get("partial") is True
     assert result["deadline_limit"]["deadline_exceeded"] is True
@@ -126,9 +131,13 @@ def test_m1_source_deadline_none_is_unaffected(tmp_path: Path) -> None:
 
 def test_m1_blast_radius_plan_deadline_already_expired_returns_partial_immediately(
     tmp_path: Path,
+    monkeypatch,
 ) -> None:
     _make_repo(tmp_path, 6)
-    result = repo_map.build_symbol_blast_radius_plan("f1", str(tmp_path), deadline_seconds=-1.0)
+    monkeypatch.setattr(
+        repo_map, "_deadline_monotonic_from_seconds", lambda _seconds: time.monotonic() - 1.0
+    )
+    result = repo_map.build_symbol_blast_radius_plan("f1", str(tmp_path), deadline_seconds=5.0)
     assert isinstance(result, dict)
     assert result.get("partial") is True
     assert result["deadline_limit"]["deadline_exceeded"] is True
