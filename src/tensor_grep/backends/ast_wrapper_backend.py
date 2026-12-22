@@ -231,13 +231,19 @@ class AstGrepWrapperBackend(ComputeBackend):
         temp_dir = Path(context.name)
         rule_file = temp_dir / "inline_rule.yml"
         lang_value = lang or "python"
+        encoded_pattern = (
+            json
+            .dumps(pattern, ensure_ascii=False)
+            .replace("\x85", "\\u0085")
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
+        )
         rule_file.write_text(
             "\n".join([
                 "id: inline-rule",
                 f"language: {lang_value}",
                 "rule:",
-                "  pattern: |",
-                *[f"    {line}" for line in pattern.splitlines()],
+                f"  pattern: {encoded_pattern}",
                 "",
             ]),
             encoding="utf-8",
@@ -391,6 +397,11 @@ class AstGrepWrapperBackend(ComputeBackend):
             )
 
         for item in data_list:
+            if not isinstance(item, dict):
+                raise BackendExecutionError(
+                    "ast-grep returned an unexpected item shape on stdout (exit 0): "
+                    f"expected an object, got {type(item).__name__}"
+                )
             file_path = str(item.get("file") or fallback_file or "")
             text = item.get("text", "")
             match_range = item.get("range")
@@ -650,8 +661,17 @@ class AstGrepWrapperBackend(ComputeBackend):
                 "search; use plain `tg search` for inverted or whole-word matching."
             )
 
+        stdin_enabled = bool(config.ast_stdin) if config else False
+        if not file_paths and not stdin_enabled:
+            return SearchResult(
+                matches=[],
+                total_files=0,
+                total_matches=0,
+                routing_backend="AstGrepWrapperBackend",
+                routing_reason="ast_grep_empty_paths",
+            )
+
         try:
-            stdin_enabled = bool(config.ast_stdin) if config else False
             if stdin_enabled:
                 cmd, context = self._build_command(pattern, file_paths, config=config)
                 with context:
@@ -666,10 +686,10 @@ class AstGrepWrapperBackend(ComputeBackend):
                     )
 
             base_cmd, context = self._build_command(pattern, [], config=config)
-            batches = _batch_file_paths(base_cmd, file_paths)
-            if len(batches) == 1:
-                cmd = [*base_cmd, *batches[0]]
-                with context:
+            with context:
+                batches = _batch_file_paths(base_cmd, file_paths)
+                if len(batches) == 1:
+                    cmd = [*base_cmd, *batches[0]]
                     result = self._run_ast_grep_command(cmd, input_text=None)
                     self._record_pattern_problem(pattern, result, self._effective_lang(config))
                     partial = self._raise_for_nonzero(result)
@@ -677,15 +697,14 @@ class AstGrepWrapperBackend(ComputeBackend):
                         self._parse_result(result.stdout, partial=partial), config
                     )
 
-            batch_results: list[SearchResult] = []
-            with context:
+                batch_results: list[SearchResult] = []
                 for batch in batches:
                     cmd = [*base_cmd, *batch]
                     result = self._run_ast_grep_command(cmd, input_text=None)
                     self._record_pattern_problem(pattern, result, self._effective_lang(config))
                     partial = self._raise_for_nonzero(result)
                     batch_results.append(self._parse_result(result.stdout, partial=partial))
-            return self._cap_to_max_count(self._merge_results(batch_results), config)
+                return self._cap_to_max_count(self._merge_results(batch_results), config)
         except BackendExecutionError:
             raise
         except Exception as e:

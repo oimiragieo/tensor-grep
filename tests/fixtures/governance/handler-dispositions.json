@@ -1221,7 +1221,7 @@
   },
   {
     "module": "backends/cpu_backend.py",
-    "lineno": 751,
+    "lineno": 790,
     "enclosing_symbol": "search",
     "handler_index_within_symbol": 0,
     "category": "LOGGED-DEGRADE",
@@ -1231,7 +1231,7 @@
   },
   {
     "module": "backends/cpu_backend.py",
-    "lineno": 950,
+    "lineno": 994,
     "enclosing_symbol": "search",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1241,7 +1241,7 @@
   },
   {
     "module": "backends/cpu_backend.py",
-    "lineno": 992,
+    "lineno": 1023,
     "enclosing_symbol": "_decode_line",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1251,7 +1251,7 @@
   },
   {
     "module": "backends/cpu_backend.py",
-    "lineno": 1097,
+    "lineno": 1145,
     "enclosing_symbol": "_search_word_line_context_via_rust",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1261,7 +1261,7 @@
   },
   {
     "module": "backends/cpu_backend.py",
-    "lineno": 1249,
+    "lineno": 1319,
     "enclosing_symbol": "_search_ltl",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1311,7 +1311,7 @@
   },
   {
     "module": "backends/ast_backend.py",
-    "lineno": 754,
+    "lineno": 768,
     "enclosing_symbol": "_get_parser",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1321,7 +1321,7 @@
   },
   {
     "module": "backends/ast_backend.py",
-    "lineno": 953,
+    "lineno": 1015,
     "enclosing_symbol": "search",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1331,7 +1331,7 @@
   },
   {
     "module": "backends/ast_wrapper_backend.py",
-    "lineno": 553,
+    "lineno": 560,
     "enclosing_symbol": "search_project",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1341,7 +1341,7 @@
   },
   {
     "module": "backends/ast_wrapper_backend.py",
-    "lineno": 687,
+    "lineno": 703,
     "enclosing_symbol": "search_many",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1351,7 +1351,7 @@
   },
   {
     "module": "backends/ast_wrapper_backend.py",
-    "lineno": 722,
+    "lineno": 739,
     "enclosing_symbol": "search",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1361,7 +1361,7 @@
   },
   {
     "module": "backends/rust_backend.py",
-    "lineno": 400,
+    "lineno": 758,
     "enclosing_symbol": "search",
     "handler_index_within_symbol": 0,
     "category": "LOGGED-DEGRADE",
@@ -1371,7 +1371,7 @@
   },
   {
     "module": "backends/rust_backend.py",
-    "lineno": 473,
+    "lineno": 877,
     "enclosing_symbol": "search",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1381,7 +1381,7 @@
   },
   {
     "module": "backends/stringzilla_backend.py",
-    "lineno": 564,
+    "lineno": 600,
     "enclosing_symbol": "search",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1461,7 +1461,7 @@
   },
   {
     "module": "backends/torch_backend.py",
-    "lineno": 106,
+    "lineno": 108,
     "enclosing_symbol": "is_available",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1471,7 +1471,7 @@
   },
   {
     "module": "backends/torch_backend.py",
-    "lineno": 121,
+    "lineno": 123,
     "enclosing_symbol": "is_available",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1481,7 +1481,7 @@
   },
   {
     "module": "backends/torch_backend.py",
-    "lineno": 125,
+    "lineno": 127,
     "enclosing_symbol": "is_available",
     "handler_index_within_symbol": 2,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1491,7 +1491,7 @@
   },
   {
     "module": "backends/torch_backend.py",
-    "lineno": 229,
+    "lineno": 232,
     "enclosing_symbol": "search",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1501,7 +1501,7 @@
   },
   {
     "module": "backends/torch_backend.py",
-    "lineno": 331,
+    "lineno": 338,
     "enclosing_symbol": "search",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1511,7 +1511,7 @@
   },
   {
     "module": "backends/cybert_backend.py",
-    "lineno": 129,
+    "lineno": 133,
     "enclosing_symbol": "_triton_model_ready",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1521,7 +1521,7 @@
   },
   {
     "module": "backends/cybert_backend.py",
-    "lineno": 187,
+    "lineno": 191,
     "enclosing_symbol": "tokenize",
     "handler_index_within_symbol": 0,
     "category": "LOGGED-DEGRADE",
@@ -1531,7 +1531,7 @@
   },
   {
     "module": "backends/cybert_backend.py",
-    "lineno": 203,
+    "lineno": 207,
     "enclosing_symbol": "tokenize",
     "handler_index_within_symbol": 1,
     "category": "LOGGED-DEGRADE",
@@ -1541,7 +1541,7 @@
   },
   {
     "module": "backends/cybert_backend.py",
-    "lineno": 224,
+    "lineno": 228,
     "enclosing_symbol": "is_available",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1551,7 +1551,7 @@
   },
   {
     "module": "backends/cybert_backend.py",
-    "lineno": 260,
+    "lineno": 272,
     "enclosing_symbol": "search",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1561,7 +1561,7 @@
   },
   {
     "module": "backends/cybert_backend.py",
-    "lineno": 354,
+    "lineno": 378,
     "enclosing_symbol": "_classify_impl",
     "handler_index_within_symbol": 0,
     "category": "LOGGED-DEGRADE",
@@ -1571,7 +1571,7 @@
   },
   {
     "module": "backends/cybert_backend.py",
-    "lineno": 382,
+    "lineno": 411,
     "enclosing_symbol": "_classify_impl",
     "handler_index_within_symbol": 1,
     "category": "LOGGED-DEGRADE",
@@ -1581,21 +1581,11 @@
   },
   {
     "module": "backends/cybert_backend.py",
-    "lineno": 404,
+    "lineno": 448,
     "enclosing_symbol": "_classify_impl",
     "handler_index_within_symbol": 2,
     "category": "LOGGED-DEGRADE",
-    "evidence": "src/tensor_grep/backends/cybert_backend.py:378-382 logs debug on traced inference failure and retries infer.",
-    "reason": "Traced inference failure logs debug disclosure and retries client infer directly.",
-    "hardened_in": "HANDLER-CENSUS-W2-b"
-  },
-  {
-    "module": "backends/cybert_backend.py",
-    "lineno": 412,
-    "enclosing_symbol": "_classify_impl",
-    "handler_index_within_symbol": 3,
-    "category": "LOGGED-DEGRADE",
-    "evidence": "src/tensor_grep/backends/cybert_backend.py:386-393 returns fallback_reason if not raise_on_provider_error else raises RuntimeError.",
+    "evidence": "src/tensor_grep/backends/cybert_backend.py:448-460 returns fallback_reason if not raise_on_provider_error else raises RuntimeError.",
     "reason": "Triton inference failure returns heuristic classification with fallback_reason or raises RuntimeError.",
     "hardened_in": null
   },

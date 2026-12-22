@@ -22,13 +22,26 @@ _OPEN_EXISTING = 3
 _CREATE_NEW = 1
 _GENERIC_READ = 0x80000000
 _GENERIC_WRITE = 0x40000000
+_FILE_ATTRIBUTE_READONLY = 0x00000001
 _FILE_ATTRIBUTE_NORMAL = 0x00000080
 _FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
 _FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
 _DIRECTORY_FLAGS_DISALLOW_PATH_REDIRECTS = 0x00000001
 _FILE_ATTRIBUTE_DIRECTORY = 0x00000010
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
+_FILE_BASIC_INFO_CLASS = 0
+_WINDOWS_EPOCH_OFFSET_100NS = 116444736000000000
 _INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+
+class _FileBasicInfo(ctypes.Structure):
+    _fields_ = [
+        ("CreationTime", ctypes.c_int64),
+        ("LastAccessTime", ctypes.c_int64),
+        ("LastWriteTime", ctypes.c_int64),
+        ("ChangeTime", ctypes.c_int64),
+        ("FileAttributes", wintypes.DWORD),
+    ]
 
 
 def _kernel() -> Any:
@@ -138,6 +151,22 @@ class CheckpointDirectoryOwner:
         self._close_handle = self._kernel.CloseHandle
         self._close_handle.argtypes = [wintypes.HANDLE]
         self._close_handle.restype = wintypes.BOOL
+        self._get_file_info = self._kernel.GetFileInformationByHandleEx
+        self._get_file_info.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        self._get_file_info.restype = wintypes.BOOL
+        self._set_file_info = self._kernel.SetFileInformationByHandle
+        self._set_file_info.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        self._set_file_info.restype = wintypes.BOOL
         try:
             for directory in self._ancestor_chain(root):
                 self.open_existing(directory)
@@ -418,11 +447,16 @@ class CheckpointDirectoryOwner:
                 return
 
     def pin_source_parent(self, root: Path, relative_path: str) -> None:
-        candidate = Path(relative_path)
+        from pathlib import PurePosixPath
+
+        candidate = PurePosixPath(relative_path)
         if (
             candidate.is_absolute()
-            or candidate.drive
-            or any(part == ".." for part in candidate.parts)
+            or not candidate.parts
+            or any(
+                part in ("", ".", "..") or (os.name == "nt" and (":" in part or "\\" in part))
+                for part in candidate.parts
+            )
         ):
             raise ValueError(f"Refusing checkpoint entry outside root: {relative_path!r}")
         parent = root
@@ -477,7 +511,10 @@ class CheckpointDirectoryOwner:
         if (
             relative.is_absolute()
             or not relative.parts
-            or any(part in ("", ".", "..") for part in relative.parts)
+            or any(
+                part in ("", ".", "..") or (os.name == "nt" and (":" in part or "\\" in part))
+                for part in relative.parts
+            )
         ):
             raise ValueError(f"invalid checkpoint snapshot path: {relative_path!r}")
         self.pin_source_parent(root, relative_path)
@@ -619,6 +656,37 @@ class CheckpointDirectoryOwner:
         finally:
             os.close(source_descriptor)
 
+    def _apply_windows_file_metadata(self, descriptor: int, opened: os.stat_result) -> None:
+        import msvcrt
+
+        handle = msvcrt.get_osfhandle(descriptor)  # type: ignore[attr-defined]
+        info = _FileBasicInfo()
+        if not self._get_file_info(
+            handle, _FILE_BASIC_INFO_CLASS, ctypes.byref(info), ctypes.sizeof(info)
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())  # type: ignore[attr-defined]
+        atime_100ns = opened.st_atime_ns // 100 + _WINDOWS_EPOCH_OFFSET_100NS
+        mtime_100ns = opened.st_mtime_ns // 100 + _WINDOWS_EPOCH_OFFSET_100NS
+        if atime_100ns <= 0 or mtime_100ns <= 0:
+            raise OSError(
+                errno.EINVAL, "checkpoint source timestamp precedes Windows FILETIME epoch"
+            )
+        if stat.S_IMODE(opened.st_mode) & stat.S_IWRITE:
+            attributes = (info.FileAttributes & ~_FILE_ATTRIBUTE_READONLY) or _FILE_ATTRIBUTE_NORMAL
+        else:
+            attributes = (info.FileAttributes & ~_FILE_ATTRIBUTE_NORMAL) | _FILE_ATTRIBUTE_READONLY
+        updated = _FileBasicInfo(
+            CreationTime=0,
+            LastAccessTime=atime_100ns,
+            LastWriteTime=mtime_100ns,
+            ChangeTime=0,
+            FileAttributes=attributes,
+        )
+        if not self._set_file_info(
+            handle, _FILE_BASIC_INFO_CLASS, ctypes.byref(updated), ctypes.sizeof(updated)
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())  # type: ignore[attr-defined]
+
     def _copy_windows_regular_file(
         self,
         source: Path,
@@ -629,7 +697,7 @@ class CheckpointDirectoryOwner:
         source_descriptor = self._open_windows_source(source, initial, relative_path, symlink=False)
         destination_handle = self._create(
             str(destination.absolute()),
-            _GENERIC_WRITE,
+            _GENERIC_WRITE | _FILE_READ_ATTRIBUTES,
             _FILE_SHARE_READ | _FILE_SHARE_WRITE,
             None,
             _CREATE_NEW,
@@ -657,12 +725,8 @@ class CheckpointDirectoryOwner:
                 opened.st_mtime_ns,
             ):
                 raise OSError(f"checkpoint source changed during copy: {relative_path}")
-            os.chmod(destination, stat.S_IMODE(opened.st_mode))
-            os.utime(
-                destination,
-                ns=(opened.st_atime_ns, opened.st_mtime_ns),
-            )
             os.fsync(destination_descriptor)
+            self._apply_windows_file_metadata(destination_descriptor, opened)
         finally:
             os.close(destination_descriptor)
             os.close(source_descriptor)
@@ -694,9 +758,11 @@ class CheckpointDirectoryOwner:
         )
 
     def create_snapshot_parents(self, snapshot: Path, relative_path: str) -> None:
+        from pathlib import PurePosixPath
+
         parent = snapshot
-        for part in Path(relative_path).parts[:-1]:
-            if part in ("", ".", "..") or ":" in part:
+        for part in PurePosixPath(relative_path).parts[:-1]:
+            if part in ("", ".", "..") or (os.name == "nt" and (":" in part or "\\" in part)):
                 raise OSError(f"invalid checkpoint snapshot path: {relative_path!r}")
             parent = parent / part
             if self._key(parent) not in self._handles:

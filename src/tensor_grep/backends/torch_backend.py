@@ -1,8 +1,12 @@
+import os
+import stat
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 from tensor_grep.backends.base import BackendExecutionError, ComputeBackend
+from tensor_grep.backends.cpu_backend import _open_search_file
 from tensor_grep.backends.unicode_fold import ascii_fold_exact, delegate_to_rg
 from tensor_grep.core.case_semantics import effective_ignore_case
 from tensor_grep.core.config import SearchConfig, validate_max_count
@@ -251,9 +255,6 @@ class TorchBackend(ComputeBackend):
         try:
             devices = [torch.device(f"cuda:{device_id}") for device_id in resolved_device_ids]
 
-            with open(file_path, encoding="utf-8", errors="replace", newline="") as handle:
-                lines = split_source_lines(handle.read())
-
             matches: list[MatchLine] = []
             query = pattern.lower() if effective_ignore_case(cfg, pattern) else pattern
 
@@ -263,7 +264,36 @@ class TorchBackend(ComputeBackend):
                 routing_chunk_plan_mb = list(
                     zip(resolved_device_ids, normalized_chunk_sizes, strict=False)
                 )
+            follow_symlinks = bool(getattr(cfg, "follow", False))
+            target_path = Path(file_path)
             if not pattern_bytes or cfg.max_count == 0:
+                if follow_symlinks:
+                    info = os.stat(target_path)
+                    if not stat.S_ISREG(info.st_mode):
+                        raise BackendExecutionError(
+                            f"search target is not a regular file: {file_path}"
+                        )
+                else:
+                    if target_path.is_absolute():
+                        resolved = target_path
+                    else:
+                        anchor = Path(os.path.abspath(target_path.anchor or "."))
+                        skip = 1 if target_path.anchor else 0
+                        resolved = anchor.joinpath(*target_path.parts[skip:])
+                    current = Path(resolved.anchor) if resolved.anchor else Path(".")
+                    for part in resolved.parts[1:] if resolved.anchor else resolved.parts:
+                        current = current / part
+                        info = os.lstat(current)
+                        if stat.S_ISLNK(info.st_mode) or bool(
+                            getattr(info, "st_file_attributes", 0) & 0x400
+                        ):
+                            raise BackendExecutionError(
+                                f"refusing symbolic link search target: {current}"
+                            )
+                    if not stat.S_ISREG(info.st_mode):
+                        raise BackendExecutionError(
+                            f"search target is not a regular file: {file_path}"
+                        )
                 return SearchResult(
                     matches=[],
                     total_files=0,
@@ -277,6 +307,12 @@ class TorchBackend(ComputeBackend):
                     routing_distributed=len(devices) > 1,
                     routing_worker_count=len(devices),
                 )
+            with (
+                _open_search_file(target_path, follow_symlinks=True)
+                if follow_symlinks
+                else _open_search_file(target_path)
+            ) as handle:
+                lines = split_source_lines(handle.read().decode("utf-8", errors="replace"))
             pattern_len = len(pattern_bytes)
             pattern_tensors = [
                 torch.tensor(list(pattern_bytes), dtype=torch.uint8, device=device)

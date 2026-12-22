@@ -291,6 +291,9 @@ class StringZillaBackend(ComputeBackend):
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             return None
 
+        if not isinstance(payload, dict):
+            return None
+
         if payload.get("format_version") != _STRING_INDEX_CACHE_FORMAT_VERSION:
             # Stale (pre-#262, or any future incompatible) cache -- treat as a miss so the
             # caller recomputes and overwrites this file with the current format.
@@ -309,7 +312,15 @@ class StringZillaBackend(ComputeBackend):
         for trigram, values in raw_index.items():
             if not isinstance(trigram, str) or not isinstance(values, list):
                 return None
-            trigram_index[trigram] = [int(v) for v in values]
+            try:
+                parsed_values: list[int] = []
+                for v in values:
+                    if isinstance(v, bool):
+                        return None
+                    parsed_values.append(int(v))
+            except (TypeError, ValueError):
+                return None
+            trigram_index[trigram] = parsed_values
 
         self._remember_index(cache_key, (cache_signature, lines, trigram_index))
         return lines, trigram_index
