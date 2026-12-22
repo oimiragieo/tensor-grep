@@ -420,28 +420,61 @@ class AstBackend(ComputeBackend):
 
         matches = []
         for match in matches_payload:
+            if not isinstance(match, dict):
+                return None
             try:
-                start_byte = (
-                    int(match["start_byte"]) if match.get("start_byte") is not None else None
-                )
-                end_byte = int(match["end_byte"]) if match.get("end_byte") is not None else None
+                raw_start_byte = match.get("start_byte")
+                raw_end_byte = match.get("end_byte")
+                raw_line_number = match["line_number"]
+                if (
+                    isinstance(raw_line_number, bool)
+                    or not isinstance(raw_line_number, int)
+                    or (
+                        raw_start_byte is not None
+                        and (
+                            isinstance(raw_start_byte, bool) or not isinstance(raw_start_byte, int)
+                        )
+                    )
+                    or (
+                        raw_end_byte is not None
+                        and (isinstance(raw_end_byte, bool) or not isinstance(raw_end_byte, int))
+                    )
+                ):
+                    return None
+                start_byte = raw_start_byte
+                end_byte = raw_end_byte
+                line_number = raw_line_number
+                text = str(match["text"])
+                match_file = str(match["file"])
             except (KeyError, TypeError, ValueError):
                 return None
             matches.append(
                 MatchLine(
-                    line_number=int(match["line_number"]),
-                    text=str(match["text"]),
-                    file=str(match["file"]),
+                    line_number=line_number,
+                    text=text,
+                    file=match_file,
                     start_byte=start_byte,
                     end_byte=end_byte,
                     citation_matched=True,
                 )
             )
 
+        raw_total_files = payload.get("total_files", 0)
+        raw_total_matches = payload.get("total_matches", len(matches))
+        if (
+            isinstance(raw_total_files, bool)
+            or not isinstance(raw_total_files, int)
+            or raw_total_files < 0
+            or isinstance(raw_total_matches, bool)
+            or not isinstance(raw_total_matches, int)
+            or raw_total_matches < 0
+        ):
+            return None
+
         return SearchResult(
             matches=matches,
-            total_files=int(payload.get("total_files", 0)),
-            total_matches=int(payload.get("total_matches", len(matches))),
+            total_files=raw_total_files,
+            total_matches=raw_total_matches,
             routing_backend="AstBackend",
             routing_reason="ast_structural_match_cached",
             routing_distributed=False,

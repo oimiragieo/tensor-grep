@@ -416,7 +416,13 @@ class AstGrepWrapperBackend(ComputeBackend):
             end = match_range.get("end", {}) if match_range is not None else {}
             if not isinstance(end, dict):
                 end = {}
-            line_num = int(start.get("line", 0)) + 1  # 0-indexed to 1-indexed
+            raw_line = start.get("line", 0)
+            if isinstance(raw_line, bool) or not isinstance(raw_line, int):
+                raise BackendExecutionError(
+                    "ast-grep returned an unexpected range.start.line value on stdout (exit 0): "
+                    f"expected an integer, got {type(raw_line).__name__}"
+                )
+            line_num = raw_line + 1  # 0-indexed to 1-indexed
             # M16 F1: ast-grep's REAL JSON wire carries the node's byte span
             # under `range.byteOffset.start/end` (verified against ast-grep
             # 0.42.1: `"range": {"byteOffset": {"start": 0, "end": 5},
@@ -427,11 +433,24 @@ class AstGrepWrapperBackend(ComputeBackend):
             byte_offset = match_range.get("byteOffset") if match_range is not None else None
             if not isinstance(byte_offset, dict):
                 byte_offset = None
-            start_byte = byte_offset.get("start") if byte_offset is not None else None
-            end_byte = byte_offset.get("end") if byte_offset is not None else None
-            if not isinstance(start_byte, int) or not isinstance(end_byte, int):
-                start_byte = None
-                end_byte = None
+            start_byte: int | None = None
+            end_byte: int | None = None
+            if byte_offset is not None:
+                raw_start_byte = byte_offset.get("start")
+                raw_end_byte = byte_offset.get("end")
+                if (
+                    isinstance(raw_start_byte, bool)
+                    or not isinstance(raw_start_byte, int)
+                    or isinstance(raw_end_byte, bool)
+                    or not isinstance(raw_end_byte, int)
+                ):
+                    raise BackendExecutionError(
+                        "ast-grep returned an unexpected range.byteOffset value on stdout "
+                        f"(exit 0): expected integers, got "
+                        f"({type(raw_start_byte).__name__}, {type(raw_end_byte).__name__})"
+                    )
+                start_byte = raw_start_byte
+                end_byte = raw_end_byte
 
             matches.append(
                 MatchLine(

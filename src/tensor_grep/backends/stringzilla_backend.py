@@ -108,8 +108,14 @@ class StringZillaBackend(ComputeBackend):
             "off",
         }
 
-    def _build_file_signature(self, file_path: str) -> _FileSignature:
-        return self._read_search_bytes(file_path)[1]
+    def _build_file_signature(
+        self, file_path: str, *, follow_symlinks: bool = False
+    ) -> _FileSignature:
+        return (
+            self._read_search_bytes(file_path, follow_symlinks=True)
+            if follow_symlinks
+            else self._read_search_bytes(file_path)
+        )[1]
 
     def _get_index_cache_dir(self) -> Path:
         override = os.environ.get("TENSOR_GREP_STRING_INDEX_DIR")
@@ -129,8 +135,14 @@ class StringZillaBackend(ComputeBackend):
         return bool(config and (config.text or config.binary))
 
     @staticmethod
-    def _read_search_bytes(file_path: str) -> tuple[bytes, _FileSignature]:
-        with _open_search_file(Path(file_path)) as file_obj:
+    def _read_search_bytes(
+        file_path: str, *, follow_symlinks: bool = False
+    ) -> tuple[bytes, _FileSignature]:
+        with (
+            _open_search_file(Path(file_path), follow_symlinks=True)
+            if follow_symlinks
+            else _open_search_file(Path(file_path))
+        ) as file_obj:
             opened = os.fstat(file_obj.fileno())
             raw = file_obj.read()
             after = os.fstat(file_obj.fileno())
@@ -156,9 +168,17 @@ class StringZillaBackend(ComputeBackend):
 
     @classmethod
     def _read_search_file(
-        cls, file_path: str, *, treat_binary_as_text: bool
+        cls,
+        file_path: str,
+        *,
+        treat_binary_as_text: bool,
+        follow_symlinks: bool = False,
     ) -> tuple[str | None, _FileSignature]:
-        raw, signature = cls._read_search_bytes(file_path)
+        raw, signature = (
+            cls._read_search_bytes(file_path, follow_symlinks=True)
+            if follow_symlinks
+            else cls._read_search_bytes(file_path)
+        )
         if not treat_binary_as_text and b"\x00" in raw[:4096]:
             return None, signature
         try:
@@ -168,8 +188,20 @@ class StringZillaBackend(ComputeBackend):
             raise _UndecodableText(str(exc)) from exc
 
     @classmethod
-    def _load_searchable_text(cls, file_path: str, *, treat_binary_as_text: bool) -> str | None:
-        return cls._read_search_file(file_path, treat_binary_as_text=treat_binary_as_text)[0]
+    def _load_searchable_text(
+        cls,
+        file_path: str,
+        *,
+        treat_binary_as_text: bool,
+        follow_symlinks: bool = False,
+    ) -> str | None:
+        return (
+            cls._read_search_file(
+                file_path, treat_binary_as_text=treat_binary_as_text, follow_symlinks=True
+            )
+            if follow_symlinks
+            else cls._read_search_file(file_path, treat_binary_as_text=treat_binary_as_text)
+        )[0]
 
     def _get_index_cache_path(
         self,
@@ -177,8 +209,14 @@ class StringZillaBackend(ComputeBackend):
         ignore_case: bool,
         treat_binary_as_text: bool,
         file_signature: _FileSignature | None = None,
+        *,
+        follow_symlinks: bool = False,
     ) -> Path:
-        signature = file_signature or self._build_file_signature(file_path)
+        signature = file_signature or (
+            self._build_file_signature(file_path, follow_symlinks=True)
+            if follow_symlinks
+            else self._build_file_signature(file_path)
+        )
         digest = hashlib.sha256(
             (
                 f"{lexical_absolute_path(file_path)}::{signature[0]}::{signature[1]}::"
@@ -264,11 +302,17 @@ class StringZillaBackend(ComputeBackend):
         ignore_case: bool,
         treat_binary_as_text: bool,
         cache_signature: _FileSignature | None = None,
+        *,
+        follow_symlinks: bool = False,
     ) -> tuple[list[str], dict[str, list[int]]] | None:
         cache_key = (file_path, ignore_case, treat_binary_as_text)
         cached = self._shared_index_cache.get(cache_key)
         if cached:
-            cache_signature = cache_signature or self._build_file_signature(file_path)
+            cache_signature = cache_signature or (
+                self._build_file_signature(file_path, follow_symlinks=True)
+                if follow_symlinks
+                else self._build_file_signature(file_path)
+            )
             if cached[0] == cache_signature:
                 self._shared_index_cache.move_to_end(cache_key)
                 return cached[1], cached[2]
@@ -278,12 +322,26 @@ class StringZillaBackend(ComputeBackend):
             return None
 
         if cache_signature is None:
-            cache_signature = self._build_file_signature(file_path)
-        cache_path = self._get_index_cache_path(
-            file_path,
-            ignore_case,
-            treat_binary_as_text,
-            cache_signature,
+            cache_signature = (
+                self._build_file_signature(file_path, follow_symlinks=True)
+                if follow_symlinks
+                else self._build_file_signature(file_path)
+            )
+        cache_path = (
+            self._get_index_cache_path(
+                file_path,
+                ignore_case,
+                treat_binary_as_text,
+                cache_signature,
+                follow_symlinks=True,
+            )
+            if follow_symlinks
+            else self._get_index_cache_path(
+                file_path,
+                ignore_case,
+                treat_binary_as_text,
+                cache_signature,
+            )
         )
 
         try:
@@ -312,14 +370,11 @@ class StringZillaBackend(ComputeBackend):
         for trigram, values in raw_index.items():
             if not isinstance(trigram, str) or not isinstance(values, list):
                 return None
-            try:
-                parsed_values: list[int] = []
-                for v in values:
-                    if isinstance(v, bool):
-                        return None
-                    parsed_values.append(int(v))
-            except (TypeError, ValueError):
-                return None
+            parsed_values: list[int] = []
+            for v in values:
+                if isinstance(v, bool) or not isinstance(v, int) or not (0 <= v < len(lines)):
+                    return None
+                parsed_values.append(v)
             trigram_index[trigram] = parsed_values
 
         self._remember_index(cache_key, (cache_signature, lines, trigram_index))
@@ -334,8 +389,14 @@ class StringZillaBackend(ComputeBackend):
         trigram_index: dict[str, list[int]],
         content_digest: str,
         cache_signature: _FileSignature | None = None,
+        *,
+        follow_symlinks: bool = False,
     ) -> None:
-        cache_signature = cache_signature or self._build_file_signature(file_path)
+        cache_signature = cache_signature or (
+            self._build_file_signature(file_path, follow_symlinks=True)
+            if follow_symlinks
+            else self._build_file_signature(file_path)
+        )
         if cache_signature[-1] != content_digest:
             return
         self._remember_index(
@@ -349,11 +410,21 @@ class StringZillaBackend(ComputeBackend):
         if not self._is_index_enabled():
             return
 
-        cache_path = self._get_index_cache_path(
-            file_path,
-            ignore_case,
-            treat_binary_as_text,
-            cache_signature,
+        cache_path = (
+            self._get_index_cache_path(
+                file_path,
+                ignore_case,
+                treat_binary_as_text,
+                cache_signature,
+                follow_symlinks=True,
+            )
+            if follow_symlinks
+            else self._get_index_cache_path(
+                file_path,
+                ignore_case,
+                treat_binary_as_text,
+                cache_signature,
+            )
         )
         payload = {
             "format_version": _STRING_INDEX_CACHE_FORMAT_VERSION,
@@ -399,17 +470,34 @@ class StringZillaBackend(ComputeBackend):
             return None
 
         treat_binary_as_text = self._should_search_binary_as_text(config)
+        follow_symlinks = bool(config and getattr(config, "follow", False))
         try:
-            content, cache_signature = self._read_search_file(
-                file_path, treat_binary_as_text=treat_binary_as_text
+            content, cache_signature = (
+                self._read_search_file(
+                    file_path,
+                    treat_binary_as_text=treat_binary_as_text,
+                    follow_symlinks=True,
+                )
+                if follow_symlinks
+                else self._read_search_file(file_path, treat_binary_as_text=treat_binary_as_text)
             )
         except _UndecodableText:
             return self._undecodable_result(file_path)
-        cached = self._load_cached_index(
-            file_path,
-            ignore_case,
-            treat_binary_as_text,
-            cache_signature,
+        cached = (
+            self._load_cached_index(
+                file_path,
+                ignore_case,
+                treat_binary_as_text,
+                cache_signature,
+                follow_symlinks=True,
+            )
+            if follow_symlinks
+            else self._load_cached_index(
+                file_path,
+                ignore_case,
+                treat_binary_as_text,
+                cache_signature,
+            )
         )
         routing_reason = "stringzilla_fixed_strings_index_cache"
         if cached is None:
@@ -430,15 +518,27 @@ class StringZillaBackend(ComputeBackend):
                 [line.lower() for line in source_lines] if ignore_case else source_lines
             )
             trigram_index = self._build_line_trigram_index(normalized_lines)
-            self._persist_index(
-                file_path,
-                ignore_case,
-                treat_binary_as_text,
-                source_lines,
-                trigram_index,
-                cache_signature[-1],
-                cache_signature,
-            )
+            if follow_symlinks:
+                self._persist_index(
+                    file_path,
+                    ignore_case,
+                    treat_binary_as_text,
+                    source_lines,
+                    trigram_index,
+                    cache_signature[-1],
+                    cache_signature,
+                    follow_symlinks=True,
+                )
+            else:
+                self._persist_index(
+                    file_path,
+                    ignore_case,
+                    treat_binary_as_text,
+                    source_lines,
+                    trigram_index,
+                    cache_signature[-1],
+                    cache_signature,
+                )
             routing_reason = "stringzilla_fixed_strings_index"
         else:
             source_lines, trigram_index = cached
@@ -523,8 +623,13 @@ class StringZillaBackend(ComputeBackend):
                     routing_distributed=False,
                     routing_worker_count=1,
                 )
+            follow_symlinks = bool(config and getattr(config, "follow", False))
             ignore_case = effective_ignore_case(config, pattern)
-            if ignore_case and not ascii_fold_exact(pattern, file_path):
+            if ignore_case and not (
+                ascii_fold_exact(pattern, file_path, follow_symlinks=True)
+                if follow_symlinks
+                else ascii_fold_exact(pattern, file_path)
+            ):
                 # lower() is not rg's Unicode case folding (final sigma, ...): let rg decide
                 return delegate_to_rg(file_path, pattern, config)
             if config and config.fixed_strings:
@@ -533,9 +638,17 @@ class StringZillaBackend(ComputeBackend):
                     return indexed
 
             try:
-                content = self._load_searchable_text(
-                    file_path,
-                    treat_binary_as_text=self._should_search_binary_as_text(config),
+                content = (
+                    self._load_searchable_text(
+                        file_path,
+                        treat_binary_as_text=self._should_search_binary_as_text(config),
+                        follow_symlinks=True,
+                    )
+                    if follow_symlinks
+                    else self._load_searchable_text(
+                        file_path,
+                        treat_binary_as_text=self._should_search_binary_as_text(config),
+                    )
                 )
             except _UndecodableText:
                 # CALLER 2 (HUNT-2). Reached by any NON-fixed-string search, and by a

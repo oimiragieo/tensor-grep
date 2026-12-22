@@ -1241,7 +1241,7 @@
   },
   {
     "module": "backends/cpu_backend.py",
-    "lineno": 1023,
+    "lineno": 1091,
     "enclosing_symbol": "_decode_line",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1251,7 +1251,7 @@
   },
   {
     "module": "backends/cpu_backend.py",
-    "lineno": 1145,
+    "lineno": 1213,
     "enclosing_symbol": "_search_word_line_context_via_rust",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1261,7 +1261,7 @@
   },
   {
     "module": "backends/cpu_backend.py",
-    "lineno": 1319,
+    "lineno": 1399,
     "enclosing_symbol": "_search_ltl",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1331,7 +1331,7 @@
   },
   {
     "module": "backends/ast_wrapper_backend.py",
-    "lineno": 560,
+    "lineno": 586,
     "enclosing_symbol": "search_project",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
