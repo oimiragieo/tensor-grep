@@ -252,7 +252,7 @@ def test_agent_installer_json_bom_whitespace_only(tmp_path: Path) -> None:
     assert "tensor_grep" in data["mcpServers"]
 
 
-def test_extract_rule_member_patterns_rejects_sibling_constraints() -> None:
+def test_extract_rule_member_patterns_rejects_sibling_constraints(tmp_path: Path) -> None:
     assert ast_workflow_rules._extract_rule_member_patterns({"rule": {"pattern": "foo"}}) == ["foo"]
     assert (
         ast_workflow_rules._extract_rule_member_patterns({
@@ -266,6 +266,32 @@ def test_extract_rule_member_patterns_rejects_sibling_constraints() -> None:
         })
         is None
     )
+
+    from tensor_grep.cli import ast_scan
+
+    rules_dir = tmp_path / "rules"
+    rules_dir.mkdir()
+    (rules_dir / "mixed.yml").write_text(
+        "rules:\n"
+        "  - id: simple\n"
+        "    language: python\n"
+        "    pattern: foo()\n"
+        "  - id: constrained\n"
+        "    language: python\n"
+        "    rule:\n"
+        "      pattern: bar()\n"
+        "      not:\n"
+        "        pattern: baz()\n",
+        encoding="utf-8",
+    )
+    cfg = {"root_dir": str(tmp_path), "rule_dirs": ["rules"], "language": "python"}
+    with pytest.raises(ValueError, match=r"constrained.*unsupported constraints.*not"):
+        ast_workflow_rules._load_rule_specs_and_meta(cfg)
+    with pytest.raises(ValueError, match=r"constrained.*unsupported constraints.*not"):
+        ast_scan._load_inline_rule_specs(
+            (rules_dir / "mixed.yml").read_text(encoding="utf-8"),
+            default_language="python",
+        )
 
 
 def test_scan_composite_evidence_deduplicated_and_inline_skips_search_project(
