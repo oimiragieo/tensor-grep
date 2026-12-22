@@ -272,18 +272,13 @@ class CPUBackend(ComputeBackend):
         # Bind identity and digest to the same safely opened object. The digest is required on
         # Windows (st_ctime is creation time on supported runtimes) and remains load-bearing on
         # filesystems where change time can be restored, aliased, or observed too coarsely.
-        try:
-            with (
-                _open_search_file(Path(file_path), follow_symlinks=True)
-                if follow_symlinks
-                else _open_search_file(Path(file_path))
-            ) as file_obj:
-                stat_result = os.fstat(file_obj.fileno())
-                content_digest = content_fingerprint(file_obj)
-        except OSError as exc:
-            raise BackendExecutionError(
-                f"cannot read {file_path!r} to compute file signature: {exc}"
-            ) from exc
+        with (
+            _open_search_file(Path(file_path), follow_symlinks=True)
+            if follow_symlinks
+            else _open_search_file(Path(file_path))
+        ) as file_obj:
+            stat_result = os.fstat(file_obj.fileno())
+            content_digest = content_fingerprint(file_obj)
         return (
             stat_result.st_dev,
             stat_result.st_ino,
@@ -943,11 +938,16 @@ class CPUBackend(ComputeBackend):
         ):
             prefilter_literal = self._extract_required_literal(pattern)
             if prefilter_literal:
-                cached_index = (
-                    self._load_literal_index(file_path, ignore_case, follow_symlinks=True)
-                    if follow_symlinks
-                    else self._load_literal_index(file_path, ignore_case)
-                )
+                try:
+                    cached_index = (
+                        self._load_literal_index(file_path, ignore_case, follow_symlinks=True)
+                        if follow_symlinks
+                        else self._load_literal_index(file_path, ignore_case)
+                    )
+                except OSError as exc:
+                    raise BackendExecutionError(
+                        f"CPU backend search failed for {file_path}: {exc}"
+                    ) from exc
                 if cached_index is None:
                     # `Path.read_text(...).splitlines()` (the old code here) reads in Python's
                     # default universal-newlines TEXT mode, which translates every `\r\n` (and a
@@ -973,23 +973,28 @@ class CPUBackend(ComputeBackend):
                         [line.lower() for line in source_lines] if ignore_case else source_lines
                     )
                     trigram_index = self._build_line_trigram_index(normalized_lines)
-                    if follow_symlinks:
-                        self._store_literal_index(
-                            file_path,
-                            ignore_case,
-                            source_lines,
-                            trigram_index,
-                            hashlib.sha256(source_bytes).hexdigest(),
-                            follow_symlinks=True,
-                        )
-                    else:
-                        self._store_literal_index(
-                            file_path,
-                            ignore_case,
-                            source_lines,
-                            trigram_index,
-                            hashlib.sha256(source_bytes).hexdigest(),
-                        )
+                    try:
+                        if follow_symlinks:
+                            self._store_literal_index(
+                                file_path,
+                                ignore_case,
+                                source_lines,
+                                trigram_index,
+                                hashlib.sha256(source_bytes).hexdigest(),
+                                follow_symlinks=True,
+                            )
+                        else:
+                            self._store_literal_index(
+                                file_path,
+                                ignore_case,
+                                source_lines,
+                                trigram_index,
+                                hashlib.sha256(source_bytes).hexdigest(),
+                            )
+                    except OSError as exc:
+                        raise BackendExecutionError(
+                            f"CPU backend search failed for {file_path}: {exc}"
+                        ) from exc
                     routing_reason = "cpu_python_regex_prefilter"
                 else:
                     source_lines, trigram_index = cached_index

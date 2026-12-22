@@ -375,8 +375,8 @@ def test_cpu_backend_follow_and_oserror_wrapping(tmp_path: Path, monkeypatch) ->
     assert ctx_res.total_matches == 1
     assert [m.line_number for m in ctx_res.matches] == [1, 2, 3]
 
-    # Direct helper defaults stay fail-closed and wrap OSError in BackendExecutionError.
-    with pytest.raises(BackendExecutionError):
+    # Direct _build_file_signature raises OSError (cache-key contract); search() wraps it.
+    with pytest.raises(OSError):
         cpu._build_file_signature(str(link))
     assert len(cpu._build_file_signature(str(link), follow_symlinks=True)) == 6
     with pytest.raises(BackendExecutionError):
