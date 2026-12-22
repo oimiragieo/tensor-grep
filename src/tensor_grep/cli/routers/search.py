@@ -832,7 +832,13 @@ def search_command(
             )
     if max_columns == 0:
         max_columns = None
-    elif max_columns is None and not json and not ndjson and not vimgrep and _self._stdout_isatty():
+    elif (
+        max_columns is None
+        and not structured_json
+        and not ndjson
+        and not vimgrep
+        and _self._stdout_isatty()
+    ):
         max_columns = 300
 
     from tensor_grep.core.config import SearchConfig, is_occurrence_count_mode
@@ -853,7 +859,7 @@ def search_command(
     implicit_with_filename = (
         not no_filename
         and not effective_force_cpu
-        and not json
+        and not structured_json
         and not ndjson
         and not only_matching
         and not parsed_gpu_device_ids
@@ -1217,7 +1223,7 @@ def search_command(
         and not citations
         and not guarded_broad_root
         and not explicit_hidden_search_root
-        and not (json and explicit_rg_format)
+        and not (structured_json and explicit_rg_format)
         and not enrich_ast
         and _self._can_delegate_to_native_tg_search(
             config,

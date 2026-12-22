@@ -489,9 +489,14 @@ def test_repeatable_ignore_globs_both_apply(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_expired_deadline_yields_partial_true_with_deadline_reason(tmp_path: Path) -> None:
+def test_expired_deadline_yields_partial_true_with_deadline_reason(
+    tmp_path: Path, monkeypatch
+) -> None:
     repo = _copy_fixture(tmp_path)
-    payload = _build(repo, deadline_seconds=-1.0)
+    monkeypatch.setattr(
+        _repo_map, "_deadline_monotonic_from_seconds", lambda _seconds: time.monotonic() - 1.0
+    )
+    payload = _build(repo, deadline_seconds=5.0)
 
     assert payload["partial"] is True
     assert payload["partial_reason"] == "deadline"

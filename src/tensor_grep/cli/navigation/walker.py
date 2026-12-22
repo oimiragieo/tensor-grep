@@ -7,6 +7,7 @@ from contextlib import nullcontext
 from typing import Any, Literal, NamedTuple
 
 from tensor_grep.cli import repo_map as _repo_map
+from tensor_grep.cli.incompleteness import is_positive_finite_deadline
 
 
 def _repo_context_cache_max_roots() -> int:
@@ -436,6 +437,8 @@ def _deadline_monotonic_from_seconds(deadline_seconds: float | None) -> float | 
     blast-radius literal-seed retry) SHARE one budget instead of each getting a fresh N seconds."""
     if deadline_seconds is None:
         return None
+    if not is_positive_finite_deadline(deadline_seconds):
+        raise ValueError("deadline_seconds must be a positive finite number of seconds.")
     return _repo_map.time.monotonic() + deadline_seconds
 
 
