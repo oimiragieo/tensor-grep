@@ -16,7 +16,12 @@ fn cmdline_indices(matches: &clap::ArgMatches, id: &str) -> Vec<usize> {
         .unwrap_or_default()
 }
 
-fn last_flag_wins(matches: &clap::ArgMatches, winner: &str, loser: &str, default: bool) -> bool {
+pub fn last_flag_wins(
+    matches: &clap::ArgMatches,
+    winner: &str,
+    loser: &str,
+    default: bool,
+) -> bool {
     match (
         cmdline_indices(matches, winner).iter().max(),
         cmdline_indices(matches, loser).iter().max(),

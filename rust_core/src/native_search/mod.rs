@@ -1055,39 +1055,71 @@ pub fn run_native_search(config: NativeSearchConfig) -> Result<SearchStats> {
         merge_search_stats(&mut stats, stdin_stats);
     }
 
-    if !inputs.files.is_empty()
-        && !(effective_config.quiet && (stats.matched_files > 0 || stats.binary_match_files > 0))
-    {
-        let file_stats = run_native_search_files_with_stream_state(
-            &effective_config,
-            &matcher,
-            inputs.files,
-            &mut emitted_stream_output,
-        )?;
-        merge_search_stats(&mut stats, file_stats);
-    }
-
-    if !inputs.roots.is_empty() {
-        let root_stats = if should_use_parallel_walk_search(&effective_config) {
-            search_walk_roots_parallel(
-                &effective_config,
-                &inputs.roots,
-                &inputs.explicit_file_identities,
-            )?
-        } else {
-            // Task 276 slice B3: the serial walk's error count must reach `stats`, or the `--json`
-            // envelope reports a COMPLETE scan of an INCOMPLETE walk.
+    if effective_config.ndjson && effective_config.sort_by_path {
+        let mut all_files = inputs.files;
+        let mut walk_errors = 0;
+        if !inputs.roots.is_empty() {
             let walked = collect_walked_files_excluding(
                 &effective_config,
                 &inputs.roots,
                 &inputs.explicit_file_identities,
             )?;
-            let mut walk_stats =
-                run_native_search_files(&effective_config, &matcher, walked.files)?;
-            walk_stats.walk_errors += walked.walk_errors;
-            walk_stats
-        };
-        merge_search_stats(&mut stats, root_stats);
+            all_files.extend(walked.files);
+            walk_errors = walked.walk_errors;
+        }
+        all_files.sort_unstable();
+        all_files.dedup();
+        if !all_files.is_empty()
+            && !(effective_config.quiet
+                && (stats.matched_files > 0 || stats.binary_match_files > 0))
+        {
+            let mut file_stats = run_native_search_files_with_stream_state(
+                &effective_config,
+                &matcher,
+                all_files,
+                &mut emitted_stream_output,
+            )?;
+            file_stats.walk_errors += walk_errors;
+            merge_search_stats(&mut stats, file_stats);
+        } else {
+            stats.walk_errors += walk_errors;
+        }
+    } else {
+        if !inputs.files.is_empty()
+            && !(effective_config.quiet
+                && (stats.matched_files > 0 || stats.binary_match_files > 0))
+        {
+            let file_stats = run_native_search_files_with_stream_state(
+                &effective_config,
+                &matcher,
+                inputs.files,
+                &mut emitted_stream_output,
+            )?;
+            merge_search_stats(&mut stats, file_stats);
+        }
+
+        if !inputs.roots.is_empty() {
+            let root_stats = if should_use_parallel_walk_search(&effective_config) {
+                search_walk_roots_parallel(
+                    &effective_config,
+                    &inputs.roots,
+                    &inputs.explicit_file_identities,
+                )?
+            } else {
+                // Task 276 slice B3: the serial walk's error count must reach `stats`, or the `--json`
+                // envelope reports a COMPLETE scan of an INCOMPLETE walk.
+                let walked = collect_walked_files_excluding(
+                    &effective_config,
+                    &inputs.roots,
+                    &inputs.explicit_file_identities,
+                )?;
+                let mut walk_stats =
+                    run_native_search_files(&effective_config, &matcher, walked.files)?;
+                walk_stats.walk_errors += walked.walk_errors;
+                walk_stats
+            };
+            merge_search_stats(&mut stats, root_stats);
+        }
     }
 
     if effective_config.track_binary_match_paths {
@@ -1457,3 +1489,6 @@ pub use walk::{
 #[cfg(test)]
 #[path = "../native_search_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod c16_tests;

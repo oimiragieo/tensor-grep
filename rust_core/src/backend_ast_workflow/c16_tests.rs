@@ -148,3 +148,107 @@ fn c16_b1_test_case_with_constrained_rule_does_not_fall_back_to_rule_id() {
         "expected unsupported constraints message, got: {rendered}"
     );
 }
+
+#[test]
+fn c16_b1_test_case_with_all_or_not_rule_does_not_fall_back_to_rule_id() {
+    let dir = tempdir().unwrap();
+    let orch = orchestrator(dir.path());
+    for (case_id, rule_json) in [
+        (
+            "all-only",
+            serde_json::json!({ "all": [{ "pattern": "foo()" }, { "pattern": "bar()" }] }),
+        ),
+        (
+            "not-only",
+            serde_json::json!({ "not": { "pattern": "bar()" } }),
+        ),
+        (
+            "any-with-all",
+            serde_json::json!({ "any": [{ "all": [{ "pattern": "foo()" }] }] }),
+        ),
+    ] {
+        let data = ProjectDataV6 {
+            project_cfg: serde_json::json!({ "language": "python" }),
+            rule_specs: vec![AstRuleSpec {
+                id: "r1".to_string(),
+                pattern: "foo()".to_string(),
+                patterns: Vec::new(),
+                severity: "warning".to_string(),
+                message: String::new(),
+                language: "python".to_string(),
+            }],
+            candidate_files: Vec::new(),
+            test_data: vec![serde_json::json!({
+                "file": "tests/t.yml",
+                "cases": [{
+                    "id": case_id,
+                    "ruleId": "r1",
+                    "rule": rule_json,
+                    "invalid": ["foo()"]
+                }]
+            })],
+            orchestration_hints: serde_json::json!({}),
+            validation_metadata: ValidationMetadata {
+                rule_files: HashMap::new(),
+                test_files: HashMap::new(),
+                tree_dirs: HashMap::new(),
+                rule_file_sha256: HashMap::new(),
+                test_file_sha256: HashMap::new(),
+            },
+            cache_schema_version: PROJECT_DATA_V6_SCHEMA_VERSION,
+            config_path: String::new(),
+            config_sha256: String::new(),
+        };
+        let mut out = Vec::new();
+        let passed = execute_ast_test_core(&orch, &data, &AstBackend::new(), &mut out).unwrap();
+        assert!(
+            !passed,
+            "{case_id} test case must fail closed, not pass via ruleId fallback"
+        );
+        let rendered = String::from_utf8_lossy(&out);
+        assert!(
+            rendered.contains("unsupported rule body"),
+            "expected unsupported rule body message for {case_id}, got: {rendered}"
+        );
+    }
+
+    // Positive control: plain ruleId-only case (no explicit `rule`) still resolves r1.
+    let pos_data = ProjectDataV6 {
+        project_cfg: serde_json::json!({ "language": "python" }),
+        rule_specs: vec![AstRuleSpec {
+            id: "r1".to_string(),
+            pattern: "foo()".to_string(),
+            patterns: Vec::new(),
+            severity: "warning".to_string(),
+            message: String::new(),
+            language: "python".to_string(),
+        }],
+        candidate_files: Vec::new(),
+        test_data: vec![serde_json::json!({
+            "file": "tests/t.yml",
+            "cases": [{
+                "id": "plain-ref",
+                "ruleId": "r1",
+                "invalid": ["foo()"]
+            }]
+        })],
+        orchestration_hints: serde_json::json!({}),
+        validation_metadata: ValidationMetadata {
+            rule_files: HashMap::new(),
+            test_files: HashMap::new(),
+            tree_dirs: HashMap::new(),
+            rule_file_sha256: HashMap::new(),
+            test_file_sha256: HashMap::new(),
+        },
+        cache_schema_version: PROJECT_DATA_V6_SCHEMA_VERSION,
+        config_path: String::new(),
+        config_sha256: String::new(),
+    };
+    let mut out = Vec::new();
+    let passed = execute_ast_test_core(&orch, &pos_data, &AstBackend::new(), &mut out).unwrap();
+    assert!(
+        passed,
+        "ruleId-only case must keep working: {}",
+        String::from_utf8_lossy(&out)
+    );
+}

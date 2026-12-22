@@ -16,6 +16,7 @@ fn parse_search_with_hidden(tokens: &[&str]) -> SearchArgs {
     let matches = CommandCli::command().try_get_matches_from(tokens).unwrap();
     if let Some(sub) = matches.subcommand_matches("search") {
         apply_last_hidden_wins(sub, &mut args.hidden, &mut args.no_hidden);
+        crate::apply_last_column_wins(sub, &mut args.column, &mut args.no_column);
     }
     args
 }
@@ -47,27 +48,77 @@ fn c16_f02_native_structured_refuses_column_unless_negated_or_rg_format() {
     for tokens in [
         ["tg", "search", "--json", "--column", "n", "."].as_slice(),
         ["tg", "search", "--ndjson", "--column", "n", "."].as_slice(),
-    ] {
-        assert_eq!(
-            native_structured_dropped_search_flags(&parse_search_with_hidden(tokens)),
-            vec!["--column"],
-            "expected refusal for {tokens:?}"
-        );
-    }
-    assert!(
-        native_structured_dropped_search_flags(&parse_search_with_hidden(&[
+        [
             "tg",
             "search",
             "--json",
             "--no-column",
+            "--column",
             "n",
-            "."
-        ]))
-        .is_empty()
-    );
+            ".",
+        ]
+        .as_slice(),
+        [
+            "tg",
+            "search",
+            "--ndjson",
+            "--no-column",
+            "--column",
+            "n",
+            ".",
+        ]
+        .as_slice(),
+    ] {
+        let parsed = parse_search_with_hidden(tokens);
+        assert!(parsed.column && !parsed.no_column, "for {tokens:?}");
+        assert_eq!(
+            native_structured_dropped_search_flags(&parsed),
+            vec!["--column"],
+            "expected refusal for {tokens:?}"
+        );
+    }
+    for tokens in [
+        ["tg", "search", "--json", "--no-column", "n", "."].as_slice(),
+        [
+            "tg",
+            "search",
+            "--json",
+            "--column",
+            "--no-column",
+            "n",
+            ".",
+        ]
+        .as_slice(),
+        [
+            "tg",
+            "search",
+            "--ndjson",
+            "--column",
+            "--no-column",
+            "n",
+            ".",
+        ]
+        .as_slice(),
+    ] {
+        let parsed = parse_search_with_hidden(tokens);
+        assert!(!parsed.column && parsed.no_column, "for {tokens:?}");
+        assert!(
+            native_structured_dropped_search_flags(&parsed).is_empty(),
+            "expected acceptance for {tokens:?}"
+        );
+    }
     let rg_col = parse_search_with_hidden(&[
-        "tg", "search", "--format", "rg", "--json", "--column", "n", ".",
+        "tg",
+        "search",
+        "--format",
+        "rg",
+        "--json",
+        "--no-column",
+        "--column",
+        "n",
+        ".",
     ]);
+    assert!(rg_col.column && !rg_col.no_column);
     assert!(search_requires_ripgrep_passthrough(&rg_col));
     assert!(native_structured_dropped_search_flags(&rg_col).is_empty());
 }

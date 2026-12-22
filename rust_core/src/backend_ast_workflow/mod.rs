@@ -583,6 +583,15 @@ pub fn execute_ast_test_core(
                         failures.push(format!("{}:{}: {}", test_file_path, case_id, err));
                         continue;
                     }
+                    if case.get("rule").is_some_and(|v| !v.is_null())
+                        || case.get("constraints").is_some_and(|v| !v.is_null())
+                    {
+                        failures.push(format!(
+                            "{}:{}: Rule '{}' uses unsupported rule body",
+                            test_file_path, case_id, case_id
+                        ));
+                        continue;
+                    }
                 }
                 let case_lang = case
                     .get("language")
