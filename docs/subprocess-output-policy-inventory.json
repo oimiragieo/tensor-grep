@@ -137,7 +137,7 @@
     "positional_options": false,
     "generated_from": null,
     "call_fingerprint": "fa474669c6fb54a02d3326e3d3b061be284f8f6a501eadda5a10dc0d23ca8989",
-    "producer_fingerprint": "7c1a2d6f0d7d2f339ecc7b58fc316ca5c5b709bbe4beb1f56d032f7c8e47ae9a"
+    "producer_fingerprint": "b3f51b7f1380f066d0ea40314987994d56d32609c38e845c5a6791d933dcd76e"
   },
   {
     "identity": "backends/ripgrep_backend.py:RipgrepBackend._search_counts:run_subprocess:fa474669c6fb54a02d3326e3d3b061be284f8f6a501eadda5a10dc0d23ca8989:0",
