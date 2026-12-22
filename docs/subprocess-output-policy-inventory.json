@@ -1373,7 +1373,7 @@
     "identity": "core/registry_grounding.py:registry_receipts:subprocess.run:bbb083a32e8c16fa2647c04633614b42914607ab0098229275ec01eb8bb420d7:0",
     "path": "core/registry_grounding.py",
     "function": "registry_receipts",
-    "line": 150,
+    "line": 153,
     "column": 24,
     "target": "subprocess.run",
     "policy": "strict-protocol",
@@ -1387,6 +1387,6 @@
     "positional_options": false,
     "generated_from": null,
     "call_fingerprint": "bbb083a32e8c16fa2647c04633614b42914607ab0098229275ec01eb8bb420d7",
-    "producer_fingerprint": "5052d47ac16f8642e63bb10380d45da0103c282020a469a94306b3f1c133ae2a"
+    "producer_fingerprint": "7193e5de6fa2725826db41d3f7cb03f90b332478d3dd0be3edf6bbd43ef37684"
   }
 ]
