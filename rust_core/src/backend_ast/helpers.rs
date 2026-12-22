@@ -35,17 +35,28 @@ pub(super) fn compile_ast_pattern(
         Ok(compiled_pattern) => {
             build_js_ts_method_contextual_pattern(pattern, language).unwrap_or(compiled_pattern)
         }
-        Err(err) => build_js_ts_method_contextual_pattern(pattern, language)
-            .ok_or_else(|| anyhow::anyhow!("Invalid pattern: {err}"))?,
+        Err(err) => match build_js_ts_method_contextual_pattern(pattern, language) {
+            Some(ctx) => ctx,
+            None => match compile_tsx_fallback_only(pattern, language) {
+                Some(tsx) => return Ok(tsx_only_compiled_pattern(tsx)),
+                None => return Err(anyhow::anyhow!("Invalid pattern: {err}")),
+            },
+        },
     };
     let fallback = build_rust_function_signature_fallback(pattern, language);
-    if compiled_pattern.has_error() && fallback.is_none() {
-        anyhow::bail!("Invalid pattern: parse error");
+    if compiled_pattern.has_error() {
+        if let Some(tsx) = compile_tsx_fallback_only(pattern, language) {
+            return Ok(tsx_only_compiled_pattern(tsx));
+        }
+        if fallback.is_none() {
+            anyhow::bail!("Invalid pattern: parse error");
+        }
     }
     let tsx_pattern = compile_tsx_pattern_if_applicable(pattern, language);
     Ok(CompiledAstPattern {
         pattern: compiled_pattern,
         tsx_pattern,
+        tsx_only: false,
         rust_function_signature_fallback: fallback,
     })
 }
@@ -500,6 +511,7 @@ fn ast_language_type_spec(lang: SupportLang) -> Result<(&'static str, &'static [
         SupportLang::Python => Ok(("tgpythonast", &["py", "py3", "pyi", "pyw", "bzl"])),
         SupportLang::JavaScript => Ok(("tgjavascriptast", &["js", "jsx", "cjs", "mjs"])),
         SupportLang::TypeScript => Ok(("tgtypescriptast", &["ts", "tsx", "cts", "mts"])),
+        SupportLang::Tsx => Ok(("tgtsxast", &["tsx"])),
         SupportLang::Rust => Ok(("tgrustast", &["rs"])),
         _ => anyhow::bail!("Unsupported language type filter"),
     }
@@ -609,6 +621,7 @@ pub fn resolve_language(lang: &str) -> Result<SupportLang> {
         SupportLang::Python
         | SupportLang::JavaScript
         | SupportLang::TypeScript
+        | SupportLang::Tsx
         | SupportLang::Rust => Ok(language),
         _ => anyhow::bail!("Unsupported language: {lang}"),
     }

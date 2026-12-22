@@ -521,12 +521,12 @@ fn decode_cache(bytes: &[u8], mac_key: &[u8; KEY_LEN]) -> Option<SwhForestCache>
     Some(SwhForestCache { entries })
 }
 
-fn normalize_entry_key(file: &Path, canonical_scope: &Path) -> String {
+fn normalize_entry_key(file: &Path, canonical_scope: &Path) -> Option<String> {
     let canonical_file = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
     let rel = canonical_file
         .strip_prefix(canonical_scope)
         .unwrap_or(&canonical_file);
-    rel.to_string_lossy().replace('\\', "/")
+    Some(rel.to_str()?.replace('\\', "/"))
 }
 
 #[cfg(windows)]
@@ -747,7 +747,7 @@ pub fn filter_candidates_with_stats(
 
     struct KeyedStat {
         idx: usize,
-        rel_key: String,
+        rel_key: Option<String>,
         stat: Option<(u64, u64, u64)>,
     }
 
@@ -772,9 +772,14 @@ pub fn filter_candidates_with_stats(
             file_bits[item.idx] = u64::MAX;
             continue;
         }
+        // Fail open for non-UTF-8 Unix paths so distinct filenames can never collide via lossy U+FFFD.
+        let Some(rel_key) = item.rel_key else {
+            file_bits[item.idx] = u64::MAX;
+            continue;
+        };
         if let Some((mtime_ns, change_time_ns, size)) = item.stat {
             if change_time_ns != 0 {
-                if let Some(entry) = cache.entries.get(&(tag, item.rel_key.clone())) {
+                if let Some(entry) = cache.entries.get(&(tag, rel_key.clone())) {
                     if entry.change_time_ns != 0
                         && entry.mtime_ns == mtime_ns
                         && entry.change_time_ns == change_time_ns
@@ -786,7 +791,7 @@ pub fn filter_candidates_with_stats(
                     }
                 }
             }
-            to_parse.push((item.idx, item.rel_key));
+            to_parse.push((item.idx, rel_key));
         } else {
             file_bits[item.idx] = u64::MAX;
         }
@@ -1207,7 +1212,7 @@ mod tests {
         let (repo_root, canonical_scope, cache_path) = resolve_swhforest_cache_path(repo);
         let key = machine_mac_key(&repo_root).unwrap();
         let (mtime_ns, change_time_ns, size) = file_stat_metadata(&tsx_file).unwrap();
-        let rel_key = normalize_entry_key(&tsx_file, &canonical_scope);
+        let rel_key = normalize_entry_key(&tsx_file, &canonical_scope).unwrap();
         let tag = lang_tag(SupportLang::TypeScript);
 
         let mut cache = SwhForestCache::default();
@@ -1241,5 +1246,33 @@ mod tests {
         assert_eq!(survivors, vec![tsx_file]);
         assert_eq!(stats.pruned_files, 0);
         assert_eq!(stats.cache_hits, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn f04_normalize_entry_key_returns_none_for_non_utf8_paths() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let scope = Path::new("/tmp/scope");
+        let bad_a = scope.join(OsStr::from_bytes(b"a\xfe.py"));
+        let bad_b = scope.join(OsStr::from_bytes(b"a\xff.py"));
+        assert_eq!(normalize_entry_key(&bad_a, scope), None);
+        assert_eq!(normalize_entry_key(&bad_b, scope), None);
+        assert_eq!(
+            normalize_entry_key(&scope.join("ok.py"), scope),
+            Some("ok.py".to_string())
+        );
+    }
+
+    #[test]
+    fn f04_normalize_entry_key_accepts_valid_utf8() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("ok.py");
+        fs::write(&file, "x = 1\n").unwrap();
+        let canonical_scope = std::fs::canonicalize(dir.path()).unwrap();
+        assert_eq!(
+            normalize_entry_key(&file, &canonical_scope),
+            Some("ok.py".to_string())
+        );
     }
 }

@@ -217,9 +217,16 @@ pub(crate) fn ast_match_to_search_json(
     source_contexts: &mut BTreeMap<PathBuf, AstSourceContext>,
 ) -> anyhow::Result<SearchMatchJson> {
     if !source_contexts.contains_key(&matched.file) {
-        let source = std::fs::read_to_string(&matched.file).with_context(|| {
-            format!("failed to read AST source file {}", matched.file.display())
-        })?;
+        let source = match tensor_grep_rs::backend_ast::load_search_source_status(&matched.file)
+            .with_context(|| format!("failed to read AST source file {}", matched.file.display()))?
+        {
+            tensor_grep_rs::backend_ast::AstSourceLoad::Loaded(source) => source,
+            tensor_grep_rs::backend_ast::AstSourceLoad::SkippedEmptyOrBinary
+            | tensor_grep_rs::backend_ast::AstSourceLoad::Oversized => anyhow::bail!(
+                "AST source file {} is no longer readable for JSON serialization",
+                matched.file.display()
+            ),
+        };
         source_contexts.insert(
             matched.file.clone(),
             AstSourceContext {
