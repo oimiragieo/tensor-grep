@@ -874,6 +874,43 @@ def test_find_dense_weight_nonfinite_env_never_reaches_rank_chunks(
     )
 
 
+def test_find_dense_weight_negative_env_clamps_to_adaptive_default(
+    tmp_path: Path, monkeypatch
+) -> None:  # type: ignore[no-untyped-def]
+    """Negative TG_FIND_DENSE_WEIGHT values must fall back to the adaptive default like unset
+    instead of reaching reciprocal_rank_fusion() (which rejects negative weights with ValueError).
+    Zero and positive finite values remain honored."""
+    from tensor_grep.cli.main import _find_dense_weight
+
+    for neg_value in ("-1", "-0.01", "-5.0"):
+        monkeypatch.setenv("TG_FIND_DENSE_WEIGHT", neg_value)
+        assert _find_dense_weight("invoice processing helper") == 5.0
+        assert _find_dense_weight("_confine_mcp_path") == 1.0
+
+    # Positive controls: 0.0 and positive finite overrides are accepted.
+    monkeypatch.setenv("TG_FIND_DENSE_WEIGHT", "0.0")
+    assert _find_dense_weight("invoice processing helper") == 0.0
+    monkeypatch.setenv("TG_FIND_DENSE_WEIGHT", "2.5")
+    assert _find_dense_weight("invoice processing helper") == 2.5
+
+    # End-to-end multi-word + dense invocation through the real rank_chunks -> reciprocal_rank_fusion.
+    monkeypatch.setenv("TG_FIND_DENSE_WEIGHT", "-1")
+    _stub_dense_clean(monkeypatch)
+    captured = _spy_on_rank_chunks(monkeypatch)
+    (tmp_path / "invoice.py").write_text(
+        "def make_invoice(invoice_id):\n    invoice = invoice_id\n    return invoice\n",
+        encoding="utf-8",
+    )
+
+    result = CliRunner().invoke(
+        app, ["find", "invoice processing helper text", str(tmp_path), "--json"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert captured, "rank_chunks was never called"
+    assert all(weight == 5.0 for weight in captured), captured
+
+
 # --- Accuracy-leg regression fix : query-adaptive `combine` routing --
 # max-combine REGRESSES single-token literal/identifier queries (benchmarks/datasets/
 # literal_golden.jsonl: sum=1.0 exact vs max=0.9631, -0.0369 ndcg@10) because a literal query's

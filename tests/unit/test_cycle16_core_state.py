@@ -96,17 +96,37 @@ def test_hybrid_rrf_valid_query_vec_and_cosine_finiteness_controls() -> None:
             ("d2", "beta", [0.0, 1.0]),
         ])
         raw_nan_blob = struct.pack("<2e", float("nan"), 1.0)
-        idx._conn.execute(
+        raw_inf_blob = struct.pack("<2e", float("inf"), 1.0)
+        idx._conn.executemany(
             "INSERT INTO documents(doc_id, inline_content, embedding_blob, binary_blob) "
             "VALUES (?, ?, ?, NULL)",
-            ("bad_doc", "corrupt", raw_nan_blob),
+            [
+                ("bad_doc", "corrupt nan", raw_nan_blob),
+                ("inf_doc", "corrupt inf", raw_inf_blob),
+            ],
         )
         idx._conn.commit()
 
-        assert idx._vector_rankings([1.0, 0.0], limit=10)["d1"] == 1
-        assert "bad_doc" not in idx._vector_rankings([1.0, 0.0], limit=10)
+        np_rankings = idx._vector_rankings([1.0, 0.0], limit=10)
+        assert np_rankings == {"d1": 1, "d2": 2}
         with patch.object(hybrid_rrf, "np", None):
-            assert idx._vector_rankings([1.0, 0.0], limit=10)["d1"] == 1
+            py_rankings = idx._vector_rankings([1.0, 0.0], limit=10)
+        assert py_rankings == {"d1": 1, "d2": 2}
+        # Overflowing doc norm in pure-Python path skips the doc instead of scoring 0.0.
+        with (
+            patch.object(hybrid_rrf, "np", None),
+            patch.object(
+                hybrid_rrf,
+                "_unpack_embedding_py",
+                side_effect=lambda blob: (
+                    [1e200, 0.0] if blob == raw_nan_blob else struct.unpack("<2e", blob)
+                ),
+            ),
+        ):
+            overflow_rankings = idx._vector_rankings([1.0, 0.0], limit=10)
+        assert "bad_doc" not in overflow_rankings
+        assert "inf_doc" not in overflow_rankings
+        assert overflow_rankings == {"d1": 1, "d2": 2}
     finally:
         idx.close()
 
@@ -249,6 +269,9 @@ def test_rank_chunks_clamps_and_defaults_rerank_budget_ms(
         [{"file_path": 123, "start_line": 1, "end_line": 1, "text": "ok"}],
         [{"file_path": "a.py", "start_line": True, "end_line": 1, "text": "ok"}],
         [{"file_path": "a.py", "start_line": 1, "end_line": "2", "text": "ok"}],
+        [{"file_path": "a.py", "start_line": 0, "end_line": 1, "text": "ok"}],
+        [{"file_path": "a.py", "start_line": -1, "end_line": 1, "text": "ok"}],
+        [{"file_path": "a.py", "start_line": 3, "end_line": 2, "text": "ok"}],
         ["not-a-dict"],
     ],
 )
@@ -272,6 +295,28 @@ def test_semantic_index_load_or_warn_rejects_malformed_chunk_fields(
 
     assert semantic_index.load_or_warn(index_dir) is None
     assert "corrupt" in capsys.readouterr().err
+
+
+def test_semantic_index_load_or_warn_accepts_valid_line_range(tmp_path: Path) -> None:
+    index_dir = tmp_path / "sem_idx"
+    index_dir.mkdir()
+    records = [{"file_path": "a.py", "start_line": 1, "end_line": 1, "text": "hello world"}]
+    chunks_bytes = json.dumps(records).encode("utf-8")
+    (index_dir / semantic_index._CHUNKS_NAME).write_bytes(chunks_bytes)
+    meta = {
+        "fingerprint": semantic_index.compute_fingerprint([]),
+        "chunks_sha256": hashlib.sha256(chunks_bytes).hexdigest(),
+        "file_count": 0,
+        "chunk_count": 1,
+        "version": semantic_index.INDEX_VERSION,
+        "chunker_mode": semantic_index.current_chunker_mode(),
+        "files": [],
+    }
+    (index_dir / semantic_index._META_NAME).write_text(json.dumps(meta), encoding="utf-8")
+
+    loaded = semantic_index.load_or_warn(index_dir)
+    assert loaded is not None
+    assert loaded.query("hello")
 
 
 def test_semantic_index_load_or_warn_catches_bm25_type_error(

@@ -329,6 +329,8 @@ def load_or_warn(index_dir: Path) -> Bm25Index | None:
                 or not isinstance(end_line, int)
             ):
                 raise TypeError("chunk record fields have invalid types")
+            if start_line < 1 or end_line < start_line:
+                raise ValueError("chunk record line range must be 1-based and non-inverted")
             chunks.append(
                 Chunk(
                     file_path=file_path,

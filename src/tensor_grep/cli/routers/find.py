@@ -418,10 +418,10 @@ def _find_dense_weight(query: str) -> float:
             explicit = float(raw)
         except ValueError:
             explicit = None
-        if explicit is not None and math.isfinite(explicit):
+        if explicit is not None and math.isfinite(explicit) and explicit >= 0.0:
             weight = explicit
-        # else: malformed or non-finite -- treated exactly like an unset env var (falls through to
-        # the adaptive default above), per #191 must-fix 2.
+        # else: malformed, non-finite, or negative -- treated exactly like an unset env var (falls
+        # through to the adaptive default above), per #191 must-fix 2.
 
     # A single whitespace-free token (or an empty/whitespace-only query, whose `split()` -> []) is a
     # literal identifier -> stay at the protected 1.0, regardless of the env var's state. Only a

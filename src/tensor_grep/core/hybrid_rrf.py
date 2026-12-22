@@ -831,7 +831,7 @@ class HybridSQLiteIndex:
                     continue
                 scored.append((doc_id, sim))
         else:
-            q_norm = math.sqrt(sum(float(x) * float(x) for x in q_list))
+            q_norm = math.sqrt(sum(x * x for x in q_list))
             if not math.isfinite(q_norm) or q_norm == 0.0:
                 return {}
             for doc_id, emb_blob, h_sim in survivors:
@@ -843,7 +843,19 @@ class HybridSQLiteIndex:
                     vec_py = _unpack_embedding_py(emb_blob)
                     if len(vec_py) != len(q_list):
                         continue
-                    sim = _cosine_similarity_py(q_list, vec_py)
+                    v_norm = math.sqrt(sum(y * y for y in vec_py))
+                    if not math.isfinite(v_norm):
+                        continue
+                    if v_norm == 0.0:
+                        sim = 0.0
+                    else:
+                        denom = q_norm * v_norm
+                        if not math.isfinite(denom) or denom == 0.0:
+                            continue
+                        dot = sum(x * y for x, y in zip(q_list, vec_py, strict=True))
+                        if not math.isfinite(dot):
+                            continue
+                        sim = dot / denom
                 except (ValueError, TypeError):
                     if h_sim is not None:
                         scored.append((doc_id, h_sim))
