@@ -17,7 +17,7 @@ from tensor_grep.core.case_semantics import (
     smart_case_is_exact,
     smart_case_needs_rg,
 )
-from tensor_grep.core.config import SearchConfig, validate_max_count
+from tensor_grep.core.config import SearchConfig, is_occurrence_count_mode, validate_max_count
 from tensor_grep.core.result import MatchLine, SearchResult, strip_line_terminator
 from tensor_grep.core.subprocess_decoding import decode_diagnostic_output
 
@@ -124,10 +124,6 @@ def _file_contains_literal(
 
 _NATIVE_SUPPORTED_FLAGS = frozenset({"-F", "-i", "-s", "-S", "-v", "--max-filesize"})
 _PASSTHROUGH_SUPPORTED_FLAGS = _NATIVE_SUPPORTED_FLAGS | frozenset({"-P", "--null-data", "-w"})
-
-
-def _is_occurrence_count_mode(config: SearchConfig | None) -> bool:
-    return bool(config and (config.count_matches or (config.count and config.only_matching)))
 
 
 def _passthrough_unsupported_flag_reason(config: SearchConfig) -> str | None:
@@ -242,8 +238,10 @@ def _native_unsupported_reason(
         return "preprocessor (--pre / --pre-glob)"
     if config.ignore_file and not config.no_ignore_files:
         return "ignore file (--ignore-file)"
-    if _is_occurrence_count_mode(config):
+    if is_occurrence_count_mode(config):
         return "occurrence counting (--count-matches / -c -o)"
+    if config.count_matches:
+        return "inverted occurrence counting (--count-matches -v)"
     if config.files_with_matches:
         return "files with matches (-l)"
     if config.files_without_match:
@@ -638,14 +636,19 @@ class RustCoreBackend(ComputeBackend):
             and passthrough_unsupported is None
         )
 
-        if _is_occurrence_count_mode(config):
+        if is_occurrence_count_mode(config) or (config and config.count_matches):
+            reason = (
+                "occurrence counting (--count-matches / -c -o)"
+                if is_occurrence_count_mode(config)
+                else "inverted occurrence counting (--count-matches -v)"
+            )
             return _delegate_to_ripgrep(
                 str(file_path),
                 pattern,
                 config,
                 follow_symlinks=follow_symlinks,
                 pcre2=pcre2,
-                reason="occurrence counting (--count-matches / -c -o)",
+                reason=reason,
             )
 
         if not will_use_passthrough and non_pcre2_unsupported is not None:

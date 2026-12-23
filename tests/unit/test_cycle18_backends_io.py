@@ -149,7 +149,7 @@ def _write_stringzilla_cache(
 def test_f02_stringzilla_cache_rejects_non_str_lines_and_bad_postings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("TENSOR_GREP_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("TENSOR_GREP_STRING_INDEX_DIR", str(tmp_path / "cache"))
     target = tmp_path / "sample.txt"
     target.write_text("alpha\nbeta\ngamma\n", encoding="utf-8")
 
@@ -185,7 +185,7 @@ def test_f02_stringzilla_cache_rejects_non_str_lines_and_bad_postings(
 def test_f03_cpu_backend_literal_index_rejects_non_str_lines(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("TENSOR_GREP_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("TENSOR_GREP_CPU_REGEX_INDEX_DIR", str(tmp_path / "cache"))
     target = tmp_path / "sample.txt"
     target.write_text("alpha\nbeta\n", encoding="utf-8")
 
@@ -226,7 +226,7 @@ def test_f03_ast_backend_result_cache_rejects_non_str_fields(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("TENSOR_GREP_AST_CACHE", "1")
-    monkeypatch.setenv("TENSOR_GREP_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("TENSOR_GREP_AST_CACHE_DIR", str(tmp_path / "cache"))
     target = tmp_path / "sample.py"
     target.write_text("def foo():\n    return 1\n", encoding="utf-8")
 
@@ -294,7 +294,7 @@ def test_f04_ast_backend_uses_confined_cache_helpers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("TENSOR_GREP_AST_CACHE", "1")
-    monkeypatch.setenv("TENSOR_GREP_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("TENSOR_GREP_AST_CACHE_DIR", str(tmp_path / "cache"))
     target = tmp_path / "sample.py"
     target.write_text("def foo():\n    return 1\n", encoding="utf-8")
 
@@ -339,3 +339,232 @@ def test_f04_ast_backend_uses_confined_cache_helpers(
     ):
         assert backend._load_persistent_cached_result(str(target), "python", "identifier") is None
         assert backend._load_persistent_node_type_index(str(target), "python") is None
+
+
+# ---------------------------------------------------------------------------
+# Cycle 19 Slice A: L-01 through L-04
+# ---------------------------------------------------------------------------
+
+
+def test_l01_ast_backend_result_cache_rejects_mismatched_totals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TENSOR_GREP_AST_CACHE", "1")
+    monkeypatch.setenv("TENSOR_GREP_AST_CACHE_DIR", str(tmp_path / "cache"))
+    target = tmp_path / "sample.py"
+    target.write_text("def foo():\n    return 1\n", encoding="utf-8")
+
+    backend = AstBackend()
+    sig = list(backend._build_file_signature(str(target)))
+    cache_path = backend._get_result_cache_path(str(target), "python", "identifier")
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    match_entry = {
+        "line_number": 1,
+        "text": "def foo():",
+        "file": str(target),
+        "start_byte": 4,
+        "end_byte": 7,
+    }
+
+    # Negative control 1: total_matches != len(matches)
+    cache_path.write_text(
+        json.dumps({
+            "format": _RESULT_CACHE_FORMAT,
+            "file_signature": sig,
+            "matches": [match_entry],
+            "total_files": 1,
+            "total_matches": 99,
+        }),
+        encoding="utf-8",
+    )
+    assert backend._load_persistent_cached_result(str(target), "python", "identifier") is None
+
+    # Negative control 2: total_files != 1 when matches non-empty
+    cache_path.write_text(
+        json.dumps({
+            "format": _RESULT_CACHE_FORMAT,
+            "file_signature": sig,
+            "matches": [match_entry],
+            "total_files": 0,
+            "total_matches": 1,
+        }),
+        encoding="utf-8",
+    )
+    assert backend._load_persistent_cached_result(str(target), "python", "identifier") is None
+
+    # Negative control 3: total_files != 0 when matches empty
+    cache_path.write_text(
+        json.dumps({
+            "format": _RESULT_CACHE_FORMAT,
+            "file_signature": sig,
+            "matches": [],
+            "total_files": 1,
+            "total_matches": 0,
+        }),
+        encoding="utf-8",
+    )
+    assert backend._load_persistent_cached_result(str(target), "python", "identifier") is None
+
+
+def test_l02_rg_info_action_timeout_and_oserror_handling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import subprocess
+
+    import typer
+
+    from tensor_grep.cli.routers import search_helpers
+
+    native_bin = tmp_path / "tg-native"
+    native_bin.write_text("stub", encoding="utf-8")
+    rg_bin = tmp_path / "rg"
+    rg_bin.write_text("stub", encoding="utf-8")
+
+    monkeypatch.delenv("TG_REEXEC_GUARD", raising=False)
+    monkeypatch.setattr(tg_main, "resolve_native_tg_binary", lambda: native_bin)
+    monkeypatch.setattr(tg_main, "resolve_ripgrep_binary", lambda: rg_bin)
+    monkeypatch.setattr(
+        "tensor_grep.cli.frontdoor_hops.child_env_or_refusal",
+        lambda: ({"PATH": ""}, 0),
+    )
+    monkeypatch.setattr(
+        "tensor_grep.cli.subprocess_policy.configured_ripgrep_timeout_seconds",
+        lambda: 3.5,
+    )
+
+    # Case 1: native times out, fallback rg succeeds
+    seen_timeouts: list[float | None] = []
+
+    def _timeout_then_ok(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        seen_timeouts.append(kwargs.get("timeout"))  # type: ignore[arg-type]
+        if str(native_bin) in cmd[0]:
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=3.5)
+        return subprocess.CompletedProcess(cmd, 0, stdout="rg-version\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _timeout_then_ok)
+    with pytest.raises(typer.Exit) as exc:
+        search_helpers._run_rg_compatible_info_action("--version", "missing")
+    assert exc.value.exit_code == 0
+    assert seen_timeouts == [3.5, 3.5]
+    assert "rg-version" in capsys.readouterr().out
+
+    # Case 2: all candidates time out -> Exit(124) with clean stderr
+    def _always_timeout(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=3.5)
+
+    monkeypatch.setattr(subprocess, "run", _always_timeout)
+    with pytest.raises(typer.Exit) as exc2:
+        search_helpers._run_rg_compatible_info_action("--pcre2-version", "pcre2 unavailable")
+    assert exc2.value.exit_code == 124
+    assert "timed out" in capsys.readouterr().err
+
+    # Case 3: OSError on native skips to rg
+    def _oserror_then_ok(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if str(native_bin) in cmd[0]:
+            raise OSError("exec format error")
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok-after-oserror\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _oserror_then_ok)
+    with pytest.raises(typer.Exit) as exc3:
+        search_helpers._run_rg_compatible_info_action("--version", "missing")
+    assert exc3.value.exit_code == 0
+    assert "ok-after-oserror" in capsys.readouterr().out
+
+
+def test_l03_search_command_raw_search_args_none_color_explicit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import typer
+
+    from tensor_grep.cli.routers.search import search_command
+
+    target = tmp_path / "sample.txt"
+    target.write_text("foo\n", encoding="utf-8")
+
+    captured: list[tuple[SearchConfig, list[str]]] = []
+    real_build_cmd = RipgrepBackend._build_cmd
+
+    def _spy_build_cmd(
+        self: RipgrepBackend,
+        file_path: str,
+        pattern: str,
+        config: SearchConfig | None = None,
+        json_mode: bool = False,
+        **kwargs: object,
+    ) -> list[str]:
+        cmd = real_build_cmd(
+            self,
+            file_path,
+            pattern,
+            config=config,
+            json_mode=json_mode,
+            **kwargs,  # type: ignore[arg-type]
+        )
+        assert config is not None
+        captured.append((config, cmd))
+        return cmd
+
+    monkeypatch.setattr(tg_main, "_can_delegate_to_native_tg_search", lambda *a, **k: False)
+    monkeypatch.setattr(RipgrepBackend, "is_available", lambda self: True)
+    monkeypatch.setattr(RipgrepBackend, "_get_binary_name", lambda self: "rg")
+    monkeypatch.setattr(RipgrepBackend, "_build_cmd", _spy_build_cmd)
+    monkeypatch.setattr(
+        "tensor_grep.backends.ripgrep_backend.run_subprocess",
+        lambda *a, **k: SimpleNamespace(returncode=0, stdout=b"", stderr=b""),
+    )
+
+    direct_app = typer.Typer()
+    direct_app.command()(search_command)
+
+    runner = CliRunner()
+    runner.invoke(direct_app, ["--pretty", "foo", str(target)])
+    runner.invoke(direct_app, ["--pretty", "--color", "auto", "foo", str(target)])
+
+    assert len(captured) == 2
+    assert captured[0][0].color == "auto"
+    assert captured[0][0].color_explicit is False
+    assert "--color" not in captured[0][1]
+
+    assert captured[1][0].color == "auto"
+    assert captured[1][0].color_explicit is True
+    assert "--color" in captured[1][1]
+
+
+def test_l04_rust_backend_inverted_count_matches_delegation_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensor_grep.backends import rust_backend as rb_mod
+    from tensor_grep.core.result import SearchResult
+
+    target = tmp_path / "sample.txt"
+    target.write_text("alpha\nbeta\n", encoding="utf-8")
+
+    delegated_reasons: list[str] = []
+
+    def _fake_delegate(
+        file_path: str,
+        pattern: str,
+        config: SearchConfig | None,
+        *,
+        follow_symlinks: bool,
+        pcre2: bool,
+        reason: str,
+    ) -> SearchResult:
+        delegated_reasons.append(reason)
+        return SearchResult(matches=[], total_files=0, total_matches=0)
+
+    monkeypatch.setattr(rb_mod, "HAVE_RUST", True)
+    monkeypatch.setattr(rb_mod, "_delegate_to_ripgrep", _fake_delegate)
+
+    backend = rb_mod.RustCoreBackend()
+    backend.search(str(target), "alpha", SearchConfig(count_matches=True, invert_match=True))
+
+    assert len(delegated_reasons) == 1
+    assert "inverted" in delegated_reasons[0].lower()
+    assert "--count-matches" in delegated_reasons[0]
+    assert (
+        rb_mod._native_unsupported_reason(
+            "alpha", SearchConfig(count_matches=True, invert_match=True), []
+        )
+        == delegated_reasons[0]
+    )
