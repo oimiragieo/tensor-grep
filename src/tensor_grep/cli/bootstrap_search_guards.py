@@ -32,6 +32,21 @@ from tensor_grep.cli import bootstrap as _b
 # defaulted-scope note on quiet alone), so it is not a quiet flag.
 _QUIET_NAMES = frozenset({"-q", "--quiet"})
 _PATTERN_ONLY_NAMES = frozenset({"-e", "--regexp"})
+RUST_FIRST_UNSAFE_FLAGS = {
+    "-e",
+    "--regexp",
+    "-f",
+    "--file",
+    "--multiline",
+    "-U",
+    "--multiline-dotall",
+}
+
+
+def rust_first_native_safe(search_args: Sequence[str]) -> bool:
+    return not flag_present(search_args, RUST_FIRST_UNSAFE_FLAGS)
+
+
 # Last-wins negations. They are not in bootstrap.py, so they are pinned here by name.
 _NEGATED_BY = {
     "-F": "--no-fixed-strings",

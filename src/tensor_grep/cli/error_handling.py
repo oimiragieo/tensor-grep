@@ -274,7 +274,12 @@ def _eligible_for_pcre2_inline_flag_fallback(config: SearchConfig) -> bool:
     is the same whether the user typed ``--engine default`` or nothing, so both opt in --
     matching the bare ``tg search 'a(?s).*b'`` repro. (Whether a PCRE2-capable rg backend
     actually exists is a separate, environment-dependent check applied at the call site.)"""
-    if config.fixed_strings or _engine_is_explicit_pcre2(config):
+    if (
+        config.fixed_strings
+        or config.no_pcre2
+        or config.no_auto_hybrid_regex
+        or _engine_is_explicit_pcre2(config)
+    ):
         return False
     return str(getattr(config, "engine", "") or "").lower() in {"default", "auto", ""}
 

@@ -1408,9 +1408,9 @@ def main_entry() -> None:
         )
 
         effective_search_args = _effective_native_tg_search_args(passthrough_search_args)
-        from tensor_grep.cli.bootstrap_search_guards import resolve_native_or_exit
+        from tensor_grep.cli import bootstrap_search_guards as _bsg
 
-        native_binary = resolve_native_or_exit()
+        native_binary = _bsg.resolve_native_or_exit()
         if os.environ.get("TG_REEXEC_GUARD"):
             # We were spawned by the native front door (it delegated a `--json` +
             # passthrough-flag search to us). Never delegate search BACK to the native
@@ -1439,14 +1439,14 @@ def main_entry() -> None:
             and not invalid_regex
             and (
                 _can_delegate_to_native_tg_search(effective_search_args)
-                or (_prefer_rust_first_search() and not _requires_full_cli(passthrough_search_args))
+                or (
+                    _prefer_rust_first_search()
+                    and not _requires_full_cli(passthrough_search_args)
+                    and _bsg.rust_first_native_safe(effective_search_args)
+                )
             )
         ):
-            command_args = (
-                effective_search_args
-                if _can_delegate_to_native_tg_search(effective_search_args)
-                else search_args
-            )
+            command_args = effective_search_args
             exit_code = _run_native_tg_search(native_binary, command_args)
             # THIRD route needing the defaulted-scope note, and the one the live dogfood kept
             # reporting after the other two were fixed: "bare `tg search P --json` -- still exit 1,

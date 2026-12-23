@@ -256,6 +256,16 @@ lsp_app = typer.Typer(
 )
 
 
+def _validate_probe_timeout_seconds(value: float | None) -> float | None:
+    if value is None:
+        return None
+    from tensor_grep.cli.incompleteness import is_positive_finite_deadline
+
+    if not is_positive_finite_deadline(value):
+        raise typer.BadParameter("must be a positive finite number of seconds")
+    return value
+
+
 @lsp_app.callback(invoke_without_command=True)
 def lsp(
     ctx: typer.Context,
@@ -284,6 +294,7 @@ def lsp(
     probe_timeout_seconds: float | None = typer.Option(
         None,
         "--probe-timeout-seconds",
+        callback=_validate_probe_timeout_seconds,
         help="Override the external-provider request timeout for --debug-trace.",
     ),
 ) -> None:
@@ -322,7 +333,7 @@ def lsp(
             workspace_root=path,
             probe_timeout_seconds=probe_timeout_seconds,
         )
-        typer.echo(json.dumps(payload, indent=2, sort_keys=True))
+        typer.echo(json.dumps(payload, indent=2, sort_keys=True, allow_nan=False))
         status = cast(dict[str, Any], payload.get("status", {}))
         if status.get("health_status") != "ready":
             raise typer.Exit(code=1)
