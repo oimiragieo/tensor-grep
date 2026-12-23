@@ -739,6 +739,16 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
     #[cfg(not(feature = "cuda"))]
     let gpu_available = false;
 
+    let effective_rg_available = rg_available
+        && !tensor_grep_rs::root_ignore::needs_per_root_gitignore_scoping(
+            &request.paths,
+            args.no_ignore,
+            args.no_ignore_files,
+            args.no_ignore_vcs,
+            args.require_git,
+            std::env::current_dir().ok().as_deref(),
+        );
+
     let decision = route_search(
         &SearchRoutingConfig {
             explicit_index: args.index,
@@ -747,7 +757,7 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
             ast_command: false,
             json: args.json,
             ndjson: args.ndjson,
-            rg_available,
+            rg_available: effective_rg_available,
             corpus_bytes,
             corpus_bytes_known,
             gpu_auto_supported,

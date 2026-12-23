@@ -1400,3 +1400,21 @@ fn c18_f02_root_ignore_files_do_not_bleed_across_roots_and_anchor_to_root() {
         "root_a /anchored.txt must NOT bleed into root_b/anchored.txt: {rels:?}"
     );
 }
+
+#[test]
+fn build_walk_builder_glob_whitelist_overrides_root_gitignore() {
+    let dir = tempfile::tempdir().unwrap();
+    write_fixture_file(dir.path(), ".gitignore", "keep.txt\nskip.txt\n");
+    write_fixture_file(dir.path(), "keep.txt", "needle\n");
+    write_fixture_file(dir.path(), "skip.txt", "needle\n");
+
+    let mut config = config_with_paths(vec![dir.path().to_path_buf()], false);
+    config.glob = vec!["keep.txt".to_string()];
+    let walked = collect_walked_files(&config, &[dir.path().to_path_buf()]).unwrap();
+    let names: Vec<String> = walked
+        .files
+        .iter()
+        .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .collect();
+    assert_eq!(names, vec!["keep.txt".to_string()]);
+}

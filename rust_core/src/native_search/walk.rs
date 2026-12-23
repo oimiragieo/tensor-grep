@@ -920,6 +920,8 @@ pub(super) fn build_single_root_walk_builder(
     builder.max_depth(config.max_depth);
     builder.threads(0);
 
+    let overrides = crate::root_ignore::build_glob_overrides(&config.glob)?;
+
     if config.no_ignore {
         builder.ignore(false);
         builder.git_ignore(false);
@@ -939,24 +941,12 @@ pub(super) fn build_single_root_walk_builder(
             config.no_ignore_vcs,
             false,
             false,
+            overrides.clone(),
         );
     }
 
-    if !config.glob.is_empty() {
-        let mut overrides = OverrideBuilder::new(
-            std::env::current_dir()
-                .context("failed to resolve current directory for glob overrides")?,
-        );
-        for glob in &config.glob {
-            overrides
-                .add(glob)
-                .with_context(|| format!("failed to add glob override '{glob}'"))?;
-        }
-        builder.overrides(
-            overrides
-                .build()
-                .context("failed to build ignore override matcher")?,
-        );
+    if let Some(ov) = overrides {
+        builder.overrides(ov);
     }
 
     Ok(builder)

@@ -224,6 +224,16 @@ pub(crate) fn try_default_search_frontdoor_passthrough(
             Some(parsed) => parsed,
             None => return Ok(None),
         };
+    if tensor_grep_rs::root_ignore::needs_per_root_gitignore_scoping(
+        &rg_args.paths,
+        rg_args.no_ignore,
+        rg_args.no_ignore_files,
+        rg_args.no_ignore_vcs,
+        rg_args.require_git,
+        std::env::current_dir().ok().as_deref(),
+    ) {
+        return Ok(None);
+    }
     refuse_structured_pcre2(rg_args.pcre2, rg_args.json, false, explicit_rg_format);
 
     let exit_code = match execute_ripgrep_search(&rg_args) {
@@ -254,6 +264,16 @@ pub(crate) fn try_early_positional_ripgrep_passthrough(
         Some(args) => args,
         None => return Ok(None),
     };
+    if tensor_grep_rs::root_ignore::needs_per_root_gitignore_scoping(
+        &rg_args.paths,
+        rg_args.no_ignore,
+        rg_args.no_ignore_files,
+        rg_args.no_ignore_vcs,
+        rg_args.require_git,
+        std::env::current_dir().ok().as_deref(),
+    ) {
+        return Ok(None);
+    }
     let positional = PositionalCli::try_parse_from(raw_args).ok();
     let json = positional.as_ref().is_some_and(|cli| cli.json);
     let ndjson = positional.as_ref().is_some_and(|cli| cli.ndjson);

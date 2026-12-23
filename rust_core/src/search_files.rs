@@ -1,6 +1,6 @@
 use crate::SearchArgs;
 use anyhow::{Context, Result};
-use ignore::{overrides::OverrideBuilder, WalkBuilder, WalkState};
+use ignore::{WalkBuilder, WalkState};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -80,6 +80,8 @@ fn build_files_walk_builder(args: &SearchArgs, root: &Path, hidden: bool) -> Res
     builder.follow_links(args.follow);
     builder.threads(0);
 
+    let overrides = tensor_grep_rs::root_ignore::build_glob_overrides(&args.globs)?;
+
     if args.no_ignore {
         builder.ignore(false);
         builder.git_ignore(false);
@@ -111,24 +113,12 @@ fn build_files_walk_builder(args: &SearchArgs, root: &Path, hidden: bool) -> Res
             args.no_ignore_vcs,
             args.no_ignore_dot,
             args.no_ignore_files,
+            overrides.clone(),
         );
     }
 
-    if !args.globs.is_empty() {
-        let mut overrides = OverrideBuilder::new(
-            std::env::current_dir()
-                .context("failed to resolve current directory for glob overrides")?,
-        );
-        for glob in &args.globs {
-            overrides
-                .add(glob)
-                .with_context(|| format!("failed to add glob override '{glob}'"))?;
-        }
-        builder.overrides(
-            overrides
-                .build()
-                .context("failed to build ignore override matcher")?,
-        );
+    if let Some(ov) = overrides {
+        builder.overrides(ov);
     }
 
     Ok(builder)
@@ -346,5 +336,31 @@ mod tests {
                 "{flag} must not route to native files search"
             );
         }
+    }
+
+    #[test]
+    fn build_files_walk_builder_glob_whitelist_overrides_root_gitignore() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "keep.txt\nskip.txt\n").unwrap();
+        std::fs::write(dir.path().join("keep.txt"), "keep\n").unwrap();
+        std::fs::write(dir.path().join("skip.txt"), "skip\n").unwrap();
+
+        let parsed =
+            CommandCli::try_parse_from(["tg", "search", "--files", "-g", "keep.txt"]).unwrap();
+        let Commands::Search(args) = parsed.command else {
+            panic!("expected search command");
+        };
+        let builder = super::build_files_walk_builder(&args, dir.path(), false).unwrap();
+        let names: Vec<String> = builder
+            .build()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_some_and(|ft| ft.is_file()))
+            .filter_map(|e| {
+                e.path()
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+            })
+            .collect();
+        assert_eq!(names, vec!["keep.txt".to_string()]);
     }
 }

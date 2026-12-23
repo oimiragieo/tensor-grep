@@ -636,6 +636,8 @@ pub(crate) fn count_search_corpus_bytes(
     for root in &roots {
         let mut builder = WalkBuilder::new(root);
 
+        let overrides = tensor_grep_rs::root_ignore::build_glob_overrides(globs)?;
+
         if no_ignore {
             builder.ignore(false);
             builder.git_ignore(false);
@@ -650,24 +652,12 @@ pub(crate) fn count_search_corpus_bytes(
                 false,
                 false,
                 false,
+                overrides.clone(),
             );
         }
 
-        if !globs.is_empty() {
-            let mut overrides = OverrideBuilder::new(
-                std::env::current_dir()
-                    .context("failed to resolve current directory for glob overrides")?,
-            );
-            for glob in globs {
-                overrides
-                    .add(glob)
-                    .with_context(|| format!("failed to add glob override '{glob}'"))?;
-            }
-            builder.overrides(
-                overrides
-                    .build()
-                    .context("failed to build glob override matcher")?,
-            );
+        if let Some(ov) = overrides {
+            builder.overrides(ov);
         }
 
         for entry in builder.build() {
@@ -1186,7 +1176,18 @@ pub(crate) fn search_prefers_ripgrep_passthrough(
     if search_requires_ripgrep_passthrough(args) {
         return true;
     }
-    if args.json || args.ndjson || args.force_cpu || detect_warm_index_state(args, request).0.exists
+    if args.json
+        || args.ndjson
+        || args.force_cpu
+        || detect_warm_index_state(args, request).0.exists
+        || tensor_grep_rs::root_ignore::needs_per_root_gitignore_scoping(
+            &request.paths,
+            args.no_ignore,
+            args.no_ignore_files,
+            args.no_ignore_vcs,
+            args.require_git,
+            std::env::current_dir().ok().as_deref(),
+        )
     {
         return false;
     }

@@ -1,10 +1,53 @@
-use ignore::gitignore::{Gitignore, GitignoreBuilder};
-use ignore::WalkBuilder;
+use anyhow::Context;
+use ignore::gitignore::{Gitignore, GitignoreBuilder, Glob};
+use ignore::overrides::{Override, OverrideBuilder};
+use ignore::{Match, WalkBuilder};
 use std::path::Path;
 
-pub const ROOT_IGNORE_FILENAMES: [&str; 3] = [".ignore", ".gitignore", ".rgignore"];
+/// Builds a shared `Override` matcher anchored at `cwd` when `globs` is non-empty.
+pub fn build_glob_overrides(globs: &[String]) -> anyhow::Result<Option<Override>> {
+    if globs.is_empty() {
+        return Ok(None);
+    }
+    let mut ov = OverrideBuilder::new(
+        std::env::current_dir()
+            .context("failed to resolve current directory for glob overrides")?,
+    );
+    for glob in globs {
+        ov.add(glob)
+            .with_context(|| format!("failed to add glob override '{glob}'"))?;
+    }
+    Ok(Some(
+        ov.build()
+            .context("failed to build ignore override matcher")?,
+    ))
+}
 
-/// Builds a per-root `Gitignore` matcher anchored at `root` (so `/anchored.txt` resolves
+/// Ordered lowest-to-highest precedence so `rg --ignore-file` (where later flags override
+/// earlier ones) matches ripgrep's `.rgignore` > `.ignore` > `.gitignore` precedence.
+pub const ROOT_IGNORE_FILENAMES: [&str; 3] = [".gitignore", ".ignore", ".rgignore"];
+const ROOT_IGNORE_PRECEDENCE_DESC: [&str; 3] = [".rgignore", ".ignore", ".gitignore"];
+
+/// Per-root ignore matcher holding separate `Gitignore` instances in highest-to-lowest
+/// precedence order (`.rgignore`, then `.ignore`, then `.gitignore`) so negation/reinclusion
+/// across files matches `ignore::WalkBuilder` / ripgrep exactly.
+pub struct RootIgnoreMatcher {
+    matchers: Vec<Gitignore>,
+}
+
+impl RootIgnoreMatcher {
+    pub fn matched_path_or_any_parents(&self, path: &Path, is_dir: bool) -> Match<&Glob> {
+        for matcher in &self.matchers {
+            let m = matcher.matched_path_or_any_parents(path, is_dir);
+            if !m.is_none() {
+                return m;
+            }
+        }
+        Match::None
+    }
+}
+
+/// Builds a per-root `RootIgnoreMatcher` anchored at `root` (so `/anchored.txt` resolves
 /// relative to `root`, not `cwd`) without bleeding across sibling roots.
 pub fn build_root_ignore_matcher(
     root: &Path,
@@ -12,13 +55,12 @@ pub fn build_root_ignore_matcher(
     no_ignore_vcs: bool,
     no_ignore_dot: bool,
     no_ignore_files: bool,
-) -> Option<Gitignore> {
+) -> Option<RootIgnoreMatcher> {
     if no_ignore || no_ignore_files {
         return None;
     }
-    let mut gi = GitignoreBuilder::new(root);
-    let mut has_any = false;
-    for ignore_name in ROOT_IGNORE_FILENAMES {
+    let mut matchers = Vec::new();
+    for ignore_name in ROOT_IGNORE_PRECEDENCE_DESC {
         if ignore_name == ".gitignore" && no_ignore_vcs {
             continue;
         }
@@ -27,18 +69,22 @@ pub fn build_root_ignore_matcher(
         }
         let ignore_path = root.join(ignore_name);
         if std::fs::symlink_metadata(&ignore_path).is_ok_and(|meta| meta.is_file()) {
+            let mut gi = GitignoreBuilder::new(root);
             let _ = gi.add(ignore_path);
-            has_any = true;
+            if let Ok(built) = gi.build() {
+                matchers.push(built);
+            }
         }
     }
-    if !has_any {
+    if matchers.is_empty() {
         return None;
     }
-    gi.build().ok()
+    Some(RootIgnoreMatcher { matchers })
 }
 
 /// Attaches a per-root ignore filter to `builder` so root-level ignore files are scoped to
-/// `root` and anchored at `root` rather than `cwd`.
+/// `root` and anchored at `root` rather than `cwd`. Any `--glob` whitelist (`Override`) is
+/// checked first so explicit positive globs override root ignore exclusions.
 pub fn attach_root_ignore_filter(
     builder: &mut WalkBuilder,
     root: &Path,
@@ -46,6 +92,7 @@ pub fn attach_root_ignore_filter(
     no_ignore_vcs: bool,
     no_ignore_dot: bool,
     no_ignore_files: bool,
+    overrides: Option<Override>,
 ) {
     if let Some(matcher) = build_root_ignore_matcher(
         root,
@@ -59,10 +106,164 @@ pub fn attach_root_ignore_filter(
                 return true;
             }
             let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+            if let Some(ov) = overrides.as_ref() {
+                if ov.matched(entry.path(), is_dir).is_whitelist() {
+                    return true;
+                }
+            }
             !matcher
                 .matched_path_or_any_parents(entry.path(), is_dir)
                 .is_ignore()
         });
+    }
+}
+
+fn has_git_ancestor(root: &Path, cwd: Option<&Path>) -> bool {
+    let abs = if root.is_absolute() {
+        root.to_path_buf()
+    } else if let Some(cwd) = cwd {
+        cwd.join(root)
+    } else {
+        return false;
+    };
+    let resolved = std::fs::canonicalize(&abs).unwrap_or(abs);
+    resolved.ancestors().any(|dir| dir.join(".git").exists())
+}
+
+/// Returns `true` when `rg_passthrough` cannot safely honor a non-git root's `.gitignore`
+/// because there are multiple roots or a single root != `cwd`, and at least one non-git root
+/// has a `.gitignore` file. Callers should fall back to native CPU search so each root's
+/// `.gitignore` is anchored and scoped per-root without cross-root bleed or path-format drift.
+pub fn needs_per_root_gitignore_scoping(
+    paths: &[String],
+    no_ignore: bool,
+    no_ignore_files: bool,
+    no_ignore_vcs: bool,
+    require_git: bool,
+    cwd: Option<&Path>,
+) -> bool {
+    if no_ignore || no_ignore_files || no_ignore_vcs || require_git {
+        return false;
+    }
+    let dot_root = [".".to_string()];
+    let roots: &[String] = if paths.is_empty() { &dot_root } else { paths };
+    if roots.len() == 1 && root_matches_cwd(Path::new(&roots[0]), cwd) {
+        return false;
+    }
+    roots.iter().any(|raw| {
+        let root = Path::new(raw);
+        let has_gitignore =
+            std::fs::symlink_metadata(root.join(".gitignore")).is_ok_and(|m| m.is_file());
+        has_gitignore && !has_git_ancestor(root, cwd)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ignore::overrides::OverrideBuilder;
+
+    #[test]
+    fn root_ignore_precedence_ignore_reincludes_gitignore_and_rgignore_overrides_ignore() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "keep.txt\nboth.txt\n").unwrap();
+        std::fs::write(dir.path().join(".ignore"), "!keep.txt\n!both.txt\n").unwrap();
+        std::fs::write(dir.path().join(".rgignore"), "both.txt\n").unwrap();
+        std::fs::write(dir.path().join("keep.txt"), "keep\n").unwrap();
+        std::fs::write(dir.path().join("both.txt"), "both\n").unwrap();
+
+        let matcher = build_root_ignore_matcher(dir.path(), false, false, false, false)
+            .expect("matcher should build");
+        assert!(
+            !matcher
+                .matched_path_or_any_parents(&dir.path().join("keep.txt"), false)
+                .is_ignore(),
+            ".ignore `!keep.txt` must reincluded file excluded by .gitignore"
+        );
+        assert!(
+            matcher
+                .matched_path_or_any_parents(&dir.path().join("both.txt"), false)
+                .is_ignore(),
+            ".rgignore `both.txt` must override .ignore `!both.txt`"
+        );
+    }
+
+    #[test]
+    fn attach_root_ignore_filter_honors_glob_whitelist_over_root_gitignore() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "keep.txt\nother.txt\n").unwrap();
+        std::fs::write(dir.path().join("keep.txt"), "keep\n").unwrap();
+        std::fs::write(dir.path().join("other.txt"), "other\n").unwrap();
+
+        let mut ov = OverrideBuilder::new(dir.path());
+        ov.add("keep.txt").unwrap();
+        let ov = ov.build().unwrap();
+
+        let mut builder = WalkBuilder::new(dir.path());
+        attach_root_ignore_filter(
+            &mut builder,
+            dir.path(),
+            false,
+            false,
+            false,
+            false,
+            Some(ov.clone()),
+        );
+        builder.overrides(ov);
+
+        let walked: Vec<String> = builder
+            .build()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_some_and(|ft| ft.is_file()))
+            .filter_map(|e| {
+                e.path()
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+            })
+            .collect();
+        assert_eq!(walked, vec!["keep.txt".to_string()]);
+    }
+
+    #[test]
+    fn needs_per_root_gitignore_scoping_detects_non_git_multi_and_off_cwd_roots() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        std::fs::write(dir_a.path().join(".gitignore"), "skip.txt\n").unwrap();
+        let path_a = dir_a.path().to_string_lossy().into_owned();
+        let path_b = dir_b.path().to_string_lossy().into_owned();
+
+        assert!(!needs_per_root_gitignore_scoping(
+            std::slice::from_ref(&path_a),
+            false,
+            false,
+            false,
+            false,
+            Some(dir_a.path()),
+        ));
+        assert!(needs_per_root_gitignore_scoping(
+            std::slice::from_ref(&path_a),
+            false,
+            false,
+            false,
+            false,
+            Some(dir_b.path()),
+        ));
+        assert!(needs_per_root_gitignore_scoping(
+            &[path_a.clone(), path_b],
+            false,
+            false,
+            false,
+            false,
+            Some(dir_a.path()),
+        ));
+        assert!(!needs_per_root_gitignore_scoping(
+            std::slice::from_ref(&path_a),
+            false,
+            false,
+            true,
+            false,
+            Some(dir_b.path()),
+        ));
     }
 }
 

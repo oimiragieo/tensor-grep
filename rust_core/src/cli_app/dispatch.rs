@@ -560,6 +560,16 @@ pub(crate) fn run_positional_cli(cli: PositionalCli) -> anyhow::Result<()> {
     #[cfg(not(feature = "cuda"))]
     let gpu_available = false;
 
+    let effective_rg_available = rg_available
+        && !tensor_grep_rs::root_ignore::needs_per_root_gitignore_scoping(
+            &paths,
+            cli.no_ignore,
+            false,
+            cli.no_ignore_vcs,
+            cli.require_git,
+            std::env::current_dir().ok().as_deref(),
+        );
+
     let decision = route_search(
         &SearchRoutingConfig {
             explicit_index: false,
@@ -568,7 +578,7 @@ pub(crate) fn run_positional_cli(cli: PositionalCli) -> anyhow::Result<()> {
             ast_command: false,
             json: cli.json,
             ndjson: cli.ndjson,
-            rg_available,
+            rg_available: effective_rg_available,
             corpus_bytes,
             corpus_bytes_known,
             gpu_auto_supported,

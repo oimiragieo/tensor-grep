@@ -539,3 +539,21 @@ fn c18_f04_toggle_pairs_honor_self_override_and_last_flag_wins() {
     .expect("plain_text should parse");
     assert!(plain_iv.invert_match && !plain_iv.no_invert_match);
 }
+
+#[test]
+fn c18_positional_line_number_last_flag_wins() {
+    for (tokens, exp_ln, exp_nln) in [
+        (["tg", "-N", "-n", "p", "."].as_slice(), true, false),
+        (["tg", "-n", "-N", "-n", "p", "."].as_slice(), true, false),
+        (["tg", "-n", "-N", "p", "."].as_slice(), false, true),
+    ] {
+        let cli = crate::parse_positional_cli_with_overrides(&os(tokens));
+        assert_eq!(
+            (cli.line_number, cli.no_line_number),
+            (exp_ln, exp_nln),
+            "positional parse for {tokens:?}"
+        );
+        let rg = positional_ripgrep_args(&cli, "p", &[".".to_string()]);
+        assert_eq!((rg.line_number, rg.no_line_number), (exp_ln, exp_nln));
+    }
+}

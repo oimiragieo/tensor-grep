@@ -205,15 +205,27 @@ fn main_inner() -> anyhow::Result<()> {
         return Ok(());
     }
     if should_use_positional_cli(&raw_args) {
-        let mut cli = PositionalCli::parse_from(&raw_args);
-        if let Ok(m) = PositionalCli::command().try_get_matches_from(&raw_args) {
-            apply_last_ignore_wins(&m, &mut cli.no_ignore, &mut cli.ignore);
-        }
+        let cli = parse_positional_cli_with_overrides(&raw_args);
         let (json, ndjson) = (cli.json, cli.ndjson);
         return run_positional_cli(cli)
             .or_else(|err| handle_search_runtime_error(json, ndjson, false, err));
     }
     run_command_cli(parse_command_cli_with_ignore(&raw_args))
+}
+
+pub(crate) fn parse_positional_cli_with_overrides(args: &[OsString]) -> PositionalCli {
+    let mut cli = PositionalCli::parse_from(args);
+    if let Ok(m) = PositionalCli::command().try_get_matches_from(args) {
+        apply_last_ignore_wins(&m, &mut cli.no_ignore, &mut cli.ignore);
+        apply_last_pair_wins(
+            &m,
+            "line_number",
+            "no_line_number",
+            &mut cli.line_number,
+            &mut cli.no_line_number,
+        );
+    }
+    cli
 }
 
 pub(crate) fn apply_last_pair_wins(
