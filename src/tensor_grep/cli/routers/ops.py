@@ -256,7 +256,6 @@ lsp_app = typer.Typer(
 )
 
 
-@lsp_app.callback(invoke_without_command=True)
 def _validate_probe_timeout_seconds(value: float | None) -> float | None:
     if value is None:
         return None
@@ -267,6 +266,7 @@ def _validate_probe_timeout_seconds(value: float | None) -> float | None:
     return value
 
 
+@lsp_app.callback(invoke_without_command=True)
 def lsp(
     ctx: typer.Context,
     provider: str = typer.Option(

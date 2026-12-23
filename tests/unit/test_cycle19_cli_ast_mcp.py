@@ -340,6 +340,41 @@ def test_b05_lsp_probe_timeout_rejects_non_positive_non_finite() -> None:
         res = runner.invoke(app, ["lsp", "--debug-trace", "python", "--probe-timeout-seconds", bad])
         assert res.exit_code == 2, f"Expected exit 2 for {bad}, got {res.exit_code}: {res.output}"
 
+    seen: dict[str, object] = {}
+
+    class _FakeManager:
+        def provider_debug_trace(
+            self,
+            *,
+            language: str,
+            workspace_root: Path,
+            probe_timeout_seconds: float | None = None,
+        ) -> dict[str, object]:
+            seen["language"] = language
+            seen["probe_timeout_seconds"] = probe_timeout_seconds
+            return {"status": {"health_status": "ready"}}
+
+    with patch("tensor_grep.cli.lsp_external_provider.ExternalLSPProviderManager", _FakeManager):
+        ok_res = runner.invoke(
+            app, ["lsp", "--debug-trace", "python", "--probe-timeout-seconds", "1.5"]
+        )
+    assert ok_res.exit_code == 0, ok_res.output
+    assert seen == {"language": "python", "probe_timeout_seconds": 1.5}
+
+
+def test_b01_structured_json_respects_json_no_json_last_wins(tmp_path: Path) -> None:
+    runner = CliRunner()
+    # --json --no-json on empty pattern must emit plain-text error (structured_json=False), not JSON
+    res_off = runner.invoke(app, ["search", "--json", "--no-json", "-e", "", str(tmp_path)])
+    assert res_off.exit_code == 2
+    assert not res_off.output.lstrip().startswith("{"), res_off.output
+
+    # --no-json --json on empty pattern must emit JSON error (structured_json=True)
+    res_on = runner.invoke(app, ["search", "--no-json", "--json", "-e", "", str(tmp_path)])
+    assert res_on.exit_code == 2
+    payload = json.loads(res_on.output)
+    assert payload["error"] == "empty_pattern"
+
 
 def test_b06_tg_sql_validates_limits_and_deadline_error(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path

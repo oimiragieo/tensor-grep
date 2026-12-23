@@ -702,10 +702,17 @@ def search_command(
 
     # Just forward to CPU backend for now as a stub.
     # Note: Full flag wiring will require mapping these dozens of parameters into the Pipeline/Core components.
+    from tensor_grep.cli.routers.search_flag_resolution import (
+        resolve_effective_json,
+        resolve_search_flags,
+    )
+
     args = positionals or []
     pattern = ""
     regexp_patterns = regexp or []
-    structured_json = bool(json or format_type == "json")
+    raw_search_args = ctx.meta.get("search_raw_args")
+    effective_json_flag = resolve_effective_json(raw_search_args, json_mode=json, no_json=no_json)
+    structured_json = bool(effective_json_flag or format_type == "json")
     if generate is not None:
         typer.echo(_generate_shell_completion_script(generator=generate))
         raise typer.Exit(0)
@@ -870,9 +877,6 @@ def search_command(
         )
     )
 
-    from tensor_grep.cli.routers.search_flag_resolution import resolve_search_flags
-
-    raw_search_args = ctx.meta.get("search_raw_args")
     color_src = ctx.get_parameter_source("color")
     resolved = resolve_search_flags(
         raw_search_args=raw_search_args,

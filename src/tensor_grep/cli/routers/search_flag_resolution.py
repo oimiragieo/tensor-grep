@@ -137,6 +137,18 @@ def _last_wins_value_or_disable(
     return active_value, disabled
 
 
+def resolve_effective_json(
+    raw_search_args: Sequence[str] | None, *, json_mode: bool, no_json: bool
+) -> bool:
+    """Resolve `--json` vs `--no-json` with last-flag-wins when raw argv is available."""
+    if raw_search_args is None:
+        return json_mode and not no_json
+    from tensor_grep.cli.bootstrap_search_guards import _flags
+
+    eff_json, _ = _last_wins_pair(list(_flags(raw_search_args)), {"--json"}, {"--no-json"})
+    return eff_json
+
+
 def resolve_search_flags(
     *,
     raw_search_args: Sequence[str] | None,
