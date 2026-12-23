@@ -757,7 +757,8 @@ impl AstWorkflowOrchestrator {
             meta.insert(key.clone(), ns);
             digests.insert(key, sha256);
 
-            let payload: serde_yaml::Value = serde_yaml::from_str(&content)?;
+            let mut payload: serde_yaml::Value = serde_yaml::from_str(&content)?;
+            payload.apply_merge()?;
 
             let raw_cases = payload
                 .get("tests")
