@@ -191,11 +191,46 @@ fn d3_03_non_ascii_digest_fields_are_refused_without_panicking() {
     edit(&chain.previous, &digest, &forged);
     assert_chain_refused(&chain.current, &chain.previous, LINK_ERROR);
 
-    // The same forged text on the current manifest's side of the link.
-    edit(&chain.current, &digest, &forged);
-    let (code, payload) = verify(&chain.current, &chain.previous);
-    assert_eq!(payload["valid"], false, "{payload}");
-    assert_eq!(code, Some(1));
+    // Forged text on both sides of a self-consistent current manifest: the link matches, so
+    // the refusal can only come from the previous manifest's body check.
+    let mut current: Value = serde_json::from_slice(&fs::read(&chain.current).unwrap()).unwrap();
+    current["previous_manifest_sha256"] = json!(forged);
+    write_with_digest(&chain.current, current);
+
+    let (_, payload) = verify(&chain.current, &chain.previous);
+    assert_eq!(payload["checks"]["digest_valid"], true, "{payload}");
+    assert_chain_refused(&chain.current, &chain.previous, BODY_ERROR);
+}
+
+/// Write an unsigned manifest whose own `manifest_sha256` matches its body.
+fn write_with_digest(path: &Path, mut manifest: Value) {
+    manifest.as_object_mut().unwrap().remove("manifest_sha256");
+    // The verifier excludes `signature` from the digest; every fixture here is unsigned.
+    manifest.as_object_mut().unwrap().remove("signature");
+    let digest = Sha256::digest(serde_json::to_vec_pretty(&manifest).unwrap());
+    manifest["manifest_sha256"] = json!(digest
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>());
+    fs::write(path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+}
+
+#[test]
+fn d3_03_chain_written_by_released_2_1_19_still_verifies() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audit_chain_2_1_19");
+    let current = fixtures.join("current.json");
+    let previous = fixtures.join("previous.json");
+    let (code, payload) = verify(&current, &previous);
+    assert_eq!(payload["checks"]["digest_valid"], true, "{payload}");
+    assert_eq!(payload["checks"]["chain_valid"], true, "{payload}");
+    assert_eq!(payload["valid"], true, "{payload}");
+    assert_eq!(code, Some(0));
+
+    let dir = tempdir().unwrap();
+    let tampered = dir.path().join("previous.json");
+    fs::copy(&previous, &tampered).unwrap();
+    edit(&tampered, "\"lang\": \"python\"", "\"lang\": \"pythoN\"");
+    assert_chain_refused(&current, &tampered, BODY_ERROR);
 }
 
 #[test]
@@ -203,7 +238,7 @@ fn d3_03_empty_digest_field_never_links() {
     // A current manifest claiming an empty link must not match an empty stored digest.
     let chain = workspace("a.py");
     fs::write(&chain.previous, br#"{"version":1,"manifest_sha256":""}"#).unwrap();
-    let mut current = json!({
+    let current = json!({
         "version": 1,
         "kind": "rewrite-audit-manifest",
         "created_at": "2026-01-02T00:00:00Z",
@@ -216,12 +251,7 @@ fn d3_03_empty_digest_field_never_links() {
         "validation": null,
         "files": [],
     });
-    let digest = Sha256::digest(serde_json::to_vec_pretty(&current).unwrap());
-    current["manifest_sha256"] = json!(digest
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>());
-    fs::write(&chain.current, serde_json::to_vec_pretty(&current).unwrap()).unwrap();
+    write_with_digest(&chain.current, current);
 
     let (_, payload) = verify(&chain.current, &chain.previous);
     assert_eq!(payload["checks"]["digest_valid"], true, "{payload}");
