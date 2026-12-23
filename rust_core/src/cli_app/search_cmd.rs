@@ -497,6 +497,23 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
         } else {
             explicit_paths.clone()
         };
+        if tensor_grep_rs::root_ignore::needs_per_root_gitignore_scoping(
+            &guard_paths,
+            args.no_ignore,
+            args.no_ignore_files,
+            args.no_ignore_vcs,
+            args.require_git,
+            std::env::current_dir().ok().as_deref(),
+        ) {
+            exit_structured_search_error_if_needed(
+                args.json,
+                args.ndjson,
+                "unsupported_flag",
+                "error: per-root .gitignore outside a git repository cannot be combined with \
+                 ripgrep-only passthrough flags in a single invocation; run from inside that root \
+                 directory, pass --no-ignore-vcs, or run separate searches per root.",
+            );
+        }
         if !args.allow_broad_generated_scan && !search_args_have_generated_scan_bound(&args) {
             let hidden = args.hidden && !args.no_hidden;
             let check_nested =
@@ -841,8 +858,10 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
 
             #[cfg(feature = "cuda")]
             if decision.reason == RoutingDecision::native_gpu_auto().reason {
-                let fallback_decision =
-                    RoutingDecision::native_cpu_gpu_fallback(rg_available, structured_output);
+                let fallback_decision = RoutingDecision::native_cpu_gpu_fallback(
+                    effective_rg_available,
+                    structured_output,
+                );
                 let rg_fallback = fallback_decision
                     .allow_rg_fallback
                     .then(|| command_ripgrep_args(&args, &request));

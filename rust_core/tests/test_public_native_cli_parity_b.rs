@@ -1078,3 +1078,68 @@ fn test_search_off_cwd_non_git_root_with_max_depth_fails_closed_instead_of_dropp
         "unexpected stderr: {stderr}"
     );
 }
+
+#[test]
+fn test_search_early_rg_off_cwd_non_git_root_honors_gitignore() {
+    let cwd_dir = tempdir().unwrap();
+    let root_dir = tempdir().unwrap();
+    fs::write(root_dir.path().join(".gitignore"), "skip.txt\n").unwrap();
+    fs::write(root_dir.path().join("keep.txt"), "needle\n").unwrap();
+    fs::write(root_dir.path().join("skip.txt"), "needle\n").unwrap();
+
+    let output = tg()
+        .current_dir(cwd_dir.path())
+        .env("TG_RUST_EARLY_RG", "1")
+        .args(["search", "needle", &root_dir.path().to_string_lossy()])
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "status={:?}\nstdout={}\nstderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("keep.txt"), "expected keep.txt in {stdout}");
+    assert!(
+        !stdout.contains("skip.txt"),
+        "skip.txt should be ignored by root .gitignore: {stdout}"
+    );
+}
+
+#[test]
+fn test_search_files_sort_off_cwd_non_git_root_fails_closed_instead_of_dropping_gitignore() {
+    let cwd_dir = tempdir().unwrap();
+    let root_dir = tempdir().unwrap();
+    fs::write(root_dir.path().join(".gitignore"), "skip.txt\n").unwrap();
+    fs::write(root_dir.path().join("keep.txt"), "needle\n").unwrap();
+    fs::write(root_dir.path().join("skip.txt"), "needle\n").unwrap();
+
+    let output = tg()
+        .current_dir(cwd_dir.path())
+        .args([
+            "search",
+            "--files",
+            "--sort",
+            "path",
+            &root_dir.path().to_string_lossy(),
+        ])
+        .output()
+        .unwrap();
+
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "status={:?}\nstdout={}\nstderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("per-root .gitignore outside a git repository"),
+        "unexpected stderr: {stderr}"
+    );
+}

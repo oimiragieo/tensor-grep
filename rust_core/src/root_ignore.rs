@@ -180,6 +180,19 @@ pub fn needs_per_root_gitignore_scoping(
     })
 }
 
+pub fn needs_per_root_gitignore_scoping_for_rg(
+    args: &crate::rg_passthrough::RipgrepSearchArgs,
+) -> bool {
+    needs_per_root_gitignore_scoping(
+        &args.paths,
+        args.no_ignore,
+        args.no_ignore_files,
+        args.no_ignore_vcs,
+        args.require_git,
+        std::env::current_dir().ok().as_deref(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

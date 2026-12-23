@@ -5,6 +5,12 @@ use tensor_grep_rs::rg_passthrough::{execute_ripgrep_search, RipgrepSearchArgs};
 
 fn main() -> anyhow::Result<()> {
     let args = parse_args(env::args_os().skip(1).collect())?;
+    if tensor_grep_rs::root_ignore::needs_per_root_gitignore_scoping_for_rg(&args) {
+        eprintln!(
+            "error: per-root .gitignore outside a git repository cannot be combined with ripgrep passthrough in a single invocation"
+        );
+        std::process::exit(2);
+    }
     let exit_code = execute_ripgrep_search(&args)?;
     if exit_code != 0 {
         std::process::exit(exit_code.max(1));

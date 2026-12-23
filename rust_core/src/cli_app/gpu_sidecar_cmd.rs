@@ -239,8 +239,11 @@ pub(crate) fn handle_gpu_unavailable_cpu_fallback(
         "warning: {warning}; falling back to native CPU search; this CPU fallback output is not GPU acceleration proof"
     );
     let rg_available = ripgrep_is_available();
+    let rg_args = ripgrep_args_for_gpu_params(&params);
+    let effective_rg = rg_available
+        && !tensor_grep_rs::root_ignore::needs_per_root_gitignore_scoping_for_rg(&rg_args);
     let decision =
-        RoutingDecision::native_cpu_gpu_fallback(rg_available, params.json || params.ndjson);
+        RoutingDecision::native_cpu_gpu_fallback(effective_rg, params.json || params.ndjson);
 
     // Task #131 F3: `--max-filesize`/`--color`/`--no-ignore-vcs` cannot be expressed by the
     // native CPU engine this fallback would otherwise silently run. Redirect to rg (when its
@@ -257,7 +260,6 @@ pub(crate) fn handle_gpu_unavailable_cpu_fallback(
         if params.verbose {
             emit_verbose_metadata(RoutingDecision::ripgrep());
         }
-        let rg_args = ripgrep_args_for_gpu_params(&params);
         let exit_code = execute_ripgrep_search(&rg_args)?;
         if exit_code != 0 {
             std::process::exit(exit_code.max(1));

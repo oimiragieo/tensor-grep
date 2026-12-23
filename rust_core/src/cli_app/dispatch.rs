@@ -643,8 +643,10 @@ pub(crate) fn run_positional_cli(cli: PositionalCli) -> anyhow::Result<()> {
 
             #[cfg(feature = "cuda")]
             if decision.reason == RoutingDecision::native_gpu_auto().reason {
-                let fallback_decision =
-                    RoutingDecision::native_cpu_gpu_fallback(rg_available, structured_output);
+                let fallback_decision = RoutingDecision::native_cpu_gpu_fallback(
+                    effective_rg_available,
+                    structured_output,
+                );
                 let rg_fallback = fallback_decision
                     .allow_rg_fallback
                     .then(|| positional_ripgrep_args(&cli, &pattern, &paths));

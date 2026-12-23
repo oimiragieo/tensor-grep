@@ -182,6 +182,9 @@ pub(crate) fn try_early_ripgrep_passthrough(raw_args: &[OsString]) -> anyhow::Re
     if !should_use_early_ripgrep_fast_path(&rg_args) {
         return Ok(None);
     }
+    if tensor_grep_rs::root_ignore::needs_per_root_gitignore_scoping_for_rg(&rg_args) {
+        return Ok(None);
+    }
     refuse_structured_pcre2(rg_args.pcre2, rg_args.json, false, explicit_rg_format);
     let generated_dirs = if ripgrep_args_need_broad_generated_guard(&rg_args) {
         generated_scan_dir_names(&rg_args.paths, rg_args.files)
