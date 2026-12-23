@@ -2,6 +2,7 @@ import logging
 import os
 import re
 import stat
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -190,8 +191,9 @@ def _passthrough_unsupported_flag_reason(config: SearchConfig) -> str | None:
         (bool(config.byte_offset), "--byte-offset (-b)"),
         (config.max_columns is not None, "--max-columns (-M)"),
         (bool(config.trim), "--trim"),
+        (bool(config.no_trim), "--no-trim"),
+        (bool(config.no_json), "--no-json"),
         (bool(config.no_filename), "--no-filename (-I)"),
-        (bool(config.with_filename), "--with-filename (-H)"),
         (bool(config.no_column), "--no-column"),
         (bool(config.include_zero or config.no_include_zero), "--include-zero"),
         (bool(config.messages or config.ignore_messages), "--messages / --ignore-messages"),
@@ -219,6 +221,7 @@ def _passthrough_unsupported_flag_reason(config: SearchConfig) -> str | None:
         (config.hyperlink_format is not None, "--hyperlink-format"),
         (config.hostname_bin is not None, "--hostname-bin"),
         (bool(config.case_sensitive and not config.no_config), "--case-sensitive (-s)"),
+        (bool(config.with_filename), "--with-filename (-H)"),
     )
     for active, label in checks:
         if active:
@@ -479,7 +482,9 @@ class RustCoreBackend(ComputeBackend):
             run_subprocess,
         )
 
-        follow_symlinks = bool(config and getattr(config, "follow", False))
+        follow_symlinks = bool(
+            config and getattr(config, "follow", False) and not getattr(config, "no_follow", False)
+        )
         # ONE source of truth for pattern semantics (case / fixed / engine / -w / -x): the very
         # code RipgrepBackend._build_cmd uses. Validates --engine first (raises on a bogus
         # value) before ANY path, including the rg-free literal shortcut.
@@ -617,7 +622,9 @@ class RustCoreBackend(ComputeBackend):
             if config.no_ignore_vcs:
                 no_ignore_vcs = True
 
-        follow_symlinks = bool(config and getattr(config, "follow", False))
+        follow_symlinks = bool(
+            config and getattr(config, "follow", False) and not getattr(config, "no_follow", False)
+        )
         passthrough_unsupported = _native_unsupported_reason(
             pattern, config, semantics_flags, for_passthrough=True
         )
@@ -741,9 +748,14 @@ class RustCoreBackend(ComputeBackend):
                     )
                 if max_filesize is not None:
                     if (
-                        not _requires_captured_search(config)
+                        config is not None
+                        and not _requires_captured_search(config)
                         and passthrough_unsupported
                         == "passthrough-unsupported flag --with-filename (-H)"
+                        and _passthrough_unsupported_flag_reason(
+                            replace(config, with_filename=False)
+                        )
+                        is None
                         and native_unsupported is None
                     ):
                         # Preserve directory-loop CPU fallback when rg is absent;
@@ -808,7 +820,7 @@ class RustCoreBackend(ComputeBackend):
                         no_ignore_parent=config.no_ignore_parent if config else False,
                         no_ignore_vcs=no_ignore_vcs,
                         hidden=config.hidden if config else False,
-                        follow=config.follow if config else False,
+                        follow=follow_symlinks,
                         text=config.text if config else False,
                         files_with_matches=False,
                         files_without_match=False,

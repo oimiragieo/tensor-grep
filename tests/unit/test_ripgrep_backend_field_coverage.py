@@ -42,9 +42,6 @@ _RG_BACKEND_KNOWN_GAP_FIELDS = frozenset({
     "pcre2_version",
     "quiet",
     # irrelevant to rg --json parsing
-    "pretty",
-    "hostname_bin",
-    "hyperlink_format",
     "line_number_explicit",
 })
 

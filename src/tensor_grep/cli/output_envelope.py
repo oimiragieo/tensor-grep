@@ -361,6 +361,16 @@ def _stdout_isatty() -> bool:
     return sys.stdout.isatty()
 
 
+def _validate_deadline_option(value: float | None) -> float | None:
+    if value is None:
+        return None
+    from tensor_grep.cli.incompleteness import is_positive_finite_deadline
+
+    if not is_positive_finite_deadline(value):
+        raise typer.BadParameter("must be a finite number >= 0.1")
+    return value
+
+
 def _deadline_option(help_text: str) -> Any:
     """The `--deadline` option, declared once.
 
@@ -379,7 +389,13 @@ def _deadline_option(help_text: str) -> Any:
     Keeping `min=0.1` here makes the floor uniform by construction instead of by 20 people
     remembering it.
     """
-    return typer.Option(None, "--deadline", min=0.1, help=help_text)
+    return typer.Option(
+        None,
+        "--deadline",
+        min=0.1,
+        callback=_validate_deadline_option,
+        help=help_text,
+    )
 
 
 def _cli_deadline_monotonic(deadline_seconds: float | None) -> float | None:

@@ -477,6 +477,7 @@ class HybridSQLiteIndex:
                     int | None,
                     bytes | None,
                     bool,
+                    bytes | None,
                 ],
             ] = {
                 str(r[1]): (
@@ -489,6 +490,7 @@ class HybridSQLiteIndex:
                     int(r[7]) if r[7] is not None else None,
                     None,
                     bool(r[8]),
+                    None,
                 )
                 for r in existing_rows
             }
@@ -539,6 +541,7 @@ class HybridSQLiteIndex:
                         prev_bin_len,
                         prev_blob,
                         prev_has_inline,
+                        prev_bin,
                     ) = prev
                     if (
                         prev_hash == c_hash
@@ -555,15 +558,15 @@ class HybridSQLiteIndex:
                         ):
                             continue
                         if prev_len == emb_len and prev_bin_len == bin_len:
-                            if prev_blob is None:
+                            if (prev_len is not None and prev_blob is None) or (
+                                prev_bin_len is not None and prev_bin is None
+                            ):
                                 row = self._conn.execute(
                                     "SELECT embedding_blob, binary_blob FROM documents WHERE id = ?",
                                     (prev_row_id,),
                                 ).fetchone()
                                 prev_blob = _coerce_blob(row[0]) if row is not None else None
                                 prev_bin = _coerce_blob(row[1]) if row is not None else None
-                            else:
-                                prev_bin = bin_blob
                             if prev_blob == emb_blob and prev_bin == bin_blob:
                                 existing[doc_id] = (
                                     prev_row_id,
@@ -575,6 +578,7 @@ class HybridSQLiteIndex:
                                     bin_len,
                                     prev_blob,
                                     prev_has_inline,
+                                    prev_bin,
                                 )
                                 continue
                         self._conn.execute(
@@ -592,6 +596,7 @@ class HybridSQLiteIndex:
                             bin_len,
                             emb_blob,
                             prev_has_inline,
+                            bin_blob,
                         )
                         continue
                 aliases = _extract_alias_tokens(content)
@@ -657,6 +662,7 @@ class HybridSQLiteIndex:
                     bin_len,
                     emb_blob,
                     needs_inline,
+                    bin_blob,
                 )
             self._conn.commit()
             for doc_id, content, *_ in normalized:
