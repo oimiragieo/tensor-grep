@@ -270,9 +270,32 @@ def test_m05_concurrent_stop_and_ensure_document_does_not_raise_stop_iteration(
     entered_notify = threading.Event()
     release_notify = threading.Event()
     teardown_entered = threading.Event()
+    stop_waiting_on_doc_lock = threading.Event()
+    stop_acquired_doc_lock = threading.Event()
     reset_entered = threading.Event()
+    orig_doc_lock = client._doc_lock
     orig_notify = client._notify
     orig_reset = lsp_external_provider.reset_after_stop
+    stop_thread_ref: list[threading.Thread] = []
+
+    class _SpyDocLock:
+        def __enter__(self) -> bool:
+            return orig_doc_lock.__enter__()
+
+        def __exit__(self, *exc: object) -> None:
+            orig_doc_lock.__exit__(*exc)  # type: ignore[arg-type]
+
+        def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+            is_stop = bool(stop_thread_ref) and threading.current_thread() is stop_thread_ref[0]
+            if is_stop:
+                stop_waiting_on_doc_lock.set()
+            acquired = orig_doc_lock.acquire(blocking, timeout)
+            if is_stop and acquired:
+                stop_acquired_doc_lock.set()
+            return acquired
+
+        def release(self) -> None:
+            orig_doc_lock.release()
 
     def _blocking_notify(sess: object, method: str, params: dict[str, object]) -> None:
         if method == "textDocument/didOpen":
@@ -288,6 +311,7 @@ def test_m05_concurrent_stop_and_ensure_document_does_not_raise_stop_iteration(
         reset_entered.set()
         orig_reset(sess, sentinel)  # type: ignore[arg-type]
 
+    client._doc_lock = _SpyDocLock()  # type: ignore[assignment]
     monkeypatch.setattr(client, "start", lambda: None)
     monkeypatch.setattr(client, "_notify", _blocking_notify)
     monkeypatch.setattr(lsp_external_provider, "teardown_provider", _tracking_teardown)
@@ -316,10 +340,15 @@ def test_m05_concurrent_stop_and_ensure_document_does_not_raise_stop_iteration(
     assert entered_notify.wait(timeout=5.0)
 
     t_stop = threading.Thread(target=_run_stop)
+    stop_thread_ref.append(t_stop)
     t_stop.start()
     assert teardown_entered.wait(timeout=5.0)
-    # _stop() must block on _doc_lock before resetting the session while ensure_document() holds it.
-    assert not reset_entered.wait(timeout=0.05)
+    assert stop_waiting_on_doc_lock.wait(timeout=5.0)
+    # _stop() has reached _doc_lock.acquire() while ensure_document() holds _doc_lock,
+    # so it cannot have acquired the lock or entered reset_after_stop().
+    assert not stop_acquired_doc_lock.is_set()
+    assert not reset_entered.is_set()
+    assert t_stop.is_alive()
 
     release_notify.set()
     t_ensure.join(timeout=5.0)
@@ -327,6 +356,7 @@ def test_m05_concurrent_stop_and_ensure_document_does_not_raise_stop_iteration(
 
     assert not t_ensure.is_alive()
     assert not t_stop.is_alive()
+    assert stop_acquired_doc_lock.is_set()
     assert reset_entered.is_set()
     assert not errors
 
