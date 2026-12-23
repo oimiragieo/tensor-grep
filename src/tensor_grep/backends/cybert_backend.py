@@ -418,14 +418,18 @@ class CybertBackend(ComputeBackend):
             }
 
         # Simplified simulation of triton prepare and request
+        span_ctx: Any
         try:
             from opentelemetry import trace
 
             tracer = trace.get_tracer(__name__)
-            with tracer.start_as_current_span("cybert_tokenize"):
-                tokens = tokenize(lines)
+            span_ctx = tracer.start_as_current_span("cybert_tokenize")
         except ImportError:
-            tokens = tokenize(lines)
+            span_ctx = contextlib.nullcontext()
+
+        try:
+            with span_ctx:
+                tokens = tokenize(lines)
         except Exception as exc:
             if not raise_on_provider_error:
                 logger.warning(

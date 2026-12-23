@@ -412,6 +412,13 @@ class RipgrepBackend(ComputeBackend):
             count_matches=False,
             files_with_matches=False,
             files_without_match=False,
+            encoding="auto",
+            no_encoding=True,
+            pre=None,
+            pre_glob=None,
+            no_pre=True,
+            search_zip=False,
+            no_search_zip=True,
         )
 
         def probe(block: bytes) -> bool | None:
