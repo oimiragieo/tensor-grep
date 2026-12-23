@@ -187,6 +187,7 @@ def test_f01_bootstrap_engine_parity_unit(monkeypatch: pytest.MonkeyPatch, tmp_p
         return 0
 
     _disable_native_tg(monkeypatch)
+    monkeypatch.setattr(RipgrepBackend, "is_available", lambda self: True)
     monkeypatch.setattr(RipgrepBackend, "search_passthrough", _fake_passthrough)
     target = tmp_path / "f.txt"
     target.write_text("hello\n", encoding="utf-8")
