@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import math
 import os
 import re
 import time
@@ -183,7 +184,9 @@ def _find_manifest_root(
     except OSError:
         stop_dirs = set()
     for candidate in (start_dir, *start_dir.parents):
-        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+        if deadline_monotonic is not None and (
+            math.isnan(deadline_monotonic) or time.monotonic() >= deadline_monotonic
+        ):
             return start_dir, False, True
         if candidate != start_dir and candidate in stop_dirs:
             return start_dir, False, False
@@ -209,10 +212,13 @@ def dependency_grounding(
     if start_dir.is_file():
         start_dir = start_dir.parent
     # A local request remains bounded even without a caller deadline.
-    deadline = min(
-        deadline_monotonic if deadline_monotonic is not None else float("inf"),
-        time.monotonic() + (5.0 if mode == "registry" else 2.0),
-    )
+    if deadline_monotonic is not None and math.isnan(deadline_monotonic):
+        deadline = float("-inf")
+    else:
+        deadline = min(
+            deadline_monotonic if deadline_monotonic is not None else float("inf"),
+            time.monotonic() + (5.0 if mode == "registry" else 2.0),
+        )
     root, found_manifest, walk_partial = _find_manifest_root(start_dir, deadline_monotonic=deadline)
     dependencies: dict[tuple[str, str], dict[str, Any]] = {}
     diagnostics: list[dict[str, str]] = []

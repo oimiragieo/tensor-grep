@@ -60,6 +60,8 @@ def apply_cross_encoder(
     if len(texts) != len(result.matches):
         raise BackendExecutionError("cross-encoder candidate evidence is misaligned")
     try:
+        if deadline_monotonic is not None and math.isnan(deadline_monotonic):
+            raise BackendExecutionError("cross-encoder shared deadline exceeded")
         budget = (
             min(10.0, deadline_monotonic - time.monotonic())
             if deadline_monotonic is not None

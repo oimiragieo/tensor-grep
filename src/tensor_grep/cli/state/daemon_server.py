@@ -52,7 +52,7 @@ class _ThreadedSessionDaemon(_HandlerAdmissionThreads, socketserver.TCPServer):
         with self._request_lock:
             self.last_activity_at = session_daemon.monotonic()
 
-    def is_authorized(self, request: dict[str, Any]) -> bool:
+    def is_authorized(self, request: object) -> bool:
         # POLICY REVERSAL (2026-08-01, PR-B): a tokenless daemon fails CLOSED. This
         # reverses the earlier pinned behavior (tokenless => authorize everything,
         # "legacy/in-test path") that test_tokenless_server_stays_backward_compatible
@@ -63,7 +63,7 @@ class _ThreadedSessionDaemon(_HandlerAdmissionThreads, socketserver.TCPServer):
         # test_lifecycle_monitor_returns_when_both_limits_disabled) -- only tokenless
         # AUTHORIZATION is forbidden. Hold this invariant in this one place only; the
         # constructor deliberately does not also raise on an empty token.
-        if not self.token:
+        if not self.token or not isinstance(request, dict):
             return False
         # audit S3: constant-time compare to avoid leaking the token via timing.
         provided = request.get(session_daemon._DAEMON_TOKEN_FIELD)
@@ -120,9 +120,9 @@ class _SessionDaemonHandler(socketserver.StreamRequestHandler):
         inflight_incremented = False
 
         try:
-            request = cast(dict[str, Any], json.loads(line))
+            parsed = json.loads(line)
             # audit S3: authenticate before dispatching any command or resolving any path.
-            if not server.is_authorized(request):
+            if not isinstance(parsed, dict) or not server.is_authorized(parsed):
                 response = {
                     "version": session_daemon._SESSION_VERSION,
                     "session_id": "",
@@ -130,6 +130,7 @@ class _SessionDaemonHandler(socketserver.StreamRequestHandler):
                 }
                 self._write_response(response, work_deadline)
                 return
+            request = parsed
             server.note_activity()
             # audit r8: mark this request in-flight (after auth, so unauthorized clients don't
             # count) so the lifecycle monitor won't shut the daemon down mid-dispatch.

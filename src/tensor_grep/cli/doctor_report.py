@@ -1414,8 +1414,11 @@ def _doctor_ast_cache_status(root_path: str, config_path: str) -> dict[str, Any]
     status: dict[str, Any] = {"exists": False}
     try:
         stat = cache_file.lstat()
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):
         stat = None
+    except OSError as exc:
+        stat = None
+        status["stat_error"] = str(exc)
     if stat is not None:
         status["exists"] = True
         status["size_bytes"] = stat.st_size
