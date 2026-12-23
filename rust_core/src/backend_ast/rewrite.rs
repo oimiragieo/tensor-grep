@@ -154,7 +154,7 @@ pub(super) fn matched_span<D: Doc>(
         depth += 1;
     };
     let range = node.range();
-    if end <= range.start || end > range.end {
+    if end < range.start || end > range.end {
         return Err(failed());
     }
     Ok(range.start..end)
@@ -1133,6 +1133,12 @@ mod c20_d3_tests {
                 "def h():\n    $$$E\n    g($$$P, last)",
                 "def h():\n    g(last)\n    g(x, last)\n",
                 "def h():\n    g(last)",
+            ),
+            (
+                Py,
+                "def h():\n    $$$PRE\n    if a:\n        done()",
+                "def h():\n    if a:\n        done()\n    if a:\n        done()\n        extra()\n",
+                "def h():\n    if a:\n        done()",
             ),
         ];
         for (lang, pattern, source, expected) in rows {

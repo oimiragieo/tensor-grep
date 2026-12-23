@@ -262,10 +262,10 @@ fn d3_01_span_ignores_trailing_children_of_a_later_sibling() {
     assert_rewrite(
         "python",
         "py",
-        "def h():\n    if a:\n        done()\n    if b:\n        done()\n        extra()\n",
-        "def h():\n    $$$PRE\n    if $C:\n        done()",
-        "def h():\n    $$$PRE\n    if not $C:\n        done()",
-        "def h():\n    \n    if not a:\n        done()\n    if b:\n        done()\n        extra()\n",
+        "def h():\n    if a:\n        done()\n    if a:\n        done()\n        extra()\n",
+        "def h():\n    $$$PRE\n    if a:\n        done()",
+        "def h():\n    $$$PRE\n    if not a:\n        done()",
+        "def h():\n    \n    if not a:\n        done()\n    if a:\n        done()\n        extra()\n",
     );
 }
 
@@ -323,4 +323,10 @@ fn d3_01_unnamed_syntax_inside_span_is_replaced() {
         "if ($A && $B) { x() }",
         "if (a && b) { x() }\n",
     );
+}
+
+#[test]
+fn d3_01_zero_width_match_is_not_refused() {
+    // The only named node of a blank JS file is a zero-width `program` at byte 2.
+    assert_rewrite("javascript", "js", "\n\n", "$A", "X", "\n\nX");
 }
