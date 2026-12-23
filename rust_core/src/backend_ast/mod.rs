@@ -1007,11 +1007,11 @@ impl AstBackend {
             for matched in ast.root().find_all(active_pattern.clone()) {
                 let ls = line_starts.get_or_insert_with(|| build_line_starts(source));
                 // Only the span the pattern matched: trailing nodes it never named are kept.
-                let edit = matched.make_edit(active_pattern, &replacement);
-                let byte_range = edit.position..edit.position + edit.deleted_length;
+                let byte_range = matched_span(file, active_pattern, &matched)?;
                 ensure_valid_utf8_range(source, file, &byte_range)?;
                 let original_text = source[byte_range.clone()].to_string();
                 let metavar_env = extract_metavar_env(source, matched.get_env());
+                let edit = matched.replace_by(replacement);
                 let inserted_bytes = edit.inserted_text;
                 let replacement_text = String::from_utf8(inserted_bytes)
                     .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).to_string());
@@ -1084,11 +1084,11 @@ impl AstBackend {
                 for matched in ast.root().find_all(active_pattern.clone()) {
                     let ls = line_starts.get_or_insert_with(|| build_line_starts(source));
                     // Only the span the pattern matched: trailing nodes it never named are kept.
-                    let edit = matched.make_edit(active_pattern, &rewrite.replacement.as_str());
-                    let byte_range = edit.position..edit.position + edit.deleted_length;
+                    let byte_range = matched_span(file, active_pattern, &matched)?;
                     ensure_valid_utf8_range(source, file, &byte_range)?;
                     let original_text = source[byte_range.clone()].to_string();
                     let metavar_env = extract_metavar_env(source, matched.get_env());
+                    let edit = matched.replace_by(rewrite.replacement.as_str());
                     let inserted_bytes = edit.inserted_text;
                     let replacement_text = String::from_utf8(inserted_bytes)
                         .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).to_string());
