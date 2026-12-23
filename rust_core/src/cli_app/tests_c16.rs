@@ -396,3 +396,164 @@ fn c17_f03_search_args_accept_repeated_toggle_pairs_last_wins() {
         );
     }
 }
+
+#[test]
+fn c18_f04_toggle_pairs_honor_self_override_and_last_flag_wins() {
+    let parse_search = |tokens: &[&str]| -> SearchArgs {
+        match crate::parse_command_cli_with_ignore(&os(tokens)).command {
+            Commands::Search(args) => args,
+            _ => panic!("expected search command"),
+        }
+    };
+
+    // line_number / no_line_number
+    for (tokens, exp_ln, exp_nln) in [
+        (
+            ["tg", "search", "-n", "-N", "-n", "p", "."].as_slice(),
+            true,
+            false,
+        ),
+        (
+            ["tg", "search", "-N", "-n", "p", "."].as_slice(),
+            true,
+            false,
+        ),
+        (
+            ["tg", "search", "-n", "-N", "p", "."].as_slice(),
+            false,
+            true,
+        ),
+        (
+            ["tg", "search", "-n", "-n", "p", "."].as_slice(),
+            true,
+            false,
+        ),
+        (
+            ["tg", "search", "-N", "-N", "p", "."].as_slice(),
+            false,
+            true,
+        ),
+    ] {
+        let parsed = parse_search(tokens);
+        assert_eq!(
+            (parsed.line_number, parsed.no_line_number),
+            (exp_ln, exp_nln),
+            "clap path for {tokens:?}"
+        );
+    }
+
+    // fixed_strings / no_fixed_strings
+    for (tokens, exp_fs, exp_nfs) in [
+        (
+            ["tg", "search", "--no-fixed-strings", "-F", "p", "."].as_slice(),
+            true,
+            false,
+        ),
+        (
+            ["tg", "search", "-F", "--no-fixed-strings", "p", "."].as_slice(),
+            false,
+            true,
+        ),
+        (
+            ["tg", "search", "-F", "-F", "p", "."].as_slice(),
+            true,
+            false,
+        ),
+    ] {
+        let parsed = parse_search(tokens);
+        assert_eq!(
+            (parsed.fixed_strings, parsed.no_fixed_strings),
+            (exp_fs, exp_nfs),
+            "clap path for {tokens:?}"
+        );
+        let req = resolve_search_request(&parsed).unwrap();
+        let rg = command_ripgrep_args(&parsed, &req);
+        assert_eq!((rg.fixed_strings, rg.no_fixed_strings), (exp_fs, exp_nfs));
+        let native = native_search_config_for_command(
+            &parsed,
+            "p",
+            &[".".to_string()],
+            false,
+            RoutingDecision::native_cpu_json(false),
+        );
+        assert_eq!(native.fixed_strings, exp_fs);
+    }
+
+    // invert_match / no_invert_match
+    for (tokens, exp_iv, exp_niv) in [
+        (
+            ["tg", "search", "--no-invert-match", "-v", "p", "."].as_slice(),
+            true,
+            false,
+        ),
+        (
+            ["tg", "search", "-v", "--no-invert-match", "p", "."].as_slice(),
+            false,
+            true,
+        ),
+        (
+            ["tg", "search", "-v", "-v", "p", "."].as_slice(),
+            true,
+            false,
+        ),
+    ] {
+        let parsed = parse_search(tokens);
+        assert_eq!(
+            (parsed.invert_match, parsed.no_invert_match),
+            (exp_iv, exp_niv),
+            "clap path for {tokens:?}"
+        );
+        let req = resolve_search_request(&parsed).unwrap();
+        let rg = command_ripgrep_args(&parsed, &req);
+        assert_eq!((rg.invert_match, rg.no_invert_match), (exp_iv, exp_niv));
+        let native = native_search_config_for_command(
+            &parsed,
+            "p",
+            &[".".to_string()],
+            false,
+            RoutingDecision::native_cpu_json(false),
+        );
+        assert_eq!(native.invert_match, exp_iv);
+    }
+
+    // plain_text parser mutual clearing
+    let (plain_fs, _) = plain_text::parse_early_ripgrep_args_with_metadata(&os(&[
+        "tg",
+        "search",
+        "--no-fixed-strings",
+        "-F",
+        "p",
+        ".",
+    ]))
+    .expect("plain_text should parse");
+    assert!(plain_fs.fixed_strings && !plain_fs.no_fixed_strings);
+
+    let (plain_iv, _) = plain_text::parse_early_ripgrep_args_with_metadata(&os(&[
+        "tg",
+        "search",
+        "--no-invert-match",
+        "-v",
+        "p",
+        ".",
+    ]))
+    .expect("plain_text should parse");
+    assert!(plain_iv.invert_match && !plain_iv.no_invert_match);
+}
+
+#[test]
+fn c18_positional_line_number_last_flag_wins() {
+    for (tokens, exp_ln, exp_nln) in [
+        (["tg", "-N", "-n", "p", "."].as_slice(), true, false),
+        (["tg", "-n", "-N", "-n", "p", "."].as_slice(), true, false),
+        (["tg", "-n", "-N", "p", "."].as_slice(), false, true),
+    ] {
+        let cli = crate::parse_positional_cli_with_overrides(&os(tokens));
+        assert_eq!(
+            (cli.line_number, cli.no_line_number),
+            (exp_ln, exp_nln),
+            "positional parse for {tokens:?}"
+        );
+        let rg = positional_ripgrep_args(&cli, "p", &[".".to_string()]);
+        assert_eq!((rg.line_number, rg.no_line_number), (exp_ln, exp_nln));
+    }
+}

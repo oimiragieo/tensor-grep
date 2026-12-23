@@ -533,7 +533,7 @@ impl AstWorkflowOrchestrator {
             digests.insert(key, sha256);
 
             let mut payload: serde_yaml::Value = serde_yaml::from_str(&content)?;
-            payload.apply_merge()?;
+            super::apply_yaml_merges_deep(&mut payload, super::YAML_MERGE_MAX_DEPTH)?;
 
             if let Some(rules) = payload.get("rules").and_then(|v| v.as_sequence()) {
                 for (idx, item) in rules.iter().enumerate() {
@@ -758,7 +758,7 @@ impl AstWorkflowOrchestrator {
             digests.insert(key, sha256);
 
             let mut payload: serde_yaml::Value = serde_yaml::from_str(&content)?;
-            payload.apply_merge()?;
+            super::apply_yaml_merges_deep(&mut payload, super::YAML_MERGE_MAX_DEPTH)?;
 
             let raw_cases = payload
                 .get("tests")

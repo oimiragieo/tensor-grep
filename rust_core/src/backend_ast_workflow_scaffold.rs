@@ -121,8 +121,7 @@ fn project_default_language(base_dir: &Path) -> Result<String> {
                         anyhow::anyhow!("cannot parse sgconfig.yml: invalid YAML syntax")
                     }
                 })?;
-            config
-                .apply_merge()
+            super::apply_yaml_merges_deep(&mut config, super::YAML_MERGE_MAX_DEPTH)
                 .map_err(|_| anyhow::anyhow!("cannot parse sgconfig.yml: invalid YAML syntax"))?;
             coerce_scaffold_language(config.get("language"))
         }
@@ -169,9 +168,9 @@ pub(super) fn write_test(
                             anyhow::anyhow!("cannot parse linked rule {label}: invalid YAML syntax")
                         }
                     })?;
-                rule.apply_merge().map_err(|_| {
-                    anyhow::anyhow!("cannot parse linked rule {label}: invalid YAML syntax")
-                })?;
+                super::apply_yaml_merges_deep(&mut rule, super::YAML_MERGE_MAX_DEPTH).map_err(
+                    |_| anyhow::anyhow!("cannot parse linked rule {label}: invalid YAML syntax"),
+                )?;
                 if !rule.is_mapping() {
                     anyhow::bail!("cannot parse linked rule {label}: expected a YAML mapping")
                 }

@@ -555,10 +555,22 @@ pub(crate) fn parse_early_ripgrep_args_with_metadata(
         let token = &tokens[index];
         match token.as_str() {
             "-i" | "--ignore-case" => args.ignore_case = true,
-            "-F" | "--fixed-strings" => args.fixed_strings = true,
-            "--no-fixed-strings" => args.no_fixed_strings = true,
-            "-v" | "--invert-match" => args.invert_match = true,
-            "--no-invert-match" => args.no_invert_match = true,
+            "-F" | "--fixed-strings" => {
+                args.fixed_strings = true;
+                args.no_fixed_strings = false;
+            }
+            "--no-fixed-strings" => {
+                args.fixed_strings = false;
+                args.no_fixed_strings = true;
+            }
+            "-v" | "--invert-match" => {
+                args.invert_match = true;
+                args.no_invert_match = false;
+            }
+            "--no-invert-match" => {
+                args.invert_match = false;
+                args.no_invert_match = true;
+            }
             "-c" | "--count" => args.count = true,
             "--count-matches" => args.count_matches = true,
             "--json" => args.json = true,

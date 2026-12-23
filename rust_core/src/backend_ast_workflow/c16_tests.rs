@@ -346,3 +346,116 @@ fn c17_f02_discover_tests_expands_yaml_merge_keys() {
         "expected plain merged test case to pass, got: {plain_out}"
     );
 }
+
+#[test]
+fn c18_f01_chained_yaml_merge_keys_expand_and_fail_closed() {
+    let dir = tempdir().unwrap();
+    let rules_dir = dir.path().join("rules");
+    let tests_dir = dir.path().join("tests");
+    fs::create_dir_all(&rules_dir).unwrap();
+    fs::create_dir_all(&tests_dir).unwrap();
+    let orch = orchestrator(dir.path());
+    let cfg = config();
+
+    // Chained merge in discover_tests: case -> *mid -> *base (containing constrained rule).
+    fs::write(
+        tests_dir.join("chained_constrained.yml"),
+        "base: &base\n\
+         \x20 rule:\n\
+         \x20   any:\n\
+         \x20     - pattern: foo()\n\
+         \x20   not:\n\
+         \x20     pattern: bar()\n\
+         mid: &mid\n\
+         \x20 <<: *base\n\
+         \x20 ruleId: r1\n\
+         tests:\n\
+         \x20 - <<: *mid\n\
+         \x20   id: chained-constrained\n\
+         \x20   invalid: [\"foo()\"]\n",
+    )
+    .unwrap();
+    let (test_data, _) = orch.discover_tests(&cfg).unwrap();
+    let data = ProjectDataV6 {
+        project_cfg: serde_json::json!({ "language": "python" }),
+        rule_specs: vec![AstRuleSpec {
+            id: "r1".to_string(),
+            pattern: "foo()".to_string(),
+            patterns: Vec::new(),
+            severity: "warning".to_string(),
+            message: String::new(),
+            language: "python".to_string(),
+        }],
+        candidate_files: Vec::new(),
+        test_data,
+        orchestration_hints: serde_json::json!({}),
+        validation_metadata: ValidationMetadata {
+            rule_files: HashMap::new(),
+            test_files: HashMap::new(),
+            tree_dirs: HashMap::new(),
+            rule_file_sha256: HashMap::new(),
+            test_file_sha256: HashMap::new(),
+        },
+        cache_schema_version: PROJECT_DATA_V6_SCHEMA_VERSION,
+        config_path: String::new(),
+        config_sha256: String::new(),
+    };
+    let mut out = Vec::new();
+    let passed = execute_ast_test_core(&orch, &data, &AstBackend::new(), &mut out).unwrap();
+    let rendered = String::from_utf8_lossy(&out);
+    assert!(
+        !passed && rendered.contains("unsupported constraints"),
+        "chained merge with constrained rule must fail closed, got passed={passed}: {rendered}"
+    );
+
+    // Chained merge in discover_rules: rule -> *mid -> *base (both plain and constrained).
+    fs::write(
+        rules_dir.join("chained_plain.yml"),
+        "base: &base\n\
+         \x20 language: python\n\
+         \x20 pattern: chained_ok()\n\
+         mid: &mid\n\
+         \x20 <<: *base\n\
+         \x20 severity: error\n\
+         rules:\n\
+         \x20 - <<: *mid\n\
+         \x20   id: chained-rule\n",
+    )
+    .unwrap();
+    let (specs, _) = orch.discover_rules(&cfg).unwrap();
+    assert_eq!(specs.len(), 1);
+    assert_eq!(specs[0].id, "chained-rule");
+    assert_eq!(specs[0].pattern, "chained_ok()");
+    assert_eq!(specs[0].severity, "error");
+
+    fs::write(
+        rules_dir.join("chained_constrained.yml"),
+        "base: &base\n\
+         \x20 constraints:\n\
+         \x20   A:\n\
+         \x20     regex: ^foo\n\
+         mid: &mid\n\
+         \x20 <<: *base\n\
+         \x20 language: python\n\
+         rules:\n\
+         \x20 - <<: *mid\n\
+         \x20   id: bad-chained\n\
+         \x20   pattern: $A\n",
+    )
+    .unwrap();
+    let err = orch
+        .discover_rules(&cfg)
+        .expect_err("chained merge introducing constraints must be rejected");
+    assert!(
+        err.to_string().contains("constraints"),
+        "unexpected error: {err}"
+    );
+
+    // Fail closed on non-mapping merge element and depth overflow.
+    let mut bad_seq: serde_yaml::Value = serde_yaml::from_str("<<:\n  - 123\na: 1\n").unwrap();
+    assert!(apply_yaml_merges_deep(&mut bad_seq, YAML_MERGE_MAX_DEPTH).is_err());
+
+    let mut deep: serde_yaml::Value =
+        serde_yaml::from_str("base: &b\n  x: 1\nout:\n  <<: *b\n").unwrap();
+    assert!(apply_yaml_merges_deep(&mut deep, 1).is_err());
+}

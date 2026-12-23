@@ -497,6 +497,23 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
         } else {
             explicit_paths.clone()
         };
+        if tensor_grep_rs::root_ignore::needs_per_root_gitignore_scoping(
+            &guard_paths,
+            args.no_ignore,
+            args.no_ignore_files,
+            args.no_ignore_vcs,
+            args.require_git,
+            std::env::current_dir().ok().as_deref(),
+        ) {
+            exit_structured_search_error_if_needed(
+                args.json,
+                args.ndjson,
+                "unsupported_flag",
+                "error: per-root .gitignore outside a git repository cannot be combined with \
+                 ripgrep-only passthrough flags in a single invocation; run from inside that root \
+                 directory, pass --no-ignore-vcs, or run separate searches per root.",
+            );
+        }
         if !args.allow_broad_generated_scan && !search_args_have_generated_scan_bound(&args) {
             let hidden = args.hidden && !args.no_hidden;
             let check_nested =
@@ -621,6 +638,28 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
         }
     }
 
+    if !args.index
+        && args.gpu_device_ids.is_empty()
+        && search_requires_ripgrep_passthrough(&args)
+        && tensor_grep_rs::root_ignore::needs_per_root_gitignore_scoping(
+            &request.paths,
+            args.no_ignore,
+            args.no_ignore_files,
+            args.no_ignore_vcs,
+            args.require_git,
+            std::env::current_dir().ok().as_deref(),
+        )
+    {
+        exit_structured_search_error_if_needed(
+            args.json,
+            args.ndjson,
+            "unsupported_flag",
+            "error: per-root .gitignore outside a git repository cannot be combined with \
+             ripgrep-only passthrough flags in a single invocation; run from inside that root \
+             directory, pass --no-ignore-vcs, or run separate searches per root.",
+        );
+    }
+
     if search_prefers_ripgrep_passthrough(&args, &request, rg_available) {
         // search_requires_ripgrep_passthrough (checked first inside the call above) can return
         // true regardless of rg_available -- e.g. --max-depth with TG_DISABLE_RG=1. Without this
@@ -696,8 +735,8 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
             line_number: args.line_number && !args.no_line_number,
             ignore_case: args.ignore_case,
             smart_case: args.smart_case,
-            fixed_strings: args.fixed_strings,
-            invert_match: args.invert_match,
+            fixed_strings: args.fixed_strings && !args.no_fixed_strings,
+            invert_match: args.invert_match && !args.no_invert_match,
             count: args.count,
             context: args.context,
             before_context: args.before_context,
@@ -739,6 +778,16 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
     #[cfg(not(feature = "cuda"))]
     let gpu_available = false;
 
+    let effective_rg_available = rg_available
+        && !tensor_grep_rs::root_ignore::needs_per_root_gitignore_scoping(
+            &request.paths,
+            args.no_ignore,
+            args.no_ignore_files,
+            args.no_ignore_vcs,
+            args.require_git,
+            std::env::current_dir().ok().as_deref(),
+        );
+
     let decision = route_search(
         &SearchRoutingConfig {
             explicit_index: args.index,
@@ -747,7 +796,7 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
             ast_command: false,
             json: args.json,
             ndjson: args.ndjson,
-            rg_available,
+            rg_available: effective_rg_available,
             corpus_bytes,
             corpus_bytes_known,
             gpu_auto_supported,
@@ -782,8 +831,8 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
                 line_number: args.line_number && !args.no_line_number,
                 ignore_case: args.ignore_case,
                 smart_case: args.smart_case,
-                fixed_strings: args.fixed_strings,
-                invert_match: args.invert_match,
+                fixed_strings: args.fixed_strings && !args.no_fixed_strings,
+                invert_match: args.invert_match && !args.no_invert_match,
                 count: args.count,
                 context: args.context,
                 before_context: args.before_context,
@@ -809,8 +858,10 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
 
             #[cfg(feature = "cuda")]
             if decision.reason == RoutingDecision::native_gpu_auto().reason {
-                let fallback_decision =
-                    RoutingDecision::native_cpu_gpu_fallback(rg_available, structured_output);
+                let fallback_decision = RoutingDecision::native_cpu_gpu_fallback(
+                    effective_rg_available,
+                    structured_output,
+                );
                 let rg_fallback = fallback_decision
                     .allow_rg_fallback
                     .then(|| command_ripgrep_args(&args, &request));
@@ -879,7 +930,9 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
                     matches,
                     incomplete_paths,
                     binary_match_files,
-                    args.count && args.only_matching && !args.invert_match,
+                    (!args.invert_match || args.no_invert_match)
+                        && args.only_matching
+                        && args.count,
                 );
             }
 
@@ -1162,11 +1215,12 @@ pub(crate) fn run_index_query(
         // reuses the same ignore_case path -- including the H1b/H1c full-scan safety nets
         // in index.rs -- for the resolved case. This single chokepoint covers BOTH explicit
         // --index and warm auto-routing (both reach run_index_query).
+        let fixed_strings = args.fixed_strings && !args.no_fixed_strings;
         let ignore_case = args.ignore_case
             || (args.smart_case
-                && smart_case_pattern_is_case_insensitive_for_mode(pattern, args.fixed_strings));
+                && smart_case_pattern_is_case_insensitive_for_mode(pattern, fixed_strings));
         let (results, binary) =
-            index.search_with_binary_matches(pattern, ignore_case, args.fixed_strings)?;
+            index.search_with_binary_matches(pattern, ignore_case, fixed_strings)?;
         for (path, offset) in binary {
             let display = index
                 .display_path(Path::new(request.primary_path()), &path)
@@ -1312,4 +1366,25 @@ pub(crate) fn run_index_query(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_prefers_ripgrep_passthrough_false_for_off_cwd_non_git_root_with_rg_only_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "skip.txt\n").unwrap();
+        let root_str = dir.path().to_string_lossy().into_owned();
+        let parsed =
+            CommandCli::try_parse_from(["tg", "search", "--max-depth", "2", "needle", &root_str])
+                .unwrap();
+        let Commands::Search(args) = parsed.command else {
+            panic!("expected search command");
+        };
+        let request = resolve_search_request(&args).unwrap();
+        assert!(search_requires_ripgrep_passthrough(&args));
+        assert!(!search_prefers_ripgrep_passthrough(&args, &request, true));
+    }
 }

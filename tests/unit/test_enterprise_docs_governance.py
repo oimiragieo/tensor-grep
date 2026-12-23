@@ -372,11 +372,12 @@ def test_contracts_incomplete_paths_count_is_documented_as_an_event_count() -> N
     # PREMISE -- roots are still added WITHOUT dedup, which is the whole reason one distinct
     # path can raise the count more than once. If this ever gains dedup, the caveat below
     # becomes false and must be revisited rather than left as stale reassurance.
-    assert "for root in roots.iter().skip(1)" in native_rs, (
-        "build_walk_builder no longer iterates the extra roots as-is; the CONTRACTS caveat "
+    assert "for root in roots {" in native_rs, (
+        "native_search/walk.rs no longer iterates roots as-is; the CONTRACTS caveat "
         "that overlapping roots double-count may now be wrong -- re-measure before trusting it"
     )
-    assert "builder.add(root);" in native_rs
+    assert "build_single_root_walk_builder(" in native_rs
+    assert "WalkBuilder::new(root)" in native_rs
 
     # THE CLAIM -- the doc must say EVENTS, and must warn the name is misleading.
     assert "walk-error EVENTS" in contracts
