@@ -248,7 +248,7 @@ mod tests {
 
         let walked: Vec<String> = builder
             .build()
-            .filter_map(|e| e.ok())
+            .map(|e| e.unwrap())
             .filter(|e| e.file_type().is_some_and(|ft| ft.is_file()))
             .filter_map(|e| {
                 e.path()
@@ -311,7 +311,7 @@ mod tests {
 
         let walked: Vec<String> = builder
             .build()
-            .filter_map(|e| e.ok())
+            .map(|e| e.unwrap())
             .filter(|e| e.file_type().is_some_and(|ft| ft.is_file()))
             .filter_map(|e| {
                 e.path()
@@ -336,7 +336,7 @@ mod tests {
 
         let walked: Vec<String> = builder
             .build()
-            .filter_map(|e| e.ok())
+            .map(|e| e.unwrap())
             .filter(|e| e.file_type().is_some_and(|ft| ft.is_file()))
             .filter_map(|e| {
                 e.path()
