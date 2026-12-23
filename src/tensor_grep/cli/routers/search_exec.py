@@ -363,7 +363,7 @@ def _execute_search_command(
                     and _eligible_for_pcre2_inline_flag_fallback(config)
                     and _pcre2_fallback_backend_available()
                 ):
-                    config = dataclasses.replace(config, pcre2=True)
+                    config = dataclasses.replace(config, pcre2=True, no_pcre2=False)
                     typer.echo(
                         "note: retried with PCRE2 (-P) for inline-flag pattern",
                         err=True,
