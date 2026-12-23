@@ -160,7 +160,9 @@ def test_m04_configured_timeout_seconds_ignores_nan_inf_and_non_positive(
         )
 
 
-@pytest.mark.parametrize("bad_timeout", [float("nan"), float("inf"), float("-inf"), 0.0, -1.0])
+@pytest.mark.parametrize(
+    "bad_timeout", [float("nan"), float("inf"), float("-inf"), 0.0, -1.0, True, False]
+)
 def test_m04_explicit_lsp_timeouts_reject_non_finite_or_non_positive(
     tmp_path: Path, bad_timeout: float
 ) -> None:
@@ -247,6 +249,58 @@ def test_m05_concurrent_did_change_serializes_version_and_wire_write(tmp_path: P
         pos = body_start + length
 
     assert versions == list(range(2, 2 + workers))
+
+
+def test_m05_concurrent_stop_and_ensure_document_does_not_raise_stop_iteration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = lsp_external_provider.ExternalLSPClient(
+        language="python",
+        workspace_root=tmp_path,
+        max_open_documents=1,
+    )
+    session = client._session
+    session.process = SimpleNamespace(
+        stdin=io.BytesIO(), poll=lambda: None, terminate=lambda: None, kill=lambda: None
+    )  # type: ignore[assignment]
+    session.initialized = True
+    session.opened_documents[(tmp_path / "old.py").as_uri()] = None
+    session.doc_versions[(tmp_path / "old.py").as_uri()] = 1
+
+    monkeypatch.setattr(client, "start", lambda: None)
+    monkeypatch.setattr(lsp_external_provider, "teardown_provider", lambda *_a, **_kw: [])
+
+    barrier = threading.Barrier(2)
+    errors: list[BaseException] = []
+
+    def _run_stop() -> None:
+        try:
+            barrier.wait(timeout=5.0)
+            client.stop()
+        except BaseException as exc:
+            errors.append(exc)
+
+    def _run_ensure() -> None:
+        try:
+            barrier.wait(timeout=5.0)
+            client.ensure_document(
+                uri=(tmp_path / "new.py").as_uri(),
+                text="x = 1\n",
+                language_id="python",
+            )
+        except lsp_external_provider.LSPTransportError:
+            pass  # expected if stop() replaced/closed the process first
+        except BaseException as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_run_stop)
+    t2 = threading.Thread(target=_run_ensure)
+    t1.start()
+    t2.start()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+
+    assert not errors
 
 
 # ---------------------------------------------------------------------------

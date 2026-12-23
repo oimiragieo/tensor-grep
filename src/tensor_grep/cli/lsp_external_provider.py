@@ -132,6 +132,8 @@ def _configured_timeout_seconds(env_var: str, default: float) -> float:
 
 
 def _validate_positive_finite_seconds(value: float, name: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a finite positive number, got {value!r}")
     parsed = float(value)
     if not (math.isfinite(parsed) and parsed > 0.0):
         raise ValueError(f"{name} must be a finite positive number, got {value!r}")
@@ -621,18 +623,27 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
             reader_thread.join(timeout=stop_timeout_seconds)
         if stderr_thread is not None and stderr_thread.is_alive():
             stderr_thread.join(timeout=stop_timeout_seconds)
-        if not self._lock.acquire(timeout=max(deadline - time.monotonic(), 0.0)):
+        if not self._doc_lock.acquire(timeout=max(deadline - time.monotonic(), 0.0)):
             self.unusable = True
             self.teardown_error = self.last_error = "teardown lock unavailable: client unusable"
             return
         try:
-            if self._session is session:  # the ONLY shared write; a replacement is never touched
-                with client_lock(self, lock=self._stderr_trace_lock, follow_deadline=False):
-                    self._last_stderr_tail = list(session.stderr_tail)
-                self._session = ProviderSession(session.generation)
+            if not self._lock.acquire(timeout=max(deadline - time.monotonic(), 0.0)):
+                self.unusable = True
+                self.teardown_error = self.last_error = "teardown lock unavailable: client unusable"
+                return
+            try:
+                if (
+                    self._session is session
+                ):  # the ONLY shared write; a replacement is never touched
+                    with client_lock(self, lock=self._stderr_trace_lock, follow_deadline=False):
+                        self._last_stderr_tail = list(session.stderr_tail)
+                    self._session = ProviderSession(session.generation)
+            finally:
+                self._lock.release()
+            reset_after_stop(session, _CLOSED_SENTINEL)
         finally:
-            self._lock.release()
-        reset_after_stop(session, _CLOSED_SENTINEL)
+            self._doc_lock.release()
 
     def _graceful_shutdown_for_stop(self, session: ProviderSession, timeout: float) -> None:
         self._request_shutdown_for_stop(session, timeout)
@@ -818,7 +829,7 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
                 session.opened_documents.move_to_end(uri)
                 return
             evicted_uri = (
-                next(iter(session.opened_documents))
+                next(iter(session.opened_documents), None)
                 if len(session.opened_documents) >= self._max_open_documents
                 else None
             )
