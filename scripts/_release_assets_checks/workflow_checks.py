@@ -20,7 +20,7 @@ def validate_actions_sha_pinned(*, workflows_dir: Path | None = None) -> list[st
     """
     errors: list[str] = []
     workflows_dir = workflows_dir or ROOT / ".github" / "workflows"
-    for workflow in sorted(workflows_dir.glob("*.yml")):
+    for workflow in sorted(workflows_dir.glob("*.y*ml")):
         content = workflow.read_text(encoding="utf-8")
         for match in re.finditer(r"uses:\s*([^\s@]+)@([^\s#]+)", content):
             action, ref = match.group(1), match.group(2)
