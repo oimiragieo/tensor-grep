@@ -10,7 +10,7 @@ use grep_searcher::{
     BinaryDetection, MmapChoice, Searcher, SearcherBuilder, Sink, SinkContext, SinkFinish,
     SinkMatch,
 };
-use ignore::{overrides::OverrideBuilder, WalkBuilder, WalkState};
+use ignore::{WalkBuilder, WalkState};
 use memchr::{memchr, memchr_iter};
 use memmap2::MmapOptions;
 use rayon::prelude::*;

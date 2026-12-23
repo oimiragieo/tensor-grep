@@ -87,6 +87,7 @@ pub mod native_search;
 pub mod python_sidecar;
 pub mod regex_hint;
 pub mod rg_passthrough;
+pub mod root_ignore;
 pub mod routing;
 pub mod runtime_paths;
 pub mod safe_write;
@@ -571,6 +572,11 @@ impl RustBackend {
             no_stats: false,
             max_filesize,
         };
+        if crate::root_ignore::needs_per_root_gitignore_scoping_for_rg(&args) {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "per-root .gitignore outside a git repository cannot be combined with ripgrep passthrough in a single invocation",
+            ));
+        }
         execute_ripgrep_search(&args).map_err(|e| {
             pyo3::exceptions::PyRuntimeError::new_err(format!("Ripgrep passthrough failed: {}", e))
         })

@@ -613,9 +613,9 @@ pub(super) fn assert_search_args_gpu_field_classification_is_exhaustive(args: &S
     let SearchArgs {
         ignore_case: _,      // HONORED
         fixed_strings: _,    // HONORED
-        no_fixed_strings: _, // NO-OP (hardcoded false in every rg-passthrough builder too)
+        no_fixed_strings: _, // HONORED (see fixed_strings)
         invert_match: _,     // HONORED
-        no_invert_match: _,  // NO-OP (ditto)
+        no_invert_match: _,  // HONORED (see invert_match)
         count: _,            // HONORED
         count_matches: _,    // MOOT-OR-UNREACHABLE (P5·H2: the native-route gate refuses
         // this before the GPU branch is reached)
@@ -784,9 +784,9 @@ pub(super) fn assert_search_args_native_structured_field_classification_is_exhau
     let SearchArgs {
         ignore_case: _,      // HONORED (NativeSearchConfig)
         fixed_strings: _,    // HONORED
-        no_fixed_strings: _, // NO-OP (hardcoded false in every rg-passthrough builder too)
+        no_fixed_strings: _, // HONORED (see fixed_strings)
         invert_match: _,     // HONORED
-        no_invert_match: _,  // NO-OP (ditto)
+        no_invert_match: _,  // HONORED (see invert_match)
         count: _,            // HONORED (line-granular contract, credentialed for -c)
         count_matches: _,    // HARD-REFUSED (P5·H2 -- THIS PR)
         line_number: _,      // HONORED
