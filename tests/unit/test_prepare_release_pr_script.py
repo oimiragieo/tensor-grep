@@ -264,7 +264,8 @@ def test_full_rerun_after_an_upload_is_refused(repo: Repo) -> None:
     result = repo.run("1.2.4", pypi="200")
 
     assert result.returncode == 1, result.stderr
-    assert "Re-run failed jobs" in result.stdout
+    assert "publish the draft GitHub release by hand" in result.stdout
+    assert "Re-run failed jobs" not in result.stdout
     assert repo.outputs() == []
 
 

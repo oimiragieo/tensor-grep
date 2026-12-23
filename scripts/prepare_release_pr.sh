@@ -57,8 +57,12 @@ sys.exit(not any(p["merged_at"] and p["merge_commit_sha"] == sha and (p["head"][
     # Also on a full rerun: rebuilt files must never be mixed with files already uploaded.
     status=$(curl --silent --show-error --max-time 30 --output /dev/null --write-out '%{http_code}' "https://pypi.org/pypi/tensor-grep/$current/json") ||
         status="nothing (curl exit $?)"
+    advice="use Re-run failed jobs on the original run (push a missing $tag on the published commit first)"
+    # With the tag already here this is the original run, and its failed job is this one.
+    [[ "$remote" != "$GITHUB_SHA" ]] ||
+        advice="verify the uploaded files, then publish the draft GitHub release by hand, or ship the next version"
     [[ "$status" = 404 ]] ||
-        refuse "$tag: PyPI answered $status, not 404. If 200, files are already uploaded: use Re-run failed jobs on the original run (push a missing $tag on the published commit first). Otherwise rerun this job."
+        refuse "$tag: PyPI answered $status, not 404. If 200, files are already uploaded: $advice. Otherwise rerun this job."
     release
     exit 0
 fi
