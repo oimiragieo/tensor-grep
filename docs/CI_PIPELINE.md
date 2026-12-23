@@ -299,9 +299,20 @@ Raise it only after consistent results. The default of zero collects the baselin
 
 If a release PR merged but its run stopped before creating the tag, the version is stranded. The
 next green main push tags its own commit as that version and publishes it. This applies only when
-the tag is absent on `origin`, semantic-release still computes the same version, and the version
-came from a `chore(release): vX.Y.Z` commit. A later `feat` or breaking change computes a higher
-version and prepares a new release PR instead.
+semantic-release still computes the same version, a merged `automation/release` PR introduced it,
+the tag is absent on `origin`, and PyPI does not have the version. A later `feat` or breaking change
+computes a higher version and prepares a new release PR instead.
+
+If the run stopped after pushing the tag, rerun that run. **Re-run failed jobs** is preferred, and a
+full rerun also resumes while the GitHub release is unpublished. Later pushes do not resume it. After
+a PyPI upload, use only **Re-run failed jobs**, because a full rerun rebuilds the files.
+
+A refused recovery fails every main push until cleared:
+
+- No merged release PR: revert the version change in a PR. That run fails once on the version
+  check, and the next push prepares a new release PR.
+- PyPI already has the version: push the missing `vX.Y.Z` tag on the commit that was published.
+- PyPI or the GitHub API did not answer: rerun the job.
 
 For an interrupted publication, pause merges and rerun failed jobs on the same SHA with
 the original artifacts. Never replace a public tag or overwrite a conflicting PyPI file.

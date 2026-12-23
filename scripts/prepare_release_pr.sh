@@ -7,7 +7,7 @@ version() { python -c 'import sys,tomllib; print(tomllib.loads(sys.stdin.read())
 current=$(version < pyproject.toml)
 previous=$(git show HEAD^:pyproject.toml | version)
 [[ "$current" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-psr=(env -u GITHUB_OUTPUT uvx --from python-semantic-release==9.21.1 semantic-release version)
+psr=(env -u GITHUB_OUTPUT -u GH_TOKEN uvx --from python-semantic-release==9.21.1 semantic-release version)
 next=$("${psr[@]}" --print)
 [[ "$next" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
 release() {  # validate, tag this SHA as v$current, and emit the publish outputs
@@ -28,20 +28,31 @@ if [[ "$current" != "$previous" ]]; then
     release
     exit 0
 fi
+refuse() {
+    echo "::error::$1"
+    exit 1
+}
 if [[ "$next" = "$current" ]]; then
-    # Recover a stranded version: its release PR merged, but that run never created the tag.
-    remote=$(git ls-remote origin "refs/tags/$tag")
-    if [[ -z "$remote" ]] && ! git show-ref --verify --quiet "refs/tags/$tag"; then
-        # A hand-edited version that failed the RELEASE_PR guard must not publish on the next push.
-        subject=$(git log -1 --format=%s -S"version = \"$current\"" -- pyproject.toml)
-        if [[ ! "$subject" =~ ^"chore(release): $tag"(\ \(#[0-9]+\))?$ ]]; then
-            echo "::error::untagged $tag was not introduced by a release PR: $subject"
-            exit 1
-        fi
-        release
-    else
+    # Recover a stranded version: its release PR merged, but that run did not publish it.
+    remote=$(git ls-remote origin "refs/tags/$tag" | cut -f1)
+    # A tag on this very commit means a full rerun: resume instead of reporting nothing to release.
+    if [[ "$remote" != "$GITHUB_SHA" ]] && { [[ -n "$remote" ]] || git show-ref --verify --quiet "refs/tags/$tag"; }; then
         echo 'released=false' >> "$GITHUB_OUTPUT"
+        exit 0
     fi
+    # Titles can be typed by hand, so require the merged automation/release PR for the bump commit.
+    sha=$(git log -1 --format=%H -S"version = \"$current\"" -- pyproject.toml)
+    gh api "repos/$GITHUB_REPOSITORY/commits/$sha/pulls" | python -c 'import json,os,sys
+sha, repo = sys.argv[1], os.environ["GITHUB_REPOSITORY"]
+sys.exit(not any(p["merged_at"] and p["merge_commit_sha"] == sha and (p["head"]["repo"] or {}).get("full_name") == repo
+    and p["head"]["ref"] == "automation/release" and p["base"]["ref"] == "main" for p in json.load(sys.stdin)))' "$sha" ||
+        refuse "untagged $tag: no merged release PR found for $sha (rerun if the GitHub API failed). To clear, revert that version change in a PR (its run fails once); the next push prepares a new release PR."
+    if [[ -z "$remote" ]]; then
+        status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' "https://pypi.org/pypi/tensor-grep/$current/json")
+        [[ "$status" = 404 ]] ||
+            refuse "untagged $tag: PyPI answered $status, not 404. If 200, it is already published: push $tag on the published commit. Otherwise rerun."
+    fi
+    release
     exit 0
 fi
 echo 'released=false' >> "$GITHUB_OUTPUT"
