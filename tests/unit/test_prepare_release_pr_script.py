@@ -53,7 +53,7 @@ class Repo:
             ),
             # $2 is repos/<repo>/commits/<sha>/pulls
             "gh": 'cat "$PULLS/$(basename "$(dirname "$2")")" 2>/dev/null || echo "[]"',
-            "curl": 'printf %s "${STUB_PYPI:-404}"',
+            "curl": '[ "$STUB_PYPI" = down ] && exit 6; printf %s "$STUB_PYPI"',
             "cargo": "exit 0",
             "uv": "exit 0",
         }
@@ -102,7 +102,11 @@ class Repo:
         return self.git("ls-remote", "--tags", "origin")
 
     def run(
-        self, next_version: str, release_pr: str = "false", pypi: str = "404"
+        self,
+        next_version: str,
+        release_pr: str = "false",
+        pypi: str = "404",
+        code_tested: str = "true",
     ) -> subprocess.CompletedProcess[str]:
         self.output.unlink(missing_ok=True)
         env = {
@@ -111,6 +115,7 @@ class Repo:
             "STUB_NEXT": next_version,
             "RELEASE_PR": release_pr,
             "STUB_PYPI": pypi,
+            "CODE_TESTED": code_tested,
         }
         assert BASH is not None
         return subprocess.run(
@@ -238,14 +243,73 @@ def test_stranded_version_not_from_a_release_pr_is_refused(
     assert repo.remote_tags() == before
 
 
-def test_stranded_version_already_on_pypi_is_refused(repo: Repo) -> None:
+@pytest.mark.parametrize("pypi", ["200", "500", "down"])
+def test_stranded_version_is_refused_unless_pypi_says_absent(repo: Repo, pypi: str) -> None:
     _stranded(repo)
     before = repo.remote_tags()
 
+    result = repo.run("1.2.4", pypi=pypi)
+
+    assert result.returncode == 1, result.stderr
+    assert "::error::" in result.stdout
+    assert "Re-run failed jobs" in result.stdout
+    assert repo.outputs() == []
+    assert repo.remote_tags() == before
+
+
+def test_full_rerun_after_an_upload_is_refused(repo: Repo) -> None:
+    _stranded(repo)
+    assert repo.run("1.2.4").returncode == 0
+
     result = repo.run("1.2.4", pypi="200")
 
-    assert result.returncode != 0
-    assert "::error::" in result.stdout
+    assert result.returncode == 1, result.stderr
+    assert "Re-run failed jobs" in result.stdout
+    assert repo.outputs() == []
+
+
+def test_untested_push_leaves_the_version_stranded(repo: Repo) -> None:
+    _stranded(repo)
+    before = repo.remote_tags()
+
+    result = repo.run("1.2.4", code_tested="false")
+
+    assert result.returncode == 0, result.stderr
+    assert "::notice::" in result.stdout
+    assert repo.outputs() == ["released=false"]
+    assert repo.remote_tags() == before
+
+    assert repo.run("1.2.4").returncode == 0
+    assert repo.outputs() == ["released=true", "version=1.2.4", "tag=v1.2.4"]
+
+
+def test_annotated_tag_on_this_commit_resumes(repo: Repo) -> None:
+    _stranded(repo)
+    repo.git("tag", "-a", "v1.2.4", "-m", "annotated")
+    repo.git("push", "origin", "refs/tags/v1.2.4")
+
+    result = repo.run("1.2.4")
+
+    assert result.returncode == 0, result.stderr
+    assert repo.outputs() == ["released=true", "version=1.2.4", "tag=v1.2.4"]
+
+
+@pytest.mark.parametrize(
+    ("tagged", "next_version"), [(True, "1.2.5"), (False, "1.3.0")], ids=["fix", "feat"]
+)
+def test_higher_next_version_prepares_a_candidate(
+    repo: Repo, tagged: bool, next_version: str
+) -> None:
+    _stranded(repo)
+    if tagged:
+        repo.tag("v1.2.4")
+        repo.commit("1.2.4", "fix: after the tag (#4)")
+    before = repo.remote_tags()
+
+    result = repo.run(next_version)
+
+    assert result.returncode == 0, result.stderr
+    assert repo.outputs() == ["released=false", f"candidate={next_version}"]
     assert repo.remote_tags() == before
 
 
@@ -264,9 +328,13 @@ def test_next_version_without_a_change_prepares_a_candidate(repo: Repo) -> None:
 _NODE_HARNESS = """
 const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor
 const context = {sha: 'abc', repo: {}}
+const status = Number(process.env.STATUS)
 const github = {rest: {repos: {
   listPullRequestsAssociatedWithCommit: async () => ({data: []}),
-  getReleaseByTag: async () => ({data: {draft: process.env.DRAFT === 'true'}}),
+  getReleaseByTag: async () => {
+    if (status !== 200) throw Object.assign(Error('api ' + status), {status})
+    return {data: {draft: false}}
+  },
 }}}
 const fakeRequire = () => ({execFileSync: () => 'v1.2.4\\n'})
 new AsyncFunction('github', 'context', 'require', process.env.SCRIPT)(github, context, fakeRequire)
@@ -274,15 +342,31 @@ new AsyncFunction('github', 'context', 'require', process.env.SCRIPT)(github, co
 """
 
 
-@pytest.mark.skipif(shutil.which("node") is None, reason="node unavailable")
-@pytest.mark.parametrize(("draft", "code"), [("false", 1), ("true", 0)])
-def test_public_release_blocks_a_rerun_without_a_release_pr(draft: str, code: int) -> None:
+def _release_job() -> dict:
     workflow = yaml.safe_load((SCRIPT.parents[1] / ".github/workflows/ci.yml").read_bytes())
-    step = next(s for s in workflow["jobs"]["release"]["steps"] if s.get("id") == "origin")
-    env = {**os.environ, "SCRIPT": step["with"]["script"], "DRAFT": draft}
+    return workflow["jobs"]["release"]
+
+
+def _step(step_id: str) -> dict:
+    return next(s for s in _release_job()["steps"] if s.get("id") == step_id)
+
+
+# The by-tag endpoint returns published releases only: a draft or a missing release is a 404.
+@pytest.mark.skipif(shutil.which("node") is None, reason="node unavailable")
+@pytest.mark.parametrize(("status", "code"), [("200", 1), ("404", 0), ("500", 1)])
+def test_public_release_blocks_a_rerun_without_a_release_pr(status: str, code: int) -> None:
+    env = {**os.environ, "SCRIPT": _step("origin")["with"]["script"], "STATUS": status}
 
     result = subprocess.run(
         ["node", "-e", _NODE_HARNESS], env=env, capture_output=True, text=True, timeout=600
     )
 
     assert result.returncode == code, result.stdout + result.stderr
+
+
+def test_recovery_requires_every_code_test_job() -> None:
+    expression = _step("release")["env"]["CODE_TESTED"]
+    for job in ("test-python", "test-rust-core", "native-build-smoke"):
+        assert f"needs.{job}.result == 'success'" in expression
+        assert job in _release_job()["needs"]
+    assert "||" not in expression

@@ -1668,6 +1668,7 @@ jobs:
         env:
           RELEASE_PR: ${{ steps.origin.outputs.result }}
           GH_TOKEN: ${{ github.token }}
+          CODE_TESTED: ${{ needs.test-python.result == 'success' && needs.test-rust-core.result == 'success' && needs.native-build-smoke.result == 'success' }}
         run: bash scripts/prepare_release_pr.sh
 
       - name: Mint repository-scoped release PR token

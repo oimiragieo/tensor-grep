@@ -34,9 +34,16 @@ refuse() {
 }
 if [[ "$next" = "$current" ]]; then
     # Recover a stranded version: its release PR merged, but that run did not publish it.
-    remote=$(git ls-remote origin "refs/tags/$tag" | cut -f1)
+    # The peeled ^{} line, listed last, gives the commit of an annotated tag.
+    remote=$(git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}" | tail -n1 | cut -f1)
     # A tag on this very commit means a full rerun: resume instead of reporting nothing to release.
     if [[ "$remote" != "$GITHUB_SHA" ]] && { [[ -n "$remote" ]] || git show-ref --verify --quiet "refs/tags/$tag"; }; then
+        echo 'released=false' >> "$GITHUB_OUTPUT"
+        exit 0
+    fi
+    # A docs or npm push skips these jobs yet passes ci-required; do not publish untested code.
+    if [[ "${CODE_TESTED:-}" != "true" ]]; then
+        echo "::notice::$tag is still stranded until a push that runs the code tests."
         echo 'released=false' >> "$GITHUB_OUTPUT"
         exit 0
     fi
@@ -47,11 +54,11 @@ sha, repo = sys.argv[1], os.environ["GITHUB_REPOSITORY"]
 sys.exit(not any(p["merged_at"] and p["merge_commit_sha"] == sha and (p["head"]["repo"] or {}).get("full_name") == repo
     and p["head"]["ref"] == "automation/release" and p["base"]["ref"] == "main" for p in json.load(sys.stdin)))' "$sha" ||
         refuse "untagged $tag: no merged release PR found for $sha (rerun if the GitHub API failed). To clear, revert that version change in a PR (its run fails once); the next push prepares a new release PR."
-    if [[ -z "$remote" ]]; then
-        status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' "https://pypi.org/pypi/tensor-grep/$current/json")
-        [[ "$status" = 404 ]] ||
-            refuse "untagged $tag: PyPI answered $status, not 404. If 200, it is already published: push $tag on the published commit. Otherwise rerun."
-    fi
+    # Also on a full rerun: rebuilt files must never be mixed with files already uploaded.
+    status=$(curl --silent --show-error --max-time 30 --output /dev/null --write-out '%{http_code}' "https://pypi.org/pypi/tensor-grep/$current/json") ||
+        status="nothing (curl exit $?)"
+    [[ "$status" = 404 ]] ||
+        refuse "$tag: PyPI answered $status, not 404. If 200, files are already uploaded: use Re-run failed jobs on the original run (push a missing $tag on the published commit first). Otherwise rerun this job."
     release
     exit 0
 fi
