@@ -545,6 +545,13 @@ where
     })();
     if let Err(error) = result {
         if !published {
+            // A copied read-only attribute would make Windows refuse the delete below.
+            if let Ok(metadata) = temp_file.metadata() {
+                let mut permissions = metadata.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                permissions.set_readonly(false);
+                let _ = temp_file.set_permissions(permissions);
+            }
             mark_for_delete(&temp_file);
         }
         return Err(AtomicPublishError { published, error });

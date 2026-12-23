@@ -588,7 +588,7 @@ impl AnchoredTarget {
     where
         F: FnOnce(&Path) -> anyhow::Result<()>,
     {
-        self.atomic_write_inner(bytes, before_publish, false, false, false, true, |_| Ok(()))
+        self.atomic_write_inner(bytes, before_publish, false, true, false, true, |_| Ok(()))
             .map_err(|failure| failure.error)
     }
 
