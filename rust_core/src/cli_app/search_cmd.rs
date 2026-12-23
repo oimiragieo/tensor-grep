@@ -696,8 +696,8 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
             line_number: args.line_number && !args.no_line_number,
             ignore_case: args.ignore_case,
             smart_case: args.smart_case,
-            fixed_strings: args.fixed_strings,
-            invert_match: args.invert_match,
+            fixed_strings: args.fixed_strings && !args.no_fixed_strings,
+            invert_match: args.invert_match && !args.no_invert_match,
             count: args.count,
             context: args.context,
             before_context: args.before_context,
@@ -782,8 +782,8 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
                 line_number: args.line_number && !args.no_line_number,
                 ignore_case: args.ignore_case,
                 smart_case: args.smart_case,
-                fixed_strings: args.fixed_strings,
-                invert_match: args.invert_match,
+                fixed_strings: args.fixed_strings && !args.no_fixed_strings,
+                invert_match: args.invert_match && !args.no_invert_match,
                 count: args.count,
                 context: args.context,
                 before_context: args.before_context,
@@ -879,7 +879,9 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
                     matches,
                     incomplete_paths,
                     binary_match_files,
-                    args.count && args.only_matching && !args.invert_match,
+                    args.count
+                        && args.only_matching
+                        && !(args.invert_match && !args.no_invert_match),
                 );
             }
 
@@ -1162,11 +1164,12 @@ pub(crate) fn run_index_query(
         // reuses the same ignore_case path -- including the H1b/H1c full-scan safety nets
         // in index.rs -- for the resolved case. This single chokepoint covers BOTH explicit
         // --index and warm auto-routing (both reach run_index_query).
+        let fixed_strings = args.fixed_strings && !args.no_fixed_strings;
         let ignore_case = args.ignore_case
             || (args.smart_case
-                && smart_case_pattern_is_case_insensitive_for_mode(pattern, args.fixed_strings));
+                && smart_case_pattern_is_case_insensitive_for_mode(pattern, fixed_strings));
         let (results, binary) =
-            index.search_with_binary_matches(pattern, ignore_case, args.fixed_strings)?;
+            index.search_with_binary_matches(pattern, ignore_case, fixed_strings)?;
         for (path, offset) in binary {
             let display = index
                 .display_path(Path::new(request.primary_path()), &path)

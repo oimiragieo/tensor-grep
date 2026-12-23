@@ -87,6 +87,7 @@ pub mod native_search;
 pub mod python_sidecar;
 pub mod regex_hint;
 pub mod rg_passthrough;
+pub mod root_ignore;
 pub mod routing;
 pub mod runtime_paths;
 pub mod safe_write;

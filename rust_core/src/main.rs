@@ -216,16 +216,26 @@ fn main_inner() -> anyhow::Result<()> {
     run_command_cli(parse_command_cli_with_ignore(&raw_args))
 }
 
+pub(crate) fn apply_last_pair_wins(
+    matches: &clap::ArgMatches,
+    pos_id: &str,
+    neg_id: &str,
+    pos: &mut bool,
+    neg: &mut bool,
+) {
+    let resolved = last_flag_wins(matches, pos_id, neg_id, *pos && !*neg);
+    if *pos || *neg {
+        *pos = resolved;
+        *neg = !resolved;
+    }
+}
+
 pub(crate) fn apply_last_column_wins(
     matches: &clap::ArgMatches,
     column: &mut bool,
     no_column: &mut bool,
 ) {
-    let resolved = last_flag_wins(matches, "column", "no_column", *column && !*no_column);
-    if *column || *no_column {
-        *column = resolved;
-        *no_column = !resolved;
-    }
+    apply_last_pair_wins(matches, "column", "no_column", column, no_column);
 }
 
 fn parse_command_cli_with_ignore(args: &[OsString]) -> CommandCli {
@@ -238,6 +248,27 @@ fn parse_command_cli_with_ignore(args: &[OsString]) -> CommandCli {
             apply_last_ignore_wins(sub, &mut s.no_ignore, &mut s.ignore);
             apply_last_hidden_wins(sub, &mut s.hidden, &mut s.no_hidden);
             apply_last_column_wins(sub, &mut s.column, &mut s.no_column);
+            apply_last_pair_wins(
+                sub,
+                "line_number",
+                "no_line_number",
+                &mut s.line_number,
+                &mut s.no_line_number,
+            );
+            apply_last_pair_wins(
+                sub,
+                "fixed_strings",
+                "no_fixed_strings",
+                &mut s.fixed_strings,
+                &mut s.no_fixed_strings,
+            );
+            apply_last_pair_wins(
+                sub,
+                "invert_match",
+                "no_invert_match",
+                &mut s.invert_match,
+                &mut s.no_invert_match,
+            );
         }
     }
     cli

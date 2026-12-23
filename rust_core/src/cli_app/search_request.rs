@@ -219,8 +219,8 @@ pub(crate) fn index_flag_violations(
 
     let SearchArgs {
         ignore_case: _,      // Honor: threaded into TrigramIndex::search.
-        fixed_strings: _,    // Honor: threaded into TrigramIndex::search.
-        no_fixed_strings: _, // PassthroughSafe: restates the `fixed_strings` default (false).
+        fixed_strings: _,    // Honor: threaded as `fixed_strings && !no_fixed_strings`.
+        no_fixed_strings: _, // Honor: see fixed_strings.
         invert_match,
         no_invert_match,
         count: _, // Honor: aggregate len(unique_line_matches).
@@ -633,53 +633,52 @@ pub(crate) fn count_search_corpus_bytes(
         return Ok(total_bytes);
     }
 
-    let mut builder = WalkBuilder::new(&roots[0]);
-    for root in roots.iter().skip(1) {
-        builder.add(root);
-    }
+    for root in &roots {
+        let mut builder = WalkBuilder::new(root);
 
-    if no_ignore {
-        builder.ignore(false);
-        builder.git_ignore(false);
-        builder.git_global(false);
-        builder.git_exclude(false);
-        builder.parents(false);
-    } else {
-        for root in &roots {
-            for ignore_name in [".ignore", ".gitignore", ".rgignore"] {
-                let ignore_path = root.join(ignore_name);
-                if ignore_path.is_file() {
-                    builder.add_ignore(ignore_path);
-                }
+        if no_ignore {
+            builder.ignore(false);
+            builder.git_ignore(false);
+            builder.git_global(false);
+            builder.git_exclude(false);
+            builder.parents(false);
+        } else {
+            tensor_grep_rs::root_ignore::attach_root_ignore_filter(
+                &mut builder,
+                root,
+                no_ignore,
+                false,
+                false,
+                false,
+            );
+        }
+
+        if !globs.is_empty() {
+            let mut overrides = OverrideBuilder::new(
+                std::env::current_dir()
+                    .context("failed to resolve current directory for glob overrides")?,
+            );
+            for glob in globs {
+                overrides
+                    .add(glob)
+                    .with_context(|| format!("failed to add glob override '{glob}'"))?;
             }
+            builder.overrides(
+                overrides
+                    .build()
+                    .context("failed to build glob override matcher")?,
+            );
         }
-    }
 
-    if !globs.is_empty() {
-        let mut overrides = OverrideBuilder::new(
-            std::env::current_dir()
-                .context("failed to resolve current directory for glob overrides")?,
-        );
-        for glob in globs {
-            overrides
-                .add(glob)
-                .with_context(|| format!("failed to add glob override '{glob}'"))?;
-        }
-        builder.overrides(
-            overrides
-                .build()
-                .context("failed to build glob override matcher")?,
-        );
-    }
-
-    for entry in builder.build() {
-        let entry = entry?;
-        if entry
-            .file_type()
-            .map(|kind| kind.is_file())
-            .unwrap_or(false)
-        {
-            total_bytes = total_bytes.saturating_add(entry.metadata()?.len());
+        for entry in builder.build() {
+            let entry = entry?;
+            if entry
+                .file_type()
+                .map(|kind| kind.is_file())
+                .unwrap_or(false)
+            {
+                total_bytes = total_bytes.saturating_add(entry.metadata()?.len());
+            }
         }
     }
 
@@ -826,10 +825,10 @@ pub(crate) fn command_ripgrep_args(
         files: false,
         json: args.json && args.format.as_deref() == Some("rg"),
         ignore_case: args.ignore_case,
-        fixed_strings: args.fixed_strings,
-        no_fixed_strings: false,
-        invert_match: args.invert_match,
-        no_invert_match: false,
+        fixed_strings: args.fixed_strings && !args.no_fixed_strings,
+        no_fixed_strings: args.no_fixed_strings,
+        invert_match: args.invert_match && !args.no_invert_match,
+        no_invert_match: args.no_invert_match,
         count: args.count,
         count_matches: args.count_matches,
         line_number: args.line_number && !args.no_line_number,
@@ -1280,9 +1279,9 @@ pub(crate) fn native_search_config_for_command(
         requested_gpu_device_ids: Vec::new(),
         ignore_case: args.ignore_case,
         smart_case: args.smart_case,
-        fixed_strings: args.fixed_strings,
+        fixed_strings: args.fixed_strings && !args.no_fixed_strings,
         word_boundary: args.word_regexp,
-        invert_match: args.invert_match,
+        invert_match: args.invert_match && !args.no_invert_match,
         before_context: search_before_context(args),
         after_context: search_after_context(args),
         max_count: args.max_count.map(|value| value as u64),

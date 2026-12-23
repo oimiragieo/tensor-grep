@@ -162,149 +162,154 @@ pub(super) fn search_walk_roots_parallel(
     let seen_walk_files: Option<Arc<Mutex<std::collections::HashSet<PathBuf>>>> =
         (roots.len() > 1).then(|| Arc::new(Mutex::new(std::collections::HashSet::new())));
     let config = Arc::new(config.clone());
-    let walker = build_walk_builder(config.as_ref(), roots)?;
+    for root in roots {
+        if should_quit.load(Ordering::Relaxed) {
+            break;
+        }
+        let walker = build_single_root_walk_builder(config.as_ref(), root)?;
 
-    walker.build_parallel().run(|| {
-        let config = Arc::clone(&config);
-        let shared_stats = Arc::clone(&shared_stats);
-        let shared_error = Arc::clone(&shared_error);
-        let should_quit = Arc::clone(&should_quit);
-        let explicit_file_identities = Arc::clone(&explicit_file_identities);
-        let seen_walk_files = seen_walk_files.as_ref().map(Arc::clone);
-        let mut worker = ParallelWalkWorker::new(config, shared_stats);
-        Box::new(move |entry| {
-            if should_quit.load(Ordering::Relaxed) {
-                return WalkState::Quit;
-            }
+        walker.build_parallel().run(|| {
+            let config = Arc::clone(&config);
+            let shared_stats = Arc::clone(&shared_stats);
+            let shared_error = Arc::clone(&shared_error);
+            let should_quit = Arc::clone(&should_quit);
+            let explicit_file_identities = Arc::clone(&explicit_file_identities);
+            let seen_walk_files = seen_walk_files.as_ref().map(Arc::clone);
+            let mut worker = ParallelWalkWorker::new(config, shared_stats);
+            Box::new(move |entry| {
+                if should_quit.load(Ordering::Relaxed) {
+                    return WalkState::Quit;
+                }
 
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(err) => {
-                    // A per-entry walk error (e.g. a permission-denied subdirectory) used to
-                    // abort the ENTIRE parallel walk here, where real `rg` logs one stderr line
-                    // and keeps searching every other file (task #263's third defect --
-                    // confirmed by direct comparison against `rg.exe` 15.1.0: `rg needle .`
-                    // over a tree with one access-denied subdirectory still reports every match
-                    // outside it, plus one `rg: <path>: Access is denied.` stderr line; the old
-                    // abort-on-first-error behavior would have silently returned ZERO matches
-                    // for the exact same tree depending on walk order). Logging and continuing
-                    // matches `rg`'s own `ignore`-crate-backed walker -- the same crate this
-                    // engine uses -- so this is real parity, not a new guess at rg's behavior.
-                    // Task #276 slice B: count it as well as printing it. The stderr line is
-                    // rg-parity (#263) and stays; the COUNT is what lets the --json envelope stop
-                    // claiming a complete result on an incomplete walk. Flows to the aggregate
-                    // via the existing local->shared merge, so no new lock on the hot path.
-                    // `worker` is still the `Result<ParallelWalkWorker>` from
-                    // `ParallelWalkWorker::new` here -- the shadowing `let worker = match
-                    // worker.as_mut()` happens BELOW this arm, so a bare `worker.local_stats`
-                    // is field access on a Result and does not compile. (It did not compile;
-                    // an audit caught it because every Rust CI leg on the commit that
-                    // introduced it was CANCELLED, never green.)
-                    //
-                    // The `Err` arm is deliberately silent: a thread whose matcher failed to
-                    // build owns no worker and therefore no stats channel. It quits on its
-                    // first real entry and the whole search returns Err, so there is no
-                    // "complete" envelope for a lost count to corrupt.
-                    // ALLOW-LIST the count (#282: fail-closed guidance enumerates the SAFE
-                    // cases, never the unsafe ones). `ignore::Error` is NOT only "path was
-                    // unreadable" -- the parallel walker also reports a failure to PARSE an
-                    // ancestor/global gitignore (`Error::Glob` / `WithLineNumber`, surfaced via
-                    // `add_parents`) and `UnrecognizedFileType` / `InvalidDefinition`. Counting
-                    // those would label a COMPLETE walk `result_incomplete` with a
-                    // budget-non-remediable cause: one malformed glob in a user's
-                    // ~/.config/git/ignore would make EVERY `tg search --json` on that machine
-                    // claim it could not finish. A false "incomplete" is worse than the silence
-                    // #276 set out to fix, because it teaches an agent to distrust a true answer.
-                    //
-                    // `is_io()` is the crate's own predicate for "exclusively an I/O error": it
-                    // recurses through WithPath/WithDepth/WithLineNumber, treats a single-element
-                    // Partial as its inner error, and returns FALSE for Glob, UnrecognizedFileType,
-                    // InvalidDefinition and Loop. Loop cannot fire here anyway -- `build_walk_builder`
-                    // never calls `follow_links`.
-                    //
-                    // Non-I/O errors still PRINT (rg-parity, #263); they just do not claim the
-                    // answer is incomplete.
-                    if err.is_io() {
-                        if let Ok(worker) = worker.as_mut() {
-                            worker.local_stats.walk_errors += 1;
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(err) => {
+                        // A per-entry walk error (e.g. a permission-denied subdirectory) used to
+                        // abort the ENTIRE parallel walk here, where real `rg` logs one stderr line
+                        // and keeps searching every other file (task #263's third defect --
+                        // confirmed by direct comparison against `rg.exe` 15.1.0: `rg needle .`
+                        // over a tree with one access-denied subdirectory still reports every match
+                        // outside it, plus one `rg: <path>: Access is denied.` stderr line; the old
+                        // abort-on-first-error behavior would have silently returned ZERO matches
+                        // for the exact same tree depending on walk order). Logging and continuing
+                        // matches `rg`'s own `ignore`-crate-backed walker -- the same crate this
+                        // engine uses -- so this is real parity, not a new guess at rg's behavior.
+                        // Task #276 slice B: count it as well as printing it. The stderr line is
+                        // rg-parity (#263) and stays; the COUNT is what lets the --json envelope stop
+                        // claiming a complete result on an incomplete walk. Flows to the aggregate
+                        // via the existing local->shared merge, so no new lock on the hot path.
+                        // `worker` is still the `Result<ParallelWalkWorker>` from
+                        // `ParallelWalkWorker::new` here -- the shadowing `let worker = match
+                        // worker.as_mut()` happens BELOW this arm, so a bare `worker.local_stats`
+                        // is field access on a Result and does not compile. (It did not compile;
+                        // an audit caught it because every Rust CI leg on the commit that
+                        // introduced it was CANCELLED, never green.)
+                        //
+                        // The `Err` arm is deliberately silent: a thread whose matcher failed to
+                        // build owns no worker and therefore no stats channel. It quits on its
+                        // first real entry and the whole search returns Err, so there is no
+                        // "complete" envelope for a lost count to corrupt.
+                        // ALLOW-LIST the count (#282: fail-closed guidance enumerates the SAFE
+                        // cases, never the unsafe ones). `ignore::Error` is NOT only "path was
+                        // unreadable" -- the parallel walker also reports a failure to PARSE an
+                        // ancestor/global gitignore (`Error::Glob` / `WithLineNumber`, surfaced via
+                        // `add_parents`) and `UnrecognizedFileType` / `InvalidDefinition`. Counting
+                        // those would label a COMPLETE walk `result_incomplete` with a
+                        // budget-non-remediable cause: one malformed glob in a user's
+                        // ~/.config/git/ignore would make EVERY `tg search --json` on that machine
+                        // claim it could not finish. A false "incomplete" is worse than the silence
+                        // #276 set out to fix, because it teaches an agent to distrust a true answer.
+                        //
+                        // `is_io()` is the crate's own predicate for "exclusively an I/O error": it
+                        // recurses through WithPath/WithDepth/WithLineNumber, treats a single-element
+                        // Partial as its inner error, and returns FALSE for Glob, UnrecognizedFileType,
+                        // InvalidDefinition and Loop. Loop cannot fire here anyway -- `build_walk_builder`
+                        // never calls `follow_links`.
+                        //
+                        // Non-I/O errors still PRINT (rg-parity, #263); they just do not claim the
+                        // answer is incomplete.
+                        if err.is_io() {
+                            if let Ok(worker) = worker.as_mut() {
+                                worker.local_stats.walk_errors += 1;
+                            }
+                        }
+                        eprintln!("tg: {err}");
+                        return WalkState::Continue;
+                    }
+                };
+
+                if !entry
+                    .file_type()
+                    .map(|kind| kind.is_file())
+                    .unwrap_or(false)
+                {
+                    return WalkState::Continue;
+                }
+                if is_excluded_explicit_file(entry.path(), &explicit_file_identities) {
+                    return WalkState::Continue;
+                }
+                if let Some(seen_walk_files) = seen_walk_files.as_ref() {
+                    let identity = canonical_search_input_identity(entry.path());
+                    if let Ok(mut guard) = seen_walk_files.lock() {
+                        if !guard.insert(identity) {
+                            return WalkState::Continue;
                         }
                     }
+                }
+
+                let worker = match worker.as_mut() {
+                    Ok(worker) => worker,
+                    Err(err) => {
+                        should_quit.store(true, Ordering::Relaxed);
+                        if let Ok(mut guard) = shared_error.lock() {
+                            if guard.is_none() {
+                                *guard = Some(anyhow!(err.to_string()));
+                            }
+                        }
+                        return WalkState::Quit;
+                    }
+                };
+
+                if let Err(err) = worker.search_path(entry.path()) {
+                    // A closed output pipe (`tg ... | head -1`) is a real reason to stop the whole
+                    // walk -- every remaining file would just hit the same error -- so that case
+                    // still aborts. Any OTHER per-file search error (e.g. the file itself became
+                    // unreadable between being listed and opened) now logs and continues, matching
+                    // `rg`'s own behavior for exactly this case (task #263's third defect; verified
+                    // against `rg.exe` 15.1.0 the same way as the entry-error case above).
+                    // Task 321: an OUTPUT-write failure aborts on exactly the same reasoning as the
+                    // broken pipe beside it -- every remaining file would hit the same dead target,
+                    // so continuing burns the whole walk to produce nothing. `ENOSPC`/`EIO` were
+                    // previously NOT caught here (only `BrokenPipe` was), so they fell through to the
+                    // `walk_errors` counter below and the envelope reported
+                    // `incomplete_reason_class: "unreadable_path"` for a file it had read perfectly.
+                    // Wrong in the direction that matters: it sends the reader to check permissions on
+                    // an input that was fine, and hides that the OUTPUT is the thing that failed.
+                    if search_path_error_is_broken_pipe(&err)
+                        || worker.output_write_failed
+                        || is_native_search_open_failure(&err)
+                    {
+                        should_quit.store(true, Ordering::Relaxed);
+                        if let Ok(mut guard) = shared_error.lock() {
+                            if guard.is_none() {
+                                *guard = Some(err);
+                            }
+                        }
+                        return WalkState::Quit;
+                    }
+                    // Task #276 slice B: same reasoning as the entry-error arm above -- a file we
+                    // could not read is a hole in the answer, and the envelope has to be able to say
+                    // so. Counted here, emitted by slice B2. Reached ONLY for genuine INPUT failures
+                    // now -- the output-write arm above returns before this.
+                    worker.local_stats.walk_errors += 1;
                     eprintln!("tg: {err}");
                     return WalkState::Continue;
                 }
-            };
 
-            if !entry
-                .file_type()
-                .map(|kind| kind.is_file())
-                .unwrap_or(false)
-            {
-                return WalkState::Continue;
-            }
-            if is_excluded_explicit_file(entry.path(), &explicit_file_identities) {
-                return WalkState::Continue;
-            }
-            if let Some(seen_walk_files) = seen_walk_files.as_ref() {
-                let identity = canonical_search_input_identity(entry.path());
-                if let Ok(mut guard) = seen_walk_files.lock() {
-                    if !guard.insert(identity) {
-                        return WalkState::Continue;
-                    }
-                }
-            }
-
-            let worker = match worker.as_mut() {
-                Ok(worker) => worker,
-                Err(err) => {
-                    should_quit.store(true, Ordering::Relaxed);
-                    if let Ok(mut guard) = shared_error.lock() {
-                        if guard.is_none() {
-                            *guard = Some(anyhow!(err.to_string()));
-                        }
-                    }
-                    return WalkState::Quit;
-                }
-            };
-
-            if let Err(err) = worker.search_path(entry.path()) {
-                // A closed output pipe (`tg ... | head -1`) is a real reason to stop the whole
-                // walk -- every remaining file would just hit the same error -- so that case
-                // still aborts. Any OTHER per-file search error (e.g. the file itself became
-                // unreadable between being listed and opened) now logs and continues, matching
-                // `rg`'s own behavior for exactly this case (task #263's third defect; verified
-                // against `rg.exe` 15.1.0 the same way as the entry-error case above).
-                // Task 321: an OUTPUT-write failure aborts on exactly the same reasoning as the
-                // broken pipe beside it -- every remaining file would hit the same dead target,
-                // so continuing burns the whole walk to produce nothing. `ENOSPC`/`EIO` were
-                // previously NOT caught here (only `BrokenPipe` was), so they fell through to the
-                // `walk_errors` counter below and the envelope reported
-                // `incomplete_reason_class: "unreadable_path"` for a file it had read perfectly.
-                // Wrong in the direction that matters: it sends the reader to check permissions on
-                // an input that was fine, and hides that the OUTPUT is the thing that failed.
-                if search_path_error_is_broken_pipe(&err)
-                    || worker.output_write_failed
-                    || is_native_search_open_failure(&err)
-                {
-                    should_quit.store(true, Ordering::Relaxed);
-                    if let Ok(mut guard) = shared_error.lock() {
-                        if guard.is_none() {
-                            *guard = Some(err);
-                        }
-                    }
-                    return WalkState::Quit;
-                }
-                // Task #276 slice B: same reasoning as the entry-error arm above -- a file we
-                // could not read is a hole in the answer, and the envelope has to be able to say
-                // so. Counted here, emitted by slice B2. Reached ONLY for genuine INPUT failures
-                // now -- the output-write arm above returns before this.
-                worker.local_stats.walk_errors += 1;
-                eprintln!("tg: {err}");
-                return WalkState::Continue;
-            }
-
-            WalkState::Continue
-        })
-    });
+                WalkState::Continue
+            })
+        });
+    }
 
     if let Some(err) = shared_error
         .lock()
@@ -819,77 +824,75 @@ pub(super) fn collect_walked_files_excluding(
     if let Some(refusal) = check_native_implicit_walk_ceiling(config, roots) {
         return Err(anyhow!(refusal));
     }
-    let builder = build_walk_builder(config, roots)?;
     let walked_files = Arc::new(Mutex::new(Vec::new()));
     let shared_files = Arc::clone(&walked_files);
     let explicit_file_identities = Arc::new(explicit_file_identities.clone());
-    // Task 276 slice B3. AtomicUsize rather than a Mutex<usize>: this is a pure counter on the
-    // hot walker, incremented under contention by every worker thread. Relaxed ordering is
-    // sufficient -- no other memory is published through it, and the value is only read after
-    // `run()` has joined every worker, which is itself the synchronisation point.
     let walk_errors = Arc::new(AtomicUsize::new(0));
     let shared_walk_errors = Arc::clone(&walk_errors);
-    builder.build_parallel().run(|| {
-        let shared_files = Arc::clone(&shared_files);
-        let shared_walk_errors = Arc::clone(&shared_walk_errors);
-        let explicit_file_identities = Arc::clone(&explicit_file_identities);
-        Box::new(move |entry| {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(err) => {
-                    // Report the per-entry walk error, exactly as the streaming walker in
-                    // `search_walk_roots_parallel` already does (task #263). This collector
-                    // used to drop the Err arm on the floor with NO output at all, so a
-                    // permission-denied subtree vanished from the file list COMPLETELY
-                    // silently -- strictly worse than the streaming path, which at least
-                    // prints one line. Real `rg` prints one stderr line per unreadable path
-                    // and keeps walking every readable file; both tg walkers now match that.
-                    //
-                    // NOTE (task 280 -> 276 slice A -> 276 slice B3/task 315, CLOSED here).
-                    // Printing is only half the contract: `rg` also exits 2 on an unreadable path
-                    // while still emitting its matches, and the JSON envelope carries
-                    // `result_incomplete` + `incomplete_reason_class` the way the Python routes
-                    // have since 276 slice 1 (c0c3404). The rest of that chain lives at:
-                    //     :91                     `walk_errors: usize` on SearchStats
-                    //     :2436-2438              the envelope emits result_incomplete /
-                    //                             incomplete_reason_class / incomplete_paths_count
-                    //     main.rs:8388            exit(2) when walk_errors > 0
-                    // Do NOT re-derive any of those as missing; earlier revisions of this comment
-                    // said they were, and that sent readers off to rebuild what already shipped.
-                    //
-                    // What WAS missing until slice B3 is the link below: `collect_walked_files`
-                    // returned a bare Vec<PathBuf>, so it owned no channel back to its caller and
-                    // the count died at this `eprintln!` -- unlike `search_walk_roots_parallel`,
-                    // whose worker owns `local_stats` and increments directly (:1330). It now
-                    // returns `WalkedFiles`, and `run_native_search` folds the count into `stats`.
-                    //
-                    // Same `is_io()` gate as the streaming walker (:1328), for the same reason
-                    // recorded there: `ignore::Error` also covers a malformed ancestor/global
-                    // gitignore, and counting those would label a COMPLETE walk incomplete with a
-                    // budget-non-remediable cause. Non-I/O errors still PRINT; they just do not
-                    // claim the answer is partial.
-                    if err.is_io() {
-                        shared_walk_errors.fetch_add(1, Ordering::Relaxed);
+    for root in roots {
+        let builder = build_single_root_walk_builder(config, root)?;
+        builder.build_parallel().run(|| {
+            let shared_files = Arc::clone(&shared_files);
+            let shared_walk_errors = Arc::clone(&shared_walk_errors);
+            let explicit_file_identities = Arc::clone(&explicit_file_identities);
+            Box::new(move |entry| {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(err) => {
+                        // Report the per-entry walk error, exactly as the streaming walker in
+                        // `search_walk_roots_parallel` already does (task #263). This collector
+                        // used to drop the Err arm on the floor with NO output at all, so a
+                        // permission-denied subtree vanished from the file list COMPLETELY
+                        // silently -- strictly worse than the streaming path, which at least
+                        // prints one line. Real `rg` prints one stderr line per unreadable path
+                        // and keeps walking every readable file; both tg walkers now match that.
+                        //
+                        // NOTE (task 280 -> 276 slice A -> 276 slice B3/task 315, CLOSED here).
+                        // Printing is only half the contract: `rg` also exits 2 on an unreadable path
+                        // while still emitting its matches, and the JSON envelope carries
+                        // `result_incomplete` + `incomplete_reason_class` the way the Python routes
+                        // have since 276 slice 1 (c0c3404). The rest of that chain lives at:
+                        //     :91                     `walk_errors: usize` on SearchStats
+                        //     :2436-2438              the envelope emits result_incomplete /
+                        //                             incomplete_reason_class / incomplete_paths_count
+                        //     main.rs:8388            exit(2) when walk_errors > 0
+                        // Do NOT re-derive any of those as missing; earlier revisions of this comment
+                        // said they were, and that sent readers off to rebuild what already shipped.
+                        //
+                        // What WAS missing until slice B3 is the link below: `collect_walked_files`
+                        // returned a bare Vec<PathBuf>, so it owned no channel back to its caller and
+                        // the count died at this `eprintln!` -- unlike `search_walk_roots_parallel`,
+                        // whose worker owns `local_stats` and increments directly (:1330). It now
+                        // returns `WalkedFiles`, and `run_native_search` folds the count into `stats`.
+                        //
+                        // Same `is_io()` gate as the streaming walker (:1328), for the same reason
+                        // recorded there: `ignore::Error` also covers a malformed ancestor/global
+                        // gitignore, and counting those would label a COMPLETE walk incomplete with a
+                        // budget-non-remediable cause. Non-I/O errors still PRINT; they just do not
+                        // claim the answer is partial.
+                        if err.is_io() {
+                            shared_walk_errors.fetch_add(1, Ordering::Relaxed);
+                        }
+                        eprintln!("tg: {err}");
+                        return WalkState::Continue;
                     }
-                    eprintln!("tg: {err}");
-                    return WalkState::Continue;
+                };
+                if entry
+                    .file_type()
+                    .map(|kind| kind.is_file())
+                    .unwrap_or(false)
+                {
+                    if is_excluded_explicit_file(entry.path(), &explicit_file_identities) {
+                        return WalkState::Continue;
+                    }
+                    if let Ok(mut guard) = shared_files.lock() {
+                        guard.push(entry.path().to_path_buf());
+                    }
                 }
-            };
-            if entry
-                .file_type()
-                .map(|kind| kind.is_file())
-                .unwrap_or(false)
-            {
-                if is_excluded_explicit_file(entry.path(), &explicit_file_identities) {
-                    return WalkState::Continue;
-                }
-                if let Ok(mut guard) = shared_files.lock() {
-                    guard.push(entry.path().to_path_buf());
-                }
-            }
-            WalkState::Continue
-        })
-    });
+                WalkState::Continue
+            })
+        });
+    }
 
     let mut walked_files = walked_files
         .lock()
@@ -908,15 +911,11 @@ pub(super) fn collect_walked_files_excluding(
     })
 }
 
-pub(super) fn build_walk_builder(
+pub(super) fn build_single_root_walk_builder(
     config: &NativeSearchConfig,
-    roots: &[PathBuf],
+    root: &Path,
 ) -> Result<WalkBuilder> {
-    let first_root = roots[0].clone();
-    let mut builder = WalkBuilder::new(&first_root);
-    for root in roots.iter().skip(1) {
-        builder.add(root);
-    }
+    let mut builder = WalkBuilder::new(root);
     builder.hidden(!config.hidden);
     builder.max_depth(config.max_depth);
     builder.threads(0);
@@ -928,49 +927,19 @@ pub(super) fn build_walk_builder(
         builder.git_exclude(false);
         builder.parents(false);
     } else {
-        // Task #267 BLOCKING-1 (independent gate on the first cut of this fix): the `add_ignore`
-        // trio below exists SOLELY to compensate for the `ignore` crate's own `require_git(true)`
-        // default OUTSIDE a git repository (see `index.rs`'s identical `collect_file_entries`
-        // comment) -- INSIDE a git repo, `WalkBuilder`'s own git machinery
-        // (`git_ignore`/`git_global`/`git_exclude`, all `true` by default) already applies
-        // `.gitignore` natively, so the per-filename `.gitignore` skip immediately below this
-        // comment is a NO-OP there: nothing ever called `add_ignore(".gitignore")` to skip in the
-        // first place. The first cut of this fix only touched that no-op half and left the
-        // walker's own git knobs untouched, so `--no-ignore-vcs` kept doing nothing inside a git
-        // repo (execution-verified on the byte-identical walker: a root `.gitignore` + a child
-        // dir with no ignore files of its own still excluded the git-ignored file under
-        // `--json --no-ignore-vcs`, because the native git path -- not `add_ignore` -- was the
-        // one honoring it). Flipping these three knobs is the actual fix for that path; it must
-        // NOT also flip `parents(false)` -- unlike blanket `--no-ignore`, `--no-ignore-vcs` is
-        // scoped to VCS-sourced ignore files only, and `.ignore`/`.rgignore` parent-directory
-        // ascent must keep working. `git_exclude(false)` is also required for
-        // `.git/info/exclude`, which real `rg --no-ignore-vcs` re-includes too (verified live)
-        // and which is a VCS-scoped ignore source distinct from `.gitignore` proper.
         if config.no_ignore_vcs {
             builder.git_ignore(false);
             builder.git_global(false);
             builder.git_exclude(false);
         }
-        for root in roots {
-            for ignore_name in [".ignore", ".gitignore", ".rgignore"] {
-                // Mirrors `rg_passthrough::root_ignore_file_args`'s per-filename `no_ignore_vcs`
-                // scope for the NON-git-repo case. NOT rg-parity: real rg deliberately never
-                // honors a root `.gitignore` outside a git repo at all (that's `--no-require-git`
-                // territory, rejected on purpose -- see `rg_passthrough.rs::root_ignore_file_args`'s
-                // own doc comment); this `add_ignore` trio is tg's own deliberate DIVERGENCE from
-                // that rg behavior (#127), not compensation for a gap in rg itself. `.gitignore`
-                // is the only VCS-sourced filename in this trio, so it alone is skipped here when
-                // `no_ignore_vcs` is set; `.ignore`/`.rgignore` stay honored exactly like the
-                // rg-passthrough engine, both inside and outside a git repo.
-                if ignore_name == ".gitignore" && config.no_ignore_vcs {
-                    continue;
-                }
-                let ignore_path = root.join(ignore_name);
-                if std::fs::symlink_metadata(&ignore_path).is_ok_and(|meta| meta.is_file()) {
-                    builder.add_ignore(ignore_path);
-                }
-            }
-        }
+        crate::root_ignore::attach_root_ignore_filter(
+            &mut builder,
+            root,
+            config.no_ignore,
+            config.no_ignore_vcs,
+            false,
+            false,
+        );
     }
 
     if !config.glob.is_empty() {

@@ -11,7 +11,7 @@ pub(super) fn empty_rule_ids(root_dir: &Path, data: &ProjectDataV6) -> Result<Ha
         let Ok(mut payload) = serde_yaml::from_str::<serde_yaml::Value>(&content) else {
             continue;
         };
-        if payload.apply_merge().is_err() {
+        if super::apply_yaml_merges_deep(&mut payload, super::YAML_MERGE_MAX_DEPTH).is_err() {
             continue;
         }
         let items = payload
