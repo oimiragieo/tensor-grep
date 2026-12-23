@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import math
 import os
 import platform
 import tempfile
@@ -63,28 +64,32 @@ def _read_verified(path: Path, sha256: str, size: int) -> bytes:
     return data
 
 
+def _check_deadline(deadline_monotonic: float | None) -> None:
+    if deadline_monotonic is not None and (
+        math.isnan(deadline_monotonic) or time.monotonic() >= deadline_monotonic
+    ):
+        raise BackendExecutionError(
+            "cross-encoder shared deadline exceeded during asset validation"
+        )
+
+
 def scorer_assets(
     root: Path, *, deadline_monotonic: float | None = None
 ) -> tuple[Path, Path, Path]:
     """Resolve installed assets and classify missing files without reading their contents."""
+    _check_deadline(deadline_monotonic)
     if not root.is_dir():
         raise CrossEncoderUnavailable("assets not installed")
     manifest = runtime_manifest()
     for name in {**MODEL_FILES, **manifest["libraries"]}:
-        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
-            raise BackendExecutionError(
-                "cross-encoder shared deadline exceeded during asset validation"
-            )
+        _check_deadline(deadline_monotonic)
         try:
             (root / name).stat()
         except FileNotFoundError as exc:
             raise CrossEncoderUnavailable(f"missing asset {name}") from exc
         except OSError as exc:
             raise BackendExecutionError(f"cannot inspect cross-encoder asset: {exc}") from exc
-    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
-        raise BackendExecutionError(
-            "cross-encoder shared deadline exceeded during asset validation"
-        )
+    _check_deadline(deadline_monotonic)
     runtime = next(name for name in manifest["libraries"] if "providers_shared" not in name)
     return root / "model.onnx", root / "tokenizer.json", root / runtime
 
@@ -93,19 +98,14 @@ def verified_assets(
     root: Path, *, deadline_monotonic: float | None = None
 ) -> tuple[Path, Path, Path]:
     """Validate every file against hard-coded pins, including the executable library."""
+    _check_deadline(deadline_monotonic)
     if not root.is_dir():
         raise CrossEncoderUnavailable("assets not installed")
     manifest = runtime_manifest()
     for name, (digest, size) in {**MODEL_FILES, **manifest["libraries"]}.items():
-        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
-            raise BackendExecutionError(
-                "cross-encoder shared deadline exceeded during asset validation"
-            )
+        _check_deadline(deadline_monotonic)
         _read_verified(root / name, digest, size)
-    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
-        raise BackendExecutionError(
-            "cross-encoder shared deadline exceeded during asset validation"
-        )
+    _check_deadline(deadline_monotonic)
     runtime = next(name for name in manifest["libraries"] if "providers_shared" not in name)
     return root / "model.onnx", root / "tokenizer.json", root / runtime
 

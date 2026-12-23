@@ -64,9 +64,9 @@ def validate_scoped_paths(
     error_cls: type[Exception] = ValueError,
 ) -> list[str] | None:
     """Validate optional ``scoped_paths`` metadata as ``None`` or ``list[str]``."""
-    raw_scoped_paths = metadata.get("scoped_paths")
-    if raw_scoped_paths is None:
+    if "scoped_paths" not in metadata:
         return None
+    raw_scoped_paths = metadata["scoped_paths"]
     if isinstance(raw_scoped_paths, list) and all(
         isinstance(item, str) for item in raw_scoped_paths
     ):
