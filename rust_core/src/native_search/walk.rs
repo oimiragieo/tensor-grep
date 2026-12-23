@@ -68,14 +68,24 @@ pub(super) fn split_search_inputs(config: &NativeSearchConfig) -> Result<SearchI
             crate::search_file_open::NativeSearchOpenFailure(path.to_path_buf())
         })?;
         let canonical_key = canonical_search_input_identity(&selected_root);
+        let push_root = |raw: PathBuf| -> PathBuf {
+            #[cfg(windows)]
+            {
+                let cleaned = PathBuf::from(crate::clean_windows_extended_path(&raw));
+                if cleaned != raw && fs::canonicalize(&cleaned).ok().as_ref() == Some(&raw) {
+                    return cleaned;
+                }
+            }
+            raw
+        };
         if selected_meta.is_file() {
             if seen_files.insert(canonical_key) {
-                inputs.files.push(selected_root);
+                inputs.files.push(push_root(selected_root));
             }
         } else {
             crate::search_file_open::verify_directory_ancestry_nofollow(&selected_root)?;
             if seen_roots.insert(canonical_key) {
-                inputs.roots.push(selected_root);
+                inputs.roots.push(push_root(selected_root));
             }
         }
     }

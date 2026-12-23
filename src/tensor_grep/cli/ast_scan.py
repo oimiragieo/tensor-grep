@@ -512,7 +512,7 @@ def _apply_ruleset_baseline(
         current_fingerprints = set(matched_fingerprints)
         for finding in findings:
             if cast(int, finding["matches"]) <= 0:
-                finding["status"] = "clear"
+                finding["status"] = "incomplete" if payload.get("partial") else "clear"
                 continue
             finding["status"] = (
                 "existing" if cast(str, finding["fingerprint"]) in baseline_fingerprints else "new"
@@ -529,7 +529,7 @@ def _apply_ruleset_baseline(
     else:
         for finding in findings:
             if cast(int, finding["matches"]) <= 0:
-                finding["status"] = "clear"
+                finding["status"] = "incomplete" if payload.get("partial") else "clear"
             else:
                 finding["status"] = "new"
     if write_baseline_path is not None:
@@ -1429,6 +1429,12 @@ def _run_ast_scan_payload(
             payload["remediation"] = (
                 f"{payload['remediation']} Additionally, {prior_discovery_warning}"
             )
+    if (proj_inc := project_cfg.get("scanner_incompleteness")) is not None:
+        from tensor_grep.cli.incompleteness import apply_scanner_incompleteness_tuple
+
+        apply_scanner_incompleteness_tuple(
+            scan_result, payload, proj_inc, project_cfg.get("scanner_unreadable_paths")
+        )
     _stamp_ast_scan_incompleteness(payload, scan_result)
     from tensor_grep.cli.ast_taint import attach_taint_findings_to_scan_payload
 

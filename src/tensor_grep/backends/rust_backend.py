@@ -38,6 +38,7 @@ def _is_invalid_regex_error(exc: Exception) -> bool:
     return (
         "regex parse error" in message
         or "error parsing regex" in message
+        or "error compiling pattern" in message
         or "invalid regex" in message
     )
 
@@ -45,11 +46,15 @@ def _is_invalid_regex_error(exc: Exception) -> bool:
 _MAX_BINARY_MATCH_BYTES = 64 * 1024 * 1024
 
 
-def _read_bounded_binary_bytes(file_path: str) -> bytes:
+def _read_bounded_binary_bytes(file_path: str, *, follow_symlinks: bool = False) -> bytes:
     from tensor_grep.backends.cpu_backend import _open_search_file
 
     try:
-        with _open_search_file(Path(file_path)) as handle:
+        with (
+            _open_search_file(Path(file_path), follow_symlinks=True)
+            if follow_symlinks
+            else _open_search_file(Path(file_path))
+        ) as handle:
             raw_bytes = handle.read(_MAX_BINARY_MATCH_BYTES + 1)
     except OSError as exc:
         raise BackendExecutionError(
@@ -62,12 +67,22 @@ def _read_bounded_binary_bytes(file_path: str) -> bytes:
     return raw_bytes
 
 
-def _first_nul_offset(path: str, *, chunk_size: int = 65536, max_bytes: int | None = None) -> int:
+def _first_nul_offset(
+    path: str,
+    *,
+    chunk_size: int = 65536,
+    max_bytes: int | None = None,
+    follow_symlinks: bool = False,
+) -> int:
     """Offset of the first NUL byte, scanning in bounded chunks (-1 when none)."""
     from tensor_grep.backends.cpu_backend import _open_search_file
 
     offset = 0
-    with _open_search_file(Path(path)) as handle:
+    with (
+        _open_search_file(Path(path), follow_symlinks=True)
+        if follow_symlinks
+        else _open_search_file(Path(path))
+    ) as handle:
         while max_bytes is None or offset < max_bytes:
             chunk = handle.read(chunk_size)
             if not chunk:
@@ -79,14 +94,22 @@ def _first_nul_offset(path: str, *, chunk_size: int = 65536, max_bytes: int | No
     return -1
 
 
-def _file_contains_literal(path: str, needle: bytes, *, chunk_size: int = 65536) -> bool:
+def _file_contains_literal(
+    path: str,
+    needle: bytes,
+    *,
+    chunk_size: int = 65536,
+    follow_symlinks: bool = False,
+) -> bool:
     """Bounded-memory exact byte search; carries len(needle)-1 bytes across chunk boundaries."""
     from tensor_grep.backends.cpu_backend import _open_search_file
 
     keep = max(len(needle) - 1, 0)
     tail = b""
-    with _open_search_file(
-        Path(path)
+    with (
+        _open_search_file(Path(path), follow_symlinks=True)
+        if follow_symlinks
+        else _open_search_file(Path(path))
     ) as handle:  # open FIRST: an empty needle must not hide an OSError
         if not needle:
             return True
@@ -168,10 +191,34 @@ def _passthrough_unsupported_flag_reason(config: SearchConfig) -> str | None:
         (config.max_columns is not None, "--max-columns (-M)"),
         (bool(config.trim), "--trim"),
         (bool(config.no_filename), "--no-filename (-I)"),
+        (bool(config.with_filename), "--with-filename (-H)"),
         (bool(config.no_column), "--no-column"),
         (bool(config.include_zero or config.no_include_zero), "--include-zero"),
         (bool(config.messages or config.ignore_messages), "--messages / --ignore-messages"),
         (bool(config.stats or config.no_stats), "--stats / --no-stats"),
+        (bool(config.quiet), "--quiet (-q)"),
+        (bool(config.search_zip), "--search-zip (-z)"),
+        (bool(config.no_mmap) or config.mmap is False, "--no-mmap"),
+        (bool(config.colors), "--colors"),
+        (config.context_separator != "--", "--context-separator"),
+        (bool(config.no_context_separator), "--no-context-separator"),
+        (config.field_context_separator != "-", "--field-context-separator"),
+        (config.field_match_separator != ":", "--field-match-separator"),
+        (not config.heading, "--no-heading"),
+        (bool(config.pretty), "--pretty (-p)"),
+        (bool(config.debug), "--debug"),
+        (bool(config.trace), "--trace"),
+        (bool(config.no_ignore_messages), "--no-ignore-messages"),
+        (bool(config.no_byte_offset), "--no-byte-offset"),
+        (bool(config.max_columns_preview), "--max-columns-preview"),
+        (bool(config.no_max_columns_preview), "--no-max-columns-preview"),
+        (bool(config.line_buffered), "--line-buffered"),
+        (bool(config.no_line_buffered), "--no-line-buffered"),
+        (bool(config.block_buffered), "--block-buffered"),
+        (bool(config.no_block_buffered), "--no-block-buffered"),
+        (config.hyperlink_format is not None, "--hyperlink-format"),
+        (config.hostname_bin is not None, "--hostname-bin"),
+        (bool(config.case_sensitive and not config.no_config), "--case-sensitive (-s)"),
     )
     for active, label in checks:
         if active:
@@ -343,40 +390,57 @@ class RustCoreBackend(ComputeBackend):
         }
         return amount * multiplier_by_suffix[suffix]
 
-    def _file_exceeds_max_filesize(self, file_path: str, max_filesize: str) -> bool:
+    def _file_exceeds_max_filesize(
+        self, file_path: str, max_filesize: str, *, follow_symlinks: bool = False
+    ) -> bool:
         limit_bytes = self._parse_max_filesize_bytes(max_filesize)
         if limit_bytes is None:
             return False
-        path = Path(file_path)
-        if not path.is_file():
-            return False
         try:
-            return path.stat().st_size > limit_bytes
+            st = os.stat(file_path) if follow_symlinks else os.lstat(file_path)
         except OSError:
             return False
+        if not follow_symlinks and (
+            stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400)
+        ):
+            return False
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= limit_bytes:
+            return False
+        if not follow_symlinks:
+            from tensor_grep.backends.cpu_backend import _verify_no_link_ancestry
+
+            try:
+                _verify_no_link_ancestry(Path(file_path))
+            except BackendExecutionError:
+                return False
+        return True
 
     @staticmethod
     def _should_search_binary_as_text(config: SearchConfig | None) -> bool:
         return bool(config and (config.text or config.binary))
 
     @staticmethod
-    def _is_binary_file(file_path: str) -> bool:
+    def _is_binary_file(file_path: str, *, follow_symlinks: bool = False) -> bool:
         from tensor_grep.backends.cpu_backend import _open_search_file
 
         try:
-            lstat_res = os.lstat(file_path)
+            lstat_res = os.stat(file_path) if follow_symlinks else os.lstat(file_path)
         except FileNotFoundError:
             return False
         except OSError as exc:
             raise BackendExecutionError(
                 f"cannot read {file_path!r} to check for binary content: {exc}"
             ) from exc
-        if stat.S_ISDIR(lstat_res.st_mode) and not (
-            getattr(lstat_res, "st_file_attributes", 0) & 0x400
+        if stat.S_ISDIR(lstat_res.st_mode) and (
+            follow_symlinks or not (getattr(lstat_res, "st_file_attributes", 0) & 0x400)
         ):
             return False
         try:
-            with _open_search_file(Path(file_path)) as handle:
+            with (
+                _open_search_file(Path(file_path), follow_symlinks=True)
+                if follow_symlinks
+                else _open_search_file(Path(file_path))
+            ) as handle:
                 return b"\0" in handle.read(8192)
         except OSError as exc:
             raise BackendExecutionError(
@@ -384,9 +448,13 @@ class RustCoreBackend(ComputeBackend):
             ) from exc
 
     @staticmethod
-    def _binary_notice_text(file_path: str) -> str:
+    def _binary_notice_text(file_path: str, *, follow_symlinks: bool = False) -> str:
         try:
-            offset = _first_nul_offset(file_path)
+            offset = (
+                _first_nul_offset(file_path, follow_symlinks=True)
+                if follow_symlinks
+                else _first_nul_offset(file_path)
+            )
         except OSError as exc:
             raise BackendExecutionError(
                 f"cannot read {file_path!r} to locate binary NUL offset: {exc}"
@@ -411,6 +479,7 @@ class RustCoreBackend(ComputeBackend):
             run_subprocess,
         )
 
+        follow_symlinks = bool(config and getattr(config, "follow", False))
         # ONE source of truth for pattern semantics (case / fixed / engine / -w / -x): the very
         # code RipgrepBackend._build_cmd uses. Validates --engine first (raises on a bogus
         # value) before ANY path, including the rg-free literal shortcut.
@@ -423,8 +492,11 @@ class RustCoreBackend(ComputeBackend):
             # An exact case-sensitive literal has no regex semantics and no ReDoS surface:
             # keep the rg-free bounded path (chunks with overlap).
             try:
-                return _file_contains_literal(
-                    file_path, pattern.encode("utf-8", errors="surrogateescape")
+                needle = pattern.encode("utf-8", errors="surrogateescape")
+                return (
+                    _file_contains_literal(file_path, needle, follow_symlinks=True)
+                    if follow_symlinks
+                    else _file_contains_literal(file_path, needle)
                 )
             except OSError as exc:
                 # fail closed: an unreadable file is not a "no match"
@@ -456,7 +528,11 @@ class RustCoreBackend(ComputeBackend):
                 raise BackendExecutionError(
                     f"cannot evaluate binary-file match flags {unsupported} without ripgrep"
                 )
-            haystack = _read_bounded_binary_bytes(file_path)
+            haystack = (
+                _read_bounded_binary_bytes(file_path, follow_symlinks=True)
+                if follow_symlinks
+                else _read_bounded_binary_bytes(file_path)
+            )
             ignore_case = effective_ignore_case(config, pattern)
             try:
                 return (
@@ -471,7 +547,11 @@ class RustCoreBackend(ComputeBackend):
                 )
             except re.error as exc:
                 raise InvalidRegexError(f"invalid regex pattern: {exc}") from exc
-        raw_bytes = _read_bounded_binary_bytes(file_path)
+        raw_bytes = (
+            _read_bounded_binary_bytes(file_path, follow_symlinks=True)
+            if follow_symlinks
+            else _read_bounded_binary_bytes(file_path)
+        )
         cmd = [str(rg), "-a", "-q", "--no-config", *flags]
         cmd += ["-e", pattern, "-"]
         proc = run_subprocess(
@@ -572,7 +652,7 @@ class RustCoreBackend(ComputeBackend):
             )
 
         if max_filesize is not None and self._file_exceeds_max_filesize(
-            str(file_path), max_filesize
+            str(file_path), max_filesize, follow_symlinks=follow_symlinks
         ):
             return SearchResult(
                 matches=[],
@@ -584,7 +664,9 @@ class RustCoreBackend(ComputeBackend):
                 routing_worker_count=1,
             )
 
-        if not self._should_search_binary_as_text(config) and self._is_binary_file(str(file_path)):
+        if not self._should_search_binary_as_text(config) and self._is_binary_file(
+            str(file_path), follow_symlinks=follow_symlinks
+        ):
             if non_pcre2_unsupported is not None:
                 return _delegate_to_ripgrep(
                     str(file_path),
@@ -610,7 +692,11 @@ class RustCoreBackend(ComputeBackend):
                 matches.append(
                     MatchLine(
                         line_number=1,
-                        text=self._binary_notice_text(str(file_path)),
+                        text=(
+                            self._binary_notice_text(str(file_path), follow_symlinks=True)
+                            if follow_symlinks
+                            else self._binary_notice_text(str(file_path))
+                        ),
                         file=str(file_path),
                         meta_variables={"binary_notice": True},
                     )
@@ -654,6 +740,18 @@ class RustCoreBackend(ComputeBackend):
                         "(unavailable or unsupported); refusing fallback."
                     )
                 if max_filesize is not None:
+                    if (
+                        not _requires_captured_search(config)
+                        and passthrough_unsupported
+                        == "passthrough-unsupported flag --with-filename (-H)"
+                        and native_unsupported is None
+                    ):
+                        # Preserve directory-loop CPU fallback when rg is absent;
+                        # _file_exceeds_max_filesize already ran above.
+                        raise BackendExecutionError(
+                            "--max-filesize search with --with-filename could not run through "
+                            "RipgrepBackend (unavailable); falling back to CPU backend."
+                        )
                     raise PassthroughExecutionError(
                         "--max-filesize search could not run through RipgrepBackend "
                         "(unavailable); refusing unchecked fallback."

@@ -366,6 +366,13 @@ def tg_agent_capsule(
                 query=query,
                 path=path,
             )
+        if not is_positive_finite_deadline(gpu_timeout_s):
+            return _agent_capsule_error(
+                "gpu_timeout_s must be a positive number of seconds.",
+                code="invalid_input",
+                query=query,
+                path=path,
+            )
 
         try:
             from tensor_grep.cli.agent_capsule import build_agent_capsule
