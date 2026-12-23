@@ -458,4 +458,12 @@ fn c18_f01_chained_yaml_merge_keys_expand_and_fail_closed() {
     let mut deep: serde_yaml::Value =
         serde_yaml::from_str("base: &b\n  x: 1\nout:\n  <<: *b\n").unwrap();
     assert!(apply_yaml_merges_deep(&mut deep, 1).is_err());
+
+    let mut over_budget = serde_yaml::Value::Sequence(vec![serde_yaml::Value::Null; 100_001]);
+    let err = apply_yaml_merges_deep(&mut over_budget, YAML_MERGE_MAX_DEPTH)
+        .expect_err("node budget overflow must fail closed");
+    assert!(
+        err.to_string().contains("node limit"),
+        "unexpected error: {err}"
+    );
 }
