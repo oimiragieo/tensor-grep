@@ -164,8 +164,13 @@ def test_m04_configured_timeout_seconds_ignores_nan_inf_and_non_positive(
     "bad_timeout", [float("nan"), float("inf"), float("-inf"), 0.0, -1.0, True, False]
 )
 def test_m04_explicit_lsp_timeouts_reject_non_finite_or_non_positive(
-    tmp_path: Path, bad_timeout: float
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_timeout: float
 ) -> None:
+    monkeypatch.setattr(
+        lsp_external_provider,
+        "_call_provider_command",
+        lambda *_a, **_kw: ["fake-pyright", "--stdio"],
+    )
     with pytest.raises(ValueError):
         lsp_external_provider.ExternalLSPClient(
             language="python",
@@ -203,7 +208,14 @@ def test_m04_explicit_lsp_timeouts_reject_non_finite_or_non_positive(
 # ---------------------------------------------------------------------------
 
 
-def test_m05_concurrent_did_change_serializes_version_and_wire_write(tmp_path: Path) -> None:
+def test_m05_concurrent_did_change_serializes_version_and_wire_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        lsp_external_provider,
+        "_call_provider_command",
+        lambda *_a, **_kw: ["fake-pyright", "--stdio"],
+    )
     client = lsp_external_provider.ExternalLSPClient(
         language="python",
         workspace_root=tmp_path,
@@ -254,6 +266,11 @@ def test_m05_concurrent_did_change_serializes_version_and_wire_write(tmp_path: P
 def test_m05_concurrent_stop_and_ensure_document_does_not_raise_stop_iteration(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(
+        lsp_external_provider,
+        "_call_provider_command",
+        lambda *_a, **_kw: ["fake-pyright", "--stdio"],
+    )
     client = lsp_external_provider.ExternalLSPClient(
         language="python",
         workspace_root=tmp_path,
