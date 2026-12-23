@@ -136,6 +136,10 @@ class _DemandMetrics:
             self._dirty = False
             return was_dirty
 
+    def mark_dirty(self) -> None:
+        with self._lock:
+            self._dirty = True
+
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
             if len(self._days) > session_daemon._DAEMON_METRICS_MAX_DAY_BUCKETS:
@@ -162,7 +166,7 @@ def _flush_demand_metrics_if_dirty(
     try:
         session_daemon._write_demand_metrics(server.root, server.demand_metrics)
     except Exception:
-        pass  # metrics persistence must never crash the daemon
+        server.demand_metrics.mark_dirty()  # metrics persistence must never crash the daemon
 
 
 def _read_demand_metrics_days(root: Path) -> dict[str, Any]:
