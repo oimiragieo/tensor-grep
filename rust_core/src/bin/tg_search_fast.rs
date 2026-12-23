@@ -131,10 +131,22 @@ fn parse_args(tokens: Vec<OsString>) -> anyhow::Result<RipgrepSearchArgs> {
         let token = &tokens[index];
         match token.as_str() {
             "-i" | "--ignore-case" => args.ignore_case = true,
-            "-F" | "--fixed-strings" => args.fixed_strings = true,
-            "--no-fixed-strings" => args.no_fixed_strings = true,
-            "-v" | "--invert-match" => args.invert_match = true,
-            "--no-invert-match" => args.no_invert_match = true,
+            "-F" | "--fixed-strings" => {
+                args.fixed_strings = true;
+                args.no_fixed_strings = false;
+            }
+            "--no-fixed-strings" => {
+                args.fixed_strings = false;
+                args.no_fixed_strings = true;
+            }
+            "-v" | "--invert-match" => {
+                args.invert_match = true;
+                args.no_invert_match = false;
+            }
+            "--no-invert-match" => {
+                args.invert_match = false;
+                args.no_invert_match = true;
+            }
             "-c" | "--count" => args.count = true,
             "--count-matches" => args.count_matches = true,
             "-n" | "--line-number" => {
@@ -145,14 +157,29 @@ fn parse_args(tokens: Vec<OsString>) -> anyhow::Result<RipgrepSearchArgs> {
                 args.line_number = false;
                 args.no_line_number = true;
             }
-            "--column" => args.column = true,
+            "--column" => {
+                args.column = true;
+                args.no_column = false;
+            }
             "-w" | "--word-regexp" => args.word_regexp = true,
             "-0" | "--null" => args.null = true,
             "--null-data" => args.null_data = true,
-            "-U" | "--multiline" => args.multiline = true,
-            "--no-multiline" => args.no_multiline = true,
-            "--multiline-dotall" => args.multiline_dotall = true,
-            "--no-multiline-dotall" => args.no_multiline_dotall = true,
+            "-U" | "--multiline" => {
+                args.multiline = true;
+                args.no_multiline = false;
+            }
+            "--no-multiline" => {
+                args.multiline = false;
+                args.no_multiline = true;
+            }
+            "--multiline-dotall" => {
+                args.multiline_dotall = true;
+                args.no_multiline_dotall = false;
+            }
+            "--no-multiline-dotall" => {
+                args.multiline_dotall = false;
+                args.no_multiline_dotall = true;
+            }
             "-S" | "--smart-case" => args.smart_case = true,
             "--ignore" => {
                 args.ignore = true;
@@ -171,12 +198,22 @@ fn parse_args(tokens: Vec<OsString>) -> anyhow::Result<RipgrepSearchArgs> {
             "--no-config" => args.no_config = true,
             "--passthru" => args.passthru = true,
             "--passthrough" => args.passthru = true,
-            "--auto-hybrid-regex" => args.auto_hybrid_regex = true,
-            "--no-auto-hybrid-regex" => args.no_auto_hybrid_regex = true,
+            "--auto-hybrid-regex" => {
+                args.auto_hybrid_regex = true;
+                args.no_auto_hybrid_regex = false;
+            }
+            "--no-auto-hybrid-regex" => {
+                args.auto_hybrid_regex = false;
+                args.no_auto_hybrid_regex = true;
+            }
             "--pcre2-unicode" => {
                 args.pcre2_unicode = true;
+                args.no_pcre2_unicode = false;
             }
-            "--no-pcre2-unicode" => args.no_pcre2_unicode = true,
+            "--no-pcre2-unicode" => {
+                args.pcre2_unicode = false;
+                args.no_pcre2_unicode = true;
+            }
             "--no-crlf" => args.no_crlf = true,
             "--no-encoding" => args.no_encoding = true,
             "--no-mmap" => args.no_mmap = true,
@@ -201,7 +238,10 @@ fn parse_args(tokens: Vec<OsString>) -> anyhow::Result<RipgrepSearchArgs> {
             "--no-one-file-system" => args.no_one_file_system = true,
             "--no-block-buffered" => args.no_block_buffered = true,
             "--no-byte-offset" => args.no_byte_offset = true,
-            "--no-column" => args.no_column = true,
+            "--no-column" => {
+                args.column = false;
+                args.no_column = true;
+            }
             "--no-context-separator" => args.no_context_separator = true,
             "--no-include-zero" => args.no_include_zero = true,
             "--no-line-buffered" => args.no_line_buffered = true,
@@ -345,4 +385,45 @@ fn parse_args(tokens: Vec<OsString>) -> anyhow::Result<RipgrepSearchArgs> {
     args.patterns.push(positionals[0].clone());
     args.paths = positionals[1..].to_vec();
     Ok(args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_args;
+    use std::ffi::OsString;
+
+    fn os(tokens: &[&str]) -> Vec<OsString> {
+        tokens.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn tg_search_fast_toggle_pairs_mutually_clear_opposites() {
+        let a = parse_args(os(&[
+            "tg-search-fast",
+            "--no-fixed-strings",
+            "-F",
+            "--invert-match",
+            "--no-invert-match",
+            "--column",
+            "--no-column",
+            "--no-multiline",
+            "-U",
+            "--multiline-dotall",
+            "--no-multiline-dotall",
+            "--no-auto-hybrid-regex",
+            "--auto-hybrid-regex",
+            "--pcre2-unicode",
+            "--no-pcre2-unicode",
+            "pat",
+            ".",
+        ]))
+        .unwrap();
+        assert!(a.fixed_strings && !a.no_fixed_strings);
+        assert!(!a.invert_match && a.no_invert_match);
+        assert!(!a.column && a.no_column);
+        assert!(a.multiline && !a.no_multiline);
+        assert!(!a.multiline_dotall && a.no_multiline_dotall);
+        assert!(a.auto_hybrid_regex && !a.no_auto_hybrid_regex);
+        assert!(!a.pcre2_unicode && a.no_pcre2_unicode);
+    }
 }

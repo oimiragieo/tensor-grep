@@ -1346,6 +1346,10 @@ class TestAstBackend:
         )
         assert r.total_matches == 1
 
+    def test_rs_file_uses_rust_grammar_when_lang_unset(self, tmp_path, monkeypatch):
+        r = self._run(tmp_path, monkeypatch, "a.rs", b"fn foo() -> i32 { 1 }\n", "function_item")
+        assert r.total_matches == 1
+
     def test_crlf_display_text_has_no_trailing_carriage_return(self, tmp_path, monkeypatch):
         r = self._run(
             tmp_path, monkeypatch, "crlf.py", b"def foo():\r\n    pass\r\n", "function_definition"

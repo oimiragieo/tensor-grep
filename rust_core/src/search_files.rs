@@ -113,7 +113,6 @@ fn build_files_walk_builder(args: &SearchArgs, root: &Path, hidden: bool) -> Res
             args.no_ignore_vcs,
             args.no_ignore_dot,
             args.no_ignore_files,
-            overrides.clone(),
         );
     }
 
@@ -368,7 +367,7 @@ mod tests {
     fn build_files_walk_builder_honors_nested_glob_whitelist_under_ignored_dir() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("dir")).unwrap();
-        std::fs::write(dir.path().join(".gitignore"), "dir/\n").unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "dir/*\n").unwrap();
         std::fs::write(dir.path().join("dir/keep.txt"), "keep\n").unwrap();
         std::fs::write(dir.path().join("dir/drop.txt"), "drop\n").unwrap();
 
@@ -396,7 +395,7 @@ mod tests {
     fn build_files_walk_builder_honors_dot_ignore_reinclusion_under_ignored_dir() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("dir")).unwrap();
-        std::fs::write(dir.path().join(".gitignore"), "dir/\n").unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "dir/*\n").unwrap();
         std::fs::write(dir.path().join(".ignore"), "!dir/keep.txt\n").unwrap();
         std::fs::write(dir.path().join("dir/keep.txt"), "keep\n").unwrap();
         std::fs::write(dir.path().join("dir/drop.txt"), "drop\n").unwrap();

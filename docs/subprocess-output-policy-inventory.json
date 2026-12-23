@@ -1151,7 +1151,7 @@
     "identity": "cli/routers/ops.py:worker:subprocess.run:afc512bdb4209f4b15c0d5273b705c520140035c6724e6568e7b5dfed9849991:0",
     "path": "cli/routers/ops.py",
     "function": "worker",
-    "line": 745,
+    "line": 756,
     "column": 16,
     "target": "subprocess.run",
     "policy": "no-capture",
@@ -1188,11 +1188,11 @@
     "producer_fingerprint": "f7aec4e6d7cc47019d2f43e3075bc9068e85a4c335d05038c6af10de8e3f333e"
   },
   {
-    "identity": "cli/routers/search_helpers.py:_run_rg_compatible_info_action:subprocess.run:9891dd13c873e4c34fee978a027174f8e60e825efe8070d38f2445bfb564e03d:0",
+    "identity": "cli/routers/search_helpers.py:_run_rg_compatible_info_action:subprocess.run:c2a77773b62c8adff8192d8a204a820e0975df8ca577701af5b8efb20cab7069:0",
     "path": "cli/routers/search_helpers.py",
     "function": "_run_rg_compatible_info_action",
-    "line": 597,
-    "column": 20,
+    "line": 600,
+    "column": 24,
     "target": "subprocess.run",
     "policy": "diagnostic-utf8-replace",
     "rationale": "Captured human-facing diagnostics use explicit UTF-8 with replacement so malformed bytes remain reportable.",
@@ -1204,8 +1204,8 @@
     "output_captured": true,
     "positional_options": false,
     "generated_from": null,
-    "call_fingerprint": "9891dd13c873e4c34fee978a027174f8e60e825efe8070d38f2445bfb564e03d",
-    "producer_fingerprint": "a5ff5411b741fcf2b77367d0043b225e3976d7d8d51f4ab603bba3cd98b621b1"
+    "call_fingerprint": "c2a77773b62c8adff8192d8a204a820e0975df8ca577701af5b8efb20cab7069",
+    "producer_fingerprint": "6ebf37c9e5f3d64a5504fd3744bc1c59230e044bac83883e9f51e65b6964da03"
   },
   {
     "identity": "cli/routers/upgrade.py:upgrade._schedule_windows_self_upgrade:subprocess.Popen:28f857d4c42319fb89c01b7b3988fa469ae9d5d40f23f4490833a4bb85f3e0d3:0",

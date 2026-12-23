@@ -369,7 +369,6 @@ pub(super) fn build_single_root_walk_builder(
             false,
             false,
             false,
-            overrides.clone(),
         );
     }
 
