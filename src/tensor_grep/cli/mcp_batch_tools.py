@@ -313,6 +313,17 @@ def _run_item(
             arguments["deadline"] = min(cast(float, caller_deadline), remaining)
         else:
             arguments["deadline"] = remaining
+    if kind == "sql" and "scan_deadline" in arguments:
+        caller_scan_deadline = arguments.get("scan_deadline")
+        if not is_positive_finite_deadline(caller_scan_deadline):
+            return _error_item(
+                item_id,
+                kind,
+                "invalid_input",
+                "scan_deadline must be a positive number of seconds.",
+            )
+        if remaining is not None:
+            arguments["scan_deadline"] = min(cast(float, caller_scan_deadline), remaining)
     try:
         output = getattr(server, tool_name)(**arguments)
         if kind == "search" and arguments.get("structured_json") is False:

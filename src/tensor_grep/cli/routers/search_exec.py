@@ -345,7 +345,11 @@ def _execute_search_command(
         )
 
     file_sourced_patterns: list[str] = []
-    if multi_pattern_source and not regexp_patterns:
+    if (
+        multi_pattern_source
+        and not regexp_patterns
+        and not (can_passthrough_rg and stats and file and "-" in file)
+    ):
         # Defer reading `-f` until after rg passthrough; defer combining `-e`/`-f` until after
         # Pipeline selects the backend so RipgrepBackend keeps fixed_strings/regexp/file_patterns.
         file_sourced_patterns = _read_patterns_from_file_list(file or [], json_mode=json)
@@ -457,6 +461,8 @@ def _execute_search_command(
     if multi_pattern_source and (
         backend.__class__.__name__ != "RipgrepBackend" or stdin_pattern_file
     ):
+        if not file_sourced_patterns and not regexp_patterns and file:
+            file_sourced_patterns = _read_patterns_from_file_list(file, json_mode=json)
         raw_patterns = list(regexp_patterns) if len(regexp_patterns) > 1 else file_sourced_patterns
         if not raw_patterns:
             # An empty `-f` pattern file has zero patterns (unlike a blank line `""`) and
