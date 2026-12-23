@@ -1187,6 +1187,10 @@ def enrich_diff_impact_payload(
     return payload
 
 
+# Named so tests that are not about the deadline can take the wall clock out of a slice.
+_DEFAULT_SLICE_DEADLINE_SECONDS = 5.0
+
+
 def build_change_slice_from_manifest(
     manifest: Mapping[str, Any],
     *,
@@ -1194,7 +1198,11 @@ def build_change_slice_from_manifest(
     deadline_monotonic: float | None = None,
 ) -> dict[str, Any]:
     """Build a change-directed graph slice from an audit manifest for review bundles."""
-    deadline = deadline_monotonic if deadline_monotonic is not None else (time.monotonic() + 5.0)
+    deadline = (
+        deadline_monotonic
+        if deadline_monotonic is not None
+        else time.monotonic() + _DEFAULT_SLICE_DEADLINE_SECONDS
+    )
     deadline_exceeded = time.monotonic() >= deadline
     resolved_root = Path(root) if deadline_exceeded else Path(root).expanduser().resolve()
     raw_files = manifest.get("files")
