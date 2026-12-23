@@ -6,8 +6,6 @@ The suite was split (W4-g) into themed siblings under ``tests/unit/``:
 - ``test_release_assets_validation_security_and_audit.py``
 - ``test_release_assets_validation_ci_release_gates.py``
 - ``test_release_assets_validation_package_managers.py``
-- ``test_release_assets_validation_release_workflow_jobs.py``
-- ``test_release_assets_validation_publish_and_proof.py``
 
 Shared helpers live in ``test_release_assets_validation_shared.py``.
 
