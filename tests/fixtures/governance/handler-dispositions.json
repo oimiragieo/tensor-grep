@@ -2961,7 +2961,7 @@
   },
   {
     "module": "cli/lsp_external_provider.py",
-    "lineno": 654,
+    "lineno": 656,
     "enclosing_symbol": "_graceful_shutdown_for_stop",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -3031,7 +3031,7 @@
   },
   {
     "module": "cli/lsp_external_provider.py",
-    "lineno": 1210,
+    "lineno": 1212,
     "enclosing_symbol": "_stderr_loop",
     "handler_index_within_symbol": 0,
     "category": "SILENT-SWALLOW",

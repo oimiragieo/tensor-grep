@@ -267,39 +267,67 @@ def test_m05_concurrent_stop_and_ensure_document_does_not_raise_stop_iteration(
     session.opened_documents[(tmp_path / "old.py").as_uri()] = None
     session.doc_versions[(tmp_path / "old.py").as_uri()] = 1
 
+    entered_notify = threading.Event()
+    release_notify = threading.Event()
+    teardown_entered = threading.Event()
+    reset_entered = threading.Event()
+    orig_notify = client._notify
+    orig_reset = lsp_external_provider.reset_after_stop
+
+    def _blocking_notify(sess: object, method: str, params: dict[str, object]) -> None:
+        if method == "textDocument/didOpen":
+            entered_notify.set()
+            assert release_notify.wait(timeout=5.0)
+        orig_notify(sess, method, params)  # type: ignore[arg-type]
+
+    def _tracking_teardown(*_args: object, **_kwargs: object) -> list[str]:
+        teardown_entered.set()
+        return []
+
+    def _tracking_reset(sess: object, sentinel: object) -> None:
+        reset_entered.set()
+        orig_reset(sess, sentinel)  # type: ignore[arg-type]
+
     monkeypatch.setattr(client, "start", lambda: None)
-    monkeypatch.setattr(lsp_external_provider, "teardown_provider", lambda *_a, **_kw: [])
+    monkeypatch.setattr(client, "_notify", _blocking_notify)
+    monkeypatch.setattr(lsp_external_provider, "teardown_provider", _tracking_teardown)
+    monkeypatch.setattr(lsp_external_provider, "reset_after_stop", _tracking_reset)
 
-    barrier = threading.Barrier(2)
     errors: list[BaseException] = []
-
-    def _run_stop() -> None:
-        try:
-            barrier.wait(timeout=5.0)
-            client.stop()
-        except BaseException as exc:
-            errors.append(exc)
 
     def _run_ensure() -> None:
         try:
-            barrier.wait(timeout=5.0)
             client.ensure_document(
                 uri=(tmp_path / "new.py").as_uri(),
                 text="x = 1\n",
                 language_id="python",
             )
-        except lsp_external_provider.LSPTransportError:
-            pass  # expected if stop() replaced/closed the process first
         except BaseException as exc:
             errors.append(exc)
 
-    t1 = threading.Thread(target=_run_stop)
-    t2 = threading.Thread(target=_run_ensure)
-    t1.start()
-    t2.start()
-    t1.join(timeout=5.0)
-    t2.join(timeout=5.0)
+    def _run_stop() -> None:
+        try:
+            client.stop()
+        except BaseException as exc:
+            errors.append(exc)
 
+    t_ensure = threading.Thread(target=_run_ensure)
+    t_ensure.start()
+    assert entered_notify.wait(timeout=5.0)
+
+    t_stop = threading.Thread(target=_run_stop)
+    t_stop.start()
+    assert teardown_entered.wait(timeout=5.0)
+    # _stop() must block on _doc_lock before resetting the session while ensure_document() holds it.
+    assert not reset_entered.wait(timeout=0.05)
+
+    release_notify.set()
+    t_ensure.join(timeout=5.0)
+    t_stop.join(timeout=5.0)
+
+    assert not t_ensure.is_alive()
+    assert not t_stop.is_alive()
+    assert reset_entered.is_set()
     assert not errors
 
 
