@@ -930,9 +930,9 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
                     matches,
                     incomplete_paths,
                     binary_match_files,
-                    args.count
+                    (!args.invert_match || args.no_invert_match)
                         && args.only_matching
-                        && !(args.invert_match && !args.no_invert_match),
+                        && args.count,
                 );
             }
 

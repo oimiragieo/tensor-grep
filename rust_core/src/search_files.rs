@@ -1,5 +1,5 @@
 use crate::SearchArgs;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use ignore::{WalkBuilder, WalkState};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
