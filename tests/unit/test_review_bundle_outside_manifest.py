@@ -513,7 +513,11 @@ def test_change_slice_surfaces_cap_omission_fields(tmp_path: Path) -> None:
     res = tdad_kg_ast.build_change_slice_from_manifest(
         {"files": [{"path": "src/many_syms.py"}]},
         root=repo,
+        # The 5s default deadline can expire on a slow runner before the caps are reached;
+        # this test is about the caps, so take the clock out of it.
+        deadline_monotonic=time.monotonic() + 600.0,
     )
+    assert "deadline_exceeded" not in res["omission_reasons"]
     assert res["slice_partial"] is True
     assert res["truncated_candidates"] is True
     assert "candidate_cap_64" in res["omission_reasons"]
