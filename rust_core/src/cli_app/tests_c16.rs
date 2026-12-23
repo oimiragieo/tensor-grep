@@ -238,3 +238,161 @@ fn c16_f09_early_rg_format_guards_use_last_wins() {
     };
     assert_eq!(clap_last_rg.format.as_deref(), Some("rg"));
 }
+
+#[test]
+fn c17_f03_search_args_accept_repeated_toggle_pairs_last_wins() {
+    let parse = |tokens: &[&str]| match crate::parse_command_cli_with_ignore(&os(tokens)).command {
+        Commands::Search(args) => args,
+        _ => panic!("expected search command for {tokens:?}"),
+    };
+
+    for (tokens, exp_h, exp_nh) in [
+        (
+            [
+                "tg",
+                "search",
+                "--json",
+                "--hidden",
+                "--no-hidden",
+                "--hidden",
+                "n",
+                ".",
+            ]
+            .as_slice(),
+            true,
+            false,
+        ),
+        (
+            [
+                "tg",
+                "search",
+                "--json",
+                "--no-hidden",
+                "--hidden",
+                "--no-hidden",
+                "n",
+                ".",
+            ]
+            .as_slice(),
+            false,
+            true,
+        ),
+        (
+            ["tg", "search", "--hidden", "--hidden", "n", "."].as_slice(),
+            true,
+            false,
+        ),
+        (
+            ["tg", "search", "--no-hidden", "--no-hidden", "n", "."].as_slice(),
+            false,
+            true,
+        ),
+    ] {
+        let parsed = parse(tokens);
+        assert_eq!(
+            (parsed.hidden, parsed.no_hidden),
+            (exp_h, exp_nh),
+            "for {tokens:?}"
+        );
+    }
+
+    for (tokens, exp_c, exp_nc) in [
+        (
+            [
+                "tg",
+                "search",
+                "--json",
+                "--column",
+                "--no-column",
+                "--column",
+                "n",
+                ".",
+            ]
+            .as_slice(),
+            true,
+            false,
+        ),
+        (
+            [
+                "tg",
+                "search",
+                "--json",
+                "--no-column",
+                "--column",
+                "--no-column",
+                "n",
+                ".",
+            ]
+            .as_slice(),
+            false,
+            true,
+        ),
+        (
+            ["tg", "search", "--column", "--column", "n", "."].as_slice(),
+            true,
+            false,
+        ),
+        (
+            ["tg", "search", "--no-column", "--no-column", "n", "."].as_slice(),
+            false,
+            true,
+        ),
+    ] {
+        let parsed = parse(tokens);
+        assert_eq!(
+            (parsed.column, parsed.no_column),
+            (exp_c, exp_nc),
+            "for {tokens:?}"
+        );
+    }
+
+    for (tokens, exp_ni, exp_i) in [
+        (
+            [
+                "tg",
+                "search",
+                "--json",
+                "--no-ignore",
+                "--ignore",
+                "--no-ignore",
+                "n",
+                ".",
+            ]
+            .as_slice(),
+            true,
+            false,
+        ),
+        (
+            [
+                "tg",
+                "search",
+                "--json",
+                "--ignore",
+                "--no-ignore",
+                "--ignore",
+                "n",
+                ".",
+            ]
+            .as_slice(),
+            false,
+            true,
+        ),
+        (
+            ["tg", "search", "--no-ignore", "--no-ignore", "n", "."].as_slice(),
+            true,
+            false,
+        ),
+        (
+            ["tg", "search", "--ignore", "--ignore", "n", "."].as_slice(),
+            false,
+            true,
+        ),
+    ] {
+        let parsed = parse(tokens);
+        assert_eq!(
+            (parsed.no_ignore, parsed.ignore),
+            (exp_ni, exp_i),
+            "for {tokens:?}"
+        );
+    }
+}

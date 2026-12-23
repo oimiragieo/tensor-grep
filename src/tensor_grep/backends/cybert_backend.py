@@ -4,6 +4,7 @@ import contextlib
 import gzip
 import importlib.util
 import logging
+import math
 import os
 import re
 import stat
@@ -304,6 +305,10 @@ class CybertBackend(ComputeBackend):
                 )
             seen_indices.add(raw_idx)
             confidence = float(classification.get("confidence", 0.0))
+            if not math.isfinite(confidence):
+                raise BackendExecutionError(
+                    f"CyBERT classification confidence must be finite, got {confidence!r}"
+                )
             if confidence < threshold:
                 continue
             label = str(classification.get("label", "info"))

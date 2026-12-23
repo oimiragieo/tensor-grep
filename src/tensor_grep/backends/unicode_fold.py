@@ -26,12 +26,16 @@ if TYPE_CHECKING:
 _CHUNK = 1 << 16
 
 
-def file_is_ascii(path: str) -> bool:
+def file_is_ascii(path: str, *, follow_symlinks: bool = False) -> bool:
     """Chunked scan; an unreadable or link-swapped file raises (fail closed)."""
     from tensor_grep.backends.cpu_backend import _open_search_file
 
     try:
-        with _open_search_file(Path(path)) as handle:
+        with (
+            _open_search_file(Path(path), follow_symlinks=True)
+            if follow_symlinks
+            else _open_search_file(Path(path))
+        ) as handle:
             while chunk := handle.read(_CHUNK):
                 if not chunk.isascii():
                     return False
@@ -40,9 +44,11 @@ def file_is_ascii(path: str) -> bool:
     return True
 
 
-def ascii_fold_exact(pattern: str, path: str) -> bool:
+def ascii_fold_exact(pattern: str, path: str, *, follow_symlinks: bool = False) -> bool:
     """True when ``lower()``/``re.IGNORECASE`` provably equal rg's case folding for this search."""
-    return pattern.isascii() and file_is_ascii(path)
+    return pattern.isascii() and (
+        file_is_ascii(path, follow_symlinks=True) if follow_symlinks else file_is_ascii(path)
+    )
 
 
 def delegate_to_rg(path: str, pattern: str, config: SearchConfig | None) -> SearchResult:

@@ -890,7 +890,7 @@ pub(crate) fn handle_gpu_native_search(params: GpuSearchParams<'_>) -> anyhow::R
                                 count: params.count,
                                 count_matches: false,
                                 line_number: params.line_number,
-                                no_line_number: false,
+                                no_line_number: !params.line_number,
                                 column: false,
                                 only_matching: false,
                                 context: params.context,

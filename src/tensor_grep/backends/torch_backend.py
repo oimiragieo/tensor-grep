@@ -194,10 +194,16 @@ class TorchBackend(ComputeBackend):
             result.routing_worker_count = 1
             return result
 
+        follow_symlinks = bool(getattr(cfg, "follow", False))
         if (
             pattern
+            and cfg.max_count != 0
             and effective_ignore_case(cfg, pattern)
-            and not ascii_fold_exact(pattern, file_path)
+            and not (
+                ascii_fold_exact(pattern, file_path, follow_symlinks=True)
+                if follow_symlinks
+                else ascii_fold_exact(pattern, file_path)
+            )
         ):
             line_cfg = replace(
                 cfg,
@@ -281,6 +287,7 @@ class TorchBackend(ComputeBackend):
                         skip = 1 if target_path.anchor else 0
                         resolved = anchor.joinpath(*target_path.parts[skip:])
                     current = Path(resolved.anchor) if resolved.anchor else Path(".")
+                    info = os.lstat(current)
                     for part in resolved.parts[1:] if resolved.anchor else resolved.parts:
                         current = current / part
                         info = os.lstat(current)

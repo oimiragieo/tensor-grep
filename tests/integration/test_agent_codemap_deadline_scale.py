@@ -267,7 +267,11 @@ def test_codemap_default_no_deadline_flag_completes(star_import_repo: Path) -> N
     )
     elapsed = time.monotonic() - started_at
 
-    assert elapsed < 60.0, f"tg codemap (default --deadline) ran {elapsed:.1f}s -- expected <60s"
+    # Mirror test_agent_default_deadline_still_completes_and_is_bounded for Windows CI startup overhead.
+    wall_clock_limit = 85.0 if sys.platform == "win32" else 60.0
+    assert elapsed < wall_clock_limit, (
+        f"tg codemap (default --deadline) ran {elapsed:.1f}s -- expected <{wall_clock_limit:.0f}s"
+    )
     assert result.returncode == 0, result.stdout + result.stderr
     payload = json.loads(result.stdout)
     assert payload.get("partial") is False, result.stdout
