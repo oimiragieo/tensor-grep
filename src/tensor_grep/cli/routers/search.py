@@ -881,8 +881,15 @@ def search_command(
         effective_no_ignore_file_ci = (
             no_ignore_file_case_insensitive and not effective_ignore_file_ci
         )
+        effective_fixed_strings = fixed_strings and not no_fixed_strings
+        effective_no_fixed_strings = no_fixed_strings and not effective_fixed_strings
+        effective_pcre2 = pcre2 and not no_pcre2
+        effective_no_pcre2 = no_pcre2 and not effective_pcre2
+        effective_ignore_case = ignore_case and not case_sensitive and not smart_case
+        effective_case_sensitive = case_sensitive and not smart_case
+        effective_smart_case = smart_case
     else:
-        from tensor_grep.cli.bootstrap_search_guards import flag_present
+        from tensor_grep.cli.bootstrap_search_guards import _flags, flag_present
 
         effective_invert = flag_present(raw_search_args, {"-v", "--invert-match"})
         effective_hidden = flag_present(raw_search_args, {"-.", "--hidden"})
@@ -893,6 +900,23 @@ def search_command(
         effective_no_ignore_file_ci = flag_present(
             raw_search_args, {"--no-ignore-file-case-insensitive"}
         )
+        effective_fixed_strings = flag_present(raw_search_args, {"-F", "--fixed-strings"})
+        effective_no_fixed_strings = (
+            flag_present(raw_search_args, {"--no-fixed-strings"}) and not effective_fixed_strings
+        )
+        effective_pcre2 = flag_present(raw_search_args, {"-P", "--pcre2"})
+        effective_no_pcre2 = flag_present(raw_search_args, {"--no-pcre2"}) and not effective_pcre2
+        last_case_mode: str | None = None
+        for spelling, _ in _flags(raw_search_args):
+            if spelling in {"-i", "--ignore-case"}:
+                last_case_mode = "ignore"
+            elif spelling in {"-s", "--case-sensitive"}:
+                last_case_mode = "sensitive"
+            elif spelling in {"-S", "--smart-case"}:
+                last_case_mode = "smart"
+        effective_ignore_case = last_case_mode == "ignore"
+        effective_case_sensitive = last_case_mode == "sensitive"
+        effective_smart_case = last_case_mode == "smart"
     config = SearchConfig(
         rank_bm25=rank,
         semantic_rank=semantic,
@@ -903,16 +927,16 @@ def search_command(
         pre_glob=pre_glob,
         search_zip=search_zip,
         no_search_zip=no_search_zip,
-        case_sensitive=case_sensitive,
+        case_sensitive=effective_case_sensitive,
         crlf=crlf,
         no_crlf=no_crlf,
         dfa_size_limit=dfa_size_limit,
         encoding=encoding,
         no_encoding=no_encoding,
         engine=engine,
-        fixed_strings=fixed_strings,
-        no_fixed_strings=no_fixed_strings,
-        ignore_case=ignore_case,
+        fixed_strings=effective_fixed_strings,
+        no_fixed_strings=effective_no_fixed_strings,
+        ignore_case=effective_ignore_case,
         invert_match=effective_invert,
         no_invert_match=no_invert_match and not effective_invert,
         line_regexp=line_regexp,
@@ -930,10 +954,10 @@ def search_command(
         pcre2_unicode=pcre2_unicode,
         no_pcre2_unicode=no_pcre2_unicode,
         null_data=null_data,
-        pcre2=pcre2,
-        no_pcre2=no_pcre2,
+        pcre2=effective_pcre2,
+        no_pcre2=effective_no_pcre2,
         regex_size_limit=regex_size_limit,
-        smart_case=smart_case,
+        smart_case=effective_smart_case,
         stop_on_nonmatch=stop_on_nonmatch,
         text=text,
         no_text=no_text,
