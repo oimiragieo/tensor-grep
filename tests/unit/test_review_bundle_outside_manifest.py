@@ -17,6 +17,15 @@ from tensor_grep.cli.main import app
 runner = CliRunner()
 
 
+@pytest.fixture(autouse=True)
+def _no_default_slice_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A slow runner can spend the 5s default before a slice is built, emptying it. Tests about
+    # the deadline pass their own `deadline_monotonic`; the rest must not depend on the clock.
+    from tensor_grep.cli import tdad_kg_ast
+
+    monkeypatch.setattr(tdad_kg_ast, "_DEFAULT_SLICE_DEADLINE_SECONDS", 600.0)
+
+
 def _write_manifest(
     path: Path, *, files: list[str], project_root: Path | None = None
 ) -> dict[str, Any]:
