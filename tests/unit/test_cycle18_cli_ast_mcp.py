@@ -109,6 +109,22 @@ def test_f01_opposing_search_flags_and_engine_last_wins(tmp_path: Path) -> None:
     )
     assert res_hybrid_off.returncode == 2, res_hybrid_off.stderr
 
+    # 2b. Interleaved -P/--no-pcre2 with --auto-hybrid-regex/--no-auto-hybrid-regex (non-passthrough --json)
+    res_p_then_hybrid = _run_tg_cli(
+        ["search", "--json", "-P", "--auto-hybrid-regex", r"foo(?=bar)", "data.txt"], cwd=tmp_path
+    )
+    assert res_p_then_hybrid.returncode == 0, res_p_then_hybrid.stderr
+    res_nop_then_hybrid = _run_tg_cli(
+        ["search", "--json", "--no-pcre2", "--auto-hybrid-regex", r"foo(?=bar)", "data.txt"],
+        cwd=tmp_path,
+    )
+    assert res_nop_then_hybrid.returncode == 0, res_nop_then_hybrid.stderr
+    res_p_then_no_hybrid = _run_tg_cli(
+        ["search", "--json", "-P", "--no-auto-hybrid-regex", r"foo(?=bar)", "data.txt"],
+        cwd=tmp_path,
+    )
+    assert res_p_then_no_hybrid.returncode == 2, res_p_then_no_hybrid.stderr
+
     # 3. --no-multiline -U vs -U --no-multiline
     res_ml_on = _run_tg_cli(["search", "--no-multiline", "-U", r"a\nb", "data.txt"], cwd=tmp_path)
     assert res_ml_on.returncode == 0, res_ml_on.stderr

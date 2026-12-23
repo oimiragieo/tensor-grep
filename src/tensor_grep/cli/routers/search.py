@@ -888,29 +888,29 @@ def search_command(
         effective_engine = engine
         effective_auto_hybrid_regex = auto_hybrid_regex
         effective_no_auto_hybrid_regex = no_auto_hybrid_regex
-        effective_multiline = multiline
+        effective_multiline = multiline and not no_multiline
         effective_no_multiline = no_multiline
-        effective_multiline_dotall = multiline_dotall
+        effective_multiline_dotall = multiline_dotall and not no_multiline_dotall
         effective_no_multiline_dotall = no_multiline_dotall
-        effective_crlf = crlf
+        effective_crlf = crlf and not no_crlf
         effective_no_crlf = no_crlf
-        effective_glob_case_insensitive = glob_case_insensitive
+        effective_glob_case_insensitive = glob_case_insensitive and not no_glob_case_insensitive
         effective_no_glob_case_insensitive = no_glob_case_insensitive
-        effective_ignore = ignore
+        effective_ignore = ignore and not no_ignore
         effective_no_ignore = no_ignore
-        effective_ignore_dot = ignore_dot
+        effective_ignore_dot = ignore_dot and not no_ignore_dot
         effective_no_ignore_dot = no_ignore_dot
-        effective_ignore_exclude = ignore_exclude
+        effective_ignore_exclude = ignore_exclude and not no_ignore_exclude
         effective_no_ignore_exclude = no_ignore_exclude
-        effective_ignore_files = ignore_files
+        effective_ignore_files = ignore_files and not no_ignore_files
         effective_no_ignore_files = no_ignore_files
-        effective_ignore_global = ignore_global
+        effective_ignore_global = ignore_global and not no_ignore_global
         effective_no_ignore_global = no_ignore_global
-        effective_ignore_parent = ignore_parent
+        effective_ignore_parent = ignore_parent and not no_ignore_parent
         effective_no_ignore_parent = no_ignore_parent
-        effective_ignore_vcs = ignore_vcs
+        effective_ignore_vcs = ignore_vcs and not no_ignore_vcs
         effective_no_ignore_vcs = no_ignore_vcs
-        effective_require_git = require_git
+        effective_require_git = require_git and not no_require_git
         effective_no_require_git = no_require_git
         effective_ignore_case = ignore_case and not case_sensitive and not smart_case
         effective_case_sensitive = case_sensitive and not smart_case
@@ -940,9 +940,8 @@ def search_command(
         effective_no_ignore_file_ci = flag_present(
             raw_search_args, {"--no-ignore-file-case-insensitive"}
         )
-        effective_fixed_strings = flag_present(raw_search_args, {"-F", "--fixed-strings"})
-        effective_no_fixed_strings = (
-            flag_present(raw_search_args, {"--no-fixed-strings"}) and not effective_fixed_strings
+        effective_fixed_strings, effective_no_fixed_strings = _last_wins_pair(
+            {"-F", "--fixed-strings"}, {"--no-fixed-strings"}
         )
         effective_engine = "default"
         effective_pcre2 = False
@@ -954,16 +953,22 @@ def search_command(
                 effective_engine = "pcre2"
                 effective_pcre2 = True
                 effective_no_pcre2 = False
+                effective_auto_hybrid_regex = False
+                effective_no_auto_hybrid_regex = False
             elif spelling == "--no-pcre2":
                 effective_engine = "default"
                 effective_pcre2 = False
                 effective_no_pcre2 = True
+                effective_auto_hybrid_regex = False
             elif spelling == "--auto-hybrid-regex":
                 effective_engine = "auto"
+                effective_pcre2 = False
+                effective_no_pcre2 = False
                 effective_auto_hybrid_regex = True
                 effective_no_auto_hybrid_regex = False
             elif spelling == "--no-auto-hybrid-regex":
                 effective_engine = "default"
+                effective_pcre2 = False
                 effective_auto_hybrid_regex = False
                 effective_no_auto_hybrid_regex = True
             elif spelling == "--engine" and value is not None:
