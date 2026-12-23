@@ -137,7 +137,8 @@ class _SessionDaemonHandler(socketserver.StreamRequestHandler):
             with server._request_lock:
                 server.inflight_requests += 1
             inflight_incremented = True
-            session_id = str(request.get("session_id", "")).strip()
+            raw_session_id = request.get("session_id")
+            session_id = "" if raw_session_id is None else str(raw_session_id).strip()
             request_path = session_daemon._resolve_daemon_request_path(
                 server.root,
                 request.get("path", request.get("root", str(server.root))),
