@@ -252,7 +252,7 @@ pub(crate) fn handle_gpu_unavailable_cpu_fallback(
         if !decision.allow_rg_fallback {
             search_error::exit_gpu_cpu_fallback_flag_unhonorable(
                 flag_name,
-                rg_available,
+                effective_rg,
                 params.json,
                 params.ndjson,
             );

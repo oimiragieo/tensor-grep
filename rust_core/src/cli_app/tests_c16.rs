@@ -557,3 +557,67 @@ fn c18_positional_line_number_last_flag_wins() {
         assert_eq!((rg.line_number, rg.no_line_number), (exp_ln, exp_nln));
     }
 }
+
+#[test]
+fn c19_search_requires_ripgrep_passthrough_includes_pcre2_and_max_filesize_and_excludes_ignore() {
+    let parse = |tokens: &[&str]| match crate::parse_command_cli_with_ignore(&os(tokens)).command {
+        Commands::Search(args) => args,
+        _ => panic!("expected search command for {tokens:?}"),
+    };
+
+    let pcre2_args = parse(&["tg", "search", "--pcre2", "p", "."]);
+    assert!(!search_requires_ripgrep_passthrough(&pcre2_args));
+
+    let max_fs_args = parse(&["tg", "search", "--max-filesize", "1M", "p", "."]);
+    assert!(search_requires_ripgrep_passthrough(&max_fs_args));
+
+    let ignore_args = parse(&["tg", "search", "--ignore", "p", "."]);
+    assert!(!search_requires_ripgrep_passthrough(&ignore_args));
+}
+
+#[test]
+fn c19_plain_text_toggle_pairs_clear_opposites() {
+    let (ml, _) = plain_text::parse_early_ripgrep_args_with_metadata(&os(&[
+        "tg",
+        "search",
+        "--no-multiline",
+        "-U",
+        "p",
+        ".",
+    ]))
+    .expect("plain_text should parse");
+    assert!(ml.multiline && !ml.no_multiline);
+
+    let (mld, _) = plain_text::parse_early_ripgrep_args_with_metadata(&os(&[
+        "tg",
+        "search",
+        "--multiline-dotall",
+        "--no-multiline-dotall",
+        "p",
+        ".",
+    ]))
+    .expect("plain_text should parse");
+    assert!(!mld.multiline_dotall && mld.no_multiline_dotall);
+
+    let (ah, _) = plain_text::parse_early_ripgrep_args_with_metadata(&os(&[
+        "tg",
+        "search",
+        "--auto-hybrid-regex",
+        "--no-auto-hybrid-regex",
+        "p",
+        ".",
+    ]))
+    .expect("plain_text should parse");
+    assert!(!ah.auto_hybrid_regex && ah.no_auto_hybrid_regex);
+
+    let (pu, _) = plain_text::parse_early_ripgrep_args_with_metadata(&os(&[
+        "tg",
+        "search",
+        "--no-pcre2-unicode",
+        "--pcre2-unicode",
+        "p",
+        ".",
+    ]))
+    .expect("plain_text should parse");
+    assert!(pu.pcre2_unicode && !pu.no_pcre2_unicode);
+}

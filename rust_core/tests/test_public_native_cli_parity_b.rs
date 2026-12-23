@@ -1143,3 +1143,38 @@ fn test_search_files_sort_off_cwd_non_git_root_fails_closed_instead_of_dropping_
         "unexpected stderr: {stderr}"
     );
 }
+
+#[test]
+fn test_search_off_cwd_non_git_root_with_pcre2_and_max_filesize_fail_closed() {
+    let cwd_dir = tempdir().unwrap();
+    let root_dir = tempdir().unwrap();
+    fs::write(root_dir.path().join(".gitignore"), "skip.txt\n").unwrap();
+    fs::write(root_dir.path().join("keep.txt"), "needle\n").unwrap();
+    let fake_rg = fake_rg_script(cwd_dir.path(), "keep.txt:1:needle\n");
+
+    for args in [
+        vec!["search", "--pcre2", "needle"],
+        vec!["--pcre2", "needle"],
+        vec!["search", "--max-filesize", "1M", "needle"],
+    ] {
+        let mut cmd = tg();
+        cmd.current_dir(cwd_dir.path())
+            .env("TG_RG_PATH", &fake_rg)
+            .args(&args)
+            .arg(root_dir.path());
+        let output = cmd.output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "args={args:?} status={:?}\nstdout={}\nstderr={}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("per-root .gitignore outside a git repository"),
+            "args={args:?} unexpected stderr: {stderr}"
+        );
+    }
+}
