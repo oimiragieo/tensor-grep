@@ -893,16 +893,7 @@ impl AnchoredTarget {
         };
         let metadata = source.metadata()?;
         require_regular_file(&metadata, &self.display_path)?;
-        let mut permissions = metadata.permissions();
-        {
-            use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            let owned = destination.metadata()?;
-            // setuid/setgid must not move to a different owner or group.
-            if (owned.uid(), owned.gid()) != (metadata.uid(), metadata.gid()) {
-                permissions.set_mode(permissions.mode() & !0o6000);
-            }
-        }
-        destination.set_permissions(permissions)?;
+        mode::copy_mode(&metadata, destination)?;
         Ok(())
     }
 }
@@ -1339,6 +1330,10 @@ fn require_child_name(name: &OsStr) -> anyhow::Result<()> {
 #[path = "safe_write/anchored_directory.rs"]
 mod anchored_directory;
 
+#[cfg(any(unix, test))]
+#[path = "safe_write/mode.rs"]
+mod mode;
+
 #[cfg(unix)]
 mod unix {
     use super::{AnchoredTarget, AtomicPublishError, AtomicPublishStage};
@@ -1443,10 +1438,14 @@ mod unix {
             }
             Ok(())
         })();
-        if let Err(error) = result {
+        if let Err(mut error) = result {
             if !published {
                 let temp = CString::new(temp_name.as_os_str().as_bytes()).unwrap();
-                unsafe { libc::unlinkat(parent_fd, temp.as_ptr(), 0) };
+                if unsafe { libc::unlinkat(parent_fd, temp.as_ptr(), 0) } != 0 {
+                    let cleanup = std::io::Error::last_os_error();
+                    let path = temp_path.display();
+                    error = error.context(format!("could not remove temp file {path} ({cleanup})"));
+                }
             }
             return Err(AtomicPublishError { published, error });
         }

@@ -101,10 +101,10 @@ fn assert_refusal_leaves_no_temp(switches: &[&str], expected_attributes: u32) {
         .status()
         .expect("attrib must execute");
     assert!(status.success(), "attrib failed");
-    assert_eq!(
-        fs::metadata(&file).unwrap().file_attributes(),
-        expected_attributes
-    );
+    // Read-only, hidden, system, archive and not-indexed: the bits that decide what clearing
+    // read-only leaves behind. Compression and the like are inherited from the temp folder.
+    let attributes = fs::metadata(&file).unwrap().file_attributes() & 0x2027;
+    assert_eq!(attributes, expected_attributes);
 
     let output = apply(&file, true);
 
@@ -121,14 +121,14 @@ fn assert_refusal_leaves_no_temp(switches: &[&str], expected_attributes: u32) {
 #[test]
 fn d3_02_apply_json_refused_on_readonly_leaves_no_temp_windows() {
     // FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_ARCHIVE
-    assert_refusal_leaves_no_temp(&["+R"], 0x21);
+    assert_refusal_leaves_no_temp(&["-I", "+R"], 0x21);
 }
 
 #[cfg(windows)]
 #[test]
 fn d3_02_apply_json_refused_on_readonly_only_leaves_no_temp_windows() {
     // Read-only and nothing else: clearing it must not produce the "unchanged" value 0.
-    assert_refusal_leaves_no_temp(&["-A", "+R"], 0x1);
+    assert_refusal_leaves_no_temp(&["-A", "-I", "+R"], 0x1);
 }
 
 /// KNOWN LIMITATION, finding C20-D3-F3: inherited entries are recomputed from the current parent,

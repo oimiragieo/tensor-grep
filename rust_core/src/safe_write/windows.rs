@@ -478,7 +478,12 @@ pub(super) fn copy_existing_dacl(
     };
     let source_metadata = source.metadata()?;
     super::require_regular_file(&source_metadata, &target.display_path)?;
-    copy_file_dacl(&source, destination)?;
+    copy_file_dacl(&source, destination).with_context(|| {
+        format!(
+            "failed to copy the owner, group and DACL of {}",
+            target.display_path.display()
+        )
+    })?;
     destination.set_permissions(source_metadata.permissions())?;
     Ok(())
 }
