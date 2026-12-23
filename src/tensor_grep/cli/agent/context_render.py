@@ -453,6 +453,7 @@ def _ensure_primary_source_in_sources(
     max_sources: int,
     render_profile: str,
     optimize_context: bool,
+    deadline_monotonic: float | None = None,
     _profiling_collector: _repo_map._ProfileCollector | None = None,
 ) -> list[dict[str, Any]]:
     edit_plan_seed = payload.get("edit_plan_seed")
@@ -483,6 +484,7 @@ def _ensure_primary_source_in_sources(
     primary_source_payload = _repo_map.build_symbol_source_from_map(
         repo_map,
         primary_symbol_name,
+        deadline_monotonic=deadline_monotonic,
         _profiling_collector=_profiling_collector,
     )
     for source in _repo_map._list_of_dicts(primary_source_payload.get("sources")):
@@ -843,6 +845,7 @@ def build_context_render_from_map(
         max_sources=max_sources,
         render_profile=normalized_profile,
         optimize_context=optimize_context,
+        deadline_monotonic=deadline_monotonic,
         _profiling_collector=collector,
     )
     if normalized_profile == "focused":
