@@ -743,7 +743,7 @@ def _reject_constrained_rule(rule_data: dict[str, object], rule_id: str) -> None
     node = rule_data.get("rule")
     if not isinstance(node, dict):
         return
-    if isinstance(node.get("pattern"), str) and node["pattern"].strip():
+    if "pattern" in node:
         extra = sorted(str(k) for k in node if k != "pattern")
         if extra:
             _fail(f"alongside rule.pattern: {extra}")
@@ -762,11 +762,17 @@ def _reject_constrained_rule(rule_data: dict[str, object], rule_id: str) -> None
         member_extra = sorted(str(k) for k in member if k != key)
         if member_extra:
             _fail(f"inside rule.any: {member_extra}")
-        inner_rule = member.get("rule") if key == "rule" else None
-        if isinstance(inner_rule, dict):
+        if key == "rule":
+            inner_rule = member.get("rule")
+            if not isinstance(inner_rule, dict):
+                _fail(f"inside rule.any.rule: {type(inner_rule).__name__}")
             inner_extra = sorted(str(k) for k in inner_rule if k != "pattern")
             if inner_extra or "pattern" not in inner_rule:
                 _fail(f"inside rule.any.rule: {inner_extra or ['missing pattern']}")
+            if not isinstance(inner_rule["pattern"], str) or not inner_rule["pattern"].strip():
+                _fail("inside rule.any.rule: ['empty pattern']")
+        elif not isinstance(member["pattern"], str) or not member["pattern"].strip():
+            _fail("inside rule.any: ['empty pattern']")
 
 
 def _extract_rule_member_patterns(rule_data: dict[str, object]) -> list[str] | None:

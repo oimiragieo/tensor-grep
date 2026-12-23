@@ -711,7 +711,7 @@ def test_python_search_accepts_advertised_rg_compatibility_flags(monkeypatch, tm
     assert config.passthru is True
     assert config.unicode is True
     assert config.pcre2_unicode is True
-    assert config.auto_hybrid_regex is True
+    assert config.auto_hybrid_regex is False
     assert config.no_auto_hybrid_regex is True
     assert config.no_pcre2_unicode is True
     assert config.no_text is True

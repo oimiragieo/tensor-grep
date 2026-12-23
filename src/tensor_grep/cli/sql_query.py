@@ -15,6 +15,7 @@ import typer
 
 from tensor_grep.cli.docs_coverage import _SOURCE_SUFFIXES as _DOCS_SOURCE_SUFFIXES
 from tensor_grep.cli.inventory import _CODE_SUFFIXES as _INVENTORY_CODE_SUFFIXES
+from tensor_grep.cli.output_envelope import _validate_deadline_option
 from tensor_grep.cli.repo_map_coverage_gaps import python_syntax_error_gap
 
 # Suffixes of files that can carry imports. A file with no registered language spec counts as
@@ -483,12 +484,14 @@ def sql_command(
         2.0,
         "--deadline",
         min=0.1,
+        callback=_validate_deadline_option,
         help="Query execution deadline in seconds (progress handler abort).",
     ),
     scan_deadline: float = typer.Option(
         30.0,
         "--scan-deadline",
         min=1.0,
+        callback=_validate_deadline_option,
         help="Repository scan deadline in seconds.",
     ),
     json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON output."),

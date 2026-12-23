@@ -72,6 +72,7 @@ from tensor_grep.cli.output_envelope import (
     _safe_stdout_line,
     _scan_incomplete,
     _symbol_not_found_claim,
+    _validate_deadline_option,
 )
 from tensor_grep.cli.prepare_service import _build_prepare_payload as _build_prepare_payload
 from tensor_grep.cli.runtime_paths import _native_tg_version as _native_tg_version
@@ -1078,6 +1079,7 @@ def blast_radius_render(
         None,
         "--deadline",
         min=0.1,
+        callback=_validate_deadline_option,
         help=(
             "Stop the underlying repo scan after N seconds and return partial:true JSON with "
             "whatever was found so far, instead of running unbounded."

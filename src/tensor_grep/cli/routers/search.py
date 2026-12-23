@@ -885,11 +885,51 @@ def search_command(
         effective_no_fixed_strings = no_fixed_strings and not effective_fixed_strings
         effective_pcre2 = pcre2 and not no_pcre2
         effective_no_pcre2 = no_pcre2 and not effective_pcre2
+        effective_engine = engine
+        effective_auto_hybrid_regex = auto_hybrid_regex
+        effective_no_auto_hybrid_regex = no_auto_hybrid_regex
+        effective_multiline = multiline
+        effective_no_multiline = no_multiline
+        effective_multiline_dotall = multiline_dotall
+        effective_no_multiline_dotall = no_multiline_dotall
+        effective_crlf = crlf
+        effective_no_crlf = no_crlf
+        effective_glob_case_insensitive = glob_case_insensitive
+        effective_no_glob_case_insensitive = no_glob_case_insensitive
+        effective_ignore = ignore
+        effective_no_ignore = no_ignore
+        effective_ignore_dot = ignore_dot
+        effective_no_ignore_dot = no_ignore_dot
+        effective_ignore_exclude = ignore_exclude
+        effective_no_ignore_exclude = no_ignore_exclude
+        effective_ignore_files = ignore_files
+        effective_no_ignore_files = no_ignore_files
+        effective_ignore_global = ignore_global
+        effective_no_ignore_global = no_ignore_global
+        effective_ignore_parent = ignore_parent
+        effective_no_ignore_parent = no_ignore_parent
+        effective_ignore_vcs = ignore_vcs
+        effective_no_ignore_vcs = no_ignore_vcs
+        effective_require_git = require_git
+        effective_no_require_git = no_require_git
         effective_ignore_case = ignore_case and not case_sensitive and not smart_case
         effective_case_sensitive = case_sensitive and not smart_case
         effective_smart_case = smart_case
     else:
         from tensor_grep.cli.bootstrap_search_guards import _flags, flag_present
+
+        parsed_flags = list(_flags(raw_search_args))
+
+        def _last_wins_pair(
+            positive_flags: set[str], negative_flags: set[str]
+        ) -> tuple[bool, bool]:
+            winner: bool | None = None
+            for spelling, _ in parsed_flags:
+                if spelling in positive_flags:
+                    winner = True
+                elif spelling in negative_flags:
+                    winner = False
+            return (winner is True, winner is False)
 
         effective_invert = flag_present(raw_search_args, {"-v", "--invert-match"})
         effective_hidden = flag_present(raw_search_args, {"-.", "--hidden"})
@@ -904,10 +944,69 @@ def search_command(
         effective_no_fixed_strings = (
             flag_present(raw_search_args, {"--no-fixed-strings"}) and not effective_fixed_strings
         )
-        effective_pcre2 = flag_present(raw_search_args, {"-P", "--pcre2"})
-        effective_no_pcre2 = flag_present(raw_search_args, {"--no-pcre2"}) and not effective_pcre2
+        effective_engine = "default"
+        effective_pcre2 = False
+        effective_no_pcre2 = False
+        effective_auto_hybrid_regex = False
+        effective_no_auto_hybrid_regex = False
+        for spelling, value in parsed_flags:
+            if spelling in {"-P", "--pcre2"}:
+                effective_engine = "pcre2"
+                effective_pcre2 = True
+                effective_no_pcre2 = False
+            elif spelling == "--no-pcre2":
+                effective_engine = "default"
+                effective_pcre2 = False
+                effective_no_pcre2 = True
+            elif spelling == "--auto-hybrid-regex":
+                effective_engine = "auto"
+                effective_auto_hybrid_regex = True
+                effective_no_auto_hybrid_regex = False
+            elif spelling == "--no-auto-hybrid-regex":
+                effective_engine = "default"
+                effective_auto_hybrid_regex = False
+                effective_no_auto_hybrid_regex = True
+            elif spelling == "--engine" and value is not None:
+                effective_engine = value
+                effective_pcre2 = False
+                effective_no_pcre2 = False
+                effective_auto_hybrid_regex = False
+                effective_no_auto_hybrid_regex = False
+
+        effective_multiline, effective_no_multiline = _last_wins_pair(
+            {"-U", "--multiline"}, {"--no-multiline"}
+        )
+        effective_multiline_dotall, effective_no_multiline_dotall = _last_wins_pair(
+            {"--multiline-dotall"}, {"--no-multiline-dotall"}
+        )
+        effective_crlf, effective_no_crlf = _last_wins_pair({"--crlf"}, {"--no-crlf"})
+        effective_glob_case_insensitive, effective_no_glob_case_insensitive = _last_wins_pair(
+            {"--glob-case-insensitive"}, {"--no-glob-case-insensitive"}
+        )
+        effective_ignore, effective_no_ignore = _last_wins_pair({"--ignore"}, {"--no-ignore"})
+        effective_ignore_dot, effective_no_ignore_dot = _last_wins_pair(
+            {"--ignore-dot"}, {"--no-ignore-dot"}
+        )
+        effective_ignore_exclude, effective_no_ignore_exclude = _last_wins_pair(
+            {"--ignore-exclude"}, {"--no-ignore-exclude"}
+        )
+        effective_ignore_files, effective_no_ignore_files = _last_wins_pair(
+            {"--ignore-files"}, {"--no-ignore-files"}
+        )
+        effective_ignore_global, effective_no_ignore_global = _last_wins_pair(
+            {"--ignore-global"}, {"--no-ignore-global"}
+        )
+        effective_ignore_parent, effective_no_ignore_parent = _last_wins_pair(
+            {"--ignore-parent"}, {"--no-ignore-parent"}
+        )
+        effective_ignore_vcs, effective_no_ignore_vcs = _last_wins_pair(
+            {"--ignore-vcs"}, {"--no-ignore-vcs"}
+        )
+        effective_require_git, effective_no_require_git = _last_wins_pair(
+            {"--require-git"}, {"--no-require-git"}
+        )
         last_case_mode: str | None = None
-        for spelling, _ in _flags(raw_search_args):
+        for spelling, _ in parsed_flags:
             if spelling in {"-i", "--ignore-case"}:
                 last_case_mode = "ignore"
             elif spelling in {"-s", "--case-sensitive"}:
@@ -928,12 +1027,12 @@ def search_command(
         search_zip=search_zip,
         no_search_zip=no_search_zip,
         case_sensitive=effective_case_sensitive,
-        crlf=crlf,
-        no_crlf=no_crlf,
+        crlf=effective_crlf,
+        no_crlf=effective_no_crlf,
         dfa_size_limit=dfa_size_limit,
         encoding=encoding,
         no_encoding=no_encoding,
-        engine=engine,
+        engine=effective_engine,
         fixed_strings=effective_fixed_strings,
         no_fixed_strings=effective_no_fixed_strings,
         ignore_case=effective_ignore_case,
@@ -943,12 +1042,12 @@ def search_command(
         max_count=max_count,
         mmap=mmap,
         no_mmap=no_mmap,
-        multiline=multiline,
-        no_multiline=no_multiline,
-        multiline_dotall=multiline_dotall,
-        no_multiline_dotall=no_multiline_dotall,
-        auto_hybrid_regex=auto_hybrid_regex,
-        no_auto_hybrid_regex=no_auto_hybrid_regex,
+        multiline=effective_multiline,
+        no_multiline=effective_no_multiline,
+        multiline_dotall=effective_multiline_dotall,
+        no_multiline_dotall=effective_no_multiline_dotall,
+        auto_hybrid_regex=effective_auto_hybrid_regex,
+        no_auto_hybrid_regex=effective_no_auto_hybrid_regex,
         no_unicode=no_unicode,
         unicode=unicode,
         pcre2_unicode=pcre2_unicode,
@@ -968,8 +1067,8 @@ def search_command(
         follow=follow,
         no_follow=no_follow,
         glob=glob,
-        glob_case_insensitive=glob_case_insensitive,
-        no_glob_case_insensitive=no_glob_case_insensitive,
+        glob_case_insensitive=effective_glob_case_insensitive,
+        no_glob_case_insensitive=effective_no_glob_case_insensitive,
         hidden=effective_hidden,
         iglob=iglob,
         ignore_file=ignore_file,
@@ -977,22 +1076,22 @@ def search_command(
         no_ignore_file_case_insensitive=effective_no_ignore_file_ci,
         max_depth=max_depth,
         max_filesize=max_filesize,
-        ignore=ignore,
-        no_ignore=no_ignore,
-        ignore_dot=ignore_dot,
-        no_ignore_dot=no_ignore_dot,
-        ignore_exclude=ignore_exclude,
-        no_ignore_exclude=no_ignore_exclude,
-        ignore_files=ignore_files,
-        no_ignore_files=no_ignore_files,
-        ignore_global=ignore_global,
-        no_ignore_global=no_ignore_global,
-        ignore_parent=ignore_parent,
-        no_ignore_parent=no_ignore_parent,
-        ignore_vcs=ignore_vcs,
-        no_ignore_vcs=no_ignore_vcs,
-        no_require_git=no_require_git,
-        require_git=require_git,
+        ignore=effective_ignore,
+        no_ignore=effective_no_ignore,
+        ignore_dot=effective_ignore_dot,
+        no_ignore_dot=effective_no_ignore_dot,
+        ignore_exclude=effective_ignore_exclude,
+        no_ignore_exclude=effective_no_ignore_exclude,
+        ignore_files=effective_ignore_files,
+        no_ignore_files=effective_no_ignore_files,
+        ignore_global=effective_ignore_global,
+        no_ignore_global=effective_no_ignore_global,
+        ignore_parent=effective_ignore_parent,
+        no_ignore_parent=effective_no_ignore_parent,
+        ignore_vcs=effective_ignore_vcs,
+        no_ignore_vcs=effective_no_ignore_vcs,
+        no_require_git=effective_no_require_git,
+        require_git=effective_require_git,
         no_hidden=effective_no_hidden,
         one_file_system=one_file_system,
         no_one_file_system=no_one_file_system,

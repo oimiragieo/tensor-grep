@@ -103,6 +103,20 @@ _DEFAULT_BLAST_RADIUS_JSON_MAX_FILES = 25
 # on-by-default like blast-radius's --max-callers/--max-files precedent above (not an opt-in-only
 # flag -- the audit's "95% payload filler" bug needs a default that actually fixes it).
 _DEFAULT_SYMBOL_MAX_TESTS = 25
+
+
+def _validate_gpu_timeout_option(value: float) -> float:
+    import threading
+
+    from tensor_grep.cli.incompleteness import is_positive_finite_deadline
+
+    if not is_positive_finite_deadline(value) or value > threading.TIMEOUT_MAX:
+        raise typer.BadParameter(
+            f"must be a finite number between 0.1 and {threading.TIMEOUT_MAX:g}"
+        )
+    return value
+
+
 _DOCTOR_LSP_PROBE_TIMEOUT_SECONDS = 15.0
 _DOCTOR_LSP_WINDOWS_PROBE_TIMEOUT_SECONDS = 15.0
 _DOCTOR_LSP_PROBE_TIMEOUT_ENV = "TG_DOCTOR_LSP_PROBE_TIMEOUT_SECONDS"
@@ -293,6 +307,7 @@ def agent(
         5.0,
         "--gpu-timeout-s",
         min=0.1,
+        callback=_validate_gpu_timeout_option,
         help="Maximum seconds for each opt-in agent GPU evidence command.",
     ),
     ignore: list[str] = typer.Option(

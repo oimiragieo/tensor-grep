@@ -71,6 +71,7 @@ from tensor_grep.cli.output_envelope import (
     _safe_stdout_line,
     _scan_incomplete,
     _truncation_message,
+    _validate_deadline_option,
 )
 from tensor_grep.cli.prepare_service import _build_prepare_payload as _build_prepare_payload
 from tensor_grep.cli.runtime_paths import _native_tg_version as _native_tg_version
@@ -580,6 +581,7 @@ def codemap(
         60.0,
         "--deadline",
         min=0.1,
+        callback=_validate_deadline_option,
         help=(
             "Stop after N seconds, measured from CLI command entry (not just the underlying repo "
             "scan -- excludes only the ~100-200ms interpreter-startup/dispatch prefix before this "

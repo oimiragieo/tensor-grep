@@ -37,7 +37,9 @@ def _path_identity(path: str) -> str:
     return os.path.normcase(os.path.join(os.path.realpath(parent or "."), name))
 
 
-def _has_stdin_operand(file_path: str | list[str]) -> bool:
+def _has_stdin_operand(file_path: str | list[str], config: SearchConfig | None = None) -> bool:
+    if config is not None and "-" in (config.file_patterns or ()):
+        return True
     if isinstance(file_path, str):
         return file_path == "-"
     return any(path == "-" for path in file_path)
@@ -273,7 +275,7 @@ class RipgrepBackend(ComputeBackend):
                 capture_output=True,
                 text=False,
                 check=False,
-                stdin=None if _has_stdin_operand(file_path) else subprocess.DEVNULL,
+                stdin=None if _has_stdin_operand(file_path, config) else subprocess.DEVNULL,
                 timeout_seconds=configured_ripgrep_timeout_seconds(),
             )
             stdout = decode_protocol_output(result.stdout)
@@ -643,7 +645,7 @@ class RipgrepBackend(ComputeBackend):
                 capture_output=True,
                 text=False,
                 check=False,
-                stdin=None if _has_stdin_operand(file_path) else subprocess.DEVNULL,
+                stdin=None if _has_stdin_operand(file_path, config) else subprocess.DEVNULL,
                 timeout_seconds=configured_ripgrep_timeout_seconds(),
             )
             separator = b"\0"
@@ -846,7 +848,7 @@ class RipgrepBackend(ComputeBackend):
                 capture_output=True,
                 text=False,
                 check=False,
-                stdin=None if _has_stdin_operand(file_path) else subprocess.DEVNULL,
+                stdin=None if _has_stdin_operand(file_path, config) else subprocess.DEVNULL,
                 timeout_seconds=configured_ripgrep_timeout_seconds(),
             )
             total_matches, total_files, matched_file_paths, match_counts_by_file = (
@@ -947,7 +949,7 @@ class RipgrepBackend(ComputeBackend):
                 cmd,
                 check=False,
                 timeout_seconds=configured_ripgrep_timeout_seconds(),
-                stdin=None if _has_stdin_operand(file_path) else subprocess.DEVNULL,
+                stdin=None if _has_stdin_operand(file_path, config) else subprocess.DEVNULL,
             )
         except subprocess.TimeoutExpired:
             # ripgrep never self-terminates a search; this timeout is tg-imposed. Exit
