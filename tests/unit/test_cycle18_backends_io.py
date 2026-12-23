@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -95,7 +96,13 @@ def test_f01_cli_search_sets_color_explicit_only_when_passed(
         return cmd
 
     monkeypatch.setattr(tg_main, "_can_delegate_to_native_tg_search", lambda *a, **k: False)
+    monkeypatch.setattr(RipgrepBackend, "is_available", lambda self: True)
+    monkeypatch.setattr(RipgrepBackend, "_get_binary_name", lambda self: "rg")
     monkeypatch.setattr(RipgrepBackend, "_build_cmd", _spy_build_cmd)
+    monkeypatch.setattr(
+        "tensor_grep.backends.ripgrep_backend.run_subprocess",
+        lambda *a, **k: SimpleNamespace(returncode=0, stdout=b"", stderr=b""),
+    )
 
     runner = CliRunner()
     runner.invoke(tg_main.app, ["search", "--pretty", "foo", str(target)])
