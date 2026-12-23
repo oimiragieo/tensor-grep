@@ -543,6 +543,7 @@ Text verification prints `manifest_signature_valid` and, on failure, `manifest_s
 so passing component checksums cannot conceal a missing or incorrect signing key.
 The error is a quoted JSON string so untrusted control characters cannot execute terminal sequences.
 This HMAC key is separate from the Ed25519 `--trusted-key` used for embedded evidence receipts.
+`tg audit-verify --previous-manifest` fails `chain_valid` when the previous manifest's body no longer matches its own `manifest_sha256`, not only when that stored digest differs from the link.
 The JSON fields, unsigned-bundle acceptance policy, and success/refusal exit codes remain unchanged.
 
 `tg review-bundle create` packages an audit manifest plus optional scan results, checkpoint metadata, a manifest diff, and (additive) signed EvidenceReceipts into one JSON artifact; `tg review-bundle verify` re-checks its integrity, signatures, and -- when asked -- receipt trust and freshness against a git ref. This section documents the additive `--receipt` / `--against` / `--trusted-key` / `--require-trusted` surface that closes the loop between section 8's EvidenceReceipt signing and an actual CI gate.
