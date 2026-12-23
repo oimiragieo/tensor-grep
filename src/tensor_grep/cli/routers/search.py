@@ -886,7 +886,7 @@ def search_command(
         effective_pcre2 = pcre2 and not no_pcre2
         effective_no_pcre2 = no_pcre2 and not effective_pcre2
         effective_engine = engine
-        effective_auto_hybrid_regex = auto_hybrid_regex
+        effective_auto_hybrid_regex = auto_hybrid_regex and not no_auto_hybrid_regex
         effective_no_auto_hybrid_regex = no_auto_hybrid_regex
         effective_multiline = multiline and not no_multiline
         effective_no_multiline = no_multiline
