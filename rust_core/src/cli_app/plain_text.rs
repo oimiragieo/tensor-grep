@@ -586,10 +586,22 @@ pub(crate) fn parse_early_ripgrep_args_with_metadata(
             "-w" | "--word-regexp" => args.word_regexp = true,
             "-0" | "--null" => args.null = true,
             "--null-data" => args.null_data = true,
-            "-U" | "--multiline" => args.multiline = true,
-            "--no-multiline" => args.no_multiline = true,
-            "--multiline-dotall" => args.multiline_dotall = true,
-            "--no-multiline-dotall" => args.no_multiline_dotall = true,
+            "-U" | "--multiline" => {
+                args.multiline = true;
+                args.no_multiline = false;
+            }
+            "--no-multiline" => {
+                args.multiline = false;
+                args.no_multiline = true;
+            }
+            "--multiline-dotall" => {
+                args.multiline_dotall = true;
+                args.no_multiline_dotall = false;
+            }
+            "--no-multiline-dotall" => {
+                args.multiline_dotall = false;
+                args.no_multiline_dotall = true;
+            }
             "--ignore" => {
                 args.ignore = true;
                 args.no_ignore = false;
@@ -607,12 +619,22 @@ pub(crate) fn parse_early_ripgrep_args_with_metadata(
             "--no-config" => args.no_config = true,
             "--passthru" => args.passthru = true,
             "--passthrough" => args.passthru = true,
-            "--auto-hybrid-regex" => args.auto_hybrid_regex = true,
-            "--no-auto-hybrid-regex" => args.no_auto_hybrid_regex = true,
+            "--auto-hybrid-regex" => {
+                args.auto_hybrid_regex = true;
+                args.no_auto_hybrid_regex = false;
+            }
+            "--no-auto-hybrid-regex" => {
+                args.auto_hybrid_regex = false;
+                args.no_auto_hybrid_regex = true;
+            }
             "--pcre2-unicode" => {
                 args.pcre2_unicode = true;
+                args.no_pcre2_unicode = false;
             }
-            "--no-pcre2-unicode" => args.no_pcre2_unicode = true,
+            "--no-pcre2-unicode" => {
+                args.pcre2_unicode = false;
+                args.no_pcre2_unicode = true;
+            }
             "--no-crlf" => args.no_crlf = true,
             "--no-encoding" => args.no_encoding = true,
             "--no-mmap" => args.no_mmap = true,

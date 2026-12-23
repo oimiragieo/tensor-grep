@@ -1422,7 +1422,7 @@ fn build_walk_builder_glob_whitelist_overrides_root_gitignore() {
 #[test]
 fn walk_builder_honors_nested_glob_whitelist_under_ignored_dir() {
     let dir = tempfile::tempdir().unwrap();
-    write_fixture_file(dir.path(), ".gitignore", "dir/\n");
+    write_fixture_file(dir.path(), ".gitignore", "dir/*\n");
     write_fixture_file(dir.path(), "dir/keep.txt", "needle\n");
     write_fixture_file(dir.path(), "dir/drop.txt", "needle\n");
 
@@ -1440,7 +1440,7 @@ fn walk_builder_honors_nested_glob_whitelist_under_ignored_dir() {
 #[test]
 fn walk_builder_honors_dot_ignore_reinclusion_under_ignored_dir() {
     let dir = tempfile::tempdir().unwrap();
-    write_fixture_file(dir.path(), ".gitignore", "dir/\n");
+    write_fixture_file(dir.path(), ".gitignore", "dir/*\n");
     write_fixture_file(dir.path(), ".ignore", "!dir/keep.txt\n");
     write_fixture_file(dir.path(), "dir/keep.txt", "needle\n");
     write_fixture_file(dir.path(), "dir/drop.txt", "needle\n");

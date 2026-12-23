@@ -652,7 +652,6 @@ pub(crate) fn count_search_corpus_bytes(
                 false,
                 false,
                 false,
-                overrides.clone(),
             );
         }
 
@@ -926,7 +925,6 @@ pub(crate) fn search_requires_ripgrep_passthrough(args: &SearchArgs) -> bool {
                 || args.no_config
                 || args.auto_hybrid_regex
                 || args.pcre2_unicode
-                || args.ignore
                 || args.messages
                 || args.require_git
                 || args.no_hidden
@@ -943,6 +941,7 @@ pub(crate) fn search_requires_ripgrep_passthrough(args: &SearchArgs) -> bool {
                 || args.sort_reverse.is_some()
                 || args.sort_files
                 || args.max_depth.is_some()
+                || args.max_filesize.is_some()
                 || args.null
                 || args.null_data
                 || args.multiline

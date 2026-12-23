@@ -1,7 +1,6 @@
 use anyhow::Context;
-use ignore::gitignore::{Gitignore, GitignoreBuilder, Glob};
 use ignore::overrides::{Override, OverrideBuilder};
-use ignore::{Match, WalkBuilder};
+use ignore::WalkBuilder;
 use std::path::Path;
 
 /// Builds a shared `Override` matcher anchored at `cwd` when `globs` is non-empty.
@@ -26,77 +25,12 @@ pub fn build_glob_overrides(globs: &[String]) -> anyhow::Result<Option<Override>
 /// Ordered lowest-to-highest precedence so `rg --ignore-file` (where later flags override
 /// earlier ones) matches ripgrep's `.rgignore` > `.ignore` > `.gitignore` precedence.
 pub const ROOT_IGNORE_FILENAMES: [&str; 3] = [".gitignore", ".ignore", ".rgignore"];
-const ROOT_IGNORE_PRECEDENCE_DESC: [&str; 3] = [".rgignore", ".ignore", ".gitignore"];
 
-/// Per-root ignore matcher holding separate `Gitignore` instances in highest-to-lowest
-/// precedence order (`.rgignore`, then `.ignore`, then `.gitignore`) so negation/reinclusion
-/// across files matches `ignore::WalkBuilder` / ripgrep exactly.
-pub struct RootIgnoreMatcher {
-    matchers: Vec<Gitignore>,
-    may_reinclude: bool,
-}
-
-impl RootIgnoreMatcher {
-    pub fn may_reinclude_under_dir(&self) -> bool {
-        self.may_reinclude
-    }
-
-    pub fn matched_path_or_any_parents(&self, path: &Path, is_dir: bool) -> Match<&Glob> {
-        for matcher in &self.matchers {
-            let m = matcher.matched_path_or_any_parents(path, is_dir);
-            if !m.is_none() {
-                return m;
-            }
-        }
-        Match::None
-    }
-}
-
-/// Builds a per-root `RootIgnoreMatcher` anchored at `root` (so `/anchored.txt` resolves
-/// relative to `root`, not `cwd`) without bleeding across sibling roots.
-pub fn build_root_ignore_matcher(
-    root: &Path,
-    no_ignore: bool,
-    no_ignore_vcs: bool,
-    no_ignore_dot: bool,
-    no_ignore_files: bool,
-) -> Option<RootIgnoreMatcher> {
-    if no_ignore || no_ignore_files {
-        return None;
-    }
-    let mut matchers = Vec::new();
-    let mut may_reinclude = false;
-    for ignore_name in ROOT_IGNORE_PRECEDENCE_DESC {
-        if ignore_name == ".gitignore" && no_ignore_vcs {
-            continue;
-        }
-        if ignore_name != ".gitignore" && no_ignore_dot {
-            continue;
-        }
-        let ignore_path = root.join(ignore_name);
-        if std::fs::symlink_metadata(&ignore_path).is_ok_and(|meta| meta.is_file()) {
-            let mut gi = GitignoreBuilder::new(root);
-            let _ = gi.add(ignore_path);
-            if let Ok(built) = gi.build() {
-                if ignore_name != ".gitignore" && built.num_whitelists() > 0 {
-                    may_reinclude = true;
-                }
-                matchers.push(built);
-            }
-        }
-    }
-    if matchers.is_empty() {
-        return None;
-    }
-    Some(RootIgnoreMatcher {
-        matchers,
-        may_reinclude,
-    })
-}
-
-/// Attaches a per-root ignore filter to `builder` so root-level ignore files are scoped to
-/// `root` and anchored at `root` rather than `cwd`. Any `--glob` whitelist (`Override`) is
-/// checked first so explicit positive globs override root ignore exclusions.
+/// Configures per-root ignore handling on `builder`:
+/// - Enables `.rgignore` discovery at root and nested levels when `!no_ignore && !no_ignore_files && !no_ignore_dot`.
+/// - Inside a git repo, relies on `WalkBuilder` native `.gitignore` discovery (including nested negations).
+/// - Outside a git repo, anchors `builder.current_dir(root)` and adds `root/.gitignore` when present
+///   as a regular file so `.rgignore > .ignore > .gitignore` holds without cross-root bleed.
 pub fn attach_root_ignore_filter(
     builder: &mut WalkBuilder,
     root: &Path,
@@ -104,39 +38,20 @@ pub fn attach_root_ignore_filter(
     no_ignore_vcs: bool,
     no_ignore_dot: bool,
     no_ignore_files: bool,
-    overrides: Option<Override>,
 ) {
-    if let Some(matcher) = build_root_ignore_matcher(
-        root,
-        no_ignore,
-        no_ignore_vcs,
-        no_ignore_dot,
-        no_ignore_files,
-    ) {
-        builder.filter_entry(move |entry| {
-            if entry.depth() == 0 {
-                return true;
-            }
-            let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
-            if let Some(ov) = overrides.as_ref() {
-                let m = ov.matched(entry.path(), is_dir);
-                if m.is_whitelist() {
-                    return true;
-                }
-                if m.is_ignore() {
-                    return false;
-                }
-                if is_dir && ov.num_whitelists() > 0 {
-                    return true;
-                }
-            }
-            if is_dir && matcher.may_reinclude_under_dir() {
-                return true;
-            }
-            !matcher
-                .matched_path_or_any_parents(entry.path(), is_dir)
-                .is_ignore()
-        });
+    if no_ignore || no_ignore_files {
+        return;
+    }
+    if !no_ignore_dot {
+        builder.add_custom_ignore_filename(".rgignore");
+    }
+    let cwd = std::env::current_dir().ok();
+    if !no_ignore_vcs && !has_git_ancestor(root, cwd.as_deref()) {
+        builder.current_dir(root);
+        let gitignore_path = root.join(".gitignore");
+        if std::fs::symlink_metadata(&gitignore_path).is_ok_and(|meta| meta.is_file()) {
+            let _ = builder.add_ignore(&gitignore_path);
+        }
     }
 }
 
@@ -207,20 +122,19 @@ mod tests {
         std::fs::write(dir.path().join("keep.txt"), "keep\n").unwrap();
         std::fs::write(dir.path().join("both.txt"), "both\n").unwrap();
 
-        let matcher = build_root_ignore_matcher(dir.path(), false, false, false, false)
-            .expect("matcher should build");
-        assert!(
-            !matcher
-                .matched_path_or_any_parents(&dir.path().join("keep.txt"), false)
-                .is_ignore(),
-            ".ignore `!keep.txt` must reincluded file excluded by .gitignore"
-        );
-        assert!(
-            matcher
-                .matched_path_or_any_parents(&dir.path().join("both.txt"), false)
-                .is_ignore(),
-            ".rgignore `both.txt` must override .ignore `!both.txt`"
-        );
+        let mut builder = WalkBuilder::new(dir.path());
+        attach_root_ignore_filter(&mut builder, dir.path(), false, false, false, false);
+        let walked: Vec<String> = builder
+            .build()
+            .map(|e| e.unwrap())
+            .filter(|e| e.file_type().is_some_and(|ft| ft.is_file()))
+            .filter_map(|e| {
+                e.path()
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+            })
+            .collect();
+        assert_eq!(walked, vec!["keep.txt".to_string()]);
     }
 
     #[test]
@@ -235,15 +149,7 @@ mod tests {
         let ov = ov.build().unwrap();
 
         let mut builder = WalkBuilder::new(dir.path());
-        attach_root_ignore_filter(
-            &mut builder,
-            dir.path(),
-            false,
-            false,
-            false,
-            false,
-            Some(ov.clone()),
-        );
+        attach_root_ignore_filter(&mut builder, dir.path(), false, false, false, false);
         builder.overrides(ov);
 
         let walked: Vec<String> = builder
@@ -260,36 +166,41 @@ mod tests {
     }
 
     #[test]
-    fn root_ignore_matcher_reincludes_file_under_ignored_dir_from_dot_ignore() {
+    fn attach_root_ignore_filter_prunes_ignored_dir_even_with_positive_glob_matching_rg() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("dir")).unwrap();
         std::fs::write(dir.path().join(".gitignore"), "dir/\n").unwrap();
-        std::fs::write(dir.path().join(".ignore"), "!dir/keep.txt\n").unwrap();
         std::fs::write(dir.path().join("dir/keep.txt"), "keep\n").unwrap();
-        std::fs::write(dir.path().join("dir/drop.txt"), "drop\n").unwrap();
 
-        let matcher = build_root_ignore_matcher(dir.path(), false, false, false, false)
-            .expect("matcher should build");
-        assert!(matcher.may_reinclude_under_dir());
+        let mut ov = OverrideBuilder::new(dir.path());
+        ov.add("**/dir/keep.txt").unwrap();
+        let ov = ov.build().unwrap();
+
+        let mut builder = WalkBuilder::new(dir.path());
+        attach_root_ignore_filter(&mut builder, dir.path(), false, false, false, false);
+        builder.overrides(ov);
+
+        let walked: Vec<String> = builder
+            .build()
+            .map(|e| e.unwrap())
+            .filter(|e| e.file_type().is_some_and(|ft| ft.is_file()))
+            .filter_map(|e| {
+                e.path()
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+            })
+            .collect();
         assert!(
-            matcher
-                .matched_path_or_any_parents(&dir.path().join("dir/keep.txt"), false)
-                .is_whitelist(),
-            ".ignore `!dir/keep.txt` must return Whitelist before checking parent dir/"
-        );
-        assert!(
-            matcher
-                .matched_path_or_any_parents(&dir.path().join("dir/drop.txt"), false)
-                .is_ignore(),
-            ".gitignore `dir/` must still ignore dir/drop.txt"
+            walked.is_empty(),
+            "dir/ in .gitignore must prune dir/ like rg, got {walked:?}"
         );
     }
 
     #[test]
-    fn attach_root_ignore_filter_honors_nested_glob_whitelist_under_ignored_dir() {
+    fn attach_root_ignore_filter_honors_nested_glob_whitelist_under_ignored_dir_files() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("dir")).unwrap();
-        std::fs::write(dir.path().join(".gitignore"), "dir/\n").unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "dir/*\n").unwrap();
         std::fs::write(dir.path().join("dir/keep.txt"), "keep\n").unwrap();
         std::fs::write(dir.path().join("dir/drop.txt"), "drop\n").unwrap();
 
@@ -298,15 +209,7 @@ mod tests {
         let ov = ov.build().unwrap();
 
         let mut builder = WalkBuilder::new(dir.path());
-        attach_root_ignore_filter(
-            &mut builder,
-            dir.path(),
-            false,
-            false,
-            false,
-            false,
-            Some(ov.clone()),
-        );
+        attach_root_ignore_filter(&mut builder, dir.path(), false, false, false, false);
         builder.overrides(ov);
 
         let walked: Vec<String> = builder
@@ -323,17 +226,24 @@ mod tests {
     }
 
     #[test]
-    fn attach_root_ignore_filter_honors_dot_ignore_reinclusion_under_ignored_dir() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("dir")).unwrap();
-        std::fs::write(dir.path().join(".gitignore"), "dir/\n").unwrap();
-        std::fs::write(dir.path().join(".ignore"), "!dir/keep.txt\n").unwrap();
-        std::fs::write(dir.path().join("dir/keep.txt"), "keep\n").unwrap();
-        std::fs::write(dir.path().join("dir/drop.txt"), "drop\n").unwrap();
+    fn attach_root_ignore_filter_honors_dot_ignore_and_rgignore_in_git_and_non_git_nested() {
+        // Git repo: nested sub/.gitignore negation and nested sub/.rgignore override.
+        let git_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(git_dir.path().join(".git")).unwrap();
+        std::fs::create_dir_all(git_dir.path().join("sub")).unwrap();
+        std::fs::write(git_dir.path().join(".gitignore"), "*.log\n").unwrap();
+        std::fs::write(
+            git_dir.path().join("sub/.gitignore"),
+            "!keep.log\n!both.log\n",
+        )
+        .unwrap();
+        std::fs::write(git_dir.path().join("sub/.rgignore"), "both.log\n").unwrap();
+        std::fs::write(git_dir.path().join("root.log"), "drop\n").unwrap();
+        std::fs::write(git_dir.path().join("sub/keep.log"), "keep\n").unwrap();
+        std::fs::write(git_dir.path().join("sub/both.log"), "drop\n").unwrap();
 
-        let mut builder = WalkBuilder::new(dir.path());
-        attach_root_ignore_filter(&mut builder, dir.path(), false, false, false, false, None);
-
+        let mut builder = WalkBuilder::new(git_dir.path());
+        attach_root_ignore_filter(&mut builder, git_dir.path(), false, false, false, false);
         let walked: Vec<String> = builder
             .build()
             .map(|e| e.unwrap())
@@ -344,7 +254,36 @@ mod tests {
                     .map(|n| n.to_string_lossy().into_owned())
             })
             .collect();
-        assert_eq!(walked, vec!["keep.txt".to_string()]);
+        assert_eq!(walked, vec!["keep.log".to_string()]);
+
+        // Non-git repo: anchored /root.txt + nested sub/.ignore reinclusion + sub/.rgignore.
+        let non_git = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(non_git.path().join("sub")).unwrap();
+        std::fs::write(non_git.path().join(".gitignore"), "/anchored.txt\ndir/*\n").unwrap();
+        std::fs::write(non_git.path().join("anchored.txt"), "drop\n").unwrap();
+        std::fs::write(non_git.path().join("sub/anchored.txt"), "keep\n").unwrap();
+        std::fs::write(non_git.path().join("sub/.ignore"), "!nested.txt\n").unwrap();
+        std::fs::write(non_git.path().join("sub/.rgignore"), "rgdrop.txt\n").unwrap();
+        std::fs::write(non_git.path().join("sub/nested.txt"), "keep\n").unwrap();
+        std::fs::write(non_git.path().join("sub/rgdrop.txt"), "drop\n").unwrap();
+
+        let mut ng_builder = WalkBuilder::new(non_git.path());
+        attach_root_ignore_filter(&mut ng_builder, non_git.path(), false, false, false, false);
+        let mut ng_walked: Vec<String> = ng_builder
+            .build()
+            .map(|e| e.unwrap())
+            .filter(|e| e.file_type().is_some_and(|ft| ft.is_file()))
+            .filter_map(|e| {
+                e.path()
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+            })
+            .collect();
+        ng_walked.sort();
+        assert_eq!(
+            ng_walked,
+            vec!["anchored.txt".to_string(), "nested.txt".to_string()]
+        );
     }
 
     #[test]

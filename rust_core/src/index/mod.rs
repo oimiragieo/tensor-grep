@@ -316,12 +316,14 @@ pub(crate) fn index_walker(root: &Path, no_ignore: bool) -> ignore::WalkBuilder 
             .git_exclude(false)
             .parents(false);
     } else {
-        for name in [".ignore", ".gitignore", ".rgignore"] {
-            let path = root.join(name);
-            if path.is_file() {
-                builder.add_ignore(path);
-            }
-        }
+        crate::root_ignore::attach_root_ignore_filter(
+            &mut builder,
+            root,
+            false,
+            false,
+            false,
+            false,
+        );
     }
     builder
 }

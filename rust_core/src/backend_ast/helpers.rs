@@ -496,12 +496,7 @@ pub(super) fn build_ast_search_walk_builder(path: &Path, lang: SupportLang) -> R
     builder.threads(ast_search_walk_threads());
     builder.types(build_ast_search_types(lang)?);
 
-    for ignore_name in [".ignore", ".gitignore", ".rgignore"] {
-        let ignore_path = path.join(ignore_name);
-        if ignore_path.is_file() {
-            builder.add_ignore(ignore_path);
-        }
-    }
+    crate::root_ignore::attach_root_ignore_filter(&mut builder, path, false, false, false, false);
 
     Ok(builder)
 }
