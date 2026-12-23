@@ -103,7 +103,10 @@ def _metadata(value: Any) -> dict[str, Any]:
 def registry_receipts(
     dependencies: list[dict[str, Any]], *, deadline_monotonic: float | None = None
 ) -> dict[str, Any]:
-    deadline = min(deadline_monotonic or float("inf"), time.monotonic() + 5.0)
+    deadline = min(
+        deadline_monotonic if deadline_monotonic is not None else float("inf"),
+        time.monotonic() + 5.0,
+    )
     receipts: list[dict[str, Any]] = []
     root = _cache_root()
     for row in dependencies[:MAX_REQUESTS]:

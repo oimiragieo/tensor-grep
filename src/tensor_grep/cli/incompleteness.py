@@ -34,6 +34,48 @@ def is_positive_finite_deadline(value: object) -> bool:
     )
 
 
+def apply_scanner_incompleteness_tuple(
+    result: Any,
+    payload: dict[str, Any],
+    project_inc: object,
+    project_unreadable: object = None,
+) -> None:
+    """Merge ``project_cfg['scanner_incompleteness']`` into ``result`` and ``payload``."""
+    if isinstance(project_inc, tuple) and len(project_inc) == 2:
+        reason_class, reason = str(project_inc[0]), str(project_inc[1])
+        if reason_class == "scan_limit":
+            payload["scan_truncated"] = True
+        prior = result.incomplete_reason
+        if not result.result_incomplete:
+            result.incomplete_reason_class = reason_class
+            result.incomplete_reason = reason
+            result.result_incomplete = True
+        elif reason_class == "unreadable_path" and result.incomplete_reason_class != reason_class:
+            result.incomplete_reason_class = reason_class
+            result.incomplete_reason = f"{reason} (prior budget stop: {prior})" if prior else reason
+        elif reason not in (prior or ""):
+            result.incomplete_reason = f"{prior}; {reason}" if prior else reason
+    if (
+        isinstance(project_unreadable, dict)
+        and isinstance(project_unreadable.get("count"), int)
+        and not isinstance(project_unreadable.get("count"), bool)
+        and project_unreadable["count"] > 0
+    ):
+        existing = payload.get("unreadable_paths")
+        proj_sample = list(project_unreadable.get("sample") or [])
+        if isinstance(existing, dict):
+            existing_sample = list(existing.get("sample") or [])
+            payload["unreadable_paths"] = {
+                "count": int(existing.get("count", 0)) + project_unreadable["count"],
+                "sample": list(dict.fromkeys(existing_sample + proj_sample)),
+            }
+        else:
+            payload["unreadable_paths"] = {
+                "count": project_unreadable["count"],
+                "sample": proj_sample,
+            }
+
+
 # Two homes, because the marker's location differs by route and BOTH are load-bearing:
 #   * the JSON envelope's keys, written only when the result is genuinely incomplete
 #     (`formatters/json_fmt.py:127`, `:140`) -- so a complete envelope never carries them;

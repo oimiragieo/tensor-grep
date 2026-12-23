@@ -284,11 +284,11 @@ pub struct SearchArgs {
     pub no_line_number: bool,
 
     /// Show column numbers
-    #[arg(long)]
+    #[arg(long, overrides_with = "column")]
     pub column: bool,
 
     /// Do not show column numbers; useful for rg config overrides.
-    #[arg(long = "no-column")]
+    #[arg(long = "no-column", overrides_with = "no_column")]
     pub no_column: bool,
 
     /// Replace matches in emitted output (ripgrep-style)
@@ -360,11 +360,11 @@ pub struct SearchArgs {
     pub globs: Vec<String>,
 
     /// Ignore .gitignore / ignore files
-    #[arg(long = "no-ignore")]
+    #[arg(long = "no-ignore", overrides_with = "no_ignore")]
     pub no_ignore: bool,
 
     /// Respect .gitignore / ignore files. This is the default; accepted for rg CLI compatibility.
-    #[arg(long = "ignore")]
+    #[arg(long = "ignore", overrides_with = "ignore")]
     pub ignore: bool,
 
     /// Don't respect .ignore or .rgignore files
@@ -388,11 +388,11 @@ pub struct SearchArgs {
     pub no_ignore_parent: bool,
 
     /// Search hidden files and directories
-    #[arg(short = '.', long)]
+    #[arg(short = '.', long, overrides_with = "hidden")]
     pub hidden: bool,
 
     /// Do not search hidden files and directories. This is the default; accepted for rg CLI compatibility.
-    #[arg(long = "no-hidden")]
+    #[arg(long = "no-hidden", overrides_with = "no_hidden")]
     pub no_hidden: bool,
 
     /// Follow symbolic links
