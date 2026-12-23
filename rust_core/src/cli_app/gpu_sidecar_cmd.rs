@@ -10,6 +10,7 @@ use clap::ValueEnum;
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use hmac::{Hmac, Mac};
 use tensor_grep_rs::rg_passthrough::generated_scan_dir_names;
+use tensor_grep_rs::root_ignore::needs_per_root_gitignore_scoping_for_rg;
 // Bug #88/#480/#100: `implicit_search_walk_exceeds_ceiling` (the WALK-ceiling probe) moved to
 // `rg_passthrough.rs` (a library module, not this binary crate root) -- see the breadcrumb
 // comment above `parse_early_ripgrep_args`. `WalkBuilder`'s only remaining consumer in THIS file
@@ -240,8 +241,7 @@ pub(crate) fn handle_gpu_unavailable_cpu_fallback(
     );
     let rg_available = ripgrep_is_available();
     let rg_args = ripgrep_args_for_gpu_params(&params);
-    let effective_rg = rg_available
-        && !tensor_grep_rs::root_ignore::needs_per_root_gitignore_scoping_for_rg(&rg_args);
+    let effective_rg = rg_available && !needs_per_root_gitignore_scoping_for_rg(&rg_args);
     let decision =
         RoutingDecision::native_cpu_gpu_fallback(effective_rg, params.json || params.ndjson);
 
@@ -868,7 +868,9 @@ pub(crate) fn handle_gpu_native_search(params: GpuSearchParams<'_>) -> anyhow::R
                         "warning: {}; falling back to native CPU search; this CPU fallback output is not GPU acceleration proof",
                         failure.message
                     );
-                    let rg_available = ripgrep_is_available();
+                    let rg_args = ripgrep_args_for_gpu_params(&params);
+                    let rg_available = ripgrep_is_available()
+                        && !needs_per_root_gitignore_scoping_for_rg(&rg_args);
                     let fallback_decision = RoutingDecision::native_cpu_gpu_fallback(
                         rg_available,
                         params.json || params.ndjson,
