@@ -43,6 +43,7 @@ _AST_EXTENSION_LANGUAGES = {
     **dict.fromkeys(JS_TS_SUFFIXES - TS_SUFFIXES, "javascript"),  # .js .jsx .mjs .cjs
     **dict.fromkeys(TS_SUFFIXES - {".tsx"}, "typescript"),  # .ts .mts .cts
     ".tsx": "tsx",
+    ".rs": "rust",
 }
 
 
@@ -487,6 +488,8 @@ class AstBackend(ComputeBackend):
             or isinstance(raw_total_matches, bool)
             or not isinstance(raw_total_matches, int)
             or raw_total_matches < 0
+            or raw_total_matches != len(matches)
+            or raw_total_files != (1 if matches else 0)
         ):
             return None
 

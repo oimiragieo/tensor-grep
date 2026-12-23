@@ -569,6 +569,16 @@ pub(crate) fn run_positional_cli(cli: PositionalCli) -> anyhow::Result<()> {
             cli.require_git,
             std::env::current_dir().ok().as_deref(),
         );
+    if cli.pcre2 && !effective_rg_available {
+        exit_structured_search_error_if_needed(
+            cli.json,
+            cli.ndjson,
+            "unsupported_flag",
+            "error: per-root .gitignore outside a git repository cannot be combined with \
+             --pcre2 in a single invocation; run from inside that root directory, pass \
+             --no-ignore-vcs, or run separate searches per root.",
+        );
+    }
 
     let decision = route_search(
         &SearchRoutingConfig {

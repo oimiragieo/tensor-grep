@@ -640,7 +640,8 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
 
     if !args.index
         && args.gpu_device_ids.is_empty()
-        && search_requires_ripgrep_passthrough(&args)
+        && (search_requires_ripgrep_passthrough(&args)
+            || (!args.json && !args.ndjson && args.pcre2))
         && tensor_grep_rs::root_ignore::needs_per_root_gitignore_scoping(
             &request.paths,
             args.no_ignore,

@@ -941,7 +941,6 @@ pub(super) fn build_single_root_walk_builder(
             config.no_ignore_vcs,
             false,
             false,
-            overrides.clone(),
         );
     }
 
