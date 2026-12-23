@@ -9,6 +9,7 @@ from mcp import types
 from mcp_types.version import SUPPORTED_PROTOCOL_VERSIONS
 
 from tensor_grep.cli import mcp_tool_contract as _tool_contract
+from tensor_grep.cli.incompleteness import is_positive_finite_deadline
 from tensor_grep.cli.mcp.security import (
     _json_output_version,
     _log_tool_exception,
@@ -800,6 +801,31 @@ def tg_sql(
 
     from tensor_grep.cli.sql_query import sql_command
 
+    if not is_positive_finite_deadline(deadline):
+        return _self._inject_mcp_contract_fields(
+            json.dumps(
+                {
+                    "error": {
+                        "code": "invalid_input",
+                        "message": "deadline must be a positive number of seconds.",
+                    }
+                },
+                indent=2,
+            )
+        )
+    if not is_positive_finite_deadline(scan_deadline):
+        return _self._inject_mcp_contract_fields(
+            json.dumps(
+                {
+                    "error": {
+                        "code": "invalid_input",
+                        "message": "scan_deadline must be a positive number of seconds.",
+                    }
+                },
+                indent=2,
+            )
+        )
+
     try:
         with confined_mcp_scan_snapshot(path, label="path") as (_, snapshot):
             buf = io.StringIO()
@@ -836,7 +862,7 @@ def tg_sql(
         parsed = {"error": {"code": "invalid_input", "message": str(exc)}}
     except Exception as exc:
         _log_tool_exception("tg_sql", exc)
-        parsed = _sanitized_tool_error("tg_sql", exc)
+        parsed = {"error": _sanitized_tool_error("tg_sql", exc)}
     return _self._inject_mcp_contract_fields(json.dumps(parsed, indent=2))
 
 

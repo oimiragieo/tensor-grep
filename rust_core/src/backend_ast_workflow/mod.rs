@@ -1004,6 +1004,95 @@ fn publish_worker_endpoint_metadata(
 
 const MAX_WORKER_REQUEST_BYTES: usize = 64 * 1024;
 const WORKER_FRAME_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
+pub(super) const YAML_MERGE_MAX_DEPTH: usize = 64;
+const YAML_MERGE_MAX_NODES: usize = 100_000;
+
+/// Recursively expands YAML `<<` merge keys (including chained `<<: *mid` where `mid` has
+/// `<<: *base` and sequence merges `<<: [*a, *b]`), failing closed on depth/node-limit
+/// overflow or non-mapping merge elements.
+pub(super) fn apply_yaml_merges_deep(
+    value: &mut serde_yaml::Value,
+    max_depth: usize,
+) -> Result<()> {
+    let mut node_budget = YAML_MERGE_MAX_NODES;
+    apply_yaml_merges_deep_inner(value, 0, max_depth, &mut node_budget)
+}
+
+fn apply_yaml_merges_deep_inner(
+    value: &mut serde_yaml::Value,
+    depth: usize,
+    max_depth: usize,
+    node_budget: &mut usize,
+) -> Result<()> {
+    if depth > max_depth {
+        anyhow::bail!("YAML merge nesting exceeded maximum depth ({max_depth})");
+    }
+    if *node_budget == 0 {
+        anyhow::bail!("YAML merge expansion exceeded node limit");
+    }
+    *node_budget -= 1;
+
+    match value {
+        serde_yaml::Value::Sequence(seq) => {
+            for elem in seq.iter_mut() {
+                apply_yaml_merges_deep_inner(elem, depth + 1, max_depth, node_budget)?;
+            }
+        }
+        serde_yaml::Value::Mapping(map) => {
+            let merge_val = map.remove(serde_yaml::Value::String("<<".to_string()));
+            for (_, v) in map.iter_mut() {
+                apply_yaml_merges_deep_inner(v, depth + 1, max_depth, node_budget)?;
+            }
+            if let Some(mut merge_val) = merge_val {
+                match merge_val {
+                    serde_yaml::Value::Mapping(_) => {
+                        apply_yaml_merges_deep_inner(
+                            &mut merge_val,
+                            depth + 1,
+                            max_depth,
+                            node_budget,
+                        )?;
+                        if let serde_yaml::Value::Mapping(merged_map) = merge_val {
+                            for (k, v) in merged_map {
+                                if !map.contains_key(&k) {
+                                    map.insert(k, v);
+                                }
+                            }
+                        }
+                    }
+                    serde_yaml::Value::Sequence(seq) => {
+                        for mut elem in seq {
+                            if !elem.is_mapping() {
+                                anyhow::bail!("YAML merge sequence element must be a mapping");
+                            }
+                            apply_yaml_merges_deep_inner(
+                                &mut elem,
+                                depth + 1,
+                                max_depth,
+                                node_budget,
+                            )?;
+                            if let serde_yaml::Value::Mapping(merged_map) = elem {
+                                for (k, v) in merged_map {
+                                    if !map.contains_key(&k) {
+                                        map.insert(k, v);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => anyhow::bail!(
+                        "YAML merge key '<<' must be a mapping or sequence of mappings"
+                    ),
+                }
+            }
+        }
+        serde_yaml::Value::Tagged(tagged) => {
+            apply_yaml_merges_deep_inner(&mut tagged.value, depth + 1, max_depth, node_budget)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
 
 pub(super) fn parse_config_yaml(
     content: &str,
@@ -1012,8 +1101,7 @@ pub(super) fn parse_config_yaml(
 ) -> Result<(AstProjectConfig, String, String)> {
     let mut value: serde_yaml::Value =
         serde_yaml::from_str(content).context("Failed to parse sgconfig.yml")?;
-    value
-        .apply_merge()
+    apply_yaml_merges_deep(&mut value, YAML_MERGE_MAX_DEPTH)
         .context("Failed to parse sgconfig.yml")?;
     let mut config: AstProjectConfig =
         serde_yaml::from_value(value).context("Failed to parse sgconfig.yml")?;

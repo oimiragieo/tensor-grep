@@ -1346,3 +1346,111 @@ fn fixed_multi_pattern_search_returns_none_for_stdin() {
         "run_native_fixed_multi_pattern_search_with_stats must return Ok(None) when paths includes '-'"
     );
 }
+
+#[test]
+fn c18_f02_root_ignore_files_do_not_bleed_across_roots_and_anchor_to_root() {
+    let root_a = tempfile::tempdir().unwrap();
+    let root_b = tempfile::tempdir().unwrap();
+    write_fixture_file(root_a.path(), ".gitignore", "secret.txt\n/anchored.txt\n");
+    write_fixture_file(root_a.path(), "secret.txt", "a\n");
+    write_fixture_file(root_a.path(), "anchored.txt", "a-root\n");
+    write_fixture_file(root_a.path(), "sub/anchored.txt", "a-sub\n");
+    write_fixture_file(root_b.path(), "secret.txt", "b\n");
+    write_fixture_file(root_b.path(), "anchored.txt", "b-root\n");
+
+    let roots = vec![root_a.path().to_path_buf(), root_b.path().to_path_buf()];
+    let config = config_with_paths(roots.clone(), false);
+    let walked = collect_walked_files(&config, &roots).unwrap();
+    let rels: Vec<String> = walked
+        .files
+        .iter()
+        .map(|p| {
+            if let Ok(r) = p.strip_prefix(root_a.path()) {
+                format!("a/{}", r.to_string_lossy().replace('\\', "/"))
+            } else {
+                format!(
+                    "b/{}",
+                    p.strip_prefix(root_b.path())
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                )
+            }
+        })
+        .collect();
+
+    assert!(
+        !rels.contains(&"a/secret.txt".to_string()),
+        "root_a .gitignore must ignore root_a/secret.txt: {rels:?}"
+    );
+    assert!(
+        !rels.contains(&"a/anchored.txt".to_string()),
+        "root_a /anchored.txt must ignore root_a/anchored.txt even when root != cwd: {rels:?}"
+    );
+    assert!(
+        rels.contains(&"a/sub/anchored.txt".to_string()),
+        "root_a /anchored.txt must NOT ignore root_a/sub/anchored.txt: {rels:?}"
+    );
+    assert!(
+        rels.contains(&"b/secret.txt".to_string()),
+        "root_a .gitignore must NOT bleed into root_b/secret.txt: {rels:?}"
+    );
+    assert!(
+        rels.contains(&"b/anchored.txt".to_string()),
+        "root_a /anchored.txt must NOT bleed into root_b/anchored.txt: {rels:?}"
+    );
+}
+
+#[test]
+fn build_walk_builder_glob_whitelist_overrides_root_gitignore() {
+    let dir = tempfile::tempdir().unwrap();
+    write_fixture_file(dir.path(), ".gitignore", "keep.txt\nskip.txt\n");
+    write_fixture_file(dir.path(), "keep.txt", "needle\n");
+    write_fixture_file(dir.path(), "skip.txt", "needle\n");
+
+    let mut config = config_with_paths(vec![dir.path().to_path_buf()], false);
+    config.glob = vec!["keep.txt".to_string()];
+    let walked = collect_walked_files(&config, &[dir.path().to_path_buf()]).unwrap();
+    let names: Vec<String> = walked
+        .files
+        .iter()
+        .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .collect();
+    assert_eq!(names, vec!["keep.txt".to_string()]);
+}
+
+#[test]
+fn walk_builder_honors_nested_glob_whitelist_under_ignored_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    write_fixture_file(dir.path(), ".gitignore", "dir/\n");
+    write_fixture_file(dir.path(), "dir/keep.txt", "needle\n");
+    write_fixture_file(dir.path(), "dir/drop.txt", "needle\n");
+
+    let mut config = config_with_paths(vec![dir.path().to_path_buf()], false);
+    config.glob = vec!["**/dir/keep.txt".to_string()];
+    let walked = collect_walked_files(&config, &[dir.path().to_path_buf()]).unwrap();
+    let names: Vec<String> = walked
+        .files
+        .iter()
+        .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .collect();
+    assert_eq!(names, vec!["keep.txt".to_string()]);
+}
+
+#[test]
+fn walk_builder_honors_dot_ignore_reinclusion_under_ignored_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    write_fixture_file(dir.path(), ".gitignore", "dir/\n");
+    write_fixture_file(dir.path(), ".ignore", "!dir/keep.txt\n");
+    write_fixture_file(dir.path(), "dir/keep.txt", "needle\n");
+    write_fixture_file(dir.path(), "dir/drop.txt", "needle\n");
+
+    let config = config_with_paths(vec![dir.path().to_path_buf()], false);
+    let walked = collect_walked_files(&config, &[dir.path().to_path_buf()]).unwrap();
+    let names: Vec<String> = walked
+        .files
+        .iter()
+        .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .collect();
+    assert_eq!(names, vec!["keep.txt".to_string()]);
+}

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+import math
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -408,6 +410,12 @@ def _run_agent_gpu_json_command(
             decode_protocol_output,
         )
 
+        raw_timeout = float(timeout_s)
+        bounded_timeout = (
+            min(max(raw_timeout, 0.1), threading.TIMEOUT_MAX)
+            if math.isfinite(raw_timeout)
+            else threading.TIMEOUT_MAX
+        )
         completed = subprocess.run(
             args,
             env=child_env,
@@ -415,7 +423,7 @@ def _run_agent_gpu_json_command(
             capture_output=True,
             text=False,
             check=False,
-            timeout=max(float(timeout_s), 0.1),
+            timeout=bounded_timeout,
         )
         stderr = decode_diagnostic_output(completed.stderr).strip()
     except subprocess.TimeoutExpired as exc:

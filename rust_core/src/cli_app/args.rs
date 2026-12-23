@@ -129,11 +129,15 @@ pub struct PositionalCli {
     pub count_matches: bool,
 
     /// Show line numbers
-    #[arg(short = 'n', long)]
+    #[arg(short = 'n', long, overrides_with = "line_number")]
     pub line_number: bool,
 
     /// Suppress line numbers
-    #[arg(short = 'N', long = "no-line-number")]
+    #[arg(
+        short = 'N',
+        long = "no-line-number",
+        overrides_with = "no_line_number"
+    )]
     pub no_line_number: bool,
 
     /// Show column numbers
@@ -252,19 +256,19 @@ pub struct SearchArgs {
     pub ignore_case: bool,
 
     /// Fixed string matching (disable regex)
-    #[arg(short = 'F', long)]
+    #[arg(short = 'F', long, overrides_with = "fixed_strings")]
     pub fixed_strings: bool,
 
     /// Disable fixed-string mode; useful for rg config overrides.
-    #[arg(long = "no-fixed-strings")]
+    #[arg(long = "no-fixed-strings", overrides_with = "no_fixed_strings")]
     pub no_fixed_strings: bool,
 
     /// Invert match (select non-matching lines)
-    #[arg(short = 'v', long)]
+    #[arg(short = 'v', long, overrides_with = "invert_match")]
     pub invert_match: bool,
 
     /// Disable inverted matching; useful for rg config overrides.
-    #[arg(long = "no-invert-match")]
+    #[arg(long = "no-invert-match", overrides_with = "no_invert_match")]
     pub no_invert_match: bool,
 
     /// Count matching lines
@@ -276,11 +280,15 @@ pub struct SearchArgs {
     pub count_matches: bool,
 
     /// Show line numbers
-    #[arg(short = 'n', long)]
+    #[arg(short = 'n', long, overrides_with = "line_number")]
     pub line_number: bool,
 
     /// Suppress line numbers
-    #[arg(short = 'N', long = "no-line-number")]
+    #[arg(
+        short = 'N',
+        long = "no-line-number",
+        overrides_with = "no_line_number"
+    )]
     pub no_line_number: bool,
 
     /// Show column numbers

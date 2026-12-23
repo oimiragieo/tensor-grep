@@ -294,7 +294,7 @@ dev = [
   "tree-sitter-c-sharp",
   "tree-sitter-c",
   "tree-sitter-cpp",
-  "types-PyYAML",
+  "types-PyYAML==6.0.12.20250915",
 ]
 bench = [
   "pytest>=9.0.3",
