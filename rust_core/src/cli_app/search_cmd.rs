@@ -621,6 +621,28 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
         }
     }
 
+    if !args.index
+        && args.gpu_device_ids.is_empty()
+        && search_requires_ripgrep_passthrough(&args)
+        && tensor_grep_rs::root_ignore::needs_per_root_gitignore_scoping(
+            &request.paths,
+            args.no_ignore,
+            args.no_ignore_files,
+            args.no_ignore_vcs,
+            args.require_git,
+            std::env::current_dir().ok().as_deref(),
+        )
+    {
+        exit_structured_search_error_if_needed(
+            args.json,
+            args.ndjson,
+            "unsupported_flag",
+            "error: per-root .gitignore outside a git repository cannot be combined with \
+             ripgrep-only passthrough flags in a single invocation; run from inside that root \
+             directory, pass --no-ignore-vcs, or run separate searches per root.",
+        );
+    }
+
     if search_prefers_ripgrep_passthrough(&args, &request, rg_available) {
         // search_requires_ripgrep_passthrough (checked first inside the call above) can return
         // true regardless of rg_available -- e.g. --max-depth with TG_DISABLE_RG=1. Without this
@@ -1325,4 +1347,25 @@ pub(crate) fn run_index_query(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_prefers_ripgrep_passthrough_false_for_off_cwd_non_git_root_with_rg_only_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "skip.txt\n").unwrap();
+        let root_str = dir.path().to_string_lossy().into_owned();
+        let parsed =
+            CommandCli::try_parse_from(["tg", "search", "--max-depth", "2", "needle", &root_str])
+                .unwrap();
+        let Commands::Search(args) = parsed.command else {
+            panic!("expected search command");
+        };
+        let request = resolve_search_request(&args).unwrap();
+        assert!(search_requires_ripgrep_passthrough(&args));
+        assert!(!search_prefers_ripgrep_passthrough(&args, &request, true));
+    }
 }

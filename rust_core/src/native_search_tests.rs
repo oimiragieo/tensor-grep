@@ -1418,3 +1418,39 @@ fn build_walk_builder_glob_whitelist_overrides_root_gitignore() {
         .collect();
     assert_eq!(names, vec!["keep.txt".to_string()]);
 }
+
+#[test]
+fn walk_builder_honors_nested_glob_whitelist_under_ignored_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    write_fixture_file(dir.path(), ".gitignore", "dir/\n");
+    write_fixture_file(dir.path(), "dir/keep.txt", "needle\n");
+    write_fixture_file(dir.path(), "dir/drop.txt", "needle\n");
+
+    let mut config = config_with_paths(vec![dir.path().to_path_buf()], false);
+    config.glob = vec!["**/dir/keep.txt".to_string()];
+    let walked = collect_walked_files(&config, &[dir.path().to_path_buf()]).unwrap();
+    let names: Vec<String> = walked
+        .files
+        .iter()
+        .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .collect();
+    assert_eq!(names, vec!["keep.txt".to_string()]);
+}
+
+#[test]
+fn walk_builder_honors_dot_ignore_reinclusion_under_ignored_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    write_fixture_file(dir.path(), ".gitignore", "dir/\n");
+    write_fixture_file(dir.path(), ".ignore", "!dir/keep.txt\n");
+    write_fixture_file(dir.path(), "dir/keep.txt", "needle\n");
+    write_fixture_file(dir.path(), "dir/drop.txt", "needle\n");
+
+    let config = config_with_paths(vec![dir.path().to_path_buf()], false);
+    let walked = collect_walked_files(&config, &[dir.path().to_path_buf()]).unwrap();
+    let names: Vec<String> = walked
+        .files
+        .iter()
+        .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .collect();
+    assert_eq!(names, vec!["keep.txt".to_string()]);
+}

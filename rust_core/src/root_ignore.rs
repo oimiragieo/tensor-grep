@@ -33,9 +33,14 @@ const ROOT_IGNORE_PRECEDENCE_DESC: [&str; 3] = [".rgignore", ".ignore", ".gitign
 /// across files matches `ignore::WalkBuilder` / ripgrep exactly.
 pub struct RootIgnoreMatcher {
     matchers: Vec<Gitignore>,
+    may_reinclude: bool,
 }
 
 impl RootIgnoreMatcher {
+    pub fn may_reinclude_under_dir(&self) -> bool {
+        self.may_reinclude
+    }
+
     pub fn matched_path_or_any_parents(&self, path: &Path, is_dir: bool) -> Match<&Glob> {
         for matcher in &self.matchers {
             let m = matcher.matched_path_or_any_parents(path, is_dir);
@@ -60,6 +65,7 @@ pub fn build_root_ignore_matcher(
         return None;
     }
     let mut matchers = Vec::new();
+    let mut may_reinclude = false;
     for ignore_name in ROOT_IGNORE_PRECEDENCE_DESC {
         if ignore_name == ".gitignore" && no_ignore_vcs {
             continue;
@@ -72,6 +78,9 @@ pub fn build_root_ignore_matcher(
             let mut gi = GitignoreBuilder::new(root);
             let _ = gi.add(ignore_path);
             if let Ok(built) = gi.build() {
+                if ignore_name != ".gitignore" && built.num_whitelists() > 0 {
+                    may_reinclude = true;
+                }
                 matchers.push(built);
             }
         }
@@ -79,7 +88,10 @@ pub fn build_root_ignore_matcher(
     if matchers.is_empty() {
         return None;
     }
-    Some(RootIgnoreMatcher { matchers })
+    Some(RootIgnoreMatcher {
+        matchers,
+        may_reinclude,
+    })
 }
 
 /// Attaches a per-root ignore filter to `builder` so root-level ignore files are scoped to
@@ -107,9 +119,19 @@ pub fn attach_root_ignore_filter(
             }
             let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
             if let Some(ov) = overrides.as_ref() {
-                if ov.matched(entry.path(), is_dir).is_whitelist() {
+                let m = ov.matched(entry.path(), is_dir);
+                if m.is_whitelist() {
                     return true;
                 }
+                if m.is_ignore() {
+                    return false;
+                }
+                if is_dir && ov.num_whitelists() > 0 {
+                    return true;
+                }
+            }
+            if is_dir && matcher.may_reinclude_under_dir() {
+                return true;
             }
             !matcher
                 .matched_path_or_any_parents(entry.path(), is_dir)
@@ -210,6 +232,94 @@ mod tests {
             Some(ov.clone()),
         );
         builder.overrides(ov);
+
+        let walked: Vec<String> = builder
+            .build()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_some_and(|ft| ft.is_file()))
+            .filter_map(|e| {
+                e.path()
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+            })
+            .collect();
+        assert_eq!(walked, vec!["keep.txt".to_string()]);
+    }
+
+    #[test]
+    fn root_ignore_matcher_reincludes_file_under_ignored_dir_from_dot_ignore() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("dir")).unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "dir/\n").unwrap();
+        std::fs::write(dir.path().join(".ignore"), "!dir/keep.txt\n").unwrap();
+        std::fs::write(dir.path().join("dir/keep.txt"), "keep\n").unwrap();
+        std::fs::write(dir.path().join("dir/drop.txt"), "drop\n").unwrap();
+
+        let matcher = build_root_ignore_matcher(dir.path(), false, false, false, false)
+            .expect("matcher should build");
+        assert!(matcher.may_reinclude_under_dir());
+        assert!(
+            matcher
+                .matched_path_or_any_parents(&dir.path().join("dir/keep.txt"), false)
+                .is_whitelist(),
+            ".ignore `!dir/keep.txt` must return Whitelist before checking parent dir/"
+        );
+        assert!(
+            matcher
+                .matched_path_or_any_parents(&dir.path().join("dir/drop.txt"), false)
+                .is_ignore(),
+            ".gitignore `dir/` must still ignore dir/drop.txt"
+        );
+    }
+
+    #[test]
+    fn attach_root_ignore_filter_honors_nested_glob_whitelist_under_ignored_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("dir")).unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "dir/\n").unwrap();
+        std::fs::write(dir.path().join("dir/keep.txt"), "keep\n").unwrap();
+        std::fs::write(dir.path().join("dir/drop.txt"), "drop\n").unwrap();
+
+        let mut ov = OverrideBuilder::new(dir.path());
+        ov.add("dir/keep.txt").unwrap();
+        let ov = ov.build().unwrap();
+
+        let mut builder = WalkBuilder::new(dir.path());
+        attach_root_ignore_filter(
+            &mut builder,
+            dir.path(),
+            false,
+            false,
+            false,
+            false,
+            Some(ov.clone()),
+        );
+        builder.overrides(ov);
+
+        let walked: Vec<String> = builder
+            .build()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_some_and(|ft| ft.is_file()))
+            .filter_map(|e| {
+                e.path()
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+            })
+            .collect();
+        assert_eq!(walked, vec!["keep.txt".to_string()]);
+    }
+
+    #[test]
+    fn attach_root_ignore_filter_honors_dot_ignore_reinclusion_under_ignored_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("dir")).unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "dir/\n").unwrap();
+        std::fs::write(dir.path().join(".ignore"), "!dir/keep.txt\n").unwrap();
+        std::fs::write(dir.path().join("dir/keep.txt"), "keep\n").unwrap();
+        std::fs::write(dir.path().join("dir/drop.txt"), "drop\n").unwrap();
+
+        let mut builder = WalkBuilder::new(dir.path());
+        attach_root_ignore_filter(&mut builder, dir.path(), false, false, false, false, None);
 
         let walked: Vec<String> = builder
             .build()

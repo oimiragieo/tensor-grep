@@ -363,4 +363,59 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["keep.txt".to_string()]);
     }
+
+    #[test]
+    fn build_files_walk_builder_honors_nested_glob_whitelist_under_ignored_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("dir")).unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "dir/\n").unwrap();
+        std::fs::write(dir.path().join("dir/keep.txt"), "keep\n").unwrap();
+        std::fs::write(dir.path().join("dir/drop.txt"), "drop\n").unwrap();
+
+        let parsed =
+            CommandCli::try_parse_from(["tg", "search", "--files", "-g", "**/dir/keep.txt"])
+                .unwrap();
+        let Commands::Search(args) = parsed.command else {
+            panic!("expected search command");
+        };
+        let builder = super::build_files_walk_builder(&args, dir.path(), false).unwrap();
+        let names: Vec<String> = builder
+            .build()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_some_and(|ft| ft.is_file()))
+            .filter_map(|e| {
+                e.path()
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+            })
+            .collect();
+        assert_eq!(names, vec!["keep.txt".to_string()]);
+    }
+
+    #[test]
+    fn build_files_walk_builder_honors_dot_ignore_reinclusion_under_ignored_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("dir")).unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "dir/\n").unwrap();
+        std::fs::write(dir.path().join(".ignore"), "!dir/keep.txt\n").unwrap();
+        std::fs::write(dir.path().join("dir/keep.txt"), "keep\n").unwrap();
+        std::fs::write(dir.path().join("dir/drop.txt"), "drop\n").unwrap();
+
+        let parsed = CommandCli::try_parse_from(["tg", "search", "--files"]).unwrap();
+        let Commands::Search(args) = parsed.command else {
+            panic!("expected search command");
+        };
+        let builder = super::build_files_walk_builder(&args, dir.path(), false).unwrap();
+        let names: Vec<String> = builder
+            .build()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_some_and(|ft| ft.is_file()))
+            .filter_map(|e| {
+                e.path()
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+            })
+            .collect();
+        assert_eq!(names, vec!["keep.txt".to_string()]);
+    }
 }

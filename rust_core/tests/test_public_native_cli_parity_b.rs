@@ -1043,3 +1043,38 @@ fn test_search_root_ignore_file_added_inside_git_repo_is_still_redundant_safe() 
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn test_search_off_cwd_non_git_root_with_max_depth_fails_closed_instead_of_dropping_gitignore() {
+    let cwd_dir = tempdir().unwrap();
+    let root_dir = tempdir().unwrap();
+    fs::write(root_dir.path().join(".gitignore"), "skip.txt\n").unwrap();
+    fs::write(root_dir.path().join("keep.txt"), "needle\n").unwrap();
+    fs::write(root_dir.path().join("skip.txt"), "needle\n").unwrap();
+
+    let output = tg()
+        .current_dir(cwd_dir.path())
+        .args([
+            "search",
+            "--max-depth",
+            "2",
+            "needle",
+            &root_dir.path().to_string_lossy(),
+        ])
+        .output()
+        .unwrap();
+
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "status={:?}\nstdout={}\nstderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("per-root .gitignore outside a git repository"),
+        "unexpected stderr: {stderr}"
+    );
+}

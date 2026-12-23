@@ -1170,16 +1170,8 @@ pub(crate) fn search_prefers_ripgrep_passthrough(
     request: &ResolvedSearchRequest,
     rg_available: bool,
 ) -> bool {
-    if args.index || !args.gpu_device_ids.is_empty() {
-        return false;
-    }
-    if search_requires_ripgrep_passthrough(args) {
-        return true;
-    }
-    if args.json
-        || args.ndjson
-        || args.force_cpu
-        || detect_warm_index_state(args, request).0.exists
+    if args.index
+        || !args.gpu_device_ids.is_empty()
         || tensor_grep_rs::root_ignore::needs_per_root_gitignore_scoping(
             &request.paths,
             args.no_ignore,
@@ -1188,6 +1180,13 @@ pub(crate) fn search_prefers_ripgrep_passthrough(
             args.require_git,
             std::env::current_dir().ok().as_deref(),
         )
+    {
+        return false;
+    }
+    if search_requires_ripgrep_passthrough(args) {
+        return true;
+    }
+    if args.json || args.ndjson || args.force_cpu || detect_warm_index_state(args, request).0.exists
     {
         return false;
     }
