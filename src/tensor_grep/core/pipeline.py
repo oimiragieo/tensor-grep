@@ -359,9 +359,9 @@ class Pipeline:
                     "--ltl cannot be combined with PCRE2 or hybrid regex flags: "
                     "LTL semantics run on the Python CPU backend."
                 )
-            if config and config.ast and pcre2_active:
+            if config and config.ast and (pcre2_active or pcre2_unicode_active):
                 raise ConfigurationError(
-                    "PCRE2 (--pcre2 / --engine pcre2) cannot be combined with --ast."
+                    "PCRE2 (--pcre2 / --engine pcre2 / --pcre2-unicode) cannot be combined with --ast."
                 )
             if config and (pcre2_active or pcre2_unicode_active):
                 if config.gpu_device_ids:

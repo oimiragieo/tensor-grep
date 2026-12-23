@@ -59,6 +59,7 @@ def test_f01_should_try_gpu_rejects_pcre2_and_hybrid_flags() -> None:
         {"ltl": True, "pcre2_unicode": True},
         {"ast": True, "pcre2": True},
         {"ast": True, "engine": "pcre2"},
+        {"ast": True, "pcre2_unicode": True},
         {"auto_hybrid_regex": True, "gpu_device_ids": [0]},
         {"pcre2_unicode": True, "gpu_device_ids": [0]},
     ],
