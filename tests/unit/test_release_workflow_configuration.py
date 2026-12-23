@@ -313,3 +313,9 @@ def test_downstream_release_jobs_guard_against_skipped_pr_ancestors() -> None:
             assert f"needs.{dep}.result == 'success'" in condition, (
                 f"{job_name} must explicitly require needs.{dep}.result == 'success': {condition!r}"
             )
+
+
+def test_c20_e14_mkdocs_material_is_version_pinned() -> None:
+    workflow = yaml.safe_load(Path(".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    steps = {step.get("name"): step for step in workflow["jobs"]["release-readiness"]["steps"]}
+    assert re.search(r"pip install mkdocs-material==\d", steps["Build docs site (strict)"]["run"])
