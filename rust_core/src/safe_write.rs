@@ -893,7 +893,16 @@ impl AnchoredTarget {
         };
         let metadata = source.metadata()?;
         require_regular_file(&metadata, &self.display_path)?;
-        destination.set_permissions(metadata.permissions())?;
+        let mut permissions = metadata.permissions();
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let owned = destination.metadata()?;
+            // setuid/setgid must not move to a different owner or group.
+            if (owned.uid(), owned.gid()) != (metadata.uid(), metadata.gid()) {
+                permissions.set_mode(permissions.mode() & !0o6000);
+            }
+        }
+        destination.set_permissions(permissions)?;
         Ok(())
     }
 }

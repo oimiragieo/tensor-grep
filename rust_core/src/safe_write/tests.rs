@@ -298,6 +298,35 @@ fn atomic_parent_sync_fault_is_published_and_keeps_valid_new_json() {
     }
 }
 
+/// A temp file that cannot be removed holds the new source bytes, so the error must name it.
+#[cfg(windows)]
+#[test]
+fn atomic_refusal_names_a_temp_file_it_cannot_remove() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("target");
+    std::fs::write(&path, b"before").unwrap();
+    let target = AnchoredTarget::open(&path).unwrap();
+    let mut mapping = None;
+    let mut temp = None;
+    let error = target
+        .write_atomic_with_hook(b"after", |temp_path| {
+            // Windows refuses to delete a file that has a mapped view.
+            let file = std::fs::File::open(temp_path)?;
+            mapping = Some(unsafe { memmap2::Mmap::map(&file)? });
+            temp = Some(temp_path.to_path_buf());
+            anyhow::bail!("injected refusal")
+        })
+        .unwrap_err();
+    let temp = temp.expect("hook must run");
+    let message = format!("{error}");
+    assert!(temp.exists(), "fixture did not block the delete");
+    assert!(
+        message.contains(&temp.display().to_string()),
+        "leftover path missing from: {message}"
+    );
+    drop(mapping);
+}
+
 #[test]
 fn atomic_hook_parent_swap_stays_in_the_anchored_directory() {
     let dir = tempfile::tempdir().unwrap();

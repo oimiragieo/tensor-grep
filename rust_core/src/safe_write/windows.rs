@@ -21,6 +21,8 @@ const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
 pub(super) const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 pub(super) const BACKUP_SEMANTICS: u32 = 0x0200_0000;
 pub(super) const ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+const FILE_BASIC_INFO: i32 = 0;
+const FILE_ATTRIBUTE_NORMAL: i64 = 0x80;
 const FILE_RENAME_INFO: i32 = 3;
 const FILE_RENAME_INFO_EX: i32 = 22;
 const FILE_DISPOSITION_INFO: i32 = 4;
@@ -543,16 +545,14 @@ where
         }
         Ok(())
     })();
-    if let Err(error) = result {
+    if let Err(mut error) = result {
         if !published {
-            // A copied read-only attribute would make Windows refuse the delete below.
-            if let Ok(metadata) = temp_file.metadata() {
-                let mut permissions = metadata.permissions();
-                #[allow(clippy::permissions_set_readonly_false)]
-                permissions.set_readonly(false);
-                let _ = temp_file.set_permissions(permissions);
+            if let Err(cleanup) = mark_for_delete(&temp_file) {
+                error = error.context(format!(
+                    "could not remove temp file {}, which holds the new contents ({cleanup})",
+                    temp_path.display()
+                ));
             }
-            mark_for_delete(&temp_file);
         }
         return Err(AtomicPublishError { published, error });
     }
@@ -673,14 +673,31 @@ fn rename_handle(
     Ok(())
 }
 
-fn mark_for_delete(file: &File) {
-    let delete: u8 = 1;
+fn mark_for_delete(file: &File) -> std::io::Result<()> {
+    // A copied read-only attribute makes Windows refuse the delete, so replace the attributes with
+    // NORMAL first (zero would mean "leave unchanged"). The layout is FILE_BASIC_INFO: four i64
+    // times, zero meaning unchanged, then the u32 attributes and padding.
+    let basic: [i64; 5] = [0, 0, 0, 0, FILE_ATTRIBUTE_NORMAL];
+    // The result is not checked: the delete below fails if the attribute is still in the way.
     unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle().cast(),
+            FILE_BASIC_INFO,
+            basic.as_ptr().cast(),
+            std::mem::size_of_val(&basic) as u32,
+        );
+    }
+    let delete: u8 = 1;
+    let deleted = unsafe {
         SetFileInformationByHandle(
             file.as_raw_handle().cast(),
             FILE_DISPOSITION_INFO,
             (&delete as *const u8).cast(),
             std::mem::size_of_val(&delete) as u32,
-        );
+        )
+    };
+    if deleted == 0 {
+        return Err(std::io::Error::last_os_error());
     }
+    Ok(())
 }

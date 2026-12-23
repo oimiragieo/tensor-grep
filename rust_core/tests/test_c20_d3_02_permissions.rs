@@ -88,15 +88,23 @@ fn d3_02_bare_apply_keeps_explicit_acl_windows() {
 }
 
 /// A refused replacement must not strand a temp copy of the new bytes beside the target.
+/// `switches` are the `attrib` arguments that make the target read-only.
 #[cfg(windows)]
-#[test]
-fn d3_02_apply_json_refused_on_readonly_leaves_no_temp_windows() {
+fn assert_refusal_leaves_no_temp(switches: &[&str], expected_attributes: u32) {
+    use std::os::windows::fs::MetadataExt;
     let dir = tempdir().unwrap();
     let file = dir.path().join("a.py");
     fs::write(&file, "foo(1)\n").unwrap();
-    let mut permissions = fs::metadata(&file).unwrap().permissions();
-    permissions.set_readonly(true);
-    fs::set_permissions(&file, permissions).unwrap();
+    let status = Command::new("attrib")
+        .args(switches)
+        .arg(&file)
+        .status()
+        .expect("attrib must execute");
+    assert!(status.success(), "attrib failed");
+    assert_eq!(
+        fs::metadata(&file).unwrap().file_attributes(),
+        expected_attributes
+    );
 
     let output = apply(&file, true);
 
@@ -109,18 +117,69 @@ fn d3_02_apply_json_refused_on_readonly_leaves_no_temp_windows() {
     assert_eq!(names, ["a.py"], "refused apply left files behind");
 }
 
+#[cfg(windows)]
+#[test]
+fn d3_02_apply_json_refused_on_readonly_leaves_no_temp_windows() {
+    // FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_ARCHIVE
+    assert_refusal_leaves_no_temp(&["+R"], 0x21);
+}
+
+#[cfg(windows)]
+#[test]
+fn d3_02_apply_json_refused_on_readonly_only_leaves_no_temp_windows() {
+    // Read-only and nothing else: clearing it must not produce the "unchanged" value 0.
+    assert_refusal_leaves_no_temp(&["-A", "+R"], 0x1);
+}
+
+/// KNOWN LIMITATION, finding C20-D3-F3: inherited entries are recomputed from the current parent,
+/// so a file moved between folders gains the destination's inherited access on plan-then-apply.
+/// An exact-preservation fix flips the `json=true` expectation.
+#[cfg(windows)]
+#[test]
+fn d3_02_known_limitation_moved_file_gains_parent_inherited_acl_windows() {
+    for json in [false, true] {
+        let dir = tempdir().unwrap();
+        let private = dir.path().join("private");
+        let shared = dir.path().join("shared");
+        fs::create_dir(&private).unwrap();
+        fs::create_dir(&shared).unwrap();
+        let status = Command::new("icacls")
+            .arg(&shared)
+            .args(["/grant", "*S-1-1-0:(OI)(CI)(R)"])
+            .output()
+            .expect("icacls must execute")
+            .status;
+        assert!(status.success(), "icacls grant failed");
+        let file = shared.join("a.py");
+        fs::write(private.join("a.py"), "foo(1)\n").unwrap();
+        // A same-volume move keeps the security descriptor the file already has.
+        fs::rename(private.join("a.py"), &file).unwrap();
+        assert!(
+            !has_everyone_allow_ace(&file),
+            "moved file already grants WD"
+        );
+
+        assert_applied(&file, json);
+
+        // The bare apply writes in place; plan-then-apply publishes a replacement.
+        assert_eq!(has_everyone_allow_ace(&file), json, "json={json}");
+    }
+}
+
 #[cfg(unix)]
-fn assert_keeps_mode(json: bool) {
+fn assert_keeps_mode(json: bool, modes: &[u32]) {
     use std::os::unix::fs::PermissionsExt;
-    for mode in [0o755, 0o600] {
+    for &mode in modes {
         let dir = tempdir().unwrap();
         let file = dir.path().join("a.py");
         fs::write(&file, "foo(1)\n").unwrap();
         fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+        let bits = || fs::metadata(&file).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(bits(), mode, "fixture mode did not apply");
 
         assert_applied(&file, json);
 
-        let actual = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        let actual = bits();
         assert_eq!(
             actual, mode,
             "mode {mode:o} became {actual:o} (json={json})"
@@ -128,14 +187,16 @@ fn assert_keeps_mode(json: bool) {
     }
 }
 
+/// Same user and group, so setuid and setgid must survive the replacement.
 #[cfg(unix)]
 #[test]
 fn d3_02_apply_json_keeps_mode_unix() {
-    assert_keeps_mode(true);
+    assert_keeps_mode(true, &[0o755, 0o600, 0o4755, 0o2755]);
 }
 
 #[cfg(unix)]
 #[test]
 fn d3_02_bare_apply_keeps_mode_unix() {
-    assert_keeps_mode(false);
+    // An in-place write makes the kernel clear setuid/setgid, so only plain modes here.
+    assert_keeps_mode(false, &[0o755, 0o600]);
 }
