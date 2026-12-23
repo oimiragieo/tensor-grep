@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -139,3 +140,42 @@ def test_cli_entrypoint_should_emit_json(tmp_path) -> None:
     payload = json.loads(output_path.read_text(encoding="utf-8"))
     assert "type:docs" in payload["labels"]
     assert "Automated issue triage" in payload["comment_body"]
+
+
+def _bug_form_issue(description: str) -> dict[str, object]:
+    """The body GitHub renders from the real bug form: one `### label` section per field."""
+    root = Path(__file__).resolve().parents[2]
+    form = (root / ".github" / "ISSUE_TEMPLATE" / "bug_report.yml").read_text(encoding="utf-8")
+    fields = re.findall(r"(?m)^      label: (.+)$", form)
+    confirmations = re.findall(r"(?m)^        - label: (.+)$", form)
+    assert "Security check" in fields and confirmations
+    answers = {
+        "Area": "CLI/search",
+        "Command or API call": "```shell\ntg search colour .\n```",
+        "Reproduction steps": f"1. {description}",
+        "Actual behavior": description,
+        "Security check": "\n".join(f"- [x] {line}" for line in confirmations),
+    }
+    body = "\n\n".join(f"### {field}\n\n{answers.get(field, '_No response_')}" for field in fields)
+    return {"title": "bug: typo in output colour", "body": body, "labels": [{"name": "bug"}]}
+
+
+def test_c20_e11_bug_form_boilerplate_does_not_set_areas_or_priority() -> None:
+    module = _load_module()
+    result = module.triage_issue(
+        _bug_form_issue("The word colour is misspelt in the summary line.")
+    )
+
+    assert "area:release" not in result.labels
+    assert "area:ci" not in result.labels
+    assert "priority:high" not in result.labels
+
+
+def test_c20_e11_release_bug_in_the_form_stays_high_priority() -> None:
+    module = _load_module()
+    result = module.triage_issue(
+        _bug_form_issue("pip install of the 2.1.20 wheel from PyPI crashes")
+    )
+
+    assert "area:release" in result.labels
+    assert "priority:high" in result.labels
