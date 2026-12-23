@@ -348,12 +348,17 @@ def tg_devices(json_output: bool = True) -> str:
                 lines.append(f"- gpu:{device.device_id} vram_mb={device.vram_capacity_mb}")
             return "\n".join(lines)
         except Exception as exc:
-            _log_tool_exception("tg_devices", exc)
             if json_output:
-                return _sanitized_tool_error_text("tg_devices", exc)
+                return _self._inject_mcp_contract_fields(
+                    json.dumps({"error": _sanitized_tool_error("tg_devices", exc)}, indent=2)
+                )
+            _log_tool_exception("tg_devices", exc)
             return f"Error collecting device inventory: {_safe_exception_class_name(exc)}"
     except Exception as exc:
-        _log_tool_exception("tg_devices", exc)
+        if json_output:
+            return _self._inject_mcp_contract_fields(
+                json.dumps({"error": _sanitized_tool_error("tg_devices", exc)}, indent=2)
+            )
         return _sanitized_tool_error_text("tg_devices", exc)
 
 
