@@ -566,7 +566,7 @@ fn c19_search_requires_ripgrep_passthrough_includes_pcre2_and_max_filesize_and_e
     };
 
     let pcre2_args = parse(&["tg", "search", "--pcre2", "p", "."]);
-    assert!(search_requires_ripgrep_passthrough(&pcre2_args));
+    assert!(!search_requires_ripgrep_passthrough(&pcre2_args));
 
     let max_fs_args = parse(&["tg", "search", "--max-filesize", "1M", "p", "."]);
     assert!(search_requires_ripgrep_passthrough(&max_fs_args));

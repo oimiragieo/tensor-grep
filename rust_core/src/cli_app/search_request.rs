@@ -924,7 +924,6 @@ pub(crate) fn search_requires_ripgrep_passthrough(args: &SearchArgs) -> bool {
                 || args.passthru
                 || args.no_config
                 || args.auto_hybrid_regex
-                || args.pcre2
                 || args.pcre2_unicode
                 || args.messages
                 || args.require_git
