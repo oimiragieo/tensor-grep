@@ -10,12 +10,9 @@ previous=$(git show HEAD^:pyproject.toml | version)
 psr=(env -u GITHUB_OUTPUT uvx --from python-semantic-release==9.21.1 semantic-release version)
 next=$("${psr[@]}" --print)
 [[ "$next" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-if [[ "$current" != "$previous" ]]; then
-    test "$current" = "$next"
-    test "$RELEASE_PR" = "true"
+release() {  # validate, tag this SHA as v$current, and emit the publish outputs
     python scripts/stamp_release_assets.py --check
     python scripts/validate_release_version_parity.py --expected-version "$current"
-    tag="v$current"
     if git show-ref --verify --quiet "refs/tags/$tag"; then
         test "$(git rev-parse "$tag^{commit}")" = "$GITHUB_SHA"
     else
@@ -23,12 +20,31 @@ if [[ "$current" != "$previous" ]]; then
         git push origin "refs/tags/$tag"
     fi
     printf 'released=true\nversion=%s\ntag=%s\n' "$current" "$tag" >> "$GITHUB_OUTPUT"
+}
+tag="v$current"
+if [[ "$current" != "$previous" ]]; then
+    test "$current" = "$next"
+    test "$RELEASE_PR" = "true"
+    release
+    exit 0
+fi
+if [[ "$next" = "$current" ]]; then
+    # Recover a stranded version: its release PR merged, but that run never created the tag.
+    remote=$(git ls-remote origin "refs/tags/$tag")
+    if [[ -z "$remote" ]] && ! git show-ref --verify --quiet "refs/tags/$tag"; then
+        # A hand-edited version that failed the RELEASE_PR guard must not publish on the next push.
+        subject=$(git log -1 --format=%s -S"version = \"$current\"" -- pyproject.toml)
+        if [[ ! "$subject" =~ ^"chore(release): $tag"(\ \(#[0-9]+\))?$ ]]; then
+            echo "::error::untagged $tag was not introduced by a release PR: $subject"
+            exit 1
+        fi
+        release
+    else
+        echo 'released=false' >> "$GITHUB_OUTPUT"
+    fi
     exit 0
 fi
 echo 'released=false' >> "$GITHUB_OUTPUT"
-if [[ "$next" = "$current" ]]; then
-    exit 0
-fi
 "${psr[@]}" --no-commit --no-tag --no-push --no-vcs-release --skip-build
 test "$(version < pyproject.toml)" = "$next"
 python scripts/stamp_release_assets.py

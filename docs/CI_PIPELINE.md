@@ -297,6 +297,12 @@ Raise it only after consistent results. The default of zero collects the baselin
    the exact file inventory and hashes before GitHub publication. Final checks repeat
    public verification and run the installed package outside the repository.
 
+If a release PR merged but its run stopped before creating the tag, the version is stranded. The
+next green main push tags its own commit as that version and publishes it. This applies only when
+the tag is absent on `origin`, semantic-release still computes the same version, and the version
+came from a `chore(release): vX.Y.Z` commit. A later `feat` or breaking change computes a higher
+version and prepares a new release PR instead.
+
 For an interrupted publication, pause merges and rerun failed jobs on the same SHA with
 the original artifacts. Never replace a public tag or overwrite a conflicting PyPI file.
 A mismatched hash needs investigation and a corrective release. Recheck the final gate and
