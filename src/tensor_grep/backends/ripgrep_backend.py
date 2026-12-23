@@ -1118,7 +1118,7 @@ class RipgrepBackend(ComputeBackend):
                 cmd.append("--vimgrep")
             if config.null and not json_mode:
                 cmd.append("-0")
-            if config.color:
+            if config.color and (not config.pretty or config.color_explicit):
                 cmd.extend(["--color", config.color])
             if config.glob_case_insensitive:
                 cmd.append("--glob-case-insensitive")

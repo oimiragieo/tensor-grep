@@ -487,6 +487,7 @@ def test_ripgrep_build_cmd_forwards_pretty_hyperlink_and_hostname_in_text_mode_o
         line_number=False,
         heading=False,
         color="never",
+        color_explicit=True,
         hyperlink_format="default",
         hostname_bin="myhost",
     )
@@ -554,7 +555,7 @@ def test_cpu_backend_prefilter_matches_non_prefilter_latin1_decoding(
 ) -> None:
     target = tmp_path / "mixed.txt"
     target.write_bytes(b"caf\xc3\xa9 ok\ncaf\xe9 hello world\r\n")
-    monkeypatch.setenv("TENSOR_GREP_CPU_PERSISTENT_PREFILTER", "0")
+    monkeypatch.setenv("TENSOR_GREP_CPU_REGEX_INDEX", "0")
     CPUBackend._clear_shared_caches()
 
     backend = CPUBackend()

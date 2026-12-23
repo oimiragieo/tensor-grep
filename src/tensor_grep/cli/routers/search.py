@@ -888,8 +888,14 @@ def search_command(
         effective_ignore_case = ignore_case and not case_sensitive and not smart_case
         effective_case_sensitive = case_sensitive and not smart_case
         effective_smart_case = smart_case
+        color_source = ctx.get_parameter_source("color")
+        color_explicit = (
+            color_source is not None and color_source.name != "DEFAULT"
+        ) or color != "auto"
     else:
         from tensor_grep.cli.bootstrap_search_guards import _flags, flag_present
+
+        color_explicit = flag_present(raw_search_args, {"--color"})
 
         effective_invert = flag_present(raw_search_args, {"-v", "--invert-match"})
         effective_hidden = flag_present(raw_search_args, {"-.", "--hidden"})
@@ -1008,6 +1014,7 @@ def search_command(
         byte_offset=byte_offset,
         no_byte_offset=no_byte_offset,
         color=color,
+        color_explicit=color_explicit,
         colors=colors,
         column=column,
         no_column=no_column,

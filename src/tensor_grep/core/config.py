@@ -119,6 +119,9 @@ class SearchConfig:
     byte_offset: bool = False
     no_byte_offset: bool = False
     color: str = "auto"
+    # True when --color was explicitly passed on the CLI (vs default "auto"), so --pretty can keep
+    # rg's --color=always on piped stdout unless the user explicitly overrode --color.
+    color_explicit: bool = False
     colors: list[str] | None = None
     column: bool = False
     no_column: bool = False

@@ -3,12 +3,15 @@ import json
 import logging
 import os
 import re
-import tempfile
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, ClassVar
 
 from tensor_grep.backends.base import BackendExecutionError, ComputeBackend
+from tensor_grep.backends.cache_identity import (
+    read_persisted_search_cache,
+    write_persisted_search_cache,
+)
 from tensor_grep.core.config import SearchConfig, configured_positive_int, validate_max_count
 from tensor_grep.core.lang_suffixes import JS_TS_SUFFIXES, TS_SUFFIXES
 from tensor_grep.core.result import MatchLine, SearchResult, split_source_lines
@@ -397,7 +400,7 @@ class AstBackend(ComputeBackend):
             return None
 
         try:
-            payload = json.loads(cache_path.read_text(encoding="utf-8"))
+            payload = json.loads(read_persisted_search_cache(cache_path).decode("utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             return None
 
@@ -456,8 +459,12 @@ class AstBackend(ComputeBackend):
                 start_byte = raw_start_byte
                 end_byte = raw_end_byte
                 line_number = raw_line_number
-                text = str(match["text"])
-                match_file = str(match["file"])
+                raw_text = match["text"]
+                raw_file = match["file"]
+                if not isinstance(raw_text, str) or not isinstance(raw_file, str):
+                    return None
+                text = raw_text
+                match_file = raw_file
             except (KeyError, TypeError, ValueError):
                 return None
             matches.append(
@@ -519,27 +526,9 @@ class AstBackend(ComputeBackend):
         file_path: str,
         cache_label: str,
     ) -> None:
-        tmp_path: Path | None = None
-        try:
-            cache_path.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=cache_path.parent,
-                prefix=f".{cache_path.name}.",
-                suffix=".tmp",
-                delete=False,
-            ) as tmp_file:
-                tmp_path = Path(tmp_file.name)
-                tmp_file.write(json.dumps(payload, indent=2, sort_keys=True))
-            os.replace(tmp_path, cache_path)
-        except OSError:
-            logger.debug("Failed to write %s for %s", cache_label, file_path, exc_info=True)
-            if tmp_path is not None:
-                try:
-                    tmp_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
+        encoded = json.dumps(payload, indent=2, sort_keys=True).encode("utf-8")
+        if not write_persisted_search_cache(cache_path, encoded):
+            logger.debug("Failed to write %s for %s", cache_label, file_path)
 
     def _persist_result_cache(
         self,
@@ -640,7 +629,7 @@ class AstBackend(ComputeBackend):
             return None
 
         try:
-            payload = json.loads(cache_path.read_text(encoding="utf-8"))
+            payload = json.loads(read_persisted_search_cache(cache_path).decode("utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             return None
 

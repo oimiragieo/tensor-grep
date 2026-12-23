@@ -365,7 +365,9 @@ class StringZillaBackend(ComputeBackend):
         if not isinstance(raw_lines, list) or not isinstance(raw_index, dict):
             return None
 
-        lines = [str(line) for line in raw_lines]
+        if not all(isinstance(line, str) for line in raw_lines):
+            return None
+        lines = list(raw_lines)
         trigram_index: dict[str, list[int]] = {}
         for trigram, values in raw_index.items():
             if not isinstance(trigram, str) or not isinstance(values, list):
@@ -373,6 +375,8 @@ class StringZillaBackend(ComputeBackend):
             parsed_values: list[int] = []
             for v in values:
                 if isinstance(v, bool) or not isinstance(v, int) or not (0 <= v < len(lines)):
+                    return None
+                if parsed_values and v <= parsed_values[-1]:
                     return None
                 parsed_values.append(v)
             trigram_index[trigram] = parsed_values

@@ -444,31 +444,30 @@ class CPUBackend(ComputeBackend):
             payload = json.loads(read_persisted_search_cache(cache_path).decode("utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             return None
-        if not isinstance(payload, dict):
+        if not isinstance(payload, dict) or payload.get("file_signature") != list(cache_signature):
             return None
         if payload.get("format_version") != _CPU_LITERAL_INDEX_CACHE_FORMAT_VERSION:
             # Stale (pre-#262, or any future incompatible) cache -- treat as a miss so the
             # caller recomputes and overwrites this file with the current format.
             return None
-        if payload.get("file_signature") != list(cache_signature):
-            return None
         raw_lines = payload.get("lines")
         raw_index = payload.get("trigram_index")
         if not isinstance(raw_lines, list) or not isinstance(raw_index, dict):
             return None
-        lines = [str(line) for line in raw_lines]
+        if not all(isinstance(line, str) for line in raw_lines):
+            return None
         trigram_index: dict[str, list[int]] = {}
         for trigram, values in raw_index.items():
             if not isinstance(trigram, str) or not isinstance(values, list):
                 return None
             parsed_values: list[int] = []
             for v in values:
-                if isinstance(v, bool) or not isinstance(v, int) or not (0 <= v < len(lines)):
+                if isinstance(v, bool) or not isinstance(v, int) or not (0 <= v < len(raw_lines)):
                     return None
                 parsed_values.append(v)
             trigram_index[trigram] = parsed_values
-        self._remember_literal_index(cache_key, (cache_signature, lines, trigram_index))
-        return lines, trigram_index
+        self._remember_literal_index(cache_key, (cache_signature, raw_lines, trigram_index))
+        return raw_lines, trigram_index
 
     def _store_literal_index(
         self,
