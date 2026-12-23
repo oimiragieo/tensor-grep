@@ -912,6 +912,7 @@ def tg_discover_tools(intent: str, limit: int = 5) -> str:
 
         return _self._inject_mcp_contract_fields(discover_mcp_tools(intent, limit=limit))
     except Exception as exc:
+        _log_tool_exception("tg_discover_tools", exc)
         return _self._inject_mcp_contract_fields(
             json.dumps({"error": _sanitized_tool_error("tg_discover_tools", exc)}, indent=2)
         )

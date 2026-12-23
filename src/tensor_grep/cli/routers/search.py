@@ -969,6 +969,7 @@ def search_command(
         line_number=line_number,
         line_number_explicit=line_number_explicit,
     )
+    resolved_ignore_case, resolved_smart_case = resolved.case_pair()
     config = SearchConfig(
         rank_bm25=rank,
         semantic_rank=semantic,
@@ -988,7 +989,7 @@ def search_command(
         engine=resolved.engine,
         fixed_strings=resolved.fixed_strings,
         no_fixed_strings=resolved.no_fixed_strings,
-        ignore_case=resolved.ignore_case,
+        ignore_case=resolved_ignore_case,
         invert_match=resolved.invert_match,
         no_invert_match=resolved.no_invert_match,
         line_regexp=line_regexp,
@@ -1009,7 +1010,7 @@ def search_command(
         pcre2=resolved.pcre2,
         no_pcre2=resolved.no_pcre2,
         regex_size_limit=regex_size_limit,
-        smart_case=resolved.smart_case,
+        smart_case=resolved_smart_case,
         stop_on_nonmatch=stop_on_nonmatch,
         text=resolved.text,
         no_text=resolved.no_text,

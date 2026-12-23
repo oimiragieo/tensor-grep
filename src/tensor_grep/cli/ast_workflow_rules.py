@@ -746,8 +746,8 @@ def _reject_constrained_rule(rule_data: dict[str, object], rule_id: str) -> None
     for key_name in ("pattern", "any"):
         if key_name in node and (extra := sorted(str(k) for k in node if k != key_name)):
             _fail(f"alongside rule.{key_name}: {extra}")
-    if "pattern" in node and not (isinstance(node["pattern"], str) and node["pattern"].strip()):
-        _fail("inside rule.pattern: ['empty pattern']")
+    if "pattern" in node and not isinstance(node["pattern"], str):
+        _fail(f"inside rule.pattern: {type(node['pattern']).__name__}")
     if "any" not in node:
         return
     any_members = node.get("any")

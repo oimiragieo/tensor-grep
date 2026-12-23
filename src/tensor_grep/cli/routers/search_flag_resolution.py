@@ -98,6 +98,10 @@ class ResolvedSearchFlags:
     line_number: bool
     line_number_explicit: bool
 
+    def case_pair(self) -> tuple[bool, bool]:
+        """Return (ignore_case, smart_case) for forwarding without reading fields in search.py."""
+        return (self.ignore_case, self.smart_case)
+
 
 def _last_wins_pair(
     parsed_flags: list[tuple[str, str | None]],

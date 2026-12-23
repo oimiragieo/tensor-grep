@@ -282,9 +282,11 @@ def test_b03_pcre2_inline_flag_fallback_respects_no_pcre2_and_no_auto_hybrid_reg
     )
 
 
-def test_b04_color_vs_pretty_last_wins_and_ripgrep_cmd(tmp_path: Path) -> None:
+def test_b04_color_vs_pretty_last_wins_and_ripgrep_cmd(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     backend = RipgrepBackend()
-    backend._rg_path = "rg"
+    monkeypatch.setattr(backend, "_get_binary_name", lambda: "rg")
     target = str(tmp_path)
 
     # --color never -p -> -p wins, --color never dropped
@@ -419,16 +421,23 @@ def test_b07_mcp_error_envelopes_for_discover_tools_and_devices() -> None:
 
 
 def test_b08_reject_constrained_rule_validates_pattern_and_any() -> None:
-    # Malformed rule.pattern and rule.any must raise ValueError
+    # Malformed non-string rule.pattern and malformed rule.any must raise ValueError;
+    # empty-string rule.pattern is intentionally left for _empty_rule_ids() callers.
     for bad_rule in [
         {"id": "r1", "rule": {"pattern": ["a", "b"]}},
         {"id": "r2", "rule": {"pattern": None}},
-        {"id": "r3", "rule": {"pattern": "   "}},
         {"id": "r4", "rule": {"any": []}},
         {"id": "r5", "rule": {"any": "not-a-list"}},
     ]:
         with pytest.raises(ValueError):
             ast_workflow_rules._reject_constrained_rule(bad_rule, str(bad_rule["id"]))
+
+    ast_workflow_rules._reject_constrained_rule(
+        {"id": "r_empty", "rule": {"pattern": ""}}, "r_empty"
+    )
+    ast_workflow_rules._reject_constrained_rule(
+        {"id": "r_space", "rule": {"pattern": "   "}}, "r_space"
+    )
 
     # Intentional behavior preserved for rule.all and rule.not
     ast_workflow_rules._reject_constrained_rule({"id": "r_all", "rule": {"all": []}}, "r_all")
@@ -537,5 +546,6 @@ def test_l01_pcre2_unicode_help_text() -> None:
     assert res.exit_code == 0
     import re
 
-    normalized = re.sub(r"[│\s]+", " ", res.output)
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", res.output)
+    normalized = re.sub(r"[│\s]+", " ", plain)
     assert "requires PCRE2-capable ripgrep" in normalized
