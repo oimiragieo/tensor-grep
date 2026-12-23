@@ -34,7 +34,6 @@ from tensor_grep.core.config import (
 from tensor_grep.core.result import (
     MatchLine,
     SearchResult,
-    split_source_lines,
     strip_line_terminator,
 )
 
@@ -611,7 +610,7 @@ class CPUBackend(ComputeBackend):
             )
 
         path = Path(file_path)
-        follow_symlinks = bool(getattr(config, "follow", False))
+        follow_symlinks = bool(config.follow and not config.no_follow)
         try:
             lstat_res = os.lstat(file_path)
         except FileNotFoundError:
@@ -967,8 +966,10 @@ class CPUBackend(ComputeBackend):
                         raise BackendExecutionError(
                             f"CPU backend search failed for {file_path}: {exc}"
                         ) from exc
-                    decoded = source_bytes.decode("utf-8", errors="replace")
-                    source_lines = split_source_lines(decoded)
+                    raw_lines = (
+                        source_bytes.removesuffix(b"\n").split(b"\n") if source_bytes else []
+                    )
+                    source_lines = [self._decode_line_body(raw) for raw in raw_lines]
                     normalized_lines = (
                         [line.lower() for line in source_lines] if ignore_case else source_lines
                     )
@@ -1213,7 +1214,7 @@ class CPUBackend(ComputeBackend):
                 ignore_case,
                 rust_query_fixed_strings,
                 config.invert_match,
-                follow_symlinks=bool(getattr(config, "follow", False)),
+                follow_symlinks=bool(config.follow and not config.no_follow),
             )
         except Exception as exc:
             raise BackendExecutionError(
@@ -1250,7 +1251,7 @@ class CPUBackend(ComputeBackend):
             )
 
         matched_line_numbers = {int(r[0]) for r in rust_results}
-        follow_symlinks = bool(getattr(config, "follow", False))
+        follow_symlinks = bool(config.follow and not config.no_follow)
         return (
             self._assemble_context_matches(
                 path, file_path, config, matched_line_numbers, follow_symlinks=True
@@ -1382,7 +1383,7 @@ class CPUBackend(ComputeBackend):
         # driven by set-membership instead of a live regex call.
         left_regex, right_regex = self._compile_ltl(pattern, flags)
         ignore_case = bool(flags & re.IGNORECASE)
-        follow_symlinks = bool(getattr(config, "follow", False))
+        follow_symlinks = bool(config.follow and not config.no_follow)
 
         try:
             if follow_symlinks:

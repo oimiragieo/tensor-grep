@@ -398,7 +398,7 @@ class AstBackend(ComputeBackend):
 
         try:
             payload = json.loads(cache_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             return None
 
         if not isinstance(payload, dict):
@@ -641,7 +641,7 @@ class AstBackend(ComputeBackend):
 
         try:
             payload = json.loads(cache_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             return None
 
         if not isinstance(payload, dict):
@@ -669,6 +669,9 @@ class AstBackend(ComputeBackend):
                     not isinstance(span, list)
                     or len(span) != 3
                     or any(isinstance(value, bool) or not isinstance(value, int) for value in span)
+                    or span[0] < 1
+                    or span[1] < 0
+                    or span[2] < span[1]
                 ):
                     return None
                 normalized_spans.append((int(span[0]), int(span[1]), int(span[2])))

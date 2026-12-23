@@ -346,9 +346,15 @@ def _encode_matrix(model: Any, texts: list[str]) -> np.ndarray:
 def _l2_normalize(matrix: np.ndarray) -> np.ndarray:
     import numpy as np
 
-    norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+    work = np.asarray(matrix, dtype=np.float64)
+    if work.size == 0:
+        return work.astype(np.float32, copy=False)
+    max_abs = np.max(np.abs(work), axis=1, keepdims=True)
+    safe_max = np.where(max_abs == 0.0, 1.0, max_abs)
+    scaled = work / safe_max
+    norms = np.linalg.norm(scaled, axis=1, keepdims=True)
     norms[norms == 0.0] = 1.0
-    return matrix / norms
+    return (scaled / norms).astype(np.float32, copy=False)
 
 
 class DenseStageTimings:
