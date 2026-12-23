@@ -32,6 +32,8 @@ _ALLOWED = {
     ("cli/routers/search_helpers.py", "_build_native_tg_search_command"),
     # forwards the raw smart_case bool to the rg passthrough as-is
     ("backends/rust_backend.py", "search"),
+    # forwards resolved flags as a tuple to search_exec() without a precedence decision
+    ("cli/routers/search_flag_resolution.py", "case_pair"),
 }
 
 
