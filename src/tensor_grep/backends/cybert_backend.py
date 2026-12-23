@@ -90,6 +90,9 @@ def _get_triton_timeout_seconds() -> float:
 
     try:
         parsed_timeout = float(raw_timeout)
+        if math.isnan(parsed_timeout):
+            logger.debug("Ignoring invalid %s=%r", _TRITON_TIMEOUT_ENV_VAR, raw_timeout)
+            return _DEFAULT_TRITON_TIMEOUT_SECONDS
         # Intentionally allow float("inf") so operators can disable Triton HTTP timeouts
         # entirely, while still clamping accidental negative values to zero seconds.
         return max(parsed_timeout, 0.0)
@@ -304,7 +307,17 @@ class CybertBackend(ComputeBackend):
                     f"CyBERT classification contains duplicate line_index {raw_idx}"
                 )
             seen_indices.add(raw_idx)
-            confidence = float(classification.get("confidence", 0.0))
+            raw_confidence = classification.get("confidence", 0.0)
+            if isinstance(raw_confidence, bool):
+                raise BackendExecutionError(
+                    f"CyBERT classification confidence must be numeric, got {raw_confidence!r}"
+                )
+            try:
+                confidence = float(raw_confidence)
+            except (TypeError, ValueError) as exc:
+                raise BackendExecutionError(
+                    f"CyBERT classification confidence must be numeric, got {raw_confidence!r}"
+                ) from exc
             if not math.isfinite(confidence):
                 raise BackendExecutionError(
                     f"CyBERT classification confidence must be finite, got {confidence!r}"
