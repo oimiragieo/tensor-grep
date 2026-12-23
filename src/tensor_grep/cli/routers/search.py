@@ -915,19 +915,20 @@ def search_command(
         effective_ignore_case = ignore_case and not case_sensitive and not smart_case
         effective_case_sensitive = case_sensitive and not smart_case
         effective_smart_case = smart_case
+        src = ctx.get_parameter_source("color")
+        color_explicit = (src is not None and src.name != "DEFAULT") or color != "auto"
     else:
         from tensor_grep.cli.bootstrap_search_guards import _flags, flag_present
 
+        color_explicit = flag_present(raw_search_args, {"--color"})
         parsed_flags = list(_flags(raw_search_args))
 
-        def _last_wins_pair(
-            positive_flags: set[str], negative_flags: set[str]
-        ) -> tuple[bool, bool]:
+        def _last_wins_pair(pos: set[str], neg: set[str]) -> tuple[bool, bool]:
             winner: bool | None = None
             for spelling, _ in parsed_flags:
-                if spelling in positive_flags:
+                if spelling in pos:
                     winner = True
-                elif spelling in negative_flags:
+                elif spelling in neg:
                     winner = False
             return (winner is True, winner is False)
 
@@ -1112,6 +1113,7 @@ def search_command(
         byte_offset=byte_offset,
         no_byte_offset=no_byte_offset,
         color=color,
+        color_explicit=color_explicit,
         colors=colors,
         column=column,
         no_column=no_column,

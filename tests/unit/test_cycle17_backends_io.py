@@ -554,7 +554,7 @@ def test_cpu_backend_prefilter_matches_non_prefilter_latin1_decoding(
 ) -> None:
     target = tmp_path / "mixed.txt"
     target.write_bytes(b"caf\xc3\xa9 ok\ncaf\xe9 hello world\r\n")
-    monkeypatch.setenv("TENSOR_GREP_CPU_PERSISTENT_PREFILTER", "0")
+    monkeypatch.setenv("TENSOR_GREP_CPU_REGEX_INDEX", "0")
     CPUBackend._clear_shared_caches()
 
     backend = CPUBackend()

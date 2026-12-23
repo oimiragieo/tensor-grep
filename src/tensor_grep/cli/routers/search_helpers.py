@@ -209,6 +209,7 @@ _NATIVE_TG_DELEGATION_DEFAULT_REQUIRED_FIELDS = (
     "block_buffered",
     "byte_offset",
     "color",
+    "color_explicit",
     "colors",
     "context_separator",
     "field_context_separator",
