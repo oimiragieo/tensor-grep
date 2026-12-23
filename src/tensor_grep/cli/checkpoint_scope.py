@@ -5,6 +5,7 @@ Split out of ``checkpoint_store.py`` (file-size ratchet), mirroring ``checkpoint
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 
 
@@ -55,3 +56,19 @@ def undo_prune_candidates(root: Path, removed: list[Path]) -> list[Path]:
                 break
             found.add(parent)
     return sorted(found, key=lambda d: len(d.parts), reverse=True)
+
+
+def validate_scoped_paths(
+    metadata: Mapping[str, object],
+    metadata_path: Path,
+    error_cls: type[Exception] = ValueError,
+) -> list[str] | None:
+    """Validate optional ``scoped_paths`` metadata as ``None`` or ``list[str]``."""
+    raw_scoped_paths = metadata.get("scoped_paths")
+    if raw_scoped_paths is None:
+        return None
+    if isinstance(raw_scoped_paths, list) and all(
+        isinstance(item, str) for item in raw_scoped_paths
+    ):
+        return raw_scoped_paths
+    raise error_cls(f"checkpoint metadata is malformed: {metadata_path}")

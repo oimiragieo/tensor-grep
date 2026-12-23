@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import threading
 from collections import OrderedDict
 from datetime import UTC, datetime, timedelta
@@ -34,9 +35,13 @@ def _utc_day_bucket(epoch_seconds: float) -> str:
 
 
 def _normalize_client_pid(client_pid: object) -> int | None:
+    if isinstance(client_pid, bool):
+        return None
+    if isinstance(client_pid, float) and not math.isfinite(client_pid):
+        return None
     try:
         pid = int(cast(Any, client_pid))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return pid if pid > 0 else None
 

@@ -49,7 +49,7 @@ class Bm25Index:
 
         Zero-score (non-matching) chunks are excluded. Ties break by chunk index for determinism.
         """
-        if not self.chunks or self._avgdl == 0.0:
+        if top_k <= 0 or not self.chunks or self._avgdl == 0.0:
             return []
 
         q_terms = split_terms(query)

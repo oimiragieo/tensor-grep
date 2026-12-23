@@ -42,6 +42,7 @@ from tensor_grep.cli.checkpoint_scope import (
     resolved_rel_within,  # noqa: F401 -- used by checkpoint_create through this facade
     scope_violation,
     undo_prune_candidates,
+    validate_scoped_paths,
 )
 from tensor_grep.cli.checkpoint_undo_io import (
     PriorContent,
@@ -1199,7 +1200,7 @@ def undo_checkpoint(
             f"{mode!r}; no files were modified"
         )
     entries: dict[str, bool] = raw_entries
-    scoped_paths: list[str] | None = metadata.get("scoped_paths")
+    scoped_paths = validate_scoped_paths(metadata, metadata_path, CheckpointCorruptError)
     snapshot_dir = _snapshot_path(root, checkpoint_id)
     root_resolved = root.resolve()
     snapshot_dir_resolved = snapshot_dir.resolve()

@@ -443,7 +443,7 @@ class DenseIndex:
         phase timings (P12, Task 12 checkbox 2). Never changes ranking or tie-break order --
         the returned list is byte-for-byte the same object shape as ``query()`` would return.
         """
-        if not self.chunks or self._matrix.size == 0:
+        if top_k <= 0 or not self.chunks or self._matrix.size == 0:
             return [], DenseStageTimings()
 
         _encode_start = time.perf_counter()

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any, cast
 
@@ -207,11 +208,13 @@ def _session_payload_is_possibly_truncated(payload: dict[str, Any]) -> bool:
 
 
 def _optional_positive_int(value: object) -> int | None:
-    if value in (None, ""):
+    if value in (None, "") or isinstance(value, bool):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
         return None
     try:
         return max(1, int(cast(int | str, value)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
