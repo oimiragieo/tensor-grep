@@ -873,7 +873,10 @@ def _ensure_session_not_stale(
 def _resolve_request_session_target(
     request: dict[str, Any], session_id: str, path: str
 ) -> tuple[str, str]:
-    requested_session_id = str(request.get("session_id", session_id)).strip() or session_id
+    raw_session_id = request.get("session_id")
+    requested_session_id = (
+        session_id if raw_session_id is None else (str(raw_session_id).strip() or session_id)
+    )
     requested_path = request.get("path", request.get("root", path))
     resolved_path = str(requested_path).strip() if requested_path is not None else path
     return requested_session_id, resolved_path or path
