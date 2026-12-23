@@ -258,7 +258,7 @@ jobs:
 
       - name: Build docs site (strict)
         run: |
-          pip install mkdocs-material
+          pip install mkdocs-material==9.8.3
           mkdocs build --strict
 
       - name: Validate release/package asset consistency
