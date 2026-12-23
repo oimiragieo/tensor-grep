@@ -37,7 +37,9 @@ def _path_identity(path: str) -> str:
     return os.path.normcase(os.path.join(os.path.realpath(parent or "."), name))
 
 
-def _has_stdin_operand(file_path: str | list[str]) -> bool:
+def _has_stdin_operand(file_path: str | list[str], config: SearchConfig | None = None) -> bool:
+    if config is not None and "-" in (config.file_patterns or ()):
+        return True
     if isinstance(file_path, str):
         return file_path == "-"
     return any(path == "-" for path in file_path)
@@ -273,7 +275,7 @@ class RipgrepBackend(ComputeBackend):
                 capture_output=True,
                 text=False,
                 check=False,
-                stdin=None if _has_stdin_operand(file_path) else subprocess.DEVNULL,
+                stdin=None if _has_stdin_operand(file_path, config) else subprocess.DEVNULL,
                 timeout_seconds=configured_ripgrep_timeout_seconds(),
             )
             stdout = decode_protocol_output(result.stdout)
@@ -643,7 +645,7 @@ class RipgrepBackend(ComputeBackend):
                 capture_output=True,
                 text=False,
                 check=False,
-                stdin=None if _has_stdin_operand(file_path) else subprocess.DEVNULL,
+                stdin=None if _has_stdin_operand(file_path, config) else subprocess.DEVNULL,
                 timeout_seconds=configured_ripgrep_timeout_seconds(),
             )
             separator = b"\0"
@@ -691,12 +693,19 @@ class RipgrepBackend(ComputeBackend):
                 complete = partial_stdout.split(separator)
                 if not partial_stdout.endswith(separator):
                     complete = complete[:-1]
-                matched_file_paths = [os.fsdecode(path) for path in complete if path]
+                raw_paths = [os.fsdecode(path) for path in complete if path]
             else:
                 complete = partial_stdout.split(separator.decode("ascii"))
                 if not partial_stdout.endswith(separator.decode("ascii")):
                     complete = complete[:-1]
-                matched_file_paths = [path for path in complete if path]
+                raw_paths = [path for path in complete if path]
+            matched_file_paths = []
+            seen_identities = set()
+            for matched in raw_paths:
+                identity = _path_identity(matched)
+                if identity not in seen_identities:
+                    seen_identities.add(identity)
+                    matched_file_paths.append(matched)
             mode = "files-without-match" if config.files_without_match else "files-with-matches"
             reason = (
                 f"rg {mode} search timed out; returning the partial file list. Scope "
@@ -846,7 +855,7 @@ class RipgrepBackend(ComputeBackend):
                 capture_output=True,
                 text=False,
                 check=False,
-                stdin=None if _has_stdin_operand(file_path) else subprocess.DEVNULL,
+                stdin=None if _has_stdin_operand(file_path, config) else subprocess.DEVNULL,
                 timeout_seconds=configured_ripgrep_timeout_seconds(),
             )
             total_matches, total_files, matched_file_paths, match_counts_by_file = (
@@ -947,7 +956,7 @@ class RipgrepBackend(ComputeBackend):
                 cmd,
                 check=False,
                 timeout_seconds=configured_ripgrep_timeout_seconds(),
-                stdin=None if _has_stdin_operand(file_path) else subprocess.DEVNULL,
+                stdin=None if _has_stdin_operand(file_path, config) else subprocess.DEVNULL,
             )
         except subprocess.TimeoutExpired:
             # ripgrep never self-terminates a search; this timeout is tg-imposed. Exit
@@ -1094,6 +1103,8 @@ class RipgrepBackend(ComputeBackend):
                 cmd.append("--follow")
             if config.no_follow:
                 cmd.append("--no-follow")
+            if config.pretty and not json_mode:
+                cmd.append("--pretty")
             if config.line_number is not None and not json_mode:
                 if config.line_number:
                     cmd.append("-n")
@@ -1208,6 +1219,10 @@ class RipgrepBackend(ComputeBackend):
                 cmd.append("--trim")
             if config.no_trim and not json_mode:
                 cmd.append("--no-trim")
+            if config.hyperlink_format is not None and not json_mode:
+                cmd.extend(["--hyperlink-format", config.hyperlink_format])
+            if config.hostname_bin is not None and not json_mode:
+                cmd.extend(["--hostname-bin", config.hostname_bin])
             if config.with_filename and not json_mode:
                 cmd.append("--with-filename")
             if config.no_filename and not json_mode:

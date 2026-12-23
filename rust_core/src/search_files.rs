@@ -1,6 +1,6 @@
 use crate::SearchArgs;
-use anyhow::{Context, Result};
-use ignore::{overrides::OverrideBuilder, WalkBuilder, WalkState};
+use anyhow::Result;
+use ignore::{WalkBuilder, WalkState};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -69,40 +69,18 @@ pub(crate) fn supports_native_files_search(args: &SearchArgs) -> bool {
         && !args.files_with_matches
         && !args.files_without_match
         && !args.pcre2
+        && !args.require_git
+        && !args.no_ignore_files
 }
 
-pub(crate) fn run_native_files_search(args: &SearchArgs) -> Result<()> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    let paths = collect_files_paths(args);
-    let hidden = args.hidden && !args.no_hidden;
-    let bounded = !args.globs.is_empty() || args.max_depth.is_some();
-    if !args.allow_broad_generated_scan && !bounded {
-        let check_nested = hidden || args.no_ignore || args.no_ignore_files || args.no_ignore_vcs;
-        let generated_dirs = generated_scan_dir_names(&paths, check_nested);
-        if !generated_dirs.is_empty() {
-            eprintln!("{}", format_broad_generated_scan_error(&generated_dirs));
-            std::process::exit(2);
-        }
-    }
-
-    let roots: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
-    for root in &roots {
-        if !root.exists() {
-            anyhow::bail!("search path does not exist: {}", root.display());
-        }
-    }
-
-    let first_root = roots[0].clone();
-    let strip_dot_prefix = paths.len() == 1 && paths[0] == ".";
-    let mut builder = WalkBuilder::new(&first_root);
-    for root in roots.iter().skip(1) {
-        builder.add(root);
-    }
+fn build_files_walk_builder(args: &SearchArgs, root: &Path, hidden: bool) -> Result<WalkBuilder> {
+    let mut builder = WalkBuilder::new(root);
     builder.hidden(!hidden);
     builder.max_depth(args.max_depth);
     builder.follow_links(args.follow);
     builder.threads(0);
+
+    let overrides = tensor_grep_rs::root_ignore::build_glob_overrides(&args.globs)?;
 
     if args.no_ignore {
         builder.ignore(false);
@@ -128,38 +106,47 @@ pub(crate) fn run_native_files_search(args: &SearchArgs) -> Result<()> {
         if args.no_ignore_parent {
             builder.parents(false);
         }
-        for root in &roots {
-            for ignore_name in [".ignore", ".gitignore", ".rgignore"] {
-                if ignore_name == ".gitignore" && args.no_ignore_vcs {
-                    continue;
-                }
-                if ignore_name != ".gitignore" && args.no_ignore_dot {
-                    continue;
-                }
-                let ignore_path = root.join(ignore_name);
-                if std::fs::symlink_metadata(&ignore_path).is_ok_and(|meta| meta.is_file()) {
-                    builder.add_ignore(ignore_path);
-                }
-            }
+        tensor_grep_rs::root_ignore::attach_root_ignore_filter(
+            &mut builder,
+            root,
+            args.no_ignore,
+            args.no_ignore_vcs,
+            args.no_ignore_dot,
+            args.no_ignore_files,
+            overrides.clone(),
+        );
+    }
+
+    if let Some(ov) = overrides {
+        builder.overrides(ov);
+    }
+
+    Ok(builder)
+}
+
+pub(crate) fn run_native_files_search(args: &SearchArgs) -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let paths = collect_files_paths(args);
+    let hidden = args.hidden && !args.no_hidden;
+    let bounded = !args.globs.is_empty() || args.max_depth.is_some();
+    if !args.allow_broad_generated_scan && !bounded {
+        let check_nested = hidden || args.no_ignore || args.no_ignore_files || args.no_ignore_vcs;
+        let generated_dirs = generated_scan_dir_names(&paths, check_nested);
+        if !generated_dirs.is_empty() {
+            eprintln!("{}", format_broad_generated_scan_error(&generated_dirs));
+            std::process::exit(2);
         }
     }
 
-    if !args.globs.is_empty() {
-        let mut overrides = OverrideBuilder::new(
-            std::env::current_dir()
-                .context("failed to resolve current directory for glob overrides")?,
-        );
-        for glob in &args.globs {
-            overrides
-                .add(glob)
-                .with_context(|| format!("failed to add glob override '{glob}'"))?;
+    let roots: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+    for root in &roots {
+        if !root.exists() {
+            anyhow::bail!("search path does not exist: {}", root.display());
         }
-        builder.overrides(
-            overrides
-                .build()
-                .context("failed to build ignore override matcher")?,
-        );
     }
+
+    let strip_dot_prefix = paths.len() == 1 && paths[0] == ".";
 
     let terminator = if args.null {
         b"\0".as_slice()
@@ -206,53 +193,56 @@ pub(crate) fn run_native_files_search(args: &SearchArgs) -> Result<()> {
         }
     }
 
-    builder.build_parallel().run(|| {
-        let mut state = ThreadBuf {
-            local: Vec::with_capacity(8192),
-            shared: &writer,
-            write_error: &write_error,
-            emitted: &emitted,
-            errors: &errors,
-            terminator,
-        };
-        Box::new(move |entry| {
-            match entry {
-                Ok(entry) => {
-                    if entry.file_type().is_some_and(|ft| ft.is_file()) {
-                        write_walked_path(&mut state.local, entry.path(), strip_dot_prefix);
-                        state.local.extend_from_slice(state.terminator);
-                        state.emitted.fetch_add(1, Ordering::Relaxed);
-                        if state.local.len() >= 16384 {
-                            match state.shared.lock() {
-                                Ok(mut guard) => {
-                                    if let Err(err) = guard.write_all(&state.local) {
-                                        record_write_err(state.write_error, err);
+    for root in &roots {
+        let builder = build_files_walk_builder(args, root, hidden)?;
+        builder.build_parallel().run(|| {
+            let mut state = ThreadBuf {
+                local: Vec::with_capacity(8192),
+                shared: &writer,
+                write_error: &write_error,
+                emitted: &emitted,
+                errors: &errors,
+                terminator,
+            };
+            Box::new(move |entry| {
+                match entry {
+                    Ok(entry) => {
+                        if entry.file_type().is_some_and(|ft| ft.is_file()) {
+                            write_walked_path(&mut state.local, entry.path(), strip_dot_prefix);
+                            state.local.extend_from_slice(state.terminator);
+                            state.emitted.fetch_add(1, Ordering::Relaxed);
+                            if state.local.len() >= 16384 {
+                                match state.shared.lock() {
+                                    Ok(mut guard) => {
+                                        if let Err(err) = guard.write_all(&state.local) {
+                                            record_write_err(state.write_error, err);
+                                            state.local.clear();
+                                            return WalkState::Quit;
+                                        }
+                                    }
+                                    Err(_) => {
+                                        record_write_err(
+                                            state.write_error,
+                                            io::Error::other("stdout writer mutex poisoned"),
+                                        );
                                         state.local.clear();
                                         return WalkState::Quit;
                                     }
                                 }
-                                Err(_) => {
-                                    record_write_err(
-                                        state.write_error,
-                                        io::Error::other("stdout writer mutex poisoned"),
-                                    );
-                                    state.local.clear();
-                                    return WalkState::Quit;
-                                }
+                                state.local.clear();
                             }
-                            state.local.clear();
+                        }
+                    }
+                    Err(err) => {
+                        if state.errors.fetch_add(1, Ordering::Relaxed) < 5 {
+                            eprintln!("tg: file walk error: {err}");
                         }
                     }
                 }
-                Err(err) => {
-                    if state.errors.fetch_add(1, Ordering::Relaxed) < 5 {
-                        eprintln!("tg: file walk error: {err}");
-                    }
-                }
-            }
-            WalkState::Continue
-        })
-    });
+                WalkState::Continue
+            })
+        });
+    }
 
     if let Ok(mut err_guard) = write_error.lock() {
         if let Some(err) = err_guard.take() {
@@ -332,5 +322,100 @@ mod tests {
             super::write_walked_path(&mut raw, path, true);
             assert_eq!(raw, b"a\xfe.rs");
         }
+    }
+
+    #[test]
+    fn c18_f03_require_git_and_no_ignore_files_not_eligible_for_native_files_search() {
+        for flag in ["--require-git", "--no-ignore-files"] {
+            let parsed = CommandCli::try_parse_from(["tg", "search", "--files", flag]).unwrap();
+            let Commands::Search(args) = parsed.command else {
+                panic!("expected search command");
+            };
+            assert!(
+                !supports_native_files_search(&args),
+                "{flag} must not route to native files search"
+            );
+        }
+    }
+
+    #[test]
+    fn build_files_walk_builder_glob_whitelist_overrides_root_gitignore() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "keep.txt\nskip.txt\n").unwrap();
+        std::fs::write(dir.path().join("keep.txt"), "keep\n").unwrap();
+        std::fs::write(dir.path().join("skip.txt"), "skip\n").unwrap();
+
+        let parsed =
+            CommandCli::try_parse_from(["tg", "search", "--files", "-g", "keep.txt"]).unwrap();
+        let Commands::Search(args) = parsed.command else {
+            panic!("expected search command");
+        };
+        let builder = super::build_files_walk_builder(&args, dir.path(), false).unwrap();
+        let names: Vec<String> = builder
+            .build()
+            .map(|e| e.unwrap())
+            .filter(|e| e.file_type().is_some_and(|ft| ft.is_file()))
+            .filter_map(|e| {
+                e.path()
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+            })
+            .collect();
+        assert_eq!(names, vec!["keep.txt".to_string()]);
+    }
+
+    #[test]
+    fn build_files_walk_builder_honors_nested_glob_whitelist_under_ignored_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("dir")).unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "dir/\n").unwrap();
+        std::fs::write(dir.path().join("dir/keep.txt"), "keep\n").unwrap();
+        std::fs::write(dir.path().join("dir/drop.txt"), "drop\n").unwrap();
+
+        let parsed =
+            CommandCli::try_parse_from(["tg", "search", "--files", "-g", "**/dir/keep.txt"])
+                .unwrap();
+        let Commands::Search(args) = parsed.command else {
+            panic!("expected search command");
+        };
+        let builder = super::build_files_walk_builder(&args, dir.path(), false).unwrap();
+        let names: Vec<String> = builder
+            .build()
+            .map(|e| e.unwrap())
+            .filter(|e| e.file_type().is_some_and(|ft| ft.is_file()))
+            .filter_map(|e| {
+                e.path()
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+            })
+            .collect();
+        assert_eq!(names, vec!["keep.txt".to_string()]);
+    }
+
+    #[test]
+    fn build_files_walk_builder_honors_dot_ignore_reinclusion_under_ignored_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("dir")).unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "dir/\n").unwrap();
+        std::fs::write(dir.path().join(".ignore"), "!dir/keep.txt\n").unwrap();
+        std::fs::write(dir.path().join("dir/keep.txt"), "keep\n").unwrap();
+        std::fs::write(dir.path().join("dir/drop.txt"), "drop\n").unwrap();
+
+        let parsed = CommandCli::try_parse_from(["tg", "search", "--files"]).unwrap();
+        let Commands::Search(args) = parsed.command else {
+            panic!("expected search command");
+        };
+        let builder = super::build_files_walk_builder(&args, dir.path(), false).unwrap();
+        let names: Vec<String> = builder
+            .build()
+            .map(|e| e.unwrap())
+            .filter(|e| e.file_type().is_some_and(|ft| ft.is_file()))
+            .filter_map(|e| {
+                e.path()
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+            })
+            .collect();
+        assert_eq!(names, vec!["keep.txt".to_string()]);
     }
 }

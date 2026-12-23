@@ -4487,7 +4487,7 @@ requires-dist = [
     { name = "tree-sitter-typescript", marker = "extra == 'dev'" },
     { name = "tritonclient", extras = ["http"], marker = "extra == 'nlp'" },
     { name = "typer", specifier = ">=0.12" },
-    { name = "types-pyyaml", marker = "extra == 'dev'" },
+    { name = "types-pyyaml", marker = "extra == 'dev'", specifier = "==6.0.12.20250915" },
     { name = "urllib3", marker = "extra == 'nlp'", specifier = ">=2.8.0" },
 ]
 provides-extras = ["gpu", "gpu-win", "nlp", "ast", "scan", "semantic", "rerank", "dev", "bench"]

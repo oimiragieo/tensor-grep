@@ -56,7 +56,9 @@ def delegate_to_rg(path: str, pattern: str, config: SearchConfig | None) -> Sear
     from tensor_grep.backends.cpu_backend import _verify_no_link_ancestry
     from tensor_grep.backends.ripgrep_backend import RipgrepBackend
 
-    if not (config and getattr(config, "follow", False)):
+    if not (
+        config and getattr(config, "follow", False) and not getattr(config, "no_follow", False)
+    ):
         _verify_no_link_ancestry(Path(path))
     rg = RipgrepBackend()
     if not rg.is_available():

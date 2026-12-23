@@ -5,7 +5,7 @@ use cudarc::driver::{
     CudaStream, DevicePtr, DevicePtrMut, LaunchConfig, PinnedHostSlice, PushKernelArg,
 };
 use cudarc::nvrtc::{compile_ptx_with_opts, CompileOptions, Ptx};
-use ignore::{overrides::OverrideBuilder, WalkBuilder, WalkState};
+use ignore::{WalkBuilder, WalkState};
 use memchr::{memchr, memchr_iter};
 use rayon::prelude::*;
 use serde::Serialize;
@@ -294,74 +294,45 @@ pub(super) fn collect_walked_files(
     if let Some(refusal) = check_gpu_native_implicit_walk_ceiling(config, roots) {
         return Err(anyhow!(refusal));
     }
-    let builder = build_walk_builder(config, roots)?;
     let walked_files = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let shared_files = Arc::clone(&walked_files);
     // AtomicUsize rather than a Mutex<usize>, same reasoning as the CPU twin
     // (`native_search.rs:1767`): a pure counter on the hot walker, incremented under contention by
     // every worker thread. Relaxed ordering suffices -- no other memory is published through it,
     // and it is only read after `run()` has joined every worker.
     let walk_errors = Arc::new(AtomicUsize::new(0));
-    let shared_walk_errors = Arc::clone(&walk_errors);
 
-    builder.build_parallel().run(|| {
-        let shared_files = Arc::clone(&shared_files);
-        let shared_walk_errors = Arc::clone(&shared_walk_errors);
-        Box::new(move |entry| {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(err) => {
-                    // Byte-identical defect to the CPU collector in `native_search.rs`, and
-                    // fixed the same way (task 280): the Err arm used to be dropped with no
-                    // output, so a permission-denied subtree vanished from the file list
-                    // completely silently. Real `rg` prints one stderr line per unreadable
-                    // path and keeps walking.
-                    //
-                    // TASK 316 CLOSED THE PARITY GAP. Earlier revisions of this comment said the
-                    // exit code and envelope marker were unwired here, and named two obstacles.
-                    // Both are resolved; the chain now matches the CPU side end to end:
-                    //   :493                    `walk_errors` on GpuNativeSearchStats
-                    //   here                    the increment, behind the same `is_io()` gate
-                    //   main.rs (GPU envelope)  result_incomplete / incomplete_reason_class /
-                    //                           incomplete_paths_count, via the SHARED
-                    //                           `incomplete_envelope_fields` -- not a parallel
-                    //                           copy, so the GPU envelope cannot drift from the
-                    //                           CPU one
-                    //   main.rs (GPU exit arm)  exit 2 via the shared `walk_was_incomplete`
-                    // Obstacle 1 (adding a field to a `Serialize` struct changes JSON shape) is
-                    // answered by the envelope's existing `skip_serializing_if = "Option::is_none"`
-                    // idiom: a complete GPU scan emits none of the three and stays byte-identical.
-                    // Obstacle 2 (this module owns no envelope) is answered by identifying the
-                    // route: `GpuNativeSearchResultJson` / `emit_gpu_native_json_results`.
-                    //
-                    // Same `is_io()` allow-list as both CPU walkers (`native_search.rs:1328`
-                    // and `:1806`), for the reason recorded there: `ignore::Error` also covers a
-                    // malformed ancestor/global gitignore (Glob / WithLineNumber via `add_parents`),
-                    // plus UnrecognizedFileType / InvalidDefinition / Loop. Counting those would
-                    // label a COMPLETE walk incomplete with a budget-non-remediable cause -- one bad
-                    // glob in ~/.config/git/ignore would make every GPU `--json` search on that
-                    // machine claim it could not finish. A false "incomplete" is worse than the
-                    // silence #276 set out to fix. Non-I/O errors still PRINT (rg-parity, #263);
-                    // they just do not claim the answer is partial.
-                    if err.is_io() {
-                        shared_walk_errors.fetch_add(1, Ordering::Relaxed);
+    for root in roots {
+        let builder = build_single_root_walk_builder(config, root)?;
+        let shared_files = Arc::clone(&walked_files);
+        let shared_walk_errors = Arc::clone(&walk_errors);
+
+        builder.build_parallel().run(|| {
+            let shared_files = Arc::clone(&shared_files);
+            let shared_walk_errors = Arc::clone(&shared_walk_errors);
+            Box::new(move |entry| {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(err) => {
+                        if err.is_io() {
+                            shared_walk_errors.fetch_add(1, Ordering::Relaxed);
+                        }
+                        eprintln!("tg: {err}");
+                        return WalkState::Continue;
                     }
-                    eprintln!("tg: {err}");
-                    return WalkState::Continue;
+                };
+                if entry
+                    .file_type()
+                    .map(|kind| kind.is_file())
+                    .unwrap_or(false)
+                {
+                    if let Ok(mut guard) = shared_files.lock() {
+                        guard.push(entry.path().to_path_buf());
+                    }
                 }
-            };
-            if entry
-                .file_type()
-                .map(|kind| kind.is_file())
-                .unwrap_or(false)
-            {
-                if let Ok(mut guard) = shared_files.lock() {
-                    guard.push(entry.path().to_path_buf());
-                }
-            }
-            WalkState::Continue
-        })
-    });
+                WalkState::Continue
+            })
+        });
+    }
 
     let files = walked_files
         .lock()
@@ -373,18 +344,16 @@ pub(super) fn collect_walked_files(
     })
 }
 
-pub(super) fn build_walk_builder(
+pub(super) fn build_single_root_walk_builder(
     config: &GpuNativeSearchConfig,
-    roots: &[PathBuf],
+    root: &Path,
 ) -> Result<WalkBuilder> {
-    let first_root = roots[0].clone();
-    let mut builder = WalkBuilder::new(&first_root);
-    for root in roots.iter().skip(1) {
-        builder.add(root);
-    }
+    let mut builder = WalkBuilder::new(root);
     builder.threads(0);
     builder.hidden(!config.hidden);
     builder.max_depth(config.max_depth);
+
+    let overrides = crate::root_ignore::build_glob_overrides(&config.glob)?;
 
     if config.no_ignore {
         builder.ignore(false);
@@ -393,31 +362,19 @@ pub(super) fn build_walk_builder(
         builder.git_exclude(false);
         builder.parents(false);
     } else {
-        for root in roots {
-            for ignore_name in [".ignore", ".gitignore", ".rgignore"] {
-                let ignore_path = root.join(ignore_name);
-                if ignore_path.is_file() {
-                    builder.add_ignore(ignore_path);
-                }
-            }
-        }
+        crate::root_ignore::attach_root_ignore_filter(
+            &mut builder,
+            root,
+            config.no_ignore,
+            false,
+            false,
+            false,
+            overrides.clone(),
+        );
     }
 
-    if !config.glob.is_empty() {
-        let mut overrides = OverrideBuilder::new(
-            std::env::current_dir()
-                .context("failed to resolve current directory for GPU native glob overrides")?,
-        );
-        for glob in &config.glob {
-            overrides
-                .add(glob)
-                .with_context(|| format!("failed to add GPU native glob override '{glob}'"))?;
-        }
-        builder.overrides(
-            overrides
-                .build()
-                .context("failed to build GPU native ignore override matcher")?,
-        );
+    if let Some(ov) = overrides {
+        builder.overrides(ov);
     }
 
     Ok(builder)

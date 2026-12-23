@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -366,9 +367,9 @@ def tg_agent_capsule(
                 query=query,
                 path=path,
             )
-        if not is_positive_finite_deadline(gpu_timeout_s):
+        if not is_positive_finite_deadline(gpu_timeout_s) or gpu_timeout_s > threading.TIMEOUT_MAX:
             return _agent_capsule_error(
-                "gpu_timeout_s must be a positive number of seconds.",
+                f"gpu_timeout_s must be a positive number of seconds <= {threading.TIMEOUT_MAX:g}.",
                 code="invalid_input",
                 query=query,
                 path=path,
