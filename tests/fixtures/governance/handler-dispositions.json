@@ -2831,7 +2831,7 @@
   },
   {
     "module": "cli/state/daemon_metrics.py",
-    "lineno": 239,
+    "lineno": 244,
     "enclosing_symbol": "_attach_demand_metrics",
     "handler_index_within_symbol": 0,
     "category": "LOGGED-DEGRADE",
