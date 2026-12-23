@@ -233,7 +233,15 @@ class Pipeline:
         if config is None:
             return False
         engine = str(config.engine or "default").lower()
-        if config.ast or config.count or config.fixed_strings or engine in {"pcre2", "auto"}:
+        if (
+            config.ast
+            or config.count
+            or config.fixed_strings
+            or engine in {"pcre2", "auto"}
+            or (config.pcre2 and not config.no_pcre2)
+            or (config.auto_hybrid_regex and not config.no_auto_hybrid_regex)
+            or (config.pcre2_unicode and not config.no_pcre2_unicode)
+        ):
             return False
         if needs_python_cpu:
             return False
@@ -333,9 +341,37 @@ class Pipeline:
                     "occurrence count (--count-matches / -c -o) search has no GPU backend",
                 )
             engine = str(config.engine or "default").lower() if config else "default"
-            if config and (config.pcre2 or engine == "pcre2"):
+            pcre2_active = bool(
+                config and ((config.pcre2 and not config.no_pcre2) or engine == "pcre2")
+            )
+            auto_hybrid_active = bool(
+                config and config.auto_hybrid_regex and not config.no_auto_hybrid_regex
+            )
+            pcre2_unicode_active = bool(
+                config and config.pcre2_unicode and not config.no_pcre2_unicode
+            )
+            if (
+                config
+                and config.ltl
+                and (pcre2_active or auto_hybrid_active or pcre2_unicode_active)
+            ):
+                raise ConfigurationError(
+                    "--ltl cannot be combined with PCRE2 or hybrid regex flags: "
+                    "LTL semantics run on the Python CPU backend."
+                )
+            if config and config.ast and pcre2_active:
+                raise ConfigurationError(
+                    "PCRE2 (--pcre2 / --engine pcre2) cannot be combined with --ast."
+                )
+            if config and (pcre2_active or pcre2_unicode_active):
                 if config.gpu_device_ids:
-                    flag_label = "--pcre2" if config.pcre2 else "--engine pcre2"
+                    flag_label = (
+                        "--pcre2"
+                        if config.pcre2 and not config.no_pcre2
+                        else "--pcre2-unicode"
+                        if pcre2_unicode_active
+                        else "--engine pcre2"
+                    )
                     self._raise_explicit_gpu_configuration_error(
                         config, f"PCRE2 ({flag_label}) search has no GPU backend"
                     )
@@ -346,9 +382,10 @@ class Pipeline:
                     raise ConfigurationError(
                         "PCRE2 requested but no PCRE2-capable 'rg' backend is available."
                     )
-            elif config and engine == "auto" and config.gpu_device_ids:
+            elif config and (engine == "auto" or auto_hybrid_active) and config.gpu_device_ids:
+                flag_label = "--engine auto" if engine == "auto" else "--auto-hybrid-regex"
                 self._raise_explicit_gpu_configuration_error(
-                    config, "hybrid regex (--engine auto) search has no GPU backend"
+                    config, f"hybrid regex ({flag_label}) search has no GPU backend"
                 )
             elif config and config.pre and not config.no_pre:
                 if config.ast:

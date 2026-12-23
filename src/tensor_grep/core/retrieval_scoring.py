@@ -7,6 +7,8 @@ from dataclasses import dataclass
 def recall_at_k(ranked: list[str], relevant: set[str], *, top_k: int) -> float:
     if not relevant:
         return 1.0
+    if top_k <= 0:
+        return 0.0
     hits = len(set(ranked[:top_k]) & relevant)
     return hits / len(relevant)
 
@@ -19,6 +21,8 @@ def precision_at_k(ranked: list[str], relevant: set[str], *, top_k: int) -> floa
 
 
 def mean_reciprocal_rank_at_k(ranked: list[str], relevant: set[str], *, top_k: int) -> float:
+    if top_k <= 0:
+        return 0.0
     for index, item in enumerate(ranked[:top_k], start=1):
         if item in relevant:
             return 1.0 / index
