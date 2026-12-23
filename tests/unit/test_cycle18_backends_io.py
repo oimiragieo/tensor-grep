@@ -57,6 +57,14 @@ def test_f01_pretty_forwards_explicit_color(color_value: str) -> None:
     assert cmd[idx : idx + 2] == ["--color", color_value]
 
 
+@pytest.mark.parametrize("color_value", ["never", "always", "ansi"])
+def test_f01_pretty_forwards_non_default_color_without_color_explicit(color_value: str) -> None:
+    cmd = _rg_cmd(pretty=True, color=color_value)
+    assert "--pretty" in cmd
+    idx = cmd.index("--color")
+    assert cmd[idx : idx + 2] == ["--color", color_value]
+
+
 def test_f01_cli_search_sets_color_explicit_only_when_passed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -487,7 +487,6 @@ def test_ripgrep_build_cmd_forwards_pretty_hyperlink_and_hostname_in_text_mode_o
         line_number=False,
         heading=False,
         color="never",
-        color_explicit=True,
         hyperlink_format="default",
         hostname_bin="myhost",
     )
