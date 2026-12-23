@@ -319,3 +319,8 @@ def test_c20_e14_mkdocs_material_is_version_pinned() -> None:
     workflow = yaml.safe_load(Path(".github/workflows/ci.yml").read_text(encoding="utf-8"))
     steps = {step.get("name"): step for step in workflow["jobs"]["release-readiness"]["steps"]}
     assert re.search(r"pip install mkdocs-material==\d", steps["Build docs site (strict)"]["run"])
+
+
+def test_c20_e17_native_build_smoke_has_a_timeout() -> None:
+    workflow = yaml.safe_load(Path(".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    assert workflow["jobs"]["native-build-smoke"].get("timeout-minutes", 0) >= 30

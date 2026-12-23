@@ -995,6 +995,8 @@ jobs:
 
   native-build-smoke:
     name: native-build-smoke (${{ matrix.os }})
+    # Twice the slowest leg over ten main runs (macos-15-intel, 27.4 min).
+    timeout-minutes: 55
     needs: [smoke, changes]
     if: needs.changes.outputs.code == 'true'
     concurrency:
