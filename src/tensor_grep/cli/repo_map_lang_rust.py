@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 from tensor_grep.cli import lang_registry
 from tensor_grep.cli.repo_map_cache import _mtime_aware_cache as _mtime_aware_cache
+from tensor_grep.cli.repo_map_regex_fallback import _rust_apostrophe_opens_char_literal
 from tensor_grep.core.result import split_physical_lines
 
 # Late-bound module attributes preserve the original patch targets. `_self` is
@@ -874,7 +875,7 @@ def _rust_provider_alias_calls(
                 continue
             if char == "/" and next_char == "/":
                 break
-            if char == "'":
+            if char == "'" and _rust_apostrophe_opens_char_literal(line, index):
                 in_single = True
                 cleaned.append(" ")
                 continue
