@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,6 +12,7 @@ from typer.testing import CliRunner
 from tensor_grep.backends.ripgrep_backend import RipgrepBackend
 from tensor_grep.cli import ast_workflow_rules, ast_workflows, mcp_batch_tools
 from tensor_grep.cli.main import app
+from tensor_grep.cli.routers.search_flag_resolution import resolve_search_flags
 from tensor_grep.core.config import SearchConfig
 
 
@@ -110,3 +112,24 @@ def test_typer_run_empty_pattern_does_not_promote_positional(
     result = CliRunner().invoke(app, ["run", "--pattern", "", "no-such-dir"])
     assert result.exit_code == 2, result.output
     assert "requires --pattern" in result.output
+
+
+def test_direct_invocation_without_raw_args_never_leaves_both_sides_of_a_pair_on() -> None:
+    names = inspect.signature(resolve_search_flags).parameters
+    kwargs: dict[str, object] = dict.fromkeys(names, True)
+    kwargs.update(
+        raw_search_args=None,
+        color_source_name=None,
+        color="auto",
+        engine="default",
+        encoding="latin-1",
+        pre="cat",
+        context_separator="===",
+    )
+    resolved = resolve_search_flags(**kwargs)  # type: ignore[arg-type]
+
+    both_on = [name for name in names if f"no_{name}" in names and getattr(resolved, name) is True]
+    assert both_on == []
+    assert resolved.json_mode is False
+    assert resolved.with_filename is False
+    assert (resolved.encoding, resolved.pre, resolved.context_separator) == ("auto", None, "--")
