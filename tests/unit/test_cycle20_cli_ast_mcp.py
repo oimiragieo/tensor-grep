@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -133,3 +134,16 @@ def test_direct_invocation_without_raw_args_never_leaves_both_sides_of_a_pair_on
     assert resolved.json_mode is False
     assert resolved.with_filename is False
     assert (resolved.encoding, resolved.pre, resolved.context_separator) == ("auto", None, "--")
+
+
+def test_sql_query_timeout_is_labelled_deadline_not_query_error(tmp_path: Path) -> None:
+    (tmp_path / "a.py").write_text("def f():\n    pass\n", encoding="utf-8")
+    query = (
+        "WITH RECURSIVE r(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM r WHERE i < 100000000) "
+        "SELECT count(*) FROM r"
+    )
+    result = CliRunner().invoke(app, ["sql", str(tmp_path), query, "--json", "--deadline", "0.1"])
+    assert result.exit_code == 2, result.output
+    payload = json.loads(result.stdout)
+    assert payload["error"] == "query_deadline_exceeded"
+    assert payload["incomplete_reason"] == "deadline"
