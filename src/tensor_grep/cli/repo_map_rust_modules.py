@@ -211,3 +211,59 @@ def _rust_module_file_for_declaration(module_file: Path, module_name: str) -> Pa
             if _rust_is_file(resolved):
                 return resolved
     return None
+
+
+def _rust_path_from_file_module(path: str, inline: list[str]) -> str:
+    """Rewrite a `self::`/`super::` path written inside inline modules as seen from the file."""
+    parts = [part.strip() for part in path.split("::")]
+    if not inline or parts[0] not in {"self", "super"}:
+        return path
+    if parts[0] == "self":
+        return "::".join(["self", *inline, *parts[1:]])
+    supers = next((i for i, part in enumerate(parts) if part != "super"), len(parts))
+    if supers <= len(inline):
+        return "::".join(["self", *inline[: len(inline) - supers], *parts[supers:]])
+    return "::".join(parts[len(inline) :])
+
+
+def _rust_declares_module(module_file: Path, module_parts: list[str]) -> bool:
+    if not _rust_is_file(module_file):
+        return False
+    declared = set(_rust_file_facts(module_file)[1][0])
+    return any("::".join(module_parts[: end + 1]) in declared for end in range(len(module_parts)))
+
+
+def _rust_module_files(base: Path) -> list[Path]:
+    """The two files that may define the module at ``base``."""
+    # A malformed module name (e.g. a mis-parsed doc comment) can leave an empty final
+    # component, which makes ``with_suffix`` raise; skip the sibling rather than crash.
+    try:
+        return [base.with_suffix(".rs"), base / "mod.rs"]
+    except ValueError:
+        return [base / "mod.rs"]
+
+
+def _rust_relative_files(
+    importer: Path, origin: Path, parts: list[str], limit: Path | None
+) -> tuple[list[Path], list[Path]]:
+    """(files, guesses) for a path walked from the module whose children live in ``origin``."""
+    rest = parts[1:] if parts[0] == "self" else parts
+    child = ""
+    while rest and rest[0] == "super":
+        child, origin, rest = origin.name, origin.parent, rest[1:]
+    if child and limit is not None and not origin.is_relative_to(limit):
+        return [], []  # above the crate root
+    if rest and rest[0] == "self":
+        rest = rest[1:]
+    if rest:
+        return _rust_module_files(_self._resolved_input_path(origin.joinpath(*rest))), []
+    # A bare `self` / `super` chain names a module itself, not something below `origin`.
+    if parts[0] not in {"self", "super"}:
+        return [], []
+    if not child:
+        return [importer], []
+    files = [origin.parent / f"{origin.name}.rs", origin / "mod.rs"]
+    roots = [origin / "lib.rs", origin / "main.rs"]
+    declaring = [root for root in roots if _rust_declares_module(root, [child])]
+    # Neither root declares the child: both are only guesses.
+    return [*files, *declaring], [] if declaring else roots

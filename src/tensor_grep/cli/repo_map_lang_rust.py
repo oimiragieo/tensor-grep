@@ -20,6 +20,18 @@ from typing import TYPE_CHECKING, Any
 from tensor_grep.cli import lang_registry
 from tensor_grep.cli.repo_map_cache import _mtime_aware_cache as _mtime_aware_cache
 from tensor_grep.cli.repo_map_rust_modules import (
+    _rust_code_only,
+    _rust_declares_module,
+    _rust_inline_at,
+    _rust_is_crate_root,
+    _rust_is_file,
+    _rust_module_files,
+    _rust_path_from_file_module,
+    _rust_relative_files,
+    _rust_scan_modules,
+    _RustModuleScan,
+)
+from tensor_grep.cli.repo_map_rust_modules import (
     _rust_mod_declarations as _rust_mod_declarations,
 )
 from tensor_grep.cli.repo_map_rust_modules import (
@@ -55,6 +67,7 @@ else:
 
 
 def _rust_use_bindings(source: str) -> list[dict[str, Any]]:
+    scan: _RustModuleScan | None = None
     bindings: list[dict[str, Any]] = []
     pattern = re.compile(r"(?:pub\s+)?use\s+([^;]+);", re.MULTILINE | re.DOTALL)
     for match in pattern.finditer(source):
@@ -63,6 +76,14 @@ def _rust_use_bindings(source: str) -> list[dict[str, Any]]:
             normalized = item.strip()
             if not normalized:
                 continue
+            spelled: dict[str, str] = {}
+            if normalized.startswith(("self::", "super::")):
+                scan = scan or _rust_scan_modules(_rust_code_only(source))
+                inline = list(_rust_inline_at(scan, match.start()))
+                rewritten = _rust_path_from_file_module(normalized, inline)
+                if rewritten != normalized:
+                    spelled = {"spelled_module": normalized.rsplit("::", 1)[0]}
+                    normalized = rewritten
             if normalized.endswith("::*"):
                 module_glob = normalized[:-3].strip()
                 if not _self._is_valid_rust_use_path(module_glob):
@@ -70,6 +91,7 @@ def _rust_use_bindings(source: str) -> list[dict[str, Any]]:
                 bindings.append({
                     "module": module_glob,
                     "wildcard": True,
+                    **spelled,
                     "start_line": start_line,
                     "end_line": end_line,
                 })
@@ -98,6 +120,7 @@ def _rust_use_bindings(source: str) -> list[dict[str, Any]]:
                 "local": local_name.strip(),
                 "path": imported_path.strip(),
                 "wildcard": False,
+                **spelled,
                 "start_line": start_line,
                 "end_line": end_line,
             })
@@ -262,8 +285,14 @@ def _rust_module_candidates(
     while start.name == "" and start.parent != start:
         start = start.parent
 
-    heuristic_parts = list(parts)
-    if heuristic_parts[0] == "crate":
+    def _add_relative(origin: Path, limit: Path | None) -> None:
+        files, guesses = _rust_relative_files(normalized_importer, origin, parts, limit)
+        for path in files:
+            _add_candidate(path, [], 1.0)
+        for path in guesses:
+            _add_candidate(path, ["partial-resolution"], 0.2)
+
+    if parts[0] == "crate":
         crate_root = next(
             (
                 parent
@@ -274,26 +303,21 @@ def _rust_module_candidates(
         )
         if crate_root is not None:
             start = _self._resolved_input_path(crate_root)
-        heuristic_parts = heuristic_parts[1:]
+        if parts[1:]:
+            base = _self._resolved_input_path(start.joinpath(*parts[1:]))
+            for path in _rust_module_files(base):
+                _add_candidate(path, [], 1.0)
     else:
-        while heuristic_parts and heuristic_parts[0] == "super":
-            start = start.parent
-            heuristic_parts = heuristic_parts[1:]
-        if heuristic_parts and heuristic_parts[0] == "self":
-            heuristic_parts = heuristic_parts[1:]
-
-    if heuristic_parts:
-        base = _self._resolved_input_path(start.joinpath(*heuristic_parts))
-        # Defensive guard: a malformed module name (e.g. a mis-parsed doc
-        # comment) can yield a base path whose final component has an empty
-        # name, which makes ``with_suffix`` raise ``ValueError``. Skip the
-        # ``.rs`` sibling in that case rather than crashing symbol lookup.
-        try:
-            rust_sibling = base.with_suffix(".rs")
-        except ValueError:
-            rust_sibling = None
-        _add_candidate(rust_sibling, [], 1.0)
-        _add_candidate(base / "mod.rs", [], 1.0)
+        limit = crate_entry.parent if crate_entry is not None else None
+        # `foo.rs` keeps its children in `foo/`; a 2015-style name sits under the crate root.
+        if parts[0] in {"self", "super"} or _rust_declares_module(normalized_importer, parts):
+            if "super" not in parts or not _rust_is_crate_root(normalized_importer):
+                _add_relative(_rust_module_base_dir(normalized_importer), limit)
+        elif crate_entry is not None and _rust_declares_module(crate_entry, parts):
+            _add_relative(crate_entry.parent, limit)
+        # No file by module rules (custom target, macro or `#[path]` module): look beside.
+        if not any(_rust_is_file(Path(current["path"])) for current in candidates):
+            _add_relative(start, None)
 
     return candidates
 
@@ -491,6 +515,9 @@ def _rust_resolve_use_binding(
             if not str(candidate.get("path")):
                 continue
             candidate_path = Path(str(candidate["path"]))
+            # `use super::*` in an inline test module globs this very file: nothing new.
+            if wildcard and candidate_path == _self._resolved_input_path(importer_path):
+                continue
             if (
                 wildcard
                 or imported_name.lower() == symbol.lower()
@@ -596,7 +623,9 @@ def _rust_import_update_target(
         return {
             "start_line": int(binding.get("start_line", 0)),
             "end_line": int(binding.get("end_line", binding.get("start_line", 0))),
-            "module": str(binding.get("module", "")) or str(binding.get("path", "")),
+            "module": str(
+                binding.get("spelled_module") or binding.get("module") or binding.get("path", "")
+            ),
             "provenance": "heuristic",
         }
     return None
