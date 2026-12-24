@@ -586,3 +586,47 @@ def test_path_resolving_to_a_volume_without_a_name_is_a_device_path(
     refusal = apply_policy.shadow_executable_refusal(git, tmp_path / "repo")
 
     assert refusal is not None and "device" in refusal and str(git) in refusal
+
+
+def _rg(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, override: str | None) -> Path | None:
+    """Resolve rg with ``rg.cmd`` first on PATH and ``rg.exe`` behind it. Nothing is run."""
+    for name in ("first/rg.cmd", "second/rg.exe"):
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        (tmp_path / name).write_bytes(b"not a program")
+    (tmp_path / "away").mkdir(exist_ok=True)
+    monkeypatch.setenv("PATH", os.pathsep.join([str(tmp_path / "first"), str(tmp_path / "second")]))
+    monkeypatch.chdir(tmp_path / "away")
+    if override is None:
+        monkeypatch.delenv("TG_RG_PATH", raising=False)
+    else:
+        monkeypatch.setenv("TG_RG_PATH", override)
+    runtime_paths.resolve_ripgrep_binary.cache_clear()
+    try:
+        return runtime_paths.resolve_ripgrep_binary()
+    finally:
+        runtime_paths.resolve_ripgrep_binary.cache_clear()
+
+
+@windows_only
+@pytest.mark.parametrize("override", ["rg", "rg.exe"])
+def test_bare_rg_override_means_the_exe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, override: str
+) -> None:
+    assert _rg(tmp_path, monkeypatch, override) == (tmp_path / "second/rg.exe").resolve()
+
+
+@windows_only
+@pytest.mark.parametrize("spelled", ["rg.cmd", "RG.CMD", "rg.cmd.", "full"])
+def test_batch_file_override_is_refused_and_the_normal_lookup_used(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    spelled: str,
+) -> None:
+    override = spelled if spelled != "full" else str(tmp_path / "first/rg.cmd")
+    if spelled == "rg.cmd.":  # Windows drops the trailing dot when it opens the file
+        override = str(tmp_path / "first/rg.cmd.")
+
+    assert _rg(tmp_path, monkeypatch, override) == (tmp_path / "second/rg.exe").resolve()
+    if spelled == "full":
+        assert "TG_RG_PATH" in caplog.text and "batch file" in caplog.text
