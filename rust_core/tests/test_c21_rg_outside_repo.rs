@@ -418,3 +418,85 @@ fn tg_search_fast_uses_the_same_lookup() {
         .unwrap();
     assert!(!f.marker().exists(), "{output:?}");
 }
+
+/// The pattern is text: it is not looked at on disk, so it cannot make a directory "searched".
+/// (On Windows a pattern shaped like a share path would otherwise be a request to that host.)
+#[test]
+fn a_pattern_that_names_a_directory_is_not_treated_as_a_searched_path() {
+    let f = Fixture::new();
+    let installed = f.dir.path().join("installed");
+    f.plant(&installed);
+    let output = f
+        .command(
+            Path::new(env!("CARGO_BIN_EXE_tg")),
+            &f.repo,
+            &[installed.clone().into()],
+        )
+        .args(["search", "--column", "-F"])
+        .arg(&installed)
+        .arg(".")
+        .output()
+        .unwrap();
+    assert!(f.marker().exists(), "{output:?}");
+}
+
+#[test]
+fn a_search_for_a_missing_path_behind_a_link_still_distrusts_the_repository() {
+    let f = Fixture::new();
+    let link = f.dir.path().join("link");
+    // Into a subfolder: a link to the root would show `.git` without being resolved.
+    fs::create_dir(f.repo.join("sub")).unwrap();
+    link_directory(&f.repo.join("sub"), &link);
+    let elsewhere = f.dir.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    f.assert_not_run(
+        &elsewhere,
+        &[f.repo.join("tools").into()],
+        &link.join("missing"),
+    );
+}
+
+/// `tg` in a project's own environment must not take an `rg` from the project above it.
+#[test]
+fn an_rg_in_a_folder_above_tg_is_never_run() {
+    let f = Fixture::new();
+    f.plant(&f.repo.join("benchmarks"));
+    let scripts = f.repo.join(".venv").join("Scripts");
+    fs::create_dir_all(&scripts).unwrap();
+    let tg = scripts.join(if cfg!(windows) { "tg.exe" } else { "tg" });
+    fs::copy(env!("CARGO_BIN_EXE_tg"), &tg).unwrap();
+    let empty = f.dir.path().join("empty");
+    fs::create_dir(&empty).unwrap();
+    let search = || {
+        f.command(&tg, &f.repo, &[empty.clone().into()])
+            .args(["search", "--column", "needle", "."])
+            .output()
+            .unwrap()
+    };
+    let output = search();
+    assert!(!f.marker().exists(), "{output:?}");
+
+    // Positive control: one beside `tg` is still used.
+    f.plant(&scripts);
+    let output = search();
+    assert!(f.marker().exists(), "{output:?}");
+}
+
+/// A command that is not a search does not look for `rg`, so it has nothing to warn about.
+#[test]
+fn another_command_does_not_warn_about_rg() {
+    let f = Fixture::new();
+    let output = f
+        .command(
+            Path::new(env!("CARGO_BIN_EXE_tg")),
+            &f.repo,
+            &[f.repo.join("tools").into()],
+        )
+        .env("TG_RUST_EARLY_RG", "1")
+        .env("TG_RUST_EARLY_POSITIONAL_RG", "1")
+        .args(["run", "--lang", "python", "foo($A)", "."])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("ignored rg"), "{stderr}");
+}
