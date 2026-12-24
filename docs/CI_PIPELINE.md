@@ -94,6 +94,7 @@ Benchmark behavior:
 
 - Pull requests benchmark the candidate checkout and the PR base revision in the same runner job; the explicit base-vs-head comparison is the blocking regression gate.
 - Benchmark-eligible pushes to `main` benchmark the current checkout and `${{ github.event.before }}` in the same runner job; that explicit comparison is the blocking regression gate before semantic-release.
+- In `ci.yml`, `benchmark-regression` times each `run_benchmarks.py` scenario as the minimum of five runs for both revisions (`TENSOR_GREP_BENCH_SAMPLES`, `TENSOR_GREP_BENCH_STATISTIC`); unset, the script reports the median of three.
 - Scheduled runs keep accepted-baseline drift reporting and summary generation, but do not block on a synthetic base-vs-head comparison.
 - Accepted baseline JSONs remain the public benchmark truth surface, but drift against them is reported separately from the release-blocking same-runner comparison.
 
@@ -271,8 +272,11 @@ The required CI verdict rejects unexpected skips. Separate PR dependency audits 
 be required on main. Main pushes run the same audit before release preparation.
 
 The stable matrix tests Linux and Windows. Scheduled runs add macOS and advisory Rust nightly
-on Linux and Windows. Monthly runs also test Python 3.13 and 3.14. Windows splits modules
-between two deterministic shards. Linux Python 3.12 reports branch coverage and runs the log typicality
+on Linux and Windows. Monthly runs also test Python 3.13 and 3.14. Windows splits whole modules
+between three deterministic shards balanced on `tests/windows_shard_durations.json`; an unlisted
+module still runs. Refresh that file from a green run with
+`gh run download <run-id> -p "pytest-timings-windows-*" -D <dir>` and then
+`python scripts/refresh_shard_durations.py <dir>`. Linux Python 3.12 reports branch coverage and runs the log typicality
 timing checks separately without tracing. Set the repository
 variable `COVERAGE_FLOOR` to the measured percentage rounded down, capped initially at 60.
 Raise it only after consistent results. The default of zero collects the baseline.
@@ -296,6 +300,31 @@ Raise it only after consistent results. The default of zero collects the baselin
    the source archive is rebuilt. Signed assets are staged as a draft. PyPI must report
    the exact file inventory and hashes before GitHub publication. Final checks repeat
    public verification and run the installed package outside the repository.
+
+If a release PR merged but its run stopped before creating the tag, the version is stranded. The
+next main push that runs `test-python`, `test-rust-core` and `native-build-smoke` successfully tags
+its own commit as that version and publishes it. Docs-only and npm-only pushes skip those jobs, so
+they leave the version stranded. Recovery also requires that semantic-release still computes the
+same version, a merged `automation/release` PR introduced it, the tag is absent on `origin`, and
+PyPI does not have the version. A later `feat` or breaking change computes a higher version and
+prepares a new release PR instead.
+
+If the run stopped after pushing the tag, rerun that run. **Re-run failed jobs** is preferred. A full
+rerun of a recovery run also resumes while PyPI has no files for the version. Once anything is
+uploaded it is refused, because it would rebuild the files. The release PR's own run has no such
+check: never fully rerun it after an upload, use **Re-run failed jobs**. Later pushes do not resume
+either run.
+
+A refused recovery fails every main push that runs the code tests until cleared:
+
+- No merged release PR: revert the version change in a PR. That run fails once on the version
+  check, and the next push prepares a new release PR.
+- PyPI already has the version and the tag is missing: push `vX.Y.Z` on the commit that was
+  published, then use **Re-run failed jobs** on the original run.
+- A full rerun of a recovery run is refused after an upload: that run's failed job is now the
+  release job, so rerunning cannot finish it. Verify the uploaded files, then publish the draft
+  GitHub release by hand, or ship the next version.
+- PyPI or the GitHub API did not answer: rerun the job.
 
 For an interrupted publication, pause merges and rerun failed jobs on the same SHA with
 the original artifacts. Never replace a public tag or overwrite a conflicting PyPI file.
