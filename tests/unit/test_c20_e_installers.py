@@ -108,6 +108,18 @@ def _symlink_or_skip(link: Path, target: Path) -> None:
         pytest.skip(f"cannot create symlinks here: {exc}")
 
 
+def _nix(path: Path, mount: str = "") -> str:
+    posix = path.as_posix()
+    return f"{mount}/{posix[0].lower()}{posix[2:]}" if posix[1:2] == ":" else posix
+
+
+def _home(body: bytes, tmp_path: Path) -> bytes:
+    """Point the ``C:\\u`` placeholder install at the test home."""
+    return body.replace(b"C:\\u\\", f"{tmp_path}\\".encode()).replace(
+        b"/c/u/", f"{_nix(tmp_path)}/".encode()
+    )
+
+
 def _run_ps_shim_loop(
     shell_name: str, tmp_path: Path, native: Path | None = None, tail: str = "", extra: str = ""
 ) -> str:
@@ -120,11 +132,14 @@ def _run_ps_shim_loop(
             "Invoke-BridgeVersionProbe",
             "Test-TensorGrepLauncher",
             "Test-ManagedTextShim",
+            "Convert-ToMsysPath",
+            "Convert-ToWslPath",
             "Remove-StaleShimLauncherWithRetry",
         )
     )
     stubs = (
         "$ErrorActionPreference = 'Stop'\n"
+        f"$installDir = '{tmp_path}\\.tensor-grep'\n"
         f"$frontdoorDir = '{tmp_path}\\.tensor-grep\\bin'\n"
         f"$nativeFrontdoorPath = '{native or tmp_path / 'missing' / 'tg.exe'}'\n"
         "$installedVersion = '0.0.0'\n"
@@ -168,7 +183,7 @@ def test_c20_e01_ps1_foreign_launcher_dir_is_left_untouched(
 def test_c20_e01_ps1_symlinked_launcher_is_never_ours(tmp_path: Path, shell_name: str) -> None:
     # The target carries our marker, so only the reparse-point check can protect it.
     target = tmp_path / "other-tool.cmd"
-    target.write_bytes(b'"C:\\u\\.tensor-grep\\bin\\tg.cmd" %*\r\n')
+    target.write_bytes(_home(b'"C:\\u\\.tensor-grep\\bin\\tg.cmd" %*\r\n', tmp_path))
     link = tmp_path / "bin" / "tg.cmd"
     link.parent.mkdir()
     _symlink_or_skip(link, target)
@@ -176,7 +191,7 @@ def test_c20_e01_ps1_symlinked_launcher_is_never_ours(tmp_path: Path, shell_name
     output = _run_ps_shim_loop(shell_name, tmp_path)
 
     assert link.is_symlink(), output
-    assert target.read_bytes() == b'"C:\\u\\.tensor-grep\\bin\\tg.cmd" %*\r\n'
+    assert target.read_bytes() == _home(b'"C:\\u\\.tensor-grep\\bin\\tg.cmd" %*\r\n', tmp_path)
     _assert_dir_skipped(tmp_path, "tg.cmd", output)
 
 
@@ -203,6 +218,7 @@ def _run_sh_shim_loop(tmp_path: Path, prelude: str = "") -> subprocess.Completed
         'SHIM_DIRS=("$HOME/.local/bin" "$HOME/bin")',
         "# 6. Add Alias and PATH wiring to User Profile",
     )
+    prelude = f"export LC_ALL=C.UTF-8\n{prelude}"
     return _run_bash(f'{prelude}INSTALL_DIR="$HOME/.tensor-grep"\n{loop}', tmp_path)
 
 
@@ -217,6 +233,8 @@ def _run_sh_shim_loop(tmp_path: Path, prelude: str = "") -> subprocess.Completed
         "own-flags",
         "own-env",
         "line-plus-command",
+        "latin1-line",
+        "nul-line",
         "line-after-env",
         "boilerplate-only",
     ],
@@ -236,6 +254,12 @@ def test_c20_e01_sh_foreign_tg_is_left_untouched(tmp_path: Path, kind: str) -> N
         body = f'#!/bin/sh\nFOO=1 "{install}/bin/tg" "$@"\n'.encode()
     elif kind == "line-plus-command":
         body = f'#!/usr/bin/env bash\necho ran >>/tmp/ran\n"{install}/bin/tg" "$@"\n'.encode()
+    elif kind == "latin1-line":
+        body = f'#!/usr/bin/env bash\ncd "/srv/donn\u00e9es"\n"{install}/bin/tg" "$@"\n'.encode(
+            "latin-1"
+        )
+    elif kind == "nul-line":
+        body = f'#!/usr/bin/env bash\ncd /srv/\0x\n"{install}/bin/tg" "$@"\n'.encode()
     elif kind == "boilerplate-only":
         body = b"#!/usr/bin/env bash\nexport PYTHONUTF8=1\n"
     elif kind == "line-after-env":
@@ -255,6 +279,7 @@ def test_c20_e01_sh_foreign_tg_is_left_untouched(tmp_path: Path, kind: str) -> N
 
     assert proc.returncode == 0, proc.stderr
     assert "WARNING" in proc.stderr and "/bin/tg" in proc.stderr, proc.stderr
+    assert "or was edited since" in proc.stderr, proc.stderr
     assert "still run it" in proc.stderr and "rename it and rerun" in proc.stderr, proc.stderr
     assert f"call {install}/bin/tg" in proc.stderr, proc.stderr
     if kind not in ("directory", "symlink", "dangling-symlink"):
@@ -305,7 +330,7 @@ def _ps_cleanup_tail(tmp_path: Path, extra_path: str = "other") -> str:
     assert cleanup.count(machine_read) == 1
     cleanup = cleanup.replace(machine_read, "''")
     assert "[Environment]::" not in cleanup
-    call = "    Remove-StalePathLauncher `"
+    call = "Remove-StalePathLauncher `"
     assert cleanup.count(call) == 1
     fence = (
         "    foreach ($p in $effectivePathParts) {\n"
@@ -348,7 +373,7 @@ def test_c20_e01_ps1_cleanup_leaves_skipped_dir_alone(
     elif case == "symlink-to-front-door":
         front = tmp_path / ".tensor-grep" / "bin" / "tg.cmd"
         front.parent.mkdir(parents=True)
-        front.write_bytes(OURS_AS_TG)
+        front.write_bytes(_home(OURS_AS_TG, tmp_path))
         _symlink_or_skip(shim_dir / "tg.cmd", front)
     else:
         (shim_dir / "tg.bat").write_bytes(b"@echo terragrunt %*\r\n")
@@ -356,7 +381,9 @@ def test_c20_e01_ps1_cleanup_leaves_skipped_dir_alone(
         front.parent.mkdir(parents=True)
         front.write_bytes(ANSWERS_AS_TG)
         (shim_dir / "tg.cmd").write_bytes(f'@echo off\r\n"{front}" %*\r\n'.encode())
-        (shim_dir / "tg.ps1").write_bytes(b'& "C:\\u\\.tensor-grep\\bin\\tg.ps1" @args\r\n')
+        (shim_dir / "tg.ps1").write_bytes(
+            _home(b'& "C:\\u\\.tensor-grep\\bin\\tg.ps1" @args\r\n', tmp_path)
+        )
     before = {p.name: p.read_bytes() for p in shim_dir.iterdir()}
     control = tmp_path / "other" / "tg.cmd"
     control.parent.mkdir()
@@ -387,8 +414,8 @@ def test_c20_e01_ps1_replaces_every_shim_generation(
     body = (
         template
         .replace("{home}", str(tmp_path))
-        .replace("{msys}", tmp_path.as_posix())
-        .replace("{wsl}", tmp_path.as_posix())
+        .replace("{msys}", _nix(tmp_path))
+        .replace("{wsl}", _nix(tmp_path, "/mnt"))
     ).encode()
     old.write_bytes(body)
 
@@ -412,14 +439,16 @@ def test_c20_e01_ps1_replaces_every_shim_generation(
         # Our exact line inside a longer one: only the whole-line anchors reject these.
         (
             "tg.cmd",
-            b'@echo off\r\necho ran>"%~dp0ran.txt"\r\n"%USERPROFILE%\\.tensor-grep\\bin\\tg.cmd" %*\r\n',
+            b'@echo off\r\necho ran>"%~dp0ran.txt"\r\n"C:\\u\\.tensor-grep\\bin\\tg.cmd" %*\r\n',
         ),
         (
             "tg.cmd",
-            b'@echo off\r\nset A=1\r\n"%USERPROFILE%\\.tensor-grep\\bin\\tg.cmd" %*\r\n',
+            b'@echo off\r\nset A=1\r\n"C:\\u\\.tensor-grep\\bin\\tg.cmd" %*\r\n',
         ),
         # Only fixed installer lines, none naming our install.
         ("tg.cmd", b"@echo off\r\nsetlocal\r\n"),
+        ("tg.cmd", b'@echo off\r\n"D:\\work\\.tensor-grep\\bin\\tg.cmd" %*\r\n'),
+        ("tg", b'#!/usr/bin/env bash\n"/d/work/.tensor-grep/bin/tg" "$@"\n'),
         ("tg.cmd", b'rem was: "C:\\u\\.tensor-grep\\bin\\tg.cmd" %*\r\n'),
         ("tg.cmd", b'"C:\\u\\.tensor-grep\\bin\\tg.cmd" %* && echo done\r\n'),
         ("tg.cmd", b'@"%USERPROFILE%\\.tensor-grep\\bin\\tg.exe" --hidden %*\r\n'),
@@ -442,6 +471,8 @@ def test_c20_e01_ps1_replaces_every_shim_generation(
         "forward-plus-command",
         "forward-after-env",
         "boilerplate-only",
+        "other-install-cmd",
+        "other-install-bash",
         "own-line-after-rem",
         "own-line-then-command",
         "extra-flags-at",
@@ -463,12 +494,14 @@ def test_c20_e01_ps1_mention_or_oversize_is_not_ownership(
 ) -> None:
     foreign = tmp_path / "bin" / name
     foreign.parent.mkdir()
+    body = _home(body, tmp_path)
     foreign.write_bytes(body)
 
     output = _run_ps_shim_loop(shell_name, tmp_path)
 
     assert foreign.read_bytes() == body, output
     _assert_dir_skipped(tmp_path, name, output)
+    assert "orwaseditedsince" in "".join(output.split()), output
 
 
 @pytest.mark.parametrize("shell_name", SHELLS)
@@ -709,10 +742,9 @@ def test_c20_e01_ps1_recognises_the_shims_it_writes_today(
         r'^    \$frontdoorBashContent = @"$.*?^"@$', _script("install.ps1"), re.M | re.S
     )
     assert template
-    home = tmp_path.as_posix()
     extra = (
-        f"$msysInstallDir = '{home}/.tensor-grep'\n"
-        f"$wslInstallDir = '/mnt{home}/.tensor-grep'\n"
+        "$msysInstallDir = Convert-ToMsysPath $installDir\n"
+        "$wslInstallDir = Convert-ToWslPath $installDir\n"
         f"$nativeFrontdoorRequestedFlavor = '{flavor}'\n"
         f"$nativeFrontdoorFlavor = '{flavor}'\n"
         f"{template.group(0)}\n"
@@ -755,11 +787,24 @@ def test_c20_e01_ps1_failing_mountvol_neither_aborts_nor_deletes(
     )
     (shim_dir / "tg.cmd").write_bytes(ANSWERS_AS_TG)
 
+    # A second route to the same directory, which cannot be matched without mountvol.
+    subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(tmp_path / "alias"), str(target)],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        check=True,
+        timeout=30,
+    )
+
     output = _run_ps_shim_loop(
-        shell_name, tmp_path, extra=MOUNTVOL_FAILURES[failure], tail=_ps_cleanup_tail(tmp_path)
+        shell_name,
+        tmp_path,
+        extra=MOUNTVOL_FAILURES[failure],
+        tail=_ps_cleanup_tail(tmp_path, "alias"),
     )
 
     assert (shim_dir / "tg.cmd").read_bytes() == ANSWERS_AS_TG, output
+    assert "Skippingstale-launchercleanup" in "".join(output.split()), output
 
 
 @pytest.mark.parametrize("shell_name", SHELLS)
@@ -788,3 +833,28 @@ def test_c20_e01_ps1_silent_mountvol_leaves_the_link_unresolved(
     output = _run_ps(shell_name, script, tmp_path)
 
     assert "Volume{" in output, output
+
+
+OLD_UNQUOTED = [name for name in WINDOWS_GENERATIONS if name.split("-")[0] in ("10", "12", "14")]
+
+
+@pytest.mark.parametrize(
+    ("generation", "folder"),
+    [(g, "R&D") for g in OLD_UNQUOTED] + [("00-tg.cmd-78afe8c99", "Jos\u00e9")],
+)
+@pytest.mark.parametrize("shell_name", SHELLS)
+def test_c20_e01_ps1_old_shim_under_an_awkward_home_is_ours(
+    tmp_path: Path, shell_name: str, generation: str, folder: str
+) -> None:
+    home = tmp_path / folder
+    name, template = WINDOWS_GENERATIONS[generation]
+    old = home / "bin" / name
+    old.parent.mkdir(parents=True)
+    # Those installers wrote tg.cmd as ASCII, so a non-ASCII home arrived as "?".
+    body = template.replace("{home}", str(home)).encode("ascii", errors="replace")
+    old.write_bytes(body)
+
+    output = _run_ps_shim_loop(shell_name, home)
+
+    assert "Leaving" not in output, output
+    assert old.read_bytes() != body

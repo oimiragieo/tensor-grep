@@ -494,22 +494,27 @@ function Test-ManagedTextShim {
 
     # Ours only when every non-blank line is one some version of this installer wrote, and at least
     # one of them names our install. A link never is.
-    $ownLine = '^("[^"]*\\\.tensor-grep\\(\.venv\\Scripts\\tg\.exe|bin\\tg\.cmd)" %\*' +
-        '|"[^"]*\\\.tensor-grep\\\.venv\\Scripts\\python\.exe" -X utf8 "[^"]*\\\.tensor-grep\\bin\\tg-cmd-bridge\.py"' +
-        '|set "?TG_SIDECAR_PYTHON=[^"&]*\\\.tensor-grep\\\.venv\\Scripts\\python\.exe"?' +
-        '|& ("|\(Join-Path \$PSScriptRoot ")[^"]*\\\.tensor-grep\\bin\\tg\.ps1"\)? @args' +
-        '|"[^"]*/\.tensor-grep/(bin/tg"|\.venv/Scripts/python\.exe" -X utf8 -m tensor_grep) "\$@"' +
-        '|    TG_(PYTHON|FRONTDOOR)="[^"]*/\.tensor-grep/(\.venv/Scripts/python\.exe|bin/tg)")$'
+    $ownLine = '^("{win}\\(\.venv\\Scripts\\tg\.exe|bin\\tg\.cmd)" %\*' +
+        '|"{win}\\\.venv\\Scripts\\python\.exe" -X utf8 "{win}\\bin\\tg-cmd-bridge\.py"' +
+        '|set "?TG_SIDECAR_PYTHON={win}\\\.venv\\Scripts\\python\.exe"?' +
+        '|& ("|\(Join-Path \$PSScriptRoot "){win}\\bin\\tg\.ps1"\)? @args' +
+        '|"{nix}/(bin/tg"|\.venv/Scripts/python\.exe" -X utf8 -m tensor_grep) "\$@"' +
+        '|    TG_(PYTHON|FRONTDOOR)="{nix}/(\.venv/Scripts/python\.exe|bin/tg)")$'
+    # {win}/{nix}: this install, also in the ASCII older installers wrote, or the relative form.
+    $dirs = @($installDir, [System.Text.Encoding]::ASCII.GetString([System.Text.Encoding]::ASCII.GetBytes($installDir)))
+    $win = '(' + (@($dirs | ForEach-Object { [regex]::Escape($_) }) -join '|') + '|(%~dp0)?(\.\.\\){1,2}\.tensor-grep)'
+    $nix = '(' + (@($dirs | ForEach-Object { [regex]::Escape((Convert-ToMsysPath $_)); [regex]::Escape((Convert-ToWslPath $_)) }) -join '|') + ')'
     # Recognises old shims' WSL probe line; this installer no longer writes one.
     $fixedLine = '^(@echo off|setlocal( DisableDelayedExpansion)?|shift|goto tg_arg_loop|:tg_arg_(loop|keep|done)' +
         '|set /a TG_CMD_SHIM_ARGC(=0|\+=1)|set "TG_CMD_SHIM_ARG_%TG_CMD_SHIM_ARGC%=%~1"|if \[%1\]==\[\] goto tg_arg_done' +
         '|if (not )?"%~1"=="" goto tg_arg_(done|keep)|"%TG_SIDECAR_PYTHON%" -X utf8 "%TG_CMD_BRIDGE%"' +
         '|(set|export) PYTHON(UTF8=1|IOENCODING=utf-8)|(set|export) TG_NATIVE_FRONTDOOR_(REQUESTED_)?FLAVOR="?[a-z]*"?' +
-        '|set "?TG_(NATIVE_TG_BINARY|CMD_BRIDGE)=[^"&]*\\\.tensor-grep\\bin\\tg(\.exe|-cmd-bridge\.py)"?' +
+        '|set "?TG_(NATIVE_TG_BINARY|CMD_BRIDGE)={win}\\bin\\tg(\.exe|-cmd-bridge\.py)"?' +
         '|#!/usr/bin/env bash|else|fi|exit \$LASTEXITCODE|if grep -qi \w+ /proc/\w+ 2>/dev/null; then' +
-        '|if \[ -f "([^"]*/\.tensor-grep/\.venv/Scripts/python\.exe|\$TG_NATIVE)" \]; then' +
-        '|    TG_NATIVE="[^"]*/\.tensor-grep/bin/tg\.exe"|export TG_(SIDECAR_PYTHON|NATIVE_TG_BINARY)="\$TG_(PYTHON|NATIVE)"' +
+        '|if \[ -f "({nix}/\.venv/Scripts/python\.exe|\$TG_NATIVE)" \]; then' +
+        '|    TG_NATIVE="{nix}/bin/tg\.exe"|export TG_(SIDECAR_PYTHON|NATIVE_TG_BINARY)="\$TG_(PYTHON|NATIVE)"' +
         '|(    )?exec "\$TG_(NATIVE|PYTHON|FRONTDOOR)"( -X utf8 -m tensor_grep)? "\$@")$'
+    $ownLine, $fixedLine = @($ownLine, $fixedLine) | ForEach-Object { $_.Replace('{win}', $win).Replace('{nix}', $nix) }
     try {
         $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
         if ($item.PSIsContainer -or ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -or ($item.Length -gt 65536)) {
@@ -1350,7 +1355,7 @@ exec "`$TG_PYTHON" -X utf8 -m tensor_grep "`$@"
                     $skipReasons += "$staleShimPath could not be verified as tensor-grep's (--version did not answer)."
                 }
             } elseif (!(Test-ManagedTextShim -Path $staleShimPath)) {
-                $skipReasons += "$staleShimPath was not written by this installer."
+                $skipReasons += "$staleShimPath was not written by this installer, or was edited since."
             }
         }
         if ($skipReasons.Count -gt 0) {
@@ -1491,8 +1496,12 @@ exit `$LASTEXITCODE
     $machinePath = [Environment]::GetEnvironmentVariable("Path", "Machine")
     $effectivePathParts = @()
     # A directory reported as left untouched must not be probed or cleaned below.
+    $unresolvedSkippedDir = $false
     $skippedDirSet = @($skippedShimDirs | ForEach-Object {
-            $dir = $_; try { Resolve-LinkedDirectory -Path $dir } catch { [System.IO.Path]::GetFullPath($dir).TrimEnd('\') }
+            $dir = $_
+            try { $real = Resolve-LinkedDirectory -Path $dir } catch { $real = [System.IO.Path]::GetFullPath($dir).TrimEnd('\'); $unresolvedSkippedDir = $true }
+            if ($real.StartsWith('\\?\Volume{')) { $unresolvedSkippedDir = $true }
+            $real
         })
     foreach ($pathText in @($originalProcessPath, $machinePath, $userPath)) {
         if (!$pathText) {
@@ -1508,9 +1517,13 @@ exit `$LASTEXITCODE
             }
         }
     }
-    Remove-StalePathLauncher `
-        -effectivePathParts $effectivePathParts `
-        -managedPathSet $managedPathSet
+    if ($unresolvedSkippedDir) {
+        Write-Warning "Skipping stale-launcher cleanup: a shim directory that was left untouched could not be resolved."
+    } else {
+        Remove-StalePathLauncher `
+            -effectivePathParts $effectivePathParts `
+            -managedPathSet $managedPathSet
+    }
 
     # 6. Add Alias to both PowerShell 7 and Windows PowerShell profiles.
     $docsPath = [Environment]::GetFolderPath("MyDocuments")
