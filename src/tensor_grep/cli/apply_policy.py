@@ -726,7 +726,10 @@ def shadow_executable_refusal(resolved_path: Path, root: Path) -> str | None:
 
 
 def _worktree_root(start: Path) -> Path | None:
-    return next((d for d in (start, *start.parents) if os.path.exists(d / ".git")), None)
+    return next(
+        (d for d in (start, *start.parents) if any(os.path.exists(d / m) for m in (".git", ".jj"))),
+        None,
+    )
 
 
 def _same_directory(first: Path, second: Path) -> bool:
@@ -741,9 +744,10 @@ def _spellings(path: str) -> list[Path]:
     return [Path(path), Path(os.path.realpath(path))]
 
 
-def _search_git(search: str, cwd: str | None, target: str | None) -> tuple[str | None, str | None]:
-    """``(git, None)`` for the first acceptable git on ``search``, else ``(None, notice)``."""
+def _distrusted_directories(cwd: str | None, target: str | None) -> set[Path]:
+    """The directories that may not supply a program to run against ``target``."""
     targets = [] if target is None else _spellings(target)
+    targets = [t.parent if t.is_file() else t for t in targets]  # a file's folder is the target
     repositories = set(targets)
     repositories.update(tree for t in targets if (tree := _worktree_root(t)) is not None)
     for spelling in [] if cwd is None else _spellings(cwd):
@@ -751,6 +755,17 @@ def _search_git(search: str, cwd: str | None, target: str | None) -> tuple[str |
         # An unrelated repository the caller happens to stand in is not distrusted.
         if tree is not None and any(_abspath_beneath_or_equal(t, tree) for t in targets):
             repositories.update(_spellings(str(tree)))
+    # A tree that IS the home directory (a dotfiles repository) holds the user's own tools, so
+    # it is not distrusted. One that merely holds home is an ordinary tree.
+    home = os.path.expanduser("~")
+    if not os.path.isabs(home):
+        return repositories
+    return {tree for tree in repositories if not _same_directory(tree, Path(home))}
+
+
+def _search_git(search: str, cwd: str | None, target: str | None) -> tuple[str | None, str | None]:
+    """``(git, None)`` for the first acceptable git on ``search``, else ``(None, notice)``."""
+    repositories = _distrusted_directories(cwd, target)
 
     # Windows: ``.exe`` only, which is all a bare name ever launched there.
     filename = "git.exe" if os.name == "nt" else "git"

@@ -189,6 +189,12 @@ def _ignored_path(notice: str | None, reason: str) -> str:
     return notice[len(prefix) : -len(suffix)]
 
 
+def _set_home(monkeypatch: pytest.MonkeyPatch, home: Path) -> None:
+    home.mkdir(parents=True, exist_ok=True)
+    for name in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(name, str(home))
+
+
 def _link_directory(link: Path, target: Path) -> None:
     if os.name == "nt":
         subprocess.run(
@@ -229,7 +235,11 @@ _MATRIX = {
         ["outer", "outer/dep"],
         False,
     ),
-    "home-is-the-target": ("home/scoop", None, "home", "home", ["home"], False),
+    "home-is-the-target": ("home/scoop", None, "home", "home", ["home"], True),
+    "home-is-the-worktree": ("home/scoop", None, "away", "home/notes", ["home"], True),
+    "parent-of-home-is-the-target": ("users/scoop", None, "away", "users", ["users"], False),
+    "inside-jj-worktree": ("jj/bin", None, "away", "jj/sub", [], False),
+    "file-target": ("work/bin", None, "away", "work/app.py", [], False),
     "dot-entry": ("work", ".", "work", "work", ["work"], False),
     "empty-entry": ("work", "", "work", "work", ["work"], False),
     "relative-entry": ("work/bin", "bin", "work", "work", ["work"], False),
@@ -245,11 +255,18 @@ _LINKS = {"jsuper": "super", "jsub": "work/sub"}  # cwd or target spelled throug
 def test_git_rule(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
     where, entry, cwd, target, repositories, found = _MATRIX[case]
     for name in [cwd, target]:
-        (tmp_path / _LINKS.get(name, name)).mkdir(parents=True, exist_ok=True)
+        if name.endswith(".py"):
+            (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+            (tmp_path / name).write_text("x = 1\n", encoding="utf-8")
+        else:
+            (tmp_path / _LINKS.get(name, name)).mkdir(parents=True, exist_ok=True)
+    if where.startswith("jj/"):
+        (tmp_path / "jj/.jj").mkdir(parents=True)
     for name in repositories:
         (tmp_path / name / ".git").mkdir(parents=True, exist_ok=True)
     for name in {cwd, target} & _LINKS.keys():
         _link_directory(tmp_path / name, tmp_path / _LINKS[name])
+    _set_home(monkeypatch, tmp_path / ("users/me" if where.startswith("users/") else "home"))
     git = _fake_git(tmp_path / where)
     if entry == "link":
         _link_directory(tmp_path / "link", git.parent)
@@ -276,6 +293,51 @@ def test_git_in_the_current_directory_itself_is_not_used(
     monkeypatch.chdir(git.parent)
 
     assert apply_policy.resolve_git(tmp_path / "work") == (None, None)
+
+
+@pytest.mark.parametrize("entry", [None, ".", ""])
+def test_home_target_still_refuses_the_current_directory_and_relative_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: str | None
+) -> None:
+    git = _fake_git(tmp_path / "home")
+    (tmp_path / "home/.git").mkdir()
+    _set_home(monkeypatch, tmp_path / "home")
+    monkeypatch.setenv("PATH", str(git.parent) if entry is None else entry + os.pathsep)
+    monkeypatch.chdir(tmp_path / "home")
+
+    assert apply_policy.resolve_git(tmp_path / "home")[0] is None
+
+
+@pytest.mark.parametrize(
+    "home", ["inside-repo", "junction-to-inside-repo", "link-inside-repo", "elsewhere", "dotfiles"]
+)
+def test_only_a_tree_that_is_the_home_directory_is_exempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, home: str
+) -> None:
+    repo = tmp_path / "repo"
+    for name in ("repo/.git", "repo/.home", "outside", "away"):
+        (tmp_path / name).mkdir(parents=True, exist_ok=True)
+    git = _fake_git(repo / "tools")
+    if home == "junction-to-inside-repo":
+        _link_directory(tmp_path / "homelink", repo / ".home")
+    if home == "link-inside-repo":
+        _link_directory(repo / "link", tmp_path / "outside")
+    _set_home(
+        monkeypatch,
+        {
+            "inside-repo": repo / ".home",
+            "junction-to-inside-repo": tmp_path / "homelink",
+            "link-inside-repo": repo / "link",
+            "elsewhere": tmp_path / "outside",
+            "dotfiles": repo,
+        }[home],
+    )
+    monkeypatch.setenv("PATH", str(git.parent))
+    monkeypatch.chdir(tmp_path / "away")
+
+    resolved = apply_policy.resolve_git(repo)[0]
+
+    assert resolved == (str(git) if home == "dotfiles" else None)
 
 
 def test_deleted_current_directory_does_not_raise(
