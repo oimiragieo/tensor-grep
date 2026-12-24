@@ -245,13 +245,13 @@ pub(crate) fn handle_gpu_unavailable_cpu_fallback(
     let decision =
         RoutingDecision::native_cpu_gpu_fallback(effective_rg, params.json || params.ndjson);
 
-    // Task #131 F3: `--max-filesize`/`--color`/`--no-ignore-vcs` cannot be expressed by the
-    // native CPU engine this fallback would otherwise silently run. Redirect to rg (when its
-    // output shape is usable here) or refuse outright -- never drop the flag.
+    // Task #131 F3: `--max-filesize`/`--color`/`--no-ignore-vcs` are unsupported on native CPU
+    // fallback; redirect to rg when its output shape is usable or refuse -- never drop the flag.
     if let Some(flag_name) = gpu_cpu_fallback_unhonorable_flag(&params) {
         if !decision.allow_rg_fallback {
             search_error::exit_gpu_cpu_fallback_flag_unhonorable(
                 flag_name,
+                rg_available,
                 effective_rg,
                 params.json,
                 params.ndjson,

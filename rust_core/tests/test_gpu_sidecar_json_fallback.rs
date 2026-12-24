@@ -301,3 +301,38 @@ sys.stdout.write(json.dumps({{"stdout": out, "stderr": "", "exit_code": 0, "pid"
         }
     }
 }
+
+#[cfg(not(feature = "cuda"))]
+#[test]
+fn test_gpu_fallback_refusal_names_ignore_scoping_when_rg_is_installed() {
+    Command::new("rg")
+        .arg("--version")
+        .output()
+        .expect("BLOCKED_SETUP: real rg must be available on PATH");
+    let root = tempdir().unwrap();
+    let elsewhere = tempdir().unwrap();
+    fs::write(root.path().join(".gitignore"), "*.log\n").unwrap();
+    fs::write(root.path().join("a.txt"), "needle\n").unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_tg"))
+        .current_dir(elsewhere.path())
+        .args([
+            "search",
+            "--gpu-device-ids",
+            "0",
+            "--max-filesize",
+            "1M",
+            "needle",
+        ])
+        .arg(root.path())
+        .env_remove("TG_SIDECAR_PYTHON")
+        .env_remove("TG_SIDECAR_SCRIPT")
+        .env_remove("TG_DISABLE_RG")
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("per-root .gitignore"), "{stderr}");
+    assert!(!stderr.contains("Install `rg`"), "{stderr}");
+}
