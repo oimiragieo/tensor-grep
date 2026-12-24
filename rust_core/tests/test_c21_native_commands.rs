@@ -159,7 +159,13 @@ fn a_python_from_the_searched_repository_on_path_is_never_started() {
     let tools = [f.repo.join("tools")];
     let elsewhere = f.dir.path().join("elsewhere");
     fs::create_dir(&elsewhere).unwrap();
-    for (cwd, root) in [(&f.repo, Path::new(".")), (&elsewhere, f.repo.as_path())] {
+    let file = f.repo.join("app.py");
+    fs::write(&file, "x = 1\n").unwrap();
+    for (cwd, root) in [
+        (&f.repo, Path::new(".")),
+        (&elsewhere, f.repo.as_path()),
+        (&elsewhere, file.as_path()),
+    ] {
         let seen = defs(&f, &tg, cwd, &tools, root);
         assert!(!seen.contains("python PYTHONPATH="), "{cwd:?}: {seen}");
     }
@@ -167,6 +173,104 @@ fn a_python_from_the_searched_repository_on_path_is_never_started() {
     let installed = f.dir.path().join("installed");
     f.plant(&installed, "python");
     let seen = defs(&f, &tg, &f.repo, &[installed], Path::new("."));
+    assert!(seen.contains("python PYTHONPATH="), "{seen}");
+}
+
+#[test]
+fn a_gpu_search_never_starts_a_python_from_the_searched_repository() {
+    let f = Fixture::new();
+    let tg = f.install(&f.dir.path().join("app"));
+    let elsewhere = f.dir.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    // Without CUDA, only a configured sidecar is used for a GPU search.
+    let script = f.dir.path().join("sidecar.py");
+    fs::write(&script, "").unwrap();
+    let gpu = |path: &Path| {
+        let output = f
+            .command(&tg, &elsewhere, &[path.to_path_buf()])
+            .env("TG_SIDECAR_SCRIPT", &script)
+            .args(["search", "--gpu-device-ids", "0", "needle"])
+            .arg(&f.repo)
+            .output()
+            .expect("tg must run");
+        f.ran() + &String::from_utf8_lossy(&output.stderr)
+    };
+    let tools = f.repo.join("tools");
+    f.plant(&tools, "python");
+    let seen = gpu(&tools);
+    assert!(!seen.contains("python PYTHONPATH="), "{seen}");
+
+    // Positive control.
+    let installed = f.dir.path().join("installed");
+    f.plant(&installed, "python");
+    let seen = gpu(&installed);
+    assert!(seen.contains("python PYTHONPATH="), "{seen}");
+}
+
+#[test]
+fn a_bare_sidecar_python_is_looked_up_like_any_other() {
+    let f = Fixture::new();
+    let tg = f.install(&f.dir.path().join("app"));
+    let run = |name: &str, path: &Path| {
+        let output = f
+            .command(&tg, &f.repo, &[path.to_path_buf()])
+            .env("TG_SIDECAR_PYTHON", name)
+            .args(["defs", ".", "Name"])
+            .output()
+            .expect("tg must run");
+        f.ran() + &String::from_utf8_lossy(&output.stderr)
+    };
+    f.plant(&f.repo, "python");
+    let tools = f.repo.join("tools");
+    f.plant(&tools, "python");
+    let seen = run(&exe("python"), &tools);
+    assert!(!seen.contains("python PYTHONPATH="), "{seen}");
+
+    let installed = f.dir.path().join("installed");
+    f.plant(&installed, "mypython");
+    let seen = run("mypython", &installed);
+    assert!(seen.contains("mypython PYTHONPATH="), "{seen}");
+}
+
+#[test]
+fn a_repository_named_after_an_equals_sign_counts_as_searched() {
+    let f = Fixture::new();
+    let tg = f.install(&f.dir.path().join("app"));
+    let elsewhere = f.dir.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    let diff = |path: &Path| {
+        let output = f
+            .command(&tg, &elsewhere, &[path.to_path_buf()])
+            .args(["diff-impact", "HEAD~1"])
+            .arg(format!("--path={}", f.repo.display()))
+            .output()
+            .expect("tg must run");
+        f.ran() + &String::from_utf8_lossy(&output.stderr)
+    };
+    let tools = f.repo.join("tools");
+    f.plant(&tools, "python");
+    let seen = diff(&tools);
+    assert!(!seen.contains("python PYTHONPATH="), "{seen}");
+
+    // Positive control.
+    let installed = f.dir.path().join("installed");
+    f.plant(&installed, "python");
+    let seen = diff(&installed);
+    assert!(seen.contains("python PYTHONPATH="), "{seen}");
+}
+
+/// pyenv-win keeps a shell script named `python` in a folder on `PATH`.
+#[cfg(windows)]
+#[test]
+fn a_script_named_python_does_not_shadow_python_exe() {
+    let f = Fixture::new();
+    let tg = f.install(&f.dir.path().join("app"));
+    let shims = f.dir.path().join("shims");
+    fs::create_dir(&shims).unwrap();
+    fs::write(shims.join("python"), "#!/bin/sh\n").unwrap();
+    let installed = f.dir.path().join("installed");
+    f.plant(&installed, "python");
+    let seen = defs(&f, &tg, &f.repo, &[shims, installed], Path::new("."));
     assert!(seen.contains("python PYTHONPATH="), "{seen}");
 }
 
