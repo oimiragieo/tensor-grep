@@ -476,8 +476,8 @@ are accepted, subject to the same tree rules.
 A drive mapped to a share of this computer is not recognised as the same place as its `C:\` path.
 A file link outside the repository that leads to a program inside it is followed; only the links of
 its folder are resolved.
-A bare-name `TG_RG_PATH` is looked up on PATH under the same rule. A bundled `rg` next to `tg`
-still applies.
+A bare-name `TG_RG_PATH` is looked up on PATH under the same rule. Where PATH offers no `rg`, one
+in the folder that holds `tg` is used; no parent folder is searched.
 Package upgrades never grant installer authority to caller PATH entries or caller pip/uv/network
 configuration. They use the target interpreter's `-I -m pip --isolated --no-input` command from
 its interpreter folder, a fixed official index, and a minimal child environment. Automatic

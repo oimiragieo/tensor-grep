@@ -1,9 +1,11 @@
-use crate::runtime_paths::resolve_existing_relative_to_current_exe;
 use crate::trusted_program::resolve_program;
 use anyhow::{anyhow, Context};
 use ignore::WalkBuilder;
 use std::env;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 fn cmdline_indices(matches: &clap::ArgMatches, id: &str) -> Vec<usize> {
     if matches.value_source(id) != Some(clap::parser::ValueSource::CommandLine) {
@@ -150,7 +152,6 @@ pub fn strip_overridden_ignore_flags_with_matches(
 use std::process::{Command, Stdio};
 use std::sync::Once;
 
-const WINDOWS_RG_DIRNAME: &str = "ripgrep-14.1.0-x86_64-pc-windows-msvc";
 const TG_RG_PATH_ENV: &str = "TG_RG_PATH";
 const LEGACY_TG_RG_BINARY_ENV: &str = "TG_RG_BINARY";
 const TG_DISABLE_RG_ENV: &str = "TG_DISABLE_RG";
@@ -949,15 +950,12 @@ pub fn execute_ripgrep_type_list() -> anyhow::Result<i32> {
     Ok(crate::exit_codes::child_exit_code(status))
 }
 
-pub fn ripgrep_is_available() -> bool {
-    // Every existing path on the command line counts as searched, so that an rg the search
-    // itself would refuse is not reported here and the native engine answers instead.
-    let named: Vec<PathBuf> = env::args_os()
-        .skip(1)
-        .map(PathBuf::from)
-        .filter(|argument| argument.exists())
-        .collect();
-    resolve_ripgrep_binary(&named.iter().map(PathBuf::as_path).collect::<Vec<_>>()).is_some()
+/// `searched` are the parsed search paths, so that an rg the search itself would refuse is not
+/// reported here and the native engine answers instead. Never a pattern or another argument: on
+/// Windows, merely looking at text shaped like a share path reaches out to that host.
+pub fn ripgrep_is_available(searched: &[String]) -> bool {
+    let searched: Vec<&Path> = searched.iter().map(Path::new).collect();
+    resolve_ripgrep_binary(&searched).is_some()
 }
 
 fn command_for_executable(program: &Path) -> Command {
@@ -976,58 +974,85 @@ fn resolve_ripgrep_binary(searched: &[&Path]) -> Option<PathBuf> {
     if env_flag_enabled(TG_DISABLE_RG_ENV) {
         return None;
     }
+    // One warning per process: a refused override and the PATH lookup can report the same file.
+    static WARNED: Once = Once::new();
     for variable in [TG_RG_PATH_ENV, LEGACY_TG_RG_BINARY_ENV] {
         let Some(value) = env::var_os(variable).map(PathBuf::from) else {
             continue;
         };
         // A bare name is never run as given, nor taken from the current directory.
-        let found = if value.parent() == Some(Path::new("")) {
-            find_on_path(&value.to_string_lossy(), searched)
+        let refused = if value.parent() == Some(Path::new("")) {
+            match find_on_path(&value.to_string_lossy(), searched) {
+                Ok(found) => return Some(found),
+                Err(notice) => notice,
+            }
         } else if value.is_file() {
-            std::path::absolute(&value).ok()
+            match std::path::absolute(&value) {
+                Ok(found) => return Some(found),
+                Err(_) => None,
+            }
         } else {
             None
         };
-        if found.is_some() {
-            return found;
-        }
-        static WARNED: Once = Once::new();
-        WARNED.call_once(|| {
-            eprintln!(
+        WARNED.call_once(|| match refused {
+            Some(notice) => eprintln!("warning: {notice}"),
+            None => eprintln!(
                 "warning: ignoring {variable} override `{}` because it is not a file",
                 value.display()
-            )
+            ),
         });
     }
-    find_on_path("rg", searched).or_else(bundled_ripgrep)
+    find_on_path("rg", searched)
+        .map_err(|notice| {
+            if let Some(notice) = notice {
+                WARNED.call_once(|| eprintln!("warning: {notice}"));
+            }
+        })
+        .ok()
+        .or_else(bundled_ripgrep)
 }
 
-fn find_on_path(name: &str, searched: &[&Path]) -> Option<PathBuf> {
+static REUSE_LOOKUP: AtomicBool = AtomicBool::new(false);
+
+/// Called by the command-line binaries, which live for one command. A process that stays running
+/// (Python calls this library) looks again each time: the searched folders can change under it.
+pub fn reuse_rg_lookup_in_this_process() {
+    REUSE_LOOKUP.store(true, Ordering::Relaxed);
+}
+
+/// `resolve_program` for `name`. One command-line search asks two or three times.
+fn find_on_path(name: &str, searched: &[&Path]) -> Result<PathBuf, Option<String>> {
+    type Answer = Result<PathBuf, Option<String>>;
+    static LAST: Mutex<Option<(Vec<OsString>, Answer)>> = Mutex::new(None);
+    let mut key: Vec<OsString> = vec![name.into()];
+    key.extend(env::var_os("PATH"));
+    key.extend(env::current_dir().ok().map(PathBuf::into_os_string));
+    key.extend(searched.iter().map(|path| path.as_os_str().to_owned()));
+    let mut last = LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, answer)) = last
+        .as_ref()
+        .filter(|(asked, _)| REUSE_LOOKUP.load(Ordering::Relaxed) && *asked == key)
+    {
+        return answer.clone();
+    }
     let with_exe = format!("{name}.exe");
     let mut names = vec![name];
     if cfg!(windows) && Path::new(name).extension().is_none() {
         names.insert(0, &with_exe);
     }
-    resolve_program(&names, searched)
-        .map_err(|notice| {
-            if let Some(notice) = notice {
-                static WARNED: Once = Once::new();
-                WARNED.call_once(|| eprintln!("warning: {notice}"));
-            }
-        })
-        .ok()
+    let answer = resolve_program(&names, searched);
+    *last = Some((key, answer.clone()));
+    answer
 }
 
+/// Only the folder that holds `tg`: nothing that is shipped carries `rg` anywhere else, and a
+/// parent folder can belong to a repository that holds the environment `tg` is installed in.
 fn bundled_ripgrep() -> Option<PathBuf> {
-    resolve_existing_relative_to_current_exe(&[
-        &[if cfg!(windows) { "rg.exe" } else { "rg" }],
-        &[
-            "benchmarks",
-            WINDOWS_RG_DIRNAME,
-            if cfg!(windows) { "rg.exe" } else { "rg" },
-        ],
-        &["benchmarks", "rg"],
-    ])
+    let name = if cfg!(windows) { "rg.exe" } else { "rg" };
+    let beside = env::current_exe().ok()?.with_file_name(name);
+    beside.is_file().then_some(beside)
 }
 
 fn env_flag_enabled(name: &str) -> bool {

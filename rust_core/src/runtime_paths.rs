@@ -18,13 +18,6 @@ pub fn resolve_explicit_file_override(env_var: &str) -> Option<PathBuf> {
     None
 }
 
-pub fn resolve_existing_relative_to_current_exe(
-    relative_candidates: &[&[&str]],
-) -> Option<PathBuf> {
-    let current_exe = env::current_exe().ok()?;
-    resolve_existing_relative_to_exe(&current_exe, relative_candidates)
-}
-
 pub(crate) fn resolve_existing_relative_to_exe(
     exe_path: &Path,
     relative_candidates: &[&[&str]],

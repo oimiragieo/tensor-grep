@@ -239,8 +239,8 @@ pub(crate) fn handle_gpu_unavailable_cpu_fallback(
     eprintln!(
         "warning: {warning}; falling back to native CPU search; this CPU fallback output is not GPU acceleration proof"
     );
-    let rg_available = ripgrep_is_available();
     let rg_args = ripgrep_args_for_gpu_params(&params);
+    let rg_available = ripgrep_is_available(&rg_args.paths);
     let effective_rg = rg_available && !needs_per_root_gitignore_scoping_for_rg(&rg_args);
     let decision =
         RoutingDecision::native_cpu_gpu_fallback(effective_rg, params.json || params.ndjson);
@@ -801,7 +801,7 @@ pub(crate) fn handle_auto_gpu_search(
                     );
                     if cpu_fallback_config.verbose {
                         emit_verbose_metadata(RoutingDecision::native_cpu_gpu_fallback(
-                            ripgrep_is_available(),
+                            ripgrep_is_available(&[params.path.into()]),
                             cpu_fallback_config.json || cpu_fallback_config.ndjson,
                         ));
                     }
@@ -814,7 +814,7 @@ pub(crate) fn handle_auto_gpu_search(
                         return emit_multi_pattern_native_results_with_count_mode(
                             NativeSearchOutputOptions {
                                 decision: RoutingDecision::native_cpu_gpu_fallback(
-                                    ripgrep_is_available(),
+                                    ripgrep_is_available(&[params.path.into()]),
                                     params.json || params.ndjson,
                                 ),
                                 query: params.query,
@@ -869,7 +869,7 @@ pub(crate) fn handle_gpu_native_search(params: GpuSearchParams<'_>) -> anyhow::R
                         failure.message
                     );
                     let rg_args = ripgrep_args_for_gpu_params(&params);
-                    let rg_available = ripgrep_is_available()
+                    let rg_available = ripgrep_is_available(&rg_args.paths)
                         && !needs_per_root_gitignore_scoping_for_rg(&rg_args);
                     let fallback_decision = RoutingDecision::native_cpu_gpu_fallback(
                         rg_available,
