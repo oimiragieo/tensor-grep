@@ -9,7 +9,7 @@ import pytest
 from typer.testing import CliRunner
 
 from tensor_grep.backends.ripgrep_backend import RipgrepBackend
-from tensor_grep.cli import mcp_batch_tools
+from tensor_grep.cli import ast_workflow_rules, ast_workflows, mcp_batch_tools
 from tensor_grep.cli.main import app
 from tensor_grep.core.config import SearchConfig
 
@@ -87,3 +87,26 @@ def test_mcp_batch_clamps_valid_caller_deadline(given: object, expected: float) 
     item = {"id": "item-1", "kind": "find", "deadline": given}
     mcp_batch_tools._run_item(SimpleNamespace(tg_find=tg_find), item, ".", remaining=5.0)
     assert seen["deadline"] == expected
+
+
+def _no_run(*_args: object, **_kwargs: object) -> int:
+    raise AssertionError("an empty --pattern must not reach run_command")
+
+
+def test_ast_workflow_empty_pattern_does_not_promote_path(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    monkeypatch.setattr(ast_workflows, "run_command", _no_run)
+    with pytest.raises(SystemExit) as exit_info:
+        ast_workflow_rules.main_entry(["run", "--pattern", "", str(tmp_path)])
+    assert exit_info.value.code == 2
+    assert "requires --pattern" in capsys.readouterr().err
+
+
+def test_typer_run_empty_pattern_does_not_promote_positional(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(ast_workflows, "run_command", _no_run)
+    result = CliRunner().invoke(app, ["run", "--pattern", "", "no-such-dir"])
+    assert result.exit_code == 2, result.output
+    assert "requires --pattern" in result.output
