@@ -350,6 +350,10 @@ def _cleanup_command_after_error(
     return outputs, errors
 
 
+class ContainmentUnsupportedError(ContainmentUnavailableError):
+    """This platform lacks the required containment, so retrying cannot succeed."""
+
+
 def run_contained_command(
     argv: list[str],
     *,
@@ -363,7 +367,7 @@ def run_contained_command(
     """Run a bounded command with capped output and verified process-tree teardown."""
     timeout = max(float(timeout), 0.001)
     if require_full_tree and sys.platform != "win32":
-        raise ContainmentUnavailableError(
+        raise ContainmentUnsupportedError(
             "durable whole-process-tree containment is unavailable on POSIX; "
             "refusing to launch executable installer code"
         )
@@ -415,6 +419,8 @@ def run_contained_command(
                 add_note(note)
             else:
                 exc.args = (*exc.args, note)
+        if isinstance(exc, OSError):  # the child had started; callers must not read "not launched"
+            raise ChildProcessError(f"contained command failed after launch: {exc}") from exc
         raise
 
     cleanup_errors = containment.kill()

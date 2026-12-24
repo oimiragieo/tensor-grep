@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from tensor_grep.cli import apply_policy, mcp_server
+from tensor_grep.cli import apply_policy, mcp_server, process_containment
 
 # The stub rewrites the target before misbehaving, as a partly finished apply would.
 _STUB = """\
@@ -21,7 +21,7 @@ if "--apply" in sys.argv:
     Path(sys.argv[-1]).write_bytes(b"return 2\\n")
 """
 _SLEEPS = "time.sleep(30)"
-_HINT = "may already have been modified"
+_HINT = "Files may already have been modified; check them and run tg_rewrite_plan again before applying."
 
 
 @pytest.fixture
@@ -75,12 +75,20 @@ def test_timed_out_apply_is_not_retryable(target: Path, monkeypatch: pytest.Monk
         "print('not json')",
         "print('[]')",
         "sys.stdout.buffer.write(bytes([255]))",
+        "sys.exit(2)",  # how a failed post-write verification or a native refusal looks
+        "print('[' * 100000)",
+        "print('{\\\"a\\\": ' + '[' * 100000 + ']' * 100000 + '}')",
+        'print(\'{\\"error\\": {\\"message\\": \\"verify failed\\"}}\')',
     ],
 )
 def test_apply_without_a_usable_result_is_not_retryable(target: Path, behaviour: str) -> None:
     _stub(target, behaviour)
 
-    assert _apply(target)["retryable"] is False
+    error = _apply(target)
+
+    assert error["retryable"] is False
+    assert error["message"].endswith(_HINT)
+    assert "Invalid rewrite input" not in error["message"]
 
 
 def test_timed_out_plan_stays_retryable(target: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -128,7 +136,10 @@ def test_embedded_apply_failure_is_not_retryable(
     monkeypatch.setattr(mcp_server, "_resolve_native_tg_binary_for_mcp", lambda: (None, "none"))
     monkeypatch.setattr(mcp_server, "_embedded_rewrite_available", lambda: True)
 
-    assert _apply(target)["retryable"] is False
+    error = _apply(target)
+
+    assert error["retryable"] is False
+    assert error["message"].endswith(_HINT)
 
 
 def test_policy_failure_after_apply_is_not_retryable(
@@ -151,3 +162,77 @@ def test_policy_failure_after_apply_is_not_retryable(
 
     assert error["code"] == "policy_evaluation_failed"
     assert error["retryable"] is False
+    assert error["message"].endswith(_HINT)
+
+
+def test_os_error_after_launch_is_not_retryable(
+    target: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _stub(target, "pass")
+
+    def fail(_drain: object) -> None:
+        raise OSError("drain could not start")
+
+    monkeypatch.setattr(process_containment._BoundedCommandOutput, "start", fail)
+
+    error = _apply(target)
+
+    assert error["retryable"] is False
+    assert error["message"].endswith(_HINT)
+
+
+def test_unsupported_containment_is_not_retryable(
+    target: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # raised by the real POSIX branch, reached on every platform through a patched seam
+    def refuse(*_args: object, **_kwargs: object) -> None:
+        raise process_containment.ContainmentUnsupportedError("POSIX")
+
+    monkeypatch.setattr(process_containment, "run_contained_command", refuse)
+
+    error = _apply(target)
+
+    assert error["retryable"] is False
+    assert "containment is unavailable on this platform" in error["message"]
+    assert "modified" not in error["message"]
+    assert target.read_bytes() == b"return 1\n"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has a Job Object")
+def test_posix_full_tree_refusal_is_the_unsupported_error(target: Path) -> None:
+    with pytest.raises(process_containment.ContainmentUnsupportedError):
+        process_containment.run_contained_command(["true"], timeout=1, require_full_tree=True)
+
+
+@pytest.mark.parametrize("behaviour", ["pass", "print('[' * 100000)"])
+def test_unusable_plan_output_carries_no_apply_advice(target: Path, behaviour: str) -> None:
+    _stub(target, behaviour)
+
+    payload, _exit_code = mcp_server.execute_rewrite_plan_json(
+        pattern="return 1", replacement="return 2", lang="python", path=str(target)
+    )
+    error = json.loads(payload)["error"]
+
+    assert error["code"] == "invalid_output"
+    assert "retryable" not in error
+    assert "modified" not in error["message"]
+
+
+def test_internal_error_after_a_write_is_not_retryable(
+    target: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def write_then_raise(**_kwargs: object) -> None:
+        target.write_bytes(b"return 2\n")
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(mcp_server, "execute_rewrite_apply_json", write_then_raise)
+
+    error = json.loads(
+        mcp_server.tg_rewrite_apply(
+            pattern="return 1", replacement="return 2", lang="python", path=str(target)
+        )
+    )["error"]
+
+    assert error["code"] == "internal_error"
+    assert error["retryable"] is False
+    assert error["message"].endswith(_HINT)

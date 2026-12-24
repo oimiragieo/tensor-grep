@@ -27,6 +27,7 @@ print(json.dumps({"total_edits": 1, "edits": []}))
 """
 
 _HINT = "failed files may already have been modified; check them before retrying"
+_APPLY_HINT = "Files may already have been modified; check them and run tg_rewrite_plan again"
 
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="Windows has a Job Object")
 
@@ -152,7 +153,7 @@ def test_failed_native_apply_is_reported_not_raised(
         assert "Rewrite apply failed for 1 of 1 files; 0 succeeded" in captured.err
         assert _HINT in captured.err
     else:
-        assert (_HINT in captured.out) is may_have_written
+        assert (_APPLY_HINT in captured.out) is may_have_written
 
 
 @pytest.mark.parametrize(
