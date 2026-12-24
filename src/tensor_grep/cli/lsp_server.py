@@ -48,7 +48,7 @@ from lsprotocol.types import (
 )
 from pygls.lsp.server import LanguageServer
 
-from tensor_grep.cli import lsp_rename_spans, lsp_symbol_ranges, repo_map
+from tensor_grep.cli import lsp_rename_spans, lsp_symbol_ranges, repo_map, session_root
 from tensor_grep.cli.lsp_external_provider import ExternalLSPProviderManager, LSPTransportError
 from tensor_grep.cli.lsp_position_encoding import (
     _LSP_EOL_RE as _LSP_EOL_RE,
@@ -229,7 +229,8 @@ def _resolve_repo_root(path: Path) -> Path:
     start = path if path.is_dir() else path.parent
     for candidate in [start, *start.parents]:
         if any((candidate / marker).exists() for marker in markers):
-            return candidate.resolve()
+            if candidate.resolve() not in session_root._shared_territory_roots():
+                return candidate.resolve()
     return start.resolve()
 
 
