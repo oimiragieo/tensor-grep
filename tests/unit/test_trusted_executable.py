@@ -182,6 +182,13 @@ def _fake_git(directory: Path) -> Path:
     return git
 
 
+def _ignored_path(notice: str | None, reason: str) -> str:
+    assert notice is not None
+    prefix, suffix = "ignored git at ", f": {reason}"
+    assert notice.startswith(prefix) and notice.endswith(suffix), notice
+    return notice[len(prefix) : -len(suffix)]
+
+
 def _link_directory(link: Path, target: Path) -> None:
     if os.name == "nt":
         subprocess.run(
@@ -227,16 +234,22 @@ _MATRIX = {
     "empty-entry": ("work", "", "work", "work", ["work"], False),
     "relative-entry": ("work/bin", "bin", "work", "work", ["work"], False),
     "junction-into-target": ("work/bin", "link", "away", "work", ["work"], False),
+    "junction-as-cwd": ("super/bin", None, "jsuper", "super/dep", ["super", "super/dep"], False),
+    "junction-as-target": ("work/bin", None, "away", "jsub", ["work"], False),
 }
+
+_LINKS = {"jsuper": "super", "jsub": "work/sub"}  # cwd or target spelled through a junction
 
 
 @pytest.mark.parametrize("case", sorted(_MATRIX))
 def test_git_rule(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
     where, entry, cwd, target, repositories, found = _MATRIX[case]
     for name in [cwd, target]:
-        (tmp_path / name).mkdir(parents=True, exist_ok=True)
+        (tmp_path / _LINKS.get(name, name)).mkdir(parents=True, exist_ok=True)
     for name in repositories:
         (tmp_path / name / ".git").mkdir(parents=True, exist_ok=True)
+    for name in {cwd, target} & _LINKS.keys():
+        _link_directory(tmp_path / name, tmp_path / _LINKS[name])
     git = _fake_git(tmp_path / where)
     if entry == "link":
         _link_directory(tmp_path / "link", git.parent)
@@ -252,7 +265,7 @@ def test_git_rule(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) ->
         assert resolved == str(git) and ignored is None
     else:
         assert resolved is None
-        assert ignored is not None and os.path.samefile(ignored, git)
+        assert os.path.samefile(_ignored_path(ignored, "inside the repository"), git)
 
 
 def test_git_in_the_current_directory_itself_is_not_used(
@@ -280,14 +293,82 @@ def test_deleted_current_directory_does_not_raise(
     assert apply_policy.resolve_git(".") == (str(git), None)
 
 
-def test_cached_git_is_rechecked_and_the_cache_is_bounded(
+def test_each_lookup_sees_the_current_filesystem(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    first, second = _fake_git(tmp_path / "one"), _fake_git(tmp_path / "two")
+    first, second = _fake_git(tmp_path / "work/bin"), _fake_git(tmp_path / "two")
+    (tmp_path / "away").mkdir()
     monkeypatch.setenv("PATH", os.pathsep.join([str(first.parent), str(second.parent)]))
-    monkeypatch.chdir(tmp_path)
+    monkeypatch.chdir(tmp_path / "away")
+    target = tmp_path / "work/sub"
+    target.mkdir()
 
-    assert apply_policy.resolve_git(tmp_path / "work")[0] == str(first)
-    first.unlink()
-    assert apply_policy.resolve_git(tmp_path / "work")[0] == str(second)
-    assert apply_policy._search_git.cache_info().maxsize == 64
+    assert apply_policy.resolve_git(target)[0] == str(first)
+    (tmp_path / "work/.git").mkdir()  # the directory becomes a repository
+    assert apply_policy.resolve_git(target)[0] == str(second)
+
+
+def test_repointed_junction_target_is_seen(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    first, second = _fake_git(tmp_path / "work/bin"), _fake_git(tmp_path / "two")
+    for name in ("away", "plain", "work/.git"):
+        (tmp_path / name).mkdir(parents=True, exist_ok=True)
+    link = tmp_path / "link"
+    _link_directory(link, tmp_path / "plain")
+    monkeypatch.setenv("PATH", os.pathsep.join([str(first.parent), str(second.parent)]))
+    monkeypatch.chdir(tmp_path / "away")
+
+    assert apply_policy.resolve_git(link)[0] == str(first)
+    os.rmdir(link) if os.name == "nt" else link.unlink()
+    _link_directory(link, tmp_path / "work")
+    assert apply_policy.resolve_git(link)[0] == str(second)
+
+
+def test_path_entry_spelled_inside_a_linked_target_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    git = _fake_git(tmp_path / "elsewhere")
+    for name in ("away", "work/.git"):
+        (tmp_path / name).mkdir(parents=True, exist_ok=True)
+    _link_directory(tmp_path / "work/tools", git.parent)
+    _link_directory(tmp_path / "link", tmp_path / "work")
+    monkeypatch.setenv("PATH", str(tmp_path / "link/tools"))
+    monkeypatch.chdir(tmp_path / "away")
+
+    assert apply_policy.resolve_git(tmp_path / "link")[0] is None
+
+
+def test_network_share_git_is_reported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    git = _fake_git(tmp_path / "share")
+    monkeypatch.setenv("PATH", str(git.parent))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(apply_policy, "_is_network_share", lambda path: True)
+
+    resolved, ignored = apply_policy.resolve_git(tmp_path / "work")
+
+    assert resolved is None
+    assert _ignored_path(ignored, "on a network share") == str(git)
+
+
+@pytest.mark.parametrize("holds_the_system", [False, True])
+def test_filesystem_root_as_the_untrusted_container(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, holds_the_system: bool
+) -> None:
+    root = Path(tmp_path.anchor)
+    git = _fake_git(tmp_path / "bin")
+    monkeypatch.setenv("PATH", str(git.parent))
+    monkeypatch.chdir(tmp_path)
+    substituted = str(root) if holds_the_system else str(tmp_path / "another-root")
+    monkeypatch.setattr(apply_policy, "_system_root", lambda: substituted)
+
+    assert apply_policy._abspath_beneath_or_equal(git, root) is not holds_the_system
+    assert apply_policy._abspath_beneath_or_equal(root, root)
+    # The policy-command guard shares the helper.
+    assert (apply_policy.shadow_executable_refusal(git, root) is None) is holds_the_system
+    assert (apply_policy.resolve_git(root)[0] == str(git)) is holds_the_system
+
+
+def test_system_root_is_the_root_of_the_operating_system() -> None:
+    system = os.environ["SystemRoot"] if os.name == "nt" else os.sep
+    assert os.path.normcase(apply_policy._system_root()) == os.path.normcase(
+        os.path.splitdrive(system)[0] + os.sep
+    )
