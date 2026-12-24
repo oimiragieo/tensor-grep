@@ -6,7 +6,6 @@ import os
 import subprocess
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -18,56 +17,74 @@ from tensor_grep.cli.mcp import server
 
 _SRC = str(Path(__file__).resolve().parents[2] / "src")
 
+# The real server plus one test-only tool that is certainly still running when stdin hits EOF.
+_SLOW_TOOL_SERVER = """
+import anyio
+from tensor_grep.cli import mcp_server
+
+@mcp_server.mcp.tool()
+async def slow_probe() -> str:
+    await anyio.sleep(3)
+    return "slow-probe-finished"
+
+mcp_server.run_mcp_server()
+"""
+
 
 def _frames(*messages: dict[str, Any]) -> bytes:
     return b"".join(json.dumps({"jsonrpc": "2.0", **m}).encode() + b"\n" for m in messages)
 
 
-def test_requests_piped_before_eof_are_all_answered() -> None:
+def test_request_still_running_at_eof_gets_its_real_result() -> None:
     client = {"name": "smoke", "version": "0"}
     params = {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": client}
-    stdin = _frames(
-        {"id": 1, "method": "initialize", "params": params},
-        {"method": "notifications/initialized"},
-        {"id": 2, "method": "tools/list"},
+    run = subprocess.run(
+        [sys.executable, "-c", _SLOW_TOOL_SERVER],
+        input=_frames(
+            {"id": 1, "method": "initialize", "params": params},
+            {"method": "notifications/initialized"},
+            {"id": 2, "method": "tools/call", "params": {"name": "slow_probe", "arguments": {}}},
+        ),
+        capture_output=True,
+        env={**os.environ, "PYTHONPATH": _SRC},
+        timeout=60,
     )
-    env = {**os.environ, "PYTHONPATH": _SRC}
-
-    def run_once(attempt: int) -> tuple[int, int, list[int]]:
-        run = subprocess.run(
-            [sys.executable, "-m", "tensor_grep", "mcp"],
-            input=stdin,
-            capture_output=True,
-            env=env,
-            timeout=60,
-        )
-        replies = [json.loads(line) for line in run.stdout.splitlines()]
-        return attempt, run.returncode, sorted(r["id"] for r in replies if "result" in r)
-
-    # The bug is a race, hence 15 runs; 3 at a time keeps the test near 30 s.
-    with ThreadPoolExecutor(3) as pool:
-        failures = [r for r in pool.map(run_once, range(15)) if r[1:] != (0, [1, 2])]
-    assert not failures, f"{len(failures)}/15 runs lost a reply: {failures}"
+    replies = {reply["id"]: reply for reply in map(json.loads, run.stdout.splitlines())}
+    assert run.returncode == 0, run.stderr
+    assert "slow-probe-finished" in json.dumps(replies.get(2)), replies.get(2)
 
 
-def _serve_until_read_stream_closes(stdin: bytes, replies: int) -> None:
+def _serve_until_read_stream_closes(
+    stdin: bytes,
+    *,
+    reply: Any = None,
+    stop_writer: bool = False,
+    within: float = 2,
+) -> None:
+    """Feed `stdin` to the transport and require the read stream to close `within` seconds.
+
+    Each request with id 1 is answered with `reply`, or makes the writer stop.
+    """
+
     async def drive() -> None:
-        with anyio.fail_after(10):
-            async with mcp_server._stdio_server_accepting_content_length(
-                stdin=anyio.wrap_file(io.BytesIO(stdin)), stdout=anyio.wrap_file(io.StringIO())
-            ) as (read_stream, write_stream):
-                async with read_stream, write_stream:
-                    for _ in range(replies):
-                        request = (await read_stream.receive()).message
-                        response = server.types.JSONRPCResponse(
-                            jsonrpc="2.0", id=request.id, result={}
-                        )
-                        await write_stream.send(server.SessionMessage(response))
-                    with anyio.fail_after(2 if replies else 10):
-                        async for _ in read_stream:
-                            pass
+        async with mcp_server._stdio_server_accepting_content_length(
+            stdin=anyio.wrap_file(io.BytesIO(stdin)), stdout=anyio.wrap_file(io.StringIO())
+        ) as (read_stream, write_stream):
+            async with read_stream, write_stream:
+                with anyio.fail_after(within):
+                    async for item in read_stream:
+                        if getattr(item.message, "id", None) != 1:
+                            continue
+                        if reply is not None:
+                            await write_stream.send(server.SessionMessage(reply))
+                        if stop_writer:
+                            await write_stream.aclose()
 
     anyio.run(drive)
+
+
+_PING = {"id": 1, "method": "ping"}
+_RESULT = server.types.JSONRPCResponse(jsonrpc="2.0", id=1, result={})
 
 
 def test_unanswered_request_cannot_hold_the_server_past_the_bound(
@@ -75,27 +92,30 @@ def test_unanswered_request_cannot_hold_the_server_past_the_bound(
 ) -> None:
     monkeypatch.setattr(server, "_MCP_EOF_DRAIN_SECONDS", 0.5)
     started = time.monotonic()
-    _serve_until_read_stream_closes(_frames({"id": 1, "method": "ping"}), replies=0)
+    _serve_until_read_stream_closes(_frames(_PING), within=10)
     assert time.monotonic() - started >= 0.4, "did not wait for the request"
 
 
 def test_eof_with_nothing_outstanding_exits_promptly() -> None:
     # One request gets answered; the cancelled one never will and must not be waited for.
     stdin = _frames(
-        {"id": 1, "method": "ping"},
+        _PING,
         {"id": 2, "method": "ping"},
         {"method": "notifications/cancelled", "params": {"requestId": 2}},
     )
+    _serve_until_read_stream_closes(stdin, reply=_RESULT)
 
-    async def drive() -> None:
-        async with mcp_server._stdio_server_accepting_content_length(
-            stdin=anyio.wrap_file(io.BytesIO(stdin)), stdout=anyio.wrap_file(io.StringIO())
-        ) as (read_stream, write_stream):
-            async with read_stream, write_stream:
-                with anyio.fail_after(2):
-                    async for item in read_stream:
-                        if getattr(item.message, "id", None) == 1:
-                            response = server.types.JSONRPCResponse(jsonrpc="2.0", id=1, result={})
-                            await write_stream.send(server.SessionMessage(response))
 
-    anyio.run(drive)
+def test_open_subscription_is_not_waited_for() -> None:
+    # Its response only comes when the subscription ends, so EOF is what has to end it.
+    _serve_until_read_stream_closes(_frames({"id": 1, "method": "subscriptions/listen"}))
+
+
+def test_error_reply_settles_the_request() -> None:
+    error = server.types.ErrorData(code=-32601, message="nope")
+    reply = server.types.JSONRPCError(jsonrpc="2.0", id=1, error=error)
+    _serve_until_read_stream_closes(_frames(_PING), reply=reply)
+
+
+def test_stopped_writer_ends_the_wait() -> None:
+    _serve_until_read_stream_closes(_frames(_PING), stop_writer=True)

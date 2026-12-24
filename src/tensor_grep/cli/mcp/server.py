@@ -230,8 +230,8 @@ _JSONRPC_MESSAGE_ADAPTER: pydantic.TypeAdapter[types.JSONRPCMessage] = pydantic.
     types.JSONRPCMessage
 )
 
-# After stdin EOF, how long to wait for replies: long enough for a normal tool call, short enough
-# that a client abandoning a slow one does not leave the process behind.
+# After stdin EOF, how long to wait for replies. This caps only async waits: a synchronous tool runs
+# in a thread the SDK cannot cancel and holds the process for as long as it runs.
 _MCP_EOF_DRAIN_SECONDS = 30.0
 
 
@@ -354,7 +354,11 @@ async def _stdio_server_accepting_content_length(
                     except Exception as exc:  # pragma: no cover
                         await read_stream_writer.send(exc)
                         continue
-                    if isinstance(message, types.JSONRPCRequest):
+                    # A subscription is only answered when it ends, so EOF must not wait for it.
+                    if (
+                        isinstance(message, types.JSONRPCRequest)
+                        and message.method != "subscriptions/listen"
+                    ):
                         unanswered.add(str(message.id))
                     elif (
                         isinstance(message, types.JSONRPCNotification)
