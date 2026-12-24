@@ -184,7 +184,7 @@ def remaining_seconds(client: Any, default: float) -> float:
     left = deadline - time.monotonic()
     if left <= 0:
         raise TimeoutError(_expired(client))
-    return float(min(default, left))
+    return float(min(default, left, threading.TIMEOUT_MAX))
 
 
 @contextmanager

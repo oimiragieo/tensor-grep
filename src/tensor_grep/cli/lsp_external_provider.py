@@ -347,8 +347,7 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
                 self.last_error or "LSP client is unusable after failed teardown"
             )
         session = self._session
-        process = session.process  # fast path (no lock): already running
-        if not session.unusable and process is not None and process.poll() is None:
+        if self._reusable(session):  # fast path (no lock): already running
             return
         # Serialize the check-then-spawn (round-6 r9): two daemon worker threads calling into the
         # SAME cached client (get_client is shared per (root,language)) must not both pass the None
@@ -356,15 +355,21 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
         with client_lock(self, lock=self._start_lock):
             if self._starting:  # re-entered by our own initialize handshake: never respawn
                 return
-            session = self._session
-            process = session.process
-            if not session.unusable and process is not None and process.poll() is None:
+            if self._reusable(self._session):
                 return
             self._starting = True
             try:
                 self._start_locked()
             finally:
                 self._starting = False
+
+    @staticmethod
+    def _reusable(session: ProviderSession) -> bool:
+        process = session.process
+        # A write that timed out leaves the process alive but its transport dead for good.
+        if session.unusable or getattr(session.writer, "dead", False):
+            return False
+        return process is not None and process.poll() is None
 
     def _start_locked(self) -> None:
         if self.disabled_until_monotonic > time.monotonic():
@@ -466,7 +471,9 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
                 },
             )
         except BaseException as exc:
-            if isinstance(exc, LSPTransportError):  # a lock or write timeout sets no cooldown
+            if isinstance(
+                exc, LSPTransportError
+            ):  # a failed write cools down; a lock timeout does not
                 self.last_error = str(exc)
                 self.disabled_until_monotonic = time.monotonic() + self.retry_cooldown_seconds
             self._stop(session)
@@ -483,16 +490,11 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
         try:
             self._notify(session, "initialized", {})
             session.initialized = True
-            try:
-                self._notify(
-                    session,
-                    "workspace/didChangeConfiguration",
-                    _configuration_settings(self.language),
-                )
-            except TimeoutError:  # never sent: the provider is only half configured
-                raise
-            except Exception:
-                pass
+            self._notify(
+                session,
+                "workspace/didChangeConfiguration",
+                _configuration_settings(self.language),
+            )
         except BaseException:
             self._stop(session)
             raise
@@ -769,8 +771,7 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
         # _opened_documents cleanup. Both removal paths (open-eviction and close_document)
         # funnel through here, so _doc_versions no longer grows unbounded across a
         # long-lived client's lifetime. _doc_versions is _lock-guarded (see did_change).
-        with client_lock(self):
-            session.doc_versions.pop(uri, None)
+        session.doc_versions.pop(uri, None)  # no lock: bookkeeping must finish past a deadline
         try:
             self._notify(session, "textDocument/didClose", {"textDocument": {"uri": uri}})
         except Exception:

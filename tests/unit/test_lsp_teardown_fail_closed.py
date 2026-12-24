@@ -745,9 +745,11 @@ def test_transport_write_is_bounded_even_if_killing_the_process_does_not_unblock
     install_session(client, process=process)  # type: ignore[assignment]
     client.request_timeout_seconds = 0.3
 
+    session = client.current_session()
+
     def attempt() -> str:
-        try:
-            client.request("textDocument/documentSymbol", {})
+        try:  # _request: request() would replace a session whose transport is dead
+            client._request(session, "textDocument/documentSymbol", {})
         except lsp_external_provider.LSPTransportError as exc:
             return str(exc)
         return "no error"
@@ -1596,7 +1598,7 @@ def test_failed_requests_leave_no_pending_slots_behind(
     session.writer = writer
     for _ in range(3):
         with pytest.raises(lsp_external_provider.LSPTransportError):
-            client.request("workspace/symbol", {})
+            client._request(session, "workspace/symbol", {})
     assert _no_slots_left(session), session.pending_requests
 
     # (b) response timeout (healthy write, nobody answers)
