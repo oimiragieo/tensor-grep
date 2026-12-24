@@ -109,7 +109,7 @@ def _symlink_or_skip(link: Path, target: Path) -> None:
 
 
 def _run_ps_shim_loop(
-    shell_name: str, tmp_path: Path, native: Path | None = None, tail: str = ""
+    shell_name: str, tmp_path: Path, native: Path | None = None, tail: str = "", extra: str = ""
 ) -> str:
     functions = "\n".join(
         _ps_function(name)
@@ -137,7 +137,7 @@ def _run_ps_shim_loop(
         "    $shimDirs = @(",
         "    # Ensure user PATH resolves managed shims before stale Python Scripts entries.",
     )
-    return _run_ps(shell_name, f"{functions}\n{stubs}\n{loop}\n{tail}", tmp_path)
+    return _run_ps(shell_name, f"{functions}\n{stubs}{extra}\n{loop}\n{tail}", tmp_path)
 
 
 def _assert_dir_skipped(tmp_path: Path, name: str, output: str) -> None:
@@ -208,7 +208,18 @@ def _run_sh_shim_loop(tmp_path: Path, prelude: str = "") -> subprocess.Completed
 
 @pytest.mark.parametrize(
     "kind",
-    ["file", "symlink", "dangling-symlink", "directory", "comment-only", "own-flags", "own-env"],
+    [
+        "file",
+        "symlink",
+        "dangling-symlink",
+        "directory",
+        "comment-only",
+        "own-flags",
+        "own-env",
+        "line-plus-command",
+        "line-after-env",
+        "boilerplate-only",
+    ],
 )
 def test_c20_e01_sh_foreign_tg_is_left_untouched(tmp_path: Path, kind: str) -> None:
     body = b'#!/bin/sh\nexec terragrunt "$@"\n'
@@ -223,7 +234,13 @@ def test_c20_e01_sh_foreign_tg_is_left_untouched(tmp_path: Path, kind: str) -> N
         body = f'#!/bin/sh\n"{install}/bin/tg" --hidden "$@"\n'.encode()
     elif kind == "own-env":
         body = f'#!/bin/sh\nFOO=1 "{install}/bin/tg" "$@"\n'.encode()
-    if kind in ("file", "comment-only", "own-flags", "own-env"):
+    elif kind == "line-plus-command":
+        body = f'#!/usr/bin/env bash\necho ran >>/tmp/ran\n"{install}/bin/tg" "$@"\n'.encode()
+    elif kind == "boilerplate-only":
+        body = b"#!/usr/bin/env bash\nexport PYTHONUTF8=1\n"
+    elif kind == "line-after-env":
+        body = f'#!/usr/bin/env bash\nexport A=1\n"{install}/bin/tg" "$@"\n'.encode()
+    if kind not in ("directory", "symlink", "dangling-symlink"):
         shim.write_bytes(body)
     elif kind == "directory":
         shim.mkdir()
@@ -240,7 +257,7 @@ def test_c20_e01_sh_foreign_tg_is_left_untouched(tmp_path: Path, kind: str) -> N
     assert "WARNING" in proc.stderr and "/bin/tg" in proc.stderr, proc.stderr
     assert "still run it" in proc.stderr and "rename it and rerun" in proc.stderr, proc.stderr
     assert f"call {install}/bin/tg" in proc.stderr, proc.stderr
-    if kind in ("file", "comment-only", "own-flags", "own-env"):
+    if kind not in ("directory", "symlink", "dangling-symlink"):
         assert shim.read_bytes() == body
     elif kind == "directory":
         assert list(shim.iterdir()) == []
@@ -335,7 +352,10 @@ def test_c20_e01_ps1_cleanup_leaves_skipped_dir_alone(
         _symlink_or_skip(shim_dir / "tg.cmd", front)
     else:
         (shim_dir / "tg.bat").write_bytes(b"@echo terragrunt %*\r\n")
-        (shim_dir / "tg.cmd").write_bytes(OURS_AS_TG)
+        front = tmp_path / ".tensor-grep" / "bin" / "tg.cmd"
+        front.parent.mkdir(parents=True)
+        front.write_bytes(ANSWERS_AS_TG)
+        (shim_dir / "tg.cmd").write_bytes(f'@echo off\r\n"{front}" %*\r\n'.encode())
         (shim_dir / "tg.ps1").write_bytes(b'& "C:\\u\\.tensor-grep\\bin\\tg.ps1" @args\r\n')
     before = {p.name: p.read_bytes() for p in shim_dir.iterdir()}
     control = tmp_path / "other" / "tg.cmd"
@@ -390,6 +410,16 @@ def test_c20_e01_ps1_replaces_every_shim_generation(
         ("tg", b"#!/bin/sh\n  # not .tensor-grep\nexec terragrunt\n"),
         ("tg.cmd", b"rem .tensor-grep\r\n" + b"x" * 8),
         # Our exact line inside a longer one: only the whole-line anchors reject these.
+        (
+            "tg.cmd",
+            b'@echo off\r\necho ran>"%~dp0ran.txt"\r\n"%USERPROFILE%\\.tensor-grep\\bin\\tg.cmd" %*\r\n',
+        ),
+        (
+            "tg.cmd",
+            b'@echo off\r\nset A=1\r\n"%USERPROFILE%\\.tensor-grep\\bin\\tg.cmd" %*\r\n',
+        ),
+        # Only fixed installer lines, none naming our install.
+        ("tg.cmd", b"@echo off\r\nsetlocal\r\n"),
         ("tg.cmd", b'rem was: "C:\\u\\.tensor-grep\\bin\\tg.cmd" %*\r\n'),
         ("tg.cmd", b'"C:\\u\\.tensor-grep\\bin\\tg.cmd" %* && echo done\r\n'),
         ("tg.cmd", b'@"%USERPROFILE%\\.tensor-grep\\bin\\tg.exe" --hidden %*\r\n'),
@@ -402,13 +432,16 @@ def test_c20_e01_ps1_replaces_every_shim_generation(
         ("tg.cmd", b"rem;.tensor-grep\r\nterragrunt %*\r\n"),
         ("tg.cmd", b": label .tensor-grep\r\nterragrunt %*\r\n"),
         ("tg", b'#!/bin/sh\n"/c/u/.tensor-grep/bin/tg" --hidden "$@"\n'),
-        ("tg.cmd", b'"C:\\u\\.tensor-grep\\bin\\tg.cmd" %*\r\n' + b"x" * 65536),
+        ("tg.cmd", b'"C:\\u\\.tensor-grep\\bin\\tg.cmd" %*\r\n' + b"\r\n" * 40000),
     ],
     ids=[
         "cmd-comment",
         "ps1-comment",
         "bash-comment",
         "rem-first-line",
+        "forward-plus-command",
+        "forward-after-env",
+        "boilerplate-only",
         "own-line-after-rem",
         "own-line-then-command",
         "extra-flags-at",
@@ -563,7 +596,9 @@ def test_c20_e01_missing_csc_fails_on_windows(
 def test_c20_e01_sh_upgrade_works_with_a_grep_without_gnu_options(tmp_path: Path) -> None:
     shim = tmp_path / "bin" / "tg"
     shim.parent.mkdir()
-    shim.write_text(f'#!/bin/sh\n"{tmp_path.as_posix()}/.tensor-grep/bin/tg" "$@"\n', newline="\n")
+    shim.write_text(
+        f'#!/usr/bin/env bash\n"{tmp_path.as_posix()}/.tensor-grep/bin/tg" "$@"\n', newline="\n"
+    )
     # busybox grep rejects -D with exit 2.
     prelude = 'grep() { case "$1" in -D) return 2 ;; esac; command grep "$@"; }\n'
 
@@ -642,3 +677,114 @@ def test_c20_e01_ps1_link_resolution_stops_at_a_share_root(tmp_path: Path, shell
     output = _run_ps(shell_name, script, tmp_path)
 
     assert "\\\\localhost\\no-such-share\\bin" in output, output
+
+
+@pytest.mark.parametrize("flavor", ["cpu", "nvidia"])
+def test_c20_e01_sh_recognises_the_front_door_it_writes_today(tmp_path: Path, flavor: str) -> None:
+    content = _script("install.sh")
+    start = content.index('cat > "$STAGING_INSTALL_DIR/bin/tg" << EOF')
+    heredoc = content[start : content.index("\nEOF\n", start) + len("\nEOF\n")]
+    (tmp_path / "bin").mkdir()
+    prelude = (
+        'INSTALL_DIR="$HOME/.tensor-grep"\n'
+        'STAGING_INSTALL_DIR="$HOME"\n'
+        'NATIVE_BINARY="$INSTALL_DIR/bin/tg-native"\n'
+        f"TG_NATIVE_FRONTDOOR_REQUESTED_FLAVOR={flavor}\n"
+        f"TG_NATIVE_FRONTDOOR_FLAVOR={flavor}\n"
+        f"{heredoc}"
+    )
+
+    proc = _run_sh_shim_loop(tmp_path, prelude)
+
+    assert proc.returncode == 0, proc.stderr
+    assert (tmp_path / "bin" / "tg").read_bytes() == FRONTDOOR, proc.stderr
+
+
+@pytest.mark.parametrize("flavor", ["cpu", "nvidia"])
+@pytest.mark.parametrize("shell_name", SHELLS)
+def test_c20_e01_ps1_recognises_the_shims_it_writes_today(
+    tmp_path: Path, shell_name: str, flavor: str
+) -> None:
+    template = re.search(
+        r'^    \$frontdoorBashContent = @"$.*?^"@$', _script("install.ps1"), re.M | re.S
+    )
+    assert template
+    home = tmp_path.as_posix()
+    extra = (
+        f"$msysInstallDir = '{home}/.tensor-grep'\n"
+        f"$wslInstallDir = '/mnt{home}/.tensor-grep'\n"
+        f"$nativeFrontdoorRequestedFlavor = '{flavor}'\n"
+        f"$nativeFrontdoorFlavor = '{flavor}'\n"
+        f"{template.group(0)}\n"
+    )
+    loop = _block(
+        "install.ps1",
+        "    $shimDirs = @(",
+        "    # Ensure user PATH resolves managed shims before stale Python Scripts entries.",
+    )
+
+    # The second pass reinstalls over what the first one wrote.
+    output = _run_ps_shim_loop(shell_name, tmp_path, extra=extra, tail=loop)
+
+    assert "Leaving" not in output, output
+
+
+MOUNTVOL_FAILURES = {
+    "throws": "function mountvol { throw \"Program 'mountvol.exe' failed to run: x\" }\n",
+    "not-found": "function mountvol { & 'mountvol-is-not-installed' }\n",
+    "prints-nothing": "function mountvol { }\n",
+}
+
+
+@pytest.mark.parametrize("failure", list(MOUNTVOL_FAILURES))
+@pytest.mark.parametrize("shell_name", SHELLS)
+def test_c20_e01_ps1_failing_mountvol_neither_aborts_nor_deletes(
+    tmp_path: Path, shell_name: str, failure: str
+) -> None:
+    if not _IS_WINDOWS:
+        pytest.skip("junctions are Windows-only")
+    shim_dir = tmp_path / "bin"
+    target = tmp_path / "realbin"
+    target.mkdir()
+    subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(shim_dir), _volume_path(target)],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        check=True,
+        timeout=30,
+    )
+    (shim_dir / "tg.cmd").write_bytes(ANSWERS_AS_TG)
+
+    output = _run_ps_shim_loop(
+        shell_name, tmp_path, extra=MOUNTVOL_FAILURES[failure], tail=_ps_cleanup_tail(tmp_path)
+    )
+
+    assert (shim_dir / "tg.cmd").read_bytes() == ANSWERS_AS_TG, output
+
+
+@pytest.mark.parametrize("shell_name", SHELLS)
+def test_c20_e01_ps1_silent_mountvol_leaves_the_link_unresolved(
+    tmp_path: Path, shell_name: str
+) -> None:
+    if not _IS_WINDOWS:
+        pytest.skip("junctions are Windows-only")
+    link, target = tmp_path / "bin", tmp_path / "realbin"
+    target.mkdir()
+    subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(link), _volume_path(target)],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        check=True,
+        timeout=30,
+    )
+    script = (
+        "$ErrorActionPreference = 'Stop'\n"
+        + _ps_function("Resolve-LinkedDirectory")
+        + "\n"
+        + MOUNTVOL_FAILURES["prints-nothing"]
+        + f"Resolve-LinkedDirectory -Path '{link}'\n"
+    )
+
+    output = _run_ps(shell_name, script, tmp_path)
+
+    assert "Volume{" in output, output

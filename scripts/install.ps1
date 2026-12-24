@@ -492,19 +492,31 @@ function Test-TensorGrepLauncher {
 function Test-ManagedTextShim {
     param([Parameter(Mandatory = $true)][string]$Path)
 
-    # Ours only when a whole line has a shape some version of this installer wrote; a link never is.
+    # Ours only when every non-blank line is one some version of this installer wrote, and at least
+    # one of them names our install. A link never is.
     $ownLine = '^("[^"]*\\\.tensor-grep\\(\.venv\\Scripts\\tg\.exe|bin\\tg\.cmd)" %\*' +
         '|"[^"]*\\\.tensor-grep\\\.venv\\Scripts\\python\.exe" -X utf8 "[^"]*\\\.tensor-grep\\bin\\tg-cmd-bridge\.py"' +
         '|set "?TG_SIDECAR_PYTHON=[^"&]*\\\.tensor-grep\\\.venv\\Scripts\\python\.exe"?' +
         '|& ("|\(Join-Path \$PSScriptRoot ")[^"]*\\\.tensor-grep\\bin\\tg\.ps1"\)? @args' +
         '|"[^"]*/\.tensor-grep/(bin/tg"|\.venv/Scripts/python\.exe" -X utf8 -m tensor_grep) "\$@"' +
         '|    TG_(PYTHON|FRONTDOOR)="[^"]*/\.tensor-grep/(\.venv/Scripts/python\.exe|bin/tg)")$'
+    # Recognises old shims' WSL probe line; this installer no longer writes one.
+    $fixedLine = '^(@echo off|setlocal( DisableDelayedExpansion)?|shift|goto tg_arg_loop|:tg_arg_(loop|keep|done)' +
+        '|set /a TG_CMD_SHIM_ARGC(=0|\+=1)|set "TG_CMD_SHIM_ARG_%TG_CMD_SHIM_ARGC%=%~1"|if \[%1\]==\[\] goto tg_arg_done' +
+        '|if (not )?"%~1"=="" goto tg_arg_(done|keep)|"%TG_SIDECAR_PYTHON%" -X utf8 "%TG_CMD_BRIDGE%"' +
+        '|(set|export) PYTHON(UTF8=1|IOENCODING=utf-8)|(set|export) TG_NATIVE_FRONTDOOR_(REQUESTED_)?FLAVOR="?[a-z]*"?' +
+        '|set "?TG_(NATIVE_TG_BINARY|CMD_BRIDGE)=[^"&]*\\\.tensor-grep\\bin\\tg(\.exe|-cmd-bridge\.py)"?' +
+        '|#!/usr/bin/env bash|else|fi|exit \$LASTEXITCODE|if grep -qi \w+ /proc/\w+ 2>/dev/null; then' +
+        '|if \[ -f "([^"]*/\.tensor-grep/\.venv/Scripts/python\.exe|\$TG_NATIVE)" \]; then' +
+        '|    TG_NATIVE="[^"]*/\.tensor-grep/bin/tg\.exe"|export TG_(SIDECAR_PYTHON|NATIVE_TG_BINARY)="\$TG_(PYTHON|NATIVE)"' +
+        '|(    )?exec "\$TG_(NATIVE|PYTHON|FRONTDOOR)"( -X utf8 -m tensor_grep)? "\$@")$'
     try {
         $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
         if ($item.PSIsContainer -or ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -or ($item.Length -gt 65536)) {
             return $false
         }
-        return [bool]([System.IO.File]::ReadAllText($item.FullName) -split "`r?`n" -match $ownLine)
+        $lines = @([System.IO.File]::ReadAllText($item.FullName) -split "`r?`n" -match '\S')
+        return (@($lines -match $ownLine).Count -gt 0) -and (@($lines -notmatch "$ownLine|$fixedLine").Count -eq 0)
     } catch {
         return $false
     }
@@ -528,7 +540,7 @@ function Resolve-LinkedDirectory {
             # A volume junction: restore the prefix, then use the drive letter so both sides compare.
             $linkTarget = "\\?\$linkTarget"
             foreach ($drive in [System.IO.DriveInfo]::GetDrives()) {
-                $volume = ([string](mountvol $drive.Name /L)).Trim()
+                $volume = "$(mountvol $drive.Name /L)".Trim()
                 if ($volume -and $linkTarget.StartsWith($volume)) {
                     $linkTarget = $drive.Name + $linkTarget.Substring($volume.Length)
                     break
@@ -1480,7 +1492,7 @@ exit `$LASTEXITCODE
     $effectivePathParts = @()
     # A directory reported as left untouched must not be probed or cleaned below.
     $skippedDirSet = @($skippedShimDirs | ForEach-Object {
-            try { Resolve-LinkedDirectory -Path $_ } catch { [System.IO.Path]::GetFullPath($_).TrimEnd('\') }
+            $dir = $_; try { Resolve-LinkedDirectory -Path $dir } catch { [System.IO.Path]::GetFullPath($dir).TrimEnd('\') }
         })
     foreach ($pathText in @($originalProcessPath, $machinePath, $userPath)) {
         if (!$pathText) {
@@ -1489,7 +1501,8 @@ exit `$LASTEXITCODE
         foreach ($pathPart in ($pathText -split ';')) {
             $trimmedPathPart = $pathPart.Trim()
             $comparablePathPart = $trimmedPathPart
-            try { $comparablePathPart = Resolve-LinkedDirectory -Path $trimmedPathPart } catch {}
+            try { $comparablePathPart = Resolve-LinkedDirectory -Path $trimmedPathPart }
+            catch { try { $comparablePathPart = [System.IO.Path]::GetFullPath($trimmedPathPart).TrimEnd('\') } catch {} }
             if ($trimmedPathPart -and $skippedDirSet -notcontains $comparablePathPart -and $effectivePathParts -notcontains $trimmedPathPart) {
                 $effectivePathParts += $trimmedPathPart
             }
