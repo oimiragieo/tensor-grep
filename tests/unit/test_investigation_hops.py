@@ -108,7 +108,9 @@ def test_investigation_hops_preserves_graph_derived_and_skips_heuristic_validati
     assert graph["edges"][0]["evidence"]["provenance"] == "graph-derived"
 
 
-def test_grounding_walks_up_from_subdirectory_to_manifest_root(tmp_path: Path) -> None:
+def test_grounding_walks_up_from_subdirectory_to_manifest_root(
+    tmp_path: Path, frozen_grounding_clock
+) -> None:
     (tmp_path / "pyproject.toml").write_text(
         '[project]\nname="sub-test"\ndependencies=["typer>=0.12", "rich"]\n',
         encoding="utf-8",
@@ -125,7 +127,9 @@ def test_grounding_walks_up_from_subdirectory_to_manifest_root(tmp_path: Path) -
     assert {"typer", "rich"} <= names
 
 
-def test_grounding_walks_up_to_go_mod_and_reports_no_manifest_in_scope(tmp_path: Path) -> None:
+def test_grounding_walks_up_to_go_mod_and_reports_no_manifest_in_scope(
+    tmp_path: Path, frozen_grounding_clock
+) -> None:
     go_repo = tmp_path / "go_repo"
     go_sub = go_repo / "internal" / "worker"
     go_sub.mkdir(parents=True)
