@@ -19,6 +19,9 @@ from typing import TYPE_CHECKING, Any
 
 from tensor_grep.cli import lang_registry
 from tensor_grep.cli.repo_map_cache import _mtime_aware_cache as _mtime_aware_cache
+from tensor_grep.cli.repo_map_rust_modules import (
+    _rust_mod_declarations as _rust_mod_declarations,
+)
 from tensor_grep.core.result import split_physical_lines
 
 # Late-bound module attributes preserve the original patch targets. `_self` is
@@ -93,14 +96,6 @@ def _rust_use_bindings(source: str) -> list[dict[str, Any]]:
                 "end_line": end_line,
             })
     return bindings
-
-
-def _rust_mod_declarations(source: str) -> list[str]:
-    pattern = re.compile(
-        r"^\s*(?:pub\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;\s*$",
-        re.MULTILINE,
-    )
-    return [match.group(1).strip() for match in pattern.finditer(source)]
 
 
 def _rust_module_base_dir(module_file: Path) -> Path:
