@@ -28,6 +28,13 @@ def _exe_name(stem: str) -> str:
     return f"{stem}.exe" if provider_setup.is_windows() else stem
 
 
+def _workspace(tmp_path: Path) -> Path:
+    """The inspected repository: a sibling of the stand-in installs, never their parent."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(exist_ok=True)
+    return workspace
+
+
 def _make_executable(path: Path, payload: bytes) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(payload)
@@ -78,11 +85,11 @@ def test_provider_status_surfaces_rustup_proxy_missing_component_without_subproc
     monkeypatch.setattr(subprocess, "Popen", _boom)
     monkeypatch.setattr(subprocess, "run", _boom)
     _setup_broken_rustup_proxy(monkeypatch, tmp_path)
-    monkeypatch.chdir(tmp_path)
+    monkeypatch.chdir(_workspace(tmp_path))
 
     status = ExternalLSPProviderManager().provider_status(
         language="rust",
-        workspace_root=tmp_path,
+        workspace_root=_workspace(tmp_path),
         verify_health=True,
     )
 
@@ -113,11 +120,11 @@ def test_provider_status_reports_missing_rust_analyzer_when_no_proxy_exists(
     monkeypatch.setenv("TENSOR_GREP_LSP_PROVIDER_HOME", str(managed_root))
     monkeypatch.setenv("PATH", str(empty_bin))
     monkeypatch.delenv("RUSTUP_TOOLCHAIN", raising=False)
-    monkeypatch.chdir(tmp_path)
+    monkeypatch.chdir(_workspace(tmp_path))
 
     status = ExternalLSPProviderManager().provider_status(
         language="rust",
-        workspace_root=tmp_path,
+        workspace_root=_workspace(tmp_path),
         verify_health=True,
     )
 
@@ -135,11 +142,11 @@ def test_doctor_apply_lsp_missing_component_remediation_is_idempotent_on_proxy_s
 ) -> None:
     _forbid_subprocesses(monkeypatch)
     _setup_broken_rustup_proxy(monkeypatch, tmp_path)
-    monkeypatch.chdir(tmp_path)
+    monkeypatch.chdir(_workspace(tmp_path))
 
     status = ExternalLSPProviderManager().provider_status(
         language="rust",
-        workspace_root=tmp_path,
+        workspace_root=_workspace(tmp_path),
         verify_health=True,
     )
     first_reason = status["not_lsp_proof_reason"]
@@ -200,7 +207,7 @@ def test_deeply_nested_document_symbol_probe_fails_closed_without_recursion_erro
     status = ExternalLSPProviderManager()._verified_provider_status(
         client=_FakeClient(),  # type: ignore[arg-type]
         language="python",
-        workspace_root=tmp_path,
+        workspace_root=_workspace(tmp_path),
         probe_timeout_seconds=5.0,
         stop_after_probe=True,
     )
@@ -265,7 +272,7 @@ def test_wide_200k_document_symbol_list_raises_at_node_cap_without_eager_allocat
     status = ExternalLSPProviderManager()._verified_provider_status(
         client=_FakeClient(),  # type: ignore[arg-type]
         language="python",
-        workspace_root=tmp_path,
+        workspace_root=_workspace(tmp_path),
         probe_timeout_seconds=5.0,
         stop_after_probe=True,
     )

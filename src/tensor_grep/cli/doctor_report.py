@@ -226,7 +226,9 @@ def _doctor_lsp_unresponsive_status(
     from tensor_grep.cli import lsp_external_provider as _lsp
 
     try:
-        command: list[str] = list(_lsp._provider_command(language))
+        command: list[str] = list(
+            _lsp._call_provider_command(language, workspace_root=workspace_root)
+        )
     except (FileNotFoundError, ValueError):
         command = []
     return _lsp._attach_lsp_proof_fields({
