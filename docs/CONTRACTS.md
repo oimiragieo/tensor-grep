@@ -478,6 +478,18 @@ A file link outside the repository that leads to a program inside it is followed
 its folder are resolved.
 A bare-name `TG_RG_PATH` is looked up on PATH under the same rule. Where PATH offers no `rg`, one
 in the folder that holds `tg` is used; no parent folder is searched.
+The native `tg` takes `python` from `TG_SIDECAR_PYTHON`, else from the environment it is installed
+in (beside it; `~/.tensor-grep/.venv` for the managed install; one folder up from a Windows
+`Scripts` folder; the checkout's `.venv` for a `rust_core/target/<profile>` build), else from the
+activated environment, else from PATH under the rule above. Only such a developer build adds the
+checkout's `src` to `PYTHONPATH`. `--lint-cmd` and `--test-cmd` typed on the command line run a
+typed path as it is; a bare name comes from the activated environment, else from PATH under the
+rule above.
+Activating an environment means trusting its programs: for `python` and for bare lint and test
+names, the scripts folder of `VIRTUAL_ENV` is accepted even inside the repository. A `.venv` that is
+not activated is not. Commands from a policy file keep the Python policy rule. This relies on MCP
+rewrite tools refusing lint and test commands: a surface that forwards them to native `tg` would
+hand them the typed-command rule.
 Package upgrades never grant installer authority to caller PATH entries or caller pip/uv/network
 configuration. They use the target interpreter's `-I -m pip --isolated --no-input` command from
 its interpreter folder, a fixed official index, and a minimal child environment. Automatic
