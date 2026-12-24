@@ -165,3 +165,49 @@ def test_js_ts_scope_gap_stops_mid_pass_on_deadline(
     )
     assert hit.hit is True
     assert gaps_list == []
+
+
+def test_primary_source_rescue_forwards_deadline_to_coverage_scan(tmp_path, monkeypatch) -> None:
+    """`tg agent --deadline N` overshot by a full-repo coverage scan: the primary-source rescue
+    called build_symbol_source_from_map without the deadline, so the scan ran unbounded."""
+    import time
+
+    from tensor_grep.cli import repo_map
+
+    hub = tmp_path / "hub.py"
+    hub.write_text("def shared_target(value):\n    return value\n", encoding="utf-8")
+    (tmp_path / "leaf.py").write_text(
+        "from hub import shared_target\n\n\ndef leaf():\n    return shared_target(1)\n",
+        encoding="utf-8",
+    )
+    built = repo_map.build_repo_map(tmp_path)
+    primary_file = next(f for f in built["files"] if f.replace("\\", "/").endswith("hub.py"))
+    payload = {
+        "edit_plan_seed": {
+            "primary_file": primary_file,
+            "primary_symbol": {"name": "shared_target"},
+        }
+    }
+    seen: list[float | None] = []
+    real_universe_gaps = gaps.universe_gaps
+
+    def spy(files, root, *, deadline_monotonic=None, deadline_hit=None):
+        seen.append(deadline_monotonic)
+        return real_universe_gaps(
+            files, root, deadline_monotonic=deadline_monotonic, deadline_hit=deadline_hit
+        )
+
+    monkeypatch.setattr(gaps, "universe_gaps", spy)
+    deadline = time.monotonic() + 600.0
+
+    repo_map._ensure_primary_source_in_sources(
+        built,
+        payload,
+        [],
+        max_sources=3,
+        render_profile="llm",
+        optimize_context=True,
+        deadline_monotonic=deadline,
+    )
+
+    assert seen == [deadline]

@@ -78,6 +78,7 @@ def build_symbol_blast_radius(
             _repo_map._resolved_input_path(path),
             symbol,
             existing_files=_repo_map._repo_map_file_universe(repo_map),
+            deadline_monotonic=deadline_monotonic,
         )
         if seed_files:
             repo_map = _repo_map.build_repo_map(
