@@ -365,7 +365,8 @@ def test_c20_e01_ps1_replaces_every_shim_generation(
     old = tmp_path / "bin" / name
     old.parent.mkdir()
     body = (
-        template.replace("{home}", str(tmp_path))
+        template
+        .replace("{home}", str(tmp_path))
         .replace("{msys}", tmp_path.as_posix())
         .replace("{wsl}", tmp_path.as_posix())
     ).encode()
@@ -388,6 +389,9 @@ def test_c20_e01_ps1_replaces_every_shim_generation(
         ("tg.ps1", b"# not .tensor-grep\r\n<#\r\n .tensor-grep\r\n#>\r\nterragrunt @args\r\n"),
         ("tg", b"#!/bin/sh\n  # not .tensor-grep\nexec terragrunt\n"),
         ("tg.cmd", b"rem .tensor-grep\r\n" + b"x" * 8),
+        # Our exact line inside a longer one: only the whole-line anchors reject these.
+        ("tg.cmd", b'rem was: "C:\\u\\.tensor-grep\\bin\\tg.cmd" %*\r\n'),
+        ("tg.cmd", b'"C:\\u\\.tensor-grep\\bin\\tg.cmd" %* && echo done\r\n'),
         ("tg.cmd", b'@"%USERPROFILE%\\.tensor-grep\\bin\\tg.exe" --hidden %*\r\n'),
         ("tg.cmd", b'"C:\\u\\.tensor-grep\\bin\\tg.cmd" --hidden %*\r\n'),
         ("tg.cmd", b"terragrunt %* & rem not .tensor-grep\r\n"),
@@ -405,6 +409,8 @@ def test_c20_e01_ps1_replaces_every_shim_generation(
         "ps1-comment",
         "bash-comment",
         "rem-first-line",
+        "own-line-after-rem",
+        "own-line-then-command",
         "extra-flags-at",
         "extra-flags",
         "cmd-trailing-comment",
@@ -567,7 +573,15 @@ def test_c20_e01_sh_upgrade_works_with_a_grep_without_gnu_options(tmp_path: Path
     assert shim.read_bytes() == FRONTDOOR, proc.stderr
 
 
-@pytest.mark.parametrize("layout", ["junction-on-path", "shim-dir-is-junction"])
+def _volume_path(path: Path) -> str:
+    import ctypes
+
+    buffer = ctypes.create_unicode_buffer(64)
+    assert ctypes.windll.kernel32.GetVolumeNameForVolumeMountPointW(path.anchor, buffer, 64)
+    return buffer.value + str(path)[len(path.anchor) :]
+
+
+@pytest.mark.parametrize("layout", ["junction-on-path", "shim-dir-is-junction", "volume-junction"])
 @pytest.mark.parametrize("shell_name", SHELLS)
 def test_c20_e01_ps1_cleanup_sees_through_junctions(
     tmp_path: Path, shell_name: str, layout: str
@@ -575,13 +589,17 @@ def test_c20_e01_ps1_cleanup_sees_through_junctions(
     if not _IS_WINDOWS:
         pytest.skip("junctions are Windows-only")
     shim_dir = tmp_path / "bin"
-    if layout == "junction-on-path":
+    if layout != "shim-dir-is-junction":
         link, target, extra = tmp_path / "alias", shim_dir, "alias"
     else:
         link, target, extra = shim_dir, tmp_path / "realbin", "realbin"
     target.mkdir()
+    destination = str(target)
+    if layout == "volume-junction":
+        # PowerShell reports this target as Volume{GUID}\..., without the \\?\ prefix.
+        destination = _volume_path(target)
     subprocess.run(
-        ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+        ["cmd", "/c", "mklink", "/J", str(link), destination],
         stdin=subprocess.DEVNULL,
         capture_output=True,
         check=True,
@@ -592,3 +610,35 @@ def test_c20_e01_ps1_cleanup_sees_through_junctions(
     output = _run_ps_shim_loop(shell_name, tmp_path, tail=_ps_cleanup_tail(tmp_path, extra))
 
     assert (shim_dir / "tg.cmd").read_bytes() == ANSWERS_AS_TG, output
+
+
+@pytest.mark.parametrize("shell_name", SHELLS)
+def test_c20_e01_ps1_skipped_dir_on_a_network_path(tmp_path: Path, shell_name: str) -> None:
+    if not _IS_WINDOWS:
+        pytest.skip("UNC paths are Windows-only")
+    home = Path(f"\\\\localhost\\{tmp_path.drive[0]}$" + str(tmp_path)[len(tmp_path.drive) :])
+    if not home.is_dir():
+        pytest.skip(f"admin share is unreachable, UNC home not exercised: {home}")
+    wrapper = home / "bin" / "tg.cmd"
+    wrapper.parent.mkdir()
+    wrapper.write_bytes(ANSWERS_AS_TG)
+    (home / "other").mkdir()
+
+    # _run_ps asserts exit code 0: an exception here aborts the installer half way.
+    output = _run_ps_shim_loop(shell_name, home, tail=_ps_cleanup_tail(home))
+
+    assert wrapper.read_bytes() == ANSWERS_AS_TG, output
+
+
+@pytest.mark.parametrize("shell_name", SHELLS)
+def test_c20_e01_ps1_link_resolution_stops_at_a_share_root(tmp_path: Path, shell_name: str) -> None:
+    # No admin share needed: walking the components of a missing UNC path never opens it.
+    script = (
+        "$ErrorActionPreference = 'Stop'\n"
+        + _ps_function("Resolve-LinkedDirectory")
+        + "\nResolve-LinkedDirectory -Path '\\\\localhost\\no-such-share\\bin'\n"
+    )
+
+    output = _run_ps(shell_name, script, tmp_path)
+
+    assert "\\\\localhost\\no-such-share\\bin" in output, output

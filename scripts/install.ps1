@@ -516,13 +516,26 @@ function Resolve-LinkedDirectory {
     # Follow junctions and directory links in every component, so aliases compare equal.
     $full = [System.IO.Path]::GetFullPath($Path.Trim('"'))
     $parent = Split-Path -Parent $full
-    if (!$parent -or $Depth -gt 40) {
+    # A share root has a "parent" (\\srv, then \\) that must not be walked.
+    if (!$parent -or $Depth -gt 40 -or $full.TrimEnd('\') -eq ([string][System.IO.Path]::GetPathRoot($full)).TrimEnd('\')) {
         return $full.TrimEnd('\')
     }
     $real = Join-Path (Resolve-LinkedDirectory -Path $parent -Depth ($Depth + 1)) (Split-Path -Leaf $full)
     $item = Get-Item -LiteralPath $real -Force -ErrorAction SilentlyContinue
     if ($item -and ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -and $item.Target) {
-        $target = [System.IO.Path]::Combine((Split-Path -Parent $real), [string]@($item.Target)[0])
+        $linkTarget = [string]@($item.Target)[0]
+        if ($linkTarget.StartsWith('Volume{')) {
+            # A volume junction: restore the prefix, then use the drive letter so both sides compare.
+            $linkTarget = "\\?\$linkTarget"
+            foreach ($drive in [System.IO.DriveInfo]::GetDrives()) {
+                $volume = ([string](mountvol $drive.Name /L)).Trim()
+                if ($volume -and $linkTarget.StartsWith($volume)) {
+                    $linkTarget = $drive.Name + $linkTarget.Substring($volume.Length)
+                    break
+                }
+            }
+        }
+        $target = [System.IO.Path]::Combine((Split-Path -Parent $real), $linkTarget)
         return Resolve-LinkedDirectory -Path $target -Depth ($Depth + 1)
     }
     return $real.TrimEnd('\')
@@ -1466,7 +1479,9 @@ exit `$LASTEXITCODE
     $machinePath = [Environment]::GetEnvironmentVariable("Path", "Machine")
     $effectivePathParts = @()
     # A directory reported as left untouched must not be probed or cleaned below.
-    $skippedDirSet = @($skippedShimDirs | ForEach-Object { Resolve-LinkedDirectory -Path $_ })
+    $skippedDirSet = @($skippedShimDirs | ForEach-Object {
+            try { Resolve-LinkedDirectory -Path $_ } catch { [System.IO.Path]::GetFullPath($_).TrimEnd('\') }
+        })
     foreach ($pathText in @($originalProcessPath, $machinePath, $userPath)) {
         if (!$pathText) {
             continue
