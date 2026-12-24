@@ -409,8 +409,9 @@ def resolve_search_flags(
         elif spelling in {"-S", "--smart-case"}:
             last_case_mode = "smart"
 
+    # -p implies --line-number, so it takes part in the last-flag-wins scan (as in rg).
     ln_pos, ln_neg = _last_wins_pair(
-        parsed_flags, {"-n", "--line-number"}, {"-N", "--no-line-number"}
+        parsed_flags, {"-n", "--line-number", "-p", "--pretty"}, {"-N", "--no-line-number"}
     )
     if ln_pos:
         eff_line_number = True
