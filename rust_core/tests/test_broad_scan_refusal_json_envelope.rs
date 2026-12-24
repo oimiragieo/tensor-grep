@@ -200,3 +200,45 @@ fn an_unrelated_native_error_is_not_reported_as_broad_scan_refused() {
     assert!(payload.get("result_incomplete").is_none());
     assert!(payload.get("incomplete_reason_class").is_none());
 }
+
+/// `--no-ignore-vcs` with no PATH, in a directory where `rules` hides 1,600 files: they count
+/// against the ceiling only if the flag turns those rules off. `--json` runs the native walker;
+/// without it the search is handed to rg when rg is available.
+fn no_ignore_vcs_exit_code(rules: &str, format: &[&str]) -> Option<i32> {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    std::fs::write(dir.path().join(rules), "*.py\n").unwrap();
+    std::fs::write(dir.path().join("a.txt"), "needle\n").unwrap();
+    for index in 0..1600 {
+        std::fs::write(dir.path().join(format!("stub_{index}.py")), "nothing\n").unwrap();
+    }
+    std::process::Command::new(env!("CARGO_BIN_EXE_tg"))
+        .current_dir(dir.path())
+        .args(["search", "--no-ignore-vcs"])
+        .args(format)
+        .arg("needle")
+        .output()
+        .unwrap()
+        .status
+        .code()
+}
+
+#[test]
+fn native_walk_ceiling_counts_files_gitignore_would_hide() {
+    assert_eq!(no_ignore_vcs_exit_code(".gitignore", &["--json"]), Some(2));
+}
+
+#[test]
+fn native_walk_ceiling_skips_files_dot_ignore_hides() {
+    assert_eq!(no_ignore_vcs_exit_code(".ignore", &["--json"]), Some(0));
+}
+
+#[test]
+fn rg_walk_ceiling_counts_files_gitignore_would_hide() {
+    assert_eq!(no_ignore_vcs_exit_code(".gitignore", &[]), Some(2));
+}
+
+#[test]
+fn rg_walk_ceiling_skips_files_dot_ignore_hides() {
+    assert_eq!(no_ignore_vcs_exit_code(".ignore", &[]), Some(0));
+}

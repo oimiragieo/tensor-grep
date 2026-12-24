@@ -222,6 +222,7 @@ pub(super) fn check_gpu_native_implicit_walk_ceiling(
         &probe_roots,
         config.max_depth,
         config.no_ignore,
+        false, // the native GPU walk has no `--no-ignore-vcs`
         config.hidden,
         crate::rg_passthrough::IMPLICIT_SEARCH_WALK_FILE_CEILING,
     ) {

@@ -912,6 +912,17 @@ fn _make_stub_file_dir(dir: &std::path::Path, file_count: usize) {
     }
 }
 
+fn walk_exceeds_ceiling(paths: &[String], max_depth: Option<usize>) -> bool {
+    implicit_search_walk_exceeds_ceiling(
+        paths,
+        max_depth,
+        false,
+        false,
+        false,
+        IMPLICIT_SEARCH_WALK_FILE_CEILING,
+    )
+}
+
 #[test]
 fn implicit_search_walk_refuses_over_ceiling_file_count() {
     // Bug #88: a bare `--glob` search with NO explicit PATH on a root whose WALK exceeds the
@@ -920,13 +931,7 @@ fn implicit_search_walk_refuses_over_ceiling_file_count() {
     let dir = tempfile::tempdir().unwrap();
     _make_stub_file_dir(dir.path(), 1600);
 
-    let exceeds = implicit_search_walk_exceeds_ceiling(
-        &[dir.path().to_string_lossy().to_string()],
-        None,
-        false,
-        false,
-        IMPLICIT_SEARCH_WALK_FILE_CEILING,
-    );
+    let exceeds = walk_exceeds_ceiling(&[dir.path().to_string_lossy().to_string()], None);
 
     assert!(
         exceeds,
@@ -939,13 +944,7 @@ fn implicit_search_walk_allows_count_under_ceiling() {
     let dir = tempfile::tempdir().unwrap();
     _make_stub_file_dir(dir.path(), 50);
 
-    let exceeds = implicit_search_walk_exceeds_ceiling(
-        &[dir.path().to_string_lossy().to_string()],
-        None,
-        false,
-        false,
-        IMPLICIT_SEARCH_WALK_FILE_CEILING,
-    );
+    let exceeds = walk_exceeds_ceiling(&[dir.path().to_string_lossy().to_string()], None);
 
     assert!(!exceeds, "a 50-file root must not be refused");
 }
@@ -962,13 +961,7 @@ fn implicit_search_walk_counts_the_walk_not_a_selective_glob_match() {
     let dir = tempfile::tempdir().unwrap();
     _make_stub_file_dir(dir.path(), 1600);
 
-    let exceeds = implicit_search_walk_exceeds_ceiling(
-        &[dir.path().to_string_lossy().to_string()],
-        None,
-        false,
-        false,
-        IMPLICIT_SEARCH_WALK_FILE_CEILING,
-    );
+    let exceeds = walk_exceeds_ceiling(&[dir.path().to_string_lossy().to_string()], None);
 
     assert!(
         exceeds,
@@ -985,13 +978,7 @@ fn implicit_search_walk_respects_max_depth() {
     std::fs::create_dir(&nested).unwrap();
     _make_stub_file_dir(&nested, 1600);
 
-    let exceeds = implicit_search_walk_exceeds_ceiling(
-        &[dir.path().to_string_lossy().to_string()],
-        Some(1),
-        false,
-        false,
-        IMPLICIT_SEARCH_WALK_FILE_CEILING,
-    );
+    let exceeds = walk_exceeds_ceiling(&[dir.path().to_string_lossy().to_string()], Some(1));
 
     assert!(
         !exceeds,
@@ -1007,13 +994,7 @@ fn implicit_search_walk_empty_paths_probe_is_self_bounded_no_root() {
     // site, which normalizes an implicit empty-paths search to `["."]` before calling this.
     // This test pins the probe's empty-roots contract so a future refactor cannot make it
     // panic or scan the process cwd unexpectedly.
-    let exceeds = implicit_search_walk_exceeds_ceiling(
-        &[],
-        None,
-        false,
-        false,
-        IMPLICIT_SEARCH_WALK_FILE_CEILING,
-    );
+    let exceeds = walk_exceeds_ceiling(&[], None);
     assert!(!exceeds, "no roots -> nothing to walk -> not refused");
 }
 
@@ -1036,13 +1017,7 @@ fn implicit_search_walk_only_fires_when_path_implicit() {
     };
     assert!(!request.path_was_implicit);
 
-    let exceeds = implicit_search_walk_exceeds_ceiling(
-        &request.paths,
-        None,
-        false,
-        false,
-        IMPLICIT_SEARCH_WALK_FILE_CEILING,
-    );
+    let exceeds = walk_exceeds_ceiling(&request.paths, None);
     assert!(
         exceeds,
         "sanity: the fixture itself exceeds the ceiling, so only the path_was_implicit gate protects it"

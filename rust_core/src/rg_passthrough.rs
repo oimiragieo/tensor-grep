@@ -378,6 +378,7 @@ pub fn implicit_search_walk_exceeds_ceiling(
     paths: &[String],
     max_depth: Option<usize>,
     no_ignore: bool,
+    no_ignore_vcs: bool, // the Git rules only, not `.ignore`
     hidden: bool,
     ceiling: usize,
 ) -> bool {
@@ -402,10 +403,12 @@ pub fn implicit_search_walk_exceeds_ceiling(
     builder.hidden(!hidden);
     if no_ignore {
         builder.ignore(false);
+        builder.parents(false);
+    }
+    if no_ignore || no_ignore_vcs {
         builder.git_ignore(false);
         builder.git_global(false);
         builder.git_exclude(false);
-        builder.parents(false);
     }
 
     let mut file_count = 0usize;
@@ -475,6 +478,7 @@ fn check_implicit_walk_ceiling(args: &RipgrepSearchArgs) -> Option<String> {
         probe_roots,
         args.max_depth,
         args.no_ignore,
+        args.no_ignore_vcs,
         args.hidden,
         IMPLICIT_SEARCH_WALK_FILE_CEILING,
     ) {

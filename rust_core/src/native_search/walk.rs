@@ -134,6 +134,7 @@ pub(super) fn check_native_implicit_walk_ceiling(
         &probe_roots,
         config.max_depth,
         config.no_ignore,
+        config.no_ignore_vcs,
         config.hidden,
         crate::rg_passthrough::IMPLICIT_SEARCH_WALK_FILE_CEILING,
     ) {
