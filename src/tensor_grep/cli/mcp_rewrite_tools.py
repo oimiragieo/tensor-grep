@@ -648,6 +648,12 @@ def _execute_rewrite_json_command(
     *,
     trusted_local_apply: bool = False,
 ) -> str:
+    # A started apply may have written however it ended, so only one that never started is retried.
+    applying = "--apply" in command
+
+    def unusable(message: str) -> str:
+        return _rewrite_error(message, code="invalid_output", retryable=False if applying else None)
+
     try:
         completed = _self._run_rewrite_subprocess(
             command,
@@ -663,18 +669,16 @@ def _execute_rewrite_json_command(
     except OSError as exc:
         _log_tool_exception("rewrite_subprocess", exc)
         hint = ""
-        if isinstance(exc, ChildProcessError) and "--apply" in command:
+        if isinstance(exc, ChildProcessError) and applying:
             hint = "; failed files may already have been modified; check them before retrying"
         return _rewrite_error(
             f"Failed to execute rewrite command: {_safe_exception_class_name(exc)}{hint}",
             code="execution_failed",
-            retryable=True,
+            retryable=not hint,
         )
     except UnicodeDecodeError as exc:
         _log_tool_exception("rewrite_subprocess_utf8", exc)
-        return _rewrite_error(
-            "Rewrite command produced invalid UTF-8 JSON output.", code="invalid_output"
-        )
+        return unusable("Rewrite command produced invalid UTF-8 JSON output.")
 
     if completed.returncode != 0:
         stderr = completed.stderr or ""
@@ -689,20 +693,20 @@ def _execute_rewrite_json_command(
                 code=code,
             ),
             code=code,
-            retryable=retryable,
+            retryable=retryable and not applying,
         )
 
     stdout = (completed.stdout or "").strip()
     if not stdout:
-        return _rewrite_error("Rewrite command produced no JSON output.", code="invalid_output")
+        return unusable("Rewrite command produced no JSON output.")
 
     try:
         payload = json.loads(stdout)
     except json.JSONDecodeError as exc:
         _log_tool_exception("rewrite_subprocess_json", exc)
-        return _rewrite_error(
-            "Rewrite command produced invalid JSON output.", code="invalid_output"
-        )
+        return unusable("Rewrite command produced invalid JSON output.")
+    if not isinstance(payload, dict):
+        return unusable("Rewrite command returned non-object JSON.")
 
     if primary_authorization is not None:
         payload = json.loads(
@@ -749,7 +753,7 @@ def _execute_embedded_rewrite_json(
         return _rewrite_error(
             f"Embedded rewrite {mode} failed: {_safe_exception_class_name(exc)}",
             code=code,
-            retryable=retryable,
+            retryable=retryable and mode != "apply",
         )
 
     try:
@@ -759,6 +763,7 @@ def _execute_embedded_rewrite_json(
         return _rewrite_error(
             "Embedded rewrite command produced invalid JSON output.",
             code="invalid_output",
+            retryable=False if mode == "apply" else None,
         )
 
     _record_generated_audit_manifest(payload)
@@ -1356,6 +1361,7 @@ def execute_rewrite_apply_json(
                 "Policy evaluation failed after rewrite application. "
                 "Edits may have already been applied."
             ),
+            "retryable": False,
         }
         return json.dumps(payload, indent=2), 1
 
