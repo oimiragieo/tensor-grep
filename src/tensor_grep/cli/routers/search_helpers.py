@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import os
 import subprocess
 import sys
@@ -438,7 +439,14 @@ def _candidate_file_identity(path: str | os.PathLike[str]) -> str:
     parent, name = os.path.split(trimmed or path_str)
     if not name or name in (".", ".."):
         return os.path.normcase(os.path.realpath(path_str))
-    return os.path.normcase(os.path.join(os.path.realpath(parent or "."), name))
+    identity = os.path.normcase(os.path.join(os.path.realpath(parent or "."), name))
+    if sys.platform == "darwin":
+        # macOS volumes usually ignore case, so a second spelling can name the same file. The
+        # inode keeps two files apart on a case-sensitive volume.
+        with contextlib.suppress(OSError):
+            info = os.lstat(path_str)
+            return f"{info.st_dev}:{info.st_ino}:{identity.casefold()}"
+    return identity
 
 
 def _collect_candidate_files(

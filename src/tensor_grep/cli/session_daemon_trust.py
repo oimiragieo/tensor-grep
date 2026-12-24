@@ -281,6 +281,12 @@ _last_guard_level: str | None = None
 _last_refusal: str | None = None
 
 
+def _reset_stop_refusal() -> None:
+    """Drop the refusal an earlier stop in this process left, so each stop explains only itself."""
+    global _last_refusal
+    _last_refusal = None
+
+
 def _record_pid_guard_level(level: str | None) -> None:
     global _last_guard_level
     _last_guard_level = level

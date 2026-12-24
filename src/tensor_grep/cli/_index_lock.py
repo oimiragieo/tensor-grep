@@ -116,9 +116,11 @@ class WriteAuthorization:
 
 
 def _output_forms(auth: WriteAuthorization) -> tuple[str, str]:
-    """(lexical, resolved) normalized forms; case-folded on Windows via ``normcase``."""
+    """(lexical, resolved) normalized forms; resolved is case-folded on Windows and macOS."""
     lexical = _authorization_key(auth.path)
-    return lexical, os.path.normcase(os.path.realpath(auth.path))
+    resolved = os.path.normcase(os.path.realpath(auth.path))
+    # macOS volumes usually ignore case: refuse up front rather than after the first publish.
+    return lexical, resolved.casefold() if sys.platform == "darwin" else resolved
 
 
 def _find_output_conflict(auths: list[WriteAuthorization]) -> str | None:
