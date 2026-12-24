@@ -104,54 +104,6 @@ _TG_ONLY_SEARCH_FLAG_PREFIXES = (
     "--type-not=",
 )
 
-_SCAN_FULL_CLI_FLAGS = {
-    "--help",
-    "-h",
-    "--baseline",
-    "--allow-broad-generated-scan",
-    "--glob",
-    "--include-evidence-snippets",
-    "--inline-rules",
-    "--json",
-    "--justification",
-    "--language",
-    "--max-depth",
-    "--max-evidence-snippet-chars",
-    "--max-evidence-snippets-per-file",
-    "--path",
-    "--rule",
-    "--ruleset",
-    # #310. Registering here is what makes `--sarif` REACH the renderer: a scan without a
-    # full-CLI flag routes to `_run_ast_workflow_cli` (line 1423), whose argparse has never heard
-    # of it. Omitting this entry is the silent-misroute trap AGENTS.md warns about -- the flag
-    # would parse, the command would succeed, and the user would get ordinary scan output.
-    "--sarif",
-    "--suppressions",
-    "--write-baseline",
-    "--write-suppressions",
-    "--type",
-    "-g",
-    "-r",
-    "-t",
-}
-
-_SCAN_FULL_CLI_FLAG_PREFIXES = (
-    "--allow-broad-generated-scan=",
-    "--baseline=",
-    "--glob=",
-    "--justification=",
-    "--language=",
-    "--max-depth=",
-    "--max-evidence-snippet-chars=",
-    "--max-evidence-snippets-per-file=",
-    "--path=",
-    "--rule=",
-    "--ruleset=",
-    "--suppressions=",
-    "--type=",
-    "--write-baseline=",
-    "--write-suppressions=",
-)
 _GUARDED_BROAD_SEARCH_ROOTS = {".claude", ".claude/context"}
 _BROAD_GENERATED_SCAN_DIR_NAMES = {
     "__pycache__",
