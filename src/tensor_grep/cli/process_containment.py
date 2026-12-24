@@ -628,7 +628,8 @@ def wake_waiters(slots: Any, sentinel: Any) -> None:
     response queued, so its waiter wakes anyway (and ``queue.Full`` must not abort teardown)."""
     import queue
 
-    for slot in slots:
+    # Copy first: callers pass live dict views that request threads pop from concurrently.
+    for slot in list(slots):
         try:
             slot.put_nowait(sentinel)
         except queue.Full:
