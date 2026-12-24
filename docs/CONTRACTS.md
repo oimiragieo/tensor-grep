@@ -478,6 +478,8 @@ A file link outside the repository that leads to a program inside it is followed
 its folder are resolved.
 A bare-name `TG_RG_PATH` is looked up on PATH under the same rule. Where PATH offers no `rg`, one
 in the folder that holds `tg` is used; no parent folder is searched.
+A conda environment inside the repository, and a `cargo build --target <triple>` build, need
+`TG_SIDECAR_PYTHON`.
 The native `tg` takes `python` from `TG_SIDECAR_PYTHON`, else from the environment it is installed
 in (beside it; `~/.tensor-grep/.venv` for the managed install; one folder up from a Windows
 `Scripts` folder; the checkout's `.venv` for a `rust_core/target/<profile>` build), else from the
