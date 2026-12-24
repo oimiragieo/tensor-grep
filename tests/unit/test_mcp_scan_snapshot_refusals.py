@@ -271,20 +271,17 @@ def test_session_file_importers_refuses_before_any_caller_path_probe(
 def test_session_routes_refuse_without_resolving_caller_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from tensor_grep.cli import mcp_server
-    from tensor_grep.cli import mcp_session_paths as session_paths
-    from tensor_grep.cli.mcp import session as session_module
+    from tensor_grep.cli import mcp_server, session_root, session_store
+    from tensor_grep.cli.mcp import security
 
     def forbidden_path_probe(*_args: object, **_kwargs: object) -> None:
         pytest.fail("unavailable session action resolved a caller-named path")
 
-    monkeypatch.setattr(session_paths, "confine_mcp_session_path", forbidden_path_probe)
-    monkeypatch.setattr(
-        session_module,
-        "_confine_mcp_session_path",
-        forbidden_path_probe,
-        raising=False,
-    )
+    # _confine_mcp_path looks this up itself, so every import style of it is caught.
+    monkeypatch.setattr(security, "_mcp_root", forbidden_path_probe)
+    monkeypatch.setattr(session_root, "_resolve_root", forbidden_path_probe)
+    # session_store imported the name, so it needs its own patch.
+    monkeypatch.setattr(session_store, "_resolve_root", forbidden_path_probe)
 
     direct_list = json.loads(mcp_server.tg_session_list(str(tmp_path / "missing")))
     direct_show = json.loads(mcp_server.tg_session_show("session-id", str(tmp_path / "missing")))
