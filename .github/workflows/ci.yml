@@ -1268,6 +1268,11 @@ jobs:
     needs: [smoke, changes]
     if: needs.changes.outputs.benchmark == 'true'
     timeout-minutes: 60
+    env:
+      # Each scenario is timed as the best of five runs (base and head): sub-second timings on a
+      # shared runner are too noisy for a 20% gate otherwise.
+      TENSOR_GREP_BENCH_SAMPLES: "5"
+      TENSOR_GREP_BENCH_STATISTIC: min
     concurrency:
       group: ${{ github.workflow }}-benchmark-regression-${{ github.event.pull_request.number || github.run_id }}-${{ strategy.job-index }}
       cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
