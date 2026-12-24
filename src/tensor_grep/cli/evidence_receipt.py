@@ -155,7 +155,6 @@ def _repo_revision_identity(
     *,
     exclude_files: Sequence[str] | None = None,
     deadline_monotonic: float | None = None,
-    no_optional_locks: bool = False,
 ) -> dict[str, Any]:
     """`git rev-parse HEAD` + `git status --porcelain=v1 -b` -> commit/branch/dirty identity.
 
@@ -238,7 +237,6 @@ def _repo_revision_identity(
             timeout_seconds=status_call_timeout,
             exclude_prefixes=exclude_prefixes or (),
             exclude_files=exclude_files or (),
-            no_optional_locks=no_optional_locks,
         )
 
     try:
@@ -247,7 +245,7 @@ def _repo_revision_identity(
                 "git",
                 "-c",
                 "core.fsmonitor=false",
-                *(["--no-optional-locks"] if no_optional_locks else []),
+                "--no-optional-locks",
                 "-C",
                 str(root),
                 "status",
@@ -370,7 +368,6 @@ def _repo_revision_identity_excluding(
     timeout_seconds: float,
     exclude_prefixes: Sequence[str],
     exclude_files: Sequence[str] = (),
-    no_optional_locks: bool = False,
 ) -> dict[str, Any]:
     """The `exclude_prefixes`-aware sibling of `_repo_revision_identity`'s status half: a SEPARATE
     `-z` status call (never mixed into the default LF-parsed branch above, so that default branch
@@ -381,7 +378,7 @@ def _repo_revision_identity_excluding(
             "git",
             "-c",
             "core.fsmonitor=false",
-            *(["--no-optional-locks"] if no_optional_locks else []),
+            "--no-optional-locks",
             "-C",
             str(root),
             "status",

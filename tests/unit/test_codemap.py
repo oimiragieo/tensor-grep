@@ -1155,27 +1155,6 @@ def test_codemap_dry_run_and_no_write_do_not_create_output_files(tmp_path: Path)
         assert after_tree == before_tree, f"{flag} created unexpected files in repo tree"
 
 
-def test_codemap_dry_run_passes_no_optional_locks_to_revision_identity(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    repo = _copy_fixture(tmp_path)
-    calls: list[dict[str, object]] = []
-    original = _codemap._evidence_receipt._repo_revision_identity
-
-    def spy(root: Path, **kwargs: object) -> dict[str, object]:
-        calls.append(dict(kwargs))
-        return original(root, **kwargs)  # type: ignore[arg-type]
-
-    monkeypatch.setattr(_codemap._evidence_receipt, "_repo_revision_identity", spy)
-    build_codemap(repo, dry_run=True)
-    assert len(calls) == 1
-    assert calls[0].get("no_optional_locks") is True
-
-    build_codemap(repo, dry_run=False)
-    assert len(calls) == 2
-    assert calls[1].get("no_optional_locks") is False
-
-
 def test_codemap_help_documents_default_writes_and_dry_run() -> None:
     res = CliRunner().invoke(app, ["codemap", "--help"])
     assert res.exit_code == 0, res.output

@@ -679,6 +679,9 @@ def extract_diff_hunks_from_git(
         "core.quotepath=false",
         "-c",
         "core.fsmonitor=false",
+        # Keeps diff from rewriting the index, which would run a post-index-change hook.
+        "-c",
+        "diff.autoRefreshIndex=false",
         "diff",
         "-U0",
         "--no-ext-diff",

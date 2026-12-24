@@ -37,7 +37,7 @@ def test_freshness_does_not_refresh_git_index(
     monkeypatch.setattr(evidence_receipt, "run_subprocess", record)
     opts = {"out": repo / "maps", "index": repo / "custom.md"} if custom_index else {}
     build_codemap(repo, **opts)
-    assert all("--no-optional-locks" not in args for args in calls)
+    assert all("--no-optional-locks" in args for args in calls if "status" in args)
     calls.clear()
     assert check_codemap_freshness(repo, **opts)["fresh"] is True
     assert any("--no-optional-locks" in args and "status" in args for args in calls)
@@ -57,7 +57,7 @@ def test_freshness_does_not_refresh_git_index(
 
 
 @pytest.mark.parametrize("custom_index", [False, True])
-def test_revision_identity_optional_lock_control(
+def test_revision_identity_leaves_the_index_alone(
     tmp_path: Path, monkeypatch, custom_index: bool
 ) -> None:
     monkeypatch.delenv("GIT_OPTIONAL_LOCKS", raising=False)
@@ -80,16 +80,9 @@ def test_revision_identity_optional_lock_control(
     original = index.read_bytes()
     current = source.stat()
     os.utime(source, ns=(current.st_atime_ns, current.st_mtime_ns + 5_000_000_000))
-    without_refresh = evidence_receipt._repo_revision_identity(repo, no_optional_locks=True, **opts)
-    assert without_refresh["status"] == "present" and not without_refresh["dirty"]
+    clean = evidence_receipt._repo_revision_identity(repo, **opts)
+    assert clean["status"] == "present" and not clean["dirty"]
     assert index.read_bytes() == original
-    with_refresh = evidence_receipt._repo_revision_identity(repo, **opts)
-    assert with_refresh == without_refresh
-    assert index.read_bytes() != original
     source.write_text("x = 2\n", encoding="utf-8")
-    dirty_no_refresh = evidence_receipt._repo_revision_identity(
-        repo, no_optional_locks=True, **opts
-    )
-    dirty_default = evidence_receipt._repo_revision_identity(repo, **opts)
-    assert dirty_no_refresh == dirty_default
-    assert dirty_no_refresh["dirty"] is True
+    assert evidence_receipt._repo_revision_identity(repo, **opts)["dirty"] is True
+    assert index.read_bytes() == original
