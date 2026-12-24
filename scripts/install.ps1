@@ -498,7 +498,9 @@ function Test-ManagedTextShim {
         if ($item.PSIsContainer -or ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -or ($item.Length -gt 65536)) {
             return $false
         }
-        return [System.IO.File]::ReadAllText($item.FullName) -match '\.tensor-grep'
+        # A mention in a comment is not ownership.
+        $code = [System.IO.File]::ReadAllText($item.FullName) -replace '(?s)<#.*?#>', '' -replace '(?im)^\s*(#|::|@?rem(\s|$)).*$', ''
+        return $code -match '\.tensor-grep'
     } catch {
         return $false
     }
@@ -1269,15 +1271,16 @@ exec "`$TG_PYTHON" -X utf8 -m tensor_grep "`$@"
     # script. This collapses the compat-shim invocation from 2 bash-process hops to 1.
     $expectedBridgeVersion = "tg $installedVersion"
     $installedShimPaths = @()
+    $skippedShimDirs = @()
     foreach ($shimDir in $shimDirs) {
         if (!(Test-Path $shimDir)) {
             New-Item -ItemType Directory -Path $shimDir -Force | Out-Null
         }
         # Decide ownership of every tg* name before deleting or writing anything here.
-        $foreignShims = @()
+        $skipReasons = @()
         foreach ($staleShimName in @("tg.com", "tg.exe", "tg.bat", "tg.ps1", "tg", "tg.cmd")) {
             $staleShimPath = Join-Path $shimDir $staleShimName
-            # Get-Item, not Test-Path: a dangling link must be seen too.
+            # The item itself, so that a link's attributes can be read.
             $staleShimItem = Get-Item -LiteralPath $staleShimPath -Force -ErrorAction SilentlyContinue
             if (!$staleShimItem) {
                 continue
@@ -1292,20 +1295,21 @@ exec "`$TG_PYTHON" -X utf8 -m tensor_grep "`$@"
                 } catch {
                     $staleVersion = ""
                 }
-                if (($staleShimItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -or !$staleVersion -or !(Test-TensorGrepLauncher -CandidatePath $staleShimPath -VersionLine $staleVersion)) {
-                    Write-Warning "Skipping foreign tg.exe in tensor-grep shim dir: $staleShimPath"
-                    Write-Warning "Python subprocess tg.exe bridge was not installed because a foreign tg.exe already exists: $staleShimPath"
-                    $foreignShims += $staleShimPath
+                if (($staleShimItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -or ($staleVersion -and !(Test-TensorGrepLauncher -CandidatePath $staleShimPath -VersionLine $staleVersion))) {
+                    $skipReasons += "Skipping foreign tg.exe in tensor-grep shim dir: $staleShimPath. Python subprocess tg.exe bridge was not installed because a foreign tg.exe already exists."
+                } elseif (!$staleVersion) {
+                    $skipReasons += "$staleShimPath could not be verified as tensor-grep's (--version did not answer)."
                 }
             } elseif (!(Test-ManagedTextShim -Path $staleShimPath)) {
-                $foreignShims += $staleShimPath
+                $skipReasons += "$staleShimPath was not written by this installer."
             }
         }
-        if ($foreignShims.Count -gt 0) {
+        if ($skipReasons.Count -gt 0) {
+            $skippedShimDirs += $shimDir
             Write-Warning (
-                "Leaving $shimDir untouched: no tensor-grep shim was written there, because these files " +
-                "were not written by this installer: $($foreignShims -join ', '). " +
-                "The managed tg in $frontdoorDir is still first on PATH."
+                "Leaving $shimDir untouched: no tensor-grep shim was written there. $($skipReasons -join ' ') " +
+                "To get the shims there, delete or rename it, then rerun. " +
+                "The managed tg in $frontdoorDir is first on your user PATH."
             )
             continue
         }
@@ -1437,13 +1441,17 @@ exit `$LASTEXITCODE
     }
     $machinePath = [Environment]::GetEnvironmentVariable("Path", "Machine")
     $effectivePathParts = @()
+    # A directory reported as left untouched must not be probed or cleaned below.
+    $skippedDirSet = @($skippedShimDirs | ForEach-Object { [System.IO.Path]::GetFullPath($_).TrimEnd('\') })
     foreach ($pathText in @($originalProcessPath, $machinePath, $userPath)) {
         if (!$pathText) {
             continue
         }
         foreach ($pathPart in ($pathText -split ';')) {
             $trimmedPathPart = $pathPart.Trim()
-            if ($trimmedPathPart -and $effectivePathParts -notcontains $trimmedPathPart) {
+            $comparablePathPart = $trimmedPathPart
+            try { $comparablePathPart = [System.IO.Path]::GetFullPath($trimmedPathPart.Trim('"')).TrimEnd('\') } catch {}
+            if ($trimmedPathPart -and $skippedDirSet -notcontains $comparablePathPart -and $effectivePathParts -notcontains $trimmedPathPart) {
                 $effectivePathParts += $trimmedPathPart
             }
         }
