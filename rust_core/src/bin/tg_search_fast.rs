@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use tensor_grep_rs::rg_passthrough::{execute_ripgrep_search, RipgrepSearchArgs};
 
 fn main() -> anyhow::Result<()> {
+    tensor_grep_rs::rg_passthrough::reuse_rg_lookup_in_this_process();
     let args = parse_args(env::args_os().skip(1).collect())?;
     if tensor_grep_rs::root_ignore::needs_per_root_gitignore_scoping_for_rg(&args) {
         eprintln!(

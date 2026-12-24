@@ -163,10 +163,6 @@ pub(crate) fn try_early_ripgrep_passthrough(raw_args: &[OsString]) -> anyhow::Re
     if !env_flag_enabled(TG_RUST_EARLY_RG_ENV) {
         return Ok(None);
     }
-    if !ripgrep_is_available() {
-        return Ok(None);
-    }
-
     if raw_args
         .get(1)
         .map(|arg| arg.to_string_lossy() != "search")
@@ -179,7 +175,7 @@ pub(crate) fn try_early_ripgrep_passthrough(raw_args: &[OsString]) -> anyhow::Re
         Some(parsed) => parsed,
         None => return Ok(None),
     };
-    if !should_use_early_ripgrep_fast_path(&rg_args) {
+    if !ripgrep_is_available(&rg_args.paths) || !should_use_early_ripgrep_fast_path(&rg_args) {
         return Ok(None);
     }
     if tensor_grep_rs::root_ignore::needs_per_root_gitignore_scoping_for_rg(&rg_args) {
@@ -219,14 +215,14 @@ pub(crate) fn try_early_ripgrep_passthrough(raw_args: &[OsString]) -> anyhow::Re
 pub(crate) fn try_default_search_frontdoor_passthrough(
     raw_args: &[OsString],
 ) -> anyhow::Result<Option<i32>> {
-    if !ripgrep_is_available() {
-        return Ok(None);
-    }
     let (rg_args, explicit_rg_format) =
         match parse_default_search_frontdoor_args_with_metadata(raw_args) {
             Some(parsed) => parsed,
             None => return Ok(None),
         };
+    if !ripgrep_is_available(&rg_args.paths) {
+        return Ok(None);
+    }
     if tensor_grep_rs::root_ignore::needs_per_root_gitignore_scoping(
         &rg_args.paths,
         rg_args.no_ignore,
@@ -255,10 +251,6 @@ pub(crate) fn try_early_positional_ripgrep_passthrough(
     if !env_flag_enabled(TG_RUST_EARLY_POSITIONAL_RG_ENV) {
         return Ok(None);
     }
-    if !ripgrep_is_available() {
-        return Ok(None);
-    }
-
     if !should_use_positional_cli(raw_args) {
         return Ok(None);
     }
@@ -267,6 +259,9 @@ pub(crate) fn try_early_positional_ripgrep_passthrough(
         Some(args) => args,
         None => return Ok(None),
     };
+    if !ripgrep_is_available(&rg_args.paths) {
+        return Ok(None);
+    }
     if tensor_grep_rs::root_ignore::needs_per_root_gitignore_scoping(
         &rg_args.paths,
         rg_args.no_ignore,

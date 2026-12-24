@@ -454,7 +454,7 @@ pub(crate) fn run_positional_cli(cli: PositionalCli) -> anyhow::Result<()> {
             &msg,
         );
     }
-    let rg_available = ripgrep_is_available();
+    let rg_available = ripgrep_is_available(&paths);
     if !cli.gpu_device_ids.is_empty() && cli.pcre2 {
         exit_gpu_dropped_on_rg_passthrough(&["--pcre2"], cli.json, cli.ndjson);
     }
