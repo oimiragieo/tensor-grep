@@ -616,6 +616,9 @@ def resolve_ripgrep_binary() -> Path | None:
 
     # Priority 1: Explicit override
     if env_override := os.environ.get("TG_RG_PATH"):
+        # A bare name is a PATH lookup like `rg` below, never a file in the current directory.
+        if not os.path.dirname(env_override):
+            env_override = resolve_executable_path(env_override) or ""
         p = Path(env_override).expanduser()
         if p.is_file():
             return p.resolve()

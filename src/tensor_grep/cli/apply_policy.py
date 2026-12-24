@@ -485,7 +485,10 @@ def _unconfinable_reason(path: Path) -> str | None:
     try:
         if _is_network_path(_realpath(drive + os.sep)):
             return None
-        return "on a network share" if _is_network_path(_realpath(given)) else None
+        resolved = _strip_extended_length_prefix(_realpath(given))
+        if resolved.upper().startswith("\\\\?\\GLOBALROOT\\"):  # a volume with no name
+            return "a device path"
+        return "on a network share" if _is_network_path(resolved) else None
     except OSError:
         return "unresolvable"
 

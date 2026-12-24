@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from tensor_grep.cli import apply_policy
+from tensor_grep.cli import apply_policy, runtime_paths
 
 _SRC = Path(__file__).resolve().parents[2] / "src"
 _REAL_GIT = shutil.which("git")
@@ -550,3 +550,39 @@ def test_volume_mounted_at_a_folder_is_an_ordinary_local_path(
     (tmp_path / "repo").mkdir()
 
     assert apply_policy.shadow_executable_refusal(git, tmp_path / "repo") is None
+
+
+def test_bare_rg_override_is_looked_up_on_path_not_in_the_current_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    name = "rg.exe" if os.name == "nt" else "rg"
+    for directory in ("here", "bin"):
+        (tmp_path / directory).mkdir()
+        (tmp_path / directory / name).write_bytes(b"not a program")
+        (tmp_path / directory / name).chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"))
+    monkeypatch.chdir(tmp_path / "here")
+
+    found = {}
+    for override in (name, f".{os.sep}{name}"):
+        monkeypatch.setenv("TG_RG_PATH", override)
+        runtime_paths.resolve_ripgrep_binary.cache_clear()
+        found[override] = runtime_paths.resolve_ripgrep_binary()
+    runtime_paths.resolve_ripgrep_binary.cache_clear()
+
+    assert found[name] == (tmp_path / "bin" / name).resolve()
+    # A path the user spelled out, relative or not, is still honoured.
+    assert found[f".{os.sep}{name}"] == (tmp_path / "here" / name).resolve()
+
+
+@windows_only
+def test_path_resolving_to_a_volume_without_a_name_is_a_device_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _resolving(monkeypatch, files="\\\\?\\GLOBALROOT\\Device\\HarddiskVolumeShadowCopy1\\")
+    git = _fake_git(tmp_path / "bin")
+    (tmp_path / "repo").mkdir()
+
+    refusal = apply_policy.shadow_executable_refusal(git, tmp_path / "repo")
+
+    assert refusal is not None and "device" in refusal and str(git) in refusal
