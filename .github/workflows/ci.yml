@@ -1284,6 +1284,11 @@ jobs:
     needs: [smoke, changes]
     if: needs.changes.outputs.benchmark == 'true'
     timeout-minutes: 60
+    env:
+      # Each scenario is timed as the best of five runs (base and head): sub-second timings on a
+      # shared runner are too noisy for a 20% gate otherwise.
+      TENSOR_GREP_BENCH_SAMPLES: "5"
+      TENSOR_GREP_BENCH_STATISTIC: min
     concurrency:
       group: ${{ github.workflow }}-benchmark-regression-${{ github.event.pull_request.number || github.run_id }}-${{ strategy.job-index }}
       cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
@@ -2324,7 +2329,12 @@ jobs:
         run: |
           cd "$RUNNER_TEMP"
           python -m venv public
-          public/bin/python -m pip install --no-cache-dir --only-binary=tensor-grep --index-url https://pypi.org/simple "tensor-grep==$VERSION"
+          # PyPI's index can lag the upload by a minute or two.
+          for attempt in 1 2 3 4 5 6; do
+            public/bin/python -m pip install --no-cache-dir --only-binary=tensor-grep --index-url https://pypi.org/simple "tensor-grep==$VERSION" && break
+            [ "$attempt" -lt 6 ] || exit 1
+            sleep 30
+          done
           public/bin/python -c 'import os, importlib.metadata as m, tensor_grep.rust_core; assert m.version("tensor-grep") == os.environ["VERSION"]'
           public/bin/tg --version
           echo release-probe > probe.txt
