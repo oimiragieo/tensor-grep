@@ -625,7 +625,7 @@ fn retention_sort_orders_mixed_checkpoint_timestamps_chronologically() {
     );
 
     // Fractional second AFTER whole-second Z must sort newer (lexicographic sort got '.' < 'Z' backwards).
-    let mut records = vec![
+    let mut records = [
         serde_json::json!({"checkpoint_id": "bad", "created_at": "not-a-timestamp"}),
         serde_json::json!({"checkpoint_id": "whole-z", "created_at": "2026-11-07T12:00:00Z"}),
         serde_json::json!({"checkpoint_id": "epoch-2027", "created_at": "1800000000"}),
