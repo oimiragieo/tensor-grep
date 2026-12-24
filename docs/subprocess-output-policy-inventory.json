@@ -3,7 +3,7 @@
     "identity": "backends/ast_wrapper_backend.py:_is_ast_grep_sg_binary:subprocess.run:86b4050212b7151d1e906daca951f7303abc6595e8e48d08d80649e4a3ed290b:0",
     "path": "backends/ast_wrapper_backend.py",
     "function": "_is_ast_grep_sg_binary",
-    "line": 111,
+    "line": 112,
     "column": 17,
     "target": "subprocess.run",
     "policy": "strict-protocol",
@@ -23,7 +23,7 @@
     "identity": "backends/ast_wrapper_backend.py:AstGrepWrapperBackend._run_ast_grep_command:subprocess.run:d91b8c4d20a2eb03978e4ac9238fafc290aa8d3306bcb91b39a1af4d6fd2b270:0",
     "path": "backends/ast_wrapper_backend.py",
     "function": "AstGrepWrapperBackend._run_ast_grep_command",
-    "line": 536,
+    "line": 572,
     "column": 24,
     "target": "subprocess.run",
     "policy": "strict-protocol",
@@ -324,10 +324,10 @@
     "producer_fingerprint": "3890e2a9e09942d4c1f65eb02dae37e4485ca6c0b2f62ebe5a54702fa6b04286"
   },
   {
-    "identity": "cli/checkpoint_store.py:_detect_checkpoint_scope:run_subprocess:59880061815496f55484d6995695cadf491a4579a7bc98d788a1bd28c59f5db6:0",
+    "identity": "cli/checkpoint_store.py:_detect_checkpoint_scope:run_subprocess:706a9425d38ab5a788ac8289189bfb3dca755a51645555f822c1dfb5b9453dea:0",
     "path": "cli/checkpoint_store.py",
     "function": "_detect_checkpoint_scope",
-    "line": 393,
+    "line": 394,
     "column": 20,
     "target": "run_subprocess",
     "policy": "filesystem-path-bytes",
@@ -340,14 +340,14 @@
     "output_captured": true,
     "positional_options": false,
     "generated_from": null,
-    "call_fingerprint": "59880061815496f55484d6995695cadf491a4579a7bc98d788a1bd28c59f5db6",
-    "producer_fingerprint": "76297fa8204641ed8b18878c2d9dd94992e7b635f70810809eddc7bf0a43febf"
+    "call_fingerprint": "706a9425d38ab5a788ac8289189bfb3dca755a51645555f822c1dfb5b9453dea",
+    "producer_fingerprint": "1a4172439962d2321cf7bc84ca294f2a1276fcd316c19485e78e67141eccfc44"
   },
   {
-    "identity": "cli/checkpoint_store.py:_git_snapshot_entries:run_subprocess:a13ea913262ba0a39290396f5764aa3b31760a0dd7b931624a158d6311d242d1:0",
+    "identity": "cli/checkpoint_store.py:_git_snapshot_entries:run_subprocess:6aeae67fd07a07d8c25eb1a4a4591b48ca55e6513e9f614570fff1b528a27d01:0",
     "path": "cli/checkpoint_store.py",
     "function": "_git_snapshot_entries",
-    "line": 755,
+    "line": 753,
     "column": 14,
     "target": "run_subprocess",
     "policy": "filesystem-path-bytes",
@@ -360,14 +360,14 @@
     "output_captured": true,
     "positional_options": false,
     "generated_from": null,
-    "call_fingerprint": "a13ea913262ba0a39290396f5764aa3b31760a0dd7b931624a158d6311d242d1",
-    "producer_fingerprint": "d9612b86f11e9e510e9c6fbf0a0239b8c352fc2fc6a144363e596b0828cb2772"
+    "call_fingerprint": "6aeae67fd07a07d8c25eb1a4a4591b48ca55e6513e9f614570fff1b528a27d01",
+    "producer_fingerprint": "45dc4f1e33bfcb99432eb3c586568d3b29e5aa2ffb0e7b77d6f59de43d103fd6"
   },
   {
-    "identity": "cli/checkpoint_store.py:_git_snapshot_entries:run_subprocess:1fdc2cbad579ab0cbd9bd59f7fc450e1fdf96f87159b7906786bd5a114d3688e:0",
+    "identity": "cli/checkpoint_store.py:_git_snapshot_entries:run_subprocess:dad5b0dfdb25aae0656bc62d1853d4452cf4f606af3912eb5ccdefcefc8bf75c:0",
     "path": "cli/checkpoint_store.py",
     "function": "_git_snapshot_entries",
-    "line": 762,
+    "line": 761,
     "column": 16,
     "target": "run_subprocess",
     "policy": "filesystem-path-bytes",
@@ -380,14 +380,14 @@
     "output_captured": true,
     "positional_options": false,
     "generated_from": null,
-    "call_fingerprint": "1fdc2cbad579ab0cbd9bd59f7fc450e1fdf96f87159b7906786bd5a114d3688e",
-    "producer_fingerprint": "d9612b86f11e9e510e9c6fbf0a0239b8c352fc2fc6a144363e596b0828cb2772"
+    "call_fingerprint": "dad5b0dfdb25aae0656bc62d1853d4452cf4f606af3912eb5ccdefcefc8bf75c",
+    "producer_fingerprint": "45dc4f1e33bfcb99432eb3c586568d3b29e5aa2ffb0e7b77d6f59de43d103fd6"
   },
   {
-    "identity": "cli/codemap.py:_tracked_file_set:run_subprocess:c0b3d4a2ed9e681bc06c297e42a0ef5127a555a550abf8e7b242bf5ead7640bd:0",
+    "identity": "cli/codemap.py:_tracked_file_set:run_subprocess:37fd058924d9abe9f1ef3c536ef213bbf5211dc40a8904c067bd6602c341e3c6:0",
     "path": "cli/codemap.py",
     "function": "_tracked_file_set",
-    "line": 584,
+    "line": 585,
     "column": 17,
     "target": "run_subprocess",
     "policy": "filesystem-path-bytes",
@@ -400,8 +400,8 @@
     "output_captured": true,
     "positional_options": false,
     "generated_from": null,
-    "call_fingerprint": "c0b3d4a2ed9e681bc06c297e42a0ef5127a555a550abf8e7b242bf5ead7640bd",
-    "producer_fingerprint": "af19009e2061ae96e8bdf36b3cd4009469fc35b045bd0eae0af77063dc6cc4c6"
+    "call_fingerprint": "37fd058924d9abe9f1ef3c536ef213bbf5211dc40a8904c067bd6602c341e3c6",
+    "producer_fingerprint": "b8077a610b56b1b31ea26631735d10df04233202b10be000b59544a80ccd6551"
   },
   {
     "identity": "cli/diff_impact.py:_run_git_rev_parse:run_subprocess:0c328509e0a421e83f8b48fce2fc0323984b1982cd7a31d17808bd8215ef8c7b:0",
@@ -467,7 +467,7 @@
     "identity": "cli/doctor_report.py:_doctor_rust_binary_version:subprocess.run:5989e4f5dbda90de48acf7b3d864d0a67b5f4d889f0eab95e3d1d7a4907a1255:0",
     "path": "cli/doctor_report.py",
     "function": "_doctor_rust_binary_version",
-    "line": 524,
+    "line": 526,
     "column": 14,
     "target": "subprocess.run",
     "policy": "strict-protocol",
@@ -487,7 +487,7 @@
     "identity": "cli/doctor_report.py:_doctor_tg_candidate_version:capture_probe:c86e7aea616fd19744058e5baff8d0c9dad99d294c2b8300f68b22e6ac3993e9:0",
     "path": "cli/doctor_report.py",
     "function": "_doctor_tg_candidate_version",
-    "line": 873,
+    "line": 875,
     "column": 46,
     "target": "capture_probe",
     "policy": "strict-protocol",
@@ -527,7 +527,7 @@
     "identity": "cli/dogfood.py:_build_release_docs_worktree_status:subprocess.run:e23dba78693767c32a01457c375897758c44c9cab6c1ced29d58d4ffbdcb217e:0",
     "path": "cli/dogfood.py",
     "function": "_build_release_docs_worktree_status",
-    "line": 328,
+    "line": 331,
     "column": 20,
     "target": "subprocess.run",
     "policy": "git-status-tolerant-text",
@@ -541,13 +541,13 @@
     "positional_options": false,
     "generated_from": null,
     "call_fingerprint": "e23dba78693767c32a01457c375897758c44c9cab6c1ced29d58d4ffbdcb217e",
-    "producer_fingerprint": "e9e1e42c99ab6b4378c85dddbbbee943080c12901ffec0dfc48d00f002018b6e"
+    "producer_fingerprint": "d83af842cb61f508a596ff68277366dd22946c093390b67beaade8fa6c967f05"
   },
   {
     "identity": "cli/dogfood.py:_derive_readiness_timeout_s:subprocess.run:c6bbb718c5ecc5266aa78fd502c45330ac728a10be1451d90673ba33b07f1d63:0",
     "path": "cli/dogfood.py",
     "function": "_derive_readiness_timeout_s",
-    "line": 508,
+    "line": 511,
     "column": 20,
     "target": "subprocess.run",
     "policy": "strict-protocol",
@@ -567,7 +567,7 @@
     "identity": "cli/dogfood.py:run_dogfood_readiness:subprocess.Popen:6e2c0e6f050e838c53b6ad8c323afa9b435f44c4fd0a19765a1f9fbc6c5cb824:0",
     "path": "cli/dogfood.py",
     "function": "run_dogfood_readiness",
-    "line": 655,
+    "line": 658,
     "column": 22,
     "target": "subprocess.Popen",
     "policy": "bytes-protocol",
@@ -701,10 +701,10 @@
     "positional_options": false,
     "generated_from": null,
     "call_fingerprint": "c884766b9a39839fb43ed85970dba1182e09869c750e8cff4aeae650ad98a540",
-    "producer_fingerprint": "f9bf02eb39fc8a4272ce97060b80a3ad1596d06c96202c0eaa11fd16257ba9de"
+    "producer_fingerprint": "62d98c2ae9747006e4b4ed85c10588de455f984da82254b78cb90d650ccf09be"
   },
   {
-    "identity": "cli/evidence_receipt.py:_repo_revision_identity:run_subprocess:e277c837da121db053ca3ac4944aeb6bb8d295bdcee640bb62c546e6608f9bcf:0",
+    "identity": "cli/evidence_receipt.py:_repo_revision_identity:run_subprocess:9d916d0ae5f0228f239052c9f7921c6cb2132ea8ebde0efd589d18b45199373d:0",
     "path": "cli/evidence_receipt.py",
     "function": "_repo_revision_identity",
     "line": 245,
@@ -720,14 +720,14 @@
     "output_captured": true,
     "positional_options": false,
     "generated_from": null,
-    "call_fingerprint": "e277c837da121db053ca3ac4944aeb6bb8d295bdcee640bb62c546e6608f9bcf",
-    "producer_fingerprint": "f9bf02eb39fc8a4272ce97060b80a3ad1596d06c96202c0eaa11fd16257ba9de"
+    "call_fingerprint": "9d916d0ae5f0228f239052c9f7921c6cb2132ea8ebde0efd589d18b45199373d",
+    "producer_fingerprint": "62d98c2ae9747006e4b4ed85c10588de455f984da82254b78cb90d650ccf09be"
   },
   {
     "identity": "cli/evidence_receipt.py:_repo_revision_identity_excluding:run_subprocess:2f32a0c7eb28125efa20842bcb17a47beac4490be906063eb189bfafda8c4473:0",
     "path": "cli/evidence_receipt.py",
     "function": "_repo_revision_identity_excluding",
-    "line": 399,
+    "line": 403,
     "column": 24,
     "target": "run_subprocess",
     "policy": "filesystem-path-bytes",
@@ -741,7 +741,7 @@
     "positional_options": false,
     "generated_from": null,
     "call_fingerprint": "2f32a0c7eb28125efa20842bcb17a47beac4490be906063eb189bfafda8c4473",
-    "producer_fingerprint": "1c84fc9c1bdd22e41394b0b676220475ec8a4ff55a1e48bb7bfbe5d6bee05311"
+    "producer_fingerprint": "306b1b5ba21ffaa3785db8f8ce825f355140099be857dc603de1201bd2a4e0d2"
   },
   {
     "identity": "cli/lsp_provider_setup.py:_run_checked:subprocess.run:4917d9838c57f3300e6de0e0a898dd7bec3945a9c45c4390fe76e59a04b0493b:0",
@@ -1151,7 +1151,7 @@
     "identity": "cli/routers/ops.py:worker:subprocess.run:afc512bdb4209f4b15c0d5273b705c520140035c6724e6568e7b5dfed9849991:0",
     "path": "cli/routers/ops.py",
     "function": "worker",
-    "line": 756,
+    "line": 758,
     "column": 16,
     "target": "subprocess.run",
     "policy": "no-capture",

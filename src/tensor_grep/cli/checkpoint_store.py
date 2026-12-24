@@ -55,6 +55,7 @@ from tensor_grep.cli.checkpoint_undo_io import (
     stage_snapshot_entry,
     unlink_with_pinned_parent,
 )
+from tensor_grep.cli.diff_impact_git import git_cmd, git_env
 from tensor_grep.cli.subprocess_policy import configured_git_timeout_seconds, run_subprocess
 
 _LOGGER = logging.getLogger(__name__)
@@ -391,7 +392,8 @@ def _detect_checkpoint_scope(path: Path) -> _CheckpointScope:
     probe_root = resolved if resolved.is_dir() else resolved.parent
     try:
         completed = run_subprocess(
-            ["git", "-C", str(probe_root), "rev-parse", "--show-toplevel"],
+            git_cmd("-C", str(probe_root), "rev-parse", "--show-toplevel"),
+            env=git_env(),
             capture_output=True,
             text=False,
             check=True,
@@ -741,26 +743,24 @@ def _git_snapshot_entries(root: Path) -> tuple[dict[str, bool], list[str]]:
     `create_checkpoint`'s copy loop then calls `shutil.copy2()` on a directory and crashes
     (`IsADirectoryError` on POSIX, `PermissionError` on Windows). Skip any entry that is a
     real directory on disk -- it can never be a plain tracked file -- and report it separately
-    so the gap is DISCLOSED (never a silent under-cover), instead of raising or silently
-    dropping it with no trace.
+    so the gap is DISCLOSED (never a silent under-cover).
 
-    The directory check excludes symlinks (`is_dir() and not is_symlink()`): a tracked
-    SYMLINK whose target happens to be a directory is a normal file entry (git stores it as a
-    mode-120000 blob, not a gitlink) and was already handled correctly by the copy loop's
-    `shutil.copy2(..., follow_symlinks=False)`, which copies the link itself rather than
-    opening its target. Treating that case as a "nested repo" would silently drop a
-    legitimately tracked path instead of skipping only genuine gitlink directories.
+    The directory check excludes symlinks: a tracked SYMLINK to a directory is a normal file
+    entry (mode 120000, not a gitlink), and the copy loop's `follow_symlinks=False` copies
+    the link itself. Skipping it would silently drop a legitimately tracked path.
     """
     git_timeout = configured_git_timeout_seconds()
     tracked = run_subprocess(
-        ["git", "-C", str(root), "ls-files", "-z"],
+        git_cmd("-C", str(root), "ls-files", "-z"),
+        env=git_env(),
         capture_output=True,
         text=False,
         check=True,
         timeout_seconds=git_timeout,
     ).stdout.split(b"\x00")
     untracked = run_subprocess(
-        ["git", "-C", str(root), "ls-files", "--others", "--exclude-standard", "-z"],
+        git_cmd("-C", str(root), "ls-files", "--others", "--exclude-standard", "-z"),
+        env=git_env(),
         capture_output=True,
         text=False,
         check=True,

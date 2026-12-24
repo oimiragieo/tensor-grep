@@ -570,7 +570,7 @@ pub(crate) fn detect_checkpoint_scope(path: &str) -> CheckpointScope {
             .unwrap_or_else(|| PathBuf::from("."))
     };
 
-    let (root, mode) = match Command::new("git")
+    let (root, mode) = match super::checkpoint_git::checkpoint_git()
         .args([
             "-C",
             &probe_root.to_string_lossy(),
@@ -604,7 +604,7 @@ pub(crate) fn collect_git_checkpoint_entries(
 ) -> anyhow::Result<BTreeMap<String, bool>> {
     let root_s = root.to_string_lossy();
     let run_ls = |args: &[&str]| -> anyhow::Result<Vec<u8>> {
-        let out = Command::new("git")
+        let out = super::checkpoint_git::checkpoint_git()
             .args(["-C", &root_s])
             .args(args)
             .output()

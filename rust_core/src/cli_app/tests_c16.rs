@@ -621,3 +621,49 @@ fn c19_plain_text_toggle_pairs_clear_opposites() {
     .expect("plain_text should parse");
     assert!(pu.pcre2_unicode && !pu.no_pcre2_unicode);
 }
+
+#[cfg(windows)]
+#[test]
+fn checkpoint_git_reads_do_not_run_the_repository_fsmonitor() {
+    use std::process::Command;
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    };
+    git(&["init", "-q"]);
+    std::fs::write(repo.join("a.py"), "x = 1\n").unwrap();
+    git(&["add", "a.py"]);
+
+    let slashed = |p: &std::path::Path| p.to_string_lossy().replace('\\', "/");
+    let marker = dir.path().join("marker");
+    let script = dir.path().join("fsmonitor.sh");
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\necho ran >> '{}'\n", slashed(&marker)),
+    )
+    .unwrap();
+    git(&["config", "core.fsmonitor", &slashed(&script)]);
+
+    // Positive control: an unhardened read in this repository does run the script.
+    git(&["ls-files"]);
+    assert!(
+        marker.exists(),
+        "fixture is inert: git did not run core.fsmonitor"
+    );
+    std::fs::remove_file(&marker).unwrap();
+
+    let scope = detect_checkpoint_scope(repo.to_str().unwrap());
+    let entries = collect_git_checkpoint_entries(&scope.root).unwrap();
+
+    assert_eq!(scope.mode, "git-worktree-snapshot");
+    assert_eq!(entries.get("a.py"), Some(&true));
+    assert!(!marker.exists(), "checkpoint ran core.fsmonitor");
+}

@@ -245,6 +245,8 @@ def _repo_revision_identity(
         status_result = run_subprocess(
             [
                 "git",
+                "-c",
+                "core.fsmonitor=false",
                 *(["--no-optional-locks"] if no_optional_locks else []),
                 "-C",
                 str(root),
@@ -377,6 +379,8 @@ def _repo_revision_identity_excluding(
     try:
         status_args = [
             "git",
+            "-c",
+            "core.fsmonitor=false",
             *(["--no-optional-locks"] if no_optional_locks else []),
             "-C",
             str(root),

@@ -41,6 +41,7 @@ from tensor_grep.cli import orient_capsule as _orient_capsule
 from tensor_grep.cli import repo_map as _repo_map
 from tensor_grep.cli.codemap_artifacts import CodemapOutputError
 from tensor_grep.cli.codemap_publication import LOCK_NAME, Publication, publication_lock
+from tensor_grep.cli.diff_impact_git import git_cmd, git_env
 from tensor_grep.cli.subprocess_policy import (
     configured_git_timeout_seconds,
     deadline_capped_timeout_seconds,
@@ -582,7 +583,8 @@ def _tracked_file_set(
         return None
     try:
         result = run_subprocess(
-            ["git", "-C", str(root), "ls-files", "-z"],
+            git_cmd("-C", str(root), "ls-files", "-z"),
+            env=git_env(),
             timeout_seconds=timeout_seconds,
             capture_output=True,
             text=False,
