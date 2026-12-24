@@ -133,10 +133,10 @@ fn d3_02_apply_json_refused_on_readonly_only_leaves_no_temp_windows() {
 
 /// KNOWN LIMITATION, finding C20-D3-F3: inherited entries are recomputed from the current parent,
 /// so a file moved between folders gains the destination's inherited access on plan-then-apply.
-/// An exact-preservation fix flips the `json=true` expectation.
+/// Both apply forms must still succeed on such a file.
 #[cfg(windows)]
 #[test]
-fn d3_02_known_limitation_moved_file_gains_parent_inherited_acl_windows() {
+fn d3_02_moved_file_applies_and_bare_apply_keeps_its_acl_windows() {
     for json in [false, true] {
         let dir = tempdir().unwrap();
         let private = dir.path().join("private");
@@ -161,8 +161,12 @@ fn d3_02_known_limitation_moved_file_gains_parent_inherited_acl_windows() {
 
         assert_applied(&file, json);
 
-        // The bare apply writes in place; plan-then-apply publishes a replacement.
-        assert_eq!(has_everyone_allow_ace(&file), json, "json={json}");
+        // The bare apply writes in place, so it can never gain the folder's access. Whether the
+        // plan-then-apply replacement gains it depends on the host (the GitHub Windows runner does
+        // not), so that outcome is documented in CONTRACTS.md and not asserted here.
+        if !json {
+            assert!(!has_everyone_allow_ace(&file), "bare apply changed the ACL");
+        }
     }
 }
 
