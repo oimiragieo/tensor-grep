@@ -178,7 +178,7 @@ def _dashy_collection(node: ast.AST) -> bool:
 
 def _flag_collection_names(tree: ast.Module) -> set[str]:
     """Names bound anywhere (module or local) to a flag collection: ``unsupported_flags``,
-    ``_TG_ONLY_SEARCH_FLAGS``, ``_SCAN_FULL_CLI_FLAGS``, ``_JSON_INCOMPATIBLE_RENDER_FLAGS``,
+    ``_TG_ONLY_SEARCH_FLAGS``, ``_JSON_INCOMPATIBLE_RENDER_FLAGS``,
     ``_TG_ONLY_SEARCH_FLAG_PREFIXES``..."""
     names: set[str] = set()
     for node in ast.walk(tree):

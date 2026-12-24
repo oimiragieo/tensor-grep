@@ -252,8 +252,6 @@ _NATIVE_TG_DELEGATION_DEFAULT_REQUIRED_FIELDS = (
     "list_files",
     "generate",
     "no_config",
-    "pcre2_version",
-    "type_list",
     "format_type",
     "ast",
     "lang",

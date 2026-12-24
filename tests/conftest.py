@@ -4,6 +4,7 @@ import os
 import shutil
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -271,6 +272,15 @@ def _disable_session_daemon_autostart_by_default():
             os.environ.pop("TG_SESSION_DAEMON_AUTOSTART", None)
         else:
             os.environ["TG_SESSION_DAEMON_AUTOSTART"] = previous
+
+
+@pytest.fixture
+def frozen_grounding_clock(monkeypatch):
+    """For tests asserting a COMPLETE dependency scan: its 2s cap must not depend on CI stalls."""
+    # Replaces the module's `time` binding only; the stdlib clock is untouched.
+    monkeypatch.setattr(
+        "tensor_grep.core.dependency_grounding.time", SimpleNamespace(monotonic=lambda: 0.0)
+    )
 
 
 @pytest.fixture(autouse=True)

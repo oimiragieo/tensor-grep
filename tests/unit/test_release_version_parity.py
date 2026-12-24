@@ -1,7 +1,13 @@
+import hashlib
 import importlib.util
+import io
+import json
 import tarfile
+import urllib.error
 import zipfile
 from pathlib import Path
+
+import pytest
 
 
 def _load_module():
@@ -269,3 +275,88 @@ def test_should_fail_when_sdist_metadata_version_mismatches_expected(tmp_path):
     )
 
     assert any("sdist metadata version 0.0.0 != expected" in err for err in errors)
+
+
+def _flaky(failures, result):
+    remaining = list(failures)
+
+    def fetch(*, package_name="tensor-grep"):
+        if remaining:
+            raise remaining.pop(0)
+        return result
+
+    return fetch
+
+
+@pytest.mark.parametrize("registry", ["pypi", "npm"])
+def test_c20_e06_latest_poll_retries_request_errors(monkeypatch, registry):
+    module = _load_module()
+    errors = [urllib.error.URLError("down"), urllib.error.URLError("down")]
+    monkeypatch.setattr(module, f"_fetch_{registry}_latest", _flaky(errors, "1.2.3"))
+    monkeypatch.setattr(module.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(module.time, "monotonic", lambda: 0.0)
+
+    poll = getattr(module, f"_fetch_{registry}_latest_with_retry")
+    assert poll(expected_version="1.2.3", wait_seconds=30, poll_interval_seconds=1) == "1.2.3"
+
+
+def test_c20_e06_latest_poll_reports_mismatch_when_errors_outlast_deadline(monkeypatch):
+    module = _load_module()
+    errors = [urllib.error.URLError("down")] * 10
+    monkeypatch.setattr(module, "_fetch_pypi_latest", _flaky(errors, "1.2.3"))
+    monkeypatch.setattr(module.time, "sleep", lambda _seconds: None)
+    ticks = iter([0.0, 10.0, 40.0])
+    monkeypatch.setattr(module.time, "monotonic", lambda: next(ticks))
+
+    latest = module._fetch_pypi_latest_with_retry(
+        expected_version="1.2.3", wait_seconds=30, poll_interval_seconds=1
+    )
+
+    assert latest != "1.2.3"
+
+
+def test_c20_e06_inventory_poll_retries_request_errors(monkeypatch, tmp_path):
+    module = _load_module()
+    wheel = tmp_path / "tensor_grep-1.2.3-py3-none-any.whl"
+    wheel.write_bytes(b"wheel")
+    record = {
+        "filename": wheel.name,
+        "digests": {"sha256": hashlib.sha256(b"wheel").hexdigest()},
+        "yanked": False,
+    }
+    calls = []
+
+    def fake_urlopen(url, timeout):
+        calls.append(url)
+        if len(calls) == 1:
+            raise TimeoutError("slow")
+        return io.BytesIO(json.dumps({"urls": [record]}).encode())
+
+    monkeypatch.setattr(module, "_fetch_pypi_latest", _flaky([], module._version_from_pyproject()))
+    monkeypatch.setattr(module, "_artifact_versions_from_dist_dir", lambda _dist_dir: {})
+    monkeypatch.setattr(module.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(module.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(module.time, "monotonic", lambda: 0.0)
+
+    errors = module.validate_release_version_parity(
+        expected_version=module._version_from_pyproject(),
+        check_pypi=True,
+        check_package_managers=False,
+        pypi_wait_seconds=30,
+        dist_dir=tmp_path,
+    )
+
+    assert errors == []
+    assert len(calls) == 2
+
+
+def test_c20_e06_poll_without_wait_window_still_raises(monkeypatch):
+    module = _load_module()
+    monkeypatch.setattr(
+        module, "_fetch_pypi_latest", _flaky([urllib.error.URLError("down")], "1.2.3")
+    )
+
+    with pytest.raises(urllib.error.URLError):
+        module._fetch_pypi_latest_with_retry(
+            expected_version="1.2.3", wait_seconds=0, poll_interval_seconds=1
+        )

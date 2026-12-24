@@ -1115,8 +1115,6 @@ def search_command(
         list_files=files,
         generate=generate,
         no_config=no_config,
-        pcre2_version=pcre2_version,
-        type_list=type_list,
         force_cpu=effective_force_cpu,
         format_type=format_type,
         ast=ast,

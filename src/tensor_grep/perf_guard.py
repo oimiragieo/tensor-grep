@@ -183,22 +183,35 @@ def check_regressions(
     current: dict[str, Any],
     max_regression_pct: float = 10.0,
     min_baseline_time_s: float = 0.2,
+    *,
+    excused: list[str] | None = None,
 ) -> list[str]:
     """
     Compare scenario timings. Returns a list of regression messages.
-    Lower times are better.
+    Lower times are better. The same ripgrep binary runs beside every tg timing, so a slowdown
+    ripgrep shares comes from the machine and is discounted. ``excused`` collects a message for
+    each slowdown only that discount allowed: noise in the ripgrep timing alone can hide one.
     """
     max_regression_pct = _validate_regression_threshold(max_regression_pct)
+    # Validates the rows, so it comes before anything else reads them.
+    timings = list(_iter_comparable_regression_timings(baseline, current, min_baseline_time_s))
+    rg_times = [
+        {row["name"]: row.get("rg_time_s") for row in payload.get("rows", [])}
+        for payload in (baseline, current)
+    ]
     regressions: list[str] = []
-    for name, metric_key, base_time, cur_time in _iter_comparable_regression_timings(
-        baseline, current, min_baseline_time_s
-    ):
-        pct_delta = ((cur_time - base_time) / base_time) * 100.0
+    for name, metric_key, base_time, cur_time in timings:
+        machine = 1.0
+        rg_base, rg_cur = (times.get(name) for times in rg_times)
+        if metric_key == "tg_time_s" and rg_base and rg_cur:
+            machine = max(1.0, rg_cur / rg_base)
+        raw_delta = ((cur_time - base_time) / base_time) * 100.0
+        pct_delta = (cur_time / (base_time * machine) - 1.0) * 100.0
+        timing = f"(baseline={base_time:.3f}s current={cur_time:.3f}s)"
         if pct_delta > max_regression_pct:
-            regressions.append(
-                f"{name}: {metric_key} regressed by {pct_delta:.2f}% "
-                f"(baseline={base_time:.3f}s current={cur_time:.3f}s)"
-            )
+            regressions.append(f"{name}: {metric_key} regressed by {pct_delta:.2f}% {timing}")
+        elif raw_delta > max_regression_pct and excused is not None:
+            excused.append(f"{name}: {metric_key} slowed by {raw_delta:.2f}% {timing}")
     return regressions
 
 

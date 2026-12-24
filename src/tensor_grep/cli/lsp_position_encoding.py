@@ -20,10 +20,31 @@ from lsprotocol.types import (
     SymbolKind,
 )
 
-SUPPORTED_POSITION_ENCODINGS = frozenset({"utf-16", "utf-8", "utf-32"})
-_SYMBOL_KIND_BY_VALUE: dict[int, SymbolKind] = {member.value: member for member in SymbolKind}
+from tensor_grep.cli.lsp_position_helpers import _LSP_EOL_RE as _LSP_EOL_RE
+from tensor_grep.cli.lsp_position_helpers import (
+    SUPPORTED_POSITION_ENCODINGS as SUPPORTED_POSITION_ENCODINGS,
+)
+from tensor_grep.cli.lsp_position_helpers import _codepoint_col_to_utf8 as _codepoint_col_to_utf8
+from tensor_grep.cli.lsp_position_helpers import _codepoint_col_to_utf16 as _codepoint_col_to_utf16
+from tensor_grep.cli.lsp_position_helpers import (
+    _find_definition_name_span_in_masked as _find_definition_name_span_in_masked,
+)
+from tensor_grep.cli.lsp_position_helpers import (
+    _mask_lines_strings_and_comments as _mask_lines_strings_and_comments,
+)
+from tensor_grep.cli.lsp_position_helpers import (
+    _mask_strings_and_comments as _mask_strings_and_comments,
+)
+from tensor_grep.cli.lsp_position_helpers import codepoint_to_col as codepoint_to_col
+from tensor_grep.cli.lsp_position_helpers import (
+    find_definition_name_span as find_definition_name_span,
+)
+from tensor_grep.cli.lsp_position_helpers import (
+    provider_position_encoding as provider_position_encoding,
+)
+from tensor_grep.cli.lsp_position_helpers import split_lsp_lines as split_lsp_lines
 
-_LSP_EOL_RE = re.compile(r"\r\n|\r|\n")
+_SYMBOL_KIND_BY_VALUE: dict[int, SymbolKind] = {member.value: member for member in SymbolKind}
 
 
 # audit B13: position encoding conversion helpers.
@@ -45,15 +66,6 @@ def _utf16_col_to_codepoint(line_text: str, utf16_col: int) -> int:
     return cp
 
 
-def _codepoint_col_to_utf16(line_text: str, cp_col: int) -> int:
-    """Convert a codepoint (str index) column offset to UTF-16 units."""
-    utf16_units = 0
-    for ch in line_text[:cp_col]:
-        ordinal = ord(ch)
-        utf16_units += 2 if ordinal > 0xFFFF else 1
-    return utf16_units
-
-
 def _utf8_col_to_codepoint(line_text: str, utf8_col: int) -> int:
     """Convert a UTF-8 byte-offset column to a Unicode codepoint (str index) offset.
 
@@ -72,11 +84,6 @@ def _utf8_col_to_codepoint(line_text: str, utf8_col: int) -> int:
     return cp
 
 
-def _codepoint_col_to_utf8(line_text: str, cp_col: int) -> int:
-    """Convert a codepoint (str index) column offset to UTF-8 byte units."""
-    return len(line_text[:cp_col].encode("utf-8"))
-
-
 def col_to_codepoint(encoding: str, line_text: str, col: int) -> int:
     """Convert *col* from the client's position encoding to a codepoint index."""
     if encoding == "utf-16":
@@ -85,20 +92,6 @@ def col_to_codepoint(encoding: str, line_text: str, col: int) -> int:
         return _utf8_col_to_codepoint(line_text, col)
     # "utf-32" — already a codepoint count; Python str indexing is correct as-is.
     return col
-
-
-def codepoint_to_col(encoding: str, line_text: str, cp_col: int) -> int:
-    """Convert a codepoint column index to the client's position encoding."""
-    if encoding == "utf-16":
-        return _codepoint_col_to_utf16(line_text, cp_col)
-    if encoding == "utf-8":
-        return _codepoint_col_to_utf8(line_text, cp_col)
-    return cp_col
-
-
-def split_lsp_lines(text: str) -> list[str]:
-    """Split *text* strictly on LSP §3.17 line breaks (``\\r\\n``, ``\\r``, ``\\n``)."""
-    return _LSP_EOL_RE.split(text)
 
 
 def position_to_offset(encoding: str, text: str, position: Any) -> int:
@@ -112,26 +105,6 @@ def position_to_offset(encoding: str, text: str, position: Any) -> int:
     body = text[starts[line] : end].rstrip("\r\n")
     col = min(col_to_codepoint(encoding, body, max(0, int(position.character))), len(body))
     return starts[line] + col
-
-
-def provider_position_encoding(client: Any) -> str | None:
-    """Return a validated provider position encoding, or ``None`` if unsupported."""
-    raw_encoding = getattr(client, "position_encoding", None)
-    if raw_encoding is not None:
-        if not isinstance(raw_encoding, str):
-            return None
-        normalized = raw_encoding.strip().lower()
-        return normalized if normalized in SUPPORTED_POSITION_ENCODINGS else None
-    capabilities = getattr(client, "capabilities", None)
-    if isinstance(capabilities, Mapping) and "positionEncoding" in capabilities:
-        raw_cap = capabilities.get("positionEncoding")
-        if raw_cap is None or (isinstance(raw_cap, str) and not raw_cap.strip()):
-            return "utf-16"
-        if not isinstance(raw_cap, str):
-            return None
-        normalized = raw_cap.strip().lower()
-        return normalized if normalized in SUPPORTED_POSITION_ENCODINGS else None
-    return "utf-16"
 
 
 def strict_col_to_codepoint(encoding: str, line_text: str, col: int) -> int | None:
@@ -1014,129 +987,6 @@ def entry_explicit_col_span(entry: Mapping[str, Any], name: str) -> tuple[int, i
     return None
 
 
-def _mask_lines_strings_and_comments(lines: list[str]) -> list[str]:
-    """Mask string literals and comments across *lines* with spaces, preserving 1:1 columns."""
-    masked_lines: list[str] = []
-    in_block_comment = False
-    for line_text in lines:
-        out = list(line_text)
-        n = len(line_text)
-        i = 0
-        while i < n:
-            if in_block_comment:
-                end = line_text.find("*/", i)
-                stop = n if end == -1 else end + 2
-                for k in range(i, stop):
-                    out[k] = " "
-                if end != -1:
-                    in_block_comment = False
-                i = stop
-                continue
-            ch = line_text[i]
-            if ch == "/" and i + 1 < n and line_text[i + 1] == "/":
-                for k in range(i, n):
-                    out[k] = " "
-                break
-            if ch == "/" and i + 1 < n and line_text[i + 1] == "*":
-                end = line_text.find("*/", i + 2)
-                stop = n if end == -1 else end + 2
-                for k in range(i, stop):
-                    out[k] = " "
-                if end == -1:
-                    in_block_comment = True
-                i = stop
-                continue
-            if (
-                ch == "#"
-                and (i == 0 or line_text[i - 1].isspace())
-                and not line_text.startswith(
-                    (
-                        "#[",
-                        "#![",
-                        "#include",
-                        "#define",
-                        "#pragma",
-                        "#if",
-                        "#elif",
-                        "#else",
-                        "#endif",
-                    ),
-                    i,
-                )
-            ):
-                for k in range(i, n):
-                    out[k] = " "
-                break
-            if ch in ('"', "`"):
-                out[i] = " "
-                i += 1
-                while i < n:
-                    cur = line_text[i]
-                    out[i] = " "
-                    if cur == "\\":
-                        i += 1
-                        if i < n:
-                            out[i] = " "
-                            i += 1
-                        continue
-                    i += 1
-                    if cur == ch:
-                        break
-                continue
-            if ch == "'":
-                j = i + 1
-                closed = False
-                while j < n:
-                    cur = line_text[j]
-                    if cur == "\\":
-                        j += 2
-                        continue
-                    if cur == "'":
-                        closed = True
-                        j += 1
-                        break
-                    j += 1
-                if closed:
-                    for k in range(i, j):
-                        out[k] = " "
-                    i = j
-                    continue
-            i += 1
-        masked_lines.append("".join(out))
-    return masked_lines
-
-
-def _mask_strings_and_comments(line_text: str) -> str:
-    """Replace string literals and comments with equal-length spaces, preserving columns."""
-    return _mask_lines_strings_and_comments([line_text])[0]
-
-
-def _find_definition_name_span_in_masked(masked: str, name: str) -> tuple[int, int] | None:
-    escaped = re.escape(name)
-    keyword_pattern = (
-        rf"\b(?:async\s+def|def|class|function\s*\*?|const|let|var|fn|struct|enum|trait|type|"
-        rf"func(?:\s*\([^)]*\))?|interface|mod|namespace|protocol|actor|val|fun|record)\s+"
-        rf"({escaped})(?![\w$])"
-    )
-    typed_pattern = (
-        rf"(?:^|[;{{}}])\s*(?:(?:public|private|protected|internal|static|final|abstract|"
-        rf"override|virtual|async|inline|extern|export|pub(?:\([^)]*\))?)\s+)*"
-        rf"[A-Za-z_][\w<>\[\],.*&\s]*?\s+({escaped})\s*(?=\(|=|:|;|$)"
-    )
-    assign_pattern = rf"(?:^|[;{{}}])\s*({escaped})\s*(?::[^=;{{}}]+)?=(?!=)"
-    for pattern in (keyword_pattern, typed_pattern, assign_pattern):
-        match = re.search(pattern, masked)
-        if match is not None:
-            return match.span(1)
-    fallback = re.search(rf"(?<![\w$]){escaped}(?![\w$])", masked)
-    return None if fallback is None else fallback.span(0)
-
-
-def find_definition_name_span(line_text: str, name: str) -> tuple[int, int] | None:
-    """Locate the declared identifier *name* on *line_text*, preferring declaration forms."""
-    return _find_definition_name_span_in_masked(_mask_strings_and_comments(line_text), name)
-
-
 def _find_reference_name_span_in_masked(
     masked: str,
     name: str,
@@ -1203,7 +1053,9 @@ def resolve_symbol_location_and_span(
             if cp_span is None and (line_ref_spans or def_spans.get(line_idx)):
                 return fallback, None
     if cp_span is None:
-        masked_line = _mask_lines_strings_and_comments(lines[: line_idx + 1])[line_idx]
+        masked_line = _mask_lines_strings_and_comments(
+            lines[: line_idx + 1], rust=fallback.uri.lower().endswith(".rs")
+        )[line_idx]
         if is_definition:
             cp_span = _find_definition_name_span_in_masked(masked_line, name)
         else:

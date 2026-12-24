@@ -9,7 +9,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from tensor_grep.cli._index_lock import WriteAuthorization, file_identity
-from tensor_grep.cli.incompleteness import disclosed_incomplete
 from tensor_grep.cli.mcp_arg_validation import unsupported_ast_language_message
 from tensor_grep.cli.mcp_artifact_guard import (
     _authorize_artifact_write_path as _authorize_artifact_write_path,
@@ -421,20 +420,6 @@ def _normalize_rewrite_json_payload(payload: object) -> str:
         return _rewrite_error("Rewrite command returned non-object JSON.", code="invalid_output")
     normalized = dict(payload)
     for key, value in _rewrite_envelope().items():
-        normalized.setdefault(key, value)
-    return json.dumps(normalized, indent=2)
-
-
-def _normalize_index_search_json_payload(payload: object, *, pattern: str, path: str) -> str:
-    if not isinstance(payload, dict):
-        return _index_search_error(
-            "Index search command returned non-object JSON.",
-            code="invalid_output",
-            pattern=pattern,
-            path=path,
-        )
-    normalized = dict(payload)
-    for key, value in _index_search_envelope().items():
         normalized.setdefault(key, value)
     return json.dumps(normalized, indent=2)
 
@@ -1403,73 +1388,3 @@ def _execute_rewrite_diff_command(
 
     payload["diff"] = diff_preview
     return json.dumps(payload, indent=2)
-
-
-def _execute_index_search_command(command: list[str], *, pattern: str, path: str) -> str:
-    try:
-        completed = _self._run_rewrite_subprocess(command)
-    except FileNotFoundError as exc:
-        _log_tool_exception("index_search_subprocess", exc)
-        return _index_search_error(
-            "Index search command binary not found.",
-            code="unavailable",
-            pattern=pattern,
-            path=path,
-        )
-    except UnicodeDecodeError as exc:
-        _log_tool_exception("index_search_subprocess_utf8", exc)
-        return _index_search_error(
-            "Index search command returned invalid UTF-8 JSON output.",
-            code="invalid_output",
-            pattern=pattern,
-            path=path,
-        )
-    except OSError as exc:
-        _log_tool_exception("index_search_subprocess", exc)
-        return _index_search_error(
-            f"Failed to execute index search command: {_safe_exception_class_name(exc)}",
-            code="execution_failed",
-            pattern=pattern,
-            path=path,
-        )
-
-    # Task #276 slice C0: an incomplete-but-honest scan exits 2 and says so. Treating that as
-    # `invalid_input` would be the worst outcome on this surface -- a TOTAL loss of results for an
-    # MCP client, on a run that actually found matches. Allow-list only: a bare `== 2` tolerance
-    # would swallow a genuine regex/engine failure too.
-    disclosed_partial = completed.returncode == 2 and disclosed_incomplete(
-        completed.stdout, completed.stderr
-    )
-    if completed.returncode != 0 and not disclosed_partial:
-        return _index_search_error(
-            _extract_rewrite_error_message(
-                completed.stderr or "",
-                f"Index search command failed with exit code {completed.returncode}.",
-                code="invalid_input",
-            ),
-            code="invalid_input",
-            pattern=pattern,
-            path=path,
-        )
-
-    stdout = (completed.stdout or "").strip()
-    if not stdout:
-        return _index_search_error(
-            "Index search command produced no JSON output.",
-            code="invalid_output",
-            pattern=pattern,
-            path=path,
-        )
-
-    try:
-        payload = json.loads(stdout)
-    except json.JSONDecodeError as exc:
-        _log_tool_exception("index_search_subprocess_json", exc)
-        return _index_search_error(
-            "Index search command produced invalid JSON output.",
-            code="invalid_output",
-            pattern=pattern,
-            path=path,
-        )
-
-    return _normalize_index_search_json_payload(payload, pattern=pattern, path=path)

@@ -65,6 +65,51 @@ def test_check_regressions_ignores_tiny_baselines_by_default():
     assert regressions == []
 
 
+@pytest.mark.parametrize(
+    ("rg_seconds", "tg_seconds", "regressed"),
+    [
+        pytest.param(0.111, 0.117, False, id="runner slowed both (PR 1481)"),
+        pytest.param(0.087, 0.117, True, id="only tg slowed"),
+        pytest.param(0.060, 0.117, True, id="rg got faster"),
+        pytest.param(0.111, 0.150, True, id="tg slowed far more than the runner"),
+        pytest.param(0.060, 0.095, False, id="a faster rg never blames tg"),
+    ],
+)
+def test_check_regressions_discounts_a_slowdown_ripgrep_shares(rg_seconds, tg_seconds, regressed):
+    baseline = {"rows": [{"name": "fixed", "rg_time_s": 0.087, "tg_time_s": 0.091}]}
+    current = {"rows": [{"name": "fixed", "rg_time_s": rg_seconds, "tg_time_s": tg_seconds}]}
+
+    messages = check_regressions(baseline, current, 20.0, 0.05)
+
+    assert any("tg_time_s" in message for message in messages) is regressed
+
+
+def test_check_regressions_names_each_scenario_only_the_discount_passed():
+    names = ("excused", "steady")
+    baseline = {"rows": [{"name": n, "rg_time_s": 0.1, "tg_time_s": 0.1} for n in names]}
+    current = {
+        "rows": [
+            {"name": "excused", "rg_time_s": 0.13, "tg_time_s": 0.13},
+            {"name": "steady", "rg_time_s": 0.13, "tg_time_s": 0.1},
+        ]
+    }
+    excused: list[str] = []
+
+    regressions = check_regressions(baseline, current, 20.0, 0.05, excused=excused)
+
+    assert not [message for message in regressions if "tg_time_s" in message]
+    assert len(excused) == 1
+    assert excused[0].startswith("excused: tg_time_s")
+    assert "30.00%" in excused[0]
+
+
+@pytest.mark.parametrize("rows", [[{}], ["bad"]])
+def test_check_regressions_reports_malformed_rows_as_value_errors(rows):
+    payload = {"suite": "run_benchmarks", "rows": rows}
+    with pytest.raises(ValueError, match="rows for run_benchmarks"):
+        check_regressions(payload, payload)
+
+
 def test_count_comparable_regression_metrics_applies_comparison_filters():
     baseline = {
         "suite": "custom",
