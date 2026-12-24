@@ -240,11 +240,6 @@ def _regex_imports_and_symbols(path: Path) -> tuple[list[str], list[dict[str, An
     return imports, _self._dedupe_symbol_records(symbols)
 
 
-def _rust_apostrophe_opens_char_literal(line: str, index: int) -> bool:
-    """Tell ``'x'`` and ``'\\n'`` apart from a lifetime or loop label such as ``'a``."""
-    return line[index + 1 : index + 2] == "\\" or line[index + 2 : index + 3] == "'"
-
-
 def _regex_references_and_calls(
     path: Path, symbol: str
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -302,7 +297,8 @@ def _regex_references_and_calls(
                 break
             # JS/TS (template strings) use '...' strings; in Rust it may be a lifetime.
             if char == "'" and (
-                supports_template_strings or _rust_apostrophe_opens_char_literal(line, index)
+                supports_template_strings
+                or lang_registry.rust_apostrophe_opens_char_literal(line, index)
             ):
                 in_single = True
                 cleaned.append(" ")

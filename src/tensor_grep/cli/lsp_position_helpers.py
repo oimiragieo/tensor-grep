@@ -6,6 +6,8 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
+from tensor_grep.cli.lang_registry import rust_apostrophe_opens_char_literal
+
 SUPPORTED_POSITION_ENCODINGS = frozenset({"utf-16", "utf-8", "utf-32"})
 
 _LSP_EOL_RE = re.compile(r"\r\n|\r|\n")
@@ -128,11 +130,7 @@ def _mask_lines_strings_and_comments(lines: list[str], *, rust: bool = False) ->
                     if cur == ch:
                         break
                 continue
-            # In Rust, ' opens a literal only as 'x' or '\...'; otherwise it is a lifetime or label.
-            # Same rule as the repo_map Rust cleaners.
-            if ch == "'" and (
-                not rust or line_text[i + 1 : i + 2] == "\\" or line_text[i + 2 : i + 3] == "'"
-            ):
+            if ch == "'" and (not rust or rust_apostrophe_opens_char_literal(line_text, i)):
                 j = i + 1
                 closed = False
                 while j < n:
