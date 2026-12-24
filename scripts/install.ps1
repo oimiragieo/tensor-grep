@@ -492,18 +492,40 @@ function Test-TensorGrepLauncher {
 function Test-ManagedTextShim {
     param([Parameter(Mandatory = $true)][string]$Path)
 
-    # Every shim this installer ever wrote names .tensor-grep; a link is never ours.
+    # Ours only when a whole line has a shape some version of this installer wrote; a link never is.
+    $ownLine = '^("[^"]*\\\.tensor-grep\\(\.venv\\Scripts\\tg\.exe|bin\\tg\.cmd)" %\*' +
+        '|"[^"]*\\\.tensor-grep\\\.venv\\Scripts\\python\.exe" -X utf8 "[^"]*\\\.tensor-grep\\bin\\tg-cmd-bridge\.py"' +
+        '|set "?TG_SIDECAR_PYTHON=[^"&]*\\\.tensor-grep\\\.venv\\Scripts\\python\.exe"?' +
+        '|& ("|\(Join-Path \$PSScriptRoot ")[^"]*\\\.tensor-grep\\bin\\tg\.ps1"\)? @args' +
+        '|"[^"]*/\.tensor-grep/(bin/tg"|\.venv/Scripts/python\.exe" -X utf8 -m tensor_grep) "\$@"' +
+        '|    TG_(PYTHON|FRONTDOOR)="[^"]*/\.tensor-grep/(\.venv/Scripts/python\.exe|bin/tg)")$'
     try {
         $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
         if ($item.PSIsContainer -or ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -or ($item.Length -gt 65536)) {
             return $false
         }
-        # A mention in a comment is not ownership.
-        $code = [System.IO.File]::ReadAllText($item.FullName) -replace '(?s)<#.*?#>', '' -replace '(?im)^\s*(#|::|@?rem(\s|$)).*$', ''
-        return $code -match '\.tensor-grep'
+        return [bool]([System.IO.File]::ReadAllText($item.FullName) -split "`r?`n" -match $ownLine)
     } catch {
         return $false
     }
+}
+
+function Resolve-LinkedDirectory {
+    param([Parameter(Mandatory = $true)][string]$Path, [int]$Depth = 0)
+
+    # Follow junctions and directory links in every component, so aliases compare equal.
+    $full = [System.IO.Path]::GetFullPath($Path.Trim('"'))
+    $parent = Split-Path -Parent $full
+    if (!$parent -or $Depth -gt 40) {
+        return $full.TrimEnd('\')
+    }
+    $real = Join-Path (Resolve-LinkedDirectory -Path $parent -Depth ($Depth + 1)) (Split-Path -Leaf $full)
+    $item = Get-Item -LiteralPath $real -Force -ErrorAction SilentlyContinue
+    if ($item -and ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -and $item.Target) {
+        $target = [System.IO.Path]::Combine((Split-Path -Parent $real), [string]@($item.Target)[0])
+        return Resolve-LinkedDirectory -Path $target -Depth ($Depth + 1)
+    }
+    return $real.TrimEnd('\')
 }
 
 function Invoke-BridgeVersionProbe {
@@ -1295,7 +1317,9 @@ exec "`$TG_PYTHON" -X utf8 -m tensor_grep "`$@"
                 } catch {
                     $staleVersion = ""
                 }
-                if (($staleShimItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -or ($staleVersion -and !(Test-TensorGrepLauncher -CandidatePath $staleShimPath -VersionLine $staleVersion))) {
+                if ($staleShimItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                    $skipReasons += "$staleShimPath is a link, so it was not replaced."
+                } elseif ($staleVersion -and !(Test-TensorGrepLauncher -CandidatePath $staleShimPath -VersionLine $staleVersion)) {
                     $skipReasons += "Skipping foreign tg.exe in tensor-grep shim dir: $staleShimPath. Python subprocess tg.exe bridge was not installed because a foreign tg.exe already exists."
                 } elseif (!$staleVersion) {
                     $skipReasons += "$staleShimPath could not be verified as tensor-grep's (--version did not answer)."
@@ -1442,7 +1466,7 @@ exit `$LASTEXITCODE
     $machinePath = [Environment]::GetEnvironmentVariable("Path", "Machine")
     $effectivePathParts = @()
     # A directory reported as left untouched must not be probed or cleaned below.
-    $skippedDirSet = @($skippedShimDirs | ForEach-Object { [System.IO.Path]::GetFullPath($_).TrimEnd('\') })
+    $skippedDirSet = @($skippedShimDirs | ForEach-Object { Resolve-LinkedDirectory -Path $_ })
     foreach ($pathText in @($originalProcessPath, $machinePath, $userPath)) {
         if (!$pathText) {
             continue
@@ -1450,7 +1474,7 @@ exit `$LASTEXITCODE
         foreach ($pathPart in ($pathText -split ';')) {
             $trimmedPathPart = $pathPart.Trim()
             $comparablePathPart = $trimmedPathPart
-            try { $comparablePathPart = [System.IO.Path]::GetFullPath($trimmedPathPart.Trim('"')).TrimEnd('\') } catch {}
+            try { $comparablePathPart = Resolve-LinkedDirectory -Path $trimmedPathPart } catch {}
             if ($trimmedPathPart -and $skippedDirSet -notcontains $comparablePathPart -and $effectivePathParts -notcontains $trimmedPathPart) {
                 $effectivePathParts += $trimmedPathPart
             }

@@ -6,6 +6,7 @@ shell whose home directory is inside ``tmp_path``.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -17,6 +18,9 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 SHELLS = ("pwsh", "powershell")
+# The PowerShell harness is Windows-only: the shim loop joins paths with backslashes, so on
+# Linux it writes files outside tmp_path.
+_IS_WINDOWS = sys.platform == "win32"
 
 
 def _script(name: str) -> str:
@@ -42,6 +46,8 @@ def _env(tmp_path: Path) -> dict[str, str]:
 
 
 def _run_ps(shell_name: str, script_text: str, tmp_path: Path) -> str:
+    if not _IS_WINDOWS:
+        pytest.skip("install.ps1 behaviour is Windows-only")
     shell = shutil.which(shell_name)
     if not shell:
         pytest.skip(f"{shell_name} not installed")
@@ -162,7 +168,7 @@ def test_c20_e01_ps1_foreign_launcher_dir_is_left_untouched(
 def test_c20_e01_ps1_symlinked_launcher_is_never_ours(tmp_path: Path, shell_name: str) -> None:
     # The target carries our marker, so only the reparse-point check can protect it.
     target = tmp_path / "other-tool.cmd"
-    target.write_bytes(b'set "A=.tensor-grep"\r\n')
+    target.write_bytes(b'"C:\\u\\.tensor-grep\\bin\\tg.cmd" %*\r\n')
     link = tmp_path / "bin" / "tg.cmd"
     link.parent.mkdir()
     _symlink_or_skip(link, target)
@@ -170,7 +176,7 @@ def test_c20_e01_ps1_symlinked_launcher_is_never_ours(tmp_path: Path, shell_name
     output = _run_ps_shim_loop(shell_name, tmp_path)
 
     assert link.is_symlink(), output
-    assert target.read_bytes() == b'set "A=.tensor-grep"\r\n'
+    assert target.read_bytes() == b'"C:\\u\\.tensor-grep\\bin\\tg.cmd" %*\r\n'
     _assert_dir_skipped(tmp_path, "tg.cmd", output)
 
 
@@ -270,7 +276,7 @@ def test_c20_e01_sh_upgrade_replaces_each_older_shim_generation(tmp_path: Path, 
     assert [p.name for p in shim.parent.iterdir()] == ["tg"]
 
 
-def _ps_cleanup_tail(tmp_path: Path) -> str:
+def _ps_cleanup_tail(tmp_path: Path, extra_path: str = "other") -> str:
     """The stale-launcher cleanup block, fenced so it can only see paths below ``tmp_path``."""
     cleanup = _block(
         "install.ps1",
@@ -294,18 +300,23 @@ def _ps_cleanup_tail(tmp_path: Path) -> str:
         f"$frontdoorPs1Path = '{tmp_path}\\.tensor-grep\\bin\\tg.ps1'\n"
         f"$frontdoorBashPath = '{tmp_path}\\.tensor-grep\\bin\\tg'\n"
         # A different case and a trailing separator must still match the skipped directory.
-        f"$originalProcessPath = '{tmp_path}\\BIN\\;{tmp_path}\\other'\n"
+        f"$originalProcessPath = '{tmp_path}\\BIN\\;{tmp_path}\\{extra_path};{tmp_path}\\other'\n"
         f"$userPath = '{tmp_path}\\.local\\bin;{tmp_path}\\bin'\n"
     )
     functions = "\n".join(
         _ps_function(name)
-        for name in ("Remove-StalePythonPackageLauncher", "Remove-StalePathLauncher")
+        for name in (
+            "Resolve-LinkedDirectory",
+            "Remove-StalePythonPackageLauncher",
+            "Remove-StalePathLauncher",
+        )
     )
     return f"{functions}\n{stubs}\n{cleanup.replace(call, fence + call)}"
 
 
 ANSWERS_AS_TG = b"@echo off\r\necho tensor-grep 1.0.0\r\n"
-OURS_AS_TG = ANSWERS_AS_TG + b'set "TG_HOME=%USERPROFILE%\\.tensor-grep"\r\n'
+OUR_LINE = b'"C:\\u\\.tensor-grep\\bin\\tg.cmd" %*\r\n'
+OURS_AS_TG = ANSWERS_AS_TG + OUR_LINE
 
 
 @pytest.mark.parametrize("case", ["user-wrapper", "symlink-to-front-door", "foreign-beside-ours"])
@@ -325,7 +336,7 @@ def test_c20_e01_ps1_cleanup_leaves_skipped_dir_alone(
     else:
         (shim_dir / "tg.bat").write_bytes(b"@echo terragrunt %*\r\n")
         (shim_dir / "tg.cmd").write_bytes(OURS_AS_TG)
-        (shim_dir / "tg.ps1").write_bytes(b"'tensor-grep 1.0.0' # x\r\n$h = '.tensor-grep'\r\n")
+        (shim_dir / "tg.ps1").write_bytes(b'& "C:\\u\\.tensor-grep\\bin\\tg.ps1" @args\r\n')
     before = {p.name: p.read_bytes() for p in shim_dir.iterdir()}
     control = tmp_path / "other" / "tg.cmd"
     control.parent.mkdir()
@@ -338,26 +349,10 @@ def test_c20_e01_ps1_cleanup_leaves_skipped_dir_alone(
     assert not control.exists(), output
 
 
-WINDOWS_GENERATIONS = {
-    "cmd-venv-exe": ("tg.cmd", '@echo off\r\n"{install}\\.venv\\Scripts\\tg.exe" %*\r\n'),
-    "cmd-frontdoor": ("tg.cmd", '@echo off\r\nset PYTHONUTF8=1\r\n"{install}\\bin\\tg.cmd" %*\r\n'),
-    "cmd-argv-bridge": (
-        "tg.cmd",
-        "@echo off\r\nset TG_SIDECAR_PYTHON={install}\\.venv\\Scripts\\python.exe\r\n",
-    ),
-    "cmd-relative": ("tg.cmd", 'set "TG_CMD_BRIDGE=%~dp0..\\.tensor-grep\\bin\\x.py"\r\n'),
-    "ps1-frontdoor": ("tg.ps1", '& "{install}\\bin\\tg.ps1" @args\r\nexit $LASTEXITCODE\r\n'),
-    "ps1-relative": (
-        "tg.ps1",
-        '& (Join-Path $PSScriptRoot "..\\.tensor-grep\\bin\\tg.ps1") @args\r\n',
-    ),
-    "bash-direct": ("tg", '#!/usr/bin/env bash\n"/c/u/.tensor-grep/bin/tg" "$@"\n'),
-    "bash-wsl-detect": ("tg", '#!/usr/bin/env bash\n    TG_FRONTDOOR="/c/u/.tensor-grep/bin/tg"\n'),
-    "bash-frontdoor-copy": (
-        "tg",
-        '#!/usr/bin/env bash\n    TG_NATIVE="/c/u/.tensor-grep/bin/tg.exe"\n',
-    ),
-}
+# Every distinct shim body in the history of install.ps1, rendered from that history.
+WINDOWS_GENERATIONS = json.loads(
+    (Path(__file__).parent / "fixtures" / "c20_e_windows_shims.json").read_text(encoding="utf-8")
+)
 
 
 @pytest.mark.parametrize("generation", list(WINDOWS_GENERATIONS))
@@ -365,16 +360,22 @@ WINDOWS_GENERATIONS = {
 def test_c20_e01_ps1_replaces_every_shim_generation(
     tmp_path: Path, shell_name: str, generation: str
 ) -> None:
+    assert len(WINDOWS_GENERATIONS) == 17
     name, template = WINDOWS_GENERATIONS[generation]
     old = tmp_path / "bin" / name
     old.parent.mkdir()
-    body = template.replace("{install}", f"{tmp_path}\\.tensor-grep").encode()
+    body = (
+        template.replace("{home}", str(tmp_path))
+        .replace("{msys}", tmp_path.as_posix())
+        .replace("{wsl}", tmp_path.as_posix())
+    ).encode()
     old.write_bytes(body)
 
     output = _run_ps_shim_loop(shell_name, tmp_path)
 
     assert "Leaving" not in output, output
-    assert old.read_bytes() != body
+    # The loop reached the writes; the newest bodies are byte-identical to what it writes.
+    assert b"TG_CMD_BRIDGE" in (tmp_path / "bin" / "tg.cmd").read_bytes()
 
 
 @pytest.mark.parametrize(
@@ -387,9 +388,35 @@ def test_c20_e01_ps1_replaces_every_shim_generation(
         ("tg.ps1", b"# not .tensor-grep\r\n<#\r\n .tensor-grep\r\n#>\r\nterragrunt @args\r\n"),
         ("tg", b"#!/bin/sh\n  # not .tensor-grep\nexec terragrunt\n"),
         ("tg.cmd", b"rem .tensor-grep\r\n" + b"x" * 8),
-        ("tg.cmd", b'set "A=.tensor-grep"\r\n' + b"x" * 65536),
+        ("tg.cmd", b'@"%USERPROFILE%\\.tensor-grep\\bin\\tg.exe" --hidden %*\r\n'),
+        ("tg.cmd", b'"C:\\u\\.tensor-grep\\bin\\tg.cmd" --hidden %*\r\n'),
+        ("tg.cmd", b"terragrunt %* & rem not .tensor-grep\r\n"),
+        ("tg.ps1", b"terragrunt @args # not .tensor-grep\r\n"),
+        ("tg.ps1", b"$note = 'see .tensor-grep'\r\nterragrunt @args\r\n"),
+        ("tg.ps1", b"$note = @'\r\nsee ~\\.tensor-grep\r\n'@\r\nterragrunt @args\r\n"),
+        ("tg.cmd", b"@ rem .tensor-grep\r\nterragrunt %*\r\n"),
+        ("tg.cmd", b"rem;.tensor-grep\r\nterragrunt %*\r\n"),
+        ("tg.cmd", b": label .tensor-grep\r\nterragrunt %*\r\n"),
+        ("tg", b'#!/bin/sh\n"/c/u/.tensor-grep/bin/tg" --hidden "$@"\n'),
+        ("tg.cmd", b'"C:\\u\\.tensor-grep\\bin\\tg.cmd" %*\r\n' + b"x" * 65536),
     ],
-    ids=["cmd-comment", "ps1-comment", "bash-comment", "rem-first-line", "over-64KiB"],
+    ids=[
+        "cmd-comment",
+        "ps1-comment",
+        "bash-comment",
+        "rem-first-line",
+        "extra-flags-at",
+        "extra-flags",
+        "cmd-trailing-comment",
+        "ps1-trailing-comment",
+        "ps1-string",
+        "ps1-here-string",
+        "at-space-rem",
+        "rem-semicolon",
+        "label",
+        "bash-extra-flags",
+        "over-64KiB",
+    ],
 )
 @pytest.mark.parametrize("shell_name", SHELLS)
 def test_c20_e01_ps1_mention_or_oversize_is_not_ownership(
@@ -423,7 +450,9 @@ def _fake_exe(path: Path, version_line: str) -> Path:
     """Compile a tiny exe that answers ``--version`` with ``version_line``."""
     csc = Path(os.environ.get("WINDIR", "")) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
     if not csc.is_file():
-        pytest.skip("csc.exe not available")
+        if not _IS_WINDOWS:
+            pytest.skip("csc.exe is Windows-only")
+        pytest.fail(f"csc.exe not found at {csc}; the tg.exe guards would go untested")
     path.parent.mkdir(parents=True, exist_ok=True)
     source = path.with_suffix(".cs")
     source.write_text(
@@ -462,6 +491,8 @@ def test_c20_e01_ps1_symlinked_tg_exe_is_never_ours(tmp_path: Path, shell_name: 
     output = _run_ps_shim_loop(shell_name, tmp_path)
 
     assert link.is_symlink(), output
+    flat = "".join(output.split())
+    assert "isalink,soitwasnotreplaced" in flat and "foreigntg.exe" not in flat, output
     _assert_dir_skipped(tmp_path, "tg.exe", output)
 
 
@@ -500,3 +531,64 @@ def test_c20_e01_sh_fifo_is_skipped_without_blocking(tmp_path: Path) -> None:
 
     assert proc.returncode == 0, proc.stderr
     assert "WARNING" in proc.stderr, proc.stderr
+
+
+def test_c20_e01_ps1_harness_skips_off_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sys.modules[__name__], "_IS_WINDOWS", False, raising=False)
+    with pytest.raises(pytest.skip.Exception):
+        _run_ps("pwsh", "", tmp_path)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="csc.exe is Windows-only")
+def test_c20_e01_missing_csc_fails_on_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("WINDIR", str(tmp_path))
+    try:
+        _fake_exe(tmp_path / "tg.exe", "x")
+    except BaseException as exc:  # pytest.skip and pytest.fail are not Exception subclasses
+        assert isinstance(exc, pytest.fail.Exception), repr(exc)
+    else:
+        pytest.fail("a missing csc.exe was accepted")
+
+
+def test_c20_e01_sh_upgrade_works_with_a_grep_without_gnu_options(tmp_path: Path) -> None:
+    shim = tmp_path / "bin" / "tg"
+    shim.parent.mkdir()
+    shim.write_text(f'#!/bin/sh\n"{tmp_path.as_posix()}/.tensor-grep/bin/tg" "$@"\n', newline="\n")
+    # busybox grep rejects -D with exit 2.
+    prelude = 'grep() { case "$1" in -D) return 2 ;; esac; command grep "$@"; }\n'
+
+    proc = _run_sh_shim_loop(tmp_path, prelude)
+
+    assert proc.returncode == 0, proc.stderr
+    assert shim.read_bytes() == FRONTDOOR, proc.stderr
+
+
+@pytest.mark.parametrize("layout", ["junction-on-path", "shim-dir-is-junction"])
+@pytest.mark.parametrize("shell_name", SHELLS)
+def test_c20_e01_ps1_cleanup_sees_through_junctions(
+    tmp_path: Path, shell_name: str, layout: str
+) -> None:
+    if not _IS_WINDOWS:
+        pytest.skip("junctions are Windows-only")
+    shim_dir = tmp_path / "bin"
+    if layout == "junction-on-path":
+        link, target, extra = tmp_path / "alias", shim_dir, "alias"
+    else:
+        link, target, extra = shim_dir, tmp_path / "realbin", "realbin"
+    target.mkdir()
+    subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        check=True,
+        timeout=30,
+    )
+    (shim_dir / "tg.cmd").write_bytes(ANSWERS_AS_TG)
+
+    output = _run_ps_shim_loop(shell_name, tmp_path, tail=_ps_cleanup_tail(tmp_path, extra))
+
+    assert (shim_dir / "tg.cmd").read_bytes() == ANSWERS_AS_TG, output
