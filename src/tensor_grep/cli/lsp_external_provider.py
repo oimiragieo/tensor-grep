@@ -13,6 +13,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, cast
 
+from tensor_grep.cli import lsp_probe_budget as _probe
 from tensor_grep.cli import lsp_session as _lsp_session
 from tensor_grep.cli.lsp_probe_budget import ProbeBudget, client_lock, remaining_seconds
 from tensor_grep.cli.lsp_proof_fields import (
@@ -231,7 +232,7 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
                 _DEFAULT_LSP_PROVIDER_OPEN_DOCUMENT_MAX_ENTRIES,
             )
             if max_open_documents is None
-            else max(1, int(max_open_documents))
+            else _probe.positive_int(max_open_documents, "max_open_documents")
         )
         self._debug_trace_enabled = False
         self._debug_trace_started_monotonic = time.monotonic()
@@ -257,7 +258,9 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
                 initialize_timeout_seconds, "initialize_timeout_seconds"
             )
         )
-        self.retry_cooldown_seconds = retry_cooldown_seconds
+        self.retry_cooldown_seconds = _probe.non_negative_seconds(
+            retry_cooldown_seconds, "retry_cooldown_seconds"
+        )
         # When set (doctor probe under a deadline), stop() uses this slice instead of the
         # default bound -- including the stop() that start() runs after a failed initialize.
         self.stop_grace_seconds: float | None = None
