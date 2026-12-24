@@ -577,12 +577,16 @@ jobs:
         # comment for why this indirection exists (a job-level `if: matrix.os == ...` is invalid).
         os: ${{ fromJson(needs.ci-cost-os-gate.outputs.test_os) }}
         python-version: ${{ fromJSON(github.event.schedule == '0 6 1 * *' && '["3.11","3.12","3.13","3.14"]' || '["3.11","3.12"]') }}
-        shard: [1, 2]
+        shard: [1, 2, 3]
         exclude:
           - os: ubuntu-latest
             shard: 2
+          - os: ubuntu-latest
+            shard: 3
           - os: macos-latest
             shard: 2
+          - os: macos-latest
+            shard: 3
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
       
@@ -686,6 +690,7 @@ jobs:
         # Override the local fail-fast default so one matrix run reports all regressions.
         env:
           TG_WINDOWS_SHARD: ${{ matrix.os == 'windows-latest' && matrix.shard || '' }}
+          TG_WINDOWS_SHARD_COUNT: ${{ matrix.os == 'windows-latest' && '3' || '' }}
         run: >-
           uv run pytest tests -v --tb=short -m "not eval" --maxfail=0 --durations=30 --durations-min=1
           --junitxml=pytest-timings.xml -o junit_family=xunit1

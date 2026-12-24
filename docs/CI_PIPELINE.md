@@ -272,7 +272,7 @@ be required on main. Main pushes run the same audit before release preparation.
 
 The stable matrix tests Linux and Windows. Scheduled runs add macOS and advisory Rust nightly
 on Linux and Windows. Monthly runs also test Python 3.13 and 3.14. Windows splits whole modules
-between two deterministic shards balanced on `tests/windows_shard_durations.json`; an unlisted
+between three deterministic shards balanced on `tests/windows_shard_durations.json`; an unlisted
 module still runs. Refresh that file from a green run with
 `gh run download <run-id> -p "pytest-timings-windows-*" -D <dir>` and then
 `python scripts/refresh_shard_durations.py <dir>`. Linux Python 3.12 reports branch coverage and runs the log typicality

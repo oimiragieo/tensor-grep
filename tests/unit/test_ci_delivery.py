@@ -115,48 +115,69 @@ def test_shard_durations_refresh_reads_junit_and_logs(tmp_path, monkeypatch):
     assert merge([xml, log]) == {"tests/a.py": 7.0}
 
 
-def test_windows_shards_balance_recorded_durations(monkeypatch, tmp_path):
-    from types import SimpleNamespace
-
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2]))
-    from tests import conftest
-
-    durations = tmp_path / "durations.json"
-    durations.write_text('{"tests/slow.py": 100, "tests/b.py": 50, "tests/c.py": 50}', "utf-8")
-    monkeypatch.setattr(conftest, "SHARD_DURATIONS", durations)
-    groups = []
-    for shard in ("1", "2"):
-        monkeypatch.setenv("TG_WINDOWS_SHARD", shard)
-        items = [
-            SimpleNamespace(nodeid=f"tests/{n}.py::t", keywords={}) for n in ("b", "c", "slow")
-        ]
-        config = SimpleNamespace(
-            _gpu_available=True, hook=SimpleNamespace(pytest_deselected=lambda items: None)
-        )
-        conftest.pytest_collection_modifyitems(config, items)
-        groups.append([item.nodeid for item in items])
-    assert groups == [["tests/slow.py::t"], ["tests/b.py::t", "tests/c.py::t"]]
-
-
-def test_windows_shards_partition_modules_once(monkeypatch):
+def _shard(monkeypatch, nodeids, index, count):
     from types import SimpleNamespace
 
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2]))
     from tests.conftest import pytest_collection_modifyitems
 
+    for name, value in (("TG_WINDOWS_SHARD", index), ("TG_WINDOWS_SHARD_COUNT", count)):
+        monkeypatch.setenv(name, value)
+    items = [SimpleNamespace(nodeid=nodeid, keywords={}) for nodeid in nodeids]
+    config = SimpleNamespace(
+        _gpu_available=True, hook=SimpleNamespace(pytest_deselected=lambda items: None)
+    )
+    pytest_collection_modifyitems(config, items)
+    return [item.nodeid for item in items]
+
+
+def test_windows_shards_balance_recorded_durations(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2]))
+    from tests import conftest
+
+    durations = tmp_path / "durations.json"
+    durations.write_text(
+        '{"tests/slow.py": 100, "tests/b.py": 60, "tests/c.py": 30, "tests/d.py": 30}', "utf-8"
+    )
+    monkeypatch.setattr(conftest, "SHARD_DURATIONS", durations)
+    names = [f"tests/{name}.py::t" for name in ("b", "c", "d", "slow")]
+    assert [_shard(monkeypatch, names, index, "3") for index in ("1", "2", "3")] == [
+        ["tests/slow.py::t"],
+        ["tests/b.py::t"],
+        ["tests/c.py::t", "tests/d.py::t"],
+    ]
+
+
+def test_windows_shards_partition_modules_once(monkeypatch):
+    # None of these modules is in the durations file, plus one that is.
     names = [f"tests/test_{i}.py::test_{j}" for i in range(20) for j in range(2)]
-    groups = []
-    for shard in ("1", "2"):
-        monkeypatch.setenv("TG_WINDOWS_SHARD", shard)
-        items = [SimpleNamespace(nodeid=n, keywords={}) for n in names]
-        config = SimpleNamespace(
-            _gpu_available=True, hook=SimpleNamespace(pytest_deselected=lambda items: None)
-        )
-        pytest_collection_modifyitems(config, items)
-        groups.append({item.nodeid for item in items})
-    assert all(groups) and not groups[0].intersection(groups[1])
-    assert groups[0] | groups[1] == set(names)
-    assert not {n.split("::")[0] for n in groups[0]} & {n.split("::")[0] for n in groups[1]}
+    names.append("tests/unit/test_diff_impact_tier_pins.py::test_listed")
+    groups = [_shard(monkeypatch, names, index, "3") for index in ("1", "2", "3")]
+    assert all(groups)
+    assert sorted(name for group in groups for name in group) == sorted(names)
+    modules = [{name.split("::")[0] for name in group} for group in groups]
+    assert sum(map(len, modules)) == len(set().union(*modules))
+
+
+@pytest.mark.parametrize(
+    "index,count",
+    [("0", "3"), ("4", "3"), ("x", "3"), ("", "3"), ("1", ""), ("1", "0"), ("1", "x")],
+)
+def test_windows_shard_bad_index_or_count_fails(monkeypatch, index, count):
+    with pytest.raises(pytest.UsageError):
+        _shard(monkeypatch, ["tests/a.py::t"], index, count)
+
+
+def test_windows_shard_matrix_matches_shard_count():
+    # A count above the matrix would leave a shard's tests unrun while every job passed.
+    job = JOBS["test-python"]
+    env = next(step for step in job["steps"] if step.get("name") == "Run Pytest")["env"]
+    count = len(job["strategy"]["matrix"]["shard"])
+    assert job["strategy"]["matrix"]["shard"] == list(range(1, count + 1))
+    assert f"&& '{count}' ||" in env["TG_WINDOWS_SHARD_COUNT"]
+    excluded = job["strategy"]["matrix"]["exclude"]
+    assert not [entry for entry in excluded if entry["os"] == "windows-latest"]
+    assert "test-python" in JOBS["ci-required"]["needs"]
 
 
 @pytest.mark.parametrize(
