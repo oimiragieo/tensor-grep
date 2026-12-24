@@ -1,7 +1,6 @@
+use crate::trusted_program::{activated_program, resolve_program};
 use std::env;
 use std::path::{Path, PathBuf};
-
-const MAX_ANCESTOR_DEPTH: usize = 4;
 
 pub fn resolve_explicit_file_override(env_var: &str) -> Option<PathBuf> {
     let path = env::var_os(env_var)?;
@@ -18,131 +17,107 @@ pub fn resolve_explicit_file_override(env_var: &str) -> Option<PathBuf> {
     None
 }
 
-pub(crate) fn resolve_existing_relative_to_exe(
-    exe_path: &Path,
-    relative_candidates: &[&[&str]],
-) -> Option<PathBuf> {
-    let exe_dir = exe_path.parent()?;
+/// `<root>` when `exe` is `<root>/rust_core/target/<profile>/tg`: a build made in this checkout.
+pub(crate) fn developer_root(exe: &Path) -> Option<&Path> {
+    let mut up = exe.ancestors().skip(2);
+    let (target, rust_core, root) = (up.next()?, up.next()?, up.next()?);
+    (target.file_name()? == "target" && rust_core.file_name()? == "rust_core").then_some(root)
+}
 
-    for base in exe_dir.ancestors().take(MAX_ANCESTOR_DEPTH + 1) {
-        for relative_candidate in relative_candidates {
-            let candidate = relative_candidate
-                .iter()
-                .fold(base.to_path_buf(), |path, segment| path.join(segment));
-
-            if candidate.is_file() {
-                return Some(candidate);
-            }
+/// The interpreter of the environment `tg` is installed in: beside it, or where one of the
+/// shipped layouts puts it. Never anything found by walking further up.
+pub(crate) fn installed_python(exe: &Path) -> Option<PathBuf> {
+    let (scripts, name) = if cfg!(windows) {
+        ("Scripts", "python.exe")
+    } else {
+        ("bin", "python")
+    };
+    let venv = |root: &Path| root.join(".venv").join(scripts).join(name);
+    let named = |dir: &Path, expected: &str| {
+        dir.file_name()
+            .is_some_and(|found| found.eq_ignore_ascii_case(expected))
+    };
+    let exe_dir = exe.parent()?;
+    let mut candidates = vec![exe_dir.join(name)];
+    if let Some(parent) = exe_dir.parent() {
+        // The managed install.
+        if named(exe_dir, "bin") && named(parent, ".tensor-grep") {
+            candidates.push(venv(parent));
+        }
+        // A Windows pip install outside a virtual environment.
+        if cfg!(windows) && named(exe_dir, "Scripts") {
+            candidates.push(parent.join(name));
         }
     }
+    candidates.extend(developer_root(exe).map(venv));
+    candidates.into_iter().find(|candidate| candidate.is_file())
+}
 
-    None
+/// `python` from the activated environment, else from `PATH`, never one the current or a searched
+/// directory supplies. Arguments that name a directory count as searched; text shaped like a share
+/// path is never looked at.
+pub(crate) fn python_on_path(args: &[String]) -> Result<PathBuf, Option<String>> {
+    let searched: Vec<&Path> = std::iter::once(".")
+        .chain(args.iter().map(String::as_str).filter(|argument| {
+            !argument.starts_with('-')
+                && !matches!(argument.as_bytes(), [b'\\' | b'/', b'\\' | b'/', ..])
+        }))
+        .map(Path::new)
+        .filter(|path| path.is_dir())
+        .collect();
+    let name = if cfg!(windows) {
+        "python.exe"
+    } else {
+        "python"
+    };
+    match activated_program(&[name]) {
+        Some(activated) => Ok(activated),
+        None => resolve_program(&[name], &searched),
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_existing_relative_to_exe;
+    use super::{developer_root, installed_python};
     use std::fs;
-    use tempfile::tempdir;
+    use std::path::{Path, PathBuf};
 
-    #[test]
-    fn resolves_existing_files_relative_to_current_exe_and_ancestors() {
-        let dir = tempdir().unwrap();
-        let install_dir = dir.path().join("install");
-        let exe_dir = install_dir.join("bin");
-        let exe_path = exe_dir.join(if cfg!(windows) { "tg.exe" } else { "tg" });
-        let python_path = install_dir
-            .join(".venv")
-            .join(if cfg!(windows) { "Scripts" } else { "bin" })
-            .join(if cfg!(windows) {
-                "python.exe"
-            } else {
-                "python"
-            });
-
-        fs::create_dir_all(exe_dir).unwrap();
-        fs::create_dir_all(python_path.parent().unwrap()).unwrap();
-        fs::write(&exe_path, b"binary").unwrap();
-        fs::write(&python_path, b"python").unwrap();
-
-        let resolved = resolve_existing_relative_to_exe(
-            &exe_path,
-            &[
-                &[if cfg!(windows) {
-                    "python.exe"
-                } else {
-                    "python"
-                }],
-                &[
-                    ".venv",
-                    if cfg!(windows) { "Scripts" } else { "bin" },
-                    if cfg!(windows) {
-                        "python.exe"
-                    } else {
-                        "python"
-                    },
-                ],
-            ],
-        );
-
-        assert_eq!(resolved.as_deref(), Some(python_path.as_path()));
+    fn file(path: PathBuf) -> PathBuf {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"x").unwrap();
+        path
     }
 
     #[test]
-    fn returns_none_when_no_candidates_exist() {
-        let dir = tempdir().unwrap();
-        let exe_dir = dir.path().join("bin");
-        let exe_path = exe_dir.join(if cfg!(windows) { "tg.exe" } else { "tg" });
-
-        fs::create_dir_all(&exe_dir).unwrap();
-        fs::write(&exe_path, b"binary").unwrap();
-
-        let resolved = resolve_existing_relative_to_exe(
-            &exe_path,
-            &[&[if cfg!(windows) {
-                "python.exe"
-            } else {
-                "python"
-            }]],
-        );
-
-        assert!(resolved.is_none());
-    }
-
-    #[test]
-    fn does_not_walk_more_than_four_ancestor_levels() {
-        let dir = tempdir().unwrap();
-        let exe_dir = dir
-            .path()
-            .join("level0")
-            .join("level1")
-            .join("level2")
-            .join("level3")
-            .join("level4")
-            .join("bin");
-        let exe_path = exe_dir.join(if cfg!(windows) { "tg.exe" } else { "tg" });
-        let out_of_bounds_python = dir.path().join(if cfg!(windows) {
-            "python.exe"
+    fn only_the_named_layouts_are_looked_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (scripts, name) = if cfg!(windows) {
+            ("Scripts", "python.exe")
         } else {
-            "python"
-        });
+            ("bin", "python")
+        };
+        let venv = file(root.join(".venv").join(scripts).join(name));
+        file(root.join(name));
+        for elsewhere in ["bin/tg", "a/b/tg", "rust_core/target/tg", ".venv/x/tg"] {
+            assert_eq!(installed_python(&root.join(elsewhere)), None, "{elsewhere}");
+        }
+        let built = root.join("rust_core/target/release/tg");
+        assert_eq!(installed_python(&built), Some(venv));
 
-        fs::create_dir_all(&exe_dir).unwrap();
-        fs::write(&exe_path, b"binary").unwrap();
-        fs::write(&out_of_bounds_python, b"python").unwrap();
+        let managed = root.join(".tensor-grep");
+        let python = file(managed.join(".venv").join(scripts).join(name));
+        assert_eq!(installed_python(&managed.join("bin/tg")), Some(python));
 
-        let resolved = resolve_existing_relative_to_exe(
-            &exe_path,
-            &[&[if cfg!(windows) {
-                "python.exe"
-            } else {
-                "python"
-            }]],
-        );
+        let pip = file(root.join("Python3").join(name));
+        let found = installed_python(&root.join("Python3/Scripts/tg.exe"));
+        assert_eq!(found, cfg!(windows).then_some(pip));
+    }
 
-        assert!(
-            resolved.is_none(),
-            "expected no candidate beyond the four-level ancestor search window, got {resolved:?}"
-        );
+    #[test]
+    fn a_developer_build_is_rust_core_target_profile() {
+        let exe = Path::new("/w/rust_core/target/debug/tg");
+        assert_eq!(developer_root(exe), Some(Path::new("/w")));
+        assert_eq!(developer_root(Path::new("/w/target/debug/tg")), None);
     }
 }
