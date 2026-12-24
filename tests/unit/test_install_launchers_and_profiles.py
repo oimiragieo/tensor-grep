@@ -1119,7 +1119,7 @@ def test_c6_02_install_sh_render_updated_preserves_compound_commands_and_comment
                 (
                     'set -euo pipefail; shopt -s expand_aliases; PATH="/usr/bin:/bin"; x=old; '
                     'source "$1"; printf "EDITOR=%s\\n" "${EDITOR:-}"; '
-                    'printf "ALIAS_VAL=%s\\n" "${BASH_ALIASES[tg]:-}"; eval tg'
+                    'a=$(alias tg); eval "a=${a#*=}"; printf "ALIAS_VAL=%s\\n" "$a"; eval tg'
                 ),
                 "_",
                 rc_file.as_posix(),
@@ -1206,7 +1206,8 @@ def test_c6_02_install_sh_render_updated_mixed_simple_before_compound_alias(
             "-c",
             (
                 'set -euo pipefail; shopt -s expand_aliases; PATH="/usr/bin:/bin"; '
-                'source "$1"; printf "FINAL_ALIAS=%s\\n" "${BASH_ALIASES[tg]:-}"; eval tg'
+                'source "$1"; a=$(alias tg); eval "a=${a#*=}"; '
+                'printf "FINAL_ALIAS=%s\\n" "$a"; eval tg'
             ),
             "_",
             rc_file.as_posix(),

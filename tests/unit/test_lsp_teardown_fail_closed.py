@@ -494,6 +494,8 @@ def test_oversized_initialize_write_to_an_unread_stdin_is_bounded_by_the_watchdo
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="deep non-ASCII workspace repro is POSIX CI")
+# A macOS path holds at most 1024 bytes, so its URI (about 3 KB) cannot fill the pipe.
+@pytest.mark.skipif(sys.platform == "darwin", reason="macOS paths are too short for this case")
 def test_percent_encoded_workspace_uri_larger_than_the_pipe_buffer_is_bounded(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

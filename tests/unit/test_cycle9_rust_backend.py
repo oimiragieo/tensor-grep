@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import sys
 from pathlib import Path
@@ -412,8 +413,13 @@ def test_c9_09_non_utf8_directory_paths_remain_distinct(tmp_path: Path) -> None:
         os.fsencode(tmp_path) + b"/name-\xfe.txt",
     }
     for path in file_paths:
-        with open(path, "wb") as handle:
-            handle.write(b"needle\nneedle\n")
+        try:
+            with open(path, "wb") as handle:
+                handle.write(b"needle\nneedle\n")
+        except OSError as exc:
+            if exc.errno != errno.EILSEQ:
+                raise
+            pytest.skip("this filesystem (APFS) refuses non-UTF-8 names")
     expected = {os.fsdecode(path) for path in file_paths}
 
     native = rb.NativeRustBackend()

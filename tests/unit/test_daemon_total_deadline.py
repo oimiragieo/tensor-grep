@@ -181,7 +181,11 @@ def test_deadline_starts_before_worker_thread_setup(
         assert worker_started.wait(1)
         assert not release_worker.wait(timeout + 0.1)
         release_worker.set()
-        assert client.recv(1) == b""
+        try:
+            reply = client.recv(1)
+        except ConnectionResetError:
+            reply = b""  # closed with the request unread: macOS reports the reset, not the FIN
+        assert reply == b""
     finally:
         release_worker.set()
         client.close()

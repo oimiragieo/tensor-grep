@@ -771,7 +771,8 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    // APFS refuses non-UTF-8 file names, so the case cannot exist on macOS.
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn python_directory_paths_preserve_non_utf8_file_identity() {
         use super::RustBackend;
