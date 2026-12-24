@@ -44,6 +44,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      pull-requests: read
+      checks: read
     outputs:
       code: ${{ steps.code.outputs.code }}
       docs: ${{ steps.code.outputs.docs }}
@@ -54,10 +56,11 @@ jobs:
         with:
           fetch-depth: 0
       - id: code
-        timeout-minutes: 3
+        timeout-minutes: 5
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.after }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           python -c 'import yaml' 2>/dev/null || timeout 45 python -m pip install --quiet pyyaml==6.0.3 || echo "Use conservative benchmark scope"
           python scripts/ci_scope.py >> "$GITHUB_OUTPUT"
@@ -565,7 +568,7 @@ jobs:
     # The Windows lane reached the 60-minute job limit as the suite grew past 15,200 tests,
     # and the Linux Python 3.12 coverage + eval lane reached the 45-minute limit as the suite
     # grew past 16,000 tests (run 49363235147 hit 45m00s on tests/eval). Keep bounded headroom
-    # for Windows and the Python 3.12 coverage+eval lane; Python 3.11 retains 45m.
+    # for Windows and the Python 3.12 coverage lane; Python 3.11 runs the eval gate within 45m.
     timeout-minutes: ${{ matrix.os == 'windows-latest' && 90 || (matrix.python-version == '3.12' && 75 || 45) }}
     permissions:
       contents: read
@@ -735,7 +738,7 @@ jobs:
       # continue-on-error: a non-gating accuracy gate is decorative. Single matrix leg:
       # ~2m20s of real `tg prepare` subprocess calls, and ranking is platform-independent.
       - name: Agent-accuracy eval gate (tests/eval)
-        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11'
         run: uv run pytest tests/eval -v --tb=short -m eval
 
   test-rust-core:

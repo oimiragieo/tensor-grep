@@ -94,7 +94,7 @@ Benchmark behavior:
 
 - Pull requests benchmark the candidate checkout and the PR base revision in the same runner job; the explicit base-vs-head comparison is the blocking regression gate.
 - Benchmark-eligible pushes to `main` benchmark the current checkout and `${{ github.event.before }}` in the same runner job; that explicit comparison is the blocking regression gate before semantic-release.
-- In `ci.yml`, `benchmark-regression` times each `run_benchmarks.py` scenario as the minimum of five runs for both revisions (`TENSOR_GREP_BENCH_SAMPLES`, `TENSOR_GREP_BENCH_STATISTIC`); unset, the script reports the median of three.
+- In `ci.yml`, `benchmark-regression` times each `run_benchmarks.py` scenario as the minimum of five runs for both revisions (`TENSOR_GREP_BENCH_SAMPLES`, `TENSOR_GREP_BENCH_STATISTIC`); unset, the script reports the median of three. The gate discounts a slowdown that ripgrep, timed beside `tg` in each scenario, shares, and lists each scenario only that discount passed.
 - Scheduled runs keep accepted-baseline drift reporting and summary generation, but do not block on a synthetic base-vs-head comparison.
 - Accepted baseline JSONs remain the public benchmark truth surface, but drift against them is reported separately from the release-blocking same-runner comparison.
 
@@ -270,6 +270,11 @@ contributor skill changes retain governance and formatting checks. npm changes r
 launcher suite. Missing history, empty comparisons and unknown paths require product checks.
 The required CI verdict rejects unexpected skips. Separate PR dependency audits must also
 be required on main. Main pushes run the same audit before release preparation.
+
+A main push skips the code and benchmark jobs when the pull request it lands already passed
+`ci-required` on the identical Git tree with main included (`tested_pull` in `scripts/ci_scope.py`).
+Pushes that can publish always run everything: a merged `automation/release` PR, any push while
+the current version has no tag, and a rerun of the push that tagged it. So does a push for which any of this cannot be confirmed.
 
 The stable matrix tests Linux and Windows. Scheduled runs add macOS and advisory Rust nightly
 on Linux and Windows. Monthly runs also test Python 3.13 and 3.14. Windows splits whole modules
