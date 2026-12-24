@@ -297,6 +297,31 @@ Raise it only after consistent results. The default of zero collects the baselin
    the exact file inventory and hashes before GitHub publication. Final checks repeat
    public verification and run the installed package outside the repository.
 
+If a release PR merged but its run stopped before creating the tag, the version is stranded. The
+next main push that runs `test-python`, `test-rust-core` and `native-build-smoke` successfully tags
+its own commit as that version and publishes it. Docs-only and npm-only pushes skip those jobs, so
+they leave the version stranded. Recovery also requires that semantic-release still computes the
+same version, a merged `automation/release` PR introduced it, the tag is absent on `origin`, and
+PyPI does not have the version. A later `feat` or breaking change computes a higher version and
+prepares a new release PR instead.
+
+If the run stopped after pushing the tag, rerun that run. **Re-run failed jobs** is preferred. A full
+rerun of a recovery run also resumes while PyPI has no files for the version. Once anything is
+uploaded it is refused, because it would rebuild the files. The release PR's own run has no such
+check: never fully rerun it after an upload, use **Re-run failed jobs**. Later pushes do not resume
+either run.
+
+A refused recovery fails every main push that runs the code tests until cleared:
+
+- No merged release PR: revert the version change in a PR. That run fails once on the version
+  check, and the next push prepares a new release PR.
+- PyPI already has the version and the tag is missing: push `vX.Y.Z` on the commit that was
+  published, then use **Re-run failed jobs** on the original run.
+- A full rerun of a recovery run is refused after an upload: that run's failed job is now the
+  release job, so rerunning cannot finish it. Verify the uploaded files, then publish the draft
+  GitHub release by hand, or ship the next version.
+- PyPI or the GitHub API did not answer: rerun the job.
+
 For an interrupted publication, pause merges and rerun failed jobs on the same SHA with
 the original artifacts. Never replace a public tag or overwrite a conflicting PyPI file.
 A mismatched hash needs investigation and a corrective release. Recheck the final gate and

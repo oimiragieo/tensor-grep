@@ -1652,15 +1652,13 @@ jobs:
             const merged = data.some(pr => pr.merged_at && pr.merge_commit_sha === context.sha &&
               pr.head.repo?.full_name === process.env.GITHUB_REPOSITORY &&
               pr.head.ref === "automation/release" && pr.base.ref === "main")
-            if (merged) {
-              const versions = require('child_process').execFileSync('git', ['tag', '--points-at', context.sha], {encoding: 'utf8'})
-              for (const tag of versions.trim().split(/\s+/).filter(t => /^v[0-9]+[.][0-9]+[.][0-9]+$/.test(t))) {
-                try {
-                  const release = await github.rest.repos.getReleaseByTag({...context.repo, tag})
-                  if (!release.data.draft) throw Error("Already public. Rerun only failed verification jobs.")
-                } catch (error) {
-                  if (error.status !== 404) throw error
-                }
+            const versions = require('child_process').execFileSync('git', ['tag', '--points-at', context.sha], {encoding: 'utf8'})
+            for (const tag of versions.trim().split(/\s+/).filter(t => /^v[0-9]+[.][0-9]+[.][0-9]+$/.test(t))) {
+              try {
+                const release = await github.rest.repos.getReleaseByTag({...context.repo, tag})
+                if (!release.data.draft) throw Error("Already public. Rerun only failed verification jobs.")
+              } catch (error) {
+                if (error.status !== 404) throw error
               }
             }
             return merged
@@ -1669,6 +1667,8 @@ jobs:
         id: release
         env:
           RELEASE_PR: ${{ steps.origin.outputs.result }}
+          GH_TOKEN: ${{ github.token }}
+          CODE_TESTED: ${{ needs.test-python.result == 'success' && needs.test-rust-core.result == 'success' && needs.native-build-smoke.result == 'success' }}
         run: bash scripts/prepare_release_pr.sh
 
       - name: Mint repository-scoped release PR token
