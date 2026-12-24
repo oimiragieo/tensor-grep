@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from typer.testing import CliRunner
 
 from tensor_grep.backends.ripgrep_backend import RipgrepBackend
+from tensor_grep.cli import mcp_batch_tools
 from tensor_grep.cli.main import app
 from tensor_grep.core.config import SearchConfig
 
@@ -58,3 +60,30 @@ def test_pretty_takes_part_in_line_number_last_wins(
     command = RipgrepBackend()._build_cmd("hello", str(target), seen[0], json_mode=False)
     assert ("-n" in command) is numbered
     assert ("--no-line-number" in command) is not numbered
+
+
+@pytest.mark.parametrize(
+    "bad", [-5, 0, float("nan"), float("inf"), 10**400, "-1", "nan", "inf", "bad", [1]]
+)
+def test_mcp_batch_rejects_invalid_caller_deadline(bad: object) -> None:
+    server = SimpleNamespace(tg_find=lambda **_kw: "{}")
+    item = {"id": "item-1", "kind": "find", "deadline": bad}
+    result = mcp_batch_tools._run_item(server, item, ".", remaining=5.0)
+    assert result["error"]["code"] == "invalid_input"
+    assert "deadline" in result["error"]["message"]
+
+
+@pytest.mark.parametrize(
+    ("given", "expected"),
+    [(2.0, 2.0), (99.0, 5.0), (None, 5.0), ("2", 2.0), ("99", 5.0), (True, 1.0)],
+)
+def test_mcp_batch_clamps_valid_caller_deadline(given: object, expected: float) -> None:
+    seen: dict[str, object] = {}
+
+    def tg_find(**kwargs: object) -> str:
+        seen.update(kwargs)
+        return "{}"
+
+    item = {"id": "item-1", "kind": "find", "deadline": given}
+    mcp_batch_tools._run_item(SimpleNamespace(tg_find=tg_find), item, ".", remaining=5.0)
+    assert seen["deadline"] == expected

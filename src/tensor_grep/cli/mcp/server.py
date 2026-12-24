@@ -92,8 +92,8 @@ def _mcp_server_version() -> str:
 # CLI version is exposed separately via `tg_mcp_capabilities` -> `cli_version`.
 # Earlier contracts added primary path confinement, tools, and task-shaped meta-tools.
 # Pass-through producers are public MCP wire surfaces; review their payload changes too.
-# compact outputSchema, tg_session preconditions & safety notes, verbatim-first MCP compaction & tg_impact compact=True, tg_scan matched_only=True & compact=True, tg_explore fast_context & batch deadline, tg_session legacy-gated & _json_output_version core pin, match-preserving context bounds & context kind tag, tg_search routing fallback_reason disclosure, fast_context incomplete omissions & max_parse_bytes
-_TG_MCP_SERVER_CONTRACT_VERSION = "1.42.0"
+# compact outputSchema, tg_session preconditions & safety notes, verbatim-first MCP compaction & tg_impact compact=True, tg_scan matched_only=True & compact=True, tg_explore fast_context & batch deadline, tg_session legacy-gated & _json_output_version core pin, match-preserving context bounds & context kind tag, tg_search routing fallback_reason disclosure, fast_context incomplete omissions & max_parse_bytes, tg_batch invalid item deadline refusal
+_TG_MCP_SERVER_CONTRACT_VERSION = "1.43.0"
 
 
 def _apply_mcp_server_metadata(server: MCPServer) -> None:
