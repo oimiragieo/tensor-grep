@@ -1084,11 +1084,15 @@ def test_c6_02_install_sh_render_updated_preserves_compound_commands_and_comment
     stub_tg.write_text("#!/usr/bin/env bash\necho NEW_TG_OK\n", encoding="utf-8")
     stub_tg.chmod(0o755)
 
+    # bash 3.2 (macOS) cannot parse an unbalanced case pattern inside $( ) at all, so there
+    # the user's own line has to use the (pattern) form.
+    old_case, any_case = ("(old)", "(*)") if sys.platform == "darwin" else ("old)", "*)")
+
     for label, orig_line, expected_marker in (
         ("semi_export", "alias tg='old'; export EDITOR=vim\n", "EDITOR=vim"),
         (
             "case_subshell",
-            'alias tg=$(case "$x" in old) echo old;; *) echo other;; esac) && echo tail\n',
+            f'alias tg=$(case "$x" in {old_case} echo old;; {any_case} echo other;; esac) && echo tail\n',
             "tail",
         ),
     ):
