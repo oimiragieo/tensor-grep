@@ -7,7 +7,7 @@ import sqlite3
 import stat
 import time
 from collections import deque
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
@@ -91,118 +91,6 @@ def _open_graph_db(cache_root: Path, *, create_dirs: bool) -> tuple[sqlite3.Conn
         conn.close()
         raise
     return conn, db_path
-
-
-def sync_graph_edges(
-    cache_root: Path,
-    current_files: Mapping[str, bytes | str],
-    extract_edges_fn: Callable[[str, str], list[tuple[str, str]]],
-    *,
-    scope_root: Path | None = None,
-) -> dict[str, int]:
-    """Incrementally sync file hashes and extracted code edges in confined SQLite storage."""
-    resolved_root = Path(cache_root).resolve()
-    resolved_scope = Path(scope_root).expanduser().resolve() if scope_root is not None else None
-    conn, db_path = _open_graph_db(resolved_root, create_dirs=True)
-    try:
-        existing_hashes = {
-            str(row[0]): str(row[1])
-            for row in conn.execute("SELECT path, content_hash FROM files").fetchall()
-        }
-
-        skipped = 0
-        updated = 0
-        deleted_paths = sorted(
-            path
-            for path in existing_hashes
-            if path not in current_files
-            and (
-                resolved_scope is None
-                or (Path(path) if Path(path).is_absolute() else resolved_root / path)
-                .resolve()
-                .is_relative_to(resolved_scope)
-            )
-        )
-        dirty_entries: list[tuple[str, str, list[tuple[str, str]]]] = []
-
-        for raw_path, raw_content in current_files.items():
-            path = str(raw_path)
-            if isinstance(raw_content, bytes):
-                content_bytes = raw_content
-                content_text = raw_content.decode("utf-8", errors="replace")
-            else:
-                content_text = str(raw_content)
-                content_bytes = content_text.encode("utf-8")
-
-            digest = _blake2b_hex(content_bytes)
-            if existing_hashes.get(path) == digest:
-                skipped += 1
-                continue
-
-            extracted = extract_edges_fn(path, content_text)
-            dirty_entries.append((path, digest, list(extracted)))
-            updated += 1
-
-        now = time.time()
-        stat_upserts: list[tuple[str, int, int, int]] = []
-        stat_deletes: list[str] = list(deleted_paths)
-        for raw_path in current_files:
-            path_str = str(raw_path)
-            fp = Path(path_str)
-            target_fp = fp if fp.is_absolute() else resolved_root / fp
-            stat_key = _lstat_regular(target_fp)
-            if stat_key is not None:
-                stat_upserts.append((path_str, stat_key[0], stat_key[1], stat_key[2]))
-            else:
-                stat_deletes.append(path_str)
-
-        with conn:
-            for stale_path in deleted_paths:
-                conn.execute("DELETE FROM edges WHERE src = ?", (stale_path,))
-                conn.execute("DELETE FROM files WHERE path = ?", (stale_path,))
-            for stale_stat_path in stat_deletes:
-                conn.execute("DELETE FROM file_stats WHERE path = ?", (stale_stat_path,))
-
-            for path, digest, extracted in dirty_entries:
-                conn.execute("DELETE FROM edges WHERE src = ?", (path,))
-                if extracted:
-                    conn.executemany(
-                        "INSERT OR IGNORE INTO edges (src, dst, kind) VALUES (?, ?, ?)",
-                        [(path, str(dst), str(kind)) for dst, kind in extracted],
-                    )
-                conn.execute(
-                    """
-                    INSERT INTO files (path, content_hash, updated_at)
-                    VALUES (?, ?, ?)
-                    ON CONFLICT(path) DO UPDATE SET
-                        content_hash = excluded.content_hash,
-                        updated_at = excluded.updated_at
-                    """,
-                    (path, digest, now),
-                )
-
-            if stat_upserts:
-                conn.executemany(
-                    """
-                    INSERT INTO file_stats (path, mtime_ns, ctime_ns, size)
-                    VALUES (?, ?, ?, ?)
-                    ON CONFLICT(path) DO UPDATE SET
-                        mtime_ns = excluded.mtime_ns,
-                        ctime_ns = excluded.ctime_ns,
-                        size = excluded.size
-                    """,
-                    stat_upserts,
-                )
-
-        if dirty_entries or deleted_paths or stat_upserts or not db_path.exists():
-            publish_confined(resolved_root, db_path, conn.serialize())
-        return {
-            "skipped": skipped,
-            "updated": updated,
-            "deleted": len(deleted_paths),
-        }
-    finally:
-        conn.close()
 
 
 _EMPTY_DIGEST = _blake2b_hex(b"")
