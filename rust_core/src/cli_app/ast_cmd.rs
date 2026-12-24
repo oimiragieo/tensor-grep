@@ -122,16 +122,6 @@ fn error_is_not_found(error: &anyhow::Error) -> bool {
     })
 }
 
-fn previous_manifest_digest_bytes(previous_bytes: &[u8]) -> String {
-    let previous_value: Option<serde_json::Value> = serde_json::from_slice(previous_bytes).ok();
-    previous_value
-        .as_ref()
-        .and_then(|value| value.get("manifest_sha256"))
-        .and_then(|value| value.as_str())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| sha256_hex(previous_bytes))
-}
-
 pub(crate) fn prepare_authorized_audit_manifest_target(
     path: &Path,
     authorization_json: &str,
@@ -310,12 +300,6 @@ pub(crate) fn canonical_manifest_bytes(manifest: &RewriteAuditManifest) -> anyho
     Ok(serde_json::to_vec_pretty(&value)?)
 }
 
-pub(crate) fn previous_manifest_digest(path: &Path) -> anyhow::Result<String> {
-    let previous_bytes = std::fs::read(path)
-        .with_context(|| format!("failed to read previous audit manifest {}", path.display()))?;
-    Ok(previous_manifest_digest_bytes(&previous_bytes))
-}
-
 pub(crate) fn collect_pre_apply_hashes(
     edits: &[tensor_grep_rs::backend_ast::RewriteEdit],
 ) -> anyhow::Result<BTreeMap<String, String>> {
@@ -396,7 +380,7 @@ where
     }
     let previous_manifest_sha256 = previous_manifest_bytes
         .as_deref()
-        .map(previous_manifest_digest_bytes);
+        .map(|bytes| previous_manifest_link_bytes(bytes).0);
 
     let mut by_file: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for edit in edits {
@@ -571,12 +555,9 @@ pub(crate) fn verify_audit_manifest_payload(
     let mut errors = Vec::new();
     if let Some(previous_digest) = manifest.previous_manifest_sha256.as_ref() {
         if let Some(previous_path) = previous_manifest_path.as_ref() {
-            let actual_previous_digest = previous_manifest_digest(previous_path)?;
-            if previous_digest != &actual_previous_digest {
+            if let Some(error) = previous_manifest_chain_error(previous_path, previous_digest)? {
                 chain_valid = false;
-                errors.push(
-                    "Previous manifest digest does not match previous_manifest_sha256.".to_string(),
-                );
+                errors.push(error.to_string());
             }
         } else {
             chain_valid = false;
