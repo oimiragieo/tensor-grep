@@ -110,3 +110,29 @@ def test_cochange_log_does_not_run_signature_program(tmp_path: Path) -> None:
 
     assert any(str(item).endswith("other.py") for item in related)
     assert not marker.exists()
+
+
+def test_hardened_diff_output_matches_unhardened_with_a_stale_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _repo(tmp_path)
+    (repo / "other.py").write_text("y = 2\n", encoding="utf-8")
+    _make_index_stale(repo)  # tracked.py: new mtime, same content
+    calls: list[tuple[list[str], bytes]] = []
+    original = diff_impact.run_subprocess
+
+    def record(cmd, **kwargs):
+        completed = original(cmd, **kwargs)
+        calls.append((list(cmd), completed.stdout))
+        return completed
+
+    monkeypatch.setattr(diff_impact, "run_subprocess", record)
+    diff_impact.extract_diff_hunks_from_git(root=repo)
+    [(argv, hardened)] = [call for call in calls if "diff" in call[0]]
+
+    setting = argv.index("diff.autoRefreshIndex=false")
+    unhardened = argv[: setting - 1] + argv[setting + 1 :]
+    plain = subprocess.run(unhardened, cwd=repo, capture_output=True, check=True, timeout=30)
+
+    assert b"other.py" in hardened and b"tracked.py" not in hardened
+    assert hardened == plain.stdout
