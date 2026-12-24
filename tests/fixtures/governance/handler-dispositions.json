@@ -791,7 +791,7 @@
   },
   {
     "module": "cli/routers/search_helpers.py",
-    "lineno": 669,
+    "lineno": 697,
     "enclosing_symbol": "_warn_unavailable_gpu_device_ids",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1601,7 +1601,7 @@
   },
   {
     "module": "cli/mcp/capabilities.py",
-    "lineno": 876,
+    "lineno": 914,
     "enclosing_symbol": "tg_discover_tools",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1741,7 +1741,7 @@
   },
   {
     "module": "cli/mcp/explore.py",
-    "lineno": 355,
+    "lineno": 357,
     "enclosing_symbol": "tg_devices",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2821,7 +2821,7 @@
   },
   {
     "module": "cli/state/daemon_metrics.py",
-    "lineno": 159,
+    "lineno": 168,
     "enclosing_symbol": "_flush_demand_metrics_if_dirty",
     "handler_index_within_symbol": 0,
     "category": "SILENT-SWALLOW",
@@ -2831,7 +2831,7 @@
   },
   {
     "module": "cli/state/daemon_metrics.py",
-    "lineno": 244,
+    "lineno": 248,
     "enclosing_symbol": "_attach_demand_metrics",
     "handler_index_within_symbol": 0,
     "category": "LOGGED-DEGRADE",
@@ -2961,7 +2961,7 @@
   },
   {
     "module": "cli/lsp_external_provider.py",
-    "lineno": 630,
+    "lineno": 656,
     "enclosing_symbol": "_graceful_shutdown_for_stop",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2971,7 +2971,7 @@
   },
   {
     "module": "cli/lsp_external_provider.py",
-    "lineno": 659,
+    "lineno": 685,
     "enclosing_symbol": "_request_shutdown_for_stop",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2981,7 +2981,7 @@
   },
   {
     "module": "cli/lsp_external_provider.py",
-    "lineno": 844,
+    "lineno": 872,
     "enclosing_symbol": "_notify_document_closed",
     "handler_index_within_symbol": 0,
     "category": "SILENT-SWALLOW",
@@ -3031,7 +3031,7 @@
   },
   {
     "module": "cli/lsp_external_provider.py",
-    "lineno": 1181,
+    "lineno": 1212,
     "enclosing_symbol": "_stderr_loop",
     "handler_index_within_symbol": 0,
     "category": "SILENT-SWALLOW",
@@ -3271,7 +3271,7 @@
   },
   {
     "module": "cli/mcp/capabilities.py",
-    "lineno": 837,
+    "lineno": 873,
     "enclosing_symbol": "tg_sql",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",

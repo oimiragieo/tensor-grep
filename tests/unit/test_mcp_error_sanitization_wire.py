@@ -980,7 +980,11 @@ def test_direct_call_tool_broken_stderr_poison_sanitized(monkeypatch):
     wire = content[0].text
     assert stderr_poison not in wire, f"Stderr write poison leaked to wire: {wire}"
     assert device_poison not in wire, f"Device poison leaked to wire: {wire}"
-    assert "tg_devices failed: internal error (RuntimeError)" in wire
+    payload = json.loads(wire)
+    assert payload["error"]["code"] == "internal_error"
+    assert (
+        "tg_devices failed due to an internal error (RuntimeError)." in payload["error"]["message"]
+    )
 
 
 def test_direct_call_tool_dynamic_exception_type_sanitized(monkeypatch, capsys):

@@ -4,6 +4,7 @@ import gzip
 import hashlib
 import inspect
 import json
+import math
 import os
 import platform
 import shutil
@@ -254,7 +255,13 @@ class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
 def _download(url: str, destination: Path) -> None:
     if urllib.parse.urlparse(url).scheme.lower() != "https":
         raise ValueError(f"Refusing non-HTTPS toolchain download URL: {url}")
-    deadline_s = float(os.environ.get("TG_LSP_DOWNLOAD_DEADLINE_S", "300"))
+    raw_deadline = os.environ.get("TG_LSP_DOWNLOAD_DEADLINE_S", "300")
+    try:
+        deadline_s = float(raw_deadline)
+    except (TypeError, ValueError):
+        deadline_s = 300.0
+    if not math.isfinite(deadline_s):
+        deadline_s = 300.0
     # Stream through one held descriptor. Windows claims DESTINATION directly and deletes by
     # opened-object identity on failure. POSIX writes inside a private anchored staging directory
     # and hard-links the completed file into place, so a failed transfer never needs a racy

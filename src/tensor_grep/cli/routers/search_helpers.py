@@ -583,6 +583,7 @@ def _generate_shell_completion_script(*, generator: str, prog_name: str = "tg") 
 
 def _run_rg_compatible_info_action(flag: str, unavailable_message: str) -> None:
     from tensor_grep.cli.frontdoor_hops import child_env_or_refusal
+    from tensor_grep.cli.subprocess_policy import configured_ripgrep_timeout_seconds
 
     child_env, refusal = child_env_or_refusal()
     if child_env is None:
@@ -591,17 +592,25 @@ def _run_rg_compatible_info_action(flag: str, unavailable_message: str) -> None:
     native = None if os.environ.get("TG_REEXEC_GUARD") else _self.resolve_native_tg_binary()
     candidates = [native, _self.resolve_ripgrep_binary()]
     last_completed: subprocess.CompletedProcess[str] | None = None
+    timed_out = False
     for candidate in candidates:
         if not candidate or not candidate.exists():
             continue
-        completed = subprocess.run(
-            [str(candidate), flag],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=child_env,
-        )
+        try:
+            completed = subprocess.run(
+                [str(candidate), flag],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=child_env,
+                timeout=configured_ripgrep_timeout_seconds(),
+            )
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            continue
+        except OSError:
+            continue
         last_completed = completed
         if completed.returncode == 0:
             if completed.stdout:
@@ -609,7 +618,7 @@ def _run_rg_compatible_info_action(flag: str, unavailable_message: str) -> None:
             if completed.stderr:
                 typer.echo(completed.stderr.rstrip("\n\r"), err=True)
             raise typer.Exit(0)
-    if flag == "--type-list" and last_completed is None:
+    if flag == "--type-list" and last_completed is None and not timed_out:
         typer.echo("\n".join(_BUILTIN_TYPE_LIST))
         raise typer.Exit(0)
     if last_completed is not None:
@@ -617,6 +626,9 @@ def _run_rg_compatible_info_action(flag: str, unavailable_message: str) -> None:
         if output:
             typer.echo(output, err=True)
         raise typer.Exit(int(last_completed.returncode or 1))
+    if timed_out:
+        typer.echo(f"{unavailable_message} (timed out)", err=True)
+        raise typer.Exit(124)
     typer.echo(unavailable_message, err=True)
     raise typer.Exit(1)
 

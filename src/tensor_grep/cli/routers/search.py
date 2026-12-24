@@ -285,7 +285,7 @@ def search_command(
     pcre2_unicode: bool = typer.Option(
         False,
         "--pcre2-unicode",
-        help="Enable PCRE2 Unicode mode. Alias of --unicode in ripgrep.",
+        help="Enable PCRE2 Unicode mode (requires PCRE2-capable ripgrep).",
     ),
     no_pcre2_unicode: bool = typer.Option(
         False, "--no-pcre2-unicode", help="Disable PCRE2 Unicode mode."
@@ -702,10 +702,17 @@ def search_command(
 
     # Just forward to CPU backend for now as a stub.
     # Note: Full flag wiring will require mapping these dozens of parameters into the Pipeline/Core components.
+    from tensor_grep.cli.routers.search_flag_resolution import (
+        resolve_effective_json,
+        resolve_search_flags,
+    )
+
     args = positionals or []
     pattern = ""
     regexp_patterns = regexp or []
-    structured_json = bool(json or format_type == "json")
+    raw_search_args = ctx.meta.get("search_raw_args")
+    effective_json_flag = resolve_effective_json(raw_search_args, json_mode=json, no_json=no_json)
+    structured_json = bool(effective_json_flag or format_type == "json")
     if generate is not None:
         typer.echo(_generate_shell_completion_script(generator=generate))
         raise typer.Exit(0)
@@ -870,237 +877,178 @@ def search_command(
         )
     )
 
-    raw_search_args = ctx.meta.get("search_raw_args")
-    if raw_search_args is None:
-        effective_invert = invert_match and not no_invert_match
-        effective_hidden = hidden and not no_hidden
-        effective_no_hidden = no_hidden and not effective_hidden
-        effective_ignore_file_ci = (
-            ignore_file_case_insensitive and not no_ignore_file_case_insensitive
-        )
-        effective_no_ignore_file_ci = (
-            no_ignore_file_case_insensitive and not effective_ignore_file_ci
-        )
-        effective_fixed_strings = fixed_strings and not no_fixed_strings
-        effective_no_fixed_strings = no_fixed_strings and not effective_fixed_strings
-        effective_pcre2 = pcre2 and not no_pcre2
-        effective_no_pcre2 = no_pcre2 and not effective_pcre2
-        effective_engine = engine
-        effective_auto_hybrid_regex = auto_hybrid_regex and not no_auto_hybrid_regex
-        effective_no_auto_hybrid_regex = no_auto_hybrid_regex
-        effective_multiline = multiline and not no_multiline
-        effective_no_multiline = no_multiline
-        effective_multiline_dotall = multiline_dotall and not no_multiline_dotall
-        effective_no_multiline_dotall = no_multiline_dotall
-        effective_crlf = crlf and not no_crlf
-        effective_no_crlf = no_crlf
-        effective_glob_case_insensitive = glob_case_insensitive and not no_glob_case_insensitive
-        effective_no_glob_case_insensitive = no_glob_case_insensitive
-        effective_ignore = ignore and not no_ignore
-        effective_no_ignore = no_ignore
-        effective_ignore_dot = ignore_dot and not no_ignore_dot
-        effective_no_ignore_dot = no_ignore_dot
-        effective_ignore_exclude = ignore_exclude and not no_ignore_exclude
-        effective_no_ignore_exclude = no_ignore_exclude
-        effective_ignore_files = ignore_files and not no_ignore_files
-        effective_no_ignore_files = no_ignore_files
-        effective_ignore_global = ignore_global and not no_ignore_global
-        effective_no_ignore_global = no_ignore_global
-        effective_ignore_parent = ignore_parent and not no_ignore_parent
-        effective_no_ignore_parent = no_ignore_parent
-        effective_ignore_vcs = ignore_vcs and not no_ignore_vcs
-        effective_no_ignore_vcs = no_ignore_vcs
-        effective_require_git = require_git and not no_require_git
-        effective_no_require_git = no_require_git
-        effective_ignore_case = ignore_case and not case_sensitive and not smart_case
-        effective_case_sensitive = case_sensitive and not smart_case
-        effective_smart_case = smart_case
-        src = ctx.get_parameter_source("color")
-        color_explicit = (src is not None and src.name != "DEFAULT") or color != "auto"
-    else:
-        from tensor_grep.cli.bootstrap_search_guards import _flags, flag_present
-
-        color_explicit = flag_present(raw_search_args, {"--color"})
-        parsed_flags = list(_flags(raw_search_args))
-
-        def _last_wins_pair(pos: set[str], neg: set[str]) -> tuple[bool, bool]:
-            winner: bool | None = None
-            for spelling, _ in parsed_flags:
-                if spelling in pos:
-                    winner = True
-                elif spelling in neg:
-                    winner = False
-            return (winner is True, winner is False)
-
-        effective_invert = flag_present(raw_search_args, {"-v", "--invert-match"})
-        effective_hidden = flag_present(raw_search_args, {"-.", "--hidden"})
-        effective_no_hidden = (
-            flag_present(raw_search_args, {"--no-hidden"}) and not effective_hidden
-        )
-        effective_ignore_file_ci = flag_present(raw_search_args, {"--ignore-file-case-insensitive"})
-        effective_no_ignore_file_ci = flag_present(
-            raw_search_args, {"--no-ignore-file-case-insensitive"}
-        )
-        effective_fixed_strings, effective_no_fixed_strings = _last_wins_pair(
-            {"-F", "--fixed-strings"}, {"--no-fixed-strings"}
-        )
-        effective_engine = "default"
-        effective_pcre2 = False
-        effective_no_pcre2 = False
-        effective_auto_hybrid_regex = False
-        effective_no_auto_hybrid_regex = False
-        for spelling, value in parsed_flags:
-            if spelling in {"-P", "--pcre2"}:
-                effective_engine = "pcre2"
-                effective_pcre2 = True
-                effective_no_pcre2 = False
-                effective_auto_hybrid_regex = False
-                effective_no_auto_hybrid_regex = False
-            elif spelling == "--no-pcre2":
-                effective_engine = "default"
-                effective_pcre2 = False
-                effective_no_pcre2 = True
-                effective_auto_hybrid_regex = False
-            elif spelling == "--auto-hybrid-regex":
-                effective_engine = "auto"
-                effective_pcre2 = False
-                effective_no_pcre2 = False
-                effective_auto_hybrid_regex = True
-                effective_no_auto_hybrid_regex = False
-            elif spelling == "--no-auto-hybrid-regex":
-                effective_engine = "default"
-                effective_pcre2 = False
-                effective_auto_hybrid_regex = False
-                effective_no_auto_hybrid_regex = True
-            elif spelling == "--engine" and value is not None:
-                effective_engine = value
-                effective_pcre2 = False
-                effective_no_pcre2 = False
-                effective_auto_hybrid_regex = False
-                effective_no_auto_hybrid_regex = False
-
-        effective_multiline, effective_no_multiline = _last_wins_pair(
-            {"-U", "--multiline"}, {"--no-multiline"}
-        )
-        effective_multiline_dotall, effective_no_multiline_dotall = _last_wins_pair(
-            {"--multiline-dotall"}, {"--no-multiline-dotall"}
-        )
-        effective_crlf, effective_no_crlf = _last_wins_pair({"--crlf"}, {"--no-crlf"})
-        effective_glob_case_insensitive, effective_no_glob_case_insensitive = _last_wins_pair(
-            {"--glob-case-insensitive"}, {"--no-glob-case-insensitive"}
-        )
-        effective_ignore, effective_no_ignore = _last_wins_pair({"--ignore"}, {"--no-ignore"})
-        effective_ignore_dot, effective_no_ignore_dot = _last_wins_pair(
-            {"--ignore-dot"}, {"--no-ignore-dot"}
-        )
-        effective_ignore_exclude, effective_no_ignore_exclude = _last_wins_pair(
-            {"--ignore-exclude"}, {"--no-ignore-exclude"}
-        )
-        effective_ignore_files, effective_no_ignore_files = _last_wins_pair(
-            {"--ignore-files"}, {"--no-ignore-files"}
-        )
-        effective_ignore_global, effective_no_ignore_global = _last_wins_pair(
-            {"--ignore-global"}, {"--no-ignore-global"}
-        )
-        effective_ignore_parent, effective_no_ignore_parent = _last_wins_pair(
-            {"--ignore-parent"}, {"--no-ignore-parent"}
-        )
-        effective_ignore_vcs, effective_no_ignore_vcs = _last_wins_pair(
-            {"--ignore-vcs"}, {"--no-ignore-vcs"}
-        )
-        effective_require_git, effective_no_require_git = _last_wins_pair(
-            {"--require-git"}, {"--no-require-git"}
-        )
-        last_case_mode: str | None = None
-        for spelling, _ in parsed_flags:
-            if spelling in {"-i", "--ignore-case"}:
-                last_case_mode = "ignore"
-            elif spelling in {"-s", "--case-sensitive"}:
-                last_case_mode = "sensitive"
-            elif spelling in {"-S", "--smart-case"}:
-                last_case_mode = "smart"
-        effective_ignore_case = last_case_mode == "ignore"
-        effective_case_sensitive = last_case_mode == "sensitive"
-        effective_smart_case = last_case_mode == "smart"
+    color_src = ctx.get_parameter_source("color")
+    resolved = resolve_search_flags(
+        raw_search_args=raw_search_args,
+        color_source_name=color_src.name if color_src is not None else None,
+        invert_match=invert_match,
+        no_invert_match=no_invert_match,
+        hidden=hidden,
+        no_hidden=no_hidden,
+        ignore_file_case_insensitive=ignore_file_case_insensitive,
+        no_ignore_file_case_insensitive=no_ignore_file_case_insensitive,
+        fixed_strings=fixed_strings,
+        no_fixed_strings=no_fixed_strings,
+        pcre2=pcre2,
+        no_pcre2=no_pcre2,
+        engine=engine,
+        auto_hybrid_regex=auto_hybrid_regex,
+        no_auto_hybrid_regex=no_auto_hybrid_regex,
+        multiline=multiline,
+        no_multiline=no_multiline,
+        multiline_dotall=multiline_dotall,
+        no_multiline_dotall=no_multiline_dotall,
+        crlf=crlf,
+        no_crlf=no_crlf,
+        glob_case_insensitive=glob_case_insensitive,
+        no_glob_case_insensitive=no_glob_case_insensitive,
+        ignore=ignore,
+        no_ignore=no_ignore,
+        ignore_dot=ignore_dot,
+        no_ignore_dot=no_ignore_dot,
+        ignore_exclude=ignore_exclude,
+        no_ignore_exclude=no_ignore_exclude,
+        ignore_files=ignore_files,
+        no_ignore_files=no_ignore_files,
+        ignore_global=ignore_global,
+        no_ignore_global=no_ignore_global,
+        ignore_parent=ignore_parent,
+        no_ignore_parent=no_ignore_parent,
+        ignore_vcs=ignore_vcs,
+        no_ignore_vcs=no_ignore_vcs,
+        require_git=require_git,
+        no_require_git=no_require_git,
+        ignore_case=ignore_case,
+        case_sensitive=case_sensitive,
+        smart_case=smart_case,
+        color=color,
+        search_zip=search_zip,
+        no_search_zip=no_search_zip,
+        mmap=mmap,
+        no_mmap=no_mmap,
+        unicode=unicode,
+        no_unicode=no_unicode,
+        pcre2_unicode=pcre2_unicode,
+        no_pcre2_unicode=no_pcre2_unicode,
+        text=text,
+        no_text=no_text,
+        binary=binary,
+        no_binary=no_binary,
+        one_file_system=one_file_system,
+        no_one_file_system=no_one_file_system,
+        block_buffered=block_buffered,
+        no_block_buffered=no_block_buffered,
+        byte_offset=byte_offset,
+        no_byte_offset=no_byte_offset,
+        column=column,
+        no_column=no_column,
+        include_zero=include_zero,
+        no_include_zero=no_include_zero,
+        line_buffered=line_buffered,
+        no_line_buffered=no_line_buffered,
+        max_columns_preview=max_columns_preview,
+        no_max_columns_preview=no_max_columns_preview,
+        trim=trim,
+        no_trim=no_trim,
+        json_mode=json,
+        no_json=no_json,
+        ignore_messages=ignore_messages,
+        no_ignore_messages=no_ignore_messages,
+        messages=messages,
+        no_messages=no_messages,
+        stats=stats,
+        no_stats=no_stats,
+        encoding=encoding,
+        no_encoding=no_encoding,
+        pre=pre,
+        no_pre=no_pre,
+        context_separator=context_separator,
+        no_context_separator=no_context_separator,
+        with_filename=with_filename,
+        no_filename=no_filename,
+        line_number=line_number,
+        line_number_explicit=line_number_explicit,
+    )
+    resolved_ignore_case, resolved_smart_case = resolved.case_pair()
     config = SearchConfig(
         rank_bm25=rank,
         semantic_rank=semantic,
         regexp=regexp,
         file_patterns=file,
-        pre=pre,
-        no_pre=no_pre,
+        pre=resolved.pre,
+        no_pre=resolved.no_pre,
         pre_glob=pre_glob,
-        search_zip=search_zip,
-        no_search_zip=no_search_zip,
-        case_sensitive=effective_case_sensitive,
-        crlf=effective_crlf,
-        no_crlf=effective_no_crlf,
+        search_zip=resolved.search_zip,
+        no_search_zip=resolved.no_search_zip,
+        case_sensitive=resolved.case_sensitive,
+        crlf=resolved.crlf,
+        no_crlf=resolved.no_crlf,
         dfa_size_limit=dfa_size_limit,
-        encoding=encoding,
-        no_encoding=no_encoding,
-        engine=effective_engine,
-        fixed_strings=effective_fixed_strings,
-        no_fixed_strings=effective_no_fixed_strings,
-        ignore_case=effective_ignore_case,
-        invert_match=effective_invert,
-        no_invert_match=no_invert_match and not effective_invert,
+        encoding=resolved.encoding,
+        no_encoding=resolved.no_encoding,
+        engine=resolved.engine,
+        fixed_strings=resolved.fixed_strings,
+        no_fixed_strings=resolved.no_fixed_strings,
+        ignore_case=resolved_ignore_case,
+        invert_match=resolved.invert_match,
+        no_invert_match=resolved.no_invert_match,
         line_regexp=line_regexp,
         max_count=max_count,
-        mmap=mmap,
-        no_mmap=no_mmap,
-        multiline=effective_multiline,
-        no_multiline=effective_no_multiline,
-        multiline_dotall=effective_multiline_dotall,
-        no_multiline_dotall=effective_no_multiline_dotall,
-        auto_hybrid_regex=effective_auto_hybrid_regex,
-        no_auto_hybrid_regex=effective_no_auto_hybrid_regex,
-        no_unicode=no_unicode,
-        unicode=unicode,
-        pcre2_unicode=pcre2_unicode,
-        no_pcre2_unicode=no_pcre2_unicode,
+        mmap=resolved.mmap,
+        no_mmap=resolved.no_mmap,
+        multiline=resolved.multiline,
+        no_multiline=resolved.no_multiline,
+        multiline_dotall=resolved.multiline_dotall,
+        no_multiline_dotall=resolved.no_multiline_dotall,
+        auto_hybrid_regex=resolved.auto_hybrid_regex,
+        no_auto_hybrid_regex=resolved.no_auto_hybrid_regex,
+        no_unicode=resolved.no_unicode,
+        unicode=resolved.unicode,
+        pcre2_unicode=resolved.pcre2_unicode,
+        no_pcre2_unicode=resolved.no_pcre2_unicode,
         null_data=null_data,
-        pcre2=effective_pcre2,
-        no_pcre2=effective_no_pcre2,
+        pcre2=resolved.pcre2,
+        no_pcre2=resolved.no_pcre2,
         regex_size_limit=regex_size_limit,
-        smart_case=effective_smart_case,
+        smart_case=resolved_smart_case,
         stop_on_nonmatch=stop_on_nonmatch,
-        text=text,
-        no_text=no_text,
+        text=resolved.text,
+        no_text=resolved.no_text,
         threads=threads,
         word_regexp=word_regexp,
-        binary=binary,
-        no_binary=no_binary,
+        binary=resolved.binary,
+        no_binary=resolved.no_binary,
         follow=follow,
         no_follow=no_follow,
         glob=glob,
-        glob_case_insensitive=effective_glob_case_insensitive,
-        no_glob_case_insensitive=effective_no_glob_case_insensitive,
-        hidden=effective_hidden,
+        glob_case_insensitive=resolved.glob_case_insensitive,
+        no_glob_case_insensitive=resolved.no_glob_case_insensitive,
+        hidden=resolved.hidden,
         iglob=iglob,
         ignore_file=ignore_file,
-        ignore_file_case_insensitive=effective_ignore_file_ci,
-        no_ignore_file_case_insensitive=effective_no_ignore_file_ci,
+        ignore_file_case_insensitive=resolved.ignore_file_case_insensitive,
+        no_ignore_file_case_insensitive=resolved.no_ignore_file_case_insensitive,
         max_depth=max_depth,
         max_filesize=max_filesize,
-        ignore=effective_ignore,
-        no_ignore=effective_no_ignore,
-        ignore_dot=effective_ignore_dot,
-        no_ignore_dot=effective_no_ignore_dot,
-        ignore_exclude=effective_ignore_exclude,
-        no_ignore_exclude=effective_no_ignore_exclude,
-        ignore_files=effective_ignore_files,
-        no_ignore_files=effective_no_ignore_files,
-        ignore_global=effective_ignore_global,
-        no_ignore_global=effective_no_ignore_global,
-        ignore_parent=effective_ignore_parent,
-        no_ignore_parent=effective_no_ignore_parent,
-        ignore_vcs=effective_ignore_vcs,
-        no_ignore_vcs=effective_no_ignore_vcs,
-        no_require_git=effective_no_require_git,
-        require_git=effective_require_git,
-        no_hidden=effective_no_hidden,
-        one_file_system=one_file_system,
-        no_one_file_system=no_one_file_system,
+        ignore=resolved.ignore,
+        no_ignore=resolved.no_ignore,
+        ignore_dot=resolved.ignore_dot,
+        no_ignore_dot=resolved.no_ignore_dot,
+        ignore_exclude=resolved.ignore_exclude,
+        no_ignore_exclude=resolved.no_ignore_exclude,
+        ignore_files=resolved.ignore_files,
+        no_ignore_files=resolved.no_ignore_files,
+        ignore_global=resolved.ignore_global,
+        no_ignore_global=resolved.no_ignore_global,
+        ignore_parent=resolved.ignore_parent,
+        no_ignore_parent=resolved.no_ignore_parent,
+        ignore_vcs=resolved.ignore_vcs,
+        no_ignore_vcs=resolved.no_ignore_vcs,
+        no_require_git=resolved.no_require_git,
+        require_git=resolved.require_git,
+        no_hidden=resolved.no_hidden,
+        one_file_system=resolved.one_file_system,
+        no_one_file_system=resolved.no_one_file_system,
         file_type=type,
         type_not=type_not,
         type_add=type_add,
@@ -1108,32 +1056,32 @@ def search_command(
         unrestricted=unrestricted,
         after_context=after_context,
         before_context=before_context,
-        block_buffered=block_buffered,
-        no_block_buffered=no_block_buffered,
-        byte_offset=byte_offset,
-        no_byte_offset=no_byte_offset,
-        color=color,
-        color_explicit=color_explicit,
+        block_buffered=resolved.block_buffered,
+        no_block_buffered=resolved.no_block_buffered,
+        byte_offset=resolved.byte_offset,
+        no_byte_offset=resolved.no_byte_offset,
+        color=resolved.color,
+        color_explicit=resolved.color_explicit,
         colors=colors,
-        column=column,
-        no_column=no_column,
+        column=resolved.column,
+        no_column=resolved.no_column,
         context=context,
-        context_separator=context_separator,
-        no_context_separator=no_context_separator,
+        context_separator=resolved.context_separator,
+        no_context_separator=resolved.no_context_separator,
         field_context_separator=field_context_separator,
         field_match_separator=field_match_separator,
         heading=heading,
         hostname_bin=hostname_bin,
         hyperlink_format=hyperlink_format,
-        include_zero=include_zero,
-        no_include_zero=no_include_zero,
-        line_buffered=line_buffered,
-        no_line_buffered=no_line_buffered,
-        line_number=line_number,
-        line_number_explicit=line_number_explicit,
+        include_zero=resolved.include_zero,
+        no_include_zero=resolved.no_include_zero,
+        line_buffered=resolved.line_buffered,
+        no_line_buffered=resolved.no_line_buffered,
+        line_number=resolved.line_number,
+        line_number_explicit=resolved.line_number_explicit,
         max_columns=max_columns,
-        max_columns_preview=max_columns_preview,
-        no_max_columns_preview=no_max_columns_preview,
+        max_columns_preview=resolved.max_columns_preview,
+        no_max_columns_preview=resolved.no_max_columns_preview,
         null=null,
         only_matching=only_matching,
         path_separator=path_separator,
@@ -1144,24 +1092,25 @@ def search_command(
         sort_by=sort,
         sort_by_reverse=sortr,
         sort_files=sort_files,
-        trim=trim,
-        no_trim=no_trim,
+        trim=resolved.trim,
+        no_trim=resolved.no_trim,
         vimgrep=vimgrep,
-        with_filename=with_filename or implicit_with_filename,
-        no_filename=no_filename,
+        with_filename=resolved.with_filename
+        or (implicit_with_filename and not resolved.no_filename),
+        no_filename=resolved.no_filename,
         count=count,
         count_matches=count_matches,
         files_with_matches=files_with_matches,
         files_without_match=files_without_match,
-        json_mode=json,
-        no_json=no_json,
+        json_mode=resolved.json_mode,
+        no_json=resolved.no_json,
         debug=debug,
-        ignore_messages=ignore_messages,
-        no_ignore_messages=no_ignore_messages,
-        no_messages=no_messages,
-        messages=messages,
-        stats=stats,
-        no_stats=no_stats,
+        ignore_messages=resolved.ignore_messages,
+        no_ignore_messages=resolved.no_ignore_messages,
+        no_messages=resolved.no_messages,
+        messages=resolved.messages,
+        stats=resolved.stats,
+        no_stats=resolved.no_stats,
         trace=trace,
         list_files=files,
         generate=generate,
@@ -1211,7 +1160,7 @@ def search_command(
                     and _eligible_for_pcre2_inline_flag_fallback(config)
                     and _pcre2_fallback_backend_available()
                 ):
-                    config = dataclasses.replace(config, pcre2=True)
+                    config = dataclasses.replace(config, pcre2=True, no_pcre2=False)
                     typer.echo(
                         "note: retried with PCRE2 (-P) for inline-flag pattern",
                         err=True,
