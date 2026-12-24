@@ -397,12 +397,6 @@ def source_coverage_gaps(
     )
 
 
-def parse_cap_gap(files: list[Path], root: Path | None = None) -> dict[str, Any] | None:
-    """The over-`TENSOR_GREP_MAX_PARSE_BYTES` gap for `files` (largest language bucket), or None."""
-    found = _entries(_classify(files, root), {"parse-cap"})
-    return found[0] if found else None
-
-
 def python_syntax_error_gap(files: list[Path], root: Path | None = None) -> dict[str, Any] | None:
     """The Python syntax-error / unparseable gap for `files`, or None."""
     found = _entries(_classify(files, root), {"syntax-error"})

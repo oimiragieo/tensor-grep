@@ -92,19 +92,6 @@ def _validate_threshold(threshold: float) -> float:
     return float(threshold)
 
 
-def _shannon_entropy(text: str) -> float:
-    n = len(text)
-    if n <= 1:
-        return 0.0
-    counts = Counter(text)
-    log2_n = math.log2(n)
-    clog2 = _CLOG2_TABLE
-    acc = 0.0
-    for c in sorted(counts.values()):
-        acc += clog2[c] if c < len(clog2) else c * math.log2(c)
-    return log2_n - acc / n
-
-
 def _overflow_bucket(prefix: str, text: str, mod: int) -> str:
     return f"{prefix}{zlib.crc32(text.encode('utf-8', errors='replace')) % mod}"
 

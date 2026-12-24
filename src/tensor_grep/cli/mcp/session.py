@@ -51,10 +51,6 @@ else:
     from tensor_grep.cli.mcp.security import _self
 
 
-def _effective_auto_refresh(refresh_on_stale: bool, auto_refresh: bool | None) -> bool:
-    return bool(refresh_on_stale or auto_refresh)
-
-
 def _session_source_route_unavailable(
     session_id: str, path: str, *, file: str | None = None
 ) -> str:
