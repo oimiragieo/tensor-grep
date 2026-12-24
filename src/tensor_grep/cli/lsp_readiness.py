@@ -111,7 +111,9 @@ class ReadinessMixin:
         started_monotonic = time.monotonic()
         previous_probe_value: Any = None
         while True:
-            with self._lock:  # ONE critical section: identity, readiness and the success decision
+            if not self._lock.acquire(timeout=max(deadline_monotonic - time.monotonic(), 0.0)):
+                return False
+            try:  # ONE critical section: identity, readiness and the success decision
                 if self._session is not session:
                     return False  # the provider was replaced; its readiness is not ours to claim
                 if session.index_ready:
@@ -121,6 +123,8 @@ class ReadinessMixin:
                 if session.progress_end_count > 0 and not active:
                     session.index_ready = True
                     return True
+            finally:
+                self._lock.release()
             now = time.monotonic()
             if now >= deadline_monotonic:
                 return False
@@ -141,10 +145,15 @@ class ReadinessMixin:
                 elif now - started_monotonic >= max(no_progress_grace_seconds, 0.0):
                     settled = True  # silent server, no probe: best-effort after the grace window
                 if settled:
-                    with self._lock:  # re-check identity AND live tokens before succeeding
+                    wait = max(deadline_monotonic - time.monotonic(), 0.0)
+                    if not self._lock.acquire(timeout=wait):
+                        return False
+                    try:  # re-check identity AND live tokens before succeeding
                         if self._session is not session:
                             return False
                         if not session.active_progress_tokens:
                             session.index_ready = True
                             return True
+                    finally:
+                        self._lock.release()
             time.sleep(max(0.0, min(poll_interval_seconds, deadline_monotonic - now)))

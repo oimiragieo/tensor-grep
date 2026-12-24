@@ -15,7 +15,12 @@ from typing import Any, cast
 
 from tensor_grep.cli import lsp_probe_budget as _probe
 from tensor_grep.cli import lsp_session as _lsp_session
-from tensor_grep.cli.lsp_probe_budget import ProbeBudget, client_lock, remaining_seconds
+from tensor_grep.cli.lsp_probe_budget import (
+    ProbeBudget,
+    client_lock,
+    remaining_seconds,
+    scoped_timeout,
+)
 from tensor_grep.cli.lsp_proof_fields import (
     _attach_lsp_proof_fields as _attach_lsp_proof_fields,
 )
@@ -414,7 +419,7 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
                 session.containment,
                 deadline=time.monotonic()
                 + cleanup_budget_seconds(
-                    self.request_timeout_seconds,
+                    scoped_timeout(self.request_timeout_seconds),
                     _DEFAULT_LSP_STOP_TIMEOUT_SECONDS,
                     self.stop_grace_seconds,
                 ),
@@ -460,9 +465,10 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
                     ],
                 },
             )
-        except LSPTransportError as exc:
-            self.last_error = str(exc)
-            self.disabled_until_monotonic = time.monotonic() + self.retry_cooldown_seconds
+        except BaseException as exc:
+            if isinstance(exc, LSPTransportError):  # a lock or write timeout sets no cooldown
+                self.last_error = str(exc)
+                self.disabled_until_monotonic = time.monotonic() + self.retry_cooldown_seconds
             self._stop(session)
             raise
         if isinstance(result, dict):
@@ -474,16 +480,22 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
                 session.position_encoding = raw_enc.strip().lower()
             else:
                 session.position_encoding = "invalid"
-        self._notify(session, "initialized", {})
-        session.initialized = True
         try:
-            self._notify(
-                session,
-                "workspace/didChangeConfiguration",
-                _configuration_settings(self.language),
-            )
-        except Exception:
-            pass
+            self._notify(session, "initialized", {})
+            session.initialized = True
+            try:
+                self._notify(
+                    session,
+                    "workspace/didChangeConfiguration",
+                    _configuration_settings(self.language),
+                )
+            except TimeoutError:  # never sent: the provider is only half configured
+                raise
+            except Exception:
+                pass
+        except BaseException:
+            self._stop(session)
+            raise
 
     def stop(self, grace_seconds: float | None = None) -> None:
         self._stop(self._session, grace_seconds)
@@ -497,7 +509,7 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
         stderr_thread = session.stderr_thread
         grace = grace_seconds if grace_seconds is not None else self.stop_grace_seconds
         budget = cleanup_budget_seconds(
-            self.request_timeout_seconds, _DEFAULT_LSP_STOP_TIMEOUT_SECONDS, grace
+            scoped_timeout(self.request_timeout_seconds), _DEFAULT_LSP_STOP_TIMEOUT_SECONDS, grace
         )
         deadline = time.monotonic() + budget
         errors = teardown_provider(
@@ -638,13 +650,12 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
                     f"timeout waiting for LSP response: {method}",
                     timeout_seconds=timeout_seconds,
                 )
-                with client_lock(self, follow_deadline=False):
-                    session.unusable = True
+                session.unusable = True  # no lock: its holder must not extend this deadline
                 try:
                     with client_lock(
                         self,
                         cleanup_budget_seconds(
-                            self.request_timeout_seconds,
+                            scoped_timeout(self.request_timeout_seconds),
                             _DEFAULT_LSP_STOP_TIMEOUT_SECONDS,
                             self.stop_grace_seconds,
                         ),
@@ -745,8 +756,7 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
                     },
                 )
             except BaseException:
-                with client_lock(self):
-                    session.doc_versions.pop(uri, None)  # a failed open leaves no bookkeeping
+                session.doc_versions.pop(uri, None)  # no lock: the failure may BE the deadline
                 raise
             session.opened_documents[uri] = None
             if evicted_uri is not None:

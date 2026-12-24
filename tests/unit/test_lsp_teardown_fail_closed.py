@@ -924,7 +924,6 @@ _LOCK_CENSUS_ALLOWLIST = {
     "get_client": "manager cache dict; in-memory section, no I/O; runs before a probe starts",
     "_cached_client": "manager cache dict; in-memory section, no I/O; runs before a probe starts",
     "_pop_all_clients": "manager cache dict; in-memory section, no I/O; used by stop_all cleanup",
-    "wait_until_ready": "navigation readiness wait; never runs inside a doctor probe",
 }
 
 
