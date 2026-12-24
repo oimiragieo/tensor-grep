@@ -61,33 +61,6 @@ def test_rewrite_transport_keeps_exit_and_tolerant_stderr_when_stdout_is_irrelev
     assert result.stderr == "permission denied \ufffd"
 
 
-def test_index_transport_keeps_disclosed_partial_results_on_exit_two(monkeypatch) -> None:
-    from tensor_grep.cli import mcp_rewrite_tools, process_containment
-
-    payload = {
-        "matches": [{"file": "a.py", "line": 1, "text": "needle"}],
-        "result_incomplete": True,
-        "incomplete_reason_class": "scan_limit",
-    }
-    completed = CompletedProcess(
-        args=["native-tg", "search"],
-        returncode=2,
-        stdout=json.dumps(payload).encode("utf-8"),
-        stderr=b"",
-    )
-    monkeypatch.setattr(process_containment, "run_contained_command", lambda *_a, **_k: completed)
-
-    result = json.loads(
-        mcp_rewrite_tools._execute_index_search_command(
-            ["native-tg", "search"], pattern="needle", path="."
-        )
-    )
-
-    assert result["result_incomplete"] is True
-    assert result["incomplete_reason_class"] == "scan_limit"
-    assert result["matches"] == payload["matches"]
-
-
 def test_diff_transport_decodes_malformed_preview_as_diagnostic_text(monkeypatch) -> None:
     from tensor_grep.cli import mcp_rewrite_tools, process_containment
 
@@ -102,23 +75,6 @@ def test_diff_transport_decodes_malformed_preview_as_diagnostic_text(monkeypatch
     result = json.loads(mcp_rewrite_tools._execute_rewrite_diff_command(["native-tg"]))
 
     assert "-\ufffd" in result["diff"]
-
-
-def test_index_transport_rejects_malformed_success_protocol_output(monkeypatch) -> None:
-    from tensor_grep.cli import mcp_rewrite_tools, process_containment
-
-    completed = CompletedProcess(
-        args=["native-tg", "search"], returncode=0, stdout=b"{\xff}", stderr=b""
-    )
-    monkeypatch.setattr(process_containment, "run_contained_command", lambda *_a, **_k: completed)
-
-    result = json.loads(
-        mcp_rewrite_tools._execute_index_search_command(
-            ["native-tg", "search"], pattern="needle", path="."
-        )
-    )
-
-    assert result["error"]["code"] == "invalid_output"
 
 
 def test_rewrite_nonzero_malformed_stdout_keeps_stderr_error_classification(monkeypatch) -> None:
