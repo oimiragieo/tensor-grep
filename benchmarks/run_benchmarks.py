@@ -112,6 +112,7 @@ SCENARIOS = [
 
 WINDOWS_RG_DIRNAME = "ripgrep-14.1.0-x86_64-pc-windows-msvc"
 TIMING_SAMPLES_PER_SCENARIO = 3
+TIMING_STATISTICS = {"median": statistics.median, "min": min}
 
 
 def _extra_native_cpu_scenarios(large_file_path: Path, many_file_dir: Path) -> list[dict[str, str]]:
@@ -317,12 +318,23 @@ def run_cmd_timing(
     return time.perf_counter() - start
 
 
+def resolve_timing_settings() -> tuple[int, str]:
+    # Environment, not flags: CI also runs the base revision's copy of this script, which must
+    # ignore a setting it does not know instead of failing argument parsing.
+    samples = int(os.environ.get("TENSOR_GREP_BENCH_SAMPLES", TIMING_SAMPLES_PER_SCENARIO))
+    statistic = os.environ.get("TENSOR_GREP_BENCH_STATISTIC", "median")
+    if samples < 1 or statistic not in TIMING_STATISTICS:
+        raise SystemExit(f"invalid benchmark timing settings: {samples=} {statistic=}")
+    return samples, statistic
+
+
 def collect_timing_samples(
     cmd: list[str],
     sample_count: int = TIMING_SAMPLES_PER_SCENARIO,
     *,
     capture_stdout: bool = False,
     env_overrides: dict[str, str] | None = None,
+    statistic: str = "median",
 ):
     samples: list[float] = []
     for _ in range(sample_count):
@@ -335,7 +347,7 @@ def collect_timing_samples(
         else:
             sample = run_cmd_timing(cmd, capture_stdout=capture_stdout)
         samples.append(round(sample, 6))
-    return round(statistics.median(samples), 6), samples
+    return round(TIMING_STATISTICS[statistic](samples), 6), samples
 
 
 def scenario_timing_warmup_runs(scenario_name: str) -> int:
@@ -818,6 +830,7 @@ def main(argv: list[str] | None = None) -> int:
     parity_failures = 0
     parity_jobs: list[tuple[str, list[str], list[str], dict[str, object]]] = []
 
+    sample_count, statistic = resolve_timing_settings()
     with progress.phase("timing"):
         for scenario in benchmark_scenarios:
             rg_cmd = scenario["rg_cmd"]
@@ -839,19 +852,25 @@ def main(argv: list[str] | None = None) -> int:
             # Actual benchmark
             rg_time, rg_samples = collect_timing_samples(
                 rg_cmd,
+                sample_count,
                 capture_stdout=capture_stdout_for_timing,
+                statistic=statistic,
             )
 
             if tg_env_overrides:
                 tg_time, tg_samples = collect_timing_samples(
                     actual_tg_cmd,
+                    sample_count,
                     capture_stdout=capture_stdout_for_timing,
                     env_overrides=tg_env_overrides,
+                    statistic=statistic,
                 )
             else:
                 tg_time, tg_samples = collect_timing_samples(
                     actual_tg_cmd,
+                    sample_count,
                     capture_stdout=capture_stdout_for_timing,
+                    statistic=statistic,
                 )
 
             row = {
@@ -896,7 +915,8 @@ def main(argv: list[str] | None = None) -> int:
             "machine": platform.machine().lower(),
             "python_version": platform.python_version(),
         }),
-        "timing_samples_per_scenario": TIMING_SAMPLES_PER_SCENARIO,
+        "timing_samples_per_scenario": sample_count,
+        "timing_statistic": statistic,
         "native_cpu_forced": args.native,
         "native_cpu_mode": "direct_binary" if args.native else "default_binary",
         "environment": {
