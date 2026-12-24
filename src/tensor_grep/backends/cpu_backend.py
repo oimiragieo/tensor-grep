@@ -36,6 +36,7 @@ from tensor_grep.core.result import (
     SearchResult,
     strip_line_terminator,
 )
+from tensor_grep.io.confined import expand_system_link
 
 try:
     from tensor_grep.rust_core import _open_search_file_handle as _native_open_search_file_handle
@@ -114,8 +115,7 @@ def _open_search_file_posix(path: Path) -> int:
     if not all(hasattr(os, flag) for flag in ("O_DIRECTORY", "O_NOFOLLOW")):
         raise OSError("safe parent-directory search opening is unsupported on this platform")
     target = path if path.is_absolute() else Path.cwd() / path
-    if sys.platform == "darwin" and target.parts[1:2] in {("var",), ("tmp",), ("etc",)}:
-        target = Path("/private", *target.parts[1:])
+    target = expand_system_link(target)
     directory_flags = (
         os.O_RDONLY
         | os.__dict__["O_DIRECTORY"]
@@ -163,7 +163,7 @@ def _verify_no_link_ancestry(path: Path) -> None:
             raise BackendExecutionError(
                 f"refusing symbolic link or unreadable search target {str(path)!r}: {exc}"
             ) from exc
-    target = path if path.is_absolute() else Path.cwd() / path
+    target = expand_system_link(path if path.is_absolute() else Path.cwd() / path)
     current = Path(target.anchor) if target.anchor else Path(".")
     for part in target.parts[1:] if target.anchor else target.parts:
         current = current / part
