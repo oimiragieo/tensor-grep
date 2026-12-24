@@ -22,6 +22,7 @@ from tensor_grep.cli.lsp_proof_fields import (
     _document_symbol_result_contains as _document_symbol_result_contains,
 )
 from tensor_grep.cli.lsp_proof_fields import (
+    _health_probe_document,
     _lookup_configuration_section,
     build_available_unverified_provider_status,
     build_missing_provider_status,
@@ -197,105 +198,6 @@ def _configuration_settings(language: str) -> dict[str, Any]:
                 }
             }
         }
-    }
-
-
-def _health_probe_document(language: str, workspace_root: Path) -> dict[str, str]:
-    normalized = canonical_language(language)
-    probes = {
-        "python": (
-            "__tg_lsp_health_probe.py",
-            "python",
-            "def tg_lsp_health_probe():\n    return 1\n",
-            "tg_lsp_health_probe",
-        ),
-        "javascript": (
-            "__tg_lsp_health_probe.js",
-            "javascript",
-            "function tgLspHealthProbe() { return 1; }\n",
-            "tgLspHealthProbe",
-        ),
-        "typescript": (
-            "__tg_lsp_health_probe.ts",
-            "typescript",
-            "function tgLspHealthProbe(): number { return 1; }\n",
-            "tgLspHealthProbe",
-        ),
-        "go": (
-            "__tg_lsp_health_probe.go",
-            "go",
-            "package main\n\nfunc tgLspHealthProbe() int { return 1 }\n",
-            "tgLspHealthProbe",
-        ),
-        "rust": (
-            "__tg_lsp_health_probe.rs",
-            "rust",
-            "fn tg_lsp_health_probe() -> i32 { 1 }\n",
-            "tg_lsp_health_probe",
-        ),
-        "java": (
-            "__TgLspHealthProbe.java",
-            "java",
-            "class TgLspHealthProbe { int tgLspHealthProbe() { return 1; } }\n",
-            "TgLspHealthProbe",
-        ),
-        "c": (
-            "__tg_lsp_health_probe.c",
-            "c",
-            "int tg_lsp_health_probe(void) { return 1; }\n",
-            "tg_lsp_health_probe",
-        ),
-        "cpp": (
-            "__tg_lsp_health_probe.cpp",
-            "cpp",
-            "int tg_lsp_health_probe() { return 1; }\n",
-            "tg_lsp_health_probe",
-        ),
-        "csharp": (
-            "__TgLspHealthProbe.cs",
-            "csharp",
-            "class TgLspHealthProbe { int Probe() { return 1; } }\n",
-            "TgLspHealthProbe",
-        ),
-        "php": (
-            "__tg_lsp_health_probe.php",
-            "php",
-            "<?php function tg_lsp_health_probe() { return 1; }\n",
-            "tg_lsp_health_probe",
-        ),
-        "kotlin": (
-            "__TgLspHealthProbe.kt",
-            "kotlin",
-            "fun tgLspHealthProbe(): Int = 1\n",
-            "tgLspHealthProbe",
-        ),
-        "swift": (
-            "__TgLspHealthProbe.swift",
-            "swift",
-            "func tgLspHealthProbe() -> Int { return 1 }\n",
-            "tgLspHealthProbe",
-        ),
-        "lua": (
-            "__tg_lsp_health_probe.lua",
-            "lua",
-            "function tg_lsp_health_probe()\n  return 1\nend\n",
-            "tg_lsp_health_probe",
-        ),
-    }
-    filename, language_id, text, symbol = probes.get(
-        normalized,
-        (
-            "__tg_lsp_health_probe.txt",
-            normalized,
-            "tg_lsp_health_probe\n",
-            "tg_lsp_health_probe",
-        ),
-    )
-    return {
-        "uri": (workspace_root.resolve() / filename).as_uri(),
-        "language_id": language_id,
-        "text": text,
-        "symbol": symbol,
     }
 
 
