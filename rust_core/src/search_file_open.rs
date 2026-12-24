@@ -185,21 +185,7 @@ fn absolute_path(path: &Path) -> anyhow::Result<PathBuf> {
 fn open_parent_directory_nofollow(parent: &Path) -> anyhow::Result<AnchoredDirectory> {
     #[cfg(unix)]
     {
-        // Darwin exposes these system directories through aliases under /private.
-        #[cfg(target_os = "macos")]
-        let normalized_parent;
-        #[cfg(target_os = "macos")]
-        let target = if parent.starts_with("/var")
-            || parent.starts_with("/tmp")
-            || parent.starts_with("/etc")
-        {
-            normalized_parent = Path::new("/private").join(parent.strip_prefix("/")?);
-            normalized_parent.as_path()
-        } else {
-            parent
-        };
-        #[cfg(not(target_os = "macos"))]
-        let target = parent;
+        let target = AnchoredDirectory::expand_system_link(parent);
 
         // Walk every component with retained descriptors and pop on `..` so a
         // concurrent parent rename cannot redirect `openat(current_fd, "..")`.
