@@ -1,0 +1,41 @@
+name: Scheduled Run Issue
+
+# A failed scheduled run is easy to miss: no pull request waits for it. Keep one open issue per
+# failing workflow and close it when a scheduled run passes. audit.yml reports its own runs.
+on:
+  workflow_run:
+    workflows: [CI, Benchmarks, "Trust Benchmark (Linux arm)"]
+    types: [completed]
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  report:
+    if: github.event.workflow_run.event == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open, update or close the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+          TITLE: "Scheduled run failing: ${{ github.event.workflow_run.display_title }}"
+        run: |
+          number=$(gh issue list --state open --limit 1000 --json number,title,author \
+            --jq '[.[] | select(.title == env.TITLE and .author.login == "app/github-actions") | .number][0] // empty')
+          if [ "$CONCLUSION" = success ]; then
+            if [ -n "$number" ]; then
+              gh issue close "$number" --comment "A scheduled run passed: $RUN_URL"
+            fi
+          elif [ -n "$number" ]; then
+            gh issue comment "$number" --body "Scheduled run ended with $CONCLUSION again: $RUN_URL"
+          else
+            gh issue create --title "$TITLE" --body "Scheduled run ended with $CONCLUSION: $RUN_URL
+
+          This issue closes itself when a scheduled run passes."
+          fi

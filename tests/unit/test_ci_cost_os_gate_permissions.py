@@ -43,6 +43,7 @@ _EXPECTED_WORKFLOW_ENV = {
 }
 _EXPECTED_WORKFLOW_GLOBALS = {
     "name": "CI",
+    "run-name": "${{ github.event.schedule == '0 6 1 * *' && 'CI (monthly)' || '' }}",
     "concurrency": {
         "group": "${{ github.workflow }}-${{ github.event_name == 'schedule' && 'schedule' || github.event_name == 'push' && 'main' || github.run_id }}",
         "queue": "max",
