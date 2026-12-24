@@ -49,6 +49,7 @@ from tensor_grep.cli.mcp_rewrite_digest import (
 from tensor_grep.cli.mcp_rewrite_digest import (
     _stamp_plan_digest as _stamp_plan_digest,
 )
+from tensor_grep.cli.process_containment import ContainmentUnsupportedError
 from tensor_grep.cli.runtime_paths import batch_override_error
 from tensor_grep.io.confined import read_confined
 
@@ -187,6 +188,15 @@ def _rewrite_error(message: str, *, code: str, retryable: bool | None = None) ->
     )
 
 
+_APPLY_STARTED_HINT = "Files may already have been modified; check them and run tg_rewrite_plan again before applying."
+
+
+def _started_apply_error(message: str, *, code: str) -> str:
+    """Every error from an apply that started: it may have written, however it ended."""
+    message = f"{message.rstrip('.')}. {_APPLY_STARTED_HINT}"
+    return _rewrite_error(message, code=code, retryable=False)
+
+
 def _mcp_validation_commands_allowed() -> bool:
     """Whether lint_cmd/test_cmd may run over the MCP surface.
 
@@ -215,6 +225,9 @@ def _classify_native_rewrite_failure(
       pattern is likely valid.
     - ``invalid_input``: preserved historical fallback for unrecognized
       non-zero exits (treated as a request problem, not retryable).
+
+    These pairs describe plan and diff runs. A started apply is never retryable, whatever
+    the code, because it may have written (see ``_started_apply_error``).
     """
     haystack = str(stderr).casefold()
     if any(token in haystack for token in _REWRITE_INTERNAL_ERROR_SIGNATURES):
@@ -648,11 +661,12 @@ def _execute_rewrite_json_command(
     *,
     trusted_local_apply: bool = False,
 ) -> str:
-    # A started apply may have written however it ended, so only one that never started is retried.
     applying = "--apply" in command
 
     def unusable(message: str) -> str:
-        return _rewrite_error(message, code="invalid_output", retryable=False if applying else None)
+        if applying:
+            return _started_apply_error(message, code="invalid_output")
+        return _rewrite_error(message, code="invalid_output")
 
     try:
         completed = _self._run_rewrite_subprocess(
@@ -666,16 +680,20 @@ def _execute_rewrite_json_command(
         return _rewrite_error(
             "Rewrite command binary not found.", code="unavailable", retryable=True
         )
+    except ContainmentUnsupportedError as exc:
+        _log_tool_exception("rewrite_subprocess", exc)
+        return _rewrite_error(
+            "Rewrite command not started: durable process-tree containment is unavailable on "
+            "this platform, so retrying cannot succeed.",
+            code="execution_failed",
+            retryable=False,
+        )
     except OSError as exc:
         _log_tool_exception("rewrite_subprocess", exc)
-        hint = ""
-        if isinstance(exc, ChildProcessError) and applying:
-            hint = "; failed files may already have been modified; check them before retrying"
-        return _rewrite_error(
-            f"Failed to execute rewrite command: {_safe_exception_class_name(exc)}{hint}",
-            code="execution_failed",
-            retryable=not hint,
-        )
+        message = f"Failed to execute rewrite command: {_safe_exception_class_name(exc)}"
+        if applying and isinstance(exc, ChildProcessError):
+            return _started_apply_error(message, code="execution_failed")
+        return _rewrite_error(message, code="execution_failed", retryable=True)
     except UnicodeDecodeError as exc:
         _log_tool_exception("rewrite_subprocess_utf8", exc)
         return unusable("Rewrite command produced invalid UTF-8 JSON output.")
@@ -686,34 +704,34 @@ def _execute_rewrite_json_command(
             stderr,
             returncode=completed.returncode,
         )
-        return _rewrite_error(
-            _extract_rewrite_error_message(
-                stderr,
-                f"Rewrite command failed with exit code {completed.returncode}.",
-                code=code,
-            ),
-            code=code,
-            retryable=retryable and not applying,
-        )
+        fallback = f"Rewrite command failed with exit code {completed.returncode}."
+        message = _extract_rewrite_error_message(stderr, fallback, code=code)
+        if applying:
+            # An unrecognized exit may be a failed post-write check: do not blame the input.
+            message = fallback if code == "invalid_input" else message
+            return _started_apply_error(message, code=code)
+        return _rewrite_error(message, code=code, retryable=retryable)
 
     stdout = (completed.stdout or "").strip()
     if not stdout:
         return unusable("Rewrite command produced no JSON output.")
 
-    try:
+    try:  # deep nesting can exhaust the stack in any of these steps, not only the parse
         payload = json.loads(stdout)
-    except json.JSONDecodeError as exc:
+        if not isinstance(payload, dict):
+            return unusable("Rewrite command returned non-object JSON.")
+        if applying and isinstance(error := payload.get("error"), dict):
+            error["message"] = f"{error.get('message', '')} {_APPLY_STARTED_HINT}".lstrip()
+            error["retryable"] = False
+        if primary_authorization is not None:
+            payload = json.loads(
+                _restore_primary_rewrite_paths(json.dumps(payload), primary_authorization)
+            )
+        _record_generated_audit_manifest(payload)
+        return _normalize_rewrite_json_payload(payload)
+    except (json.JSONDecodeError, RecursionError) as exc:
         _log_tool_exception("rewrite_subprocess_json", exc)
         return unusable("Rewrite command produced invalid JSON output.")
-    if not isinstance(payload, dict):
-        return unusable("Rewrite command returned non-object JSON.")
-
-    if primary_authorization is not None:
-        payload = json.loads(
-            _restore_primary_rewrite_paths(json.dumps(payload), primary_authorization)
-        )
-    _record_generated_audit_manifest(payload)
-    return _normalize_rewrite_json_payload(payload)
 
 
 def _execute_embedded_rewrite_json(
@@ -750,24 +768,21 @@ def _execute_embedded_rewrite_json(
         # malformed pattern (not retryable) from an IO/internal failure (retryable).
         _log_tool_exception("embedded_rewrite_execution", exc)
         code, retryable = _classify_native_rewrite_failure(exc, returncode=1)
-        return _rewrite_error(
-            f"Embedded rewrite {mode} failed: {_safe_exception_class_name(exc)}",
-            code=code,
-            retryable=retryable and mode != "apply",
-        )
+        message = f"Embedded rewrite {mode} failed: {_safe_exception_class_name(exc)}"
+        if mode == "apply":
+            return _started_apply_error(message, code=code)
+        return _rewrite_error(message, code=code, retryable=retryable)
 
     try:
         payload = json.loads(stdout)
-    except json.JSONDecodeError as exc:
+        _record_generated_audit_manifest(payload)
+        return _normalize_rewrite_json_payload(payload)
+    except (json.JSONDecodeError, RecursionError) as exc:
         _log_tool_exception("embedded_rewrite_json", exc)
-        return _rewrite_error(
-            "Embedded rewrite command produced invalid JSON output.",
-            code="invalid_output",
-            retryable=False if mode == "apply" else None,
-        )
-
-    _record_generated_audit_manifest(payload)
-    return _normalize_rewrite_json_payload(payload)
+        message = "Embedded rewrite command produced invalid JSON output."
+        if mode == "apply":
+            return _started_apply_error(message, code="invalid_output")
+        return _rewrite_error(message, code="invalid_output")
 
 
 def _normalize_apply_result_payload(payload: dict[str, Any]) -> dict[str, Any]:
@@ -1358,8 +1373,7 @@ def execute_rewrite_apply_json(
         payload["error"] = {
             "code": "policy_evaluation_failed",
             "message": (
-                "Policy evaluation failed after rewrite application. "
-                "Edits may have already been applied."
+                f"Policy evaluation failed after rewrite application. {_APPLY_STARTED_HINT}"
             ),
             "retryable": False,
         }
