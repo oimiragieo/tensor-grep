@@ -680,6 +680,7 @@ def extract_diff_hunks_from_git(
         "-c",
         "core.fsmonitor=false",
         # Keeps diff from rewriting the index, which would run a post-index-change hook.
+        # Output matches only in PATCH format: never switch this call to --name-only or --raw.
         "-c",
         "diff.autoRefreshIndex=false",
         "diff",
