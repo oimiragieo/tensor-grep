@@ -174,10 +174,9 @@ _SANCTIONED_SITES: dict[tuple[str, str, str], str] = {
     ),
     ("session_daemon.py", "_write_daemon_metadata_windows", "os.open"): (
         "Audited (#211, #81, #13), documented hand-rolled re-derivation of the shared atomic-write "
-        "pattern, needed because the Windows ACL lockdown (`_restrict_windows_file_to_current_"
-        "user`) must run strictly BETWEEN temp-file creation and the secret-token write -- a hook "
-        "point `atomic_write_bytes_anchored` does not expose (it writes immediately after opening "
-        "the temp fd). This os.open call already carries the same O_CREAT|O_EXCL flag as the "
+        "pattern, needed because the temp file is made private at creation "
+        "(`_create_private_file`), which `atomic_write_bytes_anchored` does not offer. This "
+        "os.open call is the fallback when that fails; it carries the same O_CREAT|O_EXCL flag as the "
         "shared helper's own temp creation, plus its own `path.is_symlink()` precheck on the "
         "published path (added specifically because this function does NOT get that check for "
         "free by calling the helper) -- see the docstring at this function's definition. A "

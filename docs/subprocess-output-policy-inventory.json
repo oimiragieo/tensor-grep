@@ -1268,26 +1268,6 @@
     "producer_fingerprint": "3abb83e3acff109b9baf67094cc808369c4fca15c72725303eaadc81339a7d2c"
   },
   {
-    "identity": "cli/session_daemon.py:_restrict_windows_file_to_current_user:subprocess.run:be4ac6a91409885bbdaa6e32b9bc4f4d41ac4196da9175f74aef5b8baf7c577d:0",
-    "path": "cli/session_daemon.py",
-    "function": "_restrict_windows_file_to_current_user",
-    "line": 513,
-    "column": 24,
-    "target": "subprocess.run",
-    "policy": "strict-protocol",
-    "rationale": "Stdout remains bytes until strict UTF-8 protocol decoding; stderr is separately replacement-decoded for diagnostics.",
-    "text": null,
-    "encoding": null,
-    "errors": null,
-    "universal_newlines": null,
-    "dynamic_kwargs": [],
-    "output_captured": true,
-    "positional_options": false,
-    "generated_from": null,
-    "call_fingerprint": "be4ac6a91409885bbdaa6e32b9bc4f4d41ac4196da9175f74aef5b8baf7c577d",
-    "producer_fingerprint": "c6a0feb9dfa57b427f96fe9e09835b5db3ad094cfeb896fa3274761953eefa3f"
-  },
-  {
     "identity": "cli/session_daemon_start_capture.py:spawn_daemon_subprocess:subprocess.Popen:47acbcc9691223bf361ef194cd6a1f02f0a46b025161916c9ceb3272fc659c28:0",
     "path": "cli/session_daemon_start_capture.py",
     "function": "spawn_daemon_subprocess",

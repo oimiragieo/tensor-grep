@@ -1,4 +1,5 @@
-"""tg runs ``icacls``, ``cmd`` and ``taskkill`` from the Windows system directory only.
+"""tg runs ``cmd`` and ``taskkill`` from the Windows system directory only, and restricts the
+daemon token file itself, without running a program.
 
 The stand-in programs only append to a marker file inside ``tmp_path``.
 """
@@ -16,7 +17,8 @@ from pathlib import Path
 import pytest
 
 from tensor_grep.cli import session_daemon
-from tensor_grep.io import executable_paths
+from tensor_grep.cli.routers import state
+from tensor_grep.io import executable_paths, windows_publication, winsec
 
 _SRC = Path(__file__).resolve().parents[2] / "src"
 windows_only = pytest.mark.skipif(os.name != "nt", reason="Windows system programs")
@@ -165,40 +167,150 @@ def test_system_executable_ignores_environment_and_cwd(
         executable_paths.system_executable("tg-no-such-program.exe")
 
 
-@windows_only
-def test_missing_icacls_fails_the_metadata_write(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    def missing(name: str) -> str:
-        raise FileNotFoundError(f"system program not found: {name}")
+def _fail_lockdown(monkeypatch: pytest.MonkeyPatch) -> None:
+    def denied(path: Path, *, restrict_to_sid: str) -> int:
+        raise OSError("access is denied")
 
-    monkeypatch.setattr(session_daemon, "system_executable", missing)
-    root = tmp_path.resolve()
-
-    with pytest.raises(FileNotFoundError, match="icacls"):
-        session_daemon._write_daemon_metadata(root, {"token": "t", "version": 1})
-
-    metadata = session_daemon._daemon_metadata_path(root)
-    assert not metadata.exists() and list(metadata.parent.glob("*.tmp")) == []
+    monkeypatch.setattr(windows_publication, "open_temporary", denied)
 
 
 @windows_only
-def test_failed_icacls_warns_and_still_writes_the_metadata(
+def test_failed_lockdown_warns_and_still_writes_the_metadata(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    calls: list[list[str]] = []
-
-    def failing(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
-        calls.append(argv)
-        return subprocess.CompletedProcess(argv, 5, b"", b"")
-
-    monkeypatch.setattr(session_daemon.subprocess, "run", failing)
+    _fail_lockdown(monkeypatch)
     root = tmp_path.resolve()
 
     with caplog.at_level(logging.WARNING):
         session_daemon._write_daemon_metadata(root, {"token": "t", "version": 1})
 
-    assert calls and os.path.normcase(calls[0][0]) == os.path.normcase(_system32() / "icacls.exe")
-    written = session_daemon._daemon_metadata_path(root).read_text(encoding="utf-8")
-    assert json.loads(written)["token"] == "t"
+    written = json.loads(session_daemon._daemon_metadata_path(root).read_text(encoding="utf-8"))
+    assert written["token"] == "t" and "access is denied" in written["acl_warning"]
     assert "could not restrict access" in caplog.text
+
+
+@windows_only
+def test_unidentified_user_creates_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(winsec, "current_user_sid", lambda: None)
+
+    made = session_daemon._create_private_file(tmp_path / "token.tmp")
+
+    assert made == (None, "the current user could not be identified")
+    assert list(tmp_path.iterdir()) == []
+
+
+def _unreadable_access_list(_handle: int) -> None:
+    raise OSError("the access list could not be read")
+
+
+@windows_only
+@pytest.mark.parametrize(
+    "read_back",
+    [
+        # What a file system without access lists answers: creation succeeds, nothing is kept.
+        lambda _handle: ("S-1-1-0", [("NULL-DACL", 0xFFFFFFFF)]),
+        _unreadable_access_list,
+    ],
+    ids=["none kept", "unreadable"],
+)
+def test_access_list_that_did_not_take_effect_is_reported(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    read_back: object,
+) -> None:
+    monkeypatch.setattr(winsec, "owner_and_dacl_entries", read_back)
+    root = tmp_path.resolve()
+
+    with caplog.at_level(logging.WARNING):
+        session_daemon._write_daemon_metadata(root, {"token": "t", "version": 1})
+
+    written = json.loads(session_daemon._daemon_metadata_path(root).read_text(encoding="utf-8"))
+    assert written["token"] == "t" and "did not take effect" in written["acl_warning"]
+    assert "could not restrict access" in caplog.text
+
+
+@windows_only
+def test_failed_lockdown_is_reported_by_daemon_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _fail_lockdown(monkeypatch)
+    root = tmp_path.resolve()
+    # What the daemon process writes is all the ``start`` process gets to see of it.
+    session_daemon._write_daemon_metadata(
+        root, {"token": "t", "port": 1, "pid": 2, "started_at": "now"}
+    )
+    written = session_daemon._daemon_metadata_path(root).read_text(encoding="utf-8")
+    monkeypatch.setattr(session_daemon, "_probe_daemon", lambda _root: json.loads(written))
+
+    result = session_daemon.start_session_daemon(str(root))
+
+    assert "could not restrict access" in result["warning"]
+    assert "access is denied" in result["warning"]
+    state.session_daemon_start(str(root), json_output=False)
+    assert f"warning: {result['warning']}" in capsys.readouterr().err
+
+
+def _entries(path: Path) -> list[str]:
+    handle = winsec.open_no_follow(str(path), share=7)
+    try:
+        details = winsec.owner_and_dacl_entries(handle)
+    finally:
+        winsec.close_handle(handle)
+    assert details is not None
+    return [sid for sid, _mask in details[1]]
+
+
+def _grant(target: Path, entry: str) -> None:
+    icacls = str(_system32() / "icacls.exe")
+    subprocess.run([icacls, str(target), "/grant", entry], capture_output=True, check=True)
+
+
+def _folder_everyone_can_read(root: Path) -> Path:
+    metadata = session_daemon._daemon_metadata_path(root)
+    metadata.parent.mkdir(parents=True, exist_ok=True)
+    _grant(metadata.parent, "*S-1-1-0:(OI)(CI)R")
+    return metadata
+
+
+@windows_only
+def test_token_file_is_private_from_the_moment_it_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Windows checks access when a file is opened, so the list has to be there at creation.
+    root = tmp_path.resolve()
+    _folder_everyone_can_read(root)
+    at_creation: list[list[str]] = []
+
+    def watching(create):
+        def created(path, *args, **kwargs):
+            result = create(path, *args, **kwargs)
+            if Path(path).name.startswith(".daemon.json.") and str(path).endswith(".tmp"):
+                at_creation.append(_entries(Path(path)))
+            return result
+
+        return created
+
+    # Both ways of creating it pass through to the real call.
+    monkeypatch.setattr(os, "open", watching(os.open))
+    monkeypatch.setattr(
+        windows_publication, "open_temporary", watching(windows_publication.open_temporary)
+    )
+
+    session_daemon._write_daemon_metadata(root, {"token": "t", "version": 1})
+
+    assert at_creation == [[winsec.current_user_sid()]]
+
+
+@windows_only
+def test_published_token_file_has_one_entry_when_it_replaces_a_readable_one(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path.resolve()
+    metadata = _folder_everyone_can_read(root)
+    metadata.write_text("{}", encoding="utf-8")
+    _grant(metadata, "*S-1-1-0:R")
+
+    session_daemon._write_daemon_metadata(root, {"token": "t", "version": 1})
+
+    assert _entries(metadata) == [winsec.current_user_sid()]
