@@ -38,6 +38,7 @@ from tensor_grep.cli.rustup_proxy import (
 from tensor_grep.cli.rustup_proxy import (
     _rustup_proxy_has_component as _rustup_proxy_has_component,
 )
+from tensor_grep.io.executable_paths import system_executable
 
 _MANAGED_PROVIDER_HOME_ENV_VAR = "TENSOR_GREP_LSP_PROVIDER_HOME"
 _NODE_VERSION = "22.14.0"
@@ -651,7 +652,7 @@ def wrap_windows_batch_command(command: list[str]) -> list[str]:
     so CI never exercised the real launch — this is the fix for that blind spot.
     """
     if command and is_windows() and Path(command[0]).suffix.lower() in {".cmd", ".bat"}:
-        return ["cmd.exe", "/C", *command]
+        return [system_executable("cmd.exe"), "/C", *command]
     return command
 
 

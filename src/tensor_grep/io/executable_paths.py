@@ -94,3 +94,24 @@ def resolve_executable_path(binary_name: str) -> str | None:
         _reported.add(skipped)
         logging.getLogger(__name__).warning("ignored %s at %s", Path(binary_name).name, skipped)
     return None
+
+
+def system_executable(filename: str) -> str:
+    """Absolute path of a Windows system program, never taken from PATH or the current directory.
+
+    Raises ``OSError`` when it cannot be located. Off Windows ``filename`` is returned as is:
+    the call sites are Windows-only and run there just under tests that simulate Windows.
+    """
+    if os.name != "nt":
+        return filename
+    import ctypes
+
+    buffer = ctypes.create_unicode_buffer(32768)
+    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined,unused-ignore]
+    copied = kernel32.GetSystemDirectoryW(buffer, len(buffer))
+    if copied <= 0 or copied >= len(buffer):
+        raise OSError("the Windows system directory could not be resolved")
+    path = os.path.join(buffer.value, filename)
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"system program not found: {path}")
+    return path

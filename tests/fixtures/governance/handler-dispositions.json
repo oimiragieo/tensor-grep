@@ -2461,7 +2461,7 @@
   },
   {
     "module": "cli/dogfood.py",
-    "lineno": 118,
+    "lineno": 120,
     "enclosing_symbol": "_terminate_process_tree",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2471,7 +2471,7 @@
   },
   {
     "module": "cli/dogfood.py",
-    "lineno": 142,
+    "lineno": 144,
     "enclosing_symbol": "_terminate_process_tree",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2481,7 +2481,7 @@
   },
   {
     "module": "cli/dogfood.py",
-    "lineno": 146,
+    "lineno": 148,
     "enclosing_symbol": "_terminate_process_tree",
     "handler_index_within_symbol": 2,
     "category": "SILENT-SWALLOW",
@@ -2491,7 +2491,7 @@
   },
   {
     "module": "cli/dogfood.py",
-    "lineno": 701,
+    "lineno": 717,
     "enclosing_symbol": "run_dogfood_readiness",
     "handler_index_within_symbol": 0,
     "category": "SILENT-SWALLOW",
@@ -2541,7 +2541,7 @@
   },
   {
     "module": "cli/lsp_provider_setup.py",
-    "lineno": 613,
+    "lineno": 621,
     "enclosing_symbol": "_ensure_node_runtime",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2551,7 +2551,7 @@
   },
   {
     "module": "cli/lsp_provider_setup.py",
-    "lineno": 1193,
+    "lineno": 1201,
     "enclosing_symbol": "install_managed_lsp_providers",
     "handler_index_within_symbol": 0,
     "category": "LOGGED-DEGRADE",
@@ -2561,7 +2561,7 @@
   },
   {
     "module": "cli/lsp_provider_setup.py",
-    "lineno": 1198,
+    "lineno": 1206,
     "enclosing_symbol": "install_managed_lsp_providers",
     "handler_index_within_symbol": 1,
     "category": "LOGGED-DEGRADE",
@@ -2571,7 +2571,7 @@
   },
   {
     "module": "cli/lsp_provider_setup.py",
-    "lineno": 1204,
+    "lineno": 1212,
     "enclosing_symbol": "install_managed_lsp_providers",
     "handler_index_within_symbol": 2,
     "category": "LOGGED-DEGRADE",
@@ -2741,17 +2741,17 @@
   },
   {
     "module": "cli/session_daemon.py",
-    "lineno": 492,
+    "lineno": 507,
     "enclosing_symbol": "_restrict_windows_file_to_current_user",
     "handler_index_within_symbol": 0,
-    "category": "SILENT-SWALLOW",
-    "evidence": "except Exception around resolving the current user name (os.environ USERNAME or getpass.getuser()) inside the best-effort Windows ACL lockdown of the daemon token file: on any failure the function returns without running icacls. Nothing is logged and no marker is recorded. The later icacls subprocess has its own narrow (OSError, SubprocessError) handler.",
-    "reason": "The error is discarded and neither the daemon nor a client can tell the token file kept its inherited ACL. It is a documented fail-open defence in depth (the HMAC compare_digest gate in is_authorized stays the enforced control and the token is still written with the 0600 mode), so no served response is affected and no resource leaks. Classified SILENT-SWALLOW rather than INTENTIONAL-BOUNDARY because nothing is surfaced anywhere. Residual: on Windows a failed user lookup leaves the token file readable by other local accounts that can reach the session root.",
+    "category": "LOGGED-DEGRADE",
+    "evidence": "except Exception around resolving the current user name (os.environ USERNAME or getpass.getuser()) inside the best-effort Windows ACL lockdown of the daemon token file: on any failure the function logs a warning and returns without running icacls. The later icacls subprocess has its own narrow (OSError, SubprocessError) handler.",
+    "reason": "Disclosed by a warning. It is a documented fail-open defence in depth (the HMAC compare_digest gate in is_authorized stays the enforced control). Residual: the warning is written in the daemon process, so a successful `tg session daemon start` does not show it.",
     "hardened_in": null
   },
   {
     "module": "cli/session_daemon.py",
-    "lineno": 636,
+    "lineno": 651,
     "enclosing_symbol": "_pid_looks_like_tg_daemon",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2791,7 +2791,7 @@
   },
   {
     "module": "cli/session_daemon.py",
-    "lineno": 718,
+    "lineno": 742,
     "enclosing_symbol": "_probe_daemon",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2801,7 +2801,7 @@
   },
   {
     "module": "cli/session_daemon.py",
-    "lineno": 778,
+    "lineno": 802,
     "enclosing_symbol": "_merge_live_daemon_stats",
     "handler_index_within_symbol": 0,
     "category": "LOGGED-DEGRADE",
@@ -2811,7 +2811,7 @@
   },
   {
     "module": "cli/session_daemon.py",
-    "lineno": 1053,
+    "lineno": 1082,
     "enclosing_symbol": "stop_session_daemon",
     "handler_index_within_symbol": 0,
     "category": "LOGGED-DEGRADE",

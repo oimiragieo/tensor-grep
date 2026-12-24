@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import getpass
 import json
+import logging
 import math
 import os as os
 import secrets
@@ -159,6 +160,7 @@ from tensor_grep.cli.session_daemon_trust import (
 )
 from tensor_grep.cli.session_root import _resolve_root as _resolve_root
 from tensor_grep.cli.session_root import _sessions_dir as _sessions_dir
+from tensor_grep.io.executable_paths import system_executable
 
 _SESSION_VERSION = 1
 _LAZY_SESSION_STORE_EXPORTS = frozenset({
@@ -491,7 +493,8 @@ def _restrict_windows_file_to_current_user(path: Path) -> None:
     toggles the read-only DOS bit -- it grants NO per-user access control, so any local account that
     can reach the session root could read the IPC token. Remove inherited ACLs and grant only the
     current user. The HMAC compare_digest gate remains the ENFORCED control; this is defense in
-    depth and fails OPEN (a failed icacls must never break daemon startup).
+    depth and fails OPEN with a warning (a failed icacls must never break daemon startup).
+    ``icacls`` comes from the system directory; if it cannot be located this raises ``OSError``.
 
     Called both BEFORE the token is written (on the pre-publish temp, the real fix for audit
     #81 #13) and again afterward on the published path (defense-in-depth) -- safe either way
@@ -501,20 +504,27 @@ def _restrict_windows_file_to_current_user(path: Path) -> None:
         return
     try:
         user = os.environ.get("USERNAME") or getpass.getuser()
-    except Exception:
+    except Exception as exc:
+        logging.getLogger(__name__).warning("could not restrict access to %s: %s", path, exc)
         return
     if user:
+        icacls = system_executable("icacls.exe")
         try:
-            subprocess.run(
-                ["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:F"],
+            completed = subprocess.run(
+                [icacls, str(path), "/inheritance:r", "/grant:r", f"{user}:F"],
                 stdin=subprocess.DEVNULL,
                 check=False,
                 capture_output=True,
                 timeout=5,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
-        except (OSError, subprocess.SubprocessError):
-            pass
+            failure = f"icacls exited {completed.returncode}" if completed.returncode else None
+        except (OSError, subprocess.SubprocessError) as exc:
+            failure = str(exc)
+        if failure:
+            logging.getLogger(__name__).warning(
+                "could not restrict access to %s: %s", path, failure
+            )
 
 
 def _daemon_token(metadata: dict[str, Any] | None) -> str:

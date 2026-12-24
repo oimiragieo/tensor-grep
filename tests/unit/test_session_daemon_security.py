@@ -236,7 +236,7 @@ def test_write_daemon_metadata_locks_down_token_file_on_windows(
 
     session_daemon._write_daemon_metadata(tmp_path.resolve(), {"token": "sekret", "version": 1})
 
-    icacls_calls = [argv for argv in calls if argv and argv[0] == "icacls"]
+    icacls_calls = [argv for argv in calls if argv and Path(argv[0]).stem == "icacls"]
     assert icacls_calls, "daemon.json write did not lock down ACLs on Windows"
     argv = icacls_calls[0]
     assert "/inheritance:r" in argv and "/grant:r" in argv and "testuser:F" in argv

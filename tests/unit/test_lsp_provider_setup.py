@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -34,14 +35,17 @@ def test_wrap_windows_batch_command_routes_cmd_through_cmd_exe(
     # On Windows a .cmd/.bat shim cannot be launched directly (WinError 193); it must go
     # through cmd.exe. npm/pyright-langserver/intelephense all ship as .cmd shims.
     monkeypatch.setattr(provider_setup, "is_windows", lambda: True)
+    cmd_exe = provider_setup.wrap_windows_batch_command(["x.cmd"])[0]
+    assert Path(cmd_exe).name.lower() == "cmd.exe"
+    assert os.name != "nt" or Path(cmd_exe).is_absolute()
     assert provider_setup.wrap_windows_batch_command(["C:\\p\\npm.cmd", "install"]) == [
-        "cmd.exe",
+        cmd_exe,
         "/C",
         "C:\\p\\npm.cmd",
         "install",
     ]
     assert provider_setup.wrap_windows_batch_command(["C:\\p\\run.BAT"]) == [
-        "cmd.exe",
+        cmd_exe,
         "/C",
         "C:\\p\\run.BAT",
     ]

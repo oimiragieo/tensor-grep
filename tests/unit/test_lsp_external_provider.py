@@ -140,7 +140,9 @@ def test_start_leaves_external_path_cmd_provider_unchanged(
     client.command = [str(external_cmd), "--stdio"]
     with pytest.raises(_CapturedSpawn):
         client.start()
-    assert captured["argv"] == ["cmd.exe", "/C", str(external_cmd), "--stdio"]
+    assert Path(captured["argv"][0]).name.lower() == "cmd.exe"
+    assert os.name != "nt" or Path(captured["argv"][0]).is_absolute()
+    assert captured["argv"][1:] == ["/C", str(external_cmd), "--stdio"]
 
 
 def test_start_leaves_managed_native_exe_provider_unchanged(
