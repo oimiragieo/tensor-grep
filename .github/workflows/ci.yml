@@ -577,12 +577,16 @@ jobs:
         # comment for why this indirection exists (a job-level `if: matrix.os == ...` is invalid).
         os: ${{ fromJson(needs.ci-cost-os-gate.outputs.test_os) }}
         python-version: ${{ fromJSON(github.event.schedule == '0 6 1 * *' && '["3.11","3.12","3.13","3.14"]' || '["3.11","3.12"]') }}
-        shard: [1, 2]
+        shard: [1, 2, 3]
         exclude:
           - os: ubuntu-latest
             shard: 2
+          - os: ubuntu-latest
+            shard: 3
           - os: macos-latest
             shard: 2
+          - os: macos-latest
+            shard: 3
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
       
@@ -686,9 +690,21 @@ jobs:
         # Override the local fail-fast default so one matrix run reports all regressions.
         env:
           TG_WINDOWS_SHARD: ${{ matrix.os == 'windows-latest' && matrix.shard || '' }}
+          TG_WINDOWS_SHARD_COUNT: ${{ matrix.os == 'windows-latest' && '3' || '' }}
         run: >-
           uv run pytest tests -v --tb=short -m "not eval" --maxfail=0 --durations=30 --durations-min=1
+          --junitxml=pytest-timings.xml -o junit_family=xunit1
           ${{ matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12' && '--cov=tensor_grep --cov-report=term --cov-fail-under=0 --cov-report=json --ignore=tests/unit/test_k4_log_typicality.py' || '' }}
+
+      # Input for scripts/refresh_shard_durations.py.
+      - name: Upload test timings
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: pytest-timings-${{ matrix.os }}-py${{ matrix.python-version }}-shard${{ matrix.shard }}
+          path: pytest-timings.xml
+          retention-days: 14
+          overwrite: true
 
       - name: Run timing checks without coverage
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
@@ -1268,6 +1284,11 @@ jobs:
     needs: [smoke, changes]
     if: needs.changes.outputs.benchmark == 'true'
     timeout-minutes: 60
+    env:
+      # Each scenario is timed as the best of five runs (base and head): sub-second timings on a
+      # shared runner are too noisy for a 20% gate otherwise.
+      TENSOR_GREP_BENCH_SAMPLES: "5"
+      TENSOR_GREP_BENCH_STATISTIC: min
     concurrency:
       group: ${{ github.workflow }}-benchmark-regression-${{ github.event.pull_request.number || github.run_id }}-${{ strategy.job-index }}
       cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
@@ -2308,7 +2329,12 @@ jobs:
         run: |
           cd "$RUNNER_TEMP"
           python -m venv public
-          public/bin/python -m pip install --no-cache-dir --only-binary=tensor-grep --index-url https://pypi.org/simple "tensor-grep==$VERSION"
+          # PyPI's index can lag the upload by a minute or two.
+          for attempt in 1 2 3 4 5 6; do
+            public/bin/python -m pip install --no-cache-dir --only-binary=tensor-grep --index-url https://pypi.org/simple "tensor-grep==$VERSION" && break
+            [ "$attempt" -lt 6 ] || exit 1
+            sleep 30
+          done
           public/bin/python -c 'import os, importlib.metadata as m, tensor_grep.rust_core; assert m.version("tensor-grep") == os.environ["VERSION"]'
           public/bin/tg --version
           echo release-probe > probe.txt

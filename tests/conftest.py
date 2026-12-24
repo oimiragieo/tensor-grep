@@ -1,3 +1,4 @@
+import json
 import math
 import os
 import shutil
@@ -8,6 +9,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src"
+SHARD_DURATIONS = REPO_ROOT / "tests" / "windows_shard_durations.json"
 sys.path.insert(0, str(SRC_DIR))
 
 existing_pythonpath = os.environ.get("PYTHONPATH", "")
@@ -30,16 +32,22 @@ def pytest_configure(config):
 def pytest_collection_modifyitems(config, items):
     # Keep module fixtures together. Child pytest processes must not inherit this selection.
     shard = os.environ.pop("TG_WINDOWS_SHARD", "")
-    if shard:
-        import zlib
-
-        if shard not in {"1", "2"}:
-            raise pytest.UsageError("Invalid Windows CI shard")
+    shard_count = os.environ.pop("TG_WINDOWS_SHARD_COUNT", "")
+    if shard or shard_count:
+        valid = [str(i) for i in range(1, int(shard_count) + 1)] if shard_count.isdecimal() else []
+        if shard not in valid:
+            raise pytest.UsageError(f"Invalid Windows CI shard {shard!r} of {shard_count!r}")
+        # Longest module first onto the lightest shard; unlisted modules get a small weight.
+        durations = json.loads(SHARD_DURATIONS.read_text(encoding="utf-8"))
+        modules = {item.nodeid.split("::", 1)[0] for item in items}
+        loads, targets = dict.fromkeys(valid, 0.0), {}
+        for module in sorted(modules, key=lambda m: (-durations.get(m, 0.3), m)):
+            targets[module] = min(loads, key=loads.__getitem__)
+            loads[targets[module]] += durations.get(module, 0.3)
         selected, excluded = [], []
         for item in items:
-            module = item.nodeid.split("::", 1)[0]
-            target = 1 + zlib.crc32(module.encode()) % 2
-            (selected if target == int(shard) else excluded).append(item)
+            target = targets[item.nodeid.split("::", 1)[0]]
+            (selected if target == shard else excluded).append(item)
         config.hook.pytest_deselected(items=excluded)
         items[:] = selected
 

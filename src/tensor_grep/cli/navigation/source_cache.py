@@ -181,6 +181,7 @@ def _literal_symbol_seed_files(
     symbol: str | None,
     *,
     existing_files: list[_repo_map.Path],
+    deadline_monotonic: float | None = None,
 ) -> list[_repo_map.Path]:
     normalized_symbol = (symbol or "").strip()
     if not normalized_symbol or not _repo_map._is_dir_with_receipt(root):
@@ -191,9 +192,14 @@ def _literal_symbol_seed_files(
     seed_files: list[_repo_map.Path] = []
     scanned = 0
     for current in _repo_map._iter_repo_files(
-        normalized_root, max_files=_repo_map._SYMBOL_LITERAL_SEED_SCAN_LIMIT
+        normalized_root,
+        max_files=_repo_map._SYMBOL_LITERAL_SEED_SCAN_LIMIT,
+        deadline_monotonic=deadline_monotonic,
     ):
         if scanned >= _repo_map._SYMBOL_LITERAL_SEED_SCAN_LIMIT:
+            break
+        # Each candidate is a file read; a rescue for a deadline-truncated scan must not outlive it.
+        if deadline_monotonic is not None and _repo_map.time.monotonic() >= deadline_monotonic:
             break
         scanned += 1
         resolved = _repo_map._safe_resolve(current)
