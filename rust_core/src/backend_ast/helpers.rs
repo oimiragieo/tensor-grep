@@ -1470,7 +1470,7 @@ mod tests {
     #[test]
     fn plan_and_apply_post_preflight_size_growth_leaves_earlier_files_untouched() {
         assert_hooked_apply_aborts_without_partial_writes(
-            |hook| set_after_rewrite_preflight_hook(hook),
+            set_after_rewrite_preflight_hook,
             |p| {
                 fs::OpenOptions::new()
                     .write(true)
@@ -1486,7 +1486,7 @@ mod tests {
     #[test]
     fn plan_and_apply_post_planning_staleness_leaves_earlier_files_untouched() {
         assert_hooked_apply_aborts_without_partial_writes(
-            |hook| set_before_rewrite_apply_hook(hook),
+            set_before_rewrite_apply_hook,
             |p| fs::write(p, "stale_change()\n").unwrap(),
             "stale",
         );
