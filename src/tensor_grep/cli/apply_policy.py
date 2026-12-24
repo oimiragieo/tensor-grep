@@ -63,6 +63,7 @@ ScanRunner = Callable[[RulesetScanPolicy, Path, Path], dict[str, object]]
 
 _FAILURE_ACTIONS = {"rollback", "warn", "fail"}
 _getcwd = os.getcwd  # seam: tests stand in for a deleted current directory
+_realpath = os.path.realpath  # seam: tests stand in for what a drive letter or link resolves to
 
 
 def _policy_validation_error(*details: dict[str, str]) -> PolicyValidationError:
@@ -446,11 +447,47 @@ def _strip_extended_length_prefix(path_str: str) -> str:
     here, ahead of ``normcase``/``normpath``, closes that gap for both operands
     uniformly. A no-op on POSIX and on any path that never had the prefix.
     """
-    if path_str.startswith("\\\\?\\UNC\\"):
-        return "\\\\" + path_str[len("\\\\?\\UNC\\") :]
-    if path_str.startswith("\\\\?\\"):
-        return path_str[len("\\\\?\\") :]
-    return path_str
+    spelled = path_str.replace("/", "\\")
+    if not spelled.startswith("\\\\?\\"):
+        return path_str
+    rest = spelled[4:]
+    if rest[:4].upper() == "UNC\\":
+        return "\\\\" + rest[4:]
+    # Only a plain drive path is an ordinary local path; any other form keeps its prefix.
+    return rest if rest[1:3] in (":", ":\\") else spelled
+
+
+def _is_device_path(path_str: str) -> bool:
+    return path_str.startswith(("\\\\?\\", "\\\\.\\"))
+
+
+def _is_network_path(path_str: str) -> bool:
+    stripped = _strip_extended_length_prefix(path_str)
+    return stripped.startswith("\\\\") and not _is_device_path(stripped)
+
+
+def _unconfinable_reason(path: Path) -> str | None:
+    """Why ``path`` cannot be confined to a local directory, or None.
+
+    A drive letter that is itself mapped to a share is accepted here (the containment checks
+    still apply to it), as is a volume mounted at a folder.
+    """
+    given = _strip_extended_length_prefix(str(path))
+    if os.name == "nt":
+        given = given.replace("/", "\\")
+    if _is_device_path(given):
+        return "a device path"
+    if given.startswith("\\\\"):
+        return "on a network share"
+    drive = os.path.splitdrive(given)[0]
+    if not drive:
+        return None
+    try:
+        if _is_network_path(_realpath(drive + os.sep)):
+            return None
+        return "on a network share" if _is_network_path(_realpath(given)) else None
+    except OSError:
+        return "unresolvable"
 
 
 def _system_root() -> str:
@@ -669,10 +706,6 @@ def _search_path_without_cwd() -> str:
     return os.pathsep.join(filtered)
 
 
-def _is_network_share(path: Path) -> bool:
-    return _strip_extended_length_prefix(str(path)).startswith("\\\\")
-
-
 def shadow_executable_refusal(resolved_path: Path, root: Path) -> str | None:
     """Why the absolute ``resolved_path`` must not run against the untrusted ``root``, or None."""
     # #126 : a UNC spelling of
@@ -687,9 +720,11 @@ def shadow_executable_refusal(resolved_path: Path, root: Path) -> str | None:
     # comparison, and a legitimate local tool always resolves to a drive-letter path (C:\..., and
     # \\?\C:\... -> C:\... after the ext-length strip -- NOT a UNC prefix), so refuse any UNC
     # executable path outright. Fail closed, before the beneath-guard.
-    if _is_network_share(resolved_path):
+    reason = _unconfinable_reason(resolved_path)
+    if reason is not None:
+        kind = "UNC/network-share" if reason == "on a network share" else reason.removeprefix("a ")
         return (
-            f"refusing a UNC/network-share executable path {resolved_path} "
+            f"refusing a {kind} executable path {resolved_path} "
             "(cannot be confined to the local repo root)."
         )
 
@@ -715,8 +750,12 @@ def shadow_executable_refusal(resolved_path: Path, root: Path) -> str | None:
             f"could not canonicalize {resolved_path} for the repo-confinement check; "
             "refusing to run it."
         )
-    if _abspath_beneath_or_equal(resolved_path, untrusted_root) or _abspath_beneath_or_equal(
-        canonical_exec_parent, untrusted_root
+    # The root as written too: on a mapped drive or through a link it resolves elsewhere.
+    roots = (Path(os.path.abspath(root)), untrusted_root)
+    if any(
+        _abspath_beneath_or_equal(path, spelling)
+        for path in (resolved_path, canonical_exec_parent)
+        for spelling in roots
     ):
         return (
             f"refusing a repo-local executable shadow: {resolved_path} (resolves inside the "
@@ -779,15 +818,11 @@ def _search_git(search: str, cwd: str | None, target: str | None) -> tuple[str |
         candidate = Path(os.path.abspath(directory / filename))
         if not (os.path.isfile(candidate) and os.access(candidate, os.X_OK)):
             continue
-        # ``shadow_executable_refusal`` compares against the resolved repository only.
-        if any(
-            _abspath_beneath_or_equal(candidate, repository)
-            or shadow_executable_refusal(candidate, repository)
-            for repository in repositories
-        ):
-            reason = (
-                "on a network share" if _is_network_share(candidate) else "inside the repository"
-            )
+        # A share or device path is refused even when no directory is distrusted.
+        reason = _unconfinable_reason(candidate)
+        if reason is None and any(shadow_executable_refusal(candidate, r) for r in repositories):
+            reason = "inside the repository"
+        if reason is not None:
             notice = notice or f"ignored git at {candidate}: {reason}"
         elif not relative and not (cwd and _same_directory(candidate.parent, Path(cwd))):
             return str(candidate), None

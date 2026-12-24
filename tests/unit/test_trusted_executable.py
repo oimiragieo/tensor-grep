@@ -399,18 +399,6 @@ def test_path_entry_spelled_inside_a_linked_target_is_refused(
     assert apply_policy.resolve_git(tmp_path / "link")[0] is None
 
 
-def test_network_share_git_is_reported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    git = _fake_git(tmp_path / "share")
-    monkeypatch.setenv("PATH", str(git.parent))
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(apply_policy, "_is_network_share", lambda path: True)
-
-    resolved, ignored = apply_policy.resolve_git(tmp_path / "work")
-
-    assert resolved is None
-    assert _ignored_path(ignored, "on a network share") == str(git)
-
-
 @pytest.mark.parametrize("holds_the_system", [False, True])
 def test_filesystem_root_as_the_untrusted_container(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, holds_the_system: bool
@@ -434,3 +422,131 @@ def test_system_root_is_the_root_of_the_operating_system() -> None:
     assert os.path.normcase(apply_policy._system_root()) == os.path.normcase(
         os.path.splitdrive(system)[0] + os.sep
     )
+
+
+windows_only = pytest.mark.skipif(os.name != "nt", reason="Windows path forms")
+
+_REFUSED_FORMS = {
+    "unc": r"\\localhost\{drive}$\{rest}",
+    "long-unc": r"\\?\UNC\localhost\{drive}$\{rest}",
+    "long-unc-lower": r"\\?\unc\localhost\{drive}$\{rest}",
+    "long-unc-slashes": "//?/unc/localhost/{drive}$/{rest}",
+    "globalroot": r"\\?\GLOBALROOT\Device\Mup\localhost\{drive}$\{rest}",
+    "device-globalroot": r"\\.\GLOBALROOT\Device\Mup\localhost\{drive}$\{rest}",
+}
+
+
+def _spelled(form: str, path: Path) -> Path:
+    """``path`` named through the local administrative share; skips where that is closed."""
+    spelled = Path(form.format(drive=path.drive[0], rest=str(path)[3:]))
+    if not os.path.isfile(spelled):
+        pytest.skip("the local administrative share is not reachable")
+    return spelled
+
+
+@windows_only
+@pytest.mark.parametrize("form", sorted(_REFUSED_FORMS))
+def test_share_and_device_spellings_are_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, form: str
+) -> None:
+    spelled = _spelled(_REFUSED_FORMS[form], _fake_git(tmp_path / "bin"))
+    (tmp_path / "repo").mkdir()
+    monkeypatch.setenv("PATH", str(spelled.parent))
+    monkeypatch.chdir(tmp_path)
+
+    refusal = apply_policy.shadow_executable_refusal(spelled, tmp_path / "repo")
+    resolved, notice = apply_policy.resolve_git(tmp_path / "repo")
+
+    assert refusal is not None and str(spelled) in refusal
+    assert resolved is None
+    assert notice is not None and str(spelled) in notice
+
+
+@windows_only
+def test_volume_and_device_forms_without_a_drive_are_refused_by_name(tmp_path: Path) -> None:
+    for text in (r"\\?\Volume{00000000-0000-0000-0000-000000000000}\t.exe", r"\\.\pipe\t.exe"):
+        refusal = apply_policy.shadow_executable_refusal(Path(text), tmp_path)
+        assert refusal is not None and "device" in refusal and str(Path(text)) in refusal
+
+
+@windows_only
+def test_long_form_of_a_drive_path_is_an_ordinary_local_path(tmp_path: Path) -> None:
+    git = _fake_git(tmp_path / "bin")
+    (tmp_path / "repo").mkdir()
+
+    spelled = Path("\\\\?\\" + str(git))
+
+    assert apply_policy.shadow_executable_refusal(spelled, tmp_path / "repo") is None
+
+
+def test_prefix_is_matched_in_any_case_and_with_either_slash() -> None:
+    for text in (r"\\?\unc\host\share", "//?/Unc/host/share"):
+        assert apply_policy._strip_extended_length_prefix(text) == r"\\host\share"
+
+
+def _resolving(
+    monkeypatch: pytest.MonkeyPatch, *, drive: str | None = None, files: str | None = None
+) -> None:
+    """Stand in for the resolve step: what the drive root and what paths on it resolve to."""
+    real = os.path.realpath
+
+    def fake(path: str) -> str:
+        if len(path) == 3:
+            return drive if drive is not None else path
+        return files + path[3:] if files is not None else real(path)
+
+    monkeypatch.setattr(apply_policy, "_realpath", fake)
+
+
+@windows_only
+@pytest.mark.parametrize("inside", [False, True])
+def test_mapped_drive_is_accepted_outside_the_repository_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inside: bool
+) -> None:
+    _resolving(monkeypatch, drive="\\\\server\\share\\", files="\\\\server\\share\\")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git = _fake_git(repo / "bin" if inside else tmp_path / "bin")
+
+    refusal = apply_policy.shadow_executable_refusal(git, repo)
+
+    assert (refusal is not None) is inside
+
+
+@windows_only
+def test_repository_spelled_through_a_link_refuses_both_spellings(tmp_path: Path) -> None:
+    """A mapped repository resolves elsewhere; what is written beneath it is still its own."""
+    git = _fake_git(tmp_path / "elsewhere")
+    (tmp_path / "repo").mkdir()
+    _link_directory(tmp_path / "repo/tools", git.parent)
+    _link_directory(tmp_path / "written", tmp_path / "repo")
+
+    refusal = apply_policy.shadow_executable_refusal(
+        tmp_path / "written/tools" / _NAME, tmp_path / "written"
+    )
+
+    assert refusal is not None
+
+
+@windows_only
+def test_local_path_that_resolves_to_a_share_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _resolving(monkeypatch, files="\\\\server\\share\\")
+    git = _fake_git(tmp_path / "bin")
+    (tmp_path / "repo").mkdir()
+
+    refusal = apply_policy.shadow_executable_refusal(git, tmp_path / "repo")
+
+    assert refusal is not None and "network-share" in refusal and str(git) in refusal
+
+
+@windows_only
+def test_volume_mounted_at_a_folder_is_an_ordinary_local_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _resolving(monkeypatch, files="\\\\?\\Volume{00000000-0000-0000-0000-000000000000}\\")
+    git = _fake_git(tmp_path / "bin")
+    (tmp_path / "repo").mkdir()
+
+    assert apply_policy.shadow_executable_refusal(git, tmp_path / "repo") is None
