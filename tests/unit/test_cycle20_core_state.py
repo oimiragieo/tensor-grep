@@ -14,6 +14,8 @@ from tensor_grep.cli import (
 )
 from tensor_grep.cli.lsp_session import ProviderSession, reset_after_stop
 from tensor_grep.cli.state import session_serve
+from tensor_grep.core.config import SearchConfig
+from tensor_grep.core.pipeline import ConfigurationError, Pipeline
 
 
 def test_stop_wakes_every_waiter_when_a_request_thread_pops_mid_teardown() -> None:
@@ -50,3 +52,9 @@ def test_daemon_cache_key_still_distinguishes_ignore_lists() -> None:
 
     assert key(None) == key([])
     assert key(["vendor/**"]) != key([])
+
+
+def test_pipeline_rejects_ltl_with_engine_auto() -> None:
+    config = SearchConfig(query_pattern="A -> eventually B", ltl=True, engine="auto")
+    with pytest.raises(ConfigurationError, match="--engine auto"):
+        Pipeline(config=config)
