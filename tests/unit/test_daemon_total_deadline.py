@@ -89,6 +89,14 @@ def test_daemon_keeps_authentication_before_dispatch(tmp_path: Path) -> None:
         server.server_close()
 
 
+def _closed_reply(client: socket.socket) -> bytes:
+    """What the client reads once the server has hung up."""
+    try:
+        return client.recv(1)
+    except ConnectionResetError:
+        return b""  # closed with input unread: macOS reports the reset, not the end of stream
+
+
 def test_slow_drip_hits_total_deadline_and_releases_handler_slot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -130,7 +138,7 @@ def test_slow_drip_hits_total_deadline_and_releases_handler_slot(
         assert entered_reader.wait(1)
         sender = threading.Thread(target=drip, daemon=True)
         sender.start()
-        assert client.recv(1) == b""
+        assert _closed_reply(client) == b""
         elapsed = time.monotonic() - started
         assert elapsed <= timeout + 0.35
         stop_drip.set()
@@ -181,11 +189,7 @@ def test_deadline_starts_before_worker_thread_setup(
         assert worker_started.wait(1)
         assert not release_worker.wait(timeout + 0.1)
         release_worker.set()
-        try:
-            reply = client.recv(1)
-        except ConnectionResetError:
-            reply = b""  # closed with the request unread: macOS reports the reset, not the FIN
-        assert reply == b""
+        assert _closed_reply(client) == b""
     finally:
         release_worker.set()
         client.close()

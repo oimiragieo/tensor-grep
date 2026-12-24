@@ -667,7 +667,9 @@ fn test_native_structured_search_suppresses_binary_warnings() {
         .arg("src/tensor_grep/cli/**")
         .arg("-e")
         .arg("search_command")
-        .arg(dir.path())
+        // Globs are anchored at the working folder, so name the root the same way: on macOS
+        // the temp folder is /var/... but the working folder reads back as /private/var/....
+        .arg(".")
         .output()
         .unwrap();
 
