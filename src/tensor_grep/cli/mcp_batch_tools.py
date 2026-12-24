@@ -5,6 +5,7 @@ import sys
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import suppress
 from typing import Annotated, Any, NoReturn, cast
 
 import anyio
@@ -307,11 +308,19 @@ def _run_item(
     if kind == "fast_context":
         arguments.setdefault("action", "fast_context")
     arguments.setdefault("path", common_path)
-    if kind in _DEADLINE_KINDS and remaining is not None:
+    if kind in _DEADLINE_KINDS:
         caller_deadline = arguments.get("deadline")
-        if is_positive_finite_deadline(caller_deadline):
-            arguments["deadline"] = min(cast(float, caller_deadline), remaining)
-        else:
+        if caller_deadline is not None:
+            # Coerce as the single tools' schema does ("5" is 5.0, true is 1.0), then judge.
+            seconds = 0.0
+            with suppress(TypeError, ValueError, OverflowError):
+                seconds = float(cast(Any, caller_deadline))
+            if not is_positive_finite_deadline(seconds):
+                return _error_item(
+                    item_id, kind, "invalid_input", "deadline must be a positive number of seconds."
+                )
+            arguments["deadline"] = seconds if remaining is None else min(seconds, remaining)
+        elif remaining is not None:
             arguments["deadline"] = remaining
     if kind == "sql" and "scan_deadline" in arguments:
         caller_scan_deadline = arguments.get("scan_deadline")

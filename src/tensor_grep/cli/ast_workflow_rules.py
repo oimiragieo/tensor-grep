@@ -1419,7 +1419,7 @@ def main_entry(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     if args.command == "run":
         positionals = list(args.positionals or [])
-        if args.pattern_option:
+        if args.pattern_option is not None:
             if len(positionals) > 1:
                 parser.error("run --pattern accepts at most one positional PATH argument")
             pattern = args.pattern_option

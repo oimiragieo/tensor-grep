@@ -866,11 +866,16 @@ def run(
         raise typer.Exit(code=2)
 
     positional_args = list(arguments or [])
-    if pattern_option:
+    if pattern_option is not None:
         if len(positional_args) > 1:
             typer.echo(
                 "Error: tg run --pattern accepts at most one positional PATH argument.",
                 err=True,
+            )
+            raise typer.Exit(code=2)
+        if not pattern_option:
+            typer.echo(
+                "Error: tg run requires --pattern <PATTERN> or positional PATTERN.", err=True
             )
             raise typer.Exit(code=2)
         resolved_pattern = pattern_option

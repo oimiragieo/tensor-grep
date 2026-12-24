@@ -1076,7 +1076,7 @@ def sql_command(
                     "error": "query_deadline_exceeded",
                     "deadline_exceeded": True,
                     "result_incomplete": True,
-                    "incomplete_reason": "query_error",
+                    "incomplete_reason": "deadline",
                     "partial": True,
                     "rows": [],
                     "count": 0,
