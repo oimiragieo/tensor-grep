@@ -612,16 +612,28 @@ def gpu_probe_timeout_s(
 
 @lru_cache(maxsize=1)
 def resolve_ripgrep_binary() -> Path | None:
-    binary_name = "rg.exe" if sys.platform.startswith("win") else "rg"
+    windows = sys.platform.startswith("win")
+    binary_name = "rg.exe" if windows else "rg"
 
     # Priority 1: Explicit override
     if env_override := os.environ.get("TG_RG_PATH"):
-        # A bare name is a PATH lookup like `rg` below, never a file in the current directory.
+        # A bare name is a PATH lookup like `rg` below, never a file in the current directory,
+        # and on Windows without an extension it means the .exe.
         if not os.path.dirname(env_override):
+            if windows and not os.path.splitext(env_override)[1]:
+                env_override += ".exe"
             env_override = resolve_executable_path(env_override) or ""
         p = Path(env_override).expanduser()
         if p.is_file():
-            return p.resolve()
+            resolved = p.resolve()
+            # Batch files run through cmd.exe, which does not take arguments as written.
+            if not (windows and resolved.suffix.lower() in {".cmd", ".bat"}):
+                return resolved
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "ignoring TG_RG_PATH: %s is a batch file, not a program", resolved
+            )
 
     # Priority 2: PATH. For explicit rg-compatible passthrough, prefer the same rg that
     # caller gets from the shell so JSON event ordering and version-specific behavior
