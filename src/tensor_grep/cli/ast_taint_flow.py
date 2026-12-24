@@ -469,31 +469,6 @@ def _eval_expr_taint(
     return _dedupe_states(child_states)
 
 
-def _expr_sanitizes_all_tainted_uses(
-    expr_node: Any,
-    source_bytes: bytes,
-    language: str,
-    tainted_vars: dict[str, tuple[_TaintState, ...]],
-    category: str | None,
-) -> bool:
-    """Bounded helper returning True when ``expr_node`` has tainted origins all sanitized for ``category``."""
-    if not tainted_vars:
-        return False
-    tracker = _TaintTracker()
-    states = _eval_expr_taint(
-        expr_node,
-        source_bytes,
-        language,
-        tainted_vars,
-        {},
-        depth=0,
-        tracker=tracker,
-    )
-    if not states:
-        return False
-    return not _filter_unsanitized(states, category)
-
-
 def _extract_handler_params(fn_node: Any, source_bytes: bytes, language: str) -> list[str]:
     """Identify initial tainted parameter names for route/handler functions or explicit untrusted params."""
     is_route_handler = False
@@ -736,40 +711,6 @@ def _check_dom_xss_assignment(
         def_use_edges=(*state.edges, sink_edge),
         path_nodes=(*state.path_nodes, f"{prop_name}@L{sink_line}"),
     )
-
-
-def _iter_block_statements(
-    block_node: Any, *, _depth: int = 0, _tracker: _TaintTracker | None = None
-) -> Iterable[Any]:
-    if block_node is None:
-        return
-    if _depth > MAX_AST_DEPTH:
-        if _tracker is not None:
-            _tracker.depth_truncated = True
-        return
-    for child in block_node.children:
-        if child.type in {"{", "}", ":"} or child.type in _NESTED_FUNCTION_TYPES:
-            continue
-        if child.type in {
-            "if_statement",
-            "for_statement",
-            "while_statement",
-            "try_statement",
-            "with_statement",
-        }:
-            for sub in child.children:
-                if sub.type in {
-                    "block",
-                    "statement_block",
-                    "else_clause",
-                    "elif_clause",
-                    "except_clause",
-                }:
-                    yield from _iter_block_statements(sub, _depth=_depth + 1, _tracker=_tracker)
-                else:
-                    yield sub
-        else:
-            yield child
 
 
 def _unwrap_if_node(stmt: Any) -> Any | None:

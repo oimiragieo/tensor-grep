@@ -15,7 +15,7 @@ import stat
 import sys
 import time
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
@@ -73,16 +73,6 @@ class ViewFreshnessRecord:
         if self.artifact_fingerprint is not None:
             payload["artifact_fingerprint"] = self.artifact_fingerprint
         return payload
-
-
-@dataclass(frozen=True)
-class UnifiedCacheManifest:
-    """Typed projection of ``.tg_cache/manifest_v1.json``."""
-
-    schema_version: int
-    merkle_root: str
-    source_address: dict[str, Any]
-    views: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 def _sign_manifest(secret: bytes, payload_json: str) -> str:

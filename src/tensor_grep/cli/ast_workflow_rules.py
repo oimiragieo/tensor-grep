@@ -718,20 +718,6 @@ def _iter_yaml_files(base_dir: Path, rel_dirs: list[str]) -> list[Path]:
     return [Path(p) for p in sorted({str(p) for p in candidates})]
 
 
-def _extract_rule_pattern(rule_data: dict[str, object]) -> str | None:
-    direct = rule_data.get("pattern")
-    if isinstance(direct, str) and direct.strip():
-        return direct.strip()
-
-    rule_node = rule_data.get("rule")
-    if isinstance(rule_node, dict):
-        nested = rule_node.get("pattern")
-        if isinstance(nested, str) and nested.strip():
-            return nested.strip()
-
-    return None
-
-
 def _reject_constrained_rule(rule_data: dict[str, object], rule_id: str) -> None:
     def _fail(msg: str) -> None:
         raise ValueError(f"Rule '{rule_id}' uses unsupported constraints {msg}")
