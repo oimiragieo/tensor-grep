@@ -1,4 +1,6 @@
 name: CI
+# scheduled-run-issue.yml titles its issue with this; an empty name keeps GitHub's default.
+run-name: ${{ github.event.schedule == '0 6 1 * *' && 'CI (monthly)' || '' }}
 
 on:
   push:

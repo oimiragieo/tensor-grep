@@ -126,6 +126,12 @@ Primary responsibilities:
 
 This workflow is not the release-blocking same-runner regression gate from `ci.yml`; it is the canonical scheduled/manual benchmark automation surface and should stay documented and validator-backed.
 
+### `scheduled-run-issue.yml`
+
+Opens one GitHub issue when a scheduled run of `ci.yml`, `benchmark.yml` or `trust-benchmark.yml`
+does not pass, comments on it if the next scheduled run fails too, and closes it when one passes.
+`audit.yml` reports its own scheduled runs. A new scheduled workflow must be added to its list.
+
 ### `public-gpu-proof.yml`
 
 Manual-only workflow for public managed NVIDIA GPU promotion proof. It is intentionally not part of
