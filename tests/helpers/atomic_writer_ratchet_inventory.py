@@ -231,7 +231,6 @@ _EXPECTED_HELPER_BACKED = {
         "ensure_git_info_exclude",
         "tensor_grep.cli._index_lock.atomic_write_bytes",
     ),
-    ("incremental_symbol_cache.py", "save", "tensor_grep.cli._index_lock.atomic_write_json"),
     ("codemap_pinned.py", "write", "tensor_grep.cli._index_lock.atomic_write_bytes_confined"),
     (
         "session_resume_service.py",
