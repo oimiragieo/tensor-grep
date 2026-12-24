@@ -146,3 +146,275 @@ fn rg_from_the_current_repository_is_never_run() {
     assert!(!f.marker().exists());
     assert!(String::from_utf8_lossy(&output.stdout).contains("needle"));
 }
+
+#[test]
+fn rg_from_a_searched_repository_elsewhere_is_never_run() {
+    let f = Fixture::new();
+    let elsewhere = f.dir.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    f.assert_not_run(&elsewhere, &[f.repo.join("tools").into()], &f.repo);
+    f.assert_not_run(
+        &elsewhere,
+        &[f.repo.join("tools").into()],
+        &f.repo.join("app.txt"),
+    );
+}
+
+#[test]
+fn a_jj_repository_without_git_is_a_working_tree() {
+    let f = Fixture::new();
+    fs::rename(f.repo.join(".git"), f.repo.join(".jj")).unwrap();
+    let sub = f.repo.join("src");
+    fs::create_dir(&sub).unwrap();
+    // Only the tree marker puts `tools` off limits from a sibling directory.
+    f.assert_not_run(&sub, &[f.repo.join("tools").into()], Path::new("."));
+}
+
+fn link_directory(target: &Path, link: &Path) {
+    #[cfg(windows)]
+    {
+        let status = Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed");
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+#[test]
+fn links_do_not_hide_that_rg_is_inside_the_repository() {
+    let f = Fixture::new();
+    let link = f.dir.path().join("link");
+    link_directory(&f.repo, &link);
+    // The current directory is a link; PATH names the real one, and the reverse.
+    f.assert_not_run(&link, &[f.repo.join("tools").into()], Path::new("."));
+    f.assert_not_run(&f.repo, &[link.join("tools").into()], Path::new("."));
+    // A link outside the repository that leads into it.
+    let into = f.dir.path().join("into");
+    link_directory(&f.repo.join("tools"), &into);
+    f.assert_not_run(&f.repo, &[into.into()], Path::new("."));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_spellings_of_the_repository_are_recognised() {
+    let f = Fixture::new();
+    let tools = f.repo.join("tools");
+    let upper = OsString::from(tools.to_str().unwrap().to_uppercase());
+    f.assert_not_run(&f.repo, &[upper], Path::new("."));
+    let verbatim = tools.canonicalize().unwrap();
+    f.assert_not_run(&f.repo, &[verbatim.into()], Path::new("."));
+}
+
+/// `path` as `localhost\C$\...`, without the leading slashes.
+#[cfg(windows)]
+fn admin_share_of(path: &Path) -> String {
+    let local = path.canonicalize().unwrap();
+    let local = local.to_str().unwrap().strip_prefix(r"\\?\").unwrap();
+    format!(r"localhost\{}$\{}", &local[..1], &local[3..])
+}
+
+/// A drive letter mapped to a share for as long as the value lives.
+#[cfg(windows)]
+struct MappedDrive(String);
+
+#[cfg(windows)]
+impl Drop for MappedDrive {
+    fn drop(&mut self) {
+        let _ = Command::new("net")
+            .args(["use", &self.0, "/delete", "/y"])
+            .status();
+    }
+}
+
+/// Maps a free letter to the admin share and returns `directory` as seen through it.
+#[cfg(windows)]
+fn through_mapped_drive(directory: &Path) -> (MappedDrive, PathBuf) {
+    let share = admin_share_of(directory);
+    let mut parts = share.splitn(3, '\\');
+    let (host, admin, rest) = (
+        parts.next().unwrap(),
+        parts.next().unwrap(),
+        parts.next().unwrap(),
+    );
+    let letter = ('H'..='Y')
+        .rev()
+        .find(|letter| !Path::new(&format!(r"{letter}:\")).exists())
+        .expect("a free drive letter");
+    let drive = format!("{letter}:");
+    let status = Command::new("net")
+        .args([
+            "use",
+            &drive,
+            &format!(r"\\{host}\{admin}"),
+            "/persistent:no",
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success(), "net use failed");
+    let through = PathBuf::from(format!(r"{drive}\{rest}"));
+    (MappedDrive(drive), through)
+}
+
+#[cfg(windows)]
+#[test]
+fn a_mapped_drive_supplies_rg_but_the_repository_on_it_does_not() {
+    let f = Fixture::new();
+    f.plant(&f.dir.path().join("installed"));
+    let (_drive, root) = through_mapped_drive(f.dir.path());
+    let installed = root.join("installed").into_os_string();
+    f.search(&f.repo, &[installed], Path::new("."));
+    assert!(f.marker().exists(), "rg on a mapped drive must run");
+    fs::remove_file(f.marker()).unwrap();
+    let repo = root.join("repo");
+    f.assert_not_run(&repo, &[repo.join("tools").into()], Path::new("."));
+    // Documented in CONTRACTS.md, pinned rather than wanted: a drive mapped to this computer
+    // is not seen as the same place as the repository's `C:\` path.
+    f.search(&f.repo, &[repo.join("tools").into()], Path::new("."));
+    assert!(f.marker().exists(), "the documented loopback mapping");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_local_link_to_a_share_is_refused() {
+    let f = Fixture::new();
+    let installed = f.dir.path().join("installed");
+    f.plant(&installed);
+    let link = f.dir.path().join("to-share");
+    let target = format!(r"\\{}", admin_share_of(&installed));
+    std::os::windows::fs::symlink_dir(target, &link).unwrap();
+    assert!(link.join(RG).is_file(), "the link must lead to the share");
+    f.assert_not_run(&f.repo, &[link.into()], Path::new("."));
+}
+
+#[cfg(windows)]
+#[test]
+fn network_spellings_of_a_directory_are_refused() {
+    let f = Fixture::new();
+    let installed = f.dir.path().join("installed");
+    f.plant(&installed);
+    // Outside the repository, so only the spelling can refuse it: the loopback admin share.
+    let share = admin_share_of(&installed);
+    for (spelling, why) in [
+        (format!(r"\\?\unc\{share}"), "on a network share"),
+        (
+            format!(r"\\?\GLOBALROOT\Device\Mup\{share}"),
+            "a device path",
+        ),
+        (
+            format!("//?/UNC/{}", share.replace('\\', "/")),
+            "on a network share",
+        ),
+    ] {
+        assert!(Path::new(&spelling).join(RG).is_file(), "{spelling}");
+        let path = [spelling.into()];
+        f.assert_not_run(&f.repo, &path, Path::new("."));
+        let output = f.search(&f.repo, &path, Path::new("."));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(why), "{why}: {stderr}");
+    }
+}
+
+/// Searches `.` from `cwd` with `home` as the home folder and the repository's `tools` on PATH.
+fn search_with_home(f: &Fixture, cwd: &Path, home: &Path) -> Output {
+    let tg = Path::new(env!("CARGO_BIN_EXE_tg"));
+    f.command(tg, cwd, &[f.repo.join("tools").into()])
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .args(["search", "--column", "needle", "."])
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn a_repository_that_is_the_home_directory_does_not_hide_installed_programs() {
+    let f = Fixture::new();
+    let sub = f.repo.join("src");
+    fs::create_dir(&sub).unwrap();
+    let link = f.dir.path().join("home-link");
+    link_directory(&f.repo, &link);
+    for home in [&f.repo, &link] {
+        let output = search_with_home(&f, &sub, home);
+        assert!(f.marker().exists(), "HOME={home:?}: {output:?}");
+        fs::remove_file(f.marker()).unwrap();
+    }
+}
+
+#[test]
+fn a_home_folder_inside_the_repository_does_not_make_it_trusted() {
+    let f = Fixture::new();
+    let inner = f.repo.join(".home");
+    fs::create_dir(&inner).unwrap();
+    let link = f.dir.path().join("home-link");
+    link_directory(&inner, &link);
+    for home in [&inner, &link] {
+        let output = search_with_home(&f, &f.repo, home);
+        assert!(!f.marker().exists(), "HOME={home:?}: {output:?}");
+    }
+}
+
+#[test]
+fn explicit_and_bundled_rg_still_run() {
+    let f = Fixture::new();
+    let output = f
+        .command(Path::new(env!("CARGO_BIN_EXE_tg")), &f.repo, &[])
+        .env("TG_RG_PATH", f.repo.join("tools").join(RG))
+        .args(["search", "--column", "needle", "."])
+        .output()
+        .unwrap();
+    assert!(f.marker().exists(), "explicit TG_RG_PATH: {output:?}");
+
+    fs::remove_file(f.marker()).unwrap();
+    // A bare name is not a path: it must not pick up the file in the current directory.
+    let output = f
+        .command(Path::new(env!("CARGO_BIN_EXE_tg")), &f.repo, &[".".into()])
+        .env("TG_RG_PATH", RG)
+        .args(["search", "--column", "needle", "."])
+        .output()
+        .unwrap();
+    assert!(!f.marker().exists(), "bare TG_RG_PATH: {output:?}");
+    // The same bare name still works when PATH has it outside the repository.
+    let installed = f.dir.path().join("installed");
+    f.plant(&installed);
+    let output = f
+        .command(
+            Path::new(env!("CARGO_BIN_EXE_tg")),
+            &f.repo,
+            &[installed.into()],
+        )
+        .env("TG_RG_PATH", "rg")
+        .args(["search", "--column", "needle", "."])
+        .output()
+        .unwrap();
+    assert!(f.marker().exists(), "bare TG_RG_PATH from PATH: {output:?}");
+    fs::remove_file(f.marker()).unwrap();
+    let install = f.dir.path().join("install");
+    f.plant(&install);
+    let tg = install.join(if cfg!(windows) { "tg.exe" } else { "tg" });
+    fs::copy(env!("CARGO_BIN_EXE_tg"), &tg).unwrap();
+    let clean = f.dir.path().join("clean");
+    fs::create_dir(&clean).unwrap();
+    let output = f
+        .command(&tg, &clean, &[])
+        .args(["search", "--column", "needle"])
+        .arg(&f.repo)
+        .output()
+        .unwrap();
+    assert!(f.marker().exists(), "bundled rg: {output:?}");
+}
+
+#[test]
+fn tg_search_fast_uses_the_same_lookup() {
+    let f = Fixture::new();
+    let fast = Path::new(env!("CARGO_BIN_EXE_tg-search-fast"));
+    let output = f
+        .command(fast, &f.repo, &[".".into(), f.repo.join("tools").into()])
+        .args(["needle", "."])
+        .output()
+        .unwrap();
+    assert!(!f.marker().exists(), "{output:?}");
+}
