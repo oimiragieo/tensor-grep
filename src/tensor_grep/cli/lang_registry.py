@@ -232,12 +232,18 @@ def split_source_lines(text: str) -> list[str]:
     return lines
 
 
+def rust_apostrophe_opens_char_literal(line: str, index: int) -> bool:
+    """Tell ``'x'`` and ``'\\n'`` apart from a lifetime or loop label such as ``'a``."""
+    return line[index + 1 : index + 2] == "\\" or line[index + 2 : index + 3] == "'"
+
+
 __all__ = [
     "LANGUAGE_REGISTRY",
     "LanguageSpec",
     "graph_suffixes",
     "read_source_text",
     "register_language",
+    "rust_apostrophe_opens_char_literal",
     "spec_for_path",
     "split_source_lines",
 ]
