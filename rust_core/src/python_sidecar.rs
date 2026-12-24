@@ -1,4 +1,4 @@
-use crate::runtime_paths::{resolve_existing_relative_to_exe, resolve_explicit_file_override};
+use crate::runtime_paths::{installed_python, python_on_path, resolve_explicit_file_override};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::env;
@@ -136,7 +136,7 @@ fn execute_python_passthrough_command_inner(
     args: Vec<String>,
     stdin_bytes: Option<Vec<u8>>,
 ) -> Result<i32, SidecarError> {
-    let python = resolve_python_command();
+    let python = resolve_python_command(&args)?;
     // audit H5: decide the exemption BEFORE `args` is moved into the child's argv builder
     // below -- see is_long_running_passthrough_command's doc comment for the exact,
     // explicit, auditable exemption list (mcp / session serve / lsp server mode).
@@ -344,7 +344,7 @@ pub fn execute_python_passthrough_command_captured(
     command: &str,
     args: Vec<String>,
 ) -> Result<PythonPassthroughResult, SidecarError> {
-    let python = resolve_python_command();
+    let python = resolve_python_command(&args)?;
     let passthrough_timeout = resolve_help_probe_timeout();
 
     let mut child = command_for_executable(&python);
@@ -438,7 +438,7 @@ pub fn execute_python_passthrough_command_captured(
 }
 
 pub fn invoke_sidecar(request: SidecarRequest) -> Result<SidecarCommandResult, SidecarError> {
-    let python = resolve_python_command();
+    let python = resolve_python_command(&request.args)?;
     let launch_target = resolve_sidecar_target();
     let sidecar_timeout = resolve_sidecar_timeout();
     let request_bytes = serde_json::to_vec(&request).map_err(|err| SidecarError {
@@ -747,16 +747,31 @@ fn merge_stderr(process_stderr: &str, response_stderr: &str) -> String {
     }
 }
 
-fn resolve_python_command() -> OsString {
+fn resolve_python_command(args: &[String]) -> Result<OsString, SidecarError> {
     if let Some(runtime) = managed_runtime() {
-        return runtime.python.as_os_str().to_os_string();
+        return Ok(runtime.python.as_os_str().to_os_string());
     }
     if let Some(explicit) = resolve_explicit_file_override(TG_SIDECAR_PYTHON_ENV) {
-        return explicit.into_os_string();
+        return Ok(explicit.into_os_string());
     }
 
     let current_exe = env::current_exe().ok();
-    resolve_python_command_for_context(current_exe.as_deref(), &managed_home_dirs_from_env())
+    let homes = managed_home_dirs_from_env();
+    if let Some(installed) = resolve_python_command_for_context(current_exe.as_deref(), &homes) {
+        return Ok(installed);
+    }
+    python_on_path(args)
+        .map(PathBuf::into_os_string)
+        .map_err(|notice| {
+            let mut error = map_python_spawn_error(
+                OsStr::new("python"),
+                io::Error::from(io::ErrorKind::NotFound),
+            );
+            if let Some(notice) = notice {
+                error.message = format!("{} ({notice})", error.message);
+            }
+            error
+        })
 }
 
 fn command_for_executable(program: &OsStr) -> Command {
@@ -777,48 +792,28 @@ fn command_for_executable(program: &OsStr) -> Command {
 fn resolve_python_command_for_context(
     current_exe: Option<&Path>,
     home_dirs: &[PathBuf],
-) -> OsString {
+) -> Option<OsString> {
     if current_exe.is_some_and(is_windows_com_bridge) {
         for home_dir in home_dirs {
             if let Some(managed_python) = managed_install_python_from_home(home_dir) {
-                return managed_python.into_os_string();
+                return Some(managed_python.into_os_string());
             }
         }
     }
 
-    if let Some(current_exe) = current_exe {
-        if let Some(runtime_relative_python) = resolve_existing_relative_to_exe(
-            current_exe,
-            &[
-                &[if cfg!(windows) {
-                    "python.exe"
-                } else {
-                    "python"
-                }],
-                &[
-                    ".venv",
-                    if cfg!(windows) { "Scripts" } else { "bin" },
-                    if cfg!(windows) {
-                        "python.exe"
-                    } else {
-                        "python"
-                    },
-                ],
-            ],
-        ) {
-            return runtime_relative_python.into_os_string();
-        }
+    if let Some(installed) = current_exe.and_then(installed_python) {
+        return Some(installed.into_os_string());
     }
 
     if current_exe.is_some_and(|path| is_managed_windows_exe_bridge(path, home_dirs)) {
         for home_dir in home_dirs {
             if let Some(managed_python) = managed_install_python_from_home(home_dir) {
-                return managed_python.into_os_string();
+                return Some(managed_python.into_os_string());
             }
         }
     }
 
-    OsString::from("python")
+    None
 }
 
 fn is_windows_com_bridge(path: &Path) -> bool {
@@ -1096,11 +1091,6 @@ mod tests {
     };
     use serde_json::json;
     use std::env;
-    // `OsStr`'s only use in this module is inside a `#[cfg(windows)]` test (:1344), so an
-    // unconditional import is dead on Linux and warns there. `OsString` stays ungated -- the
-    // compiler named only `OsStr`, which is the tell that the other symbol is used on both.
-    #[cfg(windows)]
-    use std::ffi::OsStr;
     use std::ffi::OsString;
     use std::fs;
     use std::io::Cursor;
@@ -1219,8 +1209,8 @@ mod tests {
             Some(python.as_path())
         );
         assert_eq!(
-            resolve_python_command_for_context(Some(&bridge), &[home]).as_os_str(),
-            python.as_os_str()
+            resolve_python_command_for_context(Some(&bridge), &[home]).as_deref(),
+            Some(python.as_os_str())
         );
     }
 
@@ -1275,8 +1265,8 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            resolve_python_command_for_context(Some(&bridge), &[home]).as_os_str(),
-            python.as_os_str()
+            resolve_python_command_for_context(Some(&bridge), &[home]).as_deref(),
+            Some(python.as_os_str())
         );
     }
 
@@ -1323,9 +1313,8 @@ mod tests {
         fs::write(&local_exe, b"local").unwrap();
 
         assert_eq!(
-            resolve_python_command_for_context(Some(&local_exe), std::slice::from_ref(&home))
-                .as_os_str(),
-            OsStr::new("python")
+            resolve_python_command_for_context(Some(&local_exe), std::slice::from_ref(&home)),
+            None
         );
         assert_eq!(
             native_tg_binary_env_override_for_context(None, Some(local_exe.clone()), &[home])

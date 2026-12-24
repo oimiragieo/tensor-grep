@@ -1,0 +1,190 @@
+//! Native `tg` must not start `python` or a validation command that the repository supplies.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use tempfile::{tempdir, TempDir};
+
+/// A stand-in program: it appends its own name and `PYTHONPATH` to `TG_TEST_MARKER`.
+const STUB: &str = r#"
+use std::io::Write;
+fn main() {
+    let exe = std::env::current_exe().expect("own path");
+    let name = exe.file_stem().expect("own name").to_string_lossy().into_owned();
+    let path = std::env::var("PYTHONPATH").unwrap_or_default();
+    let marker = std::env::var_os("TG_TEST_MARKER").expect("TG_TEST_MARKER");
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(marker)
+        .expect("open marker");
+    writeln!(file, "{name} PYTHONPATH={path}").expect("write marker");
+}
+"#;
+
+const SCRIPTS: &str = if cfg!(windows) { "Scripts" } else { "bin" };
+
+fn exe(name: &str) -> String {
+    format!("{name}{}", std::env::consts::EXE_SUFFIX)
+}
+
+/// A hard link, where the file system allows one: a test that writes an executable while another
+/// starts a process can leave Linux unable to run it ("text file busy").
+fn place(source: &Path, destination: &Path) {
+    let _ = fs::remove_file(destination);
+    if fs::hard_link(source, destination).is_err() {
+        fs::copy(source, destination).unwrap();
+    }
+}
+
+struct Fixture {
+    dir: TempDir,
+    repo: PathBuf,
+    stub: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("stub.rs");
+        let stub = dir.path().join(exe("stub"));
+        fs::write(&source, STUB).unwrap();
+        let status = Command::new(option_env!("RUSTC").unwrap_or("rustc"))
+            .arg(&source)
+            .arg("-o")
+            .arg(&stub)
+            .status()
+            .expect("rustc must run");
+        assert!(status.success(), "could not build the stand-in program");
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        Self { dir, repo, stub }
+    }
+
+    /// The stand-in as `name` in `directory`.
+    fn plant(&self, directory: &Path, name: &str) -> PathBuf {
+        fs::create_dir_all(directory).unwrap();
+        let planted = directory.join(exe(name));
+        place(&self.stub, &planted);
+        planted
+    }
+
+    /// A copy of the built `tg` in `directory`.
+    fn install(&self, directory: &Path) -> PathBuf {
+        fs::create_dir_all(directory).unwrap();
+        let tg = directory.join(exe("tg"));
+        place(Path::new(env!("CARGO_BIN_EXE_tg")), &tg);
+        tg
+    }
+
+    /// What the stand-ins recorded since the last call.
+    fn ran(&self) -> String {
+        let marker = self.dir.path().join("marker");
+        let seen = fs::read_to_string(&marker).unwrap_or_default();
+        let _ = fs::remove_file(marker);
+        seen
+    }
+
+    fn command(&self, tg: &Path, cwd: &Path, path: &[PathBuf]) -> Command {
+        let mut command = Command::new(tg);
+        command
+            .current_dir(cwd)
+            .env("PATH", std::env::join_paths(path).unwrap())
+            .env("TG_TEST_MARKER", self.dir.path().join("marker"));
+        for name in [
+            "NoDefaultCurrentDirectoryInExePath",
+            "PYTHONPATH",
+            "TG_SIDECAR_PYTHON",
+            "VIRTUAL_ENV",
+        ] {
+            command.env_remove(name);
+        }
+        command
+    }
+}
+
+/// `tg defs` is answered by Python, so it reaches the interpreter lookup.
+fn defs(f: &Fixture, tg: &Path, cwd: &Path, path: &[PathBuf], root: &Path) -> String {
+    let output = f
+        .command(tg, cwd, path)
+        .arg("defs")
+        .arg(root)
+        .arg("Name")
+        .output()
+        .expect("tg must run");
+    f.ran() + &String::from_utf8_lossy(&output.stderr)
+}
+
+#[test]
+fn a_python_in_a_folder_above_tg_is_never_started() {
+    let f = Fixture::new();
+    f.plant(&f.repo, "python");
+    let scripts = f.repo.join(".venv").join(SCRIPTS);
+    let tg = f.install(&scripts);
+    let seen = defs(&f, &tg, &f.repo, &[], Path::new("."));
+    assert!(!seen.contains("python PYTHONPATH="), "{seen}");
+
+    // Positive control: the environment's own interpreter beside `tg` is used.
+    f.plant(&scripts, "python");
+    let seen = defs(&f, &tg, &f.repo, &[], Path::new("."));
+    assert!(seen.contains("python PYTHONPATH="), "{seen}");
+}
+
+#[test]
+fn a_project_python_is_used_only_when_its_environment_is_activated() {
+    let f = Fixture::new();
+    let venv = f.repo.join(".venv");
+    let scripts = venv.join(SCRIPTS);
+    f.plant(&scripts, "python");
+    let tg = f.install(&f.dir.path().join("app"));
+    let path = [scripts];
+    let seen = defs(&f, &tg, &f.repo, &path, Path::new("."));
+    assert!(!seen.contains("python PYTHONPATH="), "{seen}");
+
+    let output = f
+        .command(&tg, &f.repo, &path)
+        .env("VIRTUAL_ENV", &venv)
+        .args(["defs", ".", "Name"])
+        .output()
+        .expect("tg must run");
+    let seen = f.ran();
+    assert!(seen.contains("python PYTHONPATH="), "{seen} {output:?}");
+}
+
+#[test]
+fn a_python_from_the_searched_repository_on_path_is_never_started() {
+    let f = Fixture::new();
+    f.plant(&f.repo.join("tools"), "python");
+    let tg = f.install(&f.dir.path().join("app"));
+    let tools = [f.repo.join("tools")];
+    let elsewhere = f.dir.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    for (cwd, root) in [(&f.repo, Path::new(".")), (&elsewhere, f.repo.as_path())] {
+        let seen = defs(&f, &tg, cwd, &tools, root);
+        assert!(!seen.contains("python PYTHONPATH="), "{cwd:?}: {seen}");
+    }
+
+    let installed = f.dir.path().join("installed");
+    f.plant(&installed, "python");
+    let seen = defs(&f, &tg, &f.repo, &[installed], Path::new("."));
+    assert!(seen.contains("python PYTHONPATH="), "{seen}");
+}
+
+#[test]
+fn the_managed_and_developer_layouts_still_find_their_python() {
+    let f = Fixture::new();
+    let managed = f.dir.path().join(".tensor-grep");
+    let checkout = f.dir.path().join("checkout");
+    for (root, bin) in [
+        (&managed, managed.join("bin")),
+        (
+            &checkout,
+            checkout.join("rust_core").join("target").join("debug"),
+        ),
+    ] {
+        f.plant(&root.join(".venv").join(SCRIPTS), "python");
+        let tg = f.install(&bin);
+        let seen = defs(&f, &tg, &f.repo, &[], Path::new("."));
+        assert!(seen.contains("python PYTHONPATH="), "{bin:?}: {seen}");
+    }
+}

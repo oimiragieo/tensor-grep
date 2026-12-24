@@ -3,6 +3,19 @@
 use std::env;
 use std::path::{Path, PathBuf};
 
+/// The first of `names` in the scripts folder of the activated environment (`VIRTUAL_ENV`).
+/// Activating an environment means trusting its programs, wherever it lies.
+pub fn activated_program<S: AsRef<Path>>(names: &[S]) -> Option<PathBuf> {
+    let venv = PathBuf::from(env::var_os("VIRTUAL_ENV")?);
+    let scripts = venv
+        .is_absolute()
+        .then(|| venv.join(if cfg!(windows) { "Scripts" } else { "bin" }))?;
+    names
+        .iter()
+        .map(|name| scripts.join(name))
+        .find(|path| is_executable(path))
+}
+
 /// The first of `names` in an absolute `PATH` entry that the repository cannot have supplied,
 /// as a full path. `Err` says why a program was passed over, if one was. Refused: anything
 /// inside a target (default: the current directory) or its working tree, inside the current
