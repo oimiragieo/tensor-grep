@@ -95,6 +95,49 @@ def test_release_build_and_publication_order():
     assert "ubuntu-24.04-arm" in JOBS["build-wheels-pypi"]["strategy"]["matrix"]["os"]
 
 
+def test_shard_durations_refresh_reads_junit_and_logs(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2]))
+    from scripts.refresh_shard_durations import merge
+
+    xml = tmp_path / "a.xml"
+    xml.write_text(
+        '<testsuite><testcase file="tests\\a.py" time="2"/>'
+        '<testcase file="tests\\a.py" time="4"/></testsuite>',
+        encoding="utf-8",
+    )
+    log = tmp_path / "b.log"
+    log.write_text(
+        "2026-01-01T00:00:00.0000000Z collecting ... collected 2 items\n"
+        "2026-01-01T00:00:08.0000000Z tests/a.py::test_x PASSED [ 50%]\n"
+        "2026-01-01T00:00:08.5000000Z tests/quick.py::test_y PASSED [100%]\n",
+        encoding="utf-8",
+    )
+    assert merge([xml, log]) == {"tests/a.py": 7.0}
+
+
+def test_windows_shards_balance_recorded_durations(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2]))
+    from tests import conftest
+
+    durations = tmp_path / "durations.json"
+    durations.write_text('{"tests/slow.py": 100, "tests/b.py": 50, "tests/c.py": 50}', "utf-8")
+    monkeypatch.setattr(conftest, "SHARD_DURATIONS", durations)
+    groups = []
+    for shard in ("1", "2"):
+        monkeypatch.setenv("TG_WINDOWS_SHARD", shard)
+        items = [
+            SimpleNamespace(nodeid=f"tests/{n}.py::t", keywords={}) for n in ("b", "c", "slow")
+        ]
+        config = SimpleNamespace(
+            _gpu_available=True, hook=SimpleNamespace(pytest_deselected=lambda items: None)
+        )
+        conftest.pytest_collection_modifyitems(config, items)
+        groups.append([item.nodeid for item in items])
+    assert groups == [["tests/slow.py::t"], ["tests/b.py::t", "tests/c.py::t"]]
+
+
 def test_windows_shards_partition_modules_once(monkeypatch):
     from types import SimpleNamespace
 

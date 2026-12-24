@@ -688,7 +688,18 @@ jobs:
           TG_WINDOWS_SHARD: ${{ matrix.os == 'windows-latest' && matrix.shard || '' }}
         run: >-
           uv run pytest tests -v --tb=short -m "not eval" --maxfail=0 --durations=30 --durations-min=1
+          --junitxml=pytest-timings.xml -o junit_family=xunit1
           ${{ matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12' && '--cov=tensor_grep --cov-report=term --cov-fail-under=0 --cov-report=json --ignore=tests/unit/test_k4_log_typicality.py' || '' }}
+
+      # Input for scripts/refresh_shard_durations.py.
+      - name: Upload test timings
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: pytest-timings-${{ matrix.os }}-py${{ matrix.python-version }}-shard${{ matrix.shard }}
+          path: pytest-timings.xml
+          retention-days: 14
+          overwrite: true
 
       - name: Run timing checks without coverage
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
