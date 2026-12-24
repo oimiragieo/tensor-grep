@@ -20,10 +20,44 @@ from tensor_grep.io.confined import (
 
 GRAPH_SYNC_REL_PATH = Path(".tg_cache") / "graph_v1" / "incremental_edges.sqlite3"
 _GRAPH_DB_LIMIT = 64 * 1024 * 1024
+# Written exactly as SQLite stores them, so that a cache with any other layout is noticed.
+_GRAPH_SCHEMA = (
+    "CREATE TABLE files (path TEXT PRIMARY KEY, content_hash TEXT NOT NULL,"
+    " updated_at REAL NOT NULL)",
+    "CREATE TABLE file_stats (path TEXT PRIMARY KEY, mtime_ns INTEGER NOT NULL,"
+    " ctime_ns INTEGER NOT NULL, size INTEGER NOT NULL)",
+    "CREATE TABLE edges (src TEXT NOT NULL, dst TEXT NOT NULL, kind TEXT NOT NULL,"
+    " PRIMARY KEY (src, dst, kind))",
+    "CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    "CREATE INDEX idx_graph_edges_src ON edges(src)",
+    "CREATE INDEX idx_graph_edges_dst ON edges(dst)",
+)
 
 
 def _blake2b_hex(data: bytes) -> str:
     return hashlib.blake2b(data, digest_size=32).hexdigest()
+
+
+def _connect_graph_db(content: bytes) -> sqlite3.Connection:
+    """Load a serialized cache, or create an empty one; refuse a damaged or outdated one."""
+    conn = sqlite3.connect(":memory:")
+    try:
+        if content:
+            conn.deserialize(content)
+            damage = conn.execute("PRAGMA quick_check").fetchone()[0]
+            if damage != "ok":
+                raise sqlite3.DatabaseError(f"graph cache is damaged: {damage}")
+            rows = conn.execute("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL")
+            if {row[0] for row in rows} != set(_GRAPH_SCHEMA):
+                raise sqlite3.DatabaseError("graph cache has other tables than expected")
+        else:
+            with conn:
+                for statement in _GRAPH_SCHEMA:
+                    conn.execute(statement)
+    except BaseException:
+        conn.close()
+        raise
+    return conn
 
 
 def _open_graph_db(cache_root: Path, *, create_dirs: bool) -> tuple[sqlite3.Connection, Path]:
@@ -36,61 +70,14 @@ def _open_graph_db(cache_root: Path, *, create_dirs: bool) -> tuple[sqlite3.Conn
             publish_confined(resolved_root, gitignore_path, b"*\n", only_if_missing=True)
     else:
         validate_confined_parent_prefix(resolved_root, db_path)
-    conn = sqlite3.connect(":memory:")
+    content = read_confined(resolved_root, db_path, _GRAPH_DB_LIMIT) if db_path.exists() else b""
     try:
-        if db_path.exists():
-            conn.deserialize(read_confined(resolved_root, db_path, _GRAPH_DB_LIMIT))
-        with conn:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS files (
-                    path TEXT PRIMARY KEY,
-                    content_hash TEXT NOT NULL,
-                    updated_at REAL NOT NULL
-                )
-                """
-            )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS file_stats (
-                    path TEXT PRIMARY KEY,
-                    mtime_ns INTEGER NOT NULL,
-                    ctime_ns INTEGER NOT NULL DEFAULT 0,
-                    size INTEGER NOT NULL
-                )
-                """
-            )
-            stat_cols = {
-                str(row[1]) for row in conn.execute("PRAGMA table_info(file_stats)").fetchall()
-            }
-            if "ctime_ns" not in stat_cols:
-                conn.execute(
-                    "ALTER TABLE file_stats ADD COLUMN ctime_ns INTEGER NOT NULL DEFAULT 0"
-                )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS edges (
-                    src TEXT NOT NULL,
-                    dst TEXT NOT NULL,
-                    kind TEXT NOT NULL,
-                    PRIMARY KEY (src, dst, kind)
-                )
-                """
-            )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS metadata (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL
-                )
-                """
-            )
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_graph_edges_src ON edges(src)")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_graph_edges_dst ON edges(dst)")
-    except BaseException:
-        conn.close()
-        raise
-    return conn, db_path
+        return _connect_graph_db(content), db_path
+    except sqlite3.DatabaseError:
+        if not create_dirs:
+            raise
+        # Everything in the cache can be extracted again, so the sync starts from empty.
+        return _connect_graph_db(b""), db_path
 
 
 _EMPTY_DIGEST = _blake2b_hex(b"")
