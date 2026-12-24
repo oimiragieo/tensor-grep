@@ -354,3 +354,316 @@ def test_inline_spans_are_scanned_once_per_file(monkeypatch: pytest.MonkeyPatch)
     source = "".join(f"pub mod m{n} {{ use super::root; }}\n" for n in range(50))
     assert len(repo_map._rust_use_bindings(source)) == 50
     assert len(scans) == 1
+
+
+@pytest.mark.parametrize("name", ["inline", "commented"])
+def test_a_file_no_mod_line_names_is_only_a_guess(tmp_path: Path, name: str) -> None:
+    lib = "mod inline {}\n// mod commented;\n"
+    root = _crate(tmp_path, {"src/lib.rs": lib, f"src/{name}.rs": ""})
+    assert _resolve(root, "src/lib.rs", name) == {f"src/{name}.rs": 0.2}
+
+
+def _match(root: Path, module: str, definition: str) -> dict[str, Any]:
+    return repo_map._rust_module_match_details(
+        root / "src" / "app.rs", module, str(root / definition), root
+    )
+
+
+@pytest.mark.parametrize(
+    ("statement", "definition", "confidence"),
+    [
+        ("use std::info;", "src/util/std.rs", 0.0),
+        # `core` is an ordinary local name, so the guess stays.
+        ("use core::de::info;", "src/core/de.rs", 0.2),
+    ],
+)
+def test_only_std_never_partially_matches_a_file_of_this_crate(
+    tmp_path: Path, statement: str, definition: str, confidence: float
+) -> None:
+    files = {"src/lib.rs": "mod app;\n", "src/app.rs": f"{statement}\n"}
+    root = _crate(tmp_path, {**files, definition: "pub fn info() {}\n"})
+    importer, target = root / "src" / "app.rs", str(root / definition)
+
+    match = _match(root, statement[4:].rsplit("::", 1)[0], definition)
+    assert (match["matched"], match["confidence"]) == (confidence > 0, confidence)
+    assert repo_map._file_imports_symbol_from_definition(str(importer), "info", target, root) is (
+        confidence > 0
+    )
+
+
+@pytest.mark.parametrize(
+    "shadow",
+    ["mod std {}", "use crate::util::std;", "use a::b as std;", "use super::*;"],
+)
+def test_a_local_name_shadows_the_sysroot(tmp_path: Path, shadow: str) -> None:
+    files = {"src/lib.rs": "", "src/app.rs": f"{shadow}\nuse std::info;\n"}
+    root = _crate(tmp_path, {**files, "src/util/std.rs": ""})
+    assert _match(root, "std", "src/util/std.rs")["confidence"] == 0.2
+
+
+def test_a_declared_dependency_is_not_proof_of_an_external_crate(tmp_path: Path) -> None:
+    manifest = '[package]\nname = "demo"\n[dependencies]\nlog = "0.4"\n'
+    files = {"Cargo.toml": manifest, "src/lib.rs": "", "src/app.rs": "use log::info;\n"}
+    root = _crate(tmp_path, {**files, "src/util/log.rs": "pub fn info() {}\n"})
+    assert _match(root, "log", "src/util/log.rs")["confidence"] == 0.2
+
+
+@pytest.mark.parametrize(
+    ("manifest", "crate_name"),
+    [
+        ('[package]\nname = "my-demo"\n', "my_demo"),
+        ('[package]\nname = "demo"\n[lib]\nname = "core_api"\n', "core_api"),
+    ],
+)
+def test_the_packages_own_library_name_resolves(
+    tmp_path: Path, manifest: str, crate_name: str
+) -> None:
+    files = {"Cargo.toml": manifest, "src/lib.rs": "mod billing;\n", "src/billing.rs": ""}
+    root = _crate(tmp_path, {**files, "src/main.rs": ""})
+    assert _resolve(root, "src/main.rs", f"{crate_name}::billing") == {"src/billing.rs": 0.92}
+
+
+_DEF = "pub fn create() {}\n"
+_USE_MK = "use core::create as mk;\nfn main() { mk(); }\n"
+
+
+def _renamed_core(main: str, lib: str, definition: str) -> dict[str, str]:
+    return {
+        "app/Cargo.toml": '[package]\nname = "app"\n[dependencies]\n'
+        'core = { package = "my-core", path = "../core" }\n',
+        "app/src/main.rs": main,
+        "core/Cargo.toml": '[package]\nname = "my-core"\n',
+        "core/src/lib.rs": lib,
+        definition: _DEF,
+    }
+
+
+@pytest.mark.parametrize(
+    ("files", "importer", "definition"),
+    [
+        (_renamed_core(_USE_MK, _DEF, "core/src/lib.rs"), "app/src/main.rs", "core/src/lib.rs"),
+        (
+            _renamed_core(
+                "use core::billing::create;\nfn main() { create(); }\n",
+                "pub mod billing;\n",
+                "core/src/billing.rs",
+            ),
+            "app/src/main.rs",
+            "core/src/billing.rs",
+        ),
+        (
+            {
+                "Cargo.toml": '[workspace]\nmembers = ["app", "test"]\n',
+                "app/Cargo.toml": '[package]\nname = "app"\n'
+                '[dependencies]\ntest = { path = "../test" }\n',
+                "app/src/main.rs": "use test::create as mk;\nfn main() { mk(); }\n",
+                "test/Cargo.toml": '[package]\nname = "test"\n',
+                "test/src/lib.rs": _DEF,
+            },
+            "app/src/main.rs",
+            "test/src/lib.rs",
+        ),
+        # 2015 edition: only main.rs declares the module, and a lib.rs exists too.
+        (
+            {
+                "src/lib.rs": "",
+                "src/main.rs": "mod core;\nmod app;\nfn main() {}\n",
+                "src/core.rs": _DEF,
+                "src/app/mod.rs": "use core::create as mk;\nfn run() { mk(); }\n",
+            },
+            "src/app/mod.rs",
+            "src/core.rs",
+        ),
+    ],
+    ids=["renamed_dependency", "renamed_dependency_module", "library_named_test", "main_rs_mod"],
+)
+def test_a_local_crate_named_like_the_sysroot_keeps_its_caller_and_edge(
+    tmp_path: Path, files: dict[str, str], importer: str, definition: str
+) -> None:
+    root = _crate(tmp_path, files)
+    callers = repo_map.build_symbol_callers("create", root)["callers"]
+    assert any(Path(str(row["file"])).resolve() == root / importer for row in callers)
+    assert repo_map._file_imports_symbol_from_definition(
+        str(root / importer), "create", str(root / definition), root
+    )
+
+
+@pytest.mark.parametrize("use", ["use test::prelude::create as mk;"])
+def test_a_workspace_library_named_test_keeps_a_re_exported_caller(
+    tmp_path: Path, use: str
+) -> None:
+    root = _crate(
+        tmp_path,
+        {
+            "Cargo.toml": '[workspace]\nmembers = ["app", "test"]\n',
+            "app/Cargo.toml": '[package]\nname = "app"\n[dependencies]\ntest = { path = "../test" }\n',
+            "app/src/main.rs": f"{use}\nfn main() {{ mk(); }}\n",
+            "test/Cargo.toml": '[package]\nname = "test"\n',
+            "test/src/lib.rs": "mod billing;\npub mod prelude { pub use super::billing::create; }\n",
+            "test/src/billing.rs": _DEF,
+        },
+    )
+    callers = repo_map.build_symbol_callers("create", root)["callers"]
+    assert any(Path(str(row["file"])).resolve() == root / "app/src/main.rs" for row in callers)
+
+
+def _std_or_core_root(root_file: str, manifest: str) -> tuple[dict[str, str], str, str]:
+    """A 2015-edition crate root that no file name reveals, declaring its own `core`."""
+    directory = root_file.rpartition("/")[0]
+    importer, definition = f"{directory}/app/mod.rs", f"{directory}/core.rs"
+    files = {
+        "Cargo.toml": manifest,
+        "src/lib.rs": "",
+        root_file: "mod core;\nmod app;\nfn main() {}\n",
+        definition: _DEF,
+        importer: "use core::create as mk;\nfn run() { mk(); }\n",
+    }
+    return files, importer, definition
+
+
+_DEMO = '[package]\nname = "demo"\n'
+_USE_STD = "use std::create as mk;\nfn run() { mk(); }\n"
+
+
+@pytest.mark.parametrize(
+    ("files", "importer", "definition"),
+    [
+        _std_or_core_root("src/bin/tool/main.rs", _DEMO),
+        _std_or_core_root("tests/it/main.rs", _DEMO),
+        _std_or_core_root("code/demo.rs", _DEMO + '[lib]\npath = "code/demo.rs"\n'),
+    ],
+    ids=["bin_directory_root", "tests_directory_root", "custom_lib_path"],
+)
+def test_core_is_never_external_whatever_the_crate_root_is(
+    tmp_path: Path, files: dict[str, str], importer: str, definition: str
+) -> None:
+    root = _crate(tmp_path, files)
+    callers = repo_map.build_symbol_callers("create", root)["callers"]
+    assert any(Path(str(row["file"])).resolve() == root / importer for row in callers)
+    assert repo_map._file_imports_symbol_from_definition(
+        str(root / importer), "create", str(root / definition), root
+    )
+
+
+@pytest.mark.parametrize(
+    ("files", "importer"),
+    [
+        (
+            {
+                "app/Cargo.toml": '[package]\nname = "app"\n'
+                '[dependencies]\nbilling = { path = "../billing" }\n',
+                "app/src/main.rs": "use core::create as mk;\nfn run() { mk(); }\n",
+                "billing/Cargo.toml": '[package]\nname = "billing"\n[lib]\nname = "core"\n',
+                "billing/src/lib.rs": _DEF,
+            },
+            "app/src/main.rs",
+        ),
+        (
+            {
+                "app/Cargo.toml": '[package]\nname = "app"\n'
+                '[dependencies]\ncompat = { path = "../compat" }\n',
+                "app/src/lib.rs": "#![no_std]\nextern crate compat as std;\nmod app;\n",
+                "app/src/app.rs": _USE_STD,
+                "compat/Cargo.toml": '[package]\nname = "compat"\n',
+                "compat/src/lib.rs": _DEF,
+            },
+            "app/src/app.rs",
+        ),
+        (
+            {
+                "app/Cargo.toml": '[package]\nname = "app"\n'
+                '[dependencies]\nstd = { package = "shim", path = "../shim" }\n',
+                "app/src/main.rs": _USE_STD,
+                "shim/Cargo.toml": '[package]\nname = "shim"\n',
+                "shim/src/lib.rs": _DEF,
+            },
+            "app/src/main.rs",
+        ),
+    ],
+    ids=["dependency_lib_named_core", "extern_crate_as_std", "dependency_renamed_std"],
+)
+def test_a_crate_reached_through_a_sysroot_name_keeps_its_caller(
+    tmp_path: Path, files: dict[str, str], importer: str
+) -> None:
+    root = _crate(tmp_path, files)
+    callers = repo_map.build_symbol_callers("create", root)["callers"]
+    assert any(Path(str(row["file"])).resolve() == root / importer for row in callers)
+
+
+_DEF_PUB = "pub fn create() {}\n"
+
+
+@pytest.mark.parametrize(
+    ("files", "module", "definition"),
+    [
+        (
+            {"a.rs": "mod b;\nuse b::create;\n", "a/b.rs": _DEF_PUB, "b.rs": _DEF_PUB},
+            "b",
+            "a/b.rs",
+        ),
+        ({"a.rs": "mod b;\nuse b::create;\n", "a/b.rs": _DEF_PUB}, "b", "a/b.rs"),
+        ({"a.rs": "use super::b::create;\n", "b.rs": _DEF_PUB}, "super::b", "b.rs"),
+    ],
+    ids=["both_files", "child_only", "super"],
+)
+def test_a_session_rooted_in_src_tests_keeps_the_right_edge(
+    tmp_path: Path, files: dict[str, str], module: str, definition: str
+) -> None:
+    layout = {"Cargo.toml": "", "src/lib.rs": "mod tests;\n", "src/tests.rs": "mod a;\nmod b;\n"}
+    layout |= {f"src/tests/{name}": text for name, text in files.items()}
+    session = _crate(tmp_path, layout) / "src" / "tests"
+    target = session / definition
+    with collect_content_receipts(authenticated_root=session):
+        found = repo_map._rust_module_candidates(session / "a.rs", module, session)
+        existing = [(c["path"], c["confidence"]) for c in found if Path(c["path"]).is_file()]
+        assert existing == [(str(target), 1.0)]
+        assert repo_map._file_imports_symbol_from_definition(
+            str(session / "a.rs"), "create", str(target), session
+        )
+
+
+_STD_SHIM = 'std = { package = "shim", path = "../shim" }\n'
+
+
+@pytest.mark.parametrize(
+    ("manifest", "kept"),
+    [
+        (_DEMO + '[features]\ndefault = ["std"]\nstd = []\n', False),
+        (_DEMO + "[dependencies]\n" + _STD_SHIM, True),
+        (_DEMO + "[dev-dependencies]\n" + _STD_SHIM, True),
+        (_DEMO + "[build-dependencies]\n" + _STD_SHIM, True),
+        (_DEMO + "[target.'cfg(unix)'.dependencies]\n" + _STD_SHIM, True),
+        (_DEMO + '[lib]\nname = "std"\n', True),
+        ('[package]\nname = "std"\n', True),
+        (_DEMO + "[dependencies]\n" + _STD_SHIM + "broken =\n", True),
+    ],
+    ids=["feature", "dependency", "dev", "build", "target", "lib_name", "package", "unparseable"],
+)
+def test_the_manifest_decides_whether_std_may_be_local(
+    tmp_path: Path, manifest: str, kept: bool
+) -> None:
+    files = {
+        "Cargo.toml": manifest,
+        "src/lib.rs": "pub mod os { pub fn create() {} }\n",
+        "tests/t.rs": "use std::os::create as mk;\nfn run() { mk(); }\n",
+    }
+    root = _crate(tmp_path, files)
+    callers = repo_map.build_symbol_callers("create", root)["callers"]
+    assert any(Path(str(r["file"])).resolve() == root / "tests/t.rs" for r in callers) is kept
+
+
+def test_module_files_are_read_once_across_bindings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _crate(tmp_path, {"Cargo.toml": "", "src/lib.rs": "mod a;\n", "src/a.rs": ""})
+    reads: list[str] = []
+    real = repo_map._read_text_with_receipt
+    monkeypatch.setattr(
+        repo_map,
+        "_read_text_with_receipt",
+        lambda path: reads.append(Path(path).name) or real(path),
+    )
+    for _ in range(25):
+        repo_map._rust_module_candidates(root / "src" / "a.rs", "b::c", root)
+    modules = [name for name in reads if name.endswith(".rs")]
+    assert len(modules) == len(set(modules)), reads

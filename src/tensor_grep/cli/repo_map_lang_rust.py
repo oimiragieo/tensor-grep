@@ -24,8 +24,10 @@ from tensor_grep.cli.repo_map_rust_modules import (
     _rust_declares_module,
     _rust_inline_at,
     _rust_is_crate_root,
+    _rust_is_external_crate,
     _rust_is_file,
     _rust_module_files,
+    _rust_own_library_entry,
     _rust_path_from_file_module,
     _rust_relative_files,
     _rust_scan_modules,
@@ -254,9 +256,11 @@ def _rust_module_candidates(
     candidates: list[dict[str, Any]] = []
 
     def _add_candidate(path: Path | None, provenance: list[str], confidence: float) -> None:
-        if path is None:
+        if path is None or not _rust_is_file(path):
             return
         resolved_path = str(_self._resolved_input_path(path))
+        if "partial-resolution" in provenance and resolved_path == str(normalized_importer):
+            return
         if any(str(current["path"]) == resolved_path for current in candidates):
             return
         candidates.append({
@@ -281,15 +285,24 @@ def _rust_module_candidates(
                 0.92,
             )
 
+    if not candidates:
+        library = _rust_own_library_entry(normalized_importer, parts[0], normalized_root)
+        if library is not None:
+            _add_candidate(
+                _rust_module_tree_lookup(library, parts[1:], normalized_root),
+                ["workspace-crate", *(["mod-declaration"] if parts[1:] else [])],
+                0.92,
+            )
+
     start = normalized_importer.parent
     while start.name == "" and start.parent != start:
         start = start.parent
 
-    def _add_relative(origin: Path, limit: Path | None) -> None:
+    def _add_relative(origin: Path, limit: Path | None, guessed: bool = False) -> None:
         files, guesses = _rust_relative_files(normalized_importer, origin, parts, limit)
-        for path in files:
+        for path in [] if guessed else files:
             _add_candidate(path, [], 1.0)
-        for path in guesses:
+        for path in [*files, *guesses] if guessed else guesses:
             _add_candidate(path, ["partial-resolution"], 0.2)
 
     if parts[0] == "crate":
@@ -307,7 +320,7 @@ def _rust_module_candidates(
             base = _self._resolved_input_path(start.joinpath(*parts[1:]))
             for path in _rust_module_files(base):
                 _add_candidate(path, [], 1.0)
-    else:
+    elif not _rust_is_external_crate(normalized_importer, parts[0], crate_entry):
         limit = crate_entry.parent if crate_entry is not None else None
         # `foo.rs` keeps its children in `foo/`; a 2015-style name sits under the crate root.
         if parts[0] in {"self", "super"} or _rust_declares_module(normalized_importer, parts):
@@ -315,9 +328,9 @@ def _rust_module_candidates(
                 _add_relative(_rust_module_base_dir(normalized_importer), limit)
         elif crate_entry is not None and _rust_declares_module(crate_entry, parts):
             _add_relative(crate_entry.parent, limit)
-        # No file by module rules (custom target, macro or `#[path]` module): look beside.
-        if not any(_rust_is_file(Path(current["path"])) for current in candidates):
-            _add_relative(start, None)
+        # Unproven (custom target, macro or `#[path]` module, glob): look beside the importer.
+        if not candidates:
+            _add_relative(start, None, guessed=True)
 
     return candidates
 
@@ -338,6 +351,11 @@ def _rust_module_match_details(
                 "confidence": float(candidate.get("confidence", 1.0)),
             }
 
+    importer = _self._resolved_input_path(importer_path)
+    if module_parts and _rust_is_external_crate(
+        importer, module_parts[0], _rust_crate_entry_for_path(importer)
+    ):
+        return {"matched": False, "provenance": [], "confidence": 0.0}
     for candidate in _rust_partial_candidate_paths(module_name, definition_path, repo_root):
         if str(candidate.get("path")) == resolved_definition:
             return {
@@ -553,6 +571,16 @@ def _rust_resolve_use_binding(
                         float(nested_resolved.get("confidence", 1.0)),
                     ),
                 }
+    # No file found. Unless the crate is the sysroot, keep the row rather than lose a caller
+    # (inline re-exports, `#[path]` and macro modules, redirected dependencies all land here).
+    first = str(binding.get("path", "")).split("::", 1)[0].strip()
+    importer = _self._resolved_input_path(importer_path)
+    if (
+        not wildcard
+        and symbol.lower() in {imported_name.lower(), local_name.lower()}
+        and not _rust_is_external_crate(importer, first, _rust_crate_entry_for_path(importer))
+    ):
+        return {"symbol": symbol, "provenance": ["partial-resolution"], "confidence": 0.2}
     return None
 
 

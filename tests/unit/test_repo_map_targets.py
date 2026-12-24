@@ -57,8 +57,11 @@ def test_rust_module_candidates_does_not_crash_on_garbage(tmp_path: Path) -> Non
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows drive-root regression")
-def test_rust_module_candidates_stops_at_drive_root() -> None:
-    candidates = repo_map._rust_module_candidates(Path(r"C:\lib.rs"), "foo", Path("C:/"))
+def test_rust_module_candidates_stops_at_drive_root(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The drive root does not hold these files; only the walk termination is under test.
+    monkeypatch.setattr(repo_map, "_is_file_with_receipt", lambda _path: True)
+
+    candidates = repo_map._rust_module_candidates(Path(r"C:\lib.rs"), "self::foo", Path("C:/"))
 
     assert {Path(candidate["path"]).name for candidate in candidates} == {"foo.rs", "mod.rs"}
 
