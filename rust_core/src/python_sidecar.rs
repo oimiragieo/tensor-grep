@@ -15,6 +15,9 @@ use std::time::{Duration, Instant};
 use crate::managed_runtime_python::{managed_runtime, resolve_sidecar_target, PythonLaunchTarget};
 
 const DEFAULT_TENSOR_GREP_MODULE: &str = "tensor_grep";
+/// `-P`: import only the installed `tensor_grep`, nothing from the current directory. A flag and
+/// not `PYTHONSAFEPATH`, which lint and test commands would inherit.
+const MODULE_FLAGS: [&str; 2] = ["-P", "-m"];
 const TG_SIDECAR_PYTHON_ENV: &str = "TG_SIDECAR_PYTHON";
 const TG_SIDECAR_TIMEOUT_MS_ENV: &str = "TG_SIDECAR_TIMEOUT_MS";
 const TG_NATIVE_TG_BINARY_ENV: &str = "TG_NATIVE_TG_BINARY";
@@ -144,7 +147,7 @@ fn execute_python_passthrough_command_inner(
     configure_python_child_environment(&mut child)?;
     let pipe_stdin = stdin_bytes.is_some();
     child
-        .arg("-m")
+        .args(MODULE_FLAGS)
         .arg(DEFAULT_TENSOR_GREP_MODULE)
         .arg(command)
         .args(args)
@@ -356,7 +359,7 @@ pub fn execute_python_passthrough_command_captured(
         });
     }
     child
-        .arg("-m")
+        .args(MODULE_FLAGS)
         .arg(DEFAULT_TENSOR_GREP_MODULE)
         .arg(command)
         .args(args)
@@ -451,7 +454,7 @@ pub fn invoke_sidecar(request: SidecarRequest) -> Result<SidecarCommandResult, S
     }
     match launch_target {
         PythonLaunchTarget::Module(module) => {
-            child.arg("-m").arg(module);
+            child.args(MODULE_FLAGS).arg(module);
         }
         PythonLaunchTarget::Script(script) => {
             child.arg(script);
@@ -1001,7 +1004,7 @@ fn merged_pythonpath(source_root: &Path, existing: Option<OsString>) -> OsString
 
     if let Some(existing) = existing {
         for path in env::split_paths(&existing) {
-            if path != source_root {
+            if path != source_root && !path.as_os_str().is_empty() {
                 paths.push(path);
             }
         }

@@ -146,7 +146,11 @@ fn observed_loop_flags_still_route_to_the_python_door() {
             .iter()
             .filter_map(Value::as_str)
             .collect();
-        assert_eq!(&argv[..3], ["-m", "tensor_grep", "search"], "flag={flag}");
+        assert_eq!(
+            &argv[..4],
+            ["-P", "-m", "tensor_grep", "search"],
+            "flag={flag}"
+        );
         assert!(argv.contains(&flag), "flag={flag} argv={argv:?}");
         assert_eq!(
             record["guard"], "1",
