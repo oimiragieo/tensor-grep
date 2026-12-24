@@ -897,14 +897,11 @@ fn managed_install_native_binary_from_home(home_dir: &Path) -> Option<PathBuf> {
 }
 
 fn configure_python_module_path(command: &mut Command) {
-    let Some(source_root) = resolve_repo_source_root() else {
-        return;
+    let source_root = resolve_repo_source_root();
+    match merged_pythonpath(source_root.as_deref(), env::var_os("PYTHONPATH")) {
+        Some(path) => command.env("PYTHONPATH", path),
+        None => command.env_remove("PYTHONPATH"),
     };
-
-    command.env(
-        "PYTHONPATH",
-        merged_pythonpath(&source_root, env::var_os("PYTHONPATH")),
-    );
 }
 
 fn configure_python_child_environment(command: &mut Command) -> Result<(), SidecarError> {
@@ -999,18 +996,24 @@ fn resolve_repo_source_root_relative_to_exe(exe_path: &Path) -> Option<PathBuf> 
     None
 }
 
-fn merged_pythonpath(source_root: &Path, existing: Option<OsString>) -> OsString {
-    let mut paths = vec![source_root.to_path_buf()];
+/// The source root, then the inherited absolute entries. Python reads an empty or relative entry
+/// as a folder of the current directory, so none is passed on. `None` means no variable at all.
+fn merged_pythonpath(source_root: Option<&Path>, existing: Option<OsString>) -> Option<OsString> {
+    let mut paths: Vec<PathBuf> = source_root.into_iter().map(Path::to_path_buf).collect();
 
     if let Some(existing) = existing {
-        for path in env::split_paths(&existing) {
-            if path != source_root && !path.as_os_str().is_empty() {
-                paths.push(path);
-            }
-        }
+        paths.extend(
+            env::split_paths(&existing)
+                .filter(|path| path.is_absolute() && Some(path.as_path()) != source_root),
+        );
     }
 
-    env::join_paths(&paths).unwrap_or_else(|_| source_root.as_os_str().to_os_string())
+    if paths.is_empty() {
+        return None;
+    }
+    env::join_paths(&paths)
+        .ok()
+        .or_else(|| source_root.map(|root| root.as_os_str().to_os_string()))
 }
 
 fn gpu_device_ids_env_value(request: &SidecarRequest) -> Option<OsString> {
@@ -1101,7 +1104,7 @@ mod tests {
     use std::ffi::OsString;
     use std::fs;
     use std::io::Cursor;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use tempfile::tempdir;
 
     #[test]
@@ -1126,30 +1129,16 @@ mod tests {
     }
 
     #[test]
-    fn merged_pythonpath_prepends_source_root_and_preserves_existing_entries() {
-        let source_root = Path::new("repo").join("src");
-        let existing = env::join_paths([Path::new("alpha"), Path::new("beta")]).unwrap();
-
-        let merged = merged_pythonpath(&source_root, Some(existing));
-        let paths = env::split_paths(&merged).collect::<Vec<_>>();
-
-        assert_eq!(paths[0], source_root);
-        assert_eq!(paths[1], Path::new("alpha"));
-        assert_eq!(paths[2], Path::new("beta"));
-    }
-
-    #[test]
-    fn merged_pythonpath_dedupes_existing_source_root() {
-        let source_root = Path::new("repo").join("src");
+    fn merged_pythonpath_prepends_the_source_root_once_and_keeps_absolute_entries() {
+        let base = env::temp_dir();
+        let (root, alpha) = (base.join("src"), base.join("alpha"));
         let existing =
-            env::join_paths([source_root.clone(), Path::new("beta").to_path_buf()]).unwrap();
+            env::join_paths([root.clone(), PathBuf::from("rel"), alpha.clone()]).unwrap();
 
-        let merged = merged_pythonpath(&source_root, Some(existing));
-        let paths = env::split_paths(&merged).collect::<Vec<_>>();
+        let merged = merged_pythonpath(Some(&root), Some(existing)).unwrap();
 
-        assert_eq!(paths[0], source_root);
-        assert_eq!(paths[1], Path::new("beta"));
-        assert_eq!(paths.len(), 2);
+        assert_eq!(env::split_paths(&merged).collect::<Vec<_>>(), [root, alpha]);
+        assert_eq!(merged_pythonpath(None, Some(".".into())), None);
     }
 
     #[test]
