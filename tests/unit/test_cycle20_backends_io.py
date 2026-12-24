@@ -16,6 +16,7 @@ from tensor_grep.backends.ast_wrapper_backend import AstGrepWrapperBackend
 from tensor_grep.backends.base import BackendExecutionError
 from tensor_grep.backends.cybert_backend import CybertBackend
 from tensor_grep.backends.ripgrep_backend import RipgrepBackend
+from tensor_grep.cli.runtime_paths import resolve_ripgrep_binary
 from tensor_grep.core.config import SearchConfig
 
 # ---------------------------------------------------------------------------
@@ -69,13 +70,43 @@ def test_f01_multiline_strategy_probe_clears_input_transform_options() -> None:
     assert result is False
     assert len(captured_configs) == 1
     probe_cfg = captured_configs[0]
-    assert probe_cfg.encoding == "auto"
-    assert probe_cfg.no_encoding is True
+    assert probe_cfg.encoding == "none"
+    assert probe_cfg.no_encoding is False
     assert probe_cfg.pre is None
     assert probe_cfg.pre_glob is None
     assert probe_cfg.no_pre is True
     assert probe_cfg.search_zip is False
     assert probe_cfg.no_search_zip is True
+
+
+@pytest.mark.parametrize(
+    ("data", "encoding"),
+    [
+        # Transcoded input: the probe file holds decoded text, so it must not be decoded again.
+        ("axxb\ncxd\n".encode("utf-16-le"), "utf-16le"),
+        # Raw input that starts with a BOM: the probe file must not be BOM-sniffed either.
+        (b"\xff\xfe" + "axxb\ncxd\n".encode("utf-16-le"), "none"),
+    ],
+    ids=["transcoded", "raw-with-bom"],
+)
+def test_f01_empty_matching_multiline_count_equals_real_rg(
+    tmp_path: Path, data: bytes, encoding: str
+) -> None:
+    backend = RipgrepBackend()
+    if not backend.is_available():
+        pytest.skip("rg is not available")
+    target = tmp_path / "sample.txt"
+    target.write_bytes(data)
+    args = ["--no-config", "-a", "-U", "-o", "-I", "-N", "-E", encoding, "-e", "x*", str(target)]
+    expected = subprocess.run(
+        [str(resolve_ripgrep_binary()), *args], capture_output=True, check=True
+    ).stdout.count(b"\n")
+
+    config = SearchConfig(multiline=True, only_matching=True, text=True, encoding=encoding)
+    result = backend.search(str(target), "x*", config)
+
+    assert expected > 2
+    assert len(result.matches) == expected
 
 
 # ---------------------------------------------------------------------------
@@ -178,6 +209,31 @@ def test_f04_ast_backend_result_cache_uses_requested_file_path(
 # ---------------------------------------------------------------------------
 # F-05: CybertBackend._classify_impl() handles tokenize() errors without otel
 # ---------------------------------------------------------------------------
+
+
+def test_f05_cybert_classify_falls_back_when_the_tracer_itself_fails() -> None:
+    broken_trace = MagicMock()
+    broken_trace.get_tracer.side_effect = StopIteration
+    backend = CybertBackend()
+    with (
+        patch.dict(
+            sys.modules,
+            {
+                "numpy": MagicMock(),
+                "tritonclient": MagicMock(),
+                "tritonclient.http": MagicMock(),
+                "opentelemetry": MagicMock(trace=broken_trace),
+                "opentelemetry.trace": broken_trace,
+            },
+        ),
+        patch("tensor_grep.backends.cybert_backend._create_triton_http_client"),
+        patch("tensor_grep.backends.cybert_backend._triton_model_ready", return_value=True),
+    ):
+        preds, meta = backend._classify_impl(["error line"], raise_on_provider_error=False)
+
+    assert len(preds) == 1
+    assert meta["provider_status"] == "fallback"
+    assert "CyBERT tokenization failed (StopIteration)" in str(meta["fallback_reason"])
 
 
 def test_f05_cybert_classify_handles_tokenization_error_without_opentelemetry() -> None:

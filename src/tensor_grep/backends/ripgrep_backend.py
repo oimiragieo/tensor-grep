@@ -412,8 +412,9 @@ class RipgrepBackend(ComputeBackend):
             count_matches=False,
             files_with_matches=False,
             files_without_match=False,
-            encoding="auto",
-            no_encoding=True,
+            # The block is what rg searched AFTER decoding: no second decode, and no BOM sniffing.
+            encoding="none",
+            no_encoding=False,
             pre=None,
             pre_glob=None,
             no_pre=True,
