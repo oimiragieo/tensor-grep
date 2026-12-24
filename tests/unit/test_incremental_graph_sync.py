@@ -62,7 +62,12 @@ def test_sync_graph_edges_skips_unchanged_and_updates_dirty(tmp_path: Path) -> N
     assert res2 == {"skipped": 2, "updated": 0, "deleted": 0}
     assert calls == []
 
-    # Third run modifies only a.py; b.py is skipped and a.py's old edges are replaced.
+    # A new timestamp on the same content is settled by the content hash, not by extracting again.
+    os.utime(tmp_path / "a.py", ns=(0, 0))
+    assert _counts(sync_graph_edges_from_paths(tmp_path, files, tracked_extract)) == res2
+    assert calls == []
+
+    # The next run modifies only a.py; b.py is skipped and a.py's old edges are replaced.
     # The size changes too, so a coarse filesystem clock cannot hide the edit from the stat check.
     _write(tmp_path, {"a.py": "import d2.py\n"})
     res3 = _counts(sync_graph_edges_from_paths(tmp_path, files, tracked_extract))
