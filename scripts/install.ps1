@@ -489,6 +489,21 @@ function Test-TensorGrepLauncher {
     }
 }
 
+function Test-ManagedTextShim {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    # Every shim this installer ever wrote names .tensor-grep; a link is never ours.
+    try {
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+        if ($item.PSIsContainer -or ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -or ($item.Length -gt 65536)) {
+            return $false
+        }
+        return [System.IO.File]::ReadAllText($item.FullName) -match '\.tensor-grep'
+    } catch {
+        return $false
+    }
+}
+
 function Invoke-BridgeVersionProbe {
     param(
         [Parameter(Mandatory = $true)][string]$ExecutablePath,
@@ -1258,26 +1273,45 @@ exec "`$TG_PYTHON" -X utf8 -m tensor_grep "`$@"
         if (!(Test-Path $shimDir)) {
             New-Item -ItemType Directory -Path $shimDir -Force | Out-Null
         }
-        $foreignExeInShimDir = $false
+        # Decide ownership of every tg* name before deleting or writing anything here.
+        $foreignShims = @()
+        foreach ($staleShimName in @("tg.com", "tg.exe", "tg.bat", "tg.ps1", "tg", "tg.cmd")) {
+            $staleShimPath = Join-Path $shimDir $staleShimName
+            # Get-Item, not Test-Path: a dangling link must be seen too.
+            $staleShimItem = Get-Item -LiteralPath $staleShimPath -Force -ErrorAction SilentlyContinue
+            if (!$staleShimItem) {
+                continue
+            }
+            if ($staleShimName -eq "tg.exe") {
+                $staleVersion = ""
+                try {
+                    $staleProbe = Invoke-BridgeVersionProbe -ExecutablePath $staleShimPath -TimeoutMs 5000
+                    if ((!$staleProbe.TimedOut) -and ($staleProbe.ExitCode -eq 0)) {
+                        $staleVersion = [string]$staleProbe.FirstLine
+                    }
+                } catch {
+                    $staleVersion = ""
+                }
+                if (($staleShimItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -or !$staleVersion -or !(Test-TensorGrepLauncher -CandidatePath $staleShimPath -VersionLine $staleVersion)) {
+                    Write-Warning "Skipping foreign tg.exe in tensor-grep shim dir: $staleShimPath"
+                    Write-Warning "Python subprocess tg.exe bridge was not installed because a foreign tg.exe already exists: $staleShimPath"
+                    $foreignShims += $staleShimPath
+                }
+            } elseif (!(Test-ManagedTextShim -Path $staleShimPath)) {
+                $foreignShims += $staleShimPath
+            }
+        }
+        if ($foreignShims.Count -gt 0) {
+            Write-Warning (
+                "Leaving $shimDir untouched: no tensor-grep shim was written there, because these files " +
+                "were not written by this installer: $($foreignShims -join ', '). " +
+                "The managed tg in $frontdoorDir is still first on PATH."
+            )
+            continue
+        }
         foreach ($staleShimName in @("tg.com", "tg.exe", "tg.bat", "tg.ps1", "tg")) {
             $staleShimPath = Join-Path $shimDir $staleShimName
             if (Test-Path -LiteralPath $staleShimPath) {
-                if ($staleShimName -eq "tg.exe") {
-                    $staleVersion = ""
-                    try {
-                        $staleProbe = Invoke-BridgeVersionProbe -ExecutablePath $staleShimPath -TimeoutMs 5000
-                        if ((!$staleProbe.TimedOut) -and ($staleProbe.ExitCode -eq 0)) {
-                            $staleVersion = [string]$staleProbe.FirstLine
-                        }
-                    } catch {
-                        $staleVersion = ""
-                    }
-                    if (!(Test-TensorGrepLauncher -CandidatePath $staleShimPath -VersionLine $staleVersion)) {
-                        $foreignExeInShimDir = $true
-                        Write-Warning "Skipping foreign tg.exe in tensor-grep shim dir: $staleShimPath"
-                        continue
-                    }
-                }
                 if (Remove-StaleShimLauncherWithRetry -Path $staleShimPath) {
                     Write-Host "Removed stale tg launcher shadowing managed shim: $staleShimPath"
                 }
@@ -1317,7 +1351,7 @@ exec "`$TG_PYTHON" -X utf8 -m tensor_grep "`$@"
 exit `$LASTEXITCODE
 "@
         Write-AsciiFile -Path $cmdShimPath -Value $cmdShimContent
-        if ((Test-Path -LiteralPath $nativeFrontdoorPath) -and !$foreignExeInShimDir) {
+        if (Test-Path -LiteralPath $nativeFrontdoorPath) {
             $bridgeVerified = $false
             $bridgeActualVersion = ""
             $bridgeExitCode = -1
@@ -1368,8 +1402,6 @@ exit `$LASTEXITCODE
                     "Copy-Item -LiteralPath '$nativeFrontdoorPath' -Destination '$exeShimPath' -Force"
                 )
             }
-        } elseif ($foreignExeInShimDir) {
-            Write-Warning "Python subprocess tg.exe bridge was not installed because a foreign tg.exe already exists: $exeShimPath"
         }
         Write-Utf8NoBomFile -Path $ps1ShimPath -Value $ps1ShimContent
         Write-BashFile -Path $bashShimPath -Value $frontdoorBashContent

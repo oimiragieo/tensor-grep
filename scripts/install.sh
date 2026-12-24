@@ -1086,6 +1086,9 @@ INSTALLED_SHIMS=()
 for SHIM_DIR in "${SHIM_DIRS[@]}"; do
     mkdir -p "$SHIM_DIR"
     SHIM_PATH="$SHIM_DIR/tg"
+    if [ -L "$SHIM_PATH" ] || { [ -e "$SHIM_PATH" ] && { [ ! -f "$SHIM_PATH" ] || ! grep -qF "$INSTALL_DIR/" "$SHIM_PATH" 2>/dev/null; }; }; then
+        echo "WARNING: leaving $SHIM_PATH untouched: it was not written by this installer." >&2; continue
+    fi
     cp "$INSTALL_DIR/bin/tg" "$SHIM_PATH"
     chmod +x "$SHIM_PATH"
     INSTALLED_SHIMS+=("$SHIM_PATH")
