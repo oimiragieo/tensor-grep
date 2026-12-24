@@ -256,3 +256,101 @@ def test_session_prepare_survives_an_ignored_rust_file(tmp_path: Path, directory
     opened = session_store.open_session(str(root))
     prepared = session_resume_service.session_prepare(opened.session_id, "create", str(root))
     assert prepared["session_id"] == opened.session_id
+
+
+def _resolve(root: Path, importer: str, module: str) -> dict[str, float]:
+    """Existing candidate files and their confidence."""
+    candidates = repo_map._rust_module_candidates(root / importer, module, root)
+    return {
+        Path(item["path"]).relative_to(root).as_posix(): item["confidence"]
+        for item in candidates
+        if Path(item["path"]).is_file()
+    }
+
+
+@pytest.mark.parametrize(
+    ("importer", "module", "expected"),
+    [
+        ("src/foo/bar.rs", "super", "src/foo.rs"),
+        ("src/foo/bar.rs", "super::nest", "src/foo/nest/mod.rs"),
+        ("src/foo/bar/deep.rs", "super", "src/foo/bar.rs"),
+        ("src/foo/bar/deep.rs", "super::super", "src/foo.rs"),
+        ("src/foo/bar/deep.rs", "super::super::super", "src/lib.rs"),
+        ("src/foo/bar/deep.rs", "super::super::nest::leaf", "src/foo/nest/leaf/mod.rs"),
+        ("src/foo/nest/mod.rs", "super", "src/foo.rs"),
+        ("src/foo/nest/leaf/mod.rs", "super", "src/foo/nest/mod.rs"),
+        ("src/dir/mod.rs", "super", "src/lib.rs"),
+        ("src/foo.rs", "super", "src/lib.rs"),
+        ("src/foo.rs", "super::dir", "src/dir/mod.rs"),
+        ("src/foo.rs", "self", "src/foo.rs"),
+        ("src/foo.rs", "self::bar::deep", "src/foo/bar/deep.rs"),
+        ("src/foo/bar.rs", "self::super::super::dir", "src/dir/mod.rs"),
+        ("src/foo/bar.rs", "super::missing", None),
+        ("src/foo/bar.rs", "super::bar::missing", None),
+        # There is nothing above a crate root.
+        ("src/lib.rs", "super", None),
+        ("src/foo.rs", "super::super", None),
+        ("src/foo.rs", "super::super::outside", None),
+    ],
+)
+def test_super_and_self_walk_modules_not_directories(
+    tmp_path: Path, importer: str, module: str, expected: str | None
+) -> None:
+    root = _crate(tmp_path, {**_TREE, "Cargo.toml": "", "outside.rs": ""})
+    assert _resolve(root, importer, module) == ({expected: 1.0} if expected else {})
+
+
+@pytest.mark.parametrize(
+    ("lib", "main", "expected"),
+    [
+        ("", "mod cli;\n", {"src/main.rs": 1.0}),
+        ("mod cli;\n", "", {"src/lib.rs": 1.0}),
+        ("", "", {"src/lib.rs": 0.2, "src/main.rs": 0.2}),
+    ],
+)
+def test_super_picks_the_root_that_declares_the_child(
+    tmp_path: Path, lib: str, main: str, expected: dict[str, float]
+) -> None:
+    root = _crate(tmp_path, {"src/lib.rs": lib, "src/main.rs": main, "src/cli.rs": ""})
+    assert _resolve(root, "src/cli.rs", "super") == expected
+
+
+def test_super_inside_an_inline_module_counts_the_inline_levels(tmp_path: Path) -> None:
+    source = """\
+use super::nest;
+mod tests {
+    use super::*;
+    use super::bar;
+    use super::super::dir;
+    mod more {
+        use super::super::*;
+        use self::helper::x;
+    }
+}
+use self::bar as after;
+"""
+    modules = [item["module"] for item in repo_map._rust_use_bindings(source)]
+    assert modules == [
+        "super",
+        "self",
+        "self",
+        "super",
+        "self",
+        "self::tests::more::helper",
+        "self",
+    ]
+    root = _crate(tmp_path, {**_TREE, "src/foo.rs": source})
+    assert _resolve(root, "src/foo.rs", modules[1]) == {"src/foo.rs": 1.0}
+
+
+def test_inline_spans_are_scanned_once_per_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensor_grep.cli import repo_map_lang_rust
+
+    scans: list[int] = []
+    real = repo_map_lang_rust._rust_scan_modules
+    monkeypatch.setattr(
+        repo_map_lang_rust, "_rust_scan_modules", lambda code: scans.append(1) or real(code)
+    )
+    source = "".join(f"pub mod m{n} {{ use super::root; }}\n" for n in range(50))
+    assert len(repo_map._rust_use_bindings(source)) == 50
+    assert len(scans) == 1
