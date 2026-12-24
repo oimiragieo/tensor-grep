@@ -203,7 +203,7 @@
     "identity": "cli/apply_policy.py:_run_policy_command:subprocess.run:5d72fa9916ea0c9fc00a704f9055caaa3f2ed3617c76d1e7c2dee78be442cdea:0",
     "path": "cli/apply_policy.py",
     "function": "_run_policy_command",
-    "line": 768,
+    "line": 850,
     "column": 20,
     "target": "subprocess.run",
     "policy": "diagnostic-utf8-replace",
@@ -217,13 +217,13 @@
     "positional_options": false,
     "generated_from": null,
     "call_fingerprint": "5d72fa9916ea0c9fc00a704f9055caaa3f2ed3617c76d1e7c2dee78be442cdea",
-    "producer_fingerprint": "8444719adf15b5c0bbc3440f90d5213052fc897fe28110392f5c656f2a1855af"
+    "producer_fingerprint": "1f365234739201df6a27f163d7b311c257d8afeedaa3f348ed3b353498286e39"
   },
   {
-    "identity": "cli/audit_manifest.py:_resolve_git_ref_commit_sha:run_subprocess:b08d83e377d9453a8ea152197855d726da122f47845c2dc9ebca5ff2cd1a20df:0",
+    "identity": "cli/audit_manifest.py:_resolve_git_ref_commit_sha:run_subprocess:bf7b4573acca5da4d054d2b3249db3c247f46a7e1694d92e44f4709e96932c0e:0",
     "path": "cli/audit_manifest.py",
     "function": "_resolve_git_ref_commit_sha",
-    "line": 335,
+    "line": 336,
     "column": 17,
     "target": "run_subprocess",
     "policy": "strict-protocol",
@@ -236,8 +236,8 @@
     "output_captured": true,
     "positional_options": false,
     "generated_from": null,
-    "call_fingerprint": "b08d83e377d9453a8ea152197855d726da122f47845c2dc9ebca5ff2cd1a20df",
-    "producer_fingerprint": "139ad9a313d78492d7ecd38474894e423941f74ec915c92690ef753f6d69b4fc"
+    "call_fingerprint": "bf7b4573acca5da4d054d2b3249db3c247f46a7e1694d92e44f4709e96932c0e",
+    "producer_fingerprint": "4092122298b8cf2f68a800b45a001935efd3e127242b87cc554b6c30a849ef40"
   },
   {
     "identity": "cli/bootstrap.py:_popen_child:subprocess.Popen:150c05f17f5770bcfa6541aa8ed08ae8a4bb4817b7dce2d29e56ae3a69a681c5:0",
@@ -421,13 +421,13 @@
     "positional_options": false,
     "generated_from": null,
     "call_fingerprint": "0c328509e0a421e83f8b48fce2fc0323984b1982cd7a31d17808bd8215ef8c7b",
-    "producer_fingerprint": "c1cb7a82430ca439cca5f6cd8fcc1870def8a677172f58e604ad62f22c50e029"
+    "producer_fingerprint": "3f0940c57aafe49489deda00611377e202944d642b37ebef7b659ce6549810d4"
   },
   {
     "identity": "cli/diff_impact.py:extract_diff_hunks_from_git:run_subprocess:0c328509e0a421e83f8b48fce2fc0323984b1982cd7a31d17808bd8215ef8c7b:0",
     "path": "cli/diff_impact.py",
     "function": "extract_diff_hunks_from_git",
-    "line": 718,
+    "line": 715,
     "column": 15,
     "target": "run_subprocess",
     "policy": "bytes-protocol",
@@ -441,13 +441,13 @@
     "positional_options": false,
     "generated_from": null,
     "call_fingerprint": "0c328509e0a421e83f8b48fce2fc0323984b1982cd7a31d17808bd8215ef8c7b",
-    "producer_fingerprint": "726da59865ff876191e360282e9959c5bd73c4eee32475716a8ccb33af153689"
+    "producer_fingerprint": "27c20bf1b41bf0d0c88eec8e78e702b22bed79aa93b141a247718a7423759130"
   },
   {
-    "identity": "cli/diff_impact_git.py:spawn_git:subprocess.Popen:d8318171e73520009e048930cda71a89ebf5e15aee7f189dc50ed4bd6f9b1324:0",
+    "identity": "cli/diff_impact_git.py:spawn_git:subprocess.Popen:5a78ea9aa37f54711753eba91f94cd642cf59791e44281d45db015179d9c0e78:0",
     "path": "cli/diff_impact_git.py",
     "function": "spawn_git",
-    "line": 84,
+    "line": 116,
     "column": 11,
     "target": "subprocess.Popen",
     "policy": "stream-forwarder",
@@ -460,8 +460,8 @@
     "output_captured": true,
     "positional_options": false,
     "generated_from": null,
-    "call_fingerprint": "d8318171e73520009e048930cda71a89ebf5e15aee7f189dc50ed4bd6f9b1324",
-    "producer_fingerprint": "e2d2ff72763b8bfc6fbf4c748f6f4b99083d9fea27e433caba08056be2c7644e"
+    "call_fingerprint": "5a78ea9aa37f54711753eba91f94cd642cf59791e44281d45db015179d9c0e78",
+    "producer_fingerprint": "3de10fbc9132211fe2b7a0f0bc7e3dddc6904f08bac341dfc4c25ab785530416"
   },
   {
     "identity": "cli/doctor_report.py:_doctor_rust_binary_version:subprocess.run:5989e4f5dbda90de48acf7b3d864d0a67b5f4d889f0eab95e3d1d7a4907a1255:0",
@@ -507,7 +507,7 @@
     "identity": "cli/dogfood.py:_terminate_process_tree:subprocess.run:e08471c2860b33d0cb51758e67c824e39dd51408bed15721c76f179b4fcf229b:0",
     "path": "cli/dogfood.py",
     "function": "_terminate_process_tree",
-    "line": 122,
+    "line": 123,
     "column": 8,
     "target": "subprocess.run",
     "policy": "diagnostic-utf8-replace",
@@ -527,7 +527,7 @@
     "identity": "cli/dogfood.py:_build_release_docs_worktree_status:subprocess.run:e23dba78693767c32a01457c375897758c44c9cab6c1ced29d58d4ffbdcb217e:0",
     "path": "cli/dogfood.py",
     "function": "_build_release_docs_worktree_status",
-    "line": 331,
+    "line": 332,
     "column": 20,
     "target": "subprocess.run",
     "policy": "git-status-tolerant-text",
@@ -541,13 +541,13 @@
     "positional_options": false,
     "generated_from": null,
     "call_fingerprint": "e23dba78693767c32a01457c375897758c44c9cab6c1ced29d58d4ffbdcb217e",
-    "producer_fingerprint": "d83af842cb61f508a596ff68277366dd22946c093390b67beaade8fa6c967f05"
+    "producer_fingerprint": "31710755c114fdf5b03ee59271484e8c6ffac0709323d8ecd9baad2e4b6acbb0"
   },
   {
     "identity": "cli/dogfood.py:_derive_readiness_timeout_s:subprocess.run:c6bbb718c5ecc5266aa78fd502c45330ac728a10be1451d90673ba33b07f1d63:0",
     "path": "cli/dogfood.py",
     "function": "_derive_readiness_timeout_s",
-    "line": 511,
+    "line": 512,
     "column": 20,
     "target": "subprocess.run",
     "policy": "strict-protocol",
@@ -567,7 +567,7 @@
     "identity": "cli/dogfood.py:run_dogfood_readiness:subprocess.Popen:6e2c0e6f050e838c53b6ad8c323afa9b435f44c4fd0a19765a1f9fbc6c5cb824:0",
     "path": "cli/dogfood.py",
     "function": "run_dogfood_readiness",
-    "line": 658,
+    "line": 659,
     "column": 22,
     "target": "subprocess.Popen",
     "policy": "bytes-protocol",
@@ -684,10 +684,10 @@
     "producer_fingerprint": "5dd950ec274aba25908c2d63962ff7bd46d0c6742efac84658c2c053dee309d6"
   },
   {
-    "identity": "cli/evidence_receipt.py:_repo_revision_identity:run_subprocess:c884766b9a39839fb43ed85970dba1182e09869c750e8cff4aeae650ad98a540:0",
+    "identity": "cli/evidence_receipt.py:_repo_revision_identity:run_subprocess:37f2647cf116541f4c6ed9dd84807a4d9df9128623a84d973d63a66cffbdaf06:0",
     "path": "cli/evidence_receipt.py",
     "function": "_repo_revision_identity",
-    "line": 203,
+    "line": 204,
     "column": 24,
     "target": "run_subprocess",
     "policy": "strict-protocol",
@@ -700,14 +700,14 @@
     "output_captured": true,
     "positional_options": false,
     "generated_from": null,
-    "call_fingerprint": "c884766b9a39839fb43ed85970dba1182e09869c750e8cff4aeae650ad98a540",
-    "producer_fingerprint": "f75d3a12eaa1419d066eb85c7aca28d9d16a76bfd44ea2dcfb72dd0669850460"
+    "call_fingerprint": "37f2647cf116541f4c6ed9dd84807a4d9df9128623a84d973d63a66cffbdaf06",
+    "producer_fingerprint": "b5bd6735f9b40916964e9eba34e0b603863ca2dac87ddc4c1b67e6c0bddceb81"
   },
   {
-    "identity": "cli/evidence_receipt.py:_repo_revision_identity:run_subprocess:857e1eb94ca6e17d9090a1a6b786e9dfc33a7e839943bed0e548ed1ce7fbf46d:0",
+    "identity": "cli/evidence_receipt.py:_repo_revision_identity:run_subprocess:0914b0c7c3be6dfa3e070cb2b7adaa5fe4fbed67929945a1af352ddfc1d8edfa:0",
     "path": "cli/evidence_receipt.py",
     "function": "_repo_revision_identity",
-    "line": 243,
+    "line": 244,
     "column": 24,
     "target": "run_subprocess",
     "policy": "strict-protocol",
@@ -720,14 +720,14 @@
     "output_captured": true,
     "positional_options": false,
     "generated_from": null,
-    "call_fingerprint": "857e1eb94ca6e17d9090a1a6b786e9dfc33a7e839943bed0e548ed1ce7fbf46d",
-    "producer_fingerprint": "f75d3a12eaa1419d066eb85c7aca28d9d16a76bfd44ea2dcfb72dd0669850460"
+    "call_fingerprint": "0914b0c7c3be6dfa3e070cb2b7adaa5fe4fbed67929945a1af352ddfc1d8edfa",
+    "producer_fingerprint": "b5bd6735f9b40916964e9eba34e0b603863ca2dac87ddc4c1b67e6c0bddceb81"
   },
   {
     "identity": "cli/evidence_receipt.py:_repo_revision_identity_excluding:run_subprocess:2f32a0c7eb28125efa20842bcb17a47beac4490be906063eb189bfafda8c4473:0",
     "path": "cli/evidence_receipt.py",
     "function": "_repo_revision_identity_excluding",
-    "line": 400,
+    "line": 401,
     "column": 24,
     "target": "run_subprocess",
     "policy": "filesystem-path-bytes",
@@ -741,7 +741,7 @@
     "positional_options": false,
     "generated_from": null,
     "call_fingerprint": "2f32a0c7eb28125efa20842bcb17a47beac4490be906063eb189bfafda8c4473",
-    "producer_fingerprint": "2f59fa64d80116de4dedc3a9cc668ffd0cbb90c2276bc3d36c6d6235eaf4312f"
+    "producer_fingerprint": "3a983e5cf2150a77d11b8acbfb3da6f7facac12ac3c838fdd9c56a7d7b7c78f2"
   },
   {
     "identity": "cli/lsp_provider_setup.py:_run_checked:subprocess.run:4917d9838c57f3300e6de0e0a898dd7bec3945a9c45c4390fe76e59a04b0493b:0",

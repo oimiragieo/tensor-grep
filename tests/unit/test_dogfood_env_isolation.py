@@ -69,7 +69,8 @@ def test_dogfood_readiness_strips_poisoned_python_env_for_child_subprocesses(
     seen_envs: list[dict[str, str] | None] = []
 
     def fake_run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
-        if command[:2] == ["git", "-C"]:
+        if Path(command[0]).stem.lower() == "git" and command[1] == "-C":
+            assert Path(command[0]).is_absolute()
             return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
         seen_envs.append(kwargs.get("env"))
         payload = json.dumps({"budget_s": 42.0}).encode("utf-8")

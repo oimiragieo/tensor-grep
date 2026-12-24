@@ -11,6 +11,7 @@ import contextlib
 import contextvars
 import errno
 import hashlib
+import logging
 import os
 import re
 import stat
@@ -72,17 +73,48 @@ class BlobOverCap(Exception):
     """The blob exceeds the per-file parse byte cap the extractors themselves enforce."""
 
 
+_LOGGER = logging.getLogger(__name__)
 OID_RE = re.compile(r"^[0-9a-f]{4,64}$")
 
 
-def git_cmd(*args: str) -> list[str]:
-    return ["git", "-c", "core.quotepath=false", "-c", "core.fsmonitor=false", *args]
+def _ignored_git_notice(ignored: str) -> str:
+    return f"ignored git at {ignored}: inside the repository"
+
+
+def git_executable(root: str | Path | None = None) -> str:
+    """The git to spawn against ``root``: see ``apply_policy.resolve_git``.
+
+    With none to run this is an absolute path that does not exist, so the spawn raises
+    ``FileNotFoundError`` exactly as when git is not installed.
+    """
+    from tensor_grep.cli.apply_policy import resolve_git
+
+    found, ignored = resolve_git(root)
+    if found is not None:
+        return found
+    if ignored is not None:
+        _LOGGER.warning(_ignored_git_notice(ignored))
+    return str(Path(__file__).parent / "_unresolved" / "git")
+
+
+def git_failure(root: str | Path, exc: BaseException) -> str:
+    """The message for a git spawn that failed: names an ignored git when that is why."""
+    from tensor_grep.cli.apply_policy import resolve_git
+
+    ignored = resolve_git(root)[1]
+    return str(exc) if ignored is None else _ignored_git_notice(ignored)
+
+
+def git_cmd(*args: str, root: str | Path | None = None) -> list[str]:
+    if root is None and "-C" in args:
+        root = args[args.index("-C") + 1]
+    return [git_executable(root), "-c", "core.quotepath=false", "-c", "core.fsmonitor=false", *args]
 
 
 def spawn_git(root: Path, args: list[str]) -> subprocess.Popen[bytes]:
     """Start ONE long-lived git process (hardened -c pins and env) that answers line requests."""
     return subprocess.Popen(
-        git_cmd(*args),
+        git_cmd(*args, root=root),
         cwd=str(root),
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
