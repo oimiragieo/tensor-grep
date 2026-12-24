@@ -197,7 +197,9 @@ def test_m6_format_json_refuses_path_list_modes(tmp_path: Path, flag: str) -> No
     assert payload["error"] == "unsupported_flag"
 
 
-def test_m7_dependency_grounding_canonicalizes_pypi_package_names(tmp_path: Path) -> None:
+def test_m7_dependency_grounding_canonicalizes_pypi_package_names(
+    tmp_path: Path, frozen_grounding_clock
+) -> None:
     (tmp_path / "pyproject.toml").write_text(
         '[project]\nname = "demo"\nversion = "0.1.0"\ndependencies = ["zope.interface>=6.0"]\n',
         encoding="utf-8",

@@ -6,6 +6,7 @@ import json
 import subprocess
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from typer.main import get_command
@@ -22,7 +23,9 @@ from tensor_grep.core.pipeline import ConfigurationError
 from tensor_grep.core.registry_grounding import _url, registry_receipts
 
 
-def test_local_manifest_lock_and_static_api_provenance(tmp_path: Path, monkeypatch) -> None:
+def test_local_manifest_lock_and_static_api_provenance(
+    tmp_path: Path, monkeypatch, frozen_grounding_clock
+) -> None:
     (tmp_path / "pyproject.toml").write_text(
         '[project]\nname="fixture"\ndependencies=["requests>=2", "private-lib"]\n', encoding="utf-8"
     )
@@ -47,6 +50,7 @@ def test_local_manifest_lock_and_static_api_provenance(tmp_path: Path, monkeypat
     )
     evidence = dependency_grounding(tmp_path)
     assert evidence is not None
+    assert evidence["status"] == "complete", evidence
     rows = {row["name"]: row for row in evidence["dependencies"]}
     assert rows["requests"]["constraints"][0]["value"] == ">=2"
     assert rows["requests"]["resolution_status"] == "ambiguous_multiple_versions"
@@ -57,7 +61,9 @@ def test_local_manifest_lock_and_static_api_provenance(tmp_path: Path, monkeypat
     assert evidence["api_compatibility_verified"] is False
 
 
-def test_grounding_off_deadline_budgets_and_unreadable_metadata(tmp_path: Path) -> None:
+def test_grounding_off_deadline_budgets_and_unreadable_metadata(
+    tmp_path: Path, frozen_grounding_clock
+) -> None:
     assert dependency_grounding(tmp_path, "off") is None
     with pytest.raises(ConfigurationError, match="grounding must"):
         dependency_grounding(tmp_path, "online")
@@ -68,7 +74,7 @@ def test_grounding_off_deadline_budgets_and_unreadable_metadata(tmp_path: Path) 
     assert evidence is not None
     assert evidence["dependencies"] == []
     assert evidence["omitted_dependencies"] == 50
-    expired = dependency_grounding(tmp_path, deadline_monotonic=time.monotonic() - 1)
+    expired = dependency_grounding(tmp_path, deadline_monotonic=0.0)
     assert expired is not None and expired["status"] == "partial"
     assert expired["dependencies"] == []
     (tmp_path / "package.json").write_bytes(b"x" * (MAX_METADATA_BYTES + 1))
@@ -80,7 +86,32 @@ def test_grounding_off_deadline_budgets_and_unreadable_metadata(tmp_path: Path) 
     assert bounded_metadata(tmp_path / "package.json", tmp_path) == b"{}"
 
 
-def test_grounding_refuses_linked_metadata(tmp_path: Path) -> None:
+def test_grounding_deadline_expiring_mid_scan_is_reported_partial(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A stalled host drops the last-sorted rows; that truncation must never read as complete."""
+    (tmp_path / "package.json").write_text('{"dependencies":{"react":"^19"}}', encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\ndependencies=["requests>=2"]\n', encoding="utf-8"
+    )
+    now = [0.0]
+
+    def stall(*args):
+        now[0] += 6.0
+        return {"status": "unavailable"}
+
+    monkeypatch.setattr(
+        "tensor_grep.core.dependency_grounding.time", SimpleNamespace(monotonic=lambda: now[0])
+    )
+    monkeypatch.setattr("tensor_grep.core.dependency_grounding._api_evidence", stall)
+    evidence = dependency_grounding(tmp_path)
+    assert evidence is not None
+    assert [row["name"] for row in evidence["dependencies"]] == ["react"]
+    assert evidence["status"] == "partial"
+    assert evidence["omitted_dependencies"] == 1
+
+
+def test_grounding_refuses_linked_metadata(tmp_path: Path, frozen_grounding_clock) -> None:
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "package.json").write_text('{"dependencies":{"secret":"1"}}', encoding="utf-8")

@@ -12,7 +12,9 @@ from tensor_grep.cli.dogfood_unified import run_unified_dogfood
 from tensor_grep.core.dependency_grounding import dependency_grounding
 
 
-def test_deep_metadata_reports_partial_without_crashing(tmp_path: Path) -> None:
+def test_deep_metadata_reports_partial_without_crashing(
+    tmp_path: Path, frozen_grounding_clock
+) -> None:
     manifest = tmp_path / "package.json"
     manifest.write_text('{"dependencies":{},"unused":' + "[" * 20000 + "0" + "]" * 20000 + "}")
     report = dependency_grounding(tmp_path)
