@@ -188,3 +188,34 @@ fn the_managed_and_developer_layouts_still_find_their_python() {
         assert!(seen.contains("python PYTHONPATH="), "{bin:?}: {seen}");
     }
 }
+
+/// The `PYTHONPATH` that a `tg` in `bin` gives its interpreter.
+fn python_path_given_by(f: &Fixture, bin: &Path) -> String {
+    let python = f.plant(&f.dir.path().join("installed"), "python");
+    let tg = f.install(bin);
+    let output = f
+        .command(&tg, &f.repo, &[])
+        .env("TG_SIDECAR_PYTHON", python)
+        .args(["defs", ".", "Name"])
+        .output()
+        .expect("tg must run");
+    let seen = f.ran();
+    assert!(seen.contains("python PYTHONPATH="), "{seen} {output:?}");
+    seen
+}
+
+#[test]
+fn a_source_folder_above_tg_is_not_put_on_pythonpath() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.repo.join("src").join("tensor_grep")).unwrap();
+    let seen = python_path_given_by(&f, &f.repo.join(".venv").join(SCRIPTS));
+    assert!(!seen.contains("src"), "{seen}");
+}
+
+#[test]
+fn a_developer_build_still_imports_its_own_source() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.repo.join("src").join("tensor_grep")).unwrap();
+    let seen = python_path_given_by(&f, &f.repo.join("rust_core").join("target").join("debug"));
+    assert!(seen.contains("src"), "{seen}");
+}

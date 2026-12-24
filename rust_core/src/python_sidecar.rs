@@ -1,4 +1,6 @@
-use crate::runtime_paths::{installed_python, python_on_path, resolve_explicit_file_override};
+use crate::runtime_paths::{
+    developer_root, installed_python, python_on_path, resolve_explicit_file_override,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::env;
@@ -52,7 +54,6 @@ const DEFAULT_HELP_PROBE_TIMEOUT_MS: u64 = 3_000;
 // tens of seconds, not minutes. 600_000ms gives wide headroom above any legitimate case while
 // still guaranteeing eventual recovery from a truly-infinite hang instead of hanging forever.
 const DEFAULT_PASSTHROUGH_TIMEOUT_MS: u64 = 600_000;
-const MAX_SOURCE_ROOT_ANCESTOR_DEPTH: usize = 4;
 const WINDOWS_EXE_BRIDGE_MARKER: &str = "tg.exe.tensor-grep-bridge";
 const WINDOWS_EXE_BRIDGE_MARKER_CONTENT: &str = "tensor-grep managed tg.exe bridge";
 
@@ -978,17 +979,11 @@ fn resolve_repo_source_root() -> Option<PathBuf> {
     resolve_repo_source_root_relative_to_exe(&current_exe)
 }
 
+/// Only a build made in a checkout imports that checkout's sources: whoever built it has already
+/// run the repository's code. Any other folder above `tg` belongs to whoever wrote it.
 fn resolve_repo_source_root_relative_to_exe(exe_path: &Path) -> Option<PathBuf> {
-    let exe_dir = exe_path.parent()?;
-
-    for base in exe_dir.ancestors().take(MAX_SOURCE_ROOT_ANCESTOR_DEPTH + 1) {
-        let candidate = base.join("src");
-        if candidate.join("tensor_grep").is_dir() {
-            return Some(candidate);
-        }
-    }
-
-    None
+    let source = developer_root(exe_path)?.join("src");
+    source.join("tensor_grep").is_dir().then_some(source)
 }
 
 /// The source root, then the inherited absolute entries. Python reads an empty or relative entry
