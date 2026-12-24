@@ -1138,7 +1138,7 @@ try {
         "shift`r`n" +
         "goto tg_arg_loop`r`n" +
         ":tg_arg_done`r`n" +
-        '"%TG_SIDECAR_PYTHON%" -X utf8 "%TG_CMD_BRIDGE%"' + "`r`n"
+        '"%TG_SIDECAR_PYTHON%" -I -X utf8 "%TG_CMD_BRIDGE%"' + "`r`n"
     )
     $frontdoorPs1Content = @"
 `$tgInstallDir = Split-Path -Parent `$PSScriptRoot
@@ -1153,7 +1153,7 @@ if (Test-Path -LiteralPath `$tgNativeExe) {
     `$env:TG_NATIVE_TG_BINARY = `$tgNativeExe
     & `$tgNativeExe @args
 } else {
-    & `$tgPythonExe -X utf8 -m tensor_grep @args
+    & `$tgPythonExe -I -X utf8 -m tensor_grep @args
 }
 exit `$LASTEXITCODE
 "@
@@ -1200,7 +1200,7 @@ export TG_NATIVE_FRONTDOOR_FLAVOR="$nativeFrontdoorFlavor"
 if [ -f "`$TG_NATIVE" ]; then
     exec "`$TG_NATIVE" "`$@"
 fi
-exec "`$TG_PYTHON" -X utf8 -m tensor_grep "`$@"
+exec "`$TG_PYTHON" -I -X utf8 -m tensor_grep "`$@"
 "@
     Write-AsciiFile -Path $stagingFrontdoorCmdPath -Value $frontdoorCmdContent
     Write-AsciiFile -Path $stagingFrontdoorArgBridgePath -Value $cmdArgvBridgeContent
@@ -1310,7 +1310,7 @@ exec "`$TG_PYTHON" -X utf8 -m tensor_grep "`$@"
             "shift`r`n" +
             "goto tg_arg_loop`r`n" +
             ":tg_arg_done`r`n" +
-            '"%TG_SIDECAR_PYTHON%" -X utf8 "%TG_CMD_BRIDGE%"' + "`r`n"
+            '"%TG_SIDECAR_PYTHON%" -I -X utf8 "%TG_CMD_BRIDGE%"' + "`r`n"
         )
         $ps1ShimContent = @"
 & (Join-Path `$PSScriptRoot "$shimRelToInstall\bin\tg.ps1") @args

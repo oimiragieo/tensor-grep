@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
+import venv
 from pathlib import Path
 
 import pytest
@@ -146,8 +147,10 @@ def test_cmd_launchers_preserve_empty_and_special_args_via_cmd_exe(tmp_path: Pat
     assert stage_bridge_match is not None
     assert stage_bridge_match.group(1) == bridge_code
 
-    site_dir = tmp_path / "site"
-    pkg_dir = site_dir / "tensor_grep"
+    # The launchers import only what is installed beside their own Python.
+    venv.create(tmp_path / "venv", with_pip=False)
+    python = str(tmp_path / "venv" / "Scripts" / "python.exe")
+    pkg_dir = tmp_path / "venv" / "Lib" / "site-packages" / "tensor_grep"
     pkg_dir.mkdir(parents=True)
     (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
     (pkg_dir / "__main__.py").write_text(
@@ -165,20 +168,19 @@ def test_cmd_launchers_preserve_empty_and_special_args_via_cmd_exe(tmp_path: Pat
     }
 
     env = dict(os.environ)
-    env["PYTHONPATH"] = str(site_dir)
     env["TG_NATIVE_TG_BINARY"] = str(tmp_path / "missing-tg.exe")
     env["TG_CMD_SHIM_ARG_1"] = "stale-value-must-not-leak"
 
     for label, template in templates.items():
         rendered = (
             template
-            .replace("%~dp0$shimRelToInstall\\.venv\\Scripts\\python.exe", sys.executable)
+            .replace("%~dp0$shimRelToInstall\\.venv\\Scripts\\python.exe", python)
             .replace("%~dp0$shimRelToInstall\\bin\\tg-cmd-bridge.py", str(bridge_path))
             .replace("%~dp0$shimRelToInstall\\bin\\tg.exe", str(tmp_path / "missing-tg.exe"))
-            .replace("%~dp0..\\.venv\\Scripts\\python.exe", sys.executable)
+            .replace("%~dp0..\\.venv\\Scripts\\python.exe", python)
             .replace("%~dp0tg-cmd-bridge.py", str(bridge_path))
             .replace("%~dp0tg.exe", str(tmp_path / "missing-tg.exe"))
-            .replace("$pythonExe", sys.executable)
+            .replace("$pythonExe", python)
             .replace("$bridgePath", str(bridge_path))
             .replace("$nativeFrontdoorRequestedFlavor", "cpu")
             .replace("$nativeFrontdoorFlavor", "cpu")
@@ -1329,8 +1331,7 @@ def test_c6_22_install_ps1_launchers_preserve_non_ascii_userprofile_paths(
     if pyvenv_cfg.is_file():
         shutil.copy2(pyvenv_cfg, install_dir / ".venv" / "pyvenv.cfg")
 
-    site_dir = tmp_path / "site"
-    pkg_dir = site_dir / "tensor_grep"
+    pkg_dir = install_dir / ".venv" / "Lib" / "site-packages" / "tensor_grep"
     pkg_dir.mkdir(parents=True)
     (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
     (pkg_dir / "__main__.py").write_text(
@@ -1464,7 +1465,6 @@ foreach ($shimDir in $shimDirs) {{
         )
 
     env = dict(os.environ)
-    env["PYTHONPATH"] = str(site_dir)
     env["TG_NATIVE_TG_BINARY"] = str(tmp_path / "missing-tg.exe")
 
     for cmd_file in (

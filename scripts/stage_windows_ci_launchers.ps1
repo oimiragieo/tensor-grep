@@ -68,7 +68,7 @@ $cmdContent = (
     "shift`r`n" +
     "goto tg_arg_loop`r`n" +
     ":tg_arg_done`r`n" +
-    "`"$pythonExe`" -X utf8 `"$bridgePath`"`r`n"
+    "`"$pythonExe`" -I -X utf8 `"$bridgePath`"`r`n"
 )
 
 [System.IO.File]::WriteAllText($bridgePath, $bridgeContent, [System.Text.Encoding]::ASCII)
