@@ -9,6 +9,7 @@ import importlib
 import os
 import re
 import sys
+import tomllib
 from bisect import bisect_right
 from collections.abc import Callable
 from pathlib import Path
@@ -267,3 +268,91 @@ def _rust_relative_files(
     declaring = [root for root in roots if _rust_declares_module(root, [child])]
     # Neither root declares the child: both are only guesses.
     return [*files, *declaring], [] if declaring else roots
+
+
+def _rust_is_external_crate(importer: Path, name: str, crate_entry: Path | None) -> bool:
+    """Only `std`, and only while nothing local may answer to it.
+
+    `core`, `alloc`, `test` and `proc_macro` are ordinary local names, and a dependency is not
+    evidence: it can be redirected to a local file. A missed caller is worse than an extra one.
+    """
+    if name != "std":
+        return False
+    for directory in (importer.parent, _rust_module_base_dir(importer)):
+        if any(map(_rust_is_file, (directory / f"{name}.rs", directory / name / "mod.rs"))):
+            return False
+    local = (
+        rf"\bmod\s+(?:r\#)?{name}\b|\bas\s+{name}\b"
+        rf"|\buse\s+(?:crate|self|super)\b[^;]*\b{name}\b"
+    )
+    manifest = _rust_nearest_manifest(importer)
+    if manifest:
+        data = _rust_manifest_data(manifest)
+        if data is None or _rust_declares_crate(data, name):
+            return False
+    roots = (
+        [crate_entry.with_name("lib.rs"), crate_entry.with_name("main.rs")] if crate_entry else []
+    )
+    for path in (importer, *roots):
+        if _rust_is_file(path) and re.search(local, _rust_file_facts(path)[0]):
+            return False
+    # A top-level local glob puts names in scope that this file never spells.
+    code, scan = _rust_file_facts(importer)
+    return not any(
+        not _rust_inline_at(scan, match.start())
+        for match in re.finditer(r"\buse\s+(?:crate|self|super)\b[^;]*\*", code)
+    )
+
+
+def _rust_nearest_manifest(importer: Path, stop: Path | None = None) -> Path | None:
+    for directory in importer.parents:
+        manifest = directory / "Cargo.toml"
+        if _rust_is_file(manifest):
+            return manifest
+        if directory == stop:
+            break
+    return None
+
+
+def _toml_table(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _rust_manifest_data(manifest: Path) -> dict[str, Any] | None:
+    """The parsed manifest, or None when it cannot be read or parsed."""
+
+    def build() -> dict[str, Any] | None:
+        try:
+            return tomllib.loads(_self._read_text_with_receipt(manifest))
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+            return None
+
+    return _remembered(("rust_manifest", str(manifest)), build)
+
+
+def _rust_declares_crate(data: dict[str, Any], name: str) -> bool:
+    """Whether the manifest names its package, library or a (renamed) dependency ``name``."""
+    tables = [data, *map(_toml_table, _toml_table(data.get("target")).values())]
+    kinds = ("dependencies", "dev-dependencies", "build-dependencies")
+    own = [_toml_table(data.get(key)).get("name") for key in ("package", "lib")]
+    return name in own or any(
+        name in _toml_table(table.get(kind)) for table in tables for kind in kinds
+    )
+
+
+def _rust_own_library_entry(
+    importer: Path, crate_name: str, repo_root: Path | str | None
+) -> Path | None:
+    """The library root of the importer's package, if ``crate_name`` is that library."""
+    manifest = _rust_nearest_manifest(importer, _self._normalized_repo_root(repo_root))
+    if manifest is None:
+        return None
+    data = _rust_manifest_data(manifest)
+    if data is None:
+        return None
+    library, package = _toml_table(data.get("lib")), _toml_table(data.get("package"))
+    name = str(library.get("name") or package.get("name") or "")
+    if _self._normalize_rust_crate_name(name) != crate_name:
+        return None
+    entry = _self._resolved_input_path(manifest.parent / str(library.get("path", "src/lib.rs")))
+    return entry if _rust_is_file(entry) else None
