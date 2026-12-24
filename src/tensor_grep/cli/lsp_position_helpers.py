@@ -59,7 +59,7 @@ def provider_position_encoding(client: Any) -> str | None:
     return "utf-16"
 
 
-def _mask_lines_strings_and_comments(lines: list[str]) -> list[str]:
+def _mask_lines_strings_and_comments(lines: list[str], *, rust: bool = False) -> list[str]:
     """Mask string literals and comments across *lines* with spaces, preserving 1:1 columns."""
     masked_lines: list[str] = []
     in_block_comment = False
@@ -128,7 +128,11 @@ def _mask_lines_strings_and_comments(lines: list[str]) -> list[str]:
                     if cur == ch:
                         break
                 continue
-            if ch == "'":
+            # In Rust, ' opens a literal only as 'x' or '\...'; otherwise it is a lifetime or label.
+            # Same rule as the repo_map Rust cleaners.
+            if ch == "'" and (
+                not rust or line_text[i + 1 : i + 2] == "\\" or line_text[i + 2 : i + 3] == "'"
+            ):
                 j = i + 1
                 closed = False
                 while j < n:
@@ -151,9 +155,9 @@ def _mask_lines_strings_and_comments(lines: list[str]) -> list[str]:
     return masked_lines
 
 
-def _mask_strings_and_comments(line_text: str) -> str:
+def _mask_strings_and_comments(line_text: str, *, rust: bool = False) -> str:
     """Replace string literals and comments with equal-length spaces, preserving columns."""
-    return _mask_lines_strings_and_comments([line_text])[0]
+    return _mask_lines_strings_and_comments([line_text], rust=rust)[0]
 
 
 def _find_definition_name_span_in_masked(masked: str, name: str) -> tuple[int, int] | None:
@@ -177,6 +181,9 @@ def _find_definition_name_span_in_masked(masked: str, name: str) -> tuple[int, i
     return None if fallback is None else fallback.span(0)
 
 
-def find_definition_name_span(line_text: str, name: str) -> tuple[int, int] | None:
+def find_definition_name_span(
+    line_text: str, name: str, *, rust: bool = False
+) -> tuple[int, int] | None:
     """Locate the declared identifier *name* on *line_text*, preferring declaration forms."""
-    return _find_definition_name_span_in_masked(_mask_strings_and_comments(line_text), name)
+    masked = _mask_strings_and_comments(line_text, rust=rust)
+    return _find_definition_name_span_in_masked(masked, name)

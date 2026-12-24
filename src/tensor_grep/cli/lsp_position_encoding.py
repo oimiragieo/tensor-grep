@@ -1053,7 +1053,9 @@ def resolve_symbol_location_and_span(
             if cp_span is None and (line_ref_spans or def_spans.get(line_idx)):
                 return fallback, None
     if cp_span is None:
-        masked_line = _mask_lines_strings_and_comments(lines[: line_idx + 1])[line_idx]
+        masked_line = _mask_lines_strings_and_comments(
+            lines[: line_idx + 1], rust=fallback.uri.lower().endswith(".rs")
+        )[line_idx]
         if is_definition:
             cp_span = _find_definition_name_span_in_masked(masked_line, name)
         else:

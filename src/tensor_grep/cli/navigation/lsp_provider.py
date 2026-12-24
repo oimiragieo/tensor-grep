@@ -122,7 +122,7 @@ def _symbol_character_in_file(
     if line_number <= 0 or line_number > len(lines):
         return 0
     line_text = lines[line_number - 1]
-    span = find_definition_name_span(line_text, symbol)
+    span = find_definition_name_span(line_text, symbol, rust=path.suffix.lower() == ".rs")
     cp_col = span[0] if span is not None else max(0, line_text.find(symbol))
     return codepoint_to_col(encoding, line_text, cp_col)
 
