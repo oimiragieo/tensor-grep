@@ -1,0 +1,293 @@
+"""tg runs the git on PATH, never one supplied by the directory or repository it works on.
+
+The stand-in ``git`` programs only append to a marker file inside ``tmp_path``.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from tensor_grep.cli import apply_policy
+
+_SRC = Path(__file__).resolve().parents[2] / "src"
+_REAL_GIT = shutil.which("git")
+
+pytestmark = pytest.mark.skipif(_REAL_GIT is None, reason="git is not installed")
+
+_STUB_CS = """
+class P {
+    static int Main() {
+        var marker = System.Environment.GetEnvironmentVariable("TG_TEST_MARKER");
+        System.IO.File.AppendAllText(marker, "ran");
+        return 1;
+    }
+}
+"""
+
+# Runs in a fresh interpreter so that its own working directory and environment are the ones
+# the operating system consults when it looks for a program.
+_PROBE = """
+import json, pathlib, sys
+from tensor_grep.cli import checkpoint_store, diff_impact, evidence_receipt
+
+repo = sys.argv[1]
+created = checkpoint_store.create_checkpoint(repo)
+error = None
+identity = evidence_receipt._repo_revision_identity(pathlib.Path(repo))
+try:
+    hunks = len(diff_impact.extract_diff_hunks_from_git(root=pathlib.Path(repo)))
+except diff_impact.DiffError as exc:
+    hunks, error = None, str(exc)
+result = {"mode": created.mode, "identity": identity["status"], "hunks": hunks}
+print(json.dumps([result, error]))
+"""
+
+_FOUND = {"mode": "git-worktree-snapshot", "identity": "present", "hunks": 1}
+_NOT_INSTALLED = {"mode": "filesystem-snapshot", "identity": "unavailable", "hunks": None}
+
+
+@pytest.fixture(scope="module")
+def stub_exe(tmp_path_factory: pytest.TempPathFactory) -> Path | None:
+    if os.name != "nt":
+        return None
+    compiler = Path(os.environ["SystemRoot"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+    if not compiler.is_file():
+        pytest.skip("no C# compiler to build a stand-in git.exe")
+    build = tmp_path_factory.mktemp("stub")
+    (build / "stub.cs").write_text(_STUB_CS, encoding="utf-8")
+    subprocess.run(
+        [str(compiler), "/nologo", "/out:git.exe", "stub.cs"],
+        cwd=build,
+        check=True,
+        capture_output=True,
+        timeout=60,
+    )
+    return build / "git.exe"
+
+
+def _plant(directory: Path, stub_exe: Path | None) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    if stub_exe is None:
+        script = directory / "git"
+        script.write_text('#!/bin/sh\necho ran >> "$TG_TEST_MARKER"\nexit 1\n', "utf-8")
+        script.chmod(0o755)
+        return
+    shutil.copy(stub_exe, directory / "git.exe")
+    for name in ("git.cmd", "git.bat"):
+        (directory / name).write_text('@echo ran>>"%TG_TEST_MARKER%"\n@exit /b 1\n', "utf-8")
+
+
+def _repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    for args in (
+        ["init", "-q"],
+        ["config", "user.email", "t@example.com"],
+        ["config", "user.name", "t"],
+    ):
+        subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, timeout=30)
+    (repo / "tracked.py").write_text("x = 1\n", encoding="utf-8")
+    for args in (["add", "-A"], ["commit", "-q", "-m", "init"]):
+        subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, timeout=30)
+    (repo / "tracked.py").write_text("x = 2\n", encoding="utf-8")
+    return repo
+
+
+def _probe(
+    tmp_path: Path, repo: Path, *, cwd: Path, path: str
+) -> tuple[dict[str, object], bool, str | None, str]:
+    marker = tmp_path / "marker"
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key.upper() not in {"NODEFAULTCURRENTDIRECTORYINEXEPATH", "PATH"}
+    }
+    env.update(PATH=path, PYTHONPATH=str(_SRC), TG_TEST_MARKER=str(marker))
+    completed = subprocess.run(
+        [sys.executable, "-c", _PROBE, str(repo)],
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=120,
+    )
+    assert completed.returncode == 0, completed.stderr
+    result, error = json.loads(completed.stdout.splitlines()[-1])
+    return result, marker.exists(), error, completed.stderr
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["cwd-is-repo", "path-entry-in-repo", "path-entry-in-worktree", "relative-entries"],
+)
+def test_repository_git_is_never_run(tmp_path: Path, stub_exe: Path | None, case: str) -> None:
+    repo = _repo(tmp_path)
+    cwd = repo
+    path = os.environ["PATH"]
+    if case == "cwd-is-repo":
+        _plant(repo, stub_exe)
+    elif case == "path-entry-in-repo":
+        _plant(repo / "tools", stub_exe)
+        cwd = tmp_path
+        path = os.pathsep.join([str(repo / "tools"), path])
+    elif case == "path-entry-in-worktree":
+        _plant(repo / "tools", stub_exe)
+        cwd = repo / "sub"
+        cwd.mkdir()
+        path = os.pathsep.join([str(repo / "tools"), path])
+    else:
+        _plant(repo, stub_exe)
+        path = os.pathsep.join([".", "", path])
+
+    result, ran, _error, stderr = _probe(tmp_path, repo, cwd=cwd, path=path)
+
+    assert not ran
+    assert result == _FOUND
+    assert "ignored git at" not in stderr  # another git was found, so nothing to explain
+
+
+def test_only_a_repository_git_reads_as_not_installed(
+    tmp_path: Path, stub_exe: Path | None
+) -> None:
+    repo = _repo(tmp_path)
+    _plant(repo / "tools", stub_exe)
+
+    result, ran, error, stderr = _probe(tmp_path, repo, cwd=repo, path=str(repo / "tools"))
+
+    assert not ran
+    assert result == _NOT_INSTALLED
+    planted = repo / "tools" / ("git.exe" if os.name == "nt" else "git")
+    notice = f"ignored git at {planted}: inside the repository"
+    assert error == notice
+    assert notice in stderr  # why the checkpoint fell back to a filesystem snapshot
+
+
+_NAME = "git.exe" if os.name == "nt" else "git"
+
+
+def _fake_git(directory: Path) -> Path:
+    """A file the resolver accepts as git; it is never executed."""
+    directory.mkdir(parents=True, exist_ok=True)
+    git = directory / _NAME
+    git.write_bytes(b"not a program")
+    git.chmod(0o755)
+    return git
+
+
+def _link_directory(link: Path, target: Path) -> None:
+    if os.name == "nt":
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True
+        )
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+# (git's directory, its PATH entry or None for that directory, cwd, target, repositories, found)
+_MATRIX = {
+    "program-files-install": ("Program Files/Git/cmd", None, "work", "work", ["work"], True),
+    "unrelated-repo-is-cwd": ("other/bin", None, "other", "work", ["other", "work"], True),
+    "home-repo-cwd-own-repo": (
+        "home/scoop",
+        None,
+        "home/src/app",
+        "home/src/app",
+        ["home", "home/src/app"],
+        True,
+    ),
+    "home-repo-target-elsewhere": (
+        "home/scoop",
+        None,
+        "home",
+        "work",
+        ["home", "work"],
+        True,
+    ),
+    "inside-target": ("work/bin", None, "away", "work", ["work"], False),
+    "inside-target-without-git-dir": ("work/bin", None, "away", "work", [], False),
+    "inside-target-worktree": ("work/bin", None, "away", "work/sub", ["work"], False),
+    "cwd-tree-contains-target": (
+        "outer/bin",
+        None,
+        "outer",
+        "outer/dep",
+        ["outer", "outer/dep"],
+        False,
+    ),
+    "home-is-the-target": ("home/scoop", None, "home", "home", ["home"], False),
+    "dot-entry": ("work", ".", "work", "work", ["work"], False),
+    "empty-entry": ("work", "", "work", "work", ["work"], False),
+    "relative-entry": ("work/bin", "bin", "work", "work", ["work"], False),
+    "junction-into-target": ("work/bin", "link", "away", "work", ["work"], False),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_MATRIX))
+def test_git_rule(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    where, entry, cwd, target, repositories, found = _MATRIX[case]
+    for name in [cwd, target]:
+        (tmp_path / name).mkdir(parents=True, exist_ok=True)
+    for name in repositories:
+        (tmp_path / name / ".git").mkdir(parents=True, exist_ok=True)
+    git = _fake_git(tmp_path / where)
+    if entry == "link":
+        _link_directory(tmp_path / "link", git.parent)
+    if entry is None or entry == "link":
+        entry = str(git.parent if entry is None else tmp_path / "link")
+    # A second, empty entry keeps PATH non-empty when the entry under test is "".
+    monkeypatch.setenv("PATH", os.pathsep.join([entry, str(tmp_path / "nothing")]))
+    monkeypatch.chdir(tmp_path / cwd)
+
+    resolved, ignored = apply_policy.resolve_git(tmp_path / target)
+
+    if found:
+        assert resolved == str(git) and ignored is None
+    else:
+        assert resolved is None
+        assert ignored is not None and os.path.samefile(ignored, git)
+
+
+def test_git_in_the_current_directory_itself_is_not_used(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    git = _fake_git(tmp_path / "here")
+    monkeypatch.setenv("PATH", str(git.parent))
+    monkeypatch.chdir(git.parent)
+
+    assert apply_policy.resolve_git(tmp_path / "work") == (None, None)
+
+
+def test_deleted_current_directory_does_not_raise(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    git = _fake_git(tmp_path / "bin")
+    monkeypatch.setenv("PATH", str(git.parent))
+
+    def deleted() -> str:
+        raise FileNotFoundError("cwd deleted")
+
+    monkeypatch.setattr(apply_policy, "_getcwd", deleted)
+
+    assert apply_policy.resolve_git(tmp_path / "work") == (str(git), None)
+    assert apply_policy.resolve_git(".") == (str(git), None)
+
+
+def test_cached_git_is_rechecked_and_the_cache_is_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first, second = _fake_git(tmp_path / "one"), _fake_git(tmp_path / "two")
+    monkeypatch.setenv("PATH", os.pathsep.join([str(first.parent), str(second.parent)]))
+    monkeypatch.chdir(tmp_path)
+
+    assert apply_policy.resolve_git(tmp_path / "work")[0] == str(first)
+    first.unlink()
+    assert apply_policy.resolve_git(tmp_path / "work")[0] == str(second)
+    assert apply_policy._search_git.cache_info().maxsize == 64

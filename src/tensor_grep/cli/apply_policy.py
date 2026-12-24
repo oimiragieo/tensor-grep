@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import json
 import os
 import shlex
@@ -61,6 +62,7 @@ CommandRunner = Callable[[str, str, Path, int], dict[str, object]]
 ScanRunner = Callable[[RulesetScanPolicy, Path, Path], dict[str, object]]
 
 _FAILURE_ACTIONS = {"rollback", "warn", "fail"}
+_getcwd = os.getcwd  # seam: tests stand in for a deleted current directory
 
 
 def _policy_validation_error(*details: dict[str, str]) -> PolicyValidationError:
@@ -650,6 +652,139 @@ def _search_path_without_cwd() -> str:
     return os.pathsep.join(filtered)
 
 
+def shadow_executable_refusal(resolved_path: Path, root: Path) -> str | None:
+    """Why the absolute ``resolved_path`` must not run against the untrusted ``root``, or None."""
+    # #126 : a UNC spelling of
+    # the executable -- \\host\share\..., the loopback admin-share \\127.0.0.1\C$\...\<repo>\evil.cmd
+    # / \\localhost\C$\..., or the \\?\UNC\... extended form -- names the SAME on-disk in-repo shadow
+    # through the network/admin-share namespace, which Path.resolve() does NOT map back to its C:\
+    # drive-letter form (verified empirically). So _canonicalize_exec_parent returns a still-UNC
+    # parent and NEITHER the raw-stripped nor the canonical beneath-compare starts with the local
+    # repo-root string -- the OR-guard below would pass and the shadow would spawn (reproduced live
+    # end-to-end by the adversarial gate on a box where the C$ admin share is reachable). A
+    # UNC-spelled executable can never be confined to a LOCAL drive-letter repo root by a string
+    # comparison, and a legitimate local tool always resolves to a drive-letter path (C:\..., and
+    # \\?\C:\... -> C:\... after the ext-length strip -- NOT a UNC prefix), so refuse any UNC
+    # executable path outright. Fail closed, before the beneath-guard.
+    stripped_exec = _strip_extended_length_prefix(str(resolved_path))
+    if stripped_exec.startswith("\\\\"):
+        return (
+            f"refusing a UNC/network-share executable path {resolved_path} "
+            "(cannot be confined to the local repo root)."
+        )
+
+    try:
+        untrusted_root = root.resolve()
+    except OSError:
+        untrusted_root = root
+
+    # #126 (Windows canonicalization fail-open, H2 fast-follow -- e10c91d deferred this):
+    # resolved_path above is deliberately lexical-only (os.path.abspath, no symlink-follow --
+    # see _abspath_beneath_or_equal's docstring), which an 8.3 short name / NTFS junction
+    # alias / \?\-prefixed spelling of an in-repo location can evade. _canonicalize_exec_parent
+    # closes that gap without reopening #453 (it never dereferences the leaf). Checked WITH,
+    # never INSTEAD OF, the raw lexical guard below: the two conditions cover disjoint gaps --
+    # raw catches "spelled in-repo", canonical catches "resolves in-repo but spelled
+    # differently" -- so ORing them only ever denies a superset of what either denies alone;
+    # a legitimate outside-root binary fails both and is never affected. Canonicalization
+    # failure fails closed (denied), matching every other confinement chokepoint in this
+    # module.
+    canonical_exec_parent = _canonicalize_exec_parent(resolved_path)
+    if canonical_exec_parent is None:
+        return (
+            f"could not canonicalize {resolved_path} for the repo-confinement check; "
+            "refusing to run it."
+        )
+    if _abspath_beneath_or_equal(resolved_path, untrusted_root) or _abspath_beneath_or_equal(
+        canonical_exec_parent, untrusted_root
+    ):
+        return (
+            f"refusing a repo-local executable shadow: {resolved_path} (resolves inside the "
+            f"untrusted target repository {untrusted_root})."
+        )
+    return None
+
+
+def _worktree_root(start: Path) -> Path | None:
+    return next((d for d in (start, *start.parents) if os.path.exists(d / ".git")), None)
+
+
+def _same_directory(first: Path, second: Path) -> bool:
+    try:
+        return os.path.samefile(first, second)
+    except OSError:
+        return False
+
+
+@functools.lru_cache(maxsize=64)
+def _search_git(search: str, cwd: str | None, target: str | None) -> str:
+    """The first acceptable git on ``search``. A miss raises, so only hits are cached."""
+    repositories: set[Path] = set()
+    if target is not None:
+        repositories.add(Path(target))
+        tree = _worktree_root(Path(target))
+        if tree is not None:
+            repositories.add(tree)
+    if cwd is not None:
+        tree = _worktree_root(Path(cwd))
+        # An unrelated repository the caller happens to stand in is not distrusted.
+        if (
+            tree is not None
+            and target is not None
+            and _abspath_beneath_or_equal(Path(target), tree)
+        ):
+            repositories.add(tree)
+
+    # Windows: ``.exe`` only, which is all a bare name ever launched there.
+    filename = "git.exe" if os.name == "nt" else "git"
+    ignored: str | None = None
+    for entry in search.split(os.pathsep):
+        directory = Path(entry.strip().strip('"'))
+        # A relative or empty entry is never used; it is looked at only to report it.
+        relative = not directory.is_absolute()
+        if relative and cwd is None:
+            continue
+        candidate = Path(os.path.abspath(directory / filename))
+        if not (os.path.isfile(candidate) and os.access(candidate, os.X_OK)):
+            continue
+        if any(shadow_executable_refusal(candidate, repository) for repository in repositories):
+            # A network-share git is refused too, but not for being in the repository.
+            if not _strip_extended_length_prefix(str(candidate)).startswith("\\\\"):
+                ignored = ignored or str(candidate)
+        elif not relative and not (cwd and _same_directory(candidate.parent, Path(cwd))):
+            return str(candidate)
+    raise LookupError(ignored)
+
+
+def resolve_git(root: str | Path | None = None) -> tuple[str | None, str | None]:
+    """``(git, None)`` from PATH, or ``(None, ignored)`` when there is no git to run.
+
+    A git inside ``root`` (default: the current directory) or its working tree is not used,
+    nor is one in the current directory itself, or in the current directory's working tree
+    when that tree contains ``root``. ``ignored`` is the path of a git passed over for being
+    inside the repository, if any.
+    """
+    try:
+        cwd: str | None = _getcwd()
+    except OSError:  # deleted from under us: there is no current directory to distrust
+        cwd = None
+    if root is None:
+        target = cwd
+    elif os.path.isabs(root) or cwd is not None:
+        target = os.path.abspath(root)
+    else:
+        target = None
+    key = (os.environ.get("PATH", os.defpath), cwd, target)
+    try:
+        found = _search_git(*key)
+        if not os.path.isfile(found):
+            _search_git.cache_clear()
+            found = _search_git(*key)
+    except LookupError as miss:
+        return None, miss.args[0]
+    return found, None
+
+
 def _run_policy_command(name: str, command: str, cwd: Path, timeout: int) -> dict[str, object]:
     try:
         argv = _parse_policy_command(command)
@@ -697,63 +832,10 @@ def _run_policy_command(name: str, command: str, cwd: Path, timeout: int) -> dic
         )
     resolved_path = Path(os.path.abspath(resolved_executable))
 
-    # #126 : a UNC spelling of
-    # the executable -- \\host\share\..., the loopback admin-share \\127.0.0.1\C$\...\<repo>\evil.cmd
-    # / \\localhost\C$\..., or the \\?\UNC\... extended form -- names the SAME on-disk in-repo shadow
-    # through the network/admin-share namespace, which Path.resolve() does NOT map back to its C:\
-    # drive-letter form (verified empirically). So _canonicalize_exec_parent returns a still-UNC
-    # parent and NEITHER the raw-stripped nor the canonical beneath-compare starts with the local
-    # repo-root string -- the OR-guard below would pass and the shadow would spawn (reproduced live
-    # end-to-end by the adversarial gate on a box where the C$ admin share is reachable). A
-    # UNC-spelled executable can never be confined to a LOCAL drive-letter repo root by a string
-    # comparison, and a legitimate local tool always resolves to a drive-letter path (C:\..., and
-    # \\?\C:\... -> C:\... after the ext-length strip -- NOT a UNC prefix), so refuse any UNC
-    # executable path outright. Fail closed, before the beneath-guard.
-    stripped_exec = _strip_extended_length_prefix(str(resolved_path))
-    if stripped_exec.startswith("\\\\"):
+    refusal = shadow_executable_refusal(resolved_path, cwd)
+    if refusal is not None:
         return _command_result(
-            passed=False,
-            detail=(
-                f"{name} command executable {argv[0]!r}: refusing a UNC/network-share "
-                f"executable path {resolved_path} (cannot be confined to the local repo root)."
-            ),
-        )
-
-    try:
-        untrusted_root = cwd.resolve()
-    except OSError:
-        untrusted_root = cwd
-
-    # #126 (Windows canonicalization fail-open, H2 fast-follow -- e10c91d deferred this):
-    # resolved_path above is deliberately lexical-only (os.path.abspath, no symlink-follow --
-    # see _abspath_beneath_or_equal's docstring), which an 8.3 short name / NTFS junction
-    # alias / \?\-prefixed spelling of an in-repo location can evade. _canonicalize_exec_parent
-    # closes that gap without reopening #453 (it never dereferences the leaf). Checked WITH,
-    # never INSTEAD OF, the raw lexical guard below: the two conditions cover disjoint gaps --
-    # raw catches "spelled in-repo", canonical catches "resolves in-repo but spelled
-    # differently" -- so ORing them only ever denies a superset of what either denies alone;
-    # a legitimate outside-root binary fails both and is never affected. Canonicalization
-    # failure fails closed (denied), matching every other confinement chokepoint in this
-    # module.
-    canonical_exec_parent = _canonicalize_exec_parent(resolved_path)
-    if canonical_exec_parent is None:
-        return _command_result(
-            passed=False,
-            detail=(
-                f"{name} command executable {argv[0]!r}: could not canonicalize "
-                f"{resolved_path} for the repo-confinement check; refusing to run it."
-            ),
-        )
-    if _abspath_beneath_or_equal(resolved_path, untrusted_root) or _abspath_beneath_or_equal(
-        canonical_exec_parent, untrusted_root
-    ):
-        return _command_result(
-            passed=False,
-            detail=(
-                f"{name} command executable {argv[0]!r}: refusing a repo-local executable "
-                f"shadow: {resolved_path} (resolves inside the untrusted target repository "
-                f"{untrusted_root})."
-            ),
+            passed=False, detail=f"{name} command executable {argv[0]!r}: {refusal}"
         )
     # SENTINEL RETIREMENT (2026-08-01 backlog campaign): no `--` separator is inserted here,
     # deliberately. The CWE-88 argv-sentinel census is keyed on the artifact "OUR flags plus an

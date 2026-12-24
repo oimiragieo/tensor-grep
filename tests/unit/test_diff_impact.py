@@ -716,7 +716,8 @@ def test_extract_diff_hunks_git_argv_is_hardened(monkeypatch: Any, ref: str) -> 
     )
     extract_diff_hunks_from_git(ref=ref, staged=True)
     cmd = seen[0]
-    assert cmd[:5] == ["git", "-c", "core.quotepath=false", "-c", "core.fsmonitor=false"]
+    assert Path(cmd[0]).is_absolute() and Path(cmd[0]).stem.lower() == "git"
+    assert cmd[1:5] == ["-c", "core.quotepath=false", "-c", "core.fsmonitor=false"]
     for flag in ("--no-ext-diff", "--no-textconv", "--cached"):
         assert flag in cmd
     assert "--no-renames" not in cmd  # council round 5: keep main's rename semantics

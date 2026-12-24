@@ -176,7 +176,7 @@ class _Scanner:
         return row
 
     def scan(self, tree: ast.Module, initial: dict[str, str] | None = None) -> list[Sink]:
-        self._block(tree.body, dict(initial or {}), {}, "<module>")
+        self._block(tree.body, dict(initial or {}), _trusted_git_helpers(tree), "<module>")
         return self.rows
 
     @staticmethod
@@ -727,11 +727,64 @@ class _Scanner:
             self._generated_active.remove(marker)
 
 
+_GIT_HELPER_MODULE = "diff_impact_git"
+
+
+def _trusted_git_helpers(tree: ast.Module) -> dict[str, str]:
+    """Names bound only by importing from ``tensor_grep.cli.diff_impact_git``.
+
+    A name the module also defines, assigns or imports from elsewhere is not trusted.
+    """
+    trusted: dict[str, str] = {}
+    other: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            for item in node.names:
+                bound = item.asname or item.name
+                if node.level == 0 and node.module == f"tensor_grep.cli.{_GIT_HELPER_MODULE}":
+                    if item.name in {"git_executable", "git_cmd"}:
+                        trusted[bound] = item.name
+                        continue
+                elif node.level == 0 and node.module == "tensor_grep.cli":
+                    if item.name == _GIT_HELPER_MODULE:
+                        trusted[bound] = "module"
+                        continue
+                other.add(bound)
+        elif isinstance(node, ast.Import):
+            other.update(item.asname or item.name.split(".")[0] for item in node.names)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            other.add(node.name)
+        elif isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+            other.add(node.id)
+        elif isinstance(node, ast.arg):
+            other.add(node.arg)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            other.add(node.name)
+    return {f"__git__:{name}": kind for name, kind in trusted.items() if name not in other}
+
+
+def _resolved_program_name(node: ast.AST, values: dict[str, str]) -> str | None:
+    """``git`` when the item is a trusted git helper, not a computed Python executable."""
+    starred = isinstance(node, ast.Starred)
+    call = node.value if isinstance(node, ast.Starred) else node
+    if not isinstance(call, ast.Call):
+        return None
+    func = call.func
+    kind = None
+    if isinstance(func, ast.Name):
+        kind = values.get(f"__git__:{func.id}")
+    elif isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+        if values.get(f"__git__:{func.value.id}") == "module":
+            kind = func.attr
+    # ``git_executable()`` is the program; ``*git_cmd()`` expands to it plus hardening flags.
+    return "git" if kind == ("git_cmd" if starred else "git_executable") else None
+
+
 def _literal_argv(node: ast.AST, values: dict[str, str]) -> list[str | None] | None:
     if isinstance(node, (ast.List, ast.Tuple)):
         result: list[str | None] = []
         for item in node.elts:
-            literal = _literal_payload(item, values)
+            literal = _resolved_program_name(item, values) or _literal_payload(item, values)
             result.append(literal)
         return result
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):

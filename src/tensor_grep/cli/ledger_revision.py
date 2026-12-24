@@ -17,6 +17,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
+from tensor_grep.cli.diff_impact_git import git_executable
 from tensor_grep.cli.process_containment import close_streams_bounded, spawn_contained
 from tensor_grep.cli.subprocess_policy import (
     deadline_capped_timeout_seconds,
@@ -347,7 +348,7 @@ def _collect_staged_records(
     records: list[tuple[str, str, str, str]] = []
     for batch in batches:
         args = [
-            "git",
+            git_executable(toplevel),
             "--no-optional-locks",
             "-c",
             "core.fsmonitor=false",
@@ -855,7 +856,7 @@ def _check_no_suppressed_index_entries(
     timeout_seconds: float,
 ) -> None:
     args = [
-        "git",
+        git_executable(toplevel),
         "--no-optional-locks",
         "-c",
         "core.fsmonitor=false",
@@ -897,7 +898,15 @@ def _capture_revision_identity(
         raise _UnavailableError("ledger revision capture deadline exceeded")
     deadline_monotonic = time.monotonic() + timeout_seconds
     commit_out = _run_git_checked(
-        ["git", "--no-optional-locks", "-C", str(root), "rev-parse", "--verify", "HEAD"],
+        [
+            git_executable(root),
+            "--no-optional-locks",
+            "-C",
+            str(root),
+            "rev-parse",
+            "--verify",
+            "HEAD",
+        ],
         timeout_seconds=timeout_seconds,
         deadline_monotonic=deadline_monotonic,
         label="git rev-parse",
@@ -910,7 +919,14 @@ def _capture_revision_identity(
     if not commit_sha:
         raise _UnavailableError("git rev-parse HEAD returned no output")
     top_out = _run_git_checked(
-        ["git", "--no-optional-locks", "-C", str(root), "rev-parse", "--show-toplevel"],
+        [
+            git_executable(root),
+            "--no-optional-locks",
+            "-C",
+            str(root),
+            "rev-parse",
+            "--show-toplevel",
+        ],
         timeout_seconds=timeout_seconds,
         deadline_monotonic=deadline_monotonic,
         label="git rev-parse --show-toplevel",
@@ -925,7 +941,7 @@ def _capture_revision_identity(
     toplevel = Path(os.fsdecode(raw_top))
     in_repo = [norm for p in exclude_prefixes if (norm := _normalize_exclude_prefix(p)) is not None]
     status_args = [
-        "git",
+        git_executable(toplevel),
         "--no-optional-locks",
         "-c",
         "core.fsmonitor=false",
