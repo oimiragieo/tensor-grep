@@ -6,14 +6,20 @@ Split out of `repo_map_lang_rust.py`; `repo_map` patch targets are read late, as
 from __future__ import annotations
 
 import importlib
+import os
 import re
 import sys
 from bisect import bisect_right
+from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
-from tensor_grep.cli.repo_map_cache import _mtime_aware_cache
-from tensor_grep.cli.symbols_cache import content_build_memo
+from tensor_grep.cli.repo_map_cache import _mtime_aware_cache, get_request_graph_memo
+from tensor_grep.cli.symbols_cache import (
+    authenticated_content_root,
+    authenticated_scan_paths,
+    content_build_memo,
+)
 
 if TYPE_CHECKING:
     from tensor_grep.cli import repo_map as _self
@@ -31,6 +37,22 @@ else:
             return getattr(module, name)
 
     _self = _RepoMapProxy()
+
+_Built = TypeVar("_Built")
+
+
+def _remembered(key: tuple[str, ...], build: Callable[[], _Built]) -> _Built:
+    """``build()``, once per receipt collection or graph request; every time outside both."""
+    memo: dict[Any, Any] | None = content_build_memo()
+    if memo is None:
+        graph = get_request_graph_memo()
+        memo = None if graph is None else graph.setdefault("rust_modules", {})
+    if memo is None:
+        return build()
+    if key not in memo:
+        memo[key] = build()
+    built: _Built = memo[key]
+    return built
 
 
 # shortcut: block comments are not nested-aware; use the tree-sitter parse if that ever matters.
@@ -91,15 +113,101 @@ def _rust_cached_file_facts(path_str: str) -> tuple[str, _RustModuleScan]:
 
 def _rust_file_facts(path: Path) -> tuple[str, _RustModuleScan]:
     """A file's code without comments and literals, and its module scan; empty if unreadable."""
-    memo = content_build_memo()  # the mtime cache stands aside while receipts are collected
-    key = ("rust_file_facts", str(path))
-    if memo is not None and key in memo:
-        cached: tuple[str, _RustModuleScan] = memo[key]
-        return cached
-    try:
-        facts = _rust_cached_file_facts(str(path))
-    except (OSError, UnicodeDecodeError):
-        facts = "", ([], [], [])
-    if memo is not None:
-        memo[key] = facts
-    return facts
+
+    def build() -> tuple[str, _RustModuleScan]:
+        try:
+            return _rust_cached_file_facts(str(path))
+        except (OSError, UnicodeDecodeError):
+            return "", ([], [], [])
+
+    # The mtime cache stands aside while receipts are collected, so remember it here too.
+    return _remembered(("rust_file_facts", str(path)), build)
+
+
+def _path_key(path: str | Path) -> str:
+    return os.path.normcase(os.path.abspath(path))
+
+
+def _rust_signed_sources() -> dict[str, dict[str, Path]] | None:
+    """Signed ``.rs`` scan paths by directory, when a prepare is bound to a signed file list."""
+    signed = authenticated_scan_paths()
+    if signed is None:
+        return None
+
+    def build() -> dict[str, dict[str, Path]]:
+        sources: dict[str, dict[str, Path]] = {}
+        for name in signed:
+            if name.endswith(".rs"):
+                directory = sources.setdefault(_path_key(os.path.dirname(name)), {})
+                directory[_path_key(name)] = Path(name)
+        return sources
+
+    return _remembered(("rust_signed",), build)
+
+
+def _rust_is_file(path: Path) -> bool:
+    """A file the session did not sign is not there: probing it would stale the session."""
+    root = authenticated_content_root()
+    if root is not None and not Path(_path_key(path)).is_relative_to(_path_key(root)):
+        return False
+    signed = _rust_signed_sources()
+    if signed is not None and path.suffix == ".rs":
+        if _path_key(path) not in signed.get(_path_key(path.parent), {}):
+            return False
+    return bool(_self._is_file_with_receipt(path))
+
+
+def _rust_declared_names(directory: Path) -> dict[str, set[str]]:
+    """Module name -> the files directly in ``directory`` that declare it."""
+
+    def build() -> dict[str, set[str]]:
+        signed = _rust_signed_sources()
+        sources = (
+            directory.glob("*.rs")
+            if signed is None
+            else signed.get(_path_key(directory), {}).values()
+        )
+        declared: dict[str, set[str]] = {}
+        for source in sources:
+            for name in _rust_file_facts(source)[1][0]:
+                declared.setdefault(name, set()).add(source.name)
+        return declared
+
+    return _remembered(("rust_declared", str(directory)), build)
+
+
+def _rust_is_crate_root(path: Path) -> bool:
+    parent = path.parent
+    if path.name in {"lib.rs", "main.rs"}:
+        return True
+    if path.name == "build.rs":
+        return _rust_is_file(parent / "Cargo.toml")
+    # A session rooted in `tests/` cannot see the manifest above it; `src/tests/` is a module.
+    root = authenticated_content_root() if parent.parent.name != "src" else None
+    in_target_dir = (parent.name, parent.parent.name) == ("bin", "src") or (
+        parent.name in {"tests", "examples", "benches"}
+        and (
+            (root is not None and _path_key(root) == _path_key(parent))
+            or _rust_is_file(parent.parent / "Cargo.toml")
+        )
+    )
+    # A file there that a neighbour declares is that neighbour's module, not a target.
+    return in_target_dir and not _rust_declared_names(parent).get(path.stem, set()) - {path.name}
+
+
+def _rust_module_base_dir(module_file: Path) -> Path:
+    """Directory holding the children of the module defined by ``module_file``."""
+    if module_file.name == "mod.rs" or _rust_is_crate_root(module_file):
+        return _self._resolved_input_path(module_file.parent)
+    return _self._resolved_input_path(module_file.parent / module_file.stem)
+
+
+def _rust_module_file_for_declaration(module_file: Path, module_name: str) -> Path | None:
+    # Beside the file second: a custom Cargo target is a crate root that no name reveals.
+    for directory in (_rust_module_base_dir(module_file), module_file.parent):
+        base = directory.joinpath(*module_name.split("::"))
+        for candidate in (base.parent / f"{base.name}.rs", base / "mod.rs"):
+            resolved = _self._resolved_input_path(candidate)
+            if _rust_is_file(resolved):
+                return resolved
+    return None

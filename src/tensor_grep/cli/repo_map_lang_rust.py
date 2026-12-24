@@ -22,6 +22,12 @@ from tensor_grep.cli.repo_map_cache import _mtime_aware_cache as _mtime_aware_ca
 from tensor_grep.cli.repo_map_rust_modules import (
     _rust_mod_declarations as _rust_mod_declarations,
 )
+from tensor_grep.cli.repo_map_rust_modules import (
+    _rust_module_base_dir as _rust_module_base_dir,
+)
+from tensor_grep.cli.repo_map_rust_modules import (
+    _rust_module_file_for_declaration as _rust_module_file_for_declaration,
+)
 from tensor_grep.core.result import split_physical_lines
 
 # Late-bound module attributes preserve the original patch targets. `_self` is
@@ -96,23 +102,6 @@ def _rust_use_bindings(source: str) -> list[dict[str, Any]]:
                 "end_line": end_line,
             })
     return bindings
-
-
-def _rust_module_base_dir(module_file: Path) -> Path:
-    if module_file.name in {"lib.rs", "main.rs", "mod.rs"}:
-        return _self._resolved_input_path(module_file.parent)
-    return _self._resolved_input_path(module_file.parent / module_file.stem)
-
-
-def _rust_module_file_for_declaration(module_file: Path, module_name: str) -> Path | None:
-    base_dir = _rust_module_base_dir(module_file)
-    candidates = [
-        _self._resolved_input_path(base_dir / f"{module_name}.rs"),
-        _self._resolved_input_path(base_dir / module_name / "mod.rs"),
-    ]
-    return next(
-        (candidate for candidate in candidates if _self._is_file_with_receipt(candidate)), None
-    )
 
 
 def _rust_repo_context(repo_root: Path | str | None) -> dict[str, Any]:
