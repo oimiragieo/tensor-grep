@@ -465,6 +465,19 @@ around it (your home folder excepted), a share or a relative entry. Do not put f
 repositories you do not trust on `PATH`.
 On Windows the AST wrapper starts only a program: for an npm-installed `ast-grep` script it uses
 the `ast-grep.exe` inside that npm package, and otherwise reports ast-grep as not installed.
+The native `tg` takes `rg`, and `git` for checkpoints, only from an absolute PATH entry outside the
+current directory itself, a searched directory or its Git or jj working tree, and the current
+directory's working tree when that tree holds a searched directory. A file target counts as its
+folder. The home folder itself (compared after resolving links) and the OS filesystem root are never
+distrusted as trees; a repository that only contains the home folder is.
+On Windows a path given as a network share or a device path (behind `\\?\` anything but `UNC\`
+or a drive path) is refused, as is a local link that leads to a share; mapped drives and volumes mounted in a folder
+are accepted, subject to the same tree rules.
+A drive mapped to a share of this computer is not recognised as the same place as its `C:\` path.
+A file link outside the repository that leads to a program inside it is followed; only the links of
+its folder are resolved.
+A bare-name `TG_RG_PATH` is looked up on PATH under the same rule. A bundled `rg` next to `tg`
+still applies.
 Package upgrades never grant installer authority to caller PATH entries or caller pip/uv/network
 configuration. They use the target interpreter's `-I -m pip --isolated --no-input` command from
 its interpreter folder, a fixed official index, and a minimal child environment. Automatic
