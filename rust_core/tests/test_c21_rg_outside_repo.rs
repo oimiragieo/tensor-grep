@@ -500,3 +500,91 @@ fn another_command_does_not_warn_about_rg() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!stderr.contains("ignored rg"), "{stderr}");
 }
+
+/// What a Microsoft Store alias looks like on disk: an empty file with a reparse point that
+/// cannot be followed. Starting this one fails, because it names no installed package.
+#[cfg(windows)]
+fn make_app_alias(path: &Path) {
+    use std::ffi::c_void;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn DeviceIoControl(
+            device: *mut c_void,
+            code: u32,
+            input: *const u8,
+            input_len: u32,
+            output: *mut c_void,
+            output_len: u32,
+            returned: *mut u32,
+            overlapped: *mut c_void,
+        ) -> i32;
+    }
+    const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+    const IO_REPARSE_TAG_APPEXECLINK: u32 = 0x8000_001B;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+    let mut data = 3u32.to_le_bytes().to_vec();
+    data.extend("x\0y\0z\0".encode_utf16().flat_map(u16::to_le_bytes));
+    let mut buffer = IO_REPARSE_TAG_APPEXECLINK.to_le_bytes().to_vec();
+    buffer.extend(u16::try_from(data.len()).unwrap().to_le_bytes());
+    buffer.extend([0, 0]);
+    buffer.extend(data);
+
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .unwrap();
+    let mut returned = 0;
+    // SAFETY: the handle and the input buffer live across the call; there is no output buffer.
+    let set = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle().cast(),
+            FSCTL_SET_REPARSE_POINT,
+            buffer.as_ptr(),
+            u32::try_from(buffer.len()).unwrap(),
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_ne!(set, 0, "{}", std::io::Error::last_os_error());
+}
+
+/// `tg` must try to start an alias installed outside the repository, and refuse one inside it.
+#[cfg(windows)]
+#[test]
+fn an_app_alias_is_found_and_is_refused_inside_the_repository() {
+    let f = Fixture::new();
+    let type_list = |directory: &Path| {
+        let output = f
+            .command(
+                Path::new(env!("CARGO_BIN_EXE_tg")),
+                &f.repo,
+                &[directory.into()],
+            )
+            .args(["search", "--type-list"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    let installed = f.dir.path().join("aliases");
+    make_app_alias(&installed.join(RG));
+    assert!(
+        fs::canonicalize(installed.join(RG)).is_err(),
+        "the alias resolved"
+    );
+    let seen = type_list(&installed);
+    assert!(seen.contains("failed to execute ripgrep"), "{seen}");
+
+    let inside = f.repo.join("aliases");
+    make_app_alias(&inside.join(RG));
+    let seen = type_list(&inside);
+    assert!(seen.contains("inside the repository"), "{seen}");
+}
