@@ -30,6 +30,8 @@ from tensor_grep.cli.lsp_proof_fields import (
     _provider_health_status as _provider_health_status,
 )
 from tensor_grep.cli.lsp_provider_setup import (
+    PROVIDER_BINARY_BY_LANGUAGE,
+    binary_not_found_message,
     canonical_language,
     direct_managed_node_command,
     inspect_provider_command,
@@ -159,22 +161,7 @@ def _write_message(stream: Any, payload: dict[str, Any]) -> None:
 
 def _provider_command(language: str, *, workspace_root: Path | None = None) -> list[str]:
     normalized = canonical_language(language)
-    missing_binary_by_language = {
-        "python": "pyright-langserver",
-        "javascript": "typescript-language-server",
-        "typescript": "typescript-language-server",
-        "go": "gopls",
-        "rust": "rust-analyzer",
-        "java": "jdtls",
-        "c": "clangd",
-        "cpp": "clangd",
-        "csharp": "csharp-ls",
-        "php": "intelephense",
-        "kotlin": "kotlin-lsp",
-        "swift": "sourcekit-lsp",
-        "lua": "lua-language-server",
-    }
-    if normalized not in missing_binary_by_language:
+    if normalized not in PROVIDER_BINARY_BY_LANGUAGE:
         raise ValueError(f"Unsupported LSP language: {language}")
     inspection = inspect_provider_command(
         normalized, managed_root=_managed_provider_root(), workspace_root=workspace_root
@@ -188,7 +175,7 @@ def _provider_command(language: str, *, workspace_root: Path | None = None) -> l
             command_source=str(inspection["command_source"]),
             remediation=inspection["remediation"],
         )
-    raise FileNotFoundError(f"{missing_binary_by_language[normalized]} binary not found")
+    raise FileNotFoundError(binary_not_found_message(normalized, workspace_root))
 
 
 def _call_provider_command(language: str, *, workspace_root: Path | None = None) -> list[str]:
@@ -489,7 +476,7 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
             # External/PATH providers, managed native .exe binaries, and all POSIX are
             # unchanged (wrap_windows_batch_command is a no-op except for a real .cmd/.bat).
             spawn_argv = wrap_windows_batch_command(list(self.command))
-        # cwd is workspace_root (safe: argv has no CWD-searchable names); contained spawn.
+        # cwd is the repository: the env keeps the server's own lookups out; contained spawn.
         session = ProviderSession(self._session.generation + 1)
         try:
             session.process, session.containment = spawn_contained(
@@ -498,7 +485,9 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                env=managed_provider_env(self.command, managed_root=managed_root),
+                env=managed_provider_env(
+                    self.command, managed_root=managed_root, workspace_root=self.workspace_root
+                ),
             )
         except ContainmentUnavailableError as exc:  # fail closed: the provider was NOT launched
             self.containment_error = str(exc)

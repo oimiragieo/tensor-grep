@@ -484,9 +484,12 @@ def test_managed_provider_env_should_prefix_managed_node_runtime_for_node_shims(
     node_bin.mkdir(parents=True)
     command = [str((node_bin / "pyright-langserver").resolve()), "--stdio"]
 
+    (tmp_path / "system-path").mkdir()
+
     env = provider_setup.managed_provider_env(
         command,
-        base_env={"PATH": "system-path"},
+        base_env={"PATH": str(tmp_path / "system-path")},
+        workspace_root=tmp_path / "repo",
         managed_root=root,
     )
 
@@ -505,16 +508,19 @@ def test_managed_provider_env_should_strip_python_runtime_vars_for_managed_node_
     node_bin.mkdir(parents=True)
     command = [str((node_bin / "pyright-langserver").resolve()), "--stdio"]
 
+    (tmp_path / "system-path").mkdir()
+
     env = provider_setup.managed_provider_env(
         command,
         base_env={
-            "PATH": "system-path",
+            "PATH": str(tmp_path / "system-path"),
             "PYTHONHOME": r"C:\stale-python",
             "PYTHONPATH": r"C:\stale-python\Lib",
             "VIRTUAL_ENV": r"C:\stale-venv",
             "__PYVENV_LAUNCHER__": r"C:\stale-venv\python.exe",
         },
         managed_root=root,
+        workspace_root=tmp_path / "repo",
     )
 
     assert "PYTHONHOME" not in env
@@ -530,20 +536,23 @@ def test_managed_provider_env_should_preserve_python_runtime_vars_for_path_provi
     root = tmp_path / "providers"
     command = [str((tmp_path / "path-provider" / "pyright-langserver").resolve()), "--stdio"]
     base_env = {
-        "PATH": "system-path",
+        "PATH": str(tmp_path / "system-path"),
         "PYTHONHOME": r"C:\custom-python",
         "PYTHONPATH": r"C:\custom-python\Lib",
         "VIRTUAL_ENV": r"C:\custom-venv",
         "__PYVENV_LAUNCHER__": r"C:\custom-venv\python.exe",
     }
 
+    (tmp_path / "system-path").mkdir()
+
     env = provider_setup.managed_provider_env(
         command,
         base_env=base_env,
         managed_root=root,
+        workspace_root=tmp_path / "repo",
     )
 
-    assert env == base_env
+    assert env == {**base_env, "NoDefaultCurrentDirectoryInExePath": "1"}
 
 
 @pytest.mark.parametrize(
@@ -558,19 +567,24 @@ def test_managed_provider_env_should_preserve_python_runtime_vars_for_path_provi
 )
 def test_path_provider_command_should_resolve_extended_path_binaries(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
     language: str,
     binary_name: str,
     expected_command: str,
 ) -> None:
-    monkeypatch.setattr(
-        provider_setup.shutil,
-        "which",
-        lambda candidate: f"/usr/bin/{candidate}" if candidate == binary_name else None,
-    )
+    suffix = ".exe" if provider_setup.os.name == "nt" else ""
+    installed = tmp_path / "installed" / f"{binary_name}{suffix}"
+    installed.parent.mkdir()
+    installed.write_bytes(b"not a program")  # found, never run
+    installed.chmod(0o755)
+    monkeypatch.setenv("PATH", str(installed.parent))
+    monkeypatch.setenv("PATHEXT", ".EXE")
 
-    command = provider_setup.path_provider_command(language)
+    command = provider_setup.path_provider_command(language, workspace_root=tmp_path / "repo")
 
-    assert command == [provider_setup.os.path.abspath(f"/usr/bin/{expected_command}")]
+    assert command is not None and len(command) == 1
+    assert provider_setup.os.path.samefile(command[0], installed)
+    assert Path(command[0]).stem == expected_command
 
 
 def test_resolved_provider_command_should_prefer_managed_over_path(
@@ -851,21 +865,23 @@ def test_lsp_setup_cli_human_output_prints_summary_and_hint(
     )
 
 
-def test_find_on_path_normalizes_drive_relative_leading_slash_on_windows(
-    monkeypatch: pytest.MonkeyPatch,
+def test_find_on_path_returns_an_absolute_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    monkeypatch.setattr(
-        provider_setup.shutil,
-        "which",
-        lambda candidate: "/repo/tools/rust-analyzer.exe" if candidate == "rust-analyzer" else None,
-    )
+    name = "rust-analyzer.exe" if provider_setup.os.name == "nt" else "rust-analyzer"
+    installed = tmp_path / "tools" / name
+    installed.parent.mkdir()
+    installed.write_bytes(b"not a program")  # found, never run
+    installed.chmod(0o755)
+    monkeypatch.setenv("PATHEXT", ".EXE")
+    # A drive-relative PATH entry ("\\Users\\...") is not absolute, so it is not used.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", provider_setup.os.pathsep.join(["tools", str(installed.parent)]))
 
-    resolved = provider_setup._find_on_path(["rust-analyzer"])
+    resolved = provider_setup._find_on_path(["rust-analyzer"], tmp_path / "repo")
 
-    assert resolved == provider_setup.os.path.abspath("/repo/tools/rust-analyzer.exe")
-    assert provider_setup.os.path.isabs(resolved)
-    if provider_setup.os.name == "nt":
-        assert provider_setup.os.path.splitdrive(resolved)[0] != ""
+    assert resolved is not None and provider_setup.os.path.isabs(resolved)
+    assert provider_setup.os.path.samefile(resolved, installed)
 
 
 @pytest.mark.parametrize(
@@ -1144,7 +1160,6 @@ def test_subprocess_calls_enforce_timeouts_and_handle_timeout_expired(
         lambda name: {
             "go": "/usr/bin/go",
             "dotnet": "/usr/bin/dotnet",
-            "xcrun": "/usr/bin/xcrun",
         }.get(name),
     )
     assert provider_setup._find_go_binary_name(tmp_path, "gopls") is None
@@ -1153,6 +1168,12 @@ def test_subprocess_calls_enforce_timeouts_and_handle_timeout_expired(
         provider_setup._ensure_csharp_ls(tmp_path)
 
     monkeypatch.setattr(provider_setup, "sys_platform", lambda: "darwin")
-    assert provider_setup._swift_command() is None
+    xcrun = tmp_path / "xcode" / ("xcrun.exe" if provider_setup.os.name == "nt" else "xcrun")
+    xcrun.parent.mkdir()
+    xcrun.write_bytes(b"not a program")  # subprocess.run is faked: found, never run
+    xcrun.chmod(0o755)
+    monkeypatch.setenv("PATH", str(xcrun.parent))
+    monkeypatch.setenv("PATHEXT", ".EXE")
+    assert provider_setup._swift_command(tmp_path / "repo") is None
 
     assert seen_timeouts == [300, 15, 300, 15]

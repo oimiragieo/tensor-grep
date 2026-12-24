@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from tensor_grep.cli.checkpoint_store import undo_checkpoint
+from tensor_grep.cli.rustup_proxy import _which_in_dir
 from tensor_grep.io.executable_paths import batch_argument_refusal
 from tensor_grep.io.trusted_paths import (
     _abspath_beneath_or_equal as _abspath_beneath_or_equal,
@@ -596,12 +597,12 @@ def _search_path_without_cwd() -> str:
     return os.pathsep.join(filtered)
 
 
-def _search_git(search: str, cwd: str | None, target: str | None) -> tuple[str | None, str | None]:
-    """``(git, None)`` for the first acceptable git on ``search``, else ``(None, notice)``."""
+def _search_program(
+    name: str, search: str, cwd: str | None, target: str | None
+) -> tuple[str | None, str | None]:
+    """``(program, None)`` for the first acceptable ``name`` on ``search``, else ``(None, notice)``."""
     repositories = _distrusted_directories(cwd, target)
 
-    # Windows: ``.exe`` only, which is all a bare name ever launched there.
-    filename = "git.exe" if os.name == "nt" else "git"
     notice: str | None = None
     for entry in search.split(os.pathsep):
         directory = Path(entry.strip().strip('"'))
@@ -609,28 +610,37 @@ def _search_git(search: str, cwd: str | None, target: str | None) -> tuple[str |
         relative = not directory.is_absolute()
         if relative and cwd is None:
             continue
-        candidate = Path(os.path.abspath(directory / filename))
-        if not (os.path.isfile(candidate) and os.access(candidate, os.X_OK)):
+        # A name ending in .exe is exact; any other is tried with each PATHEXT suffix.
+        if name.endswith(".exe"):
+            exact = os.path.abspath(directory / name)
+            found = exact if os.path.isfile(exact) and os.access(exact, os.X_OK) else None
+        else:
+            found = _which_in_dir(os.path.abspath(directory), name)
+        if found is None:
             continue
-        # A share or device path is refused even when no directory is distrusted.
-        reason = _unconfinable_reason(candidate)
-        if reason is None and any(shadow_executable_refusal(candidate, r) for r in repositories):
-            reason = "inside the repository"
+        candidate = Path(os.path.abspath(found))
+        reason = _refusal_reason(candidate, repositories)
         if reason is not None:
-            notice = notice or f"ignored git at {candidate}: {reason}"
-        elif not relative and not (cwd and _same_directory(candidate.parent, Path(cwd))):
+            notice = notice or f"ignored {name.removesuffix('.exe')} at {candidate}: {reason}"
+        elif not relative and not _is_in_directory(candidate, cwd):
             return str(candidate), None
     return None, notice
 
 
-def resolve_git(root: str | Path | None = None) -> tuple[str | None, str | None]:
-    """``(git, None)`` from PATH, or ``(None, notice)`` when there is no git to run.
+def _refusal_reason(candidate: Path, repositories: set[Path]) -> str | None:
+    # A share or device path is refused even when no directory is distrusted.
+    reason = _unconfinable_reason(candidate)
+    if reason is None and any(shadow_executable_refusal(candidate, r) for r in repositories):
+        return "inside the repository"
+    return reason
 
-    A git inside ``root`` (default: the current directory) or its working tree is not used,
-    nor is one in the current directory itself, or in the current directory's working tree
-    when that tree contains ``root``. ``notice`` says which git was passed over and why.
-    Looked up afresh on every call, so a new ``.git`` or a repointed link is seen.
-    """
+
+def _is_in_directory(candidate: Path, cwd: str | None) -> bool:
+    return cwd is not None and _same_directory(candidate.parent, Path(cwd))
+
+
+def _lookup_directories(root: str | Path | None) -> tuple[str | None, str | None]:
+    """The current directory and the directory being worked on (``root``, else the former)."""
     try:
         cwd: str | None = _getcwd()
     except OSError:  # deleted from under us: there is no current directory to distrust
@@ -641,7 +651,41 @@ def resolve_git(root: str | Path | None = None) -> tuple[str | None, str | None]
         target = os.path.abspath(root)
     else:
         target = None
-    return _search_git(os.environ.get("PATH", os.defpath), cwd, target)
+    return cwd, target
+
+
+def program_filter(root: str | Path | None = None) -> Callable[[str], bool]:
+    """Whether an absolute program path may run against ``root``, by ``resolve_program``'s rule."""
+    cwd, target = _lookup_directories(root)
+    repositories = _distrusted_directories(cwd, target)
+    return lambda program: (
+        _refusal_reason(Path(program), repositories) is None
+        and not _is_in_directory(Path(program), cwd)
+    )
+
+
+def resolve_program(
+    name: str, root: str | Path | None = None, *, extra_directory: str | None = None
+) -> tuple[str | None, str | None]:
+    """``(program, None)`` from PATH, or ``(None, notice)`` when there is none to run.
+
+    A program inside ``root`` (default: the current directory) or its working tree is not used,
+    nor is one in the current directory itself, or in the current directory's working tree
+    when that tree contains ``root``. ``notice`` says which one was passed over and why.
+    Looked up afresh on every call, so a new ``.git`` or a repointed link is seen.
+    ``extra_directory`` is searched after PATH.
+    """
+    cwd, target = _lookup_directories(root)
+    search = os.environ.get("PATH", os.defpath)
+    if extra_directory is not None:
+        search = os.pathsep.join([search, extra_directory])
+    return _search_program(name, search, cwd, target)
+
+
+def resolve_git(root: str | Path | None = None) -> tuple[str | None, str | None]:
+    """``resolve_program`` for git."""
+    # Windows: ``.exe`` only, which is all a bare name ever launched there.
+    return resolve_program("git.exe" if os.name == "nt" else "git", root)
 
 
 def _run_policy_command(
