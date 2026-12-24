@@ -155,7 +155,17 @@ def _contains_keyword(text: str, keyword: str) -> bool:
     return keyword in text
 
 
+def _strip_form_boilerplate(text: str) -> str:
+    """Drop issue-form headings, checkboxes and empty answers: the form wrote them, not the reporter."""
+    return "\n".join(
+        line
+        for line in text.splitlines()
+        if not line.startswith(("### ", "- [ ]", "- [x]")) and line.strip() != "_no response_"
+    )
+
+
 def _classify_areas(text: str, type_label: str) -> set[str]:
+    text = _strip_form_boilerplate(text)
     areas = {
         label
         for label, keywords in AREA_KEYWORDS.items()

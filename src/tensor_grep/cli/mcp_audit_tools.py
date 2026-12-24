@@ -29,7 +29,6 @@ from tensor_grep.cli.mcp_rewrite_tools import (
     _audit_manifest_error as _audit_manifest_error,
     _build_index_search_command as _build_index_search_command,
     _build_rewrite_command as _build_rewrite_command,
-    _execute_index_search_command as _execute_index_search_command,
     _execute_rewrite_diff_command as _execute_rewrite_diff_command,
     _index_search_envelope as _index_search_envelope,
     _index_search_error as _index_search_error,
