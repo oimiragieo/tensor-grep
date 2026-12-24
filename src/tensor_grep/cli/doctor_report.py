@@ -477,6 +477,8 @@ def _doctor_ast_grep_status() -> dict[str, Any]:
                 "Install ast-grep or put an ast-grep/sg binary on PATH to use "
                 "tg run --selector, --strictness, --stdin, or --globs."
             )
+            if backend._refused_script:
+                status["install_hint"] += f" ({backend._refused_script})"
     except Exception as exc:
         status["error"] = str(exc)
     return status
