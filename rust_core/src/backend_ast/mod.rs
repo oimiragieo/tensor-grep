@@ -1006,9 +1006,10 @@ impl AstBackend {
 
             for matched in ast.root().find_all(active_pattern.clone()) {
                 let ls = line_starts.get_or_insert_with(|| build_line_starts(source));
-                let byte_range = matched.range();
+                // Only the span the pattern matched: trailing nodes it never named are kept.
+                let byte_range = matched_span(file, active_pattern, &matched)?;
                 ensure_valid_utf8_range(source, file, &byte_range)?;
-                let original_text = matched.text().to_string();
+                let original_text = source[byte_range.clone()].to_string();
                 let metavar_env = extract_metavar_env(source, matched.get_env());
                 let edit = matched.replace_by(replacement);
                 let inserted_bytes = edit.inserted_text;
@@ -1082,9 +1083,10 @@ impl AstBackend {
                 };
                 for matched in ast.root().find_all(active_pattern.clone()) {
                     let ls = line_starts.get_or_insert_with(|| build_line_starts(source));
-                    let byte_range = matched.range();
+                    // Only the span the pattern matched: trailing nodes it never named are kept.
+                    let byte_range = matched_span(file, active_pattern, &matched)?;
                     ensure_valid_utf8_range(source, file, &byte_range)?;
-                    let original_text = matched.text().to_string();
+                    let original_text = source[byte_range.clone()].to_string();
                     let metavar_env = extract_metavar_env(source, matched.get_env());
                     let edit = matched.replace_by(rewrite.replacement.as_str());
                     let inserted_bytes = edit.inserted_text;
