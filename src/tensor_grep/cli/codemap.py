@@ -1128,7 +1128,6 @@ def _build_codemap_locked(
             exclude_prefixes=_revision_exclude_prefixes(out_dir, root),
             exclude_files=_revision_exclude_files(index_path, out_dir, root),
             deadline_monotonic=deadline_monotonic,
-            no_optional_locks=publication.dry_run,
         )
     now_iso = _format_utc_iso(_now() if _now is not None else datetime.now(UTC))
     stamp_line = _format_stamp_line(revision, now_iso)
@@ -1443,7 +1442,6 @@ def check_codemap_freshness(
             root,
             exclude_prefixes=_revision_exclude_prefixes(out_dir, root),
             exclude_files=_revision_exclude_files(index_path, out_dir, root),
-            no_optional_locks=True,
         )
 
     def _live_manifest(walk_cap: int, stamped_ignore: tuple[str, ...]) -> str:
