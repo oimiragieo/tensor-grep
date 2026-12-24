@@ -451,7 +451,7 @@
   },
   {
     "module": "cli/mcp_audit_tools.py",
-    "lineno": 378,
+    "lineno": 377,
     "enclosing_symbol": "tg_audit_manifest_verify",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -461,7 +461,7 @@
   },
   {
     "module": "cli/mcp_audit_tools.py",
-    "lineno": 397,
+    "lineno": 396,
     "enclosing_symbol": "tg_audit_history",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -471,7 +471,7 @@
   },
   {
     "module": "cli/mcp_audit_tools.py",
-    "lineno": 479,
+    "lineno": 478,
     "enclosing_symbol": "tg_audit_diff",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -481,7 +481,7 @@
   },
   {
     "module": "cli/mcp_audit_tools.py",
-    "lineno": 660,
+    "lineno": 659,
     "enclosing_symbol": "tg_review_bundle_create",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -491,7 +491,7 @@
   },
   {
     "module": "cli/mcp_audit_tools.py",
-    "lineno": 751,
+    "lineno": 750,
     "enclosing_symbol": "tg_review_bundle_verify",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -501,7 +501,7 @@
   },
   {
     "module": "cli/mcp_audit_tools.py",
-    "lineno": 784,
+    "lineno": 783,
     "enclosing_symbol": "tg_checkpoint_create",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -511,7 +511,7 @@
   },
   {
     "module": "cli/mcp_audit_tools.py",
-    "lineno": 794,
+    "lineno": 793,
     "enclosing_symbol": "tg_checkpoint_list",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -521,7 +521,7 @@
   },
   {
     "module": "cli/mcp_audit_tools.py",
-    "lineno": 804,
+    "lineno": 803,
     "enclosing_symbol": "tg_checkpoint_undo",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -531,7 +531,7 @@
   },
   {
     "module": "cli/mcp_rewrite_tools.py",
-    "lineno": 414,
+    "lineno": 413,
     "enclosing_symbol": "_embedded_rewrite_available",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -541,7 +541,7 @@
   },
   {
     "module": "cli/mcp_rewrite_tools.py",
-    "lineno": 728,
+    "lineno": 713,
     "enclosing_symbol": "_execute_embedded_rewrite_json",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -551,7 +551,7 @@
   },
   {
     "module": "cli/mcp_rewrite_tools.py",
-    "lineno": 747,
+    "lineno": 732,
     "enclosing_symbol": "_execute_embedded_rewrite_json",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
@@ -561,7 +561,7 @@
   },
   {
     "module": "cli/mcp_rewrite_tools.py",
-    "lineno": 1210,
+    "lineno": 1195,
     "enclosing_symbol": "execute_rewrite_apply_json",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1951,7 +1951,7 @@
   },
   {
     "module": "cli/mcp_audit_tools.py",
-    "lineno": 91,
+    "lineno": 90,
     "enclosing_symbol": "tg_index_search",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1961,7 +1961,7 @@
   },
   {
     "module": "cli/mcp_audit_tools.py",
-    "lineno": 149,
+    "lineno": 148,
     "enclosing_symbol": "tg_rewrite_plan",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1971,7 +1971,7 @@
   },
   {
     "module": "cli/mcp_audit_tools.py",
-    "lineno": 155,
+    "lineno": 154,
     "enclosing_symbol": "tg_rewrite_plan",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1981,7 +1981,7 @@
   },
   {
     "module": "cli/mcp_audit_tools.py",
-    "lineno": 275,
+    "lineno": 274,
     "enclosing_symbol": "tg_rewrite_apply",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1991,7 +1991,7 @@
   },
   {
     "module": "cli/mcp_audit_tools.py",
-    "lineno": 281,
+    "lineno": 280,
     "enclosing_symbol": "tg_rewrite_apply",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2001,7 +2001,7 @@
   },
   {
     "module": "cli/mcp_audit_tools.py",
-    "lineno": 384,
+    "lineno": 383,
     "enclosing_symbol": "tg_audit_manifest_verify",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2011,7 +2011,7 @@
   },
   {
     "module": "cli/mcp_audit_tools.py",
-    "lineno": 485,
+    "lineno": 484,
     "enclosing_symbol": "tg_audit_diff",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2021,7 +2021,7 @@
   },
   {
     "module": "cli/mcp_audit_tools.py",
-    "lineno": 667,
+    "lineno": 666,
     "enclosing_symbol": "tg_review_bundle_create",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2031,7 +2031,7 @@
   },
   {
     "module": "cli/mcp_audit_tools.py",
-    "lineno": 758,
+    "lineno": 757,
     "enclosing_symbol": "tg_review_bundle_verify",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2041,7 +2041,7 @@
   },
   {
     "module": "cli/mcp_audit_tools.py",
-    "lineno": 904,
+    "lineno": 903,
     "enclosing_symbol": "tg_rewrite_diff",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2051,7 +2051,7 @@
   },
   {
     "module": "cli/mcp_audit_tools.py",
-    "lineno": 910,
+    "lineno": 909,
     "enclosing_symbol": "tg_rewrite_diff",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2061,7 +2061,7 @@
   },
   {
     "module": "cli/mcp_rewrite_tools.py",
-    "lineno": 252,
+    "lineno": 251,
     "enclosing_symbol": "_resolve_native_tg_binary_for_mcp",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2071,7 +2071,7 @@
   },
   {
     "module": "cli/mcp_rewrite_tools.py",
-    "lineno": 907,
+    "lineno": 892,
     "enclosing_symbol": "execute_rewrite_plan_json",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2081,7 +2081,7 @@
   },
   {
     "module": "cli/mcp_rewrite_tools.py",
-    "lineno": 1294,
+    "lineno": 1279,
     "enclosing_symbol": "execute_rewrite_apply_json",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2091,7 +2091,7 @@
   },
   {
     "module": "cli/mcp_rewrite_tools.py",
-    "lineno": 1348,
+    "lineno": 1333,
     "enclosing_symbol": "execute_rewrite_apply_json",
     "handler_index_within_symbol": 2,
     "category": "INTENTIONAL-BOUNDARY",
