@@ -647,15 +647,14 @@ def serve_session_stream(
         response: dict[str, Any]
         try:
             try:
-                request = cast(dict[str, Any], json.loads(line))
-                effective_refresh_on_stale = refresh_on_stale or (
-                    isinstance(request, dict) and bool(request.get("refresh_on_stale", False))
+                parsed = json.loads(line)
+                if not isinstance(parsed, dict):
+                    raise ValueError("session request must be a JSON object")
+                request = parsed
+                effective_refresh_on_stale = refresh_on_stale or bool(
+                    request.get("refresh_on_stale", False)
                 )
-                if (
-                    effective_refresh_on_stale
-                    and isinstance(request, dict)
-                    and not bool(request.get("refresh_on_stale", False))
-                ):
+                if effective_refresh_on_stale and not bool(request.get("refresh_on_stale", False)):
                     request = dict(request)
                     request["refresh_on_stale"] = True
                 request_session_id, request_path = session_store._resolve_request_session_target(

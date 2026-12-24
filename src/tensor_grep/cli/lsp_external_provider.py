@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import math
 import os
 import queue
 import subprocess
@@ -127,7 +128,16 @@ def _configured_timeout_seconds(env_var: str, default: float) -> float:
         parsed = float(raw_value)
     except (TypeError, ValueError):
         return default
-    return parsed if parsed > 0.0 else default
+    return parsed if math.isfinite(parsed) and parsed > 0.0 else default
+
+
+def _validate_positive_finite_seconds(value: float, name: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a finite positive number, got {value!r}")
+    parsed = float(value)
+    if not (math.isfinite(parsed) and parsed > 0.0):
+        raise ValueError(f"{name} must be a finite positive number, got {value!r}")
+    return parsed
 
 
 _configured_positive_int = configured_positive_int
@@ -319,6 +329,9 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
         self._session = ProviderSession()
         self._request_id = 0
         self._lock = threading.Lock()
+        # Serializes document open/change/close state + notification dispatch; always acquired
+        # BEFORE _lock (never inside _lock or reader/stop paths) so lock order is fixed.
+        self._doc_lock = threading.Lock()
         # Serializes start()'s check-then-spawn so concurrent daemon worker threads sharing this
         # cached client cannot both Popen (round-6 r9). SEPARATE from _lock: start()'s initialize
         # handshake calls request() which takes _lock, so reusing it would re-entrant-deadlock.
@@ -342,14 +355,18 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
                 _LSP_REQUEST_TIMEOUT_ENV_VAR, _DEFAULT_LSP_REQUEST_TIMEOUT_SECONDS
             )
             if request_timeout_seconds is None
-            else max(float(request_timeout_seconds), 0.0)
+            else _validate_positive_finite_seconds(
+                request_timeout_seconds, "request_timeout_seconds"
+            )
         )
         self.initialize_timeout_seconds = (
             _configured_timeout_seconds(
                 _LSP_INITIALIZE_TIMEOUT_ENV_VAR, _DEFAULT_LSP_INITIALIZE_TIMEOUT_SECONDS
             )
             if initialize_timeout_seconds is None
-            else max(float(initialize_timeout_seconds), 0.0)
+            else _validate_positive_finite_seconds(
+                initialize_timeout_seconds, "initialize_timeout_seconds"
+            )
         )
         self.retry_cooldown_seconds = retry_cooldown_seconds
         # When set (doctor probe under a deadline), stop() uses this slice instead of the
@@ -606,18 +623,27 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
             reader_thread.join(timeout=stop_timeout_seconds)
         if stderr_thread is not None and stderr_thread.is_alive():
             stderr_thread.join(timeout=stop_timeout_seconds)
-        if not self._lock.acquire(timeout=max(deadline - time.monotonic(), 0.0)):
+        if not self._doc_lock.acquire(timeout=max(deadline - time.monotonic(), 0.0)):
             self.unusable = True
             self.teardown_error = self.last_error = "teardown lock unavailable: client unusable"
             return
         try:
-            if self._session is session:  # the ONLY shared write; a replacement is never touched
-                with client_lock(self, lock=self._stderr_trace_lock, follow_deadline=False):
-                    self._last_stderr_tail = list(session.stderr_tail)
-                self._session = ProviderSession(session.generation)
+            if not self._lock.acquire(timeout=max(deadline - time.monotonic(), 0.0)):
+                self.unusable = True
+                self.teardown_error = self.last_error = "teardown lock unavailable: client unusable"
+                return
+            try:
+                if (
+                    self._session is session
+                ):  # the ONLY shared write; a replacement is never touched
+                    with client_lock(self, lock=self._stderr_trace_lock, follow_deadline=False):
+                        self._last_stderr_tail = list(session.stderr_tail)
+                    self._session = ProviderSession(session.generation)
+            finally:
+                self._lock.release()
+            reset_after_stop(session, _CLOSED_SENTINEL)
         finally:
-            self._lock.release()
-        reset_after_stop(session, _CLOSED_SENTINEL)
+            self._doc_lock.release()
 
     def _graceful_shutdown_for_stop(self, session: ProviderSession, timeout: float) -> None:
         self._request_shutdown_for_stop(session, timeout)
@@ -797,39 +823,41 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
 
     def ensure_document(self, *, uri: str, text: str, language_id: str) -> None:
         self.start()
-        session = self._session
-        if uri in session.opened_documents:
-            session.opened_documents.move_to_end(uri)
-            return
-        evicted_uri = (
-            next(iter(session.opened_documents))
-            if len(session.opened_documents) >= self._max_open_documents
-            else None
-        )
-        # audit B15: record the initial version so did_change can monotonically
-        # increment from it.
-        with client_lock(self):
-            session.doc_versions[uri] = 1
-        try:
-            self._notify(
-                session,
-                "textDocument/didOpen",
-                {
-                    "textDocument": {
-                        "uri": uri,
-                        "languageId": language_id,
-                        "version": 1,
-                        "text": text,
-                    }
-                },
+        with client_lock(self, lock=self._doc_lock):
+            session = self._session
+            if uri in session.opened_documents:
+                session.opened_documents.move_to_end(uri)
+                return
+            evicted_uri = (
+                next(iter(session.opened_documents), None)
+                if len(session.opened_documents) >= self._max_open_documents
+                else None
             )
-        except BaseException:
-            session.doc_versions.pop(uri, None)  # a failed open leaves no bookkeeping
-            raise
-        session.opened_documents[uri] = None
-        if evicted_uri is not None:
-            session.opened_documents.pop(evicted_uri, None)
-            self._notify_document_closed(evicted_uri, session)
+            # audit B15: record the initial version so did_change can monotonically
+            # increment from it.
+            with client_lock(self):
+                session.doc_versions[uri] = 1
+            try:
+                self._notify(
+                    session,
+                    "textDocument/didOpen",
+                    {
+                        "textDocument": {
+                            "uri": uri,
+                            "languageId": language_id,
+                            "version": 1,
+                            "text": text,
+                        }
+                    },
+                )
+            except BaseException:
+                with client_lock(self):
+                    session.doc_versions.pop(uri, None)  # a failed open leaves no bookkeeping
+                raise
+            session.opened_documents[uri] = None
+            if evicted_uri is not None:
+                session.opened_documents.pop(evicted_uri, None)
+                self._notify_document_closed(evicted_uri, session)
 
     def _notify_document_closed(self, uri: str, session: ProviderSession | None = None) -> None:
         session = session or self._session
@@ -849,36 +877,39 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
             )
 
     def close_document(self, *, uri: str) -> None:
-        session = self._session
-        if uri not in session.opened_documents:
-            return
-        session.opened_documents.pop(uri, None)
-        self._notify_document_closed(uri, session)
+        with client_lock(self, lock=self._doc_lock):
+            session = self._session
+            if uri not in session.opened_documents:
+                return
+            session.opened_documents.pop(uri, None)
+            self._notify_document_closed(uri, session)
 
     def did_change(self, *, uri: str, text: str, version: int = 1) -> None:
-        session = self._session
         # audit B15: ignore the caller-supplied version (which can be non-monotonic
         # when multiple editors send version=1) and use an internal counter instead.
-        if uri not in session.opened_documents:
-            return
-        with client_lock(self):
-            current_version = session.doc_versions.get(uri, 1)
-            next_version = max(current_version + 1, version + 1)
-            session.doc_versions[uri] = next_version
-        self._notify(
-            session,
-            "textDocument/didChange",
-            {
-                "textDocument": {"uri": uri, "version": next_version},
-                "contentChanges": [{"text": text}],
-            },
-        )
+        with client_lock(self, lock=self._doc_lock):
+            session = self._session
+            if uri not in session.opened_documents:
+                return
+            with client_lock(self):
+                current_version = session.doc_versions.get(uri, 1)
+                next_version = max(current_version + 1, version + 1)
+                session.doc_versions[uri] = next_version
+            self._notify(
+                session,
+                "textDocument/didChange",
+                {
+                    "textDocument": {"uri": uri, "version": next_version},
+                    "contentChanges": [{"text": text}],
+                },
+            )
 
     def did_save(self, *, uri: str) -> None:
-        session = self._session
-        if uri not in session.opened_documents:
-            return
-        self._notify(session, "textDocument/didSave", {"textDocument": {"uri": uri}})
+        with client_lock(self, lock=self._doc_lock):
+            session = self._session
+            if uri not in session.opened_documents:
+                return
+            self._notify(session, "textDocument/didSave", {"textDocument": {"uri": uri}})
 
     def status(self) -> dict[str, Any]:
         session = self._session
@@ -1275,7 +1306,7 @@ class ExternalLSPProviderManager:
             )
         if verify_health:
             probe_request_timeout = (
-                max(float(probe_timeout_seconds), 0.0)
+                _validate_positive_finite_seconds(probe_timeout_seconds, "probe_timeout_seconds")
                 if probe_timeout_seconds is not None
                 else request_timeout_seconds
             )
@@ -1312,7 +1343,7 @@ class ExternalLSPProviderManager:
     ) -> dict[str, Any]:
         request_timeout_seconds, initialize_timeout_seconds = _configured_timeouts()
         timeout = (
-            max(float(probe_timeout_seconds), 0.0)
+            _validate_positive_finite_seconds(probe_timeout_seconds, "probe_timeout_seconds")
             if probe_timeout_seconds is not None
             else request_timeout_seconds
         )
@@ -1353,7 +1384,7 @@ class ExternalLSPProviderManager:
         deadline_monotonic: float | None = None,
     ) -> dict[str, Any]:
         timeout = (
-            max(float(probe_timeout_seconds), 0.0)
+            _validate_positive_finite_seconds(probe_timeout_seconds, "probe_timeout_seconds")
             if probe_timeout_seconds is not None
             else min(client.request_timeout_seconds, client.initialize_timeout_seconds)
         )

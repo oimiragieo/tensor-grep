@@ -58,3 +58,53 @@ def test_render_deadline_reaches_real_build_and_walk(tmp_path, monkeypatch, mode
         if mode == "default-render":
             assert builds[0][0] is None
             assert walks and all(value is None for value, _paths in walks)
+
+
+def _seed_fixture(root):
+    for index in range(6):
+        (root / f"m{index}.py").write_text(
+            f"def target_symbol_{index}():\n    return target_symbol\n", encoding="utf-8"
+        )
+
+
+def test_literal_seed_scan_reads_nothing_after_the_deadline(tmp_path, monkeypatch):
+    """`tg agent --deadline N` overshot by ~10s on a 2,000-file repo: the literal-seed rescue
+    for a deadline-truncated scan read every file with no deadline of its own."""
+    _seed_fixture(tmp_path)
+    real_contains = repo_map._file_contains_literal_symbol
+    reads = []
+
+    def counting(path, symbol):
+        reads.append(path)
+        return real_contains(path, symbol)
+
+    monkeypatch.setattr(repo_map, "_file_contains_literal_symbol", counting)
+
+    assert repo_map._literal_symbol_seed_files(tmp_path, "target_symbol", existing_files=[])
+    assert reads, "control: without a deadline the scan must read candidates"
+    reads.clear()
+
+    expired = repo_map._literal_symbol_seed_files(
+        tmp_path, "target_symbol", existing_files=[], deadline_monotonic=time.monotonic() - 1
+    )
+    assert expired == []
+    assert reads == []
+
+
+def test_blast_radius_passes_its_deadline_to_the_literal_seed_scan(tmp_path, monkeypatch):
+    _seed_fixture(tmp_path)
+    real_seed = repo_map._literal_symbol_seed_files
+    seen = []
+
+    def spy(*args, **kwargs):
+        seen.append(kwargs.get("deadline_monotonic"))
+        return real_seed(*args, **kwargs)
+
+    monkeypatch.setattr(repo_map, "_literal_symbol_seed_files", spy)
+
+    # max_repo_files=1 truncates the scan, so the absent symbol is a possibly-truncated no_match.
+    repo_map.build_symbol_blast_radius(
+        "target_symbol", tmp_path, max_repo_files=1, deadline_seconds=600.0
+    )
+
+    assert len(seen) == 1 and seen[0] is not None
