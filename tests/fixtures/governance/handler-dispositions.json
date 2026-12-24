@@ -2611,7 +2611,7 @@
   },
   {
     "module": "cli/bootstrap.py",
-    "lineno": 356,
+    "lineno": 308,
     "enclosing_symbol": "_read_project_version_fallback",
     "handler_index_within_symbol": 0,
     "category": "LOGGED-DEGRADE",
@@ -2621,7 +2621,7 @@
   },
   {
     "module": "cli/bootstrap.py",
-    "lineno": 366,
+    "lineno": 318,
     "enclosing_symbol": "_print_version",
     "handler_index_within_symbol": 0,
     "category": "SILENT-SWALLOW",
