@@ -53,6 +53,12 @@ CONTENT_ABSENT_RECEIPT = "<absent>"
 CONTENT_PRESENT_RECEIPT = "<present>"
 
 
+# Work derived from receipted reads, reusable only inside the collection that recorded them.
+_CONTENT_BUILD_MEMO: ContextVar[dict[Any, Any] | None] = ContextVar(
+    "tg_content_build_memo", default=None
+)
+
+
 @contextmanager
 def collect_content_receipts(
     *,
@@ -63,6 +69,7 @@ def collect_content_receipts(
     """Let session capture bind metadata to the exact contents used by a build."""
     receipts: dict[str, str] = {}
     token = _CONTENT_RECEIPTS.set(receipts)
+    memo_token = _CONTENT_BUILD_MEMO.set({})
     root_token = _CONTENT_AUTHENTICATED_ROOT.set(
         os.path.abspath(os.path.expanduser(os.fspath(authenticated_root)))
         if authenticated_root is not None
@@ -92,11 +99,17 @@ def collect_content_receipts(
         _CONTENT_AUTHENTICATED_SIZES.reset(sizes_token)
         _CONTENT_AUTHENTICATED_ROOT.reset(root_token)
         _CONTENT_RECEIPTS.reset(token)
+        _CONTENT_BUILD_MEMO.reset(memo_token)
 
 
 def content_receipts_active() -> bool:
     """Whether exact build-input observations must bypass process-global caches."""
     return _CONTENT_RECEIPTS.get() is not None
+
+
+def content_build_memo() -> dict[Any, Any] | None:
+    """Per-collection memo, or None when no receipts are being collected."""
+    return _CONTENT_BUILD_MEMO.get()
 
 
 def authenticated_content_root() -> Path | None:
