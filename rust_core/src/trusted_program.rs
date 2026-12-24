@@ -99,6 +99,31 @@ pub fn resolve_program(names: &[&str], targets: &[&Path]) -> Result<PathBuf, Opt
     Err(ignored)
 }
 
+/// The program of a `--lint-cmd` or `--test-cmd` the user typed. A path runs as typed. A bare
+/// name comes from the activated environment (`VIRTUAL_ENV`), or else from a `PATH` entry the
+/// repository cannot have supplied. Commands from policy files or MCP never reach native `tg`.
+pub fn resolve_validation_program(program: &str, working_dir: &Path) -> Result<PathBuf, String> {
+    if Path::new(program).parent() != Some(Path::new("")) {
+        return Ok(program.into());
+    }
+    let mut names = vec![program.to_string()];
+    if cfg!(windows) {
+        let with_exe = format!("{program}.exe");
+        if program.contains('.') {
+            names.push(with_exe);
+        } else {
+            names = vec![with_exe];
+        }
+    }
+    if let Some(found) = activated_program(&names) {
+        return Ok(found);
+    }
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    resolve_program(&names, &[working_dir]).map_err(|notice| {
+        notice.unwrap_or_else(|| format!("validation command `{program}` was not found on PATH"))
+    })
+}
+
 fn is_executable(path: &Path) -> bool {
     #[cfg(unix)]
     {

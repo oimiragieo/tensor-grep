@@ -219,3 +219,79 @@ fn a_developer_build_still_imports_its_own_source() {
     let seen = python_path_given_by(&f, &f.repo.join("rust_core").join("target").join("debug"));
     assert!(seen.contains("src"), "{seen}");
 }
+
+/// Rewrite `app.py` with a validation command, from the repository's root.
+fn apply(f: &Fixture, flag: &str, command: &str, path: &[PathBuf], venv: Option<&Path>) -> String {
+    fs::write(f.repo.join("app.py"), "old(1)\n").unwrap();
+    let mut tg = f.command(Path::new(env!("CARGO_BIN_EXE_tg")), &f.repo, path);
+    if let Some(venv) = venv {
+        tg.env("VIRTUAL_ENV", venv);
+    }
+    let output: Output = tg
+        .args([
+            "run",
+            "--lang",
+            "python",
+            "--rewrite",
+            "new($A)",
+            "--apply",
+            "--json",
+        ])
+        .args([flag, command, "old($A)", "."])
+        .output()
+        .expect("tg must run");
+    f.ran() + &String::from_utf8_lossy(&output.stdout) + &String::from_utf8_lossy(&output.stderr)
+}
+
+const RAN: &str = "lint PYTHONPATH=";
+
+#[test]
+fn a_bare_validation_command_is_never_taken_from_the_target_repository() {
+    let f = Fixture::new();
+    f.plant(&f.repo, "lint");
+    f.plant(&f.repo.join("tools"), "lint");
+    for flag in ["--lint-cmd", "--test-cmd"] {
+        let seen = apply(&f, flag, "lint", &[f.repo.join("tools")], None);
+        assert!(!seen.contains(RAN), "{flag}: {seen}");
+        assert!(seen.contains("inside the repository"), "{flag}: {seen}");
+    }
+
+    // Positive control.
+    let installed = f.dir.path().join("installed");
+    f.plant(&installed, "lint");
+    let seen = apply(&f, "--lint-cmd", "lint", &[installed], None);
+    assert!(seen.contains(RAN), "{seen}");
+}
+
+#[test]
+fn a_typed_path_runs() {
+    let f = Fixture::new();
+    f.plant(&f.repo.join("tools"), "lint");
+    let typed = format!("./tools/{}", exe("lint"));
+    let seen = apply(&f, "--lint-cmd", &typed, &[], None);
+    assert!(seen.contains(RAN), "{seen}");
+}
+
+#[test]
+fn a_project_environment_is_trusted_only_when_activated() {
+    let f = Fixture::new();
+    let venv = f.repo.join(".venv");
+    let scripts = venv.join(SCRIPTS);
+    f.plant(&scripts, "lint");
+    let path = [scripts];
+    let seen = apply(&f, "--lint-cmd", "lint", &path, None);
+    assert!(!seen.contains(RAN), "{seen}");
+    let seen = apply(&f, "--lint-cmd", "lint", &path, Some(&venv));
+    assert!(seen.contains(RAN), "{seen}");
+}
+
+/// Commands in a policy file are run by Python under its own rule, never by native `tg`.
+#[test]
+fn native_tg_never_runs_a_command_from_a_policy_file() {
+    let f = Fixture::new();
+    f.plant(&f.repo.join("tools"), "lint");
+    let policy = r#"{"version":1,"lint_cmd":"lint","test_cmd":null,"ruleset_scan":null,"on_failure":"warn"}"#;
+    fs::write(f.repo.join("policy.json"), policy).unwrap();
+    let seen = apply(&f, "--policy", "policy.json", &[f.repo.join("tools")], None);
+    assert!(!seen.contains(RAN), "{seen}");
+}

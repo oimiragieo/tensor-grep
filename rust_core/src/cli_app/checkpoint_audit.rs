@@ -76,6 +76,7 @@ use tensor_grep_rs::search_error::{
     self, exit_json_search_runtime_error_if_needed, exit_structured_search_error_if_needed,
     handle_search_runtime_error, refuse_structured_pcre2,
 };
+use tensor_grep_rs::trusted_program::resolve_validation_program;
 
 // Root identity also appears in positional help generated from this binary.
 use crate::cli_app::*;
@@ -1092,41 +1093,31 @@ pub(crate) fn run_validation_command(
     // path: an empty/blank program, unbalanced quotes, or the $file placeholder in program position
     // would otherwise spawn the wrong thing (e.g. an attacker-named file as the program).
     let tokens = split_validation_command_argv(template);
+    let refuse = |stderr: String| ValidationCommandResult {
+        kind,
+        command: display_command.to_string(),
+        success: false,
+        exit_code: None,
+        stdout: String::new(),
+        stderr,
+    };
     if tokens.first().is_none_or(|token| token.is_empty()) {
-        return ValidationCommandResult {
-            kind,
-            command: display_command.to_string(),
-            success: false,
-            exit_code: None,
-            stdout: String::new(),
-            stderr: "validation command is empty or has unbalanced quotes".to_string(),
-        };
+        return refuse("validation command is empty or has unbalanced quotes".into());
     }
-    if file_path.is_some()
-        && tokens.len() == 1
-        && (tokens[0].contains("$file") || tokens[0].contains("{file}"))
-    {
-        return ValidationCommandResult {
-            kind,
-            command: display_command.to_string(),
-            success: false,
-            exit_code: None,
-            stdout: String::new(),
-            stderr: "validation command must name a program before the $file/{file} placeholder"
-                .to_string(),
-        };
+    // An edited file is repository content: it is never the program, with or without arguments.
+    if file_path.is_some() && (tokens[0].contains("$file") || tokens[0].contains("{file}")) {
+        return refuse(
+            "validation command must name a program before the $file/{file} placeholder".into(),
+        );
     }
 
     let argv = validation_command_argv(template, file_path);
     let Some((program, args)) = argv.split_first() else {
-        return ValidationCommandResult {
-            kind,
-            command: display_command.to_string(),
-            success: false,
-            exit_code: None,
-            stdout: String::new(),
-            stderr: "validation command is empty".to_string(),
-        };
+        return refuse("validation command is empty".into());
+    };
+    let program = match resolve_validation_program(program, working_dir) {
+        Ok(program) => program,
+        Err(reason) => return refuse(reason),
     };
 
     #[cfg(not(any(windows, unix)))]
