@@ -2701,7 +2701,7 @@
   },
   {
     "module": "cli/state/session_serve.py",
-    "lineno": 771,
+    "lineno": 780,
     "enclosing_symbol": "serve_session_stream",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",

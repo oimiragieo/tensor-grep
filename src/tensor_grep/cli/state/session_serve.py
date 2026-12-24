@@ -10,6 +10,15 @@ from tensor_grep.cli import session_store
 logger = logging.getLogger(__name__)
 
 
+def _ignore_globs(raw: object) -> tuple[str, ...]:
+    """The request's ``ignore`` list. A bare string would explode into one glob per character."""
+    if raw is None:
+        return ()
+    if isinstance(raw, (list, tuple)) and all(isinstance(item, str) for item in raw):
+        return tuple(raw)
+    raise ValueError("ignore must be a list of glob strings")
+
+
 def session_context(
     session_id: str,
     query: str,
@@ -553,7 +562,7 @@ def _serve_session_request_from_payload(
             repo_map,
             max_tokens=int(request.get("max_tokens", 3000)),
             max_central_files=int(request.get("max_central_files", 10)),
-            ignore=tuple(request.get("ignore") or ()),
+            ignore=_ignore_globs(request.get("ignore")),
             auto_deweight=bool(request.get("auto_deweight", True)),
             deadline_monotonic=deadline_monotonic,
         )
@@ -584,7 +593,7 @@ def _serve_session_request_from_payload(
             ),
             model=(None if request.get("model") in (None, "") else str(request["model"])),
             semantic_provider=provider,
-            ignore=tuple(request.get("ignore") or ()),
+            ignore=_ignore_globs(request.get("ignore")),
             deadline_monotonic=deadline_monotonic,
         )
         response["session_id"] = session_id
