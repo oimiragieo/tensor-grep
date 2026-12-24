@@ -581,12 +581,14 @@ def test_natural_query_cites_parser_backed_symbol_range(tmp_path: Path, command:
 
 
 # SHA-256 of default JSON stdout (ROOT path substitution only) recorded from origin/main
-# without --citations. Windows and Linux differ on search CPU match cardinality; `find`
+# without --citations. `search` is the Python front door (TG_DISABLE_NATIVE_TG=1, set by the
+# test): a native `tg` left in rust_core/target by an earlier test emits a different envelope.
+# Windows and Linux differ on path separators and CR in match text; `find`
 # also has two deterministic states depending on whether `[semantic]` (`model2vec` + fetched
 # model) is installed (CI `bm25_only` vs dev `dense_ready`). Keep exact digests for each.
 _ORIGIN_MAIN_NO_FLAG_GOLDEN: dict[str, dict[str, frozenset[str]]] = {
     "win32": {
-        "search": frozenset({"6d55c4304269f9658ffb85acc6074cebabf236524c1349817369590f97844c2c"}),
+        "search": frozenset({"f31470bea1ac0ecbf15269b00fc819576263f98780dd49d7273f4578a2e8dc2e"}),
         "find": frozenset({
             "9676606f2982f1e886b4d3da5731e9a48e182bd799e2b1088004cbe0897cd997",  # bm25_only (CI)
             "c5615eaffc55281a63b92699823f8a1455204b1d5686e167dca1ad505603f297",  # dense_ready
@@ -594,7 +596,7 @@ _ORIGIN_MAIN_NO_FLAG_GOLDEN: dict[str, dict[str, frozenset[str]]] = {
         "agent": frozenset({"774d18b5674350c1289c573caa380438e87942e4ca08aa7fd496aa6bcaed6c1b"}),
     },
     "linux": {
-        "search": frozenset({"6d147ba5066faaa1d4dc073e5d013ad56e15949360c52677364da45993ac7ed4"}),
+        "search": frozenset({"c4a42b92264c34013ad1b3be25b5f0173d07a7159d9ccb134617c0c744e826e7"}),
         "find": frozenset({
             "20eff7a817867d4356f1dfb70eba23ab25b10a2e94f15b0d2568a857ce0d8d3e",  # bm25_only (CI)
             "83922869fdcdd3877f6cb3de976b62f1fe38498b2b4a3385234162e9e9bfc48c",  # dense_ready
@@ -618,6 +620,7 @@ def test_no_flag_json_output_matches_origin_main_golden(
         "def needle_function():\n    value = 'needle'\n    return value\n", encoding="utf-8"
     )
     monkeypatch.setenv("TG_DISABLE_SESSION_DAEMON", "1")
+    monkeypatch.setenv("TG_DISABLE_NATIVE_TG", "1")
     if command == "search":
         args = ["search", "needle", str(tmp_path), "--json", "--cpu"]
     elif command == "find":
