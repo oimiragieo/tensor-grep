@@ -58,9 +58,7 @@ pub fn resolve_program(names: &[&str], targets: &[&Path]) -> Result<PathBuf, Opt
             let parent = candidate.parent().and_then(canonical);
             // A share or device path is refused even when no directory is distrusted.
             let mut reason = if cfg!(windows) {
-                unconfinable(&candidate).or_else(|| {
-                    leaves_local_drive_for_share(&candidate).then_some("on a network share")
-                })
+                unconfinable(&candidate).or_else(|| leaves_local_drive_for_share(&candidate))
             } else {
                 None
             };
@@ -115,15 +113,20 @@ fn is_share(path: &Path) -> bool {
 
 /// A link on a local drive that leads to a share. A mapped drive, whose root is itself a share,
 /// is the user's own set-up: a repository cannot create one.
-fn leaves_local_drive_for_share(path: &Path) -> bool {
-    let leads_to_share = |p: &Path| p.canonicalize().is_ok_and(|r| is_share(&r));
+fn leaves_local_drive_for_share(path: &Path) -> Option<&'static str> {
+    let why = |p: &Path| p.canonicalize().ok().and_then(|r| share_reason(&r));
     // A Store alias cannot be resolved; the folder that holds it still says where it is.
-    let seen = if path.canonicalize().is_ok() {
-        Some(path)
-    } else {
-        path.parent()
-    };
-    seen.is_some_and(leads_to_share) && !path.ancestors().last().is_some_and(leads_to_share)
+    let reason = match path.canonicalize() {
+        Ok(resolved) => share_reason(&resolved),
+        Err(_) => why(path.parent()?),
+    }?;
+    let mapped = path.ancestors().last().and_then(why).is_some();
+    (!mapped).then_some(reason)
+}
+
+/// Why a resolved path is off this computer: a device path is named as one.
+fn share_reason(resolved: &Path) -> Option<&'static str> {
+    is_share(resolved).then(|| unconfinable(resolved).unwrap_or("on a network share"))
 }
 
 /// Why a Windows path as given cannot be confined to a local directory, in Python's words.
@@ -185,7 +188,16 @@ fn canonical(path: &Path) -> Option<PathBuf> {
 fn spellings(path: &Path) -> Vec<PathBuf> {
     let written = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let mut all = vec![plain(&written)];
-    all.extend(canonical(&written));
+    // A target that does not exist yet still resolves through its nearest existing parent.
+    all.extend(written.ancestors().find_map(|parent| {
+        let resolved = canonical(parent)?;
+        let rest = written.strip_prefix(parent).ok()?;
+        Some(if rest.as_os_str().is_empty() {
+            resolved
+        } else {
+            resolved.join(rest)
+        })
+    }));
     all
 }
 
@@ -260,6 +272,16 @@ mod tests {
         assert_eq!(key(r"\\?\C:\repo"), key(r"C:\repo"));
         let volume = Path::new(r"\\?\Volume{0}\repo");
         assert_eq!(plain(volume), volume);
+    }
+
+    #[test]
+    fn a_resolved_device_path_is_named_as_one() {
+        let why = |path: &str| share_reason(Path::new(path));
+        let device = r"\\?\GLOBALROOT\Device\Mup\host\share\rg.exe";
+        assert_eq!(why(device), Some("a device path"));
+        let share = r"\\?\UNC\host\share\rg.exe";
+        assert_eq!(why(share), Some("on a network share"));
+        assert_eq!(why(r"\\?\C:\t\rg.exe"), None);
     }
 
     #[test]
