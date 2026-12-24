@@ -77,10 +77,6 @@ _LOGGER = logging.getLogger(__name__)
 OID_RE = re.compile(r"^[0-9a-f]{4,64}$")
 
 
-def _ignored_git_notice(ignored: str) -> str:
-    return f"ignored git at {ignored}: inside the repository"
-
-
 def git_executable(root: str | Path | None = None) -> str:
     """The git to spawn against ``root``: see ``apply_policy.resolve_git``.
 
@@ -89,11 +85,11 @@ def git_executable(root: str | Path | None = None) -> str:
     """
     from tensor_grep.cli.apply_policy import resolve_git
 
-    found, ignored = resolve_git(root)
+    found, notice = resolve_git(root)
     if found is not None:
         return found
-    if ignored is not None:
-        _LOGGER.warning(_ignored_git_notice(ignored))
+    if notice is not None:
+        _LOGGER.warning(notice)
     return str(Path(__file__).parent / "_unresolved" / "git")
 
 
@@ -101,8 +97,7 @@ def git_failure(root: str | Path, exc: BaseException) -> str:
     """The message for a git spawn that failed: names an ignored git when that is why."""
     from tensor_grep.cli.apply_policy import resolve_git
 
-    ignored = resolve_git(root)[1]
-    return str(exc) if ignored is None else _ignored_git_notice(ignored)
+    return resolve_git(root)[1] or str(exc)
 
 
 def git_cmd(*args: str, root: str | Path | None = None) -> list[str]:

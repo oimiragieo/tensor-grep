@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-import functools
 import json
 import os
 import shlex
 import shutil
 import subprocess
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -453,6 +453,18 @@ def _strip_extended_length_prefix(path_str: str) -> str:
     return path_str
 
 
+def _system_root() -> str:
+    """The filesystem or drive root that holds the operating system ("" if it cannot be told)."""
+    if sys.platform == "win32":
+        import ctypes
+
+        buffer = ctypes.create_unicode_buffer(260)
+        if not ctypes.windll.kernel32.GetSystemDirectoryW(buffer, len(buffer)):
+            return ""
+        return os.path.splitdrive(buffer.value)[0] + os.sep
+    return os.sep
+
+
 def _abspath_beneath_or_equal(path: Path, root: Path) -> bool:
     r"""True if ``path`` is ``root`` itself or nested anywhere beneath it (any depth).
 
@@ -478,7 +490,12 @@ def _abspath_beneath_or_equal(path: Path, root: Path) -> bool:
     normalized_root = os.path.normcase(os.path.normpath(_strip_extended_length_prefix(str(root))))
     if normalized_path == normalized_root:
         return True
-    return normalized_path.startswith(normalized_root + os.sep)
+    # The one exemption: everything on PATH lives under the root that holds the operating
+    # system, so that root is not treated as an untrusted container.
+    if normalized_root == os.path.normcase(_system_root()):
+        return False
+    # A drive or filesystem root already ends with its separator.
+    return normalized_path.startswith(normalized_root.rstrip(os.sep) + os.sep)
 
 
 def _canonicalize_exec_parent(executable_path: Path) -> Path | None:
@@ -652,6 +669,10 @@ def _search_path_without_cwd() -> str:
     return os.pathsep.join(filtered)
 
 
+def _is_network_share(path: Path) -> bool:
+    return _strip_extended_length_prefix(str(path)).startswith("\\\\")
+
+
 def shadow_executable_refusal(resolved_path: Path, root: Path) -> str | None:
     """Why the absolute ``resolved_path`` must not run against the untrusted ``root``, or None."""
     # #126 : a UNC spelling of
@@ -666,8 +687,7 @@ def shadow_executable_refusal(resolved_path: Path, root: Path) -> str | None:
     # comparison, and a legitimate local tool always resolves to a drive-letter path (C:\..., and
     # \\?\C:\... -> C:\... after the ext-length strip -- NOT a UNC prefix), so refuse any UNC
     # executable path outright. Fail closed, before the beneath-guard.
-    stripped_exec = _strip_extended_length_prefix(str(resolved_path))
-    if stripped_exec.startswith("\\\\"):
+    if _is_network_share(resolved_path):
         return (
             f"refusing a UNC/network-share executable path {resolved_path} "
             "(cannot be confined to the local repo root)."
@@ -716,28 +736,25 @@ def _same_directory(first: Path, second: Path) -> bool:
         return False
 
 
-@functools.lru_cache(maxsize=64)
-def _search_git(search: str, cwd: str | None, target: str | None) -> str:
-    """The first acceptable git on ``search``. A miss raises, so only hits are cached."""
-    repositories: set[Path] = set()
-    if target is not None:
-        repositories.add(Path(target))
-        tree = _worktree_root(Path(target))
-        if tree is not None:
-            repositories.add(tree)
-    if cwd is not None:
-        tree = _worktree_root(Path(cwd))
+def _spellings(path: str) -> list[Path]:
+    """``path`` as written and with links followed: either spelling can refuse a git."""
+    return [Path(path), Path(os.path.realpath(path))]
+
+
+def _search_git(search: str, cwd: str | None, target: str | None) -> tuple[str | None, str | None]:
+    """``(git, None)`` for the first acceptable git on ``search``, else ``(None, notice)``."""
+    targets = [] if target is None else _spellings(target)
+    repositories = set(targets)
+    repositories.update(tree for t in targets if (tree := _worktree_root(t)) is not None)
+    for spelling in [] if cwd is None else _spellings(cwd):
+        tree = _worktree_root(spelling)
         # An unrelated repository the caller happens to stand in is not distrusted.
-        if (
-            tree is not None
-            and target is not None
-            and _abspath_beneath_or_equal(Path(target), tree)
-        ):
-            repositories.add(tree)
+        if tree is not None and any(_abspath_beneath_or_equal(t, tree) for t in targets):
+            repositories.update(_spellings(str(tree)))
 
     # Windows: ``.exe`` only, which is all a bare name ever launched there.
     filename = "git.exe" if os.name == "nt" else "git"
-    ignored: str | None = None
+    notice: str | None = None
     for entry in search.split(os.pathsep):
         directory = Path(entry.strip().strip('"'))
         # A relative or empty entry is never used; it is looked at only to report it.
@@ -747,22 +764,28 @@ def _search_git(search: str, cwd: str | None, target: str | None) -> str:
         candidate = Path(os.path.abspath(directory / filename))
         if not (os.path.isfile(candidate) and os.access(candidate, os.X_OK)):
             continue
-        if any(shadow_executable_refusal(candidate, repository) for repository in repositories):
-            # A network-share git is refused too, but not for being in the repository.
-            if not _strip_extended_length_prefix(str(candidate)).startswith("\\\\"):
-                ignored = ignored or str(candidate)
+        # ``shadow_executable_refusal`` compares against the resolved repository only.
+        if any(
+            _abspath_beneath_or_equal(candidate, repository)
+            or shadow_executable_refusal(candidate, repository)
+            for repository in repositories
+        ):
+            reason = (
+                "on a network share" if _is_network_share(candidate) else "inside the repository"
+            )
+            notice = notice or f"ignored git at {candidate}: {reason}"
         elif not relative and not (cwd and _same_directory(candidate.parent, Path(cwd))):
-            return str(candidate)
-    raise LookupError(ignored)
+            return str(candidate), None
+    return None, notice
 
 
 def resolve_git(root: str | Path | None = None) -> tuple[str | None, str | None]:
-    """``(git, None)`` from PATH, or ``(None, ignored)`` when there is no git to run.
+    """``(git, None)`` from PATH, or ``(None, notice)`` when there is no git to run.
 
     A git inside ``root`` (default: the current directory) or its working tree is not used,
     nor is one in the current directory itself, or in the current directory's working tree
-    when that tree contains ``root``. ``ignored`` is the path of a git passed over for being
-    inside the repository, if any.
+    when that tree contains ``root``. ``notice`` says which git was passed over and why.
+    Looked up afresh on every call, so a new ``.git`` or a repointed link is seen.
     """
     try:
         cwd: str | None = _getcwd()
@@ -774,15 +797,7 @@ def resolve_git(root: str | Path | None = None) -> tuple[str | None, str | None]
         target = os.path.abspath(root)
     else:
         target = None
-    key = (os.environ.get("PATH", os.defpath), cwd, target)
-    try:
-        found = _search_git(*key)
-        if not os.path.isfile(found):
-            _search_git.cache_clear()
-            found = _search_git(*key)
-    except LookupError as miss:
-        return None, miss.args[0]
-    return found, None
+    return _search_git(os.environ.get("PATH", os.defpath), cwd, target)
 
 
 def _run_policy_command(name: str, command: str, cwd: Path, timeout: int) -> dict[str, object]:
