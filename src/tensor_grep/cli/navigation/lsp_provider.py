@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import math
 import re
 from collections.abc import Callable
 from typing import Any
@@ -200,9 +201,12 @@ def _configured_lsp_operation_budget_seconds() -> float:
     if raw_value is None:
         return _repo_map._DEFAULT_LSP_OPERATION_BUDGET_SECONDS
     try:
-        return max(float(raw_value), 0.0)
+        parsed = float(raw_value)
     except (TypeError, ValueError):
         return _repo_map._DEFAULT_LSP_OPERATION_BUDGET_SECONDS
+    if not math.isfinite(parsed):
+        return _repo_map._DEFAULT_LSP_OPERATION_BUDGET_SECONDS
+    return max(parsed, 0.0)
 
 
 def _wait_for_lsp_readiness(

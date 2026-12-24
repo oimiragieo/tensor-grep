@@ -7,11 +7,24 @@ teardown (graceful shutdown, tree kill, pipe close) fits inside the deadline too
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
+
+
+def non_negative_seconds(value: float, name: str) -> float:
+    if isinstance(value, bool) or not (math.isfinite(value) and value >= 0):
+        raise ValueError(f"{name} must be a finite non-negative number, got {value!r}")
+    return float(value)
+
+
+def positive_int(value: int, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    return value
 
 
 class ProbeBudget:
@@ -22,6 +35,7 @@ class ProbeBudget:
         self.cleanup_seconds: float | None = None
         self._probe_deadline: float | None = None
         if deadline_monotonic is not None:
+            non_negative_seconds(deadline_monotonic, "deadline_monotonic")
             total = max(deadline_monotonic - time.monotonic(), 0.0)
             self.cleanup_seconds = min(max_cleanup, 0.1 * total)
             self._probe_deadline = deadline_monotonic - self.cleanup_seconds
