@@ -219,7 +219,8 @@ A failed read is not a change. In a source checkout, though, an unreadable `pypr
 back to the installed package's version, so the daemon retires if that differs from its own.
 
 Daemons from releases before this behavior do not retire on an update. The new version does not
-talk to them, and they end at their idle limit (15 minutes) or maximum uptime.
+use them for answers, and they end at their idle limit (15 minutes) or maximum uptime;
+`tg session daemon stop` still stops one that `daemon.json` names.
 
 ---
 
