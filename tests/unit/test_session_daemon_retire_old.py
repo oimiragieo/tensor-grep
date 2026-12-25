@@ -38,8 +38,9 @@ class _Ticks(threading.Event):
     def passes(self, n: int) -> bool:
         """True once ``n`` whole passes ran after this call; False if the monitor gave up."""
         with self._changed:
+            # 60 s: the first pass imports modules, slow on a loaded box.
             target = self._count + n + 1
-            return self._changed.wait_for(lambda: self._count >= target, timeout=60)  # generous: the first pass imports on a loaded box
+            return self._changed.wait_for(lambda: self._count >= target, timeout=60)
 
 
 @contextmanager
