@@ -858,6 +858,14 @@ def run(
         "--files-with-matches",
         help="Print only paths with at least one AST match.",
     ),
+    policy: str | None = typer.Option(
+        None,
+        "--policy",
+        help=(
+            "Apply under this policy file (lint, test and rollback rules). Needs --apply or "
+            "--interactive; the file must lie inside the searched path, under the current directory."
+        ),
+    ),
 ) -> None:
     from tensor_grep.cli.ast_workflows import lone_path_error
     from tensor_grep.cli.ast_workflows import run_command as execute_run
@@ -913,6 +921,7 @@ def run(
         interactive=interactive,
         filter_regex=filter_regex,
         files_with_matches=files_with_matches,
+        policy=policy,
         selector=selector,
         strictness=strictness,
         stdin=stdin,
