@@ -137,7 +137,7 @@ fn execute_python_passthrough_command_inner(
     args: Vec<String>,
     stdin_bytes: Option<Vec<u8>>,
 ) -> Result<i32, SidecarError> {
-    let python = resolve_python_command(command, &args)?;
+    let python = resolve_python_command(&args)?;
     // audit H5: decide the exemption BEFORE `args` is moved into the child's argv builder
     // below -- see is_long_running_passthrough_command's doc comment for the exact,
     // explicit, auditable exemption list (mcp / session serve / lsp server mode).
@@ -345,7 +345,7 @@ pub fn execute_python_passthrough_command_captured(
     command: &str,
     args: Vec<String>,
 ) -> Result<PythonPassthroughResult, SidecarError> {
-    let python = resolve_python_command(command, &args)?;
+    let python = resolve_python_command(&args)?;
     let passthrough_timeout = resolve_help_probe_timeout();
 
     let mut child = command_for_executable(&python);
@@ -448,7 +448,7 @@ pub fn invoke_sidecar(request: SidecarRequest) -> Result<SidecarCommandResult, S
             .and_then(|payload| payload.get("path")?.as_str())
             .map(str::to_string),
     );
-    let python = resolve_python_command(&request.command, &searched)?;
+    let python = resolve_python_command(&searched)?;
     let launch_target = resolve_sidecar_target();
     let sidecar_timeout = resolve_sidecar_timeout();
     let request_bytes = serde_json::to_vec(&request).map_err(|err| SidecarError {
@@ -757,7 +757,7 @@ fn merge_stderr(process_stderr: &str, response_stderr: &str) -> String {
     }
 }
 
-fn resolve_python_command(command: &str, args: &[String]) -> Result<OsString, SidecarError> {
+fn resolve_python_command(args: &[String]) -> Result<OsString, SidecarError> {
     if let Some(runtime) = managed_runtime() {
         return Ok(runtime.python.as_os_str().to_os_string());
     }
@@ -766,7 +766,7 @@ fn resolve_python_command(command: &str, args: &[String]) -> Result<OsString, Si
         .ok()
         .filter(|value| !value.is_empty() && Path::new(value).parent() == Some(Path::new("")));
     if let Some(name) = bare {
-        match python_on_path(&name, command, args) {
+        match python_on_path(&name, args) {
             Ok(found) => return Ok(found.into_os_string()),
             Err(notice) => eprintln!(
                 "warning: {}",
@@ -783,7 +783,7 @@ fn resolve_python_command(command: &str, args: &[String]) -> Result<OsString, Si
     if let Some(installed) = resolve_python_command_for_context(current_exe.as_deref(), &homes) {
         return Ok(installed);
     }
-    python_on_path("python", command, args)
+    python_on_path("python", args)
         .map(PathBuf::into_os_string)
         .map_err(|notice| {
             let mut error = map_python_spawn_error(

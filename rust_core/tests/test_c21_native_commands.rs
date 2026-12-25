@@ -274,6 +274,64 @@ fn a_script_named_python_does_not_shadow_python_exe() {
     assert!(seen.contains("python PYTHONPATH="), "{seen}");
 }
 
+/// `tg <args>` from outside the repository: a `python` on `PATH` inside the repository must not
+/// start, and one installed elsewhere must.
+fn repository_named_by(f: &Fixture, args: &[&str]) {
+    let tg = f.install(&f.dir.path().join("app"));
+    let elsewhere = f.dir.path().join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    let run = |path: PathBuf| {
+        let output = f
+            .command(&tg, &elsewhere, &[path])
+            .args(args)
+            .output()
+            .expect("tg must run");
+        f.ran() + &String::from_utf8_lossy(&output.stderr)
+    };
+    let tools = f.repo.join("tools");
+    f.plant(&tools, "python");
+    let seen = run(tools);
+    assert!(!seen.contains("python PYTHONPATH="), "{args:?}: {seen}");
+
+    // Positive control.
+    let installed = f.dir.path().join("installed");
+    f.plant(&installed, "python");
+    let seen = run(installed);
+    assert!(seen.contains("python PYTHONPATH="), "{args:?}: {seen}");
+}
+
+#[test]
+fn a_repository_named_after_the_end_of_options_counts_as_searched() {
+    let f = Fixture::new();
+    let repo = f.repo.to_str().unwrap().to_string();
+    repository_named_by(&f, &["search", "--no-hidden", "--", "-e", &repo]);
+}
+
+#[test]
+fn a_file_attached_to_a_short_option_counts_as_searched() {
+    let f = Fixture::new();
+    let config = f.repo.join("sgconfig.yml");
+    fs::write(&config, "ruleDirs: []\n").unwrap();
+    let attached = format!("-c{}", config.display());
+    repository_named_by(&f, &["scan", &attached]);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_repository_spelled_with_the_extended_prefix_counts_as_searched() {
+    let f = Fixture::new();
+    let repo = format!(r"\\?\{}", f.repo.display());
+    repository_named_by(&f, &["defs", &repo, "Name"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_repository_spelled_with_two_slashes_counts_as_searched() {
+    let f = Fixture::new();
+    let repo = format!("/{}", f.repo.display());
+    repository_named_by(&f, &["defs", &repo, "Name"]);
+}
+
 #[test]
 fn the_managed_and_developer_layouts_still_find_their_python() {
     let f = Fixture::new();

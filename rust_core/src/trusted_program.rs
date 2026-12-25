@@ -168,7 +168,7 @@ fn share_reason(resolved: &Path) -> Option<&'static str> {
 }
 
 /// Why a Windows path as given cannot be confined to a local directory, in Python's words.
-fn unconfinable(path: &Path) -> Option<&'static str> {
+pub(crate) fn unconfinable(path: &Path) -> Option<&'static str> {
     let given = plain(path).to_string_lossy().replace('/', r"\");
     if given.starts_with(r"\\?\") || given.starts_with(r"\\.\") {
         Some("a device path")
