@@ -673,7 +673,14 @@ def test_lifecycle_monitor_keeps_running_when_both_limits_disabled(
     # policy reversal above does not apply here. This test is the living proof that
     # tokenless CONSTRUCTION stays legal -- only tokenless AUTHORIZATION is forbidden.
     server = session_daemon._ThreadedSessionDaemon(tmp_path.resolve(), ("127.0.0.1", 0))
-    stop_event = threading.Event()
+    entered = threading.Event()
+
+    class _Stop(threading.Event):
+        def wait(self, timeout: float | None = None) -> bool:
+            entered.set()
+            return super().wait(timeout)
+
+    stop_event = _Stop()
     try:
         # Both limits disabled: the monitor still watches for a tg update, until told to stop.
         monitor = threading.Thread(
@@ -682,8 +689,7 @@ def test_lifecycle_monitor_keeps_running_when_both_limits_disabled(
             daemon=True,
         )
         monitor.start()
-        monitor.join(timeout=0.3)
-        assert monitor.is_alive()
+        assert entered.wait(timeout=30), "the monitor returned without entering its loop"
         stop_event.set()
         monitor.join(timeout=30)
         assert not monitor.is_alive()

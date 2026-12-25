@@ -60,7 +60,7 @@ class _ThreadedSessionDaemon(_HandlerAdmissionThreads, socketserver.TCPServer):
         # (run_session_daemon_server -> secrets.token_urlsafe(32)); a tokenless daemon
         # is a misconfiguration and must refuse everything, never accept everything.
         # Tokenless CONSTRUCTION stays legal (see
-        # test_lifecycle_monitor_returns_when_both_limits_disabled) -- only tokenless
+        # test_lifecycle_monitor_keeps_running_when_both_limits_disabled) -- only tokenless
         # AUTHORIZATION is forbidden. Hold this invariant in this one place only; the
         # constructor deliberately does not also raise on an empty token.
         if not self.token or not isinstance(request, dict):
@@ -487,8 +487,6 @@ def run_session_daemon_server(path: str = ".") -> None:
         # so a daemon restart never clobbers the day-bucket counts a prior run already persisted.
         server.demand_metrics.load(session_daemon._read_demand_metrics_days(root))
         host, port = cast(tuple[str, int], server.server_address)
-        # Read before we overwrite it: the spawner leaves another version's record for us.
-        previous = session_daemon._read_daemon_metadata(root)
         session_daemon._write_daemon_metadata(
             root,
             {
@@ -515,12 +513,6 @@ def run_session_daemon_server(path: str = ".") -> None:
             daemon=True,
         )
         lifecycle_thread.start()
-        if previous is not None:
-            # Off the startup path: stopping can take seconds. Only a daemon that proves it
-            # serves this root, at another version, is touched.
-            threading.Thread(
-                target=session_daemon._stop_rejected_daemon, args=(root, previous), daemon=True
-            ).start()
         try:
             server.serve_forever(poll_interval=0.1)
         finally:

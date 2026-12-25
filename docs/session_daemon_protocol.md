@@ -215,11 +215,11 @@ disabled:
 - pip/uv installation: the installed package metadata, read fresh.
 - Source checkout: the version in `pyproject.toml`.
 
-A version that cannot be read is not a change.
+A failed read is not a change. In a source checkout, though, an unreadable `pyproject.toml` falls
+back to the installed package's version, so the daemon retires if that differs from its own.
 
-When a daemon starts and `daemon.json` records another version, it stops that daemon after
-publishing its own record, only once the old one proves it serves this root. Callers do not wait
-for this. An old daemon that cannot be stopped is left to its idle or uptime limit.
+Daemons from releases before this behavior do not retire on an update. The new version does not
+talk to them, and they end at their idle limit (15 minutes) or maximum uptime.
 
 ---
 
