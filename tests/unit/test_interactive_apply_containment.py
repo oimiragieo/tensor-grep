@@ -27,7 +27,7 @@ print(json.dumps({"total_edits": 1, "edits": []}))
 """
 
 _HINT = "failed files may already have been modified; check them before retrying"
-_APPLY_HINT = "Files may already have been modified; check them and run tg_rewrite_plan again"
+_APPLY_HINT = "Files may already have been modified; check them and run tg_rewrite("
 
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="Windows has a Job Object")
 
