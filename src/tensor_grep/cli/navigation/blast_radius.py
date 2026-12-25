@@ -251,38 +251,17 @@ def build_symbol_blast_radius_from_map(
         _profiling_collector=_profiling_collector,
     )
     definition_files = [str(current["file"]) for current in definitions]
-    if _repo_map.os.environ.get("TG_BLAST_SYMBOL_PRUNE") == "1":
-        reverse_importers = _repo_map.prune_symbol_unreachable_importers(
-            symbol,
-            definition_files,
-            reverse_importers,
-            all_files,
-            imports_by_file=imports_by_file,
-            deadline_monotonic=deadline_monotonic,
-            deadline_hit=reverse_import_graph_deadline_hit_blast,
-        )
-    reachable_files = (
-        set(definition_files)
-        | set(reverse_importers)
-        | {imp for imps in reverse_importers.values() for imp in imps}
+    dependency_distances = _repo_map._reverse_import_distances(
+        definition_files,
+        all_files,
+        imports_by_file,
+        repo_root=_repo_map._repo_map_root_dir(repo_map),
+        uncertain_candidates=blast_uncertain,
+        candidate_statuses=blast_candidate_statuses,
+        deadline_monotonic=deadline_monotonic,
+        deadline_hit=reverse_import_graph_deadline_hit_blast,
+        _profiling_collector=_profiling_collector,
     )
-    dependency_distances = {
-        path: dist
-        for path, dist in _repo_map._reverse_import_distances(
-            definition_files,
-            all_files,
-            imports_by_file,
-            repo_root=_repo_map._repo_map_root_dir(repo_map),
-            uncertain_candidates=blast_uncertain,
-            candidate_statuses=blast_candidate_statuses,
-            deadline_monotonic=deadline_monotonic,
-            deadline_hit=reverse_import_graph_deadline_hit_blast,
-            _profiling_collector=_profiling_collector,
-        ).items()
-        if _repo_map.os.environ.get("TG_BLAST_SYMBOL_PRUNE") != "1" or path in reachable_files
-    }
-    if _repo_map.os.environ.get("TG_BLAST_SYMBOL_PRUNE") == "1":
-        blast_uncertain = {k: v for k, v in blast_uncertain.items() if k in reachable_files}
     for target, importers in reverse_importers.items():
         reverse_importers[target] = {
             importer

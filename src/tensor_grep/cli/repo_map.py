@@ -471,9 +471,6 @@ from tensor_grep.cli.repo_map_regex_fallback import (
     _regex_symbol_sources as _regex_symbol_sources,
 )
 from tensor_grep.cli.repo_map_test_paths import _is_test_file as _is_test_file
-from tensor_grep.cli.symbol_blast_pruner import (
-    prune_symbol_unreachable_importers as prune_symbol_unreachable_importers,
-)
 from tensor_grep.cli.symbols_cache import (
     SymbolGeneration as SymbolGeneration,
 )
