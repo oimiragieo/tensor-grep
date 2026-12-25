@@ -76,7 +76,7 @@ use tensor_grep_rs::search_error::{
     self, exit_json_search_runtime_error_if_needed, exit_structured_search_error_if_needed,
     handle_search_runtime_error, refuse_structured_pcre2,
 };
-use tensor_grep_rs::trusted_program::resolve_validation_program;
+use tensor_grep_rs::trusted_program::{batch_argument_refusal, resolve_validation_program};
 
 // Root identity also appears in positional help generated from this binary.
 use crate::cli_app::*;
@@ -1119,6 +1119,12 @@ pub(crate) fn run_validation_command(
         Ok(program) => program,
         Err(reason) => return refuse(reason),
     };
+    let inserted = file_path.filter(|_| validation_command_uses_file_placeholder(template));
+    if let Some(reason) =
+        inserted.and_then(|path| batch_argument_refusal(&program, path, working_dir))
+    {
+        return refuse(reason);
+    }
 
     #[cfg(not(any(windows, unix)))]
     {

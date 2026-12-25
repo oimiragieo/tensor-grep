@@ -124,6 +124,42 @@ pub fn resolve_validation_program(program: &str, working_dir: &Path) -> Result<P
     })
 }
 
+/// Why a path that `tg` inserts must not reach `program`, as Python's policy commands decide it:
+/// on Windows a batch file, or `cmd.exe`, reads its arguments again as command text. A batch file
+/// gets them escaped, so there only the part below `working_dir` is held to the rule.
+pub fn batch_argument_refusal(
+    program: &Path,
+    inserted: &str,
+    working_dir: &Path,
+) -> Option<String> {
+    if !cfg!(windows) {
+        return None;
+    }
+    // The name as given and the one it leads to: either may be what makes it a batch file.
+    let names: Vec<String> = [Some(program.to_path_buf()), program.canonicalize().ok()]
+        .iter()
+        .flatten()
+        .filter_map(|path| path.file_name())
+        .map(|name| name.to_string_lossy().to_lowercase())
+        .map(|name| name.trim_end_matches(['.', ' ']).to_string())
+        .collect();
+    let cmd_exe = names.iter().any(|name| name == "cmd" || name == "cmd.exe");
+    let batch = |name: &String| name.ends_with(".cmd") || name.ends_with(".bat");
+    if !cmd_exe && !names.iter().any(batch) {
+        return None;
+    }
+    let root = std::path::absolute(working_dir).ok().filter(|_| !cmd_exe);
+    let below = root.and_then(|root| Path::new(inserted).strip_prefix(&root).ok()?.to_str());
+    let special = ['&', '|', '<', '>', '^', '%', '!', '"', '\r', '\n'];
+    below.unwrap_or(inserted).contains(special).then(|| {
+        format!(
+            "{} runs through cmd.exe, which would read part of the edited file name '{inserted}' \
+             as a command; rename it or use a program that is not a batch file",
+            program.display()
+        )
+    })
+}
+
 fn is_executable(path: &Path) -> bool {
     #[cfg(unix)]
     {
