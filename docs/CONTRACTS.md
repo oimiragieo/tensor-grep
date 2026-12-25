@@ -488,7 +488,9 @@ checkout's `src` to `PYTHONPATH`. For `python`, every argument that exists count
 search pattern included, so a pattern such as `/usr/bin/env` can make `tg` ignore the `python` in
 that folder (it names what it ignored). On Windows, arguments that name a network or device path
 are not looked at, so they do not count as searched. `--lint-cmd` and `--test-cmd` typed on the command line run a
-typed path as it is; a bare name comes from the activated environment, else from PATH under the
+typed path as it is (on Windows, a file name holding any of `&|<>^%!"` is not inserted into a
+`.cmd`, `.bat` or `cmd.exe` command, where for `.cmd` and `.bat` only the part of the path below
+the working folder counts); a bare name comes from the activated environment, else from PATH under the
 rule above.
 Activating an environment means trusting its programs: for `python` and for bare lint and test
 names, the scripts folder of `VIRTUAL_ENV` is accepted even inside the repository. A `.venv` that is

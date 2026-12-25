@@ -674,7 +674,7 @@ pub(crate) fn emit_validation_status(summary: &ValidationSummary) {
                 result
                     .exit_code
                     .map(|code| format!(" (exit code {code})"))
-                    .unwrap_or_else(|| " (no exit code)".to_string())
+                    .unwrap_or_else(|| format!(" (no exit code): {}", result.stderr.trim()))
             );
         }
     }

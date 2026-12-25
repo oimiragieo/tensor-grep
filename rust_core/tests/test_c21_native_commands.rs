@@ -447,6 +447,132 @@ fn a_project_environment_is_trusted_only_when_activated() {
     assert!(seen.contains(RAN), "{seen}");
 }
 
+/// Rewrite the file `name` with `--lint-cmd command`, with `tools` and System32 on `PATH`.
+#[cfg(windows)]
+fn lint_apply(f: &Fixture, tools: &[PathBuf], command: &str, name: &str) -> String {
+    let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+    let path: Vec<PathBuf> = tools.iter().cloned().chain([system]).collect();
+    fs::write(f.repo.join(name), "old(1)\n").unwrap();
+    let output = f
+        .command(Path::new(env!("CARGO_BIN_EXE_tg")), &f.repo, &path)
+        .args([
+            "run",
+            "--lang",
+            "python",
+            "--rewrite",
+            "new($A)",
+            "--apply",
+            "--json",
+        ])
+        .args(["--lint-cmd", command, "old($A)", name])
+        .output()
+        .expect("tg must run");
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[cfg(windows)]
+#[test]
+fn a_batch_file_named_as_the_program_follows_the_same_rule() {
+    let f = Fixture::new();
+    let tools = f.dir.path().join("tools");
+    fs::create_dir(&tools).unwrap();
+    for script in ["lint.cmd", "lint.bat"] {
+        fs::write(tools.join(script), "@echo off\r\necho got %*\r\n").unwrap();
+    }
+    for script in ["lint.cmd", "lint.bat"] {
+        let command = format!("{script} {{file}}");
+        let lint = |name: &str| lint_apply(&f, std::slice::from_ref(&tools), &command, name);
+        for name in ["a&ver&.py", "a%OS%.py", "a!b.py"] {
+            let seen = lint(name);
+            assert!(
+                seen.contains("runs through cmd.exe"),
+                "{script} {name}: {seen}"
+            );
+            assert!(
+                seen.contains(&format!("{name}'")),
+                "{script} {name}: {seen}"
+            );
+            assert!(!seen.contains("got "), "{script} {name}: {seen}");
+        }
+        let seen = lint("two words.py");
+        assert!(
+            seen.contains("got ") && seen.contains("two words.py"),
+            "{script}: {seen}"
+        );
+        assert!(!seen.contains("runs through cmd.exe"), "{script}: {seen}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_file_name_a_batch_command_cannot_take_is_refused() {
+    let f = Fixture::new();
+    let lint = |name: &str| lint_apply(&f, &[], "cmd /c echo got {file}", name);
+
+    let seen = lint("a&ver&.py");
+    assert!(!seen.contains("Microsoft Windows"), "{seen}");
+    assert!(seen.contains("runs through cmd.exe"), "{seen}");
+    assert!(seen.contains("a&ver&.py'"), "{seen}");
+
+    // Names with spaces keep working.
+    let seen = lint("two words.py");
+    assert!(
+        seen.contains("got ") && seen.contains("two words.py"),
+        "{seen}"
+    );
+    assert!(!seen.contains("runs through cmd.exe"), "{seen}");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_checkout_below_a_folder_with_an_ampersand_keeps_its_batch_linter() {
+    let mut f = Fixture::new();
+    f.repo = f.dir.path().join("R&D").join("checkout");
+    fs::create_dir_all(f.repo.join(".git")).unwrap();
+    let tools = [f.dir.path().join("tools")];
+    fs::create_dir(&tools[0]).unwrap();
+    fs::write(tools[0].join("lint.cmd"), "@echo off\r\necho got %*\r\n").unwrap();
+    let seen = lint_apply(&f, &tools, "lint.cmd {file}", "x.py");
+    assert!(seen.contains("got "), "{seen}");
+    assert!(!seen.contains("runs through cmd.exe"), "{seen}");
+
+    // Below the checkout the rule still holds, and `cmd /c` gets the whole path as it is.
+    let seen = lint_apply(&f, &tools, "lint.cmd {file}", "a&b.py");
+    assert!(seen.contains("runs through cmd.exe"), "{seen}");
+    let seen = lint_apply(&f, &[], "cmd /c echo got {file}", "x.py");
+    assert!(seen.contains("runs through cmd.exe"), "{seen}");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_link_named_as_a_batch_file_follows_the_same_rule() {
+    let f = Fixture::new();
+    let tools = [f.dir.path().join("tools")];
+    fs::create_dir(&tools[0]).unwrap();
+    let real = tools[0].join("real.txt");
+    fs::write(&real, "@echo off\r\necho got %*\r\n").unwrap();
+    std::os::windows::fs::symlink_file(&real, tools[0].join("link.cmd")).unwrap();
+    let seen = lint_apply(&f, &tools, "link.cmd {file}", "a&b.py");
+    assert!(seen.contains("runs through cmd.exe"), "{seen}");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_refusal_gives_its_reason_without_json() {
+    let f = Fixture::new();
+    let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+    fs::write(f.repo.join("a&b.py"), "old(1)\n").unwrap();
+    let output = f
+        .command(Path::new(env!("CARGO_BIN_EXE_tg")), &f.repo, &[system])
+        .args(["run", "--lang", "python", "--rewrite", "new($A)", "--apply"])
+        .args(["--lint-cmd", "cmd /c echo got {file}", "old($A)", "a&b.py"])
+        .output()
+        .expect("tg must run");
+    let seen = String::from_utf8_lossy(&output.stderr);
+    assert!(seen.contains("(no exit code): "), "{output:?}");
+    assert!(seen.contains("runs through cmd.exe"), "{output:?}");
+}
+
 /// Commands in a policy file are run by Python under its own rule, never by native `tg`.
 #[test]
 fn native_tg_never_runs_a_command_from_a_policy_file() {
