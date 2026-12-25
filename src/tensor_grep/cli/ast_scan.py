@@ -666,7 +666,10 @@ def _apply_ruleset_baseline(
             suppressions_summary["inline_suppressed_occurrences"] = inline_suppressed_occurrences
         payload["suppressions"] = suppressions_summary
     if write_suppressions_path is not None:
-        if not isinstance(suppression_justification, str) or not suppression_justification.strip():
+        # mcp>=2.4 hands a client's "null", meant as "no value", to the tool as that text.
+        if not isinstance(suppression_justification, str) or (
+            suppression_justification.strip() in ("", "null")
+        ):
             raise ValueError("--write-suppressions requires a non-empty --justification value.")
         write_path = Path(write_suppressions_path).expanduser()
         suppressions_payload = {
