@@ -28,6 +28,12 @@ def resolve_executable_path(binary_name: str) -> str | None:
                     resolved = Path(candidate).resolve()
                 except (OSError, RuntimeError):
                     continue
+                # Asked for an .exe: a link to a batch file is not one, so keep looking.
+                if binary_name.lower().endswith(".exe") and resolved.suffix.lower() in {
+                    ".cmd",
+                    ".bat",
+                }:
+                    continue
                 if resolved != cwd and cwd not in resolved.parents:
                     return str(resolved)
     return None
