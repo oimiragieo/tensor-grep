@@ -667,3 +667,25 @@ def test_module_files_are_read_once_across_bindings(
         repo_map._rust_module_candidates(root / "src" / "a.rs", "b::c", root)
     modules = [name for name in reads if name.endswith(".rs")]
     assert len(modules) == len(set(modules)), reads
+
+
+@pytest.mark.parametrize("search", ["build_symbol_callers", "build_symbol_refs"])
+def test_one_search_lists_a_target_directory_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, search: str
+) -> None:
+    source = "mod common;\nuse common::create;\nfn t() { create(); }\n"
+    files = {"Cargo.toml": "", "src/lib.rs": "", "tests/common/mod.rs": "pub fn create() {}\n"}
+    root = _crate(tmp_path, {**files, **{f"tests/t{n}.rs": source for n in range(6)}})
+    listings: list[Path] = []
+    real_glob = Path.glob
+
+    def counting_glob(self: Path, pattern: str) -> Any:
+        if self == root / "tests" and pattern == "*.rs":
+            listings.append(self)
+        return real_glob(self, pattern)
+
+    monkeypatch.setattr(Path, "glob", counting_glob)
+    # Once per search and again for the next one: nothing outlives a search.
+    for searches in (1, 2):
+        getattr(repo_map, search)("create", root)
+        assert len(listings) == searches
