@@ -421,3 +421,18 @@ def test_a_client_is_usable_again_once_the_lock_that_blocked_teardown_is_free(
     client.start()
     assert not client.unusable
     assert client.request("workspace/symbol", {"query": "x"}) == []
+
+
+def test_a_server_that_is_busy_on_every_launch_still_receives_a_late_write(
+    stub: Callable[..., ExternalLSPClient],
+) -> None:
+    client = stub("busy:30", request_timeout_seconds=300.0)
+    client.start()  # indexing begins now, outside the operation budget
+
+    def operation() -> None:
+        time.sleep(18.0)  # most of the budget is gone and the server is still indexing
+        client.ensure_document(uri=_URI, text=_BIG, language_id="python")
+
+    lsp_provider._run_lsp_with_operation_budget(client, time.monotonic() + 24.0, operation)
+    assert client.current_session().writer.dead is False
+    assert client.request("workspace/symbol", {"query": "x"}) == []
