@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pytest
 
+from tensor_grep.io import trusted_paths
+
 
 def _policy_command(*args: object) -> str:
     argv = [str(arg) for arg in args]
@@ -439,7 +441,7 @@ def test_run_policy_command_rejects_8dot3_alias_shadow_inside_repo(
         lambda cmd, path=None: short_alias if cmd == "pytest" else None,
     )
     monkeypatch.setattr(
-        apply_policy,
+        trusted_paths,
         "_canonicalize_exec_parent",
         lambda executable_path: shadow.resolve(),
     )
@@ -475,7 +477,7 @@ def test_run_policy_command_denies_when_exec_parent_canonicalization_fails(
         "which",
         lambda cmd, path=None: str(real_tool) if cmd == "ruff" else None,
     )
-    monkeypatch.setattr(apply_policy, "_canonicalize_exec_parent", lambda executable_path: None)
+    monkeypatch.setattr(trusted_paths, "_canonicalize_exec_parent", lambda executable_path: None)
     spawn_calls: list[list[str]] = []
     monkeypatch.setattr(
         apply_policy.subprocess,
