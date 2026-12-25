@@ -5,6 +5,7 @@ real argv builder, containment spawn and timeout run on every platform.
 """
 
 import json
+import subprocess
 import sys
 import types
 from pathlib import Path
@@ -20,8 +21,8 @@ from pathlib import Path
 if "--apply" in sys.argv:
     Path(sys.argv[-1]).write_bytes(b"return 2\\n")
 """
-_SLEEPS = "time.sleep(30)"
-_HINT = "Files may already have been modified; check them and run tg_rewrite_plan again before applying."
+_SLEEPS = "time.sleep(60)"
+_HINT = 'Files may already have been modified; check them and run tg_rewrite(action="plan") again before applying.'
 
 
 @pytest.fixture
@@ -56,7 +57,7 @@ def _apply(target: Path, **kwargs: object) -> dict:
 
 def test_timed_out_apply_is_not_retryable(target: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _stub(target, _SLEEPS)
-    monkeypatch.setenv("TG_MCP_REWRITE_TIMEOUT_SECONDS", "3")
+    monkeypatch.setenv("TG_MCP_REWRITE_TIMEOUT_SECONDS", "15")
 
     error = _apply(target)
 
@@ -93,7 +94,7 @@ def test_apply_without_a_usable_result_is_not_retryable(target: Path, behaviour:
 
 def test_timed_out_plan_stays_retryable(target: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _stub(target, _SLEEPS)
-    monkeypatch.setenv("TG_MCP_REWRITE_TIMEOUT_SECONDS", "3")
+    monkeypatch.setenv("TG_MCP_REWRITE_TIMEOUT_SECONDS", "15")
 
     payload, _exit_code = mcp_server.execute_rewrite_plan_json(
         pattern="return 1", replacement="return 2", lang="python", path=str(target)
@@ -236,3 +237,44 @@ def test_internal_error_after_a_write_is_not_retryable(
     assert error["code"] == "internal_error"
     assert error["retryable"] is False
     assert error["message"].endswith(_HINT)
+
+
+@pytest.mark.parametrize("field", ["pattern", "replacement"])
+def test_plan_whose_text_is_the_apply_flag_is_still_a_plan(
+    target: Path, monkeypatch: pytest.MonkeyPatch, field: str
+) -> None:
+    full_tree: list[object] = []
+
+    def run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        full_tree.append(kwargs["require_full_tree"])
+        return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+    monkeypatch.setattr(process_containment, "run_contained_command", run)
+    request = {"pattern": "return 1", "replacement": "return 2", field: "--apply"}
+
+    payload, _exit_code = mcp_server.execute_rewrite_plan_json(
+        lang="python", path=str(target), **request
+    )
+    error = json.loads(payload)["error"]
+
+    assert full_tree == [False]
+    assert "retryable" not in error
+    assert "modified" not in error["message"]
+
+
+@pytest.mark.parametrize("utf16_file", ["policy.json", "baseline.json"])
+def test_policy_file_that_is_not_utf8_is_refused_before_the_apply(
+    target: Path, utf16_file: str
+) -> None:
+    _stub(target, "pass")
+    policy = json.dumps({"ruleset_scan": {"baseline": "baseline.json"}})
+    for name, text in {"policy.json": policy, "baseline.json": "{}"}.items():
+        encoding = "utf-16" if name == utf16_file else "utf-8"
+        (target.parent / name).write_text(text, encoding=encoding)
+
+    error = _apply(target, policy="policy.json")
+
+    assert error["code"] == "invalid_policy"
+    assert utf16_file in error["message"]
+    assert "modified" not in error["message"]
+    assert target.read_bytes() == b"return 1\n"

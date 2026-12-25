@@ -188,7 +188,10 @@ def _rewrite_error(message: str, *, code: str, retryable: bool | None = None) ->
     )
 
 
-_APPLY_STARTED_HINT = "Files may already have been modified; check them and run tg_rewrite_plan again before applying."
+_APPLY_STARTED_HINT = (
+    'Files may already have been modified; check them and run tg_rewrite(action="plan") '
+    "again before applying."
+)
 
 
 def _started_apply_error(message: str, *, code: str) -> str:
@@ -591,6 +594,7 @@ def _run_rewrite_subprocess(
     write_authorization: WriteAuthorization | None = None,
     primary_authorization: dict[str, Any] | None = None,
     trusted_local_apply: bool = False,
+    applying: bool | None = None,
 ) -> subprocess.CompletedProcess[str]:
     import sys
 
@@ -629,7 +633,11 @@ def _run_rewrite_subprocess(
             # Full tree: no descendant may write after we give up. A trusted local apply without
             # validation commands runs only tg's own steps, like native `tg run --apply`.
             require_full_tree=not trusted_local_apply
-            and (write_authorization is not None or "--apply" in command or "--index" in command),
+            and (
+                write_authorization is not None
+                or ("--apply" in command if applying is None else applying)
+                or "--index" in command
+            ),
             decode_output=False,
         )
     except (subprocess.TimeoutExpired, RuntimeError) as exc:  # both mean the child had started
@@ -660,8 +668,8 @@ def _execute_rewrite_json_command(
     primary_authorization: dict[str, Any] | None = None,
     *,
     trusted_local_apply: bool = False,
+    applying: bool = False,
 ) -> str:
-    applying = "--apply" in command
 
     def unusable(message: str) -> str:
         if applying:
@@ -674,6 +682,7 @@ def _execute_rewrite_json_command(
             write_authorization=write_authorization,
             primary_authorization=primary_authorization,
             trusted_local_apply=trusted_local_apply,
+            applying=applying,
         )
     except FileNotFoundError as exc:
         _log_tool_exception("rewrite_subprocess", exc)
@@ -684,7 +693,7 @@ def _execute_rewrite_json_command(
         _log_tool_exception("rewrite_subprocess", exc)
         return _rewrite_error(
             "Rewrite command not started: durable process-tree containment is unavailable on "
-            "this platform, so retrying cannot succeed.",
+            "this platform, so retrying cannot succeed; the native `tg run --apply` works here.",
             code="execution_failed",
             retryable=False,
         )
@@ -1155,6 +1164,7 @@ def execute_rewrite_apply_json(
         except ValueError as exc:
             _log_tool_exception("execute_rewrite_apply_json", exc)
             return _rewrite_error("Invalid policy path", code="invalid_input"), 1
+        undecoded = confined_policy
         try:
             policy_payload = _decode_json_object(policy_bytes.decode("utf-8"))
             baseline_input: tuple[Path, dict[str, object]] | None = None
@@ -1180,6 +1190,7 @@ def execute_rewrite_apply_json(
                                 }
                             ],
                         ) from exc
+                    undecoded = baseline_path
                     baseline_input = (
                         baseline_path,
                         _decode_json_object(baseline_bytes.decode("utf-8")),
@@ -1194,6 +1205,10 @@ def execute_rewrite_apply_json(
             )
         except PathConfinementError as exc:
             return _rewrite_error(str(exc), code="invalid_input"), 1
+        except UnicodeDecodeError as exc:  # PowerShell can save UTF-16
+            _log_tool_exception("load_apply_policy", exc)
+            message = f"Policy validation failed: {undecoded.name} is not valid UTF-8."
+            return _rewrite_error(message, code="invalid_policy"), 1
         except PolicyCommandsNotAllowedError as exc:
             # Audit HIGH (RCE): a policy file that carries lint_cmd/test_cmd is refused
             # on the gate-off surface with the same code as the direct-param rejection,
@@ -1339,6 +1354,7 @@ def execute_rewrite_apply_json(
             command,
             write_authorization=manifest_auth,
             primary_authorization=primary_authorization,
+            applying=True,
             trusted_local_apply=(
                 trusted_local_cli
                 and primary_authorization is None
