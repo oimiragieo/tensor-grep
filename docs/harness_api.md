@@ -515,6 +515,9 @@ Each `edit_plan_seed.suggested_edits[]` object uses:
 | `edit_kind` | `string` | Stable label such as `caller-update` or `dependency-update`. |
 | `rationale` | `string` | Deterministic one-line explanation for the recommendation. |
 | `confidence` | `number` | Confidence score in the recommended edit target. |
+| `resolution_confidence` | `number` | Present only when the caller behind the edit is a guess (0.2 or lower). `confidence` is capped at it and `rationale` asks for a check. |
+
+Where a guessed caller is marked: blast-radius counts it as `heuristic` and marks its file in `rendered_caller_tree` (`uncertain caller` when every call there is a guess, `some calls uncertain` otherwise), `--mermaid` labels the edge `uncertain`, the text output of `callers` and `blast-radius` ends its row with `(uncertain)`, plan hops draw no call edge for it, an import edit in a file whose calls are all guesses says `may import`, and `resolution_confidence` is carried by agent capsule `related_call_sites[]` rows and `prepare` `blast_radius_floor.top_callers[]` rows.
 
 `navigation_pack` currently includes:
 

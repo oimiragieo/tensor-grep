@@ -439,8 +439,8 @@ def build_symbol_blast_radius_from_map(
             updated_entry["graph_score"] = graph_score
         test_match_lookup[str(current)] = updated_entry
 
+    guessed_files = _repo_map_graph.guessed_caller_files(direct_callers)
     caller_tree: list[dict[str, Any]] = []
-    rendered_lines = [f"Blast radius for {symbol}:"]
     realised_depths = sorted({
         int(item.get("depth", normalized_depth + 1))
         for item in ranked_files
@@ -465,12 +465,14 @@ def build_symbol_blast_radius_from_map(
         parser_backed_edges = sum(
             1
             for current in depth_files
-            if import_provenance_by_file.get(current) in {"python-ast", "tree-sitter"}
+            if not guessed_files.get(current)
+            and import_provenance_by_file.get(current) in {"python-ast", "tree-sitter"}
         )
         heuristic_edges = sum(
             1
             for current in depth_files
-            if import_provenance_by_file.get(current) in {"regex-heuristic", "heuristic"}
+            if current in guessed_files
+            or import_provenance_by_file.get(current) in {"regex-heuristic", "heuristic"}
         )
         edge_provenance = ["graph-derived"]
         if parser_backed_edges > 0:
@@ -498,8 +500,6 @@ def build_symbol_blast_radius_from_map(
                 },
             },
         })
-        rendered_lines.append(f"Depth {depth}:")
-        rendered_lines.extend(f"- {current}" for current in depth_files)
 
     related_paths: list[str] = []
     for current in [*radius_files, *related_tests]:
@@ -528,7 +528,9 @@ def build_symbol_blast_radius_from_map(
     payload["tests"] = related_tests
     payload["test_matches"] = [test_match_lookup[str(current)] for current in related_tests]
     payload["caller_tree"] = caller_tree
-    payload["rendered_caller_tree"] = "\n".join(rendered_lines)
+    payload["rendered_caller_tree"] = _repo_map_graph.render_caller_tree(
+        symbol, caller_tree, direct_callers
+    )
     payload["resolution_gaps"] = list(callers_payload.get("resolution_gaps", []))
     _repo_map_graph.add_uncertainty(
         _repo_map, payload, list(blast_uncertain), _repo_map._repo_map_root_dir(repo_map)

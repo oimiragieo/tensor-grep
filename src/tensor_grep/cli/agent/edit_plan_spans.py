@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from tensor_grep.cli import repo_map as _repo_map
+from tensor_grep.cli.repo_map_graph import guessed_caller_files, is_uncertain_caller
 
 
 def _symbol_sort_key(symbol: dict[str, Any]) -> tuple[int, int, str, str]:
@@ -214,6 +215,8 @@ def _related_spans_from_blast_radius(
             str(current.get("text", "")),
         ),
     )
+    guessed_keys: set[tuple[str, str]] = set()
+    resolved_keys: set[tuple[str, str]] = set()
     for caller in direct_callers:
         caller_path = str(caller["file"])
         caller_match = match_by_path.get(
@@ -224,12 +227,14 @@ def _related_spans_from_blast_radius(
                 "reasons": ["caller"],
             },
         )
+        enclosing = _repo_map._enclosing_symbol_for_line(repo_map, caller_path, int(caller["line"]))
+        if enclosing is not None:
+            (guessed_keys if is_uncertain_caller(caller) else resolved_keys).add((
+                str(enclosing.get("file", "")),
+                str(enclosing.get("name", "")),
+            ))
         _add_symbol(
-            _repo_map._enclosing_symbol_for_line(
-                repo_map,
-                caller_path,
-                int(caller["line"]),
-            ),
+            enclosing,
             is_caller=True,
             depth=int(caller_match.get("depth", 1)),
             score=int(caller_match.get("score", 0)),
@@ -245,6 +250,14 @@ def _related_spans_from_blast_radius(
                 reasons=list(match.get("reasons", [])),
             )
             break
+
+    for span in related_spans:
+        key = (str(span.get("file", "")), str(span.get("symbol", "")))
+        if key in guessed_keys - resolved_keys:
+            span["rationale"] = (
+                f"Selected {span.get('symbol', '')} because it may call the target symbol "
+                "(unconfirmed); check it."
+            )
 
     return related_spans, len(caller_keys)
 
@@ -626,9 +639,16 @@ def _caller_update_targets_for_span(
             "end_line": line_number,
             "provenance": provenance,
         }
+        if is_uncertain_caller(caller):
+            candidate["resolution_confidence"] = caller["resolution_confidence"]
         existing = targets_by_line.get(line_number)
-        if existing is None or float(_repo_map._suggested_edit_confidence(10, provenance)) > float(
-            _repo_map._suggested_edit_confidence(10, str(existing.get("provenance", "")))
+        # A resolved row for the line wins over a guessed one, then the stronger provenance.
+        if existing is None or (
+            not is_uncertain_caller(candidate),
+            float(_repo_map._suggested_edit_confidence(10, provenance)),
+        ) > (
+            not is_uncertain_caller(existing),
+            float(_repo_map._suggested_edit_confidence(10, str(existing.get("provenance", "")))),
         ):
             targets_by_line[line_number] = candidate
 
@@ -726,6 +746,13 @@ def _capped_suggested_edits(
     return entries[:max_edits]
 
 
+def _mark_unconfirmed(entry: dict[str, Any], confidence: float, rationale: str) -> None:
+    """Cap a suggested edit at its caller's own confidence and word it as something to check."""
+    entry["confidence"] = min(float(entry["confidence"]), float(confidence))
+    entry["resolution_confidence"] = float(confidence)
+    entry["rationale"] = rationale
+
+
 def _suggested_edits_from_related_spans(
     related_spans: list[dict[str, Any]],
     *,
@@ -772,6 +799,13 @@ def _suggested_edits_from_related_spans(
                         str(target.get("provenance", "heuristic")),
                     ),
                 }
+                if is_uncertain_caller(target):
+                    _mark_unconfirmed(
+                        entry,
+                        target["resolution_confidence"],
+                        f"may call {primary_name}() on line {target['start_line']} (unconfirmed); "
+                        "check which definition it refers to before changing it",
+                    )
                 if ambiguous_alternatives:
                     entry["ambiguous"] = True
                     entry["alternatives"] = ambiguous_alternatives
@@ -796,6 +830,8 @@ def _suggested_edits_from_related_spans(
             _repo_map._deduplicate_suggested_edits(suggestions), max_edits
         )
 
+    # An import in a file whose calls are all guesses is no better resolved than they are.
+    guessed_files = guessed_caller_files(resolved_callers)
     import_updates_by_key: dict[tuple[str, int, int], dict[str, Any]] = {}
     for current in processed_spans:
         current_file = str(current.get("file", ""))
@@ -825,6 +861,17 @@ def _suggested_edits_from_related_spans(
                 int(current.get("score", 0)), provenance
             ),
         }
+        if guessed_files.get(current_file):
+            _mark_unconfirmed(
+                import_entry,
+                max(
+                    float(row["resolution_confidence"])
+                    for row in resolved_callers
+                    if str(row.get("file", "")) == current_file
+                ),
+                f"may import {primary_name} from {module_name} (unconfirmed); "
+                "check which module it refers to before changing it",
+            )
         key = (current_file, start_line, end_line)
         existing = import_updates_by_key.get(key)
         if existing is None or float(import_entry["confidence"]) > float(existing["confidence"]):

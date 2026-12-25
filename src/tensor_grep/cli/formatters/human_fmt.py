@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from tensor_grep.cli.repo_map_graph import is_uncertain_caller
+
 
 def _item_label(item: object) -> str:
     if isinstance(item, str):
@@ -25,7 +27,8 @@ def _format_section(title: str, items: list[Any], *, max_items: int = 10) -> lis
         return []
     lines = [f"{title}:"]
     for item in items[:max_items]:
-        lines.append(f"  - {_item_label(item)}")
+        mark = " (uncertain)" if isinstance(item, dict) and is_uncertain_caller(item) else ""
+        lines.append(f"  - {_item_label(item)}{mark}")
     if len(items) > max_items:
         lines.append(f"  ... ({len(items) - max_items} more)")
     return lines

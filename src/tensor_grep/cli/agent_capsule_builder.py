@@ -844,7 +844,9 @@ def _build_agent_capsule_from_map_impl(
         route_rationale.append({
             "strategy": "blast-radius-call-sites",
             "evidence": ", ".join(_as_list_of_strings(call_site_evidence.get("provenance"))),
-            "reason": "verified direct call-site evidence collected for explicit primary symbol",
+            "reason": "unconfirmed call-site evidence only: check each call"
+            if all("resolution_confidence" in site for site in related_call_sites)
+            else "verified direct call-site evidence collected for explicit primary symbol",
         })
     gpu_acceleration = agent_capsule._agent_gpu_evidence(
         query,
