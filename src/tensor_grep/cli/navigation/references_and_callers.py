@@ -7,6 +7,7 @@ from typing import Any, cast
 from tensor_grep.cli import repo_map as _repo_map
 from tensor_grep.cli import repo_map_graph as _repo_map_graph
 from tensor_grep.cli.navigation.lsp_hints import attach_missing_lsp_hint
+from tensor_grep.cli.repo_map_cache import request_graph_memo
 
 
 def _dedupe_symbol_references(references: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -139,6 +140,8 @@ def build_symbol_refs(
     return result
 
 
+# One memo per search, so shared lookups are not redone for every file.
+@request_graph_memo()
 def build_symbol_refs_from_map(
     repo_map: dict[str, Any],
     symbol: str,
@@ -496,6 +499,8 @@ def build_symbol_callers(
     return result
 
 
+# One memo per search, so shared lookups are not redone for every file.
+@request_graph_memo()
 def build_symbol_callers_from_map(
     repo_map: dict[str, Any],
     symbol: str,
