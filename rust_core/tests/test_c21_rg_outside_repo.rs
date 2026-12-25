@@ -22,6 +22,15 @@ fn main() {
 
 const RG: &str = if cfg!(windows) { "rg.exe" } else { "rg" };
 
+/// A hard link, where the file system allows one: a test that writes an executable while another
+/// starts a process can leave Linux unable to run it ("text file busy").
+fn place(source: &Path, destination: &Path) {
+    let _ = fs::remove_file(destination);
+    if fs::hard_link(source, destination).is_err() {
+        fs::copy(source, destination).unwrap();
+    }
+}
+
 struct Fixture {
     dir: TempDir,
     repo: PathBuf,
@@ -53,7 +62,7 @@ impl Fixture {
 
     fn plant(&self, directory: &Path) {
         fs::create_dir_all(directory).unwrap();
-        fs::copy(&self.stub, directory.join(RG)).unwrap();
+        place(&self.stub, &directory.join(RG));
     }
 
     fn marker(&self) -> PathBuf {
@@ -395,7 +404,7 @@ fn explicit_and_bundled_rg_still_run() {
     let install = f.dir.path().join("install");
     f.plant(&install);
     let tg = install.join(if cfg!(windows) { "tg.exe" } else { "tg" });
-    fs::copy(env!("CARGO_BIN_EXE_tg"), &tg).unwrap();
+    place(Path::new(env!("CARGO_BIN_EXE_tg")), &tg);
     let clean = f.dir.path().join("clean");
     fs::create_dir(&clean).unwrap();
     let output = f
@@ -464,7 +473,7 @@ fn an_rg_in_a_folder_above_tg_is_never_run() {
     let scripts = f.repo.join(".venv").join("Scripts");
     fs::create_dir_all(&scripts).unwrap();
     let tg = scripts.join(if cfg!(windows) { "tg.exe" } else { "tg" });
-    fs::copy(env!("CARGO_BIN_EXE_tg"), &tg).unwrap();
+    place(Path::new(env!("CARGO_BIN_EXE_tg")), &tg);
     let empty = f.dir.path().join("empty");
     fs::create_dir(&empty).unwrap();
     let search = || {
