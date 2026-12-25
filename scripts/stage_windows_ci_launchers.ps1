@@ -47,6 +47,8 @@ native_tg = os.environ.get("TG_NATIVE_TG_BINARY")
 if native_tg and os.path.isfile(native_tg):
     completed = subprocess.run([native_tg] + argv, check=False)
     raise SystemExit(completed.returncode)
+# tg refuses to search when this names a missing file.
+os.environ.pop("TG_NATIVE_TG_BINARY", None)
 sys.argv = ["tensor-grep"] + argv
 runpy.run_module("tensor_grep", run_name="__main__")
 '@
