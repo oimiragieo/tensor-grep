@@ -291,6 +291,7 @@ _DAEMON_MAX_UPTIME_SECONDS_ENV = "TG_SESSION_DAEMON_MAX_UPTIME_SECONDS"
 _DEFAULT_DAEMON_IDLE_SHUTDOWN_SECONDS = 900.0
 _DEFAULT_DAEMON_MAX_UPTIME_SECONDS = 86400.0
 _DAEMON_LIFECYCLE_POLL_SECONDS = 5.0
+_DAEMON_VERSION_CHECK_POLL_INTERVALS = 6  # ~30 s: has another tg version become the active one?
 # audit r8: cap the wait for in-flight requests to drain at the hard max-uptime shutdown, so a
 # wedged request cannot postpone the daemon's self-shutdown forever.
 _DAEMON_SHUTDOWN_DRAIN_GRACE_SECONDS = 30.0

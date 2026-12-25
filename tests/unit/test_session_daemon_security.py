@@ -663,7 +663,9 @@ def test_lifecycle_monitor_defers_shutdown_while_request_in_flight(
         server.server_close()
 
 
-def test_lifecycle_monitor_returns_when_both_limits_disabled(tmp_path: Path, monkeypatch) -> None:
+def test_lifecycle_monitor_keeps_running_when_both_limits_disabled(
+    tmp_path: Path, monkeypatch
+) -> None:
     monkeypatch.setenv(session_daemon._DAEMON_MAX_UPTIME_SECONDS_ENV, "0")
     monkeypatch.setenv(session_daemon._DAEMON_IDLE_SHUTDOWN_SECONDS_ENV, "0")
     # Deliberately left tokenless (PR-B census, disposition: DELIBERATE): this daemon
@@ -671,16 +673,25 @@ def test_lifecycle_monitor_returns_when_both_limits_disabled(tmp_path: Path, mon
     # policy reversal above does not apply here. This test is the living proof that
     # tokenless CONSTRUCTION stays legal -- only tokenless AUTHORIZATION is forbidden.
     server = session_daemon._ThreadedSessionDaemon(tmp_path.resolve(), ("127.0.0.1", 0))
-    stop_event = threading.Event()
+    entered = threading.Event()
+
+    class _Stop(threading.Event):
+        def wait(self, timeout: float | None = None) -> bool:
+            entered.set()
+            return super().wait(timeout)
+
+    stop_event = _Stop()
     try:
-        # With both limits disabled the monitor exits immediately instead of looping forever.
+        # Both limits disabled: the monitor still watches for a tg update, until told to stop.
         monitor = threading.Thread(
             target=session_daemon._run_daemon_lifecycle_monitor,
             args=(server, stop_event),
             daemon=True,
         )
         monitor.start()
-        monitor.join(timeout=2)
+        assert entered.wait(timeout=30), "the monitor returned without entering its loop"
+        stop_event.set()
+        monitor.join(timeout=30)
         assert not monitor.is_alive()
     finally:
         stop_event.set()

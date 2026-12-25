@@ -2840,6 +2840,16 @@
     "hardened_in": null
   },
   {
+    "module": "cli/state/daemon_server.py",
+    "lineno": 406,
+    "enclosing_symbol": "_active_tg_version",
+    "handler_index_within_symbol": 0,
+    "category": "INTENTIONAL-BOUNDARY",
+    "evidence": "except Exception around the managed-runtime selection read and the uncached installed-version read in _active_tg_version: any failure returns None.",
+    "reason": "None means 'unknown', which the lifecycle monitor never treats as a version change, so the daemon keeps serving and nothing is reported to a client. Broad on purpose: the read runs on the monitor thread, and an escaping error there would silently disable idle and max-uptime shutdown.",
+    "hardened_in": null
+  },
+  {
     "module": "cli/lsp_server.py",
     "lineno": 375,
     "enclosing_symbol": "_invalidate_repo_map_cache",

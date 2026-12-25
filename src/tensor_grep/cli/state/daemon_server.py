@@ -60,7 +60,7 @@ class _ThreadedSessionDaemon(_HandlerAdmissionThreads, socketserver.TCPServer):
         # (run_session_daemon_server -> secrets.token_urlsafe(32)); a tokenless daemon
         # is a misconfiguration and must refuse everything, never accept everything.
         # Tokenless CONSTRUCTION stays legal (see
-        # test_lifecycle_monitor_returns_when_both_limits_disabled) -- only tokenless
+        # test_lifecycle_monitor_keeps_running_when_both_limits_disabled) -- only tokenless
         # AUTHORIZATION is forbidden. Hold this invariant in this one place only; the
         # constructor deliberately does not also raise on an empty token.
         if not self.token or not isinstance(request, dict):
@@ -380,10 +380,38 @@ class _SessionDaemonHandler(socketserver.StreamRequestHandler):
         self._write_response(response, work_deadline)
 
 
+def _managed_install_root() -> Path | None:
+    """This daemon's managed Windows runtime root; None for a pip/uv install or a source checkout."""
+    from tensor_grep.cli import managed_runtime_activation
+
+    try:
+        return managed_runtime_activation.managed_windows_install_root(
+            session_daemon.sys.executable
+        )
+    except (OSError, RuntimeError):
+        return None
+
+
+def _active_tg_version(managed_root: Path | None) -> str | None:
+    """The tg version now active for this installation; None when that cannot be read."""
+    from tensor_grep.cli import managed_runtime_reader, runtime_paths
+
+    try:
+        if managed_root is not None:
+            managed = managed_runtime_reader.read_managed_runtime(trusted_root=managed_root)
+            if managed is not None:
+                return managed.selection.version
+        # Uncached: an in-place pip/uv upgrade changes the installed metadata under us.
+        version = runtime_paths._expected_tg_version.__wrapped__()
+    except Exception:  # an escaping error would also kill idle/max-uptime shutdown
+        return None
+    return None if version == "0.0.0" else version
+
+
 def _run_daemon_lifecycle_monitor(
     server: session_daemon._ThreadedSessionDaemon, stop_event: threading.Event
 ) -> None:
-    """Self-shutdown the daemon when it goes idle or exceeds its max uptime (audit I7)."""
+    """Self-shutdown when idle, past max uptime (audit I7), or replaced by another tg version."""
     idle_limit = session_daemon._configured_lifecycle_seconds(
         session_daemon._DAEMON_IDLE_SHUTDOWN_SECONDS_ENV,
         session_daemon._DEFAULT_DAEMON_IDLE_SHUTDOWN_SECONDS,
@@ -392,8 +420,16 @@ def _run_daemon_lifecycle_monitor(
         session_daemon._DAEMON_MAX_UPTIME_SECONDS_ENV,
         session_daemon._DEFAULT_DAEMON_MAX_UPTIME_SECONDS,
     )
-    if idle_limit <= 0 and max_uptime <= 0:
-        return
+    # Runs even with both limits disabled: they do not opt out of retiring after an update.
+    own_version = session_daemon._expected_tg_version()
+    managed_root = _managed_install_root()
+    # Managed runtime only: also compare with the start, so an old client's daemon started after
+    # a switch does not end itself over and over. An in-place install compares with itself alone,
+    # or an upgrade during this slow first read would become the baseline.
+    start_version = None if managed_root is None else _active_tg_version(managed_root)
+    pending_version: str | None = None
+    retiring = False
+    version_countdown = session_daemon._DAEMON_VERSION_CHECK_POLL_INTERVALS
     # tg-ledger step-0: piggyback a low-frequency demand-metrics flush on this same poll loop
     # (~once per _DAEMON_METRICS_FLUSH_POLL_INTERVALS ticks) rather than a dedicated thread.
     flush_countdown = session_daemon._DAEMON_METRICS_FLUSH_POLL_INTERVALS
@@ -402,6 +438,16 @@ def _run_daemon_lifecycle_monitor(
         if flush_countdown <= 0:
             flush_countdown = session_daemon._DAEMON_METRICS_FLUSH_POLL_INTERVALS
             session_daemon._flush_demand_metrics_if_dirty(server)
+        version_countdown -= 1
+        if version_countdown <= 0 and not retiring:
+            version_countdown = session_daemon._DAEMON_VERSION_CHECK_POLL_INTERVALS
+            active = _active_tg_version(managed_root)
+            if managed_root is not None:
+                start_version = start_version or active
+            changed = active not in (None, own_version, start_version)
+            # Two matching reads, so a half-written install is not mistaken for an update.
+            retiring = changed and active == pending_version
+            pending_version = active if changed else None
         now = session_daemon.monotonic()
         with server._request_lock:
             idle_for = now - server.last_activity_at
@@ -409,7 +455,7 @@ def _run_daemon_lifecycle_monitor(
         uptime = now - server.started_at
         idle_reached = idle_limit > 0 and idle_for >= idle_limit
         uptime_reached = max_uptime > 0 and uptime >= max_uptime
-        if not (idle_reached or uptime_reached):
+        if not (retiring or idle_reached or uptime_reached):
             continue
         # audit r8: never tear the daemon down while a request is in flight -- that resets the
         # client mid-dispatch. Wait for in-flight work to drain. Bound the wait ONLY for the hard
