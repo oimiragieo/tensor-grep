@@ -1,13 +1,20 @@
 """The home and temp folders are shared: a stray marker there must not define an LSP project.
 
-Every "shared folder" here is a throwaway directory named through HOME or ``tempfile.tempdir``,
-and the walk stops there, so no test depends on what the real home or temp folder holds.
+Every "shared folder" here is a throwaway directory named through HOME or ``tempfile.tempdir``.
+The walk for a root stops there, but an unmarked shared folder is also searched ABOVE for a skipped
+marker, which can reach the real home. A test that expects nothing skipped from an unmarked one
+must hide the folders above ``tmp_path``.
 """
 
 from __future__ import annotations
 
+import json
 import os
+import queue
+import subprocess
+import sys
 import tempfile
+import threading
 from pathlib import Path
 
 import pytest
@@ -27,7 +34,7 @@ from lsprotocol.types import (
 )
 from pygls.exceptions import JsonRpcException
 
-from tensor_grep.cli import session_root
+from tensor_grep.cli import lsp_repo_root, session_root
 from tensor_grep.cli.lsp_server import (
     TensorGrepLSPServer,
     _resolve_repo_root,
@@ -214,7 +221,7 @@ def test_opened_folder_without_a_marker_is_the_root_and_rename_works(
     assert edited == {"mod.py", "main.py"}
 
 
-def test_deepest_opened_folder_wins_and_a_nearer_marker_beats_it(
+def test_widest_opened_folder_wins_and_a_nearer_marker_beats_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     shared = _make_shared(tmp_path / "shared", "home", monkeypatch)
@@ -223,7 +230,8 @@ def test_deepest_opened_folder_wins_and_a_nearer_marker_beats_it(
     source = _write(inner / "lib" / "a.py")
     ls = _server(shared, shared / "outer", inner)
 
-    assert _resolve_repo_root(source, ls) == inner.resolve()
+    assert _resolve_repo_root(source, ls) == shared.resolve()
+    assert _resolve_repo_root(source, _server(shared / "outer", inner)) == inner.parent.resolve()
 
     _write(inner / "lib" / "pyproject.toml")
     assert _resolve_repo_root(source, ls) == (inner / "lib").resolve()
@@ -253,3 +261,181 @@ def test_file_outside_every_opened_folder_is_told_to_open_its_project(
 
     with pytest.raises(JsonRpcException, match="open your project folder"):
         _rename(ls, source.as_uri())
+
+
+def _two_packages(base: Path) -> Path:
+    """``bin/a.py`` defines ``helper`` and ``lib2/b.py`` imports it; returns ``bin/a.py``."""
+    _write(base / "lib2" / "b.py", "from bin.a import helper\n\nhelper()\n")
+    return _write(base / "bin" / "a.py", "def helper():\n    return 1\n")
+
+
+BOTH = {"a.py", "b.py"}
+
+
+@pytest.mark.parametrize(
+    "marker, base, opened, edited, warned",
+    [
+        pytest.param(".git", ".", ["bin"], None, False, id="git-home-subfolder-open"),
+        pytest.param(".git", ".", [".", "bin"], BOTH, False, id="git-home-and-subfolder-open"),
+        pytest.param(None, "work", ["work", "work/bin"], BOTH, False, id="widest-of-two-open"),
+        pytest.param(".git", ".", ["bin", "lib2"], None, False, id="git-home-two-subfolders-open"),
+        pytest.param("pyproject.toml", ".", ["bin"], {"a.py"}, True, id="manifest-home-bin-open"),
+    ],
+)
+def test_review_table(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    marker: str | None,
+    base: str,
+    opened: list[str],
+    edited: set[str] | None,
+    warned: bool,
+) -> None:
+    shared = _make_shared(tmp_path / "shared", "home", monkeypatch)
+    if marker is None:  # the search above this home must not see a stray file in the real one
+        marked = lsp_repo_root._marked
+        monkeypatch.setattr(
+            lsp_repo_root, "_marked", lambda f: f.is_relative_to(tmp_path) and marked(f)
+        )
+    if marker == ".git":
+        (shared / ".git").mkdir()
+    elif marker:
+        _write(shared / marker)
+    source = _two_packages(shared / base)
+    ls = _server(*[shared / folder for folder in opened])
+    warnings: list[str] = []
+    monkeypatch.setattr(ls, "window_show_message", lambda params: warnings.append(params.message))
+
+    if edited is None:
+        with pytest.raises(JsonRpcException, match="rename refused") as refused:
+            _rename(ls, source.as_uri())
+        assert "add a project marker" in refused.value.message
+        assert f"open {shared.resolve()} as the workspace" in refused.value.message
+        return
+    edit = _rename(ls, source.as_uri())
+    assert edit is not None
+    assert {c.text_document.uri.rsplit("/", 1)[-1] for c in edit.document_changes} == edited
+    assert len(warnings) == int(warned)
+
+
+@pytest.mark.parametrize("marker", [".git", "pyproject.toml"])
+def test_temp_folder_inside_a_project_is_a_skipped_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, marker: str
+) -> None:
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True) if marker == ".git" else _write(repo / marker)
+    temp = _make_shared(repo / "tmp", "temp", monkeypatch)
+    source = _two_packages(temp / "scratch")
+
+    assert _resolve_repo_root(source) == source.parent.resolve()
+    with pytest.raises(JsonRpcException, match="rename refused") as refused:
+        _rename(_server(), source.as_uri())
+    assert str(repo.resolve()) in refused.value.message
+    assert _resolve_repo_root(source, _server(repo)) == repo.resolve()
+
+
+class _Client:
+    """The real server in a child process, spoken to in framed JSON-RPC over stdio."""
+
+    def __init__(self, home: Path) -> None:
+        env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home)}
+        self.process = subprocess.Popen(
+            [sys.executable, "-m", "tensor_grep.cli.lsp_server"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            cwd=home.parent,
+            env=env,
+        )
+        self.replies: queue.Queue[dict] = queue.Queue()
+        threading.Thread(target=self._read, daemon=True).start()
+        self.ids = 0
+
+    def _read(self) -> None:
+        stream = self.process.stdout
+        assert stream is not None
+        while True:
+            headers = b""
+            while not headers.endswith(b"\r\n\r\n"):
+                byte = stream.read(1)
+                if not byte:
+                    return
+                headers += byte
+            length = int(headers.split(b"Content-Length:")[1].split(b"\r\n")[0])
+            self.replies.put(json.loads(stream.read(length)))
+
+    def send(self, method: str, params: dict, *, request: bool = False) -> dict:
+        message = {"jsonrpc": "2.0", "method": method, "params": params}
+        if request:
+            self.ids += 1
+            message["id"] = self.ids
+        body = json.dumps(message).encode()
+        assert self.process.stdin is not None
+        self.process.stdin.write(b"Content-Length: %d\r\n\r\n" % len(body) + body)
+        self.process.stdin.flush()
+        while request:
+            reply = self.replies.get(timeout=600)  # a loaded runner starts slowly
+            if reply.get("id") == self.ids and "method" not in reply:
+                return reply
+        return {}
+
+
+def test_folder_closed_during_the_session_no_longer_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shared = _make_shared(tmp_path / "shared", "home", monkeypatch)
+    (shared / ".git").mkdir()
+    source = _two_packages(shared)
+
+    def folder(path: Path) -> dict:
+        return {"uri": path.as_uri(), "name": path.name}
+
+    rename_params = {
+        "textDocument": {"uri": source.as_uri()},
+        "position": {"line": 0, "character": 5},
+        "newName": "fresh",
+    }
+    client = _Client(shared)
+    try:
+        client.send(
+            "initialize",
+            {
+                "capabilities": {"workspace": {"workspaceFolders": True}},
+                "rootUri": shared.as_uri(),
+                "workspaceFolders": [folder(shared), folder(shared / "bin")],
+            },
+            request=True,
+        )
+        client.send("initialized", {})
+        assert "result" in client.send("textDocument/rename", rename_params, request=True)
+
+        client.send(
+            "workspace/didChangeWorkspaceFolders",
+            {"event": {"added": [], "removed": [folder(shared)]}},
+        )
+        reply = client.send("textDocument/rename", rename_params, request=True)
+
+        assert "rename refused" in reply.get("error", {}).get("message", ""), reply
+    finally:
+        # EOF ends the server itself; kill() alone only reaches a venv launcher on Windows.
+        assert client.process.stdin is not None
+        client.process.stdin.close()
+        try:
+            client.process.wait(timeout=600)
+        finally:
+            client.process.kill()
+
+
+def test_git_above_a_temp_folder_with_a_stray_manifest_still_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    temp = _make_shared(repo / "tmp", "temp", monkeypatch)
+    _write(temp / "package.json")
+    source = _two_packages(temp / "scratch")
+    ls = _server(source.parent)
+    monkeypatch.setattr(ls, "window_show_message", lambda _params: None)
+
+    with pytest.raises(JsonRpcException, match="rename refused") as refused:
+        _rename(ls, source.as_uri())
+    assert str(repo.resolve()) in refused.value.message

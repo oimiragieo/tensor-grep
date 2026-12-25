@@ -115,6 +115,7 @@ class TensorGrepLSPServer(LanguageServer):  # type: ignore
         self.documents_cache: OrderedDict[str, str] = OrderedDict()
         self.repo_map_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self.workspace_root_uris: list[str] = []
+        self._client_sends_folders = False
         self.provider_mode = "native"
         self.external_providers = ExternalLSPProviderManager()
         # audit B13: position encoding negotiated with the client, mirrored from
@@ -1438,6 +1439,7 @@ def initialize(ls: TensorGrepLSPServer, params: InitializeParams) -> None:
     this handler returns — see ``_negotiate_position_encoding`` for why
     ``params`` itself is not re-inspected here.
     """
+    ls._client_sends_folders = bool(getattr(params, "workspace_folders", None))
     ls.workspace_root_uris = resolve_initialized_workspace_paths(params)
     _negotiate_position_encoding(ls)
 
