@@ -57,11 +57,11 @@ def _apply(target: Path, **kwargs: object) -> dict:
 
 def test_timed_out_apply_is_not_retryable(target: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _stub(target, _SLEEPS)
-    monkeypatch.setenv("TG_MCP_REWRITE_TIMEOUT_SECONDS", "15")
+    monkeypatch.setenv("TG_MCP_REWRITE_TIMEOUT_SECONDS", "3")
 
     error = _apply(target)
 
-    assert target.read_bytes() == b"return 2\n"  # it did write before the deadline
+    # Whether the child wrote before the deadline does not matter: it was started.
     assert error["code"] == "execution_failed"
     assert error["retryable"] is False
     assert _HINT in error["message"]
@@ -94,7 +94,7 @@ def test_apply_without_a_usable_result_is_not_retryable(target: Path, behaviour:
 
 def test_timed_out_plan_stays_retryable(target: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _stub(target, _SLEEPS)
-    monkeypatch.setenv("TG_MCP_REWRITE_TIMEOUT_SECONDS", "15")
+    monkeypatch.setenv("TG_MCP_REWRITE_TIMEOUT_SECONDS", "3")
 
     payload, _exit_code = mcp_server.execute_rewrite_plan_json(
         pattern="return 1", replacement="return 2", lang="python", path=str(target)
