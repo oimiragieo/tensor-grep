@@ -183,6 +183,45 @@ sys.stdout.write(json.loads({stdout_text_json:?}))
     }
 }
 
+/// As `fake_rg_asserting_args_script`, for a search that goes through Python: Python-side tg
+/// does not use a batch file as rg, so on Windows the fake is a compiled program.
+pub fn fake_rg_asserting_args_program(
+    dir: &Path,
+    required_args: &[&str],
+    stdout_text: &str,
+) -> PathBuf {
+    if !cfg!(windows) {
+        return fake_rg_asserting_args_script(dir, required_args, stdout_text);
+    }
+    let source = dir.join("fake_rg.rs");
+    fs::write(
+        &source,
+        format!(
+            r#"fn main() {{
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    for required in {required_args:?} {{
+        if !args.iter().any(|arg| arg == required) {{
+            eprintln!("missing required rg arg: {{required}}");
+            std::process::exit(2);
+        }}
+    }}
+    print!("{{}}", {stdout_text:?});
+}}
+"#
+        ),
+    )
+    .unwrap();
+    let program = dir.join("fake-rg-assert.exe");
+    let status = Command::new("rustc")
+        .args(["--edition", "2021", "-o"])
+        .arg(&program)
+        .arg(&source)
+        .status()
+        .unwrap();
+    assert!(status.success(), "rustc could not build the fake rg");
+    program
+}
+
 pub fn fake_python_passthrough_asserting_args_script(
     dir: &Path,
     required_args: &[&str],

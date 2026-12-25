@@ -9,7 +9,7 @@ used to be listed in root help. The setting takes effect only for the entry poin
 | `TG_NATIVE_TG_BINARY` | Native front door used by Python-backed commands. |
 | `TG_FRONTDOOR_HOPS` | Internal native/Python hand-off depth; absent means 0. A door refuses delegation with exit 2 at four hops or for malformed values, preventing a routing loop. |
 | `TENSOR_GREP_NATIVE_FRONTDOOR_FLAVOR` | Set to `nvidia` to prefer NVIDIA release-native assets, with CPU fallback. |
-| `TG_RG_PATH` | Ripgrep executable used for text-search passthrough. A bare name is looked up on `PATH` (on Windows, `rg` means `rg.exe`); on Windows a `.cmd` or `.bat` file is not used. |
+| `TG_RG_PATH` | Ripgrep executable used for text-search passthrough. A bare name is looked up on `PATH` (on Windows, `rg` means `rg.exe`); on Windows Python-side tg does not use a `.cmd` or `.bat` file. |
 | `TG_FORCE_CPU` | Forces CPU routing for search commands. |
 | `TG_SIDECAR_TIMEOUT_MS` | Sidecar timeout in milliseconds; the native default is 30,000 ms. |
 | `TG_HELP_PROBE_TIMEOUT_MS` | Timeout in milliseconds for the native front door's `--help` probe. The default is 3,000 ms; if the probe times out, the native front door renders its condensed fallback help. |
