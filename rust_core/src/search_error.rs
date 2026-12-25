@@ -194,7 +194,13 @@ pub fn first_line(reason: &str) -> String {
     let line = reason.trim().lines().next().unwrap_or_default();
     let mut shown = String::new();
     for character in line.chars().take(4096) {
-        if character.is_control() {
+        // Direction marks and line separators are not control characters, yet reorder or
+        // break the line on a terminal.
+        let marks = matches!(
+            character,
+            '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        );
+        if character.is_control() || marks {
             shown.extend(character.escape_default());
         } else {
             shown.push(character);
@@ -218,5 +224,6 @@ mod tests {
     fn a_reason_shows_control_characters_as_text() {
         let shown = first_line("bad \u{1b}[31mname\u{7}\rmore \u{9b}here");
         assert_eq!(shown, r"bad \u{1b}[31mname\u{7}\rmore \u{9b}here");
+        assert_eq!(first_line("a\u{202e}txt.exe"), r"a\u{202e}txt.exe");
     }
 }
