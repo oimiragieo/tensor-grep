@@ -1246,6 +1246,25 @@ pub use helpers::{
 };
 use rewrite::*;
 
+/// The supported language of a single file, by its extension.
+pub fn language_of_file(path: &Path) -> Option<&'static str> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    // `.tsx` is its own grammar, so it is asked before TypeScript, which also lists it.
+    [
+        (SupportLang::Tsx, "tsx"),
+        (SupportLang::Python, "python"),
+        (SupportLang::JavaScript, "javascript"),
+        (SupportLang::TypeScript, "typescript"),
+        (SupportLang::Rust, "rust"),
+    ]
+    .into_iter()
+    .find(|(lang, _)| {
+        ast_language_type_spec(*lang).is_ok_and(|(_, list)| list.contains(&extension.as_str()))
+    })
+    .filter(|_| path.is_file())
+    .map(|(_, name)| name)
+}
+
 pub(crate) fn ast_language_for_file(lang: SupportLang, file: &Path) -> SupportLang {
     if lang == SupportLang::TypeScript
         && file

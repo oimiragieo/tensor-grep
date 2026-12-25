@@ -10,9 +10,13 @@ from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
-from tensor_grep.backends.ast_backend import is_native_ast_language, normalize_ast_language
+from tensor_grep.backends.ast_backend import (
+    is_native_ast_language,
+    normalize_ast_language,
+)
 from tensor_grep.backends.base import BackendExecutionError
 from tensor_grep.cli.ast_language_suffixes import _SUFFIX_CACHE as _SUFFIX_CACHE
+from tensor_grep.cli.ast_run_language import _ASSUMED_PYTHON_NOTE, _found_no_edit, _run_language
 from tensor_grep.cli.ast_workflow_rules import (
     _append_test_pattern_failure,
     _batch_search_snippets,
@@ -260,6 +264,23 @@ def _ast_search_backend_error(
     return 2
 
 
+def lone_path_error(positionals: list[str], *, semantic_options: bool) -> str | None:
+    """Without `--pattern`, a lone positional that exists is a PATH with no PATTERN, not a
+    pattern to search for (which reads as "no matches")."""
+    # os.path, not Path: before 3.13 Path.exists() raises for a very long name on Linux and macOS.
+    if len(positionals) != 1 or not os.path.exists(positionals[0]):
+        return None
+    if semantic_options:
+        return (
+            "tg run ast-grep semantic options require --pattern <PATTERN> before PATH; "
+            "positional arguments without --pattern are treated as PATTERN."
+        )
+    return (
+        f"tg run requires a PATTERN. Received only a PATH ({positionals[0]!r}); pass the AST "
+        "pattern before the path (tg run <PATTERN> <PATH>) or use --pattern <PATTERN>."
+    )
+
+
 def run_command(
     pattern: str,
     path: str | None = None,
@@ -386,6 +407,15 @@ def run_command(
         print("--files-with-matches is a read-only text output mode.", file=sys.stderr)
         return 1
 
+    # One language for preview, plan and apply. A read-only search infers it per file.
+    assumed_python = False
+    if not lang and rewrite is not None:
+        lang, assumed_python = _run_language(None if stdin else path)
+    note = assumed_python and not json_mode
+    if note and path and os.path.isfile(path):
+        print(_ASSUMED_PYTHON_NOTE, file=sys.stderr)
+        note = False
+
     compiled_filter: re.Pattern[str] | None = None
     if filter_regex is not None:
         try:
@@ -407,6 +437,8 @@ def run_command(
             from tensor_grep.cli.formatters.human_fmt import format_rewrite_plan_human
 
             _safe_stdout_line(format_rewrite_plan_human(rewrite_json))
+        if note and _found_no_edit(rewrite_json):
+            print(_ASSUMED_PYTHON_NOTE, file=sys.stderr)
         return exit_code
 
     if (apply or interactive) and not filter_regex and not interactive:
@@ -432,6 +464,8 @@ def run_command(
             trusted_local_cli=True,
         )
         _safe_stdout_line(_inject_run_json_fields(rewrite_json, "apply"))
+        if note and _found_no_edit(rewrite_json):
+            print(_ASSUMED_PYTHON_NOTE, file=sys.stderr)
         return exit_code
 
     search_path = path or "."
@@ -555,6 +589,9 @@ def run_command(
             dict.fromkeys(match.file for match in all_results.matches if match.file)
         )
         all_results.total_files = len(all_results.matched_file_paths)
+
+    if note and not all_results.matches:
+        print(_ASSUMED_PYTHON_NOTE, file=sys.stderr)
 
     if interactive and rewrite is not None:
         # Perform interactive rewrites

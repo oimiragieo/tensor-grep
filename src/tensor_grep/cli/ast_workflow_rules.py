@@ -1413,6 +1413,12 @@ def main_entry(argv: list[str] | None = None) -> None:
         else:
             if len(positionals) > 2:
                 parser.error("run accepts at most PATTERN and PATH positionals")
+            semantic = args.selector is not None or args.strictness is not None
+            error = ast_workflows.lone_path_error(
+                positionals, semantic_options=bool(semantic or args.stdin or args.globs)
+            )
+            if error:
+                parser.error(error)
             pattern = positionals[0] if positionals else None
             path = positionals[1] if len(positionals) > 1 else None
         if not pattern:
