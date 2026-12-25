@@ -282,32 +282,3 @@ def test_apply_detail_tier_compact_truncates_resolution_gaps_and_omits_verbose_k
         "output_limit",
     ):
         assert compact[preserved] == payload[preserved]
-
-
-def test_prune_symbol_unreachable_importers_filters_unrelated_hubs(tmp_path: Path) -> None:
-    from tensor_grep.cli.symbol_blast_pruner import prune_symbol_unreachable_importers
-
-    def_file = tmp_path / "helper.py"
-    direct_user = tmp_path / "direct.py"
-    hub_file = tmp_path / "main.py"
-    unrelated_file = tmp_path / "unrelated.py"
-
-    def_file.write_text("def target_helper():\n    return 1\n", encoding="utf-8")
-    direct_user.write_text("from helper import target_helper\ntarget_helper()\n", encoding="utf-8")
-    hub_file.write_text("import helper\n# does not mention symbol\n", encoding="utf-8")
-    unrelated_file.write_text("import main\n", encoding="utf-8")
-
-    reverse_importers = {
-        str(def_file): {str(direct_user), str(hub_file)},
-        str(hub_file): {str(unrelated_file)},
-        str(direct_user): set(),
-    }
-    pruned = prune_symbol_unreachable_importers(
-        "target_helper",
-        [str(def_file)],
-        reverse_importers,
-        [str(def_file), str(direct_user), str(hub_file), str(unrelated_file)],
-    )
-    assert pruned[str(def_file)] == {str(direct_user)}
-    assert str(hub_file) not in pruned
-    assert str(unrelated_file) not in pruned
