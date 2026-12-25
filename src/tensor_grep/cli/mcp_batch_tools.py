@@ -853,5 +853,9 @@ async def tg_batch(
                 await finished.wait()
             raise
     if errors:
-        raise errors[0]
+        if not isinstance(errors[0], Exception):
+            raise errors[0]
+        # Answer like every other tool: the error envelope, without exception text (SEC-007).
+        server = sys.modules["tensor_grep.cli.mcp_server"]
+        return str(server._sanitized_tool_error_text("tg_batch", errors[0]))
     return result[0]

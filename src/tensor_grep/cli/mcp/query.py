@@ -1121,7 +1121,7 @@ def tg_search(
                     "error": _sanitized_tool_error("tg_search", exc),
                 }
                 return _self._inject_mcp_contract_fields(json.dumps(payload, indent=2))
-            return _sanitized_tool_error_text("tg_search", exc)
+            return _sanitized_tool_error_text("tg_search", exc, structured=structured_json)
         except _mcp_snapshot._RulesetSnapshotLimitError as exc:
             detail = str(exc)
             if structured_json:
@@ -1158,15 +1158,15 @@ def tg_search(
         except _av.SEARCH_ERRORS as e:
             invalid = _av.search_error_message(e)
             if invalid is None:
-                return _sanitized_tool_error_text("tg_search", e)
+                return _sanitized_tool_error_text("tg_search", e, structured=structured_json)
             return _search_invalid_input_response(
                 search_pattern, invalid, path=path, structured_json=structured_json
             )
         except Exception as e:
-            return _sanitized_tool_error_text("tg_search", e)
+            return _sanitized_tool_error_text("tg_search", e, structured=structured_json)
     except Exception as exc:
         _log_tool_exception("tg_search", exc)
-        return _sanitized_tool_error_text("tg_search", exc)
+        return _sanitized_tool_error_text("tg_search", exc, structured=structured_json)
     finally:
         if snapshot_context is not None:
             snapshot_context.__exit__(None, None, None)
@@ -1478,4 +1478,4 @@ def tg_query(
             return json.dumps(payload, indent=2)
     except Exception as exc:
         _log_tool_exception("tg_query", exc)
-        return _sanitized_tool_error_text("tg_query", exc)
+        return _sanitized_tool_error_text("tg_query", exc, structured=structured_json)

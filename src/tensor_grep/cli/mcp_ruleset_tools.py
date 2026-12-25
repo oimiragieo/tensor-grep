@@ -62,15 +62,18 @@ def tg_rulesets() -> str:
         return _self._inject_mcp_contract_fields(json.dumps(_build_rulesets_payload(), indent=2))
     except Exception as exc:
         _log_tool_exception("tg_rulesets", exc)
-        return json.dumps(
-            {
-                "version": _json_output_version(),
-                "error": {
-                    "code": "internal_error",
-                    "message": f"Rulesets lookup failed: {_safe_exception_class_name(exc)}",
+        return _self._inject_mcp_contract_fields(
+            json.dumps(
+                {
+                    "version": _json_output_version(),
+                    "error": {
+                        "code": "internal_error",
+                        "message": f"Rulesets lookup failed: {_safe_exception_class_name(exc)}",
+                        "retryable": False,
+                    },
                 },
-            },
-            indent=2,
+                indent=2,
+            )
         )
 
 
