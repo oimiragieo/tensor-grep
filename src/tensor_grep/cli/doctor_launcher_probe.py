@@ -50,6 +50,39 @@ _MANAGED_METADATA_FILENAME = "tg-native-metadata.json"
 _MANAGED_METADATA_ARTIFACT = "tensor_grep_native_frontdoor_metadata"
 _WINDOWS_EXE_BRIDGE_MARKER = "tg.exe.tensor-grep-bridge"
 _WINDOWS_EXE_BRIDGE_MARKER_CONTENT = "tensor-grep managed tg.exe bridge\n"
+_FLAVOR_LINE_RE = re.compile(
+    r'^(\$env:TG_NATIVE_FRONTDOOR_(?:REQUESTED_)?FLAVOR = )"(?:cpu|nvidia)"$', re.IGNORECASE
+)
+# What scripts/install.ps1 writes to tg.ps1. `tg upgrade` keeps the shim, so older texts stay in use.
+_SHIM_LINES = [
+    "$tgInstallDir = Split-Path -Parent $PSScriptRoot",
+    r'$tgPythonExe = Join-Path $tgInstallDir ".venv\Scripts\python.exe"',
+    '$tgNativeExe = Join-Path $PSScriptRoot "tg.exe"',
+    '$env:PYTHONUTF8 = "1"',
+    '$env:PYTHONIOENCODING = "utf-8"',
+    "$env:TG_SIDECAR_PYTHON = $tgPythonExe",
+    '$env:TG_NATIVE_FRONTDOOR_REQUESTED_FLAVOR = "cpu"',
+    '$env:TG_NATIVE_FRONTDOOR_FLAVOR = "cpu"',
+    "if (Test-Path -LiteralPath $tgNativeExe) {",
+    "$env:TG_NATIVE_TG_BINARY = $tgNativeExe",
+    "& $tgNativeExe @args",
+    "} else {",
+    "if ($env:TG_NATIVE_TG_BINARY -and -not (Test-Path -LiteralPath $env:TG_NATIVE_TG_BINARY)) {",
+    "Remove-Item Env:TG_NATIVE_TG_BINARY",
+    "}",
+    "& $tgPythonExe -I -X utf8 -m tensor_grep @args",
+    "}",
+    "exit $LASTEXITCODE",
+]
+_SHIM_LINES_2_1_16 = [
+    *_SHIM_LINES[:12],
+    "& $tgPythonExe -X utf8 -m tensor_grep @args",
+    *_SHIM_LINES[16:],
+]
+# The compatibility shims in ~\bin and ~\.local\bin, as install.ps1 has written them since 2.1.16.
+_RELATIVE_DELEGATE_RE = re.compile(
+    r'& \(Join-Path \$PSScriptRoot "((?:\.\.\\){1,2}\.tensor-grep\\bin\\tg\.ps1)"\) @args'
+)
 _SIMPLE_DELEGATE_RE = re.compile(
     r"&\s+(?P<target>'[^'\r\n]+'|\"[^\"\r\n]+\"|\$PSScriptRoot[\\/]tg\.exe)\s+@args",
     re.IGNORECASE,
@@ -479,6 +512,8 @@ def _simple_delegate_target(lines: list[str], candidate: Path) -> Path | None:
         return None
     if len(lines) == 2 and lines[1].casefold() != "exit $lastexitcode":
         return None
+    if relative := _RELATIVE_DELEGATE_RE.fullmatch(lines[0]):
+        return Path(os.path.normpath(candidate.parent / relative.group(1)))
     command = _SIMPLE_DELEGATE_RE.fullmatch(lines[0])
     if command is None:
         return None
@@ -496,36 +531,16 @@ def _simple_delegate_target(lines: list[str], candidate: Path) -> Path | None:
 def _managed_template_target(lines: list[str], managed_bin: Path) -> Path | None:
     target = managed_bin / "tg.exe"
     sidecar = managed_bin.parent / ".venv" / "Scripts" / "python.exe"
+    lines = [_FLAVOR_LINE_RE.sub(r'\1"cpu"', line) for line in lines]
+    accepted = [_SHIM_LINES, _SHIM_LINES_2_1_16]
     unsafe_literal_chars = {'"', "$", "`", "\r", "\n"}
-    if any(char in str(target) or char in str(sidecar) for char in unsafe_literal_chars):
-        return None
-    requested = re.fullmatch(
-        r'\$env:TG_NATIVE_FRONTDOOR_REQUESTED_FLAVOR = "(?:cpu|nvidia)"',
-        lines[3] if len(lines) > 3 else "",
-        re.IGNORECASE,
-    )
-    installed = re.fullmatch(
-        r'\$env:TG_NATIVE_FRONTDOOR_FLAVOR = "(?:cpu|nvidia)"',
-        lines[4] if len(lines) > 4 else "",
-        re.IGNORECASE,
-    )
-    expected = [
-        '$env:PYTHONUTF8 = "1"',
-        '$env:PYTHONIOENCODING = "utf-8"',
-        f'$env:TG_SIDECAR_PYTHON = "{sidecar}"',
-        lines[3] if requested else "",
-        lines[4] if installed else "",
-        f'if (Test-Path -LiteralPath "{target}") {{',
-        f'$env:TG_NATIVE_TG_BINARY = "{target}"',
-        f'& "{target}" @args',
-        "} else {",
-        f'& "{sidecar}" -X utf8 -m tensor_grep @args',
-        "}",
-        "exit $LASTEXITCODE",
-    ]
-    if lines != expected:
-        return None
-    return _managed_target(target)
+    if not any(char in f"{target}{sidecar}" for char in unsafe_literal_chars):
+        # Installers before 2.1.16 wrote the full paths into the shim.
+        accepted.append([
+            line.replace("$tgPythonExe", f'"{sidecar}"').replace("$tgNativeExe", f'"{target}"')
+            for line in _SHIM_LINES_2_1_16[3:]
+        ])
+    return _managed_target(target) if lines in accepted else None
 
 
 def _managed_shim_target(candidate: Path, lines: list[str], managed_bin: Path) -> Path | None:

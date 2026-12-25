@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -95,9 +96,69 @@ def test_doctor_accepts_installer_managed_and_compatibility_powershell_shims(
 
     assert doctor_report.powershell_shim_target(managed) == target.resolve()
     assert doctor_report.powershell_shim_target(compat) == target.resolve()
+    # Starting the real tg can take longer than doctor's 2 seconds on a busy machine.
+    real_probe = doctor_report.capture_probe
+    monkeypatch.setattr(
+        doctor_report,
+        "capture_probe",
+        lambda argv, timeout_seconds, **kwargs: real_probe(argv, timeout_seconds=60, **kwargs),
+    )
     version = doctor_report._doctor_tg_candidate_version(compat)
     assert doctor_report._doctor_tg_version_looks_like_tensor_grep(version)
     assert doctor_report._doctor_tg_launcher_kind(str(compat), version) == "powershell-shim"
+
+
+_INSTALL_PS1 = Path(__file__).resolve().parents[2] / "scripts" / "install.ps1"
+_CLEAR = """\
+    if ($env:TG_NATIVE_TG_BINARY -and -not (Test-Path -LiteralPath $env:TG_NATIVE_TG_BINARY)) {
+        Remove-Item Env:TG_NATIVE_TG_BINARY
+    }
+"""
+
+
+def _shipped_shim() -> str:
+    installer = _INSTALL_PS1.read_text(encoding="utf-8")
+    shim = installer.split('$frontdoorPs1Content = @"\n', 1)[1].split('\n"@', 1)[0]
+    return re.sub(r"(?<!`)\$nativeFrontdoor\w+", "cpu", shim).replace("`$", "$")
+
+
+def test_doctor_accepts_the_shim_that_the_installer_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _home, managed, target = _managed_layout(tmp_path, monkeypatch)
+    shim = _shipped_shim()
+    assert _CLEAR in shim
+    released = shim.replace(_CLEAR, "").replace(" -I -X", " -X")
+
+    for text in (shim, shim.replace('"cpu"', '"nvidia"'), released):
+        managed.write_text(text, encoding="utf-8")
+        assert doctor_report.powershell_shim_target(managed) == target.resolve()
+
+    for text in (shim + "\nWrite-Output injected", shim.replace('"tg.exe"', '"other.exe"')):
+        managed.write_text(text, encoding="utf-8")
+        assert doctor_report.powershell_shim_target(managed) is None
+
+
+@pytest.mark.parametrize(
+    ("folder", "up"), [("bin", ".."), (r".local\bin", r"..\.."), (r"other\bin", r"..\..")]
+)
+def test_doctor_follows_the_compatibility_shim_that_the_installer_writes(
+    folder: str, up: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, _managed, target = _managed_layout(tmp_path, monkeypatch)
+    installer = _INSTALL_PS1.read_text(encoding="utf-8")
+    text = installer.split('$ps1ShimContent = @"\n', 1)[1].split('\n"@', 1)[0]
+    text = text.replace("$shimRelToInstall", rf"{up}\.tensor-grep").replace("`$", "$")
+    compat = home / folder / "tg.ps1"
+    compat.parent.mkdir(parents=True)
+    compat.write_text(text, encoding="ascii")
+
+    expected = None if folder.startswith("other") else target.resolve()
+    assert doctor_report.powershell_shim_target(compat) == expected
+
+    for changed in (text.replace("..", r"..\..\..", 1), text + "\nWrite-Output injected"):
+        compat.write_text(changed, encoding="ascii")
+        assert doctor_report.powershell_shim_target(compat) is None
 
 
 def test_doctor_accepts_marked_same_directory_native_bridge(
