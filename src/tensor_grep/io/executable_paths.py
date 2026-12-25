@@ -2,6 +2,14 @@ import os
 from collections.abc import Iterable
 from pathlib import Path
 
+from tensor_grep.io.trusted_paths import (
+    _distrusted_directories,
+    _unconfinable_reason,
+    shadow_executable_refusal,
+)
+
+_reported: set[str] = set()  # a skipped program is mentioned once per run
+
 _CMD_SPECIAL = frozenset('&|<>^%!"\r\n')
 
 
@@ -46,13 +54,22 @@ def resolve_executable_path(binary_name: str) -> str | None:
         else (binary_name,)
     )
     cwd = Path.cwd().resolve()
+    # The rule git is found by, with the current directory as the target.
+    distrusted = _distrusted_directories(str(cwd), str(cwd))
+
+    def refused(path: Path) -> bool:
+        return (
+            path.parent == cwd  # the current directory itself, even when it is home
+            or _unconfinable_reason(path) is not None
+            or any(shadow_executable_refusal(path, root) for root in distrusted)
+        )
+
+    skipped = ""
     for directory in os.environ.get("PATH", "").split(os.pathsep):
-        path_dir = Path(directory or os.curdir).expanduser()
-        try:
-            path_dir = path_dir.resolve()
-        except OSError:
-            continue
-        if path_dir == cwd or cwd in path_dir.parents:
+        path_dir = Path(directory).expanduser()
+        if not path_dir.is_absolute():  # "", "." and friends follow the current directory
+            if found := next((n for n in candidate_names if (path_dir / n).is_file()), None):
+                skipped = skipped or f"{os.path.abspath(path_dir / found)}: a relative PATH entry"
             continue
         for name in candidate_names:
             if candidate := shutil.which(str(path_dir / name)):
@@ -61,11 +78,19 @@ def resolve_executable_path(binary_name: str) -> str | None:
                 except (OSError, RuntimeError):
                     continue
                 # Asked for an .exe: a link to a batch file is not one, so keep looking.
-                if binary_name.lower().endswith(".exe") and resolved.suffix.lower() in {
-                    ".cmd",
-                    ".bat",
-                }:
+                if binary_name.lower().endswith(".exe") and is_batch_file(candidate):
+                    skipped = skipped or f"{candidate}: a batch file"
                     continue
-                if resolved != cwd and cwd not in resolved.parents:
+                given = Path(os.path.abspath(candidate))
+                if not (refused(given) or refused(resolved)):
                     return str(resolved)
+                reason = _unconfinable_reason(given) or _unconfinable_reason(resolved)
+                reason = reason or "in the current directory or the checkout around it"
+                skipped = skipped or f"{candidate}: {reason}"
+    # As for git: said only when nothing else was found, on stderr through logging.
+    if skipped and skipped not in _reported:
+        import logging
+
+        _reported.add(skipped)
+        logging.getLogger(__name__).warning("ignored %s at %s", Path(binary_name).name, skipped)
     return None

@@ -116,7 +116,9 @@ def _abspath_beneath_or_equal(path: Path, root: Path) -> bool:
         return True
     # The one exemption: everything on PATH lives under the root that holds the operating
     # system, so that root is not treated as an untrusted container.
-    if normalized_root == os.path.normcase(_system_root()):
+    # Asked only of a drive or filesystem root: telling which loads ctypes on Windows.
+    is_root = os.path.dirname(normalized_root) == normalized_root
+    if is_root and normalized_root == os.path.normcase(_system_root()):
         return False
     # A drive or filesystem root already ends with its separator.
     return normalized_path.startswith(normalized_root.rstrip(os.sep) + os.sep)
