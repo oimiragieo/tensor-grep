@@ -630,3 +630,45 @@ def test_batch_file_override_is_refused_and_the_normal_lookup_used(
     assert _rg(tmp_path, monkeypatch, override) == (tmp_path / "second/rg.exe").resolve()
     if spelled == "full":
         assert "TG_RG_PATH" in caplog.text and "batch file" in caplog.text
+
+
+@windows_only
+def test_rg_on_path_that_links_to_a_batch_file_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "shim.cmd").write_bytes(b"not a program")
+    try:
+        (tmp_path / "bin" / "rg.exe").symlink_to(tmp_path / "shim.cmd")
+    except OSError:
+        pytest.skip("creating a file link needs a privilege this account lacks")
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"))
+    monkeypatch.delenv("TG_RG_PATH", raising=False)
+    monkeypatch.setattr(runtime_paths, "_repo_root", lambda: tmp_path)  # no bundled rg
+    runtime_paths.resolve_ripgrep_binary.cache_clear()
+    try:
+        assert runtime_paths.resolve_ripgrep_binary() is None
+    finally:
+        runtime_paths.resolve_ripgrep_binary.cache_clear()
+
+
+@windows_only
+def test_rg_behind_a_linked_batch_file_on_path_is_still_found(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ("first", "second", "work"):
+        (tmp_path / name).mkdir()
+    (tmp_path / "shim.cmd").write_bytes(b"not a program")
+    try:
+        (tmp_path / "first" / "rg.exe").symlink_to(tmp_path / "shim.cmd")
+    except OSError:
+        pytest.skip("creating a file link needs a privilege this account lacks")
+    (tmp_path / "second" / "rg.exe").write_bytes(b"not a program")
+    monkeypatch.setenv("PATH", os.pathsep.join([str(tmp_path / "first"), str(tmp_path / "second")]))
+    monkeypatch.chdir(tmp_path / "work")
+    monkeypatch.delenv("TG_RG_PATH", raising=False)
+    runtime_paths.resolve_ripgrep_binary.cache_clear()
+    try:
+        assert runtime_paths.resolve_ripgrep_binary() == (tmp_path / "second" / "rg.exe").resolve()
+    finally:
+        runtime_paths.resolve_ripgrep_binary.cache_clear()

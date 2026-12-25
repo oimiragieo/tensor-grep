@@ -610,6 +610,11 @@ def gpu_probe_timeout_s(
     return default_s
 
 
+def _is_batch_file(path: Path) -> bool:
+    """A batch file runs through cmd.exe, which does not take arguments as written."""
+    return sys.platform.startswith("win") and path.suffix.lower() in {".cmd", ".bat"}
+
+
 @lru_cache(maxsize=1)
 def resolve_ripgrep_binary() -> Path | None:
     windows = sys.platform.startswith("win")
@@ -626,8 +631,7 @@ def resolve_ripgrep_binary() -> Path | None:
         p = Path(env_override).expanduser()
         if p.is_file():
             resolved = p.resolve()
-            # Batch files run through cmd.exe, which does not take arguments as written.
-            if not (windows and resolved.suffix.lower() in {".cmd", ".bat"}):
+            if not _is_batch_file(resolved):
                 return resolved
             import logging
 
@@ -639,7 +643,9 @@ def resolve_ripgrep_binary() -> Path | None:
     # caller gets from the shell so JSON event ordering and version-specific behavior
     # match the user's baseline. Bundled rg remains the fallback when PATH has none.
     if which_rg := resolve_executable_path(binary_name):
-        return Path(which_rg).resolve()
+        resolved = Path(which_rg).resolve()  # after links: rg.exe may point at a script
+        if not _is_batch_file(resolved):
+            return resolved
 
     # Priority 3: In-tree bundled binary
     repo_root = _repo_root()
