@@ -90,7 +90,10 @@ fn an_installed_tg_passes_on_no_pythonpath_entry_from_the_current_directory() {
     let tg = home
         .path()
         .join(format!("tg{}", std::env::consts::EXE_SUFFIX));
-    fs::copy(env!("CARGO_BIN_EXE_tg"), &tg).unwrap();
+    // Linux cannot start a copy while another test's child still holds it open for writing.
+    fs::hard_link(env!("CARGO_BIN_EXE_tg"), &tg)
+        .or_else(|_| fs::copy(env!("CARGO_BIN_EXE_tg"), &tg).map(drop))
+        .unwrap();
 
     let ran: Vec<&str> = ["{src}:", ":{src}", "{src}::{src}", ".:{src}"]
         .into_iter()
