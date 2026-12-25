@@ -49,6 +49,9 @@ from tensor_grep.io.trusted_paths import (
     _worktree_root as _worktree_root,
 )
 from tensor_grep.io.trusted_paths import (
+    printable,
+)
+from tensor_grep.io.trusted_paths import (
     shadow_executable_refusal as shadow_executable_refusal,
 )
 
@@ -621,7 +624,8 @@ def _search_program(
         candidate = Path(os.path.abspath(found))
         reason = _refusal_reason(candidate, repositories)
         if reason is not None:
-            notice = notice or f"ignored {name.removesuffix('.exe')} at {candidate}: {reason}"
+            shown = printable(str(candidate))
+            notice = notice or f"ignored {name.removesuffix('.exe')} at {shown}: {reason}"
         elif not relative and not _is_in_directory(candidate, cwd):
             return str(candidate), None
     return None, notice

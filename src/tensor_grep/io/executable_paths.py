@@ -5,6 +5,7 @@ from pathlib import Path
 from tensor_grep.io.trusted_paths import (
     _distrusted_directories,
     _unconfinable_reason,
+    printable,
     shadow_executable_refusal,
 )
 
@@ -88,11 +89,13 @@ def resolve_executable_path(binary_name: str) -> str | None:
                 reason = reason or "in the current directory or the checkout around it"
                 skipped = skipped or f"{candidate}: {reason}"
     # As for git: said only when nothing else was found, on stderr through logging.
-    if skipped and skipped not in _reported:
+    # normcase: Windows spells one program both ``x.EXE`` (from PATHEXT) and ``x.exe``.
+    if skipped and os.path.normcase(skipped) not in _reported:
         import logging
 
-        _reported.add(skipped)
-        logging.getLogger(__name__).warning("ignored %s at %s", Path(binary_name).name, skipped)
+        _reported.add(os.path.normcase(skipped))
+        name = Path(binary_name).name
+        logging.getLogger(__name__).warning("ignored %s at %s", name, printable(skipped))
     return None
 
 
