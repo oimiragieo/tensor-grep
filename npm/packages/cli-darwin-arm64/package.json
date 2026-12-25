@@ -1,6 +1,6 @@
 {
   "name": "@tensor-grep/cli-darwin-arm64",
-  "version": "2.1.23",
+  "version": "2.1.24",
   "description": "macOS Apple Silicon (arm64) native binary for tensor-grep",
   "os": [
     "darwin"
