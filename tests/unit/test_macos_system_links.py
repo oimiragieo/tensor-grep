@@ -31,6 +31,27 @@ def short_root() -> Iterator[Path]:
         yield Path(name)
 
 
+@pytest.mark.parametrize(
+    ("path", "expanded"),
+    [
+        ("/tmp/x", "/private/tmp/x"),
+        ("/var", "/private/var"),
+        ("/etc/hosts", "/private/etc/hosts"),
+        ("/tmpx/a", "/tmpx/a"),
+        ("/usr/tmp", "/usr/tmp"),
+        ("/private/tmp/x", "/private/tmp/x"),
+        ("tmp/x", "tmp/x"),
+    ],
+)
+def test_only_the_three_system_links_are_expanded_and_only_on_macos(
+    path: str, expanded: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert confined.expand_system_link(Path(path)) == Path(path)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert confined.expand_system_link(Path(path)) == Path(expanded)
+
+
 def test_confined_reads_work_below_a_system_link(short_root: Path) -> None:
     (short_root / "d").mkdir()
     (short_root / "d" / "f").write_bytes(b"ok")
