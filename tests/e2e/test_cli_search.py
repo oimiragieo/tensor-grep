@@ -1,5 +1,6 @@
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -16,33 +17,53 @@ pytestmark = pytest.mark.acceptance
 CLI_SUBPROCESS_TIMEOUT_SECONDS = 20 if os.name == "nt" else 5
 
 
+# Prints the file that sits beside the program.
+_PRINT_BESIDE_CS = """
+class P {
+    static void Main() {
+        var exe = System.Reflection.Assembly.GetEntryAssembly().Location;
+        var bytes = System.IO.File.ReadAllBytes(exe + ".out");
+        System.Console.OpenStandardOutput().Write(bytes, 0, bytes.Length);
+    }
+}
+"""
+
+
 class TestCLISearch:
     def _write_fake_rg_json_binary(self, tmp_path):
-        fake_rg_py = tmp_path / "fake_rg_json.py"
-        fake_rg_py.write_text(
-            "\n".join([
-                "import json",
-                "import sys",
-                "path = sys.argv[-1] if len(sys.argv) > 1 else 'sample.log'",
-                "print(json.dumps({'type': 'begin', 'data': {'path': {'text': path}}}))",
-                "print(json.dumps({'type': 'match', 'data': {'path': {'text': path}, 'lines': {'text': 'ERROR sample\\n'}, 'line_number': 1, 'absolute_offset': 0, 'submatches': []}}))",
-                "print(json.dumps({'type': 'summary', 'data': {'elapsed_total': {'human': '0s', 'nanos': 0, 'secs': 0}, 'stats': {'bytes_printed': 0, 'bytes_searched': 0, 'elapsed': {'human': '0s', 'nanos': 0, 'secs': 0}, 'matched_lines': 1, 'matches': 1, 'searches': 1, 'searches_with_match': 1}}}))",
-            ]),
-            encoding="utf-8",
-        )
+        data = {"path": {"text": "sample.log"}}
+        elapsed = {"human": "0s", "nanos": 0, "secs": 0}
+        counts = {"matched_lines": 1, "matches": 1, "searches": 1, "searches_with_match": 1}
+        stats = {"bytes_printed": 0, "bytes_searched": 0, "elapsed": elapsed, **counts}
+        line = {"lines": {"text": "ERROR from the fake rg\n"}, "line_number": 1}
+        events = [
+            {"type": "begin", "data": data},
+            {"type": "match", "data": {**data, **line, "absolute_offset": 0, "submatches": []}},
+            {"type": "summary", "data": {"elapsed_total": elapsed, "stats": stats}},
+        ]
         if os.name == "nt":
-            fake_rg = tmp_path / "rg.cmd"
-            fake_rg.write_text(
-                f'@echo off\r\n"{sys.executable}" "{fake_rg_py}" %*\r\n',
-                encoding="utf-8",
+            # A compiled program: a batch file in TG_RG_PATH is not used on this route.
+            compiler = (
+                Path(os.environ["SystemRoot"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
             )
-            return fake_rg
-        fake_rg = tmp_path / "rg"
-        fake_rg.write_text(
-            f"#!{sys.executable}\n" + fake_rg_py.read_text(encoding="utf-8"),
-            encoding="utf-8",
+            if not compiler.is_file():
+                pytest.skip("no C# compiler to build a stand-in program")
+            (tmp_path / "rg.cs").write_text(_PRINT_BESIDE_CS, encoding="utf-8")
+            subprocess.run(
+                [str(compiler), "/nologo", "/out:rg.exe", "rg.cs"],
+                cwd=tmp_path,
+                check=True,
+                capture_output=True,
+                timeout=60,
+            )
+            fake_rg = tmp_path / "rg.exe"
+        else:
+            fake_rg = tmp_path / "rg"
+            fake_rg.write_text('#!/bin/sh\ncat "$0.out"\n', encoding="utf-8")
+            fake_rg.chmod(0o755)
+        (tmp_path / f"{fake_rg.name}.out").write_text(
+            "".join(json.dumps(event) + "\n" for event in events), encoding="utf-8", newline="\n"
         )
-        fake_rg.chmod(0o755)
         return fake_rg
 
     def test_should_find_pattern_in_log_file(self, sample_log_file):
@@ -118,5 +139,7 @@ class TestCLISearch:
         assert result.returncode == 0
         events = [json.loads(line) for line in result.stdout.split(b"\n") if line.strip()]
         assert events[0]["type"] == "begin"
-        assert any(event["type"] == "match" for event in events)
+        # The real rg would answer with the file's own lines.
+        matched = [e["data"]["lines"]["text"] for e in events if e["type"] == "match"]
+        assert matched == ["ERROR from the fake rg\n"]
         assert events[-1]["type"] == "summary"
