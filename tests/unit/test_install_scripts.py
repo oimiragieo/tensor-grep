@@ -271,7 +271,7 @@ def test_install_ps1_should_create_argv_safe_utf8_powershell_shims():
     assert "$env:TG_SIDECAR_PYTHON = `$tgPythonExe" in content
     assert "if (Test-Path -LiteralPath `$tgNativeExe) {" in content
     assert "& `$tgNativeExe @args" in content
-    assert "& `$tgPythonExe -X utf8 -m tensor_grep @args" in content
+    assert "& `$tgPythonExe -I -X utf8 -m tensor_grep @args" in content
     assert '& (Join-Path `$PSScriptRoot "$shimRelToInstall\\bin\\tg.ps1") @args' in content
     assert 'function tg { & `"$frontdoorPs1Path`" @args }' in content
     assert 'Set-Alias -Name tg -Value `"$frontdoorCmdPath`"' not in content
@@ -304,7 +304,7 @@ def test_install_ps1_should_create_git_bash_shims_without_pathext():
     assert 'export TG_NATIVE_TG_BINARY="`$TG_NATIVE"' in content
     assert 'if [ -f "`$TG_NATIVE" ]; then' in content
     assert '    exec "`$TG_NATIVE" "`$@"' in content
-    assert 'exec "`$TG_PYTHON" -X utf8 -m tensor_grep "`$@"' in content
+    assert 'exec "`$TG_PYTHON" -I -X utf8 -m tensor_grep "`$@"' in content
 
 
 def test_install_ps1_should_create_wsl_aware_bash_shims():

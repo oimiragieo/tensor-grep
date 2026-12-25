@@ -1041,7 +1041,8 @@ if [ -x "\$NATIVE_BINARY" ]; then
     export TG_NATIVE_TG_BINARY="\$NATIVE_BINARY"
     exec "\$NATIVE_BINARY" "\$@"
 fi
-exec "$INSTALL_DIR/.venv/bin/python" -m tensor_grep "\$@"
+[ -f "\$TG_NATIVE_TG_BINARY" ] || unset TG_NATIVE_TG_BINARY
+exec "$INSTALL_DIR/.venv/bin/python" -I -X utf8 -m tensor_grep "\$@"
 EOF
 chmod +x "$STAGING_INSTALL_DIR/bin/tg"
 
