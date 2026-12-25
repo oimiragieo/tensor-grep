@@ -631,8 +631,17 @@ def gpu_probe_timeout_s(
     return default_s
 
 
-@lru_cache(maxsize=1)
 def resolve_ripgrep_binary() -> Path | None:
+    # The answer depends on where tg stands and what PATH says, so both key the cache.
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        cwd = ""
+    return _find_rg(cwd, os.environ.get("PATH", ""))
+
+
+@lru_cache(maxsize=8)
+def _find_rg(cwd: str, search_path: str) -> Path | None:
     windows = sys.platform.startswith("win")
     binary_name = "rg.exe" if windows else "rg"
 
@@ -676,3 +685,6 @@ def resolve_ripgrep_binary() -> Path | None:
         return dev_path.resolve()
 
     return None
+
+
+resolve_ripgrep_binary.cache_clear = _find_rg.cache_clear  # type: ignore[attr-defined]
