@@ -541,7 +541,7 @@
   },
   {
     "module": "cli/mcp_rewrite_tools.py",
-    "lineno": 717,
+    "lineno": 725,
     "enclosing_symbol": "_execute_embedded_rewrite_json",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -551,7 +551,7 @@
   },
   {
     "module": "cli/mcp_rewrite_tools.py",
-    "lineno": 736,
+    "lineno": 744,
     "enclosing_symbol": "_execute_embedded_rewrite_json",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
@@ -561,7 +561,7 @@
   },
   {
     "module": "cli/mcp_rewrite_tools.py",
-    "lineno": 1191,
+    "lineno": 1200,
     "enclosing_symbol": "execute_rewrite_apply_json",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2071,7 +2071,7 @@
   },
   {
     "module": "cli/mcp_rewrite_tools.py",
-    "lineno": 888,
+    "lineno": 896,
     "enclosing_symbol": "execute_rewrite_plan_json",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2081,7 +2081,7 @@
   },
   {
     "module": "cli/mcp_rewrite_tools.py",
-    "lineno": 1275,
+    "lineno": 1284,
     "enclosing_symbol": "execute_rewrite_apply_json",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2091,7 +2091,7 @@
   },
   {
     "module": "cli/mcp_rewrite_tools.py",
-    "lineno": 1329,
+    "lineno": 1347,
     "enclosing_symbol": "execute_rewrite_apply_json",
     "handler_index_within_symbol": 2,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2571,7 +2571,7 @@
   },
   {
     "module": "cli/ast_workflows.py",
-    "lineno": 928,
+    "lineno": 987,
     "enclosing_symbol": "scan_command",
     "handler_index_within_symbol": 0,
     "category": "SILENT-SWALLOW",
@@ -2581,7 +2581,7 @@
   },
   {
     "module": "cli/ast_workflows.py",
-    "lineno": 1297,
+    "lineno": 1387,
     "enclosing_symbol": "test_command",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2591,7 +2591,7 @@
   },
   {
     "module": "cli/ast_workflows.py",
-    "lineno": 1323,
+    "lineno": 1418,
     "enclosing_symbol": "test_command",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",

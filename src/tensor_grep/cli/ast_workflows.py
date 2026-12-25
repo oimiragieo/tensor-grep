@@ -337,6 +337,13 @@ def run_command(
     if interactive and rewrite is None:
         print("--interactive requires --rewrite.", file=sys.stderr)
         return 1
+    if interactive and policy is None and (lint_cmd or test_cmd) and sys.platform != "win32":
+        print(
+            "--interactive with --lint-cmd/--test-cmd is unavailable on POSIX (no whole-process-"
+            "tree containment); use `tg run --apply` with those options instead.",
+            file=sys.stderr,
+        )
+        return 2
     semantic_run_options = bool(selector or strictness or stdin or globs)
     if semantic_run_options and (
         rewrite is not None
@@ -422,6 +429,7 @@ def run_command(
             # Trusted local CLI: a user who typed `tg run --apply --policy` is trusted
             # to run its lint_cmd/test_cmd (unlike the agent-steerable MCP surface).
             allow_validation_commands=True,
+            trusted_local_cli=True,
         )
         _safe_stdout_line(_inject_run_json_fields(rewrite_json, "apply"))
         return exit_code
@@ -598,7 +606,7 @@ def run_command(
             return 0
 
         total_applied = 0
-        apply_failed = False
+        failed = 0
         for f in applied_files:
             rewrite_json, exit_code = execute_rewrite_apply_json(
                 pattern=pattern,
@@ -615,15 +623,21 @@ def run_command(
                 # Trusted local CLI (interactive apply): user-invoked, so validation
                 # commands are permitted here — the MCP boundary is gated separately.
                 allow_validation_commands=True,
+                trusted_local_cli=True,
             )
             if exit_code != 0:
-                apply_failed = True
+                failed += 1
                 print(f"Error applying rewrite to {f}: {rewrite_json}", file=sys.stderr)
                 continue
             total_applied += 1
 
-        if apply_failed:
-            print(f"Successfully applied rewrites to {total_applied} files.")
+        if failed:
+            print(
+                f"Rewrite apply failed for {failed} of {len(applied_files)} files; "
+                f"{total_applied} succeeded; failed files may already have been modified; "
+                "check them before retrying.",
+                file=sys.stderr,
+            )
             return 1
         print(f"Successfully applied rewrites to {total_applied} files.")
         return 0
