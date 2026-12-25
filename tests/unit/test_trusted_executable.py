@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from tensor_grep.cli import apply_policy, runtime_paths
+from tensor_grep.io import trusted_paths
 
 _SRC = Path(__file__).resolve().parents[2] / "src"
 _REAL_GIT = shutil.which("git")
@@ -408,7 +409,7 @@ def test_filesystem_root_as_the_untrusted_container(
     monkeypatch.setenv("PATH", str(git.parent))
     monkeypatch.chdir(tmp_path)
     substituted = str(root) if holds_the_system else str(tmp_path / "another-root")
-    monkeypatch.setattr(apply_policy, "_system_root", lambda: substituted)
+    monkeypatch.setattr(trusted_paths, "_system_root", lambda: substituted)
 
     assert apply_policy._abspath_beneath_or_equal(git, root) is not holds_the_system
     assert apply_policy._abspath_beneath_or_equal(root, root)
@@ -495,7 +496,7 @@ def _resolving(
             return drive if drive is not None else path
         return files + path[3:] if files is not None else real(path)
 
-    monkeypatch.setattr(apply_policy, "_realpath", fake)
+    monkeypatch.setattr(trusted_paths, "_realpath", fake)
 
 
 @windows_only
