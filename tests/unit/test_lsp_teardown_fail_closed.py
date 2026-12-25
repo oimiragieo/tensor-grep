@@ -397,6 +397,24 @@ def test_pipes_still_held_after_group_kill_report_the_group_escape() -> None:
     assert any("outside the provider's process group still holds its pipes" in e for e in errors)
 
 
+def test_failed_initialize_keeps_the_teardown_error_when_the_session_is_stopped_twice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_teardown = pc.teardown_provider
+
+    def leaves_a_survivor(*args: Any, **kwargs: Any) -> list[str]:
+        return [*real_teardown(*args, **kwargs), "a child process survived"]
+
+    monkeypatch.setattr(lsp_external_provider, "teardown_provider", leaves_a_survivor)
+    client = _client(tmp_path, monkeypatch, _sleeping_provider(tmp_path))
+    client.initialize_timeout_seconds = 0.3
+    with pytest.raises(lsp_external_provider.LSPTransportError, match="initialize"):
+        client.start()
+    assert "a child process survived" in str(client.teardown_error)
+    assert "timeout waiting for LSP response: initialize" in str(client.last_error)
+    assert "a child process survived" in str(client.last_error)
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="setsid escape is a POSIX-only scenario")
 def test_setsid_grandchild_holding_the_pipes_is_reported_and_not_ready(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

@@ -522,8 +522,7 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
 
     def _stop_after_failure(self, session: ProviderSession, cause: str) -> None:
         """Stop a failed session without letting cleanup noise replace why it failed."""
-        self.teardown_error = None
-        self._stop(session)
+        self._stop(session)  # a repeat finds no process and keeps the first teardown error
         self.last_error = "; ".join(filter(None, (cause, self.teardown_error)))
 
     def _stop(self, session: ProviderSession, grace_seconds: float | None = None) -> None:
