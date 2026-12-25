@@ -142,17 +142,49 @@ class ProbeBudget:
         return exc
 
 
+_operation = threading.local()  # the deadline of the operation running on THIS thread
+
+
+@contextmanager
+def operation_scope(budget_seconds: float) -> Iterator[None]:
+    """Bound every lock, write and response wait this thread makes by one deadline."""
+    previous = getattr(_operation, "scope", None)
+    scope = (time.monotonic() + budget_seconds, budget_seconds)
+    _operation.scope = scope if previous is None else min(scope, previous)
+    try:
+        yield
+    finally:
+        _operation.scope = previous
+
+
+def scoped_timeout(default: float) -> float:
+    """``default`` capped by the running operation's budget (sizes its cleanup)."""
+    scope = getattr(_operation, "scope", None)
+    return default if scope is None else float(min(default, scope[1]))
+
+
+def _active_deadline(client: Any) -> float | None:
+    scope = getattr(_operation, "scope", None)
+    deadlines = (client.deadline_monotonic, None if scope is None else scope[0])
+    return min((d for d in deadlines if d is not None), default=None)
+
+
+def _expired(client: Any) -> str:
+    probing = client.deadline_monotonic is not None
+    return "doctor LSP probe deadline exceeded" if probing else "LSP deadline exceeded"
+
+
 def remaining_seconds(client: Any, default: float) -> float:
-    """Time a lock wait / write / response wait may still take: ``default`` capped by the probe's
-    ABSOLUTE deadline (``client.deadline_monotonic``, set while a probe runs). Raises
+    """Time a lock wait / write / response wait may still take: ``default`` capped by the ABSOLUTE
+    deadline of the running operation or probe (``client.deadline_monotonic``). Raises
     ``TimeoutError`` (an ``OSError``) once that deadline has passed."""
-    deadline = client.deadline_monotonic
+    deadline = _active_deadline(client)
     if deadline is None:
         return default
     left = deadline - time.monotonic()
     if left <= 0:
-        raise TimeoutError("doctor LSP probe deadline exceeded")
-    return float(min(default, left))
+        raise TimeoutError(_expired(client))
+    return float(min(default, left, threading.TIMEOUT_MAX))
 
 
 @contextmanager
@@ -163,7 +195,7 @@ def client_lock(
     follow_deadline: bool = True,
     lock: Any = None,
 ) -> Iterator[None]:
-    """``with client._lock`` that honours the probe deadline instead of waiting unboundedly.
+    """``with client._lock`` that honours the active deadline instead of waiting unboundedly.
 
     Every lock acquisition reachable from a probe goes through here (a census test fails if a
     bare ``with self._lock`` reappears in those methods). With no deadline and no ``timeout``
@@ -171,12 +203,12 @@ def client_lock(
     reader thread, which must still run (to wake waiters) after the probe's deadline has passed.
     """
     wait = timeout
-    if follow_deadline and client.deadline_monotonic is not None:
+    if follow_deadline and _active_deadline(client) is not None:
         wait = remaining_seconds(client, timeout if timeout is not None else float("inf"))
     target = client._lock if lock is None else lock
     acquired = target.acquire() if wait is None else target.acquire(timeout=wait)
     if not acquired:
-        raise TimeoutError("doctor LSP probe deadline exceeded (client lock busy)")
+        raise TimeoutError(f"{_expired(client)} (client lock busy)")
     try:
         yield
     finally:

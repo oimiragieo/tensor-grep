@@ -15,7 +15,12 @@ from typing import Any, cast
 
 from tensor_grep.cli import lsp_probe_budget as _probe
 from tensor_grep.cli import lsp_session as _lsp_session
-from tensor_grep.cli.lsp_probe_budget import ProbeBudget, client_lock, remaining_seconds
+from tensor_grep.cli.lsp_probe_budget import (
+    ProbeBudget,
+    client_lock,
+    remaining_seconds,
+    scoped_timeout,
+)
 from tensor_grep.cli.lsp_proof_fields import (
     _attach_lsp_proof_fields as _attach_lsp_proof_fields,
 )
@@ -58,7 +63,7 @@ from tensor_grep.cli.lsp_stderr import (
     _truncate_lsp_stderr_line,
     collect_closed_request_error,
 )
-from tensor_grep.cli.lsp_transport_writer import bounded_stdin
+from tensor_grep.cli.lsp_transport_writer import _DEADLINE_MESSAGE, bounded_stdin
 from tensor_grep.cli.process_containment import (
     ContainmentUnavailableError,
     cleanup_budget_seconds,
@@ -272,6 +277,8 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
         self.containment_error: str | None = None  # set when the tree could not be contained
         self.last_error: str | None = None
         self.disabled_until_monotonic = 0.0
+        self._dead_transports = 0  # replaced for a timed-out write, with no answer in between
+        self._documents_sent: set[str] = set()  # what callers believe the provider has open
         self._last_stderr_tail: list[str] = []
 
     def enable_debug_trace(self) -> None:
@@ -337,13 +344,12 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
         self._ensure_started()
 
     def _ensure_started(self) -> None:
-        if self.unusable:
+        if self.unusable and self._lifecycle_locks_busy():
             raise LSPTransportError(
                 self.last_error or "LSP client is unusable after failed teardown"
             )
         session = self._session
-        process = session.process  # fast path (no lock): already running
-        if not session.unusable and process is not None and process.poll() is None:
+        if self._reusable(session):  # fast path (no lock): already running
             return
         # Serialize the check-then-spawn (round-6 r9): two daemon worker threads calling into the
         # SAME cached client (get_client is shared per (root,language)) must not both pass the None
@@ -351,9 +357,7 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
         with client_lock(self, lock=self._start_lock):
             if self._starting:  # re-entered by our own initialize handshake: never respawn
                 return
-            session = self._session
-            process = session.process
-            if not session.unusable and process is not None and process.poll() is None:
+            if self._reusable(self._session):
                 return
             self._starting = True
             try:
@@ -361,7 +365,30 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
             finally:
                 self._starting = False
 
+    def _lifecycle_locks_busy(self) -> bool:
+        for lock in (self._doc_lock, self._lock):
+            if not lock.acquire(blocking=False):
+                return True
+            lock.release()
+        return False
+
+    def _count_dead_transport(self) -> None:
+        self._dead_transports += 1
+        if self._dead_transports > 1:  # twice running: stop restarting it for a while
+            self.disabled_until_monotonic = time.monotonic() + self.retry_cooldown_seconds
+
+    @staticmethod
+    def _reusable(session: ProviderSession) -> bool:
+        process = session.process
+        # A write that timed out leaves the process alive but its transport dead for good.
+        if session.unusable or getattr(session.writer, "dead", False):
+            return False
+        return process is not None and process.poll() is None
+
     def _start_locked(self) -> None:
+        if getattr(self._session.writer, "dead", False):
+            self._count_dead_transport()
+            self._stop_after_failure(self._session, _DEADLINE_MESSAGE)
         if self.disabled_until_monotonic > time.monotonic():
             raise LSPTransportError(self.last_error or "LSP provider temporarily unavailable")
         if self._session.process is not None:
@@ -401,6 +428,7 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
         try:
             with client_lock(self):
                 self._session = session  # NEW state: stale teardowns/readers cannot reach it
+                self.unusable = False
                 with client_lock(self, lock=self._stderr_trace_lock, follow_deadline=False):
                     self._last_stderr_tail = []
                 if self.probe_budget is not None:
@@ -414,7 +442,7 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
                 session.containment,
                 deadline=time.monotonic()
                 + cleanup_budget_seconds(
-                    self.request_timeout_seconds,
+                    scoped_timeout(self.request_timeout_seconds),
                     _DEFAULT_LSP_STOP_TIMEOUT_SECONDS,
                     self.stop_grace_seconds,
                 ),
@@ -460,10 +488,11 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
                     ],
                 },
             )
-        except LSPTransportError as exc:
-            self.last_error = str(exc)
-            self.disabled_until_monotonic = time.monotonic() + self.retry_cooldown_seconds
-            self._stop(session)
+        except BaseException as exc:
+            # a failed write cools down; a lock timeout does not
+            if isinstance(exc, LSPTransportError):
+                self.disabled_until_monotonic = time.monotonic() + self.retry_cooldown_seconds
+            self._stop_after_failure(session, str(exc) or type(exc).__name__)
             raise
         if isinstance(result, dict):
             session.capabilities = dict(result.get("capabilities", {}))
@@ -474,19 +503,27 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
                 session.position_encoding = raw_enc.strip().lower()
             else:
                 session.position_encoding = "invalid"
-        self._notify(session, "initialized", {})
-        session.initialized = True
         try:
+            self._notify(session, "initialized", {})
+            session.initialized = True
             self._notify(
                 session,
                 "workspace/didChangeConfiguration",
                 _configuration_settings(self.language),
             )
-        except Exception:
-            pass
+        except BaseException as exc:
+            if getattr(session.writer, "dead", False):
+                self._count_dead_transport()
+            self._stop_after_failure(session, str(exc) or type(exc).__name__)
+            raise
 
     def stop(self, grace_seconds: float | None = None) -> None:
         self._stop(self._session, grace_seconds)
+
+    def _stop_after_failure(self, session: ProviderSession, cause: str) -> None:
+        """Stop a failed session without letting cleanup noise replace why it failed."""
+        self._stop(session)  # a repeat finds no process and keeps the first teardown error
+        self.last_error = "; ".join(filter(None, (cause, self.teardown_error)))
 
     def _stop(self, session: ProviderSession, grace_seconds: float | None = None) -> None:
         # everything below touches ONLY the captured session
@@ -497,7 +534,7 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
         stderr_thread = session.stderr_thread
         grace = grace_seconds if grace_seconds is not None else self.stop_grace_seconds
         budget = cleanup_budget_seconds(
-            self.request_timeout_seconds, _DEFAULT_LSP_STOP_TIMEOUT_SECONDS, grace
+            scoped_timeout(self.request_timeout_seconds), _DEFAULT_LSP_STOP_TIMEOUT_SECONDS, grace
         )
         deadline = time.monotonic() + budget
         errors = teardown_provider(
@@ -584,7 +621,14 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
 
     def request(self, method: str, params: dict[str, Any], *, proof: bool = False) -> Any:
         self.start()  # lifecycle entry: the one public->public call (see the census test)
-        return self._request(self._session, method, params, proof)
+        session = self._session
+        document = params.get("textDocument") if isinstance(params, dict) else None
+        uri = document.get("uri") if isinstance(document, dict) else None
+        if uri in self._documents_sent and uri not in session.opened_documents:
+            # refused for every caller until ensure_document reopens it
+            reason = "LSP provider was restarted without this document; retry the operation"
+            raise self._reject("request_without_document", method, None, reason)
+        return self._request(session, method, params, proof)
 
     def _reject(
         self, event: str, method: str, request_id: int | None, reason: str, **detail: Any
@@ -638,27 +682,19 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
                     f"timeout waiting for LSP response: {method}",
                     timeout_seconds=timeout_seconds,
                 )
-                with client_lock(self, follow_deadline=False):
-                    session.unusable = True
+                session.unusable = True  # no lock: its holder must not extend this deadline
                 try:
                     with client_lock(
                         self,
                         cleanup_budget_seconds(
-                            self.request_timeout_seconds,
+                            scoped_timeout(self.request_timeout_seconds),
                             _DEFAULT_LSP_STOP_TIMEOUT_SECONDS,
                             self.stop_grace_seconds,
                         ),
                         follow_deadline=False,
                         lock=self._start_lock,
                     ):
-                        self._stop(session)
-                        reported_error = str(error)
-                        cleanup_error = self.teardown_error
-                        if cleanup_error is None and self.last_error != reported_error:
-                            cleanup_error = self.last_error
-                        self.last_error = reported_error
-                        if cleanup_error:
-                            self.last_error += f"; provider teardown failed: {cleanup_error}"
+                        self._stop_after_failure(session, str(error))
                 except TimeoutError as cleanup_error:
                     self.last_error = f"{error}; provider teardown deferred: {cleanup_error}"
                 raise error from exc
@@ -675,6 +711,8 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
                 if returncode is not None:
                     detail["returncode"] = returncode
                 raise self._reject("request_closed", method, request_id, reason, **detail)
+            if method != "initialize":  # every restart initializes; that proves no recovery
+                self._dead_transports = 0
             if "error" in message:
                 raise self._reject(
                     "receive_error",
@@ -745,22 +783,21 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
                     },
                 )
             except BaseException:
-                with client_lock(self):
-                    session.doc_versions.pop(uri, None)  # a failed open leaves no bookkeeping
+                session.doc_versions.pop(uri, None)  # no lock: the failure may BE the deadline
                 raise
             session.opened_documents[uri] = None
-            if evicted_uri is not None:
+            self._documents_sent.add(uri)
+            if evicted_uri is not None and self._notify_document_closed(evicted_uri, session):
                 session.opened_documents.pop(evicted_uri, None)
-                self._notify_document_closed(evicted_uri, session)
+                self._documents_sent.discard(evicted_uri)
 
-    def _notify_document_closed(self, uri: str, session: ProviderSession | None = None) -> None:
+    def _notify_document_closed(self, uri: str, session: ProviderSession | None = None) -> bool:
+        """Send didClose. False: undelivered, so the server still has the document open."""
         session = session or self._session
         # Audit LOW (leak): evict the per-URI version counter on close, mirroring the
         # _opened_documents cleanup. Both removal paths (open-eviction and close_document)
         # funnel through here, so _doc_versions no longer grows unbounded across a
         # long-lived client's lifetime. _doc_versions is _lock-guarded (see did_change).
-        with client_lock(self):
-            session.doc_versions.pop(uri, None)
         try:
             self._notify(session, "textDocument/didClose", {"textDocument": {"uri": uri}})
         except Exception:
@@ -769,14 +806,17 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
                 method="textDocument/didClose",
                 detail={"uri": uri},
             )
+            if session.process is not None:  # with no server there is nothing to disagree with
+                return False
+        session.doc_versions.pop(uri, None)  # no lock: bookkeeping must finish past a deadline
+        return True
 
     def close_document(self, *, uri: str) -> None:
         with client_lock(self, lock=self._doc_lock):
             session = self._session
-            if uri not in session.opened_documents:
-                return
-            session.opened_documents.pop(uri, None)
-            self._notify_document_closed(uri, session)
+            self._documents_sent.discard(uri)
+            if uri in session.opened_documents and self._notify_document_closed(uri, session):
+                session.opened_documents.pop(uri, None)
 
     def did_change(self, *, uri: str, text: str, version: int = 1) -> None:
         # audit B15: ignore the caller-supplied version (which can be non-monotonic
@@ -818,7 +858,8 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
             "initialized": session.initialized,
             "capabilities": dict(session.capabilities),
             "lsp_provider_response": session.lsp_provider_response,
-            "last_error": self.last_error,
+            "last_error": self.last_error
+            or (_DEADLINE_MESSAGE if getattr(session.writer, "dead", False) else None),
             "opened_documents": len(session.opened_documents),
             "max_open_documents": self._max_open_documents,
             "stderr_tail": self._snapshot_stderr_tail(session),

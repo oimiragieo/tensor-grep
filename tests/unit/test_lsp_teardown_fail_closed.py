@@ -397,6 +397,24 @@ def test_pipes_still_held_after_group_kill_report_the_group_escape() -> None:
     assert any("outside the provider's process group still holds its pipes" in e for e in errors)
 
 
+def test_failed_initialize_keeps_the_teardown_error_when_the_session_is_stopped_twice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_teardown = pc.teardown_provider
+
+    def leaves_a_survivor(*args: Any, **kwargs: Any) -> list[str]:
+        return [*real_teardown(*args, **kwargs), "a child process survived"]
+
+    monkeypatch.setattr(lsp_external_provider, "teardown_provider", leaves_a_survivor)
+    client = _client(tmp_path, monkeypatch, _sleeping_provider(tmp_path))
+    client.initialize_timeout_seconds = 0.3
+    with pytest.raises(lsp_external_provider.LSPTransportError, match="initialize"):
+        client.start()
+    assert "a child process survived" in str(client.teardown_error)
+    assert "timeout waiting for LSP response: initialize" in str(client.last_error)
+    assert "a child process survived" in str(client.last_error)
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="setsid escape is a POSIX-only scenario")
 def test_setsid_grandchild_holding_the_pipes_is_reported_and_not_ready(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -745,9 +763,11 @@ def test_transport_write_is_bounded_even_if_killing_the_process_does_not_unblock
     install_session(client, process=process)  # type: ignore[assignment]
     client.request_timeout_seconds = 0.3
 
+    session = client.current_session()
+
     def attempt() -> str:
-        try:
-            client.request("textDocument/documentSymbol", {})
+        try:  # _request: request() would replace a session whose transport is dead
+            client._request(session, "textDocument/documentSymbol", {})
         except lsp_external_provider.LSPTransportError as exc:
             return str(exc)
         return "no error"
@@ -924,7 +944,6 @@ _LOCK_CENSUS_ALLOWLIST = {
     "get_client": "manager cache dict; in-memory section, no I/O; runs before a probe starts",
     "_cached_client": "manager cache dict; in-memory section, no I/O; runs before a probe starts",
     "_pop_all_clients": "manager cache dict; in-memory section, no I/O; used by stop_all cleanup",
-    "wait_until_ready": "navigation readiness wait; never runs inside a doctor probe",
 }
 
 
@@ -1597,7 +1616,7 @@ def test_failed_requests_leave_no_pending_slots_behind(
     session.writer = writer
     for _ in range(3):
         with pytest.raises(lsp_external_provider.LSPTransportError):
-            client.request("workspace/symbol", {})
+            client._request(session, "workspace/symbol", {})
     assert _no_slots_left(session), session.pending_requests
 
     # (b) response timeout (healthy write, nobody answers)
