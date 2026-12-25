@@ -171,6 +171,8 @@ while True:
         sys.stdout.buffer.flush()
     if first and message.get("method") == stall_after:
         time.sleep(120)
+    if stall_after.startswith("busy:") and message.get("method") == "initialized":
+        time.sleep(float(stall_after.removeprefix("busy:")))  # indexing: slow on EVERY launch
 """
 _BIG = "x" * 4_000_000  # far past any pipe buffer, so an unread write blocks
 
@@ -364,3 +366,18 @@ def test_a_skipped_did_close_is_sent_before_the_document_is_opened_again(
     client.ensure_document(uri=_URI + "2", text="", language_id="python")
     client.ensure_document(uri=_URI, text="", language_id="python")
     assert [kind for kind, uri in sent if uri == _URI] == ["skipped", "didClose", "didOpen"]
+
+
+def test_a_server_that_is_busy_on_every_launch_still_receives_a_late_write(
+    stub: Callable[..., ExternalLSPClient],
+) -> None:
+    client = stub("busy:30", request_timeout_seconds=300.0)
+    client.start()  # indexing begins now, outside the operation budget
+
+    def operation() -> None:
+        time.sleep(18.0)  # most of the budget is gone and the server is still indexing
+        client.ensure_document(uri=_URI, text=_BIG, language_id="python")
+
+    lsp_provider._run_lsp_with_operation_budget(client, time.monotonic() + 24.0, operation)
+    assert client.current_session().writer.dead is False
+    assert client.request("workspace/symbol", {"query": "x"}) == []
