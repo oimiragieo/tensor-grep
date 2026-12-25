@@ -172,6 +172,8 @@ def _rewrite_error_payload(
     error: dict[str, Any] = {"code": code, "message": message}
     if details:
         error["details"] = details
+    if retryable is None and code == "internal_error":
+        retryable = False
     if retryable is not None:
         error["retryable"] = retryable
     payload["error"] = error
@@ -348,12 +350,19 @@ def _sanitize_inline_rules_error(exc: BaseException) -> str:
     return "Invalid inline rules specification"
 
 
+def _coded_error(message: str, code: str) -> dict[str, Any]:
+    error: dict[str, Any] = {"code": code, "message": message}
+    if code == "internal_error":
+        error["retryable"] = False
+    return error
+
+
 def _audit_manifest_error(message: str, *, code: str) -> str:
     payload = _envelope_base(
         routing_backend="AuditManifest",
         routing_reason="audit-manifest-verify",
     )
-    payload["error"] = {"code": code, "message": message}
+    payload["error"] = _coded_error(message, code)
     return json.dumps(payload, indent=2)
 
 
@@ -362,7 +371,7 @@ def _audit_history_error(message: str, *, code: str) -> str:
         routing_backend="AuditManifest",
         routing_reason="audit-manifest-history",
     )
-    payload["error"] = {"code": code, "message": message}
+    payload["error"] = _coded_error(message, code)
     return json.dumps(payload, indent=2)
 
 
@@ -371,7 +380,7 @@ def _audit_diff_error(message: str, *, code: str) -> str:
         routing_backend="AuditManifest",
         routing_reason="audit-manifest-diff",
     )
-    payload["error"] = {"code": code, "message": message}
+    payload["error"] = _coded_error(message, code)
     return json.dumps(payload, indent=2)
 
 
@@ -381,7 +390,7 @@ def _review_bundle_error(message: str, *, code: str, routing_reason: str) -> str
         routing_reason=routing_reason,
         include_schema_version=False,
     )
-    payload["error"] = {"code": code, "message": message}
+    payload["error"] = _coded_error(message, code)
     return json.dumps(payload, indent=2)
 
 
@@ -400,9 +409,7 @@ def _ruleset_scan_error(
     )
     payload["ruleset"] = ruleset
     payload["path"] = str(Path(path).expanduser())
-    payload["error"] = {"code": code, "message": message}
-    if retryable:
-        payload["error"]["retryable"] = True
+    payload["error"] = {"code": code, "message": message, "retryable": retryable}
     payload["incomplete"] = {
         "status": True,
         "cause": "error",

@@ -207,7 +207,10 @@ def unified_incomplete_envelope(payload: dict[str, Any]) -> dict[str, Any]:
     results_by_root = payload.get("results_by_root")
     if isinstance(results_by_root, dict):
         for child in results_by_root.values():
-            if isinstance(child, dict) and bool(child.get("incomplete", {}).get("status", False)):
+            # A root that answered with an error was not searched, whatever its own flag says.
+            if isinstance(child, dict) and (
+                child.get("error") or child.get("incomplete", {}).get("status")
+            ):
                 nested_incomplete = True
                 break
 

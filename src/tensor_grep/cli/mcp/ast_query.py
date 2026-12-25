@@ -533,7 +533,7 @@ def tg_ast_search(
                         indent=2,
                     )
                 )
-            return _sanitized_tool_error_text("tg_ast_search", exc)
+            return _sanitized_tool_error_text("tg_ast_search", exc, structured=structured_json)
         except _mcp_snapshot._RulesetSnapshotLimitError as exc:
             if structured_json:
                 return _self._inject_mcp_contract_fields(
@@ -580,10 +580,10 @@ def tg_ast_search(
                         indent=2,
                     )
                 )
-            return _sanitized_tool_error_text("tg_ast_search", e)
+            return _sanitized_tool_error_text("tg_ast_search", e, structured=structured_json)
     except Exception as exc:
         _log_tool_exception("tg_ast_search", exc)
-        return _sanitized_tool_error_text("tg_ast_search", exc)
+        return _sanitized_tool_error_text("tg_ast_search", exc, structured=structured_json)
     finally:
         if snapshot_context is not None:
             snapshot_context.__exit__(None, None, None)
@@ -886,7 +886,7 @@ def tg_classify_logs(
                         indent=2,
                     )
                 )
-            return _sanitized_tool_error_text("tg_classify_logs", e)
+            return _sanitized_tool_error_text("tg_classify_logs", e, structured=structured_json)
     except Exception as exc:
         _log_tool_exception("tg_classify_logs", exc)
-        return _sanitized_tool_error_text("tg_classify_logs", exc)
+        return _sanitized_tool_error_text("tg_classify_logs", exc, structured=structured_json)

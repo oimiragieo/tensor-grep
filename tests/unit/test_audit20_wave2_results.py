@@ -85,7 +85,7 @@ def test_cpu_failure_is_not_retried_by_existing_callers(tmp_path, monkeypatch, s
     elif surface == "mcp":
         output = mcp_server.tg_search("ERROR", source, structured_json=True)
         assert calls == [True], output
-        assert output.startswith("tg_search failed: internal error (")
+        assert json.loads(output)["error"]["code"] == "internal_error"
         assert "total_matches" not in output
     else:
         with pytest.raises(BackendExecutionError) as caught:

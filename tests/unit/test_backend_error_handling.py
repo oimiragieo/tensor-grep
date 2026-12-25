@@ -8,6 +8,7 @@ IO / version-skew error indistinguishable from a genuine no-match. It must now r
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -154,6 +155,9 @@ def test_mcp_streamed_failure_is_not_a_no_match(tmp_path, monkeypatch, structure
     monkeypatch.chdir(tmp_path)
     output = mcp_server.tg_search("ERROR", source, structured_json=structured)
     pipeline.get_backend.return_value.search.assert_called_once()
-    assert output.startswith("tg_search failed: internal error (")
+    if structured:
+        assert json.loads(output)["error"]["code"] == "internal_error"
+    else:
+        assert output.startswith("tg_search failed: internal error (")
     assert "private path" not in output
     assert "total_matches" not in output and "No matches" not in output

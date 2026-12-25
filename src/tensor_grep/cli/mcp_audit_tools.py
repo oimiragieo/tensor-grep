@@ -155,7 +155,9 @@ def tg_rewrite_plan(pattern: str, replacement: str, lang: str, path: str = ".") 
     except Exception as exc:
         _log_tool_exception("tg_rewrite_plan", exc)
         return _rewrite_error(
-            f"Rewrite plan failed: {_safe_exception_class_name(exc)}", code="internal_error"
+            f"Rewrite plan failed: {_safe_exception_class_name(exc)}",
+            code="internal_error",
+            retryable=False,
         )
 
 
@@ -282,7 +284,9 @@ def tg_rewrite_apply(
     except Exception as exc:
         _log_tool_exception("tg_rewrite_apply", exc)
         return _rewrite_error(
-            f"Rewrite apply failed: {_safe_exception_class_name(exc)}", code="internal_error"
+            f"Rewrite apply failed: {_safe_exception_class_name(exc)}",
+            code="internal_error",
+            retryable=False,
         )
 
 
@@ -911,7 +915,9 @@ def tg_rewrite_diff(pattern: str, replacement: str, lang: str, path: str = ".") 
     except Exception as exc:
         _log_tool_exception("tg_rewrite_diff", exc)
         return _rewrite_error(
-            f"Rewrite diff failed: {_safe_exception_class_name(exc)}", code="internal_error"
+            f"Rewrite diff failed: {_safe_exception_class_name(exc)}",
+            code="internal_error",
+            retryable=False,
         )
 
 
