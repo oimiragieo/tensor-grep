@@ -13,6 +13,13 @@ from pathlib import Path
 _realpath = os.path.realpath  # seam: tests stand in for what a drive letter or link resolves to
 
 
+def printable(text: str) -> str:
+    """``text`` with every non-printable character escaped, for showing a path in a message."""
+    return "".join(
+        c if c.isprintable() else c.encode("unicode_escape").decode("ascii") for c in text
+    )
+
+
 def _strip_extended_length_prefix(path_str: str) -> str:
     r"""Strip a Windows ``\\?\`` / ``\\?\UNC\`` extended-length prefix for a STRING
     comparison (#126).

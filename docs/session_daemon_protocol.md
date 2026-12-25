@@ -56,7 +56,7 @@ across daemons.
 
 ### Token storage
 
-The token is written into the session metadata file, created with:
+The token is written into the session metadata file. On Linux and macOS it is created with:
 
 ```python
 os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, _DAEMON_METADATA_MODE)  # 0o600
@@ -69,9 +69,9 @@ Three properties matter, and all three are deliberate:
 - **Mode passed to `os.open`**, not applied afterwards with `chmod`. The kernel applies
   `0o600` *atomically at creation*, so there is no window in which the file exists and is
   world-readable. A write-then-chmod sequence has exactly that window.
-- **Windows ACL restriction** is attempted before the token bytes are written.
-  This is best-effort protection; operators must still verify the metadata file
-  is accessible only to the intended local user.
+- **On Windows** the file is created with an access list that names only the current user.
+  If that fails, the daemon still starts and warns; operators must then verify that the
+  metadata file is accessible only to the intended local user.
 
 ### The authorization gate
 

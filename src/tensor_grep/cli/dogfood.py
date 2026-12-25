@@ -16,6 +16,7 @@ from tensor_grep.cli._index_lock import atomic_write_bytes
 from tensor_grep.cli.diff_impact_git import git_executable
 from tensor_grep.cli.progress import ProgressReporter
 from tensor_grep.cli.subprocess_policy import decode_diagnostic_output, decode_protocol_output
+from tensor_grep.io.executable_paths import system_executable
 
 _ISOLATED_SUBPROCESS_ENV_STRIP_KEYS = (
     "PYTHONHOME",
@@ -121,7 +122,7 @@ def _terminate_process_tree(pid: int) -> list[int]:
 
     if os.name == "nt":
         subprocess.run(
-            ["taskkill", "/PID", str(pid), "/T", "/F"],
+            [system_executable("taskkill.exe"), "/PID", str(pid), "/T", "/F"],
             text=True,
             encoding="utf-8",
             errors="replace",

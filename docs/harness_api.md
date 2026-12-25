@@ -1464,6 +1464,8 @@ Start and status responses include:
 | `started_at` | `string` | ISO-8601 startup timestamp when the daemon is live. |
 | `response_cache_scope` | `string` | Public scope for `response_cache_*` counters. Current value: `daemon-routed top-level/session context-render/edit-plan requests`; top-level native-provider `tg context-render` and `tg edit-plan` are counted when they reuse an already-running daemon. Implicit sessions are keyed by root and `max_repo_files` so larger-budget calls do not reuse smaller cached maps. |
 
+On Windows, a start response also carries `warning` (`string`) when the access lockdown of the daemon token file failed.
+
 Stop responses additionally include:
 
 | Field | Type | Notes |
