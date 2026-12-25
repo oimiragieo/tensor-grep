@@ -344,7 +344,7 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
         self._ensure_started()
 
     def _ensure_started(self) -> None:
-        if self.unusable:
+        if self.unusable and self._lifecycle_locks_busy():
             raise LSPTransportError(
                 self.last_error or "LSP client is unusable after failed teardown"
             )
@@ -365,6 +365,18 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
             finally:
                 self._starting = False
 
+    def _lifecycle_locks_busy(self) -> bool:
+        for lock in (self._doc_lock, self._lock):
+            if not lock.acquire(blocking=False):
+                return True
+            lock.release()
+        return False
+
+    def _count_dead_transport(self) -> None:
+        self._dead_transports += 1
+        if self._dead_transports > 1:  # twice running: stop restarting it for a while
+            self.disabled_until_monotonic = time.monotonic() + self.retry_cooldown_seconds
+
     @staticmethod
     def _reusable(session: ProviderSession) -> bool:
         process = session.process
@@ -375,9 +387,7 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
 
     def _start_locked(self) -> None:
         if getattr(self._session.writer, "dead", False):
-            self._dead_transports += 1
-            if self._dead_transports > 1:  # twice running: stop restarting it for a while
-                self.disabled_until_monotonic = time.monotonic() + self.retry_cooldown_seconds
+            self._count_dead_transport()
             self._stop_after_failure(self._session, _DEADLINE_MESSAGE)
         if self.disabled_until_monotonic > time.monotonic():
             raise LSPTransportError(self.last_error or "LSP provider temporarily unavailable")
@@ -418,6 +428,7 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
         try:
             with client_lock(self):
                 self._session = session  # NEW state: stale teardowns/readers cannot reach it
+                self.unusable = False
                 with client_lock(self, lock=self._stderr_trace_lock, follow_deadline=False):
                     self._last_stderr_tail = []
                 if self.probe_budget is not None:
@@ -501,6 +512,8 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
                 _configuration_settings(self.language),
             )
         except BaseException as exc:
+            if getattr(session.writer, "dead", False):
+                self._count_dead_transport()
             self._stop_after_failure(session, str(exc) or type(exc).__name__)
             raise
 
@@ -613,7 +626,7 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
         document = params.get("textDocument") if isinstance(params, dict) else None
         uri = document.get("uri") if isinstance(document, dict) else None
         if uri in self._documents_sent and uri not in session.opened_documents:
-            self._documents_sent.discard(uri)  # fail once; ensure_document reopens it
+            # refused for every caller until ensure_document reopens it
             reason = "LSP provider was restarted without this document; retry the operation"
             raise self._reject("request_without_document", method, None, reason)
         return self._request(session, method, params, proof)
@@ -682,14 +695,7 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
                         follow_deadline=False,
                         lock=self._start_lock,
                     ):
-                        self._stop(session)
-                        reported_error = str(error)
-                        cleanup_error = self.teardown_error
-                        if cleanup_error is None and self.last_error != reported_error:
-                            cleanup_error = self.last_error
-                        self.last_error = reported_error
-                        if cleanup_error:
-                            self.last_error += f"; provider teardown failed: {cleanup_error}"
+                        self._stop_after_failure(session, str(error))
                 except TimeoutError as cleanup_error:
                     self.last_error = f"{error}; provider teardown deferred: {cleanup_error}"
                 raise error from exc
@@ -706,6 +712,8 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
                 if returncode is not None:
                     detail["returncode"] = returncode
                 raise self._reject("request_closed", method, request_id, reason, **detail)
+            if method != "initialize":  # every restart initializes; that proves no recovery
+                self._dead_transports = 0
             if "error" in message:
                 raise self._reject(
                     "receive_error",
@@ -715,8 +723,6 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
                     error=message["error"],
                 )
             self.last_error = None
-            if method != "initialize":  # every restart initializes; that proves no recovery
-                self._dead_transports = 0
             self._record_debug_trace(
                 event="receive_response",
                 method=method,
@@ -765,9 +771,6 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
             with client_lock(self):
                 session.doc_versions[uri] = 1
             try:
-                if uri in session.unclosed_documents:  # the server still has it open
-                    self._notify(session, "textDocument/didClose", {"textDocument": {"uri": uri}})
-                    session.unclosed_documents.discard(uri)
                 self._notify(
                     session,
                     "textDocument/didOpen",
@@ -785,36 +788,36 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
                 raise
             session.opened_documents[uri] = None
             self._documents_sent.add(uri)
-            if evicted_uri is not None:
+            if evicted_uri is not None and self._notify_document_closed(evicted_uri, session):
                 session.opened_documents.pop(evicted_uri, None)
                 self._documents_sent.discard(evicted_uri)
-                self._notify_document_closed(evicted_uri, session)
 
-    def _notify_document_closed(self, uri: str, session: ProviderSession | None = None) -> None:
+    def _notify_document_closed(self, uri: str, session: ProviderSession | None = None) -> bool:
+        """Send didClose. False: undelivered, so the server still has the document open."""
         session = session or self._session
         # Audit LOW (leak): evict the per-URI version counter on close, mirroring the
         # _opened_documents cleanup. Both removal paths (open-eviction and close_document)
         # funnel through here, so _doc_versions no longer grows unbounded across a
         # long-lived client's lifetime. _doc_versions is _lock-guarded (see did_change).
-        session.doc_versions.pop(uri, None)  # no lock: bookkeeping must finish past a deadline
         try:
             self._notify(session, "textDocument/didClose", {"textDocument": {"uri": uri}})
         except Exception:
-            session.unclosed_documents.add(uri)
             self._record_debug_trace(
                 event="document_close_failed",
                 method="textDocument/didClose",
                 detail={"uri": uri},
             )
+            if session.process is not None:  # with no server there is nothing to disagree with
+                return False
+        session.doc_versions.pop(uri, None)  # no lock: bookkeeping must finish past a deadline
+        return True
 
     def close_document(self, *, uri: str) -> None:
         with client_lock(self, lock=self._doc_lock):
             session = self._session
             self._documents_sent.discard(uri)
-            if uri not in session.opened_documents:
-                return
-            session.opened_documents.pop(uri, None)
-            self._notify_document_closed(uri, session)
+            if uri in session.opened_documents and self._notify_document_closed(uri, session):
+                session.opened_documents.pop(uri, None)
 
     def did_change(self, *, uri: str, text: str, version: int = 1) -> None:
         # audit B15: ignore the caller-supplied version (which can be non-monotonic

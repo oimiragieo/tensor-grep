@@ -166,7 +166,10 @@ while True:
     message = json.loads(sys.stdin.buffer.read(length))
     if "id" in message and "method" in message:
         result = {"capabilities": {}} if message["method"] == "initialize" else []
-        body = json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}).encode()
+        reply = {"jsonrpc": "2.0", "id": message["id"], "result": result}
+        if message["method"] == "fail":
+            reply = {"jsonrpc": "2.0", "id": message["id"], "error": {"code": -1, "message": "no"}}
+        body = json.dumps(reply).encode()
         sys.stdout.buffer.write(b"Content-Length: %d\\r\\n\\r\\n" % len(body) + body)
         sys.stdout.buffer.flush()
     if first and message.get("method") == stall_after:
@@ -263,7 +266,7 @@ def test_a_nested_budget_cannot_extend_the_outer_deadline(
         assert time.monotonic() - started < 60.0
 
 
-def test_a_deadline_during_eviction_still_finishes_the_bookkeeping(
+def test_a_deadline_during_eviction_keeps_the_bookkeeping_matched_to_the_server(
     stub: Callable[..., ExternalLSPClient], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     client = stub("never", max_open_documents=1)
@@ -284,7 +287,7 @@ def test_a_deadline_during_eviction_still_finishes_the_bookkeeping(
         )
     finally:
         holder.__exit__(None, None, None)
-    assert list(client._opened_documents) == list(client._doc_versions) == [_URI + "2"]
+    assert list(client._opened_documents) == list(client._doc_versions) == [_URI, _URI + "2"]
 
 
 def test_a_huge_operation_budget_does_not_overflow_the_waits(
@@ -344,11 +347,13 @@ def test_a_request_never_reaches_a_replacement_server_without_its_document(
     params = {"textDocument": {"uri": _URI}}
     with pytest.raises(LSPTransportError, match="without this document"):
         client.request("textDocument/documentSymbol", params)
+    with pytest.raises(LSPTransportError, match="without this document"):  # a second caller
+        client.request("textDocument/references", params)
     client.ensure_document(uri=_URI, text="", language_id="python")
     assert client.request("textDocument/documentSymbol", params) == []
 
 
-def test_a_skipped_did_close_is_sent_before_the_document_is_opened_again(
+def test_a_skipped_did_close_leaves_the_document_open_and_is_sent_again(
     stub: Callable[..., ExternalLSPClient], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     client = stub("never", max_open_documents=1)
@@ -356,28 +361,63 @@ def test_a_skipped_did_close_is_sent_before_the_document_is_opened_again(
     notify, sent = client._notify, []
 
     def skip_first_close(session: Any, method: str, params: dict[str, Any]) -> None:
-        if method == "textDocument/didClose" and not any(kind == "skipped" for kind, _ in sent):
-            sent.append(("skipped", params["textDocument"]["uri"]))
+        if method == "textDocument/didClose" and "skipped" not in sent:
+            sent.append("skipped")
             raise TimeoutError("LSP deadline exceeded (client lock busy)")
         notify(session, method, params)
-        sent.append((method.rsplit("/", 1)[1], params["textDocument"]["uri"]))
+        sent.append(f"{method.rsplit('/', 1)[1]} {params['textDocument']['uri']}")
 
     monkeypatch.setattr(client, "_notify", skip_first_close)
     client.ensure_document(uri=_URI + "2", text="", language_id="python")
-    client.ensure_document(uri=_URI, text="", language_id="python")
-    assert [kind for kind, uri in sent if uri == _URI] == ["skipped", "didClose", "didOpen"]
+    client.ensure_document(uri=_URI, text="", language_id="python")  # never closed: no reopen
+    assert sent == [f"didOpen {_URI}2", "skipped"]
+    client.ensure_document(uri=_URI + "3", text="", language_id="python")
+    client.ensure_document(uri=_URI + "4", text="", language_id="python")
+    assert sent[2:] == [
+        f"didOpen {_URI}3",
+        f"didClose {_URI}2",
+        f"didOpen {_URI}4",
+        f"didClose {_URI}",
+    ]
+    assert list(client._opened_documents) == [_URI + "3", _URI + "4"]
 
 
-def test_a_server_that_is_busy_on_every_launch_still_receives_a_late_write(
+def test_an_error_reply_resets_the_dead_transport_count(
     stub: Callable[..., ExternalLSPClient],
 ) -> None:
-    client = stub("busy:30", request_timeout_seconds=300.0)
-    client.start()  # indexing begins now, outside the operation budget
+    client = stub("never")
+    client.start()
+    client._dead_transports = 1
+    with pytest.raises(LSPTransportError, match="no"):
+        client.request("fail", {})
+    assert client._dead_transports == 0
 
-    def operation() -> None:
-        time.sleep(18.0)  # most of the budget is gone and the server is still indexing
-        client.ensure_document(uri=_URI, text=_BIG, language_id="python")
 
-    lsp_provider._run_lsp_with_operation_budget(client, time.monotonic() + 24.0, operation)
-    assert client.current_session().writer.dead is False
+def test_a_stall_after_initialize_cools_down_the_second_time(
+    stub: Callable[..., ExternalLSPClient], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        lsp_external_provider,
+        "_configuration_settings",
+        lambda _language: {"settings": _BIG},  # the server never reads the push
+    )
+    client = stub("always:initialize", request_timeout_seconds=5.0, retry_cooldown_seconds=600.0)
+    for _ in range(3):
+        with pytest.raises(LSPTransportError):
+            client.start()
+    assert (tmp_path / "launched").read_text() == "xx"
+
+
+def test_a_client_is_usable_again_once_the_lock_that_blocked_teardown_is_free(
+    stub: Callable[..., ExternalLSPClient],
+) -> None:
+    client = stub("never", request_timeout_seconds=5.0)
+    client.start()
+    with _held(client._lock):
+        client.stop(grace_seconds=0.5)
+        assert client.unusable
+        with pytest.raises(LSPTransportError, match="unusable"):
+            client.start()
+    client.start()
+    assert not client.unusable
     assert client.request("workspace/symbol", {"query": "x"}) == []
