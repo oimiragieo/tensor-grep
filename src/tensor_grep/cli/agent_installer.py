@@ -873,30 +873,7 @@ def uninstall_agent_integration(
     }
 
 
-def install_command(
-    target: str = typer.Option(
-        "all",
-        "--target",
-        "-t",
-        help="Agent target to configure: claude, cursor, codex, opencode, qwen, or all.",
-    ),
-    dry_run: bool = typer.Option(
-        False,
-        "--dry-run",
-        help="Simulate configuration without writing files.",
-    ),
-    yes: bool = typer.Option(
-        False,
-        "--yes",
-        "-y",
-        help="Confirm installation without prompting.",
-    ),
-    json_output: bool = typer.Option(
-        False,
-        "--json",
-        help="Emit machine-readable JSON output.",
-    ),
-) -> None:
+def install_command(*, target: str, dry_run: bool, json_output: bool) -> None:
     """Configure AI coding agents (Claude Code, Cursor, Codex, OpenCode, Qwen) to use tensor-grep's built-in MCP server."""
     try:
         res = install_agent_integration(target=target, dry_run=dry_run)
@@ -915,30 +892,7 @@ def install_command(
             typer.echo(f"  configured: {f}")
 
 
-def uninstall_command(
-    target: str = typer.Option(
-        "all",
-        "--target",
-        "-t",
-        help="Agent target to remove: claude, cursor, codex, opencode, qwen, or all.",
-    ),
-    dry_run: bool = typer.Option(
-        False,
-        "--dry-run",
-        help="Simulate removal without writing files.",
-    ),
-    yes: bool = typer.Option(
-        False,
-        "--yes",
-        "-y",
-        help="Confirm uninstallation without prompting.",
-    ),
-    json_output: bool = typer.Option(
-        False,
-        "--json",
-        help="Emit machine-readable JSON output.",
-    ),
-) -> None:
+def uninstall_command(*, target: str, dry_run: bool, json_output: bool) -> None:
     """Remove tensor-grep MCP integration and search guidance from AI coding agents."""
     try:
         res = uninstall_agent_integration(target=target, dry_run=dry_run)

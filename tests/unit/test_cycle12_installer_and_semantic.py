@@ -178,7 +178,7 @@ def test_uninstall_propagates_permission_error_on_empty_guidance_unlink(
 
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
     with pytest.raises(typer.Exit) as exc_info:
-        uninstall_command(target="claude", dry_run=False, yes=True, json_output=True)
+        uninstall_command(target="claude", dry_run=False, json_output=True)
     assert exc_info.value.exit_code == 2
 
 

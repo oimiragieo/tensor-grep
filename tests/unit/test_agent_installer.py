@@ -1,4 +1,8 @@
 import json
+import os
+import re
+import subprocess
+import sys
 import tempfile
 import tomllib
 from pathlib import Path
@@ -399,3 +403,19 @@ def test_codex_reinstall_with_subtable_produces_valid_toml(fake_home):
     assert "other" in parsed["mcp_servers"]
     assert parsed["profiles"] == [{"name": "keep"}]
     assert parsed["env_profiles"] == {"dev[local]": {"model": "keep"}}
+
+
+@pytest.mark.parametrize("command", ["install", "uninstall"])
+def test_help_says_yes_is_accepted_but_nothing_prompts(command):
+    env = {**os.environ, "COLUMNS": "200", "NO_COLOR": "1", "TERM": "dumb"}
+    done = subprocess.run(
+        [sys.executable, "-m", "tensor_grep", command, "--help"],
+        capture_output=True,
+        encoding="utf-8",
+        env=env,
+        timeout=120,
+    )
+    assert done.returncode == 0, done.stderr
+    # Rich wraps and frames the help text, so compare words only.
+    words = " ".join(re.sub(r"\x1b\[[0-9;]*m|[│|]", " ", done.stdout).split())
+    assert "Accepted for compatibility; this command never prompts." in words
