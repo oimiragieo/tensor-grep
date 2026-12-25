@@ -49,6 +49,7 @@ from tensor_grep.cli.mcp_rewrite_digest import (
 from tensor_grep.cli.mcp_rewrite_digest import (
     _stamp_plan_digest as _stamp_plan_digest,
 )
+from tensor_grep.cli.runtime_paths import batch_override_error
 from tensor_grep.io.confined import read_confined
 
 if TYPE_CHECKING:
@@ -236,7 +237,9 @@ def _native_unavailable_error(
     unavailable_payload["tool"] = tool
     unavailable_payload["error"] = {
         "code": "unavailable",
-        "message": message or f"{tool} requires a standalone native tg binary.",
+        "message": batch_override_error()
+        or message
+        or f"{tool} requires a standalone native tg binary.",
         "remediation": _NATIVE_TG_REMEDIATION,
     }
     return json.dumps(unavailable_payload, indent=2)
@@ -247,7 +250,8 @@ def _resolve_native_tg_binary_for_mcp() -> tuple[Path | None, str | None]:
         return _self.resolve_native_tg_binary(), None
     except FileNotFoundError as exc:
         _log_tool_exception("resolve_native_tg_binary", exc)
-        return None, f"Native binary not found: {_safe_exception_class_name(exc)}"
+        reason = batch_override_error()
+        return None, reason or f"Native binary not found: {_safe_exception_class_name(exc)}"
     except Exception as exc:
         _log_tool_exception("resolve_native_tg_binary", exc)
         return None, f"Native binary resolution failed: {_safe_exception_class_name(exc)}"

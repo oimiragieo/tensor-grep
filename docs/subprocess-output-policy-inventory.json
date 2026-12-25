@@ -183,7 +183,7 @@
     "identity": "cli/agent_capsule.py:_run_agent_gpu_json_command:subprocess.run:4f671d9ce171a83885a9f21eb3d1fcb0f7b5dfd08a29873c745db41879d1bd64:0",
     "path": "cli/agent_capsule.py",
     "function": "_run_agent_gpu_json_command",
-    "line": 419,
+    "line": 421,
     "column": 20,
     "target": "subprocess.run",
     "policy": "strict-protocol",
@@ -203,7 +203,7 @@
     "identity": "cli/apply_policy.py:_run_policy_command:subprocess.run:5d72fa9916ea0c9fc00a704f9055caaa3f2ed3617c76d1e7c2dee78be442cdea:0",
     "path": "cli/apply_policy.py",
     "function": "_run_policy_command",
-    "line": 850,
+    "line": 926,
     "column": 20,
     "target": "subprocess.run",
     "policy": "diagnostic-utf8-replace",
@@ -217,7 +217,7 @@
     "positional_options": false,
     "generated_from": null,
     "call_fingerprint": "5d72fa9916ea0c9fc00a704f9055caaa3f2ed3617c76d1e7c2dee78be442cdea",
-    "producer_fingerprint": "1f365234739201df6a27f163d7b311c257d8afeedaa3f348ed3b353498286e39"
+    "producer_fingerprint": "1a9a64e0d9b918d628152a3042b5ee2bffa3173a568d81b4dca317f4319b67f0"
   },
   {
     "identity": "cli/audit_manifest.py:_resolve_git_ref_commit_sha:run_subprocess:bf7b4573acca5da4d054d2b3249db3c247f46a7e1694d92e44f4709e96932c0e:0",
@@ -447,7 +447,7 @@
     "identity": "cli/diff_impact_git.py:spawn_git:subprocess.Popen:5a78ea9aa37f54711753eba91f94cd642cf59791e44281d45db015179d9c0e78:0",
     "path": "cli/diff_impact_git.py",
     "function": "spawn_git",
-    "line": 116,
+    "line": 111,
     "column": 11,
     "target": "subprocess.Popen",
     "policy": "stream-forwarder",
@@ -841,7 +841,7 @@
     "positional_options": false,
     "generated_from": null,
     "call_fingerprint": "0241cf601f399a9ed8a04ae2868b61175a97c1679f09154b8867bb0f07204951",
-    "producer_fingerprint": "d946afad602901a3f0153662b83c93ca62a2ffc683e83d2d9713d6eeab768fd8"
+    "producer_fingerprint": "3bee2f96879d11f23917089da69a7a5b99b19ad9c8e39b27ba64555ac695c32b"
   },
   {
     "identity": "cli/managed_runtime_activation.py:schedule_managed_activation:injected.subprocess.Popen:e8f4453d174a6b152ce9c9c2dfea2a655b9ecf5b879ccae723a8092237ca4052:0",
@@ -1231,7 +1231,7 @@
     "identity": "cli/runtime_paths.py:_native_tg_version:subprocess.run:b23272243158b4b4ce1396260a0a8053e14d1edd5961eb0e05f6ad21e8938e43:0",
     "path": "cli/runtime_paths.py",
     "function": "_native_tg_version",
-    "line": 127,
+    "line": 128,
     "column": 17,
     "target": "subprocess.run",
     "policy": "strict-protocol",
@@ -1251,7 +1251,7 @@
     "identity": "cli/runtime_paths.py:translate_path_for_windows_binary:subprocess.run:1962d572d6497468e00325694c47e162ca7992f686979f1b6ec7d07b6243bda8:0",
     "path": "cli/runtime_paths.py",
     "function": "translate_path_for_windows_binary",
-    "line": 554,
+    "line": 575,
     "column": 17,
     "target": "subprocess.run",
     "policy": "bytes-protocol",

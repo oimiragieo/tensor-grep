@@ -16,6 +16,7 @@ import sys
 from functools import lru_cache
 from pathlib import Path
 
+from tensor_grep.io.executable_paths import is_batch_file
 from tensor_grep.io.executable_paths import resolve_executable_path as resolve_executable_path
 
 NATIVE_FRONTDOOR_METADATA_FILENAME = "tg-native-metadata.json"
@@ -222,7 +223,7 @@ def _path_binary_candidates(binary_name: str) -> list[Path]:
             is_file = candidate.is_file()
         except OSError:
             continue
-        if not is_file:
+        if not is_file or is_batch_file(str(candidate)):
             continue
         try:
             resolved = candidate.resolve()
@@ -295,6 +296,21 @@ def inspect_native_tg_binary(
     return payload
 
 
+class BatchOverrideError(FileNotFoundError):
+    """The native tg override names a batch file."""
+
+
+def batch_override_error() -> str | None:
+    """Why the native tg override cannot be used, when it names a batch file."""
+    for variable in ("TG_NATIVE_TG_BINARY", "TG_MCP_TG_BINARY"):
+        if value := os.environ.get(variable):
+            path = Path(value).expanduser()
+            if path.is_file() and is_batch_file(str(path)):
+                return f"{variable} names {path}, a batch file; it must name a program (.exe)."
+            break
+    return None
+
+
 @lru_cache(maxsize=1)
 def resolve_native_tg_binary() -> Path | None:
     repo_root = _repo_root()
@@ -309,7 +325,12 @@ def resolve_native_tg_binary() -> Path | None:
         p = Path(env_override).expanduser()
         try:
             if p.is_file():
+                # A batch file would pass search patterns and paths through cmd.exe.
+                if refusal := batch_override_error():
+                    raise BatchOverrideError(refusal)
                 return p.resolve()
+        except BatchOverrideError:
+            raise
         except OSError as exc:
             raise FileNotFoundError(f"Configured binary {p} is not accessible.") from exc
         raise FileNotFoundError(f"Configured binary {p} not found.")
@@ -610,11 +631,6 @@ def gpu_probe_timeout_s(
     return default_s
 
 
-def _is_batch_file(path: Path) -> bool:
-    """A batch file runs through cmd.exe, which does not take arguments as written."""
-    return sys.platform.startswith("win") and path.suffix.lower() in {".cmd", ".bat"}
-
-
 @lru_cache(maxsize=1)
 def resolve_ripgrep_binary() -> Path | None:
     windows = sys.platform.startswith("win")
@@ -631,7 +647,7 @@ def resolve_ripgrep_binary() -> Path | None:
         p = Path(env_override).expanduser()
         if p.is_file():
             resolved = p.resolve()
-            if not _is_batch_file(resolved):
+            if not is_batch_file(str(p)):
                 return resolved
             import logging
 
@@ -644,7 +660,7 @@ def resolve_ripgrep_binary() -> Path | None:
     # match the user's baseline. Bundled rg remains the fallback when PATH has none.
     if which_rg := resolve_executable_path(binary_name):
         resolved = Path(which_rg).resolve()  # after links: rg.exe may point at a script
-        if not _is_batch_file(resolved):
+        if not is_batch_file(str(resolved)):
             return resolved
 
     # Priority 3: In-tree bundled binary

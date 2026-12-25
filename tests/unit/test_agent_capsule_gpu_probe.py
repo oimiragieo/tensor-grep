@@ -8,6 +8,7 @@ translation/timeout logic is unit-tested exhaustively in tests/unit/test_runtime
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -315,6 +316,7 @@ def test_agent_gpu_tg_command_resolves_via_shutil_which_when_unresolved(monkeypa
     the call site can classify the real location), not the bare, un-checked string "tg"."""
     monkeypatch.setattr(agent_capsule, "resolve_native_tg_binary", lambda: None)
     monkeypatch.setattr(agent_capsule.shutil, "which", lambda name: "/usr/local/bin/tg")
+    monkeypatch.setattr(agent_capsule, "resolve_executable_path", lambda name: "/usr/local/bin/tg")
 
     assert agent_capsule._agent_gpu_tg_command() == "/usr/local/bin/tg"
 
@@ -326,8 +328,13 @@ def test_agent_gpu_tg_command_degrades_honestly_when_nothing_resolves(monkeypatc
     resulting spawn failure into a `status: "failed"` result instead of crashing the capsule."""
     monkeypatch.setattr(agent_capsule, "resolve_native_tg_binary", lambda: None)
     monkeypatch.setattr(agent_capsule.shutil, "which", lambda name: None)
+    monkeypatch.setattr(agent_capsule, "resolve_executable_path", lambda name: None)
 
-    assert agent_capsule._agent_gpu_tg_command() == "tg"
+    if os.name == "nt":  # a bare "tg" would be looked up in the current directory first
+        with pytest.raises(FileNotFoundError, match=r"tg\.exe"):
+            agent_capsule._agent_gpu_tg_command()
+    else:
+        assert agent_capsule._agent_gpu_tg_command() == "tg"
 
 
 def test_gpu_json_probe_preserves_unicode_machine_output_from_bytes(monkeypatch) -> None:
@@ -382,6 +389,7 @@ def test_agent_gpu_evidence_classifies_shutil_which_result_cross_domain(monkeypa
     binary would, proving the call site needs no separate handling for this path."""
     monkeypatch.setattr(agent_capsule, "resolve_native_tg_binary", lambda: None)
     monkeypatch.setattr(agent_capsule.shutil, "which", lambda name: "/mnt/c/fake/tg")
+    monkeypatch.setattr(agent_capsule, "resolve_executable_path", lambda name: "/mnt/c/fake/tg")
 
     seen_binaries: list[str] = []
 
