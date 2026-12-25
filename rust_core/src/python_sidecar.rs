@@ -1020,6 +1020,9 @@ fn merged_pythonpath(source_root: Option<&Path>, existing: Option<OsString>) -> 
         );
     }
 
+    // Windows can only quote an entry that holds `;`, and Python splits it anyway.
+    paths.retain(|path| !(cfg!(windows) && path.to_string_lossy().contains(';')));
+
     if paths.is_empty() {
         return None;
     }
@@ -1146,6 +1149,14 @@ mod tests {
 
         assert_eq!(env::split_paths(&merged).collect::<Vec<_>>(), [root, alpha]);
         assert_eq!(merged_pythonpath(None, Some(".".into())), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn merged_pythonpath_leaves_out_an_entry_python_would_split() {
+        let existing = OsString::from(r#""C:\aa;b";C:\cc"#);
+        let merged = merged_pythonpath(None, Some(existing));
+        assert_eq!(merged, Some(OsString::from(r"C:\cc")));
     }
 
     #[test]
