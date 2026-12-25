@@ -67,19 +67,11 @@ _MAX_OPTIONAL_JSON_BYTES = 8 * 1024 * 1024
 
 
 def _read_project_version_fallback() -> str:
-    # Mirrors main.py:237-246 _read_project_version_fallback exactly. Not imported from main.py:
-    # main.py is the top-level CLI orchestrator (imports typer/ast_workflows/etc at module level)
-    # and no lower-level cli/*.py module imports from it (matches the existing layering: e.g.
-    # audit_manifest.py has its own _utc_now_iso rather than importing main.py's helpers).
-    try:
-        pyproject_path = Path(__file__).resolve().parents[3] / "pyproject.toml"
-        for line in pyproject_path.read_text(encoding="utf-8").splitlines():
-            stripped = line.strip()
-            if stripped.startswith("version = "):
-                return stripped.split('"', 2)[1]
-    except Exception:
-        pass
-    return "0.0.0-unavailable"  # == main._VERSION_UNAVAILABLE_SENTINEL (test-pinned)
+    from tensor_grep.cli import version_info
+
+    return (
+        version_info.read_project_version() or "0.0.0-unavailable"
+    )  # == main._VERSION_UNAVAILABLE_SENTINEL (test-pinned)
 
 
 def _cli_package_version() -> str:

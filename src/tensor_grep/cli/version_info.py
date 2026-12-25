@@ -3,9 +3,23 @@ from __future__ import annotations
 import importlib
 import importlib.util
 from collections.abc import Sequence
+from pathlib import Path
 
 _VERSION_FLAGS = frozenset({"--version", "-V"})
 _VERBOSE_FLAGS = frozenset({"--verbose", "-v"})
+
+
+def read_project_version() -> str | None:
+    """The version in this checkout's ``pyproject.toml``; None outside a checkout."""
+    try:
+        pyproject_path = Path(__file__).resolve().parents[3] / "pyproject.toml"
+        for line in pyproject_path.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if stripped.startswith("version = "):
+                return stripped.split('"', 2)[1]
+    except Exception:
+        pass
+    return None
 
 
 def _module_available(name: str) -> bool:

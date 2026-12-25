@@ -85,15 +85,9 @@ def _repo_root() -> Path:
 
 
 def _read_project_version_fallback() -> str:
-    try:
-        pyproject_path = _repo_root() / "pyproject.toml"
-        for line in pyproject_path.read_text(encoding="utf-8").splitlines():
-            stripped = line.strip()
-            if stripped.startswith("version = "):
-                return stripped.split('"', 2)[1]
-    except Exception:
-        pass
-    return "0.0.0"
+    from tensor_grep.cli import version_info
+
+    return version_info.read_project_version() or "0.0.0"
 
 
 # Safe to cache (unlike `_native_tg_version` below, whose docstring at `inspect_native_tg_binary`
