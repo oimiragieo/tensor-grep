@@ -41,6 +41,7 @@ from tensor_grep.cli.rustup_proxy import (
 )
 from tensor_grep.cli.rustup_proxy import refused_rustup_toolchain, rustup_default_toolchain
 from tensor_grep.io.executable_paths import system_executable
+from tensor_grep.io.trusted_paths import printable
 
 _MANAGED_PROVIDER_HOME_ENV_VAR = "TENSOR_GREP_LSP_PROVIDER_HOME"
 _NODE_VERSION = "22.14.0"
@@ -1086,7 +1087,8 @@ def ignored_provider_notices(language: str, workspace_root: Path | None = None) 
     notice = resolve_program(name, workspace_root, extra_directory=cargo_bin)[1]
     notices = [notice] if notice else []
     if name == "rust-analyzer" and (refused := refused_rustup_toolchain(workspace_root)):
-        notices.append(f"ignored the toolchain named by {refused[0]}: {refused[1]}")
+        file, why = printable(str(refused[0])), printable(refused[1])
+        notices.append(f"ignored the toolchain named by {file}: {why}")
     return notices
 
 
