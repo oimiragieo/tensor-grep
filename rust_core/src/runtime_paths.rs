@@ -1,4 +1,4 @@
-use crate::trusted_program::{activated_program, resolve_program};
+use crate::trusted_program::{activated_program, resolve_program, unconfinable};
 use std::env;
 use std::path::{Path, PathBuf};
 
@@ -53,66 +53,38 @@ pub(crate) fn installed_python(exe: &Path) -> Option<PathBuf> {
     candidates.into_iter().find(|candidate| candidate.is_file())
 }
 
-/// The arguments of `command` that may name something it reads. A `--flag=value` counts by its
-/// value. A search pattern is left out where it is certain which argument it is, and text shaped
-/// like a share path is never looked at.
-fn searched_arguments<'a>(command: &str, args: &'a [String]) -> Vec<&'a str> {
-    let (flags, long, letters): (&[&str], &[&str], &[char]) = match command {
-        "search" => (&["-e", "--regexp"], &["--regexp="], &['e', 'f']),
-        "run" => (&["-p", "--pattern"], &["--pattern="], &['p']),
-        _ => (&[], &[], &[]),
-    };
-    // The first argument is the pattern unless some flag supplies one (or lists files).
-    let first_is_pattern = !letters.is_empty()
-        && !args.iter().any(|arg| {
-            flags.contains(&arg.as_str())
-                || long.iter().any(|prefix| arg.starts_with(prefix))
-                || arg == "--files"
-                || arg.starts_with("--file")
-                || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains(letters))
-        });
+/// Everything in `args` that may name something the command reads: each argument, the value after
+/// `=`, and the text attached to a short option. The caller keeps what exists. Counting too much
+/// only refuses more. On Windows, merely looking at a network or device path reaches out to it.
+fn searched_arguments(args: &[String]) -> Vec<&str> {
     let mut searched = Vec::new();
-    let mut is_pattern = false;
-    for (index, arg) in args.iter().enumerate() {
-        let after_flag = std::mem::take(&mut is_pattern);
-        if (after_flag || (index == 0 && first_is_pattern)) && !arg.starts_with('-') {
-            continue;
+    for arg in args {
+        searched.push(arg.as_str());
+        if arg.starts_with('-') {
+            searched.extend(arg.split_once('=').map(|(_, value)| value));
         }
-        if flags.contains(&arg.as_str()) {
-            is_pattern = true;
-            continue;
-        }
-        if long.iter().any(|prefix| arg.starts_with(prefix)) {
-            continue;
-        }
-        let value = match arg.strip_prefix('-') {
-            Some(_) => match arg.split_once('=') {
-                Some((_, value)) => value,
-                None => continue,
-            },
-            None => arg,
-        };
-        let remote = matches!(
-            value.as_bytes(),
-            [b'\\' | b'/', b'\\' | b'/', ..] | [b'\\' | b'/', b'?', b'?', b'\\' | b'/', ..]
-        );
-        if !remote {
-            searched.push(value);
+        if arg.starts_with('-') && !arg.starts_with("--") {
+            // `-cFILE`, and `-icFILE`: the value starts after one of the leading letters.
+            let letters = arg.bytes().skip(1).take_while(u8::is_ascii_alphabetic);
+            searched.extend((0..letters.count()).filter_map(|at| arg.get(at + 2..)));
         }
     }
+    searched.retain(|value| !value.is_empty() && !is_remote(value));
     searched
+}
+
+fn is_remote(value: &str) -> bool {
+    cfg!(windows)
+        && (unconfinable(Path::new(value)).is_some()
+            || value.replace('/', r"\").starts_with(r"\??\"))
 }
 
 /// `name` (`python`, or a bare `TG_SIDECAR_PYTHON`) from the activated environment, else from
 /// `PATH`, never one the current or a searched directory supplies. Arguments that exist count as
 /// searched, a file with its folder.
-pub(crate) fn python_on_path(
-    name: &str,
-    command: &str,
-    args: &[String],
-) -> Result<PathBuf, Option<String>> {
+pub(crate) fn python_on_path(name: &str, args: &[String]) -> Result<PathBuf, Option<String>> {
     let searched: Vec<&Path> = std::iter::once(".")
-        .chain(searched_arguments(command, args))
+        .chain(searched_arguments(args))
         .map(Path::new)
         .filter(|path| path.exists())
         .collect();
@@ -174,47 +146,49 @@ mod tests {
         assert_eq!(developer_root(Path::new("/w/target/debug/tg")), None);
     }
 
-    fn searched(command: &str, args: &[&str]) -> Vec<String> {
+    fn searched(args: &[&str]) -> Vec<String> {
         let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
-        searched_arguments(command, &args)
+        searched_arguments(&args)
             .into_iter()
             .map(str::to_string)
             .collect()
     }
 
     #[test]
-    fn a_search_pattern_is_not_a_searched_path() {
-        assert_eq!(searched("search", &["/usr/bin/env", "src"]), ["src"]);
-        assert_eq!(searched("search", &["-e", "/usr/bin/env", "src"]), ["src"]);
-        assert_eq!(
-            searched("search", &["--regexp=/usr/bin/env", "src"]),
-            ["src"]
-        );
-        assert_eq!(
-            searched("run", &["--pattern", "/usr/bin/env", "src"]),
-            ["src"]
-        );
-        // Where a flag supplies the pattern, the first argument is a path.
-        assert_eq!(searched("search", &["repo", "-e", "x"]), ["repo"]);
-        assert_eq!(searched("search", &["repo", "-ieneedle"]), ["repo"]);
-        assert_eq!(searched("search", &["repo", "--files"]), ["repo"]);
-        assert_eq!(searched("defs", &["repo", "Name"]), ["repo", "Name"]);
+    fn every_argument_and_attached_value_counts() {
+        let found = searched(&["--no-hidden", "--", "-e", "repo"]);
+        assert!(found.contains(&"repo".to_string()), "{found:?}");
+        for args in ["--path=repo", "-crepo", "-icrepo"] {
+            let found = searched(&[args]);
+            assert!(found.contains(&"repo".to_string()), "{args}: {found:?}");
+        }
     }
 
+    #[cfg(windows)]
     #[test]
-    fn a_flag_value_after_an_equals_sign_is_searched() {
-        assert_eq!(searched("diff-impact", &["--path=repo"]), ["repo"]);
-    }
-
-    #[test]
-    fn text_shaped_like_a_share_path_is_never_looked_at() {
+    fn network_and_device_paths_are_never_looked_at() {
         for spelling in [
             r"\\host\share",
             "//host/share",
+            r"\\?\UNC\host\share",
             r"\??\UNC\host\share",
             r"--path=\\host\share",
+            r"-c\\host\share",
         ] {
-            assert!(searched("defs", &[spelling]).is_empty(), "{spelling}");
+            let found = searched(&[spelling]);
+            assert!(
+                found
+                    .iter()
+                    .all(|value| !value.contains("host") || value.starts_with('-')),
+                "{spelling}: {found:?}"
+            );
         }
+        assert_eq!(searched(&[r"\\?\C:\repo"]), [r"\\?\C:\repo"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_with_two_leading_slashes_is_local() {
+        assert_eq!(searched(&["//home/me/repo"]), ["//home/me/repo"]);
     }
 }

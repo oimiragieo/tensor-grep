@@ -484,7 +484,10 @@ The native `tg` takes `python` from `TG_SIDECAR_PYTHON`, else from the environme
 in (beside it; `~/.tensor-grep/.venv` for the managed install; one folder up from a Windows
 `Scripts` folder; the checkout's `.venv` for a `rust_core/target/<profile>` build), else from the
 activated environment, else from PATH under the rule above. Only such a developer build adds the
-checkout's `src` to `PYTHONPATH`. `--lint-cmd` and `--test-cmd` typed on the command line run a
+checkout's `src` to `PYTHONPATH`. For `python`, every argument that exists counts as searched, a
+search pattern included, so a pattern such as `/usr/bin/env` can make `tg` ignore the `python` in
+that folder (it names what it ignored). On Windows, arguments that name a network or device path
+are not looked at, so they do not count as searched. `--lint-cmd` and `--test-cmd` typed on the command line run a
 typed path as it is; a bare name comes from the activated environment, else from PATH under the
 rule above.
 Activating an environment means trusting its programs: for `python` and for bare lint and test
