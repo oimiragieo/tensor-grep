@@ -408,6 +408,21 @@ def test_a_stall_after_initialize_cools_down_the_second_time(
     assert (tmp_path / "launched").read_text() == "xx"
 
 
+def test_a_lock_held_only_briefly_does_not_keep_a_client_unusable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class _FreedWhileWaiting:  # as when the old session's reader lets go an instant later
+        def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+            return blocking
+
+        def release(self) -> None:
+            pass
+
+    client = _client(tmp_path, monkeypatch)
+    client._lock = _FreedWhileWaiting()  # type: ignore[assignment]
+    assert not client._lifecycle_locks_busy()
+
+
 def test_a_client_is_usable_again_once_the_lock_that_blocked_teardown_is_free(
     stub: Callable[..., ExternalLSPClient],
 ) -> None:

@@ -367,7 +367,8 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
 
     def _lifecycle_locks_busy(self) -> bool:
         for lock in (self._doc_lock, self._lock):
-            if not lock.acquire(blocking=False):
+            # a short wait: the old session's reader takes these for an instant as teardown lets go
+            if not lock.acquire(timeout=remaining_seconds(self, 0.2)):
                 return True
             lock.release()
         return False
