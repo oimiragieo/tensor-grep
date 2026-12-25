@@ -63,7 +63,7 @@ from tensor_grep.cli.lsp_stderr import (
     _truncate_lsp_stderr_line,
     collect_closed_request_error,
 )
-from tensor_grep.cli.lsp_transport_writer import bounded_stdin
+from tensor_grep.cli.lsp_transport_writer import _DEADLINE_MESSAGE, bounded_stdin
 from tensor_grep.cli.process_containment import (
     ContainmentUnavailableError,
     cleanup_budget_seconds,
@@ -277,6 +277,8 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
         self.containment_error: str | None = None  # set when the tree could not be contained
         self.last_error: str | None = None
         self.disabled_until_monotonic = 0.0
+        self._dead_transports = 0  # replaced for a timed-out write, with no answer in between
+        self._documents_sent: set[str] = set()  # what callers believe the provider has open
         self._last_stderr_tail: list[str] = []
 
     def enable_debug_trace(self) -> None:
@@ -372,6 +374,11 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
         return process is not None and process.poll() is None
 
     def _start_locked(self) -> None:
+        if getattr(self._session.writer, "dead", False):
+            self._dead_transports += 1
+            if self._dead_transports > 1:  # twice running: stop restarting it for a while
+                self.disabled_until_monotonic = time.monotonic() + self.retry_cooldown_seconds
+            self._stop_after_failure(self._session, _DEADLINE_MESSAGE)
         if self.disabled_until_monotonic > time.monotonic():
             raise LSPTransportError(self.last_error or "LSP provider temporarily unavailable")
         if self._session.process is not None:
@@ -471,12 +478,10 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
                 },
             )
         except BaseException as exc:
-            if isinstance(
-                exc, LSPTransportError
-            ):  # a failed write cools down; a lock timeout does not
-                self.last_error = str(exc)
+            # a failed write cools down; a lock timeout does not
+            if isinstance(exc, LSPTransportError):
                 self.disabled_until_monotonic = time.monotonic() + self.retry_cooldown_seconds
-            self._stop(session)
+            self._stop_after_failure(session, str(exc) or type(exc).__name__)
             raise
         if isinstance(result, dict):
             session.capabilities = dict(result.get("capabilities", {}))
@@ -495,12 +500,18 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
                 "workspace/didChangeConfiguration",
                 _configuration_settings(self.language),
             )
-        except BaseException:
-            self._stop(session)
+        except BaseException as exc:
+            self._stop_after_failure(session, str(exc) or type(exc).__name__)
             raise
 
     def stop(self, grace_seconds: float | None = None) -> None:
         self._stop(self._session, grace_seconds)
+
+    def _stop_after_failure(self, session: ProviderSession, cause: str) -> None:
+        """Stop a failed session without letting cleanup noise replace why it failed."""
+        self.teardown_error = None
+        self._stop(session)
+        self.last_error = "; ".join(filter(None, (cause, self.teardown_error)))
 
     def _stop(self, session: ProviderSession, grace_seconds: float | None = None) -> None:
         # everything below touches ONLY the captured session
@@ -598,7 +609,14 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
 
     def request(self, method: str, params: dict[str, Any], *, proof: bool = False) -> Any:
         self.start()  # lifecycle entry: the one public->public call (see the census test)
-        return self._request(self._session, method, params, proof)
+        session = self._session
+        document = params.get("textDocument") if isinstance(params, dict) else None
+        uri = document.get("uri") if isinstance(document, dict) else None
+        if uri in self._documents_sent and uri not in session.opened_documents:
+            self._documents_sent.discard(uri)  # fail once; ensure_document reopens it
+            reason = "LSP provider was restarted without this document; retry the operation"
+            raise self._reject("request_without_document", method, None, reason)
+        return self._request(session, method, params, proof)
 
     def _reject(
         self, event: str, method: str, request_id: int | None, reason: str, **detail: Any
@@ -697,6 +715,8 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
                     error=message["error"],
                 )
             self.last_error = None
+            if method != "initialize":  # every restart initializes; that proves no recovery
+                self._dead_transports = 0
             self._record_debug_trace(
                 event="receive_response",
                 method=method,
@@ -745,6 +765,9 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
             with client_lock(self):
                 session.doc_versions[uri] = 1
             try:
+                if uri in session.unclosed_documents:  # the server still has it open
+                    self._notify(session, "textDocument/didClose", {"textDocument": {"uri": uri}})
+                    session.unclosed_documents.discard(uri)
                 self._notify(
                     session,
                     "textDocument/didOpen",
@@ -761,8 +784,10 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
                 session.doc_versions.pop(uri, None)  # no lock: the failure may BE the deadline
                 raise
             session.opened_documents[uri] = None
+            self._documents_sent.add(uri)
             if evicted_uri is not None:
                 session.opened_documents.pop(evicted_uri, None)
+                self._documents_sent.discard(evicted_uri)
                 self._notify_document_closed(evicted_uri, session)
 
     def _notify_document_closed(self, uri: str, session: ProviderSession | None = None) -> None:
@@ -775,6 +800,7 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
         try:
             self._notify(session, "textDocument/didClose", {"textDocument": {"uri": uri}})
         except Exception:
+            session.unclosed_documents.add(uri)
             self._record_debug_trace(
                 event="document_close_failed",
                 method="textDocument/didClose",
@@ -784,6 +810,7 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
     def close_document(self, *, uri: str) -> None:
         with client_lock(self, lock=self._doc_lock):
             session = self._session
+            self._documents_sent.discard(uri)
             if uri not in session.opened_documents:
                 return
             session.opened_documents.pop(uri, None)
@@ -829,7 +856,8 @@ class ExternalLSPClient(ReadinessMixin, SessionBackedState):
             "initialized": session.initialized,
             "capabilities": dict(session.capabilities),
             "lsp_provider_response": session.lsp_provider_response,
-            "last_error": self.last_error,
+            "last_error": self.last_error
+            or (_DEADLINE_MESSAGE if getattr(session.writer, "dead", False) else None),
             "opened_documents": len(session.opened_documents),
             "max_open_documents": self._max_open_documents,
             "stderr_tail": self._snapshot_stderr_tail(session),

@@ -148,6 +148,7 @@ class ProviderSession:
         self.initialized = False
         self.lsp_provider_response = False
         self.opened_documents: OrderedDict[str, None] = OrderedDict()
+        self.unclosed_documents: set[str] = set()  # didClose was not delivered
         self.message_queue: queue.Queue[Any] = queue.Queue()
         self.pending_requests: dict[int, queue.Queue[dict[str, Any]]] = {}
         self.orphan_responses: dict[int, dict[str, Any]] = {}
