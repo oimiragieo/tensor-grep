@@ -48,7 +48,7 @@ from lsprotocol.types import (
 )
 from pygls.lsp.server import LanguageServer
 
-from tensor_grep.cli import lsp_rename_spans, lsp_symbol_ranges, repo_map
+from tensor_grep.cli import lsp_rename_spans, lsp_repo_root, lsp_symbol_ranges, repo_map
 from tensor_grep.cli.lsp_external_provider import ExternalLSPProviderManager, LSPTransportError
 from tensor_grep.cli.lsp_position_encoding import (
     _LSP_EOL_RE as _LSP_EOL_RE,
@@ -115,6 +115,7 @@ class TensorGrepLSPServer(LanguageServer):  # type: ignore
         self.documents_cache: OrderedDict[str, str] = OrderedDict()
         self.repo_map_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self.workspace_root_uris: list[str] = []
+        self._client_sends_folders = False
         self.provider_mode = "native"
         self.external_providers = ExternalLSPProviderManager()
         # audit B13: position encoding negotiated with the client, mirrored from
@@ -224,13 +225,8 @@ def _valid_external_document_uri(uri: object) -> bool:
     return parsed.path.startswith("/") or bool(_WINDOWS_DRIVE_SCHEME_RE.match(parsed.path))
 
 
-def _resolve_repo_root(path: Path) -> Path:
-    markers = ("pyproject.toml", "package.json", "Cargo.toml", ".git")
-    start = path if path.is_dir() else path.parent
-    for candidate in [start, *start.parents]:
-        if any((candidate / marker).exists() for marker in markers):
-            return candidate.resolve()
-    return start.resolve()
+def _resolve_repo_root(path: Path, ls: Any = None) -> Path:
+    return lsp_repo_root.locate(path, ls, _uri_to_path)[0]
 
 
 def _path_within_root(path: str | Path, root: Path) -> bool:
@@ -375,7 +371,7 @@ def _workspace_edit_refused(result: dict[str, Any], workspace_root: Path) -> boo
 
 def _invalidate_repo_map_cache(ls: TensorGrepLSPServer, uri: str) -> None:
     try:
-        repo_root = _resolve_repo_root(_uri_to_path(uri))
+        repo_root = _resolve_repo_root(_uri_to_path(uri), ls)
     except Exception:
         return
     ls.repo_map_cache.pop(str(repo_root), None)
@@ -409,7 +405,8 @@ def _get_repo_map_for_root(ls: TensorGrepLSPServer, repo_root: Path) -> dict[str
 
 
 def _get_repo_map(ls: TensorGrepLSPServer, uri: str) -> dict[str, Any]:
-    return _get_repo_map_for_root(ls, _resolve_repo_root(_uri_to_path(uri)))
+    root = lsp_repo_root.answer_root(_uri_to_path(uri), ls, _uri_to_path)
+    return _get_repo_map_for_root(ls, root)
 
 
 def _external_client_for_uri(
@@ -422,7 +419,7 @@ def _external_client_for_uri(
     language = _infer_language(uri, client_language_id=client_language_id)
     if language is None:
         return None
-    workspace_root = _resolve_repo_root(_uri_to_path(uri))
+    workspace_root = _resolve_repo_root(_uri_to_path(uri), ls)
     ensure_language_id = client_language_id or language
     try:
         client = ls.external_providers.get_client(language=language, workspace_root=workspace_root)
@@ -760,22 +757,22 @@ def _resolve_workspace_root(ls: TensorGrepLSPServer, path_hint: str | None) -> P
     """
     if path_hint:
         try:
-            return _resolve_repo_root(_uri_to_path(path_hint))
+            return _resolve_repo_root(_uri_to_path(path_hint), ls)
         except Exception:
             pass
     for ws_uri in resolve_initialized_workspace_uris(ls):
         try:
-            return _resolve_repo_root(_uri_to_path(ws_uri))
+            return _resolve_repo_root(_uri_to_path(ws_uri), ls)
         except (OSError, ValueError):
             pass
     for first_uri in (*_live_open_buffers(ls), *reversed(ls.documents_cache)):
         try:
-            return _resolve_repo_root(_uri_to_path(first_uri))
+            return _resolve_repo_root(_uri_to_path(first_uri), ls)
         except Exception:
             pass
     # audit B16: fall back to cwd so workspace/symbol works before any doc is open.
     try:
-        return _resolve_repo_root(Path.cwd())
+        return _resolve_repo_root(Path.cwd(), ls)
     except Exception:
         return None
 
@@ -1016,7 +1013,7 @@ def _resolve_target_rename_snapshot(
         target_path = _uri_to_path(uri, resolve=False)
     except (OSError, ValueError):
         return None
-    workspace_root = _resolve_repo_root(target_path)
+    workspace_root = lsp_repo_root.rename_root(target_path, ls, _uri_to_path)
     to_path = partial(_uri_to_path, resolve=False)
     open_buffers = lsp_rename_spans.collect_open_buffers(
         list(_live_open_buffers(ls).items()), to_path, workspace_root
@@ -1189,7 +1186,7 @@ def did_close(ls: TensorGrepLSPServer, params: DidCloseTextDocumentParams) -> No
         try:
             language = _infer_language(uri, client_language_id=client_language_id)
             if language is not None:
-                workspace_root = _resolve_repo_root(_uri_to_path(uri))
+                workspace_root = _resolve_repo_root(_uri_to_path(uri), ls)
                 client = ls.external_providers.get_client(
                     language=language, workspace_root=workspace_root
                 )
@@ -1422,7 +1419,7 @@ def workspace_symbol(
     """Return workspace symbols matching the query."""
     # audit B16: resolve initialized roots first; fall back to live buffers/cache/cwd.
     roots = resolve_initialized_workspace_roots(
-        ls, uri_to_path=_uri_to_path, resolve_repo_root=_resolve_repo_root
+        ls, uri_to_path=_uri_to_path, resolve_repo_root=partial(_resolve_repo_root, ls=ls)
     )
     if roots:
         return _workspace_symbols(ls, params.query, roots=roots)
@@ -1442,6 +1439,7 @@ def initialize(ls: TensorGrepLSPServer, params: InitializeParams) -> None:
     this handler returns — see ``_negotiate_position_encoding`` for why
     ``params`` itself is not re-inspected here.
     """
+    ls._client_sends_folders = bool(getattr(params, "workspace_folders", None))
     ls.workspace_root_uris = resolve_initialized_workspace_paths(params)
     _negotiate_position_encoding(ls)
 
