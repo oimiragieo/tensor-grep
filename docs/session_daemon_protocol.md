@@ -204,6 +204,25 @@ Run the focused trust and autostart tests under an external timeout, then the re
 
 ---
 
+## Lifetime and updates
+
+A daemon shuts itself down after its idle limit (900 s), past its maximum uptime (24 h), or once
+another tg version has become the active one for its installation. The last check runs about every
+30 s, needs two matching reads, waits for requests in flight, and still runs when both limits are
+disabled:
+
+- Windows managed runtime: the version selected by `runtime-selection.json`.
+- pip/uv installation: the installed package metadata, read fresh.
+- Source checkout: the version in `pyproject.toml`.
+
+A version that cannot be read is not a change.
+
+When a daemon starts and `daemon.json` records another version, it stops that daemon after
+publishing its own record, only once the old one proves it serves this root. Callers do not wait
+for this. An old daemon that cannot be stopped is left to its idle or uptime limit.
+
+---
+
 ## 6. Rebuilding this component: verification checklist
 
 A rebuild is correct only if all of these hold. Each is a property to test, not to read.

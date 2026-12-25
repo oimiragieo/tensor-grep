@@ -12,6 +12,7 @@ import sys as sys
 if __name__ == "__main__":
     sys.modules.setdefault("tensor_grep.cli.session_daemon", sys.modules[__name__])
 import time as time
+from collections.abc import Callable
 from pathlib import Path
 from time import monotonic as monotonic
 from typing import TYPE_CHECKING, Any, cast
@@ -291,6 +292,7 @@ _DAEMON_MAX_UPTIME_SECONDS_ENV = "TG_SESSION_DAEMON_MAX_UPTIME_SECONDS"
 _DEFAULT_DAEMON_IDLE_SHUTDOWN_SECONDS = 900.0
 _DEFAULT_DAEMON_MAX_UPTIME_SECONDS = 86400.0
 _DAEMON_LIFECYCLE_POLL_SECONDS = 5.0
+_DAEMON_VERSION_CHECK_POLL_INTERVALS = 6  # ~30 s: has another tg version become the active one?
 # audit r8: cap the wait for in-flight requests to drain at the hard max-uptime shutdown, so a
 # wedged request cannot postpone the daemon's self-shutdown forever.
 _DAEMON_SHUTDOWN_DRAIN_GRACE_SECONDS = 30.0
@@ -877,7 +879,16 @@ def _spawn_daemon_subprocess(root: Path) -> tuple[int, Path]:
     ``daemon.json`` to appear and does not touch the start-lock -- the caller is responsible for
     both (holding the lock across this call, and deciding whether/how long to wait afterward).
     """
-    return spawn_daemon_subprocess(root, _sessions_dir(root), _remove_daemon_metadata)
+    recorded, path = _read_daemon_metadata(root), _daemon_metadata_path(root)
+    # Another version's record stays: the new daemon needs it to stop that daemon, then
+    # overwrites it. A symlink is still removed, or the new daemon could not publish.
+    keep = (
+        recorded is not None
+        and recorded.get("package_version") != _expected_tg_version()
+        and not path.is_symlink()
+    )
+    remove: Callable[[Path], None] = (lambda _root: None) if keep else _remove_daemon_metadata
+    return spawn_daemon_subprocess(root, _sessions_dir(root), remove)
 
 
 def _running_daemon_result(

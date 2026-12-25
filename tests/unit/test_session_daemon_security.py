@@ -663,7 +663,9 @@ def test_lifecycle_monitor_defers_shutdown_while_request_in_flight(
         server.server_close()
 
 
-def test_lifecycle_monitor_returns_when_both_limits_disabled(tmp_path: Path, monkeypatch) -> None:
+def test_lifecycle_monitor_keeps_running_when_both_limits_disabled(
+    tmp_path: Path, monkeypatch
+) -> None:
     monkeypatch.setenv(session_daemon._DAEMON_MAX_UPTIME_SECONDS_ENV, "0")
     monkeypatch.setenv(session_daemon._DAEMON_IDLE_SHUTDOWN_SECONDS_ENV, "0")
     # Deliberately left tokenless (PR-B census, disposition: DELIBERATE): this daemon
@@ -673,14 +675,17 @@ def test_lifecycle_monitor_returns_when_both_limits_disabled(tmp_path: Path, mon
     server = session_daemon._ThreadedSessionDaemon(tmp_path.resolve(), ("127.0.0.1", 0))
     stop_event = threading.Event()
     try:
-        # With both limits disabled the monitor exits immediately instead of looping forever.
+        # Both limits disabled: the monitor still watches for a tg update, until told to stop.
         monitor = threading.Thread(
             target=session_daemon._run_daemon_lifecycle_monitor,
             args=(server, stop_event),
             daemon=True,
         )
         monitor.start()
-        monitor.join(timeout=2)
+        monitor.join(timeout=0.3)
+        assert monitor.is_alive()
+        stop_event.set()
+        monitor.join(timeout=30)
         assert not monitor.is_alive()
     finally:
         stop_event.set()
