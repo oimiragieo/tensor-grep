@@ -220,15 +220,9 @@ _VERSION_UNAVAILABLE_SENTINEL = "0.0.0-unavailable"
 
 
 def _read_project_version_fallback() -> str:
-    try:
-        pyproject_path = Path(__file__).resolve().parents[3] / "pyproject.toml"
-        for line in pyproject_path.read_text(encoding="utf-8").splitlines():
-            stripped = line.strip()
-            if stripped.startswith("version = "):
-                return stripped.split('"', 2)[1]
-    except Exception:
-        pass
-    return _VERSION_UNAVAILABLE_SENTINEL
+    from tensor_grep.cli import version_info
+
+    return version_info.read_project_version() or _VERSION_UNAVAILABLE_SENTINEL
 
 
 def _cli_package_version() -> str:

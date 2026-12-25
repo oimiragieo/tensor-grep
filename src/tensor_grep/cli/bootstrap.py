@@ -299,15 +299,11 @@ def _prefer_rust_first_search() -> bool:
 
 
 def _read_project_version_fallback() -> str:
-    try:
-        pyproject_path = Path(__file__).resolve().parents[3] / "pyproject.toml"
-        for line in pyproject_path.read_text(encoding="utf-8").splitlines():
-            stripped = line.strip()
-            if stripped.startswith("version = "):
-                return stripped.split('"', 2)[1]
-    except Exception:
-        pass
-    return "0.0.0-unavailable"  # == main._VERSION_UNAVAILABLE_SENTINEL (test-pinned)
+    from tensor_grep.cli import version_info
+
+    return (
+        version_info.read_project_version() or "0.0.0-unavailable"
+    )  # == main._VERSION_UNAVAILABLE_SENTINEL (test-pinned)
 
 
 def _print_version(*, verbose: bool | None = None) -> None:

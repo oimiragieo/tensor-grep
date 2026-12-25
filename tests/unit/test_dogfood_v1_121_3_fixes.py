@@ -568,6 +568,9 @@ def test_repair_env_fails_when_metadata_mismatches_expected(
     from unittest.mock import MagicMock
 
     monkeypatch.setattr("tensor_grep.cli.runtime_paths._repo_root", lambda: tmp_path)
+    monkeypatch.setattr(
+        "tensor_grep.cli.runtime_paths._read_project_version_fallback", lambda: "1.121.3"
+    )
     pyproject = tmp_path / "pyproject.toml"
     pyproject.write_text('[project]\nname = "tensor-grep"\nversion = "1.121.3"\n', encoding="utf-8")
 

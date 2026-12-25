@@ -760,18 +760,18 @@
     "hardened_in": "W1-b (this PR, #1068 A3 round-1 MEDIUM)"
   },
   {
-    "module": "cli/output_envelope.py",
-    "lineno": 229,
-    "enclosing_symbol": "_read_project_version_fallback",
+    "module": "cli/version_info.py",
+    "lineno": 20,
+    "enclosing_symbol": "read_project_version",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
-    "evidence": "except Exception: pass, falling through to `return _VERSION_UNAVAILABLE_SENTINEL` (\"0.0.0-unavailable\"). A3 MEDIUM (2026-08-20, PR #1070, codex REVISE round 1): PRE-FIX this returned the bare literal \"0.0.0\", indistinguishable from a legitimately-discovered version, which fed `_cli_package_version()` -> `scan()`'s `--sarif` branch (main.py) -> `scan_payload_to_sarif`'s `driver.version`/`driver.semanticVersion` (sarif.py) with no other disclosure -- a double metadata failure (importlib.metadata AND pyproject.toml both failing) produced normal-looking SARIF security-scan provenance with zero observable degradation. FIXED: the fallback now returns the sentinel `_VERSION_UNAVAILABLE_SENTINEL`, and `scan()` threads `version_unavailable=(tool_version == _VERSION_UNAVAILABLE_SENTINEL)` into `scan_payload_to_sarif`, which stamps `run.properties.tensorGrepVersionUnavailable = True`. RED-2: tests/unit/test_w1c_sarif_version_disclosure.py::test_double_version_lookup_failure_is_disclosed_in_sarif_provenance drives the real `tg scan --sarif` CLI surface (CliRunner + app, not the private helper) with both natural failure sources replaced by unique injected exception types, and is RED on the pre-fix bytes with the exact pinned reason (`'0.0.0' == '0.0.0-unavailable'`). No-injection control: test_normal_version_lookup_discloses_no_degradation asserts the marker is ABSENT on an unpatched run.",
-    "reason": "Still INTENTIONAL-BOUNDARY, not SILENT-SWALLOW: falling back to a placeholder version string on a lookup failure remains the correct behaviour for this best-effort display value -- what was wrong was that the placeholder was UNDISCLOSED to a downstream consumer (SARIF provenance) that treats it as trusted metadata. The fix makes the degradation observable at the boundary that actually consumes it (the SARIF run's properties), rather than changing the fallback's own behaviour, which is why the category is unchanged and only the evidence/fix changed.",
-    "hardened_in": "#1070"
+    "evidence": "except Exception around reading pyproject.toml three parents above the module and splitting the version line returns None; an installed wheel has no such file, so that is the routine case.",
+    "reason": "None is not a version: each caller substitutes its own placeholder (\"0.0.0\" in runtime_paths, \"0.0.0-unavailable\" elsewhere) that its consumers treat as unknown.",
+    "hardened_in": null
   },
   {
     "module": "cli/output_envelope.py",
-    "lineno": 239,
+    "lineno": 233,
     "enclosing_symbol": "_cli_package_version",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -851,7 +851,7 @@
   },
   {
     "module": "cli/output_envelope.py",
-    "lineno": 1004,
+    "lineno": 998,
     "enclosing_symbol": "_maybe_swap_reversed_session_path",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2261,17 +2261,7 @@
   },
   {
     "module": "cli/runtime_paths.py",
-    "lineno": 94,
-    "enclosing_symbol": "_read_project_version_fallback",
-    "handler_index_within_symbol": 0,
-    "category": "INTENTIONAL-BOUNDARY",
-    "evidence": "except Exception around reading and splitting the `version = \"...\"` line of the checkout's pyproject.toml returns the literal sentinel \"0.0.0\". An installed wheel has no pyproject.toml at _repo_root(), so a missing file is the ROUTINE case, as is a malformed version line (IndexError from the quote split).",
-    "reason": "\"0.0.0\" is a recognised no-source sentinel, not a guessed version, and every comparing consumer treats it that way or fails closed: _expected_tg_version discards it in favour of the installed distribution, doctor_payload skips the stale_editable/version_mismatch verdict when it is \"0.0.0\", and repair_env compares it against the installed version and refuses (Verification failed) on mismatch. The only place it can surface as text is `tg --version` when importlib.metadata also failed, where it prints an obviously-placeholder 0.0.0.",
-    "hardened_in": null
-  },
-  {
-    "module": "cli/runtime_paths.py",
-    "lineno": 112,
+    "lineno": 106,
     "enclosing_symbol": "_expected_tg_version",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2281,7 +2271,7 @@
   },
   {
     "module": "cli/runtime_paths.py",
-    "lineno": 136,
+    "lineno": 130,
     "enclosing_symbol": "_native_tg_version",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2611,17 +2601,7 @@
   },
   {
     "module": "cli/bootstrap.py",
-    "lineno": 308,
-    "enclosing_symbol": "_read_project_version_fallback",
-    "handler_index_within_symbol": 0,
-    "category": "LOGGED-DEGRADE",
-    "evidence": "except Exception around reading pyproject.toml from the source tree and parsing the version line: any failure (missing file in an installed wheel, unreadable file, malformed line causing an IndexError in the split) is swallowed and the function returns the explicit 0.0.0-unavailable sentinel (HARDENED 2026-10-02; it used to return a bare 0.0.0). It is only called from the --version printer when the installed-distribution lookup already failed. It does not choose a route or touch argv.",
-    "reason": "The error is discarded, but the banner now prints 'tensor-grep 0.0.0-unavailable', the same distinguishable sentinel cli/main.py returns for exactly this case (A3, PR #1070); a test pins the two sentinels equal, so the bootstrap copy can no longer read like a real version. It cannot misroute a command or hide a search failure because it runs only for the version banner, which is why it is recorded as a version-display swallow and not a routing hazard.",
-    "hardened_in": "HANDLER-CENSUS-W3-d"
-  },
-  {
-    "module": "cli/bootstrap.py",
-    "lineno": 318,
+    "lineno": 314,
     "enclosing_symbol": "_print_version",
     "handler_index_within_symbol": 0,
     "category": "SILENT-SWALLOW",
@@ -2681,17 +2661,7 @@
   },
   {
     "module": "cli/evidence_receipt.py",
-    "lineno": 78,
-    "enclosing_symbol": "_read_project_version_fallback",
-    "handler_index_within_symbol": 0,
-    "category": "LOGGED-DEGRADE",
-    "evidence": "except Exception around reading pyproject.toml (located three parents above the module) and scanning for the line starting 'version = ': any failure (missing file in an installed wheel, unreadable file, malformed line with no quote) is discarded with pass and the function returns the explicit sentinel '0.0.0-unavailable' (HARDENED 2026-10-02; it used to return a bare '0.0.0', out of step with cli/main.py's hardened copy it claims to mirror). Nothing is logged and no reason is kept.",
-    "reason": "The error is discarded, but the value is now distinguishable in-band: a test pins it equal to cli/main.py's _VERSION_UNAVAILABLE_SENTINEL, so a failed lookup no longer reads as a real, very old version. It is only reached when importlib.metadata also failed (see _cli_package_version), and the value is the tool-version string stamped into the receipt tool block, not a verification input: no signature, digest or completeness decision depends on it, so an unverified or unsigned receipt cannot be mistaken for a verified one through this swallow. Residual: a signed receipt can still carry the sentinel as its tool version, which now says the version was unavailable rather than posing as a real one.",
-    "hardened_in": "HANDLER-CENSUS-W3-f"
-  },
-  {
-    "module": "cli/evidence_receipt.py",
-    "lineno": 89,
+    "lineno": 83,
     "enclosing_symbol": "_cli_package_version",
     "handler_index_within_symbol": 0,
     "category": "SILENT-SWALLOW",
@@ -2701,7 +2671,7 @@
   },
   {
     "module": "cli/evidence_receipt.py",
-    "lineno": 633,
+    "lineno": 627,
     "enclosing_symbol": "_blast_radius_block_recomputed",
     "handler_index_within_symbol": 0,
     "category": "LOGGED-DEGRADE",
