@@ -455,6 +455,8 @@ The JSON schemas emitted by `tensor-grep search --json`, `tensor-grep search --n
 
 Executable discovery excludes the current directory and its descendants from automatic PATH
 lookup for ripgrep and the AST wrapper. `TG_RG_PATH` remains an explicit ripgrep override.
+On Windows the AST wrapper starts only a program: for an npm-installed `ast-grep` script it uses
+the `ast-grep.exe` inside that npm package, and otherwise reports ast-grep as not installed.
 Package upgrades never grant installer authority to caller PATH entries or caller pip/uv/network
 configuration. They use the target interpreter's `-I -m pip --isolated --no-input` command from
 its interpreter folder, a fixed official index, and a minimal child environment. Automatic
