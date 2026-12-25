@@ -1,5 +1,37 @@
 import os
+from collections.abc import Iterable
 from pathlib import Path
+
+_CMD_SPECIAL = frozenset('&|<>^%!"\r\n')
+
+
+def is_batch_file(program: str) -> bool:
+    """Whether Windows would run ``program`` through cmd.exe, by its name or a link's target."""
+    return os.name == "nt" and any(
+        name.lower().rstrip(". ").endswith((".cmd", ".bat"))
+        for name in (program, os.path.realpath(program))
+    )
+
+
+def batch_argument_refusal(program: str, values: Iterable[tuple[str, str]]) -> str | None:
+    """Why the inserted ``values``, each ``(role, text)``, must not reach ``program``, or None.
+
+    A batch file runs through cmd.exe, which reads its arguments again as command text. Only
+    what tg inserts is checked, never what the user wrote."""
+    if os.name != "nt":
+        return None
+    shells = {"cmd", "cmd.exe"}
+    target = Path(os.path.realpath(program)).name.lower().rstrip(". ")
+    given = Path(program).name.lower().rstrip(". ")
+    if not (is_batch_file(program) or shells & {given, target}):
+        return None
+    for role, text in values:
+        if _CMD_SPECIAL.intersection(text):
+            return (
+                f"{program} runs through cmd.exe, which would read part of the {role} "
+                f"{text!r} as a command; rename it or use a program that is not a batch file"
+            )
+    return None
 
 
 def resolve_executable_path(binary_name: str) -> str | None:

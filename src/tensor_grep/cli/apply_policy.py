@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from tensor_grep.cli.checkpoint_store import undo_checkpoint
+from tensor_grep.io.executable_paths import batch_argument_refusal
 
 
 @dataclass(frozen=True)
@@ -853,7 +854,10 @@ def resolve_git(root: str | Path | None = None) -> tuple[str | None, str | None]
     return _search_git(os.environ.get("PATH", os.defpath), cwd, target)
 
 
-def _run_policy_command(name: str, command: str, cwd: Path, timeout: int) -> dict[str, object]:
+def _run_policy_command(
+    name: str, command: str, cwd: Path, timeout: int, inserted: str | None = None
+) -> dict[str, object]:
+    """Run one policy command. ``inserted`` is the file name tg substituted into it, if any."""
     try:
         argv = _parse_policy_command(command)
     except ValueError as exc:
@@ -905,6 +909,10 @@ def _run_policy_command(name: str, command: str, cwd: Path, timeout: int) -> dic
         return _command_result(
             passed=False, detail=f"{name} command executable {argv[0]!r}: {refusal}"
         )
+    if inserted is not None:
+        refusal = batch_argument_refusal(str(resolved_path), [("edited file name", inserted)])
+        if refusal is not None:
+            return _command_result(passed=False, detail=f"{name} command not run: {refusal}.")
     # SENTINEL RETIREMENT (2026-08-01 backlog campaign): no `--` separator is inserted here,
     # deliberately. The CWE-88 argv-sentinel census is keyed on the artifact "OUR flags plus an
     # UNTRUSTED positional appended to a tool WE chose" (rg/ast-grep invocations). This argv is
@@ -1112,7 +1120,11 @@ def evaluate_apply_policy(
 
         per_file_results: list[dict[str, object]] = []
         for file_arg, expanded_command in instances:
-            result = dict(run_command(name, expanded_command, working_root, policy.timeout))
+            # An injected runner keeps its four arguments; only the built-in one checks names.
+            extra = {"inserted": file_arg} if run_command is _run_policy_command else {}
+            result = dict(
+                run_command(name, expanded_command, working_root, policy.timeout, **extra)
+            )
             result["file"] = file_arg
             result["command"] = expanded_command
             per_file_results.append(result)

@@ -28,6 +28,7 @@ from tensor_grep.cli.mcp_snapshot_support import (
     confined_mcp_scan_snapshot,
     remap_mcp_snapshot_payload,
 )
+from tensor_grep.cli.runtime_paths import batch_override_error
 from tensor_grep.core import completeness as _completeness
 
 AuditAction = _tool_contract.AuditAction
@@ -766,6 +767,8 @@ def tg_mcp_capabilities(summary: bool = False) -> str:
                 ),
                 singleton_tools=sorted(_SINGLETON_MCP_TOOLS),
             )
+            if reason := batch_override_error():
+                summary_payload["native_tg_error"] = reason
             injected = _self._inject_mcp_contract_fields(json.dumps(summary_payload, indent=2))
             return finalize_capabilities_summary(injected)
         return _self._inject_mcp_contract_fields(
