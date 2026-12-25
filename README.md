@@ -24,12 +24,12 @@ Install on **Windows, macOS, and Linux** with the managed native script (recomme
 
 ```powershell
 # Windows (PowerShell)
-irm https://raw.githubusercontent.com/oimiragieo/tensor-grep/v2.1.12/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/oimiragieo/tensor-grep/v2.1.23/scripts/install.ps1 | iex
 ```
 
 ```bash
 # macOS / Linux (Bash)
-curl -LsSf https://raw.githubusercontent.com/oimiragieo/tensor-grep/v2.1.12/scripts/install.sh | bash
+curl -LsSf https://raw.githubusercontent.com/oimiragieo/tensor-grep/v2.1.23/scripts/install.sh | bash
 
 # Or Python package (any OS)
 python -m pip install tensor-grep
