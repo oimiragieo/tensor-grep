@@ -11,6 +11,7 @@ use clap::ValueEnum;
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use hmac::{Hmac, Mac};
 use tensor_grep_rs::rg_passthrough::generated_scan_dir_names;
+use tensor_grep_rs::search_error::first_line;
 // Bug #88/#480/#100: `implicit_search_walk_exceeds_ceiling` (the WALK-ceiling probe) moved to
 // `rg_passthrough.rs` (a library module, not this binary crate root) -- see the breadcrumb
 // comment above `parse_early_ripgrep_args`. `WalkBuilder`'s only remaining consumer in THIS file
@@ -674,7 +675,7 @@ pub(crate) fn emit_validation_status(summary: &ValidationSummary) {
                 result
                     .exit_code
                     .map(|code| format!(" (exit code {code})"))
-                    .unwrap_or_else(|| format!(" (no exit code): {}", result.stderr.trim()))
+                    .unwrap_or_else(|| format!(" (no exit code): {}", first_line(&result.stderr)))
             );
         }
     }
