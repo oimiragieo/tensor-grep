@@ -1,0 +1,70 @@
+{
+ "00-tg.cmd-78afe8c99": [
+  "tg.cmd",
+  "@echo off\r\n\"{home}\\.tensor-grep\\.venv\\Scripts\\tg.exe\" %*\r\n"
+ ],
+ "01-tg.cmd-0f06e3ceb": [
+  "tg.cmd",
+  "@echo off\r\n\"{home}\\.tensor-grep\\bin\\tg.cmd\" %*\r\n"
+ ],
+ "02-tg-32293c0ae": [
+  "tg",
+  "#!/usr/bin/env bash\nexport PYTHONUTF8=1\nexport PYTHONIOENCODING=utf-8\n\"{msys}/.tensor-grep/.venv/Scripts/python.exe\" -X utf8 -m tensor_grep \"$@\""
+ ],
+ "03-tg.cmd-32293c0ae": [
+  "tg.cmd",
+  "@echo off\r\nset PYTHONUTF8=1\r\nset PYTHONIOENCODING=utf-8\r\n\"{home}\\.tensor-grep\\bin\\tg.cmd\" %*\r\n"
+ ],
+ "04-tg.ps1-32293c0ae": [
+  "tg.ps1",
+  "& \"{home}\\.tensor-grep\\bin\\tg.ps1\" @args\r\nexit $LASTEXITCODE"
+ ],
+ "05-tg-32293c0ae": [
+  "tg",
+  "#!/usr/bin/env bash\n\"{msys}/.tensor-grep/bin/tg\" \"$@\""
+ ],
+ "06-tg-98fa9ab98": [
+  "tg",
+  "#!/usr/bin/env bash\nif grep -qi microsoft /proc/version 2>/dev/null; then\n    TG_PYTHON=\"{wsl}/.tensor-grep/.venv/Scripts/python.exe\"\nelse\n    TG_PYTHON=\"{msys}/.tensor-grep/.venv/Scripts/python.exe\"\nfi\nexport PYTHONUTF8=1\nexport PYTHONIOENCODING=utf-8\nexec \"$TG_PYTHON\" -X utf8 -m tensor_grep \"$@\""
+ ],
+ "07-tg.cmd-98fa9ab98": [
+  "tg.cmd",
+  "@echo off\r\nsetlocal\r\nset PYTHONUTF8=1\r\nset PYTHONIOENCODING=utf-8\r\nset /a TG_CMD_SHIM_ARGC=0\r\n:tg_arg_loop\r\nif \"%~1\"==\"\" goto tg_arg_done\r\nset /a TG_CMD_SHIM_ARGC+=1\r\nset \"TG_CMD_SHIM_ARG_%TG_CMD_SHIM_ARGC%=%~1\"\r\nshift\r\ngoto tg_arg_loop\r\n:tg_arg_done\r\n\"{home}\\.tensor-grep\\.venv\\Scripts\\python.exe\" -X utf8 \"{home}\\.tensor-grep\\bin\\tg-cmd-bridge.py\"\r\n"
+ ],
+ "08-tg-98fa9ab98": [
+  "tg",
+  "#!/usr/bin/env bash\nif grep -qi microsoft /proc/version 2>/dev/null; then\n    TG_FRONTDOOR=\"{wsl}/.tensor-grep/bin/tg\"\nelse\n    TG_FRONTDOOR=\"{msys}/.tensor-grep/bin/tg\"\nfi\nexec \"$TG_FRONTDOOR\" \"$@\""
+ ],
+ "09-tg-7b38bbbb3": [
+  "tg",
+  "#!/usr/bin/env bash\nif grep -qi microsoft /proc/version 2>/dev/null; then\n    TG_NATIVE=\"{wsl}/.tensor-grep/bin/tg.exe\"\n    TG_PYTHON=\"{wsl}/.tensor-grep/.venv/Scripts/python.exe\"\nelse\n    TG_NATIVE=\"{msys}/.tensor-grep/bin/tg.exe\"\n    TG_PYTHON=\"{msys}/.tensor-grep/.venv/Scripts/python.exe\"\nfi\nexport PYTHONUTF8=1\nexport PYTHONIOENCODING=utf-8\nexport TG_SIDECAR_PYTHON=\"$TG_PYTHON\"\nexport TG_NATIVE_TG_BINARY=\"$TG_NATIVE\"\nif [ -f \"$TG_NATIVE\" ]; then\n    exec \"$TG_NATIVE\" \"$@\"\nfi\nexec \"$TG_PYTHON\" -X utf8 -m tensor_grep \"$@\""
+ ],
+ "10-tg.cmd-7b38bbbb3": [
+  "tg.cmd",
+  "@echo off\r\nsetlocal\r\nset PYTHONUTF8=1\r\nset PYTHONIOENCODING=utf-8\r\nset TG_SIDECAR_PYTHON={home}\\.tensor-grep\\.venv\\Scripts\\python.exe\r\nset TG_NATIVE_TG_BINARY={home}\\.tensor-grep\\bin\\tg.exe\r\nset /a TG_CMD_SHIM_ARGC=0\r\n:tg_arg_loop\r\nif \"%~1\"==\"\" goto tg_arg_done\r\nset /a TG_CMD_SHIM_ARGC+=1\r\nset \"TG_CMD_SHIM_ARG_%TG_CMD_SHIM_ARGC%=%~1\"\r\nshift\r\ngoto tg_arg_loop\r\n:tg_arg_done\r\n\"{home}\\.tensor-grep\\.venv\\Scripts\\python.exe\" -X utf8 \"{home}\\.tensor-grep\\bin\\tg-cmd-bridge.py\"\r\n"
+ ],
+ "11-tg-1ac493a69": [
+  "tg",
+  "#!/usr/bin/env bash\nif grep -qi microsoft /proc/version 2>/dev/null; then\n    TG_NATIVE=\"{wsl}/.tensor-grep/bin/tg.exe\"\n    TG_PYTHON=\"{wsl}/.tensor-grep/.venv/Scripts/python.exe\"\nelse\n    TG_NATIVE=\"{msys}/.tensor-grep/bin/tg.exe\"\n    TG_PYTHON=\"{msys}/.tensor-grep/.venv/Scripts/python.exe\"\nfi\nexport PYTHONUTF8=1\nexport PYTHONIOENCODING=utf-8\nexport TG_SIDECAR_PYTHON=\"$TG_PYTHON\"\nexport TG_NATIVE_TG_BINARY=\"$TG_NATIVE\"\nexport TG_NATIVE_FRONTDOOR_REQUESTED_FLAVOR=\"cpu\"\nexport TG_NATIVE_FRONTDOOR_FLAVOR=\"cpu\"\nif [ -f \"$TG_NATIVE\" ]; then\n    exec \"$TG_NATIVE\" \"$@\"\nfi\nexec \"$TG_PYTHON\" -X utf8 -m tensor_grep \"$@\""
+ ],
+ "12-tg.cmd-1ac493a69": [
+  "tg.cmd",
+  "@echo off\r\nsetlocal\r\nset PYTHONUTF8=1\r\nset PYTHONIOENCODING=utf-8\r\nset TG_SIDECAR_PYTHON={home}\\.tensor-grep\\.venv\\Scripts\\python.exe\r\nset TG_NATIVE_TG_BINARY={home}\\.tensor-grep\\bin\\tg.exe\r\nset TG_NATIVE_FRONTDOOR_REQUESTED_FLAVOR=cpu\r\nset TG_NATIVE_FRONTDOOR_FLAVOR=cpu\r\nset /a TG_CMD_SHIM_ARGC=0\r\n:tg_arg_loop\r\nif \"%~1\"==\"\" goto tg_arg_done\r\nset /a TG_CMD_SHIM_ARGC+=1\r\nset \"TG_CMD_SHIM_ARG_%TG_CMD_SHIM_ARGC%=%~1\"\r\nshift\r\ngoto tg_arg_loop\r\n:tg_arg_done\r\n\"{home}\\.tensor-grep\\.venv\\Scripts\\python.exe\" -X utf8 \"{home}\\.tensor-grep\\bin\\tg-cmd-bridge.py\"\r\n"
+ ],
+ "13-tg-b3f9eff7b": [
+  "tg",
+  "#!/usr/bin/env bash\nif [ -f \"{msys}/.tensor-grep/.venv/Scripts/python.exe\" ]; then\n    TG_NATIVE=\"{msys}/.tensor-grep/bin/tg.exe\"\n    TG_PYTHON=\"{msys}/.tensor-grep/.venv/Scripts/python.exe\"\nelse\n    TG_NATIVE=\"{wsl}/.tensor-grep/bin/tg.exe\"\n    TG_PYTHON=\"{wsl}/.tensor-grep/.venv/Scripts/python.exe\"\nfi\nexport PYTHONUTF8=1\nexport PYTHONIOENCODING=utf-8\nexport TG_SIDECAR_PYTHON=\"$TG_PYTHON\"\nexport TG_NATIVE_TG_BINARY=\"$TG_NATIVE\"\nexport TG_NATIVE_FRONTDOOR_REQUESTED_FLAVOR=\"cpu\"\nexport TG_NATIVE_FRONTDOOR_FLAVOR=\"cpu\"\nif [ -f \"$TG_NATIVE\" ]; then\n    exec \"$TG_NATIVE\" \"$@\"\nfi\nexec \"$TG_PYTHON\" -X utf8 -m tensor_grep \"$@\""
+ ],
+ "14-tg.cmd-ba00c4818": [
+  "tg.cmd",
+  "@echo off\r\nsetlocal DisableDelayedExpansion\r\nset PYTHONUTF8=1\r\nset PYTHONIOENCODING=utf-8\r\nset TG_SIDECAR_PYTHON={home}\\.tensor-grep\\.venv\\Scripts\\python.exe\r\nset TG_NATIVE_TG_BINARY={home}\\.tensor-grep\\bin\\tg.exe\r\nset TG_NATIVE_FRONTDOOR_REQUESTED_FLAVOR=cpu\r\nset TG_NATIVE_FRONTDOOR_FLAVOR=cpu\r\nset /a TG_CMD_SHIM_ARGC=0\r\n:tg_arg_loop\r\nif not \"%~1\"==\"\" goto tg_arg_keep\r\nif [%1]==[] goto tg_arg_done\r\n:tg_arg_keep\r\nset /a TG_CMD_SHIM_ARGC+=1\r\nset \"TG_CMD_SHIM_ARG_%TG_CMD_SHIM_ARGC%=%~1\"\r\nshift\r\ngoto tg_arg_loop\r\n:tg_arg_done\r\n\"{home}\\.tensor-grep\\.venv\\Scripts\\python.exe\" -X utf8 \"{home}\\.tensor-grep\\bin\\tg-cmd-bridge.py\"\r\n"
+ ],
+ "15-tg.cmd-07b1144b0": [
+  "tg.cmd",
+  "@echo off\r\nsetlocal DisableDelayedExpansion\r\nset PYTHONUTF8=1\r\nset PYTHONIOENCODING=utf-8\r\nset \"TG_SIDECAR_PYTHON=%~dp0..\\.tensor-grep\\.venv\\Scripts\\python.exe\"\r\nset \"TG_NATIVE_TG_BINARY=%~dp0..\\.tensor-grep\\bin\\tg.exe\"\r\nset \"TG_CMD_BRIDGE=%~dp0..\\.tensor-grep\\bin\\tg-cmd-bridge.py\"\r\nset TG_NATIVE_FRONTDOOR_REQUESTED_FLAVOR=cpu\r\nset TG_NATIVE_FRONTDOOR_FLAVOR=cpu\r\nset /a TG_CMD_SHIM_ARGC=0\r\n:tg_arg_loop\r\nif not \"%~1\"==\"\" goto tg_arg_keep\r\nif [%1]==[] goto tg_arg_done\r\n:tg_arg_keep\r\nset /a TG_CMD_SHIM_ARGC+=1\r\nset \"TG_CMD_SHIM_ARG_%TG_CMD_SHIM_ARGC%=%~1\"\r\nshift\r\ngoto tg_arg_loop\r\n:tg_arg_done\r\n\"%TG_SIDECAR_PYTHON%\" -X utf8 \"%TG_CMD_BRIDGE%\"\r\n"
+ ],
+ "16-tg.ps1-07b1144b0": [
+  "tg.ps1",
+  "& (Join-Path $PSScriptRoot \"..\\.tensor-grep\\bin\\tg.ps1\") @args\r\nexit $LASTEXITCODE"
+ ]
+}
