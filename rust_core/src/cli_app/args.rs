@@ -602,6 +602,12 @@ pub struct RunArgs {
     #[arg(long = "test-cmd")]
     pub test_cmd: Option<String>,
 
+    /// Apply under this policy file (lint, test and rollback rules). Needs --apply, not
+    /// --interactive. The file must lie inside the searched path (a
+    /// relative name is looked up there), under the current directory. Runs through the Python CLI
+    #[arg(long)]
+    pub policy: Option<PathBuf>,
+
     /// Kill a --lint-cmd/--test-cmd validation command that runs past this many milliseconds
     /// (env TG_VALIDATION_TIMEOUT_MS; default 120000, parity with the Python apply-policy path)
     #[arg(long = "validation-timeout-ms")]
@@ -1249,6 +1255,10 @@ pub(crate) fn ast_run_python_passthrough_args(args: &RunArgs) -> anyhow::Result<
     if let Some(test_cmd) = &args.test_cmd {
         passthrough_args.push("--test-cmd".to_string());
         passthrough_args.push(test_cmd.clone());
+    }
+    if let Some(policy) = &args.policy {
+        passthrough_args.push("--policy".to_string());
+        passthrough_args.push(policy.to_string_lossy().into_owned());
     }
     if let Some(filter_regex) = &args.filter_regex {
         passthrough_args.push("--filter".to_string());

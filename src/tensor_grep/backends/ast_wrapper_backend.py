@@ -373,7 +373,7 @@ class AstGrepWrapperBackend(ComputeBackend):
         # as a clean 0-match scan (the later json.loads then raised and was swallowed
         # downstream). Require a COMPLETE, parseable JSON list before waiving — a truncated
         # payload fails the parse and falls through to raise BackendExecutionError.
-        if not stderr and _stdout_is_json_payload(stdout):
+        if returncode in (0, 1) and not stderr and _stdout_is_json_payload(stdout):
             return False
 
         # ast-grep can report an unreadable individual path (a permission-denied directory, a
@@ -600,6 +600,8 @@ class AstGrepWrapperBackend(ComputeBackend):
             raise BackendExecutionError(
                 "ast-grep command returned invalid UTF-8 protocol output."
             ) from exc
+        except OSError as exc:
+            raise BackendExecutionError(f"ast-grep command failed to run: {exc}") from exc
 
     def search_project(self, root_path: str, config_path: str) -> dict[str, SearchResult]:
         if not self.is_available():

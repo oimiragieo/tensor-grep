@@ -341,8 +341,11 @@ def run_command(
         )
         return 1
 
-    if policy is not None and not apply and not interactive:
-        print("--policy requires --apply or --interactive.", file=sys.stderr)
+    if policy is not None and (interactive or not apply):
+        # --interactive applies one file at a time, which a policy's checks and rollback do not fit.
+        print(
+            "--policy requires --apply and cannot be combined with --interactive.", file=sys.stderr
+        )
         return 1
     if (
         (verify or checkpoint or audit_manifest or audit_signing_key or lint_cmd or test_cmd)
@@ -379,7 +382,7 @@ def run_command(
                 file=sys.stderr,
             )
             return 2
-    if interactive and policy is None and (lint_cmd or test_cmd) and sys.platform != "win32":
+    if interactive and (lint_cmd or test_cmd) and sys.platform != "win32":
         print(
             "--interactive with --lint-cmd/--test-cmd is unavailable on POSIX (no whole-process-"
             "tree containment); use `tg run --apply` with those options instead.",
@@ -677,7 +680,6 @@ def run_command(
                 audit_signing_key=audit_signing_key,
                 lint_cmd=lint_cmd,
                 test_cmd=test_cmd,
-                policy=policy,
                 # Trusted local CLI (interactive apply): user-invoked, so validation
                 # commands are permitted here — the MCP boundary is gated separately.
                 allow_validation_commands=True,

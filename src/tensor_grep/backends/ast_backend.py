@@ -410,6 +410,9 @@ class AstBackend(ComputeBackend):
         if payload.get("format") != _RESULT_CACHE_FORMAT:
             return None
 
+        if not {"matches", "total_files", "total_matches"} <= payload.keys():
+            return None
+
         matches_payload = payload.get("matches", [])
         if not isinstance(matches_payload, list):
             return None
@@ -457,14 +460,13 @@ class AstBackend(ComputeBackend):
                 if not isinstance(raw_text, str) or not isinstance(raw_file, str):
                     return None
                 text = raw_text
-                match_file = raw_file
             except (KeyError, TypeError, ValueError):
                 return None
             matches.append(
                 MatchLine(
                     line_number=line_number,
                     text=text,
-                    file=match_file,
+                    file=file_path,
                     start_byte=start_byte,
                     end_byte=end_byte,
                     citation_matched=True,

@@ -412,6 +412,14 @@ class RipgrepBackend(ComputeBackend):
             count_matches=False,
             files_with_matches=False,
             files_without_match=False,
+            # The block is what rg searched AFTER decoding: no second decode, and no BOM sniffing.
+            encoding="none",
+            no_encoding=False,
+            pre=None,
+            pre_glob=None,
+            no_pre=True,
+            search_zip=False,
+            no_search_zip=True,
         )
 
         def probe(block: bytes) -> bool | None:
