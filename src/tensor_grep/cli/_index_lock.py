@@ -120,6 +120,7 @@ def _output_forms(auth: WriteAuthorization) -> tuple[str, str]:
     lexical = _authorization_key(auth.path)
     resolved = os.path.normcase(os.path.realpath(auth.path))
     # macOS volumes usually ignore case: refuse up front rather than after the first publish.
+    # shortcut: a case-sensitive APFS volume is refused too (fails closed); probe the volume if needed.
     return lexical, resolved.casefold() if sys.platform == "darwin" else resolved
 
 

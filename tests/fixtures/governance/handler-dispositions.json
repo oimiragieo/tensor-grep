@@ -2711,16 +2711,6 @@
   },
   {
     "module": "cli/session_daemon.py",
-    "lineno": 495,
-    "enclosing_symbol": "_restrict_windows_file_to_current_user",
-    "handler_index_within_symbol": 0,
-    "category": "SILENT-SWALLOW",
-    "evidence": "except Exception around resolving the current user name (os.environ USERNAME or getpass.getuser()) inside the best-effort Windows ACL lockdown of the daemon token file: on any failure the function returns without running icacls. Nothing is logged and no marker is recorded. The later icacls subprocess has its own narrow (OSError, SubprocessError) handler.",
-    "reason": "The error is discarded and neither the daemon nor a client can tell the token file kept its inherited ACL. It is a documented fail-open defence in depth (the HMAC compare_digest gate in is_authorized stays the enforced control and the token is still written with the 0600 mode), so no served response is affected and no resource leaks. Classified SILENT-SWALLOW rather than INTENTIONAL-BOUNDARY because nothing is surfaced anywhere. Residual: on Windows a failed user lookup leaves the token file readable by other local accounts that can reach the session root.",
-    "hardened_in": null
-  },
-  {
-    "module": "cli/session_daemon.py",
     "lineno": 638,
     "enclosing_symbol": "_pid_looks_like_tg_daemon",
     "handler_index_within_symbol": 0,
