@@ -1,6 +1,8 @@
 #![allow(unused_imports)]
 use super::*;
+use ast_grep_core::{matcher::PatternNode, meta_var::MetaVarEnv, Doc, MatchStrictness, Matcher};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 
 pub(super) fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -68,6 +70,94 @@ pub(super) fn load_rewrite_source(
         planned_mtime_ns,
         planned_file_sha256,
     }))
+}
+
+const TAIL: &str = "__tg_tail";
+
+/// Appends `$$$__tg_tail` to the node reached by following the last child `depth` times.
+fn push_tail_capture(goal: &mut PatternNode, depth: usize) {
+    if let PatternNode::Internal { children, .. } = goal {
+        match children.last_mut() {
+            Some(last) if depth > 0 => push_tail_capture(last, depth - 1),
+            _ => children.push(PatternNode::MetaVar {
+                meta_var: MetaVariable::MultiCapture(TAIL.to_string()),
+            }),
+        }
+    }
+}
+
+/// The span of `matched` that `pattern` named. Upstream `get_match_len` re-runs the matcher
+/// without captures and gets `$$$` spans wrong, so ask the real matcher which trailing
+/// children it skipped, one level of the pattern's right spine at a time.
+// shortcut: probe patterns are rebuilt per match; build them once if a profile ever shows it.
+pub(super) fn matched_span<D: Doc>(
+    file: &Path,
+    pattern: &Pattern,
+    matched: &NodeMatch<'_, D>,
+) -> Result<Range<usize>> {
+    anyhow::ensure!(
+        matches!(pattern.strictness, MatchStrictness::Smart),
+        "rewrite refused: matched-span computation supports only smart strictness"
+    );
+    let node = matched.get_node();
+    let failed = || {
+        anyhow::anyhow!(
+            "rewrite refused: could not determine the span the pattern matched in {} at byte {}",
+            file.display(),
+            node.range().start
+        )
+    };
+    let mut cur = node.clone();
+    let mut goal = &pattern.node;
+    let mut depth = 0;
+    let end = loop {
+        let PatternNode::Internal { children, .. } = goal else {
+            break cur.range().end;
+        };
+        let Some(next) = children.last() else {
+            break cur.range().end;
+        };
+        if matches!(
+            children.iter().rev().find(|child| !child.is_trivial()),
+            Some(PatternNode::MetaVar {
+                meta_var: MetaVariable::Multiple | MetaVariable::MultiCapture(_)
+            })
+        ) {
+            break cur
+                .children()
+                .last()
+                .map_or(cur.range().end, |c| c.range().end);
+        }
+        let mut probe = pattern.clone();
+        push_tail_capture(&mut probe.node, depth);
+        let mut env = Cow::Owned(MetaVarEnv::new());
+        let tail = probe
+            .match_node_with_env(node.clone(), &mut env)
+            .map(|_| env.get_multiple_matches(TAIL))
+            .unwrap_or_default();
+        // A failed probe can move an outer `$$$` to a later sibling: its tail is not ours.
+        let trailing = tail.first().filter(|first| {
+            first
+                .parent()
+                .is_some_and(|p| p.node_id() == cur.node_id() && p.range() == cur.range())
+        });
+        let last = match trailing {
+            Some(first) => first.prev(),
+            None => cur.children().last(),
+        }
+        .ok_or_else(failed)?;
+        if !matches!(next, PatternNode::Internal { .. }) {
+            break last.range().end;
+        }
+        cur = last;
+        goal = next;
+        depth += 1;
+    };
+    let range = node.range();
+    if end < range.start || end > range.end {
+        return Err(failed());
+    }
+    Ok(range.start..end)
 }
 
 pub(super) fn ensure_valid_utf8_range(
@@ -937,5 +1027,137 @@ mod c15_tests {
         assert!(mtime_err
             .to_string()
             .contains("stale file modified between batch rewrite groups"));
+    }
+}
+
+#[cfg(test)]
+mod c20_d3_tests {
+    use super::*;
+
+    const PY_IF: &str = "if $A:\n    $B";
+    const JS_IF: &str = "if ($A) { $$$B return $R }";
+
+    /// (helper span, upstream span) of every match.
+    fn spans(
+        lang: SupportLang,
+        pattern: &Pattern,
+        source: &str,
+    ) -> Vec<(Range<usize>, Option<usize>)> {
+        let ast = lang.ast_grep(source);
+        ast.root()
+            .find_all(pattern.clone())
+            .map(|matched| {
+                let span = matched_span(Path::new("t"), pattern, &matched).unwrap();
+                let upstream = pattern.get_match_len(matched.get_node().clone());
+                (span, upstream)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn matched_span_agrees_with_upstream_match_len() {
+        use SupportLang::{JavaScript as Js, Python as Py, Rust as Rs};
+        let rows = [
+            (Py, PY_IF, "if x:\n    go()\nelse:\n    keep()\n"),
+            (
+                Py,
+                PY_IF,
+                "if x:\n    if y:\n        b()\n    else:\n        c()\nelse:\n    d()\n",
+            ),
+            (Py, "def h():\n    $$$B", "def h():\n    a()\n    b()\n"),
+            (Js, "const $A = foo()", "const x = foo();\n"),
+            (Js, JS_IF, "if (x) { go(); return 1 } else { keep() }"),
+            (Js, "foo($$$ARGS)", "foo();"),
+            (Js, "foo($$$ARGS)", "foo(a);"),
+            (Js, "foo($$$ARGS)", "foo(a, b);"),
+            (Js, "return $A", "function f() { return 1; }"),
+            (Js, "$A", "foo(a);"),
+            (
+                Js,
+                "if ($A) { $$$B }",
+                "if (a) { x() } else if (b) { y() } else { z() }",
+            ),
+            (Rs, "let $A = $B;", "fn f() { let x = 1; let y = g(x); }"),
+            (
+                Rs,
+                "match $A { $$$ARMS }",
+                "fn f(v: u8) { match v { 0 => a(), _ => b() } }",
+            ),
+        ];
+        let contextual = "static create($$$A) { $$$B }";
+        let contextual = (
+            Js,
+            build_js_ts_method_contextual_pattern(contextual, Js).unwrap(),
+            "class K { static create(a) { return a; } }",
+        );
+        let rows = rows
+            .into_iter()
+            .map(|(lang, pattern, source)| (lang, Pattern::new(pattern, lang), source))
+            .chain([contextual]);
+        for (lang, pattern, source) in rows {
+            let found = spans(lang, &pattern, source);
+            assert!(!found.is_empty(), "no match in {source:?}");
+            for (span, upstream) in found {
+                let len = upstream.unwrap_or_else(|| panic!("upstream None for {source:?}"));
+                assert_eq!(span, span.start..span.start + len, "{source:?}");
+            }
+        }
+    }
+
+    // Red here means an ast-grep-core upgrade fixed upstream: delete `matched_span`.
+    #[test]
+    fn matched_span_differs_from_upstream_only_on_known_upstream_defects() {
+        use SupportLang::{JavaScript as Js, Python as Py};
+        let rows = [
+            (
+                Py,
+                "if $A:\n    $$$B\n    return $R",
+                "if x:\n    return 1\nelse:\n    keep()\n",
+                "if x:\n    return 1",
+            ),
+            (
+                Js,
+                JS_IF,
+                "if (x) { return 1 } else { keep() }",
+                "if (x) { return 1 }",
+            ),
+            (Js, "setup($$$P, $L)", "setup(cb);", "setup(cb)"),
+            (
+                Py,
+                "if c:\n    $A\n    $$$B\n    f($A)",
+                "if c:\n    x\n    y\n    f(q)\n    f(x)\n",
+                "if c:\n    x\n    y\n    f(q)\n    f(x)",
+            ),
+            (
+                Py,
+                "def h():\n    $$$E\n    g($$$P, last)",
+                "def h():\n    g(last)\n    g(x, last)\n",
+                "def h():\n    g(last)",
+            ),
+            (
+                Py,
+                "def h():\n    $$$PRE\n    if a:\n        done()",
+                "def h():\n    if a:\n        done()\n    if a:\n        done()\n        extra()\n",
+                "def h():\n    if a:\n        done()",
+            ),
+        ];
+        for (lang, pattern, source, expected) in rows {
+            let found = spans(lang, &Pattern::new(pattern, lang), source);
+            let (span, upstream) = found.first().unwrap();
+            assert_eq!(&source[span.clone()], expected);
+            assert_ne!(*upstream, Some(span.len()), "{source:?}");
+        }
+    }
+
+    #[test]
+    fn matched_span_refuses_non_smart_strictness() {
+        let lang = SupportLang::JavaScript;
+        let pattern = Pattern::new("foo($A)", lang).with_strictness(MatchStrictness::Ast);
+        let ast = lang.ast_grep("foo(a);");
+        let matched = ast.root().find(pattern.clone()).unwrap();
+
+        let error = matched_span(Path::new("t"), &pattern, &matched).unwrap_err();
+
+        assert!(error.to_string().contains("smart strictness"), "{error}");
     }
 }

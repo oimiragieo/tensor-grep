@@ -41,6 +41,7 @@ from tensor_grep.cli import orient_capsule as _orient_capsule
 from tensor_grep.cli import repo_map as _repo_map
 from tensor_grep.cli.codemap_artifacts import CodemapOutputError
 from tensor_grep.cli.codemap_publication import LOCK_NAME, Publication, publication_lock
+from tensor_grep.cli.diff_impact_git import git_cmd, git_env
 from tensor_grep.cli.subprocess_policy import (
     configured_git_timeout_seconds,
     deadline_capped_timeout_seconds,
@@ -582,7 +583,8 @@ def _tracked_file_set(
         return None
     try:
         result = run_subprocess(
-            ["git", "-C", str(root), "ls-files", "-z"],
+            git_cmd("-C", str(root), "ls-files", "-z"),
+            env=git_env(),
             timeout_seconds=timeout_seconds,
             capture_output=True,
             text=False,
@@ -1126,7 +1128,6 @@ def _build_codemap_locked(
             exclude_prefixes=_revision_exclude_prefixes(out_dir, root),
             exclude_files=_revision_exclude_files(index_path, out_dir, root),
             deadline_monotonic=deadline_monotonic,
-            no_optional_locks=publication.dry_run,
         )
     now_iso = _format_utc_iso(_now() if _now is not None else datetime.now(UTC))
     stamp_line = _format_stamp_line(revision, now_iso)
@@ -1441,7 +1442,6 @@ def check_codemap_freshness(
             root,
             exclude_prefixes=_revision_exclude_prefixes(out_dir, root),
             exclude_files=_revision_exclude_files(index_path, out_dir, root),
-            no_optional_locks=True,
         )
 
     def _live_manifest(walk_cap: int, stamped_ignore: tuple[str, ...]) -> str:

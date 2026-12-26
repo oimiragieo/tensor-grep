@@ -27,6 +27,7 @@ from lsprotocol.types import (
 )
 
 import tensor_grep.cli.lsp_server as lsp_module
+from tensor_grep.cli.lsp_probe_budget import scoped_timeout
 from tensor_grep.cli.lsp_server import (
     TensorGrepLSPServer,
     definition,
@@ -299,8 +300,8 @@ def test_lsp_external_definition_request_is_operation_budgeted(
         def request(self, method: str, params: dict[str, object]) -> object:
             assert method == "textDocument/definition"
             observed_timeouts.append((
-                self.request_timeout_seconds,
-                self.initialize_timeout_seconds,
+                scoped_timeout(self.request_timeout_seconds),
+                scoped_timeout(self.initialize_timeout_seconds),
             ))
             return {
                 "uri": module_path.resolve().as_uri(),
@@ -355,8 +356,8 @@ def test_lsp_external_document_open_uses_same_operation_budget(
             self.opened.add(uri)
             observed.append((
                 "ensure_document",
-                self.request_timeout_seconds,
-                self.initialize_timeout_seconds,
+                scoped_timeout(self.request_timeout_seconds),
+                scoped_timeout(self.initialize_timeout_seconds),
             ))
             return None
 
@@ -364,8 +365,8 @@ def test_lsp_external_document_open_uses_same_operation_budget(
             assert method == "textDocument/definition"
             observed.append((
                 method,
-                self.request_timeout_seconds,
-                self.initialize_timeout_seconds,
+                scoped_timeout(self.request_timeout_seconds),
+                scoped_timeout(self.initialize_timeout_seconds),
             ))
             return {
                 "uri": module_path.resolve().as_uri(),
@@ -474,8 +475,8 @@ def test_lsp_external_references_and_rename_are_operation_budgeted(
         def request(self, method: str, params: dict[str, object]) -> object:
             observed.append((
                 method,
-                self.request_timeout_seconds,
-                self.initialize_timeout_seconds,
+                scoped_timeout(self.request_timeout_seconds),
+                scoped_timeout(self.initialize_timeout_seconds),
             ))
             if method == "textDocument/references":
                 return [

@@ -104,54 +104,6 @@ _TG_ONLY_SEARCH_FLAG_PREFIXES = (
     "--type-not=",
 )
 
-_SCAN_FULL_CLI_FLAGS = {
-    "--help",
-    "-h",
-    "--baseline",
-    "--allow-broad-generated-scan",
-    "--glob",
-    "--include-evidence-snippets",
-    "--inline-rules",
-    "--json",
-    "--justification",
-    "--language",
-    "--max-depth",
-    "--max-evidence-snippet-chars",
-    "--max-evidence-snippets-per-file",
-    "--path",
-    "--rule",
-    "--ruleset",
-    # #310. Registering here is what makes `--sarif` REACH the renderer: a scan without a
-    # full-CLI flag routes to `_run_ast_workflow_cli` (line 1423), whose argparse has never heard
-    # of it. Omitting this entry is the silent-misroute trap AGENTS.md warns about -- the flag
-    # would parse, the command would succeed, and the user would get ordinary scan output.
-    "--sarif",
-    "--suppressions",
-    "--write-baseline",
-    "--write-suppressions",
-    "--type",
-    "-g",
-    "-r",
-    "-t",
-}
-
-_SCAN_FULL_CLI_FLAG_PREFIXES = (
-    "--allow-broad-generated-scan=",
-    "--baseline=",
-    "--glob=",
-    "--justification=",
-    "--language=",
-    "--max-depth=",
-    "--max-evidence-snippet-chars=",
-    "--max-evidence-snippets-per-file=",
-    "--path=",
-    "--rule=",
-    "--ruleset=",
-    "--suppressions=",
-    "--type=",
-    "--write-baseline=",
-    "--write-suppressions=",
-)
 _GUARDED_BROAD_SEARCH_ROOTS = {".claude", ".claude/context"}
 _BROAD_GENERATED_SCAN_DIR_NAMES = {
     "__pycache__",
@@ -347,15 +299,11 @@ def _prefer_rust_first_search() -> bool:
 
 
 def _read_project_version_fallback() -> str:
-    try:
-        pyproject_path = Path(__file__).resolve().parents[3] / "pyproject.toml"
-        for line in pyproject_path.read_text(encoding="utf-8").splitlines():
-            stripped = line.strip()
-            if stripped.startswith("version = "):
-                return stripped.split('"', 2)[1]
-    except Exception:
-        pass
-    return "0.0.0-unavailable"  # == main._VERSION_UNAVAILABLE_SENTINEL (test-pinned)
+    from tensor_grep.cli import version_info
+
+    return (
+        version_info.read_project_version() or "0.0.0-unavailable"
+    )  # == main._VERSION_UNAVAILABLE_SENTINEL (test-pinned)
 
 
 def _print_version(*, verbose: bool | None = None) -> None:

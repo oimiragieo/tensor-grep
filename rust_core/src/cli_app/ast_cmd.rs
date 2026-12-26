@@ -11,6 +11,7 @@ use clap::ValueEnum;
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use hmac::{Hmac, Mac};
 use tensor_grep_rs::rg_passthrough::generated_scan_dir_names;
+use tensor_grep_rs::search_error::first_line;
 // Bug #88/#480/#100: `implicit_search_walk_exceeds_ceiling` (the WALK-ceiling probe) moved to
 // `rg_passthrough.rs` (a library module, not this binary crate root) -- see the breadcrumb
 // comment above `parse_early_ripgrep_args`. `WalkBuilder`'s only remaining consumer in THIS file
@@ -120,16 +121,6 @@ fn error_is_not_found(error: &anyhow::Error) -> bool {
             .downcast_ref::<io::Error>()
             .is_some_and(|io_error| io_error.kind() == io::ErrorKind::NotFound)
     })
-}
-
-fn previous_manifest_digest_bytes(previous_bytes: &[u8]) -> String {
-    let previous_value: Option<serde_json::Value> = serde_json::from_slice(previous_bytes).ok();
-    previous_value
-        .as_ref()
-        .and_then(|value| value.get("manifest_sha256"))
-        .and_then(|value| value.as_str())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| sha256_hex(previous_bytes))
 }
 
 pub(crate) fn prepare_authorized_audit_manifest_target(
@@ -310,12 +301,6 @@ pub(crate) fn canonical_manifest_bytes(manifest: &RewriteAuditManifest) -> anyho
     Ok(serde_json::to_vec_pretty(&value)?)
 }
 
-pub(crate) fn previous_manifest_digest(path: &Path) -> anyhow::Result<String> {
-    let previous_bytes = std::fs::read(path)
-        .with_context(|| format!("failed to read previous audit manifest {}", path.display()))?;
-    Ok(previous_manifest_digest_bytes(&previous_bytes))
-}
-
 pub(crate) fn collect_pre_apply_hashes(
     edits: &[tensor_grep_rs::backend_ast::RewriteEdit],
 ) -> anyhow::Result<BTreeMap<String, String>> {
@@ -396,7 +381,7 @@ where
     }
     let previous_manifest_sha256 = previous_manifest_bytes
         .as_deref()
-        .map(previous_manifest_digest_bytes);
+        .map(|bytes| previous_manifest_link_bytes(bytes).0);
 
     let mut by_file: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for edit in edits {
@@ -571,12 +556,9 @@ pub(crate) fn verify_audit_manifest_payload(
     let mut errors = Vec::new();
     if let Some(previous_digest) = manifest.previous_manifest_sha256.as_ref() {
         if let Some(previous_path) = previous_manifest_path.as_ref() {
-            let actual_previous_digest = previous_manifest_digest(previous_path)?;
-            if previous_digest != &actual_previous_digest {
+            if let Some(error) = previous_manifest_chain_error(previous_path, previous_digest)? {
                 chain_valid = false;
-                errors.push(
-                    "Previous manifest digest does not match previous_manifest_sha256.".to_string(),
-                );
+                errors.push(error.to_string());
             }
         } else {
             chain_valid = false;
@@ -693,7 +675,7 @@ pub(crate) fn emit_validation_status(summary: &ValidationSummary) {
                 result
                     .exit_code
                     .map(|code| format!(" (exit code {code})"))
-                    .unwrap_or_else(|| " (no exit code)".to_string())
+                    .unwrap_or_else(|| format!(" (no exit code): {}", first_line(&result.stderr)))
             );
         }
     }
@@ -731,6 +713,14 @@ pub(crate) fn handle_ast_run(mut args: RunArgs) -> anyhow::Result<()> {
         return handle_ast_batch_rewrite(&backend, &args, &config, path);
     }
 
+    let target = PathBuf::from(run_search_path_with_origin(&args).0);
+    args.resolve_language(&target);
+    let single_file = target.is_file();
+    // A single file can be edited, so say up front that its language was only assumed.
+    if single_file && args.rewrite.is_some() {
+        args.note_assumed_python();
+        args.lang_assumed = false;
+    }
     let (path, path_was_implicit) = run_search_path_with_origin(&args);
     if args.rewrite.is_some()
         && env::var_os(MCP_PRIMARY_PATH_AUTH_ENV).is_some()
@@ -808,6 +798,10 @@ pub(crate) fn handle_ast_run(mut args: RunArgs) -> anyhow::Result<()> {
     if match_count == 0 {
         std::process::exit(if stats.oversized_files > 0 { 2 } else { 1 });
     }
+    // Without a match the advisory above already asks for --lang.
+    if single_file {
+        args.note_assumed_python();
+    }
     let stdout = io::stdout();
     let mut stdout = io::BufWriter::new(stdout.lock());
     if args.files_with_matches {
@@ -840,75 +834,6 @@ pub(crate) fn handle_ast_run(mut args: RunArgs) -> anyhow::Result<()> {
     }
 
     Ok(())
-}
-
-pub(crate) fn ast_run_python_passthrough_args(args: &RunArgs) -> anyhow::Result<Vec<String>> {
-    let mut passthrough_args = vec!["--lang".to_string(), args.lang.clone()];
-    let pattern = run_pattern(args)?.to_string();
-    passthrough_args.push("--pattern".to_string());
-    passthrough_args.push(pattern);
-
-    if let Some(path) = run_optional_path(args) {
-        passthrough_args.push(path.to_string());
-    }
-    if args.json {
-        passthrough_args.push("--json".to_string());
-    }
-    if args.files_with_matches {
-        passthrough_args.push("--files-with-matches".to_string());
-    }
-    if let Some(rewrite) = &args.rewrite {
-        passthrough_args.push("--rewrite".to_string());
-        passthrough_args.push(rewrite.clone());
-    }
-    if args.apply {
-        passthrough_args.push("--apply".to_string());
-    }
-    if args.verify {
-        passthrough_args.push("--verify".to_string());
-    }
-    if args.checkpoint {
-        passthrough_args.push("--checkpoint".to_string());
-    }
-    if let Some(audit_manifest) = &args.audit_manifest {
-        passthrough_args.push("--audit-manifest".to_string());
-        passthrough_args.push(audit_manifest.to_string_lossy().into_owned());
-    }
-    if let Some(audit_signing_key) = &args.audit_signing_key {
-        passthrough_args.push("--audit-signing-key".to_string());
-        passthrough_args.push(audit_signing_key.to_string_lossy().into_owned());
-    }
-    if let Some(lint_cmd) = &args.lint_cmd {
-        passthrough_args.push("--lint-cmd".to_string());
-        passthrough_args.push(lint_cmd.clone());
-    }
-    if let Some(test_cmd) = &args.test_cmd {
-        passthrough_args.push("--test-cmd".to_string());
-        passthrough_args.push(test_cmd.clone());
-    }
-    if let Some(filter_regex) = &args.filter_regex {
-        passthrough_args.push("--filter".to_string());
-        passthrough_args.push(filter_regex.clone());
-    }
-    if args.interactive {
-        passthrough_args.push("--interactive".to_string());
-    }
-    if let Some(selector) = &args.selector {
-        passthrough_args.push("--selector".to_string());
-        passthrough_args.push(selector.clone());
-    }
-    if let Some(strictness) = &args.strictness {
-        passthrough_args.push("--strictness".to_string());
-        passthrough_args.push(strictness.clone());
-    }
-    if args.stdin_flag {
-        passthrough_args.push("--stdin".to_string());
-    }
-    for glob in &args.globs {
-        passthrough_args.push("--globs".to_string());
-        passthrough_args.push(glob.clone());
-    }
-    Ok(passthrough_args)
 }
 
 pub(crate) fn run_optional_path(args: &RunArgs) -> Option<&str> {
@@ -957,6 +882,7 @@ pub(crate) fn handle_ast_rewrite(
             return Ok(());
         }
         eprintln!("[rewrite] no matches found, nothing to rewrite");
+        args.note_assumed_python();
         return Ok(());
     }
 
@@ -1074,6 +1000,7 @@ pub(crate) fn handle_ast_rewrite_apply(
     };
 
     if plan.edits.is_empty() {
+        args.note_assumed_python();
         if args.json {
             let payload = ApplyVerifyJson {
                 version: plan.version,

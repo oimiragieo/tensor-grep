@@ -203,10 +203,10 @@ def test_legacy_checkpoint_create_wire_and_schema_contract(project: Path) -> Non
 def test_label_adapter_leaves_other_argument_and_tool_parsing_unchanged() -> None:
     tool = mcp_server.mcp._tool_manager.get_tool("tg_checkpoint")
     assert tool is not None
-    assert tool.fn_metadata.pre_parse_json({"label": "null", "checkpoint_id": "null"}) == {
-        "label": "null",
-        "checkpoint_id": None,
-    }
+    # Other fields keep the installed SDK's own rule: 2.3 reads "null" as None, 2.4 as text.
+    sent = {"label": "null", "checkpoint_id": "null"}
+    stock = FuncMetadata(arg_model=tool.fn_metadata.arg_model)
+    assert tool.fn_metadata.pre_parse_json(sent) == {**stock.pre_parse_json(sent), "label": "null"}
     unrelated = mcp_server.mcp._tool_manager.get_tool("tg_rewrite")
     assert unrelated is not None
     assert type(unrelated.fn_metadata) is FuncMetadata

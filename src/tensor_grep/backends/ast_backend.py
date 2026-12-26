@@ -310,14 +310,6 @@ class AstBackend(ComputeBackend):
         self._parsed_source_cache.move_to_end(cache_key)
         return cached[0], cached[1], cached[2], cached[3]
 
-    def _get_cached_parsed_source_entry(
-        self, file_path: str, lang: str
-    ) -> tuple[bytes, list[str], Any] | None:
-        cached = self._get_cached_parsed_source_entry_with_signature(file_path, lang)
-        if cached is None:
-            return None
-        return cached[1], cached[2], cached[3]
-
     def _store_parsed_source_cache_entry(
         self,
         file_path: str,
@@ -917,20 +909,6 @@ class AstBackend(ComputeBackend):
 
         self._discard_cached_parsed_source((file_path, lang))
         return None, source_bytes, lines, tree
-
-    def _get_parsed_source(
-        self, parser: Any, file_path: str, lang: str
-    ) -> tuple[bytes, list[str], Any]:
-        _sig, source_bytes, lines, tree = self._get_parsed_source_with_signature(
-            parser, file_path, lang
-        )
-        return source_bytes, lines, tree
-
-    def _get_cached_lines(self, file_path: str, lang: str) -> list[str] | None:
-        cached = self._get_cached_parsed_source_entry(file_path, lang)
-        if cached is not None:
-            return cached[1]
-        return None
 
     def _load_lines_for_signature(
         self, file_path: str, lang: str, expected_signature: FileSignature

@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import re
 import subprocess
@@ -153,14 +154,47 @@ class AstGrepWrapperBackend(ComputeBackend):
 
     def __init__(self) -> None:
         self._resolved_binary_name: str | None = None
+        self._refused_script: str | None = None
         self._pattern_problems: dict[tuple[str, str], str] = {}
 
     def is_available(self) -> bool:
         return self._get_binary_name() != "ast-grep"
 
-    def _get_binary_name(self) -> str:
+    def _find_program(self, name: str) -> str | None:
+        """``name`` from PATH as a program. An npm script gives way to the .exe it starts."""
         from tensor_grep.io.executable_paths import resolve_executable_path
 
+        found = resolve_executable_path(name)
+        if found is None or os.name != "nt":
+            return found
+        script = Path(found)  # links are already resolved
+        suffix = script.suffix.lower()
+        # npm writes `x.cmd` beside an extensionless shell script of the same name.
+        if suffix not in {".cmd", ".bat"} and (
+            suffix or not script.with_name(f"{script.name}.cmd").is_file()
+        ):
+            return found
+        # A batch file runs through cmd.exe, which would re-read the search pattern.
+        package = script.parent / "node_modules" / "@ast-grep" / "cli"
+        # npm 12 blocks the install script that copies the program up from its platform package.
+        nested = (package / "node_modules" / "@ast-grep").glob("cli-win32-*/ast-grep.exe")
+        for program in (package / "ast-grep.exe", *nested):
+            # Looking the full path up again follows its links and applies the same folder rule.
+            exe = resolve_executable_path(str(program)) if program.is_file() else None
+            if exe and exe.lower().endswith(".exe"):
+                return exe
+        if self._refused_script is None:
+            self._refused_script = (
+                f"the script {script} cannot be used; install a real ast-grep.exe, "
+                "for example with `pip install ast-grep-cli`"
+            )
+        return None
+
+    def _unavailable_message(self) -> str:
+        message = "AstGrepWrapperBackend requires the 'ast-grep' binary to be installed."
+        return f"{message} ({self._refused_script})" if self._refused_script else message
+
+    def _get_binary_name(self) -> str:
         if self._resolved_binary_name is not None:
             return self._resolved_binary_name
 
@@ -171,22 +205,24 @@ class AstGrepWrapperBackend(ComputeBackend):
         # on the first two branches with no probe -- making is_available() (and
         # therefore `tg doctor`) report available:true for a binary that cannot
         # actually run. Gate all four branches on the same probe used below.
-        if ast_grep_path := resolve_executable_path("ast-grep"):
+        if ast_grep_path := self._find_program("ast-grep"):
             if _is_ast_grep_sg_binary(ast_grep_path):
                 self._resolved_binary_name = ast_grep_path
                 return self._resolved_binary_name
-        if ast_grep_exe_path := resolve_executable_path("ast-grep.exe"):
+        if ast_grep_exe_path := self._find_program("ast-grep.exe"):
             if _is_ast_grep_sg_binary(ast_grep_exe_path):
                 self._resolved_binary_name = ast_grep_exe_path
                 return self._resolved_binary_name
-        if sg_exe_path := resolve_executable_path("sg.exe"):
+        if sg_exe_path := self._find_program("sg.exe"):
             if _is_ast_grep_sg_binary(sg_exe_path):
                 self._resolved_binary_name = sg_exe_path
                 return self._resolved_binary_name
-        if sg_path := resolve_executable_path("sg"):
+        if sg_path := self._find_program("sg"):
             if _is_ast_grep_sg_binary(sg_path):
                 self._resolved_binary_name = sg_path
                 return self._resolved_binary_name
+        if self._refused_script:
+            logging.getLogger(__name__).warning(self._refused_script)
         self._resolved_binary_name = "ast-grep"
         return self._resolved_binary_name
 
@@ -567,9 +603,7 @@ class AstGrepWrapperBackend(ComputeBackend):
 
     def search_project(self, root_path: str, config_path: str) -> dict[str, SearchResult]:
         if not self.is_available():
-            raise BackendExecutionError(
-                "AstGrepWrapperBackend requires the 'ast-grep' binary to be installed."
-            )
+            raise BackendExecutionError(self._unavailable_message())
 
         try:
             result = self._run_ast_grep_command([
@@ -670,9 +704,7 @@ class AstGrepWrapperBackend(ComputeBackend):
     ) -> SearchResult:
         validate_max_count(config)
         if not self.is_available():
-            raise BackendExecutionError(
-                "AstGrepWrapperBackend requires the 'ast-grep' binary to be installed."
-            )
+            raise BackendExecutionError(self._unavailable_message())
 
         if config and (config.invert_match or config.word_regexp):
             # M8 audit (twin of ast_backend): the ast-grep wrapper implements no inverted /
@@ -737,9 +769,7 @@ class AstGrepWrapperBackend(ComputeBackend):
     ) -> SearchResult:
         validate_max_count(config)
         if not self.is_available():
-            raise BackendExecutionError(
-                "AstGrepWrapperBackend requires the 'ast-grep' binary to be installed."
-            )
+            raise BackendExecutionError(self._unavailable_message())
 
         if config and (config.invert_match or config.word_regexp):
             # M8 audit (twin of ast_backend): the ast-grep wrapper implements no inverted /

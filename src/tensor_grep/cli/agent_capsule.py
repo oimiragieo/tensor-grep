@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import shutil
 import subprocess
 import tempfile
@@ -215,6 +216,7 @@ from tensor_grep.cli.runtime_paths import (
     resolve_native_tg_binary,
     translate_path_for_windows_binary,
 )
+from tensor_grep.io.executable_paths import resolve_executable_path
 
 
 def _collect_outbound_dependencies(
@@ -498,6 +500,12 @@ def _agent_gpu_tg_command() -> str:
     # behavior exactly: return the bare name rather than raising, so the probe still degrades
     # to its existing honest failure path (`_run_agent_gpu_json_command`'s `OSError` handler
     # turns the resulting spawn failure into a `status: "failed"` result, never a crash).
+    if os.name == "nt":
+        # Never a bare name or shutil.which here: both start a tg from the current directory.
+        which_tg = resolve_executable_path("tg.exe")
+        if which_tg is None:
+            raise FileNotFoundError("tg.exe was not found on PATH.")
+        return which_tg
     which_tg = shutil.which("tg")
     return which_tg if which_tg is not None else "tg"
 

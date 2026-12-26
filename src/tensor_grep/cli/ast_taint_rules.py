@@ -202,67 +202,6 @@ def _match_sanitizer_call(callee_text: str) -> tuple[str, frozenset[str]] | None
     return None
 
 
-def _extract_identifiers_from_expr(node: Any, source_bytes: bytes, language: str) -> set[str]:
-    names: set[str] = set()
-    stack: list[tuple[Any, int]] = [(node, 0)]
-    while stack:
-        cur, depth = stack.pop()
-        if depth > MAX_RULES_AST_DEPTH or _is_static_string_literal(cur, source_bytes, language):
-            continue
-        ntype = cur.type
-        if ntype in {"comment", "line_comment", "block_comment", "string_content"}:
-            continue
-        if ntype == "identifier":
-            parent = cur.parent
-            if (
-                parent is not None
-                and parent.type == "attribute"
-                and parent.child_by_field_name("attribute") == cur
-            ):
-                continue
-            if (
-                parent is not None
-                and parent.type == "member_expression"
-                and parent.child_by_field_name("property") == cur
-            ):
-                continue
-            if (
-                parent is not None
-                and parent.type in {"call", "call_expression", "new_expression"}
-                and (
-                    parent.child_by_field_name("function") == cur
-                    or parent.child_by_field_name("constructor") == cur
-                )
-            ):
-                continue
-            if (
-                parent is not None
-                and parent.type == "keyword_argument"
-                and parent.child_by_field_name("name") == cur
-            ):
-                continue
-            names.add(_node_text(source_bytes, cur))
-        elif language == "rust" and ntype == "macro_invocation":
-            raw = _node_text(source_bytes, cur)
-            if raw.startswith("format!"):
-                names.update(_RUST_FORMAT_IDENT_RE.findall(raw))
-                for ch in cur.children:
-                    if ch.type == "token_tree":
-                        for tok_ch in ch.children:
-                            if tok_ch.type not in {
-                                "string_literal",
-                                "raw_string_literal",
-                                "(",
-                                ")",
-                                ",",
-                            }:
-                                stack.append((tok_ch, depth + 1))
-                continue
-        for ch in cur.children:
-            stack.append((ch, depth + 1))
-    return names
-
-
 def _call_name_and_args(
     call_node: Any, source_bytes: bytes, language: str
 ) -> tuple[str, list[Any], dict[str, Any]]:

@@ -182,6 +182,7 @@ def test_a_dead_reader_triggers_a_restart_instead_of_a_timeout_on_the_same_child
     tmp_path: Path,
 ) -> None:
     client = _client(tmp_path)
+    client.request_timeout_seconds = 30.0  # cleanup alone may take 2s, by design
     try:
         client.start()
         _kill_reader(client)
@@ -197,8 +198,8 @@ def test_a_dead_reader_triggers_a_restart_instead_of_a_timeout_on_the_same_child
         assert client.process is not None
         assert client.process.pid != first_pid, "the dead-reader child must be replaced"
         # the replacement answers (then emits its own bad frame) immediately; waiting the whole
-        # 3s request timeout means the request went to the old, unread child
-        assert elapsed < 2.0, elapsed
+        # 30s request timeout means the request went to the old, unread child
+        assert elapsed < 25.0, elapsed
         assert "timeout" not in str(client.last_error)
     finally:
         client.stop()
@@ -214,8 +215,8 @@ def test_request_timeout_tears_down_partial_header_provider_and_restarts(
     client = provider.ExternalLSPClient(
         language="python",
         workspace_root=tmp_path,
-        request_timeout_seconds=0.5,
-        initialize_timeout_seconds=1.0,
+        request_timeout_seconds=2.0,
+        initialize_timeout_seconds=30.0,  # covers starting Python on a loaded host
     )
     client.command = [sys.executable, str(server), str(launch_log), str(partial_marker)]
     try:

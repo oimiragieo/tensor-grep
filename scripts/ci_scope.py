@@ -1,7 +1,11 @@
-"""Skip expensive CI only on known, nonempty documentation or npm diffs."""
+"""Skip expensive CI only on documentation or npm diffs, or on a tree its pull request passed."""
 
 import os
+import sys
+import tomllib
 from pathlib import Path
+
+GITHUB_ACTIONS_APP = 15368
 
 
 def is_doc(path: str) -> bool:
@@ -31,11 +35,54 @@ def changed_paths() -> list[str]:
     return os.fsdecode(data).rstrip("\0").split("\0")
 
 
+def tested_pull() -> int | None:
+    """The pull request whose required checks passed on this push's exact tree, if certain."""
+    from benchmark_change_scope import _git, _valid_sha
+    from verify_github_release_assets import _github_json
+
+    before, sha, token = os.getenv("BASE"), os.getenv("HEAD_SHA"), os.getenv("GH_TOKEN")
+    if os.getenv("GITHUB_EVENT_NAME") != "push" or not token:
+        return None
+    if not _valid_sha(before) or not _valid_sha(sha):
+        return None
+    root = Path.cwd()
+    try:
+        api = f"{os.environ['GITHUB_API_URL']}/repos/{os.environ['GITHUB_REPOSITORY']}/commits"
+        [pull] = _github_json(f"{api}/{sha}/pulls", token)
+        number, head = int(pull["number"]), pull["head"]["sha"]
+        # Publishing runs always test what they publish: a merged release PR, any push while the
+        # current version has no tag, because that push can recover it, and a rerun of that push,
+        # whose first attempt tagged this commit.
+        version = tomllib.loads(Path("pyproject.toml").read_text("utf-8"))["project"]["version"]
+        if pull["head"]["ref"] == "automation/release":
+            return None
+        released = _git(root, "rev-parse", "--verify", f"refs/tags/v{version}^{{commit}}")
+        if not released or released.decode().strip() == sha:
+            return None
+        checks = _github_json(f"{api}/{head}/check-runs?check_name=ci-required", token)
+        runs = [(run["conclusion"], run["app"]["id"]) for run in checks["check_runs"]]
+        if set(runs) != {("success", GITHUB_ACTIONS_APP)}:
+            return None
+        # PR checks run on the head merged into main. That is the head's own tree only when the
+        # head already contains main.
+        _git(root, "fetch", "--quiet", "--no-tags", "origin", f"refs/pull/{number}/head")
+        if _git(root, "merge-base", "--is-ancestor", before, head) is None:
+            return None
+        trees = _git(root, "rev-parse", f"{sha}^{{tree}}", f"{head}^{{tree}}")
+        return number if trees and len(set(trees.split())) == 1 else None
+    except Exception as error:  # An unreadable answer must run the tests, not fail the push.
+        print(f"Cannot tell whether this tree was tested: {error!r}", file=sys.stderr)
+        return None
+
+
 if __name__ == "__main__":
     from benchmark_change_scope import _decision
 
     paths = changed_paths()
     code = requires_code(paths)
+    if code and (pull := tested_pull()):
+        print(f"::notice::Code jobs skipped: #{pull} passed them on this tree", file=sys.stderr)
+        code = False
     docs = not paths or any(is_doc(p) for p in paths)
     npm = any(p.startswith("npm/") for p in paths)
     for key, value in {

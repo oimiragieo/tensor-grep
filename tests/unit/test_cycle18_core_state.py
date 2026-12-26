@@ -194,7 +194,7 @@ def test_f04_optional_positive_int_and_client_pid_positive_controls() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_f05_nan_deadline_expires_immediately(tmp_path: Path) -> None:
+def test_f05_nan_deadline_expires_immediately(tmp_path: Path, frozen_grounding_clock) -> None:
     result = SearchResult(
         matches=[MatchLine(file="a.py", line_number=1, text="def foo(): pass")],
         total_matches=1,

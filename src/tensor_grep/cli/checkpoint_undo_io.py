@@ -966,3 +966,23 @@ def _rollback_remove(
         expect_absent=True,
         on_new_file_identity=partial(restored_identity.__setitem__, 0),
     )
+
+
+def is_unchanged(saved: Path, target: Path) -> bool:
+    """Whether ``target`` still is what the snapshot holds."""
+    try:
+        before, now = saved.lstat(), target.lstat()
+        if stat.S_ISLNK(before.st_mode):
+            return stat.S_ISLNK(now.st_mode) and os.readlink(saved) == os.readlink(target)
+        return (
+            stat.S_ISREG(now.st_mode)
+            and stat.S_IMODE(before.st_mode) == stat.S_IMODE(now.st_mode)
+            and saved.read_bytes() == target.read_bytes()
+        )
+    except OSError:
+        return False
+
+
+def drop_unchanged(staged: list[tuple[Path, Path, bool]]) -> list[tuple[Path, Path, bool]]:
+    """Leave alone what already matches, so that a file nobody changed cannot fail an undo."""
+    return [pair for pair in staged if not is_unchanged(pair[0], pair[1])]

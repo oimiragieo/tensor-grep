@@ -1035,6 +1035,7 @@ def test_agent_capsule_gpu_evidence_uses_native_route(monkeypatch, tmp_path):
             }
         return subprocess.CompletedProcess(command, 0, json.dumps(payload), "")
 
+    monkeypatch.setattr(agent_capsule, "_agent_gpu_tg_command", lambda: "tg")
     monkeypatch.setattr(agent_capsule.subprocess, "run", _fake_gpu_run)
 
     payload = agent_capsule.build_agent_capsule(
@@ -1074,6 +1075,7 @@ def test_agent_capsule_gpu_evidence_captures_native_json_as_bytes(monkeypatch, t
         }
         return subprocess.CompletedProcess(command, 0, json.dumps(payload).encode("utf-8"), b"")
 
+    monkeypatch.setattr(agent_capsule, "_agent_gpu_tg_command", lambda: "tg")
     monkeypatch.setattr(agent_capsule.subprocess, "run", _fake_gpu_run)
 
     payload = agent_capsule.build_agent_capsule(
@@ -1127,6 +1129,7 @@ def test_agent_capsule_gpu_evidence_payload_is_bounded(monkeypatch, tmp_path):
         }
         return subprocess.CompletedProcess(command, 0, json.dumps(payload), "")
 
+    monkeypatch.setattr(agent_capsule, "_agent_gpu_tg_command", lambda: "tg")
     monkeypatch.setattr(agent_capsule.subprocess, "run", _fake_gpu_run)
 
     payload = agent_capsule.build_agent_capsule(
@@ -1203,7 +1206,7 @@ def test_agent_capsule_gpu_evidence_rejects_sidecar_route(monkeypatch, tmp_path)
         }
         return subprocess.CompletedProcess(command, 0, json.dumps(payload), "")
 
-    monkeypatch.setattr(agent_capsule, "resolve_native_tg_binary", lambda: None)
+    monkeypatch.setattr(agent_capsule, "_agent_gpu_tg_command", lambda: "tg")
     monkeypatch.setattr(agent_capsule.subprocess, "run", _fake_gpu_run)
 
     payload = agent_capsule.build_agent_capsule(
@@ -1240,7 +1243,7 @@ def test_agent_capsule_gpu_probe_summary_redacts_probe_paths(monkeypatch, tmp_pa
         }
         return subprocess.CompletedProcess(command, 0, json.dumps(payload), "")
 
-    monkeypatch.setattr(agent_capsule, "resolve_native_tg_binary", lambda: None)
+    monkeypatch.setattr(agent_capsule, "_agent_gpu_tg_command", lambda: "tg")
     monkeypatch.setattr(agent_capsule.subprocess, "run", _fake_gpu_run)
 
     payload = agent_capsule.build_agent_capsule(
@@ -1292,6 +1295,7 @@ def test_agent_capsule_cli_accepts_gpu_device_ids(monkeypatch, tmp_path):
         }
         return subprocess.CompletedProcess(command, 0, json.dumps(payload), "")
 
+    monkeypatch.setattr(agent_capsule, "_agent_gpu_tg_command", lambda: "tg")
     monkeypatch.setattr(agent_capsule.subprocess, "run", _fake_gpu_run)
 
     result = CliRunner().invoke(

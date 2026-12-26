@@ -2,6 +2,8 @@ pub(crate) mod args;
 pub(crate) mod ast_cmd;
 pub(crate) mod audit_key;
 pub(crate) mod checkpoint_audit;
+#[cfg(windows)]
+pub(crate) mod checkpoint_git;
 pub(crate) mod dispatch;
 pub(crate) mod early_rg;
 pub(crate) mod gpu_sidecar_cmd;

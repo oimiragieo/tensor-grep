@@ -247,11 +247,21 @@ def _sanitized_tool_error(
     }
 
 
-def _sanitized_tool_error_text(tool_name: str, exc: BaseException) -> str:
-    """Plain-text counterpart of `_sanitized_tool_error` for tool response
-    modes that return free text instead of a JSON envelope.
+def _sanitized_tool_error_text(
+    tool_name: str, exc: BaseException, *, structured: bool = True
+) -> str:
+    """Whole tool response for an unexpected failure.
+
+    The JSON error envelope, or one line of free text when the caller asked for text
+    (``structured_json=False`` / ``json_output=False``).
     """
     safe_name = tool_name if isinstance(tool_name, str) else "mcp_tool"
+    if structured:
+        payload = _envelope_base(routing_backend="MCP", routing_reason=f"{safe_name}:error")
+        payload["tool"] = safe_name
+        payload["error"] = _sanitized_tool_error(safe_name, exc)
+        payload["incomplete"] = {"status": True, "cause": "error", "budget_remediable": False}
+        return json.dumps(payload, indent=2)
     _log_tool_exception(safe_name, exc)
     if type(exc) is SnapshotAdmissionError:
         return (

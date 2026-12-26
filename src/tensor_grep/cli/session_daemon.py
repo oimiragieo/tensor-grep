@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-import getpass
 import json
+import logging
 import math
 import os as os
 import secrets
 import socket
-import subprocess
+import subprocess as subprocess
 import sys as sys
 
 if __name__ == "__main__":
@@ -159,6 +159,7 @@ from tensor_grep.cli.session_daemon_trust import (
 )
 from tensor_grep.cli.session_root import _resolve_root as _resolve_root
 from tensor_grep.cli.session_root import _sessions_dir as _sessions_dir
+from tensor_grep.io import winsec
 
 _SESSION_VERSION = 1
 _LAZY_SESSION_STORE_EXPORTS = frozenset({
@@ -290,6 +291,7 @@ _DAEMON_MAX_UPTIME_SECONDS_ENV = "TG_SESSION_DAEMON_MAX_UPTIME_SECONDS"
 _DEFAULT_DAEMON_IDLE_SHUTDOWN_SECONDS = 900.0
 _DEFAULT_DAEMON_MAX_UPTIME_SECONDS = 86400.0
 _DAEMON_LIFECYCLE_POLL_SECONDS = 5.0
+_DAEMON_VERSION_CHECK_POLL_INTERVALS = 6  # ~30 s: has another tg version become the active one?
 # audit r8: cap the wait for in-flight requests to drain at the hard max-uptime shutdown, so a
 # wedged request cannot postpone the daemon's self-shutdown forever.
 _DAEMON_SHUTDOWN_DRAIN_GRACE_SECONDS = 30.0
@@ -398,10 +400,10 @@ def _write_daemon_metadata(root: Path, payload: dict[str, Any]) -> None:
     with index_lock(metadata_path, root=root):
         if sys.platform == "win32":
             # audit #81 #13: on Windows, os.chmod/the os.open `mode=` bits grant NO real per-user
-            # access control (see _restrict_windows_file_to_current_user below), so writing the
-            # token via the shared, POSIX-oriented _write_json_atomic and only running icacls
+            # access control (see _create_private_file below), so writing the
+            # token via the shared, POSIX-oriented _write_json_atomic and only restricting it
             # AFTERWARD (the old sequence) left the token file world-readable-under-the-parent's-
-            # default-ACL for the whole write+rename+icacls duration. Lock the ACL down before any
+            # default-ACL for the whole write+rename+lockdown duration. Lock the ACL down before any
             # secret byte is written instead -- see _write_daemon_metadata_windows.
             _write_daemon_metadata_windows(metadata_path, payload)
         else:
@@ -413,25 +415,18 @@ def _write_daemon_metadata(root: Path, payload: dict[str, Any]) -> None:
             # os.open(O_CREAT|O_EXCL, mode) -- the kernel applies the mode atomically at creation,
             # so the file is never briefly world-readable between creation and the rename.
             write_json_atomic(metadata_path, payload, mode=_DAEMON_METADATA_MODE)
-        # Defense-in-depth re-assertion on the *published* path. On the Windows path above this is
-        # redundant with the temp-file lock (a same-directory rename carries the explicit DACL we
-        # just set forward, it is not recomputed from the parent), but it is cheap insurance against
-        # any future change to the publish step; on POSIX it is a no-op (sys.platform guard below).
-        _restrict_windows_file_to_current_user(metadata_path)
 
 
 def _write_daemon_metadata_windows(path: Path, payload: dict[str, Any]) -> None:
-    """Windows: lock the temp file's ACL down BEFORE the HMAC token is written into it (audit #81 #13).
+    """Windows: the HMAC token goes into a temp file only the current user can open (audit #81 #13).
 
     Mirrors ``session_store._write_json_atomic``'s create-temp/write/fsync/atomic-rename shape,
-    but inserts the ACL lockdown between temp-file *creation* (0 bytes, no secret yet) and the
-    write of the token payload, instead of applying it only after the fact on the already-
-    published path. The create-then-lock-then-write ordering keeps the same file descriptor open
-    across the ``icacls`` subprocess call -- ``os.open()`` on Windows defaults to DENY_NONE
-    sharing, so a concurrent process can set the DACL without a sharing violation (verified
-    empirically against this repo's CI Windows image) -- so there is no close/reopen gap either.
-    The rename stays within the same directory, so the explicit (non-inherited) DACL travels with
-    the file rather than being recomputed from the parent.
+    with the temp made by ``_create_private_file``. The rename stays within the same directory, so
+    the protected DACL travels with the file rather than being recomputed from the parent.
+
+    On POSIX the 0600 mode from _write_json_atomic isolates the token. On Windows os.chmod grants
+    no per-user access control. The HMAC compare_digest gate remains the ENFORCED control; this is
+    defense in depth and fails OPEN with a warning (it must never break daemon startup).
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     # audit C4/#659 residual (task #211): this Windows-specific copy of the atomic-write pattern
@@ -445,20 +440,23 @@ def _write_daemon_metadata_windows(path: Path, payload: dict[str, Any]) -> None:
     if path.is_symlink():
         raise OSError(f"Refusing to write through a symlink: {path}")
     tmp_path = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
-    data = json.dumps(payload, indent=2)
-    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, _DAEMON_METADATA_MODE)
+    fd, failure = _create_private_file(tmp_path)
+    if fd is None:
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, _DAEMON_METADATA_MODE)
     try:
-        # The lock call is INSIDE the fdopen `with` so that if it ever raised (it shouldn't --
-        # _restrict_windows_file_to_current_user swallows its own errors -- but this must stay
-        # correct even if that changes), the `with` block closes the underlying fd before the
+        # Everything is INSIDE the fdopen `with` so that an error closes the fd before the
         # `except` below tries to unlink: Windows refuses to delete a file that is still open
         # under this process (WinError 32).
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            # ACL-lock BEFORE any token bytes are written -- the file is still 0 bytes here, so
-            # there is nothing for another local account to read even if it wins the race to
-            # open the (randomly named) temp file before icacls completes.
-            _restrict_windows_file_to_current_user(tmp_path)
-            handle.write(data)
+            if failure:  # the ``start`` process only sees what is written here
+                logging.getLogger(__name__).warning(
+                    "could not restrict access to %s: %s", path, failure
+                )
+                payload = {
+                    **payload,
+                    "acl_warning": f"could not restrict access to {path}: {failure}",
+                }
+            handle.write(json.dumps(payload, indent=2))
             handle.flush()
             # M6: fsync the data before the rename so a crash can never publish a truncated
             # token file (mirrors _write_json_atomic, audit I5).
@@ -484,37 +482,33 @@ def _write_daemon_metadata_windows(path: Path, payload: dict[str, Any]) -> None:
         os.close(dir_fd)
 
 
-def _restrict_windows_file_to_current_user(path: Path) -> None:
-    """Best-effort Windows ACL lockdown of the daemon token file (round-7 r7).
+def _create_private_file(path: Path) -> tuple[int | None, str | None]:
+    """``(descriptor, failure)`` for a new file that only the current user can open (Windows).
 
-    On POSIX the 0600 mode from _write_json_atomic isolates the token. On Windows os.chmod only
-    toggles the read-only DOS bit -- it grants NO per-user access control, so any local account that
-    can reach the session root could read the IPC token. Remove inherited ACLs and grant only the
-    current user. The HMAC compare_digest gate remains the ENFORCED control; this is defense in
-    depth and fails OPEN (a failed icacls must never break daemon startup).
-
-    Called both BEFORE the token is written (on the pre-publish temp, the real fix for audit
-    #81 #13) and again afterward on the published path (defense-in-depth) -- safe either way
-    since it only ever tightens the ACL of whatever path it is given.
+    The access list is part of the creation: Windows checks access when a file is opened, so a
+    list set afterwards does not stop a reader that opened the file first. With a ``None``
+    descriptor nothing was made, and the caller creates the file the ordinary way.
     """
-    if sys.platform != "win32":
-        return
+    from tensor_grep.io import windows_publication
+
     try:
-        user = os.environ.get("USERNAME") or getpass.getuser()
-    except Exception:
-        return
-    if user:
-        try:
-            subprocess.run(
-                ["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:F"],
-                stdin=subprocess.DEVNULL,
-                check=False,
-                capture_output=True,
-                timeout=5,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-        except (OSError, subprocess.SubprocessError):
-            pass
+        sid = winsec.current_user_sid()
+        if sid is None:
+            raise OSError("the current user could not be identified")
+        fd = windows_publication.open_temporary(path, restrict_to_sid=sid)
+    except (OSError, ValueError) as exc:
+        return None, str(exc)
+    import msvcrt
+
+    # Some file systems (exFAT) accept the list and keep none, so read it back.
+    handle = msvcrt.get_osfhandle(fd)  # type: ignore[attr-defined,unused-ignore]
+    try:
+        details = winsec.owner_and_dacl_entries(handle)
+    except OSError:
+        details = None
+    if details is None or [entry for entry, _mask in details[1]] != [sid]:
+        return fd, "the access list did not take effect"
+    return fd, None
 
 
 def _daemon_token(metadata: dict[str, Any] | None) -> str:
@@ -887,21 +881,30 @@ def _spawn_daemon_subprocess(root: Path) -> tuple[int, Path]:
     return spawn_daemon_subprocess(root, _sessions_dir(root), _remove_daemon_metadata)
 
 
+def _running_daemon_result(
+    root: Path, metadata: dict[str, Any], *, auto_started: bool
+) -> dict[str, Any]:
+    result = {
+        "version": _SESSION_VERSION,
+        "root": str(root),
+        "running": True,
+        "host": str(metadata.get("host", _DAEMON_HOST)),
+        "port": int(metadata["port"]),
+        "pid": int(metadata["pid"]),
+        "started_at": str(metadata["started_at"]),
+        "auto_started": auto_started,
+        "response_cache_scope": _DAEMON_RESPONSE_CACHE_SCOPE,
+    }
+    if metadata.get("acl_warning"):
+        result["warning"] = str(metadata["acl_warning"])
+    return result
+
+
 def start_session_daemon(path: str = ".") -> dict[str, Any]:
     root = _resolve_root(Path(path))
     existing = _probe_daemon(root)
     if existing is not None:
-        return {
-            "version": _SESSION_VERSION,
-            "root": str(root),
-            "running": True,
-            "host": str(existing.get("host", _DAEMON_HOST)),
-            "port": int(existing["port"]),
-            "pid": int(existing["pid"]),
-            "started_at": str(existing["started_at"]),
-            "auto_started": False,
-            "response_cache_scope": _DAEMON_RESPONSE_CACHE_SCOPE,
-        }
+        return _running_daemon_result(root, existing, auto_started=False)
 
     acquired_lock = _try_acquire_daemon_start_lock(root)
     if not acquired_lock:
@@ -909,17 +912,7 @@ def start_session_daemon(path: str = ".") -> dict[str, Any]:
         while monotonic() < deadline:
             metadata = _probe_daemon(root)
             if metadata is not None:
-                return {
-                    "version": _SESSION_VERSION,
-                    "root": str(root),
-                    "running": True,
-                    "host": str(metadata.get("host", _DAEMON_HOST)),
-                    "port": int(metadata["port"]),
-                    "pid": int(metadata["pid"]),
-                    "started_at": str(metadata["started_at"]),
-                    "auto_started": False,
-                    "response_cache_scope": _DAEMON_RESPONSE_CACHE_SCOPE,
-                }
+                return _running_daemon_result(root, metadata, auto_started=False)
             time.sleep(0.05)
         secret_reason = diagnose_user_secret()
         detail = "daemon startup timed out (another tg process held the start lock)"
@@ -940,17 +933,7 @@ def start_session_daemon(path: str = ".") -> dict[str, Any]:
         while monotonic() < deadline:
             metadata = _probe_daemon(root)
             if metadata is not None:
-                return {
-                    "version": _SESSION_VERSION,
-                    "root": str(root),
-                    "running": True,
-                    "host": str(metadata.get("host", _DAEMON_HOST)),
-                    "port": int(metadata["port"]),
-                    "pid": int(metadata["pid"]),
-                    "started_at": str(metadata["started_at"]),
-                    "auto_started": True,
-                    "response_cache_scope": _DAEMON_RESPONSE_CACHE_SCOPE,
-                }
+                return _running_daemon_result(root, metadata, auto_started=True)
             time.sleep(0.05)
         captured = read_daemon_start_capture(capture_fd)
         raise daemon_start_failure(root, captured)

@@ -140,11 +140,13 @@ def main() -> int:
             max_regression_pct=args.max_regression_pct,
             min_baseline_time_s=args.min_baseline_time_s,
         )
+        excused: list[str] = []
         regressions = check_regressions(
             baseline=baseline,
             current=current,
             max_regression_pct=args.max_regression_pct,
             min_baseline_time_s=args.min_baseline_time_s,
+            excused=excused,
         )
     except ValueError as exc:
         print(f"Invalid benchmark timing data: {exc}", file=sys.stderr)
@@ -152,6 +154,11 @@ def main() -> int:
     if comparator_drifts:
         print("Comparator drift detected:")
         for msg in comparator_drifts:
+            print(f"- {msg}")
+
+    if excused:
+        print("Slowdowns not counted because ripgrep slowed too (rerun to confirm):")
+        for msg in excused:
             print(f"- {msg}")
 
     if regressions:

@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from tensor_grep.cli.diff_impact_git import git_cmd, git_env
 from tensor_grep.cli.lang_suffixes import JS_TS_SUFFIXES as _JS_TS_SUFFIXES
 
 _GIT_COCHANGE_CACHE_REL_PATH = Path(".tg_cache") / "prepare_v1" / "git_cochanges_v1.json"
@@ -323,11 +324,11 @@ def _bounded_git_cochanges(
     stdout_bytes = b""
     returncode = 1
     try:
-        cmd = [
-            "git",
+        cmd = git_cmd(
             "-C",
             str(resolved_root),
             "log",
+            "--no-show-signature",
             "--relative",
             "-z",
             "--full-diff",
@@ -338,9 +339,10 @@ def _bounded_git_cochanges(
             "--pretty=format:",
             "--",
             norm_rel_source,
-        ]
+        )
         proc = subprocess.Popen(
             cmd,
+            env=git_env(),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,

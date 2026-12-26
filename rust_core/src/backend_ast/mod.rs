@@ -1006,9 +1006,10 @@ impl AstBackend {
 
             for matched in ast.root().find_all(active_pattern.clone()) {
                 let ls = line_starts.get_or_insert_with(|| build_line_starts(source));
-                let byte_range = matched.range();
+                // Only the span the pattern matched: trailing nodes it never named are kept.
+                let byte_range = matched_span(file, active_pattern, &matched)?;
                 ensure_valid_utf8_range(source, file, &byte_range)?;
-                let original_text = matched.text().to_string();
+                let original_text = source[byte_range.clone()].to_string();
                 let metavar_env = extract_metavar_env(source, matched.get_env());
                 let edit = matched.replace_by(replacement);
                 let inserted_bytes = edit.inserted_text;
@@ -1082,9 +1083,10 @@ impl AstBackend {
                 };
                 for matched in ast.root().find_all(active_pattern.clone()) {
                     let ls = line_starts.get_or_insert_with(|| build_line_starts(source));
-                    let byte_range = matched.range();
+                    // Only the span the pattern matched: trailing nodes it never named are kept.
+                    let byte_range = matched_span(file, active_pattern, &matched)?;
                     ensure_valid_utf8_range(source, file, &byte_range)?;
-                    let original_text = matched.text().to_string();
+                    let original_text = source[byte_range.clone()].to_string();
                     let metavar_env = extract_metavar_env(source, matched.get_env());
                     let edit = matched.replace_by(rewrite.replacement.as_str());
                     let inserted_bytes = edit.inserted_text;
@@ -1243,6 +1245,25 @@ pub use helpers::{
     AstSourceLoad,
 };
 use rewrite::*;
+
+/// The supported language of a single file, by its extension.
+pub fn language_of_file(path: &Path) -> Option<&'static str> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    // `.tsx` is its own grammar, so it is asked before TypeScript, which also lists it.
+    [
+        (SupportLang::Tsx, "tsx"),
+        (SupportLang::Python, "python"),
+        (SupportLang::JavaScript, "javascript"),
+        (SupportLang::TypeScript, "typescript"),
+        (SupportLang::Rust, "rust"),
+    ]
+    .into_iter()
+    .find(|(lang, _)| {
+        ast_language_type_spec(*lang).is_ok_and(|(_, list)| list.contains(&extension.as_str()))
+    })
+    .filter(|_| path.is_file())
+    .map(|(_, name)| name)
+}
 
 pub(crate) fn ast_language_for_file(lang: SupportLang, file: &Path) -> SupportLang {
     if lang == SupportLang::TypeScript

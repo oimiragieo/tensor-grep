@@ -1,47 +1,11 @@
-"""Tests for content-hashed incremental symbol cache and Python package-relative import resolution."""
+"""Tests for Python package-relative import resolution."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
 from tensor_grep.cli import repo_map
-from tensor_grep.cli.incremental_symbol_cache import (
-    IncrementalSymbolCache,
-    resolve_python_import_target,
-)
-
-
-def test_content_hash_cache_hit_and_invalidation_on_edit(tmp_path: Path) -> None:
-    target = tmp_path / "mod.py"
-    target.write_text("def alpha():\n    return 1\n", encoding="utf-8")
-
-    cache_file = tmp_path / ".cache" / "symbols.json"
-    cache = IncrementalSymbolCache(cache_path=cache_file)
-
-    entry1, hit1 = cache.get_file_entry(target)
-    assert hit1 is False
-    assert cache.misses == 1
-    assert [s["name"] for s in entry1.symbols] == ["alpha"]
-
-    # Unchanged content -> cache hit
-    entry2, hit2 = cache.get_file_entry(target)
-    assert hit2 is True
-    assert cache.hits == 1
-    assert entry2.sha256 == entry1.sha256
-
-    # Persist to disk and reload in a fresh cache instance -> still a hit
-    cache.save()
-    reloaded = IncrementalSymbolCache(cache_path=cache_file)
-    entry3, hit3 = reloaded.get_file_entry(target)
-    assert hit3 is True
-    assert entry3.sha256 == entry1.sha256
-
-    # Edit file content -> SHA-256 changes -> cache invalidates and recomputes
-    target.write_text("def beta():\n    return 2\n", encoding="utf-8")
-    entry4, hit4 = reloaded.get_file_entry(target)
-    assert hit4 is False
-    assert entry4.sha256 != entry1.sha256
-    assert [s["name"] for s in entry4.symbols] == ["beta"]
+from tensor_grep.cli.incremental_symbol_cache import resolve_python_import_target
 
 
 def test_resolve_python_import_target_intra_package_and_relative(tmp_path: Path) -> None:

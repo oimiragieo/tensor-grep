@@ -16,6 +16,7 @@ import sys
 from functools import lru_cache
 from pathlib import Path
 
+from tensor_grep.io.executable_paths import is_batch_file
 from tensor_grep.io.executable_paths import resolve_executable_path as resolve_executable_path
 
 NATIVE_FRONTDOOR_METADATA_FILENAME = "tg-native-metadata.json"
@@ -84,23 +85,15 @@ def _repo_root() -> Path:
 
 
 def _read_project_version_fallback() -> str:
-    try:
-        pyproject_path = _repo_root() / "pyproject.toml"
-        for line in pyproject_path.read_text(encoding="utf-8").splitlines():
-            stripped = line.strip()
-            if stripped.startswith("version = "):
-                return stripped.split('"', 2)[1]
-    except Exception:
-        pass
-    return "0.0.0"
+    from tensor_grep.cli import version_info
+
+    return version_info.read_project_version() or "0.0.0"
 
 
-# Safe to cache (unlike `_native_tg_version` below, whose docstring at `inspect_native_tg_binary`
-# warns against a path-keyed cache going stale across an `os.replace` swap): this function takes
-# no arguments and only reads pyproject.toml + installed package metadata, neither of which change
-# within a single process lifetime. Called on every daemon probe (`_probe_daemon` in
-# session_daemon.py) since the daemon became default-on for symbol commands, so an uncached
-# pyproject.toml read + importlib.metadata scan on every probe is wasted I/O.
+# Cached: this is the version the running process started with. An upgrade can change pyproject.toml
+# or the installed metadata under a long-lived process; the session daemon's lifecycle monitor reads
+# them afresh through `__wrapped__`. Called on every daemon probe (`_probe_daemon` in
+# session_daemon.py), so an uncached read + importlib.metadata scan each time is wasted I/O.
 @lru_cache(maxsize=1)
 def _expected_tg_version() -> str:
     source_version = _read_project_version_fallback()
@@ -222,7 +215,7 @@ def _path_binary_candidates(binary_name: str) -> list[Path]:
             is_file = candidate.is_file()
         except OSError:
             continue
-        if not is_file:
+        if not is_file or is_batch_file(str(candidate)):
             continue
         try:
             resolved = candidate.resolve()
@@ -295,6 +288,21 @@ def inspect_native_tg_binary(
     return payload
 
 
+class BatchOverrideError(FileNotFoundError):
+    """The native tg override names a batch file."""
+
+
+def batch_override_error() -> str | None:
+    """Why the native tg override cannot be used, when it names a batch file."""
+    for variable in ("TG_NATIVE_TG_BINARY", "TG_MCP_TG_BINARY"):
+        if value := os.environ.get(variable):
+            path = Path(value).expanduser()
+            if path.is_file() and is_batch_file(str(path)):
+                return f"{variable} names {path}, a batch file; it must name a program (.exe)."
+            break
+    return None
+
+
 @lru_cache(maxsize=1)
 def resolve_native_tg_binary() -> Path | None:
     repo_root = _repo_root()
@@ -309,7 +317,12 @@ def resolve_native_tg_binary() -> Path | None:
         p = Path(env_override).expanduser()
         try:
             if p.is_file():
+                # A batch file would pass search patterns and paths through cmd.exe.
+                if refusal := batch_override_error():
+                    raise BatchOverrideError(refusal)
                 return p.resolve()
+        except BatchOverrideError:
+            raise
         except OSError as exc:
             raise FileNotFoundError(f"Configured binary {p} is not accessible.") from exc
         raise FileNotFoundError(f"Configured binary {p} not found.")
@@ -610,21 +623,46 @@ def gpu_probe_timeout_s(
     return default_s
 
 
-@lru_cache(maxsize=1)
 def resolve_ripgrep_binary() -> Path | None:
-    binary_name = "rg.exe" if sys.platform.startswith("win") else "rg"
+    # The answer depends on where tg stands and what PATH says, so both key the cache.
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        cwd = ""
+    return _find_rg(cwd, os.environ.get("PATH", ""))
+
+
+@lru_cache(maxsize=8)
+def _find_rg(cwd: str, search_path: str) -> Path | None:
+    windows = sys.platform.startswith("win")
+    binary_name = "rg.exe" if windows else "rg"
 
     # Priority 1: Explicit override
     if env_override := os.environ.get("TG_RG_PATH"):
+        # A bare name is a PATH lookup like `rg` below, never a file in the current directory,
+        # and on Windows without an extension it means the .exe.
+        if not os.path.dirname(env_override):
+            if windows and not os.path.splitext(env_override)[1]:
+                env_override += ".exe"
+            env_override = resolve_executable_path(env_override) or ""
         p = Path(env_override).expanduser()
         if p.is_file():
-            return p.resolve()
+            resolved = p.resolve()
+            if not is_batch_file(str(p)):
+                return resolved
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "ignoring TG_RG_PATH: %s is a batch file, not a program", resolved
+            )
 
     # Priority 2: PATH. For explicit rg-compatible passthrough, prefer the same rg that
     # caller gets from the shell so JSON event ordering and version-specific behavior
     # match the user's baseline. Bundled rg remains the fallback when PATH has none.
     if which_rg := resolve_executable_path(binary_name):
-        return Path(which_rg).resolve()
+        resolved = Path(which_rg).resolve()  # after links: rg.exe may point at a script
+        if not is_batch_file(str(resolved)):
+            return resolved
 
     # Priority 3: In-tree bundled binary
     repo_root = _repo_root()
@@ -639,3 +677,6 @@ def resolve_ripgrep_binary() -> Path | None:
         return dev_path.resolve()
 
     return None
+
+
+resolve_ripgrep_binary.cache_clear = _find_rg.cache_clear  # type: ignore[attr-defined]

@@ -471,9 +471,6 @@ from tensor_grep.cli.repo_map_regex_fallback import (
     _regex_symbol_sources as _regex_symbol_sources,
 )
 from tensor_grep.cli.repo_map_test_paths import _is_test_file as _is_test_file
-from tensor_grep.cli.symbol_blast_pruner import (
-    prune_symbol_unreachable_importers as prune_symbol_unreachable_importers,
-)
 from tensor_grep.cli.symbols_cache import (
     SymbolGeneration as SymbolGeneration,
 )
@@ -1262,8 +1259,6 @@ _references_and_calls_for_path = _navigation_parsers_registry._references_and_ca
 _prime_all_language_repo_contexts = _navigation_parsers_registry._prime_all_language_repo_contexts
 _imports_and_symbols_for_path = _navigation_parsers_registry._imports_and_symbols_for_path
 _imports_with_lines_for_path = _navigation_parsers_registry._imports_with_lines_for_path
-_group_symbols_by_file = _navigation_parsers_registry._group_symbols_by_file
-_normalized_changeset_paths = _navigation_parsers_registry._normalized_changeset_paths
 _dedupe_symbol_references = _navigation_references_and_callers._dedupe_symbol_references
 _classify_string_reference = _navigation_references_and_callers._classify_string_reference
 _string_literal_references = _navigation_references_and_callers._string_literal_references

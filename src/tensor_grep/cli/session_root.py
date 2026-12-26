@@ -63,12 +63,26 @@ def _shared_territory_roots() -> frozenset[Path]:
     # strictly better than dropping it: the literal path still matches a caller who names the same
     # spelling, so the deny rule keeps working for the common case rather than failing open.
     roots: set[Path] = set()
-    for candidate in (tempfile.gettempdir(), os.path.expanduser("~")):
+    for candidate in (*_shared_temp_dirs(), os.path.expanduser("~")):
         try:
             roots.add(Path(candidate).resolve())
         except OSError:  # pragma: no cover - unresolvable HOME/TEMP
             roots.add(Path(candidate))
     return frozenset(roots)
+
+
+def _shared_temp_dirs() -> tuple[str, ...]:
+    """The temp folder, unless Python only fell back to the current folder for want of one."""
+    try:
+        temp = tempfile.gettempdir()
+    except FileNotFoundError:  # not even the current folder is writable
+        return ()
+    # The last candidate is the current folder itself; the others are real temp locations.
+    listed = tempfile._candidate_tempdir_list()[:-1]  # type: ignore[attr-defined]
+    named = {os.path.normcase(os.path.abspath(entry)) for entry in listed}
+    if os.path.normcase(temp) not in named and temp == os.getcwd():
+        return ()
+    return (temp,)
 
 
 def _find_project_root(start: Path) -> Path | None:

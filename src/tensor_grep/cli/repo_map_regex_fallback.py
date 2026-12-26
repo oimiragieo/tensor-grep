@@ -295,7 +295,11 @@ def _regex_references_and_calls(
                 continue
             if char == "/" and next_char == "/":
                 break
-            if char == "'":
+            # JS/TS (template strings) use '...' strings; in Rust it may be a lifetime.
+            if char == "'" and (
+                supports_template_strings
+                or lang_registry.rust_apostrophe_opens_char_literal(line, index)
+            ):
                 in_single = True
                 cleaned.append(" ")
                 continue

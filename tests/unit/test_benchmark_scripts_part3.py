@@ -1002,6 +1002,24 @@ def test_check_regression_should_report_rg_comparator_drift(monkeypatch, tmp_pat
     assert "drift" in stdout
 
 
+def test_check_regression_should_list_slowdowns_ripgrep_shares(monkeypatch, tmp_path, capsys):
+    module = _load_script_module(
+        "check_regression_script_excused", "benchmarks/check_regression.py"
+    )
+    argv = ["check_regression.py"]
+    for side, seconds in (("baseline", 1.0), ("current", 1.3)):
+        path = tmp_path / f"{side}.json"
+        rows = _complete_run_rows(seconds, seconds)
+        path.write_text(json.dumps({"suite": "run_benchmarks", "rows": rows}), encoding="utf-8")
+        argv += [f"--{side}", str(path)]
+    monkeypatch.setattr("sys.argv", argv)
+
+    exit_code = module.main()
+
+    assert exit_code == 0
+    assert "tg_time_s slowed by 30.00%" in capsys.readouterr().out
+
+
 def test_check_regression_should_use_five_percent_default_threshold(monkeypatch, tmp_path):
     module = _load_script_module(
         "check_regression_script_default_threshold", "benchmarks/check_regression.py"

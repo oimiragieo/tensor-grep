@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import re
 import tarfile
@@ -13,6 +14,8 @@ from email.parser import Parser
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+# A registry request that fails this way is retried until the wait window closes.
+_TRANSIENT_ERRORS = (OSError, http.client.HTTPException, ValueError, KeyError)
 
 
 def _read(path: Path) -> str:
@@ -178,9 +181,12 @@ def _fetch_pypi_latest_with_retry(
 
     deadline = time.monotonic() + wait_seconds
     interval = max(1, poll_interval_seconds)
-    latest = ""
+    latest = "<request failed>"
     while True:
-        latest = _fetch_pypi_latest(package_name=package_name)
+        try:
+            latest = _fetch_pypi_latest(package_name=package_name)
+        except _TRANSIENT_ERRORS as exc:
+            print(f"pypi request failed: {exc}")
         if latest == expected_version:
             return latest
         if time.monotonic() >= deadline:
@@ -200,9 +206,12 @@ def _fetch_npm_latest_with_retry(
 
     deadline = time.monotonic() + wait_seconds
     interval = max(1, poll_interval_seconds)
-    latest = ""
+    latest = "<request failed>"
     while True:
-        latest = _fetch_npm_latest(package_name=package_name)
+        try:
+            latest = _fetch_npm_latest(package_name=package_name)
+        except _TRANSIENT_ERRORS as exc:
+            print(f"npm request failed: {exc}")
         if latest == expected_version:
             return latest
         if time.monotonic() >= deadline:
@@ -280,8 +289,13 @@ def validate_release_version_parity(
             deadline = time.monotonic() + pypi_wait_seconds
             while True:
                 url = f"https://pypi.org/pypi/tensor-grep/{expected_version}/json"
-                with urllib.request.urlopen(url, timeout=15) as response:
-                    mismatches = check_inventory(dist_dir, json.load(response)["urls"])
+                try:
+                    with urllib.request.urlopen(url, timeout=15) as response:
+                        mismatches = check_inventory(dist_dir, json.load(response)["urls"])
+                except _TRANSIENT_ERRORS as exc:
+                    if pypi_wait_seconds <= 0:
+                        raise
+                    mismatches = [f"PyPI inventory request failed: {exc}"]
                 if not mismatches or time.monotonic() >= deadline:
                     errors.extend(mismatches)
                     break

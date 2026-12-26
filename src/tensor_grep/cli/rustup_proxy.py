@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 import tomllib
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,7 @@ _RUSTUP_TOOLCHAIN_FILE_MAX_BYTES = 4096
 _RUSTUP_SETTINGS_FILE_MAX_BYTES = 64 * 1024
 _WINDOWS_REPARSE_ATTR = 0x400
 _MAX_TOOLCHAINS_SCAN_ENTRIES = 256
+_MAX_CRATE_FOLDERS = 256
 _MAX_WIN_FIND_MATCHES = 256
 _ERROR_NO_MORE_FILES = 18
 _FileSig = tuple[int, int, int, int, int, int]
@@ -237,7 +239,7 @@ def _load_rustup_settings(settings_path: Path) -> dict[str, Any] | None:
         return None
     try:
         parsed = tomllib.loads(settings_text)
-    except (tomllib.TOMLDecodeError, RecursionError):
+    except (ValueError, RecursionError):  # ValueError: also a number too long to convert
         return None
     with _CACHE_LOCK:
         _SETTINGS_TOML_CACHE = (*key, parsed)
@@ -292,7 +294,7 @@ def _resolve_rustup_active_toolchain(workspace_root: Path | None = None) -> str 
                 return None
             try:
                 parsed = tomllib.loads(toml_text)
-            except (tomllib.TOMLDecodeError, RecursionError):
+            except (ValueError, RecursionError):
                 return None
             toolchain_section = parsed.get("toolchain")
             if isinstance(toolchain_section, dict):
@@ -322,6 +324,104 @@ def _resolve_rustup_active_toolchain(workspace_root: Path | None = None) -> str 
     if isinstance(default_tc, str) and default_tc.strip():
         return default_tc.strip()
     return None
+
+
+def _refused_toolchain_file(
+    directory: Path, workspace_root: Path | None
+) -> tuple[Path, str] | None:
+    """``(toolchain file, why)`` when a file in this one folder is refused."""
+    for name in ("rust-toolchain", "rust-toolchain.toml"):
+        file = directory / name
+        if not os.path.isfile(file):  # follows links; rustup cannot read a folder either
+            continue
+        try:
+            with open(file, "rb") as handle:
+                data = handle.read(_RUSTUP_SETTINGS_FILE_MAX_BYTES + 1)
+            if len(data) > _RUSTUP_SETTINGS_FILE_MAX_BYTES:
+                return file, "it is too large to check"
+            text = data.decode("utf-8").lstrip("\ufeff")  # rustup accepts a byte-order mark
+        except (OSError, UnicodeDecodeError):
+            return file, "it cannot be read"
+        path: object = None
+        # As rustup: one line in ``rust-toolchain`` is a name or a path, all else is TOML.
+        if name == "rust-toolchain" and "\n" not in text.removesuffix("\n"):
+            line = text.strip()
+            path = line if "/" in line or "\\" in line else None
+        else:
+            try:
+                table = tomllib.loads(text).get("toolchain")
+            except (ValueError, RecursionError):
+                # rustup's TOML is newer than Python's, so it may accept what this cannot.
+                return file, "it cannot be parsed"
+            if isinstance(table, dict):
+                path = table.get("path")
+        if isinstance(path, str):
+            binary_name = "rust-analyzer.exe" if _is_win() else "rust-analyzer"
+            binary = os.path.abspath(os.path.join(directory, path, "bin", binary_name))
+            if not _program_filter(workspace_root)(binary):
+                folder = os.path.dirname(binary)
+                # A share is never probed just to word the message.
+                if not folder.startswith("\\\\") and not os.path.exists(folder):
+                    return file, f"{folder} does not exist"
+                return file, f"{binary} is not outside the repository"
+    return None
+
+
+def _crate_folders(root: Path) -> list[Path]:
+    """The folders rust-analyzer loads when ``root`` has no manifest, up to one past the limit."""
+    folders: list[Path] = []
+    if os.path.isfile(root / "Cargo.toml"):
+        return folders
+    try:
+        with os.scandir(root) as entries:
+            for entry in entries:
+                if os.path.isfile(os.path.join(entry.path, "Cargo.toml")):
+                    folders.append(Path(entry.path))
+                    if len(folders) > _MAX_CRATE_FOLDERS:
+                        break
+    except OSError:
+        pass
+    return folders
+
+
+def refused_rustup_toolchain(workspace_root: Path | None = None) -> tuple[Path, str] | None:
+    """``(toolchain file, why)`` when the repository names a toolchain that must not run.
+
+    rustup runs whatever a toolchain file's ``path`` points at, so that is held to the same
+    directory rule as a program on PATH. Both file names are read, in every ancestor and in
+    the crate folders one level down.
+    """
+    if (os.environ.get("RUSTUP_TOOLCHAIN") or "").strip():
+        return None  # the caller's own choice, which rustup puts above any file
+    try:
+        start = Path(os.path.abspath(workspace_root or os.getcwd()))
+        chains = dict.fromkeys((start, start.resolve()))
+    except OSError:
+        return None
+    settings = _load_rustup_settings(_rustup_home_dir() / "settings.toml") or {}
+    raw_overrides = settings.get("overrides")
+    overrides = {
+        os.path.normcase(os.path.abspath(prefix))
+        for prefix in (raw_overrides if isinstance(raw_overrides, dict) else {})
+    }
+    # Every ancestor: rustc starts in the folder of the crate manifest, which may be above an
+    # honest file or an override set on a subfolder.
+    ancestors = [folder for chain in chains for folder in (chain, *chain.parents)]
+    crates = _crate_folders(start)
+    if len(crates) > _MAX_CRATE_FOLDERS:
+        return start, f"it has more than {_MAX_CRATE_FOLDERS} crate folders to check"
+    for directory in dict.fromkeys([*ancestors, *crates]):
+        if os.path.normcase(str(directory)) not in overrides:  # outranks the files there
+            refused = _refused_toolchain_file(directory, workspace_root)
+            if refused:
+                return refused
+    return None
+
+
+def rustup_default_toolchain() -> str:
+    settings = _load_rustup_settings(_rustup_home_dir() / "settings.toml") or {}
+    default = settings.get("default_toolchain")
+    return default if isinstance(default, str) and default.strip() else "stable"
 
 
 def _workspace_toolchain_watch_entries(
@@ -592,25 +692,6 @@ def _safe_realpath_norm(path: Path | str | None) -> str:
         return ""
 
 
-def _is_relative_or_drive_relative(entry: str, *, win: bool) -> bool:
-    if not entry:
-        return False
-    cleaned = entry.strip('"') if win else entry
-    if not cleaned:
-        return False
-    if win:
-        return not os.path.isabs(cleaned) or not os.path.splitdrive(cleaned)[0]
-    return not os.path.isabs(cleaned)
-
-
-def _path_has_relative_entry(raw_path: str, *, win: bool) -> bool:
-    return any(
-        _is_relative_or_drive_relative(raw_entry, win=win)
-        for raw_entry in raw_path.split(os.pathsep)
-        if raw_entry
-    )
-
-
 def _parse_path_entries(
     raw_path: str,
     *,
@@ -705,17 +786,26 @@ def _dir_sig(path: str) -> _DirSig | None:
     return (st.st_mode, st.st_mtime_ns)
 
 
+def _program_filter(workspace_root: Path | None) -> Callable[[str], bool]:
+    from tensor_grep.cli.apply_policy import program_filter
+
+    return program_filter(workspace_root)
+
+
 def _find_primary_rust_analyzer_with_index(
-    path_entries: list[str], *, win: bool
+    path_entries: list[str], *, win: bool, usable: Callable[[str], bool]
 ) -> tuple[str | None, int | None]:
     for idx, entry in enumerate(path_entries):
+        if not os.path.isabs(entry):
+            continue
         direct = _which_in_dir(entry, "rust-analyzer")
-        if direct:
+        if direct and usable(os.path.abspath(direct)):
             return os.path.abspath(direct), idx
     exe_name = "rust-analyzer.exe" if win else "rust-analyzer"
     cargo_bin = _cargo_bin_dir() / exe_name
     if cargo_bin.is_file() and (win or os.access(cargo_bin, os.X_OK)):
-        return os.path.abspath(str(cargo_bin)), None
+        if usable(os.path.abspath(str(cargo_bin))):
+            return os.path.abspath(str(cargo_bin)), None
     return None, None
 
 
@@ -723,7 +813,9 @@ def _find_primary_rust_analyzer() -> str | None:
     """Resolve the first rust-analyzer binary on PATH (or CARGO_HOME/bin) without subprocesses."""
     win = _is_win()
     path_entries = _parse_path_entries(os.environ.get("PATH", ""), win=win)
-    resolved, _ = _find_primary_rust_analyzer_with_index(path_entries, win=win)
+    resolved, _ = _find_primary_rust_analyzer_with_index(
+        path_entries, win=win, usable=_program_filter(None)
+    )
     return resolved
 
 
@@ -733,7 +825,9 @@ def _find_alternate_path_rust_analyzer_with_index(
     path_entries: list[str] | None = None,
     win: bool | None = None,
     start_idx: int = 0,
+    usable: Callable[[str], bool] | None = None,
 ) -> tuple[str | None, int | None]:
+    usable = _program_filter(None) if usable is None else usable
     is_win = _is_win() if win is None else win
     entries = (
         _parse_path_entries(os.environ.get("PATH", ""), win=is_win)
@@ -743,13 +837,16 @@ def _find_alternate_path_rust_analyzer_with_index(
     excluded_dir_norm = os.path.normcase(os.path.abspath(str(excluded.parent)))
     for idx in range(max(0, start_idx), len(entries)):
         entry = entries[idx]
-        if os.path.normcase(os.path.abspath(entry)) == excluded_dir_norm:
+        if (
+            not os.path.isabs(entry)
+            or os.path.normcase(os.path.abspath(entry)) == excluded_dir_norm
+        ):
             continue
         direct = _which_in_dir(entry, "rust-analyzer")
         if not direct:
             continue
         direct_abs = os.path.abspath(direct)
-        if not _is_rustup_proxy_binary(Path(direct_abs)):
+        if usable(direct_abs) and not _is_rustup_proxy_binary(Path(direct_abs)):
             return direct_abs, idx
     return None, None
 
@@ -895,12 +992,27 @@ def _snapshots_match(
 def _resolve_rust_analyzer_path_state(
     workspace_root: Path | None = None,
 ) -> tuple[str | None, bool]:
+    """The cached PATH state, passing over a proxy that would run a refused toolchain."""
+    resolved, broken_proxy = _cached_rust_analyzer_path_state(workspace_root)
+    if (
+        resolved is not None
+        and refused_rustup_toolchain(workspace_root) is not None
+        and _is_rustup_proxy_binary(Path(resolved))
+    ):
+        alternate, _ = _find_alternate_path_rust_analyzer_with_index(
+            Path(resolved), usable=_program_filter(workspace_root)
+        )
+        return alternate, False
+    return resolved, broken_proxy
+
+
+def _cached_rust_analyzer_path_state(
+    workspace_root: Path | None = None,
+) -> tuple[str | None, bool]:
     """Resolve PATH/CARGO_HOME rust-analyzer and broken-proxy state with coherent caching."""
     win = _is_win()
     raw_path = os.environ.get("PATH", "")
     raw_pathext = (os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD") if win else ""
-    cargo_home_raw = os.environ.get("CARGO_HOME", "")
-    rustup_home_raw = os.environ.get("RUSTUP_HOME", "")
     rustup_toolchain_raw = os.environ.get("RUSTUP_TOOLCHAIN", "")
     cargo_bin_abs = os.path.normcase(os.path.abspath(str(_cargo_bin_dir())))
     rustup_home_abs = os.path.normcase(os.path.abspath(str(_rustup_home_dir())))
@@ -910,14 +1022,7 @@ def _resolve_rust_analyzer_path_state(
         else os.path.normcase(os.path.abspath(str(workspace_root)))
     )
     ws_realpath_key = _safe_realpath_norm(workspace_root)
-    has_relative = (
-        workspace_root is None
-        or _is_relative_or_drive_relative(str(workspace_root), win=win)
-        or _is_relative_or_drive_relative(cargo_home_raw, win=win)
-        or _is_relative_or_drive_relative(rustup_home_raw, win=win)
-        or _path_has_relative_entry(raw_path, win=win)
-    )
-    cwd_key = _safe_getcwd_norm() if has_relative else ""
+    cwd_key = _safe_getcwd_norm()  # a program in or around the cwd is refused
     cache_key = (
         raw_path,
         raw_pathext,
@@ -965,7 +1070,10 @@ def _resolve_rust_analyzer_path_state(
 
     path_entries = _parse_path_entries(raw_path, win=win)
     pre_path_dir_sigs = {entry: _dir_sig(entry) for entry in path_entries}
-    resolved, primary_idx = _find_primary_rust_analyzer_with_index(path_entries, win=win)
+    usable = _program_filter(workspace_root)
+    resolved, primary_idx = _find_primary_rust_analyzer_with_index(
+        path_entries, win=win, usable=usable
+    )
     if resolved is None:
         if _safe_realpath_norm(workspace_root) == ws_realpath_key and all(
             _dir_sig(entry) == sig for entry, sig in pre_path_dir_sigs.items()
@@ -992,6 +1100,7 @@ def _resolve_rust_analyzer_path_state(
             path_entries=path_entries,
             win=win,
             start_idx=(primary_idx + 1) if primary_idx is not None else 0,
+            usable=usable,
         )
         if alternate is not None:
             pre_files.append((alternate, _stat_sig(alternate)))

@@ -13,8 +13,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 # Public contributor documentation size limits.
 PINNED_BUDGETS: dict[str, dict[str, int]] = {
-    "AGENTS.md": {"max_bytes": 420_000, "max_lines": 4_100},
-    "CLAUDE.md": {"max_bytes": 35_000, "max_lines": 350},
+    "AGENTS.md": {"max_bytes": 20_000, "max_lines": 300},
+    "CLAUDE.md": {"max_bytes": 2_500, "max_lines": 50},
 }
 
 

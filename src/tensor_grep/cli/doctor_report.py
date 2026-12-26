@@ -226,7 +226,9 @@ def _doctor_lsp_unresponsive_status(
     from tensor_grep.cli import lsp_external_provider as _lsp
 
     try:
-        command: list[str] = list(_lsp._provider_command(language))
+        command: list[str] = list(
+            _lsp._call_provider_command(language, workspace_root=workspace_root)
+        )
     except (FileNotFoundError, ValueError):
         command = []
     return _lsp._attach_lsp_proof_fields({
@@ -477,6 +479,8 @@ def _doctor_ast_grep_status() -> dict[str, Any]:
                 "Install ast-grep or put an ast-grep/sg binary on PATH to use "
                 "tg run --selector, --strictness, --stdin, or --globs."
             )
+            if backend._refused_script:
+                status["install_hint"] += f" ({backend._refused_script})"
     except Exception as exc:
         status["error"] = str(exc)
     return status

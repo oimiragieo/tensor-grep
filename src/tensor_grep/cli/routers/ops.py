@@ -697,13 +697,15 @@ def install_command(
     dry_run: bool = typer.Option(
         False, "--dry-run", help="Simulate configuration without writing files."
     ),
-    yes: bool = typer.Option(False, "--yes", "-y", help="Confirm installation without prompting."),
+    yes: bool = typer.Option(
+        False, "--yes", "-y", help="Accepted for compatibility; this command never prompts."
+    ),
     json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON output."),
 ) -> None:
     """Configure AI coding agents to use tensor-grep's built-in MCP server."""
     from tensor_grep.cli.agent_installer import install_command as _impl
 
-    _impl(target=target, dry_run=dry_run, yes=yes, json_output=json_output)
+    _impl(target=target, dry_run=dry_run, json_output=json_output)
 
 
 def uninstall_command(
@@ -717,14 +719,14 @@ def uninstall_command(
         False, "--dry-run", help="Simulate removal without writing files."
     ),
     yes: bool = typer.Option(
-        False, "--yes", "-y", help="Confirm uninstallation without prompting."
+        False, "--yes", "-y", help="Accepted for compatibility; this command never prompts."
     ),
     json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON output."),
 ) -> None:
     """Remove tensor-grep MCP integration and search guidance from AI coding agents."""
     from tensor_grep.cli.agent_installer import uninstall_command as _impl
 
-    _impl(target=target, dry_run=dry_run, yes=yes, json_output=json_output)
+    _impl(target=target, dry_run=dry_run, json_output=json_output)
 
 
 def update() -> None:

@@ -38,8 +38,6 @@ _RG_BACKEND_KNOWN_GAP_FIELDS = frozenset({
     "semantic_rank",
     # handled by the CLI layer before the backend
     "generate",
-    "type_list",
-    "pcre2_version",
     "quiet",
     # irrelevant to rg --json parsing
     "line_number_explicit",

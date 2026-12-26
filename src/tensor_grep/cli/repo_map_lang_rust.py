@@ -874,7 +874,7 @@ def _rust_provider_alias_calls(
                 continue
             if char == "/" and next_char == "/":
                 break
-            if char == "'":
+            if char == "'" and lang_registry.rust_apostrophe_opens_char_literal(line, index):
                 in_single = True
                 cleaned.append(" ")
                 continue

@@ -311,11 +311,15 @@ def _build_doctor_payload(
         root = resolved_config.parent
     else:
         resolved_config = root / "sgconfig.yml"
-    native_tg_binary = (
-        _self.resolve_native_tg_binary()
-        if main_loaded
-        else runtime_paths.resolve_native_tg_binary()
-    )
+    native_tg_binary_error = None
+    try:
+        native_tg_binary = (
+            _self.resolve_native_tg_binary()
+            if main_loaded
+            else runtime_paths.resolve_native_tg_binary()
+        )
+    except FileNotFoundError as exc:  # a refused or missing override: report it and carry on
+        native_tg_binary, native_tg_binary_error = None, str(exc)
     env_keys = [
         "TG_NATIVE_TG_BINARY",
         "TG_FORCE_CPU",
@@ -619,6 +623,7 @@ def _build_doctor_payload(
             else None
         ),
         "native_tg_binary_exists": native_tg_binary is not None,
+        **({"native_tg_binary_error": native_tg_binary_error} if native_tg_binary_error else {}),
         "native_tg_binary_kind": native_tg_binary_kind,
         "native_frontdoor_flavor": native_frontdoor_flavor,
         "native_frontdoor_requested_flavor": native_frontdoor_requested_flavor,
@@ -1032,6 +1037,8 @@ def _render_doctor_payload(payload: dict[str, Any]) -> str:
         lines.append(f"warning: {stale_bridges_warning}")
     native_tg_binary = payload.get("native_tg_binary")
     lines.append(f"native_tg_binary: {native_tg_binary or 'missing'}")
+    if error := payload.get("native_tg_binary_error"):
+        lines.append(f"native_tg_binary_error: {error}")
     lines.append(f"native_tg_binary_kind: {payload.get('native_tg_binary_kind', 'unknown')}")
     if native_frontdoor_flavor := payload.get("native_frontdoor_flavor"):
         lines.append(

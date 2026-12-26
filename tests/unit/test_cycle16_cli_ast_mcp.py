@@ -333,16 +333,18 @@ def test_mcp_batch_validate_and_run_item_deadline_guards() -> None:
             seen_deadlines.append(kwargs.get("deadline"))
             return json.dumps({"results": []})
 
-    for bad in _INVALID_DEADLINES:
-        mcp_batch_tools._run_item(
+    # Cycle 20: an invalid item deadline is refused (like sql `scan_deadline`), not replaced.
+    coercible = (True, "10")  # the single tools coerce these, so a batch item does too
+    for bad in (value for value in _INVALID_DEADLINES if value not in coercible):
+        result = mcp_batch_tools._run_item(
             _FakeServer(),
             {"id": "q1", "kind": "find", "query": "foo", "deadline": bad},
             ".",
             remaining=2.5,
         )
-    assert seen_deadlines == [2.5] * len(_INVALID_DEADLINES)
+        assert result["error"]["code"] == "invalid_input"
+    assert seen_deadlines == []
 
-    seen_deadlines.clear()
     mcp_batch_tools._run_item(
         _FakeServer(),
         {"id": "q1", "kind": "find", "query": "foo", "deadline": 1.0},

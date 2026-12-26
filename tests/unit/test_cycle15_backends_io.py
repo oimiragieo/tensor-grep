@@ -713,6 +713,15 @@ def test_checkpoint_windows_copy_uses_handle_metadata_not_path_chmod_or_utime(
     os.utime(rw_src, (atime_s, mtime_s))
     os.chmod(ro_src, 0o444)
 
+    # Any program that reads the finished copy changes its access time, so compare that on
+    # tg's own handle, before the copy is closed.
+    access_time_kept: list[bool] = []
+    apply_metadata = CheckpointDirectoryOwner._apply_windows_file_metadata
+
+    def apply_and_compare(self, descriptor: int, opened: os.stat_result) -> None:
+        apply_metadata(self, descriptor, opened)
+        access_time_kept.append(int(os.fstat(descriptor).st_atime) == int(opened.st_atime))
+
     owner = CheckpointDirectoryOwner(root)
     dest_ro = snap / "readonly.txt"
     dest_rw = snap / "writable.txt"
@@ -720,6 +729,9 @@ def test_checkpoint_windows_copy_uses_handle_metadata_not_path_chmod_or_utime(
         owner.open_existing(snap)
         owner.set_snapshot_byte_limits(1024, 4096)
         with (
+            patch.object(
+                CheckpointDirectoryOwner, "_apply_windows_file_metadata", apply_and_compare
+            ),
             patch(
                 "tensor_grep.io.checkpoint_directory.os.chmod",
                 side_effect=AssertionError("path-based os.chmod must not be called"),
@@ -731,15 +743,13 @@ def test_checkpoint_windows_copy_uses_handle_metadata_not_path_chmod_or_utime(
         ):
             owner.copy_snapshot_file(root, snap, "readonly.txt")
             owner.copy_snapshot_file(root, snap, "writable.txt")
-        # Inspect timestamps before read_bytes(), which updates NTFS st_atime.
+        assert access_time_kept == [True, True]
         ro_stat = dest_ro.lstat()
         rw_stat = dest_rw.lstat()
         assert getattr(ro_stat, "st_file_attributes", 0) & 0x1
         assert int(ro_stat.st_mtime) == mtime_s
-        assert int(ro_stat.st_atime) == atime_s
         assert not (getattr(rw_stat, "st_file_attributes", 0) & 0x1)
         assert int(rw_stat.st_mtime) == mtime_s
-        assert int(rw_stat.st_atime) == atime_s
         assert dest_ro.read_bytes() == b"readonly payload\n"
         assert dest_rw.read_bytes() == b"writable payload\n"
     finally:

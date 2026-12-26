@@ -17,7 +17,7 @@ Usage:
   install.ps1 [-Version <VER>] [-VerifyCosign] [-Help]
 
 Options:
-  -Version <VER>   Install a specific version-pinned release (e.g. 2.1.20)
+  -Version <VER>   Install a specific version-pinned release (e.g. 2.1.27)
   -VerifyCosign    Require Cosign Sigstore bundle verification (fails if cosign missing)
   -Help            Show this help message and exit
 
@@ -32,7 +32,7 @@ Environment:
 $ErrorActionPreference = "Stop"
 $originalPath = (Get-Location).Path
 $originalProcessPath = $env:Path
-$pinnedReleaseVersion = "2.1.20"
+$pinnedReleaseVersion = "2.1.27"
 $installChannel = if ($env:TENSOR_GREP_CHANNEL) { $env:TENSOR_GREP_CHANNEL } else { "stable" }
 $requestedVersion = if ($Version) { $Version } else { $env:TENSOR_GREP_VERSION }
 $requireCosign = $VerifyCosign -or ($env:TENSOR_GREP_VERIFY_COSIGN -in @("1", "true", "TRUE"))
@@ -1207,7 +1207,7 @@ try {
         "shift`r`n" +
         "goto tg_arg_loop`r`n" +
         ":tg_arg_done`r`n" +
-        '"%TG_SIDECAR_PYTHON%" -X utf8 "%TG_CMD_BRIDGE%"' + "`r`n"
+        '"%TG_SIDECAR_PYTHON%" -I -X utf8 "%TG_CMD_BRIDGE%"' + "`r`n"
     )
     $frontdoorPs1Content = @"
 `$tgInstallDir = Split-Path -Parent `$PSScriptRoot
@@ -1222,7 +1222,10 @@ if (Test-Path -LiteralPath `$tgNativeExe) {
     `$env:TG_NATIVE_TG_BINARY = `$tgNativeExe
     & `$tgNativeExe @args
 } else {
-    & `$tgPythonExe -X utf8 -m tensor_grep @args
+    if (`$env:TG_NATIVE_TG_BINARY -and -not (Test-Path -LiteralPath `$env:TG_NATIVE_TG_BINARY)) {
+        Remove-Item Env:TG_NATIVE_TG_BINARY
+    }
+    & `$tgPythonExe -I -X utf8 -m tensor_grep @args
 }
 exit `$LASTEXITCODE
 "@
@@ -1248,6 +1251,8 @@ native_tg = os.environ.get("TG_NATIVE_TG_BINARY")
 if native_tg and os.path.isfile(native_tg):
     completed = subprocess.run([native_tg] + argv, check=False)
     raise SystemExit(completed.returncode)
+# tg refuses to search when this names a missing file.
+os.environ.pop("TG_NATIVE_TG_BINARY", None)
 sys.argv = ["tensor-grep"] + argv
 runpy.run_module("tensor_grep", run_name="__main__")
 '@
@@ -1263,13 +1268,14 @@ fi
 export PYTHONUTF8=1
 export PYTHONIOENCODING=utf-8
 export TG_SIDECAR_PYTHON="`$TG_PYTHON"
-export TG_NATIVE_TG_BINARY="`$TG_NATIVE"
 export TG_NATIVE_FRONTDOOR_REQUESTED_FLAVOR="$nativeFrontdoorRequestedFlavor"
 export TG_NATIVE_FRONTDOOR_FLAVOR="$nativeFrontdoorFlavor"
 if [ -f "`$TG_NATIVE" ]; then
+    export TG_NATIVE_TG_BINARY="`$TG_NATIVE"
     exec "`$TG_NATIVE" "`$@"
 fi
-exec "`$TG_PYTHON" -X utf8 -m tensor_grep "`$@"
+[ -f "`$TG_NATIVE_TG_BINARY" ] || unset TG_NATIVE_TG_BINARY
+exec "`$TG_PYTHON" -I -X utf8 -m tensor_grep "`$@"
 "@
     Write-AsciiFile -Path $stagingFrontdoorCmdPath -Value $frontdoorCmdContent
     Write-AsciiFile -Path $stagingFrontdoorArgBridgePath -Value $cmdArgvBridgeContent
@@ -1402,7 +1408,7 @@ exec "`$TG_PYTHON" -X utf8 -m tensor_grep "`$@"
             "shift`r`n" +
             "goto tg_arg_loop`r`n" +
             ":tg_arg_done`r`n" +
-            '"%TG_SIDECAR_PYTHON%" -X utf8 "%TG_CMD_BRIDGE%"' + "`r`n"
+            '"%TG_SIDECAR_PYTHON%" -I -X utf8 "%TG_CMD_BRIDGE%"' + "`r`n"
         )
         $ps1ShimContent = @"
 & (Join-Path `$PSScriptRoot "$shimRelToInstall\bin\tg.ps1") @args

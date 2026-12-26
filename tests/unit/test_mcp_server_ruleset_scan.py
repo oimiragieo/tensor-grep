@@ -1,5 +1,6 @@
 """MCP ruleset listing and ruleset-scan contracts."""
 
+import asyncio
 import hashlib
 import json
 import threading
@@ -650,7 +651,11 @@ def test_tg_ruleset_scan_can_write_suppressions(monkeypatch, tmp_path):
     assert written["entries"][0]["created_at"].endswith("Z")
 
 
-def test_tg_ruleset_scan_write_suppressions_requires_justification(monkeypatch, tmp_path):
+# mcp>=2.4 hands an optional argument sent as "null" to the tool as that text.
+@pytest.mark.parametrize(
+    "sent", [{}, *({"justification": text} for text in ("null", " null ", "None", "undefined"))]
+)
+def test_tg_ruleset_scan_write_suppressions_requires_justification(monkeypatch, tmp_path, sent):
     from tensor_grep.cli import mcp_server
     from tests.unit.test_cli_modes_shared import _FakeAstPipeline, _FakeAstScanner
 
@@ -660,17 +665,51 @@ def test_tg_ruleset_scan_write_suppressions_requires_justification(monkeypatch, 
 
     Path("a.py").write_text("hashlib.md5($$$ARGS)\n", encoding="utf-8")
 
-    payload = json.loads(
-        mcp_server.tg_ruleset_scan(
-            "crypto-safe",
-            path=".",
-            language="python",
-            write_suppressions="written-suppressions.json",
+    result = asyncio.run(
+        mcp_server.mcp.call_tool(
+            "tg_scan",
+            {
+                "action": "scan",
+                "ruleset": "crypto-safe",
+                "path": ".",
+                "language": "python",
+                "write_baseline": "written-baseline.json",
+                "write_suppressions": "written-suppressions.json",
+                **sent,
+            },
         )
     )
+    content = getattr(result, "content", None) or result[0]
+    payload = json.loads(content[0].text)
 
     assert payload["error"]["code"] == "invalid_input"
     assert "justification" in payload["error"]["message"]
+    assert not Path("written-suppressions.json").exists()
+    assert not Path("written-baseline.json").exists()
+
+
+def test_tg_ruleset_scan_accepts_no_number_as_justification(monkeypatch, tmp_path):
+    """tg_batch calls the tool directly, so no schema check stops a number."""
+    from tensor_grep.cli import mcp_server
+    from tests.unit.test_cli_modes_shared import _FakeAstPipeline, _FakeAstScanner
+
+    monkeypatch.setattr("tensor_grep.core.pipeline.Pipeline", _FakeAstPipeline)
+    monkeypatch.setattr("tensor_grep.io.directory_scanner.DirectoryScanner", _FakeAstScanner)
+    monkeypatch.chdir(tmp_path)
+
+    Path("a.py").write_text("hashlib.md5($$$ARGS)\n", encoding="utf-8")
+
+    def scan(**output):
+        return json.loads(
+            mcp_server.tg_ruleset_scan(
+                "crypto-safe", path=".", language="python", justification=5, **output
+            )
+        )
+
+    refused = scan(write_suppressions="written-suppressions.json")
+    assert refused["error"]["code"] == "invalid_input"
+    assert "justification" in refused["error"]["message"]
+    assert "error" not in scan()
 
 
 def test_tg_ruleset_scan_private_snapshot_preserves_paths_and_evidence(monkeypatch, tmp_path):

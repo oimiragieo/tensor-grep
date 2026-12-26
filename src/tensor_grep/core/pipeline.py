@@ -353,10 +353,10 @@ class Pipeline:
             if (
                 config
                 and config.ltl
-                and (pcre2_active or auto_hybrid_active or pcre2_unicode_active)
+                and (pcre2_active or auto_hybrid_active or pcre2_unicode_active or engine == "auto")
             ):
                 raise ConfigurationError(
-                    "--ltl cannot be combined with PCRE2 or hybrid regex flags: "
+                    "--ltl cannot be combined with PCRE2 or hybrid regex flags (or --engine auto): "
                     "LTL semantics run on the Python CPU backend."
                 )
             if (
