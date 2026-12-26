@@ -131,6 +131,32 @@ def _rmtree_retry(path: Path) -> None:
 
 
 @pytest.fixture(autouse=True, scope="session")
+def _no_real_user_path_write():
+    """No test may write a real ``Path`` value to the registry (the developer's User PATH).
+
+    The upgrade path writes it through ``winreg``, which a faked ``subprocess`` or
+    ``USERPROFILE`` does not stop. A test that fakes the ``winreg`` module is not affected."""
+    try:
+        import winreg
+    except ImportError:  # not Windows
+        yield
+        return
+    real = winreg.SetValueEx
+
+    def refuse_path(key, name, *rest):
+        if str(name).lower() == "path":
+            raise AssertionError(
+                "a test tried to write the real User PATH; fake "
+                "tensor_grep.cli.windows_launcher._set_windows_user_path_value or winreg"
+            )
+        return real(key, name, *rest)
+
+    winreg.SetValueEx = refuse_path
+    yield
+    winreg.SetValueEx = real
+
+
+@pytest.fixture(autouse=True, scope="session")
 def _isolated_daemon_secret_dir(tmp_path_factory):
     """Point the session daemon's per-user HMAC secret at a throwaway dir for the whole run.
 
