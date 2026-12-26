@@ -1524,11 +1524,18 @@ def test_upgrade_scheduled_windows_helper_refreshes_stale_com_bridge(monkeypatch
         raising=False,
     )
     _allow_native_frontdoor_checksum(monkeypatch)
+    written_user_paths: list[str] = []
+    monkeypatch.setattr(
+        "tensor_grep.cli.windows_launcher._set_windows_user_path_value",
+        lambda path_value, existing_type=None: written_user_paths.append(path_value),
+    )
 
     runner = CliRunner()
     result = runner.invoke(app, ["upgrade"])
 
     assert result.exit_code == 0, result.output
+    # The upgrade puts its managed folder first in the User PATH: here only in the fake.
+    assert [value.split(";")[0] for value in written_user_paths] == [str(install_dir / "bin")]
     assert popen_calls
     assert popen_calls[0][1:3] == ["-I", "-c"]
     helper_code = popen_calls[0][3]
