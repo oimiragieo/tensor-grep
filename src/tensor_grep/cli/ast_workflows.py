@@ -382,7 +382,7 @@ def run_command(
                 file=sys.stderr,
             )
             return 2
-    if interactive and policy is None and (lint_cmd or test_cmd) and sys.platform != "win32":
+    if interactive and (lint_cmd or test_cmd) and sys.platform != "win32":
         print(
             "--interactive with --lint-cmd/--test-cmd is unavailable on POSIX (no whole-process-"
             "tree containment); use `tg run --apply` with those options instead.",
@@ -680,7 +680,6 @@ def run_command(
                 audit_signing_key=audit_signing_key,
                 lint_cmd=lint_cmd,
                 test_cmd=test_cmd,
-                policy=policy,
                 # Trusted local CLI (interactive apply): user-invoked, so validation
                 # commands are permitted here — the MCP boundary is gated separately.
                 allow_validation_commands=True,

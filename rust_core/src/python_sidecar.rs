@@ -140,7 +140,8 @@ fn execute_python_passthrough_command_inner(
     let python = resolve_python_command(&args)?;
     // audit H5: decide the exemption BEFORE `args` is moved into the child's argv builder
     // below -- see is_long_running_passthrough_command's doc comment for the exact,
-    // explicit, auditable exemption list (mcp / session serve / lsp server mode).
+    // explicit, auditable exemption list (mcp / session serve / lsp server mode / an
+    // interactive or policy `run`).
     let is_daemon_launch = is_long_running_passthrough_command(command, &args);
     let breakaway_policy = passthrough_job_breakaway_policy(command, &args);
 
@@ -218,7 +219,7 @@ fn execute_python_passthrough_command_inner(
     }
 
     // audit H5: a long-running server/daemon launch (tg mcp, tg session serve, tg lsp in
-    // server mode) must never die on a timer -- fall back to the original unbounded wait for
+    // server mode) or an interactive or policy `tg run` must never die on a timer -- fall back to the original unbounded wait for
     // exactly these explicit cases. Every other one-shot passthrough command gets the same
     // bounded wait-or-kill machinery already proven for the sidecar and --help probe paths.
     if is_daemon_launch {
@@ -279,6 +280,9 @@ fn execute_python_passthrough_command_inner(
 ///   blocks on the LSP stdio protocol. `tg lsp --debug-trace LANGUAGE` is the one documented
 ///   one-shot exception -- a health probe that returns instead of starting the server
 ///   (`src/tensor_grep/cli/main.py:11819-11831`) -- and MUST stay bounded.
+/// - `run` with `--interactive` or `--policy` -- waits on a person at the terminal, or runs a
+///   policy's own time-limited commands and then its rollback (`run_command`,
+///   `src/tensor_grep/cli/ast_workflows.py`). Every other `tg run` stays bounded.
 fn passthrough_job_breakaway_policy(
     command: &str,
     args: &[String],
