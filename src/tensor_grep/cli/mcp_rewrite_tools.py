@@ -1171,8 +1171,12 @@ def execute_rewrite_apply_json(
         except FileNotFoundError as exc:
             _log_tool_exception("load_apply_policy", exc)
             return _rewrite_error("Policy file not found.", code="not_found"), 1
-        except PathConfinementError as exc:
-            return _rewrite_error(str(exc), code="invalid_input"), 1
+        except PathConfinementError:
+            return _rewrite_error(
+                "policy must stay within the searched path as a regular file, and the searched path "
+                "inside the current directory or TG_MCP_ROOT (refused)",
+                code="invalid_input",
+            ), 1
         except ValueError as exc:
             _log_tool_exception("execute_rewrite_apply_json", exc)
             return _rewrite_error("Invalid policy path", code="invalid_input"), 1
@@ -1215,8 +1219,13 @@ def execute_rewrite_apply_json(
                 _payload=policy_payload,
                 _baseline_input=baseline_input,
             )
-        except PathConfinementError as exc:
-            return _rewrite_error(str(exc), code="invalid_input"), 1
+        except PathConfinementError:
+            # Only the baseline read above can refuse here.
+            return _rewrite_error(
+                "policy.ruleset_scan.baseline must be a regular file inside the policy file's "
+                "folder (refused)",
+                code="invalid_input",
+            ), 1
         except UnicodeDecodeError as exc:  # PowerShell can save UTF-16
             _log_tool_exception("load_apply_policy", exc)
             message = f"Policy validation failed: {undecoded.name} is not valid UTF-8."

@@ -310,7 +310,7 @@ pub(crate) fn validate_run_args(args: &RunArgs) -> anyhow::Result<()> {
     if args.interactive && args.rewrite.is_none() {
         anyhow::bail!("--interactive requires --rewrite");
     }
-    if args.interactive
+    if (args.interactive || args.policy.is_some())
         && (args.diff
             || args.batch_rewrite.is_some()
             || !args.apply_edit_ids.is_empty()
@@ -319,7 +319,7 @@ pub(crate) fn validate_run_args(args: &RunArgs) -> anyhow::Result<()> {
             || args.max_validation_targets != DEFAULT_MAX_VALIDATION_TARGETS)
     {
         anyhow::bail!(
-            "--interactive does not support native-only rewrite selection or validation controls"
+            "--interactive and --policy do not support native-only rewrite selection or validation controls"
         );
     }
     if args.filter_regex.is_some() && run_has_mutating_options(args) {
@@ -376,7 +376,7 @@ pub(crate) fn ast_run_requires_python_passthrough(args: &RunArgs) -> bool {
         || args.stdin_flag
         || !args.globs.is_empty()
         || args.filter_regex.is_some()
-        || args.interactive
+        || (args.interactive || args.policy.is_some())
 }
 
 pub(crate) fn run_has_path_arg(args: &RunArgs) -> bool {
