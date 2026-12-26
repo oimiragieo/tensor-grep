@@ -1285,7 +1285,7 @@ def _filter_repo(tmp_path: Path, clean_cmd: str, attributes: str = "*.py filter=
 def test_line_changing_clean_filter_is_incomplete_not_symbols_at_shifted_ranges(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
-    repo = _filter_repo(tmp_path, "sed '1i # injected header'")  # shifts every line number
+    repo = _filter_repo(tmp_path, "echo '# injected header' && cat")  # shifts every line number
     monkeypatch.chdir(repo)
     res = runner.invoke(app, ["diff-impact", "--json"])
     assert res.exit_code == 2, res.stdout

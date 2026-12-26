@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -1125,3 +1126,12 @@ def test_unrelated_module_import_does_not_disable_uncalled_cap(
     assert payload["risk_cap_evidence"] == "complete"
     assert payload["risk_tier"] == "medium"
     assert "capped_uncalled_symbols" in payload["risk_reasons"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX descriptor path lookup")
+def test_opened_file_path_names_the_opened_file(tmp_path: Path) -> None:
+    source = tmp_path / "consumer.py"
+    source.write_text("x = 1\n", encoding="utf-8")
+    with source.open("rb") as handle:
+        opened = diff_impact_refs._opened_file_path(handle.fileno(), source)
+    assert opened == source.resolve()

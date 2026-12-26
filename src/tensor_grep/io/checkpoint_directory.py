@@ -12,6 +12,8 @@ from ctypes import wintypes
 from pathlib import Path
 from typing import Any
 
+from tensor_grep.io.confined import expand_system_link
+
 _FILE_LIST_DIRECTORY = 0x0001
 _FILE_READ_ATTRIBUTES = 0x0080
 _SYNCHRONIZE = 0x00100000
@@ -188,6 +190,9 @@ class CheckpointDirectoryOwner:
                 value = "\\\\" + value[8:]
             elif folded.startswith("\\\\?\\"):
                 value = value[4:]
+        if sys.platform == "darwin":
+            # Both spellings of a macOS system path are one key.
+            value = str(expand_system_link(Path(value)))
         return os.path.normcase(os.path.normpath(value))
 
     @staticmethod
@@ -200,7 +205,7 @@ class CheckpointDirectoryOwner:
         )
 
     def _open_posix_chain(self, root: Path) -> None:
-        absolute = Path(os.path.abspath(root))
+        absolute = expand_system_link(Path(os.path.abspath(root)))
         if not absolute.is_absolute() or not absolute.anchor:
             raise OSError(errno.EINVAL, "checkpoint root must be absolute")
         current = Path(absolute.anchor)

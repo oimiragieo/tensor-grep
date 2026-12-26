@@ -1048,7 +1048,7 @@ impl AnchoredDirectory {
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::io::{AsRawFd, FromRawFd};
         let mut handles = vec![File::open("/")?];
-        for component in path.components() {
+        for component in Self::expand_system_link(path).components() {
             let name = match component {
                 std::path::Component::RootDir | std::path::Component::CurDir => continue,
                 std::path::Component::Normal(value) => value,

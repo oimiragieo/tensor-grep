@@ -32,6 +32,7 @@ from tensor_grep.cli.ast_taint_flow import (
     _TaintTracker,
 )
 from tensor_grep.cli.lang_suffixes import TS_SUFFIXES
+from tensor_grep.io.confined import expand_system_link
 
 __all__ = [
     "MAX_AST_DEPTH",
@@ -276,11 +277,11 @@ def _validate_confined_file(
     anchor_root: Path
 
     if root_dir is not None:
-        abs_raw_root = Path(os.path.abspath(root_dir.expanduser()))
+        abs_raw_root = expand_system_link(Path(os.path.abspath(root_dir.expanduser())))
         if _is_reparse_or_symlink(abs_raw_root):
             raise ValueError(f"Refusing symlink or reparse point root_dir: {abs_raw_root}")
         if candidate.is_absolute():
-            abs_candidate = Path(os.path.abspath(candidate))
+            abs_candidate = expand_system_link(Path(os.path.abspath(candidate)))
             if not abs_candidate.is_relative_to(abs_raw_root):
                 raise ValueError(f"Refusing path outside root_dir: {candidate}")
             rel_parts = abs_candidate.relative_to(abs_raw_root).parts
@@ -306,6 +307,7 @@ def _validate_confined_file(
         dir_parts = rel_parts[:-1]
         leaf_name = rel_parts[-1]
 
+    dir_parts = expand_system_link(anchor_root.joinpath(*dir_parts)).parts[1:]
     chain = _open_pinned_dir_chain(anchor_root, dir_parts)
     try:
         parent_fd = chain[-1][0]

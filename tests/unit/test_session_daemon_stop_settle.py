@@ -175,6 +175,13 @@ def test_wedged_daemon_that_never_exits_fails_closed_and_keeps_metadata(
     assert sd._read_daemon_metadata(root) is not None
 
 
+def test_a_refusal_left_by_an_earlier_stop_does_not_name_this_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(trust, "_last_refusal", "no_bound_process_handle")
+    test_wedged_daemon_that_never_exits_fails_closed_and_keeps_metadata(tmp_path, monkeypatch)
+
+
 def test_open_verified_daemon_guard_rejects_mismatched_create_time_and_closes_handle(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

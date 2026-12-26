@@ -1,4 +1,24 @@
 #[cfg(unix)]
+impl super::AnchoredDirectory {
+    /// macOS ships `/tmp`, `/var` and `/etc` as root-owned links into `/private`. Only root can
+    /// retarget them, so an anchored walk starts from the real folder. Every other link is refused.
+    pub(crate) fn expand_system_link(
+        path: &std::path::Path,
+    ) -> std::borrow::Cow<'_, std::path::Path> {
+        #[cfg(target_os = "macos")]
+        if ["/tmp", "/var", "/etc"]
+            .iter()
+            .any(|link| path.starts_with(link))
+        {
+            if let Ok(rest) = path.strip_prefix("/") {
+                return std::path::Path::new("/private").join(rest).into();
+            }
+        }
+        path.into()
+    }
+}
+
+#[cfg(unix)]
 mod unix_impl {
     use super::super::AnchoredDirectory;
     use anyhow::Context;

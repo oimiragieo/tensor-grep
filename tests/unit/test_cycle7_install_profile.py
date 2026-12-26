@@ -281,7 +281,8 @@ def test_c7_06_control_arms_active_alias_with_heredoc_and_live_bash(
             "-c",
             (
                 'set -euo pipefail; shopt -s expand_aliases; PATH="/usr/bin:/bin"; '
-                'source "$1"; printf "MASK=%s ALIAS_VAL=%s\\n" "$mask" "${BASH_ALIASES[tg]:-}"; eval tg'
+                'source "$1"; a=$(alias tg); eval "a=${a#*=}"; '
+                'printf "MASK=%s ALIAS_VAL=%s\\n" "$mask" "$a"; eval tg'
             ),
             "_",
             arith_rc.as_posix(),
@@ -333,7 +334,8 @@ def test_c7_06_control_arms_active_alias_with_heredoc_and_live_bash(
             "-c",
             (
                 'set -euo pipefail; shopt -s expand_aliases; PATH="/usr/bin:/bin"; '
-                'source "$1"; printf "ALIAS_VAL=%s\\n" "${BASH_ALIASES[tg]:-}"; eval tg'
+                'source "$1"; a=$(alias tg); eval "a=${a#*=}"; '
+                'printf "ALIAS_VAL=%s\\n" "$a"; eval tg'
             ),
             "_",
             rc_file.as_posix(),

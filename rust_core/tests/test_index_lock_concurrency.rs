@@ -252,7 +252,8 @@ fn interval_reader_rejects_every_invalid_record() {
     );
 }
 
-#[cfg(unix)]
+// APFS refuses non-UTF-8 file names, so the case cannot exist on macOS.
+#[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn interval_reader_rejects_non_utf8_names() {
     use std::ffi::OsString;

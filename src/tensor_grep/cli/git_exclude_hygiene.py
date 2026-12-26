@@ -6,6 +6,8 @@ import os
 import stat
 from pathlib import Path
 
+from tensor_grep.io.confined import expand_system_link
+
 _MAX_ASCENT = 24
 _MAX_GITDIR_FILE_BYTES = 4096
 
@@ -26,6 +28,7 @@ def _lstat_if_exists(path: Path) -> os.stat_result | None:
 
 def _has_reparse_in_path(path: Path) -> bool:
     """Return True if `path` or any existing ancestor directory is a symlink or reparse point."""
+    path = expand_system_link(path)
     for part in [path, *path.parents]:
         st = _lstat_if_exists(part)
         if st is not None and _is_symlink_or_reparse(st):

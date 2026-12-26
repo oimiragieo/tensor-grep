@@ -449,6 +449,11 @@ fn compile_subset_dfa(
 /// into `0..8` (`low` pair) and `8..16` (`high` pair). For any byte `b`:
 /// `(lo_low[b & 0xf] & hi_low[b >> 4]) | (lo_high[b & 0xf] & hi_high[b >> 4]) != 0`
 /// holds if and only if `b in S`.
+// Only the x86 SIMD scan reads the nibble tables; other targets use `allowed`.
+#[cfg_attr(
+    not(any(target_arch = "x86", target_arch = "x86_64")),
+    allow(dead_code)
+)]
 #[derive(Debug, Clone)]
 struct NibbleLut256 {
     lo_low: [u8; 16],

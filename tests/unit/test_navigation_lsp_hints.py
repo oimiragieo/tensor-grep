@@ -194,6 +194,8 @@ def test_real_resolver_all_13_languages_spawns_zero_subprocesses(
     monkeypatch.setenv("GOPATH", str(tmp_path / "go"))
     monkeypatch.setenv("TG_MANAGED_LSP_ROOT", str(empty_root))
     monkeypatch.setattr(shutil, "which", lambda *_args, **_kwargs: None)
+    # A Mac with Xcode has sourcekit-lsp at a fixed path that no environment variable hides.
+    monkeypatch.setattr(lsp_hints, "_DARWIN_SWIFT_PATHS", ())
 
     supported = supported_lsp_languages()
     assert len(supported) == 13

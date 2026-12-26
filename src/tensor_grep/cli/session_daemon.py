@@ -134,6 +134,9 @@ from tensor_grep.cli.session_daemon_trust import (
     _refresh_failed_error as _refresh_failed_error,
 )
 from tensor_grep.cli.session_daemon_trust import (
+    _reset_stop_refusal as _reset_stop_refusal,
+)
+from tensor_grep.cli.session_daemon_trust import (
     _stale_success_fields as _stale_success_fields,
 )
 from tensor_grep.cli.session_daemon_trust import (
@@ -990,6 +993,7 @@ def maybe_autostart_session_daemon_nonblocking(path: str = ".") -> bool:
 
 
 def stop_session_daemon(path: str = ".") -> dict[str, Any]:
+    _reset_stop_refusal()
     root = _resolve_root(Path(path))
     metadata = _probe_daemon(root)
     if metadata is None:

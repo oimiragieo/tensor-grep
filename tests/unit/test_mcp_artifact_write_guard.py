@@ -5,6 +5,7 @@ Split out of test_mcp_server_path_confinement.py (file-size ratchet)."""
 
 import json
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -689,7 +690,7 @@ def test_case_only_duplicate_output_paths(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "src.py").write_text("x = 1\n", encoding="utf-8")
     out = _paired_scan(mcp_server, "Both.json", "both.json")
-    if os.name == "nt":  # case-insensitive filesystem: the same file
+    if os.name == "nt" or sys.platform == "darwin":  # case-insensitive: the same file
         assert out["error"]["code"] == "invalid_input"
         assert "write_baseline" in out["error"]["message"]
         assert "write_suppressions" in out["error"]["message"]

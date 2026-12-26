@@ -1,3 +1,4 @@
+import errno
 import os
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -1159,8 +1160,14 @@ def test_ripgrep_json_path_surrogate_round_trips_to_existing_posix_file(tmp_path
 
     raw_name = b"name-\xff.py"
     raw_path = os.fsencode(tmp_path) + b"/" + raw_name
-    with open(raw_path, "wb") as stream:
-        stream.write(b"line\xff\n")
+    created = True
+    try:
+        with open(raw_path, "wb") as stream:
+            stream.write(b"line\xff\n")
+    except OSError as exc:
+        if exc.errno != errno.EILSEQ:
+            raise
+        created = False  # APFS refuses non-UTF-8 names; the parse round trip still holds
     record = {
         "type": "match",
         "data": {
@@ -1176,7 +1183,8 @@ def test_ripgrep_json_path_surrogate_round_trips_to_existing_posix_file(tmp_path
     )
 
     assert os.fsencode(matches[0].file) == raw_name
-    assert (tmp_path / matches[0].file).is_file()
+    if created:
+        assert (tmp_path / matches[0].file).is_file()
 
 
 def test_build_cmd_forwards_unrestricted_levels():

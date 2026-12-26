@@ -28,7 +28,7 @@ from tensor_grep.core.result import MatchLine, SearchResult
 
 
 def _path_identity(path: str) -> str:
-    """Resolve parent directory while preserving the leaf name (matches _candidate_file_identity)."""
+    """Resolve the parent directory but keep the leaf name, as rg itself spells one file one way."""
     seps = os.sep + (os.altsep or "")
     trimmed = path.rstrip(seps)
     parent, name = os.path.split(trimmed or path)
