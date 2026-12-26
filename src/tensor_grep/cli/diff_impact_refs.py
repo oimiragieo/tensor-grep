@@ -24,7 +24,9 @@ def _opened_file_path(fd: int, path: Path) -> Path:
                     raise
                 import fcntl
 
-                return Path(fcntl.fcntl(fd, fcntl.F_GETPATH).decode("utf-8", errors="strict"))
+                # F_GETPATH writes into a MAXPATHLEN buffer; without one the call fails.
+                raw = fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024))
+                return Path(raw.split(b"\0", 1)[0].decode("utf-8", errors="strict"))
     if os.name == "nt":
         import ctypes
         import msvcrt

@@ -10,6 +10,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 from tensor_grep.cli.diff_impact_git import BlobOverCap, read_regular_file_confined
+from tensor_grep.io.confined import expand_system_link
 
 
 class PinnedDirectory:
@@ -69,7 +70,7 @@ class PinnedDirectory:
         fd = os.open(self.path.anchor, flags)
         self._fds.append(fd)
         self._held.callback(os.close, fd)
-        for name in self.path.parts[1:]:
+        for name in expand_system_link(self.path).parts[1:]:
             fd = os.open(name, flags, dir_fd=fd)
             self._held.callback(os.close, fd)
             self._fds.append(fd)

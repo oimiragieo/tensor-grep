@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import stat
+import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -143,7 +144,7 @@ def _confined_relative_parts(
     root: Path, path: Path, *, allow_root: bool = False
 ) -> tuple[str, ...]:
     """Validate lexical containment before observing any filesystem metadata."""
-    parts = path.relative_to(root).parts
+    parts = expand_system_link(path).relative_to(expand_system_link(root)).parts
     if os.name == "nt" and path.parts[: len(root.parts)] != root.parts:
         raise OSError("confined path must use the exact trusted root spelling")
     if ".." in parts:
@@ -194,6 +195,17 @@ def _validate_read_stat(
         raise OSError(f"symbol cache file exceeds {limit} bytes: {path}")
 
 
+def expand_system_link(path: Path) -> Path:
+    """Spell an absolute macOS path through /tmp, /var or /etc by its real /private folder.
+
+    Those three are root-owned links that only root can retarget, so a no-follow walk starts from
+    the real folder. Every other link is still refused.
+    """
+    if sys.platform == "darwin" and path.parts[:2] in {("/", "tmp"), ("/", "var"), ("/", "etc")}:
+        return Path("/private", *path.parts[1:])
+    return path
+
+
 @contextmanager
 def pin_confined_directory(root: Path, directory: Path) -> Iterator[int | None]:
     """Hold a real directory chain; POSIX callers also receive the final owned dirfd."""
@@ -237,7 +249,7 @@ def pin_confined_directory(root: Path, directory: Path) -> Iterator[int | None]:
     descriptors: list[int] = []
     try:
         descriptors.append(os.open(root.anchor, flags))
-        for name in (*root.parts[1:], *relative_parts):
+        for name in expand_system_link(directory).parts[1:]:
             descriptors.append(os.open(name, flags, dir_fd=descriptors[-1]))
         yield descriptors[-1]
     finally:
@@ -380,13 +392,15 @@ def validate_confined_path(
             | getattr(os, "O_CLOEXEC", 0)
         )
         descriptors: list[int] = []
+        parents = expand_system_link(root.joinpath(*relative_parts[:-1])).parts[1:]
+        trusted = len(parents) - len(relative_parts[:-1])
         try:
             descriptors.append(os.open(root.anchor, flags))
-            for index, name in enumerate((*root.parts[1:], *relative_parts[:-1])):
+            for index, name in enumerate(parents):
                 try:
                     descriptor = os.open(name, flags, dir_fd=descriptors[-1])
                 except FileNotFoundError:
-                    if allow_missing and index >= len(root.parts) - 1:
+                    if allow_missing and index >= trusted:
                         if return_identity:
                             raise
                         return path

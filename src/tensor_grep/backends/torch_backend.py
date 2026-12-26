@@ -12,6 +12,7 @@ from tensor_grep.core.case_semantics import effective_ignore_case
 from tensor_grep.core.config import SearchConfig, validate_max_count
 from tensor_grep.core.hardware.device_detect import DeviceDetector
 from tensor_grep.core.result import MatchLine, SearchResult, split_source_lines
+from tensor_grep.io.confined import expand_system_link
 
 _REGEX_META = set(r".^$*+?()[]{}\|")
 
@@ -286,6 +287,7 @@ class TorchBackend(ComputeBackend):
                         anchor = Path(os.path.abspath(target_path.anchor or "."))
                         skip = 1 if target_path.anchor else 0
                         resolved = anchor.joinpath(*target_path.parts[skip:])
+                    resolved = expand_system_link(resolved)
                     current = Path(resolved.anchor) if resolved.anchor else Path(".")
                     info = os.lstat(current)
                     for part in resolved.parts[1:] if resolved.anchor else resolved.parts:

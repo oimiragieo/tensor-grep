@@ -1171,7 +1171,8 @@ def test_diagnostic_delayed_shutdown_observation_completes_during_cleanup(
 
         def wait(timeout: float) -> bool:
             assert closed == ["serve_join"], "callback wait preceded existing fixture close/join"
-            assert 0.0 <= timeout <= 5.0
+            # (now + 5.0) - now can round up by 2**-41 s when the clock reads the same twice.
+            assert 0.0 <= timeout <= 5.0 + 1e-9
             release.set()
             return real_wait(timeout)
 
