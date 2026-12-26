@@ -342,6 +342,37 @@ def test_provider_debug_trace_reports_a_provider_that_cannot_start(
     assert payload["stderr_tail"] == []
 
 
+def test_provider_debug_trace_reports_a_rustup_proxy_without_its_component(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    seen: list[Path | None] = []
+
+    def _missing(_language: str, *, workspace_root: Path | None = None) -> list[str]:
+        seen.append(workspace_root)
+        raise provider_module._RustupProxyMissingComponentError(
+            "rustup proxy lacks the component",
+            command_source="rustup_proxy_missing_component",
+            remediation="rustup component add rust-analyzer",
+        )
+
+    monkeypatch.setattr(provider_module, "_provider_command", _missing)
+    (tmp_path / "sub").mkdir()
+
+    payload = ExternalLSPProviderManager().provider_debug_trace(
+        language="rust",
+        workspace_root=tmp_path / "sub" / "..",
+    )
+
+    status = payload["status"]
+    assert status["health_status"] == "missing"
+    assert status["command_source"] == "rustup_proxy_missing_component"
+    assert status["lsp_missing_component_remediation"] == "rustup component add rust-analyzer"
+    assert payload["trace"] == []
+    # Every lookup uses the resolved folder, like the client and `tg doctor`.
+    assert seen and set(seen) == {tmp_path.resolve()}
+
+
 def test_lsp_debug_trace_reports_a_missing_provider_as_json(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

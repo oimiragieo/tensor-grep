@@ -1286,6 +1286,8 @@ class ExternalLSPProviderManager:
         trace: list[dict[str, Any]] = []
         stderr_tail: list[str] = []
         name = language
+        # The client and `tg doctor` look the server up from the resolved folder: so does this.
+        workspace_root = workspace_root.resolve()
         try:
             name = canonical_language(language)
             _call_provider_command(language, workspace_root=workspace_root)
