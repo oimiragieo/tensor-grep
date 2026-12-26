@@ -507,13 +507,13 @@ function Test-ManagedTextShim {
     # Recognises old shims' WSL probe line; this installer no longer writes one.
     $fixedLine = '^(@echo off|setlocal( DisableDelayedExpansion)?|shift|goto tg_arg_loop|:tg_arg_(loop|keep|done)' +
         '|set /a TG_CMD_SHIM_ARGC(=0|\+=1)|set "TG_CMD_SHIM_ARG_%TG_CMD_SHIM_ARGC%=%~1"|if \[%1\]==\[\] goto tg_arg_done' +
-        '|if (not )?"%~1"=="" goto tg_arg_(done|keep)|"%TG_SIDECAR_PYTHON%" -X utf8 "%TG_CMD_BRIDGE%"' +
+        '|if (not )?"%~1"=="" goto tg_arg_(done|keep)|"%TG_SIDECAR_PYTHON%"( -I)? -X utf8 "%TG_CMD_BRIDGE%"' +
         '|(set|export) PYTHON(UTF8=1|IOENCODING=utf-8)|(set|export) TG_NATIVE_FRONTDOOR_(REQUESTED_)?FLAVOR="?[a-z]*"?' +
         '|set "?TG_(NATIVE_TG_BINARY|CMD_BRIDGE)={win}\\bin\\tg(\.exe|-cmd-bridge\.py)"?' +
         '|#!/usr/bin/env bash|else|fi|exit \$LASTEXITCODE|if grep -qi \w+ /proc/\w+ 2>/dev/null; then' +
         '|if \[ -f "({nix}/\.venv/Scripts/python\.exe|\$TG_NATIVE)" \]; then' +
-        '|    TG_NATIVE="{nix}/bin/tg\.exe"|export TG_(SIDECAR_PYTHON|NATIVE_TG_BINARY)="\$TG_(PYTHON|NATIVE)"' +
-        '|(    )?exec "\$TG_(NATIVE|PYTHON|FRONTDOOR)"( -X utf8 -m tensor_grep)? "\$@")$'
+        '|    TG_NATIVE="{nix}/bin/tg\.exe"|(    )?export TG_(SIDECAR_PYTHON|NATIVE_TG_BINARY)="\$TG_(PYTHON|NATIVE)"|\[ -f "\$TG_NATIVE_TG_BINARY" \] \|\| unset TG_NATIVE_TG_BINARY' +
+        '|(    )?exec "\$TG_(NATIVE|PYTHON|FRONTDOOR)"(( -I)? -X utf8 -m tensor_grep)? "\$@")$'
     $ownLine, $fixedLine = @($ownLine, $fixedLine) | ForEach-Object { $_.Replace('{win}', $win).Replace('{nix}', $nix) }
     try {
         $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
