@@ -341,8 +341,11 @@ def run_command(
         )
         return 1
 
-    if policy is not None and not apply and not interactive:
-        print("--policy requires --apply or --interactive.", file=sys.stderr)
+    if policy is not None and (interactive or not apply):
+        # --interactive applies one file at a time, which a policy's checks and rollback do not fit.
+        print(
+            "--policy requires --apply and cannot be combined with --interactive.", file=sys.stderr
+        )
         return 1
     if (
         (verify or checkpoint or audit_manifest or audit_signing_key or lint_cmd or test_cmd)

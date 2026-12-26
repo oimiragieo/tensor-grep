@@ -602,7 +602,7 @@ pub struct RunArgs {
     #[arg(long = "test-cmd")]
     pub test_cmd: Option<String>,
 
-    /// Apply under this policy file (lint, test and rollback rules). Needs --apply or
+    /// Apply under this policy file (lint, test and rollback rules). Needs --apply, not
     /// --interactive. The file must lie inside the searched path (a
     /// relative name is looked up there), under the current directory. Runs through the Python CLI
     #[arg(long)]

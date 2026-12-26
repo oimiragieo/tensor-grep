@@ -862,7 +862,7 @@ def run(
         None,
         "--policy",
         help=(
-            "Apply under this policy file (lint, test and rollback rules). Needs --apply or "
+            "Apply under this policy file (lint, test and rollback rules). Needs --apply, not "
             "--interactive; the file must lie inside the searched path, under the current directory."
         ),
     ),

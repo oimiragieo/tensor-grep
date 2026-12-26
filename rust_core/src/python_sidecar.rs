@@ -170,7 +170,8 @@ fn execute_python_passthrough_command_inner(
     // audit-I8 block above; only the `if !is_daemon_launch` gate differs.
     //
     // The gate is deliberate, not incidental: only the bounded path is ever killpg'd, so only
-    // it needs its own group. The daemon-exempt launches (mcp / session serve / lsp) take the
+    // it needs its own group. The exempt launches (mcp / session serve / lsp / interactive or
+    // policy `run`) take the
     // unbounded wait below (never killpg'd) AND read an inherited stdin, so leaving them in
     // tg's process group preserves today's TTY behavior -- a child in a NEW background process
     // group that reads the controlling terminal would take SIGTTIN and stop. The bounded
@@ -337,6 +338,12 @@ fn is_long_running_passthrough_command(command: &str, args: &[String]) -> bool {
                     .iter()
                     .any(|arg| arg == "--debug-trace" || arg.starts_with("--debug-trace="))
         }
+        // `tg run --interactive` waits on a person at the terminal, and a `--policy` apply runs
+        // the policy's own time-limited commands and then its rollback: killing either part way
+        // leaves edits behind (`run_command`, src/tensor_grep/cli/ast_workflows.py).
+        "run" => args
+            .iter()
+            .any(|arg| arg == "--interactive" || arg == "--policy"),
         _ => false,
     }
 }

@@ -38,6 +38,29 @@ def _apply(cwd: Path, policy: str, target: str) -> dict[str, object]:
     return error
 
 
+def test_a_policy_is_refused_with_interactive_before_any_prompt(tmp_path: Path) -> None:
+    (tmp_path / "a.py").write_text("foo(1)\n", encoding="utf-8")
+    (tmp_path / "policy.json").write_text(json.dumps(POLICY), encoding="utf-8")
+    command = [sys.executable, "-m", "tensor_grep", "run", "--lang", "python", "--interactive"]
+    command += ["--policy", "policy.json", "-p", "foo($A)", "-r", "bar($A)", "."]
+
+    result = subprocess.run(
+        command,
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": str(SRC)},
+        input="a\n",
+        capture_output=True,
+        text=True,
+        timeout=240,
+        check=False,
+    )
+
+    assert result.returncode == 1, result.stderr
+    assert "cannot be combined with --interactive" in result.stderr
+    assert "Apply rewrite" not in result.stdout
+    assert (tmp_path / "a.py").read_text(encoding="utf-8") == "foo(1)\n"
+
+
 @pytest.mark.parametrize("where", ["policy outside the target", "target outside the directory"])
 def test_a_refused_policy_names_both_requirements(tmp_path: Path, where: str) -> None:
     repo = tmp_path / "repo"
