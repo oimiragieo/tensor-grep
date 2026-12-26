@@ -312,6 +312,60 @@ def test_provider_debug_trace_reports_probe_status_and_trace(
     assert "textDocument/documentSymbol" in trace_methods
 
 
+@pytest.mark.parametrize(
+    ("language", "error"),
+    [
+        ("go", FileNotFoundError("gopls binary not found")),
+        ("klingon", ValueError("Unsupported LSP language: klingon")),
+    ],
+)
+def test_provider_debug_trace_reports_a_provider_that_cannot_start(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    language: str,
+    error: Exception,
+) -> None:
+    def _missing(_language: str) -> list[str]:
+        raise error
+
+    monkeypatch.setattr(provider_module, "_provider_command", _missing)
+
+    payload = ExternalLSPProviderManager().provider_debug_trace(
+        language=language,
+        workspace_root=tmp_path,
+    )
+
+    assert payload["language"] == language
+    assert payload["status"]["health_status"] == "missing"
+    assert payload["status"]["last_error"] == str(error)
+    assert payload["trace"] == []
+    assert payload["stderr_tail"] == []
+
+
+def test_lsp_debug_trace_reports_a_missing_provider_as_json(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import json
+
+    from typer.testing import CliRunner
+
+    from tensor_grep.cli.main import app
+
+    def _missing(_language: str) -> list[str]:
+        raise FileNotFoundError("gopls binary not found")
+
+    monkeypatch.setattr(provider_module, "_provider_command", _missing)
+
+    result = CliRunner().invoke(app, ["lsp", "--debug-trace", "go", "--path", str(tmp_path)])
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    payload = json.loads(result.stdout)
+    assert payload["status"]["health_status"] == "missing"
+    assert payload["trace"] == []
+
+
 def test_provider_status_cached_initialized_client_is_not_lsp_proof_without_provider_response(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

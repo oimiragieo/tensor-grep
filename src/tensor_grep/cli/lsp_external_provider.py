@@ -1283,30 +1283,41 @@ class ExternalLSPProviderManager:
             if probe_timeout_seconds is not None
             else request_timeout_seconds
         )
-        client = ExternalLSPClient(
-            language=language,
-            workspace_root=workspace_root,
-            request_timeout_seconds=request_timeout_seconds,
-            initialize_timeout_seconds=initialize_timeout_seconds,
-        )
-        client.enable_debug_trace()
-        status = self._verified_provider_status(
-            client=client,
-            language=language,
-            workspace_root=workspace_root,
-            probe_timeout_seconds=timeout,
-            stop_after_probe=True,
-        )
+        trace: list[dict[str, Any]] = []
+        stderr_tail: list[str] = []
+        name = language
+        try:
+            name = canonical_language(language)
+            _call_provider_command(language, workspace_root=workspace_root)
+        except (FileNotFoundError, ValueError):
+            # No server can start: the same status as `tg doctor --with-lsp`, and an empty trace.
+            status = self.provider_status(language=language, workspace_root=workspace_root)
+        else:
+            client = ExternalLSPClient(
+                language=language,
+                workspace_root=workspace_root,
+                request_timeout_seconds=request_timeout_seconds,
+                initialize_timeout_seconds=initialize_timeout_seconds,
+            )
+            client.enable_debug_trace()
+            status = self._verified_provider_status(
+                client=client,
+                language=language,
+                workspace_root=workspace_root,
+                probe_timeout_seconds=timeout,
+                stop_after_probe=True,
+            )
+            trace, stderr_tail = client.debug_trace(), client.stderr_tail()
         return {
             "schema_version": 1,
-            "language": canonical_language(language),
+            "language": name,
             "workspace_root": str(workspace_root.resolve()),
             "probe_timeout_seconds": timeout,
             "initialize_timeout_seconds": initialize_timeout_seconds,
             "request_timeout_seconds": request_timeout_seconds,
             "status": status,
-            "trace": client.debug_trace(),
-            "stderr_tail": client.stderr_tail(),
+            "trace": trace,
+            "stderr_tail": stderr_tail,
         }
 
     def _verified_provider_status(
