@@ -577,6 +577,7 @@ def _run_rewrite_subprocess(
     stdout_is_diagnostic: bool = False,
     write_authorization: WriteAuthorization | None = None,
     primary_authorization: dict[str, Any] | None = None,
+    trusted_local_apply: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     import sys
 
@@ -612,13 +613,14 @@ def _run_rewrite_subprocess(
             ),
             check=False,
             env=env,
-            require_full_tree=(
-                write_authorization is not None or "--apply" in command or "--index" in command
-            ),
+            # Full tree: no descendant may write after we give up. A trusted local apply without
+            # validation commands runs only tg's own steps, like native `tg run --apply`.
+            require_full_tree=not trusted_local_apply
+            and (write_authorization is not None or "--apply" in command or "--index" in command),
             decode_output=False,
         )
-    except subprocess.TimeoutExpired as exc:
-        raise OSError("MCP rewrite subprocess exceeded its deadline") from exc
+    except (subprocess.TimeoutExpired, RuntimeError) as exc:  # both mean the child had started
+        raise ChildProcessError("MCP rewrite subprocess exceeded its deadline or cleanup") from exc
     stderr = decode_diagnostic_output(completed.stderr)
     if stdout_is_diagnostic:
         stdout = decode_diagnostic_output(completed.stdout)
@@ -643,12 +645,15 @@ def _execute_rewrite_json_command(
     command: list[str],
     write_authorization: WriteAuthorization | None = None,
     primary_authorization: dict[str, Any] | None = None,
+    *,
+    trusted_local_apply: bool = False,
 ) -> str:
     try:
         completed = _self._run_rewrite_subprocess(
             command,
             write_authorization=write_authorization,
             primary_authorization=primary_authorization,
+            trusted_local_apply=trusted_local_apply,
         )
     except FileNotFoundError as exc:
         _log_tool_exception("rewrite_subprocess", exc)
@@ -657,8 +662,11 @@ def _execute_rewrite_json_command(
         )
     except OSError as exc:
         _log_tool_exception("rewrite_subprocess", exc)
+        hint = ""
+        if isinstance(exc, ChildProcessError) and "--apply" in command:
+            hint = "; failed files may already have been modified; check them before retrying"
         return _rewrite_error(
-            f"Failed to execute rewrite command: {_safe_exception_class_name(exc)}",
+            f"Failed to execute rewrite command: {_safe_exception_class_name(exc)}{hint}",
             code="execution_failed",
             retryable=True,
         )
@@ -1003,6 +1011,7 @@ def execute_rewrite_apply_json(
     expected_match_count: int | None = None,
     allow_validation_commands: bool = False,
     primary_authorization: dict[str, Any] | None = None,
+    trusted_local_cli: bool = False,
 ) -> tuple[str, int]:
     from tensor_grep.cli.apply_policy import (
         PolicyCommandsNotAllowedError,
@@ -1289,6 +1298,9 @@ def execute_rewrite_apply_json(
             mode="apply",
         )
     else:
+        # A policy's commands run in this process after the apply, never in the native child.
+        native_lint_cmd = None if loaded_policy is not None else lint_cmd
+        native_test_cmd = None if loaded_policy is not None else test_cmd
         command = _build_rewrite_command(
             pattern=pattern,
             replacement=replacement,
@@ -1299,14 +1311,20 @@ def execute_rewrite_apply_json(
             checkpoint=checkpoint,
             audit_manifest=audit_manifest,
             audit_signing_key=audit_signing_key,
-            lint_cmd=None if loaded_policy is not None else lint_cmd,
-            test_cmd=None if loaded_policy is not None else test_cmd,
+            lint_cmd=native_lint_cmd,
+            test_cmd=native_test_cmd,
             native_binary=native_tg,
         )
         rewrite_json = _execute_rewrite_json_command(
             command,
             write_authorization=manifest_auth,
             primary_authorization=primary_authorization,
+            trusted_local_apply=(
+                trusted_local_cli
+                and primary_authorization is None
+                and native_lint_cmd is None
+                and native_test_cmd is None
+            ),
         )
     rewrite_payload = json.loads(rewrite_json)
     if checkpoint_payload is not None:
