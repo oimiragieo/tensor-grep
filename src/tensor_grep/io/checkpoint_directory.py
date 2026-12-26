@@ -190,8 +190,10 @@ class CheckpointDirectoryOwner:
                 value = "\\\\" + value[8:]
             elif folded.startswith("\\\\?\\"):
                 value = value[4:]
-        # Both spellings of a macOS system path are one key.
-        return os.path.normcase(os.path.normpath(expand_system_link(Path(value))))
+        if sys.platform == "darwin":
+            # Both spellings of a macOS system path are one key.
+            value = str(expand_system_link(Path(value)))
+        return os.path.normcase(os.path.normpath(value))
 
     @staticmethod
     def _posix_flags() -> int:
