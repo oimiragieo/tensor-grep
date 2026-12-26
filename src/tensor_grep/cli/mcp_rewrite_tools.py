@@ -9,6 +9,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from tensor_grep.cli._index_lock import WriteAuthorization, file_identity
+from tensor_grep.cli.apply_rollback import (
+    checkpoint_ids,
+    python_checkpoint_supported,
+    roll_back_failed_apply,
+)
 from tensor_grep.cli.mcp_arg_validation import unsupported_ast_language_message
 from tensor_grep.cli.mcp_artifact_guard import (
     _authorize_artifact_write_path as _authorize_artifact_write_path,
@@ -1318,20 +1323,31 @@ def execute_rewrite_apply_json(
                 ),
                 1,
             )
-        if checkpoint:
-            try:
-                from tensor_grep.cli.checkpoint_store import create_checkpoint
+    # The native binary cannot create a checkpoint off Windows: Python does, for a policy too.
+    # A rollback policy also needs the checkpoint's id when the apply fails; an audit manifest
+    # records only a checkpoint that native tg made.
+    rolls_back = loaded_policy is not None and loaded_policy.on_failure == "rollback"
+    python_checkpoint = checkpoint and (
+        native_tg is None
+        or (loaded_policy is not None and sys.platform != "win32")
+        or (rolls_back and audit_manifest is None and python_checkpoint_supported())
+    )
+    earlier_checkpoints = checkpoint_ids(path) if rolls_back and not python_checkpoint else set()
+    if python_checkpoint:
+        try:
+            from tensor_grep.cli.checkpoint_store import create_checkpoint
 
-                checkpoint_payload = create_checkpoint(path).__dict__
-            except Exception as exc:
-                _log_tool_exception("create_checkpoint", exc)
-                return (
-                    _rewrite_error(
-                        f"Failed to create checkpoint: {_safe_exception_class_name(exc)}",
-                        code="checkpoint",
-                    ),
-                    1,
-                )
+            checkpoint_payload = create_checkpoint(path).__dict__
+        except Exception as exc:
+            _log_tool_exception("create_checkpoint", exc)
+            return (
+                _rewrite_error(
+                    f"Failed to create checkpoint: {_safe_exception_class_name(exc)}",
+                    code="checkpoint",
+                ),
+                1,
+            )
+    if native_tg is None:
         rewrite_json = _self._execute_embedded_rewrite_json(
             pattern=pattern,
             replacement=replacement,
@@ -1350,7 +1366,7 @@ def execute_rewrite_apply_json(
             path=path,
             mode="apply",
             verify=verify,
-            checkpoint=checkpoint,
+            checkpoint=checkpoint and not python_checkpoint,
             audit_manifest=audit_manifest,
             audit_signing_key=audit_signing_key,
             lint_cmd=native_lint_cmd,
@@ -1373,6 +1389,8 @@ def execute_rewrite_apply_json(
     if checkpoint_payload is not None:
         rewrite_payload["checkpoint"] = checkpoint_payload
     if rewrite_payload.get("error"):
+        if rolls_back:
+            roll_back_failed_apply(rewrite_payload, checkpoint_payload, path, earlier_checkpoints)
         return json.dumps(rewrite_payload, indent=2), 1
     # M12: normalize applied_edits and checkpoint timestamp/id before returning.
     rewrite_payload = _normalize_apply_result_payload(rewrite_payload)

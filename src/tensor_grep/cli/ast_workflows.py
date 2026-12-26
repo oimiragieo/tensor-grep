@@ -358,6 +358,27 @@ def run_command(
     if interactive and rewrite is None:
         print("--interactive requires --rewrite.", file=sys.stderr)
         return 1
+    # The native manifest cannot name a checkpoint that Python creates, and a reader would take
+    # its empty field to mean that none was made.
+    if checkpoint and audit_manifest and policy is not None and sys.platform != "win32":
+        print(
+            "--audit-manifest cannot record a --checkpoint under --policy on Linux/macOS; "
+            "leave one of the two out",
+            file=sys.stderr,
+        )
+        return 2
+    # A policy apply creates its checkpoint in Python, which works everywhere.
+    if checkpoint and policy is None and sys.platform != "win32":
+        from tensor_grep.cli.bootstrap_search_guards import resolve_native_or_exit
+
+        # Native tg cannot create one here; without it, Python creates the checkpoint itself.
+        if resolve_native_or_exit():
+            print(
+                "--checkpoint is not available on Linux/macOS; run `tg checkpoint create` first, "
+                "then repeat without --checkpoint",
+                file=sys.stderr,
+            )
+            return 2
     if interactive and policy is None and (lint_cmd or test_cmd) and sys.platform != "win32":
         print(
             "--interactive with --lint-cmd/--test-cmd is unavailable on POSIX (no whole-process-"
