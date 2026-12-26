@@ -1173,7 +1173,7 @@ def execute_rewrite_apply_json(
             return _rewrite_error("Policy file not found.", code="not_found"), 1
         except PathConfinementError:
             return _rewrite_error(
-                "policy must be a regular file inside the searched path, and the searched path "
+                "policy must stay within the searched path as a regular file, and the searched path "
                 "inside the current directory or TG_MCP_ROOT (refused)",
                 code="invalid_input",
             ), 1

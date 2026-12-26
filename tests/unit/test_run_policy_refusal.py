@@ -78,7 +78,7 @@ def test_a_refused_policy_names_both_requirements(tmp_path: Path, where: str) ->
     message = str(_apply(cwd, policy, target)["message"])
 
     assert message == (
-        "policy must be a regular file inside the searched path, and the searched path inside "
+        "policy must stay within the searched path as a regular file, and the searched path inside "
         "the current directory or TG_MCP_ROOT (refused)"
     )
     assert (repo / "a.py").read_text(encoding="utf-8") == "foo(1)\n"
