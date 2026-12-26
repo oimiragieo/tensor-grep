@@ -86,6 +86,7 @@ from tensor_grep.io.scan_limits import (
     BROAD_WORKSPACE_PROJECT_CHILD_THRESHOLD,
     BROAD_WORKSPACE_PROJECT_MARKERS,
 )
+from tensor_grep.io.trusted_paths import printable
 
 _DEFAULT_AGENT_REPO_SCAN_LIMIT = 2000
 _DEFAULT_BLAST_RADIUS_JSON_MAX_CALLERS = 25
@@ -217,6 +218,8 @@ def session_daemon_start(
     )
     if payload.get("response_cache_scope"):
         typer.echo(f"response_cache_scope={payload['response_cache_scope']}")
+    if payload.get("warning"):
+        typer.echo(f"warning: {printable(str(payload['warning']))}", err=True)
 
 
 def session_daemon_status(

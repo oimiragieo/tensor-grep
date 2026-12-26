@@ -59,7 +59,7 @@ _DECLARED_SCAN_LIMIT_KEYS = {
 # The version in force when the key set above was last reviewed. This is not a "bump me every
 # release" pin -- it moves when the response contract changes, which is exactly when a reviewer
 # should be looking.
-_CONTRACT_AT_LAST_WIRE_REVIEW = "1.42.0"
+_CONTRACT_AT_LAST_WIRE_REVIEW = "1.44.0"
 
 
 @pytest.fixture
@@ -216,7 +216,9 @@ def test_CheckpointMeta_ListFailure_ReturnsSanitizedJSONAndLogsDetail(
     raw = mcp_server.tg_checkpoint(action="list", path=str(project))
     captured = capsys.readouterr()
 
-    assert raw == "tg_checkpoint failed: internal error (RuntimeError). See server logs for detail."
+    assert json.loads(raw)["error"]["message"] == (
+        "tg_checkpoint failed due to an internal error (RuntimeError)."
+    )
     assert secret_detail not in raw
     assert secret_detail in captured.err
     assert not (project / ".tensor-grep").exists()
@@ -302,7 +304,7 @@ def test_CheckpointMeta_MissingDispatch_ReturnsSanitizedFailure(
 
     response = mcp_server.tg_checkpoint(action="list", path=str(project))
 
-    assert response == (
-        "tg_checkpoint failed: internal error (AttributeError). See server logs for detail."
+    assert json.loads(response)["error"]["message"] == (
+        "tg_checkpoint failed due to an internal error (AttributeError)."
     )
     assert not (project / ".tensor-grep").exists()

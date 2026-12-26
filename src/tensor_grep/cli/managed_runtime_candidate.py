@@ -279,14 +279,6 @@ def _managed_cuda_profile(executable: str) -> str | None:
     return lines[-1] if lines else None
 
 
-def _managed_torch_auxiliaries() -> tuple[str, ...]:
-    from importlib.util import find_spec
-
-    return tuple(
-        module for module in ("torchvision", "torchaudio") if find_spec(module) is not None
-    )
-
-
 def _verify_managed_candidate_python(
     candidate_python: Path,
     expected_version: str,

@@ -1021,7 +1021,7 @@ def test_contract_stamp_ratchet_census_is_independent_of_ambient_ast_engine_stat
         def __new__(cls, config: object = None, **kwargs: object) -> object:
             if getattr(config, "ast", False):
                 raise ConfigurationError("no AST backend is available (simulated CI env)")
-            return real_pipeline(config, **kwargs)  # type: ignore[call-arg]
+            return real_pipeline(config=config, **kwargs)  # type: ignore[call-arg, arg-type]
 
     def _no_ast_engine_scan(*args: object, **kwargs: object) -> dict[str, object]:
         raise ConfigurationError("no AST backend is available (simulated CI env)")

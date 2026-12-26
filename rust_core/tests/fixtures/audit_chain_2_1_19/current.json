@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "kind": "rewrite-audit-manifest",
+  "created_at": "2026-12-23T21:34:28Z",
+  "lang": "python",
+  "path": "a.py",
+  "plan_total_edits": 1,
+  "applied_edit_ids": [
+    "e0000:a.py:0-18"
+  ],
+  "previous_manifest_sha256": "f11cb5cb9585056abd937c8a4dde1683ca01a15e905a7395a5c57b288f8ad8bb",
+  "checkpoint": null,
+  "validation": null,
+  "files": [
+    {
+      "path": "a.py",
+      "edit_ids": [
+        "e0000:a.py:0-18"
+      ],
+      "before_sha256": "4ee38a60e22bfd81d1e7c2ad1c5b401a87b8137a3e58ae351b13af80f1fb4015",
+      "after_sha256": "7992db941dcc78ceaca120cf475ecfb8fe3f1ae91777530b75824fdbd3a12e6d"
+    }
+  ],
+  "manifest_sha256": "88917542025bbb86c32ddbb61ae6b7b601257e894fab651ddad7882975371648",
+  "signature": null
+}

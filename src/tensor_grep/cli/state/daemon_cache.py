@@ -6,6 +6,7 @@ from typing import Any, cast
 
 from tensor_grep.cli import session_daemon
 from tensor_grep.cli import session_daemon_implicit as _implicit_sessions
+from tensor_grep.cli.state.session_serve import _ignore_globs
 
 
 def _path_cache_key(path: str) -> str:
@@ -134,7 +135,7 @@ def _orient_response_cache_key(
         "orient",
         session_daemon._request_cache_value(request, "max_tokens", 3000),
         session_daemon._request_cache_value(request, "max_central_files", 10),
-        str(tuple(request.get("ignore") or ())),
+        str(_ignore_globs(request.get("ignore"))),
         session_daemon._request_cache_value(request, "auto_deweight", True),
     )
 
@@ -163,7 +164,7 @@ def _agent_response_cache_key(
         session_daemon._request_cache_value(request, "max_tokens", 1200),
         session_daemon._request_cache_value(request, "model"),
         session_daemon._request_cache_value(request, "provider", "native"),
-        str(tuple(request.get("ignore") or ())),
+        str(_ignore_globs(request.get("ignore"))),
         session_daemon._request_cache_value(
             request,
             "max_repo_files",

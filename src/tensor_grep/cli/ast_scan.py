@@ -500,6 +500,12 @@ def _apply_ruleset_baseline(
     write_suppressions_path: str | None = None,
     suppression_justification: str | None = None,
 ) -> None:
+    # Checked before any write. Clients print "no value" as "null" (mcp>=2.4), "None" or "undefined".
+    text = suppression_justification
+    justification = text.strip() if isinstance(text, str) else ""
+    refused = justification.casefold() in ("", "null", "none", "undefined")
+    if refused and write_suppressions_path is not None:
+        raise ValueError("--write-suppressions requires a non-empty --justification value.")
     findings = cast(list[dict[str, object]], payload["findings"])
     matched_fingerprints = sorted({
         cast(str, finding["fingerprint"])
@@ -666,8 +672,6 @@ def _apply_ruleset_baseline(
             suppressions_summary["inline_suppressed_occurrences"] = inline_suppressed_occurrences
         payload["suppressions"] = suppressions_summary
     if write_suppressions_path is not None:
-        if not isinstance(suppression_justification, str) or not suppression_justification.strip():
-            raise ValueError("--write-suppressions requires a non-empty --justification value.")
         write_path = Path(write_suppressions_path).expanduser()
         suppressions_payload = {
             "version": _self._json_output_version(),
@@ -678,7 +682,7 @@ def _apply_ruleset_baseline(
             "entries": [
                 {
                     "fingerprint": fingerprint,
-                    "justification": suppression_justification.strip(),
+                    "justification": justification,
                     "created_at": _ruleset_suppression_timestamp(),
                 }
                 for fingerprint in matched_fingerprints

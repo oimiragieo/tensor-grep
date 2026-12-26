@@ -35,6 +35,7 @@ fn main() -> anyhow::Result<()> {
 }
 
 fn main_inner() -> anyhow::Result<()> {
+    tensor_grep_rs::rg_passthrough::reuse_rg_lookup_in_this_process();
     let (raw_args, _managed_runtime) = main_env::collect_main_args()?;
     if let Some(args) = scan_routing::scan_args_with_separator(&raw_args) {
         return handle_python_passthrough("scan", args);
@@ -87,7 +88,7 @@ fn main_inner() -> anyhow::Result<()> {
     if is_top_level_pcre2_version_invocation(&raw_args)
         || is_search_pcre2_version_invocation(&raw_args)
     {
-        require_ripgrep_or_exit(ripgrep_is_available(), "--pcre2-version");
+        require_ripgrep_or_exit(ripgrep_is_available(&[]), "--pcre2-version");
         let exit_code = execute_ripgrep_pcre2_version()?;
         if exit_code != 0 {
             std::process::exit(exit_code.max(1));
@@ -95,7 +96,7 @@ fn main_inner() -> anyhow::Result<()> {
         return Ok(());
     }
     if is_top_level_type_list_invocation(&raw_args) || is_search_type_list_invocation(&raw_args) {
-        require_ripgrep_or_exit(ripgrep_is_available(), "--type-list");
+        require_ripgrep_or_exit(ripgrep_is_available(&[]), "--type-list");
         let exit_code = execute_ripgrep_type_list()?;
         if exit_code != 0 {
             std::process::exit(exit_code.max(1));

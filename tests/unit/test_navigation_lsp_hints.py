@@ -60,7 +60,7 @@ def test_missing_external_sdk_hint_zero_subprocess(
     _forbid_subprocesses(monkeypatch)
     monkeypatch.setattr(lsp_hints.sys, "platform", "linux")
     monkeypatch.setattr(lsp_hints, "resolved_provider_command", lambda *_a, **_kw: None)
-    monkeypatch.setattr(lsp_hints.shutil, "which", lambda *_a, **_kw: None)
+    monkeypatch.setenv("PATH", "")
     hint = lsp_hints.build_missing_lsp_hint([lang])
     assert hint is not None
     assert lang in hint
@@ -204,18 +204,18 @@ def test_real_resolver_all_13_languages_spawns_zero_subprocesses(
 
 
 def test_macos_swift_with_xcrun_is_indeterminate_not_false_positive(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     _forbid_subprocesses(monkeypatch)
+    xcrun = tmp_path / "bin" / "xcrun"  # the name looked up once the platform reads darwin
+    xcrun.parent.mkdir()
+    xcrun.write_bytes(b"not a program")
+    xcrun.chmod(0o755)
+    monkeypatch.setenv("PATH", str(xcrun.parent))
     monkeypatch.setattr(lsp_hints.sys, "platform", "darwin")
-    monkeypatch.setattr(
-        lsp_hints.shutil,
-        "which",
-        lambda name, *_args, **_kwargs: "/usr/bin/xcrun" if name == "xcrun" else None,
-    )
-    monkeypatch.setattr(Path, "is_file", lambda _self: False)
+    monkeypatch.setattr(lsp_hints, "_DARWIN_SWIFT_PATHS", ())
 
-    resolved = lsp_hints.resolve_lsp_command("swift")
+    resolved = lsp_hints.resolve_lsp_command("swift", workspace_root=tmp_path / "repo")
     assert resolved["available"] is False
     assert resolved.get("indeterminate") is True
     assert lsp_hints.build_missing_lsp_hint(["swift"]) is None

@@ -119,7 +119,7 @@ def test_windows_resolver_ignores_cwd_but_accepts_trusted_path(
     trusted = tmp_path / "trusted"
     cwd.mkdir()
     trusted.mkdir()
-    name = "rg.exe" if resolver == "rg" else "ast-grep.cmd"
+    name = "rg.exe" if resolver == "rg" else "ast-grep.exe"
     (cwd / name).write_bytes(b"untrusted")
     (trusted / name).write_bytes(b"trusted")
     monkeypatch.chdir(cwd)

@@ -4,11 +4,7 @@ from pathlib import Path
 
 from tensor_grep.cli import prepare_service
 from tensor_grep.cli.incremental_graph_sync import GRAPH_SYNC_REL_PATH
-from tensor_grep.cli.symbol_graph_index import (
-    GRAPH_CACHE_REL_PATH,
-    SymbolGraphIndex,
-    sync_incremental_ego_subgraph_from_paths,
-)
+from tensor_grep.cli.symbol_graph_index import sync_incremental_ego_subgraph_from_paths
 from tensor_grep.cli.tdad_kg_ast import (
     TDAD_CACHE_REL_PATH,
     ensure_tdad_dependency_map,
@@ -59,20 +55,8 @@ def test_unified_manifest_anchors_to_project_root_from_subdirectory(tmp_path: Pa
     assert loaded["merkle_root"] == merkle_root
 
 
-def test_symbol_graph_index_and_incremental_sync_anchor_to_project_root(tmp_path: Path) -> None:
+def test_incremental_sync_anchors_to_project_root(tmp_path: Path) -> None:
     repo, src, mod_py, _ = _make_git_project(tmp_path)
-
-    with SymbolGraphIndex(merkle_root="m-sub") as idx:
-        idx.insert_edges([("src/mod.py", "compute", "src/mod.py", "helper", "call", 2, "test")])
-        saved_path = idx.save_to_cache(src)
-
-    assert saved_path == (repo / GRAPH_CACHE_REL_PATH).resolve()
-    assert saved_path.is_file()
-    assert not (src / ".tg_cache").exists()
-
-    loaded = SymbolGraphIndex.load_from_cache(src, expected_merkle_root="m-sub")
-    assert loaded is not None
-    loaded.close()
 
     subgraph = sync_incremental_ego_subgraph_from_paths(
         src,

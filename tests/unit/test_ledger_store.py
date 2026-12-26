@@ -1735,18 +1735,19 @@ def test_run_git_bytes_overflow_kills_descendant_retaining_pipes() -> None:
 
     child_code = (
         "import subprocess, sys; "
-        "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(6)']); "
+        "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
         "sys.stdout.write('A' * 512); sys.stdout.flush()"
     )
     started = time.monotonic()
     with pytest.raises(ledger_revision._UnavailableError, match="exceeded"):
         ledger_revision._run_git_bytes(
             [sys.executable, "-c", child_code],
-            timeout_seconds=5.0,
+            timeout_seconds=30.0,
             max_stdout_bytes=128,
         )
     elapsed = time.monotonic() - started
-    assert elapsed < 2.5, f"overflow cleanup exceeded deadline: {elapsed:.2f}s"
+    # A surviving descendant holds the pipes until the 30 s timeout; a slow start does not.
+    assert elapsed < 20.0, f"overflow cleanup exceeded deadline: {elapsed:.2f}s"
 
 
 # --------------------------------------------------------------------------------------

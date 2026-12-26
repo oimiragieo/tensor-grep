@@ -620,7 +620,7 @@ def _run_git_rev_parse(
     )
     if timeout is None:
         raise DiffError("deadline_exceeded")
-    cmd = ["git", "-c", "core.quotepath=false", "-c", "core.fsmonitor=false", "rev-parse", *args]
+    cmd = _dig.git_cmd("rev-parse", *args, root=root)
     try:
         return run_subprocess(
             cmd,
@@ -634,7 +634,7 @@ def _run_git_rev_parse(
     except subprocess.TimeoutExpired as exc:
         raise DiffError("git_diff_timeout") from exc
     except (OSError, ValueError, TimeoutError) as exc:
-        raise DiffError("git_diff_failed", str(exc)) from exc
+        raise DiffError("git_diff_failed", _dig.git_failure(root, exc)) from exc
 
 
 def _git_rev_parse_returncode(
@@ -674,11 +674,11 @@ def extract_diff_hunks_from_git(
         # reporting the old path as deleted and the whole new file as changed, where main reports
         # nothing. The opposite is also pinned (--find-renames below): diff.renames=false in a
         # user's config would produce exactly that delete-all + add-all for a pure rename.
-        "git",
+        *_dig.git_cmd(root=root),
+        # Keeps diff from rewriting the index, which would run a post-index-change hook.
+        # Output matches only in PATCH format: never switch this call to --name-only or --raw.
         "-c",
-        "core.quotepath=false",
-        "-c",
-        "core.fsmonitor=false",
+        "diff.autoRefreshIndex=false",
         "diff",
         "-U0",
         "--no-ext-diff",
@@ -724,7 +724,7 @@ def extract_diff_hunks_from_git(
     except subprocess.TimeoutExpired as exc:
         raise DiffError("git_diff_timeout") from exc
     except (OSError, ValueError, TimeoutError) as exc:
-        raise DiffError("git_diff_failed", str(exc)) from exc
+        raise DiffError("git_diff_failed", _dig.git_failure(root, exc)) from exc
 
     if proc.returncode != 0:
         raise DiffError("git_diff_failed", format_git_diff_error(proc.stderr, ref=ref, root=root))

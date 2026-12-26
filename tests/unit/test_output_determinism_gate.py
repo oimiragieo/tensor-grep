@@ -53,7 +53,7 @@ blind spot -- worth recording, because the same mistake is easy to repeat when e
     insertion order. That changes the order deterministically; it does not make it unstable.
 2.  The same line also builds MARKDOWN, which this gate does not read.
 3.  Un-sorting `backends` in `ast_workflows.py` -- that is the sidecar scan path. `--ruleset`
-    is in bootstrap's `_SCAN_FULL_CLI_FLAGS`, so the tested invocation routes to `main.py`
+    makes bootstrap's `_scan_requires_full_cli` true, so the tested invocation routes to `main.py`
     instead and the mutated line never executed.
 
 The rule those three share: **verify the mutation site is on the path under test AND that it

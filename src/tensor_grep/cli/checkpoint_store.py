@@ -47,6 +47,7 @@ from tensor_grep.cli.checkpoint_scope import (
 from tensor_grep.cli.checkpoint_undo_io import (
     PriorContent,
     close_published_identity,
+    drop_unchanged,
     publish_restored_file,
     publish_restored_symlink,
     read_for_rollback,
@@ -55,6 +56,7 @@ from tensor_grep.cli.checkpoint_undo_io import (
     stage_snapshot_entry,
     unlink_with_pinned_parent,
 )
+from tensor_grep.cli.diff_impact_git import git_cmd, git_env
 from tensor_grep.cli.subprocess_policy import configured_git_timeout_seconds, run_subprocess
 
 _LOGGER = logging.getLogger(__name__)
@@ -391,7 +393,8 @@ def _detect_checkpoint_scope(path: Path) -> _CheckpointScope:
     probe_root = resolved if resolved.is_dir() else resolved.parent
     try:
         completed = run_subprocess(
-            ["git", "-C", str(probe_root), "rev-parse", "--show-toplevel"],
+            git_cmd("-C", str(probe_root), "rev-parse", "--show-toplevel"),
+            env=git_env(),
             capture_output=True,
             text=False,
             check=True,
@@ -741,26 +744,24 @@ def _git_snapshot_entries(root: Path) -> tuple[dict[str, bool], list[str]]:
     `create_checkpoint`'s copy loop then calls `shutil.copy2()` on a directory and crashes
     (`IsADirectoryError` on POSIX, `PermissionError` on Windows). Skip any entry that is a
     real directory on disk -- it can never be a plain tracked file -- and report it separately
-    so the gap is DISCLOSED (never a silent under-cover), instead of raising or silently
-    dropping it with no trace.
+    so the gap is DISCLOSED (never a silent under-cover).
 
-    The directory check excludes symlinks (`is_dir() and not is_symlink()`): a tracked
-    SYMLINK whose target happens to be a directory is a normal file entry (git stores it as a
-    mode-120000 blob, not a gitlink) and was already handled correctly by the copy loop's
-    `shutil.copy2(..., follow_symlinks=False)`, which copies the link itself rather than
-    opening its target. Treating that case as a "nested repo" would silently drop a
-    legitimately tracked path instead of skipping only genuine gitlink directories.
+    The directory check excludes symlinks: a tracked SYMLINK to a directory is a normal file
+    entry (mode 120000, not a gitlink), and the copy loop's `follow_symlinks=False` copies
+    the link itself. Skipping it would silently drop a legitimately tracked path.
     """
     git_timeout = configured_git_timeout_seconds()
     tracked = run_subprocess(
-        ["git", "-C", str(root), "ls-files", "-z"],
+        git_cmd("-C", str(root), "ls-files", "-z"),
+        env=git_env(),
         capture_output=True,
         text=False,
         check=True,
         timeout_seconds=git_timeout,
     ).stdout.split(b"\x00")
     untracked = run_subprocess(
-        ["git", "-C", str(root), "ls-files", "--others", "--exclude-standard", "-z"],
+        git_cmd("-C", str(root), "ls-files", "--others", "--exclude-standard", "-z"),
+        env=git_env(),
         capture_output=True,
         text=False,
         check=True,
@@ -1181,6 +1182,7 @@ def undo_checkpoint(
     path: str = ".",
     *,
     _resolved_scope: tuple[Path, str] | None = None,
+    only_rewritten: bool = False,
 ) -> CheckpointUndoResult:
     root, mode = (
         _resolved_scope if _resolved_scope is not None else _detect_checkpoint_root(Path(path))
@@ -1262,7 +1264,6 @@ def undo_checkpoint(
     try:
         staging_root = Path(staging_dir_obj.name)
 
-        restored_files = 0
         missing: list[str] = []
         for rel_path, exists in entries.items():
             target = resolved_targets[rel_path]
@@ -1277,17 +1278,16 @@ def undo_checkpoint(
                     missing.append(rel_path)
                     continue
                 staging_pairs.append((staged, target, is_dir_symlink))
-                restored_files += 1
 
         if missing:
-            first = missing[0]
             raise CheckpointCorruptError(
                 f"Checkpoint {checkpoint_id!r} is corrupt: "
                 f"{len(missing)} snapshot file(s) are missing or unreadable "
-                f"(first: {first!r}). "
+                f"(first: {missing[0]!r}). "
                 "No working-tree files were modified.",
                 missing_files=missing,
             )
+        staging_pairs = drop_unchanged(staging_pairs) if only_rewritten else staging_pairs
 
         # --- COMMIT PHASE (mutate working tree only after all copies succeed) ---
         #
@@ -1317,7 +1317,7 @@ def undo_checkpoint(
                 root / Path(rel_path)
                 for rel_path in sorted(set(current_entries) - expected_paths, reverse=True)
             ] + [resolved_targets[rel_path] for rel_path, exists in entries.items() if not exists]
-            for remove_path in removal_targets:
+            for remove_path in [] if only_rewritten else removal_targets:
                 if os.path.lexists(remove_path):
                     # Task #297: fail CLOSED if rollback capture fails, rolling back already
                     # applied mutations so no file is permanently lost.
@@ -1493,7 +1493,7 @@ def undo_checkpoint(
         checkpoint_id=checkpoint_id,
         mode=mode,
         root=str(root),
-        restored_files=restored_files,
+        restored_files=len(staging_pairs),
         removed_paths=removed_paths,
         diverged_paths=diverged_paths,
         divergence_unchecked_paths=divergence_unchecked_paths,

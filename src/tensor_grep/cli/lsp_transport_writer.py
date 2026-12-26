@@ -17,7 +17,7 @@ import queue
 import threading
 from typing import Any
 
-from tensor_grep.cli.lsp_probe_budget import remaining_seconds
+from tensor_grep.cli.lsp_probe_budget import remaining_seconds, scoped_timeout
 
 _DEADLINE_MESSAGE = "LSP write did not complete before the deadline"
 
@@ -91,5 +91,8 @@ def bounded_stdin(client: Any, session: Any = None) -> DeadlineStream:
     writer = session.writer
     if writer is None or writer.stream is not stdin:
         writer = session.writer = DeadlineWriter(stdin)
-    timeout = remaining_seconds(client, max(float(client.request_timeout_seconds), 0.05))
-    return DeadlineStream(writer, timeout)
+    budget = scoped_timeout(max(float(client.request_timeout_seconds), 0.05))
+    left = remaining_seconds(client, budget)  # raises: no write starts past a deadline
+    # A started write gets the whole budget, not what is left of it: a server still indexing is not
+    # dead, and abandoning the write kills it. Only a probe's deadline is a hard cap.
+    return DeadlineStream(writer, left if client.deadline_monotonic is not None else budget)

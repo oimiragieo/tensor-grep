@@ -23,6 +23,7 @@ from typing import Any
 from uuid import uuid4
 
 from tensor_grep.cli._index_lock import atomic_write_bytes_anchored, index_lock
+from tensor_grep.cli.lsp_child_env import confine_child_lookups
 from tensor_grep.cli.rustup_proxy import (
     _cargo_bin_dir as _cargo_bin_dir,
 )
@@ -38,6 +39,9 @@ from tensor_grep.cli.rustup_proxy import (
 from tensor_grep.cli.rustup_proxy import (
     _rustup_proxy_has_component as _rustup_proxy_has_component,
 )
+from tensor_grep.cli.rustup_proxy import refused_rustup_toolchain, rustup_default_toolchain
+from tensor_grep.io.executable_paths import system_executable
+from tensor_grep.io.trusted_paths import printable
 
 _MANAGED_PROVIDER_HOME_ENV_VAR = "TENSOR_GREP_LSP_PROVIDER_HOME"
 _NODE_VERSION = "22.14.0"
@@ -651,7 +655,7 @@ def wrap_windows_batch_command(command: list[str]) -> list[str]:
     so CI never exercised the real launch — this is the fix for that blind spot.
     """
     if command and is_windows() and Path(command[0]).suffix.lower() in {".cmd", ".bat"}:
-        return ["cmd.exe", "/C", *command]
+        return [system_executable("cmd.exe"), "/C", *command]
     return command
 
 
@@ -1047,21 +1051,60 @@ def _accepts_kwarg(func: Any, name: str) -> bool:
     return any(p.name == name or p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
 
 
-def _find_on_path(candidates: list[str]) -> str | None:
+def _find_on_path(candidates: list[str], workspace_root: Path | None = None) -> str | None:
+    from tensor_grep.cli.apply_policy import resolve_program
+
     for candidate in candidates:
-        resolved = shutil.which(candidate)
+        resolved = resolve_program(candidate, workspace_root)[0]
         if resolved:
-            return os.path.abspath(resolved)
+            return resolved
     return None
 
 
-def _swift_command() -> list[str] | None:
-    resolved = _find_on_path(["sourcekit-lsp"])
+PROVIDER_BINARY_BY_LANGUAGE = {
+    "python": "pyright-langserver",
+    "javascript": "typescript-language-server",
+    "typescript": "typescript-language-server",
+    "go": "gopls",
+    "rust": "rust-analyzer",
+    "java": "jdtls",
+    "c": "clangd",
+    "cpp": "clangd",
+    "csharp": "csharp-ls",
+    "php": "intelephense",
+    "kotlin": "kotlin-lsp",
+    "swift": "sourcekit-lsp",
+    "lua": "lua-language-server",
+}
+
+
+def ignored_provider_notices(language: str, workspace_root: Path | None = None) -> list[str]:
+    """What was passed over while looking for the server, and why."""
+    from tensor_grep.cli.apply_policy import resolve_program
+
+    name = PROVIDER_BINARY_BY_LANGUAGE[language]
+    cargo_bin = os.path.abspath(_cargo_bin_dir()) if name == "rust-analyzer" else None
+    notice = resolve_program(name, workspace_root, extra_directory=cargo_bin)[1]
+    notices = [notice] if notice else []
+    if name == "rust-analyzer" and (refused := refused_rustup_toolchain(workspace_root)):
+        file, why = printable(str(refused[0])), printable(refused[1])
+        notices.append(f"ignored the toolchain named by {file}: {why}")
+    return notices
+
+
+def binary_not_found_message(language: str, workspace_root: Path | None = None) -> str:
+    """The "not found" error text, naming anything passed over."""
+    notices = ignored_provider_notices(language, workspace_root)
+    return "; ".join([f"{PROVIDER_BINARY_BY_LANGUAGE[language]} binary not found", *notices])
+
+
+def _swift_command(workspace_root: Path | None = None) -> list[str] | None:
+    resolved = _find_on_path(["sourcekit-lsp"], workspace_root)
     if resolved:
         return [resolved]
     if sys_platform() != "darwin":
         return None
-    xcrun = shutil.which("xcrun")
+    xcrun = _find_on_path(["xcrun"], workspace_root)
     if not xcrun:
         return None
     try:
@@ -1109,27 +1152,27 @@ def managed_provider_command(
 def path_provider_command(language: str, *, workspace_root: Path | None = None) -> list[str] | None:
     normalized = canonical_language(language)
     if normalized == "python":
-        resolved = _find_on_path(["pyright-langserver"])
+        resolved = _find_on_path(["pyright-langserver"], workspace_root)
     elif normalized in {"javascript", "typescript"}:
-        resolved = _find_on_path(["typescript-language-server"])
+        resolved = _find_on_path(["typescript-language-server"], workspace_root)
     elif normalized == "go":
-        resolved = _find_on_path(["gopls"])
+        resolved = _find_on_path(["gopls"], workspace_root)
     elif normalized == "rust":
         resolved = _resolve_rust_path_binary(workspace_root=workspace_root)
     elif normalized == "java":
-        resolved = _find_on_path(["jdtls"])
+        resolved = _find_on_path(["jdtls"], workspace_root)
     elif normalized in {"c", "cpp"}:
-        resolved = _find_on_path(["clangd"])
+        resolved = _find_on_path(["clangd"], workspace_root)
     elif normalized == "csharp":
-        resolved = _find_on_path(["csharp-ls"])
+        resolved = _find_on_path(["csharp-ls"], workspace_root)
     elif normalized == "php":
-        resolved = _find_on_path(["intelephense"])
+        resolved = _find_on_path(["intelephense"], workspace_root)
     elif normalized == "kotlin":
-        resolved = _find_on_path(["kotlin-lsp"])
+        resolved = _find_on_path(["kotlin-lsp"], workspace_root)
     elif normalized == "swift":
-        return _swift_command()
+        return _swift_command(workspace_root)
     elif normalized == "lua":
-        resolved = _find_on_path(["lua-language-server", "lua-language-server.exe"])
+        resolved = _find_on_path(["lua-language-server", "lua-language-server.exe"], workspace_root)
     else:
         return None
     if not resolved:
@@ -1157,8 +1200,14 @@ def managed_provider_env(
     *,
     base_env: dict[str, str] | None = None,
     managed_root: Path | None = None,
+    workspace_root: Path | None = None,
 ) -> dict[str, str]:
+    """The environment for a language server, managed or found on PATH."""
     env = dict(os.environ if base_env is None else base_env)
+    confine_child_lookups(env, workspace_root)
+    if refused_rustup_toolchain(workspace_root) is not None:
+        # A server that runs cargo or rustc would reach the same toolchain file.
+        env["RUSTUP_TOOLCHAIN"] = rustup_default_toolchain()
     root = managed_provider_root(managed_root)
     if _command_source(command, root) != "managed":
         return env

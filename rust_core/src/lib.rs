@@ -94,6 +94,7 @@ pub mod safe_write;
 pub mod search_error;
 mod search_file_open;
 pub mod structural_index;
+pub mod trusted_program;
 pub mod win_job;
 
 use crate::backend_ast::AstBackend;

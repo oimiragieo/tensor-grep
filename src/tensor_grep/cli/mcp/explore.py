@@ -360,7 +360,7 @@ def tg_devices(json_output: bool = True) -> str:
             return _self._inject_mcp_contract_fields(
                 json.dumps({"error": _sanitized_tool_error("tg_devices", exc)}, indent=2)
             )
-        return _sanitized_tool_error_text("tg_devices", exc)
+        return _sanitized_tool_error_text("tg_devices", exc, structured=json_output)
 
 
 @_register_tool  # type: ignore
@@ -441,4 +441,4 @@ def tg_explore(
             return json.dumps(payload, indent=2)
     except Exception as exc:
         _log_tool_exception("tg_explore", exc)
-        return _sanitized_tool_error_text("tg_explore", exc)
+        return _sanitized_tool_error_text("tg_explore", exc, structured=json_output)

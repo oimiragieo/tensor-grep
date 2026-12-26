@@ -138,7 +138,9 @@ def test_dogfood_release_docs_worktree_status_reports_dirty_docs(
     assert status["dirty_paths"] == ["README.md", "docs/CONTRACTS.md"]
     assert status["read_only"] is True
     assert calls
-    assert calls[0][:4] == ["git", "-C", str(tmp_path.resolve()), "status"]
+    assert Path(calls[0][0]).is_absolute() and Path(calls[0][0]).stem.lower() == "git"
+    assert calls[0][1:3] == ["-C", str(tmp_path.resolve())]
+    assert calls[0][3:7] == ["-c", "core.fsmonitor=false", "--no-optional-locks", "status"]
 
 
 def test_dogfood_command_returns_failure_when_readiness_fails(tmp_path: Path) -> None:

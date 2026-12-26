@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import inspect
-import shutil
 import sys
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
 from tensor_grep.cli.lsp_provider_setup import (
+    _find_on_path,
     canonical_language,
     fallback_mode_label,
+    ignored_provider_notices,
     inspect_provider_command,
     resolved_provider_command,
     supported_lsp_languages,
@@ -78,13 +79,13 @@ def resolve_lsp_command(
     try:
         if normalized == "swift":
             # Avoid lsp_provider_setup._swift_command()'s darwin `xcrun` subprocess probe.
-            found = shutil.which("sourcekit-lsp")
+            found = _find_on_path(["sourcekit-lsp"], workspace_root)
             if not found and sys.platform == "darwin":
                 for candidate in _DARWIN_SWIFT_PATHS:
                     if Path(candidate).is_file():
                         found = candidate
                         break
-            if not found and sys.platform == "darwin" and shutil.which("xcrun"):
+            if not found and sys.platform == "darwin" and _find_on_path(["xcrun"], workspace_root):
                 return {
                     "language": normalized,
                     "available": False,
@@ -198,6 +199,23 @@ def build_missing_lsp_hint(
     if not missing:
         return None
 
+    hint = _missing_hint_text(missing, missing_details, resolution_gaps)
+    try:
+        notices = [n for lang in missing for n in ignored_provider_notices(lang, workspace_root)]
+    except (OSError, RuntimeError, ValueError):
+        notices = []
+    if not notices:
+        return hint
+    # Something was found and passed over, so "not installed" would be wrong.
+    hint = hint.replace("LSP not installed", "LSP not available", 1)
+    return f"{hint} Note: {'; '.join(dict.fromkeys(notices))}."
+
+
+def _missing_hint_text(
+    missing: list[str],
+    missing_details: dict[str, dict[str, Any]],
+    resolution_gaps: Iterable[dict[str, Any]] | None,
+) -> str:
     fallback_label = fallback_mode_label(missing, resolution_gaps=resolution_gaps)
     rust_broken_proxy = (
         missing_details.get("rust", {}).get("command_source") == "rustup_proxy_missing_component"

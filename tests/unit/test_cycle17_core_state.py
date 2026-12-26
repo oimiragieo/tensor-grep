@@ -114,7 +114,7 @@ def test_write_daemon_metadata_windows_unlinks_temp_on_replace_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     path = tmp_path / "sessions" / "daemon.json"
-    monkeypatch.setattr(session_daemon, "_restrict_windows_file_to_current_user", lambda _p: None)
+    monkeypatch.setattr(session_daemon, "_create_private_file", lambda _p: (None, None))
     monkeypatch.setattr(
         session_daemon,
         "replace_with_retry",
@@ -142,7 +142,7 @@ def test_write_daemon_metadata_windows_publishes_on_success(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     path = tmp_path / "sessions" / "daemon.json"
-    monkeypatch.setattr(session_daemon, "_restrict_windows_file_to_current_user", lambda _p: None)
+    monkeypatch.setattr(session_daemon, "_create_private_file", lambda _p: (None, None))
     session_daemon._write_daemon_metadata_windows(path, {"token": "super-secret"})
     assert json.loads(path.read_text(encoding="utf-8")) == {"token": "super-secret"}
     assert list(path.parent.glob("*.tmp")) == []

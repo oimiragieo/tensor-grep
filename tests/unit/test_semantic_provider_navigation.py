@@ -7,6 +7,7 @@ import pytest
 from typer.testing import CliRunner
 
 from tensor_grep.cli import repo_map
+from tensor_grep.cli.lsp_probe_budget import scoped_timeout
 from tensor_grep.cli.main import app
 
 
@@ -542,8 +543,8 @@ def test_external_lsp_workspace_symbol_queries_are_operation_budgeted(
 
         def request(self, method: str, params: dict[str, object]) -> list[dict[str, object]]:
             query_timeouts.append((
-                self.request_timeout_seconds,
-                self.initialize_timeout_seconds,
+                scoped_timeout(self.request_timeout_seconds),
+                scoped_timeout(self.initialize_timeout_seconds),
             ))
             return []
 
@@ -593,8 +594,8 @@ def test_external_lsp_workspace_symbol_default_budget_is_agent_loop_sized(
             _ = method
             _ = params
             query_timeouts.append((
-                self.request_timeout_seconds,
-                self.initialize_timeout_seconds,
+                scoped_timeout(self.request_timeout_seconds),
+                scoped_timeout(self.initialize_timeout_seconds),
             ))
             return []
 

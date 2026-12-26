@@ -75,8 +75,8 @@ def _agent_capsule_error(
     payload["query"] = query
     payload["path"] = str(Path(path).expanduser())
     payload["error"] = {"code": code, "message": message}
-    if retryable:
-        payload["error"]["retryable"] = True
+    if retryable or code == "internal_error":
+        payload["error"]["retryable"] = retryable
     return json.dumps(payload, indent=2)
 
 

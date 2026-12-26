@@ -311,7 +311,7 @@ pub struct PlainTextNativeRequest {
 ///
 ///    KNOWN GAP, deliberately a sentence rather than a clause: this models rg's CONFIG env but not
 ///    WHICH rg BINARY would have run. `resolve_ripgrep_binary` honors `TG_RG_PATH` (a documented
-///    product env var), legacy `TG_RG_BINARY`, and a bundled `ripgrep-14.1.0`, so a user who
+///    product env var), legacy `TG_RG_BINARY`, and an `rg` beside `tg`, so a user who
 ///    pinned a wrapped or patched rg silently stops getting it on this route. Not made a clause
 ///    for two reasons: rg's plain-text rendering is stable across versions, so the blast radius is
 ///    low; and `tests/helpers/rg_parity._command_env` SETS `TG_RG_PATH` on every parity run, so

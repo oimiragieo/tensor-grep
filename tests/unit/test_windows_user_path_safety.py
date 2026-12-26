@@ -127,3 +127,11 @@ def test_type_comes_from_one_read_never_a_second(monkeypatch, tmp_path):
     sets = _fake_winreg(monkeypatch, query=[(r"C:\Foo;C:\Bar", 2)])
     wl._ensure_windows_managed_native_first_on_path(_managed(monkeypatch, tmp_path))
     assert len(sets) == 1 and sets[0][1] == 2
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="winreg exists only on Windows")
+def test_the_suite_refuses_a_real_user_path_write():
+    import winreg
+
+    with pytest.raises(AssertionError, match="real User PATH"):
+        winreg.SetValueEx(None, "Path", 0, winreg.REG_SZ, "x")

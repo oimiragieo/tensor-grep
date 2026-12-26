@@ -10,6 +10,50 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from tensor_grep.cli.checkpoint_store import undo_checkpoint
+from tensor_grep.cli.rustup_proxy import _which_in_dir
+from tensor_grep.io.executable_paths import batch_argument_refusal
+from tensor_grep.io.trusted_paths import (
+    _abspath_beneath_or_equal as _abspath_beneath_or_equal,
+)
+from tensor_grep.io.trusted_paths import (
+    _canonicalize_exec_parent as _canonicalize_exec_parent,
+)
+from tensor_grep.io.trusted_paths import (
+    _distrusted_directories as _distrusted_directories,
+)
+from tensor_grep.io.trusted_paths import (
+    _is_device_path as _is_device_path,
+)
+from tensor_grep.io.trusted_paths import (
+    _is_network_path as _is_network_path,
+)
+from tensor_grep.io.trusted_paths import (
+    _realpath as _realpath,
+)
+from tensor_grep.io.trusted_paths import (
+    _same_directory as _same_directory,
+)
+from tensor_grep.io.trusted_paths import (
+    _spellings as _spellings,
+)
+from tensor_grep.io.trusted_paths import (
+    _strip_extended_length_prefix as _strip_extended_length_prefix,
+)
+from tensor_grep.io.trusted_paths import (
+    _system_root as _system_root,
+)
+from tensor_grep.io.trusted_paths import (
+    _unconfinable_reason as _unconfinable_reason,
+)
+from tensor_grep.io.trusted_paths import (
+    _worktree_root as _worktree_root,
+)
+from tensor_grep.io.trusted_paths import (
+    printable,
+)
+from tensor_grep.io.trusted_paths import (
+    shadow_executable_refusal as shadow_executable_refusal,
+)
 
 
 @dataclass(frozen=True)
@@ -61,6 +105,7 @@ CommandRunner = Callable[[str, str, Path, int], dict[str, object]]
 ScanRunner = Callable[[RulesetScanPolicy, Path, Path], dict[str, object]]
 
 _FAILURE_ACTIONS = {"rollback", "warn", "fail"}
+_getcwd = os.getcwd  # seam: tests stand in for a deleted current directory
 
 
 def _policy_validation_error(*details: dict[str, str]) -> PolicyValidationError:
@@ -426,101 +471,6 @@ def _path_is_under(path: Path, root: Path) -> bool:
         return False
 
 
-def _strip_extended_length_prefix(path_str: str) -> str:
-    r"""Strip a Windows ``\\?\`` / ``\\?\UNC\`` extended-length prefix for a STRING
-    comparison (#126).
-
-    The prefix opts a path OUT of Windows' normal path processing (component
-    normalization, 8.3 lookup, ``MAX_PATH`` checks) and is preserved verbatim by both
-    ``os.path.abspath`` and ``Path.resolve()`` -- verified empirically on this box:
-    neither adds nor removes it. An untrusted policy's ``lint_cmd``/``test_cmd`` can
-    spell its ``argv[0]`` with this prefix explicitly; since ``shutil.which()`` returns
-    an already-path-shaped ``argv[0]`` unchanged (a path containing a separator skips
-    the PATH search and is returned as-is after an access check), the prefix survives
-    all the way to the confinement comparison in ``_abspath_beneath_or_equal``. Left
-    unstripped, a prefixed spelling of a location and an unprefixed spelling of the
-    identical location never string-match, so the beneath-or-equal check silently
-    returns False (not beneath) for a path that IS beneath -- fail OPEN. Stripping it
-    here, ahead of ``normcase``/``normpath``, closes that gap for both operands
-    uniformly. A no-op on POSIX and on any path that never had the prefix.
-    """
-    if path_str.startswith("\\\\?\\UNC\\"):
-        return "\\\\" + path_str[len("\\\\?\\UNC\\") :]
-    if path_str.startswith("\\\\?\\"):
-        return path_str[len("\\\\?\\") :]
-    return path_str
-
-
-def _abspath_beneath_or_equal(path: Path, root: Path) -> bool:
-    r"""True if ``path`` is ``root`` itself or nested anywhere beneath it (any depth).
-
-    Deliberately independent of ``_path_is_under()``/``Path.relative_to()``: the
-    shadow-executable guard in ``_run_policy_command`` must run this check on an
-    ``os.path.abspath``'d path that has NOT been passed through ``Path.resolve()`` --
-    resolve() follows symlinks, which is exactly how the audit #35 / #453 symlink
-    shadow (`repo/tool.cmd -> repo/sub/evil.cmd`) escaped an earlier version of this
-    guard (its resolved target's parent no longer lexically starts with the repo
-    root). Callers must pass the same abspath-only ``path`` value used for spawning.
-
-    Comparison uses ``os.path.normcase(os.path.normpath(...))`` on both sides (not
-    ``Path`` equality/``relative_to``) so a Windows case or separator mismatch between
-    the PATH-resolved directory and the untrusted root can't produce a false
-    "outside root" negative. The beneath check requires a ``os.sep`` boundary after
-    the root prefix, so a sibling directory that merely shares a string prefix with
-    the root (e.g. ``repo-other`` next to ``repo``) is never wrongly treated as
-    nested inside it. Each side is also run through ``_strip_extended_length_prefix``
-    first (#126) so a ``\\?\``-prefixed spelling of a path matches an unprefixed
-    spelling of the identical location.
-    """
-    normalized_path = os.path.normcase(os.path.normpath(_strip_extended_length_prefix(str(path))))
-    normalized_root = os.path.normcase(os.path.normpath(_strip_extended_length_prefix(str(root))))
-    if normalized_path == normalized_root:
-        return True
-    return normalized_path.startswith(normalized_root + os.sep)
-
-
-def _canonicalize_exec_parent(executable_path: Path) -> Path | None:
-    r"""Canonicalize ``executable_path``'s PARENT directory chain for the repo-confinement
-    comparison (#126, H2 fast-follow -- commit e10c91d explicitly deferred this: "the
-    parent-canonicalization hardening (8.3/junction/\?\ edges) is intentionally NOT
-    applied here -- it is a tracked fast-follow").
-
-    ``_run_policy_command`` intentionally confines on ``os.path.abspath`` rather than
-    ``Path.resolve()`` (see ``_abspath_beneath_or_equal``'s docstring): the #453 defense
-    requires a repo-local shadow that is ITSELF a symlink/junction to be judged by where
-    it lexically sits, never by where it points, or a symlink escaping the repo to an
-    arbitrary outside target would slip the guard. But that same lexical-only comparison
-    is bypassable in the OTHER direction: an 8.3 short name (``PROGRA~1`` vs
-    ``Program Files``), an NTFS junction alias, or an explicit ``\\?\``-prefixed spelling
-    can all name a location INSIDE the untrusted repo while spelling it differently from
-    the repo root's own canonical string -- ``_abspath_beneath_or_equal`` then silently
-    returns False (not beneath) for a path that IS beneath. Fail open.
-
-    The fix resolves ONLY ``executable_path.parent`` -- never the full path, which would
-    dereference the leaf and reopen #453 -- via ``Path.resolve(strict=True)``. Verified
-    empirically on Windows: this single call both expands 8.3 short-name components at
-    every level of the parent chain (``GetFinalPathNameByHandleW`` returns the
-    filesystem's own canonical long name directly; a second ``GetLongPathNameW`` pass is
-    not needed) and fully traverses NTFS junctions/symlinks in the parent chain, in one
-    step. ``strict=True`` is intentional and mirrors this module's existing
-    resolve-or-None convention (``_policy_file_arg``, above): the parent MUST exist by
-    the time this runs (``resolved_executable`` was just confirmed to exist by
-    ``shutil.which``), so a failure here means a TOCTOU race, a permission error, or
-    other OS-level unresolvability -- not a legitimate case worth weakening the guard
-    for.
-
-    Returns ``None`` when canonicalization fails for any reason. Callers MUST fail
-    closed (deny) on ``None`` -- mirroring the fail-closed contract already established
-    at every other confinement chokepoint in this module and in
-    ``mcp_server.py::_confine_mcp_path``. Never treat ``None`` as "not beneath root".
-    """
-    try:
-        resolved_parent = executable_path.parent.resolve(strict=True)
-    except (OSError, RuntimeError):
-        return None
-    return resolved_parent / executable_path.name
-
-
 def _policy_file_arg(path_value: object, *, working_root: Path) -> str | None:
     if not isinstance(path_value, (str, os.PathLike)):
         return None
@@ -650,7 +600,102 @@ def _search_path_without_cwd() -> str:
     return os.pathsep.join(filtered)
 
 
-def _run_policy_command(name: str, command: str, cwd: Path, timeout: int) -> dict[str, object]:
+def _search_program(
+    name: str, search: str, cwd: str | None, target: str | None
+) -> tuple[str | None, str | None]:
+    """``(program, None)`` for the first acceptable ``name`` on ``search``, else ``(None, notice)``."""
+    repositories = _distrusted_directories(cwd, target)
+
+    notice: str | None = None
+    for entry in search.split(os.pathsep):
+        directory = Path(entry.strip().strip('"'))
+        # A relative or empty entry is never used; it is looked at only to report it.
+        relative = not directory.is_absolute()
+        if relative and cwd is None:
+            continue
+        # A name ending in .exe is exact; any other is tried with each PATHEXT suffix.
+        if name.endswith(".exe"):
+            exact = os.path.abspath(directory / name)
+            found = exact if os.path.isfile(exact) and os.access(exact, os.X_OK) else None
+        else:
+            found = _which_in_dir(os.path.abspath(directory), name)
+        if found is None:
+            continue
+        candidate = Path(os.path.abspath(found))
+        reason = _refusal_reason(candidate, repositories)
+        if reason is not None:
+            shown = printable(str(candidate))
+            notice = notice or f"ignored {name.removesuffix('.exe')} at {shown}: {reason}"
+        elif not relative and not _is_in_directory(candidate, cwd):
+            return str(candidate), None
+    return None, notice
+
+
+def _refusal_reason(candidate: Path, repositories: set[Path]) -> str | None:
+    # A share or device path is refused even when no directory is distrusted.
+    reason = _unconfinable_reason(candidate)
+    if reason is None and any(shadow_executable_refusal(candidate, r) for r in repositories):
+        return "inside the repository"
+    return reason
+
+
+def _is_in_directory(candidate: Path, cwd: str | None) -> bool:
+    return cwd is not None and _same_directory(candidate.parent, Path(cwd))
+
+
+def _lookup_directories(root: str | Path | None) -> tuple[str | None, str | None]:
+    """The current directory and the directory being worked on (``root``, else the former)."""
+    try:
+        cwd: str | None = _getcwd()
+    except OSError:  # deleted from under us: there is no current directory to distrust
+        cwd = None
+    if root is None:
+        target = cwd
+    elif os.path.isabs(root) or cwd is not None:
+        target = os.path.abspath(root)
+    else:
+        target = None
+    return cwd, target
+
+
+def program_filter(root: str | Path | None = None) -> Callable[[str], bool]:
+    """Whether an absolute program path may run against ``root``, by ``resolve_program``'s rule."""
+    cwd, target = _lookup_directories(root)
+    repositories = _distrusted_directories(cwd, target)
+    return lambda program: (
+        _refusal_reason(Path(program), repositories) is None
+        and not _is_in_directory(Path(program), cwd)
+    )
+
+
+def resolve_program(
+    name: str, root: str | Path | None = None, *, extra_directory: str | None = None
+) -> tuple[str | None, str | None]:
+    """``(program, None)`` from PATH, or ``(None, notice)`` when there is none to run.
+
+    A program inside ``root`` (default: the current directory) or its working tree is not used,
+    nor is one in the current directory itself, or in the current directory's working tree
+    when that tree contains ``root``. ``notice`` says which one was passed over and why.
+    Looked up afresh on every call, so a new ``.git`` or a repointed link is seen.
+    ``extra_directory`` is searched after PATH.
+    """
+    cwd, target = _lookup_directories(root)
+    search = os.environ.get("PATH", os.defpath)
+    if extra_directory is not None:
+        search = os.pathsep.join([search, extra_directory])
+    return _search_program(name, search, cwd, target)
+
+
+def resolve_git(root: str | Path | None = None) -> tuple[str | None, str | None]:
+    """``resolve_program`` for git."""
+    # Windows: ``.exe`` only, which is all a bare name ever launched there.
+    return resolve_program("git.exe" if os.name == "nt" else "git", root)
+
+
+def _run_policy_command(
+    name: str, command: str, cwd: Path, timeout: int, inserted: str | None = None
+) -> dict[str, object]:
+    """Run one policy command. ``inserted`` is the file name tg substituted into it, if any."""
     try:
         argv = _parse_policy_command(command)
     except ValueError as exc:
@@ -697,64 +742,15 @@ def _run_policy_command(name: str, command: str, cwd: Path, timeout: int) -> dic
         )
     resolved_path = Path(os.path.abspath(resolved_executable))
 
-    # #126 : a UNC spelling of
-    # the executable -- \\host\share\..., the loopback admin-share \\127.0.0.1\C$\...\<repo>\evil.cmd
-    # / \\localhost\C$\..., or the \\?\UNC\... extended form -- names the SAME on-disk in-repo shadow
-    # through the network/admin-share namespace, which Path.resolve() does NOT map back to its C:\
-    # drive-letter form (verified empirically). So _canonicalize_exec_parent returns a still-UNC
-    # parent and NEITHER the raw-stripped nor the canonical beneath-compare starts with the local
-    # repo-root string -- the OR-guard below would pass and the shadow would spawn (reproduced live
-    # end-to-end by the adversarial gate on a box where the C$ admin share is reachable). A
-    # UNC-spelled executable can never be confined to a LOCAL drive-letter repo root by a string
-    # comparison, and a legitimate local tool always resolves to a drive-letter path (C:\..., and
-    # \\?\C:\... -> C:\... after the ext-length strip -- NOT a UNC prefix), so refuse any UNC
-    # executable path outright. Fail closed, before the beneath-guard.
-    stripped_exec = _strip_extended_length_prefix(str(resolved_path))
-    if stripped_exec.startswith("\\\\"):
+    refusal = shadow_executable_refusal(resolved_path, cwd)
+    if refusal is not None:
         return _command_result(
-            passed=False,
-            detail=(
-                f"{name} command executable {argv[0]!r}: refusing a UNC/network-share "
-                f"executable path {resolved_path} (cannot be confined to the local repo root)."
-            ),
+            passed=False, detail=f"{name} command executable {argv[0]!r}: {refusal}"
         )
-
-    try:
-        untrusted_root = cwd.resolve()
-    except OSError:
-        untrusted_root = cwd
-
-    # #126 (Windows canonicalization fail-open, H2 fast-follow -- e10c91d deferred this):
-    # resolved_path above is deliberately lexical-only (os.path.abspath, no symlink-follow --
-    # see _abspath_beneath_or_equal's docstring), which an 8.3 short name / NTFS junction
-    # alias / \?\-prefixed spelling of an in-repo location can evade. _canonicalize_exec_parent
-    # closes that gap without reopening #453 (it never dereferences the leaf). Checked WITH,
-    # never INSTEAD OF, the raw lexical guard below: the two conditions cover disjoint gaps --
-    # raw catches "spelled in-repo", canonical catches "resolves in-repo but spelled
-    # differently" -- so ORing them only ever denies a superset of what either denies alone;
-    # a legitimate outside-root binary fails both and is never affected. Canonicalization
-    # failure fails closed (denied), matching every other confinement chokepoint in this
-    # module.
-    canonical_exec_parent = _canonicalize_exec_parent(resolved_path)
-    if canonical_exec_parent is None:
-        return _command_result(
-            passed=False,
-            detail=(
-                f"{name} command executable {argv[0]!r}: could not canonicalize "
-                f"{resolved_path} for the repo-confinement check; refusing to run it."
-            ),
-        )
-    if _abspath_beneath_or_equal(resolved_path, untrusted_root) or _abspath_beneath_or_equal(
-        canonical_exec_parent, untrusted_root
-    ):
-        return _command_result(
-            passed=False,
-            detail=(
-                f"{name} command executable {argv[0]!r}: refusing a repo-local executable "
-                f"shadow: {resolved_path} (resolves inside the untrusted target repository "
-                f"{untrusted_root})."
-            ),
-        )
+    if inserted is not None:
+        refusal = batch_argument_refusal(str(resolved_path), [("edited file name", inserted)])
+        if refusal is not None:
+            return _command_result(passed=False, detail=f"{name} command not run: {refusal}.")
     # SENTINEL RETIREMENT (2026-08-01 backlog campaign): no `--` separator is inserted here,
     # deliberately. The CWE-88 argv-sentinel census is keyed on the artifact "OUR flags plus an
     # UNTRUSTED positional appended to a tool WE chose" (rg/ast-grep invocations). This argv is
@@ -962,7 +958,11 @@ def evaluate_apply_policy(
 
         per_file_results: list[dict[str, object]] = []
         for file_arg, expanded_command in instances:
-            result = dict(run_command(name, expanded_command, working_root, policy.timeout))
+            # An injected runner keeps its four arguments; only the built-in one checks names.
+            extra = {"inserted": file_arg} if run_command is _run_policy_command else {}
+            result = dict(
+                run_command(name, expanded_command, working_root, policy.timeout, **extra)
+            )
             result["file"] = file_arg
             result["command"] = expanded_command
             per_file_results.append(result)

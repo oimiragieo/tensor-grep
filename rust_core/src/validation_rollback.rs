@@ -94,7 +94,7 @@ where
                 );
                 files_restored.push(file.clone());
             }
-            Err(failure) => errors.push(format!("failed to restore {file}: {}", failure.error)),
+            Err(failure) => errors.push(format!("failed to restore {file}: {:#}", failure.error)),
         }
     }
 

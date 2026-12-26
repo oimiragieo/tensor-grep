@@ -1475,7 +1475,7 @@ fn handle_ast_apply_and_batch_fail_on_verification_mismatch_in_json_and_text() {
             "foo()",
             path_str,
         ]);
-        args.json = json;
+        (args.json, args.lang) = (json, "python".into());
         let p = file_path.clone();
         set_before_apply_verify_hook(move || std::fs::write(p, "x = bad()\n").unwrap());
         let err = handle_ast_rewrite_apply(&backend, &args, "baz()", path_str).unwrap_err();

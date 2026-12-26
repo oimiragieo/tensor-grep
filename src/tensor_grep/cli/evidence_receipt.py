@@ -42,6 +42,7 @@ from tensor_grep.cli.audit_manifest import (
     _resolve_root,
     _utc_now_iso,
 )
+from tensor_grep.cli.diff_impact_git import git_executable
 from tensor_grep.cli.subprocess_policy import (
     configured_git_timeout_seconds,
     deadline_capped_timeout_seconds,
@@ -66,19 +67,11 @@ _MAX_OPTIONAL_JSON_BYTES = 8 * 1024 * 1024
 
 
 def _read_project_version_fallback() -> str:
-    # Mirrors main.py:237-246 _read_project_version_fallback exactly. Not imported from main.py:
-    # main.py is the top-level CLI orchestrator (imports typer/ast_workflows/etc at module level)
-    # and no lower-level cli/*.py module imports from it (matches the existing layering: e.g.
-    # audit_manifest.py has its own _utc_now_iso rather than importing main.py's helpers).
-    try:
-        pyproject_path = Path(__file__).resolve().parents[3] / "pyproject.toml"
-        for line in pyproject_path.read_text(encoding="utf-8").splitlines():
-            stripped = line.strip()
-            if stripped.startswith("version = "):
-                return stripped.split('"', 2)[1]
-    except Exception:
-        pass
-    return "0.0.0-unavailable"  # == main._VERSION_UNAVAILABLE_SENTINEL (test-pinned)
+    from tensor_grep.cli import version_info
+
+    return (
+        version_info.read_project_version() or "0.0.0-unavailable"
+    )  # == main._VERSION_UNAVAILABLE_SENTINEL (test-pinned)
 
 
 def _cli_package_version() -> str:
@@ -155,7 +148,6 @@ def _repo_revision_identity(
     *,
     exclude_files: Sequence[str] | None = None,
     deadline_monotonic: float | None = None,
-    no_optional_locks: bool = False,
 ) -> dict[str, Any]:
     """`git rev-parse HEAD` + `git status --porcelain=v1 -b` -> commit/branch/dirty identity.
 
@@ -202,7 +194,7 @@ def _repo_revision_identity(
 
     try:
         commit_result = run_subprocess(
-            ["git", "-C", str(root), "rev-parse", "HEAD"],
+            [git_executable(root), "-C", str(root), "rev-parse", "HEAD"],
             timeout_seconds=commit_call_timeout,
             capture_output=True,
             text=False,
@@ -238,14 +230,15 @@ def _repo_revision_identity(
             timeout_seconds=status_call_timeout,
             exclude_prefixes=exclude_prefixes or (),
             exclude_files=exclude_files or (),
-            no_optional_locks=no_optional_locks,
         )
 
     try:
         status_result = run_subprocess(
             [
-                "git",
-                *(["--no-optional-locks"] if no_optional_locks else []),
+                git_executable(root),
+                "-c",
+                "core.fsmonitor=false",
+                "--no-optional-locks",
                 "-C",
                 str(root),
                 "status",
@@ -368,7 +361,6 @@ def _repo_revision_identity_excluding(
     timeout_seconds: float,
     exclude_prefixes: Sequence[str],
     exclude_files: Sequence[str] = (),
-    no_optional_locks: bool = False,
 ) -> dict[str, Any]:
     """The `exclude_prefixes`-aware sibling of `_repo_revision_identity`'s status half: a SEPARATE
     `-z` status call (never mixed into the default LF-parsed branch above, so that default branch
@@ -376,8 +368,10 @@ def _repo_revision_identity_excluding(
     `rev-parse`)."""
     try:
         status_args = [
-            "git",
-            *(["--no-optional-locks"] if no_optional_locks else []),
+            git_executable(root),
+            "-c",
+            "core.fsmonitor=false",
+            "--no-optional-locks",
             "-C",
             str(root),
             "status",

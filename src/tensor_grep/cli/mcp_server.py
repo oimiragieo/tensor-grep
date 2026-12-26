@@ -640,9 +640,6 @@ from tensor_grep.cli.mcp.query import (  # noqa: E402
     tg_search as tg_search,
 )
 from tensor_grep.cli.mcp.session import (  # noqa: E402
-    _effective_auto_refresh as _effective_auto_refresh,
-)
-from tensor_grep.cli.mcp.session import (  # noqa: E402
     _session_error_payload as _session_error_payload,
 )
 from tensor_grep.cli.mcp.session import (  # noqa: E402

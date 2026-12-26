@@ -183,8 +183,6 @@ class SearchConfig:
     list_files: bool = False
     generate: str | None = None
     no_config: bool = False
-    pcre2_version: bool = False
-    type_list: bool = False
 
     # TENSOR-GREP SPECIFIC
     force_cpu: bool = False

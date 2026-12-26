@@ -28,6 +28,7 @@ from tensor_grep.cli.mcp_snapshot_support import (
     confined_mcp_scan_snapshot,
     remap_mcp_snapshot_payload,
 )
+from tensor_grep.cli.runtime_paths import batch_override_error
 from tensor_grep.core import completeness as _completeness
 
 AuditAction = _tool_contract.AuditAction
@@ -766,6 +767,8 @@ def tg_mcp_capabilities(summary: bool = False) -> str:
                 ),
                 singleton_tools=sorted(_SINGLETON_MCP_TOOLS),
             )
+            if reason := batch_override_error():
+                summary_payload["native_tg_error"] = reason
             injected = _self._inject_mcp_contract_fields(json.dumps(summary_payload, indent=2))
             return finalize_capabilities_summary(injected)
         return _self._inject_mcp_contract_fields(
@@ -773,15 +776,18 @@ def tg_mcp_capabilities(summary: bool = False) -> str:
         )
     except Exception as exc:
         _log_tool_exception("tg_mcp_capabilities", exc)
-        return json.dumps(
-            {
-                "version": _json_output_version(),
-                "error": {
-                    "code": "internal_error",
-                    "message": f"Capabilities failed: {_safe_exception_class_name(exc)}",
+        return _self._inject_mcp_contract_fields(
+            json.dumps(
+                {
+                    "version": _json_output_version(),
+                    "error": {
+                        "code": "internal_error",
+                        "message": f"Capabilities failed: {_safe_exception_class_name(exc)}",
+                        "retryable": False,
+                    },
                 },
-            },
-            indent=2,
+                indent=2,
+            )
         )
 
 
@@ -881,6 +887,7 @@ def tg_sql(
                     "error": {
                         "code": "internal_error",
                         "message": "sql_command returned invalid JSON",
+                        "retryable": False,
                     }
                 }
             if isinstance(parsed, dict) and isinstance(parsed.get("error"), str):

@@ -114,6 +114,21 @@ def test_ActionsShaPin_RustToolchainCommit_IsAccepted(tmp_path: Path) -> None:
     assert module.validate_actions_sha_pinned(workflows_dir=tmp_path) == []
 
 
+@pytest.mark.parametrize("name", ["x.yaml", "x.yml"])
+def test_c20_e13_unpinned_action_in_yaml_workflow_is_reported(tmp_path: Path, name: str) -> None:
+    root = Path(__file__).resolve().parents[2]
+    script_path = root / "scripts" / "validate_release_assets.py"
+    spec = importlib.util.spec_from_file_location("validate_release_assets", script_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    (tmp_path / name).write_text("steps:\n  - uses: actions/checkout@v4\n", encoding="utf-8")
+
+    errors = module.validate_actions_sha_pinned(workflows_dir=tmp_path)
+
+    assert len(errors) == 1 and errors[0].startswith(f"{name}: third-party action")
+
+
 def test_should_reject_unpinned_uv_in_public_gpu_proof_workflow():
     root = Path(__file__).resolve().parents[2]
     script_path = root / "scripts" / "validate_release_assets.py"

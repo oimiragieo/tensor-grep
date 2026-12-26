@@ -370,7 +370,7 @@ def test_guard_fails_closed_on_dynamic_generated_python() -> None:
 
 def test_production_census_and_all_embedded_helpers_are_guarded() -> None:
     rows = scan_tree(PRODUCTION)
-    assert len(rows) == 69
+    assert len(rows) == 68
     assert not check_repository(rows)
     generated = [row for row in rows if row.generated_from is not None]
     assert generated == []
@@ -793,3 +793,37 @@ def test_actual_source_relocation_preserves_exact_forwarder_fingerprints() -> No
     relocated = scan_source("\n" * 5 + source, "forwarder_fixture.py")[0]
     assert relocated.line == original.line + 5
     assert forwarder_key(relocated) == forwarder_key(original)
+
+
+@pytest.mark.parametrize(
+    ("binding", "program", "trusted"),
+    [
+        (
+            "from tensor_grep.cli.diff_impact_git import git_executable",
+            "git_executable(root)",
+            True,
+        ),
+        ("from tensor_grep.cli import diff_impact_git as dig", "*dig.git_cmd()", True),
+        ("def git_executable(root): return root", "git_executable(root)", False),
+        ("from elsewhere import git_executable", "git_executable(root)", False),
+        (
+            "from tensor_grep.cli.diff_impact_git import git_executable\ngit_executable = str",
+            "git_executable(root)",
+            False,
+        ),
+        ("import dig", "*dig.git_cmd()", False),
+    ],
+)
+def test_git_helpers_are_trusted_only_by_import_origin(
+    binding: str, program: str, trusted: bool
+) -> None:
+    source = (
+        "from tensor_grep.cli.subprocess_policy import run_subprocess\n"
+        f"{binding}\n"
+        "def read(root):\n"
+        f"    run_subprocess([{program}, '-C', str(root), '-c', 'a.b=1'], capture_output=True, text=False)\n"
+    )
+
+    rows = guard.scan_source(source)
+
+    assert any(row.target == "generated-python-unresolved" for row in rows) is not trusted

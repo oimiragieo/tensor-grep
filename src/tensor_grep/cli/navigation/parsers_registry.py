@@ -369,35 +369,6 @@ def _imports_with_lines_for_path(path: _repo_map.Path) -> list[dict[str, Any]]:
     return []
 
 
-def _group_symbols_by_file(symbols: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
-    grouped: dict[str, list[dict[str, Any]]] = {}
-    for symbol in symbols:
-        current_path = str(symbol["file"])
-        current_symbols = grouped.setdefault(current_path, [])
-        current_symbols.append(dict(symbol))
-    for current_symbols in grouped.values():
-        current_symbols.sort(
-            key=lambda item: (item["file"], item["line"], item["kind"], item["name"])
-        )
-    return grouped
-
-
-def _normalized_changeset_paths(
-    root: _repo_map.Path,
-    changeset: dict[str, Any],
-) -> dict[str, list[str]]:
-    normalized: dict[str, list[str]] = {}
-    for key in ("added", "modified", "removed"):
-        entries: list[str] = []
-        for raw_path in changeset.get(key, []) or []:
-            current_path = _repo_map.Path(str(raw_path)).expanduser()
-            if not current_path.is_absolute():
-                current_path = root / current_path
-            entries.append(str(_repo_map._resolved_input_path(current_path)))
-        normalized[key] = sorted(dict.fromkeys(entries))
-    return normalized
-
-
 def _register_repo_map_languages() -> None:
     _repo_map.lang_registry.register_language(
         _repo_map.lang_registry.LanguageSpec(

@@ -4,6 +4,7 @@ import os
 import shutil
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -127,6 +128,32 @@ def _rmtree_retry(path: Path) -> None:
         if not path.exists():
             return
         time.sleep(0.25)
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _no_real_user_path_write():
+    """No test may write a real ``Path`` value to the registry (the developer's User PATH).
+
+    The upgrade path writes it through ``winreg``, which a faked ``subprocess`` or
+    ``USERPROFILE`` does not stop. A test that fakes the ``winreg`` module is not affected."""
+    try:
+        import winreg
+    except ImportError:  # not Windows
+        yield
+        return
+    real = winreg.SetValueEx
+
+    def refuse_path(key, name, *rest):
+        if str(name).lower() == "path":
+            raise AssertionError(
+                "a test tried to write the real User PATH; fake "
+                "tensor_grep.cli.windows_launcher._set_windows_user_path_value or winreg"
+            )
+        return real(key, name, *rest)
+
+    winreg.SetValueEx = refuse_path
+    yield
+    winreg.SetValueEx = real
 
 
 @pytest.fixture(autouse=True, scope="session")
@@ -271,6 +298,15 @@ def _disable_session_daemon_autostart_by_default():
             os.environ.pop("TG_SESSION_DAEMON_AUTOSTART", None)
         else:
             os.environ["TG_SESSION_DAEMON_AUTOSTART"] = previous
+
+
+@pytest.fixture
+def frozen_grounding_clock(monkeypatch):
+    """For tests asserting a COMPLETE dependency scan: its 2s cap must not depend on CI stalls."""
+    # Replaces the module's `time` binding only; the stdlib clock is untouched.
+    monkeypatch.setattr(
+        "tensor_grep.core.dependency_grounding.time", SimpleNamespace(monotonic=lambda: 0.0)
+    )
 
 
 @pytest.fixture(autouse=True)

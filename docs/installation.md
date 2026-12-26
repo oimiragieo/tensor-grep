@@ -17,16 +17,16 @@ The managed install script is the simplest choice for most individual users. It 
 **Windows PowerShell:**
 
 ```powershell
-irm https://raw.githubusercontent.com/oimiragieo/tensor-grep/v2.1.12/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/oimiragieo/tensor-grep/v2.1.23/scripts/install.ps1 | iex
 ```
 
 **Linux or macOS Bash:**
 
 ```bash
-curl -LsSf https://raw.githubusercontent.com/oimiragieo/tensor-grep/v2.1.12/scripts/install.sh | bash
+curl -LsSf https://raw.githubusercontent.com/oimiragieo/tensor-grep/v2.1.23/scripts/install.sh | bash
 ```
 
-The commands above pin a release tag (`v2.1.12`) from the repository's `scripts/` directory (install scripts are hosted in the git tag at `raw.githubusercontent.com`, not as GitHub Release file attachments). Substitute any newer release tag from [GitHub Releases](https://github.com/oimiragieo/tensor-grep/releases).
+The commands above pin a release tag from the repository's `scripts/` directory (install scripts are hosted in the git tag at `raw.githubusercontent.com`, not as GitHub Release file attachments). Substitute any newer release tag from [GitHub Releases](https://github.com/oimiragieo/tensor-grep/releases).
 
 Starting in `v2.1.12`, the installers (`install.ps1`, `install.sh`, and `npm/install.js`) enforce `https://` with an explicit TLS 1.2+ floor and validate every redirect hop's scheme and host before following it. They compare downloaded bytes with the release's `CHECKSUMS.txt` (failing closed on a missing or mismatched SHA-256 digest) and print an explicit warning when `cosign` is not installed so you know Sigstore verification did not run automatically. `CHECKSUMS.txt` checks consistency with that manifest; for independent Sigstore/Cosign or SLSA attestation verification (including air-gapped environments), follow [SECURITY.md](https://github.com/oimiragieo/tensor-grep/blob/main/SECURITY.md#supply-chain--air-gapped-verification-guide).
 
@@ -133,7 +133,7 @@ The release's normal native asset profile is CPU. GPU execution is experimental 
 Out of the box, `tg` works with zero external language servers: the 10 parser-backed languages (`python`, `javascript`, `typescript`, `rust`, `go`, `java`, `php`, `csharp`, `c`, `cpp`) use built-in **tree-sitter** parsing (`tree-sitter fallback`), and the 3 non-parser languages (`kotlin`, `swift`, `lua`) use `text/regex fallback` (queries that match files across both categories report mixed `tree-sitter/text fallback`). Optional Language Server Protocol (LSP) providers enrich cross-file symbol resolution across four provisioning categories:
 
 - **4 Node-managed LSPs (auto-installed):** `install.ps1`, `install.sh`, and `tg lsp-setup` install `python`, `javascript`, `typescript`, and `php` automatically.
-- **4 system/`PATH`-discovered LSPs:** `c`, `cpp`, `java`, and `lua` are used automatically when `clangd`, `jdtls`, or `lua-language-server` is available on `PATH`.
+- **4 system/`PATH`-discovered LSPs:** `c`, `cpp`, `java`, and `lua` are used automatically when `clangd`, `jdtls`, or `lua-language-server` is available on `PATH`. A server installed inside the repository being inspected, for example in its own `.venv` or `node_modules`, is not used, and pyright no longer finds a repository `.venv` through `PATH`. This is not a sandbox for hostile code: a `rust-toolchain` file in a deeper folder, such as a member crate, can replace `cargo`, and some servers run repository code by design (rust-analyzer runs build scripts and proc macros, and the TypeScript server uses the project's own `typescript`). See [CONTRACTS.md](CONTRACTS.md).
 - **3 toolchain-coupled LSPs (opt-in):** `rust`, `go`, and `csharp` are opt-in via `tg lsp-setup --include-toolchain-providers` so default installs stay lightweight and never mutate external developer toolchains.
 - **2 external OS/SDK LSPs (auto-detected):** `kotlin` and `swift` are used automatically whenever `kotlin-lsp` or `sourcekit-lsp` is already on `PATH` (or via Xcode `xcrun` on macOS).
 

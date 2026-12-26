@@ -721,6 +721,7 @@ def serialize_workspace_citations(
     incomplete = bool(omitted_roots)
     reason: str | None = "deadline" if omitted_roots else None
     omitted = len(omitted_roots)
+    failed_roots: list[str] = []
 
     def _is_contained(candidate: Path, workspace_path: Path) -> bool:
         return (
@@ -735,8 +736,16 @@ def serialize_workspace_citations(
             reason = str(payload) if payload else "workspace_error"
             omitted += 1
             continue
-        if isinstance(payload.get("error"), dict) and payload["error"]:
-            return json.dumps(payload, indent=2)
+        error = payload.get("error")
+        if isinstance(error, dict) and error:
+            if error.get("code") != "internal_error":
+                return json.dumps(payload, indent=2)
+            # One root crashing must not throw away the other roots' citations.
+            incomplete = True
+            failed_roots.append(f"{workspace_root}: {error.get('message')}")
+            reason = "; ".join(failed_roots)
+            omitted += 1
+            continue
         workspace_path = Path(workspace_root).expanduser().resolve()
         workspace_base = workspace_path.parent if workspace_path.is_file() else workspace_path
         bases = (

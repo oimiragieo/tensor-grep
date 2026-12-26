@@ -56,7 +56,7 @@ across daemons.
 
 ### Token storage
 
-The token is written into the session metadata file, created with:
+The token is written into the session metadata file. On Linux and macOS it is created with:
 
 ```python
 os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, _DAEMON_METADATA_MODE)  # 0o600
@@ -69,9 +69,9 @@ Three properties matter, and all three are deliberate:
 - **Mode passed to `os.open`**, not applied afterwards with `chmod`. The kernel applies
   `0o600` *atomically at creation*, so there is no window in which the file exists and is
   world-readable. A write-then-chmod sequence has exactly that window.
-- **Windows ACL restriction** is attempted before the token bytes are written.
-  This is best-effort protection; operators must still verify the metadata file
-  is accessible only to the intended local user.
+- **On Windows** the file is created with an access list that names only the current user.
+  If that fails, the daemon still starts and warns; operators must then verify that the
+  metadata file is accessible only to the intended local user.
 
 ### The authorization gate
 
@@ -201,6 +201,26 @@ The preflight adds no telemetry event, credential write, ACL repair, wire key or
 | DF05-LOCK | Release the existing start lock | DF05-01 | [tests](/tests/unit/test_session_daemon_autostart_trust.py) | test_autostart_PreviousAttemptCompleted_ReleasesStartLock |
 
 Run the focused trust and autostart tests under an external timeout, then the required static/security checks and supported-platform CI. Do not infer a latency improvement or host-wide ACL correctness from deterministic stubs. Rollback reverts this preflight and restores the previous attempted starts; child trust enforcement must remain unchanged.
+
+---
+
+## Lifetime and updates
+
+A daemon shuts itself down after its idle limit (900 s), past its maximum uptime (24 h), or once
+another tg version has become the active one for its installation. The last check runs about every
+30 s, needs two matching reads, waits for requests in flight, and still runs when both limits are
+disabled:
+
+- Windows managed runtime: the version selected by `runtime-selection.json`.
+- pip/uv installation: the installed package metadata, read fresh.
+- Source checkout: the version in `pyproject.toml`.
+
+A failed read is not a change. In a source checkout, though, an unreadable `pyproject.toml` falls
+back to the installed package's version, so the daemon retires if that differs from its own.
+
+Daemons from releases before this behavior do not retire on an update. The new version does not
+use them for answers, and they end at their idle limit (15 minutes) or maximum uptime;
+`tg session daemon stop` still stops one that `daemon.json` names.
 
 ---
 

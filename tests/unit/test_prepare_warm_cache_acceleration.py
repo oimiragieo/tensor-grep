@@ -10,7 +10,6 @@ from pathlib import Path
 from tensor_grep.cli import prepare_service, repo_map
 from tensor_grep.cli.incremental_graph_sync import (
     GRAPH_SYNC_REL_PATH,
-    sync_graph_edges,
     sync_graph_edges_from_paths,
 )
 
@@ -355,12 +354,12 @@ def test_project_config_change_invalidates_warm_prepare_cache(tmp_path: Path, mo
     assert build_calls >= 1
 
 
-def test_sync_graph_edges_maintains_file_stats_with_ctime(tmp_path: Path) -> None:
-    """sync_graph_edges() populates file_stats including ctime_ns for disk-backed files."""
+def test_sync_graph_edges_from_paths_maintains_file_stats_with_ctime(tmp_path: Path) -> None:
+    """sync_graph_edges_from_paths() populates file_stats including ctime_ns."""
     f1 = tmp_path / "x.py"
     f1.write_text("import y\n", encoding="utf-8")
 
-    sync_graph_edges(tmp_path, {str(f1): f1.read_bytes()}, lambda _p, _c: [("y", "import")])
+    sync_graph_edges_from_paths(tmp_path, [f1], lambda _p, _c: [("y", "import")])
     conn = sqlite3.connect(str(tmp_path / GRAPH_SYNC_REL_PATH))
     try:
         rows = conn.execute("SELECT path, mtime_ns, ctime_ns, size FROM file_stats").fetchall()

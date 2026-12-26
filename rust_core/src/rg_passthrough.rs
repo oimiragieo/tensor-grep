@@ -1,10 +1,11 @@
-use crate::runtime_paths::{
-    resolve_existing_relative_to_current_exe, resolve_explicit_file_override,
-};
+use crate::trusted_program::resolve_program;
 use anyhow::{anyhow, Context};
 use ignore::WalkBuilder;
 use std::env;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 fn cmdline_indices(matches: &clap::ArgMatches, id: &str) -> Vec<usize> {
     if matches.value_source(id) != Some(clap::parser::ValueSource::CommandLine) {
@@ -149,13 +150,11 @@ pub fn strip_overridden_ignore_flags_with_matches(
     *args = out;
 }
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::Once;
 
-const WINDOWS_RG_DIRNAME: &str = "ripgrep-14.1.0-x86_64-pc-windows-msvc";
 const TG_RG_PATH_ENV: &str = "TG_RG_PATH";
 const LEGACY_TG_RG_BINARY_ENV: &str = "TG_RG_BINARY";
 const TG_DISABLE_RG_ENV: &str = "TG_DISABLE_RG";
-static RG_BINARY_CACHE: OnceLock<Option<PathBuf>> = OnceLock::new();
 
 #[derive(Debug, Clone, Default)]
 pub struct RipgrepSearchArgs {
@@ -502,7 +501,8 @@ pub fn execute_ripgrep_search(args: &RipgrepSearchArgs) -> anyhow::Result<i32> {
         return Ok(2);
     }
 
-    let rg_binary = resolve_ripgrep_binary().ok_or_else(|| {
+    let searched: Vec<&Path> = args.paths.iter().map(Path::new).collect();
+    let rg_binary = resolve_ripgrep_binary(&searched).ok_or_else(|| {
         anyhow!(
             "ripgrep binary not found. Install `rg`, set {TG_RG_PATH_ENV}, or place a bundled ripgrep binary next to `tg`."
         )
@@ -915,7 +915,7 @@ fn root_ignore_file_args(args: &RipgrepSearchArgs) -> Vec<String> {
 }
 
 pub fn execute_ripgrep_pcre2_version() -> anyhow::Result<i32> {
-    let rg_binary = resolve_ripgrep_binary().ok_or_else(|| {
+    let rg_binary = resolve_ripgrep_binary(&[]).ok_or_else(|| {
         anyhow!(
             "ripgrep binary not found. Install `rg`, set {TG_RG_PATH_ENV}, or place a bundled ripgrep binary next to `tg`."
         )
@@ -933,7 +933,7 @@ pub fn execute_ripgrep_pcre2_version() -> anyhow::Result<i32> {
 }
 
 pub fn execute_ripgrep_type_list() -> anyhow::Result<i32> {
-    let rg_binary = resolve_ripgrep_binary().ok_or_else(|| {
+    let rg_binary = resolve_ripgrep_binary(&[]).ok_or_else(|| {
         anyhow!(
             "ripgrep binary not found. Install `rg`, set {TG_RG_PATH_ENV}, or place a bundled ripgrep binary next to `tg`."
         )
@@ -950,8 +950,12 @@ pub fn execute_ripgrep_type_list() -> anyhow::Result<i32> {
     Ok(crate::exit_codes::child_exit_code(status))
 }
 
-pub fn ripgrep_is_available() -> bool {
-    resolve_ripgrep_binary().is_some()
+/// `searched` are the parsed search paths, so that an rg the search itself would refuse is not
+/// reported here and the native engine answers instead. Never a pattern or another argument: on
+/// Windows, merely looking at text shaped like a share path reaches out to that host.
+pub fn ripgrep_is_available(searched: &[String]) -> bool {
+    let searched: Vec<&Path> = searched.iter().map(Path::new).collect();
+    resolve_ripgrep_binary(&searched).is_some()
 }
 
 fn command_for_executable(program: &Path) -> Command {
@@ -964,58 +968,91 @@ fn command_for_executable(program: &Path) -> Command {
     Command::new(program)
 }
 
-fn resolve_ripgrep_binary() -> Option<PathBuf> {
-    resolve_ripgrep_binary_with_cache(&RG_BINARY_CACHE, resolve_ripgrep_binary_uncached)
-}
-
-fn resolve_ripgrep_binary_with_cache(
-    cache: &OnceLock<Option<PathBuf>>,
-    resolver: impl FnOnce() -> Option<PathBuf>,
-) -> Option<PathBuf> {
-    cache.get_or_init(resolver).clone()
-}
-
-fn resolve_ripgrep_binary_uncached() -> Option<PathBuf> {
+/// The one lookup behind every native rg spawn. `searched` are the roots rg will be given.
+/// `TG_RG_PATH` / `TG_RG_BINARY` name a file, or a bare program looked up like `rg` itself.
+fn resolve_ripgrep_binary(searched: &[&Path]) -> Option<PathBuf> {
     if env_flag_enabled(TG_DISABLE_RG_ENV) {
         return None;
     }
-
-    if let Some(candidate) = resolve_explicit_file_override(TG_RG_PATH_ENV) {
-        return Some(candidate);
+    // One warning per process: a refused override and the PATH lookup can report the same file.
+    static WARNED: Once = Once::new();
+    for variable in [TG_RG_PATH_ENV, LEGACY_TG_RG_BINARY_ENV] {
+        let Some(value) = env::var_os(variable).map(PathBuf::from) else {
+            continue;
+        };
+        // A bare name is never run as given, nor taken from the current directory.
+        let refused = if value.parent() == Some(Path::new("")) {
+            match find_on_path(&value.to_string_lossy(), searched) {
+                Ok(found) => return Some(found),
+                Err(notice) => notice,
+            }
+        } else if value.is_file() {
+            match std::path::absolute(&value) {
+                Ok(found) => return Some(found),
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        WARNED.call_once(|| match refused {
+            Some(notice) => eprintln!("warning: {notice}"),
+            None => eprintln!(
+                "warning: ignoring {variable} override `{}` because it is not a file",
+                value.display()
+            ),
+        });
     }
-
-    if let Some(path) = env::var_os(LEGACY_TG_RG_BINARY_ENV) {
-        let candidate = PathBuf::from(path);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-
-    let path_candidates = rg_path_candidates();
-    let runtime_relative_rg = resolve_existing_relative_to_current_exe(&[
-        &[if cfg!(windows) { "rg.exe" } else { "rg" }],
-        &[
-            "benchmarks",
-            WINDOWS_RG_DIRNAME,
-            if cfg!(windows) { "rg.exe" } else { "rg" },
-        ],
-        &["benchmarks", "rg"],
-    ]);
-
-    select_ripgrep_binary_candidate(path_candidates, runtime_relative_rg)
+    find_on_path("rg", searched)
+        .map_err(|notice| {
+            if let Some(notice) = notice {
+                WARNED.call_once(|| eprintln!("warning: {notice}"));
+            }
+        })
+        .ok()
+        .or_else(bundled_ripgrep)
 }
 
-fn select_ripgrep_binary_candidate(
-    path_candidates: Vec<PathBuf>,
-    bundled_fallback: Option<PathBuf>,
-) -> Option<PathBuf> {
-    if let Some(candidate) = path_candidates
-        .into_iter()
-        .find(|candidate| candidate.is_file())
+static REUSE_LOOKUP: AtomicBool = AtomicBool::new(false);
+
+/// Called by the command-line binaries, which live for one command. A process that stays running
+/// (Python calls this library) looks again each time: the searched folders can change under it.
+pub fn reuse_rg_lookup_in_this_process() {
+    REUSE_LOOKUP.store(true, Ordering::Relaxed);
+}
+
+/// `resolve_program` for `name`. One command-line search asks two or three times.
+fn find_on_path(name: &str, searched: &[&Path]) -> Result<PathBuf, Option<String>> {
+    type Answer = Result<PathBuf, Option<String>>;
+    static LAST: Mutex<Option<(Vec<OsString>, Answer)>> = Mutex::new(None);
+    let mut key: Vec<OsString> = vec![name.into()];
+    key.extend(env::var_os("PATH"));
+    key.extend(env::current_dir().ok().map(PathBuf::into_os_string));
+    key.extend(searched.iter().map(|path| path.as_os_str().to_owned()));
+    let mut last = LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, answer)) = last
+        .as_ref()
+        .filter(|(asked, _)| REUSE_LOOKUP.load(Ordering::Relaxed) && *asked == key)
     {
-        return Some(candidate);
+        return answer.clone();
     }
-    bundled_fallback
+    let with_exe = format!("{name}.exe");
+    let mut names = vec![name];
+    if cfg!(windows) && Path::new(name).extension().is_none() {
+        names.insert(0, &with_exe);
+    }
+    let answer = resolve_program(&names, searched);
+    *last = Some((key, answer.clone()));
+    answer
+}
+
+/// Only the folder that holds `tg`: nothing that is shipped carries `rg` anywhere else, and a
+/// parent folder can belong to a repository that holds the environment `tg` is installed in.
+fn bundled_ripgrep() -> Option<PathBuf> {
+    let name = if cfg!(windows) { "rg.exe" } else { "rg" };
+    let beside = env::current_exe().ok()?.with_file_name(name);
+    beside.is_file().then_some(beside)
 }
 
 fn env_flag_enabled(name: &str) -> bool {
@@ -1029,67 +1066,9 @@ fn env_flag_enabled(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn rg_path_candidates() -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
-
-    if cfg!(windows) {
-        candidates.push(PathBuf::from("rg.exe"));
-    }
-    candidates.push(PathBuf::from("rg"));
-
-    if let Some(path_var) = env::var_os("PATH") {
-        for dir in env::split_paths(&path_var) {
-            if cfg!(windows) {
-                candidates.push(dir.join("rg.exe"));
-            }
-            candidates.push(dir.join("rg"));
-        }
-    }
-
-    candidates
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    #[test]
-    fn resolve_ripgrep_binary_uses_cached_value_after_first_lookup() {
-        let cache = OnceLock::new();
-        let calls = AtomicUsize::new(0);
-        let expected = PathBuf::from("rg-a.exe");
-
-        let first = resolve_ripgrep_binary_with_cache(&cache, || {
-            calls.fetch_add(1, Ordering::SeqCst);
-            Some(expected.clone())
-        });
-        let second = resolve_ripgrep_binary_with_cache(&cache, || {
-            calls.fetch_add(1, Ordering::SeqCst);
-            Some(PathBuf::from("rg-b.exe"))
-        });
-
-        assert_eq!(first, Some(expected.clone()));
-        assert_eq!(second, Some(expected));
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn resolve_ripgrep_binary_prefers_path_candidate_before_bundled_fallback() {
-        let dir = tempfile::tempdir().unwrap();
-        let path_rg = dir.path().join(if cfg!(windows) { "rg.exe" } else { "rg" });
-        let bundled_rg =
-            dir.path()
-                .join("bundled")
-                .join(if cfg!(windows) { "rg.exe" } else { "rg" });
-        std::fs::write(&path_rg, "path").unwrap();
-        std::fs::create_dir_all(bundled_rg.parent().unwrap()).unwrap();
-        std::fs::write(&bundled_rg, "bundled").unwrap();
-
-        let selected = select_ripgrep_binary_candidate(vec![path_rg.clone()], Some(bundled_rg));
-
-        assert_eq!(selected, Some(path_rg));
-    }
 
     fn args_with(patterns: Vec<&str>, paths: Vec<&str>, files: bool) -> RipgrepSearchArgs {
         RipgrepSearchArgs {

@@ -1115,8 +1115,6 @@ def search_command(
         list_files=files,
         generate=generate,
         no_config=no_config,
-        pcre2_version=pcre2_version,
-        type_list=type_list,
         force_cpu=effective_force_cpu,
         format_type=format_type,
         ast=ast,
@@ -1419,7 +1417,7 @@ def search_command(
         files_without_match=files_without_match,
         format_type=format_type,
         guarded_broad_root=guarded_broad_root,
-        json=json,
+        json=resolved.json_mode,
         ltl=ltl,
         max_count=max_count,
         multi_pattern_source=multi_pattern_source,
@@ -1434,7 +1432,7 @@ def search_command(
         regexp_patterns=regexp_patterns,
         rg_backend=rg_backend,
         rg_is_available=rg_is_available,
-        stats=stats,
+        stats=resolved.stats,
     )
 
 

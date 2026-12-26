@@ -824,7 +824,7 @@ def test_direct_call_tool_rewrite_apply_policy_evaluation_poison_sanitized(
     assert poison not in wire, f"Policy eval poison leaked to wire: {wire}"
     captured = capsys.readouterr()
     assert poison in captured.err, "Policy eval poison not logged to stderr"
-    assert "Edits may have already been applied" in wire
+    assert "Files may already have been modified" in wire
 
 
 def test_direct_call_tool_devices_poison_sanitized(monkeypatch, capsys):

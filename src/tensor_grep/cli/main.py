@@ -780,7 +780,14 @@ def main_entry() -> None:
         ):
             sys.argv.insert(1, "search")
 
-    _self.app(prog_name="tg", windows_expand_args=False)
+    from tensor_grep.cli.runtime_paths import BatchOverrideError
+
+    try:
+        _self.app(prog_name="tg", windows_expand_args=False)
+    except BatchOverrideError as exc:
+        detail = str(exc).encode("ascii", "backslashreplace").decode("ascii")
+        sys.stderr.write(f"error: {detail}\n")
+        sys.exit(2)
 
 
 if __name__ == "__main__":

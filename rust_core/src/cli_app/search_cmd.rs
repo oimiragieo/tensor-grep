@@ -445,7 +445,7 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
         return Ok(());
     }
     if args.pcre2_version {
-        require_ripgrep_or_exit(ripgrep_is_available(), "--pcre2-version");
+        require_ripgrep_or_exit(ripgrep_is_available(&[]), "--pcre2-version");
         let exit_code = execute_ripgrep_pcre2_version()?;
         if exit_code != 0 {
             std::process::exit(exit_code.max(1));
@@ -453,7 +453,7 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
         return Ok(());
     }
     if args.type_list {
-        require_ripgrep_or_exit(ripgrep_is_available(), "--type-list");
+        require_ripgrep_or_exit(ripgrep_is_available(&[]), "--type-list");
         let exit_code = execute_ripgrep_type_list()?;
         if exit_code != 0 {
             std::process::exit(exit_code.max(1));
@@ -484,13 +484,12 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
         if search_files::supports_native_files_search(&args) {
             return search_files::run_native_files_search(&args);
         }
-        let rg_available = ripgrep_is_available();
-        require_ripgrep_or_exit(rg_available, "--files");
         let mut explicit_paths = Vec::new();
         if let Some(first) = args.pattern.as_ref() {
             explicit_paths.push(first.clone());
         }
         explicit_paths.extend(args.path.iter().cloned());
+        require_ripgrep_or_exit(ripgrep_is_available(&explicit_paths), "--files");
         let path_was_implicit = explicit_paths.is_empty();
         let guard_paths = if path_was_implicit {
             vec![".".to_string()]
@@ -575,7 +574,7 @@ pub(crate) fn handle_ripgrep_search(args: SearchArgs) -> anyhow::Result<()> {
     }
     let query = request.query_display();
     let path_display = request.path_display();
-    let rg_available = ripgrep_is_available();
+    let rg_available = ripgrep_is_available(&request.paths);
     #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
     let structured_output = args.json || args.ndjson;
     let auto_gpu_ids: [i32; 0] = [];
