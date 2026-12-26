@@ -58,6 +58,18 @@ fn lsp_status_after_callback_options_is_not_exempt() {
 }
 
 #[test]
+fn an_interactive_or_policy_run_is_not_time_limited() {
+    let run = |args: &[&str]| {
+        let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+        is_long_running_passthrough_command("run", &args)
+    };
+    assert!(run(&["--pattern", "foo($A)", "--interactive", "."]));
+    assert!(run(&["--apply", "--policy", "policy.json", "."]));
+    assert!(!run(&["--pattern", "foo($A)", "--selector", "call", "."]));
+    assert!(!run(&[]));
+}
+
+#[test]
 fn unrelated_one_shot_commands_are_not_exempt() {
     assert!(!is_long_running_passthrough_command("doctor", &[]));
     assert!(!is_long_running_passthrough_command(

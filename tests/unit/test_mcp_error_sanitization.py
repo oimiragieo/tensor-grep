@@ -924,7 +924,7 @@ def test_mcp_wire_str_exc_closed_world_ast_ratchet():
             ("tg_rewrite_diff", "PathConfinementError"): 1,
         },
         "mcp_rewrite_tools.py": {
-            ("execute_rewrite_apply_json", "PathConfinementError"): 3,
+            ("execute_rewrite_apply_json", "PathConfinementError"): 1,
         },
     }
 
@@ -1008,8 +1008,8 @@ def test_mcp_wire_str_exc_closed_world_ast_ratchet():
         assert actual_counts == expected_sites, (
             f"Counts mismatch in {mod_name}: {actual_counts} vs {expected_sites}"
         )
-    assert total_sites_count == 47, (
-        f"Expected exactly 47 closed-world str(exc) sites across all 4 modules, found {total_sites_count}"
+    assert total_sites_count == 45, (
+        f"Expected exactly 45 closed-world str(exc) sites across all 4 modules, found {total_sites_count}"
     )
 
     # Negative control: assert that mutation with a different exception variable name (e.g. 'err') is caught

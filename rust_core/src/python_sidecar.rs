@@ -140,7 +140,8 @@ fn execute_python_passthrough_command_inner(
     let python = resolve_python_command(&args)?;
     // audit H5: decide the exemption BEFORE `args` is moved into the child's argv builder
     // below -- see is_long_running_passthrough_command's doc comment for the exact,
-    // explicit, auditable exemption list (mcp / session serve / lsp server mode).
+    // explicit, auditable exemption list (mcp / session serve / lsp server mode / an
+    // interactive or policy `run`).
     let is_daemon_launch = is_long_running_passthrough_command(command, &args);
     let breakaway_policy = passthrough_job_breakaway_policy(command, &args);
 
@@ -170,7 +171,8 @@ fn execute_python_passthrough_command_inner(
     // audit-I8 block above; only the `if !is_daemon_launch` gate differs.
     //
     // The gate is deliberate, not incidental: only the bounded path is ever killpg'd, so only
-    // it needs its own group. The daemon-exempt launches (mcp / session serve / lsp) take the
+    // it needs its own group. The exempt launches (mcp / session serve / lsp / interactive or
+    // policy `run`) take the
     // unbounded wait below (never killpg'd) AND read an inherited stdin, so leaving them in
     // tg's process group preserves today's TTY behavior -- a child in a NEW background process
     // group that reads the controlling terminal would take SIGTTIN and stop. The bounded
@@ -217,7 +219,7 @@ fn execute_python_passthrough_command_inner(
     }
 
     // audit H5: a long-running server/daemon launch (tg mcp, tg session serve, tg lsp in
-    // server mode) must never die on a timer -- fall back to the original unbounded wait for
+    // server mode) or an interactive or policy `tg run` must never die on a timer -- fall back to the original unbounded wait for
     // exactly these explicit cases. Every other one-shot passthrough command gets the same
     // bounded wait-or-kill machinery already proven for the sidecar and --help probe paths.
     if is_daemon_launch {
@@ -278,6 +280,9 @@ fn execute_python_passthrough_command_inner(
 ///   blocks on the LSP stdio protocol. `tg lsp --debug-trace LANGUAGE` is the one documented
 ///   one-shot exception -- a health probe that returns instead of starting the server
 ///   (`src/tensor_grep/cli/main.py:11819-11831`) -- and MUST stay bounded.
+/// - `run` with `--interactive` or `--policy` -- waits on a person at the terminal, or runs a
+///   policy's own time-limited commands and then its rollback (`run_command`,
+///   `src/tensor_grep/cli/ast_workflows.py`). Every other `tg run` stays bounded.
 fn passthrough_job_breakaway_policy(
     command: &str,
     args: &[String],
@@ -337,6 +342,12 @@ fn is_long_running_passthrough_command(command: &str, args: &[String]) -> bool {
                     .iter()
                     .any(|arg| arg == "--debug-trace" || arg.starts_with("--debug-trace="))
         }
+        // `tg run --interactive` waits on a person at the terminal, and a `--policy` apply runs
+        // the policy's own time-limited commands and then its rollback: killing either part way
+        // leaves edits behind (`run_command`, src/tensor_grep/cli/ast_workflows.py).
+        "run" => args
+            .iter()
+            .any(|arg| arg == "--interactive" || arg == "--policy"),
         _ => false,
     }
 }
