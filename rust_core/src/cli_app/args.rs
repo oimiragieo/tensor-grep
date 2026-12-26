@@ -536,11 +536,35 @@ pub struct SearchArgs {
     pub version: bool,
 }
 
+impl RunArgs {
+    /// One language for the whole command: preview, plan and apply must read the same grammar.
+    pub(crate) fn resolve_language(&mut self, path: &std::path::Path) {
+        if self.lang.is_empty() {
+            let found = tensor_grep_rs::backend_ast::language_of_file(path);
+            self.lang_assumed = found.is_none();
+            self.lang = found.unwrap_or("python").to_string();
+        }
+    }
+
+    pub(crate) fn note_assumed_python(&self) {
+        if self.lang_assumed && !self.json {
+            eprintln!(
+                "note: no --lang given, so files were read as Python; --lang selects another language."
+            );
+        }
+    }
+}
+
 #[derive(Args, Debug, Clone)]
 pub struct RunArgs {
-    /// The AST language to use
-    #[arg(long, default_value = "python")]
+    /// The AST language to use. Without it: the language of a single file given as PATH, else
+    /// python
+    #[arg(long, default_value = "", hide_default_value = true)]
     pub lang: String,
+
+    /// Python was assumed: no --lang, and PATH is not a file of a supported language
+    #[arg(skip)]
+    pub lang_assumed: bool,
 
     /// The structural pattern to match
     #[arg(short = 'p', long = "pattern")]
@@ -1176,4 +1200,77 @@ impl ResolvedSearchRequest {
     pub(crate) fn path_bufs(&self) -> Vec<PathBuf> {
         self.paths.iter().map(PathBuf::from).collect()
     }
+}
+
+pub(crate) fn ast_run_python_passthrough_args(args: &RunArgs) -> anyhow::Result<Vec<String>> {
+    // Without --lang the Python CLI applies the same rule itself.
+    let mut passthrough_args = Vec::new();
+    if !args.lang.is_empty() {
+        passthrough_args.extend(["--lang".to_string(), args.lang.clone()]);
+    }
+    let pattern = run_pattern(args)?.to_string();
+    passthrough_args.push("--pattern".to_string());
+    passthrough_args.push(pattern);
+
+    if let Some(path) = run_optional_path(args) {
+        passthrough_args.push(path.to_string());
+    }
+    if args.json {
+        passthrough_args.push("--json".to_string());
+    }
+    if args.files_with_matches {
+        passthrough_args.push("--files-with-matches".to_string());
+    }
+    if let Some(rewrite) = &args.rewrite {
+        passthrough_args.push("--rewrite".to_string());
+        passthrough_args.push(rewrite.clone());
+    }
+    if args.apply {
+        passthrough_args.push("--apply".to_string());
+    }
+    if args.verify {
+        passthrough_args.push("--verify".to_string());
+    }
+    if args.checkpoint {
+        passthrough_args.push("--checkpoint".to_string());
+    }
+    if let Some(audit_manifest) = &args.audit_manifest {
+        passthrough_args.push("--audit-manifest".to_string());
+        passthrough_args.push(audit_manifest.to_string_lossy().into_owned());
+    }
+    if let Some(audit_signing_key) = &args.audit_signing_key {
+        passthrough_args.push("--audit-signing-key".to_string());
+        passthrough_args.push(audit_signing_key.to_string_lossy().into_owned());
+    }
+    if let Some(lint_cmd) = &args.lint_cmd {
+        passthrough_args.push("--lint-cmd".to_string());
+        passthrough_args.push(lint_cmd.clone());
+    }
+    if let Some(test_cmd) = &args.test_cmd {
+        passthrough_args.push("--test-cmd".to_string());
+        passthrough_args.push(test_cmd.clone());
+    }
+    if let Some(filter_regex) = &args.filter_regex {
+        passthrough_args.push("--filter".to_string());
+        passthrough_args.push(filter_regex.clone());
+    }
+    if args.interactive {
+        passthrough_args.push("--interactive".to_string());
+    }
+    if let Some(selector) = &args.selector {
+        passthrough_args.push("--selector".to_string());
+        passthrough_args.push(selector.clone());
+    }
+    if let Some(strictness) = &args.strictness {
+        passthrough_args.push("--strictness".to_string());
+        passthrough_args.push(strictness.clone());
+    }
+    if args.stdin_flag {
+        passthrough_args.push("--stdin".to_string());
+    }
+    for glob in &args.globs {
+        passthrough_args.push("--globs".to_string());
+        passthrough_args.push(glob.clone());
+    }
+    Ok(passthrough_args)
 }

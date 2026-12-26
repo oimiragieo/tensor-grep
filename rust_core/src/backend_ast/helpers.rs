@@ -501,7 +501,9 @@ pub(super) fn build_ast_search_walk_builder(path: &Path, lang: SupportLang) -> R
     Ok(builder)
 }
 
-fn ast_language_type_spec(lang: SupportLang) -> Result<(&'static str, &'static [&'static str])> {
+pub(super) fn ast_language_type_spec(
+    lang: SupportLang,
+) -> Result<(&'static str, &'static [&'static str])> {
     match lang {
         SupportLang::Python => Ok(("tgpythonast", &["py", "py3", "pyi", "pyw", "bzl"])),
         SupportLang::JavaScript => Ok(("tgjavascriptast", &["js", "jsx", "cjs", "mjs"])),

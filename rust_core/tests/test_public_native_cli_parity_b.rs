@@ -495,8 +495,6 @@ fn test_ast_compatibility_flags_route_or_fail_explicitly_on_public_native_frontd
             "-m",
             "tensor_grep",
             "run",
-            "--lang",
-            "python",
             "--pattern",
             "print($A)",
             "--stdin",

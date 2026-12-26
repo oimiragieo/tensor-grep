@@ -2571,7 +2571,7 @@
   },
   {
     "module": "cli/ast_workflows.py",
-    "lineno": 987,
+    "lineno": 1024,
     "enclosing_symbol": "scan_command",
     "handler_index_within_symbol": 0,
     "category": "SILENT-SWALLOW",
@@ -2581,7 +2581,7 @@
   },
   {
     "module": "cli/ast_workflows.py",
-    "lineno": 1387,
+    "lineno": 1424,
     "enclosing_symbol": "test_command",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -2591,7 +2591,7 @@
   },
   {
     "module": "cli/ast_workflows.py",
-    "lineno": 1418,
+    "lineno": 1455,
     "enclosing_symbol": "test_command",
     "handler_index_within_symbol": 1,
     "category": "INTENTIONAL-BOUNDARY",
