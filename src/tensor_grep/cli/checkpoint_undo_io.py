@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import hashlib
 import os
 import stat
 from collections.abc import Callable
@@ -983,6 +984,34 @@ def is_unchanged(saved: Path, target: Path) -> bool:
         return False
 
 
-def drop_unchanged(staged: list[tuple[Path, Path, bool]]) -> list[tuple[Path, Path, bool]]:
-    """Leave alone what already matches, so that a file nobody changed cannot fail an undo."""
+def drop_unchanged(
+    staged: list[tuple[Path, Path, bool]], only: bool | dict[str, bytes]
+) -> list[tuple[Path, Path, bool]]:
+    """Leave alone what already matches, so that a file nobody changed cannot fail an undo.
+
+    ``False`` keeps everything. A mapping names the targets (``os.path.normcase``) to restore;
+    every other file is left alone. A named target that the checkpoint does not hold is REMOVED
+    from the mapping, which tells the caller; ``still_ours`` removes the ones that changed.
+    """
+    if only is False:
+        return staged
+    if isinstance(only, dict):
+        staged = [pair for pair in staged if os.path.normcase(str(pair[1])) in only]
+        for key in set(only) - {os.path.normcase(str(pair[1])) for pair in staged}:
+            del only[key]
     return [pair for pair in staged if not is_unchanged(pair[0], pair[1])]
+
+
+def still_ours(only: bool | dict[str, bytes], target: Path, prior: PriorContent | None) -> bool:
+    """Whether ``target``, as just read for its restore, holds the content the mapping names.
+
+    Always true without a mapping. A target that holds anything else (or is a link, or is gone)
+    is REMOVED from the mapping and must be left alone.
+    """
+    if not isinstance(only, dict):
+        return True
+    key = os.path.normcase(str(target))
+    ours = isinstance(prior, bytes) and hashlib.sha256(prior).digest() == only.get(key)
+    if not ours:
+        only.pop(key, None)
+    return ours

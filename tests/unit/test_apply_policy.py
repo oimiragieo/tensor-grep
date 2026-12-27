@@ -885,9 +885,11 @@ def test_evaluate_apply_policy_rollback_restores_checkpointed_files(tmp_path: Pa
         },
     )
     policy = load_apply_policy(str(policy_path))
+    applied = _base_rewrite_payload(checkpoint=checkpoint.__dict__)
+    applied["plan"] = {"total_edits": 1, "edits": [{"file": str(source_file)}]}
 
     payload, exit_code = evaluate_apply_policy(
-        _base_rewrite_payload(checkpoint=checkpoint.__dict__),
+        applied,
         policy,
         path=str(project),
         run_command_fn=lambda *_args: {

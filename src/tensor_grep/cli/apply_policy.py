@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shlex
@@ -889,11 +890,61 @@ def _check_row(name: str, result: dict[str, object]) -> dict[str, object]:
     return payload
 
 
+def _digest(path: Path) -> bytes | None:
+    try:
+        return hashlib.sha256(path.read_bytes()).digest()
+    except OSError:
+        return None
+
+
+def _edit_digest(edit: dict[str, object], key: str) -> bytes | None:
+    value = edit.get(key)
+    try:
+        return bytes.fromhex(value) if isinstance(value, str) else None
+    except ValueError:
+        return None
+
+
+def _applied_files(
+    payload: dict[str, object], target_path: Path
+) -> dict[Path, tuple[str, bytes | None]] | None:
+    """The files this apply rewrote: the name the apply gave, and the content it wrote.
+
+    ``None`` when the apply does not say which files it changed.
+    """
+    plan = payload.get("plan")
+    listed = [payload.get("edits"), plan.get("edits") if isinstance(plan, dict) else None]
+    edits = [edit for edits in listed if isinstance(edits, list) for edit in edits]
+    if not any(isinstance(edits, list) for edits in listed):
+        if not target_path.is_file():
+            return None
+        edits = [{"file": target_path}]
+    files: dict[Path, tuple[str, bytes | None]] = {}
+    for edit in edits:
+        name = (edit.get("file") or edit.get("path")) if isinstance(edit, dict) else None
+        if not isinstance(name, (str, os.PathLike)):
+            return None
+        written = _edit_digest(edit, "expected_file_sha256")
+        if written is not None and written == _edit_digest(edit, "planned_file_sha256"):
+            continue  # the rewrite left this file as it was
+        # The form undo_checkpoint gives its targets: resolved folder, leaf as named.
+        located = Path(name).parent.resolve() / Path(name).name
+        # Without the apply's own digest, what is on disk before the first check has to do.
+        files.setdefault(located, (str(name), written or _digest(located)))
+    return files
+
+
 def _rollback_summary(
     *,
     payload: dict[str, object],
-    working_root: Path,
+    path: str,
+    applied: dict[Path, tuple[str, bytes | None]] | None,
 ) -> dict[str, object]:
+    """Put back the files this apply rewrote, unless someone has changed them since.
+
+    Nothing else in the checkpoint is touched: a check can run for minutes, and whatever another
+    program wrote meanwhile is not this apply's to undo.
+    """
     checkpoint_payload = payload.get("checkpoint")
     checkpoint_id = None
     if isinstance(checkpoint_payload, dict):
@@ -902,16 +953,39 @@ def _rollback_summary(
             checkpoint_id = raw_checkpoint_id
     if checkpoint_id is None:
         return {"performed": False}
+    if applied is None:
+        return {"performed": False, "checkpoint_id": checkpoint_id}
 
-    undone = undo_checkpoint(checkpoint_id, str(working_root))
-    return {
+    summary: dict[str, object] = {
         "performed": True,
         "checkpoint_id": checkpoint_id,
-        "restored_files": undone.restored_files,
-        "removed_paths": undone.removed_paths,
-        "mode": undone.mode,
-        "root": undone.root,
+        "restored_files": 0,
+        "removed_paths": 0,
     }
+    if not applied:
+        return summary
+    # undo_checkpoint compares each file with its digest as it reads it for the restore, and
+    # takes out of `ours` what does not match or what the checkpoint does not hold.
+    ours = {
+        os.path.normcase(str(located)): digest
+        for located, (_name, digest) in applied.items()
+        if digest is not None
+    }
+    try:
+        # `path`, as given to create_checkpoint: a file's folder can detect another mode.
+        undone = undo_checkpoint(checkpoint_id, path, only_rewritten=ours)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        return {"performed": False, "checkpoint_id": checkpoint_id, "error": type(exc).__name__}
+    summary.update(restored_files=undone.restored_files, mode=undone.mode, root=undone.root)
+    conflicts = sorted(
+        name
+        for located, (name, _digest_) in applied.items()
+        if os.path.normcase(str(located)) not in ours
+    )
+    if conflicts:
+        summary["conflicts"] = conflicts
+        summary["performed"] = bool(ours)
+    return summary
 
 
 def evaluate_apply_policy(
@@ -925,6 +999,8 @@ def evaluate_apply_policy(
     payload = dict(rewrite_payload)
     working_root = _policy_root(path, payload)
     target_path = _resolved_path(path)
+    # Before any check runs: a check, or anyone else, may change these files while it does.
+    applied = _applied_files(payload, target_path) if policy.on_failure == "rollback" else None
     run_command = run_command_fn or _run_policy_command
     scan_runner = scan_runner_fn or _run_ruleset_scan_policy
 
@@ -1045,14 +1121,18 @@ def evaluate_apply_policy(
             action_taken = "warn"
             exit_code = 0
         elif policy.on_failure == "rollback":
-            rollback_summary = _rollback_summary(payload=payload, working_root=working_root)
+            rollback_summary = _rollback_summary(payload=payload, path=path, applied=applied)
             payload["rollback"] = rollback_summary
             # H8: only report "rollback" when a checkpoint actually restored the working
             # tree. _rollback_summary returns {"performed": False} when there's no usable
             # checkpoint_id -- reporting "rollback" in that case would tell an agent the
             # failed edit was reverted when it is still on disk (a phantom-rollback receipt).
             action_taken = (
-                "rollback" if rollback_summary.get("performed") else "rollback_unavailable"
+                "rollback_incomplete"
+                if rollback_summary.get("conflicts")
+                else "rollback"
+                if rollback_summary.get("performed")
+                else "rollback_unavailable"
             )
             exit_code = 1
         else:
