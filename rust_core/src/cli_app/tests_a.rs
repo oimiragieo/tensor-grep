@@ -909,8 +909,8 @@ fn native_structured_route_hard_refuses_count_and_files_flags() {
     ]);
     assert_eq!(
         native_structured_dropped_search_flags(&args),
-        vec!["--files-with-matches", "--files-without-match"],
-        "both files flags must be listed, in argv order"
+        vec!["--files-without-match"],
+        "the later files flag replaces the earlier one"
     );
     let args = parse_search_args(&["tg", "search", "--json", "needle", "."]);
     assert!(
@@ -1064,7 +1064,7 @@ fn native_structured_refusal_validator_returns_refusal_set() {
                 "needle",
                 ".",
             ],
-            Some(vec!["--files-with-matches", "--files-without-match"]),
+            Some(vec!["--files-without-match"]),
         ),
         // honored search-command routes
         (&["tg", "search", "--json", "needle", "."], None),
@@ -1170,7 +1170,7 @@ fn rg_passthrough_gpu_dropped_search_flags_returns_count_files_only_with_gpu() {
                 "needle",
                 ".",
             ],
-            vec!["--count-matches", "--files-without-match"],
+            vec!["--files-without-match"],
         ),
         // honored: pure count/files without gpu, gpu without a count/files flag, and --count
         (

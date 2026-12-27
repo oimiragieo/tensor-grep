@@ -288,9 +288,34 @@ pub(crate) fn token_matches_any_flag(token: &str, flags: &[&str]) -> bool {
     flags.iter().any(|flag| {
         token == *flag
             || (flag.starts_with("--") && token.starts_with(&format!("{flag}=")))
-            || (flag.len() == 2 && flag.starts_with('-') && token.starts_with(flag))
-                && token.len() > flag.len()
+            || (flag.len() == 2
+                && flag.starts_with('-')
+                // An attached value, or (Python-door letters only) a place inside a cluster.
+                // `-N` is native too, so `-iN` stays there.
+                && ((token.starts_with(flag) && token.len() > flag.len())
+                    || (*flag != "-N"
+                        && SEARCH_PYTHON_PASSTHROUGH_FLAGS.contains(flag)
+                        && short_cluster_contains(token, flag))))
     })
+}
+
+/// `-ip` holds `-p`. Letters after the first value-taking one are its value, not flags.
+pub(crate) fn short_cluster_contains(token: &str, flag: &str) -> bool {
+    let (Some(want), Some(cluster)) = (flag.strip_prefix('-'), token.strip_prefix('-')) else {
+        return false;
+    };
+    if want.len() != 1 || cluster.starts_with('-') {
+        return false;
+    }
+    for ch in cluster.chars() {
+        if want.starts_with(ch) {
+            return true;
+        }
+        if SEARCH_VALUE_SHORT_FLAGS.contains(&ch) {
+            break;
+        }
+    }
+    false
 }
 
 const SEARCH_VALUE_SHORT_FLAGS: &[char] = &[
@@ -478,6 +503,11 @@ mod tests {
             token_matches_any_flag("-g*.py", SEARCH_OPTION_FIRST_FLAGS),
             "-g*.py must match listed flag -g (attached short value)"
         );
+        // Only the Python door parses these after a bare pattern.
+        for cluster in ["-NA3", "-NS", "-Nl"] {
+            assert!(token_matches_any_flag(cluster, &["-N"]), "{cluster}");
+        }
+        assert!(!token_matches_any_flag("-iN", &["-N"]));
     }
 
     #[test]

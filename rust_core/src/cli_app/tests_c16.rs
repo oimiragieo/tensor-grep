@@ -725,3 +725,128 @@ fn c20_f07_early_rg_parser_applies_later_flags_over_earlier_ones() {
     let a = parse(&["--no-ignore", "--ignore-vcs"]);
     assert!(!a.no_ignore && !a.no_ignore_vcs && a.no_ignore_dot);
 }
+
+#[test]
+fn c20_f08_short_flag_clusters_holding_p_reach_the_python_door() {
+    for cluster in ["-ip", "-pi", "-np", "-Sp", "-wp"] {
+        let args = os(&["tg", "search", cluster, "needle", "."]);
+        assert!(
+            crate::search_format_python_passthrough_args(&args).is_some(),
+            "{cluster}"
+        );
+    }
+    // `p` here is the value of `-g`, not the `--pretty` flag.
+    let args = os(&["tg", "search", "-gp", "needle", "."]);
+    assert!(crate::search_format_python_passthrough_args(&args).is_none());
+}
+
+#[test]
+fn c20_f09_no_json_after_json_allows_render_flags() {
+    let conflicts = |flags: &[&str]| {
+        let tokens = [&["tg", "search"][..], flags, &["needle", "."][..]].concat();
+        crate::json_aggregate_render_flag_conflicts(&os(&tokens))
+    };
+    assert!(conflicts(&["--json", "--no-json", "-p"]).is_empty());
+    assert_eq!(conflicts(&["--no-json", "--json", "-p"]), vec!["-p"]);
+}
+
+#[test]
+fn c20_f10_last_output_mode_wins_in_the_clap_parser() {
+    // rg 14.1.1: `-l -c` prints counts, `-c -l` prints paths.
+    let search = |flags: &[&str]| {
+        let tokens = [&["tg", "search"][..], flags, &["needle", "."][..]].concat();
+        match crate::parse_command_cli_with_ignore(&os(&tokens)).command {
+            Commands::Search(args) => (
+                args.count,
+                args.count_matches,
+                args.files_with_matches,
+                args.files_without_match,
+            ),
+            _ => panic!("expected search command"),
+        }
+    };
+    assert_eq!(search(&["-l", "-c"]), (true, false, false, false));
+    assert_eq!(search(&["-c", "-l"]), (false, false, true, false));
+    assert_eq!(
+        search(&["-c", "--count-matches"]),
+        (false, true, false, false)
+    );
+    assert_eq!(
+        search(&["--count-matches", "-c"]),
+        (true, false, false, false)
+    );
+    assert_eq!(
+        search(&["-c", "--files-without-match"]),
+        (false, false, false, true)
+    );
+    assert_eq!(search(&["-lc"]), (true, false, false, false));
+}
+
+#[test]
+fn c20_f11_index_refuses_narrow_no_ignore_flags_even_before_ignore() {
+    // Native clap does not apply `--ignore`'s reset to these. Only `--index` reaches clap with
+    // them, and it must keep refusing: if it starts honouring one, apply the reset there first.
+    for flag in [
+        "--no-ignore-dot",
+        "--no-ignore-exclude",
+        "--no-ignore-files",
+        "--no-ignore-global",
+        "--no-ignore-parent",
+        "--no-ignore-vcs",
+    ] {
+        let tokens = os(&["tg", "search", "--index", flag, "--ignore", "needle", "."]);
+        assert!(crate::parse_early_ripgrep_args(&tokens).is_none(), "{flag}");
+        assert!(
+            crate::search_format_python_passthrough_args(&tokens).is_none(),
+            "{flag}"
+        );
+        let args = match crate::parse_command_cli_with_ignore(&tokens).command {
+            Commands::Search(args) => args,
+            _ => panic!("expected search command"),
+        };
+        let request = crate::resolve_search_request(&args).expect("request resolves");
+        assert!(
+            crate::index_flag_violations(&args, &request).contains(&flag),
+            "{flag}"
+        );
+    }
+}
+
+#[test]
+fn c20_f12_early_rg_parser_drops_json_for_a_later_no_json() {
+    let tokens = os(&["tg", "search", "--json", "--no-json", "needle", "."]);
+    assert!(!crate::parse_early_ripgrep_args(&tokens).unwrap().json);
+}
+
+#[test]
+fn c20_r2_a_root_door_cluster_of_native_flags_keeps_the_positional_route() {
+    let normalized = |flag: &str| {
+        crate::normalize_top_level_search_args(&os(&["tg", flag, "needle", "."])).is_some()
+    };
+    assert!(!normalized("-in"));
+    // Python-door letters still route, and so do attached values.
+    assert!(normalized("-ip") && normalized("-is") && normalized("-C3"));
+}
+
+#[test]
+fn c20_r2_json_refuses_render_flags_inside_a_cluster() {
+    let conflicts = |cluster: &str| {
+        let args = os(&["tg", "search", "--json", cluster, "needle", "."]);
+        crate::json_aggregate_render_flag_conflicts(&args)
+    };
+    assert_eq!(conflicts("-ip"), vec!["-p"]);
+    assert_eq!(conflicts("-ib"), vec!["-b"]);
+    assert!(conflicts("-gp").is_empty());
+}
+
+#[test]
+fn c20_r2_repeated_text_and_json_flags_parse() {
+    use clap::Parser;
+    for flags in [&["-a", "-a"][..], &["--json", "--json"]] {
+        let tokens = [&["tg", "search"][..], flags, &["needle", "."]].concat();
+        let parsed = CommandCli::try_parse_from(tokens.clone());
+        assert!(parsed.is_ok(), "{tokens:?}: {:?}", parsed.err());
+    }
+    let positional = PositionalCli::try_parse_from(["tg", "--json", "--json", "needle"]);
+    assert!(positional.is_ok(), "{:?}", positional.err());
+}

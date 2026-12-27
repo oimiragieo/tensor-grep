@@ -63,7 +63,6 @@ def _upgrade_test_uses_external_python_by_default(
 def test_navigation_pack_prefetches_same_directory_related_and_test_reads_into_primary_phase(
     tmp_path,
 ):
-
     src_dir = tmp_path / "src" / "tools"
     src_dir.mkdir(parents=True)
     module_path = src_dir / "glob.ts"
@@ -207,7 +206,7 @@ def test_files_with_matches_should_respect_total_files_without_materialized_matc
     _patch_cli_dependencies(monkeypatch)
 
     runner = CliRunner()
-    result = runner.invoke(app, ["search", "ERROR", ".", "--files-with-matches", "-c"])
+    result = runner.invoke(app, ["search", "ERROR", ".", "-c", "--files-with-matches"])
 
     assert result.exit_code == 0
     assert result.stdout.strip() == "a.py"
@@ -235,9 +234,13 @@ def test_files_with_matches_should_use_count_only_ripgrep_file_paths(monkeypatch
     _FAKE_WALK = {".": ["a.py", "b.py"]}
     monkeypatch.setattr("tensor_grep.core.pipeline.Pipeline", _FakeRipgrepPipeline)
     monkeypatch.setattr("tensor_grep.io.directory_scanner.DirectoryScanner", _FakeScanner)
+    monkeypatch.setattr(
+        "tensor_grep.backends.ripgrep_backend.RipgrepBackend.is_available",
+        lambda self: False,
+    )
 
     runner = CliRunner()
-    result = runner.invoke(app, ["search", "ERROR", ".", "--files-with-matches", "-c"])
+    result = runner.invoke(app, ["search", "ERROR", ".", "-c", "--files-with-matches"])
 
     assert result.exit_code == 0
     assert result.stdout.strip() == "a.py"
@@ -1142,7 +1145,6 @@ def test_upgrade_reports_latest_pypi_version_when_verified_version_matches_lates
 
 
 def test_native_frontdoor_asset_candidates_default_to_cpu_even_when_host_has_nvidia(monkeypatch):
-
     def _fake_run(
         cmd,
         capture_output=True,
@@ -1173,7 +1175,6 @@ def test_native_frontdoor_asset_candidates_default_to_cpu_even_when_host_has_nvi
 
 
 def test_native_frontdoor_asset_candidates_prefer_nvidia_only_when_requested(monkeypatch):
-
     monkeypatch.setenv("TENSOR_GREP_NATIVE_FRONTDOOR_FLAVOR", "nvidia")
     monkeypatch.delenv("TG_NATIVE_FRONTDOOR_REQUESTED_FLAVOR", raising=False)
     monkeypatch.setattr(sys, "platform", "linux")

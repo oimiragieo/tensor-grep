@@ -79,8 +79,8 @@ def test_m1_cli_files_without_match_count_matches_no_filename_and_color(
     miss.write_text("other line\n", encoding="utf-8")
 
     proc = _run_python_cli(
-        "--files-without-match",
         "--count-matches",
+        "--files-without-match",
         "--no-filename",
         "--color",
         "always",
@@ -94,8 +94,8 @@ def test_m1_cli_files_without_match_count_matches_no_filename_and_color(
 
     # All files match: must exit 1 and emit nothing.
     proc_all_match = _run_python_cli(
-        "--files-without-match",
         "--count-matches",
+        "--files-without-match",
         "--no-filename",
         "--color",
         "always",
@@ -232,8 +232,8 @@ def test_m1_cli_files_without_match_count_matches_path_separator(
     miss.write_text("other line\n", encoding="utf-8")
 
     proc = _run_python_cli(
-        "--files-without-match",
         "--count-matches",
+        "--files-without-match",
         "--path-separator=@",
         "needle",
         str(tmp_path),

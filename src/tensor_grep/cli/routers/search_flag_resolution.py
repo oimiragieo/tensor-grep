@@ -141,6 +141,26 @@ def _last_wins_value_or_disable(
     return active_value, disabled
 
 
+# rg has one output mode: the last of these flags wins.
+_OUTPUT_MODES = (
+    {"-c", "--count"},
+    {"--count-matches"},
+    {"-l", "--files-with-matches"},
+    {"--files-without-match"},
+)
+
+
+def resolve_output_mode(raw_search_args: Sequence[str] | None, *given: bool) -> tuple[bool, ...]:
+    """(count, count_matches, files_with_matches, files_without_match), last flag winning."""
+    if raw_search_args is None:
+        return given
+    from tensor_grep.cli.bootstrap_search_guards import _flags
+
+    modes = set().union(*_OUTPUT_MODES)
+    last = next((s for s, _ in reversed(list(_flags(raw_search_args))) if s in modes), None)
+    return given if last is None else tuple(last in mode for mode in _OUTPUT_MODES)
+
+
 def resolve_effective_json(
     raw_search_args: Sequence[str] | None, *, json_mode: bool, no_json: bool
 ) -> bool:

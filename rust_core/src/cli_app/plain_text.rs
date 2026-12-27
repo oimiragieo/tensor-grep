@@ -554,12 +554,14 @@ pub(crate) fn parse_early_ripgrep_args_with_metadata(
     while index < tokens.len() {
         let token = &tokens[index];
         match token.as_str() {
-            "-i" | "--ignore-case" => args.ignore_case = true,
-            "-c" | "--count" => args.count = true,
-            "--count-matches" => args.count_matches = true,
-            "--json" => args.json = true,
-            "--no-json" => args.no_json = true,
-            "--no-text"
+            "-i"
+            | "--ignore-case"
+            | "-c"
+            | "--count"
+            | "--count-matches"
+            | "--json"
+            | "--no-json"
+            | "--no-text"
             | "--no-binary"
             | "--ignore"
             | "--no-ignore"

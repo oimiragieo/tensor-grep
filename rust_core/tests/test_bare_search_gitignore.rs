@@ -152,3 +152,49 @@ fn the_last_ignore_flag_wins() {
         assert_eq!(seen, [git, dot, true], "{flags:?}: {output:?}");
     }
 }
+
+#[test]
+fn the_last_case_or_output_mode_flag_wins() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("a.txt"), "needle needle\nNEEDLE\n").unwrap();
+    fs::write(dir.path().join("b.txt"), "nothing\n").unwrap();
+    for (flags, pattern, expected) in [
+        (&["-S", "-i", "-c"][..], "Needle", "a.txt:2"),
+        (&["-i", "-S", "-c"][..], "Needle", ""),
+        (&["-i", "-s", "-c"][..], "needle", "a.txt:1"),
+        (&["-is", "-c"][..], "needle", "a.txt:1"),
+        (&["-l", "-c"][..], "needle", "a.txt:1"),
+        (&["-c", "-l"][..], "needle", "a.txt"),
+        (&["-c", "--count-matches"][..], "needle", "a.txt:2"),
+        (&["--count-matches", "-c"][..], "needle", "a.txt:1"),
+        (&["-l", "--files-without-match"][..], "needle", "b.txt"),
+        (&["-a", "-a", "-c"][..], "needle", "a.txt:1"),
+    ] {
+        let output = tg()
+            .current_dir(dir.path())
+            .arg("search")
+            .args(flags)
+            .arg(pattern)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(stdout.trim_end(), expected, "{flags:?}: {output:?}");
+    }
+}
+
+#[test]
+fn the_last_flags_of_a_cluster_keep_their_meaning() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("a.txt"), "needle\nNEEDLE\n").unwrap();
+    for (args, expected) in [
+        (
+            &["search", "--json", "-iU", r"needle\nneedle", "."][..],
+            r#""total_matches":1"#,
+        ),
+        (&["needle", "a.txt", "-NA1"][..], "NEEDLE"),
+    ] {
+        let output = tg().current_dir(dir.path()).args(args).output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout).replace(": ", ":");
+        assert!(stdout.contains(expected), "{args:?}: {output:?}");
+    }
+}

@@ -305,7 +305,8 @@ fn c7_15_smart_case_controls_uppercase_literals_overrides_and_multipattern() {
     );
     assert_eq!(cli_sensitive.status.code(), Some(1));
 
-    // 3. Explicit -i override wins over uppercase literal even if smart_case is also set
+    // 3. The library lets ignore_case win when both are set. On the command line the last of
+    //    -i and -S wins, as in rg.
     let (target, _buffer) = buffer_target();
     let stats = run_native_search(NativeSearchConfig {
         pattern: r"\S+ Architecture".to_string(),
@@ -324,13 +325,25 @@ fn c7_15_smart_case_controls_uppercase_literals_overrides_and_multipattern() {
         &[
             "search",
             "--json",
+            "-S",
+            "-i",
+            r"\S+ Architecture",
+            "lower.txt",
+        ],
+    );
+    assert_eq!(cli_insensitive.status.code(), Some(0));
+    let cli_smart_last = run_tg(
+        dir.path(),
+        &[
+            "search",
+            "--json",
             "-i",
             "-S",
             r"\S+ Architecture",
             "lower.txt",
         ],
     );
-    assert_eq!(cli_insensitive.status.code(), Some(0));
+    assert_eq!(cli_smart_last.status.code(), Some(1));
 
     // 4. Fixed-strings -F -S treats \S as literal uppercase 'S' -> case-sensitive
     let (target, _buffer) = buffer_target();

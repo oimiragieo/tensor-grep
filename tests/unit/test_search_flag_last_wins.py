@@ -1,4 +1,6 @@
 import inspect
+import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -20,6 +22,46 @@ def test_ignore_resets_the_narrow_switches_but_not_files() -> None:
     assert _resolve(["--no-ignore-files", "--ignore"]).no_ignore_files
     state = _resolve(["--no-ignore", "--ignore-dot"])
     assert (state.no_ignore, state.ignore_dot, state.no_ignore_vcs) == (False, True, True)
+
+
+# (count, count_matches, files_with_matches, files_without_match), as rg 14.1.1 decides them.
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [
+        (["-l", "--files-without-match"], (False, False, False, True)),
+        (["--files-without-match", "-l"], (False, False, True, False)),
+        (["-l", "-c"], (True, False, False, False)),
+        (["-c", "-l"], (False, False, True, False)),
+        (["-c", "--count-matches"], (False, True, False, False)),
+        (["--count-matches", "-c"], (True, False, False, False)),
+        (["-lc"], (True, False, False, False)),
+    ],
+)
+def test_later_output_mode_wins(flags: list[str], expected: tuple[bool, ...]) -> None:
+    from tensor_grep.cli.routers.search_flag_resolution import resolve_output_mode
+
+    assert resolve_output_mode(flags, True, True, True, True) == expected
+
+
+def _search(folder: Path, *flags: str) -> str:
+    """rg writes to the process's own stdout, which CliRunner cannot see."""
+    (folder / "a.txt").write_text("needle\n", encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, "-m", "tensor_grep", "search", *flags, "needle"],
+        cwd=folder,
+        env={**os.environ, "TG_DISABLE_NATIVE_TG": "1"},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    return result.stdout.strip()
+
+
+def test_no_json_after_json_turns_the_aggregate_envelope_off(tmp_path: Path) -> None:
+    assert json.loads(_search(tmp_path, "--no-json", "--json"))["total_matches"] == 1
+    assert _search(tmp_path, "--json", "--no-json") == "a.txt:needle"
 
 
 @pytest.mark.parametrize(
@@ -78,3 +120,12 @@ def test_text_search_does_not_load_the_heavy_flag_resolver() -> None:
     )
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
     assert done.stdout.strip() == "False", done.stderr
+
+
+@pytest.mark.parametrize(
+    ("flags", "expected"), [(["-l", "-c"], "a.txt:1"), (["-c", "-l"], "a.txt")]
+)
+def test_the_later_of_count_and_files_modes_decides_the_output(
+    flags: list[str], expected: str, tmp_path: Path
+) -> None:
+    assert _search(tmp_path, *flags) == expected
