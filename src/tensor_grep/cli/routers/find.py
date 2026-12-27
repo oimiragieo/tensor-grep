@@ -61,7 +61,6 @@ from tensor_grep.cli.runtime_paths import (
     translate_path_for_windows_binary as translate_path_for_windows_binary,
 )
 from tensor_grep.core import retrieval_symbols
-from tensor_grep.core.reranker import route_labels, select_deduplicated_find_matches
 from tensor_grep.core.retrieval_chunker import MAX_CHUNKS, split_physical_lines
 from tensor_grep.io.scan_limits import (
     BROAD_WORKSPACE_MARKED_ROOT_CHILD_THRESHOLD,
@@ -546,7 +545,11 @@ def _execute_find(
     )
     from tensor_grep.cli.repo_map import _estimate_tokens as _repo_map_estimate_tokens
     from tensor_grep.core import retrieval_chunker as _retrieval_chunker
-    from tensor_grep.core.reranker import rank_chunks
+    from tensor_grep.core.reranker import (
+        rank_chunks,
+        route_labels,
+        select_deduplicated_find_matches,
+    )
     from tensor_grep.core.result import MatchLine, SearchResult
     from tensor_grep.core.retrieval_bm25 import Bm25Index
     from tensor_grep.core.retrieval_dense import (

@@ -464,3 +464,20 @@ def test_version_fast_path_exit_code_and_banner_unaffected(argv: list[str]) -> N
     )
     assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
     assert result.stdout.strip().startswith("tensor-grep ")
+
+
+def test_cli_main_import_does_not_load_numpy() -> None:
+    # Only `tg find` and `--rank` need the reranker; numpy costs every other command its import.
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, tensor_grep.cli.main; print('numpy' in sys.modules)",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env={**os.environ, "PYTHONPATH": _REPO_SRC},
+        check=True,
+    )
+    assert result.stdout.strip() == "False"
